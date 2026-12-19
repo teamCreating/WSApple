@@ -1,6 +1,6 @@
 # 可选 WSM 会话与跨任务 Mach IPC（Windows x64）
 
-在仓库根目录使用 PowerShell 7.3 以上、Visual Studio MSVC x64、Rust 1.90 x86_64-pc-windows-msvc 及 Cargo。只构建 IPC 组件时无需 Dynarmic。下面的命令把会话服务和 DLL 复制到已有宿主旁。
+在 iNT/ 目录使用 PowerShell 7.3 以上、Visual Studio MSVC x64、Rust 1.90 x86_64-pc-windows-msvc 及 Cargo。只构建 IPC 组件时无需 Dynarmic。下面的命令把会话服务和 DLL 复制到已有宿主旁。
 
 ```powershell
 pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory build
@@ -16,7 +16,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 使用 `tests/named_session.py <sysroot> --catalog` 复测原版 Foundation 的请求与回复、客户授权、撤销和其他服务继续运行。使用 `--on-demand` 复测旧单服务接口。
 
-协调器发送 `revoke 客户端ID` 时，目录会撤销该客户端的连接授权和未交付请求。如果某项服务已没有任何客户端授权，目录立即撤销这个服务端口并回收工作进程。只要服务仍有一个授权客户端，就继续使用现有工作进程。
+目录客户端断开时会清除该连接尚未交付的请求，同一授权的其他连接继续可用。协调器发送 `revoke 客户端ID` 时，目录会撤销该客户端的连接授权和未交付请求。如果某项服务已没有任何客户端授权，目录立即撤销这个服务端口并回收工作进程。只要服务仍有一个授权客户端，就继续使用现有工作进程。
 
 ### 成组启动已授权的桌面应用
 
@@ -32,7 +32,7 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 新版 x64 宿主在首次受支持的证书评估时启动工作进程。需要同时更新宿主和 DLL。运行 `tests/public_trust.py` 的离线回放时，传入含有原版 trustd 和证书资源的系统目录及已保存的公开证书链。测试核对两个 Windows PID 和 WSM 任务号，连续请求复用同一个服务。无需另启 phase3-sessiond。
 
-`private.patch` 让 WSM 875f781 的会话帧支持继承的管道句柄。`trust.rs` 在工作进程内创建独立的 WSM Kernel，服务任务登记 com.apple.trustd。应用侧的 Client 通过管道接入另一个任务。此会话没有 TCP 监听端口，不读取 WSM_SESSION。桥使用 COPY_SEND 和 MAKE_SEND_ONCE 发出请求，服务以 MOVE_SEND_ONCE 回复。两端检查消息类型、接收端口和发送任务。应用中的异步队列保留客体原始回复权和截止时间。当前只中转原有 ioswine 信任桥支持的内联 op 8，未将客体的完整引导端口空间跨应用共享。
+[私有管道](../../../../wsm/src/private.rs)和 TCP 连接共用相同的会话帧。`trust.rs` 在工作进程内创建独立的 WSM Kernel，服务任务登记 com.apple.trustd。应用侧的 Client 通过管道接入另一个任务。此会话没有 TCP 监听端口，不读取 WSM_SESSION。桥使用 COPY_SEND 和 MAKE_SEND_ONCE 发出请求，服务以 MOVE_SEND_ONCE 回复。两端检查消息类型、接收端口和发送任务。应用中的异步队列保留客体原始回复权和截止时间。当前只中转原有 ioswine 信任桥支持的内联 op 8，未将客体的完整引导端口空间跨应用共享。
 
 ### System Mode 启动端口权
 
@@ -52,7 +52,7 @@ x64 的 `tests/cache.py SystemRoot` 在独立 Windows 子进程验证标准 Mach
 
 ```powershell
 pwsh -NoProfile -File tools/wsm/phase3/build.ps1
-# 需要复核上游三个测试集时增加 -UpstreamTests
+# 需要复核 WSApple 的 IPC、ABI、MIG、窗口样本时增加 -UpstreamTests
 ```
 
 ## 按需启动单个应用服务
@@ -61,19 +61,19 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1
 
 守护进程在启动监听端之前将自身加入一个私有 Windows 作业对象，启用 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。作业句柄仅由守护进程持有，监听端从创建时起即属于该作业。若作业创建或加入失败，启动器不会收到就绪信号。独立客户端不加入此作业。传输断开时，宿主停止轮询失效会话，清理远程权利并保留本地接收权。单个 Mach 请求错误不会触发整条连接的清理。
 
-`managed.patch` 复用 WSM 的认证、任务空间和条件变量。服务端单独使用另一个认证入口，两者共享一个内核。普通客户端的 Publish、CheckIn 和无关名称查询由内核拒绝。仅当保留的服务队列有消息且当前没有监听进程时，`managed.rs` 才启动一个工作进程。对同一未消费消息最多启动三次，连续三次短时异常退出也会终止监督。当前按入口分配角色，不验证程序签名，不提供完整沙箱。不要把监听端的参数交给客体控制。
+[服务监管器](../../../../wsm/src/session/managed.rs) 复用 WSM 的认证、任务空间和条件变量。服务端单独使用另一个认证入口，两者共享一个内核。普通客户端的 Publish、CheckIn 和无关名称查询由内核拒绝。仅当保留的服务队列有消息且当前没有监听进程时，`managed.rs` 才启动一个工作进程。对同一未消费消息最多启动三次，连续三次短时异常退出也会终止监督。当前按入口分配角色，不验证程序签名，不提供完整沙箱。不要把监听端的参数交给客体控制。
 
 ## 接入与边界
 
-- [WSM 875f781](https://github.com/teamCreating/wsm/tree/875f7815d13b744dede55eb4701d214bb811a7cf) 归档以 SHA-256 校验。脚本在 `.cache/wsm-phase3` 内编译上游 session、ipc（含 kernel、queue、message）、shared、vm 和 wsm-sessiond 入口。sender.patch 让内核在入队时附加会话任务号，接收时传给 audit trailer。DLL 与守护进程需要一起更新。
-- `restart.patch` 在同一 WSM 内核中增加原子 CheckIn。守护进程可用 `IUWP_KEEP_SERVICE` 指定一个完全匹配的服务名。接收任务断开时，若仍有其他任务，守护进程暂存该服务的接收权和原队列。其他端口正常销毁，显式销毁服务端口不触发保留。重复登记和携带同一端口别名的接管请求会失败。最后一个任务离开时递归释放队列和在途权利。该功能要求宿主、DLL、sessiond 一同更新。服务名限制不验证新监听者的身份，只能在互信的专用会话内使用。
+- 两个宿主均链接仓内 [wsapple-ipc](../../../../core/ipc/Cargo.toml)。内核在消息入队时记录会话任务号，接收成功并确认后才交给 C ABI。请同步更新 DLL 与守护进程。[Phase 3 手册](../../../../docs/phase3.md)列出补丁迁移与回归。
+- [服务目录](../../../../wsm/src/ipc/kernel/catalog.rs) 在同一 WSM 内核中增加原子 CheckIn。守护进程可用 `IUWP_KEEP_SERVICE` 指定一个完全匹配的服务名。接收任务断开时，若仍有其他任务，守护进程暂存该服务的接收权和原队列。其他端口正常销毁，显式销毁服务端口不触发保留。重复登记和携带同一端口别名的接管请求会失败。最后一个任务离开时递归释放队列和在途权利。该功能要求宿主、DLL、sessiond 一同更新。服务名限制不验证新监听者的身份，只能在互信的专用会话内使用。
 - 每次运行由 Session 启动服务，Session::configure 为子宿主传入临时 WSM_SESSION。宿主按 IUWP_IPC_SERVICE 精确匹配服务。独立剪贴板模式额外将 com.apple.pasteboard.pasted 的查询映射到 org.iuwp.private-pasted，监听进程只能登记后者。不要将会话参数写入命令行或日志。服务名限 127 字节以内的 ASCII 字母、数字、点、连字符和下划线，排除 com.apple 系统服务和宿主显示服务。仅限可信程序。共享会话不提供不可信包的隔离边界。
 - 复用 iUWP 的 launchd check-in、lookup、mach_msg、mach_msg2、端口集、kqueue、接收超时和 MIG 连接归属检查。各进程独立分配客体端口名，WSM 处理跨任务权利与传输。服务端通过消息获得连接的接收权，客户端保留发送权。常规本地消息沿用原本的队列。支持普通内联消息、一次性回复和 XPC 握手的端口描述符。共享端口每 3 毫秒非阻塞轮询，非零发送超时由 WSM 处理。暂未覆盖完整通知语义或 Windows ARM64。
 - 自带 echo.c 不使用私有 SVC。它通过任务特殊端口获取 bootstrap，发送 ioswine 格式的注册和查找字典，跨进程交换不同长度的消息，校验私有回环、端口类型、发送者和一次性权利消费。Unicorn 和 Dynarmic 各自承担服务端及客户端角色。verify.exe 还会等待未读的跨进程消息同时持有 OOL 映射与接收权，再强制结束服务端。客体经端口集接收一次 MACH_NOTIFY_DEAD_NAME，查询未订阅的转移端口并复用取消订阅时取回的一次性回复权。验证器检查任务、端口、消息、映射和等待者计数回到基线，并核对 sessiond 句柄数没有增加。
-- `generation.patch` 在托管服务断开或销毁时更新实例编号。剪贴板快捷键首次授权时允许服务尚未启动，执行传输时要求同一实例持有接收权。请同时重建宿主、DLL 和守护进程。
-- vectors.patch 用 WSM Packet 携带 mach_msg2 的辅助向量，校验 8 到 1024 字节的长度和保留字段。宿主与桥通过 phase3_v3_message 传递向量，需配套更新。VM_COPY 内存项通过 WSM OOL 快照传输，接收端重建本地内存项和原始保护位，不向客体暴露内部标志。每个内存项在传输时额外占用 4 字节描述符空间，仍受 64 KiB 消息上限约束。
+- 服务目录 在托管服务断开或销毁时更新实例编号。剪贴板快捷键首次授权时允许服务尚未启动，执行传输时要求同一实例持有接收权。请同时重建宿主、DLL 和守护进程。
+- 消息队列 用 WSM Packet 携带 mach_msg2 的辅助向量，校验 8 到 1024 字节的长度和保留字段。宿主与桥通过 phase3_v3_message 传递向量，需配套更新。VM_COPY 内存项通过 WSM OOL 快照传输，接收端重建本地内存项和原始保护位，不向客体暴露内部标志。每个内存项在传输时额外占用 4 字节描述符空间，仍受 64 KiB 消息上限约束。
 - 跨任务 OOL 每条消息最多 16 MiB，最多 64 个非空区段。先校验客体地址和权限，再将内容快照到 WSM 的 SharedMapping，提交成功后才按 deallocate 标志释放源页。接收方直接映射完整页区段，非整页长度则复制到独立的零填充页。映射按客体内存预算分配，只允许读写，支持部分解除映射。普通 OOL 不暴露发送方原始内存，也不保留其页内偏移。echo.c 检查 16 MiB 逐页内容、失败回滚、源端隔离、17 字节尾页和回收。
-- DLL 暂存区初始 R、最大 RW。原 probe_map 将上限设为当前权限，直接切换新版 VM 会阻止合法的 R→RW。迁移 CPU 桥时需要从 Page.maximum 单独传递上限。原 CPU 桥与 sources.lock 保持原版本。
-- 上游三个测试集单独链接已有 Dynarmic 静态库。强退死亡通知和系统句柄回收也在上游测试覆盖。
+- DLL 暂存区初始 R、最大 RW。原 probe_map 将上限设为当前权限，直接切换新版 VM 会阻止合法的 R→RW。实验 CPU 桥也由仓内源码构建，独立测试权限变化。
+- WSApple 的跨进程测试在相同服务名称下验证两套会话互不影响，并检查强退死亡通知与系统句柄回收。
 
-WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows x64 的 Cargo 元数据显示依赖均可选 MIT，unicode-ident 另含 Unicode-3.0。分发时需保留相应许可、声明和 GPL 对应源码。CPU 宿主相关依赖沿用[原实验说明](../README.md)。
+WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。剪贴板源码包随附实际解析的 Windows 依赖清单及对应许可。分发时需保留相应许可、声明和 GPL 对应源码。CPU 宿主相关依赖沿用[原实验说明](../README.md)。

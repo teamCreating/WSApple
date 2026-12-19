@@ -11,6 +11,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+wsapple-ipc = { path = "../core/ipc" }
 wsm-fwprep = { path = "crates/wsm-fwprep" }
 sha2 = "0.10"
 

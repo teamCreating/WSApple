@@ -43,7 +43,7 @@
 
 可用 `-RustBin` 指定现有 Rust 工具链，`-CargoHome` 指定已有公共依赖缓存。构建输入也可以用 `-Python`、`-Zig` 或 `-DarwinLinker` 显式定位。默认产物是 `build/iNT-portable-win-x64-pasteboard.zip`，也可与 `-IncludeFirmware` 合用。打包器从 `build/isolated-pasteboard` 读组件和发行清单，可以用 `-IsolatedPasteboardBuild` 指定另外的目录。普通包仍含应用内剪贴板。独立进程组件只提供 Windows x64 版。
 
-该选项加入 `phase3-sessiond.exe`、`iuwp_phase3.dll` 和 `Runtime/iUWPPasted`。源代码 ZIP 包含固定 WSM 源、补丁、实际构建的 Rust 源、Cargo 的锁文件与离线依赖、原版 ioswine 派生客体代码、适用许可证和重建命令。打包清单绑定三个组件、源码 ZIP 和说明的 SHA-256。运行版使用静态 MSVC CRT。对应源码位于 `source/pasteboard-source.zip`，说明位于 `licenses/isolated-pasteboard-NOTICE.txt`。[WSM GPL-3.0-only 源](https://github.com/teamCreating/wsm/tree/875f7815d13b744dede55eb4701d214bb811a7cf) · [ioswine MIT 源](https://github.com/dipa-studio/ioswine/tree/6abc931e37d9c687ef03eb7d73f2ecf081ef236a)
+该选项加入 `phase3-sessiond.exe`、`iuwp_phase3.dll` 和 `Runtime/iUWPPasted`。源代码 ZIP 包含仓内 wsapple-ipc 与桥的完整构建源码、逐文件 SHA-256、Cargo 的锁文件与离线依赖、原版 ioswine 派生客体代码、适用许可证和重建命令。打包清单绑定三个组件、源码 ZIP 和说明的 SHA-256。运行版使用静态 MSVC CRT。对应源码位于 `source/pasteboard-source.zip`，说明位于 `licenses/isolated-pasteboard-NOTICE.txt`。[WSApple IPC 源码与许可](../../docs/phase3.md) · [ioswine MIT 源](https://github.com/dipa-studio/ioswine/tree/6abc931e37d9c687ef03eb7d73f2ecf081ef236a)
 
 已有用于构建验证的固定 ioswine 检出时，可以给解包验证提供临时客体探针。探针和固件保存在本机。
 

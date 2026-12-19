@@ -4,14 +4,19 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 type Id = u64;
+mod bootstrap;
+mod catalog;
+pub(crate) use catalog::Access;
 mod display;
 mod fileport;
 mod fsevents;
 mod hid;
 mod remote_map;
+#[cfg(test)]
+mod restart_tests;
 
 #[derive(Default)]
-pub(crate) struct Kernel {
+pub struct Kernel {
     state: Mutex<State>,
     presenter: Mutex<display::Presenter>,
     changed: Condvar,
@@ -38,9 +43,16 @@ struct State {
     tasks: BTreeMap<Id, Task>,
     ports: BTreeMap<Id, Port>,
     services: BTreeMap<String, Id>,
+    // A parked service still owns its receive right and in-flight queue.
+    parked: BTreeSet<Id>,
+    managed: BTreeMap<String, u32>,
+    keep_service: Option<String>,
+    stopped: bool,
 }
 #[derive(Default)]
 struct Task {
+    access: Access,
+    boot_audit: Option<BootAudit>,
     deny_attach: bool,
     remote_map: Option<remote_map::Pending>,
     credentials: Credentials,
@@ -154,9 +166,18 @@ enum TransferSlot {
     Array(usize),
 }
 
-struct Message {
-    sender_pid: u32,
+// The connection's task, its Darwin PID and the private boot identity
+// have different lifetimes. Snapshot them together at enqueue time.
+#[derive(Default)]
+struct Sender {
+    task: Id,
+    pid: u32,
     credentials: Credentials,
+    boot_audit: Option<BootAudit>,
+}
+
+struct Message {
+    sender: Sender,
     packet: Packet,
     transfers: Vec<(TransferSlot, Transfer)>,
     mappings: Vec<SharedMapping>,
@@ -476,6 +497,8 @@ impl State {
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
+            self.advance_generation(id);
+            self.parked.remove(&id);
             self.services.retain(|_, v| *v != id);
             for msg in p.queue {
                 self.discard_replies(&msg);
@@ -620,7 +643,7 @@ impl State {
                 let queue = &mut self.ports.get_mut(&id).unwrap().queue;
                 if queue
                     .iter()
-                    .any(|msg| msg.sender_pid == 0 && msg.packet.bytes.len() == 48)
+                    .any(|msg| msg.sender.task == 0 && msg.packet.bytes.len() == 48)
                 {
                     continue;
                 }
@@ -629,8 +652,7 @@ impl State {
                 message::put(&mut bytes, 4, 48);
                 self.next_id += 1;
                 queue.push_back(Message {
-                    sender_pid: 0,
-                    credentials: Credentials::default(),
+                    sender: Sender::default(),
                     packet: Packet {
                         bytes,
                         ..Default::default()
@@ -790,6 +812,20 @@ impl State {
     }
 
     fn simple(&mut self, t: Id, req: Request) -> Kr<u32> {
+        // In managed sessions only catalog endpoints confer bootstrap rights.
+        // Do not allow staging a spawn or claiming the first-task slot to
+        // bypass per-client service grants.
+        if !self.managed.is_empty()
+            && matches!(
+                req,
+                Request::Publish(..)
+                    | Request::Init
+                    | Request::StagePorts(..)
+                    | Request::InheritPorts(_)
+            )
+        {
+            return Err(INVALID_RIGHT);
+        }
         let s = self.space(t);
         match req {
             Request::Credentials(ids) => {
@@ -1134,6 +1170,9 @@ impl State {
             }
             Request::Backup(n, target, d) => {
                 let id = s.get(n)?.receiver()?;
+                if self.managed_port(id) {
+                    return Err(INVALID_RIGHT);
+                }
                 if self.ports[&id].backup.is_some() {
                     return Err(5); // KERN_FAILURE on duplicate registration
                 }
@@ -1186,6 +1225,8 @@ impl State {
                 }
                 Ok(prev)
             }
+            Request::CheckIn(key) => self.check_in(t, key),
+            Request::ServiceGeneration(live) => self.service_generation(t, live),
             Request::Publish(key, n) => {
                 let id = s.get(n)?.receiver()?;
                 if self.services.contains_key(&key) {
@@ -1194,10 +1235,7 @@ impl State {
                 self.services.insert(key, id);
                 Ok(0)
             }
-            Request::Lookup(key) => {
-                let id = *self.services.get(&key).ok_or(INVALID_NAME)?;
-                Ok(self.space(t).grant(Transfer { id, kind: 17 }))
-            }
+            Request::Lookup(key) => self.lookup(t, key),
             Request::MakeFileport(info, raw) => self.make_fileport(t, info, raw),
             Request::MakeMemoryEntry(name, size, prot, data_offset) => {
                 if data_offset >= crate::vm::GUEST_PAGE_SIZE || data_offset >= size as u64 {
@@ -1274,10 +1312,26 @@ impl State {
 }
 impl Kernel {
     pub(crate) fn attach(&self) -> Id {
-        self.attach_process(fileport::process(std::process::id()))
+        self.attach_process(fileport::process(std::process::id()), Access::Unrestricted)
     }
-    fn attach_process(&self, worker: Option<std::os::windows::io::OwnedHandle>) -> Id {
+    // The inherited pipe belongs to another worker. It must not be able
+    // to name handles in the coordinator's process via a fileport request.
+    pub(crate) fn attach_with_access(&self, access: Access) -> Id {
+        self.attach_process(None, access)
+    }
+    fn attach_process(
+        &self,
+        worker: Option<std::os::windows::io::OwnedHandle>,
+        access: Access,
+    ) -> Id {
         let mut state = self.state.lock().unwrap();
+        Self::attach_locked(&mut state, worker, access)
+    }
+    fn attach_locked(
+        state: &mut State,
+        worker: Option<std::os::windows::io::OwnedHandle>,
+        access: Access,
+    ) -> Id {
         let t = state.next_task + 100;
         state.next_task += 1;
         let mut task = Task {
@@ -1287,6 +1341,7 @@ impl Kernel {
                 ..Default::default()
             }),
             worker,
+            access,
             ..Task::default()
         };
         // Before init is claimed, independent clients can already share
@@ -1321,7 +1376,13 @@ impl Kernel {
         state.tasks.insert(t, task);
         t
     }
-    pub(crate) fn detach(&self, t: Id) {
+    pub fn detach(&self, t: Id) {
+        self.detach_task(t, false);
+    }
+    pub fn revoke_task(&self, t: Id) {
+        self.detach_task(t, true);
+    }
+    fn detach_task(&self, t: Id, revoked: bool) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
             state.display.detach(t);
@@ -1335,6 +1396,9 @@ impl Kernel {
                 .values()
                 .filter_map(|r| r.receiver().ok())
                 .collect();
+            if revoked {
+                state.discard_sender(t, &mut dead);
+            }
             for (&id, port) in &mut state.ports {
                 if port.kernel_owner == Some(t) {
                     dead.push(id)
@@ -1344,6 +1408,7 @@ impl Kernel {
                     sem.ready.remove(&t);
                 }
             }
+            state.park_service(&task.access, &mut dead);
             state.kill(dead);
             for right in task.space.names.values() {
                 if let Right::Once(id) = right {
@@ -1362,6 +1427,8 @@ impl Kernel {
         }
         state.expire_timers();
         let result = match req {
+            // Only a host-created private pipe can advance a boot generation.
+            Request::BootExec(_) => return Reply::Value(Err(INVALID_RIGHT)),
             Request::MapInto(task, entry, range) => {
                 return Reply::Mapped(self.remote_map(state, t, task, entry, range));
             }

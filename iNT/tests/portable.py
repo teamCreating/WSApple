@@ -60,16 +60,31 @@ def check_pasteboard_payload(payload, manifest, entries):
             check_archive_path(name)
         required = {"rebuild.ps1", "NOTICE.txt", "phase3/Cargo.lock", "phase3/bridge.rs", "phase3/daemon.rs",
                     "phase3/.cargo/config.toml", "origins/LICENSE", "origins/wsm.json", "origins/rust-src-1.90.0.tar.xz",
-                    "upstream/src/bin/wsm-sessiond.rs", "src/guest/pasteboard.m", "third_party/ioswine/LICENSE",
+                    "src/guest/pasteboard.m", "third_party/ioswine/LICENSE",
                     "third_party/ioswine/pasted/provider.m"}
         if not required <= files or not any(name.startswith("phase3/vendor/") for name in files):
             raise ValueError("missing independent pasteboard corresponding source or notices")
         wsm = metadata["wsm"]
         if json.loads(source.read("origins/wsm.json")) != wsm or source.read("NOTICE.txt") != payload.read(notice):
             raise ValueError("independent pasteboard source provenance does not match the payload")
-        with source.open(f"origins/wsm-{wsm['revision']}.tar.gz") as upstream:
-            if hashlib.file_digest(upstream, "sha256").hexdigest() != wsm["sha256"]:
-                raise ValueError("independent pasteboard upstream source digest mismatch")
+        if wsm.get("package") == "wsapple-ipc":
+            local = {name for name in files if name.startswith(("core/", "wsm/", "phase3/"))
+                     and not name.startswith(("phase3/vendor/", "phase3/.cargo/"))}
+            if not {"core/ipc/Cargo.toml", "wsm/src/transport.rs", "wsm/src/ipc.rs",
+                    "wsm/src/ipc/kernel.rs", "wsm/src/session.rs", "wsm/src/shared.rs", "wsm/src/vm.rs",
+                    "phase3/Cargo.toml"} <= local or local != set(wsm["files"]):
+                raise ValueError("incomplete WSApple IPC source manifest")
+            for name, digest in wsm["files"].items():
+                with source.open(name) as component:
+                    if hashlib.file_digest(component, "sha256").hexdigest() != digest:
+                        raise ValueError(f"WSApple source digest mismatch: {name}")
+        else:
+            # Earlier portable packages shipped the original WSM tarball.
+            if "upstream/src/bin/wsm-sessiond.rs" not in files:
+                raise ValueError("missing legacy session daemon source")
+            with source.open(f"origins/wsm-{wsm['revision']}.tar.gz") as upstream:
+                if hashlib.file_digest(upstream, "sha256").hexdigest() != wsm["sha256"]:
+                    raise ValueError("independent pasteboard upstream source digest mismatch")
 
 
 def unpack(archive, destination):

@@ -13,17 +13,18 @@ function Enable-WsmTicks([Parameter(Mandatory)][string]$Path) {
     }
 
     # The x64 dispatcher uses a signed comparison for the remaining cycles.
-    # Each budget applies to exactly one Run() on this host thread.
+    # A run_slice() can call Run() repeatedly after IC IVAU. Preserve the
+    # remaining budget until the host starts a new slice on this thread.
     Set-WsmTickFragment $Path 'namespace {' @'
 namespace {
 constexpr uint64_t unlimited_ticks = INT64_MAX;
-thread_local uint64_t next_ticks = unlimited_ticks;
 thread_local uint64_t available_ticks = unlimited_ticks;
 thread_local uint64_t elapsed_ticks = 0;
 }
 
 extern "C" void iuwp_set_ticks(uint64_t budget) {
-    next_ticks = budget > unlimited_ticks ? unlimited_ticks : budget;
+    elapsed_ticks = 0;
+    available_ticks = budget > unlimited_ticks ? unlimited_ticks : budget;
 }
 extern "C" uint64_t iuwp_used_ticks() { return elapsed_ticks; }
 
@@ -31,9 +32,6 @@ namespace {
 '@
     Set-WsmTickFragment $Path 'uint32_t wsm_dynarmic_run(WsmDynarmicJit* jit) {' @'
 uint32_t wsm_dynarmic_run(WsmDynarmicJit* jit) {
-    elapsed_ticks = 0;
-    available_ticks = next_ticks;
-    next_ticks = unlimited_ticks;
     if (!available_ticks) return 0;
 '@
     Set-WsmTickFragment $Path 'void AddTicks(std::uint64_t /*ticks*/) override {}' @'

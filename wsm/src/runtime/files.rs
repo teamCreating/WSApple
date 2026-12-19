@@ -2,7 +2,6 @@
 use super::*;
 use crate::vfs::{GUEST_DEV_DATA, GUEST_DEV_DEVFS, GUEST_DEV_PREBOOT, GUEST_DEV_ROOTFS, S_IFLNK};
 use crate::vfs::{UF_DATAVAULT, vault_root};
-use serde::{Deserialize, Serialize};
 use std::fs;
 
 mod attrs;
@@ -86,14 +85,7 @@ pub(super) fn errno(e: io::Error) -> i32 {
     }
 }
 
-/// A worker may only import guest paths. Never serialize a host path or
-/// replay open-time side effects such as O_TRUNC during descriptor transfer.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct FdSnapshot {
-    path: String,
-    flags: u32,
-    offset: u64,
-}
+pub(crate) use crate::ipc::FdSnapshot;
 
 impl FdEntry {
     pub(super) fn protects_storage(&self) -> bool {

@@ -2,3 +2,5 @@
 /.venv/
 /build/
 __pycache__/
+/core/ipc/target/
+/iNT/tools/wsm/phase3/target/

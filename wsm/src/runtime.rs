@@ -32,7 +32,7 @@ pub const GUEST_PID: u32 = 100;
 pub const GUEST_PPID: u32 = 1;
 
 pub const MACH_PORT_NULL: u32 = 0;
-pub const MACH_PORT_TASK_SELF: u32 = 0x103;
+pub use crate::ipc::MACH_PORT_TASK_SELF;
 pub const MACH_PORT_THREAD_SELF: u32 = 0x203;
 pub const MACH_PORT_HOST_SELF: u32 = 0x303;
 pub const MACH_PORT_CLOCK_REALTIME: u32 = 0x403;

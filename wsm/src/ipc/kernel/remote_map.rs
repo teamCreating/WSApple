@@ -43,7 +43,7 @@ impl Kernel {
             || state.tasks[&target]
                 .space
                 .reserved
-                .get(&crate::runtime::MACH_PORT_TASK_SELF)
+                .get(&crate::ipc::MACH_PORT_TASK_SELF)
                 != Some(&control)
         {
             return Err(INVALID_RIGHT);

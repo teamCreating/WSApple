@@ -41,7 +41,7 @@ try {
         ConvertFrom-Json -AsHashtable
     $dependencies = @(foreach ($crate in $meta.packages | Where-Object source) {
         if ($crate.id -notin $meta.resolve.nodes.id) { continue }
-        if ($crate.license -notin @('MIT', 'MIT OR Apache-2.0', 'Unlicense OR MIT', '(MIT OR Apache-2.0) AND Unicode-3.0') -or
+        if ($crate.license -notin @('MIT', 'MIT OR Apache-2.0', 'Apache-2.0 OR MIT', 'Unlicense OR MIT', '(MIT OR Apache-2.0) AND Unicode-3.0') -or
             !(Get-ChildItem -LiteralPath (Split-Path -Parent $crate.manifest_path) -File -Filter 'LICENSE*')) {
             throw "Review the Windows dependency $($crate.name) $($crate.version) ($($crate.license))"
         }

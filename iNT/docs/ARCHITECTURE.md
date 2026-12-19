@@ -38,7 +38,7 @@ Application Mode 默认运行单个 IPA，按需启动依赖服务，由 Windows
 | --- | --- |
 | [iDroid](https://github.com/tiann/iDroid) | Darwin ABI、Mach-O、系统启动和进程模型。 |
 | [ioswine](https://github.com/dipa-studio/ioswine) | UIKit 客体桥、XPC、服务和图层协议。当前 Foundation 与剪贴板参照 `6abc931e`。 |
-| [WSM](https://github.com/teamCreating/wsm) | Mach 权利、内存与会话，生产实验 IPC 桥使用 `875f781`，具体补丁见[构建目录](../tools/wsm/phase3/README.md)。 |
+| [WSM](https://github.com/teamCreating/wsm) | Mach 权利、内存与会话，两端共享仓内 [wsapple-ipc](../../core/ipc/Cargo.toml)，iNT 通过 [C ABI](../tools/wsm/phase3/README.md) 调用。 |
 | [Megler](https://github.com/Computershik73/megler-w10m) | Windows 应用集成与 ARM 原生执行参考。 |
 | [XNU](https://github.com/apple-oss-distributions/xnu)、[dyld](https://github.com/apple-oss-distributions/dyld)、[libpthread](https://github.com/apple-oss-distributions/libpthread) | 系统调用、启动协议与 ABI 行为参考。 |
 | [Unicorn](https://github.com/unicorn-engine/unicorn) 与 Dynarmic | Unicorn 默认翻译和正确性参考。Dynarmic 实验参照 [WSM 构建说明](../tools/wsm/README.md)。 |

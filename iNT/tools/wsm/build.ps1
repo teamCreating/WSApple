@@ -1,7 +1,11 @@
 #requires -Version 7.0
 # SPDX-License-Identifier: GPL-3.0-only
 [CmdletBinding()]
-param([ValidateRange(1, 32)][int]$Jobs = 2)
+param(
+    [ValidateRange(1, 32)][int]$Jobs = 2,
+    [string]$RustBin,
+    [string]$CargoHome
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path (Split-Path $PSScriptRoot -Parent) -Parent
 $cache = Join-Path $root '.cache/wsm-probe'
@@ -11,44 +15,52 @@ if (!(Test-Path $zig) -or !(Test-Path "$root/build/hello") -or !(Test-Path "$roo
 }
 
 . "$root/../tools/wsm/dynarmic.ps1"
+$wsm = Join-Path $root '../wsm'
+if ($RustBin) { $RustBin = (Resolve-Path -LiteralPath $RustBin).Path }
+if ($CargoHome) { $CargoHome = [IO.Path]::GetFullPath($CargoHome, $PWD.Path) }
 New-Item -ItemType Directory -Force -Path $cache | Out-Null
 Push-Location $cache
 try {
-    Initialize-WsmDynarmic -SourceDirectory "$cache/wsm" -CacheDirectory $cache -Probe
+    # Keep the probe's patched emitter out of the production WSM source and
+    # object trees. Refresh the in-tree wrapper and Rust modules on each run.
+    Initialize-WsmDynarmic -SourceDirectory "$cache/local" -CacheDirectory $cache
+    New-Item -ItemType Directory -Force -Path local/crates | Out-Null
+    Copy-Item -LiteralPath "$wsm/crates/wsm-dynarmic-sys" -Destination local/crates -Recurse -Force
+    $wrapper = 'local/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp'
     . "$PSScriptRoot/ticks.ps1"
-    Enable-WsmTicks 'wsm/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp'
+    Enable-WsmTicks $wrapper
     # Use adapted copies, preserving the original modules for repeat builds.
-    Copy-Item wsm/src/vm.rs pages.rs
-    Update-Dependency pages.rs 'let mut cur = vaddr;' 'let mut cur = crate::data_address(vaddr);'
-    . "$PSScriptRoot/shared.ps1"
-    Enable-WsmShared 'pages.rs'
-    Copy-Item wsm/src/dynarmic.rs cpu.rs
+    Copy-Item "$wsm/src/vm.rs" pages.rs
+    Add-Content -LiteralPath pages.rs -Encoding utf8 -Value 'include!("host_view.rs");'
+    Copy-Item "$wsm/src/commpage.rs","$wsm/src/shared.rs" -Destination $cache
+    Copy-Item "$wsm/src/dynarmic.rs" cpu.rs
     # Windows reserves this range and commits it in small steps. With
     # WSM's 64 MiB limit the JIT evicts all translations during UIKit startup.
     Update-Dependency cpu.rs 'code_cache_size: 64 * 1024 * 1024,' 'code_cache_size: 512 * 1024 * 1024,'
     Update-Dependency cpu.rs '*out_insn = word' '*out_insn = crate::decode_instruction(word)'
     . "$PSScriptRoot/vectors.ps1"
-    Enable-WsmVectorTransfer 'wsm/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp' 'cpu.rs'
-    Add-Content cpu.rs -Encoding utf8 -Value @'
-impl DynarmicCpu {
-    pub fn clear_monitor(&mut self) {
-        unsafe { ffi::wsm_dynarmic_clear_exclusive_state(self.jit); }
-    }
-}
-'@
-    foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs') {
+    Enable-WsmVectorTransfer $wrapper 'cpu.rs'
+    foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs','host_view.rs') {
         Copy-Item (Join-Path $PSScriptRoot $file) -Destination $cache
     }
 
-    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' `
-        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-    if (!$vs) { throw 'Install the MSVC x64 toolset and CMake tools for Windows.' }
-    & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+    if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or
+        !(Get-Command cl.exe -ErrorAction SilentlyContinue) -or
+        !(Get-Command cmake.exe -ErrorAction SilentlyContinue) -or
+        !(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
+        if (!$vs) { throw 'Install the MSVC x64 toolset and CMake tools for Windows.' }
+        & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+    }
     $env:VSLANG = '1033'
-    $env:CARGO_HOME = "$cache/cargo-home"
-    if (Test-Path toolchain/bin/rustc.exe) { $env:PATH = "$cache/toolchain/bin;$env:PATH" }
-    Invoke-ProbeTool cmake -S wsm/crates/wsm-dynarmic-sys -B probe-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=out
-    Invoke-ProbeTool cmake --build probe-x64 --target install --parallel $Jobs
+    if ($CargoHome) { $env:CARGO_HOME = $CargoHome }
+    elseif (!$env:CARGO_HOME) { $env:CARGO_HOME = "$cache/cargo-home" }
+    if (!$RustBin -and (Test-Path toolchain/bin/rustc.exe)) { $RustBin = "$cache/toolchain/bin" }
+    if ($RustBin) { $env:PATH = "$RustBin;$env:PATH" }
+    $env:CARGO_TARGET_DIR = "$cache/target"
+    Invoke-ProbeTool cmake -S local/crates/wsm-dynarmic-sys -B local-x64 -G Ninja -DARCHITECTURE=x86_64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=out
+    Invoke-ProbeTool cmake --build local-x64 --target install --parallel $Jobs
     Invoke-ProbeTool cargo test --lib --locked --release
     Invoke-ProbeTool cargo build --locked --release
     Copy-Item target/release/iuwp_wsm.dll -Destination $cache

@@ -711,7 +711,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 ### 两个 Windows 进程之间的 Foundation XPC
 
-Windows x64 的可选会话使用 [WSM 875f781 的 IPC 和会话服务](tools/wsm/phase3/README.md)。在上述本机测试准备完成后，使用 PowerShell 7.3 或更高版本和 Rust 工具链执行以下命令。
+Windows x64 的可选会话使用 [WSApple 的 IPC 和会话服务](tools/wsm/phase3/README.md)。在上述本机测试准备完成后，使用 PowerShell 7.3 或更高版本和 Rust 工具链执行以下命令。
 
 ```powershell
 pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory build

@@ -16,7 +16,7 @@ flowchart TD
     worker --> display["IOKit、共享表面与可选 vGPU"]
 ```
 
-[根入口](wsapple.ps1)选择已构建的宿主，保留调用目录、参数、标准流和退出码。它只在新进程的环境副本中清除私有会话标识、服务授权和阶段开关。各宿主自行建立工作进程和授权。两个协议都使用 `WSM_SESSION`，凭据、Mach 端口名和共享映射仅对创建它们的会话有效。
+[根入口](wsapple.ps1)选择已构建的宿主，保留调用目录、参数、标准流和退出码。它只在新进程的环境副本中清除私有会话标识、服务授权和阶段开关。各宿主自行建立工作进程和授权。两个宿主都使用 `WSM_SESSION`，凭据、Mach 端口名和共享映射仅对创建它们的会话有效。
 
 | 范围 | 责任与稳定接口 |
 | --- | --- |
@@ -25,11 +25,11 @@ flowchart TD
 | [原生依赖](tools/wsm/dynarmic.ps1) | 依据同一份 [版本锁](tools/wsm/sources.lock) 校验源码，应用 Windows x64 与 16 KiB 页适配。iNT 实验执行器和 WSM 分别编译各自的桥及执行预算。 |
 | [共享测试](integration/darwin.py) | 在临时目录中构造无固件 Mach-O，检查两个 CLI 直接执行和经根启动器执行的结果。 |
 
-## 两种 WSM 用法
+## 共用的 Mach IPC
 
-工作区的 `wsm/` 来自 WSApple 的 `429c994`，完整运行时由 Cargo 构建。iNT 的 [x64 会话桥](iNT/tools/wsm/phase3/README.md)仍基于 `875f781`，在隔离的缓存中应用补丁，提供有版本的 C 接口、按客户端授权的服务、审计身份及撤销。切换宿主时无需复制另一方的 DLL 或服务程序。更新桥时需一起构建 iNT 宿主、DLL 和会话服务。
+[wsapple-ipc](core/ipc/Cargo.toml) 将会话、端口、消息、共享映射及工作进程 VM 编成一个 Rust 库。[WSM](wsm/src/lib.rs) 直接引用，iNT x64 通过 [C ABI](iNT/tools/wsm/phase3/bridge.rs) 调用。两端的会话服务共用连接和内核实现，各会话独立持有任务、端口和队列。只有 iOS 协调器显式启用服务目录或重启接管。桥与会话服务应配套更新，详细测试见 [Phase 3](docs/phase3.md)。
 
-iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)使用 `96c22ae` 的接口。它与 WSM 共用 Dynarmic 的依赖准备过程，但使用独立的代码缓存、寄存器传输和时钟适配。Rust 工作区的原生桥按时间片返回调度器。两个构建目录不能交叉复用原生桥的静态库。
+iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)从本仓的原生桥和 VM 构建，与 WSM 共用 Dynarmic 的依赖准备过程。两者独立构建执行预算、寄存器传输和时钟适配，静态库不可互换。
 
 ## 开发与验证
 

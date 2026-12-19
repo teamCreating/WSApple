@@ -18,8 +18,7 @@ impl Message {
         put(&mut bytes, 24, 1);
         bytes[38] = 16;
         Self {
-            sender_pid: 0,
-            credentials: Credentials::default(),
+            sender: Sender::default(),
             packet: Packet {
                 bytes,
                 ..Default::default()
@@ -40,8 +39,7 @@ impl Message {
         bytes[28] = 1; // NDR.int_rep = little endian
         put(&mut bytes, 32, name);
         Self {
-            sender_pid: 0,
-            credentials: Credentials::default(),
+            sender: Sender::default(),
             packet: Packet {
                 bytes,
                 ..Default::default()
@@ -73,8 +71,7 @@ impl State {
             put(&mut bytes, 4, 24);
             put(&mut bytes, 20, 71);
             port.queue.push_back(Message {
-                sender_pid: 0,
-                credentials: Credentials::default(),
+                sender: Sender::default(),
                 packet: Packet {
                     bytes,
                     ..Default::default()
@@ -215,6 +212,14 @@ impl Kernel {
         notify: bool,
     ) -> Kr<u32> {
         let until = deadline(timeout);
+        let aux = &packet.aux;
+        if !aux.is_empty()
+            && (!(8..=1024).contains(&aux.len())
+                || word(aux, 0) as usize != aux.len()
+                || word(aux, 4) != 0)
+        {
+            return Err(BAD_HEADER);
+        }
         let descriptors = message::descriptors(&packet.bytes)?;
         let mappings = message::open(&packet)?;
         let b = &mut packet.bytes;
@@ -279,6 +284,9 @@ impl Kernel {
             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
             if reply != 0 {
                 let right = space.take(reply, local).map_err(|_| 0x10000009u32)?;
+                if state.managed_port(right.id) {
+                    return Err(SEND_INVALID_RIGHT);
+                }
                 if local == 20 {
                     made_sends.push(right.id);
                 }
@@ -301,7 +309,12 @@ impl Kernel {
                 };
                 let mut stage = |slot, source| -> Kr<()> {
                     if source != 0 && source != u32::MAX {
-                        let right = space.take(source, disposition).map_err(|_| SEND_INVALID_RIGHT)?;
+                        let right = space
+                            .take(source, disposition)
+                            .map_err(|_| SEND_INVALID_RIGHT)?;
+                        if state.managed_port(right.id) {
+                            return Err(SEND_INVALID_RIGHT);
+                        }
                         if disposition == 20 {
                             made_sends.push(right.id);
                         }
@@ -312,7 +325,7 @@ impl Kernel {
                 if ty == 0 {
                     stage(TransferSlot::Inline(off), word(b, off))?;
                 } else {
-                    for (index, name) in ports.by_ref().take(word(b, off+12) as usize) {
+                    for (index, name) in ports.by_ref().take(word(b, off + 12) as usize) {
                         stage(TransferSlot::Array(index), name)?;
                     }
                 }
@@ -325,8 +338,12 @@ impl Kernel {
             let msg = Message {
                 // Capture the authenticated task at send time. The sender can
                 // exit while the message is queued.
-                credentials: state.tasks[&t].credentials,
-                sender_pid: if state.init == Some(t) { 1 } else { t as u32 },
+                sender: Sender {
+                    task: t,
+                    pid: if state.init == Some(t) { 1 } else { t as u32 },
+                    credentials: state.tasks[&t].credentials,
+                    boot_audit: state.tasks[&t].boot_audit,
+                },
                 packet,
                 transfers,
                 mappings,
@@ -411,38 +428,93 @@ impl Kernel {
             return Err(0x10004004);
         }
         let Message {
-            sender_pid,
-            credentials,
+            sender:
+                Sender {
+                    task,
+                    pid: sender_pid,
+                    credentials,
+                    boot_audit,
+                },
             mut packet,
             transfers,
             mappings,
             ..
         } = msg;
         if std::env::var_os("WSM_IPC_GRAPH").is_some() {
-            let image = |pid| state.tasks.get(&pid).and_then(|task| task.image.as_ref()).and_then(|im| im.0.rsplit('/').next()).unwrap_or("?");
+            let image = |pid| {
+                state
+                    .tasks
+                    .get(&pid)
+                    .and_then(|task| task.image.as_ref())
+                    .and_then(|im| im.0.rsplit('/').next())
+                    .unwrap_or("?")
+            };
             let from = image(sender_pid as Id);
             let to = image(t);
-            if matches!(from,"SecurityAgent"|"loginwindow") || matches!(to,"SecurityAgent"|"loginwindow") {
-                let code=word(&packet.bytes,20);
-                if (to=="WindowServer" && matches!(code,30263|30264|30429|30025|30051|30407|30048|30393|30399|30568|30013)) || (from=="WindowServer" && matches!(code,30363|30113|40309)) {
-                    let words=packet.bytes.chunks_exact(4).map(|b| word(b,0)).collect::<Vec<_>>();
+            if matches!(from, "SecurityAgent" | "loginwindow")
+                || matches!(to, "SecurityAgent" | "loginwindow")
+            {
+                let code = word(&packet.bytes, 20);
+                if (to == "WindowServer"
+                    && matches!(
+                        code,
+                        30263
+                            | 30264
+                            | 30429
+                            | 30025
+                            | 30051
+                            | 30407
+                            | 30048
+                            | 30393
+                            | 30399
+                            | 30568
+                            | 30013
+                    ))
+                    || (from == "WindowServer" && matches!(code, 30363 | 30113 | 40309))
+                {
+                    let words = packet
+                        .bytes
+                        .chunks_exact(4)
+                        .map(|b| word(b, 0))
+                        .collect::<Vec<_>>();
                     eprintln!("window-info {from}>{to} {code} {words:x?}");
-                    if matches!(code,30263|30429) && let Some(m)=mappings.first() {
-                        let bytes=unsafe{std::slice::from_raw_parts(m.page_ptr(0),m.len().min(128))};
-                        let extra=bytes.chunks_exact(4).map(|b| word(b,0)).collect::<Vec<_>>();
+                    if matches!(code, 30263 | 30429)
+                        && let Some(m) = mappings.first()
+                    {
+                        let bytes =
+                            unsafe { std::slice::from_raw_parts(m.page_ptr(0), m.len().min(128)) };
+                        let extra = bytes
+                            .chunks_exact(4)
+                            .map(|b| word(b, 0))
+                            .collect::<Vec<_>>();
                         eprintln!("window-geometry {code} {extra:x?}");
                     }
                 }
-                eprintln!("graph {from}>{to} id={} size={size} rights={} oid={id} member={member:x}",word(&packet.bytes,20),transfers.len());
+                eprintln!(
+                    "graph {from}>{to} id={} size={size} rights={} oid={id} member={member:x}",
+                    word(&packet.bytes, 20),
+                    transfers.len()
+                );
             }
         }
         if std::env::var_os("WSM_DUMP_CA_TXN").is_some() {
-            let image = |pid| state.tasks.get(&pid).and_then(|task| task.image.as_ref()).and_then(|im| im.0.rsplit('/').next()).unwrap_or("?");
+            let image = |pid| {
+                state
+                    .tasks
+                    .get(&pid)
+                    .and_then(|task| task.image.as_ref())
+                    .and_then(|im| im.0.rsplit('/').next())
+                    .unwrap_or("?")
+            };
             let from = image(sender_pid as Id);
             let to = image(t);
             let code = word(&packet.bytes, 20);
-            if from == "SecurityAgent" && to == "WindowServer" && matches!(code, 40002 | 40003 | 40004 | 30429 | 30430) {
-                let hex = |slice: &[u8]| slice.iter().map(|b| format!("{b:02x}")).collect::<String>();
+            if from == "SecurityAgent"
+                && to == "WindowServer"
+                && matches!(code, 40002 | 40003 | 40004 | 30429 | 30430)
+            {
+                let hex =
+                    |slice: &[u8]| slice.iter().map(|b| format!("{b:02x}")).collect::<String>();
                 let inline_n = packet.bytes.len().min(512);
                 eprintln!(
                     "ca-txn-dump id={code} oid={id} member={member:x} size={size} rights={} mappings={} inline_hex={}",
@@ -495,7 +567,9 @@ impl Kernel {
                 TransferSlot::Array(index) => packet.ports[index] = name,
             }
         }
-        state.tasks.get_mut(&t).unwrap().pending = mappings;
-        Ok(Reply::Message(packet, trailer))
+        let receiver = state.tasks.get_mut(&t).unwrap();
+        receiver.pending = mappings;
+        let audit = receiver.boot_audit.and(boot_audit);
+        Ok(Reply::Message(packet, trailer, task as u32, audit))
     }
 }

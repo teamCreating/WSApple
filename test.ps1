@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0')]
+    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase3')]
     [string]$Suite = 'Quick',
     [string[]]$Case,
     [string]$Sysroot,
@@ -39,11 +39,17 @@ if ($Suite -in 'Shared', 'Phase0') {
     exit $LASTEXITCODE
 }
 if ($PSBoundParameters.ContainsKey('RuntimeRoot')) { throw '-RuntimeRoot requires -Suite Shared or Phase0.' }
-if ($Suite -eq 'WSM') {
+if ($Suite -in 'WSM', 'Phase3') {
     if ($PSBoundParameters.Keys | Where-Object { $_ -ne 'Suite' }) {
         throw "The $Suite suite does not use iNT-specific parameters."
     }
-    & pwsh -NoProfile -File "$PSScriptRoot/wsm/scripts/build.ps1" -Test
+    if ($Suite -eq 'Phase3') {
+        & pwsh -NoProfile -File "$PSScriptRoot/wsm/scripts/build.ps1" -Phase3
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & pwsh -NoProfile -File "$PSScriptRoot/iNT/tools/wsm/phase3/build.ps1" -Interop -OutputDirectory "$PSScriptRoot/iNT/build"
+    } else {
+        & pwsh -NoProfile -File "$PSScriptRoot/wsm/scripts/build.ps1" -Test
+    }
     exit $LASTEXITCODE
 }
 & "$PSScriptRoot/iNT/test.ps1" @PSBoundParameters

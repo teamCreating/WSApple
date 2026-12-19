@@ -115,7 +115,7 @@ impl MappedFile {
     }
 
     #[cfg(windows)]
-    pub(crate) fn from_file(file: File, path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
+    pub fn from_file(file: File, path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
@@ -1371,7 +1371,7 @@ impl VmSpace {
 impl VmSpace {
     /// Intersect current permissions across a page-aligned memory entry.
     /// Unlike a region query, a hole must not advance to the next mapping.
-    pub(crate) fn entry_protection(&self, addr: u64, size: u64) -> Option<u32> {
+    pub fn entry_protection(&self, addr: u64, size: u64) -> Option<u32> {
         let end = addr.checked_add(size)?;
         if size == 0 || end > GUEST_VA_MAX || (addr | size) & GUEST_PAGE_MASK != 0 {
             return None;
@@ -1521,7 +1521,7 @@ impl VmSpace {
         )
     }
 
-    pub(crate) fn map_shared_fixed(
+    pub fn map_shared_fixed(
         &mut self,
         mapping: Arc<SharedMapping>,
         base: u64,

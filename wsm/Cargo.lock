@@ -1094,6 +1094,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsapple-ipc"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows-sys",
+ "wsm-display",
+ "wsm-vgpu",
+]
+
+[[package]]
 name = "wsm"
 version = "0.1.0"
 dependencies = [
@@ -1105,6 +1118,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys",
+ "wsapple-ipc",
  "wsm-display",
  "wsm-dynarmic-sys",
  "wsm-fwprep",

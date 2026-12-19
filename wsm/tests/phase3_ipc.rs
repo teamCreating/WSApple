@@ -1,4 +1,4 @@
-//! Two Windows workers and an independent wsm-sessiond. Exercise the same
+//! Windows workers with independent session daemons. Exercise the same
 //! guest buffers, descriptor conversion and service used by DarwinProcess.
 #![cfg(all(windows, target_arch = "x86_64"))]
 use std::process::{Child, Command};
@@ -11,15 +11,15 @@ use wsm::{
     ipc::Client,
     session::Session,
     shared::SharedMapping,
-    vm::{GUEST_PAGE_SIZE, VmSpace},
+    vm::{GUEST_PAGE_SIZE, PROT_READ, PROT_WRITE, VmSpace},
 };
 
 #[path = "common/memory_entry.rs"]
 mod memory_entry;
 mod support;
-use memory_entry::{make_entry, map_entry};
+use memory_entry::{make_entry, map_entry, map_into};
 use support::{Fixture, trap};
-use wsm::runtime::DarwinProcess;
+use wsm::runtime::{DarwinProcess, MACH_PORT_TASK_SELF};
 
 const BUF: u64 = 0x2_0010_0000;
 const MEM: u64 = 0x1_0100_0000;
@@ -91,6 +91,7 @@ fn server() {
     assert_eq!(guest_receive(&mut b, set), 77);
     assert_eq!(b.vm.read_u32(BUF + 12), Some(inbox));
     assert_eq!(b.vm.read_u32(BUF), Some(0x80001112));
+    let round = b.vm.read_u32(BUF + 68).unwrap();
     let once = b.vm.read_u32(BUF + 8).unwrap();
     let callback = b.vm.read_u32(BUF + 28).unwrap();
     assert_eq!(b.ipc.port_type(once), Ok(1 << 18));
@@ -114,9 +115,39 @@ fn server() {
     header(&mut b.vm, 18, once, 0, 78);
     assert_eq!(guest_send(&mut b, 24), 0);
     assert_eq!(guest_send(&mut b, 24), 0x10000003);
+
+    // Dequeue a second snapshot into a read-only guest message buffer. The
+    // imported section and new grants must unwind, including the extra uref
+    // merged into the callback we already hold. The first mapping stays live.
+    let before = handles(std::process::id());
+    b.vm.protect(BUF, GUEST_PAGE_SIZE, PROT_READ).unwrap();
+    assert_eq!(
+        trap(&mut b, -31, &[BUF, 0x102, 0, 512, set.into(), 10000, 0]),
+        0x1000_4008
+    );
+    b.vm.protect(BUF, GUEST_PAGE_SIZE, PROT_READ | PROT_WRITE)
+        .unwrap();
+    assert_eq!(b.ipc.refs(callback, 0), Ok(1));
+    assert_eq!(b.ipc.stats().unwrap().mappings, 1);
+    assert_eq!(b.vm.read_u32(shared), Some(!0));
+    assert_eq!(b.vm.read_u32(addr), Some(0));
+    assert!(handles(std::process::id()) <= before);
+
+    // The daemon must observe EOF even while dispatch is sleeping.
+    if round > 1 {
+        // Hand the parent a task control right and park on a *different*
+        // port. Only this receive can service its remote map request.
+        let parked = b.ipc.allocate(1).unwrap();
+        header(&mut b.vm, 0x8000_0013, callback, 0, 79);
+        assert!(b.vm.write_u32(BUF + 24, 1));
+        assert!(b.vm.write_u32(BUF + 28, MACH_PORT_TASK_SELF));
+        assert!(b.vm.write_u32(BUF + 32, 0));
+        assert!(b.vm.write_u32(BUF + 36, 19 << 16));
+        let kr = trap(&mut b, -31, &[BUF, 3, 40, 512, parked.into(), 0, 0]);
+        panic!("unexpected receive wake {kr:#x}");
+    }
     header(&mut b.vm, 19, callback, 0, 79);
     assert_eq!(guest_send(&mut b, 24), 0);
-    // The daemon must observe EOF even while dispatch is sleeping.
     let sem = b.ipc.semaphore_create(0, 0).unwrap();
     panic!("unexpected wake {}", trap(&mut b, -36, &[sem as u64]));
 }
@@ -148,6 +179,58 @@ fn until(mut check: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+// Keep both connections and both endpoints for the entire lifetime of the
+// other daemon. In particular, never look the service up again after a crash.
+struct IndependentService {
+    caller: Client,
+    server: Client,
+    dest: u32,
+    inbox: u32,
+    reply: u32,
+    request: VmSpace,
+    response: VmSpace,
+}
+impl IndependentService {
+    fn new(mut caller: Client, session: &Session) -> Self {
+        let mut server = Client::connect(session.connect().unwrap()).unwrap();
+        let inbox = server.allocate(1).unwrap();
+        assert_eq!(server.publish("inbox", inbox), 0);
+        let dest = caller.lookup("inbox").unwrap();
+        let reply = caller.allocate(1).unwrap();
+        Self {
+            caller,
+            server,
+            dest,
+            inbox,
+            reply,
+            request: vm(),
+            response: vm(),
+        }
+    }
+
+    fn enqueue(&mut self, id: u32) {
+        header(&mut self.request, 0x1513, self.dest, self.reply, id);
+        assert_eq!(send(&mut self.caller, &mut self.request, 24), 0);
+        assert_eq!(
+            self.server.peek_port(self.inbox),
+            Ok(Some((self.inbox, 24)))
+        );
+    }
+
+    fn answer(&mut self, id: u32) {
+        assert_eq!(recv(&mut self.server, &mut self.response, self.inbox), id);
+        let once = self.response.read_u32(BUF + 8).unwrap();
+        header(&mut self.response, 18, once, 0, id + 1);
+        assert_eq!(send(&mut self.server, &mut self.response, 24), 0);
+        assert_eq!(
+            recv(&mut self.caller, &mut self.request, self.reply),
+            id + 1
+        );
+        assert_eq!(self.caller.refs(self.dest, 0), Ok(1));
+    }
+}
+
 #[test]
 fn cross_process_ool_and_forced_exit() {
     if std::env::var_os("WSM_TEST_PEER").is_some() {
@@ -158,13 +241,28 @@ fn cross_process_ool_and_forced_exit() {
     let mut a = fixture.spawn("/").unwrap();
     a.ipc = Client::connect(session.connect().unwrap()).unwrap();
     a.vm.map_anon_fixed(BUF, GUEST_PAGE_SIZE, 3, 3).unwrap();
+    let initial = a.ipc.stats().unwrap();
     let notify = a.ipc.allocate(1).unwrap();
     let reply = a.ipc.allocate(1).unwrap();
     let callback = a.ipc.allocate(1).unwrap();
     assert_eq!(a.ipc.insert(callback, callback, 20), 0);
     let baseline = a.ipc.stats().unwrap();
     let before = handles(session.id());
-    for _ in 0..3 {
+
+    let other = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    assert_ne!(session.id(), other.id());
+    let mut caller = Client::connect(other.connect().unwrap()).unwrap();
+    let other_initial = caller.stats().unwrap();
+    let other_before = handles(other.id());
+    let mut service = IndependentService::new(caller, &other);
+    let other_baseline = service.caller.stats().unwrap();
+    println!(
+        "phase3 A pid={} handles={before} {baseline:?}, B pid={} handles={other_before} {other_initial:?}",
+        session.id(),
+        other.id()
+    );
+    for round in 1..=3 {
+        assert_eq!(a.ipc.lookup("inbox"), Err(15));
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -184,6 +282,10 @@ fn cross_process_ool_and_forced_exit() {
                 false
             }
         });
+        // Leave a request and a send-once reply right in B while the ordinary
+        // service of the same name is active, faults and dies in A.
+        let id = 100 + 2 * round;
+        service.enqueue(id);
         assert_eq!(
             trap(
                 &mut a,
@@ -208,22 +310,40 @@ fn cross_process_ool_and_forced_exit() {
             vm.write_u32(BUF + 56, entry);
             vm.write_u32(BUF + 60, 0);
             vm.write_u32(BUF + 64, 19 << 16);
+            vm.write_u32(BUF + 68, round);
         };
         prepare(&mut a.vm);
-        assert_eq!(guest_send(&mut a, 68), 0);
+        assert_eq!(guest_send(&mut a, 72), 0);
         assert_eq!(guest_receive(&mut a, reply), 78);
-        assert_eq!(guest_receive(&mut a, callback), 79);
         for i in (0..SIZE).step_by(GUEST_PAGE_SIZE as usize) {
             assert_eq!(a.vm.read_u32(MEM + i as u64), Some(!(i as u32)));
         }
-        until(|| a.ipc.stats().unwrap().waiters == 1);
+        // The failed copyout abandons its reply right. The original callback
+        // is still usable, and the live memory entry still has one owner.
+        prepare(&mut a.vm);
+        assert_eq!(guest_send(&mut a, 72), 0);
+        assert_eq!(guest_receive(&mut a, reply), 71);
+        assert_eq!(guest_receive(&mut a, callback), 79);
+        assert_eq!(a.ipc.refs(entry, 0), Ok(1));
+        if round == 1 {
+            until(|| a.ipc.stats().unwrap().waiters == 1);
+        } else {
+            let control = a.vm.read_u32(BUF + 28).unwrap();
+            // A successful map confirms the worker entered the blocking
+            // receive, without racing a sleep against the worker startup.
+            map_into(&mut a, control, entry, GUEST_PAGE_SIZE, 0, 3).unwrap();
+            assert_eq!(a.ipc.deallocate(control), 0);
+        }
         // Leave a fresh snapshot and a live entry in an orphaned queue.
         prepare(&mut a.vm);
-        assert_eq!(guest_send(&mut a, 68), 0);
+        assert_eq!(guest_send(&mut a, 72), 0);
         assert_eq!(a.ipc.deallocate(entry), 0);
         let name = a.vm.shared_mapping(MEM, SIZE).unwrap().name().to_owned();
         a.vm.unmap(MEM, SIZE as u64);
-        assert_eq!(a.ipc.stats().unwrap().mappings, 2);
+        let queued = a.ipc.stats().unwrap();
+        assert_eq!(queued.mappings, 2);
+        assert_eq!(queued.messages, 1);
+        let peak = handles(session.id());
         b.0.kill().unwrap();
         assert!(!b.0.wait().unwrap().success());
         assert_eq!(guest_receive(&mut a, notify), 72);
@@ -236,10 +356,44 @@ fn cross_process_ool_and_forced_exit() {
             0x10004003
         );
         assert_eq!(guest_receive(&mut a, reply), 71);
-        assert_eq!(a.ipc.stats().unwrap(), baseline);
+        assert_eq!(a.ipc.lookup("inbox"), Err(15));
+        let after = a.ipc.stats().unwrap();
+        assert_eq!(after, baseline);
         assert!(SharedMapping::open(&name, SIZE).is_err());
         until(|| handles(session.id()) <= before);
+        service.answer(id);
+        assert_eq!(service.caller.stats().unwrap(), other_baseline);
+        println!(
+            "phase3 round={round} A queued={queued:?} released={after:?} handles={before}/{peak}/{} B reply={}",
+            handles(session.id()),
+            id + 1
+        );
     }
+    for port in [notify, reply, callback] {
+        assert_eq!(a.ipc.destroy(port), 0);
+    }
+    assert_eq!(a.ipc.stats().unwrap(), initial);
+    println!(
+        "phase3 A final={initial:?} handles={}",
+        handles(session.id())
+    );
+    drop(a);
+    drop(session);
+
+    service.enqueue(200);
+    service.answer(200);
+    drop(service.server);
+    until(|| service.caller.stats().unwrap().tasks == other_initial.tasks);
+    assert_eq!(service.caller.lookup("inbox"), Err(15));
+    assert_eq!(service.caller.refs(service.dest, 4), Ok(1));
+    assert_eq!(service.caller.modify(service.dest, 4, -1), 0);
+    assert_eq!(service.caller.destroy(service.reply), 0);
+    assert_eq!(service.caller.stats().unwrap(), other_initial);
+    until(|| handles(other.id()) <= other_before);
+    println!(
+        "phase3 B final={other_initial:?} handles={}",
+        handles(other.id())
+    );
 }
 
 #[test]

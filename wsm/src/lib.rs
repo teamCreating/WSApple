@@ -1,25 +1,18 @@
 //! WSM's execution boundary: Phase 0 Interpreter & Baseline JIT alongside Phase 2
 //! unified 16 KiB virtual memory, `x86sim/dynarmic` backend, and real Mach-O / `dyld` runtime.
 mod arm;
-pub mod commpage;
+pub use wsapple_ipc::{commpage, vm};
 mod darwin;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod dynarmic;
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub mod ipc;
+pub use wsapple_ipc::{ipc, session, shared, surface};
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod jit;
 pub mod loader;
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod runtime;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub mod session;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub mod shared;
-#[cfg(all(windows, target_arch = "x86_64"))]
-pub mod surface;
 pub mod vfs;
-pub mod vm;
 
 pub use darwin::Darwin;
 

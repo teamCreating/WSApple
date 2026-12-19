@@ -27,9 +27,13 @@ fn own_process_tree() -> io::Result<()> {
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     unsafe {
         if SetInformationJobObject(
-            job.as_raw_handle(), JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(), std::mem::size_of_val(&limits) as u32,
-        ) == 0 || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0 {
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ) == 0
+            || AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) == 0
+        {
             return Err(io::Error::last_os_error());
         }
     }
@@ -39,8 +43,11 @@ fn own_process_tree() -> io::Result<()> {
 
 pub(super) fn serve() -> io::Result<()> {
     let mut args = env::args_os().skip(2);
-    let name = args.next().and_then(|s| s.into_string().ok())
-        .filter(|s| valid_name(s)).ok_or_else(|| io::Error::other("expected an application service name"))?;
+    let name = args
+        .next()
+        .and_then(|s| s.into_string().ok())
+        .filter(|s| valid_name(s))
+        .ok_or_else(|| io::Error::other("expected an application service name"))?;
     if args.len() == 0 {
         return Err(io::Error::other("missing listener host arguments"));
     }
@@ -56,8 +63,13 @@ pub(super) fn serve() -> io::Result<()> {
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() < 128 && name != "com.apple" && !name.starts_with("com.apple.")
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+    !name.is_empty()
+        && name.len() < 128
+        && name != "com.apple"
+        && !name.starts_with("com.apple.")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
 }
 
 #[derive(serde::Deserialize)]
@@ -89,23 +101,35 @@ struct ManagedGrant {
 impl Catalog {
     fn read(path: &OsStr) -> io::Result<Self> {
         let mut bytes = Vec::new();
-        std::fs::File::open(path)?.take(MAX_CATALOG_BYTES + 1).read_to_end(&mut bytes)?;
+        std::fs::File::open(path)?
+            .take(MAX_CATALOG_BYTES + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > MAX_CATALOG_BYTES {
             return Err(io::Error::other("oversized service catalog"));
         }
         let catalog: Self = serde_json::from_slice(&bytes)?;
-        let names: BTreeSet<_> = catalog.services.iter().map(|service| &service.name).collect();
-        if names.len() != catalog.services.len() || !(1..=MAX_SERVICES).contains(&names.len()) ||
-            catalog.services.iter().any(|service| !valid_name(&service.name) || service.arguments.is_empty())
+        let names: BTreeSet<_> = catalog
+            .services
+            .iter()
+            .map(|service| &service.name)
+            .collect();
+        if names.len() != catalog.services.len()
+            || !(1..=MAX_SERVICES).contains(&names.len())
+            || catalog
+                .services
+                .iter()
+                .any(|service| !valid_name(&service.name) || service.arguments.is_empty())
         {
             return Err(io::Error::other("invalid or duplicate managed service"));
         }
         let ids: BTreeSet<_> = catalog.clients.iter().map(|client| &client.id).collect();
-        if ids.len() != catalog.clients.len() || !(1..=MAX_CLIENTS).contains(&ids.len()) ||
-            catalog.clients.iter().any(|client| {
+        if ids.len() != catalog.clients.len()
+            || !(1..=MAX_CLIENTS).contains(&ids.len())
+            || catalog.clients.iter().any(|client| {
                 let selected: BTreeSet<_> = client.services.iter().collect();
-                !valid_name(&client.id) || selected.len() != client.services.len() ||
-                    !selected.is_subset(&names)
+                !valid_name(&client.id)
+                    || selected.len() != client.services.len()
+                    || !selected.is_subset(&names)
             })
         {
             return Err(io::Error::other("invalid or duplicate client grant"));
@@ -116,7 +140,9 @@ impl Catalog {
 
 pub(super) fn serve_catalog() -> io::Result<()> {
     let mut args = env::args_os().skip(2);
-    let path = args.next().ok_or_else(|| io::Error::other("missing service catalog path"))?;
+    let path = args
+        .next()
+        .ok_or_else(|| io::Error::other("missing service catalog path"))?;
     if args.next().is_some() {
         return Err(io::Error::other("expected one service catalog path"));
     }
@@ -135,7 +161,13 @@ pub(super) fn serve_catalog() -> io::Result<()> {
         let credential = Arc::new(ClientGrant::default());
         let access = Access::Client(client.services.clone().into());
         let endpoint = listen_with_grant(kernel.clone(), access, Some(credential.clone()))?;
-        grants.insert(client.id.clone(), ManagedGrant { credential, services: client.services });
+        grants.insert(
+            client.id.clone(),
+            ManagedGrant {
+                credential,
+                services: client.services,
+            },
+        );
         endpoints.insert(client.id, endpoint);
     }
     let mut workers = Vec::new();
@@ -154,7 +186,9 @@ pub(super) fn serve_catalog() -> io::Result<()> {
     io::stdout().flush()?;
     catalog_control(&kernel, grants)?;
     for worker in workers {
-        worker.join().map_err(|_| io::Error::other("managed supervisor panicked"))?;
+        worker
+            .join()
+            .map_err(|_| io::Error::other("managed supervisor panicked"))?;
     }
     Ok(())
 }
@@ -170,14 +204,22 @@ fn prepare_host() -> io::Result<std::path::PathBuf> {
 }
 
 fn listener_command(
-    kernel: &Arc<Kernel>, host: &std::path::Path, name: &str,
+    kernel: &Arc<Kernel>,
+    host: &std::path::Path,
+    name: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> io::Result<Command> {
     let endpoint = listen_for(kernel.clone(), Access::Listener(name.into()))?;
     let mut command = Command::new(host);
-    command.args(args).env(SESSION_ENV, endpoint).env("IUWP_IPC_SERVICE", name)
-        .env_remove("IUWP_IPC_SERVICES").env_remove("IUWP_KEEP_SERVICE").stdin(Stdio::null())
-        .stdout(Stdio::from(io::stderr())).stderr(Stdio::inherit());
+    command
+        .args(args)
+        .env(SESSION_ENV, endpoint)
+        .env("IUWP_IPC_SERVICE", name)
+        .env_remove("IUWP_IPC_SERVICES")
+        .env_remove("IUWP_KEEP_SERVICE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(io::stderr()))
+        .stderr(Stdio::inherit());
     Ok(command)
 }
 
@@ -190,11 +232,20 @@ fn stop_on_stdin(kernel: &Arc<Kernel>) -> io::Result<()> {
     Ok(())
 }
 
-fn revoke_catalog_client(kernel: &Kernel, grants: &mut BTreeMap<String, ManagedGrant>, id: &str) -> bool {
-    let Some(grant) = grants.get_mut(id) else { return false; };
+fn revoke_catalog_client(
+    kernel: &Kernel,
+    grants: &mut BTreeMap<String, ManagedGrant>,
+    id: &str,
+) -> bool {
+    let Some(grant) = grants.get_mut(id) else {
+        return false;
+    };
     grant.credential.revoke(kernel);
     for service in std::mem::take(&mut grant.services) {
-        if !grants.values().any(|other| other.services.contains(&service)) {
+        if !grants
+            .values()
+            .any(|other| other.services.contains(&service))
+        {
             // A revoked app may keep running. Release the service without
             // waiting for that app or the rest of the catalog to close.
             kernel.retire_service(&service);
@@ -205,7 +256,10 @@ fn revoke_catalog_client(kernel: &Kernel, grants: &mut BTreeMap<String, ManagedG
 
 // Only the trusted coordinator owns this pipe. EOF or an invalid command
 // shuts down the catalog. Retiring a name also invalidates existing rights.
-fn catalog_control(kernel: &Arc<Kernel>, mut grants: BTreeMap<String, ManagedGrant>) -> io::Result<()> {
+fn catalog_control(
+    kernel: &Arc<Kernel>,
+    mut grants: BTreeMap<String, ManagedGrant>,
+) -> io::Result<()> {
     let kernel = kernel.clone();
     thread::Builder::new().spawn(move || {
         let stdin = io::stdin();
@@ -214,10 +268,22 @@ fn catalog_control(kernel: &Arc<Kernel>, mut grants: BTreeMap<String, ManagedGra
         loop {
             line.clear();
             // "retire " or "revoke " + up to 127 ASCII bytes + newline.
-            if input.by_ref().take(135).read_until(b'\n', &mut line).is_err() { break; }
-            let Some((command, name)) = line.strip_suffix(b"\n").and_then(|line| std::str::from_utf8(line).ok())
-                .and_then(|line| line.split_once(' ')).filter(|(_, name)| valid_name(name))
-                else { break; };
+            if input
+                .by_ref()
+                .take(135)
+                .read_until(b'\n', &mut line)
+                .is_err()
+            {
+                break;
+            }
+            let Some((command, name)) = line
+                .strip_suffix(b"\n")
+                .and_then(|line| std::str::from_utf8(line).ok())
+                .and_then(|line| line.split_once(' '))
+                .filter(|(_, name)| valid_name(name))
+            else {
+                break;
+            };
             match command {
                 "retire" if kernel.retire_service(name) => (),
                 "revoke" if revoke_catalog_client(&kernel, &mut grants, name) => {
@@ -226,7 +292,9 @@ fn catalog_control(kernel: &Arc<Kernel>, mut grants: BTreeMap<String, ManagedGra
                 _ => break,
             }
         }
-        for grant in grants.values() { grant.credential.revoke(&kernel); }
+        for grant in grants.values() {
+            grant.credential.revoke(&kernel);
+        }
         kernel.stop();
     })?;
     Ok(())
@@ -244,7 +312,9 @@ fn supervise(kernel: &Kernel, name: &str, mut command: Command, legacy: bool) ->
             pending = Some(sequence);
         }
         if attempts >= 3 {
-            return Err(io::Error::other("service did not accept the queued message"));
+            return Err(io::Error::other(
+                "service did not accept the queued message",
+            ));
         }
         attempts += 1;
         let start = Instant::now();
@@ -269,9 +339,15 @@ fn supervise(kernel: &Kernel, name: &str, mut command: Command, legacy: bool) ->
                 }
             }
         };
-        let exited = format!("service-exit pid={} code={}\n", child.id(), status.code().unwrap_or(-1));
+        let exited = format!(
+            "service-exit pid={} code={}\n",
+            child.id(),
+            status.code().unwrap_or(-1)
+        );
         let _ = io::stderr().lock().write_all(exited.as_bytes());
-        if !kernel.active_service(name) { break; }
+        if !kernel.active_service(name) {
+            break;
+        }
         if status.success() || start.elapsed() >= Duration::from_secs(10) {
             failures = 0;
         } else {
@@ -375,7 +451,10 @@ fn managed_catalog_keeps_grants_and_generations_separate() {
 #[cfg(test)]
 #[test]
 fn managed_catalog_revokes_one_client_of_same_service() {
-    use crate::{BUF, ipc::Client, staging};
+    use crate::{
+        ipc::Client,
+        test_support::{BUF, staging},
+    };
 
     let kernel = Arc::new(Kernel::default());
     let name = "org.test.catalog.shared";
@@ -386,13 +465,25 @@ fn managed_catalog_revokes_one_client_of_same_service() {
     let mut grants = BTreeMap::new();
     let mut new_grant = |id: &str, service: &str| {
         let credential = Arc::new(ClientGrant::default());
-        grants.insert(id.into(), ManagedGrant { credential: credential.clone(), services: vec![service.into()] });
+        grants.insert(
+            id.into(),
+            ManagedGrant {
+                credential: credential.clone(),
+                services: vec![service.into()],
+            },
+        );
         credential
     };
-    let endpoint = listen_with_grant(kernel.clone(), access(), Some(new_grant("first", name))).unwrap();
-    let second_endpoint = listen_with_grant(kernel.clone(), access(), Some(new_grant("second", name))).unwrap();
-    let unrelated_endpoint = listen_with_grant(kernel.clone(), Access::Client(vec![unrelated.into()].into()),
-                                               Some(new_grant("other", unrelated))).unwrap();
+    let endpoint =
+        listen_with_grant(kernel.clone(), access(), Some(new_grant("first", name))).unwrap();
+    let second_endpoint =
+        listen_with_grant(kernel.clone(), access(), Some(new_grant("second", name))).unwrap();
+    let unrelated_endpoint = listen_with_grant(
+        kernel.clone(),
+        Access::Client(vec![unrelated.into()].into()),
+        Some(new_grant("other", unrelated)),
+    )
+    .unwrap();
     let connect = |address: &str| Client::connect(Connection::connect(address).unwrap()).unwrap();
     let mut first = connect(&endpoint);
     let mut second = connect(&second_endpoint);
@@ -402,12 +493,25 @@ fn managed_catalog_revokes_one_client_of_same_service() {
     let mut worker = connect(&listen_for(kernel.clone(), Access::Listener(name.into())).unwrap());
     let receive = worker.check_in(name).unwrap();
     let mut vm = staging().unwrap();
-    for client in [&mut first, &mut second] {
+    let baseline = worker.stats().unwrap();
+    let mut exiting = connect(&endpoint);
+    for client in [&mut first, &mut exiting, &mut second] {
         let send = client.lookup(name).unwrap();
-        for (i, word) in [19u32, 24, send, 0, 0, client.pid()].into_iter().enumerate() {
+        for (i, word) in [19u32, 24, send, 0, 0, client.pid()]
+            .into_iter()
+            .enumerate()
+        {
             assert!(vm.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
         }
         assert_eq!(client.mach_msg(&mut vm, BUF, 24, 0, 0, 0, 0x11, 0), 0);
+    }
+    assert_eq!(worker.stats().unwrap().messages, 3);
+    // A second connection on the same grant can leave before revocation.
+    drop(exiting);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while worker.stats().unwrap().tasks != baseline.tasks {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(worker.stats().unwrap().messages, 2);
     let generation = second.service_generation(true);
@@ -418,7 +522,10 @@ fn managed_catalog_revokes_one_client_of_same_service() {
     assert!(first.lookup(name).is_err());
     assert!(Connection::connect(&endpoint).is_err());
     assert_eq!(worker.stats().unwrap().messages, 1);
-    assert_eq!(worker.mach_msg(&mut vm, 0, 0, BUF, 64, receive, 0x102, 0), 0);
+    assert_eq!(
+        worker.mach_msg(&mut vm, 0, 0, BUF, 64, receive, 0x102, 0),
+        0
+    );
     assert_eq!(worker.last_sender(), second.pid());
     assert_eq!(second.service_generation(true), generation);
     assert_eq!(worker.stats().unwrap().messages, 0);

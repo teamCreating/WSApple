@@ -38,7 +38,7 @@ fn interest_word(mapping: &SharedMapping) -> &AtomicU32 {
 }
 
 impl Client {
-    pub(crate) fn fs_interested(&mut self, kind: u32) -> bool {
+    pub fn fs_interested(&mut self, kind: u32) -> bool {
         if kind >= 16 {
             return false;
         }
@@ -53,19 +53,19 @@ impl Client {
             .is_none_or(|mapping| interest_word(mapping).load(Ordering::Acquire) & (1 << kind) != 0)
     }
 
-    pub(crate) fn fs_watch(&mut self, actions: Vec<u8>, depth: u32) -> Kr<u32> {
+    pub fn fs_watch(&mut self, actions: Vec<u8>, depth: u32) -> Kr<u32> {
         self.value(Request::FsWatch(actions, depth))
     }
 
-    pub(crate) fn fs_filter(&mut self, watch: u32, devices: Vec<u32>) -> Kr<()> {
+    pub fn fs_filter(&mut self, watch: u32, devices: Vec<u32>) -> Kr<()> {
         self.value(Request::FsFilter(watch, devices)).map(drop)
     }
 
-    pub(crate) fn fs_unwatch(&mut self, watch: u32) -> Kr<()> {
+    pub fn fs_unwatch(&mut self, watch: u32) -> Kr<()> {
         self.value(Request::FsUnwatch(watch)).map(drop)
     }
 
-    pub(crate) fn fs_read(&mut self, watch: u32, max: u32) -> Kr<Vec<u8>> {
+    pub fn fs_read(&mut self, watch: u32, max: u32) -> Kr<Vec<u8>> {
         match self.call(Request::FsRead(watch, max)) {
             Reply::FsRecords(bytes) => Ok(bytes),
             Reply::Value(Err(e)) => Err(e),
@@ -73,7 +73,7 @@ impl Client {
         }
     }
 
-    pub(crate) fn fs_notify(&mut self, kind: u32, dev: u32, record: Vec<u8>) -> Kr<()> {
+    pub fn fs_notify(&mut self, kind: u32, dev: u32, record: Vec<u8>) -> Kr<()> {
         if !self.fs_interested(kind) {
             return Ok(());
         }

@@ -24,6 +24,7 @@
 | 仅构建 WSM | `./build.ps1 -Target WSM` |
 | 检查 iNT 模块依赖和启动器 | `./test.ps1 -Suite Quick` |
 | 检查 iNT 进程、IPC 与系统启动 | `./test.ps1 -Suite SystemBoot` |
+| 验证两端共用的 [Mach IPC 和会话](docs/phase3.md) | `./test.ps1 -Suite Phase3` |
 | 检查 WSM 工作区 | `./test.ps1 -Suite WSM` |
 | 记录双端与执行后端基线，仅复现已知 XPACI 失败时返回 2 | `./test.ps1 -Suite Phase0` |
 | 构建并执行两边及共享测试 | `./build.ps1 -Target All -Test` |
