@@ -1,0 +1,4 @@
+/target/
+/.local/
+*.ipsw
+*.ipsw.fcs.pem

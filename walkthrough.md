@@ -13,3 +13,15 @@ Import teamCreating/wsm main at 429c99477066133dc453f884d4fed467cc7fdd5f as a su
 将已确认的双目标架构、Rust 与 C++ 模块分工、会话管理和窗口迁移规则整理到 docs/architecture.md。参照 WSM 的阶段验收流程，在 docs/phases.md 记录并行开发线、依赖、通过条件及回归证据。区分上游已有记录与 WSApple 待复测项目，避免以首帧代替实际交互验收。
 
 已检查文档相对链接、两张 Mermaid 图的代码块和各阶段标题。仅更新文档，未运行项目构建或改变开发中的源码。
+
+## 2026-12-20T04:01:21+08:00 Phase 1 firmware preparation and isolated data
+
+Built the root Rust CLI on the plan in `08e6b91`. It registers prepared iNT and WSM directories in place or stages a local IPSW with the existing extractors. The platform adapters check the firmware identity, follow the host's cache selection order and record each file's UUID, length and SHA-256. Repeating these checks before launch catches missing files and same-size replacements before a guest can write data. The WSM CLI and library share the default board.
+
+Kept guest system roots separate from the default, named and temporary data volumes. Absolute paths survive a working-directory change. Windows path checks reject junctions while allowing case variants of the same workspace. Shared the iOS container layout with the installer and its two packaging paths. Each macOS volume is initialized once so reopening preserves user preferences. Only the child receives its data mapping. Distinct temporary directories prevent one cleanup from touching a concurrent session.
+
+Added a PowerShell 7 suite, CLI tests with synthetic iOS and macOS inputs, a reusable APFS fixture for WSM and a real iOS Foundation probe. Updated the roadmap and [Phase 1 guide](docs/phase1.md) with the commands, environment mapping, cache identities and validation limits. Local firmware, toolchains and build products are excluded from Git.
+
+On Windows 11 Pro x64 build 26300, the 13 root unit tests, both CLI scenarios, 15 WSM firmware tests and 25 iNT launcher tests passed. One upstream diagnostic requires an external IPSW and was ignored. Formatting, Clippy and relative documentation links passed. The real iOS 27.3 (24C69) sysroot had 87 cache files. An existing iNT host reopened the same application from another directory with A, B and an empty temporary domain. The guest observed EROFS for the loader. A separate temporary run printed `dyld_v1`, exited 0 and left no session data.
+
+The incomplete iOS restore image failed authentication during UIKit extraction and produced no workspace. Complete iOS extraction, real macOS firmware and guest write protection, Windows 10 22H2 and ARM64 remain pending. The synthetic macOS check exercised WSM preparation and GuestVfs. Phase 0's separate execution baseline remains unverified.

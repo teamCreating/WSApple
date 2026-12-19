@@ -1,6 +1,6 @@
 # WSApple Phase 0–6 实施与验收手册
 
-WSApple 从两个已有实现起步。Phase 0–6 是新项目的验收顺序，所有阶段都需要在 WSApple 中重新验证。iNT 和 WSM 的历史结果只用于选择基线、定位差异。Phase 0 已获准启动。文中根目录测试命令基于本地集成版本 `7b3585b`，本计划分支只包含文档变更。
+WSApple 从两个已有实现起步。Phase 0–6 是新项目的验收顺序，所有阶段都需要在 WSApple 中重新验证。iNT 和 WSM 的历史结果只用于选择基线、定位差异。Phase 0 的根目录测试命令来自本地集成版本 `7b3585b`，当前分支的 `test.ps1` 提供 Phase 1 回归。
 
 ## 沿用 WSM 的开发方法
 
@@ -35,6 +35,8 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 **交付证据**　提交号、输入样本、标准输出、退出码、已知失败和跳过原因。对照 [WSM 执行器差分](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/tests/execution.rs)与本地 `integration/darwin.py`。
 
 ## Phase 1　固件与数据准备
+
+**验收记录**　[`./test.ps1 -Suite Phase1` 复现步骤与结果](phase1.md)。两端合成回归与真实 iOS 27.3 系统目录验证已通过。完整 iOS IPSW 提取、真实 macOS 固件与客体写保护、Windows 10 22H2 及 ARM64 待验证。
 
 **可运行成果**　同一个工具入口识别用户提供的 iOS 和 macOS 固件，输出各自的只读系统目录、缓存清单和可写数据位置。支持默认、持久隔离、临时三类环境。
 

@@ -97,7 +97,8 @@ try {
     foreach ($relative in $nativeHost, 'Runtime/iUWPUIKit.dylib', 'Runtime/iUWPPasteboard.dylib') {
         Copy-PayloadFile "$runtime/$relative" "build/$relative"
     }
-    foreach ($relative in 'tools/ipa.py', 'tools/ipa_icons.py', 'third_party/idroid/scripts/ipa_preflight.py') {
+    foreach ($relative in 'tools/ipa.py', 'tools/ipa_icons.py', 'tools/container.paths',
+                          'third_party/idroid/scripts/ipa_preflight.py') {
         Copy-PayloadFile "$root/$relative" $relative
     }
     foreach ($name in 'COPYING', 'COPYING_GLIB', 'COPYING.LGPL2') {

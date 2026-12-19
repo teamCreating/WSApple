@@ -33,6 +33,9 @@ use crate::manifest::{
 };
 use crate::registry::build_registry_from_im4p;
 
+/// Default Apple Silicon board shared by the CLI and firmware preparation clients.
+pub const DEFAULT_BOARD: &str = "j313ap";
+
 /// Configuration for the end-to-end `wsm-fwprep install` pipeline.
 #[derive(Debug, Clone)]
 pub struct InstallOptions {

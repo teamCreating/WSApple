@@ -10,7 +10,7 @@ use wsm_fwprep::data::init_data_volume;
 use wsm_fwprep::fsmeta::materialize_rootfs;
 use wsm_fwprep::manifest::verify_prepared_dir;
 use wsm_fwprep::registry::build_registry_from_im4p;
-use wsm_fwprep::{InstallOptions, extract_nodes_from_dmg, run_install};
+use wsm_fwprep::{DEFAULT_BOARD, InstallOptions, extract_nodes_from_dmg, run_install};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -34,7 +34,7 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
         /// Target Apple Silicon board or device class (default: j313ap / MacBookAir10,1)
-        #[arg(long, default_value = "j313ap")]
+        #[arg(long, default_value = DEFAULT_BOARD)]
         board: String,
         /// Optional 32-byte AEA symmetric key (64-char hex or base64) for AEA images
         #[arg(long)]
@@ -65,7 +65,7 @@ enum Commands {
         #[arg(long)]
         cryptex_dmg: Option<PathBuf>,
         /// Target board when extracting from --ipsw
-        #[arg(long, default_value = "j313ap")]
+        #[arg(long, default_value = DEFAULT_BOARD)]
         board: String,
         /// Output directory where rootfs/ and fsmeta.bin will be written
         #[arg(long)]
@@ -101,7 +101,7 @@ enum Commands {
         #[arg(long)]
         out: PathBuf,
         /// Target board identifier
-        #[arg(long, default_value = "j313ap")]
+        #[arg(long, default_value = DEFAULT_BOARD)]
         board: String,
     },
 
