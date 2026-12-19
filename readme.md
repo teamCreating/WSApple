@@ -2,7 +2,7 @@
 
 一个工作区包含两个可独立构建的宿主。**iNT** 负责 iOS 应用、UIKit 窗口和 iOS 系统服务。**WSM** 负责 macOS 命令行、系统会话和图形栈。两者通过同一个入口启动，共用原生依赖准备工具，并用同一份 ARM64 程序检查 Darwin ABI。
 
-[架构与模块边界](ARCHITECTURE.md) · [iNT 应用与固件](iNT/README.md) · [WSM 构建与系统会话](wsm/README.md) · [变更记录](walkthrough.md)
+[架构与模块边界](ARCHITECTURE.md) · [Phase 0 执行基线](docs/phase0/README.md) · [iNT 应用与固件](iNT/README.md) · [WSM 构建与系统会话](wsm/README.md) · [变更记录](walkthrough.md)
 
 ## 在 Windows x64 上开始
 
@@ -25,6 +25,7 @@
 | 检查 iNT 模块依赖和启动器 | `./test.ps1 -Suite Quick` |
 | 检查 iNT 进程、IPC 与系统启动 | `./test.ps1 -Suite SystemBoot` |
 | 检查 WSM 工作区 | `./test.ps1 -Suite WSM` |
+| 记录双端与执行后端基线，仅复现已知 XPACI 失败时返回 2 | `./test.ps1 -Suite Phase0` |
 | 构建并执行两边及共享测试 | `./build.ps1 -Target All -Test` |
 
 WSApple 上游没有附带定制的 Dynarmic 源码。目前固定版本可运行上面的无固件示例，但 WSM 完整指令测试在 `XPACI` 处报告 `UndefinedInsn`。完整回归会返回失败，详见 [WSM 验证边界](wsm/README.md)。真实 macOS 固件和图形登录仍需单独验证。

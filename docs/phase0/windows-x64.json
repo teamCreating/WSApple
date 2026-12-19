@@ -1,0 +1,163 @@
+{
+  "status": "known_failure",
+  "baseline": {
+    "timestamp": "2026-12-20T02:56:24+08:00",
+    "runtime_commit": "7b3585bb648b27b44776b776b94023fa150f5ef7",
+    "runtime_dirty": false,
+    "vm_test_blob": "d81d7409a3851bf94854aa2ed241d78c091b995c",
+    "runner_sha256": {
+      "integration/darwin.py": "9fee2d09aab69bfe22849b48c5d4e2e95ba4eb75a341efaacc563761c5ff9149",
+      "integration/phase0.py": "e912d7f8e402c093d2613ae8f4e120a830320e6d08345b4233435c4bd935129b",
+      "test.ps1": "eab10daaf23cdb3ff9a4fc2adfb223fc446f37112b739a47696be02b3162d01d"
+    },
+    "host": "Windows-10-10.0.19045-SP0",
+    "machine": "AMD64",
+    "python": "3.13.5",
+    "pwsh": "PowerShell 7.7.0",
+    "zig": "0.14.1",
+    "rustc": "rustc 1.90.0 (1159e78c4 2025-09-14)",
+    "cargo": "cargo 1.90.0 (840b83a10 2025-07-30)",
+    "msvc": "14.51.36231",
+    "launcher_sha256": "47356627ae451bb691c18878dac3635d9685d4cab4f604bfc1b17a4ecc720e56",
+    "sources_lock_sha256": "167e239992945b1ccfd8b79890ff08792201e0830df43a82b4a585c6f86e6f30",
+    "probe_sha256": "2326e52c615d805e9bf7a6619d3db1e95f215345da819b1bd65959ac073a86e9",
+    "binaries_sha256": {
+      "iNT/build/iuwp.exe": "21f29544704c02a64146cc2485d3777a263006d955b4fa19ec5b41a310a98ce8",
+      "wsm/target/release/wsm.exe": "4a8f41c2754ccb68394b1b861a25d2aa2b8820d7a63dcab09de466dac25549e3"
+    }
+  },
+  "rust": {
+    "execution": {
+      "exit": 0,
+      "passed": [
+        "all_load_store_sizes_and_precise_faults",
+        "arithmetic_flags_and_widths",
+        "bsd_failure_and_success_across_traps",
+        "fault_after_a_linked_loop_keeps_last_completed_iteration",
+        "guest_creates_a_port_and_round_trips_an_inline_message",
+        "loops_respect_instruction_budget_and_resume",
+        "unsupported_word_is_reported_only_when_reached"
+      ],
+      "failed": [],
+      "skipped": [],
+      "missing": [],
+      "status": "passed"
+    },
+    "vm_and_dynarmic": {
+      "exit": 0,
+      "passed": [
+        "commpage_matches_xnu_layout_and_clock_advances_without_svc",
+        "darwin_tagged_data_pointers_ignore_only_the_top_byte",
+        "dynarmic_honors_instruction_budget_with_code_and_data_in_one_page",
+        "dynarmic_reads_and_writes_reserved_device_pages",
+        "pinned_dynarmic_rejects_unsupported_interpreter_threshold",
+        "precise_pagezero_and_commpage_ro_write_faults_preserve_prior_stores",
+        "three_backends_agree_on_registers_flags_memory_and_svc",
+        "vm_16k_split_shared_alias_icache_invalidation_and_cow"
+      ],
+      "failed": [],
+      "skipped": [],
+      "missing": [],
+      "status": "passed"
+    },
+    "xpaci": {
+      "exit": 101,
+      "passed": [],
+      "failed": [
+        "dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct"
+      ],
+      "skipped": [],
+      "missing": [],
+      "status": "known_failure",
+      "diagnostic": "XPACI at PC 0x100040008: UndefinedInsn"
+    }
+  },
+  "shared": [
+    {
+      "platform": "ios",
+      "route": "direct",
+      "image": "probe",
+      "sha256": "2326e52c615d805e9bf7a6619d3db1e95f215345da819b1bd65959ac073a86e9",
+      "passed": true,
+      "exit": 37,
+      "stdout": "Darwin ARM64\n",
+      "stderr": ""
+    },
+    {
+      "platform": "ios",
+      "route": "launcher",
+      "image": "probe",
+      "sha256": "2326e52c615d805e9bf7a6619d3db1e95f215345da819b1bd65959ac073a86e9",
+      "passed": true,
+      "exit": 37,
+      "stdout": "Darwin ARM64\n",
+      "stderr": ""
+    },
+    {
+      "platform": "macos",
+      "route": "direct",
+      "image": "probe",
+      "sha256": "2326e52c615d805e9bf7a6619d3db1e95f215345da819b1bd65959ac073a86e9",
+      "passed": true,
+      "exit": 37,
+      "stdout": "Darwin ARM64\n",
+      "stderr": ""
+    },
+    {
+      "platform": "macos",
+      "route": "launcher",
+      "image": "probe",
+      "sha256": "2326e52c615d805e9bf7a6619d3db1e95f215345da819b1bd65959ac073a86e9",
+      "passed": true,
+      "exit": 37,
+      "stdout": "Darwin ARM64\n",
+      "stderr": ""
+    },
+    {
+      "platform": "ios",
+      "route": "direct",
+      "image": "foreign",
+      "sha256": "f661228a8842e2f8c962cd86c4b189453b42245fc569fca44e2792be98beddaf",
+      "passed": true,
+      "exit": 125,
+      "stdout": "",
+      "stderr": "iuwp: expected a thin ARM64 MH_EXECUTE\n"
+    },
+    {
+      "platform": "ios",
+      "route": "launcher",
+      "image": "foreign",
+      "sha256": "f661228a8842e2f8c962cd86c4b189453b42245fc569fca44e2792be98beddaf",
+      "passed": true,
+      "exit": 125,
+      "stdout": "",
+      "stderr": "iuwp: expected a thin ARM64 MH_EXECUTE\n"
+    },
+    {
+      "platform": "macos",
+      "route": "direct",
+      "image": "foreign",
+      "sha256": "f661228a8842e2f8c962cd86c4b189453b42245fc569fca44e2792be98beddaf",
+      "passed": true,
+      "exit": 1,
+      "stdout": "",
+      "stderr": "wsm run error: expected ARM64 Mach-O, got CPU type 0x1000007\n"
+    },
+    {
+      "platform": "macos",
+      "route": "launcher",
+      "image": "foreign",
+      "sha256": "f661228a8842e2f8c962cd86c4b189453b42245fc569fca44e2792be98beddaf",
+      "passed": true,
+      "exit": 1,
+      "stdout": "",
+      "stderr": "wsm run error: expected ARM64 Mach-O, got CPU type 0x1000007\n"
+    }
+  ],
+  "demo": {
+    "passed": true,
+    "exit": 0,
+    "stdout": "Windows x64 Baseline JIT & x86sim/dynarmic match interpreter. task_self=0x103, write=22, exit=0\nHello from WSM arm64!\n",
+    "stderr": ""
+  }
+}
