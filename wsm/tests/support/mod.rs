@@ -77,7 +77,7 @@ fn wrap_in_fat(arm64e_slice: &[u8]) -> Vec<u8> {
     fat[12..16].copy_from_slice(&CPU_SUBTYPE_ARM64E.to_be_bytes());
     fat[16..20].copy_from_slice(&0x1000u32.to_be_bytes());
     fat[20..24].copy_from_slice(&(arm64e_slice.len() as u32).to_be_bytes());
-    fat[24..28].copy_from_slice(&14u32.to_be_bytes());
+    fat[24..28].copy_from_slice(&12u32.to_be_bytes()); // 0x1000 file alignment
     fat[0x1000..].copy_from_slice(arm64e_slice);
     fat
 }
@@ -110,7 +110,8 @@ impl Fixture {
             0xD280_0030, // movz x16, #1
             0xD400_1001, // svc #0x80
         ];
-        let dyld = build_synthetic_macho64(0, &dyld_code, None, Some(0x1000));
+        let mut dyld = build_synthetic_macho64(0, &dyld_code, None, Some(0x1000));
+        dyld[12..16].copy_from_slice(&7u32.to_le_bytes()); // MH_DYLINKER
         let exe =
             build_synthetic_macho64(0x1_0000_0000, &[0xD503_201F], Some("/usr/lib/dyld"), None);
         fs::write(tmp.join("rootfs/usr/lib/dyld"), dyld).unwrap();

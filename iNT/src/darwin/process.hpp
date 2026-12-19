@@ -2541,7 +2541,8 @@ public:
         using namespace idroid::commpage;
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         ports.fireTimers();
-        if (number == -3 || number == -4) return {absolute_time()};
+        const auto trap = wsapple::abi::trap_class(uint32_t(number));
+        if (trap == wsapple::abi::TRAP_TIME) return {absolute_time()};
         if (number == -M__kernelrpc_mach_vm_allocate_trap) return {machAllocate(a, false)};
         if (number == -M__kernelrpc_mach_vm_purgable_control_trap) return {purgeControl(a)};
         if (number == -M__kernelrpc_mach_vm_map_trap) return {machAllocate(a, true)};
@@ -2551,7 +2552,7 @@ public:
             uint32_t ratio[] = {kTimebaseNumer, kTimebaseDenom};
             return {copyOut(a[0], ratio, sizeof ratio) ? 0u : 1u};
         }
-        if (number == INT32_MIN) {
+        if (trap == wsapple::abi::TRAP_MACHINE) {
             if (!memory.hasThreadPointer()) return {ENOSYS_, true};
             switch (uint32_t(a[3])) {
             case 2:
@@ -2562,7 +2563,7 @@ public:
             default: return {ENOSYS_, true};
             }
         }
-        if (number < 0) return {ports.trap(*this, -int64_t(number), a)};
+        if (trap == wsapple::abi::TRAP_MACH) return {ports.trap(*this, -int64_t(number), a)};
         if (!number) {
             number = int32_t(a.front());
             std::shift_left(a.begin(), a.end(), 1);

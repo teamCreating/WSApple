@@ -1,0 +1,3 @@
+[build]
+# Keep the upstream binary and optional graphics plugin locations stable.
+target-dir = "wsm/target"

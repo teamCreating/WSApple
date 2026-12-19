@@ -27,6 +27,8 @@ flowchart TD
 
 ## 两种 WSM 用法
 
+两个宿主共用 [Mach-O 命令解析与选片](core/macho/load.hpp) 和 [Darwin ABI](core/abi/darwin.hpp)。Rust 经版本化 C 接口接收段信息，C++ 用同一解析器的访问器读取 iOS 专有装载命令。两端共用 16 KiB 页范围、权限、缓存映射与系统调用分类检查。各自的 VM 保留分配器、分页、地址上限和缓存重定位策略。执行器的线程上下文留在 [engines](engines/) 对应的进程中。调用路径与验证方法见 [Phase 2](docs/phase2.md)。
+
 工作区的 `wsm/` 来自 WSApple 的 `429c994`，完整运行时由 Cargo 构建。iNT 的 [x64 会话桥](iNT/tools/wsm/phase3/README.md)仍基于 `875f781`，在隔离的缓存中应用补丁，提供有版本的 C 接口、按客户端授权的服务、审计身份及撤销。切换宿主时无需复制另一方的 DLL 或服务程序。更新桥时需一起构建 iNT 宿主、DLL 和会话服务。
 
 iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)使用 `96c22ae` 的接口。它与 WSM 共用 Dynarmic 的依赖准备过程，但使用独立的代码缓存、寄存器传输和时钟适配。Rust 工作区的原生桥按时间片返回调度器。两个构建目录不能交叉复用原生桥的静态库。

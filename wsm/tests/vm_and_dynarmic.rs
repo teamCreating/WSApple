@@ -236,6 +236,136 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
 }
 
 #[test]
+fn arm64e_translation_preserves_guest_code_sp_and_unknown_exceptions() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0004_0000;
+    let words = [
+        0xdac1_47e0, // xpacd x0
+        0xd503_20ff, // xpaclri
+        0xdac1_43ff, // xpaci xzr (must not modify SP)
+        0x9ac3_3041, // pacga x1, x2, x3
+        0x9ac3_3044, // pacga x4, x2, x3
+        0x9ac6_3045, // pacga x5, x2, x6
+        SVC_80,
+        0xdac1_2001, // unallocated PACIZA with Rn != 31
+    ];
+    map_code(&mut vm, code, &words);
+    let mut ctx = ThreadContext {
+        pc: code,
+        sp: 0x1_1000_0000,
+        ..Default::default()
+    };
+    ctx.x[0] = 0xabcd_0000_0000_1234;
+    ctx.x[30] = 0xfedc_0000_0000_5678;
+    ctx.x[2] = 13;
+    ctx.x[3] = 17;
+    ctx.x[6] = 19;
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+    assert_eq!(
+        ctx.x[0], 0xab00_0000_0000_1234,
+        "XPACD preserves the data tag"
+    );
+    assert_eq!(ctx.x[30], 0x5678);
+    assert_eq!(ctx.sp, 0x1_1000_0000);
+    assert_eq!(ctx.x[1], ctx.x[4]);
+    assert_ne!(ctx.x[1], ctx.x[5]);
+    for (i, word) in words.into_iter().enumerate() {
+        assert_eq!(vm.read_u32(code + 4 * i as u64), Some(word));
+    }
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::UndefinedInsn { pc, .. } if pc == code + 28
+    ));
+}
+
+#[test]
+fn arm64e_large_ldra_offsets_fault_before_writeback_and_retry() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0004_0000;
+    let data = 0x1_0008_0000;
+    map_code(
+        &mut vm,
+        code,
+        &[
+            0xf824_0c62, // ldraa x2, [x3, #512]!
+            0xf8e0_0464, // ldrab x4, [x3, #-4096]
+            SVC_80,
+        ],
+    );
+    let mut ctx = ThreadContext {
+        pc: code,
+        ..Default::default()
+    };
+    ctx.x[2] = 29;
+    ctx.x[3] = data + 4096 - 512;
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code && fault.addr == data + 4096
+    ));
+    assert_eq!(ctx.pc, code);
+    assert_eq!(ctx.x[2], 29);
+    assert_eq!(ctx.x[3], data + 4096 - 512);
+    vm.map_anon_fixed(
+        data,
+        GUEST_PAGE_SIZE,
+        PROT_READ | PROT_WRITE,
+        PROT_READ | PROT_WRITE,
+    )
+    .unwrap();
+    assert!(vm.write_u64(data + 4096, 123));
+    assert!(vm.write_u64(data, 456));
+    assert_eq!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::Svc(0x80)
+    );
+    assert_eq!(ctx.x[2], 123);
+    assert_eq!(ctx.x[3], data + 4096);
+    assert_eq!(ctx.x[4], 456);
+}
+
+#[test]
+fn fjcvtzs_single_step_wraps_and_sets_exactness_and_sticky_flags() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0004_0000;
+    map_code(&mut vm, code, &[0x1e7e_0022, SVC_80]); // fjcvtzs w2, d1
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    for (value, expected, nzcv, fpsr) in [
+        (0.0, 0, 1 << 30, 0),
+        (-0.0, 0, 0, 0),
+        (-2_147_483_648.0, 0x8000_0000, 1 << 30, 0),
+        (-1.5, 0xffff_ffff, 0, 1 << 4),
+        (4_294_967_297.0, 1, 0, 1),
+        (f64::NAN, 0, 0, 1),
+    ] {
+        let mut ctx = ThreadContext {
+            pc: code,
+            fpsr: 1 << 27, // pre-existing saturation flag
+            nzcv: 0xf000_0000,
+            ..Default::default()
+        };
+        ctx.v[1][0] = value.to_bits();
+        assert_eq!(
+            cpu.step_one(&mut vm, &clock, &mut ctx),
+            StepExit::Halted {
+                reason: wsm_dynarmic_sys::HALT_STEP
+            }
+        );
+        assert_eq!(ctx.pc, code + 4);
+        assert_eq!(ctx.x[2], expected);
+        assert_eq!(ctx.nzcv, nzcv);
+        assert_eq!(ctx.fpsr, fpsr | (1 << 27));
+    }
+}
+
+#[test]
 fn darwin_tagged_data_pointers_ignore_only_the_top_byte() {
     let mut vm = VmSpace::new();
     let clock = HostClock::new();

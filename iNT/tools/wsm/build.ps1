@@ -49,8 +49,8 @@ impl DynarmicCpu {
     if (Test-Path toolchain/bin/rustc.exe) { $env:PATH = "$cache/toolchain/bin;$env:PATH" }
     Invoke-ProbeTool cmake -S wsm/crates/wsm-dynarmic-sys -B probe-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=out
     Invoke-ProbeTool cmake --build probe-x64 --target install --parallel $Jobs
-    Invoke-ProbeTool cargo test --lib --locked --release
-    Invoke-ProbeTool cargo build --locked --release
+    Invoke-ProbeTool cargo test --lib --locked --release --target-dir "$cache/target"
+    Invoke-ProbeTool cargo build --locked --release --target-dir "$cache/target"
     Copy-Item target/release/iuwp_wsm.dll -Destination $cache
     Invoke-ProbeTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector `
         "$PSScriptRoot/cow.c" -o cow.o

@@ -52,6 +52,9 @@ pub struct ManifestRegistrySummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepManifest {
     pub schema_version: u32,
+    /// A deliberately partial system root for real CLI tests, unsuitable for boot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub phase2_cli: bool,
     pub product_version: String,
     pub product_build_version: String,
     pub device_class: String,
@@ -78,6 +81,7 @@ impl PrepManifest {
 
 #[derive(Debug, Clone)]
 pub struct VerifyReport {
+    pub phase2_cli: bool,
     pub verified_trust_cache_entries: usize,
     pub verified_subcaches: usize,
     pub verified_fsmeta_entries: usize,
@@ -93,6 +97,7 @@ pub fn verify_prepared_dir(dir: impl AsRef<Path>) -> Result<VerifyReport> {
     let manifest = PrepManifest::read_from_file(&manifest_path)?;
 
     let mut report = VerifyReport {
+        phase2_cli: manifest.phase2_cli,
         verified_trust_cache_entries: 0,
         verified_subcaches: 0,
         verified_fsmeta_entries: 0,

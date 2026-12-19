@@ -14,7 +14,7 @@ use crate::commpage::{
 use crate::vfs::{GUEST_DEV_ROOTFS, GuestVfs};
 use crate::vm::{
     GUEST_PAGE_SIZE, MAIN_STACK_BASE, MAIN_STACK_GUARD, MAIN_STACK_SIZE, MAIN_STACK_TOP,
-    MappedFile, PROT_NONE, PROT_READ, PROT_WRITE, VmSpace, align_down_16k, align_up_16k,
+    MappedFile, PROT_NONE, PROT_READ, PROT_WRITE, VmSpace, align_down_16k,
 };
 
 pub const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -27,42 +27,14 @@ pub const CPU_TYPE_ARM64: u32 = 0x0100_000C;
 pub const CPU_SUBTYPE_ARM64_ALL: u32 = 0;
 pub const CPU_SUBTYPE_ARM64E: u32 = 2;
 
-pub const LC_UNIXTHREAD: u32 = 0x05;
+pub use wsapple_macho::{LC_MAIN, LC_UNIXTHREAD, MachoSegment, ParsedMacho};
 pub const LC_LOAD_DYLINKER: u32 = 0x0E;
 pub const LC_SEGMENT_64: u32 = 0x19;
 pub const LC_UUID: u32 = 0x1B;
 pub const LC_CODE_SIGNATURE: u32 = 0x1D;
-pub const LC_MAIN: u32 = 0x8000_0028;
 
 pub const DEFAULT_EXE_BASE: u64 = 0x1_0000_0000;
 pub const DEFAULT_DYLD_BASE: u64 = 0x1_0400_0000;
-
-#[derive(Debug, Clone)]
-pub struct MachoSegment {
-    pub name: String,
-    pub vmaddr: u64,
-    pub vmsize: u64,
-    pub fileoff: u64,
-    pub filesize: u64,
-    pub maxprot: u32,
-    pub initprot: u32,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedMacho {
-    pub slice_offset: usize,
-    pub slice_size: usize,
-    pub cputype: u32,
-    pub cpusubtype: u32,
-    pub filetype: u32,
-    pub flags: u32,
-    pub segments: Vec<MachoSegment>,
-    pub dylinker: Option<String>,
-    pub unixthread_pc: Option<u64>,
-    pub main_entryoff: Option<u64>,
-    pub uuid: Option<[u8; 16]>,
-    pub all_image_infos_vmaddr: Option<u64>,
-}
 
 /// Result of loading an executable + `/usr/lib/dyld` + `dyld_shared_cache` + Commpage into `VmSpace`.
 #[derive(Debug, Clone)]
@@ -80,220 +52,11 @@ pub struct LoadedImage {
 /// Extract the best ARM64 slice from a Fat (Universal) or Thin Mach-O 64 buffer,
 /// preferring `CPU_SUBTYPE_ARM64E (2)` and falling back to `CPU_SUBTYPE_ARM64_ALL (0)`.
 pub fn select_arm64_slice(data: &[u8]) -> Result<(usize, usize), String> {
-    if data.len() < 32 {
-        return Err("Mach-O file too short".into());
-    }
-    let magic_le = u32::from_le_bytes(data[0..4].try_into().unwrap());
-    if magic_le == MH_MAGIC_64 {
-        return Ok((0, data.len()));
-    }
-    let magic_be = u32::from_be_bytes(data[0..4].try_into().unwrap());
-    if magic_be == FAT_MAGIC || magic_le == FAT_CIGAM {
-        let nfat = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-        let mut fallback = None;
-        for i in 0..nfat {
-            let off = 8 + i * 20;
-            if off + 20 > data.len() {
-                break;
-            }
-            let cputype = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
-            let cpusubtype =
-                u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) & 0x00FF_FFFF;
-            let slice_off =
-                u32::from_be_bytes(data[off + 8..off + 12].try_into().unwrap()) as usize;
-            let slice_size =
-                u32::from_be_bytes(data[off + 12..off + 16].try_into().unwrap()) as usize;
-            if cputype == CPU_TYPE_ARM64
-                && slice_off
-                    .checked_add(slice_size)
-                    .is_some_and(|end| end <= data.len())
-            {
-                if cpusubtype == CPU_SUBTYPE_ARM64E {
-                    return Ok((slice_off, slice_size));
-                }
-                if fallback.is_none() || cpusubtype == CPU_SUBTYPE_ARM64_ALL {
-                    fallback = Some((slice_off, slice_size));
-                }
-            }
-        }
-        return fallback.ok_or_else(|| "no ARM64/arm64e slice in Fat Mach-O".into());
-    }
-    if magic_be == FAT_MAGIC_64 || magic_le == FAT_CIGAM_64 {
-        let nfat = u32::from_be_bytes(data[4..8].try_into().unwrap()) as usize;
-        let mut fallback = None;
-        for i in 0..nfat {
-            let off = 8 + i * 32;
-            if off + 32 > data.len() {
-                break;
-            }
-            let cputype = u32::from_be_bytes(data[off..off + 4].try_into().unwrap());
-            let cpusubtype =
-                u32::from_be_bytes(data[off + 4..off + 8].try_into().unwrap()) & 0x00FF_FFFF;
-            let slice_off =
-                u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize;
-            let slice_size =
-                u64::from_be_bytes(data[off + 16..off + 24].try_into().unwrap()) as usize;
-            if cputype == CPU_TYPE_ARM64
-                && slice_off
-                    .checked_add(slice_size)
-                    .is_some_and(|end| end <= data.len())
-            {
-                if cpusubtype == CPU_SUBTYPE_ARM64E {
-                    return Ok((slice_off, slice_size));
-                }
-                if fallback.is_none() || cpusubtype == CPU_SUBTYPE_ARM64_ALL {
-                    fallback = Some((slice_off, slice_size));
-                }
-            }
-        }
-        return fallback.ok_or_else(|| "no ARM64/arm64e slice in Fat64 Mach-O".into());
-    }
-    Err(format!("unsupported Mach-O magic {magic_le:#010x}"))
+    wsapple_macho::select_slice(data, wsapple_macho::Preference::Arm64e).map_err(str::to_owned)
 }
 
 pub fn parse_macho64(data: &[u8]) -> Result<ParsedMacho, String> {
-    let (slice_offset, slice_size) = select_arm64_slice(data)?;
-    let slice = &data[slice_offset..slice_offset + slice_size];
-    if slice.len() < 32 {
-        return Err("Mach-O 64 slice shorter than header".into());
-    }
-    let magic = u32::from_le_bytes(slice[0..4].try_into().unwrap());
-    if magic != MH_MAGIC_64 {
-        return Err(format!("expected MH_MAGIC_64, got {magic:#010x}"));
-    }
-    let cputype = u32::from_le_bytes(slice[4..8].try_into().unwrap());
-    if cputype != CPU_TYPE_ARM64 {
-        return Err(format!("expected ARM64 Mach-O, got CPU type {cputype:#x}"));
-    }
-    let cpusubtype = u32::from_le_bytes(slice[8..12].try_into().unwrap());
-    let filetype = u32::from_le_bytes(slice[12..16].try_into().unwrap());
-    let ncmds = u32::from_le_bytes(slice[16..20].try_into().unwrap()) as usize;
-    let sizeofcmds = u32::from_le_bytes(slice[20..24].try_into().unwrap()) as usize;
-    let commands_end = 32 + sizeofcmds;
-    if commands_end > slice.len() {
-        return Err("truncated Mach-O load commands".into());
-    }
-    let flags = u32::from_le_bytes(slice[24..28].try_into().unwrap());
-
-    let mut segments = Vec::new();
-    let mut dylinker = None;
-    let mut unixthread_pc = None;
-    let mut main_entryoff = None;
-    let mut uuid = None;
-    let mut all_image_infos_vmaddr = None;
-
-    let mut pos = 32usize;
-    for _ in 0..ncmds {
-        if pos + 8 > commands_end {
-            return Err("truncated Mach-O load command header".into());
-        }
-        let cmd = u32::from_le_bytes(slice[pos..pos + 4].try_into().unwrap());
-        let cmdsize = u32::from_le_bytes(slice[pos + 4..pos + 8].try_into().unwrap()) as usize;
-        if cmdsize < 8 || pos + cmdsize > commands_end {
-            return Err(format!("invalid Mach-O load command size for {cmd:#x}"));
-        }
-        let lc = &slice[pos..pos + cmdsize];
-        match cmd {
-            LC_SEGMENT_64 if lc.len() >= 72 => {
-                let name = read_fixed_cstr(&lc[8..24]);
-                let vmaddr = u64::from_le_bytes(lc[24..32].try_into().unwrap());
-                let vmsize = u64::from_le_bytes(lc[32..40].try_into().unwrap());
-                let fileoff = u64::from_le_bytes(lc[40..48].try_into().unwrap());
-                let filesize = u64::from_le_bytes(lc[48..56].try_into().unwrap());
-                let maxprot = u32::from_le_bytes(lc[56..60].try_into().unwrap());
-                let initprot = u32::from_le_bytes(lc[60..64].try_into().unwrap());
-                let nsects = u32::from_le_bytes(lc[64..68].try_into().unwrap()) as usize;
-                if filesize > vmsize
-                    || fileoff
-                        .checked_add(filesize)
-                        .is_none_or(|end| end > slice.len() as u64)
-                {
-                    return Err(format!("invalid or truncated Mach-O segment '{name}'"));
-                }
-                if initprot & !maxprot != 0 {
-                    return Err(format!(
-                        "initial protection exceeds maximum for segment '{name}'"
-                    ));
-                }
-
-                for s in 0..nsects {
-                    let soff = 72 + s * 80;
-                    if soff + 80 > lc.len() {
-                        return Err(format!("truncated section table in segment '{name}'"));
-                    }
-                    let sectname = read_fixed_cstr(&lc[soff..soff + 16]);
-                    if sectname == "__all_image_info" {
-                        all_image_infos_vmaddr = Some(u64::from_le_bytes(
-                            lc[soff + 32..soff + 40].try_into().unwrap(),
-                        ));
-                    }
-                }
-
-                segments.push(MachoSegment {
-                    name,
-                    vmaddr,
-                    vmsize,
-                    fileoff,
-                    filesize,
-                    maxprot,
-                    initprot,
-                });
-            }
-            LC_LOAD_DYLINKER if lc.len() >= 12 => {
-                let str_off = u32::from_le_bytes(lc[8..12].try_into().unwrap()) as usize;
-                if str_off < 12 || str_off >= lc.len() || !lc[str_off..].contains(&0) {
-                    return Err("invalid LC_LOAD_DYLINKER path".into());
-                }
-                dylinker = Some(read_fixed_cstr(&lc[str_off..]));
-            }
-            LC_UNIXTHREAD if lc.len() >= 16 => {
-                // cmd(4), cmdsize(4), flavor(4), count(4), arm_thread_state64_t:
-                // x[29] (232B) + fp (8B) + lr (8B) + sp (8B) + pc (8B) -> pc at offset 256 in state
-                let flavor = u32::from_le_bytes(lc[8..12].try_into().unwrap());
-                let count = u32::from_le_bytes(lc[12..16].try_into().unwrap()) as usize;
-                if 16 + count * 4 > lc.len() || (flavor == 6 && count < 68) {
-                    return Err("truncated LC_UNIXTHREAD state".into());
-                }
-                if flavor == 6 {
-                    let pc = u64::from_le_bytes(lc[16 + 256..16 + 264].try_into().unwrap());
-                    unixthread_pc = Some(pc);
-                }
-            }
-            LC_MAIN if lc.len() >= 24 => {
-                let entryoff = u64::from_le_bytes(lc[8..16].try_into().unwrap());
-                main_entryoff = Some(entryoff);
-            }
-            LC_UUID if lc.len() >= 24 => {
-                let mut u = [0u8; 16];
-                u.copy_from_slice(&lc[8..24]);
-                uuid = Some(u);
-            }
-            LC_SEGMENT_64 | LC_LOAD_DYLINKER | LC_UNIXTHREAD | LC_MAIN | LC_UUID => {
-                return Err(format!("truncated Mach-O load command {cmd:#x}"));
-            }
-            _ => {}
-        }
-        pos += cmdsize;
-    }
-
-    if pos != commands_end {
-        return Err("Mach-O ncmds and sizeofcmds disagree".into());
-    }
-
-    Ok(ParsedMacho {
-        slice_offset,
-        slice_size,
-        cputype,
-        cpusubtype,
-        filetype,
-        flags,
-        segments,
-        dylinker,
-        unixthread_pc,
-        main_entryoff,
-        uuid,
-        all_image_infos_vmaddr,
-    })
+    wsapple_macho::parse(data, wsapple_macho::Preference::Arm64e)
 }
 
 /// Map a parsed Mach-O 64 image into `vm` with an optional 16 KiB-aligned `slide`.
@@ -317,17 +80,28 @@ pub fn map_macho_into_vm(
         .ok_or("Mach-O has no loadable segments")?;
 
     let slide = if let Some(target) = preferred_base {
-        align_up_16k(target).wrapping_sub(align_down_16k(text_seg.vmaddr))
+        let base = target
+            .checked_add(GUEST_PAGE_SIZE - 1)
+            .map(align_down_16k)
+            .ok_or("Mach-O preferred base overflow")?;
+        i64::try_from(i128::from(base) - i128::from(align_down_16k(text_seg.vmaddr)))
+            .map_err(|_| "Mach-O slide overflow")?
     } else {
         0
     };
 
-    let mut mh_addr = text_seg.vmaddr.wrapping_add(slide);
+    // Validate the entire layout before installing any pages. Fixed mapping
+    // would otherwise silently replace another segment, the stack or dyld.
+    let mut mh_addr = None;
+    let mut mappings = Vec::new();
     for seg in &parsed.segments {
         if seg.name == "__PAGEZERO" || seg.vmsize == 0 {
             continue;
         }
-        let seg_va = seg.vmaddr.wrapping_add(slide);
+        let seg_va = seg
+            .vmaddr
+            .checked_add_signed(slide)
+            .ok_or("Mach-O segment slide overflow")?;
         let page_va = align_down_16k(seg_va);
         let page_off = (seg_va - page_va) as usize;
         let map_size = (page_off as u64)
@@ -336,8 +110,11 @@ pub fn map_macho_into_vm(
             .map(align_down_16k)
             .ok_or("Mach-O segment size overflow")?;
 
-        if seg.fileoff == 0 && seg.filesize > 0 {
-            mh_addr = seg_va;
+        if !vm.is_range_free(page_va, map_size) {
+            return Err(format!("invalid or occupied Mach-O region '{}'", seg.name));
+        }
+        if seg.fileoff == 0 && seg.filesize > 0 && seg.initprot & PROT_READ != 0 {
+            mh_addr = Some(seg_va);
         }
 
         // Kernel writes can populate RX pages without widening the guest's maximum protection.
@@ -345,13 +122,22 @@ pub fn map_macho_into_vm(
             .get(seg.fileoff as usize..)
             .and_then(|data| data.get(..seg.filesize as usize))
             .ok_or_else(|| format!("truncated Mach-O segment '{}'", seg.name))?;
+        mappings.push((page_va, map_size, seg_va, bytes, seg));
+    }
+    let mh_addr = mh_addr.ok_or("missing mapped Mach-O header")?;
+    mappings.sort_unstable_by_key(|m| m.0);
+    if mappings.windows(2).any(|m| m[0].0 + m[0].1 > m[1].0) {
+        return Err("overlapping Mach-O segments".into());
+    }
+    for (page_va, map_size, seg_va, bytes, seg) in mappings {
         vm.map_anon_fixed(page_va, map_size, seg.initprot, seg.maxprot)?;
         if !vm.write_bytes_force(seg_va, bytes) {
             return Err(format!("cannot populate Mach-O segment '{}'", seg.name));
         }
     }
 
-    Ok((mh_addr, slide))
+    // Preserve the two's-complement slide returned by the original public API.
+    Ok((mh_addr, slide as u64))
 }
 
 /// Map the macOS ARM64 Commpage v3 RO (`0xFFFF_F4000`) and RW (`0xFFFF_FC000`) pages.
@@ -423,6 +209,9 @@ fn map_cache_with_metadata(
     // Resolve and validate all declared files before installing the first guest page.
     let mut files = vec![(main_name.to_owned(), main_file, main_mappings)];
     for sc in &subcaches {
+        if !wsapple_abi::valid_suffix(&sc.file_suffix) {
+            return Err(format!("invalid DSC subcache suffix {:?}", sc.file_suffix));
+        }
         let sub_path = main_dir.join(format!("{main_name}{}", sc.file_suffix));
         let sub_file = MappedFile::open_readonly(&sub_path)
             .map_err(|e| format!("cannot open DSC subcache '{}': {e}", sc.file_suffix))?;
@@ -439,18 +228,65 @@ fn map_cache_with_metadata(
         }
         let sub_mappings = parse_mappings_with_slide(&sub_file.as_slice()[..sub_hdr_len], &sub_hdr)
             .map_err(|e| format!("parse subcache '{}' mappings: {e}", sc.file_suffix))?;
+        if sub_mappings
+            .first()
+            .and_then(|m| m.address.checked_sub(cache_base))
+            != Some(sc.cache_vm_offset)
+        {
+            return Err(format!(
+                "DSC subcache '{}' address mismatch",
+                sc.file_suffix
+            ));
+        }
         files.push((sc.file_suffix.clone(), sub_file, sub_mappings));
     }
+    // Legacy headers can omit the shared region size. Never extend past the
+    // platform's VA limit, even if a modern header declares a larger region.
+    let limit = if main_hdr.shared_region_size == 0 {
+        crate::vm::GUEST_VA_MAX
+    } else {
+        cache_base
+            .checked_add(main_hdr.shared_region_size)
+            .filter(|&end| end <= crate::vm::GUEST_VA_MAX)
+            .ok_or("invalid DSC shared region")?
+    };
+    let mut ranges = Vec::new();
     for (name, file, mappings) in &files {
         for m in mappings {
-            if m.size == 0
-                || m.file_offset
-                    .checked_add(m.size)
-                    .is_none_or(|end| end > file.len() as u64)
-            {
+            if !wsapple_abi::valid_cache_mapping(
+                m.address,
+                m.size,
+                m.file_offset,
+                file.len() as u64,
+                cache_base..limit,
+                m.init_prot,
+                m.max_prot,
+            ) {
                 return Err(format!("invalid or truncated DSC mapping in '{name}'"));
             }
+            ranges.push((m.address, m.address + m.size));
         }
+    }
+    let dynamic = if main_hdr.dynamic_data_offset != 0 {
+        let start = cache_base
+            .checked_add(main_hdr.dynamic_data_offset)
+            .ok_or("DSC dynamic region overflow")?;
+        let len = main_hdr.dynamic_data_max_size.max(GUEST_PAGE_SIZE);
+        if start % GUEST_PAGE_SIZE != 0 || start >= limit || len > limit - start {
+            return Err("invalid DSC dynamic region".into());
+        }
+        ranges.push((start, start + len));
+        Some(start)
+    } else {
+        None
+    };
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0)
+        || ranges
+            .iter()
+            .any(|&(start, end)| !vm.is_range_free(start, end - start))
+    {
+        return Err("overlapping DSC mappings".into());
     }
     let mut max_end = cache_base;
     for (_, file, mappings) in files {
@@ -478,8 +314,7 @@ fn map_cache_with_metadata(
         .map(|st| (st.dev, st.ino))
         .unwrap_or_else(|_| vfs.intern_ino(GUEST_DEV_ROOTFS, guest_cache_path));
 
-    if main_hdr.dynamic_data_offset != 0 {
-        let dyn_va = cache_base.wrapping_add(main_hdr.dynamic_data_offset);
+    if let Some(dyn_va) = dynamic {
         let mut dyn_page = [0u8; GUEST_PAGE_SIZE as usize];
         dyn_page[0..16].copy_from_slice(b"dyld_data    v4\0");
         dyn_page[16..24].copy_from_slice(&(cache_dev as u64).to_le_bytes());
@@ -569,6 +404,9 @@ pub fn load_guest_process(
     let exe_bytes =
         fs::read(exe_host).map_err(|e| format!("read '{}': {e}", exe_host.display()))?;
     let exe_parsed = parse_macho64(&exe_bytes)?;
+    if exe_parsed.filetype != 2 {
+        return Err("expected ARM64 MH_EXECUTE".into());
+    }
     let (exe_mh_addr, exe_slide) =
         map_macho_into_vm(vm, &exe_bytes, &exe_parsed, Some(DEFAULT_EXE_BASE))?;
 
@@ -588,21 +426,26 @@ pub fn load_guest_process(
         let dyld_bytes =
             fs::read(dyld_host).map_err(|e| format!("read '{}': {e}", dyld_host.display()))?;
         let dyld_parsed = parse_macho64(&dyld_bytes)?;
+        if dyld_parsed.filetype != 7 || dyld_parsed.dylinker.is_some() {
+            return Err("expected ARM64 MH_DYLINKER without another interpreter".into());
+        }
         let (dmh, dslide) =
             map_macho_into_vm(vm, &dyld_bytes, &dyld_parsed, Some(DEFAULT_DYLD_BASE))?;
         dyld_mh_addr = Some(dmh);
         if let Some(aii) = dyld_parsed.all_image_infos_vmaddr {
-            dyld_all_image_infos = aii.wrapping_add(dslide);
+            dyld_all_image_infos = aii
+                .checked_add_signed(dslide as i64)
+                .ok_or("dyld image info slide overflow")?;
         }
         // dyld MUST enter via LC_UNIXTHREAD (not LC_MAIN)
         let pc = dyld_parsed
             .unixthread_pc
             .ok_or("dyld missing LC_UNIXTHREAD entry point")?;
-        pc.wrapping_add(dslide)
-    } else if let Some(pc) = exe_parsed.unixthread_pc {
-        pc.wrapping_add(exe_slide)
-    } else if let Some(entryoff) = exe_parsed.main_entryoff {
-        exe_mh_addr.wrapping_add(entryoff)
+        pc.checked_add_signed(dslide as i64)
+            .ok_or("dyld entry slide overflow")?
+    } else if let Some(pc) = exe_parsed.entry_vmaddr {
+        pc.checked_add_signed(exe_slide as i64)
+            .ok_or("executable entry slide overflow")?
     } else {
         return Err("executable has neither LC_LOAD_DYLINKER, LC_UNIXTHREAD, nor LC_MAIN".into());
     };
@@ -736,9 +579,4 @@ fn write_initial_stack(
     write_u64(0)?;
 
     Ok(sp)
-}
-
-fn read_fixed_cstr(buf: &[u8]) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
 }

@@ -1094,6 +1094,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "wsapple-abi"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "wsapple-macho"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "wsm"
 version = "0.1.0"
 dependencies = [
@@ -1105,6 +1119,8 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys",
+ "wsapple-abi",
+ "wsapple-macho",
  "wsm-display",
  "wsm-dynarmic-sys",
  "wsm-fwprep",

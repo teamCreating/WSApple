@@ -1,6 +1,6 @@
-#include "../runtime/backend.hpp"
-#include "../darwin/process.hpp"
-#include "unicorn_auth.hpp"
+#include "runtime/backend.hpp"
+#include "darwin/process.hpp"
+#include "execution/unicorn_auth.hpp"
 #include <exception>
 #include <chrono>
 #include <cstdlib>
@@ -372,7 +372,7 @@ class Engine final : public Memory {
         }
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
-        if (instruction != 0xd4001001) throw std::runtime_error("expected Darwin svc #0x80");
+        if (instruction != wsapple::abi::svc_instruction) throw std::runtime_error("expected Darwin svc #0x80");
         Args args;
         for (int i = 0; i < int(args.size()); ++i) args[i] = reg(UC_ARM64_REG_X0 + i);
         auto number = int32_t(reg(UC_ARM64_REG_X16));
@@ -466,6 +466,9 @@ public:
     void threadPointer(uint64_t value) override { set(UC_ARM64_REG_TPIDRRO_EL0, value); }
 
     void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
+        if (!wsapple::abi::valid_pages(base, length, idroid::vm::guest_hi(), prot, wsapple::abi::PROT_ALL)
+            || data.size() > length)
+            throw std::runtime_error("invalid guest page mapping");
         if (cache && cache->overlaps(base, length)) return mapCache(base, length, data);
         check(uc_mem_map(uc, base, length, prot));
         if (!data.empty()) write(base, data.data(), data.size());

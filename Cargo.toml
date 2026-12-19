@@ -1,0 +1,13 @@
+[workspace]
+resolver = "3"
+members = [
+    "core/abi",
+    "core/macho",
+    "wsm",
+    "wsm/crates/wsm-fwprep",
+    "wsm/crates/wsm-dynarmic-sys",
+    "wsm/crates/wsm-vgpu",
+    "wsm/crates/wsm-display",
+]
+default-members = ["wsm"]
+exclude = ["iNT", ".cache", "wsm/target", "wsm/crates/wsm-vgpu/bridge"]

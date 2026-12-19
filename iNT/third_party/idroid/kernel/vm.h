@@ -3,13 +3,15 @@
 // The guest's address space: the iOS user range, reserved in the host process at start,
 // at the addresses the guest knows. Guest pages are 16 KiB (iOS); the host may use 4 KiB.
 #pragma once
+#include "../../../../core/abi/darwin.hpp"
 #include <cstddef>
 #include <cstdint>
 
 namespace idroid::vm {
 
-inline constexpr uint64_t kPage = 0x4000;
-inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
+namespace abi = wsapple::abi;
+inline constexpr uint64_t kPage = abi::GUEST_PAGE_SIZE;
+inline constexpr uint64_t kGuestLo = abi::GUEST_VA_MIN;    // 4 GiB: end of __PAGEZERO
 // WebKit needs a contiguous 32 GiB mmap for Gigacage on iOS, and a 128 GiB mmap
 // (trimmed to a 64 GiB-aligned 64 GiB region) on macOS. The fixed 34–50 GiB
 // reservation splits the address space below the commpages.
@@ -18,11 +20,11 @@ inline constexpr uint64_t kGuestHiMac = 0x3000000000ull;      // 192 GiB (macOS:
 inline constexpr uint64_t kGuestHiMax = kGuestHiMac;
 inline uint64_t g_guest_hi = kGuestHiDefault;
 inline uint64_t guest_hi() { return g_guest_hi; }
-inline constexpr uint64_t kSharedRegionBase = 0x180000000ull;
-inline constexpr uint64_t kCommpage = 0xFFFFFC000ull;
-inline constexpr uint64_t kCommpageRo = 0xFFFFF4000ull;
-inline constexpr uint64_t kNestingStart = 0xFC0000000ull;
-inline constexpr uint64_t kNestingEnd = 0x1000000000ull;
+inline constexpr uint64_t kSharedRegionBase = abi::SHARED_REGION_BASE_ARM64;
+inline constexpr uint64_t kCommpage = abi::COMMPAGE_RW_BASE;
+inline constexpr uint64_t kCommpageRo = abi::COMMPAGE_RO_BASE;
+inline constexpr uint64_t kNestingStart = abi::COMMPAGE_WINDOW_START;
+inline constexpr uint64_t kNestingEnd = abi::COMMPAGE_WINDOW_END;
 // iOS user ranges (CONFIG_MAP_RANGES): allocations tagged with a heap VM tag
 // (malloc's small/large/tiny/..., IOSurface, CoreGraphics, ...) go to the heap range;
 // everything else to the default range. vm.malloc_ranges reports the holes.

@@ -1,6 +1,6 @@
 //! A64 integer subset shared by the decoder, reference interpreter and JIT.
 
-use crate::{Cpu, Memory};
+use super::{Cpu, Memory};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {

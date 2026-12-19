@@ -51,6 +51,9 @@ enum Commands {
         /// Reuse existing extracted System OS rootfs/ and fsmeta.bin, refreshing Cryptex + cache + manifest
         #[arg(long, default_value_t = false)]
         skip_system_os: bool,
+        /// Prepare a CLI-only subset in an empty directory for the Phase 2 firmware tests
+        #[arg(long, conflicts_with = "skip_system_os")]
+        phase2_cli: bool,
     },
 
     /// Extract APFS rootfs/ and fsmeta.bin from an IPSW or standalone DMG files
@@ -152,6 +155,7 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
             cryptex_dmg,
             rewrite_code,
             skip_system_os,
+            phase2_cli,
         } => {
             let parsed_key = match aea_key {
                 Some(s) => Some(parse_aea_key_str(&s)?),
@@ -166,7 +170,11 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
                 cryptex_dmg_override: cryptex_dmg,
                 rewrite_code,
                 skip_system_os,
+                phase2_cli,
             })?;
+            if manifest.phase2_cli {
+                println!("Phase 2 CLI subset only. System boot requires a full installation.");
+            }
             println!(
                 "Prepared macOS {} ({}) for {} -> {}",
                 manifest.product_version,
@@ -292,6 +300,9 @@ fn run(cli: Cli) -> wsm_fwprep::error::Result<()> {
         }
         Commands::Verify { dir } => {
             let rep = verify_prepared_dir(&dir)?;
+            if rep.phase2_cli {
+                println!("Verification scope is the Phase 2 CLI subset only.");
+            }
             println!(
                 "Verified {}: {} subcaches, {} fsmeta entries, {} registry nodes, {} instruction patches, {} trust cache entries OK",
                 dir.display(),

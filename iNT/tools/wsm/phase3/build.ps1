@@ -92,6 +92,6 @@ $common = @('c++','-std=c++20','-municode','-target','x86_64-windows-gnu','-O2',
     "-I$root/src", "-I$root/build/x64/include", "$root/src/main.cpp", "$root/src/windows/desktop.cpp",
     "$root/build/x64/unicorn.a", '-luser32','-lgdi32','-lole32','-luuid','-lwinmm',
     '-lbcrypt','-lntdll','-lws2_32','-liphlpapi','-lcrypt32','-limm32')
-& $zig @common "$root/src/execution/unicorn.cpp" -o uc.exe
+& $zig @common "$root/../engines/ios/unicorn.cpp" -o uc.exe
 & $zig @common "$source/../probe.cpp" "$probe/target/release/iuwp_wsm.dll.lib" -o probe.exe
 & ./verify.exe

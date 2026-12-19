@@ -85,7 +85,7 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
     let ipsw_path = tmp.path().join("SyntheticMac.ipsw");
     let out_dir = tmp.path().join("runtime-out");
 
-    // 1. Minimal raw APFS System DMG with /bin/echo
+    // 1. Minimal raw APFS System DMG with a top-level /bin_echo file
     let sys_apfs = make_single_file_apfs("bin_echo", b"\xCF\xFA\xED\xFEhello-wsm");
     let sys_dmg = build_synthetic_dmg(&sys_apfs).unwrap();
 
@@ -140,7 +140,7 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
     }
 
     // 6. Run full install pipeline
-    let manifest = run_install(&InstallOptions {
+    let mut options = InstallOptions {
         ipsw_path,
         out_dir: out_dir.clone(),
         board: "j313ap".to_string(),
@@ -149,8 +149,9 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
         cryptex_dmg_override: None,
         rewrite_code: false,
         skip_system_os: false,
-    })
-    .expect("run_install on synthetic IPSW");
+        phase2_cli: false,
+    };
+    let manifest = run_install(&options).expect("run_install on synthetic IPSW");
 
     assert_eq!(manifest.product_version, "15.3");
     assert_eq!(manifest.product_build_version, "24D60");
@@ -163,12 +164,47 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
 
     // 7. Run offline verify
     let vrep = verify_prepared_dir(&out_dir).expect("verify_prepared_dir");
+    assert!(!vrep.phase2_cli);
+    assert!(
+        serde_json::to_value(&manifest)
+            .unwrap()
+            .get("phase2_cli")
+            .is_none()
+    );
     assert!(vrep.verified_fsmeta_entries >= 3);
+    assert!(out_dir.join("rootfs/bin_echo").is_file());
+    assert!(
+        out_dir
+            .join("rootfs/System/Cryptexes/OS/cryptex_marker")
+            .is_file()
+    );
     assert!(vrep.verified_registry_nodes >= 4);
     assert_eq!(vrep.verified_trust_cache_entries, 1);
     payload[24] ^= 1;
     fs::write(trust_path, payload).unwrap();
     assert!(verify_prepared_dir(&out_dir).is_err());
+
+    // The fixture has two unrelated top-level files. The similar prefix
+    // /bin_echo must not pass the /bin subtree check. Neither is a CLI.
+    options.phase2_cli = true;
+    assert!(run_install(&options).is_err(), "refuse a nonempty output");
+    options.out_dir = tmp.path().join("runtime-cli");
+    let subset = run_install(&options).unwrap();
+    assert!(subset.phase2_cli);
+    assert!(verify_prepared_dir(&options.out_dir).unwrap().phase2_cli);
+    assert!(!options.out_dir.join("rootfs/bin_echo").exists());
+    assert!(
+        !options
+            .out_dir
+            .join("rootfs/System/Cryptexes/OS/cryptex_marker")
+            .exists()
+    );
+    options.phase2_cli = false;
+    options.skip_system_os = true;
+    assert!(
+        run_install(&options).is_err(),
+        "cannot promote a CLI subset"
+    );
 }
 
 fn build_synthetic_manifest_plist(cache: &[u8]) -> Vec<u8> {

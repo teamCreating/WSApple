@@ -26,7 +26,7 @@
 
 | 阶段 | 名称 | 核心目标 | 关键验收产物 |
 |---|---|---|---|
-| **Phase 0** | 执行器原型（已完成） | 验证 A64 解码、解释器与基础 x86-64 JIT 块缓存一致性 | `src/arm.rs`、`src/jit.rs`、`tests/execution.rs` 双执行器差分通过 |
+| **Phase 0** | 执行器原型（已完成） | 验证 A64 解码、解释器与基础 x86-64 JIT 块缓存一致性 | `../engines/reference/arm.rs`、`../engines/reference/jit.rs`、`tests/execution.rs` 双执行器差分通过 |
 | **Phase 1** | 固件准备工具链（`wsm-fwprep`） | 解析官方 macOS IPSW，提取并预处理只读系统根与共享缓存 | 可独立运行的 `wsm-fwprep` CLI，输出 slide-0 共享缓存、`registry.bin` 与 `Data` 目录 |
 | **Phase 2** | 统一虚拟内存与真实 Mach-O / `dyld` 装载 | 合并取指/数据空间，实现 16 KiB 页与 `commpage`，运行真实 `/usr/lib/dyld` | 静态及动态链接的官方 macOS CLI 工具（如 `/bin/echo`、`/bin/ls`）在 Windows 上退出码为 0 |
 | **Phase 3** | 多进程架构与跨任务 Mach IPC | 拆分 WSM 会话服务与任务工作进程，实现完整 Mach 端口权与跨进程消息 | 双进程 Mach 客户端/服务端通过端口传递消息与共享内存，通过 iDroid 端口集 ABI 测试集 |
@@ -40,8 +40,8 @@
 
 ### Phase 0：执行器原型（当前状态：已完成）
 - **已完成工作**：
-  - 实现基础 A64 指令解码器与单步解释器（`src/arm.rs`）。
-  - 实现基于 `iced-x86` 的基本块 JIT 编译器与 Win64 ABI 边界切换（`src/jit.rs`）。
+  - 实现基础 A64 指令解码器与单步解释器（`../engines/reference/arm.rs`）。
+  - 实现基于 `iced-x86` 的基本块 JIT 编译器与 Win64 ABI 边界切换（`../engines/reference/jit.rs`）。
   - 实现单任务 `svc #0x80` 分派器，覆盖基础 `write`/`exit`/`getpid` 与同任务内联 `mach_msg`（`src/darwin.rs`）。
 - **遗留局限**：代码区与数据区分离、不支持真实 Mach-O 格式、仅单任务单线程。
 

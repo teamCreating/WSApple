@@ -3,8 +3,8 @@
 
 use std::{fs, path::PathBuf};
 use wsm::loader::{
-    CPU_TYPE_ARM64, DEFAULT_EXE_BASE, LC_SEGMENT_64, LC_UNIXTHREAD, MH_MAGIC_64, map_shared_cache,
-    parse_macho64,
+    CPU_TYPE_ARM64, DEFAULT_EXE_BASE, LC_SEGMENT_64, LC_UNIXTHREAD, MH_MAGIC_64, map_macho_into_vm,
+    map_shared_cache, parse_macho64,
 };
 use wsm::runtime::DarwinProcess;
 use wsm::vfs::GuestVfs;
@@ -148,6 +148,51 @@ fn truncated_commands_and_segments_are_rejected() {
 }
 
 #[test]
+fn invalid_layout_cannot_replace_or_partially_install_pages() {
+    let mut image = static_image();
+    put32(&mut image, 16, 3);
+    put32(&mut image, 20, 72 + 288 + 72);
+    let data = &mut image[392..464];
+    put32(data, 0, LC_SEGMENT_64);
+    put32(data, 4, 72);
+    data[8..14].copy_from_slice(b"__DATA");
+    put64(data, 24, DEFAULT_EXE_BASE + GUEST_PAGE_SIZE);
+    put64(data, 32, GUEST_PAGE_SIZE);
+    put32(data, 56, PROT_READ);
+    put32(data, 60, PROT_READ);
+
+    let mut vm = VmSpace::new();
+    let occupied = DEFAULT_EXE_BASE + GUEST_PAGE_SIZE;
+    vm.map_bytes_fixed(
+        occupied,
+        GUEST_PAGE_SIZE,
+        &[17],
+        PROT_READ,
+        PROT_READ,
+        false,
+    )
+    .unwrap();
+    let parsed = parse_macho64(&image).unwrap();
+    assert!(map_macho_into_vm(&mut vm, &image, &parsed, None).is_err());
+    assert_eq!(vm.read_u32(occupied), Some(17));
+    assert_eq!(vm.read_u32(DEFAULT_EXE_BASE), None);
+
+    put64(&mut image, 392 + 24, DEFAULT_EXE_BASE);
+    let parsed = parse_macho64(&image).unwrap();
+    assert!(map_macho_into_vm(&mut vm, &image, &parsed, None).is_err());
+    assert_eq!(vm.read_u32(DEFAULT_EXE_BASE), None);
+}
+
+#[test]
+fn unixthread_pc_must_be_in_the_executable_file_payload() {
+    for offset in [32, 0x1001, 0x1010, GUEST_PAGE_SIZE] {
+        let mut image = static_image();
+        put64(&mut image, 104 + 16 + 256, DEFAULT_EXE_BASE + offset);
+        assert!(parse_macho64(&image).is_err(), "accepted PC at {offset:#x}");
+    }
+}
+
+#[test]
 fn missing_or_mismatched_subcache_is_rejected_before_mapping() {
     let fixture = Fixture::new("subcache");
     fs::write(fixture.cache_path(""), cache_image(true, 0xaa)).unwrap();
@@ -163,4 +208,36 @@ fn missing_or_mismatched_subcache_is_rejected_before_mapping() {
         "{err}"
     );
     assert!(vm.read_u64(SHARED_REGION_BASE_ARM64).is_none());
+}
+
+#[test]
+fn invalid_cache_ranges_never_install_a_partial_image() {
+    let fixture = Fixture::new("cache-ranges");
+    let mut vm = VmSpace::new();
+    let mut vfs = GuestVfs::open(&fixture.0).unwrap();
+    let mut main = cache_image(true, 0xaa);
+    let mut sub = cache_image(false, 0xbb);
+    fs::write(fixture.cache_path(""), &main).unwrap();
+    let mut reject = |reason: &str| {
+        let err = map_shared_cache(&mut vm, &mut vfs).unwrap_err();
+        assert!(err.contains(reason), "{err}");
+        assert!(vm.is_range_free(SHARED_REGION_BASE_ARM64, 2 * GUEST_PAGE_SIZE));
+    };
+    put64(&mut sub, 0x210, u64::MAX - GUEST_PAGE_SIZE + 1);
+    fs::write(fixture.cache_path(".01"), &sub).unwrap();
+    reject("truncated DSC mapping");
+    put64(&mut sub, 0x210, 0);
+    put32(&mut sub, 0x21c, PROT_EXEC);
+    fs::write(fixture.cache_path(".01"), &sub).unwrap();
+    reject("invalid or truncated DSC mapping");
+    put32(&mut sub, 0x21c, PROT_READ);
+    put64(&mut sub, 0x200, SHARED_REGION_BASE_ARM64);
+    fs::write(fixture.cache_path(".01"), &sub).unwrap();
+    reject("address mismatch");
+    put64(&mut main, 0x230, 0);
+    fs::write(fixture.cache_path(""), &main).unwrap();
+    reject("overlapping DSC");
+    main[0x238..0x23b].copy_from_slice(b"../");
+    fs::write(fixture.cache_path(""), &main).unwrap();
+    reject("subcache suffix");
 }

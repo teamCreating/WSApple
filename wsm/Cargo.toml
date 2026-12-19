@@ -1,7 +1,3 @@
-[workspace]
-members = [".", "crates/wsm-fwprep", "crates/wsm-dynarmic-sys", "crates/wsm-vgpu", "crates/wsm-display"]
-resolver = "3"
-
 [package]
 name = "wsm"
 default-run = "wsm"
@@ -11,6 +7,8 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+wsapple-abi = { path = "../core/abi" }
+wsapple-macho = { path = "../core/macho" }
 wsm-fwprep = { path = "crates/wsm-fwprep" }
 sha2 = "0.10"
 

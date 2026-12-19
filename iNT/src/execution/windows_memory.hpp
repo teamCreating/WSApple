@@ -52,7 +52,7 @@ class WindowsMemory : public Memory {
             uint32_t inst;
             read(pc, &inst, sizeof inst);
             if ((inst & 0xffe0001fu) != 0xd4000001u) continue;
-            if (inst != 0xd4001001 || !codeAt(pc))
+            if (inst != wsapple::abi::svc_instruction || !codeAt(pc))
                 throw std::runtime_error("unsupported native SVC or ambiguous instruction data");
             traps.insert(pc);
             constexpr uint32_t udf = 0x80; // UDF #0x80
@@ -82,6 +82,9 @@ public:
     }
 
     void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
+        if (!wsapple::abi::valid_pages(base, length, idroid::vm::guest_hi(), prot, wsapple::abi::PROT_ALL)
+            || data.size() > length)
+            throw std::runtime_error("invalid guest page mapping");
         // NT reserves address space in larger units than it commits. Multiple
         // adjacent Mach-O segments can occupy one reservation.
         for (auto block = base - base % granularity; block < base + length; block += granularity) {

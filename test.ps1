@@ -1,10 +1,11 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0')]
+    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase2Offline', 'Phase2')]
     [string]$Suite = 'Quick',
     [string[]]$Case,
     [string]$Sysroot,
+    [string]$MacRuntime,
     [string]$NotifyProbe = "$PSScriptRoot/iNT/build/notify/Bundle/notify",
     [string]$AidokuIpa,
     [string]$UtmIpa,
@@ -18,6 +19,29 @@ param(
     [string]$RuntimeRoot
 )
 $ErrorActionPreference = 'Stop'
+if ($Suite -in 'Phase2Offline','Phase2') {
+    $allowed = if ($Suite -eq 'Phase2') { 'Suite','Sysroot','MacRuntime' } else { 'Suite' }
+    if ($PSBoundParameters.Keys | Where-Object { $_ -notin $allowed }) {
+        throw "Unexpected options for $Suite. The firmware paths apply only to Phase2."
+    }
+    $PSNativeCommandUseErrorActionPreference = $true
+    $options = @('-Phase2')
+    if ($Suite -eq 'Phase2') {
+        if (!$MacRuntime) { $MacRuntime = $env:WSM_RUNTIME_DIR }
+        if (!$Sysroot -or !$MacRuntime) { throw 'Phase2 requires -Sysroot and -MacRuntime (or WSM_RUNTIME_DIR).' }
+        $options += @('-MacRuntime', (Resolve-Path -LiteralPath $MacRuntime).Path)
+        $Sysroot = (Resolve-Path -LiteralPath $Sysroot).Path
+    }
+    & pwsh -NoProfile -File "$PSScriptRoot/wsm/scripts/build.ps1" @options
+    $python = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+    & pwsh -NoProfile -File "$PSScriptRoot/test.ps1" -Suite Shared
+    & $python -B "$PSScriptRoot/integration/phase2.py"
+    if ($Suite -eq 'Phase2') {
+        & $python -B "$PSScriptRoot/iNT/tests/firmware.py" $Sysroot Firmware.test_unmodified_taplamp -v
+    }
+    exit 0
+}
+if ($MacRuntime) { throw '-MacRuntime requires -Suite Phase2' }
 if ($Suite -in 'Shared', 'Phase0') {
     if ($PSBoundParameters.Keys | Where-Object { $_ -notin 'Suite', 'RuntimeRoot' }) {
         throw "$Suite only accepts -RuntimeRoot."

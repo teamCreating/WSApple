@@ -1,6 +1,6 @@
 //! A64 -> Windows x64 leaf functions. Arguments stay in RCX (Cpu), RDX
 //! (data), R8 (guest base), R9 (limits). Only RAX/R10/R11 are scratch.
-use crate::{
+use super::{
     Cpu, Memory,
     arm::{self, Op},
 };
@@ -43,7 +43,7 @@ impl Block {
             let Some(op) = arm::decode(word) else {
                 // Retire earlier instructions before reporting a decode fault.
                 if ops.is_empty() {
-                    return Err(crate::unsupported(entry, word));
+                    return Err(super::unsupported(entry, word));
                 }
                 break;
             };

@@ -16,9 +16,9 @@
 
 | 模块 | 当前职责 |
 |---|---|
-| [arm.rs](../src/arm.rs) | 解码已支持的指令，提供逐条解释执行的参考结果 |
-| [jit.rs](../src/jit.rs) | 用 iced-x86 生成遵循 Win64 调用约定的 x86-64 机器码，按基本块缓存 |
-| [lib.rs](../src/lib.rs) | 管理 CPU 状态、受检数据访问和执行循环 |
+| [arm.rs](../../engines/reference/arm.rs) | 解码已支持的指令，提供逐条解释执行的参考结果 |
+| [jit.rs](../../engines/reference/jit.rs) | 用 iced-x86 生成遵循 Win64 调用约定的 x86-64 机器码，按基本块缓存 |
+| [参考执行器](../../engines/reference/mod.rs) | 管理 CPU 状态、受检数据访问和执行循环 |
 | [darwin.rs](../src/darwin.rs) | 处理单任务的 `svc #0x80`，支持有限的 Mach 端口操作、同任务内联消息、标准流写入、模拟 PID 与退出 |
 
 iDroid 可以在 ARM64 宿主上直接执行多数用户指令，借助 Linux 的系统调用拦截机制进入兼容层。Windows x64 无法直接执行 A64。WSM 的转译器在生成代码时就能识别 `svc`，把控制权交给 Darwin 分派器。这样既能保留调用点和寄存器，也无需移植 Linux 的信号处理路径。

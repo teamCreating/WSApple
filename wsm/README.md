@@ -16,7 +16,7 @@ pwsh -NoProfile -File ./wsm/scripts/build.ps1 -Test
 
 产物 `wsm.exe`、`wsm-sessiond.exe` 和 `wsm-fwprep.exe` 位于 `wsm/target/release`。省略 `-Test` 只构建，传入 `-Test` 会运行三后端对照及无需固件的工作区测试。可以用 `-Jobs` 控制编译并行度，用 `-RustBin` 和 `-CargoHome` 指定工具链目录与 Cargo 缓存。
 
-**当前工作区的验证边界。** WSApple 导入的 WSM 没有随附 `vendor/dynarmic`。共用版本 `fa4b9619` 通过三后端对照，仍缺少部分 arm64e 指令。原始 [vm_and_dynarmic 测试](tests/vm_and_dynarmic.rs)中的 `dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct` 在执行 `XPACI` 时报告 `UndefinedInsn`。因此 `-Test` 会运行其余测试并返回失败。下文的 macOS 固件和图形验收记录来自上游，本工作区尚未复现。
+**当前工作区的验证边界。** WSApple 使用固定的 Dynarmic `fa4b9619` 和[取指适配器](../engines/dynarmic/arm64e.rs)。[指令回归](tests/vm_and_dynarmic.rs)保留 Phase 0 的 `XPACI` 断言。Rust 工作区和 Cargo.lock 位于仓库根目录。融合后的两端验收见 [Phase 2](../docs/phase2.md)，下文的系统会话与图形记录来自上游。
 
 以下命令均以 `wsm/` 为工作目录。完成首次准备后，也可以在 Visual Studio x64 开发者 PowerShell 直接使用 Cargo。
 

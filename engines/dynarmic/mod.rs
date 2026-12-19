@@ -7,6 +7,8 @@ use wsm_dynarmic_sys as ffi;
 use crate::commpage::{APPLE_TIMEBASE_HZ, COMM_PAGE_APPROX_TIME_OFF, COMMPAGE_RW_BASE, HostClock};
 use crate::vm::{PAGE_TABLE_ADDR_BITS, VmFault, VmSpace};
 
+mod arm64e;
+
 /// Complete EL0 AArch64/arm64e thread register state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadContext {
@@ -253,15 +255,7 @@ impl DynarmicCpu {
                 }
             }
         };
-        self.store_context(ctx);
-
-        if let Some(exit) = self.bridge.pending_exit.take() {
-            return exit;
-        }
-        if let Some(fault) = vm.last_fault.take() {
-            return StepExit::MemFault { pc: ctx.pc, fault };
-        }
-        StepExit::Halted { reason }
+        self.finish(vm, ctx, reason, false)
     }
 
     /// Execute a single guest instruction via Dynarmic's Step() API.
@@ -291,9 +285,34 @@ impl DynarmicCpu {
             );
             ffi::wsm_dynarmic_step(self.jit)
         };
+        self.finish(vm, ctx, reason, true)
+    }
+
+    fn finish(
+        &mut self,
+        vm: &mut VmSpace,
+        ctx: &mut ThreadContext,
+        reason: u32,
+        single_step: bool,
+    ) -> StepExit {
         self.store_context(ctx);
 
         if let Some(exit) = self.bridge.pending_exit.take() {
+            // The pinned frontend requests interpretation for unsupported instructions.
+            // Execute only recognized encodings, after Dynarmic has saved all registers.
+            if let StepExit::UndefinedInsn {
+                pc,
+                code: ffi::EXC_UNALLOCATED_ENCODING,
+            } = exit
+                && arm64e::emulate(vm, ctx, pc)
+            {
+                if let Some(fault) = vm.last_fault.take() {
+                    return StepExit::MemFault { pc, fault };
+                }
+                return StepExit::Halted {
+                    reason: if single_step { ffi::HALT_STEP } else { 0 },
+                };
+            }
             return exit;
         }
         if let Some(fault) = vm.last_fault.take() {
@@ -336,7 +355,7 @@ unsafe extern "C" fn cb_memory_read_code(
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &*b.vm };
     if let Some(word) = vm.fetch_code_u32(vaddr) {
-        unsafe { *out_insn = word };
+        unsafe { *out_insn = arm64e::translate(word) };
         1
     } else {
         0
