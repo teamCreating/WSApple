@@ -1,7 +1,8 @@
 #define WINVER 0x0a00
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#include "../src/window_pointer.hpp"
+#include "../src/windows/window_pointer.hpp"
+#include "../src/windows/list_texture.hpp"
 #include <limits>
 #include <string>
 
@@ -17,6 +18,73 @@ static bool matches(const std::optional<IuwpInput>& event, uint32_t key, std::u1
 
 int main() {
     using namespace iuwp;
+    {
+        // Four rows above the list, eight below. Composite the translucent
+        // subtree over the gutter before accepting the independent visual.
+        Frame frame{1, 120, std::vector<uint8_t>(480, 255), 1, {12, 108, 10, 4}};
+        frame.listTexture.resize(108 * 4);
+        frame.listTexture[3] = 255;
+        frame.listTexture[100 * 4 + 3] = 128;
+        auto good = frame;
+        prepareListTexture(good, true, false);
+        CHECK(good.listTexture.size() == 432 && good.listTexture[16] == 255);
+        CHECK(good.edges.size() == 48 && !good.edges[0] && good.edges[16] == 127);
+        CHECK(good.edgeBand(4).rows == 4 && good.edgeBand(-8).rows == 8);
+        auto legacy = frame;
+        prepareListTexture(legacy, false, false);
+        CHECK(legacy.listTexture.empty() && legacy.edges == good.edges);
+        auto sibling = frame;
+        sibling.bgra[107 * 4] = 253;
+        prepareListTexture(sibling, true, false);
+        CHECK(sibling.listTexture.empty() && sibling.edges == good.edges);
+        auto panel = frame;
+        panel.layers = 2;
+        panel.bgra.resize(960);
+        panel.bgra[480 + 12 * 4 + 3] = 1;
+        prepareListTexture(panel, true, false);
+        CHECK(!panel.list.bottom && panel.listTexture.empty() && panel.edges.empty());
+        frame.listTexture.pop_back();
+        try {
+            prepareListTexture(frame, true, false);
+            CHECK(false);
+        } catch (const std::runtime_error&) {}
+    }
+    {
+        // A separator is fixed at y=107. The unoccluded subtree beneath
+        // it must become the first offscreen row, not get discarded.
+        Frame list{2, 120, std::vector<uint8_t>(960, 255), 1, {12, 108, 10, 10}};
+        list.listTexture.resize(112 * 8, 255);
+        list.bgra[12 * 8] = 254;
+        list.bgra[107 * 8] = list.bgra[107 * 8 + 4] = 100;
+        list.listTexture[103 * 8] = 73;
+        list.listTexture[8] = 11;
+        prepareListTexture(list, true, false);
+        CHECK(list.list.bottom == 107 && list.listTexture.size() == 109 * 8);
+        CHECK(list.edges.size() == 14 * 8 && list.edges.front() == 11 && list.edges[7 * 8] == 73);
+        CHECK(!std::memcmp(list.listTexture.data() + 7 * 8, list.bgra.data() + 12 * 8, 95 * 8));
+    }
+    {
+        ComposedPan pan;
+        Frame list{1, 120, std::vector<uint8_t>(480), 1, {12, 108, 20, 16}};
+        list.retainedFrame = 7;
+        pan.painted(1, list, -5, true);
+        CHECK(!pan.frameFor(1)); // no edge texture
+        list.edges.resize(16 * 4);
+        pan.painted(1, list, -5, true);
+        CHECK(pan.frameFor(1) == 7 && !pan.frameFor(2));
+        pan.painted(1, list, 9, true);
+        CHECK(!pan.frameFor(1)); // outside the eight cached rows
+        pan.painted(1, list, 5, false);
+        CHECK(!pan.frameFor(1)); // bitmap fallback
+        list.recoveredRows = 8;
+        pan.painted(1, list, 5, true);
+        CHECK(!pan.frameFor(1)); // borrowed from a different generation
+        list.recoveredRows = 0;
+        pan.painted(2, list, 5, true);
+        CHECK(pan.frameFor(2) == 7);
+        pan.reset();
+        CHECK(!pan.frameFor(2));
+    }
     // Reversing a downward translation uncovers rows below the list.
     // Only four of the eight possible rows were visible in the old frame.
     {

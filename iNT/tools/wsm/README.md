@@ -11,7 +11,7 @@
 pwsh -NoProfile -File ./tools/wsm/build.ps1
 ```
 
-首次运行下载 [sources.lock](sources.lock) 指定的源码归档，按 SHA-256 校验。Rust 依赖由 Cargo.lock 固定。保留同目录下的 `probe.exe` 和 `iuwp_wsm.dll`。只运行可信程序，实验宿主不提供用于隔离不可信代码的安全边界。
+首次运行下载 [sources.lock](../../../tools/wsm/sources.lock) 指定的源码归档，按 SHA-256 校验。Rust 依赖由 Cargo.lock 固定。保留同目录下的 `probe.exe` 和 `iuwp_wsm.dll`。只运行可信程序，实验宿主不提供用于隔离不可信代码的安全边界。
 
 构建脚本会跑 Rust 测试和不需要固件的双后端对照。可按需复测。运行后半组命令前，按[主说明](../../README.md)准备系统目录与 UIKit 资源。
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/files.hpp"
-#include "../src/document.hpp"
+#include "../src/vfs/files.hpp"
+#include "../src/windows/document.hpp"
 #include <winioctl.h>
 #include <cstdio>
 #include <fstream>

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/volume.hpp"
+#include "../src/vfs/volume.hpp"
 #include <cstdio>
 #include <filesystem>
 #include <string>

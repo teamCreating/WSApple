@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/mutations.hpp"
+#include "../src/vfs/mutations.hpp"
 #include <cstdio>
 #include <fstream>
 

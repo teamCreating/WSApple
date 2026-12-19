@@ -2193,11 +2193,6 @@ Fast-forwarded through master 1916850. Validate the signed LWCR self category in
 
 Windows x64 passed 39 runtime, 42 IPA and 48 cache tests plus the expanded port attribute probe. Real iPhone14,7 24C69 now launches signed xpcproxy processes in independent workers and requests a direct SpringBoard spawn. The startup checker observed both. The proxies trap in libxpc with a missing bootstrap port, the direct launch still rejects spawn flags, and the runtime ends with 125. No Home frame yet.
 
-## 2026-12-19 07:30:43 UTC+08:00
-
-Keep the registered bootstrap slot distinct from the task special port. Use WSM to copy only a send right from a guarded receive port and keep its attached task alive across image replacement. Support the Nano allocator apple string. Accept combined process subscriptions and deliver observed exits with the requested status. Standalone fork and exec notifications remain pending.
-
-Windows x64 passed 39 runtime, 42 IPA and 49 cache tests including guarded registered-slot round trips. Original 24C69 mount phase two retains the WSM task across exec. Launchd now reaps terminated proxies and starts more workers. The real startup check passed through the direct SpringBoard request. The guest still reaches its budget with exit 125. The proxy now receives a reply but rejects its WSM task number as the Darwin audit PID. SpringBoard needs its credential and resource attributes.
 ## 2026-12-19 07:16:52 UTC+08:00 · 合入原版服务代理和客体进程身份同步
 
 合入 1d05297 时保留该分支的 system service 自身签名约束、coalition 成员关系、优先级元数据和 Mach 监视端口，也保留 b269546 的每子进程只读身份视图。父进程的 Darwin csops 在成功 exec 时切换到新映像的真实身份，失败时保留原身份。此视图提供查询，宿主启动授权继续核验实际映像。
@@ -2222,102 +2217,831 @@ Windows 10 x64 主线 f4ab28b 宿主、独立空数据卷、客体禁网。原�
 
 原始日志是 build/official-24c69-f4ab28b/startup.stderr.log，SHA-256 为 f42d83d78b723a696cbe063848d417bb4aefbd1cab17205f9caa7aee0a82beb1。此提交仅同步 README 和实施状态的实测范围。
 
-## 2026-12-19T10:41:12+08:00 Audit-token signing queries during startup
+## 2026-12-19 07:31:27 UTC+08:00 记录实际 Mach 特殊端口的选择器
 
-SpringBoard checks platform status through csops_audittoken. Resolve status and identity from the existing signing data after matching the guest PID and generation to the audit token. The suspended-child test passed with valid, unreadable, mismatched and stale tokens. The 24C69 boot still reports SIGTRAP in SpringBoard before a frame. The full boot trace shows a libxpc failure during startup, separate from the standalone platform assertion.
+原先的 MIG 通用日志将复杂消息的端口描述符当作普通参数，也遗漏了 36 字节的 task_get_special_port 请求。跟踪模式现在区分 host/task 特殊端口读取和写入，记录客体 PID、选择器、端口名和返回码。用原有 WSM bootstrap 请求回复及注册内存项测试验证，Windows x64 两项均通过。
 
-## 2026-12-19T10:48:55+08:00 Deliver independent registered and bootstrap rights to system children
+使用同版官方 24C69 固件和新的独立 guest /var 再跑原版启动。PID 1 成功执行 task_set_special_port（3410）选择器 4、name=0，并继续设置宿主特殊端口。该次跟踪未看到 PID 1 为任务 bootstrap 槽设置非零端口，也没有看到 xpcproxy 工作用进程查询该任务槽。原版代理仍在 libxpc.dylib+0x2cf14 中止。启动检查仍通过到直接 SpringBoard 请求，宿主随后返回 125。实际代理会合机制尚待确认。没有变更权利规则或由宿主代授 bootstrap 权。
 
-Keep the registered port and the spawn-selected task bootstrap port distinct. Carry both through WSM along with guest credentials, watch ports and audit identities. Includes the related pending boot work. Both inheritance tests passed. On 24C69 SpringBoard PID 10 exchanged messages with launchd as UID and GID 501 and read its verified status 0x24000003. The next launchd reply failed with MACH_SEND_INVALID_RIGHT before any frame.
+日志是 build/boot-special-trace/startup.stderr.log，SHA-256 为 52e065e5fcd19edb96e04afde2396d66e1b3923b24e263ef8afec9e40e357e6b。
 
-## 2026-12-19T10:51:37+08:00 Release launch watches after successful Mach receive transfers
+## 2026-12-19 07:30:43 UTC+08:00
 
-Permit an otherwise transferable receive right with a single launch watch. Drop the watch only after WSM confirms the move. All 25 SystemRoot tests passed. Original firmware now reaches FrontBoardServices+0x97ac0. The startup trace ends with a launchd exception and no Home frame.
+Keep the registered bootstrap slot distinct from the task special port. Use WSM to copy only a send right from a guarded receive port and keep its attached task alive across image replacement. Support the Nano allocator apple string. Accept combined process subscriptions and deliver observed exits with the requested status. Standalone fork and exec notifications remain pending.
 
-## 2026-12-19T10:56:19+08:00 Propagate boot display geometry and route display service lookups
+Windows x64 passed 39 runtime, 42 IPA and 49 cache tests including guarded registered-slot round trips. Original 24C69 mount phase two retains the WSM task across exec. Launchd now reaps terminated proxies and starts more workers. The real startup check passed through the direct SpringBoard request. The guest still reaches its budget with exit 125. The proxy now receives a reply but rejects its WSM task number as the Darwin audit PID. SpringBoard needs its credential and resource attributes.
 
-Pass --display through the system worker startup record and reuse the existing display and render service endpoints for their own bootstrap queries. The 390x844@2 run reached CARenderServer calls 40232 and 40233 after the prior empty display assertion. The child later faulted during exception handling at 0x2cf404b98. This enables display discovery only. All 25 SystemRoot tests passed.
+## 2026-12-19 07:37:29 UTC+08:00 合入原版 launchd 注册槽与 WSM 跨 exec 会话
 
-## 2026-12-19T11:12:32+08:00 Return scaled pixel dimensions in 24C69 CAS display information
+将完整用户态分支 990b970 合入主线，保留现有签名身份快照和特殊端口跟踪。使用现有私有 WSM 管道在注册槽传递真实发送权。接收权和 guard 保留在父任务，合法 exec 保留已绑定的 WSM 连接。原版 spawn 可通过 applev 启用 Nano 分配器。进程事件仅报告已发生的退出，原版 launchd 能回收代理工作进程。
 
-Implement the six-descriptor reply and inline strings for the main display. The firmware CAS test passed for 393x852 at 3x and 360x780 at 1x. The original Home process now issues one 40233 query but still reports invalid configuration bounds. Current and preferred mode data remain unresolved.
+Windows 10 x64 重建宿主和两个 ARM64 夹具。25 项 SystemRoot 通过，包含 WSM 特殊槽、带 guard 的注册槽、跨 exec、退出监听、签名身份和只读系统根。单独运行的应用助手测试通过。主线合并树使用原版 24C69 固件、独立 guest /var 和客体禁网。第二次挂载用 Windows PID 35224、WSM task 103 跨 exec 执行 apfs_boot_util。原版 xpcproxy（客体 PID 8/9 对应 Windows 12184/34524）继承真实发送权。日志中原版 launchd 收到消息 0x40000388，发送 112 字节的 0x20000000 回复，代理扩大缓冲后成功读取，审计发送者仍为 WSM task 100。代理随后在 libxpc.dylib+0x3c2d0 处中止。直接 SpringBoard 请求已通过 0x460c flags 校验，停在附加凭据和资源属性。当前没有 SpringBoard 进程、可见桌面或原版常驻服务成功登记。
 
-## 2026-12-19T11:22:18+08:00 Populate QuartzCore display bounds from the configured pixel extent
+启动检查逐项通过至直接 SpringBoard 请求，宿主在预算耗尽时返回 125。日志是 build/merged-registered-990b970/startup.stderr.log，SHA-256 为 2ea67d445237971c705e4d5cd3f76cedf379e6043d687375e964660939bfb1fa。ARM64 真机尚待验证。
 
-Set the rectangle extents independently of the leading display parameters. A direct original QuartzCore probe returned CADisplay.bounds of 780 by 1688 for 390x844 at 2x. The CAS test passed. Current and preferred modes remain zero-sized. The original boot progressed past the invalid bounds assertion but stopped on an unmapped read at 0x180608984 before presenting Home.
+## 2026-12-19 07:42:10 UTC+08:00 将 WSM 注册槽回归纳入 SystemBoot
 
-## 2026-12-19T11:47:33+08:00 Recognize adaptive system daemons and list Home firmware resources
+复用现有带 guard 的 Mach 注册端口跨进程用例，在标准 SystemBoot 入口与任务 bootstrap 槽用例一同运行。Windows 10 x64 使用 e8190bc 合并宿主，15 项 boot-abi 和 2 项 boot-bootstrap 均通过。结果位于 build/test-results/a3fd6c25-165a-426a-9d2d-48eb7cf93e69/results.json。
 
-Add the Home resource list for use alongside the existing boot and UIKit inputs. Restoring CoreFoundation and Foundation from 24C69 resolved the localization crash. Verified adaptive service launches retain normal Windows scheduling. Mach importance propagation remains unsupported. The real runningboardd proxy started as guest PID 10, then encountered unsupported setgid. All 25 SystemRoot tests passed.
+## 2026-12-19 07:43:15 UTC+08:00 实际 Windows Shell 快捷方式启动与窗口唤回
 
-## 2026-12-19T12:00:28+08:00 Preserve guest credentials through exec and boot IPC
+用 Windows 10 x64、e8190bc 宿主、24C69 和临时库安装经过摘要核对的原版 Calculator 1.1.1（3）。通过现有脚本生成 Unicode 快捷方式，Shell 读取已安装应用的 AppUserModelID。实际在独立桌面启动，三次 Shell 唤回均恢复同一 HWND、Windows PID 29508 和数字区域。窗口可见中位数 1.933 秒，数字区域读回 2.032 秒。直接调用现有宿主激活入口的对应中位数是 0.107 和 0.213 秒。宿主正常退出。单独尝试在父进程切换工作线程桌面时，Shell 启动落到默认桌面，已按本次临时库和映像路径核对并正常关闭该测试进程。成功对照继续使用显式指定独立桌面的 Windows 子进程。
 
-Implement guest UID, GID and group changes in system mode only. Carry real and effective GIDs across image replacement and snapshot credentials for Mach audit trailers at send time. The private boot transport reserves 20 bytes of its 1024-byte auxiliary vector. All 25 SystemRoot tests passed, including privilege drop, audit and exec checks. The original runningboardd proxy reached its SETEXEC request with flags 0x4040.
+采用区域像素对照，避免首次 UIKit 过渡帧参与相等判定。日志为 build/shell-link-e8190bc/verification-repeated.log，SHA-256 为 705e51e28cd5c4ebce8a1a5d88f045e1ec9a9d5804510ad4a5a12f5404e9b988。实际开始菜单、Manager 生成的快捷方式和 1 秒 Shell 阶段目标仍待验收。
 
-## 2026-12-19T12:27:53+08:00 Replace verified service proxies in their existing boot tasks
+## 2026-12-19 07:42:25 UTC+08:00
 
-Implement the system-service SETEXEC path for a verified firmware proxy with an init parent and signed proxy entitlement. Validate the replacement image against the system launch policy. Preserve the WSM task, guest PID, credentials and worker budget, adopt the selected bootstrap alias and enforce thread and private allocation limits. The original runningboardd reached its low-space I/O policy call. The SystemRoot suite passed on the first build, with final eligibility checks tightened afterwards.
+- 系统启动专用 WSM 内核在创建任务时绑定宿主分配的 Darwin PID 及现有客体 UID/GID。消息入队即保存该身份，在私有管道和宿主接收队列中一直保留到客体的 Mach 审计尾部。WSM 任务号仍用于路由、端口权和普通应用会话，TCP 消息格式保持原样。私有引导使用新版 DLL 入口，客体消息体和普通连接都不能登记启动身份。
+- Windows x64 宿主及 WSM bridge 构建成功。7 项 WSM 定向测试通过，含发送者退出后接收排队消息、普通任务不带启动身份。现有 bootipc 的 task bootstrap 和 guarded registered slot 两项通过。原宿主同一 registered-slot 探针以状态 19 退出，传输编号 101；新宿主验证 101→Darwin PID 2、102→PID 3、两次回复均为 100→PID 1，消息体的 PID 不能改变审计值。
+- 本轮未复跑原版固件和 ARM64。审计登录会话与 exec 后的 PID 版本仍沿用兼容层的简化值，角色权限继续由现有端口权和进程策略决定。
 
-## 2026-12-19T12:32:43+08:00 Handle entitled guest low-space write policy requests
+## 2026-12-19 07:47:53 UTC+08:00 合入私有启动通道的 Darwin 审计身份
 
-Implement process-scoped Darwin I/O policy 9 with a verified DER entitlement and readback. No Windows disk reserve is consumed or bypassed. The original runningboardd now continues past its previous abort. All 25 SystemRoot tests passed, including denial for an unsigned guest and invalid pointer handling.
+合入 9ef64a2。私有 WSM 使用宿主分配的客体 PID 和当前客体 UID/GID 绑定任务，并在消息入队时快照。在相同 24C69 固件、独立 guest /var 和禁网下，Windows 10 x64 候选的原版 xpcproxy 请求分别报告审计 PID 8 和 9，原版 launchd 回复报告 PID 1。接收方同时保留可诊断的 WSM task 100。代理在本轮 20 亿指令预算内没有出现对照构建的旧 libxpc 断点，完成常驻服务登记仍未见证据。启动到达相同 SpringBoard 请求，仍拒绝未实现的凭据与资源属性。宿主返回 125。日志为 build/boot-audit-9ef64a2/startup.stderr.log，SHA-256 为 2d8ad10569bddc156fd587e198ce4307f023470528aebc9e9021a7e9502d86bb。
 
-## 2026-12-19T12:41:31+08:00 Validate strict Mach port guards for launchd assertions
+在主线合并树重新构建匹配的 WSM DLL 与两个翻译宿主。七项 Rust 定向测试、15 项 SystemBoot ABI 和两项 WSM 启动测试通过。由普通 TCP 会话承载的两个原版 Foundation 命名服务通过客户共享和限权校验，受限查询返回 113。测试报告为 build/test-results/cfd1b2a8-c654-4012-be31-223246f1bbcc/results.json，服务日志为 build/boot-audit-9ef64a2/merged/catalog.log。ARM64 PE 为 0xaa64，未运行真机。当前审计会话和 exec 后的 PID 版本仍是临时语义，普通应用授权不依赖这条私有启动通道。
 
-Decode the aligned guard assertion and check the live receive right without disclosing its context. Runtime.test_mach_ports passed for matching, mismatched and non-strict guards. Launchd now receives KERN_INVALID_ARGUMENT on a previously transferred port. The host still lacks fatal guard exception delivery and full return of service rights.
+## 2026-12-19 07:51:12 UTC+08:00 用主线宿主复测原版守护程序启动边界
 
-## 2026-12-19T12:54:28+08:00 Restore launchd service guards on port-destroyed notification delivery
+从同版 iPhone14,7 24C69 的 LaunchDaemons 配置确认路径，使用原有官方范围提取器补齐 UserEventAgent、backboardd、cfprefsd 和 notifyd。新接收 3.48 MiB，资产仍只放在独立固件根。以主线 14ea777、隔离 guest /var 和客体禁网运行，预算为 40 亿指令和 90 秒。重复观察到原版 launchd 的审计 PID 1 回复和原版 SpringBoard 请求，启动检查逐项通过到现有检查点。backboardd 调度到代理启动后收到 ENOTSUP，SpringBoard 在附加凭据和资源属性校验处停止。本轮未出现前述 libxpc 断点，也未观察到这四个守护程序实际进入或登记服务。宿主预算耗尽后退出 125。
 
-Retain the initial strict guard on init-owned service ports. Restore it on copyout only for a host-generated backup notification. Trace boot service lookups to distinguish display and application server dependencies. The Mach tests passed and the 24C69 run validated the restored guards, relaunched SpringBoard and ended on the execution budget instead of the launchd trap.
+日志为 build/official-24c69-14ea777-services/startup.stderr.log，SHA-256 为 423ea462537948804f230a67fb97abd6f8e4c402ed0d16b12ae2268e2f741b95。补齐固件资产可消除这些文件的本地缺失，现阶段需要继续实现请求的 ABI。
 
-## 2026-12-19T13:24:14+08:00 Allow separate diagnostic logs for boot workers
+## 2026-12-19 07:53:53 UTC+08:00 更新 Windows x64 和 ARM64 自包含预览包
 
-With tracing enabled, an optional host IUWP_BOOT_TRACE_DIR directs direct init children to new PID-specific files. Existing files are never overwritten. The split 24C69 run isolated SpringBoard PID 15 from runningboardd PID 10, revealing an unsupported CS_OPS_DER_ENTITLEMENTS_BLOB query just before FrontBoard's invalid PID assertion.
+从干净的 a0920ef 源码发布两架构的 Manager，使用与 14ea777 合并代码同步构建的宿主，以及已核验且保持绑定的固件提取器和源码归档。打包收录新的 Foundation 运行环境准备清单。Windows 10 x64 从 Unicode 解包路径和仅含 System32 的 PATH 启动，Manager 导入 TapLamp，包内 Python 和宿主打开同一安装，读回预期蓝色首帧。TapLamp 仍记录旧快照也有的四条宿主未支持诊断。ARM64 的 572 项包内容和 14 项 PE 头、x64 的 574 项包内容和 15 项 PE 头均通过。验证范围仍以本机 Windows 10 x64 和 ARM64 静态检查为准。新 ZIP 和摘要见 docs/PORTABLE.md，原始结果在 build 下同名 .qa.log 和 .qa.json。
 
-## 2026-12-19T13:40:33+08:00 Return verified DER entitlement blobs to boot processes
+## 2026-12-19 07:55:45 UTC+08:00 补齐上游依赖与代码复用索引
 
-Keep the original verified entitlement blob for the calling image and implement the short-buffer retry contract. Other-process queries remain unsupported. The signed guest verified length and payload. All 25 SystemRoot tests passed. SpringBoard retrieved 0x9173 bytes but its FrontBoard PID assertion persists.
+在 docs/UPSTREAM.md 集中记录已使用的上游固定版本、本地适配、许可入口和独立研究范围。对照构建脚本、锁文件和随源码附带的许可，检查所有仓库内链接。架构文档链接至同一索引。仅变更工程文档。
 
-## 2026-12-19T14:00:35+08:00 Propagate configurable boot process limits through the guest tree
+## 2026-12-19 07:58:38 UTC+08:00 · 缩短 Unicorn 翻译块键匹配
 
-Use the same boot limit for the Windows job and kern.maxproc across nested workers. Keep nine as the default and include backboardd in the Home image manifest. All 25 SystemRoot tests passed including the three-generation limit check. Values 1 and 2147483648 were rejected. At 42 the original backboardd reached HID initialization but stopped there. SpringBoard still fails its process assertion.
+Aidoku 的既有采样将约 12% 的抬手后样本定位在翻译块查找。现有 x64 对象已内联完整的键比较。将非空翻译块的 PC、CS base、状态、跟踪配置和编译标志差异按位合并，x64 热路径在空块保护后判断完整键只需一次条件跳转。失效标志纳入比较，未匹配的块继续走完整查找。
 
-## 2026-12-19T14:08:15+08:00 Report guest short BSD process identity across exec
+Windows x64 双构建各通过分支、执行限额、可执行重映射和内存访问故障四项已有测试。直接提取实际 C 函数检查命中、空块和逐位差异，共 226 万项。Windows ARM64 的两个受影响翻译单元交叉编译通过。以同一宿主前端完成原版 Aidoku 的四次无采样交替运行，两种顺序下设置响应均缩短，抬手至提交中位数为 12.990→11.537 秒，完整设置页 RGB 一致，四轮均正常退出。首帧差值随顺序变化，交互目标和 ARM64 真机仍待验收。构建、测试及计时摘要见 docs/PERFORMANCE.md。
 
-Include the related bootstrap identity mapping and its exec tests so launchd can query the current child name and credentials alongside signing metadata. PROC_PIDT_SHORTBSDINFO uses the guest PID, parent, group and executable basename at spawn or exec. Later credential changes are visible locally but parent snapshots refresh on exec. All 25 SystemRoot tests passed. Firmware launchd now identifies SpringBoard[14] instead of PID zero. Service authorization still fails and the Home screen is not visible.
+## 2026-12-19 08:03:02 UTC+08:00 合入默认 Unicorn 翻译块热路径优化
 
-## 2026-12-19T14:19:14+08:00 Evaluate boot Mach lookup queries against guest process identity
+集成 2c01709，保留完整翻译块键和失效条件，将非空缓存查找的多个条件判断合并。主线合并树使用标准 tools/build-unicorn.ps1 从固定源码重建 Windows x64 库，重新链接宿主，39 项现有客体运行时回归通过。四轮 Aidoku 真实对照的设置页中位数和像素证据已纳入实施状态。ARM64 的受影响编译单元在候选树交叉编译通过，真机待验收。当前便携包仍是单独验收的 a0920ef 快照。
 
-Handle the Mach service filter in the isolated boot namespace. Only verified init can query a live child and only trust-cache platform images qualify for guest service discovery. This models the runtime namespace, not individual Apple sandbox profiles. All 25 SystemRoot tests passed including untrusted and cross-process denials. The firmware now reaches a libdispatch shared memory entry request that returns KERN_NOT_SUPPORTED.
+## 2026-12-19 08:00:19 UTC+08:00 · 通过 Windows Shell 验证 iNT Manager 快捷方式
 
-## 2026-12-19T14:24:13+08:00 Support read-only Mach entries over purgeable buffers
+Windows 10 22H2 x64、原版 iOS 27.3（24C69），使用 a0920ef 自包含 x64 便携包及其 14ea777 宿主。验证原版 Calculator 1.1.1（3）的 IPA 摘要后导入独立的 Unicode 应用库。在真实 Manager 窗口 PID 16052 选择 Calculator，调用创建快捷方式按钮，使用原生保存对话框写入临时 Programs 下的 Unicode `.lnk`。独立验收调用器在实际打包的 Manager 进程中调用原有 `LibraryClient.AddToStartMenu`，在同一临时 Programs/iNT 创建第二枚链接。Windows Shell 读回两枚链接的目标均为打包 Manager，指向同一应用库、系统目录和图标，AppUserModelID 均为 `iUWP.App.786545263293408939.aab91700000005000000000000000000`。
 
-Keep purge control with the original mapping while sharing its backing with read-only consumers. Runtime memory-entry and Mach port tests passed including write denial, visibility and explicit purge. Original libdispatch now creates its 256 KiB entry successfully. Sending that live entry to the session still returns MACH_SEND_INVALID_MEMORY.
+由设置独立 Win32 桌面的子进程在 STA 中同步调用 `ShellExecuteExW`。打开第一枚链接后原版 Calculator 以 PID 10784、HWND `0x450fce` 正常显示，鼠标点按后读回数字 2。最小化后由 Shell 打开第二枚链接三次，复核同一个 PID 和 HWND，三次读回相同的数字区域。最后恢复的全幅 390×844 RGB SHA-256 与输入后相同（`4c1d14427214a0913353257139cce36cd937466d224be64ddc32fd52a1c23783`），原窗口退出 0。链接与应用数据均位于临时测试目录。真实开始菜单界面和任务栏分组留待验收。[ShellExecuteExW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecuteexw)
 
-## 2026-12-19T14:37:04+08:00 Transport live read-only purgeable entries between boot workers
+三次恢复可见的采样值为 2.885、3.016、2.381 秒。计时包含启动独立 Shell 调用进程，止于原 HWND 恢复可见。对应的相同数字区域读回为 2.941、3.062、2.422 秒。本轮与其他工程工作并行，未保留独占性能窗口。以这组数字验证功能，性能门槛仍沿用正式对照。截图、Shell 调用日志及 verification.json 位于 build/manager-shell-14ea777/45341470c4e249d4ad140bafc12275c2。试验入口 `verify-manager.py`、原生对话框控制 `create-gui.ps1`、Shell 调用 `shell-execute.py` 和 `Hook/StartupHook.cs` 保存在 `int-manager-shell` 独立工作树的 `.cache/manager-shell-proof`。
 
-Use the WSM section as the primary backing for fresh purgeable readers. Preserve the original read-only maximum when importing the port. Both bootstrap variants verified a write made after the receiving parent mapped the buffer and retained after child exit. All 25 SystemRoot tests and both Mach regressions passed. Original SpringBoard now sends the libdispatch message and waits on the notification service.
+## 2026-12-19 08:01:34 UTC+08:00
 
-## 2026-12-19T14:41:59+08:00 Carry Mach port limits into boot service workers
+- 对照固定 XNU xnu-12377.1.9 的 bsd/sys/spawn_internal.h 和 kern_exec.c，解码 System Mode 的 340 字节 POSIX 凭据块。原版 24C69 的 SpringBoard 记录在 build/boot-audit-9ef64a2/startup.stderr.log 第 33521 行，对应扩展槽 4。扩展槽 6 的 128 字节 conclave 和非默认资源、进程类型仍由原策略拒绝。
+- 仅允许现有签名校验确认的 root init 为平台受信的客体子进程指定非 root UID/GID。支持固定的非 root 附组，以及创建新会话时设置客体登录名。子进程读取新身份，不能通过 spawn 凭据或凭据修改陷入恢复 root。父进程从已验证的客体身份绑定 WSM 审计 PID/UID/GID。Windows 进程权限沿用现有 Job 和宿主身份。
+- Windows x64 的 SystemBoot 中 15 项引导 ABI、2 项 bootstrap 和 1 项凭据测试通过，既有应用 helper 回归通过。凭据探针覆盖 248/256 字节 attrs、子进程 UID 501/GID 20 与附组、登录名、父身份、Mach 审计令牌、无效描述符和授权拒绝。ARM64 交叉编译及 PE 架构检查通过，真机和原版固件本轮未运行。外部附组查询和不同实效 GID 不在本次支持范围。
 
-Decode XNU port soft and hard limits, report the warning threshold once under trace and enforce the lower of the guest hard limit and host ceiling. Include notifyd and logd in the firmware manifest. Both reach SETEXEC on 24C69. A pending notification message still prevents launchd from transferring the receive right. SystemRoot (25), Mach ports and memory entry tests passed.
+## 2026-12-19 08:05:56 UTC+08:00
 
-## 2026-12-19T14:58:55+08:00 Keep queued boot messages with transferred Mach receive rights
+- 原版 iOS 27.3 24C69 的 SpringBoard 启动记录在 build/official-24c69-credentials-562473c/startup.stderr.log 第 35583 行，凭据块的 gmuid 为 4294967195。按固定 XNU 的 KAUTH_UID_NONE 定义识别这一值，在不请求外部组解析时采用客体携带的附组列表。
+- Windows x64 定向通过凭据与注册槽 IPC 两项。试验探针确认旧宿主会接受 4294967295 并启动子进程，修正后该值与实际成员 UID 均返回 ENOTSUP，4294967195 通过后可完成客体身份和审计验证。原版固件复测待安排。
 
-Query WSM queue depth for readiness and defer copyout until a receive or consuming kevent. This leaves the first request on the service port while launchd moves it. Rebuild the phase3 bridge with the host. Seven bridge tests, 25 SystemRoot tests and three Runtime tests passed. Firmware notifyd obtained its check-in reply and then failed on shm_open.
+## 2026-12-19 08:08:47 UTC+08:00 合入真实系统启动所需的受限客体凭据
 
-## 2026-12-19T15:22:39+08:00 Provide boot-scoped POSIX shared memory for notification delivery
+合入 562473c 和 358de38。经签名验证的 root init 才能为符合平台签名策略的子进程设置非 root 客体 UID/GID、附组与会话登录名。子进程的身份系统调用和私有 Mach 审计使用实际客体凭据，Windows 宿主账户与现有固件信任规则保持原有边界。附组使用 XNU 的 KAUTH_UID_NONE，普通 WSM 会话与 Application Mode 助手继续沿用已有路径。
 
-Share a bounded page pool through the boot process mapping. Guest names stay out of the host namespace. Enforce owner and group access and preserve mapped pages after close or unlink. The pool retains allocated slots until shutdown and supports 128 creations and 16 MiB per boot. All 25 SystemRoot tests passed including both multi-process mapping cases. Original notifyd now answers SpringBoard and the client maps its notification page. SpringBoard next waits for logd.
+在 Windows 10 x64 真实 24C69 启动中，562473c 记录 SpringBoard 请求 flags f0000、UID/GID 501/501、4 个附组和 gmuid 4294967195。此前误把 UINT32_MAX 当解析哨兵。358de38 候选把实际请求推进到 additional-attributes 校验，资源与 conclave 属性仍需兼容，SpringBoard 工作进程未启动。既有启动检查通过至直接 SpringBoard 请求，宿主预算耗尽退出 125。复测日志为 build/official-24c69-credentials-358de38/startup.stderr.log，SHA-256 为 c4589c7ee0a21794d37671e453d3039f3d098cbbdf17a5e06010bd8003ea50c3。
 
-## 2026-12-19T15:48:39+08:00 Account private page writes separately from virtual reservations
+主线合并树使用已经通过构建和真实 Aidoku 对照的 Unicorn，重新编译宿主及 bootipc。标准 SystemBoot 通过 15 项 ABI、2 项引导 IPC 和 1 项凭据测试，后者覆盖两个结构布局与拒绝场景。独立应用助手回归通过。报告 build/test-results/ab8b80f0-8609-4b8d-b49a-4d02414cb0c6/results.json。Windows ARM64 交叉构建的凭据候选通过 PE 核对，真机待验收。
 
-On the Unicorn shared-cache path use TLB fills and syscall access checks to charge writable private pages to the worker footprint and release charges on unmap. This is an approximation of dirty memory, separate from the host allocation ceiling. Include logd_helper and cfprefsd discovered in the next boot. The original logd progressed beyond its failed arena reservations and SpringBoard sent a preferences XPC request. All 25 SystemRoot tests, five Runtime tests and the Foundation named-session nonce exchange passed.
+## 2026-12-19 08:15:55 UTC+08:00 · 验收已安装原版应用的强退后恢复
 
-## 2026-12-19T16:18:27+08:00 Track guest process activity during XPC initialization
+Windows 10 22H2 x64 使用 dc63faa 宿主和原版 iOS 27.3（24C69）。在私有 Win32 桌面运行复用的 ioswine EditProbe，UIKit 目标输入框取得焦点并按顺序录入普通键盘事件。用户配置含简体中文输入法，但本轮私有桌面窗口的 IME 上下文处于关闭状态，目标框显示拉丁拼音 `nihao`，未出现中文候选或提交。没有更改用户输入法、交互桌面或剪贴板。真实中文组合仍需单独验证，本轮截图在 `build/ime-dc63faa/4aad0384c5334023803f9fc76cd8247e/`。
 
-Model XNU proc_dirtycontrol self registration, busy and launch transitions and parent status queries through the worker metadata mapping. Validate deferral combinations without emulating jetsam scheduling. Both boot IPC fixtures verify parent observation and invalid transitions. All 25 SystemRoot tests passed. Original logd_helper now passes XPC initialization and logd proceeds to its diagnostics directory.
+替代验收使用临时 Unicode 应用库，验证原版 Calculator 1.1.1（3）的 IPA 摘要后以正式 `tools/ipa.py run --auto-uikit --reuse-window --window` 启动。隔离桌面禁网，使用鼠标完成 `2 + 3 = 5`。Trace 记录原版 Foundation 的 `renameat` 成功替换偏好文件，核对历史落盘后，仅强退经私有桌面窗口和可执行文件路径核对的本次宿主 PID 33208，宿主与正式启动器均返回 47。期间未发送窗口关闭消息。
 
-## 2026-12-19T16:47:04+08:00 Complete the pending iNT mainline merge before WSM integration
+从同一安装和数据目录重新启动 PID 31112。原版 History 显示 `2 + 3` 与结果 `5`，偏好文件 SHA-256 在结束前后同为 `118bd049942c747cf118562e3705888e0f12a316f14c358c140d5cb52578b5f9`，安装记录也逐字节一致。第二个宿主和启动器均正常退出 0。该轮覆盖已写入历史在异常退出后的恢复。截图、日志和 `verification.json` 位于 `build/installed-recovery-dc63faa/ceca773b2ae74a46a0f30c8d5173ea77/`，本地入口为独立工作树 `.cache/track-e-proof/installed-recovery.py`。沿用现有应用、输入和 Win32 生命周期验证逻辑，无需修改运行时代码。[Calculator 1.1.1](https://github.com/c12n/swiftui-calculator/releases/tag/v1.1.1)
 
-Finish the previously resolved merge of 1f8f406 into the iOS userspace branch. Preserve the boot and IPC work alongside the existing mainline vector register, composition and test changes. The Foundation named-session test passed with a cross-process nonce reply. The newer master changes remain separate for integration. SpringBoard has not rendered the Home screen yet.
+## 2026-12-19 08:25:06 UTC+08:00 Manager 快捷方式在初始化 WPF 前唤回
+
+把 Manager 生成的快捷方式参数交给轻量入口。对匹配的数据目录身份及现有窗口调用原始宿主激活机制。保留普通命令解析、冷启动、导入及异常提示。
+
+Windows 10 x64 使用原版 Calculator 1.1.1（3）、同一个 a0920ef 宿主与同一安装。分别由两版 Manager 写临时 Programs 链接，验证 Shell 读到相同安装身份。第二轮交替对照中，Manager 进程创建至同一窗口恢复可见的中位数由 400.761 ms 降至 182.108 ms，Shell 调用至可见由 1.851 s 降至 1.581 s。作为对照，Shell 直接打开原生激活入口至可见也需 1.555 s。输入数字 2 后画面一致，宿主 PID 10792 按正常路径退出。冷启动附近存在约四秒的其他分支编译，冷启动时间仅作功能检查。
+
+改动后的自包含 x64 Manager 冷启动原版 Calculator 正常，另从 Unicode 临时数据目录导入 TapLamp 并正常关闭。ARM64 自包含 Manager 发布并核对 PE 0xaa64，尚未实机运行。Shell 端到端 1 秒门槛仍待验收。对照报告 build/manager-reactivation-study/0fa253eb2de846c88712aa93a531412a/optimization.json，SHA-256 为 20d3b407e0c389e8ba33465b50cdcfcdda9003c7eb383d2f0a3d36c6508a2493。
+
+## 2026-12-19 08:22:47 UTC+08:00
+
+- 对照 XNU xnu-12377.1.9 的 spawn_internal.h、resource_private.h 和 task_policy.c，为经验证的 System Mode init 与平台受信映像实现 APP_DEFAULT 的前台客体角色。iOS 默认角色和显式 UI_FOCAL 都能通过 PRIO_DARWIN_ROLE 查询。主线程的 libpthread 注册使用 USER_INTERACTIVE 优先级，角色随成功 exec 保留，由子进程回收清除。现有签名及 launch type 检查继续适用。
+- 原版 24C69 SpringBoard 记录见 build/official-24c69-credentials-358de38/startup.stderr.log 第 34563 行，角色 0x58=1，线程字段 0x5c=512，Jetsam priority=160、活跃与非活跃阈值均为 450 MB。固定 XNU 中该线程字段是开发或调试版本的诊断阈值，与真正的线程硬上限不同。本次仍拒绝非默认资源、未知角色、DAEMON_ADAPTIVE 与 conclave。
+- Windows x64 构建、15 项 SystemBoot ABI 和应用 helper 通过。最终探针定向通过 4 项，覆盖两种 attrs 布局、默认及显式角色、子进程回收、真实 exec、初始线程 QoS、未授权调用及保留资源拒绝路径。修正了合成 dyld 探针的常量 argv 构造后复测通过。本轮未运行原版固件或 ARM64。
+
+## 2026-12-19 08:27:48 UTC+08:00 合入原版系统启动的前台角色与主线程 QoS
+
+合入 16d1128 的受信系统子进程策略。已验证的 root init 可以为符合平台签名策略的 APP_DEFAULT 子进程设置默认或明确的 UI_FOCAL 角色，主线程注册时使用 USER_INTERACTIVE QoS。角色查询与 exec 后保留由客体进程状态提供。Windows 进程优先级沿用现有策略。
+
+Windows 10 x64 上，原版 24C69 固件在独立 guest /var 和客体禁网时通过启动探针至 SpringBoard 直接启动请求。原版请求的 0x58 前台角色已通过预检。线程诊断阈值、Jetsam 内存和 conclave 等附加属性仍待兼容，未产生 SpringBoard 进程。该次宿主预算耗尽后退出 125。日志 build/official-24c69-app-qos-16d1128/startup.stderr.log，SHA-256 为 065dcd89f379304ea2a52da4de8fe1be596712fc7f2c3e75d1dcaee2ed803624。
+
+合并树用现有优化版 Unicorn 重建 Windows x64 宿主。SystemBoot 通过 15 项 ABI、2 项引导 IPC、1 项客体凭据和 1 项前台策略回归，独立应用助手测试通过。报告 build/test-results/7acd8f55-92e5-4883-a17e-8b62ae10d1bf/results.json。ARM64 翻译宿主链接通过并核对 PE 0xaa64，尚未真机运行。
+
+## 2026-12-19 08:24:22 UTC+08:00 · 分别统计 Aidoku 滚轮提交与宿主预览
+
+在同一 Windows x64 宿主和 iOS 27.3 24C69 上，交替运行原版 UIKit 桥与共用滚轮修正和绘制布局的候选。原版 Aidoku 反向滚轮从客体取出输入至首帧分别为 461、435 毫秒，候选为 453、450 毫秒。提前的偏移标记主要把耗时移入绘制前布局，首帧没有可重复的收益。四轮各方向完整 RGB 一致，均退出 0。撤回候选，保留本地原始日志和差异摘要。
+
+扩展已有滚轮基准，分别记录客体提交跨度、稳定画面摘要和成功的 DirectComposition 预览事务。用原版 Aidoku 的标准入口冒烟通过。向下和向上均有 2 次客体提交，分别有 8、9 次成功的宿主预览事务，两方向稳定画面与四轮对照一致。向下另有 6 个预览坐标日志，验证该日志数无法直接替代实际事务数。冒烟时长受并行任务影响，客体持续帧率目标仍待验收。原始记录和摘要见 docs/PERFORMANCE.md。
+
+## 2026-12-19 08:28:38 UTC+08:00 合入 Aidoku 客体提交与宿主合成事务的独立计数
+
+合入 c91b419 的标准基准输出。保留 Manager 唤回对照和原版 Aidoku 反向滚轮证据。反向共用布局候选未显示可重复收益，生产桥沿用原布局。标准入口在 Windows 10 x64 实跑 Aidoku，双向各 2 次客体提交对应 8 和 9 次成功的 DirectComposition 预览事务。合并后检查 Python 编译与入口帮助输出。客体滚动 30 FPS 待验收。
+
+## 2026-12-19 08:32:30 UTC+08:00 验证新版 x64 和 ARM64 Windows 便携包
+
+用干净的 c4b0b45 快照打包两种架构。Windows x64 宿主使用已验收的 Unicorn 翻译块匹配，ARM64 从固定源重新构建 Unicorn 并链接相同翻译宿主。两种 Manager 均使用提前唤回现有窗口的新入口。固件提取器与源码继续用已经核验的配对文件。
+
+x64 在 Windows 10 上从 Unicode 解压目录和限制到 System32 的 PATH 实跑。Manager 导入 TapLamp，包内 Python 与宿主打开同一安装并读回预期蓝色首帧。x64 的 574 项文件、15 个原生组件通过校验。ARM64 的 572 项文件、14 个原生组件通过 0xaa64 校验，真机待验收。两枚 ZIP 与报告在 build 下，摘要见 docs/PORTABLE.md。
+
+## 2026-12-19 08:42:17 UTC+08:00 验证 Manager 图形卸载、归档恢复与重新导入
+
+在 Windows 10 x64 的隔离 Win32 桌面和临时 Unicode 应用库中，用 a0920ef 便携版 Manager 和原版 Calculator 1.1.1 (3) 验证卸载流程。原版界面写入 `2 + 3 = 5`。应用运行时卸载按钮禁用。关闭后在 Manager 确认卸载，安装移入同一应用库的归档。按文档把该归档改回原目录名，刷新 Manager 后重新启动，原版 History 仍显示这条计算。
+
+再次通过 Manager 确认卸载，在实际文件选择器里导入同一 IPA。新的安装目录及数据目录文件 ID 均与归档不同，归档保留。新实例显示 `No History Yet`。核对原始界面截图和 verification.json。证据位于 build/manager-uninstall-03657ea/44c47efab34f42308214c550c516d6c8，报告 SHA-256 为 `ac587b48521c9a18aaa108961c7b4cc390f609a05e3b31d77f3f00e492503e45`。原位更新保留数据及从完整 IPSW 的首次图形化准备仍待实测。
+
+## 2026-12-19 08:54:12 UTC+08:00 支持独立 Manager 配置目录并复测运行环境错误
+
+为并行安装及首次环境准备提供可选的 `INT_MANAGER_PROFILE` 绝对路径。配置读取、默认 `Apps` 库和目录设置的原子保存使用该目录。未设置时沿用 Windows 用户目录及原有快捷方式参数。
+
+Windows 10 x64 用自包含候选包在隔离 Win32 桌面和 Unicode 配置目录运行。通过真实目录设置核对并保存已准备的 24C69 环境，正常关闭后由不同 Manager 进程读回并再次检查。通过实际文件选择器导入原版 Calculator，包内宿主响应窗口点击并正常退出。另一次使用空系统目录的启动在 Manager 显示 `iuwp: missing system interpreter: /usr/lib/dyld`。隔离配置和 Windows 默认 Manager 配置均保持原内容。ARM64 便携包的 572 项文件和 14 个原生 PE 通过校验，真机待验证。x64 实测报告在 build/manager-full-ipsw-c4b0b45/profile-/791454e6b1bf4827a18f67abd7c71989/verification.json，SHA-256 为 `71bc31390722f7394f6dd1c24a862e083f5f3c592daf97c6152555277d012f77`。完整 IPSW 流程另行验收。
+
+## 2026-12-19 09:02:50 UTC+08:00 读取受信系统映像的原始 DER 权限声明
+
+实现 System Mode 普通 csops 的 CS_OPS_DER_ENTITLEMENTS_BLOB（0x10）。只有现有静态信任缓存认可且 DER 签名槽摘要匹配时才返回原始 blob。沿用自身和已跟踪直接子进程的查询范围，以及 exec 提交时发布、父进程只读的签名快照。短缓冲区按 XNU 返回 ERANGE，空间够放头部时同时写出网络序长度。没有原始 DER 的有效映像按无字节返回处理。每份快照限制 64 KiB，AMFI 格式转换和带审计令牌的查询留待实现。行为依据为固定版本 XNU f6217f891ac0bb64f3d375211650a4c1ff8ca1ea 的 kern_proc.c 与 ubc_subr.c。
+
+Windows 10 x64 重建宿主和 ARM64 spawn 夹具，SystemBoot 的 16 项 ABI、2 项 bootstrap、1 项凭据和 1 项应用策略均通过。现有 exec 夹具验证可信、槽摘要不匹配、未受信、缓冲区长度、无效指针、其他 PID 拒绝，以及失败替换保留原数据和成功替换同步给父进程。
+
+在同一只读 iOS 27.3 24C69 系统根、独立客体 /var、禁网和 15 亿指令预算下运行。原版 launchd（PID 1）用 0x408 字节缓冲区收到 ERANGE，扩至 0x65d 后两次成功读回 1,629 字节，查询直接子 PID 7 两次获得 152 字节。原始证据为独立工作树 build/official-csops-der-24C69/startup.stderr.log 的 11100、11192 和 12937 行附近，SHA-256 为 d6a5b048f7e0d24d98a1d55e317299851badeba9ba84a052c5b85c137c60f005。16908 行的审计令牌变体仍返回 ENOSYS，30942 行的 SpringBoard 请求仍因未支持的额外属性被拒绝。宿主耗尽预算后退出 125。
+
+## 2026-12-19 09:05:31 UTC+08:00 合入 System Mode DER 签名查询
+
+将 ae2b359 合入主线，同步记录普通与带审计令牌的查询覆盖。核对原版启动日志中的长度协商和读回字节数。合并树使用现有 ARM64 Unicorn 重新链接翻译宿主，PE 机器类型校验为 0xaa64，ARM64 真机仍待验收。
+
+## 2026-12-19 09:03:51 UTC+08:00 · 验证不同原版应用版本经 Manager 原位更新
+
+在 Windows 10 x64 使用 `c4b0b45` x64 便携包、原版 iOS 27.3（24C69）、隔离 Win32 桌面和两个自建 Unicode 测试库。主验收 FileManager 1.3.2 (26) → 1.3.3 (27)，两份官方 IPA 是 GitHub 资产 684455260 与 684484055。核对发布大小、IPA SHA-256、相同应用标识 `com.xsxs18.FileManager`、不同的版本与 build，以及包内原版 Info.plist 和主可执行文件与实际安装副本的字节一致性。[1.3.2 (26)](https://github.com/xsxs18-dev/FileManager/releases/tag/build-26) · [1.3.3 (27)](https://github.com/xsxs18-dev/FileManager/releases/tag/build-27)
+
+在旧版原版界面中创建 `New File.txt` 并保存合成正文，在 Settings 选择 Red & Black，来宾写出 `FileManager.selectedTheme=redDark`。Manager 创建 Unicode `.lnk`。正式路径通过 Manager 原生打开文件对话框选择新版 IPA，在「应用数据会保留」提示确认更新。`current.json` 切换到新的版本目录，安装和 data 文件 ID 保持一致，原版本包仍在该安装下。版本核对使用重新打开的 Manager，读到 1.3.3 (27)。原 Manager 窗口的即时版本详情读取超时，待独立复核。
+
+同步 `ShellExecuteExW` 打开更新前创建的原 `.lnk`，来宾 PID 8408 正常显示红黑主题及原文档。快捷方式字节与 `AppUserModelID` 保持一致，该身份匹配当前 data 的 Win32 FileIdInfo。更新前后的偏好 SHA-256 同为 `5c8a01ba52828774f50e317ee809100c277d3ed16ebf69770b653a197e033a45`，文档同为 `be13edcc7d71394f42acf6ebf37ba0de2113b7e8015835b985b29a1a9afbd21f`，编辑器的原文区域 RGB 亦与旧版本的对照一致。新版来宾与 Manager 正常关闭。报告和截图在 `build/manager-filemanager-update-d92a64f/e60b7b1f1394453f8dfbc44917a55f1c/`，`verification.json` SHA-256 为 `9068d8077b70c030cfcca9970fa2cbf5288cb8ce6ed7721a2baf23d77cf448e4`。辅助脚本在独立工作树 `.cache/manager-update-proof/`。这轮只变更验收记录。[原版主题持久化](https://github.com/xsxs18-dev/FileManager/blob/build-26/FileManager/Services/ThemeManager.swift)
+
+## 2026-12-19 09:06:12 UTC+08:00 合入 FileManager 图形化原位更新验收
+
+合入 db9abb4。核对原生文件选择器记录、更新前后文本和偏好摘要、安装与数据目录的文件身份及原快捷方式留存。两版原始 IPA 和验收数据留在本地。状态表保留更新后原窗口即时刷新待复核。
+
+## 2026-12-19 09:08:44 UTC+08:00 验收完整 IPSW 的首次图形化环境准备
+
+从 Apple CDN 取得 11,638,570,565 字节的 iPhone 14 iOS 27.3（24C69）完整恢复镜像，整文件 SHA-256 与 CDN 元数据相同，为 `a847a17a4acb3d44819581c376b27cbcdd4f6af8f6bb6d3eac3166145c08c048`。使用干净的 45ccf4c x64 便携包、Windows 10 22H2 的隔离桌面和新的 Unicode 配置目录。Manager 在真实的文件与目录对话框选择完整 IPSW 和目标父目录，提取资源及 dyld 缓存，验证成功后发布到新目录，再从目录设置保存。核对固件的 SystemVersion 及临时目录清理。
+
+Manager PID 15516 正常关闭，新 PID 33736 从保存的配置读回同一目录，实际执行「检查运行环境」通过。从 Manager 选择并启动原版 Calculator，Windows 客体宿主 PID 23412 响应点击显示 `2`，随后正常退出。空目录的启动错误提示和默认配置摘要也复核通过。报告及截图在 build/manager-full-ipsw-c4b0b45/complete-/3fabb924048b473cb55155cf1a9bb63f，verification.json 的 SHA-256 为 `6e886ffb5f169123ce19d01e6e2b4de37118024811df04b8ba0a619b057f6f02`。首次完成提取时，辅助程序因控件状态更新时序漏读成功提示。正式实测改为直接等待状态文字并复用已验证的原生对话框提交。产品代码无额外变化。
+
+45ccf4c 的两架构便携包分别核对 574／572 项内容和 15／14 个原生 PE。Windows 11 与 ARM64 真机仍待验收。包路径和摘要见 docs/PORTABLE.md。
+
+## 2026-12-19 09:16:30 UTC+08:00 验证独立窗口站的真实 Win32 剪贴板往返
+
+复用既有剪贴板探针。Windows 10 x64 的标准权限不能创建具名窗口站，原登录会话下系统分配的名称也已存在。用文档公开的 `CreateProcessWithLogonW` 在同一 Windows 用户权限下建立临时登录标识，让系统分配新的非交互窗口站。测试使用当前令牌的默认 DACL，以便在新窗口站内创建测试桌面，继续使用仅创建标志和非继承窗口站句柄。实际读写前核对窗口站和桌面身份及非交互标志。未访问原窗口站的剪贴板。尝试的 S4U 计划任务登记被拒，未留下任务。[新登录会话](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-createprocesswithlogonw) · [窗口站创建](https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-createwindowstationw)
+
+以现有 Zig 和相同编译选项构建探针。显式 `--isolated-logon` 的真实 `CF_UNICODETEXT` 测试通过，包含中文、非 BMP 码点、CRLF、数据边界和过期版本拒绝。普通入口仍允许跳过无法创建的窗口站，`--require-win32` 在同一失败环境以非零退出。日志在 build/clipboard-validation-d84a8eadd11f40d6ac4ea55112b759a4/required-win32.log，SHA-256 为 `283aa01c90fa67c393c1d9927d04966b0e3901fbdc8f087d0be64797a8410094`。同站窗口可以取得线程输入焦点，Windows 前台窗口仍不可用，交互式 UIKit 快捷键留待独立桌面环境实测。
+
+## 2026-12-19 09:22:28 UTC+08:00 维护 System Mode 审计代数与受限签名查询
+
+复用系统进程的私有计数页和父进程只读的签名快照。创建客体进程和成功 exec 使用同一启动会话的独立审计代数计数，失败替换保留现值。任务查询和 Mach 审计尾部都按客体凭据提供 PID 与代数。本地 Mach 和 WSM 都在消息入队时保存审计身份。成功 exec 由宿主的私有 pipe 仅更新该 worker 已绑定的 WSM 任务，应用 TCP 分派拒绝更新。依据固定 XNU f6217f891ac0bb64f3d375211650a4c1ff8ca1ea 的 kern_fork.c、kern_exec.c、kern_prot.c 和 kern_proc.c。
+
+受信 System Mode 调用者可使用 csops_audittoken 查询自身或仍存活的已跟踪受信直接子进程。按 XNU 校验令牌的 PID 与代数，查询读取同一份签名快照，令牌其余字段不用于授权。目前支持已实现的状态、标识和原始 DER，只接受现有签名策略。其他进程关系、未知操作和可修改状态的查询仍受拒绝，审计登录会话仍待实现。System Mode 的 Windows 宿主和 WSM DLL 需配套重建。
+
+Windows x64 的 WSM bridge 通过 7 项定向测试，覆盖旧消息在代数刷新及退出后保留原身份。最终宿主通过 SystemBoot 的 16 项 ABI、2 项 bootstrap、1 项凭据和 1 项应用策略测试，报告为 build/test-results/ee411995-f93a-4d61-8e31-0405c12f6e74/results.json。ARM64 客体夹具经标准 task_info、Mach trailer 和 csops_audittoken 核对身份、状态与签名标识，拒绝旧代数、错误 PID、无效地址、无效操作和越权查询。受控降权进程的 UID/GID 与其 token 一致，拒绝 setuid/setgid 后令牌保持原值。失败 exec 保持旧代数，成功替换同一 PID 后，旧 trailer 查询返回 ESRCH，新 trailer 查询通过。退出回收后查询返回 ESRCH。
+
+原版 iOS 27.3 24C69 以同一只读固件、独立 /var、客体禁网和 15 亿指令运行。原版 mount 在 3136 行成功 exec apfs_boot_util。普通 csops 仍返回 PID 1 的 1,629 字节和 PID 7 的 152 字节原始 DER（11205、13071 行）。原版带审计令牌的查询在 17072 行请求 PID 1 并返回 ESRCH。该行只记录目标 PID，具体是查询关系还是身份代数不符仍待定位。实际 WSM 路由记录了 PID 1/代数 1、PID 10/代数 11、PID 11/代数 12（51089、51100、51295 行）。直接 SpringBoard 在 33875 行仍因附加属性被拒绝，宿主耗尽预算后退出 125。原版运行早于将本地消息快照移到入队处的调整。原始日志在独立树 build/official-csops-audit-24C69/startup.stderr.log，SHA-256 为 8ee6224378d09728fd2982d74ef97a57ecbad59372dda0c3a1f60926a5e939d0。Windows ARM64 真机待验证。
+
+## 2026-12-19 09:29:01 UTC+08:00 合入 System Mode 审计代数与受限签名查询
+
+合入 8616992。保留本地发送和私有 WSM 消息的入队审计身份，签名快照随成功 exec 发布新代数。系统启动跟踪与定向跨进程检查分别记录。原版 24C69 的 PID 1 令牌查询仍返回 ESRCH，查询未扩展到未授权任务。对应 WSM 私有协议更新需随宿主重建。
+
+## 2026-12-19 09:25:34 UTC+08:00 · 减少 x64 Unicorn 生成中间指令的调用
+
+将固定版 Unicorn 的 AArch64 译码器和 TCG 中间指令生成函数放到同一 Windows x64 编译单元。使用原构建参数和普通 COFF 对象。排除断言路径拼写后，两份 C 源的预处理内容与原版一致。反汇编中一组常用生成函数的静态调用点从 750 降至 12，宿主增大约 18 KiB。
+
+两版 x64 宿主各通过分支、精确预算、可执行重映射及访存故障测试。原版 Aidoku 四轮交替测量，全部正常退出且完整设置页 RGB 一致。首帧前翻译中位时间从 4.184 秒降至 4.000 秒，首帧提交中位数从 13.960 秒降至 13.456 秒。反序组的收益更小，点击时长未显示可重复改善。另一次关闭计数的候选冒烟通过。独立工作树重编并重新链接受影响的两份 C 源，主线发行包及 0.5 门槛待整合验收。命令和构建摘要见 docs/PERFORMANCE.md。
+
+## 2026-12-19 09:28:24 UTC+08:00 · 验证标准 x64 Unicorn 构建入口
+
+在独立的固定源码及输出目录完整运行 `tools/build-unicorn.ps1 -Architecture x64`。归档使用合并编译的 translate-a64 对象，重新执行构建命中签名缓存。使用标准静态库重新链接 Windows x64 宿主，复用既有分支、指令和时间限额、可执行重映射及访问故障测试，四项通过。测试日志 SHA-256 为 `d140d2c34c4701c8c6c254b148cd0d7c4276ea2933748fdeab8254e38cba14b9`，标准归档和宿主摘要见 docs/PERFORMANCE.md。
+
+## 2026-12-19 09:32:16 UTC+08:00 合入 x64 Unicorn 译码构建优化
+
+合入 7bacb74 和 503d5f1。核对四轮原版 Aidoku 数据，首帧前翻译和首帧提交在两个交替配对中均改善，点击延迟仍需继续压低。标准 x64 构建从空归档生成结果并第二次命中缓存，链接后的宿主通过既有四项定向回归。更新实施状态，保留 8 秒首帧目标。
+
+## 2026-12-19 09:44:26 UTC+08:00 核对 Windows 11 系统目录文件身份并复测合并宿主
+
+从 Microsoft 官方 ISO 安装独立断网的 Windows 11 Enterprise LTSC 2024 评估版 Hyper-V 虚拟机。确认版本 24H2、26100.1742、x64。Secure Boot 和虚拟 TPM 启用。用 45ccf4c 自包含包在 System32-only PATH 下实际打开 Manager、导入 EditProbe 并正常关闭。运行时放在虚拟机的 NTFS 磁盘时，EditProbe 提交原版 UIKit 画面。运行目录最初挂在只读虚拟光盘。旧宿主的 `--check-system` 成功，但应用启动因光盘卷无法返回 Windows 文件标识而拒绝。
+
+让原运行环境检查复用启动时的 `Files::identity` 检查，不改变运行时的文件身份和路径策略。同一虚拟机、同一份原版 24C69 目录验证 光盘卷与 NTFS 对照。旧版检查光盘退出 0，新版检查光盘退出 125 并报告无法取得 loader identity，检查 NTFS 退出 0。Windows 10 上现有有效、坏缓存和缺少 dyld 的定向回归通过。Windows 11 证据 build/win11-ltsc-qa/runtime-identity-verification.json，SHA-256 为 `dad92c3af9c91d60903745da5482fe2efe9d6176d22253b58cb0680c93884960`。[Windows 11 官方评估镜像](https://www.microsoft.com/en-us/evalcenter/download-windows-11-enterprise)
+
+在并入审计代数和 x64 译码优化的同一源码树重建 x64 宿主和 WSM 桥，7 项 WSM 回归通过。禁网使用原版 24C69 只读系统根和新客体数据目录，原版启动再次通过 SpringBoard 提交启动请求的检查点。原版 PID 1 审计查询仍返回 ESRCH，SpringBoard 仍拒绝附加属性，本次预算耗尽退出 125。日志在 build/int-audit-merged/system-boot-95c58693bd00411cb5319db7f0075260/startup.stderr.log，SHA-256 为 `a39c1c582f62fceb68a7040944015a59be56f06efe7217d984c01393f8eaaba8`。合并宿主的 ARM64 翻译版已链接并核对 PE 0xaa64，真机待测。
+
+## 2026-12-19 09:45:30 UTC+08:00 验收 Windows 11 交互桌面的系统剪贴板
+
+在断网 Hyper-V 的 Windows 11 24H2 x64 验收机中，用 45ccf4c 自包含包和原版 iOS 27.3 24C69 运行时打开原版 UIKit 下的 EditProbe。Manager 在 System32-only PATH 下打开图形窗口，导入探针并正常关闭。Guest 测试使用自己的 WinSta0、NTFS 运行目录和 Windows 前台窗口。点击目标字段后，通过真实 Ctrl+V 粘贴测试文字，再设置不同的 Win32 剪贴板占位内容，按 Ctrl+A、Ctrl+C 后从实体 `CF_UNICODETEXT` 读回完全相同的 ASCII 文本和中文、表情。原版 UIKit 日志确认输入框焦点、编辑与选区。
+
+另选中安全字段中的 8 个 UTF-16 单元并按 Ctrl+C，Windows 剪贴板仍保持先前测试值，序号未变化。客体和 Manager 均正常退出。VM 首次登录显示的开始菜单曾拦住测试点击，关闭后使用同一产品焦点检查完成实跑。验收文件位于 build/win11-ltsc-qa/run-2efb1ef4f6964ca780e92df6adfe5001，clipboard-proof.json SHA-256 为 `348db7a964ac6c710d48856eb0692278ef68cc8aad103825895ccc3184062667`，原版 edit.stdout.log 为 `1ffe28e4628414c786556f499710da801d88577d413a1ee34fe51185a05d3898`。测试访问的是虚拟机剪贴板。排队后失焦、独立进程剪贴板模式和 ARM64 真机仍待验收。
+
+## 2026-12-19 10:03:31 UTC+08:00 按安装版本保存私有剪贴板模式并实测撤销
+
+Manager 的剪贴板「默认值…」可为当前安装版本选择关闭、应用内或独立进程。留在宿主安装目录中的小记录按已核对的安装代号命名，使用原子替换，读取时检查类型及大小。Manager 提交期望安装代号，启动器按选定包版本读取，阻止旧界面的选择转授新版本。桌面快捷方式走同一入口。单次选择优先，关闭影响下次启动。应用更新发布新包，保留已有数据。
+
+Windows 10 x64 隔离桌面实测两份维护者发布的原始 IPA。通过 Manager 的图形设置给 Calculator 授予独立模式。原有 Shell 快捷方式启动 Calculator PID 36032 和专用 WSM 会话 PID 27012，同时启动原版 FileManager PID 36168，无该会话。关闭 Calculator 后会话退出，FileManager 文档摘要维持一致。从 Manager 撤销后，同一枚快捷方式原字节启动 Calculator PID 36012，无专用 WSM 会话。报告位于 build/clipboard-default-qa/6c3236b622a1475e8f5170c96782a5e9，SHA-256 为 `8fdcf1d80a1e0478ebfdcafc13667ffc951e0f54f27463f184f3480256d8b5b0`。这组实测核对启动、会话回收和授权范围。并行实跑中对第二应用编辑器的精确画面对照仍待独立复测。
+
+x64 和 ARM64 Manager 发布构建通过。现有 WPF 网络／剪贴板测试、25 项启动器和 13 项目录测试通过。目录测试覆盖按版本授权、另一应用无默认授权、单次关闭、显式撤销、更新后的旧操作拒绝和文件保留。复用 tests/pasted.py 并行真实 UIKit 夹具，两组私有会话各自完成 XPC 文本往返，强退一组后另一组继续通过。日志见 build/clipboard-default-qa/private-service-regression.log。普通 x64 便携包的独立进程组件分发另行验收。
+
+## 2026-12-19 09:55:14 UTC+08:00 · 验收 Windows 150% DPI 下的客户区与客体缩放矩阵
+
+Windows 10 22H2 x64、iOS 27.3（24C69）。从 `a85e64d` 独立链接 x64 宿主，沿用已核对的 x64 Unicorn 归档和 UIKit 桥。实际窗口经 `GetWindowDpiAwarenessContext` 和 `AreDpiAwarenessContextsEqual` 核实为 Per-Monitor V2，`GetDpiForWindow` 各阶段读回 144 DPI，系统现有一个显示器。保持系统显示和默认输入配置原样。Win10 有简体拼音组件，既有隔离桌面验证的 IME 上下文关闭。断网 Win11 QA 使用 en-US 配置，本轮未启动。真实拼音候选及组合仍待交互环境复测。[Windows DPI 读回](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdpiforwindow)
+
+复用 ioswine TapLamp 和 `tests/lifecycle.py` 的私有 Win32 桌面、截图及退出检查。用真实 `SetWindowPos` 改变客户区，用打印截图核对居中等比视口与背景像素。每项分别向左或上黑边内一像素和有效视口发送鼠标点击。原版回调精确为 ON、OFF 各一次，客体和宿主都退出 0。2× 用例还最小化并恢复同一窗口。[TapLamp 上游](https://github.com/dipa-studio/ioswine/tree/6abc931e37d9c687ef03eb7d73f2ecf081ef236a/tests/apps/TapLamp)
+
+| 客体逻辑尺寸及倍率 | 实际提交像素 | 实际 Win32 客户区 |
+| --- | --- | --- |
+| 320×480 @ 1× | 320×480 | 601×441、333×721 |
+| 360×540 @ 1.25× | 450×675 | 551×437、395×671 |
+| 520×340 @ 1.5× | 780×510 | 697×401、499×517 |
+| 390×844 @ 2× | 780×1688 | 615×595、321×742 |
+
+原版 Calculator 1.1.1 (3) 在同样的 Windows 144 DPI 下以 `390×844@1.5` 实际提交 585×1266。客户区 570×700 时点出 `2`，改到 356×820 后归一化数字掩码与缩放前交并比为 98.615%，继续点击显示 `23`，正常退出 0。截图、日志和 `verification.json` 在 `build/window-dpi-a85e64d/8b84ac3c4795448c98a0e61972b79834/`。报告 SHA-256 为 `c0f7d061491911db2ca3fa1ddf42f530eaf5bf7ba97b9e3dd7396e3b0d454221`，宿主 SHA-256 为 `53c8949dfa9b74dacbfdf474cf92b6655430fbc64528893aede1609b516d689f`。独立工作树的本地入口为 `.cache/window-dpi-proof/verify-window-matrix.py`。仍需复测更多物理 DPI、跨屏变化、Windows 11 和 ARM64 尺寸矩阵。[Calculator 1.1.1](https://github.com/c12n/swiftui-calculator/releases/tag/v1.1.1)
+
+## 2026-12-19 10:04:20 UTC+08:00 合入窗口尺寸及 Windows 150% DPI 验收
+
+合入 df6fba0。确认报告记录真实 Win32 144 DPI、四种客体倍率、八种客户区及正常退出。原版 Calculator 在重新缩放后保留输入并可继续操作。跨屏 DPI 切换、其他物理 DPI 和 ARM64 窗口矩阵仍待验证。
+
+## 2026-12-19 09:50:05 UTC+08:00 归因原版 launchd 的审计签名查询拒绝
+
+在现有 csops_audittoken 追踪中记录客体调用者 PID、父 PID、调用者代数、目标 PID 和拒绝原因。已有查询范围内读取令牌后记录 PID 与代数。追踪不记录令牌中的账号字段或签名内容。
+
+Windows x64 构建和现有两项签名及跨进程凭据回归通过。同一只读 iOS 27.3 24C69 固件在独立 /var、禁网及 7.5 亿指令下复跑。日志 16725 行显示原版 launchd（PID 1、代数 1、父 PID 0）查询自身，提供的令牌 PID 1、代数 0。目标代数为 1，故返回 ESRCH。这次查询发生在原版 xpcproxy 的服务接力之前。令牌代数校验保持严格。日志为 build/official-csops-scope-24C69/startup.stderr.log，SHA-256 为 d939b6da4be16b28f710dc60d58318947755fe9e72445f94e4216ae765f5331a，宿主耗尽预算返回 125。
+
+对照上一轮较长的 24C69 日志，原版 UserEventAgent-System 的 xpcproxy 已从 launchd 收到请求回复，随后以 POSIX_SPAWN_SETEXEC | POSIX_SPAWN_CLOEXEC_DEFAULT 和 launch type 1 请求替换为 UserEventAgent。该请求因 launch-type-caller 返回 ENOTSUP，launchd 随后观察到代理以 78 退出。该处是独立于 PID 1 审计查询的已测启动障碍。
+
+## 2026-12-19 09:56:36 UTC+08:00 实现普通 SETEXEC 并识别原版代理的 bootstrap 交接
+
+按固定 XNU f6217f891ac0bb64f3d375211650a4c1ff8ca1ea 的 spawn.h 与 kern_exec.c，在现有 System Mode 工作进程中支持普通 POSIX_SPAWN_SETEXEC 和 POSIX_SPAWN_CLOEXEC_DEFAULT。复用 exec 的映像验证、同 PID 替换、凭据与审计代数，并在临时描述符表应用文件动作。失败不改变旧进程状态，成功只继承 XNU 规则允许的描述符。SETEXEC 不向旧映像写 pid 输出。系统服务启动类型、端口操作、凭据和额外资源属性仍按原边界拒绝。
+
+Windows x64 重建并通过 SystemBoot 的 20 项检查。复用 ARM64 exec 夹具为旧 execve 和 SETEXEC 两条路径验证替换、父子 PID、会话、登录名、信号掩码及退出收集。SETEXEC 子例同时验证失败保留描述符、CLOEXEC_DEFAULT 收回未列出的描述符、CLOFORK 描述符显式继承、代数刷新和启动类型 1 保护性拒绝。报告在 build/test-results/ae164715-d966-4ee0-9394-4466895c4840/results.json。
+
+用同一只读原版 24C69 根和新的独立 /var，在禁网及 15 亿指令预算下复现原版交接。第 48647 行确认 UserEventAgent-System 的 xpcproxy 使用一个 PSPA_SPECIAL、选择器 4（TASK_BOOTSTRAP_PORT）、名称 0x1503，掩码、处理方式和 flavor 均为 0。第 69326 行原版 launchd 回收代理 PID 8，状态 78。固定静态信任缓存与原版 24C69 策略摘要匹配，源代理类别 3（含自身约束槽），目标 UserEventAgent 类别 1。尚未模拟启动类型 1 的同 PID 交接及跨映像 bootstrap 送出权限。日志 build/official-setexec-shape-24C69/startup.stderr.log，SHA-256 为 f41e0dc56d7fac9260d2fd58c0852569be0ef8c670f67f69e75e517e24607ef3，宿主返回 125。
+
+## 2026-12-19 10:03:30 UTC+08:00 核对原版服务接力后的资源约束
+
+在隔离候选中验证启动关系预检。只有经固定 24C69 固件策略核验、由真实 init 启动并持有私有注册 bootstrap 的受信代理才进入后续检查。候选的接力设计只认同一 WSM 任务内从 init 收到的现存 send right，只映射到 TASK_BOOTSTRAP_PORT。实际请求在验证端口之前被额外属性拒绝。这次实测没有完成端口接力或执行目标进程。标准 SETEXEC 的代码与测试保留，受保护候选仅存独立目录的补丁。
+
+Windows 10 x64 候选通过 20 项 SystemBoot 回归。在同一只读 24C69 固件、独立 /var、禁网和 15 亿指令下，原版 UserEventAgent 的请求在 52017、56027 行经过调用者预检，随后因 additional-attributes 返回 ENOTSUP。属性字段包含 Jetsam flags 0x8008、优先级 180 和 active/inactive 各 15 MiB。对照固定 XNU，置位的 0x08 是 inactive fatal，未置有效优先级标志。布局还显示线程阈值 32、端口空间硬限 25000、CPU monitor 百分数字段 254 和偏移 0xb8 的值 10。后两个字段在该 iOS 布局的完整语义仍待核实。XNU 的成功映像激活路径会应用 Jetsam、线程及端口空间属性，SETEXEC 也经过该路径。需要实现对应的资源语义再推进受保护替换。[XNU spawn 属性](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/sys/spawn_internal.h#L195) · [XNU 映像激活与资源限制](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_exec.c#L4370)
+
+宿主执行预算耗尽后返回 125。独立工作树 build/official-system-setexec-24C69/startup.stderr.log 的 SHA-256 为 1e7dc07871c1185bcf5511c59f25d849072cb007ac13cd159f9823b4cac2d3b4。旁边的 protected-handoff-candidate.patch 可在 3362e00 上应用，SHA-256 为 be4061610630d280e09558a00b06336af70a6bf161b7ca4259987dfd7b7cfe42。候选的定向报告为 build/test-results/988446ef-b9b1-4471-a093-0339dbbd8834/results.json。
+
+## 2026-12-19 10:08:55 UTC+08:00 合入 System Mode 普通 SETEXEC 与原版启动归因
+
+合入 6bf9051、3362e00 和 c176a10。主线在 Windows 10 x64 独立重链宿主并重建 ARM64 Mach-O 客体夹具。普通 exec 与 SETEXEC、跨进程凭据、映像替换后的状态和 DER 权限声明共四项定向回归通过。日志 build/int-setexec-merge/setexec-regression.log SHA-256 为 b3984d0fb19c48ca9aaadd84d76237024b5644192baccdc425413a0acee3b56c。宿主 SHA-256 为 f90ac97c9e18f961bb82b2cbfd2257d8c8b9968cd9cb3ff12e9bd34e1b7ffbad。保留现有审计代数检查和受保护启动规则。原版服务仍需实现 bootstrap 权限交接及附加资源约束。
+
+## 2026-12-19 10:08:25 UTC+08:00 · 缩短 Aidoku 设置页的 x64 Unicorn 写入路径
+
+从原版 Aidoku 设置标签的客体调用栈定位到 SwiftUI、AttributeGraph 与 Swift 运行时初始化。11,543 个抬手至合成样本中，客体主线程占 84.9%。在默认 x64 Unicorn 工作线程模式下，只省去直接命中 TLB 的普通小端 64 位写入的逐次停止检查。回调及其他慢访问仍在原内存助手之后检查退出。公共引擎保留异步计时器停止行为。
+
+Windows 10 x64 使用原版 iOS 27.3 24C69 和 Aidoku 0.9-4 四轮反向交替对照，逐轮核对完整设置画面并正常退出。抬手至设置页提交中位 10.394 秒降到 9.770 秒，首帧中位 11.737 秒降到 11.245 秒。两版各通过七项现有定向回归。独立 C 回归验证写钩子内中止时的 PC 及相邻写入，公共非私有引擎的异步超时也通过。ARM64 标准库交叉编译和宿主链接通过，PE 机器类型 0xaa64，真机尚未验证。复测方式和原始摘要见 docs/PERFORMANCE.md。
+
+## 2026-12-19 10:12:11 UTC+08:00 合入 x64 Unicorn 的 64 位直达写入优化
+
+合入 38b3fe0。Windows 10 x64 重链合并后的主线。合并验证通过写回调同步中止、公共引擎异步计时中止和 System Mode 的同 PID SETEXEC。build/int-store-exit-merge/store-exit.log SHA-256 为 49c5e23549e1932c63cebb7fd93dfed4d8c619553a30f6a7c09c5c2f0885e847，setexec.log 为 011a3066e26f6be7ddebfab38af83974c03f2b1a75425a0a4ba3d603e309cd4e。统一差异补丁中的空行保留标准上下文标记。原版 Aidoku 两版各两轮，点击至设置页提交改善 6.0%，首帧提交改善 4.2%，两项均待达到 0.5 门槛。
+
+## 2026-12-19 10:14:30 UTC+08:00 · 打包 Windows x64 独立进程剪贴板
+
+新增可选的 `-IncludeIsolatedPasteboard`。使用现有 WSM Phase 3 守护进程、Rust 桥和 ARM64 客体 iUWPPasted。打包清单绑定三件套、对应源码和 notices 的 SHA-256，并检查 Windows x64 PE 与 ARM64 Mach-O 可执行头。普通包仍包含现有应用内实现，ARM64 明确拒绝独立组件选项。包外提供固件和探针 IPA。
+
+WSM 875f781 及本地桥为 GPL-3.0-only。保留固定 WSM tarball、十个适配补丁、实际构建的 Rust 源码、锁定的 17 个 Cargo crate 及原始许可、Windows 目标实际解析的 15 个 crate 清单和固定 Rust 标准库源码。客体保留 GPL-3.0-or-later 的 iNT 适配及 ioswine 6abc931 的 MIT 许可。先在源码封装目录内用本地依赖构建，再从 ZIP 解包到另一目录，以空 Cargo 缓存和 `--offline --locked` 重建全部三件套。重建成功，Mach-O 摘要因重建环境产生差异，本轮未验证逐位可重复。两份 Windows 二进制使用静态 CRT，`dumpbin` 只列 Windows 系统依赖。对应源码 ZIP 的 SHA-256 为 `b5748c684b86a5bec9561689a4db1c952e0799db0a9dce331cfa47ab57fa4de2`，离线重建日志 SHA-256 为 `a954bda04747701d0c03707e3e4630e9dd1b7c14bd520b7695b896998f7f4dab`。
+
+用 eabc3e8 的合并宿主及 Manager 生成本地候选 `build/iNT-portable-win-x64-pasteboard-eabc3e8.zip`，SHA-256 为 `2d6a44c48bcc1f98f1402865670f7d892ddaaa7889d094d220756ae65d39f2c8`。Windows 10 22H2 x64 实查 577 个包内文件与 16 个原生 PE 头，另验客体 Mach-O。只带 System32 PATH，使用临时应用库和原版 24C69 系统目录，解包版 Manager 导入 TapLamp 并正常关闭，原版 UIKit 首帧通过。包内 Python、IPA 启动器和宿主独立启动 WSM 私有剪贴板，原有来宾探针验证初始空板、Unicode、192 KiB 与 256 KiB 的跨进程数据及替换。未访问 Windows 剪贴板。验证日志 `build/portable-pasteboard-eabc3e8-qa.log` SHA-256 为 `36680a0a8e31f599158c2509feebf4dfe8c7ce7a1524f5b4d8a2124a4c88f403`。校验器拒绝源码摘要被修改的产物，普通 x64 与 ARM64 包通过既有静态检查。此轮未通过 Manager 的授权按钮切换模式。
+
+## 2026-12-19 10:18:01 UTC+08:00 合入 Windows x64 可选的独立剪贴板便携包
+
+合入 d174b41。核对与主线 eabc3e8 宿主和当前 Manager 同源的打包验收结果。归档核对 577 个文件及 16 个 PE，另核对 ARM64 客体 Mach-O。系统 PATH 环境下从解包目录运行 Manager 导入、原版 UIKit 首帧和实际启动器的 WSM 剪贴板。192/256 KiB OOL、Unicode、空板和替换通过。随包对应源码在全新 Cargo 缓存离线重建三件套，未要求二进制逐位一致。候选归档 SHA-256 为 2d6a44c48bcc1f98f1402865670f7d892ddaaa7889d094d220756ae65d39f2c8。普通包仍支持原来的平台矩阵，独立剪贴板发行包目前仅为 x64 选项。
+
+## 2026-12-19 10:16:05 UTC+08:00 实现无诊断接收方时的 Mach 端口空间硬限额
+
+固定 XNU f6217f891ac0bb64f3d375211650a4c1ff8ca1ea 的端口空间硬限额会在表项申请时安排资源通知，表项申请仍正常完成。硬限额通知携带 fatal port，最后一个发送权释放时杀死任务。无资源诊断接收方的 System Mode 在受信 init 与平台受信子映像之间接受 hard-only 属性。用客体命名空间的现有计数核对新的表项，含保留索引、端口集与死名。私有 WSM 的内部传输别名和未交付权利不会重复计数。Mach 操作完成后，在进入下一段客体代码前按 SIGKILL 终止越限 worker。真机有接收方时会先等待采集诊断，本路径不模拟报告传递。[XNU 表项申请](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/ipc/ipc_entry.c#L176) · [XNU fatal port](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/task.c#L8092)
+
+Windows x64 重建，21 项 SystemBoot 检查通过。ARM64 客体夹具验证未受信调用者和未受信目标拒绝。硬阈值 6 的 worker 先回收重用端口，错误 copyout 未产生新权。越限的申请仍记录 KERN_SUCCESS，随后 8 个表项时父进程收集到信号 9。未设阈值的另一个 worker 继续运行，触及原有运行时容量上限时重复失败保持输出原值，释放接收权后可重试并正常退出。报告为 build/test-results/488ac18e-7e5e-4067-9d00-755de29492c2/results.json。
+
+软限额、受保护 SETEXEC、Jetsam 以及其他未实现属性继续拒绝。此轮没有启动原版 UserEventAgent。原版 PID 1 的代数 0 令牌写入点仍未定位，校验规则沿用现有实现。
+
+## 2026-12-19 10:20:19 UTC+08:00 合入 System Mode 端口空间硬限额
+
+合入 11dbea4。用主线 x64 Unicorn 重链宿主并重建 ARM64 客体夹具。受信启动的端口硬限额及既有前台进程策略定向回归均通过。build/int-port-limit-merge/regression.log SHA-256 为 031b29e199bf308e5c3404b9d9dbec1d3217509a316e21dec2e222bb6abdfb83。当前实现覆盖无诊断接收方时的 SIGKILL。既有命名空间容量仍限制可达到的表项数。原版常驻服务、受保护替换、软限额和诊断交付仍待验证。
+
+## 2026-12-19 10:26:30 UTC+08:00 修复原位更新后 Manager 保留旧版本详情
+
+原版 FileManager 更新成功后，WPF 替换列表的 ItemsSource 会遗留旧 SelectedItem。完成状态和磁盘安装槽已经更新，版本详情仍显示旧值。应用行现按 Bundle ID 保持同一个 WPF 项目。刷新排序和过滤时复用可见行，版本数据变化就更新行内容及详情，从而保留应用选择和有效版本。
+
+Windows 10 x64 上经实际 Manager 文件选择器与确认对话框把原版 FileManager 从 1.3.2 (26) 更新到 1.3.3 (27)。原 Manager 进程和窗口句柄不变，UI Automation 读取同一选中应用以及新版本。文档 SHA-256 不变。报告 build/manager-version-refresh/6dbf159f50f74c0996c8ec2ce1c00b63/verification.json 的 SHA-256 为 94dece2fbd99542034c190979ec4eaefff325e5bf052a00d0308709374f00c10。现有 Manager 网络与剪贴板回归通过，ARM64 Manager 完成交叉发布，真机待测。
+
+另用干净 cd5913e 的 x64 独立剪贴板便携包验证产品入口。实际 Manager 先创建 Calculator 快捷方式，随后保存独立进程模式并关闭。Windows Shell 从同一快捷方式打开原版 Calculator，包内宿主及自己的 WSM 守护进程启动并正常关闭。隔离应用库和已有快捷方式保留，Windows 剪贴板未参与。验收报告 SHA-256 为 cfbd187200571df1bdf62f2c192812da61fb2a70b95ccfbb154c18fc93fd795d。
+
+## 2026-12-19 10:26:27 UTC+08:00 跟踪 System Mode 进程的 Jetsam 活动状态
+
+对照固定 XNU f6217f891ac0bb64f3d375211650a4c1ff8ca1ea。线程阈值的诊断条件仅在 DEVELOPMENT 或 DEBUG 的线程创建路径启用。Jetsam 的 inactive fatal 需要活动判定和 phys_footprint 账本，尚无足够的客体计数。本次支持 proc_info 的 DIRTYCONTROL 基础路径，使未受保护的客体工作进程可以为自己启用 TRACK，设置和查询真正的 TRACKED/IS_DIRTY 状态。尚未跟踪时 SET 返回 EINVAL，重复设置同值返回 EALREADY。父进程只读查询自己的直系子记录，普通 exec 与读取签名快照都不会重置进程状态。未回收退出记录保留末次快照，回收后查询返回 ESRCH。未实现的 idle-exit、延迟、跨进程写入和内存限额保持原有拒绝。[XNU 线程阈值](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/thread.c#L1332) · [XNU dirtycontrol 入口](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/proc_info.c#L3129) · [XNU dirty-state 状态机](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_memorystatus.c#L3166)
+
+Windows x64 重建并通过三项定向回归，复用 WSM 凭据和 exec、签名校验、Mach 空间硬限额的 ARM64 夹具。子进程报告 untracked → tracked → dirty，父进程通过已有直系子进程关系读出同一个状态。拒绝父写入、子查询父以及不支持的 idle-exit。跨 exec 保留 dirty，置净后两边读到 TRACKED。异常终止并回收后查询返回 ESRCH，另一个进程从未跟踪状态启动。
+
+同一只读 iOS 27.3 24C69 固件、独立 /var、禁网与 3.5 亿指令预算下复跑。原版 PID 1 对 fsck（客体 2、Windows 36452）、第一个 mount（客体 3、Windows 28716）及第二个 mount（客体 4、Windows 20092）的 DIRTYCONTROL_GET 成功返回 0，表示未启用跟踪。原版日志 build/official-jetsam-dirty-24C69/startup.stderr.log 的 1424、1910、2604 行分别对应这三个查询。后续还记录了 PID 5–7 的成功查询。SHA-256 为 bc640150fc8dbcb7dabbf4a92ea0d34e2a9b472b99f12fff58e60fc3bc781be9，宿主因指令预算退出 125。受保护的原版服务接力及内存终止行为仍待实现。
+
+## 2026-12-19 10:28:11 UTC+08:00 合入 System Mode 活动状态查询
+
+合入 77aff9b。复核原版 24C69 的实际启动日志与三项定向用例。launchd 对真实 fsck、mount 和后续受管进程的 DIRTYCONTROL_GET 已从不支持转为返回实际状态。日志 SHA-256 为 bc640150fc8dbcb7dabbf4a92ea0d34e2a9b472b99f12fff58e60fc3bc781be9。仍待验证 Jetsam 内存记账及原版服务接力。
+
+## 2026-12-19 10:23:40 UTC+08:00 · 复用 DirectComposition 的客体滚动纹理
+
+在固定版 ioswine 的逐像素复用规则和现有 Direct2D 滚动对照基础上，修改 DirectComposition 消费真实客体纹理的流程。显示纹理与上一帧一致时，在同一表面移动可复用的区域，再分带上传实际差异和移出源区域。落后于客体帧、失效或 GPU 操作失败时使用完整像素更新。保持原有预览、CPU 参照和显卡回退。
+
+Windows 10 x64 主机以原版 iOS 27.3 24C69、Aidoku 0.9-4 进行双版功能对照。两个方向各复用 647 行，每次首个客体滚轮提交的上传量由 1,166,880 降至 159,120 字节，随后相同帧无上传。每方向仍有两次客体提交。实际 150% DPI 下固定夹具与原版应用完成合成像素核对。修正缩放夹具在初始已为 480×720 时没有改变物理尺寸的问题。主线集成基线的 x64、ARM64 宿主链接通过，x64 五项定向测试通过。ARM64 真机和客体 30 FPS 尚未验收。原始日志和复测参数见 docs/PERFORMANCE.md。
+
+## 2026-12-19 10:27:43 UTC+08:00 · 跳过无变化的 DirectComposition 重绘提交
+
+删除 DirectComposition 按纹理完成循环时无条件设置的变更标记。由实际纹理上传、成功表面滚动及视觉状态变化触发提交。在已显示的 +18 行预览上使窗口无效，确认重绘且上传 0 字节。旧宿主在该位置多提交一次，修正后提交计数不变。窗口预览、真实滚动补区和三层纹理更新三项定向通过。
+
+## 2026-12-19 10:30:09 UTC+08:00 合入 DirectComposition 滚动纹理增量更新
+
+合入 225de77 和 24e96e8。复核原版 Aidoku 的纹理上传统计和实际 Windows Graphics Capture 画面对照。合并后的主线宿主在 Windows 10 x64 重链，三项 DirectComposition 定向用例及两项 System Mode 进程状态回归通过。build/int-dcomp-system-merge/lifecycle.log SHA-256 为 d84c475416669448db1e1fb402a301c9d04230c1ff8e7c3a891043dd4de7a929，system.log 为 70caa2dde9b636014c1b51ffd2a0bfb197df82564fe079eed39962654d945111。客体持续 30 FPS 和 Windows ARM64 真机仍待验收。
+
+## 2026-12-19 10:37:41 UTC+08:00 按本机范围执行当前验收
+
+按用户确认，将当前交互和发行物验收放在本机 Windows 10 x64。先前的 Windows 11 虚拟机报告作为已有证据留档。已停止本轮虚拟机流程，核对专用 QA 虚拟机为 Off。更新路线图和测试入口说明，继续记录实测平台、物理 DPI 与运行环境。
+
+## 2026-12-19 10:46:10 UTC+08:00 · 复核 Unicorn 热 TLB 紧凑布局实验
+
+为减少原版 Aidoku 设置页的普通访存开销，试验将固定版 Unicorn 热 TLB 槽由 64 B 压缩至 32 B，将物理页号移入同步更新的慢路径记录。两版各通过七项定向回归。4 KiB、16 KiB 地址冲突及牺牲槽、物理回调、刷新重映射和写保护也一致。并行背景下四轮的交互中位数受末轮原版影响。背景客体退出后，反向配对只相差 205 毫秒，候选首帧较慢。六轮均正常退出且完整设置页 RGB 一致。撤回候选，保留源码差异、实测和复测方式于 docs/PERFORMANCE.md。下一轮定位普通载入的实际 x64 生成指令。
+
+## 2026-12-19 10:49:08 UTC+08:00 合入 Unicorn 热 TLB 槽实验记录
+
+合入 6c61b8a8。核对本机四轮有背景客体的对照和后台客体退出后的反序复核。六轮画面一致并正常退出。反序复核只见约 1.8% 的点击提交改善，同时首帧较慢。本轮保留测量和候选差异的摘要，生产 Unicorn 继续采用原布局。
+
+## 2026-12-19 10:51:03 UTC+08:00 · 验收本机前台文档选择
+
+在 Windows 10 22H2 x64 本机交互桌面使用主线宿主 cd5913e、原版 iOS 27.3 24C69 和固定 ioswine 6abc931 的 DocumentPickerProbe。UIKit 窗口获得前台后点击 Files，打开生产宿主的 Windows 原生文件选择器。选择临时库之外的 `选择 文档.txt` 后，原版 UIKit 探针报告一次 `pick=1 open=1 current=1 urls=1` 和 `copy fileURL=1 bytes=17 exact=1`。实际只读副本位于该安装私有的 `/Data/tmp/Inbox/`，原文件保持可写，两份文件的 17 字节及 SHA-256 一致。按完整程序路径、进程身份和本次临时库核对并关闭原窗口，宿主 PID 11904 退出 0。宿主关闭前缓存客体标准输出，验收同时核对了文件打开轨迹、原始回调输出和退出状态。独立工作树报告 `build/drop-qa/stock-4d7e44ea0d244b94a820e3686b771641/verification.json` 的 SHA-256 为 `23c74ed5e7c57bc16d3f600e91ecb16655526a3a65a76117f946d74259cf2fec`。
+
+本机隔离桌面的既有 Shell 数据对象拖放回归也通过，保留 Unicode 文件名、可写的 `Documents/Inbox` 副本及目录拒绝检查。独立外部 OLE 源在本机前台未完成 Drop，资源管理器实际手势仍待验证。UIKit 建立了场景 URL 上下文后才提供公开的 UISceneDelegate 接收方法。另行尝试的旧式 UIApplicationDelegate 文档入口在当前参考系统未得到探针激活及回调证据，差异仅留作本地研究。此提交更新验收记录。按当前本机范围执行，专用 QA 虚拟机已恢复 Off，未使用该虚拟机运行测试。[UIKit 场景 URL 上下文](https://developer.apple.com/documentation/uikit/uiopenurlcontext) · [应用委托打开 URL](https://developer.apple.com/documentation/uikit/uiapplicationdelegate/application(_:open:options:))
+
+## 2026-12-19 10:54:15 UTC+08:00 合入本机文档选择验收并核验双架构便携包
+
+合入 2fe3f67。本机 Windows 10 x64 的实际前台窗口使用系统原生选择器选择含中文的文档。探针通过原版 UIKit 委托收到一次文件 URL，读回私有 Inbox 只读副本的全部 17 字节。原件仍可写，宿主退出 0。资源管理器交互拖入与拖入后自动打开仍待验收。
+
+从干净的 8592a8d 打包，检查两个归档的 packagingRevision 和 packagingWorkingChanges。build/iNT-portable-win-x64-firmware-pasteboard-8592a8d.zip SHA-256 为 06fa5897a906b9abf3722f01455bb2d0b6d64d0a11cdc133160d152bc69cad32。579 个文件和 17 个原生组件通过包检查。本机解包后在 System32-only PATH 下验证 Manager 实际导入、原版 UIKit 首帧和跨进程独立剪贴板。build/iNT-portable-win-arm64-firmware-8592a8d.zip SHA-256 为 40bf1da207de6dc9a5558b44754ffe92b68f0928d08c93db34318daa65fdf6ea。572 个文件和 14 个原生组件通过静态检查。相同源的 ARM64 翻译宿主与实验原生宿主已完成交叉链接并核对 PE 0xaa64。ARM64 来宾执行仍待验收。
+
+复跑只读原版 24C69 启动，以独立数据卷、禁网和 7.5 亿指令预算追踪 PID 1 审计请求。调用栈由 launchd 自身进入 libsystem_kernel。对实际令牌地址记录最后的写入者，第 17658 至 17661 行定位到原版 launchd 的一次 32 字节上下文复制。随后的查询读到 PID 1、代数 0，当前客体进程代数为 1，按现有检查返回 ESRCH。build/int-audit-origin/write/f30b30192622478f809f6fc9ddb639fb/startup.stderr.log SHA-256 为 ed0b13322148f477123fb3c6d2ab2cb8c35503b414c20ff5e509a1b9ce251824。上下文中的原始代数仍待追踪。诊断宿主和局部地址观察脚本保存在本地，生产查询与验证规则保留。进程在指令预算处退出 125。[固定 XNU 参考](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_proc.c)
+
+## 2026-12-19 10:49:28 UTC+08:00 · 定位 Aidoku 的 x64 生成码访存热点
+
+复用已有 Aidoku 设置页基准，只采样本轮新建应用进程。解码抬手至合成阶段的 1,144 个生成指令样本，其中 295 个命中翻译块预算字，另有 149 个命中 TLB 查询相关访问。核对原版设置页画面及应用退出均通过。优先尝试精简预算字的生成码，保留现有指令、块、退出与调度检查。原始数据和口径见 docs/PERFORMANCE.md。
+
+## 2026-12-19 10:54:53 UTC+08:00 合入 Aidoku 设置页的宿主 JIT 指令归因
+
+合入 c405872。复核 1,144 个可解码 JIT 指令样本，295 个命中翻译块预算字读写，149 个命中 TLB 相关指令。样本用于决定下一次优化对照，本次诊断没有直接计量独占开销。原版窗口画面和正常退出检查通过。
+
+## 2026-12-19 10:56:15 UTC+08:00 · 帧脚本沿用已安装应用的剪贴板授权
+
+Windows x64 运行环境里的原版 UIKit 应用，原来只能在桌面窗口启动时使用 Manager 按安装版本保存的剪贴板选项。帧脚本显式请求导入或导出通用板时，现沿用同一安装版本的授权和同一个私有会话入口。标准宿主和系统目录是复用授权的前提。普通截图无需启动会话。单次关闭、其他应用、更新后的版本和显式宿主覆盖按原规则检查。复用 WSM managed.rs 的专用会话及按需服务进程、ioswine 数据提供程序和原版 Pasteboard.framework/Foundation。帧脚本只访问临时捕获剪贴板。
+
+PowerShell 7 下，`tests/catalog.py Catalog.test_pasteboard_default_is_bound_to_one_app_version -v` 通过，覆盖已授权的双向脚本、会话进入和回收、普通截图、无授权的另一应用、单次关闭、自定义宿主及原位更新。现有启动器的剪贴板键、局部剪贴板、外部会话环境剥离和编辑键顺序四项通过。
+
+Windows 10 x64、Unicorn、iOS 27.3 24C69 固件提取目录，禁网并使用已核对 SHA-256 的原版 FileManager 1.3.3 (27) 与 OpenNotes 0.1.0 prototype.36。两个应用通过各自版本授权启动，未显式强制剪贴板模式。每个脚本在原版编辑器选中文本，通过临时板和来宾通用板转存，替换成对照文本，再从通用板读回原文并追加后缀后保存。以 `--no-pasteboard` 复跑显式导入请求，启动器返回 125，未创建帧、会话或工作进程。
+
+FileManager 的 Windows 应用、会话和工作进程 PID 依次为 30688、34952、20220。OpenNotes 对应 35000、21064、23024。两组应用和工作进程分别通过客体 `getpid` 得到各自 Windows PID。每个私有 WSM 会话独立分配任务 100 为客户端、101 为服务端，两组均实际查找、登记、接收请求和发回应答。两组工作进程并行时结束 FileManager，应用退出 23，三进程全部回收。OpenNotes 继续通过原版 Foundation 收到独立工作进程的应答，912 字节和 196 字节的两条回复出现在 FileManager 最后一笔客体时钟约 37.6 秒之后。原版应用保存 `independent OpenNotes body restored`，原有测试笔记保持 `iNT note body 36`。OpenNotes 正常退出 0 并回收会话。FileManager 保存的文件独立读回 `copied text from isolated FileManager restored`。
+
+本地实测证据在独立工作树 `build/real-clipboard/4b0c64690fd9458d8174ee01aea6895b/`，`verification.json` SHA-256 为 `e445dabc7337146249bb7188cbaf0a4c1ba552b4d9ed2b776f3e2b121a64c678`。本轮验收覆盖私有剪贴板、权限范围和异常退出隔离。通用共享服务及 Windows ARM64 仍待验收。
+
+## 2026-12-19 10:57:56 UTC+08:00 合入原版双应用剪贴板服务的授权及故障隔离验收
+
+合入 00ac81b。本机主线的 25 项启动器回归与 13 项应用目录回归通过。默认宿主下显式请求导入或导出剪贴板的 UIKit 帧脚本，使用本次运行选中的安装版本授权。复核原版 FileManager 与 OpenNotes 的独立 WSM 请求、不同持久内容、FileManager 强退的三进程回收以及 OpenNotes 随后的 XPC 回复和正常保存。关闭授权时在创建进程前拒绝该操作。通用共享服务的持久授权与故障隔离待验。
+
+## 2026-12-19 10:57:44 UTC+08:00 · 复核 x64 翻译块预算内存加法
+
+根据真实 Aidoku 的宿主 JIT 采样，尝试将 x64 块预算更新改为同地址的内存加法，保持两个额度和退出判断。标准库及宿主链接成功，五项现有定向回归与两条停止检查通过。其他测试轨道确认清场后，原版应用四轮交替对照的完整 RGB 一致，均正常退出。两个顺序的设置页提交均较慢，抬手至提交中位从 11.473 秒增加到 13.733 秒。撤回候选，保留复测方式及原始结果于 docs/PERFORMANCE.md。
+
+## 2026-12-19 10:58:52 UTC+08:00 合入 Unicorn 执行预算负结果
+
+合入 8c2456e。排他四轮原版 Aidoku 的画面一致且均正常退出。候选仍需在内存中读取预算字，点击至设置页提交的中位数从 11.473 秒升至 13.733 秒。候选已撤回，主线保留诊断、性能数据和五项定向回归记录。
+
+## 2026-12-19 11:09:26 UTC+08:00 保持 System Mode 普通映像替换的活跃 bootstrap 权限
+
+原版 XNU 在任务建立时传继已持有的 bootstrap 和登记发送权。iNT 沿用宿主 WSM 的既有任务，只恢复旧映像在成功替换时实际保留、仍有效的继承发送权。若送出权在任务自己持有的 bootstrap 槽及登记槽之间移动，新映像读取实际最后存放的单一槽。被清除的槽或内存登记保持为空。未经支持的新本地权利和重复挂接在旧映像仍运行时被拒，失败回滚保留旧映像。成功替换后继续更新已有 WSM 审计代数。受保护启动类型、附加策略和签名校验沿用现有规则。[固定版 XNU 任务 IPC](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/ipc_tt.c)
+
+Windows 10 x64 重建并通过六项相关回归。ARM64 客体实际以普通 execve 及普通 SETEXEC 在同一 Windows 工作进程中与父进程继续用标准 Mach 收发，并验证代数递增、无效的路径与本地端口回滚、只在一个槽保留、清空后再次替换及注册共享内存的原字节。最终定向报告 build/int-exec-boot-rights/controlled-rights.log SHA-256 为 825b48628d35b25af9338c888ea7dd2807ddefde3c330f2f9caf03c505229746。
+
+在同一只读原版 24C69 固件、独立 /var 和禁网下重跑。通过 tests/userspace.py 的 41 个证据检查点，达到原版 SpringBoard 启动请求。UserEventAgent、watchdogd 等受保护的同 PID 接力仍按策略拒绝。SpringBoard 仍处于附加属性验证。1.5B 指令预算结束时宿主退出 125。build/int-exec-boot-rights/24C69-e4f7eb67ae4b480b802432e03f10e777/startup.stderr.log SHA-256 为 40bd21665c5b8bef6c99c68bbe6d13dc795abe2a982c5caf133c651e63215a62。
+
+## 2026-12-19 11:01:44 UTC+08:00 · 验收本机微软拼音预编辑与 UIKit 提交
+
+Windows 10 22H2 x64 本机使用 iOS 27.3 24C69、现有微软拼音及临时 UIKit 窗口。诊断宿主基于 a08993e 的生产输入桥，仅记录当前窗口的 IME 消息。复用固定 ioswine EditProbe 的界面及真实 UIKit 文本控件，临时探针只增加目标字段的 UTF-8 字节对照。每枚扫描码发送前核对前台、焦点、窗口与本次进程。沿用窗口已激活的简体拼音，未调用切换路径。语言列表和键盘布局配置测试前后一致。
+
+真实键盘输入 `nihao` 后，Windows 报告开始组合、候选更新和 `ni'hao` 预编辑。按空格后，收到 `WM_IME_CHAR` 的 U+4F60 与 U+597D。原版 UIKit 的目标字段产生一次编辑回调，来宾对照 `e4bda0e5a5bd` 完全匹配，计 2 个 UTF-16 单元及 6 个 UTF-8 字节。PID 33632 正常退出 0。独立工作树 `build/ime-qa/run-abed4028b5394c0bb488ae958b0c89d0/verification.json` 的 SHA-256 为 `1d46a8c5135e0fbb120f46f30b2ab3173cecbb347b12fc6756503615f45bfe75`，同目录 `guest.log` 为 `a59b6dfc1c840095f5e96b937f8ec5e3eb787dfcd44a4ded35edd6f32465fbb6`。本轮确认 Windows 候选更新事件与提交字节，候选窗绘制位置和 UIKit 应用内标记文本仍待验证。未修改生产输入桥，诊断助手和测试材料留在本机。Win11 QA 虚拟机保持 Off。[Windows IME 组合消息](https://learn.microsoft.com/windows/win32/intl/processing-the-wm-ime-composition-message)
+
+## 2026-12-19 11:10:32 UTC+08:00 合入当前本机的微软拼音验收
+
+合入 203a751。复核本机真实窗口、微软拼音的预编辑、候选更新及原版 UIKit 一次中文编辑回调。测试文本的六个 UTF-8 字节匹配，宿主正常退出，语言与键盘布局配置前后一致。状态表持续跟踪候选窗位置、应用内标记文本和触摸输入。
+
+## 2026-12-19 11:16:30 UTC+08:00 将原版启动检查接入统一 SystemBoot 入口
+
+SystemBoot 可选用 BootSysroot 执行原版 launchd 的早期启动检查。复用现有固件标识和事件顺序检查，在每次报告目录创建独立 /var，禁用来宾网络并保留原始输出。boot.json 分别记录实际执行文件摘要、检查点、宿主退出、预算和超时。无固件参数的 SystemBoot 保留原有定向夹具。
+
+在本机 Windows 10 x64 的隔离工作树运行正常入口，五项受控用例和原版 24C69 启动检查均通过。原版启动报告标记早期检查点成功，宿主按指令预算退出 125。总报告 build/int-original-boot-runner-d2aa1f5abe954459850a355f7187ec55/build/test-results/deb841dc-90de-4bbf-bcce-406ff6012e5b/results.json 的 SHA-256 为 cbcd02f3b5a575ae0ad7cb565da2665374a753024022fb7b9b4046ebb4e22f68，original-boot/boot.json 为 ab5dca2d5b9e5274cf404d612fbb22829e2c123efde179bb4c2e6ba04693b268。另确认缺少固件的调用返回 2，报告不记录运行或检查点成功。上一轮替换权限改动后，Windows ARM64 的翻译宿主和实验原生宿主已在本机交叉链接并核对 PE 0xaa64。
+
+## 2026-12-19 11:15:15 UTC+08:00 · 成组启动复用 WSM 目录并单独撤销剪贴板服务
+
+安装库的 `run-pasteboard-group` 使用同一 `managed.rs --catalog` 监督器处理 2–16 个原版应用的已保存授权。当前安装版本须各自选择「独立进程」。启动器为每个版本生成独立名称、WSM 客户端授权和 worker 数据目录，宿主将 Pasteboard.framework 的查找与既有 pasted worker 的登记映射到该版本的同一个私有名称。NSXPC 单持有者检查和原服务协议仍负责来宾数据隔离。协调器不从外部环境接受 WSM 会话凭据。
+
+目录支持可信启动器通过私有标准输入撤销一个名字。WSM 回收该名字和在途权利，停止对应 worker，其他服务继续运行。客户端退出、当前版本变更或保存的授权撤销时，启动器撤销相应服务。原位更新后重新授权也不会恢复旧版本的入口。目录模式与普通私有会话均按需启动，目录内的应用和 worker 禁网。组内单个应用启动失败时只撤销该应用的服务。Ctrl+C 由组启动器接收，通过 Win32 窗口关闭流程给应用保存时间，再关闭目录和存活的服务进程。
+
+Windows 10 x64 重链默认宿主及 WSM，七项 Rust 定向通过。复用原版 Foundation 的 `tests/named_session.py --catalog`，初始未授权查询和撤销后的旧授权查询均返回 113，另一服务使用同一 worker 返回真实请求。传统单服务 `tests/pasted.py --isolated` 已复测 Unicode 和 192/256 KiB。安装库版本、目录响应校验、单应用启动失败、主动取消及现有启动器定向回归通过。另在独立 Win32 桌面核对真实窗口收到 WM_CLOSE 后正常退出，取消也回收了无窗口的测试宿主。
+
+Windows 10 x64、Unicorn、原版 24C69 固件提取目录。FileManager 1.3.3 (27) 和 OpenNotes 0.1.0 prototype.36 的请求通过同一个 Windows 目录进程 24684。FileManager 的应用和 worker PID 为 33176/17540，WSM 任务为 100/101。OpenNotes 对应 PID 34632/8836，WSM 任务为 102/103。原版客户端分别查找、登记并通过真实 Foundation XPC 读写自己的通用剪贴板。使用保存授权的同一入口撤销 FileManager 后，其 worker 在两个应用仍运行时退出，重新启动该组返回 125，未创建新目录。随后强退 FileManager 返回 23。OpenNotes 在原 worker 上继续收到 912 字节和 196 字节回复，保存准确的 `independent OpenNotes body restored`，原有笔记也保持准确。FileManager 先前写回的文本独立核对为 `copied text from isolated FileManager restored`。完成后目录和两个应用的相关五个进程句柄全部退出。
+
+实测报告位于独立工作树 `build/real-catalog/fa0bc55c48e04f7891b6d8193c37e6e0/verification.json`，SHA-256 为 `349e1985c7dd85bd0153f900287ca318d89833c82d3b3910ffefad361ae4a7e1`。本轮覆盖一个目录监督器承载多项已授权私有服务。共享同一个原版服务进程、跨 Windows 用户隔离和 ARM64 仍待验收。
+
+## 2026-12-19 11:23:19 UTC+08:00 合入按版本授权的 WSM 受管应用目录
+
+合入 8b5211b。Windows 10 x64 主线重链宿主，配套 WSM 桥通过两个 Foundation 服务的定向实跑。撤销服务后，原已授权查找被拒绝，另一项服务的原 worker 继续回复。build/int-shared-catalog-merge/catalog-qa.log SHA-256 为 9696aabe94005c3b8125431af0777a1f8d09de601c2dda8cdfff4dee1b127c4d。四项剪贴板授权与组退出定向回归通过。
+
+复核本机双原版实测。FileManager 和 OpenNotes 使用同一个目录监督器，各自持有不同的 WSM 客户端任务和服务进程。撤销 FileManager 的授权后，它的 worker 回收，旧授权再次启动被拒。OpenNotes 的原 worker 继续返回实际 XPC 回复，正文保存与重读通过。双原版报告 SHA-256 为 349e1985c7dd85bd0153f900287ca318d89833c82d3b3910ffefad361ae4a7e1。共享同一份原版服务状态、跨 Windows 用户访问控制和 ARM64 仍待验证。
+
+## 2026-12-19 11:08:32 UTC+08:00 · 核对原版 Aidoku 翻译与装页的重复工作
+
+以原版 Aidoku 的现有 Windows 窗口基准，补充同一完整翻译块键重复生成、全缓存刷新和共享缓存物理页初始装入的诊断。启动 12,360 个样本中只有 31 个完整键重复，点击后至合成的 4,232 个样本无完整键重复。物理段映射和首次写入启动约 102 毫秒、交互约 26 毫秒。应用画面及正常退出通过。保留运行及摘要于 docs/PERFORMANCE.md，转向首次翻译与高频跨块分派。
+
+## 2026-12-19 11:19:41 UTC+08:00 · 验证普通 A64 返回的跨块尾跳
+
+验证 x64 宿主可让普通 `RET` 直接查询既有跳转缓存并尾跳，动态状态和未命中仍由原助手处理，带认证返回仍采用原分派。标准 Unicorn 构建和六项定向检查通过。原版 Aidoku 排他四轮设置页 RGB 完全一致且正常退出，抬手至提交中位数从 10.975 秒增至 11.013 秒，首帧差值随顺序反转。撤回候选，保留原始记录和实验差异的校验值于 docs/PERFORMANCE.md。
+
+## 2026-12-19 11:25:40 UTC+08:00 合入 Aidoku 翻译重复与普通返回实验
+
+复核并合入 ef98cd7 的实验记录。点击阶段抽样 4232 个完整翻译块键无重复，普通 RET 候选组合四轮的点击中位数为基线 10.975 秒、候选 11.013 秒。首帧结果随运行顺序反转。合入诊断和测量记录，运行时仍使用原有分派。
+
+## 2026-12-19 11:22:46 UTC+08:00 · 将微软拼音候选窗定位到 UIKit 插入点
+
+复用 ioswine 键盘桥的第一响应者定位和 EditProbe 的公开 UITextInput 几何入口。处于编辑状态且具有有效插入点时，从 `selectedTextRange` 与 `caretRectForPosition:` 读取 UIKit 的实际坐标，经视图、窗口和屏幕坐标转换后，与同一次绘制提交配对。Win32 用真实的绘图视口换算客户区像素，包含缩放和留白。宿主仅在拥有前台焦点时对本窗口的 IME 上下文设置位置，分别记录成功写入的覆盖项，失焦或无有效几何时恢复此前设置。Windows 继续通过既有 `WM_IME_CHAR` 路径提交文本。[UIKit 插入点几何](https://developer.apple.com/documentation/uikit/uitextinput/caretrect%28for%3A%29) · [Windows 组合窗位置](https://learn.microsoft.com/windows/win32/api/imm/ns-imm-compositionform)
+
+在 Windows 10 22H2 x64 本机 150% DPI 与原版 24C69 环境，先后观察 EditProbe 两种尺寸下的系统微软拼音。原视口 540×1170，插入点在客户区 (46,448)–(50,488)，预编辑从约 (45,488) 开始，候选条紧接其下。缩窗后视口在客户区从 (103,0) 开始、宽高 478×1036，插入点移至 (144,397)–(147,432)，实际预编辑移至 (144,432)，候选条同样随之移动。两幅截图都显示 `ni'hao` 和第一候选“你好”。实际微软拼音采用系统组合窗的位置，本次未设置候选表覆盖。空格仅触发一次 UIKit 编辑，中文的六个 UTF-8 字节精确匹配。另分别验证 Windows 失焦及 同一 Win32 前台窗口内 UIKit 退出编辑后的恢复，宿主均退出 0。原版 EditProbe 的 `Lifecycle.test_window_typing` 通过。ARM64 翻译宿主交叉链接且 PE 0xaa64 校验通过，真机运行待验证。语言及键盘布局配置前后一致，UIKit 应用内标记文本留作后续工作。
+
+独立工作树的本机证据位于 `build/ime-qa/caret-ebd6fa429f36483a94a576e227937d7f/`，`verification.json` SHA-256 为 `a532775f545064e2bc0b8e98a198df590fad6ce1b4508454eb0e4f40a651a267`，两个候选截图分别为 `33135037e49aa441408fecb5dd8eeb3536546a00f063be3c61d065d9cf08e971` 与 `5af907cd582366932814391d5f622fc6b44d483a8f81a34f702b9ed1ce0069ee`。同一前台窗口内无插入点的回退报告 `build/ime-qa/fallback-0df9c769b5984810a34cbdf112d3a9c3/verification.json` SHA-256 为 `38015f0aef819496559ee9d37d264a69240f43f7c7135d44beea760dc663c948`。
+
+## 2026-12-19 11:28:43 UTC+08:00 合入 UIKit 插入点与 Windows 拼音候选窗
+
+合入 4f75626 的本机真实微软拼音验收。主线整合时让当前帧在每次备用提交前重新附送同一插入点，避免前一个已拒绝的图层请求消耗几何。Windows 10 x64 重新链接宿主和 UIKit 客体桥，使用新产物通过 EditProbe 键盘及保留图层定向回归，日志 build/int-ime-catalog-merge/lifecycle.log SHA-256 为 a461095887324c210695ebcbeda6eabdc65bf6f12db532ea4af13bd0b2c439bf。未注入图层拒绝，也未重复占用前台输入。Windows 11 虚拟机历史证据保留，当前验收使用本机物理 Windows 10 x64。
+
+## 2026-12-19 11:35:24 UTC+08:00 配置 System Mode 会话进程预算
+
+原版 24C69 的 xpcproxy 批量启动频繁撞上原有的八个子进程限额。引入主机端 --boot-process-limit 和测试入口 -BootProcessLimit。默认仍为含 PID 1 的 9，显式范围为 2–64。Windows Job 执行预算减一后的并发上限，既有父子进程身份映射传递同一上限，客体通过 kern.maxproc 读回。父进程等待表饱和时额外打印实际数量。
+
+Windows 10 x64 构建通过。默认及显式 2、3 上限的嵌套夹具通过，在 2 时实际 Job 返回 EAGAIN，在 3 时原客体孙进程的 PID 3、PPID 2 落盘。普通启动、身份和保留 WSM bootstrap 的 exec 回归均通过，CLI 另验证四种错误输入。首次 WSM 回归用了旧版夹具，只找到两次 adopt。换用上一轮已核对的现行夹具后完整的四次 adopt 检查通过。build/int-boot-process-budget/boot-abi.log SHA-256 为 9aa293219e4247538029df54f13b960f3bb02c93f4ea6924ae13e76c29e28801。
+
+原版 24C69 以 16 个进程预算、禁网、单独 /var 和 15 亿指令重跑，41 个早期检查点通过，未触发外层超时。日志显示 15 个子进程记录占满，仍遇到附加启动属性和进程类型限制，宿主以 125 结束。实际报告在 build/int-boot-process-budget/24C69-16-49ba11dea6dc4a1c8d93753391ef7c60/boot.json，原始启动日志 SHA-256 为 80db9443152a2bb033722e3ed2e581bbbcc3e42fdcbfcab4e2fd7784d0aa5a41。原版常驻服务和 SpringBoard 仍待运行验收。ARM64 这一改动未在真机运行。
+
+## 2026-12-19 11:38:00 UTC+08:00 · 本机独立窗口站验收 UIKit 剪贴板与失焦取消
+
+基于 `e71a6ae` 宿主，复用 `tests/clipboard.cpp --isolated-logon` 的新登录会话、窗口站和现有 EditProbe 夹具，在 Windows 10 22H2 x64 本机以原版 iOS 27.3（24C69）UIKit 跑通 ASCII、中文及表情的 Ctrl+V/Ctrl+C 和真实 Win32 `CF_UNICODETEXT` 往返。诊断宿主仅在不可见私有站用测试线程的活动窗口替代系统前台判定，并允许暂停客体输入出队。Ctrl+X 入队后切换到另一个实际 Win32 窗口，再回到原窗口才放行，日志确认原窗口已活动、焦点代次已失效。剪贴板所有者、内容和版本不变，新的 Ctrl+C 读回客体原文本。真正选中 UIKit 安全文本字段后 Ctrl+C 同样保留预置剪贴板和版本。原版应用正常退出，既有独立窗口站 C++ 转换和往返定向回归也通过。
+
+物理交互站原剪贴板已有八种格式，Windows 剪贴板历史也已启用。本轮仅统计格式数，没有读取内容或写入，不需要恢复，也未调整系统设置。Windows 10 物理前台键盘及系统前台判定待验。本轮仅记录验收。独立工作树 `build/clipboard-qa/run-cccf3fcc9ec5412ba70563c1f6f31b6b/verification.json` SHA-256 为 `cea4f048e24d587184b39197ee4b5e0ca570eb1712d679fca3457b4725a6d62a`，同目录来宾日志 `guest.out` 为 `1ffe28e4628414c786556f499710da801d88577d413a1ee34fe51185a05d3898`，宿主跟踪 `guest.trace` 为 `e4936f60be1a69ed39381eee81e4c35fccae0ababa0cfb9bbad8ec99d666032d`。
+
+## 2026-12-19 11:39:31 UTC+08:00 合入本机私有窗口站剪贴板证据
+
+核对 13bde04 的原版 EditProbe 报告和 SHA-256 cea4f048e24d587184b39197ee4b5e0ca570eb1712d679fca3457b4725a6d62a。真实剪贴板完成两种文本往返。测试线程的真实焦点在两个 Win32 窗口间切换，已排队的 Ctrl+X 被取消，安全字段的 Ctrl+C 保留剪贴板序号。原版客体退出 0。诊断宿主使用私有窗口站的线程活动窗判断，物理前台资格仍待实测。仅合入证据和实施状态。
+
+## 2026-12-19 11:44:09 UTC+08:00 支持原版 dyld 更新客体映像信息
+
+原版 24C69 的 dyld 曾对 PID 1 和各个子进程发出 PROC_INFO_CALL_SET_DYLD_IMAGES 并收到 ENOTSUP。现复用已解析的加载器映像信息，允许本客体 PID 在已有映像表的基础上更新一次，随后由 TASK_DYLD_INFO 返回最新范围。拒绝跨 PID、空地址、地址求和溢出及重复更新。登记只保存来宾地址与长度。复用 XNU 的状态规则和已有 iDroid/MIG 夹具，新的进程映像按现有初始化路径重置该状态。[XNU proc_info](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c) · [XNU task_set_dyld_info](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/task.c)
+
+Windows 10 x64 的三个定向 dyld 夹具通过，保留 TASK_DYLD_INFO 旧布局和任务名字端口原有权限。日志 build/int-dyld-registration/dyld-abi.log SHA-256 为 bcebc09df9a8784e3eaa3f1f94c7e28fd71a6b94dd14098e5a54774f7d9d9538。原版 24C69 的 PID 1、fsck 和 mount 读到登记成功。禁网与独立 /var 下，16 进程、15 亿指令预算完成全部 42 个检查点，运行码 125，外层未超时。build/int-dyld-registration/24C69-ad815a3aa3334aa6b6c60e91b77dcf5b/boot.json 的 SHA-256 为 fea486a581a3603921a12a862ac185276f4669c4e98bb04079b712eef2c15e55，原始启动日志摘要为 95aeb6c4ffa67fd0bdc26a336f32ca2ecb5ea1577b7a2d7df5af2e83a849e6da。原版常驻服务与图形会话仍待运行。ARM64 翻译宿主交叉链接并核对 PE 0xaa64，未上真机。
+
+## 2026-12-19 11:42:04 UTC+08:00 · 对照 x64 栈成对读取的共享 TLB 查询
+
+根据原版 Aidoku 设置页的客体指令样本，试验为对齐的普通标量栈 LDP 共用一次 TLB 查询，保留两次独立读取和逐次检查的慢路径。标准 Unicorn x64 构建通过。直接探针验证对齐、跨 16 KiB 页、次读拒绝后保持两个目标寄存器和 SP，以及原有读取钩子的次序。候选另通过六项现有运行时回归。四轮原版设置页像素一致且正常退出，抬手至提交中位数从 10.945 秒降至 10.593 秒，首帧中位数由 12.736 秒增至 12.956 秒，两种顺序的设置页峰值提交量分别减少 11.2 MiB 和 8.7 MiB。实验源码归档在独立构建目录，运行时不引入开关。记录逐轮结果、校验值及下一步宿主和客体时间关联方案于 docs/PERFORMANCE.md。
+
+## 2026-12-19 11:44:39 UTC+08:00 合入 Aidoku 栈成对读取性能记录
+
+核对 15f0c86 的四轮原版对照和完整 RGB。候选的设置页点击至提交中位数从 10.945 秒降至 10.593 秒，峰值提交少 8.7–11.2 MiB。首帧中位数增加 220 毫秒，两组对照方向相反。主线合入原始测量和可重建候选的记录，日常用户性能门槛仍待验收。
+
+## 2026-12-19 11:41:53 UTC+08:00 · 固定原版 trustd 消息的调用者审计身份
+
+原版 trustd 依据连接的 audit token 建立 SecurityClient 和访问组。把原版 worker 的 w00t 握手和评估请求加入来宾 Mach 队列时，现立即记录受信桥交付的调用者 PID。副本沿队列留到接收时，后续任何通道身份更新都不会改变已入队消息的审计尾部。独立 worker 的传输凭据、证书验证、允许操作和回复路径沿用现状。[Apple trustd 连接处理](https://github.com/apple-oss-distributions/Security/blob/Security-61901.120.67/trust/trustd/trustd.c#L588)
+
+Windows 10 x64、PowerShell 7。修补现有 trust_ports 测试客体以满足当前页映射接口，定向验证握手和请求入队后切换通道来源时，原始 UID、GID、PID 和代数保留。原版 24C69 的 PublicTrust 并发用例和缺中间证书离线用例通过，核对握手和评估的审计 PID 与实际 Windows 客户端一致，并沿用原版有效链、错误名称和缺中间证书结果。共享同一个原版 daemon、独立来源撤销及真实 IPA 双客户端仍待验证。
+
+## 2026-12-19 11:46:48 UTC+08:00 合入原版 trustd 的审计身份快照
+
+合入 c1b564b，主线重新链接本机 Windows 10 x64 宿主。握手与请求进入 Mach 队列时保存已绑定的客户端 PID，避免后续通道身份变化影响已排队的审计尾部。现有 Mach 夹具、原版 24C69 离线并发评估和缺中间证书检查均通过。build/int-trust-audit-merge/trust-ports.log SHA-256 为 061e448c2d176668ae326d63c6249b47a04d72f43cbe5598518a23e8203afa8f，public-trust.log 为 84344fca52fa55be30b7ed0e2743a5b27a9dfa545365538268f9b4549a1b258d。受信共享原版 worker 与按客户端撤销仍待集成。
+
+## 2026-12-19 11:47:00 UTC+08:00 · 验收本机资源管理器拖入应用私有 Inbox
+
+在 Windows 10 22H2 x64 本机以主线 `8bab106` 链接生产宿主，复用原版 iOS 27.3（24C69）和固定的上游 DocumentPickerProbe。先通过 `WindowPicker.test_drop`，覆盖私有桌面的原生 Shell 数据对象、仅复制及整组拒绝目录。实际桌面验收使用专用临时安装和资源管理器窗口，在空闲输入会话内由 Windows UI Automation 核对临时文件和两端窗口，通过系统鼠标输入队列将 `拖入 文档.txt` 从 Explorer PID 31392 拖入 UIKit 窗口 PID 33460。生产窗口确认文件已复制。
+
+`/Data/Documents/Inbox/r06b0311a5ed6b5ef/拖入 文档.txt` 保留文件名和 53 个原始字节。临时源文件继续只读，副本可编辑并与源文件独立。文件选择器的 `tmp/Inbox` 未建立，旁边的独立临时数据目录也未产生副本。关闭并以 PID 3304 重新启动同一安装后，Inbox 副本仍在且字节一致，两次宿主退出均为 0。没有操作用户文件或剪贴板。本轮范围是系统文件入站复制，UIKit 放置及自动打开回调、应用拖出和 Windows ARM64 仍待验收。
+
+独立工作树报告 `build/qa-explorer/run-feb406fe8f364d7fa48cc31ac77dc651/verification.json` 的 SHA-256 为 `8c516d237d5dcd2a68784aced83c45e4b5ba2f8a26aa1f8bc33b51f99c4c88ab`。同目录的鼠标及窗口证据 `gesture.out` SHA-256 为 `9572ded50b56ae6c878c58ce180bae2838ccd70fca7714663c55968e5fe5f17c`。
+
+## 2026-12-19 11:48:02 UTC+08:00 合入真实 Explorer 的应用拖放验收
+
+核对 b1c93cb 的 Windows 10 本机数据。真实 Explorer 将 Unicode 名称、53 字节的文件拖向原版 UIKit 测试窗口，生产宿主确认复制到 Documents/Inbox。副本字节一致且可写，原件只读状态及另一应用容器保留。两个进程均退出 0，第二个进程打开同一份应用数据时副本仍在。报告 SHA-256 为 8c516d237d5dcd2a68784aced83c45e4b5ba2f8a26aa1f8bc33b51f99c4c88ab。证据覆盖入站复制，UIKit 放置回调、自动打开和拖出分别待验收。
+
+## 2026-12-19 12:01:03 UTC+08:00 将客体子进程的显式退出原因交给父进程
+
+新增 System Mode 的 PROC_PIDEXITREASONBASICINFO 与 PROC_PIDEXITREASONINFO。现有 abort_with_payload 路径将原因、用户标志和有界 KCDATA 记录存到父端只读的子进程映射。父进程只查询自己的子进程，待子进程实际退出后才取记录，原有回收动作同时释放记录。没有登记原因时返回 ENOENT，回收后返回 ESRCH。[XNU 退出查询](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c) · [XNU 退出原因封装](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sig.c) · [KCDATA ABI](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/kern/kcdata.h)
+
+Windows 10 x64 主线构建通过。现有启动夹具验证基本与完整布局、受限父子访问、短缓冲区、原始描述和含零字节的二进制载荷、关键退出/等待及回收后的拒绝。普通启动与 WSM bootstrap 跨 exec 回归通过。build/int-exit-reason/boot-abi.log 的 SHA-256 为 dd94aa21821bb44ee4d507735a374211a807551870aba61b26dcc3f6417bbe5e。原版 24C69 使用禁网独立数据卷通过 42 个早期启动检查点，114 次可辨认的退出原因查询返回 ENOENT，符合相关子进程没有提交显式原因。本次没有原版子进程携带可读的 abort 记录。运行仍结束于指令预算，报告 build/int-exit-reason/24C69-88480d45011f4015879ec8f1e4a9a096/boot.json SHA-256 为 756f66ad69bd03a27960f96f17d1db41270ac44bee8e0c0e3e9a309414a1614b，原始日志为 f3415c0b630623fa70bd4dfc742be62328e2f04ba44b7396df5a564cf373a28c。原版常驻服务和 ARM64 真机仍待运行。
+
+## 2026-12-19 11:56:19 UTC+08:00 · 将 Aidoku 的宿主采样关联到同轮客体代码
+
+将已有 Windows 线程采样和 Unicorn 的逐指令恢复偏移组合，用诊断版记录同一轮已发布的宿主块范围及可验证的辅助调用点。先用 Hello 检查导出文件，修正首次增量链接混用旧 desktop 对象造成的窗口创建失败，再从同一提交重编。追加采样只完成一次真实原版 Aidoku 设置页，像素一致并正常退出。抬手至合成共 2,791 个宿主样本，981 个落在生成代码，337 个落在块查找，其中 271 个定位到客体调用点。生成代码有 230 个客体整数寄存器槽访问，其中 184 个写回。优先对照 TCG 在访存及辅助调用前的寄存器同步，保留可观察状态与故障恢复边界。插桩时长单列，诊断修改归档到独立构建目录，本次只提交记录。
+
+## 2026-12-19 12:01:41 UTC+08:00 合入原版 Aidoku 的同轮宿主与客体采样
+
+核对 86e256f。2791 个抬手至合成的宿主 PC 样本有 981 个直接匹配本轮客体翻译块，337 个块查找样本中的 271 个可关联已验证调用点。生成代码的 230 个客体整数寄存器访问中有 184 个写回，其中 136 个落在块中。已有数据优先支持核对 TCG 状态同步和预算检查的实际生成代码。诊断版只用于归因，时间不能直接作为日常启动和交互成绩。
+
+## 2026-12-19 12:02:45 UTC+08:00 记录共享原版 trustd 与真实 IPA 的证据
+
+复核实验分支 83de38d 的同一原版 24C69 trustd。两个独立 PublicTrust 客体分别走 WSM 任务 101、102，工作端是任务 100。强退任务 101 对应的应用后，任务 102 仍完成另一轮原版评价。两个客户端离开后原版工作端退出 0。共享报告 SHA-256 为 20ffb451baeced0d4d8e3ba0dc4368b432cf5b54605e6d09e40dfc28f334466b。
+
+复核 c4308ee 的原版 Downloader 1.1.0 (2) 本机记录。现有私有 trustd 的实际评估三次拒绝测试证书，收到三个 ClientHello，TLS 完成数为零，原版应用正常退出并保存证书错误。报告 SHA-256 为 0ed9c98da25f9c45ad863770a0c0642fee747a53272d2946a886378b37247c7e。原版 UTM Remote 在此前的私有模式实测中已触发 Basic X.509。主线登记这两类证据，真实 IPA 共用生产实例与按客户端授权撤销待实现。
+
+## 2026-12-19 12:05:00 UTC+08:00 · 支持文件复制回退所需的 Darwin 扩展 stat
+
+原版 Aidoku 的备份导入进入 Foundation 文件复制，克隆回退后的 `lstat64_extended` 返回 ENOSYS。将 ARM64 的 `stat64_extended`、`lstat64_extended`、`fstat64_extended` 接到现有文件元数据和路径策略。请求扩展安全信息时，按 XNU 的无 Darwin filesec 分支写回 64 位零长度。保留现有路径、描述符、只读挂载和重解析点规则，NT ACL 仍由宿主执行。[XNU 的扩展 stat 实现](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)
+
+在 Windows 10 22H2 x64 重链 Unicorn 宿主并编译原有 `filepolicy` Mach-O。旧宿主在第一个新扩展调用断言退出 36，新宿主退出 0。覆盖三个入口、元数据一致、大小回写、无缓冲区时不访问大小指针、EFAULT、ENOENT、路径越界拒绝和无效描述符。验证日志 `build/stat-qa/filepolicy.log` 的 SHA-256 为 `ad30d49053934176cacf45b3544fa67b947babf4ae4fcbb1e950b75da5f20ddc`。未运行 ARM64 Windows。
+
+## 2026-12-19 12:06:16 UTC+08:00 合入 Foundation 文件复制需要的扩展 stat64
+
+复核并合入 d2806cb。三个 Darwin 扩展入口沿用现有客体元数据与路径校验，遇到没有 Darwin filesec 的客体挂载时写回零长度。Windows 10 x64 的更新版 filepolicy 夹具在原宿主复现 ENOSYS，在候选宿主通过元数据、缓冲区和越界拒绝。原版 Aidoku 的完整备份导入由下一轮应用实测确认。
+
+## 2026-12-19 12:12:00 UTC+08:00 让原版 launchd 读取当前进程 BSD 摘要
+
+实现当前进程的 PROC_PIDT_SHORTBSDINFO、PROC_PIDTBSDINFO 和 PROC_PIDT_BSDINFOWITHUNIQID。按照 Darwin ARM64 的布局返回实际客体 PID、父 PID、凭据、进程组、映像名和与宿主进程同寿命的启动时间。启动私有描述符携带父进程实际唯一标识和执行代数。客体用同一宿主进程替换映像时保留唯一标识，继续更新用于审计身份的映像代数。现有其他 PID 查询仍受原权限约束。[XNU BSD 布局](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info.h) · [XNU 私有布局](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/proc_info_private.h) · [XNU 查询语义](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c) · [宿主启动时间](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+
+Windows 10 22H2 x64 完成构建。普通 execve、子进程嵌套启动及 WSM bootstrap 跨 exec 三项定向测试通过，扩展 stat64 文件策略夹具通过。证据 build/int-proc-bsd-info/abi.log SHA-256 为 a3fb75b4665dd99de786985a274d3b228f0c7ba8f6dae36a6be0cb991d511592。原版 iOS 27.3 24C69 在禁网、独立数据卷启动中通过 42 个检查点，PID 1 有 27 次短摘要查询返回 64 字节，1 次含唯一标识摘要查询返回 192 字节。运行在指令预算退出 125，未到 SpringBoard 图形会话。build/int-proc-bsd-info/24C69-98527adca77341618cdbf94044a332f7/boot.json SHA-256 为 e40e7f317f42611dc88a928f467df37b5d1ac2b1b7471f38c4ccf610f35b0924，原始日志为 055f2b57ac61d0f5425f8beeb8272342abb940b60b2b272ad3105443f867ae32。ARM64 真机待验证。
+
+## 2026-12-19 12:15:20 UTC+08:00 · 准确报告客体卷的扩展属性能力
+
+扩展 stat 生效后，原版 Foundation 打开了 Aidoku 的 Inbox 文件及备份目标，但复制在 `flistxattr` 返回 ENOSYS 时中止。Apple copyfile 将 ENOTSUP 当作源或目标文件系统没有扩展属性能力，从而继续复制文件内容。客体 `flistxattr` 现在验证进程自己的描述符和 XNU 规定的无效选项，对现有文件返回 ENOTSUP，保持 EBADF 与非 vnode 的 EINVAL。宿主文件属性和 NT 流仍在客体 VFS 之外。[XNU 的 flistxattr](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c) · [Apple copyfile 的读取回退](https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.c)
+
+Windows 10 x64 的原有 `filepolicy` 扩展测试覆盖两个缓冲区形态、无缓冲区写入、无权选项、kqueue 和已关闭描述符。仅有扩展 stat 的宿主退出 54，含此能力报告的应用集成宿主退出 0。`build/doc-open/xattr-filepolicy.log` 的 SHA-256 为 `be215ad91229343a35457e8a649dca5417ace4d5390599552cc5f8c459510557`。
+
+## 2026-12-19 12:14:25 UTC+08:00 · 对照 Unicorn 条件停止前的寄存器写回
+
+复用同轮宿主指令样本，184 个客体整数寄存器写回样本中 156 个紧邻停止字检查。按 TCG 活性信息试验正常路径保留寄存器、只在真正退出时补写。两次加载的正常路径从五次写回减到三次，生成块大小一致。读钩子、停止后仍可见的加载值、次读保护拒绝和六项现有回归通过。真实原版 Aidoku 排他四轮画面逐像素一致且正常关闭，点击至提交中位数从 10.752 秒增至 12.847 秒，两个顺序均变慢。撤回候选，保留原始记录、补丁和定向差分校验值于 docs/PERFORMANCE.md。
+
+## 2026-12-19 12:21:26 UTC+08:00 让原版 PID 1 向启动会话发布系统版本
+
+按 XNU 的限制添加 kern.osproductversion 和 kern.osreleasetype。使用现有客体 PID 映射中的独立固定大小槽，名称可通过 sysctlnametomib 解析。同一启动会话中的客体进程读到同一值，唯一的写入方为 PID 1。缓冲区访问失败不提交值，发布非空值后禁止覆盖。值由启动的原版 launchd 提供。[XNU 字符串发布规则](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c) · [发行类型长度](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/sysctl.h)
+
+Windows 10 22H2 x64 宿主构建成功。现有三项子进程回归通过，覆盖首次获取、无效指针和长输入、按名发布、数字 OID 读取、跨层级读取及拒绝重复写入和非 PID 1 写入。包含 flistxattr 的 filepolicy 回归也通过。build/int-boot-versions/abi.log SHA-256 为 48a9afa454fea1dc50c0a5aa6e39525e6acab1c166f795521af5b20b4e64420c。原版 24C69 在禁网隔离数据卷成功执行两项发布，42 个早期检查点通过。kern.osversion 仍返回 ENOENT，指令预算退出 125，SpringBoard 尚未运行。build/int-boot-versions/24C69-6992b3a0e748428fad6444e7f78f1642/boot.json SHA-256 为 59fa3ddb1564a8daca0edaafbd891531a89b733c1e391ffa4a60692b120f2c8b，原始日志为 1c339c8c45317d4cbfa8f917dbbe0b2022ac95e458930ba5318f2a00d0f9a1f0。ARM64 实机待验证。
+
+## 2026-12-19 12:18:48 UTC+08:00 · 将 Explorer 投递的声明文档交给原版 UIKit
+
+沿用 Win32 OLE 复制和客体文件选择器的路径校验。复制提交后，输入队列一次性交付本安装的 `/Data/Documents/Inbox` 路径。Windows 核对目标仍可见、启用，且手势的前台窗口没有换到另一窗口。客体核对目标是当前活动窗口，并依据 `CFBundleDocumentTypes`、UTType 和应用自己的导入、导出类型声明筛选。活动场景接收 UIKit 的入站 `UIOpenURLAction`，由 UIKit 生成上下文并调用原有场景委托。无场景委托及场景清单的应用才可进入 UIApplication 原有文档打开派发。未声明、投递失效或应用拒绝的文件仍可从自己的 Inbox 取得。[UIKit 的 URL 打开生命周期](https://developer.apple.com/documentation/Xcode/defining-a-custom-url-scheme-for-your-app)
+
+Windows 10 22H2 x64 与原版 iOS 27.3（24C69）上，复用 SceneLifecycleProbe 构建的声明文档夹具通过真实资源管理器拖放，活动场景收到一个 `file:` URL，报告来源为空、复制语义及私有容器 24 字节精确读取。官方 Aidoku 0.9 (3) 通过同一入口导入 `桌面验收.aib`，截图显示原版 “Backup Imported”，`Documents/Backups`、Inbox 和只读源各 3701 字节相同。通过正式安装入口原位更新到 0.9 (4)，核对同一安装和数据路径、包内可执行文件与安装后逐字节一致、新 PID 与两次正常退出，应用备份和 Inbox 均保留。相同字节改为未声明的 DAT 后，仅看到私有 Inbox 副本，原版应用未导入。沿用 `WindowPicker.test_drop`、`WindowPicker.test_background` 和 `tests/input.cpp`。输入回归包括一次性交付、下一次显示请求撤销和既有文件、照片与剪贴板请求。[Aidoku 0.9 (3)](https://github.com/Aidoku/Aidoku/releases/tag/v0.9) · [Aidoku 0.9 (4)](https://github.com/Aidoku/Aidoku/releases/tag/v0.9-4)
+
+正向报告 `build/doc-open/real-aidoku-f85f3ea3/verification.json` SHA-256 为 `82719f4c63252ddfae689b1f86103c8a1fb9fd3f249a1a840748241462bbc0ec`，同目录的 `imported.png` 为 `177ef53a33d6bad4306fe358cf4a7e9ccb963149bb22d3bde4118959e3743f42`。未声明类型报告 `build/doc-open/real-aidoku-control-22ba4d8a/verification.json` 为 `0c85698188a6a25f0ae3ba8b681f99a0a0274ccc3d26aaff3f3fdbd46c441e48`。场景夹具报告 `build/doc-open/real-scene-48b7a295/verification.json` 为 `d9d322098302c66690d6bf237bf746056ec4eed39923f27509191a63e807d05e`。另一个无场景清单的夹具将实际窗口绑定到 UIKit 已连接的场景，同样经资源管理器拖放，由原有 UIApplication 分派调用 `application:openURL:options:` 并精确读取 24 字节，较旧的 `handleOpenURL:` 未被调用，两次进程退出 0。传统委托报告 `build/doc-open/real-legacy-cb56027a/verification.json` 为 `244c8b73e737251819eb01a47a9a89fe0b919b5e01076df75c853d7df7dc894a`，选择器回归日志 `build/doc-open/window-picker.log` 为 `05fd68d79bd63477ed51dc2f480c64cd97395ff24c3406a3aa16827b7bc30196`。
+
+精简固件尚缺 `lsd.mapdb`，系统 UTI 无法解析时停留在 Inbox。本次范围是文档 URL 打开，通用 UIKit 放置、应用拖出、备份恢复操作和 Windows ARM64 真机待验收。
+
+## 2026-12-19 12:24:18 UTC+08:00 核对真实应用的信任请求边界与拖放整合
+
+复核 Windows 10 x64 上的共享原版 trustd 试验。原版 24C69 工作进程保持离线，撤销一个仍存活的探针客户端后，已撤销的任务被拒，另一任务继续收到原版评估结果。Downloader 和 Aidoku 的四次实际 SSL 请求允许 Keychain 与网络取证，沿用各自的原版工作进程。临时 CA 未安装，四次均收到原版拒绝。生产共享与安装版本授权仍待接入。[共享撤销试验](https://github.com/A-BenLi06/iNT/commit/040c34729a4a2ccd5c50a10ebd94f475b7b52cf0) · [两款真实应用的私有通道证据](https://github.com/A-BenLi06/iNT/commit/2345206e0b6cff871c785c4b92eb636dff2d50b3)
+
+在合入 Explorer 文档投递的 bb7e33d 上复核 x64 宿主、客体 UIKit 桥和输入单测。复用已有客体对象时发现它们早于 IME 桥接口，从当前源码重编 ioswine 的三个对象后链接通过。合并宿主的子孙进程及版本读取冒烟通过，build/int-drop-integrated/merge-smoke.log SHA-256 为 9567d0c854a2664e209551efbef7a3b79e5f97eca8a44ed7ad1d16c8b81b9c24。宿主 SHA-256 为 e6d32f9646eedf45b5c59415ee1c5b484482101b7c01d1608d056c7b2fdf8b27，UIKit 桥为 44d99072db261b9c3ff7c0f095a0aaa2d518f039a63afb79cca32936ae5b1541。纵向的真实拖放及原位更新沿用同一桌面改动在本机的原始报告。
+
+## 2026-12-19 12:32:06 UTC+08:00 将客体进程的 Jetsam 优先级和活动状态交给 launchd
+
+接通原版 launchd 使用的 memorystatus_control 命令 1 单 PID 查询。复用现有 System Mode 凭据、真实子进程表、装载的 Jetsam 优先级、启动挂起和共享脏状态。查询只对有特权的客体开放，目标限于自身及可由该客体等待的直接子进程。对启动会话中没有物理内存限额的任务返回 Darwin 无穷值。进程终止后保留可查询状态至回收。全会话枚举、优先级写入和内存限额继续等待对应资源模型。[XNU 布局](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/kern_memorystatus.h) · [XNU 单 PID 查询与活动状态语义](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c)
+
+Windows 10 22H2 x64 宿主构建成功。更新后的四项定向进程测试通过，验证 24 字节布局、PID 1 和子进程优先级、SIGCONT 前的挂起标志、短缓冲区和非法指针、移动凭据查询拒绝、活动状态跨 exec 变化以及回收后的 ESRCH。文件策略冒烟通过。build/int-memory-status/abi.log SHA-256 为 52d01096acf89bd3011b82fa539ec8a6a4593ccb1910a32f32514318daec4e83。
+
+在原版 iOS 27.3 24C69 和禁网独立数据卷上，原版 launchd 至少 102 次成功读取单进程记录。xpcproxy 的记录有实际继承的优先级 210。固定 15 亿指令、16 进程预算下仍通过 42 个早期检查点，之后指令预算退出 125。SpringBoard 仍拒绝其附加启动属性，启动时的 50 MiB 高水位请求也尚无实现。build/int-memory-status/24C69-b72567705c1c45e09f8c62129f30b607/boot.json SHA-256 为 50d00aa01df8bb3dede98c24e846c57f62b3443f58c77bd944c4c089b5222da6，原始日志为 c927efa1ec9feaf79769b726af495e5e297fe0187bfe7885f2c2f29a887e92cc。
+
+## 2026-12-19 12:30:59 UTC+08:00
+
+为 WSM 受管目录增加通过启动器控制管道撤销单客户端的能力。目录的每个客户端端点单独跟踪已认证的传输和 Mach 任务。撤销关闭端点的后续认证，释放活跃客户端端口和未送达消息，再关闭传输以唤醒客户端。目录仍可独立撤销服务名称，其他授权客户端继续使用同一已登记工作进程。服务已收到的数据遵循各服务自己的生命周期。无效控制命令及控制管道关闭会清理目录。
+
+Windows 10 x64 通过 8 项 WSM Rust 定向测试。新用例验证同一个真实 Mach 接收端口上的两个已授权任务、组外查找拒绝、撤销后的重连拒绝、撤销任务的消息回收及同一工作端继续接收存活任务的消息。原版 iOS 27.3 24C69 Foundation 命名连接回归也通过，两个独立客户端 PID 30060 和 36508 完成对同一工作进程 PID 35024 的实际应答，未授权查找返回 113，既有单服务撤销和另一个 worker 的持续通信正常。`build/catalog-client-revoke-foundation/catalog.log` SHA-256 `b89fa0612b5683364aa16ff26341d273b78b2d0310629438cf104da6d88e9ff5`。本次为共享文本剪贴板提供目录权限基础，实际 IPA 的共享验收另行执行。
+
+## 2026-12-19 12:37:25 UTC+08:00 比较 System Mode 进程预算和真实启动阻塞
+
+扩展原有原版启动探针，将已观察的有序检查点、启动策略拒绝、未支持扩展和子进程表饱和比例写入 boot.json。主机超时仍退出失败，同时保存已捕获的原始输出和能确认的前缀检查点。按完整诊断标记计数，避免在多个工作进程同时打印时把一条错误归到另一条进程线。
+
+使用同一 Windows 10 22H2 x64 宿主、24C69 固件、15 亿指令预算、禁网和新数据目录比较 16 与 24 的进程上限。子进程表饱和记录从 235 次降至 196 次，两次均观察到 42 个早期检查点。24 进程下仍有 250 次进程类型拒绝、49 次调用者策略拒绝与 15 次额外属性拒绝，原版 SpringBoard 和 backboardd 未创建，宿主指令耗尽退出 125。现有进程预算继续可配置。继续推进时应优先解决服务策略和客体资源约束。
+
+复用 16 进程原始日志验证有序回放，并模拟捕获不完整的主机超时，确认保存两个已命中的检查点和原始输出。本机报告 build/int-memory-status/24C69-limit24-d53e6e64c80e4b91b1d080230adad330/boot.json SHA-256 为 08c533bd379eea1e7e2f9c1036a69905a6fdc8618d171ceaeb0199e07f86d65b，原始日志为 0ac53103076b53e2baf37940d8860a19002cb0d8d1cd9168eb23e2d8c79c39ba。回放和模拟超时日志 SHA-256 分别为 0e58fff39cf2d93332369852db3f0cf08561767e5bda21a9c1d8e8d2e18bf297 与 63b2b608f9a2a38802dc7e2b0553b4e863729c6d0abaaf993b08b4aea2c0c52c。
+
+## 2026-12-19 12:36:07 UTC+08:00 · 对照 Unicorn 宿主代码范围索引
+
+以已有原版 Aidoku 的 595,973 个宿主范围对照按序追加的连续索引和原 GLib 树。真实范围回放的 2,979,865 次边界查询一致，删除、乱序重插、枚举及清空通过。标准 x64 库和六项定向回归通过。排他四轮原版 Aidoku 的画面一致且正常退出，设置页峰值提交量两种顺序分别降低 12.1 MiB 和 12.6 MiB，抬手至提交中位数从 10.867 秒增加至 11.351 秒。撤回候选，记录两种顺序的首帧、交互与内存结果及独立证据校验值于 docs/PERFORMANCE.md。
+
+## 2026-12-19 12:39:16 UTC+08:00 · 验收本机开始菜单应用登记和独立任务栏按钮
+
+工作树以 `879860d` 为基线，在 Windows 10 22H2 x64 上复用 `bb7e33d` 合并宿主与现有 Manager。将同一份经过发布摘要核对的 Calculator 1.1.1（3）安装到两个临时库。Manager 进程内通过现有 `LibraryClient.AddToStartMenu` 在临时 Programs 生成两枚快捷方式，原样复制到真实 Programs 下本轮独占的随机子目录。核对两份数据目录各自的 Win32 FileIdInfo、快捷方式 AppUserModelID、真实开始菜单目录登记和运行 HWND 上的安装属性，四处身份分别一致且两份安装互不相同。
+
+Windows Shell 在真实桌面通过 `shell:AppsFolder` 对登记项执行 Open，分别启动 PID 28196 和 24872。Explorer 的 `MSTaskListWClass` 辅助功能提供者在只打开 A 时读回一个本轮可见按钮，同时打开 A、B 后分别在 (853,2114) 和 (910,2114) 读回独立的可见按钮，每组各一个窗口。两次正常退出，移除且仅移除本轮链接及空目录，保留既有条目、固定项和设置。截图取在宿主加载阶段，仅作为窗口存在证据。本轮实际启动入口为系统应用目录的登记项，直接点击开始菜单及同安装多窗口合组仍待验收。[Windows AppUserModelID](https://learn.microsoft.com/windows/win32/shell/appids)
+
+独立工作树报告 `build/qa-start/run-1f427967/verification.json` SHA-256 为 `b8fa46b96d01e0d5fbdef867df498258d6c727a342d04e601191d4b73e280e82`，两项同时运行的原始任务栏输出 `after-AB-taskbar.txt` 为 `6dd7c58eb82bc84f914436d97f01d8b489514ed3ba1f7123db9ae37648a549ea`。
+
+## 2026-12-19 12:45:22 UTC+08:00 · 验收本机任务栏合组和注册项唤回
+
+在 Windows 10 22H2 x64 使用同一合并宿主和 Manager，新建两份独立安装并通过实际 `shell:AppsFolder` 打开。PID 26844 和 23312 都显示了原版 Calculator 数字区及键盘。将 A 最小化后按注册的 AppUserModelID 重新打开，复核仍为 PID 26844、HWND 14486246，窗口正常恢复。另通过现有不复用入口为 A 开第二个原版窗口 PID 36576，宿主回读的进程级 AUMID 与 A 的快捷方式一致。Explorer 任务栏的 MSAA 可见按钮显示 A 有 2 个运行窗口，B 有 1 个运行窗口。计数时排除同坐标的不可见子节点。三个进程都退出 0，临时 Programs 子目录及其两条登记均已清除。
+
+对两份正常启动 HWND 都实际调用 `SHGetPropertyStoreForWindow` 并读取 `PKEY_AppUserModel_ID`。打开和读取均返回 S_OK，VARIANT 为 `VT_EMPTY`，符合宿主设置进程级身份的实现。真实开始菜单进入 `StartMenuExperienceHost` 的 AppsList，但测试未定位到唯一的临时目录。上述启动和唤回使用已登记的 AppsFolder 条目。[Windows 的进程级和窗口级 AUMID](https://learn.microsoft.com/windows/win32/shell/appids)
+
+报告 `build/qa-start/run-763752b9/verified-observations.json` SHA-256 为 `5bceabb74935f5a2f26c2f2aa1c5bc839a984ea9ad03ef695389e8e6bc6d0bcb`，实际任务栏读回 `after-A2B-taskbar.txt` SHA-256 为 `8aceb6a4efa5530d2759b3c25bc4d9f41a40c2cf2b9f2b195bd758de567c64ed`。截图 `A.png` 的 SHA-256 为 `8cbab165c8a3f5b82afaf5c63c1d2a67d3ae7fe8b5594d9ec5d03189036ae867`。验收脚本最后的退出数断言仍预期两个宿主，原始记录保留了三个零退出码，核对后另存报告。
+
+## 2026-12-19 12:50:27 UTC+08:00
+
+新增 `run-pasteboard-group --share-text-version APP=VERSION`，为明确指定的两个当前安装版本启用一个临时的共享普通文本剪贴板。两份安装须分别保存独立进程授权，版本取自 `list` 的 `launchVersion`。组启动时再次核对版本及授权，存续期间经 WSM 控制管道单独撤销失效客户端。内核完成撤销后记录确认。使用现有 ioswine 派生的 iNT 剪贴板 worker、原版 Foundation NSXPC 和 Pasteboard.framework。只有受限的普通纯文本板共用，具名板按连接隔离。每个文本 provider 与原写入任务身份核对。工作进程禁网。默认每应用独立剪贴板继续保留，不共享信任或 Keychain 状态。共享授权入口目前是 CLI，Manager 尚无对应按钮。
+
+Windows 10 x64、Unicorn、iOS 27.3 24C69。17 项应用目录和 8 项 WSM 定向测试通过，x64 宿主和客体 worker 构建通过。原版 FileManager 1.3.3 (27) Windows PID 19468 / WSM task 100 与 OpenNotes 0.1.0 (36) PID 33612 / task 102 通过同一目录 PID 24348，按需启动唯一 iNT 剪贴板 worker PID 36048 / task 101。FileManager 的真实编辑器写入已知文本，OpenNotes 经原版 XPC 收到 912 B 元数据和 204 B 文本回复，并插入自己的编辑器。撤掉 FileManager 已保存的授权时两个应用与 worker 均活跃，目录在日志第 376445 行确认撤销，随后有意强退该测试客户端，退出码 23。OpenNotes 从第 473230 行开始继续发出新请求，经同一 worker 再获 912 B 和 224 B 原版 Foundation 回复。撤销后的旧授权重新启动被拒，返回 125。
+
+FileManager 私有文档读回 `iNT text shared from FileManager writer remains private`。OpenNotes 保存 `iNT text shared from FileManager received in OpenNotes`，原有笔记 `iNT note body 36` 保留。OpenNotes 帧捕获的 UIKit 关闭握手报错，保存已通过文件核对，两个应用、目录和唯一 worker 均已退出。共享链路和回收已验证，正常的交互窗口关闭仍待单独验证。报告 `build/shared-real-pasteboard/bce1e2cd4f1f48529c6c9ea5898e810d/verification.json` SHA-256 `4c5571291b7d1809bc9d5ac428ab4ebe72d0530aaa9d3272ecc55c65517ffc2c`，同目录 `catalog.log` SHA-256 `d244c01a04e94a44ba1a5b3b5352e6336cac46ef3372d30eb5c78ca42d395b2a`。仍需 Manager 共享授权、Apple 原版守护进程与 ARM64 真机验证。
+
+
+## 2026-12-19 12:53:58 UTC+08:00 · 验收 Aidoku 导入备份的实际恢复
+
+沿用 Windows 10 22H2 x64（原版 iOS 27.3 24C69）、`bb7e33d` 宿主及公开原版 Aidoku 0.9 (4)。将先前资源管理器验收导入的 `桌面验收.aib` 原样放到一份全新临时安装的私有备份目录。文件仍为 3701 字节，SHA-256 为 `a084bcf9ab00bb8bc2cb668cf066b34e1dfb11354da024adbfd2bc7807e2c1a7`。为使恢复前后的设置可区分，临时安装预置了关闭跟随系统及深色外观，全程禁网并复用 `tests/lifecycle.py` 的独立 Windows 桌面。
+
+在 PID 6644 打开原版 Backups，选择测试文件对应的日期行，确认 Backup Info 显示 101 项设置，使用原版 Restore 和确认弹窗。客体打开同名备份，随后将 `General.useSystemAppearance` 从 false 写为 true，`General.appearance` 从 1 写为 0。正常退出后重新打开同一容器，PID 12964 读回两值。另一次复核 PID 26384 显示实际浅色 Library 界面，容器中的值保持一致。三个正式验收进程均正常退出。一次补拍使用错误的等待返回值而中止，修正后复核通过。样本中的书库和阅读历史为空，恢复范围仅验收到外观设置。
+
+本机证据在 `build/qa-start/restore-ca3f3858/`。报告 `verification.json` SHA-256 为 `b02134040bc7efdcb1389239815751e752ee473072115df2910b81680e74bf2c`，恢复确认 `step-04.png` SHA-256 为 `fd144f7875deb8c6e2f3afa5670eb14166c955bfb47b82ef1659f2d02a63b53e`，恢复后界面 `reopened-library.png` SHA-256 为 `4e6fbb00755e81d08848d6dd76217f54a6b242f164fb611aaa1abf84248e9be5`。
+
+## 2026-12-19 13:14:15 UTC+08:00 · 在 Manager 中向两款应用授予本次共享文本
+
+在应用的剪贴板设置旁加入一次性共享授权。两款已安装的 UIKit 应用须分别为当前版本启用独立进程剪贴板且窗口已关闭。对话框列出两款应用的标识和版本，伙伴须手动选定。确认后复用 `run-pasteboard-group` 的两个精确版本参数和禁网设置。默认授权保持各应用私有。运行期间可通过现有设置撤销单个应用的授权。授权仅共享普通文本，服务沿用原有的会话回收和独立任务撤销规则。
+
+组合启动与普通启动使用同一个每安装版本窗口锁。组合启动遇到其他启动方持锁时拒绝加入既有窗口，成功启动后保留相同的任务栏身份和快捷方式唤回能力。直接启动及无窗口测试路径沿用原有约定。
+
+Windows 10 22H2 x64 本机完成宿主及 Manager 构建，WPF 中英文授权、精确版本转发、窗口锁冲突和普通唤回自动化通过，两项目录授权回归通过。本机通过 UI Automation 在独立 Windows 桌面选择原版 FileManager 1.3.3 (27) 和 OpenNotes 0.1.0 (36)。两个独立 Win32 窗口收到准确安装版本及禁网参数，捕获到各自应用页面。将 FileManager 的剪贴板设为关闭后，OpenNotes 的独立授权保留，两个窗口在撤销时仍运行，随后通过 WM_CLOSE 正常退出，目录启动器和 Manager 也退出 0。报告为 `build/int-manager-clipboard/verification.json`，SHA-256 `cf091ecb5b4e0fd1d29341d7a29acc24386cba94b32360ea58706625dde159fd`。共享文本数据和 WSM worker 回收沿用此前原版应用的 CLI 验收，本轮 GUI 场景覆盖授权、启动、撤销设置及正常关闭。ARM64 未验收。
+
+## 2026-12-19 13:20:33 UTC+08:00 · 在桌面启动失败后提供诊断和重试
+
+Manager 应用库和快捷方式的直接打开入口共用启动故障对话框。保留启动器最近的有界错误输出，用可选取的只读文本显示，键盘可以复制。关闭是默认操作，重试须明确触发。重试沿用窗口大小及安装的持久化设置，不延续首次启动的一次性网络或剪贴板授权。普通启动、唤回和共享组继续通过各自的既有入口。
+
+Windows 10 22H2 x64 本机发布自包含便携候选包，解到含空格与中文的路径。将产品进程 PATH 限为 System32，使用 iOS 27.3 24C69 与原版 Classipod 2.1.0 (27)。以 UI Automation 读取真实对话框，包含 Metal 的 IOMainPort failed 和 ARM64 异常位置 `libsystem_c.dylib+0x79a54`。Manager 应用库首次宿主 PID 16984 有一次性应用内剪贴板权限，重试宿主 PID 34336 已回到默认设置。关闭第二个错误对话框后，应用库仍可打开该安装，Manager 退出 0。使用快捷方式的 `--open` 入口直接启动，PID 14300 和重试 PID 3696 都显示真实异常，关闭后入口退出 1。两条流程都没有残留宿主。现有 Manager 网络和剪贴板定向检查通过。
+
+本机报告为 `build/int-launch-diagnostics/verification.json`，SHA-256 `03636e958934c9fe7b5b7eeb6ce67f2fcc27a1838622320ccb8c0e47222b4879`。便携候选包 SHA-256 `adb7bbabef1aa0a6897177be0cea586529b5df2b793ea34d5b98a43ccdedd2ba`，清单记录打包时改动仍在工作树中。已验证错误展示和重试，Classipod 的 Metal 故障及运行中崩溃后的数据恢复仍待处理。
+
+## 2026-12-19 13:00:18 UTC+08:00
+
+对照首次双应用共享运行的 OpenNotes 帧捕获关闭报错。实测日志确认应用正文和 `fr.catnotes.app.plist` 均在后台场景投递前成功原子重命名。场景投递后 UIKit 收到后台通知，但直到捕获关闭超时，没有发出显示桥消息 8（`IUWP_POLL_BACKGROUND`），也未进入偏好写回检查。剪贴板 IPC 仅有已结束连接的端口回收，目录在关闭超时之后才撤销 OpenNotes 的授权并回收 worker。按客体 24 MHz 单调时钟折算，从最后一帧提交记录到首次后台场景投递约 8.18 秒，到实际后台通知约 9.35 秒，已经消耗了从最后一帧开始计入的 12 秒关闭预算中的大部分。此前私有双应用成功记录到后台通知约 0.35 秒，并完成偏好检查、终止调用和客体退出 0。
+
+在 Windows 10 x64 同一候选宿主和原版 24C69 上，用相同 OpenNotes 0.1.0 安装数据、输入和关闭参数逐一复测单一活跃 OpenNotes 客户端。私有剪贴板 worker PID 15196 和共享剪贴板 worker PID 18124 均按需启动并返回实际请求。两轮各有 20 次背景轮询，无偏好等待，明确记录 `iUWPUIKit terminate`，客体与宿主均退出 0，服务随后回收。两轮均保存 `OpenNotes clipboard close control` 并保留原有笔记。未改变关闭超时、应用行为或授权。此对照未重现共享路径的关闭失败，另按原双应用撤销条件复验。
+
+对照报告 `build/clipboard-close-control/a9be214cb1984a4187d619b3da45961d/private/verification.json` SHA-256 `71465d807adabaf23c78cdce202899edcf1cfabb24c53914fbe656f281655871`、`shared/verification.json` SHA-256 `2e75bc3fc4dbeb08db5006e4c2edc1240702b398374eb7c174731a526752d304`。原双应用日志为 `build/shared-real-pasteboard/bce1e2cd4f1f48529c6c9ea5898e810d/catalog.log`，后台通知和超时分别为 521510、522902 行。
+
+## 2026-12-19 13:15:12 UTC+08:00
+
+修正帧捕获关闭的时限分配。关闭请求、FrontBoard 成功投递后台场景、UIKit 进入后台后主动发送消息 8，以及最终进程退出之间按实际进展计时。场景投递、后台确认和退出各有独立的上限，停在任一阶段仍报告失败。已排队的场景消息不足以证明 UIKit 进入后台。前台 `WM_CLOSE` 的行为和超时策略保持原状，剪贴板协议和授权路径未改动。
+
+修复前在原双应用和单客户端撤销顺序下复现 OpenNotes 宿主退出 125，FileManager 被测试有意结束并退出 23。OpenNotes 实际读写和保存通过，最后一帧到投递后台场景约 10.17 秒，原捕获预算耗尽时仍未收到 UIKit 的后台通知。日志 `build/shared-real-pasteboard/cd6dbbbdb30d4b2799ee5556b63cd505/catalog.log` 512138、512530 行，报告 SHA-256 `de3b45f46efdac0d6976f474d05cb451d88b1fb7c7faeb18d802fd84e31f9afd`。
+
+Windows 10 x64 候选构建和现有 `tests/input.cpp` 定向验证通过。夹具确认跨阶段可用各自预算、失效期限不因迟到的信号而恢复，并且投递场景或畸形的轮询不能冒充 UIKit 确认。修改后同一原版 iOS 27.3 24C69、同一 FileManager 与 OpenNotes 工作流通过。撤销 FileManager（宿主 PID 19860、退出 23）后，OpenNotes（PID 33736）继续经原工作进程 PID 26916 / WSM task 101 收到 224 B 文本回复。正文及原有笔记保留。OpenNotes 执行 19 次后台轮询，实际记录 UIKit 终止和客体 `exit(0)`，宿主也退出 0，目录与工作进程均随后回收。最终成功轮从最后一帧到终止约 3.06 秒，未重新出现长场景投递延迟，长间隔由确定性夹具覆盖。记录 `build/shared-real-pasteboard/807e0e071c554b9cb4609cf16c1a7771/verification.json` SHA-256 `1209263cb74c0105a748ba7f8d57f6efd57e1ec0125ee33ca03ae8c9e0ac06d8`，同目录 `catalog.log` SHA-256 `70ca597b037796fe0473c5722d5e3dc774776e4392d32fa8d9e92cb70a7c999e`，场景投递、后台通知、UIKit 终止和客体退出分别在 567554、567989、570131 和 570154 行。
+
+## 2026-12-19 13:22:23 UTC+08:00 · 合入捕获关闭时限修复
+
+合入 `6ebf52e` 及其关闭对照。保留 Manager 的共享会话窗口锁和正常 Win32 关闭路径。结合两份本机证据，Manager 共享窗口组能正常关闭，原版双应用帧捕获复验也能完成进入后台和退出。捕获复验的最终成功轮没有重现原最长场景延迟，定向测试覆盖跨阶段延迟和真实超时。
+
+Windows 10 22H2 x64 上重新链接主线宿主并运行 `tests/input.cpp`，捕获关闭与输入定向检查通过。合并宿主 SHA-256 为 `93d68dfa6bdb8f9f0e59cc320c0df8b8f5c43725ca4ded53d69b1e9173d2560b`，构建日志保存在 `build/int-capture-phase-merge/host-build.log`。
+
+## 2026-12-19 15:40:14 UTC+08:00 · Hybrid 接通 notifyd 的受管 bootstrap 查询
+
+复用现有 WSM 管理目录和标准 XPC bootstrap 查询。授权配置显式列出 `org.iuwp.notifyd` 时，将原版客户端的 `com.apple.system.notification_center` 查询交给对应 WSM 服务。是否发出发送权仍由 WSM 的客户端授权判定。公开名称继续禁止客体登记。对照 WSM Phase 4 `cb2cbbded26cdb9eba9f19594ba439d95cacecbd`，其原版 macOS 往返在 launchd 管理的有限作业集内执行，验证时保持通知注册直到状态读回及发布。本步在现有 Hybrid 的按需管理目录复用端口权利、查找授权与进程监督，未更换 IPC 内核。[WSM Phase 4 固件验收](https://github.com/teamCreating/wsm/blob/cb2cbbded26cdb9eba9f19594ba439d95cacecbd/tests/phase4_firmware.rs)
+
+Windows 10 22H2 x64 构建和信任端口定向回归通过。用原版 iOS 27.3 24C69 Foundation/libxpc 和原 ioswine NamedListener 夹具运行现有双服务目录验证。未授权的旧式查询由 WSM 拒绝，返回 113，未启动工作进程。授权的原版 Foundation 客体通过公开名称连接到私有别名，开始、请求、回复均经过独立进程。移除另一服务后，旧授权查询被拒，后续公开查询继续复用别名下的 PID 6136 / WSM task 104。此处工作进程运行 NamedListener 夹具，实际原版 notifyd 的启动及通知往返单独验收。
+
+首次用根构建目录里较早的未配套 WSM 组件时，旧服务撤销后连接失败。改用先前双应用已验收的同组服务端和 DLL 复测通过。候选宿主 SHA-256 `822a3aa633e60bf37242061b2da66729c935025e5c0ffe728a3fd31719b7f190`。本机标准目录输出 `build/int-notify-route/catalog-linked-check.log` SHA-256 `ce89975c1a31b53e3f90aeff8822a68a103ed6a15debcdf6e7ffeffe032de201`，同轮工作进程日志 `build/int-notify-route/catalog-linked/catalog.log` SHA-256 `cb198dead51b6230139b8b355ed53b8743190b3e17c756c0e4015e4966d85804`。
+
+## 2026-12-19 15:43:55 UTC+08:00 · 在最后一个客户端撤销后回收受管服务
+
+Hybrid 的 WSM 目录记录每个客户端入口授权的服务。撤销时先断开该客户端在内核中的授权和待交付消息。没有剩余授权的服务交给已有的退役与子进程监督路径处理，关闭队列与发送权，结束 worker。撤销的应用可以继续运行。同一服务有其他授权时则继续沿用现有工作进程。重复撤销仍有效，其他服务按各自授权继续运行。
+
+Windows 10 22H2 x64 离线重建会话服务与 DLL。八项现有定向 Rust 回归通过，包含共享服务撤销后的单方存续、最后一个授权退役及无关服务仍可查询。原版 Foundation + ioswine 夹具验证目录 PID 10324。撤销另一项服务后，公开通知路由继续使用 PID 38216 / WSM task 104。撤销其最后一个客户端凭据后，两个仍在运行的夹具客户端没有收到关闭指令，监督进程记录该 worker 已退出，目录随后退出 0。原版 iOS notifyd 的业务回复仍取决于原版 launchd 事件发布器的准备状态。
+
+本机记录 `build/int-notify-lifecycle/wsm-build.log` SHA-256 `c9f6830a909590daaf969381edc5c27ddb187003bd7d6a85a5bf8360dba05134`，`catalog-check.log` SHA-256 `7d90228aff6c9ca1fb39a13dfa64348410d12c79fdc65719e1c75fca8b511fdf`，`catalog/catalog.log` SHA-256 `d97885100497f050bcbb620a26de2d3632e7ac38f63753b8021a3abd25419ade`。
+
+## 2026-12-19 15:41:39 UTC+08:00
+
+为已明确配置在 WSM 会话中的私有服务别名补齐原版 `bootstrap_check_in`。iOS 27.3 24C69 的 notifyd 以 `0x400000ce` 发送 `type=7`、`handle=0`、`flags=0` 的原版 XPC 字典。复用现有 Mach MOVE_RECEIVE 回复构造和 WSM 假名登记。WSM listener 授权仍决定谁可取得接收权，没有显式路由时保留原拒绝路径。旧式请求的未实现标志、现代请求中错用的类型及保留名称继续拒绝。没有对外开放 Apple 名称的登记。
+
+Windows 10 x64、PowerShell 7。未经修改的原版 `/usr/sbin/notifyd`（24C69，SHA-256 `207b93ed3522f5ca281896af529d2df1f51f0835c18e18ebb68e0ea931d3b95f`）以自身的 `-service org.iuwp.notifyd -shm_pages 0` 选项启动，固件只读，使用临时专用数据目录和禁网宿主。修改前原版返回 bootstrap check-in 错误 5，退出 1。修改后 Windows PID 35888 / WSM 任务 102 通过原版请求获得接收权 `0x1203`，原版 `mach_port_move_member` 成功。WSM 桥收到客户 WSM 任务 101 已排队的 36 B 例行 MIG 请求 `0x3ea`，其后未收到原版服务回复。目录拒绝未授权查找、未授权登记及客户冒用监听角色，退出后回收工作进程。已有 `tests/trust_ports.cpp` 定向回归通过，覆盖准确的类型、标志及未配置时不授予接收权。
+
+WSM Phase 4 固定 `cb2cbbded26cdb9eba9f19594ba439d95cacecbd` 的真实往返使用 macOS 26C62 原版 launchd 与 notifyutil；可复用其受控作业、bootstrap 槽继承及持续持有通知注册的验收思路。隔离 iOS worker 已登记端口，但启动还需要原版 launchd 事件发布器的初始屏障，Apple Libnotify 固定 `715d461778f6b93c821d99390a0078bd6f6d8c04` `notifyd/notifyd.c` 的初始化回调证明这一依赖。实测 worker 出现原版 XPC 管理请求 `0x40000193` 与 `0x40000196`，未收到有效的初始化序列。没有伪造屏障或通知结果。正在推进原版 launchd 监督下的 Hybrid 服务入口，iOS 原版状态与通知往返仍待验证。目录日志 `build/notifyd-catalog/727b272b2e8b490a8058489baade5dc8/daemon.log` SHA-256 `ef4dbf4b815175fd38b8b680aa4191022038c46583de0aa6945d6fd22c21db54`，报告 SHA-256 `637ce7c3e4c52320807de4528d2d2bf6b016130c9bd7810d2fe49fa7fc517cde`。
+
+## 2026-12-19 15:48:39 UTC+08:00 · 合入原版 notifyd 的旧式登记
+
+在独立工作树合入 `4e0a9bf`，加入原版 notifyd 使用的旧式服务登记。与公开查询共用 WSM 目录。公开 Apple 名称仍供查询，工作进程只从私有别名取得接收权。原本地端口路径和 WSM 监听角色回归通过。
+
+Windows 10 22H2 x64 用合并宿主和新 WSM 服务复跑原版 24C69 notifyd。原版工作进程 PID 22840、WSM task 102 通过 `0x400000ce` 获得接收端口 0x1203，客体端口集动作返回 0。授权任务 101 的 36 B 请求进入同一客体队列。组外查询被拒。原版服务随后发出事件发布器初始化请求，在 22 秒内没有业务回复。关闭目录后工作进程回收。脚本初次读取日志时漏匹配端口字段，已在同一轮原始日志上按完整字段重验。
+
+本机证据为 `build/int-original-notifyd-merge/50c3c01f074249779bb1655e9b522357/verified.json`，SHA-256 `ffedf8d1f7f7ff66c8c9edf5f7082d3cbd4d789c23a643d3fa3afc58a4fed16f`。原始日志 SHA-256 `b5915d56e2bcd22d93e6d845515087f7a983a91a8a399b283be0cf6372915b69`，合并宿主 SHA-256 `4efc6e83a8d3ace0b9004d391e2f29c9e3092548639e745dadd864eaab86b52e`。
+
+## 2026-12-19 15:56:09 UTC+08:00 · 固化原版 libnotify 的跨进程验收探针
+
+`tests/notify.py` 使用既有 ARM64 链接器和系统符号表构建两种角色。监听进程通过原版 `notify_register_mach_port` 保持订阅，确认接收端口与通知 token，并回读状态。发布进程通过原版 libnotify 注册、设置、校验并发布值 4198461，随后取消订阅。两角色沿用 WSM Phase 4 固定 `cb2cbbded26cdb9eba9f19594ba439d95cacecbd` 的状态与订阅生命周期思路。Apple Libnotify 固定 `715d461778f6b93c821d99390a0078bd6f6d8c04` 的 `libnotify.c` 确认 Mach 通知消息 ID 等于注册 token。
+
+Windows 10 22H2 x64 上构建探针，使用只读 iOS 27.3 24C69、临时可写目录和禁网环境运行未授权负对照。原版 libnotify 经 `0x400000cf` 申请 `com.apple.system.notification_center`，返回 `NOTIFY_STATUS_SERVER_NOT_FOUND=9`，探针退出 30。ARM64 客体 SHA-256 `f7dba75f44a185d03f5ff2be43b55904bb9ce9db8a404bff74865e437798d6b0`。完整往返需原版 notifyd 收到发布器初始屏障并处理请求，目前尚未验证。
+
+## 2026-12-19 15:58:59 UTC+08:00 · 用原版 libnotify 建立 Hybrid 通知验收
+
+合入 `6574416` 的双角色客户端探针。复用现有 WSM 多服务目录的启动、凭据解析和进程回收，运行固件的原版 `notifyd`。用例保持网络关闭及独立可写数据目录。未授权进程使用原版 libnotify 实际查询公开名称时收到 113，原版库返回 `NOTIFY_STATUS_SERVER_NOT_FOUND`。授权进程使用不同的 WSM 任务，核对它取得的发送权对应原版 worker 已登记的接收权，并记录首条真正进入该队列的请求。
+
+Services 支持按 `-Case` 选定用例。独立运行 `notifyd-registration` 通常只需几秒。需要验收业务时运行 `notifyd-roundtrip`。它等待 listener 持有原版令牌，再启动另一进程写入并读回 4198461、发布通知，最后核对 listener 的实际消息、令牌和同一服务状态。两个进程都须退出 0，两个 WSM 任务须通过同一原版工作进程完成。失败报告仍写入已观测的阶段、原版程序摘要和三个宿主组件摘要。
+
+Windows 10 22H2 x64、原版 iOS 27.3 24C69。合并后重新链接探针并用本次产物复验。登记用例在 3.434 秒通过，原版服务 PID 23520 / task 102 接收原版 libnotify 客户端 task 101 的 24 B MIG 消息 1023。组外被拒，worker 结束后回收。业务用例在 28.746 秒返回失败，原因是 libnotify 未取得原版令牌。该轮原版工作进程已登记，也发出了事件发布器请求 0x40000193，随后回收。现有双 Foundation 服务目录回归通过。
+
+本机报告目录 `build/test-results/4d53548a-c53a-4d84-b675-b2ae4ae306e4`。登记报告 SHA-256 `b73f30b42da221a2491997d0f197c31615f965093f0a844808320e678ce25016`，往返报告 SHA-256 `ad34923939a0da5c7cb4e9efd627e42d8fda6d14bb2ee80aefcc6cd1712fda95`。重新链接的探针 SHA-256 见两报告的 `probeSha256`。
+
+## 2026-12-19 16:01:27 UTC+08:00 · Hybrid 区域编译和 Windows 异步合成实验
+
+把性能问题拆成两项独立验证。执行路径测试能否减少热点里的短块分派，图形路径测试能否在栅格化之前分开几何与内容变更。新增 [架构与复测记录](docs/HYBRID_EXPERIMENTS.md)，收录拟接入产品的流程、回退边界、每轮数字和局限。独立原型位于 `tools/experiments/`，未改变默认引擎与渲染方式。
+
+- X1 / X2 从本机 24C69 的 libobjcMsgSend 提取三块六条指令。生成独立块和合并区域，使用同一 x64 DLL 在新进程加载。390 组 Unicorn 状态及续跑对照、3 组越界和 2 组缓存失配检查通过。合成表深度 8 和 64 时，合并相对独立块快 2.30 和 2.31 倍。首次准备并执行约 1628 ms，复用与 Unicorn 新进程中位数为 39.13 和 41.66 ms。尚未验证真实应用收益。
+- X3 在隔离候选宿主按 ABI 接管受限 memmove。跨页、双向重叠及读写保护和缺页故障对照通过。原版 Aidoku 四轮设置页 RGB 一致，但抬手至提交耗时中位数增加 47.47%。约九成调用在进入回调后才被判定为太短。保留为负对照，后续在生成代码里判断是否值得原生调用。
+- X4 把真实 UIKit 固定层和列表子树的纹理及绘制记录经管道送给独立 D3D11 / Direct2D 进程。25 帧中 23 帧只传几何，另两帧分别初始化及更新内容。与整窗参考的全部 BGRA 字节一致。两轮中位栅格化耗时由 341.83 降至 104.83 ms，含启动和读回总耗时由 2435.50 降至 2168.98 ms。仅夹具提供内容失效信息。
+- X5 加入默认关闭的 `IUWP_ASYNC_LIST=1`。宿主通过 MOVE 已有空间确认当前按压和场景，客体核实正在拖动的列表图层后跳过已由合成器覆盖的中间快照。六轮原版 Aidoku 在设置、滚动到位和复原后逐像素一致，均正常退出。首次调试曾在减速期间反转被忽略，随后捕获到终态相差 1 像素。正式测试等待两个连续的稳定客体提交。候选三轮首次可见变化为 22.82、19.43 和 27.76 ms，约一秒的 WGC 变化帧为 52、35、60，对照均为 60。另用 X4 纹理在客体退出后只提交一次 DirectComposition 动画，复测三轮为 56.41、59.43、59.94 Hz。首次验证延迟 58.29 ms。未通过稳定 60 Hz 的准入标准。
+- X6 新增自有 ARM64 主线程指针夹具的陷阱适配实验。x64 经 Unicorn 验证强制读零时退出 10，正常时退出 0。Windows ARM64 PE 交叉构建和静态检查通过，真机与原版 IPA 尚待验收。
+
+Windows 10 22H2 x64、iOS 27.3 24C69、Aidoku 0.9 (4)。隔离构建 `build/arch-pan/iuwp.exe` 和 `iUWPUIKit.dylib`。指针、输入与 6 项窗口生命周期定向回归通过。期间有其他工作进程，最后一组 Aidoku 与本轮其他实验串行。WGC 仅采样核对过 PID 的测试窗口中央区域。完整复测入口和测量口径见架构文档。
+
+本机 `build/arch-layers/verification.json` SHA-256 为 `8e41c0817cb10e2464d50eea7924e5d926cd2b4285d5eaa254c9bf2f530999be`，同目录 `animation.json` 为 `721a7806c992f0f1c80ad35a15e80ab0842e319d05d972844dff345f3cbf0d56`。Aidoku 记录在 `build/arch-pan/{wgc,wgc-reverse,wgc-serial}/`，串行候选 `composed.json` 为 `da18a6c0895f8ff8484aab0875fe8f1cbb95fc5bf24d2f5fe67e4debf38c9503`。CPU、函数桥和 ARM64 记录分别为 `build/arch-region/verification.json`、`build/arch-bridge/results.json`、`build/arch-arm64/verification.json`。
+
+## 2026-12-19 16:07:32 UTC+08:00 · 继承 Hybrid 通知服务的单一发送权
+
+宿主监督器可通过 `SessionIpc::copyNotificationService` 将已取得的通知服务发送权复制到同一 WSM 内核的新任务。应用的 `Mounts::notificationService` 只接受一次性管道授权，采用宿主分配的客体 PID 和审计代数，验证 PID、代数及 mobile 凭据的范围。通过经典和现代 bootstrap lookup 只解析 `com.apple.system.notification_center`。应用继续使用本地 bootstrap 命名空间和普通任务端口。管道及原始端口名称留在宿主，客体只获得局部发送权。服务销毁后旧端口失效，工作进程退出后由现有 WSM 任务回收自身状态。
+
+首次接管实测成功返回端口，原版 24C69 libxpc 随后在 `0x18059ef9c` 停止，原始诊断是 `request originated from a different execcnt`。验明正常服务查找回包的 `rec_execcnt` 原来固定为 1，而原版 libxpc 会对照自身 `TASK_AUDIT_TOKEN`。查找回复现使用同一份宿主审计代数，默认无专用代数时沿用 1。无修改 Apple 库。原始失败踪迹和指令对照在 `build/hybrid-foundation/earlier-execcnt.err`、`execcnt-disassembly.txt`。
+
+Windows 10 x64 正式宿主已重新构建，SHA-256 `6fb6247f5bd738c587eaec9c2449983428a77902cc14cb4175321ca4640c9c32`。既有 `trust_ports` 及其 `--hybrid-notify` 定向检查通过，覆盖授权缺席、错误调用方、PID/代数越界、非 mobile 身份、一次性接管、其他名称、公开登记拒绝、发送权释放后合法重查、进程退出与服务名失效。定向测试验证两个不同审计代数与实际收到的申请字段匹配。原版 libnotify 的基础未授权对照通过。
+
+同版只读固件和禁网配置下，临时测试启动器通过 Windows 显式继承的句柄注入单发送权。两次原版 CoreFoundation 验证使用独立 Windows 进程 PID 27752、37644，客体 PID/代数分别为 109/2、110/3，对应 WSM task 101、102。原版 libxpc 各自成功查找，同一个 WSM 测试接收队列收到 28 字节 `0x43464831` 请求。测试端通过一次性回复权返回 `0x43464832`，真实 `CFMachPort` 和 `CFRunLoop` 均回调并校验 nonce，宿主均退出 0。第二次在第一进程退出后执行。双进程记录 `build/hybrid-foundation/verification-pair.json`，SHA-256 `f5c15476a14af5f62c209b7c5f11340085710ea922d4b48e9443ca467bfb286c`。回显端仅用于验证传输。
+
+正式 Hybrid 启动器仍需从原版 launchd 的实际服务发布取得发送权，按安装版本授权，连接其生命周期及独立撤销。当前接管独占应用的 WSM 会话，不能与其他 WSM 服务组合。原版 notifyd 的初始屏障、真实状态与投递往返，以及 ARM64 宿主仍待验收。
+
+## 2026-12-19 16:07:33 UTC+08:00 · 合并 Hybrid 架构实验与通知服务验收
+
+合并本地架构实验 `ee79724` 和远端通知服务验收 `74fffb8`。两侧均在本文件末尾追加内容，按时间顺序保留各自记录。逐项核对合并索引，除本日志外的文件均与各自来源提交一致。用合并后的 libSystem 符号表重新链接 X4 图层客体成功，复跑已有指针及输入测试通过。
+
+## 2026-12-19 16:10:45 UTC+08:00 · Hybrid 通知请求在授权撤销后结束等待
+
+FileManager 1.3.3 (27) 和 OpenNotes 0.1.0 (36) 在 Windows 10 22H2 x64 新安装并行启动。两款原版应用从 iOS 27.3 24C69 的 libxpc 查找公开通知名称，各自用 WSM task 100 / 101 向同一原版工作进程发送 24 B 的 MIG 1023。工作进程已为 task 100 预取请求。两款应用都在原版服务向事件发布器发送 0x40000193 后等待首个答复。关闭 WSM 授权的同版本宿主对照中，两款应用均提交首帧，退出码为 0。
+
+首次运行撤销 FileManager 授权后，其本地回复端口依然有接收权，WSM 任务退出时却没有结束同步 Mach 接收，宿主以 125 退出。现在在成功发出 WSM 请求并于同一端口同步等待 one-shot 回复时记录该等待依赖。若传输随后丢失，优先接收已缓存的真实回复。队列为空时走已有 Mach `MACH_NOTIFY_SEND_ONCE` 通知路径，向仍有效的本地接收权报告回复权消失。[XNU 通知实现](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_notify.c)
+
+复测 FileManager 收到通知后继续启动，首帧 SHA-256 `7dd8bb494cdb734d145823bdffb2a883fe6181dde70518af7a9151b7f0550e21` 与对照相同，退出 0。撤销期间 OpenNotes 继续保持自己的会话，等待原版回复至本次采集结束。目录退出时回收原版工作进程。正式 `notifyd-revoke` 探针验证 libnotify 将 Mach 通知转为 `NOTIFY_STATUS_SERVER_NOT_FOUND`（9），退出 30。原版 `notifyd` 的通知令牌和状态往返取决于事件发布器的初始屏障。
+
+本机对照及双应用复测 `build/notify-real-apps/{6326646ba8cb488b9701f64073359bc3,25e000e68b72415ab7b0002903879acd}/verification.json`，SHA-256 分别为 `a9365d4b72413bc1b014441510603c7bf0c65964df83e92c8d859ddf60d2c3df`、`da8788a4829fd2c0e14de51db395156c48339690efc0ffadce69c37d75be7f45`。复测仅使用本地 Windows 10 x64。
+
+在更新后的远端主线基础上重编译 x64 宿主成功。统一 Services 入口的 `notifyd-registration` 和 `notifyd-revoke` 均通过，见 `build/test-results/18655e98-f764-4c48-ac4c-7daaa51d1ca2/results.json`。
+
+## 2026-12-19 16:14:26 UTC+08:00 · 合入 Hybrid 通知服务发送权和审计代数
+
+合入 `39bd74c`，保留 `44460d4` 的同步回复失联处理。单服务授权复用 WSM 的发送权复制和管道继承。原版 libxpc 的 lookup 回复与客体审计令牌使用同一执行代数。两份开发记录均按本地时间顺序保留，合入后的 `trust_ports` 和 `trust_ports --hybrid-notify` 在本机 Windows 10 x64 通过。
+
+两份独立 Windows 进程的原版 CoreFoundation 回调由单发送权分支验证。正式 Manager 接入仍需原版服务的发布权，以及同一受信协调器提供的安装版本绑定和独立撤销。
+
+合并产物的 Windows x64 构建、`named-catalog`、`notifyd-registration` 和 `notifyd-revoke` 通过。统一报告为 `build/test-results/4cbc8c2c-c709-4c19-996a-ec5ddd00acfc/results.json`。
+
+## 2026-12-19 16:23:20 UTC+08:00 · 独立撤销 Hybrid 继承的通知发送权
+
+发送权与协调器持有的租约分别交付。复用固定版 WSM 的 `bootstrap_child` 复制权利，以及现有服务目录使用的 `Kernel::revoke_task` 清理目标任务的权利与未投递请求。私有管道在下一次调用时结束，客体复用已有的 `MACH_NOTIFY_SEND_ONCE` 结束同步等待。仅有发送权的空闲任务每 50 ms 检查一次管道。协调器可在应用接入前释放租约。原版服务接入沿用当前的发送权与审计身份交付接口。
+
+本机 Windows 10 22H2 x64 配套构建宿主、WSM 会话守护进程和桥接 DLL。8 项 WSM 定向测试以及 `trust_ports` 和 `trust_ports --hybrid-notify` 通过。后者在两个同时持权的客体任务中撤销第一份授权，核对未投递请求清理、同步回复权通知和本地接收权存续，然后让第二个任务通过同一接收端口完成一次性回复。也验证空闲与接入前撤销，以及服务退役。
+
+原版 24C69 的 `notifyd-registration` 和 `notifyd-revoke` 使用本次配套二进制通过。该两项覆盖现有目录授权路径；继承授权的撤销由 Mach 夹具覆盖。报告在 `build/test-results/305729d0-7e1c-44c3-a644-ae21dfc3e0d4/results.json`。原版事件发布器就绪、通知状态与投递，以及 Manager 按安装版本持有租约仍待接通。
+
+## 2026-12-19 16:31:55 UTC+08:00 · 支持同名 Mach `COPY_SEND` 引用
+
+用原版 iOS 27.3 24C69 在 Hybrid 的独立通知会话中捕获 `0x40000193`。请求只包含 `stream=com.apple.notifyd.matching`。原版固件的通知服务描述以同一名称声明发布流。隔离原型用本会话的空订阅快照完成初始屏障。原版工作进程连接 Mach 通知通道，收到客户端请求 `1023` 并实际回复 `1123`，随后开始处理注册请求 `1027`。注册路径对已存在的本地发送权执行同名 `mach_port_insert_right`，处置为 `COPY_SEND`，现有内核返回 4，原版工作进程随后停止。原型及日志在本机 `build/notify-publisher/f96de09ae8e54b819aecc80bae518fe8`。
+
+同名 `COPY_SEND` 现在增加现有发送用户引用，同时保留原来的 make-send 计数。没有发送权的名称仍返回无效权利。适用路径包括普通端口、WSM 发送别名及已有的内核发送引用。Windows 10 22H2 x64 上编译并运行 `trust_ports` 和 `trust_ports --hybrid-notify` 通过。定向用例验证两份引用分别释放，最后保留原接收权。[XNU 的 Mach 端口接口](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/mach_port.c#L1543-L1584)
+
+## 2026-12-19 16:33:19 UTC+08:00 · X4 列表图层服务器与 X5 异步滚动接入原版 IPA
+
+引入 `--guest-env IUWP_LAYER_SERVER=1`。宿主窗口线程保留真实 UIScrollView 子树及父级裁剪，直接向 DirectComposition 提交输入位移。滚轮每次提交一条 150 ms 曲线。细小拖动在两个刷新周期内插值，换向保留采样拐点。UIKit 负责业务事件和最终模型状态，只有当前按压和已挂载的代次匹配时才允许延后预览。默认路径不变。
+
+增加消息 19 和单次子树渲染，复用原有保留窗口协议和总量上限。首次实测发现设置页顶部 392 个像素有差异，分隔线占 390 个，另两个像素各差一个色阶。将分隔线留在固定栏并校正取整后，要求整个移动区域与窗口字节一致。遮挡、代次错误、内容不符、缓存或硬件不足时回到兼容路径。新增输入协议、透明合成、边缘回退和真实 HWND 回归测试。input 和 pointer 通过，9 项窗口测试通过，无跳过。
+
+原版 Aidoku 0.9 (4)，Windows 10 x64，Intel HD Graphics P530，24C69，390×844。使用 WGC 对比真实窗口的 RGB 变化。5 秒、240 Hz 输入，旧路径 266 次变化，第一版 292 次，保留换向点后 299 次。交付版本的 10 秒、60 Hz 输入复测为 595 次变化，全段 59.40 Hz，运动段 59.54 Hz，P95 间隔 16.72 ms，最长 33.39 ms。另一次并行编译时为 582 次，最长 116.75 ms。缓存内运动的上传和客体布局、绘制均为零。六组起始、滚动和恢复画面摘要相同。滚轮首变约 17 至 24 ms，UIKit 首次确认约 541 至 557 ms，抬手后首个模型提交约 661 ms。未达全场景稳定 60 FPS。
+
+详见 [实验记录](docs/HYBRID_EXPERIMENTS.md)。原始记录和构建产物留在本机，汇总 `build/arch-ipa/verification.json` 的 SHA-256 为 `ec6850ea4d0abe443e6434b5b331f36f7bdb17abac9b20506f7e9e206d3cfc9d`。已核对默认 build 目录的 x64 宿主、桥和夹具与受测版本一致，原产物备份在 `build/arch-ipa/previous`。计时二进制基于 `22e5b9e` 加本次改动，提交前快进到并行开发的 `7eae098`，其 Mach COPY_SEND 改动未计入本轮计时。
+
+## 2026-12-20 01:26:29 UTC+08:00 · 合并 WSApple 的 iNT 系统分支和 WSM 历史
+
+将 https://github.com/teamCreating/WSApple.git 接为 wsapple，保留 origin 指向 iNT，集成分支跟踪 wsapple/main。以本地 3ac86eb 和 WSApple ab4bb7d 为两个父提交。远端 iNT/ 等同于 f1da472，先用 Git 三方合并还原到同一目录，逐项协调启动、端口和测试冲突。原样纳入 wsm/ 的 429c994 源码和许可。上游两份导入记录可用 git show ab4bb7d:walkthrough.md 和 git show ab4bb7d:iNT/walkthrough.md 查看。
+
+保留桌面 IPA、独立服务授权、审计版本和跨 exec 签名校验。接入受信服务代理的映像替换、独立 bootstrap 与注册端口、启动树内 POSIX 共享内存、只读可清除内存条目、子进程身份快照、显示尺寸和进程资源限制。两条分支对凭据及进程活跃标记的模型不同，沿用主线受控派生和 dirty 语义，未启用旧分支的任意运行时 UID/GID 改写。拒绝未知 exec 约束的测试使用单独数据卷，确保命中预期检查。
+
+本机 Windows x64 上，WSM 兼容桥 Rust 测试 9 项、iNT runtime 39 项、IPA 42 项、cache 55 项通过。原版固件显示回归验证 393×852@3 和 360×780。新增 integration/darwin.py，用相同无固件 ARM64 Mach-O 验证两个宿主的 task_self、write、退出码 37 和拒绝异构映像。WSM 宿主使用开发中的原生依赖适配构建，完整工作区验证单独记录。

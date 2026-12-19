@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-#include "unicorn_auth.hpp"
+#include "runtime/backend.hpp"
+#include "darwin/process.hpp"
+#include "execution/unicorn_auth.hpp"
 #include "pauth.hpp"
 #include <chrono>
 #include <thread>

@@ -1,4 +1,4 @@
-#include "../src/boot_signing.hpp"
+#include "../src/security/boot_signing.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>

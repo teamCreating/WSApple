@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/flock.hpp"
+#include "../src/vfs/flock.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>

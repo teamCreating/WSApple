@@ -3,18 +3,23 @@
 param(
     [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full')]
     [string]$Suite = 'Quick',
+    [string[]]$Case,
     [string]$Sysroot,
+    [string]$NotifyProbe = "$PSScriptRoot/build/notify/Bundle/notify",
     [string]$AidokuIpa,
     [string]$UtmIpa,
     [string]$CalculatorIpa,
     [string]$TrustSysroot,
     [string]$TrustChain,
+    [string]$BootSysroot,
     [string]$PortableZip,
-    [ValidateRange(1, 20)][int]$Repeat = 3
+    [ValidateRange(1, 20)][int]$Repeat = 3,
+    [ValidateRange(2, 64)][int]$BootProcessLimit
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-foreach ($parameter in 'Sysroot', 'AidokuIpa', 'UtmIpa', 'CalculatorIpa', 'TrustSysroot', 'TrustChain', 'PortableZip') {
+if ($BootProcessLimit -and -not $BootSysroot) { throw '-BootProcessLimit requires -BootSysroot' }
+foreach ($parameter in 'Sysroot', 'NotifyProbe', 'AidokuIpa', 'UtmIpa', 'CalculatorIpa', 'TrustSysroot', 'TrustChain', 'BootSysroot', 'PortableZip') {
     $value = Get-Variable -Name $parameter -ValueOnly
     if ($value) { Set-Variable -Name $parameter -Value ([IO.Path]::GetFullPath($value, $PWD.Path)) }
 }
@@ -35,6 +40,7 @@ try {
             [string]$Unavailable
         )
         if ($Suite -ne 'Full' -and $Suite -ne $Group) { return }
+        if ($Case -and $Name -notin $Case) { return }
         $missing = @($python) + $RequiredFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }
         $reason = if ($Unavailable) { $Unavailable } elseif ($missing) { "Missing files: $($missing -join ', ')" }
         $log = $null
@@ -66,6 +72,7 @@ try {
     $bootMissing = if (!(Select-String -Path tests/cache.py -Pattern 'def test_boot_identity' -Quiet)) {
         'System Mode boot tests are available on the System Mode development branch.'
     }
+    Invoke-RegressionCase Quick modules @('tests/modules.py')
     Invoke-RegressionCase Quick launcher @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'ipa.py', '-k', 'Launcher')
     Invoke-RegressionCase Quick window-drop @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'window_picker.py', '-k', 'test_drop')
     Invoke-RegressionCase Kernel runtime @('tests/runtime.py') @($hostFile, 'build/hello', 'build/memory')
@@ -77,6 +84,18 @@ try {
     Invoke-RegressionCase Applications calculator-window @('tests/calculator.py', $Sysroot, $CalculatorIpa) @($hostFile, "$Sysroot/usr/lib/dyld", $CalculatorIpa, 'build/Runtime/iUWPUIKit.dylib') $calculatorMissing
     Invoke-RegressionCase Services named-session @('tests/named_session.py', $Sysroot, '--on-demand') @($hostFile, 'build/phase3-sessiond.exe', 'build/iuwp_phase3.dll', '.cache/ioswine/.git/HEAD', "$Sysroot/usr/lib/dyld") $serviceMissing
     Invoke-RegressionCase Services named-catalog @('tests/named_session.py', $Sysroot, '--catalog') @($hostFile, 'build/phase3-sessiond.exe', 'build/iuwp_phase3.dll', '.cache/ioswine/.git/HEAD', "$Sysroot/usr/lib/dyld") $serviceMissing
+    $notifyArgs = @('tests/notify_service.py', $Sysroot, '--host', $hostFile, '--probe', $NotifyProbe)
+    $notifyFiles = @($hostFile, 'build/phase3-sessiond.exe', 'build/iuwp_phase3.dll', "$Sysroot/usr/lib/dyld",
+                     "$Sysroot/usr/sbin/notifyd", $NotifyProbe)
+    Invoke-RegressionCase Services notifyd-registration @($notifyArgs + @('--evidence-dir', (Join-Path $report.FullName 'notifyd-registration'))) $notifyFiles $serviceMissing
+    if ('notifyd-revoke' -in $Case) {
+        Invoke-RegressionCase Services notifyd-revoke @($notifyArgs + @('--revoke', '--evidence-dir',
+            (Join-Path $report.FullName 'notifyd-revoke'))) $notifyFiles $serviceMissing
+    }
+    if ('notifyd-roundtrip' -in $Case) {
+        Invoke-RegressionCase Services notifyd-roundtrip @($notifyArgs + @('--roundtrip', '--evidence-dir',
+            (Join-Path $report.FullName 'notifyd-roundtrip'))) $notifyFiles $serviceMissing
+    }
     Invoke-RegressionCase Services pasteboard-parallel @('tests/pasted.py', $Sysroot, '--parallel') @($hostFile, 'build/phase3-sessiond.exe', 'build/iuwp_phase3.dll', 'build/Runtime/iUWPPasted', '.cache/ioswine/.git/HEAD', "$Sysroot/usr/lib/dyld") $serviceMissing
     Invoke-RegressionCase Services secitem @('tests/secitem.py', $Sysroot) @($hostFile, '.cache/ioswine/.git/HEAD', "$Sysroot/usr/lib/dyld") $systemMissing
     Invoke-RegressionCase Services trust-offline @('tests/public_trust.py', $TrustSysroot, '--chain', $TrustChain) @($hostFile, "$TrustSysroot/usr/libexec/trustd", $TrustChain) $trustMissing
@@ -90,7 +109,22 @@ try {
     )
     $bootFixtures = @($hostFile, 'build/boot', 'build/linker-probe', 'build/spawn', 'build/spawn.o', 'build/signed-probe')
     Invoke-RegressionCase SystemBoot boot-abi $bootAbi $bootFixtures $bootMissing
-    Invoke-RegressionCase SystemBoot boot-bootstrap @('tests/cache.py', '-k', 'boot_inherits_bootstrap') @($hostFile, 'build/linker-probe', 'build/bootipc', 'build/iuwp_phase3.dll') $bootIpcMissing
+    $bootIpc = @('tests/cache.py', '-k', 'boot_inherits_bootstrap', '-k', 'boot_inherits_registered', '-k', 'boot_preserves_bootstrap')
+    Invoke-RegressionCase SystemBoot boot-bootstrap $bootIpc @($hostFile, 'build/linker-probe', 'build/bootipc', 'build/iuwp_phase3.dll') $bootIpcMissing
+    $bootCredentials = @('tests/cache.py', '-k', 'boot_drops_spawn_credentials')
+    Invoke-RegressionCase SystemBoot boot-credentials $bootCredentials @($hostFile, 'build/linker-probe', 'build/bootipc.o', 'build/iuwp_phase3.dll') $bootIpcMissing
+    $bootAppPolicy = @('tests/cache.py', '-k', 'boot_sets_foreground_policy')
+    Invoke-RegressionCase SystemBoot boot-app-policy $bootAppPolicy @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
+    $bootPorts = @('tests/cache.py', '-k', 'boot_applies_port_hard_limit')
+    Invoke-RegressionCase SystemBoot boot-port-space $bootPorts @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
+    if ($BootSysroot) {
+        $originalBoot = @('tests/userspace.py', $BootSysroot, '--host', $hostFile,
+                          '--evidence-dir', (Join-Path $report.FullName 'original-boot'),
+                          '--timeout-ms', '180000', '--instruction-limit', '1500000000')
+        if ($BootProcessLimit) { $originalBoot += @('--boot-process-limit', "$BootProcessLimit") }
+        Invoke-RegressionCase SystemBoot original-boot-checkpoint $originalBoot `
+            @($hostFile, 'build/iuwp_phase3.dll', "$BootSysroot/sbin/launchd", "$BootSysroot/usr/lib/dyld") $bootIpcMissing
+    }
     $platformName = if ($architecture -eq 'Arm64') { 'arm64-runtime' } else { 'pe-headers-and-x64-runtime' }
     Invoke-RegressionCase Platform $platformName @('tests/arm64.py') @('build/iuwp.exe', 'build/iuwp-arm64.exe', 'build/iuwp-native-arm64.exe')
     if ($PortableZip) {
@@ -102,6 +136,8 @@ try {
         }
         Invoke-RegressionCase Platform portable-preview $portableArgs $portableFiles
     }
+    $unmatched = @($Case | Where-Object { $_ -notin $results.name })
+    if ($unmatched) { throw "No matching case in $Suite suite: $($unmatched -join ', ')" }
     $commit = git rev-parse HEAD 2>$null
     $manifest = [pscustomobject]@{
         schema = 1; suite = $Suite; commit = $commit; architecture = $architecture

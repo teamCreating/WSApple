@@ -27,6 +27,7 @@ typedef struct {
 typedef struct { Reply base; IuwpPointer event; } PointerReply;
 typedef struct { Reply base; IuwpInput event; } InputReply;
 typedef struct { Reply base; uint32_t value; } WordReply;
+typedef struct { Header header; uint32_t ndr[2]; IuwpImeCaret caret; } CaretRequest;
 typedef struct {
     Header header;
     uint32_t ndr[2];
@@ -57,11 +58,13 @@ typedef union {
     TextRequest text;
     DocumentRequest document;
     WordReply word;
+    CaretRequest caret;
     unsigned char receive[sizeof(InputReply) + 8]; // Include the default Mach trailer.
 } Message;
 _Static_assert(sizeof(Header) == 24 && sizeof(Request) == 56 && offsetof(Request, address) == 32 &&
                offsetof(Request, width) == 40 && offsetof(Request, format) == 52, "display request ABI");
 _Static_assert(sizeof(Reply) == 36 && offsetof(Reply, result) == 32, "display reply ABI");
+_Static_assert(sizeof(CaretRequest) == 48 && offsetof(CaretRequest, caret) == 32, "IME caret ABI");
 _Static_assert(sizeof(DocumentRequest) == 56 && offsetof(DocumentRequest, capacity) == 52, "picker ABI");
 _Static_assert(sizeof(TextRequest) == 44 && offsetof(TextRequest, units) == 40 &&
                sizeof(WordReply) == 40, "clipboard ABI");
@@ -139,13 +142,29 @@ int iuwp_submit_list_edges(const void *bgra, unsigned width, unsigned height, un
     return exchange(&message, IUWP_PRESENT_LIST_EDGES, sizeof(EdgeRequest), sizeof(Reply));
 }
 
-int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
-                         const IuwpRetainedScene *scene) {
+static int submit_scene(const void *bgra, IuwpList list, const void *pixels,
+                        const IuwpRetainedScene *scene, unsigned id) {
     Message message;
     Request frame = {{0}, {0, 1}, (uintptr_t)bgra, scene->scene.width,
                      scene->scene.height, scene->scene.count, IUWP_BGRA_PREMULTIPLIED};
-    message.scene = (SceneRequest){{{frame, list}, (uintptr_t)edges}, (uintptr_t)scene};
-    return exchange(&message, IUWP_PRESENT_RETAINED, sizeof(SceneRequest), sizeof(Reply));
+    message.scene = (SceneRequest){{{frame, list}, (uintptr_t)pixels}, (uintptr_t)scene};
+    return exchange(&message, id, sizeof(SceneRequest), sizeof(Reply));
+}
+
+int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
+                         const IuwpRetainedScene *scene) {
+    return submit_scene(bgra, list, edges, scene, IUWP_PRESENT_RETAINED);
+}
+
+int iuwp_submit_subtree(const void *bgra, IuwpList list, const void *texture,
+                        const IuwpRetainedScene *scene) {
+    return submit_scene(bgra, list, texture, scene, IUWP_PRESENT_SUBTREE);
+}
+
+int iuwp_stage_ime_caret(IuwpImeCaret caret) {
+    Message message;
+    message.caret = (CaretRequest){{0}, {0, 1}, caret};
+    return exchange(&message, IUWP_STAGE_IME_CARET, sizeof(CaretRequest), sizeof(Reply));
 }
 
 static int valid_pointer(IuwpPointer value) {
@@ -168,7 +187,7 @@ int iuwp_poll_input(IuwpInput *event) {
     if (!event || exchange(&message, IUWP_POLL_INPUT, sizeof(Header), sizeof(InputReply))) return -1;
     IuwpInput value = message.input.event;
     if (!value.key && !value.pointer.phase) return 0;
-    if (value.key > IUWP_KEY_FORWARD_DELETE ||
+    if (value.key > IUWP_INPUT_DOCUMENT_DROP ||
         (value.key == IUWP_KEY_WHEEL && !(value.wheel >= -1 && value.wheel <= 1)) || (value.key && value.pointer.phase) ||
         !valid_pointer(value.pointer) || value.length > sizeof(value.text) / sizeof(value.text[0]) ||
         ((value.key == IUWP_KEY_TEXT) != (value.length != 0))) return -1;
@@ -208,17 +227,18 @@ int iuwp_paste_text(uint16_t *text, uint32_t capacity) {
 }
 
 static int pick_file(uint32_t id, const char *extensions, void *path, uint32_t capacity) {
+    _Bool multiple = id == IUWP_PICK_DOCUMENTS || id == IUWP_TAKE_DOCUMENT_DROP;
     if (!extensions || !path ||
-        capacity != (id == IUWP_PICK_DOCUMENTS ? sizeof(IuwpDocuments) : IUWP_DOCUMENT_PATH)) return -1;
+        capacity != (multiple ? sizeof(IuwpDocuments) : IUWP_DOCUMENT_PATH)) return -1;
     uint32_t length = 0;
     while (length < IUWP_DOCUMENT_TYPES && extensions[length]) ++length;
     if (length == IUWP_DOCUMENT_TYPES) return -1;
     Message message;
-    message.document = (DocumentRequest){{0}, {0, 1}, (uintptr_t)extensions,
+    message.document = (DocumentRequest){{0}, {0, 1}, id == IUWP_TAKE_DOCUMENT_DROP ? 0 : (uintptr_t)extensions,
                                           (uintptr_t)path, length, capacity};
     if (exchange(&message, id, sizeof(DocumentRequest), sizeof(WordReply))) return -1;
     uint32_t n = message.word.value;
-    if (id == IUWP_PICK_DOCUMENTS) return n <= IUWP_DOCUMENT_COUNT ? (int)n : -1;
+    if (multiple) return n <= IUWP_DOCUMENT_COUNT ? (int)n : -1;
     return n < capacity && !((char *)path)[n] ? (int)n : -1;
 }
 
@@ -228,6 +248,10 @@ int iuwp_pick_document(const char *extensions, char *path, uint32_t capacity) {
 
 int iuwp_pick_documents(const char *extensions, IuwpDocuments *documents) {
     return pick_file(IUWP_PICK_DOCUMENTS, extensions, documents, sizeof *documents);
+}
+
+int iuwp_take_document_drop(IuwpDocuments *documents) {
+    return pick_file(IUWP_TAKE_DOCUMENT_DROP, "", documents, sizeof *documents);
 }
 
 int iuwp_pick_photo(char *path, uint32_t capacity) {

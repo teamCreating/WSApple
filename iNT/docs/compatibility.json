@@ -27,7 +27,11 @@
         "settings",
         "local and loopback HTTP book source",
         "reading progress and relaunch",
-        "parallel windows and survival after UTM Remote force exit"
+        "parallel windows and survival after UTM Remote force exit",
+        "Windows Explorer drops a declared Unicode AIB into the active Aidoku scene and the original app imports the exact bytes to Documents/Backups",
+        "the official build 3 to build 4 update preserves the same installation and exact imported backup bytes",
+        "the original build 4 Backups UI restores appearance settings from the exact previously imported AIB and shows the restored appearance after relaunch",
+        "an undeclared DAT with the same payload stays only in the private Inbox"
       ],
       "known_issues": [
         "cold start and click exceed release targets",
@@ -37,7 +41,12 @@
       "evidence": [
         "704fb25",
         "23f5ed3",
-        "366ad42"
+        "366ad42",
+        "build/doc-open/real-aidoku-f85f3ea3/verification.json",
+        "build/doc-open/real-aidoku-f85f3ea3/imported.png",
+        "build/doc-open/real-aidoku-control-22ba4d8a/verification.json",
+        "build/qa-start/restore-ca3f3858/verification.json",
+        "build/qa-start/restore-ca3f3858/reopened-library.png"
       ]
     },
     "utm": {
@@ -221,7 +230,12 @@
         "real ARM64 iOS application renders the calculator and handles guest taps",
         "entering 23 + 19 on the calculator renders 42 and writes one history entry",
         "after clean shutdown, a new guest process reopens the same history entry with the exact value 42",
-        "native Win32 mouse messages compute 2 + 3 = 5, with the same exact history value visible after closing and reopening in a different host process"
+        "native Win32 mouse messages compute 2 + 3 = 5, with the same exact history value visible after closing and reopening in a different host process",
+        "after committed history is written, forcing the window host to exit propagates exit 47 through the normal installed-app launcher",
+        "a new host opens the actual History UI with the same calculation and byte-identical preferences, then exits normally",
+        "iNT Manager disables uninstall while Calculator is running; after closing the app, confirmed GUI uninstall archives the installation",
+        "restoring the archive by renaming it to the original directory and refreshing Manager restores the original Calculator history",
+        "after a second GUI uninstall, selecting the same original IPA in the Manager dialog creates a distinct data directory and the new guest shows No History Yet"
       ],
       "known_issues": [
         "operator buttons lack the expected Liquid Glass tint in the CPU capture",
@@ -236,7 +250,12 @@
         ".cache/roadmap-calculator/calculator-replay.log",
         ".cache/roadmap-calculator/calculator-window-result.png",
         ".cache/roadmap-calculator/calculator-window-history.png",
-        ".cache/roadmap-calculator/calculator-window-suite.log"
+        ".cache/roadmap-calculator/calculator-window-suite.log",
+        "build/installed-recovery-dc63faa/ceca773b2ae74a46a0f30c8d5173ea77/verification.json",
+        "build/installed-recovery-dc63faa/ceca773b2ae74a46a0f30c8d5173ea77/after-termination/restored.png",
+        "build/manager-uninstall-03657ea/44c47efab34f42308214c550c516d6c8/verification.json",
+        "build/manager-uninstall-03657ea/44c47efab34f42308214c550c516d6c8/restored-history.png",
+        "build/manager-uninstall-03657ea/44c47efab34f42308214c550c516d6c8/fresh-empty-history.png"
       ]
     },
     "blindrss": {
@@ -360,7 +379,10 @@
         "Win32 mouse and WM_CHAR create a named folder containing a text file",
         "first guest saves the actual UTF-8 bytes and closes with exit zero",
         "a new guest process shows the folder and opens the original text in its editor",
-        "the second guest edits and saves the text, and closes with exit zero"
+        "the second guest edits and saves the text, and closes with exit zero",
+        "a native Manager file picker and its update confirmation install the official 1.3.3 (27) over official 1.3.2 (26) in the same test installation",
+        "the existing Windows shortcut opens the updated app with the same AppUserModelID and private data directory",
+        "the updated app renders the retained text and Red & Black theme, exits normally and preserves the exact document and preference hashes"
       ],
       "known_issues": [
         "document import, PDF, Quick Look, file protection, sharing and Windows ARM64 remain unverified"
@@ -372,7 +394,10 @@
         ".cache/roadmap-filemanager/reopen/restoredroot.png",
         ".cache/roadmap-filemanager/reopen/restoredtext.png",
         ".cache/roadmap-filemanager/reopen/editedtext.png",
-        ".cache/roadmap-filemanager/reopen/stderr.log"
+        ".cache/roadmap-filemanager/reopen/stderr.log",
+        "build/manager-filemanager-update-d92a64f/e60b7b1f1394453f8dfbc44917a55f1c/verification.json",
+        "build/manager-filemanager-update-d92a64f/e60b7b1f1394453f8dfbc44917a55f1c/new-update.log",
+        "build/manager-filemanager-update-d92a64f/e60b7b1f1394453f8dfbc44917a55f1c/new-document.png"
       ]
     },
     "opennotes": {

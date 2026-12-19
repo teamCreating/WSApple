@@ -1,12 +1,114 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/mig.hpp"
-#include "../src/pointer.hpp"
+#include "../src/ipc/mig.hpp"
+#include "../src/windows/pointer.hpp"
 #include <cstdio>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "input test line %d\n", __LINE__); return 1; } } while (false)
 
+static int subtreeRequests() {
+    using namespace iuwp;
+    // Use independent addresses above 4 GiB and insist on exact read sizes.
+    constexpr uint64_t pixels = 0x100004000, texture = 0x100008000, commands = 0x10000c000;
+    constexpr uint32_t width = 4, height = 32, pitch = width * 4;
+    struct Request {
+        uint32_t header[6]{}, ndr[2]{0, 1};
+        uint64_t bgra = pixels;
+        uint32_t w = width, h = height, count = 1, format = IUWP_BGRA_PREMULTIPLIED;
+        IuwpList list{4, 28, 1, 7};
+        uint64_t layer = texture, scene = commands;
+    } request;
+    static_assert(IUWP_PRESENT_SUBTREE == 19 && sizeof(Request) == 88 &&
+                  offsetof(Request, layer) == 72 && offsetof(Request, scene) == 80);
+    IuwpRetainedScene scene{};
+    scene.scene = {width, height, 1, IW_SCENE_READBACK, 41};
+    scene.changed = 1;
+    scene.draws[0] = {.kind = IW_SCENE_TEXTURE, .texture = 1,
+                      .dst = {0, 0, width, height}, .clip = {0, 0, width, height},
+                      .mask = {}, .uv = {0, 0, 1, 1}, .rgba = {},
+                      .opacity = 1, .corner = 0, .sigma = 0};
+    std::vector<uint8_t> window(height * pitch, 0x44);
+    // Two rows above, 24 visible and one below. Legacy edges have only three.
+    std::vector<uint8_t> list(27 * pitch);
+    for (size_t i = 0; i < list.size(); ++i) list[i] = uint8_t(i);
+    KernelMessages kernel;
+    unsigned presented = 0, reads = 0, windowReads = 0;
+    Frame frame{};
+    kernel.present = [&](Frame next) { ++presented; frame = std::move(next); };
+    auto read = [&](uint64_t address, void* dest, size_t length) {
+        ++reads;
+        if (address == commands && length == offsetof(IuwpRetainedScene, draws) + sizeof(IWLayerDraw)) {
+            std::memcpy(dest, &scene, length);
+        } else if (address == texture && length == list.size()) {
+            std::memcpy(dest, list.data(), length);
+        } else if (address == pixels && length == window.size()) {
+            ++windowReads;
+            std::memcpy(dest, window.data(), length);
+        } else return false;
+        return true;
+    };
+    auto submit = [&](Request input, size_t size = sizeof(Request), uint32_t id = IUWP_PRESENT_SUBTREE) {
+        idroid::ipc::MsgArgs m{};
+        m.id = id;
+        m.local = 0x203;
+        auto reply = kernel.submit(m, {reinterpret_cast<const uint8_t*>(&input), size}, read,
+                                   [](uint64_t, const void*, size_t) { return false; });
+        if (reply.size() != 36 || field<uint32_t>(&reply[4]) != 36 ||
+            field<uint32_t>(&reply[20]) != id + 100) return -1;
+        return field<int32_t>(&reply[32]);
+    };
+    CHECK(!submit(request) && presented == 1 && windowReads == 1);
+    CHECK(frame.bgra == window && frame.edges.empty() && frame.listTexture == list);
+    CHECK(frame.list.top == 4 && frame.list.bottom == 28 && frame.list.up == 1 && frame.list.down == 7);
+    CHECK(frame.retainedFrame == 41 && !frame.retainedBase && frame.changedLayers == 1);
+    const auto stamp = frame.retainedStamp;
+    CHECK(stamp && !frame.retainedBaseStamp);
+
+    // Reject malformed envelopes and impossible regions before any copyin.
+    reads = 0;
+    CHECK(submit(request, 87) == -304);
+    CHECK(submit({.ndr = {1, 1}}) == -304 && submit({.ndr = {0, 0x101}}) == -304);
+    CHECK(submit({.list = {}}) == 4 && submit({.list = {28, 28, 1, 7}}) == 4);
+    CHECK(submit({.list = {4, 33, 1, 7}}) == 4 && submit({.list = {4, 28, 33, 0}}) == 4);
+    CHECK(submit({.list = {4, 28, 0, 0}}) == 4 && submit({.list = {0, 32, 1, 7}}) == 4);
+    CHECK(submit({.bgra = 0}) == 1 && submit({.bgra = UINT64_MAX - 1}) == 1);
+    CHECK(submit({.layer = 0}) == 1 && submit({.layer = UINT64_MAX - 3 * pitch}) == 1);
+    // Each texture fits separately, but together they exceed 64 MiB.
+    CHECK(submit({.w = 4096, .h = 2200, .list = {100, 2100, 1, 1}}) == 4);
+    CHECK(!reads && presented == 1);
+
+    // Even errors after reading the new list must not consume a generation.
+    scene.base = 41;
+    scene.scene.frame = 42;
+    scene.changed = 0;
+    window[0] = 0x99;
+    list[0] = 0xaa;
+    CHECK(submit({.layer = texture + 1}) == 1);
+    CHECK(submit({.scene = 0}) == 1 && submit({.scene = UINT64_MAX - 1}) == 1);
+    scene.base = 40;
+    CHECK(submit(request) == 4);
+    scene.base = 41;
+    scene.draws[0].clip[3] = height + 1;
+    CHECK(submit(request) == 4 && presented == 1);
+    scene.draws[0].clip[3] = height;
+    CHECK(!submit(request) && presented == 2 && windowReads == 1);
+    CHECK(frame.retainedFrame == 42 && frame.retainedBase == 41 && !frame.changedLayers);
+    CHECK(frame.retainedBaseStamp == stamp && frame.retainedStamp == stamp + 1);
+    CHECK(frame.bgra.size() == window.size() && frame.bgra[0] == 0x44);
+    CHECK(frame.listTexture == list && frame.edges.empty());
+
+    // A packed-edge fallback can reuse the window, never the subtree.
+    scene.base = 42;
+    scene.scene.frame = 43;
+    list.resize(3 * pitch);
+    CHECK(!submit(request, sizeof request, IUWP_PRESENT_RETAINED) && presented == 3);
+    CHECK(frame.listTexture.empty() && frame.edges == list && frame.retainedBaseStamp == stamp + 1);
+    std::puts("Scroll subtree messages, bounds and retained generations: ok");
+    return 0;
+}
+
 int main() {
     using namespace iuwp;
+    CHECK(!subtreeRequests());
     PointerQueue queue;
     KernelMessages kernel;
     kernel.pollInput = [&] { return queue.pollInput(); };
@@ -93,13 +195,28 @@ int main() {
     scene.show(false);
     scene.show(true);
     scene.close();
+    using ClosePhase = SceneVisibility::ClosePhase;
+    constexpr auto budget = SceneVisibility::closeTimeoutMs;
+    CaptureCloseDeadline closeDeadline;
+    closeDeadline.start(100);
+    CHECK(scene.closePhase() == ClosePhase::delivery);
     CHECK(scene.pending(false) && !scene.pending(true) && !background());
     scene.delivered();
     CHECK(!scene.pending(false) && scene.pending(true) && !background());
     scene.delivered();
     CHECK(scene.pending(false) && !scene.pending(true) && !background());
     scene.delivered();
+    CHECK(scene.closePhase() == ClosePhase::background);
+    CHECK(!closeDeadline.expired(100 + budget - 1, scene.closePhase()));
+    CHECK(submit(IUWP_POLL_BACKGROUND) == -304 && scene.closePhase() == ClosePhase::background);
     CHECK(!scene.pending(true) && background() == 1);
+    CHECK(scene.closePhase() == ClosePhase::exit);
+    CHECK(!closeDeadline.expired(100 + 2 * budget - 2, scene.closePhase()));
+    CHECK(!closeDeadline.expired(100 + 3 * budget - 3, scene.closePhase()));
+    CHECK(closeDeadline.expired(100 + 3 * budget - 2, scene.closePhase()));
+    CaptureCloseDeadline missedDelivery;
+    missedDelivery.start(100);
+    CHECK(missedDelivery.expired(100 + budget, ClosePhase::background));
     SceneVisibility minimized;
     minimized.show(false);
     minimized.delivered();
@@ -208,7 +325,7 @@ int main() {
             });
         if (result.size() < 36) return -1;
         if (auto error = field<int32_t>(&result[32])) return error;
-        if (request == IUWP_PICK_DOCUMENTS && result.size() == 40)
+        if ((request == IUWP_PICK_DOCUMENTS || request == IUWP_TAKE_DOCUMENT_DROP) && result.size() == 40)
             return int(field<uint32_t>(&result[36]));
         return result.size() == 40 && field<uint32_t>(&result[36]) == std::strlen(buffer) ? 0 : -1;
     };
@@ -285,5 +402,26 @@ int main() {
     CHECK(multiple() == 4 && !buffer[0]);
     batch.clear();
     CHECK(multiple() == 0 && !buffer[0]);
-    std::puts("Document and photo request validation, file delivery and cancellation: ok");
+
+    // Drop paths only come from the queued shell action, never a picker call.
+    words[8] = 0;
+    words[12] = 0;
+    auto take = [&] { return pick(sizeof words, IUWP_TAKE_DOCUMENT_DROP); };
+    CHECK(!queue.pushKey(IUWP_INPUT_DOCUMENT_DROP) && !queue.pushDocumentDrop({}) && take() == 4);
+    const unsigned promptsBeforeDrop = prompts;
+    unsigned grantsTaken = 0;
+    std::vector<std::string> dropped{"/Data/Documents/Inbox/r1234567812345678/拖入.txt",
+                                     "/Data/Documents/Inbox/rabcdef1234567890/second.md"};
+    auto queueDrop = [&] {
+        return queue.pushDocumentDrop([&] {
+            ++grantsTaken;
+            return dropped;
+        });
+    };
+    CHECK(queue.pushKey(IUWP_KEY_ESCAPE) && queueDrop() && poll() == IUWP_KEY_ESCAPE && take() == 4);
+    CHECK(poll() == IUWP_INPUT_DOCUMENT_DROP && take() == 2 && grantsTaken == 1);
+    CHECK(dropped[0] == buffer && dropped[1] == buffer + IUWP_DOCUMENT_PATH);
+    CHECK(take() == 4 && queueDrop() && poll() == IUWP_INPUT_DOCUMENT_DROP);
+    CHECK(waiting() == 0 && take() == 4 && grantsTaken == 1 && prompts == promptsBeforeDrop);
+    std::puts("Document and photo request validation, file and drop delivery and cancellation: ok");
 }

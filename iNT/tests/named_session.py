@@ -1,7 +1,7 @@
 """Exercise ioswine's Foundation listener across two Windows processes in one WSM session."""
 import argparse
 import json
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import queue
@@ -12,6 +12,11 @@ import threading
 import time
 
 from named_listener import NAME, SERVICE, ROOT, build, default_host
+from tools.ipa import clean_session_environment, session_endpoint
+
+
+NOTIFY_LISTENER = "org.iuwp.notifyd"
+NOTIFICATION_CENTER = "com.apple.system.notification_center"
 
 
 def split_roles(text, *, catalog=False):
@@ -129,15 +134,15 @@ int main(int argc, char **argv) {
         for counter in ("accepted", "handled"):
             text = text.replace(f"__atomic_exchange_n(&{counter}, 1, __ATOMIC_ACQ_REL)",
                                 f"(__atomic_add_fetch(&{counter}, 1, __ATOMIC_ACQ_REL), 0)")
-        text = text.replace("    if (argc != 2) return 10;", """    if (argc != 3) return 10;
-    if (argv[2][0] == 'b') service = @"org.ioswine.test.named-listener.b";
-    if (argv[1][0] == 'n') {
+        text = text.replace("    if (argc != 2) return 10;", f"""    if (argc != 3) return 10;
+    if (argv[2][0] == 'b') service = argv[1][0] == 's' ? @"{NOTIFY_LISTENER}" : @"{NOTIFICATION_CENTER}";
+    if (argv[1][0] == 'n') {{
         extern unsigned bootstrap_port;
         extern int bootstrap_look_up(unsigned, const char *, unsigned *);
         unsigned denied = 0;
         int code = bootstrap_look_up(bootstrap_port, [service UTF8String], &denied);
         return code == 113 && !denied ? 0 : 20;
-    }""")
+    }}""")
     return text.replace("20.0 * NSEC_PER_SEC", "60.0 * NSEC_PER_SEC")
 
 
@@ -433,9 +438,41 @@ def run(host, daemon, sysroot, program, work, private, kill_client, other_servic
 
 
 
+@contextmanager
+def managed_catalog(daemon, manifest, diagnostics):
+    """Start a private catalog and keep its control pipe and evidence together."""
+    clean = clean_session_environment()
+    with diagnostics.open("wb") as log:
+        server = subprocess.Popen([daemon, "--catalog", manifest], env=clean, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=log)
+        try:
+            ready = queue.Queue(maxsize=1)
+            threading.Thread(target=lambda: ready.put(server.stdout.readline(4096)), daemon=True).start()
+            try:
+                endpoints = json.loads(ready.get(timeout=15))
+            except (queue.Empty, ValueError) as error:
+                raise RuntimeError("managed catalog did not supply valid endpoints") from error
+            if (not isinstance(endpoints, dict) or not endpoints
+                    or not all(session_endpoint(value) for value in endpoints.values())
+                    or len(set(endpoints.values())) != len(endpoints)):
+                raise RuntimeError("managed catalog returned invalid or duplicate endpoints")
+            yield server, endpoints, clean
+        finally:
+            try:
+                server.stdin.close()
+            except BrokenPipeError:
+                pass
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=10)
+            server.stdout.close()
+
+
 def catalog_run(host, daemon, sysroot, program, folder):
     """One authenticated catalog, two actual Foundation services and scoped lookup."""
-    secondary = SERVICE + ".b"
+    secondary = NOTIFY_LISTENER
     def args(data, role, service):
         data.mkdir()
         return [str(v) for v in ("--sysroot", sysroot, "--network", "off", "--home", data,
@@ -448,29 +485,12 @@ def catalog_run(host, daemon, sysroot, program, folder):
         "clients": [{"id": "both", "services": [SERVICE, secondary]},
                     {"id": "restricted", "services": [SERVICE]}],
     }), encoding="ascii")
-    clean = dict(os.environ)
-    for name in ("WSM_SESSION", "IUWP_IPC_SERVICE", "IUWP_IPC_SERVICES", "IUWP_KEEP_SERVICE"):
-        clean.pop(name, None)
-    with (folder / "catalog.log").open("wb") as diagnostics, ExitStack() as cleanup:
-        server = subprocess.Popen([daemon, "--catalog", manifest], env=clean, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=diagnostics)
-        def stop():
-            server.stdin.close()
-            try:
-                server.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                server.kill()
-                server.wait(timeout=10)
-            server.stdout.close()
-        cleanup.callback(stop)
-        ready = queue.Queue(maxsize=1)
-        threading.Thread(target=lambda: ready.put(server.stdout.readline(4096)), daemon=True).start()
-        endpoints = json.loads(ready.get(timeout=15))
-        assert set(endpoints) == {"both", "restricted"} and endpoints["both"] != endpoints["restricted"]
-        assert all(re.fullmatch(r"\d{1,5}:[0-9a-f]{32}", e) for e in endpoints.values())
+    diagnostics = folder / "catalog.log"
+    with managed_catalog(daemon, manifest, diagnostics) as (server, endpoints, clean), ExitStack() as cleanup:
+        assert endpoints.keys() == {"both", "restricted"}
 
-        def client(grant, role, name):
-            label = f"{grant}-{role}-{name}"
+        def client(grant, role, name, *, suffix=""):
+            label = f"{grant}-{role}-{name}{suffix}"
             env = dict(clean, WSM_SESSION=endpoints[grant], IUWP_IPC_SERVICES=SERVICE + "," + secondary)
             out = cleanup.enter_context((folder / (label + ".out")).open("wb"))
             err = folder / (label + ".log")
@@ -485,8 +505,9 @@ def catalog_run(host, daemon, sysroot, program, folder):
 
         denied, _, deny_trace = client("restricted", "no", "b")
         assert denied.wait(timeout=35) == 0, deny_trace.read_bytes()[-1800:]
+        assert b" bootstrap-lookup=" + NOTIFICATION_CENTER.encode() in deny_trace.read_bytes()
         assert b" name=" + secondary.encode() + b" port=0 kr=71" in deny_trace.read_bytes()
-        assert b"service-start" not in Path(diagnostics.name).read_bytes()
+        assert b"service-start" not in diagnostics.read_bytes()
 
         # Keep the first XPC connection alive while the second listener is
         # started, so two Foundation services run in the same WSM session.
@@ -495,22 +516,49 @@ def catalog_run(host, daemon, sysroot, program, folder):
         while b"XPC verified reply nonce=" not in first_trace.read_bytes():
             assert first.poll() is None and time.monotonic() < deadline, first_trace.read_bytes()[-1800:]
             time.sleep(.025)
-        second, second_out, second_trace = client("both", "client", "b")
-        assert second.wait(timeout=60) == 0 and first.poll() is None, second_trace.read_bytes()[-1800:]
-        assert b"PASS code=0" in second_out.read_bytes()
+        second, _, second_trace = client("both", "hold", "b")
+        deadline = time.monotonic() + 55
+        while b"XPC verified reply nonce=" not in second_trace.read_bytes():
+            assert first.poll() is None and second.poll() is None and time.monotonic() < deadline
+            time.sleep(.025)
+        assert b" bootstrap-lookup=" + NOTIFICATION_CENTER.encode() in second_trace.read_bytes()
         shared, shared_out, shared_trace = client("restricted", "client", "a")
         assert shared.wait(timeout=60) == 0, shared_trace.read_bytes()[-1800:]
         assert b"PASS code=0" in shared_out.read_bytes()
 
-        record = Path(diagnostics.name).read_bytes()
+        record = diagnostics.read_bytes()
         starts = re.findall(rb"service-start pid=(\d+) name=([^\r\n]+)", record)
         assert len(starts) == 2 and len({pid for pid, _ in starts}) == 2, starts
         scope = {name.decode(): int(pid) for pid, name in starts}
         assert set(scope) == {SERVICE, secondary}
         tasks = re.findall(rb"ipc=checkin name=([^ ]+) port=[0-9a-f]+ kr=0 task=(\d+)", record)
         assert len(set(tasks)) == 2, tasks
+        server.stdin.write(f"retire {SERVICE}\n".encode("ascii"))
+        server.stdin.flush()
+        retired = f"service-exit pid={scope[SERVICE]} ".encode("ascii")
+        deadline = time.monotonic() + 10
+        while retired not in diagnostics.read_bytes():
+            assert server.poll() is None and time.monotonic() < deadline
+            time.sleep(.025)
+        stale, _, denied_after = client("both", "no", "a")
+        assert stale.wait(timeout=35) == 0, denied_after.read_bytes()[-1800:]
+        assert b" name=" + SERVICE.encode() + b" port=0 kr=71" in denied_after.read_bytes()
+        surviving, survivor_out, survivor_trace = client("both", "client", "b", suffix="-after-retire")
+        assert surviving.wait(timeout=60) == 0, survivor_trace.read_bytes()[-1800:]
+        assert b"PASS code=0" in survivor_out.read_bytes()
+        assert re.findall(rb"service-start pid=(\d+) name=([^\r\n]+)", diagnostics.read_bytes()) == starts
+        # No remaining grant authorizes the second listener after this revoke.
+        # The two original clients have not been told to exit.
+        server.stdin.write(b"revoke both\n")
+        server.stdin.flush()
+        assert server.wait(timeout=10) == 0
+        record = diagnostics.read_bytes()
+        assert b"catalog-client-revoked id=both" in record
+        assert f"service-exit pid={scope[secondary]} ".encode("ascii") in record
+        assert first.poll() is None and second.poll() is None
         print(f"catalog PID={server.pid}, services={scope}, WSM service tasks={tasks}")
         print(f"restricted denied secondary (113), clients {first.pid}/{shared.pid} used the same first service")
+        print("Retired the first service, reused the second worker, then reaped it after its last grant was revoked.")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)

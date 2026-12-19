@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../src/document.hpp"
-#include "../src/document_dialog.hpp"
-#include "../src/document_drop.hpp"
+#include "../src/windows/document.hpp"
+#include "../src/windows/document_dialog.hpp"
+#include "../src/windows/document_drop.hpp"
 #include <shlobj.h>
 #include <cstdio>
 

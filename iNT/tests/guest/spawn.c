@@ -88,20 +88,23 @@ static int suspended_child(char *const *args) {
     actions.count++;
     if (spawn(&pid, path, desc, args, env) || pid != 3) return 10;
     if (call(7, pid, (word)&status, 1, 0, 0, 0) || status != 0xabcd) return 11;
+    struct { unsigned pid; int priority; word user_data; int limit; unsigned state; } memory;
+    if (call(440, 1, pid, 0, 0, 0, 0) != sizeof memory ||
+        call(440, 1, pid, 0, (word)&memory, sizeof memory, 0) != sizeof memory ||
+        memory.pid != pid || memory.priority != 180 || memory.user_data || memory.limit != -1 ||
+        memory.state != (0x80 | 1) || call(440, 1, pid, 0, (word)&memory, sizeof memory - 1, 0) != -22 ||
+        call(440, 1, pid, 0, 1, sizeof memory, 0) != -14 ||
+        call(440, 1, 1, 0, (word)&memory, sizeof memory, 0) != sizeof memory ||
+        memory.pid != 1 || memory.priority != 999 || memory.state != 0x80) return 144;
     if (call(37, pid, 0, 0, 0, 0, 0)) return 12;
     unsigned flags = ~0u;
     if (call(169, pid, 0, (word)&flags, sizeof flags, 0, 0) || flags ||
         call(169, pid, 0, 1, sizeof flags, 0, 0) != -14 ||
         call(169, pid, 0, (word)&flags, sizeof flags - 1, 0, 0) != -22) return 23;
-    unsigned token[8] = {0, 0, 0, 0, 0, pid, pid, 1};
+    // This unsigned caller must not get a trusted audit-token lookup.
+    unsigned token[8] = {~0u, 0, 0, 0, 0, pid, 0, pid};
     flags = ~0u;
-    if (call(170, pid, 0, (word)&flags, sizeof flags, (word)token, 0) || flags ||
-        call(170, pid, 0, (word)&flags, sizeof flags, 1, 0) != -14) return 25;
-    token[7]++;
-    if (call(170, pid, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 26;
-    token[7]--;
-    token[5]++;
-    if (call(170, pid, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 27;
+    if (call(170, pid, 0, (word)&flags, sizeof flags, (word)token, 0) != -1 || flags != ~0u) return 25;
 
     if (register_worker() < 0) return 13;
     enum { add = 1, enable = 4, disable = 8, oneshot = 16, clear = 32, eof = 0x8000 };
@@ -126,7 +129,8 @@ static int suspended_child(char *const *args) {
     if (poll_exit(&watch, &event) != 1 || event.ident != pid || event.filter != -5 ||
         event.flags != (eof | oneshot | clear) || event.fflags != exit_status ||
         event.data != status || event.udata != 123) return 18;
-    if (poll_exit(0, &event) || call(37, pid, 19, 0, 0, 0, 0) != -3) return 19;
+    if (poll_exit(0, &event) || call(37, pid, 19, 0, 0, 0, 0) != -3 ||
+        call(440, 1, pid, 0, (word)&memory, sizeof memory, 0) != -3) return 19;
     return 0;
 }
 
@@ -165,13 +169,15 @@ static int spawn_coalitions(long pid) {
     return 0;
 }
 
-static int registered_memory(long pid) {
+static int registered_memory(long pid, const char *mode) {
     enum { page = 16384, masked_rw = 0x43, vm_share = 0x400000, rpc = 19 | (21 << 8) };
     unsigned task = call(-28, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
     if (pid != 1) {
         unsigned lookup[32] = {rpc, 24, task, reply, 0, 3404};
         if (call(-31, (word)lookup, 3, 24, sizeof lookup, reply, 0) || lookup[5] != 3504 ||
-            lookup[6] != 3 || !lookup[7] || lookup[9] != (17 << 16) || lookup[10] || lookup[13]) return 71;
+            lookup[6] != 3 || lookup[9] != (17 << 16) || lookup[10] || lookup[13]) return 71;
+        if (same(mode, "SPAWN_MEMORY=cleared")) return lookup[7] ? 76 : 0;
+        if (!lookup[7]) return 71;
         // mach_vm_map with copy=false must refer to the parent's backing page.
         unsigned map[32] = {0x80000000u | rpc, 100, task, reply, 0, 4811, 1, lookup[7], 0, 19 << 16,
                             0, 1, 0, 0, page, 0, 0, 0, 1, 0, 0, 0, masked_rw, masked_rw, 2};
@@ -179,8 +185,17 @@ static int registered_memory(long pid) {
         word address = map[9] | ((word)map[10] << 32);
         volatile unsigned *data = (volatile unsigned *)address;
         if (!address || address % page || data[0] != 0x12345678) return 73;
-        data[1] = 0x87654321;
-        return 0;
+        char *args[] = {"spawn-child", 0};
+        char *env[] = {"SPAWN_MEMORY=exec", 0};
+        if (same(mode, "SPAWN_MEMORY=exec")) {
+            data[1] = 0x87654321;
+            unsigned clear[32] = {0x80000000u | rpc, 64, task, reply, 0, 3403, 3,
+                                  0, 0, 19 << 16, 0, 0, 19 << 16, 0, 0, 19 << 16};
+            if (call(-31, (word)clear, 3, 64, sizeof clear, reply, 0) || clear[5] != 3503 || clear[8]) return 74;
+            env[0] = "SPAWN_MEMORY=cleared";
+        }
+        call(59, (word)"/sbin/spawn-child", (word)args, (word)env, 0, 0, 0);
+        return 75;
     }
 
     word source = 0;
@@ -211,9 +226,9 @@ static int registered_memory(long pid) {
     return 0;
 }
 
-static int nested_child(char *role, unsigned expected_pid, unsigned expected_exit) {
+static int nested_child(char *role, unsigned expected_pid, unsigned expected_exit, char *budget) {
     char *args[] = {"spawn-child", role, 0};
-    char *env[] = {"SPAWN_TREE=1", 0};
+    char *env[] = {budget, 0};
     unsigned child, status;
     if (spawn(&child, "/sbin/spawn-child", 0, args, env) || child != expected_pid) return 60;
     if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 61;
@@ -222,19 +237,51 @@ static int nested_child(char *role, unsigned expected_pid, unsigned expected_exi
     return 0;
 }
 
-static int spawn_tree(long pid, int argc, char **argv) {
+static int boot_version(long pid) {
+    const char product[] = "kern.osproductversion", release[] = "kern.osreleasetype";
+    const char version[] = "27.77.3";
+    char output[48];
+    word length = sizeof output;
+    if (pid == 1 && (call(274, (word)product, sizeof product - 1, (word)output, (word)&length, 0, 0) ||
+        length != 1 || output[0] ||
+        call(274, (word)product, sizeof product - 1, 0, 0, 1, sizeof version) != -14 ||
+        call(274, (word)product, sizeof product - 1, 0, 0, (word)version, sizeof output) != -22 ||
+        call(274, (word)product, sizeof product - 1, 0, 0, (word)version, sizeof version - 1))) return 140;
+    unsigned lookup[] = {0, 3}, oid = 0;
+    length = sizeof oid;
+    if (call(202, (word)lookup, 2, (word)&oid, (word)&length, (word)product, sizeof product - 1) ||
+        length != sizeof oid || !oid) return 141;
+    length = sizeof output;
+    if (call(202, (word)&oid, 1, (word)output, (word)&length, 0, 0) ||
+        length != sizeof version || !same(output, version) ||
+        call(202, (word)&oid, 1, 0, 0, (word)version, sizeof version) != -1) return 142;
+    if (pid != 1 && call(274, (word)release, sizeof release - 1, 0, 0, (word)version, sizeof version) != -1)
+        return 143;
+    return 0;
+}
+
+static int spawn_tree(long pid, int argc, char **argv, char *budget, int limit) {
     long parent = call(39, 0, 0, 0, 0, 0, 0);
     if (call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0)) return 64;
+    int version_error = boot_version(pid);
+    if (version_error) return version_error;
     if (argc == 1) {
         if (pid != 1 || parent) return 65;
-        int error = nested_child("child", 2, 37);
+        int error = nested_child("child", 2, 37, budget);
+        if (limit == 2) return error;
         // PID 3 was allocated by the child, so init must advance past it.
-        return error ? error : nested_child("sibling", 4, 39);
+        return error ? error : nested_child("sibling", 4, 39, budget);
     }
     if (argc != 2) return 66;
     if (same(argv[1], "child")) {
         if (pid != 2 || parent != 1) return 67;
-        int error = nested_child("grandchild", 3, 38);
+        if (limit == 2) {
+            char *args[] = {"spawn-child", "grandchild", 0};
+            char *env[] = {budget, 0};
+            unsigned child = 0;
+            return spawn(&child, "/sbin/spawn-child", 0, args, env) == -35 && !child ? 37 : 71;
+        }
+        int error = nested_child("grandchild", 3, 38, budget);
         return error ? error : 37;
     }
     if (same(argv[1], "grandchild")) {
@@ -249,55 +296,145 @@ static int spawn_tree(long pid, int argc, char **argv) {
     return 39;
 }
 
+struct proc_unique_info {
+    unsigned char uuid[16];
+    word unique, parent;
+    int version, parent_version;
+    word reserved[2];
+};
+
+struct proc_snapshot {
+    struct proc_unique_info identity;
+    word start_seconds, start_micros;
+};
+_Static_assert(sizeof(struct proc_unique_info) == 56, "Darwin process unique descriptor");
+
+static int read_proc_snapshot(unsigned pid, const char *command, struct proc_snapshot *snapshot) {
+    struct {
+        unsigned fields[12];
+        char comm[16], name[32];
+        unsigned tail[6];
+        word start_seconds, start_micros;
+        struct proc_unique_info unique;
+    } info;
+    _Static_assert(sizeof(info) == 192, "Darwin BSD information with identity");
+    struct {
+        unsigned pid, parent, group, status;
+        char comm[16];
+        unsigned flags, credentials[6], reserved;
+    } short_info;
+    _Static_assert(sizeof(short_info) == 64, "Darwin short BSD information");
+    if (call(336, 2, pid, 13, 1, (word)&short_info, sizeof short_info - 1) != -12 ||
+        call(336, 2, pid, 13, 1, (word)&short_info, sizeof short_info) != sizeof short_info ||
+        call(336, 2, pid, 18, 1, (word)&info, sizeof info) != sizeof info ||
+        call(336, 2, pid, 17, 1, (word)&snapshot->identity, sizeof snapshot->identity) != sizeof snapshot->identity)
+        return 0;
+    if (short_info.pid != pid || short_info.parent != (pid == 1 ? 0 : 1) ||
+        short_info.status != 2 || !(short_info.flags & 0x10) || !same(short_info.comm, command) ||
+        info.fields[3] != pid || info.fields[4] != short_info.parent || info.fields[1] != short_info.status ||
+        info.tail[1] != short_info.group || info.tail[3] != ~0u ||
+        !same(info.comm, command) || !same(info.name, command) || !info.start_seconds || info.start_micros >= 1000000 ||
+        info.unique.unique != snapshot->identity.unique || info.unique.parent != snapshot->identity.parent ||
+        info.unique.version != snapshot->identity.version || !info.unique.unique)
+        return 0;
+    snapshot->start_seconds = info.start_seconds;
+    snapshot->start_micros = info.start_micros;
+    return 1;
+}
+
 static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple) {
     enum { append = 0x8, cloexec = 0x1000000, clofork = 0x8000000 };
+    const int spawn_exec = envp[1] && same(envp[1], "EXEC_IMPL=spawn");
+    const char *record = "/var/exec-proc-identity";
+    if (envp[1] && (!spawn_exec || envp[2])) return 34;
     if (pid == 1) {
         unsigned child, status;
         char *args[] = {"before", 0};
-        char *env[] = {"EXEC_PROBE=before", 0};
+        char *env[] = {"EXEC_PROBE=before", envp[1], 0};
+        struct proc_snapshot self, before;
+        if (!read_proc_snapshot(1, "launchd", &self)) return 83;
         // The child's first open should reuse this descriptor after spawn.
         if (call(5, (word)"/dev/null", 1 | clofork, 0, 0, 0, 0) != 3 ||
             spawn(&child, "/sbin/spawn-child", 0, args, env) || child != 2) return 31;
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 32;
         if (status != (43 << 8)) return status >> 8 ? status >> 8 : 42;
         if (call(7, -1, (word)&status, 1, 0, 0, 0) != -10) return 33;
+        long fd = call(5, (word)record, 0, 0, 0, 0, 0);
+        if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
+            before.identity.parent != self.identity.unique || before.identity.parent_version != self.identity.version)
+            return 84;
         return 0;
     }
-    if (pid != 2 || call(39, 0, 0, 0, 0, 0, 0) != 1 || envp[1]) return 34;
+    // Both execve and SETEXEC must retain the launch credentials.
+    if (pid != 2 || call(39, 0, 0, 0, 0, 0, 0) != 1 ||
+        call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0)) return 34;
     if (same(envp[0], "EXEC_PROBE=before")) {
         char *args[] = {"custom argv0", "new argument", 0};
-        char *env[] = {"EXEC_PROBE=after", 0};
+        char *env[] = {"EXEC_PROBE=after", envp[1], 0};
         if (argc != 1 || !same(argv[0], "before") ||
             !same(*apple, "executable_path=/sbin/spawn-child")) return 35;
+        struct proc_snapshot before;
+        if (!read_proc_snapshot(2, "spawn-child", &before)) return 85;
+        long fd = call(5, (word)record, 0x601, 0600, 0, 0, 0);
+        if (fd < 0 || output(fd, &before, sizeof before) != sizeof before || call(6, fd, 0, 0, 0, 0, 0))
+            return 86;
         unsigned mask = 1u << 1;
         if (call(147, 0, 0, 0, 0, 0, 0) != pid || call(50, (word)"operator", 0, 0, 0, 0, 0) ||
             call(48, 3, (word)&mask, 0, 0, 0, 0)) return 44;
         if (call(5, (word)"/dev/null", 1 | append | clofork, 0, 0, 0, 0) != 3 ||
             call(5, (word)"/dev/null", 1 | cloexec, 0, 0, 0, 0) != 4) return 36;
+        if (spawn_exec) {
+            static unsigned attr[64] = {0x4040}; // SETEXEC | CLOEXEC_DEFAULT.
+            static struct {
+                int capacity, count;
+                struct file_action entries[4];
+            } actions = {4, 4, {{3, 0, {0}}, {3, 1, {0}}, {3, 2, {0}}, {3, 3, {0}}}};
+            word desc[18] = {sizeof attr, (word)attr, sizeof actions, (word)&actions};
+            if (call(5, (word)"/dev/null", 1, 0, 0, 0, 0) != 5) return 36;
+            attr[0xa8 / sizeof(unsigned)] = 1; // Protected system service launch.
+            if (spawn(0, "/sbin/replacement", desc, args, env) != -45) return 37;
+            attr[0xa8 / sizeof(unsigned)] = 0;
+            if (spawn((unsigned *)1, "/sbin/missing", desc, args, env) != -2 ||
+                output(4, "before", 6) != 6 || output(5, "before", 6) != 6) return 37;
+            spawn((unsigned *)1, "/sbin/replacement", desc, args, env);
+            return 38;
+        }
         // A failed replacement must leave even the close-on-exec descriptor open.
         if (call(59, (word)"/sbin/missing", (word)args, (word)env, 0, 0, 0) != -2 ||
             output(4, "before", 6) != 6) return 37;
-        if (call(181, 503, 0, 0, 0, 0, 0) || call(23, 502, 0, 0, 0, 0, 0)) return 46;
         call(59, (word)"/sbin/replacement", (word)args, (word)env, 0, 0, 0);
         return 38;
     }
     if (!same(envp[0], "EXEC_PROBE=after") || argc != 2 || !same(argv[0], "custom argv0") ||
         !same(argv[1], "new argument") || !same(*apple, "executable_path=/sbin/replacement")) return 39;
-    if (call(24, 0, 0, 0, 0, 0, 0) != 502 || call(47, 0, 0, 0, 0, 0, 0) != 503) return 47;
     if (output(3, "after", 5) != 5 || output(4, "closed", 6) != -9 ||
         call(92, 3, 3, 0, 0, 0, 0) != (1 | append)) return 40;
+    if (spawn_exec) {
+        unsigned token[8];
+        if (output(5, "closed", 6) != -9 || !task_audit_token(token) ||
+            token[5] != pid || token[7] <= (unsigned)pid) return 40;
+    }
     char login[32];
     unsigned mask = 0;
     if (call(81, 0, 0, 0, 0, 0, 0) != pid || call(310, 0, 0, 0, 0, 0, 0) != pid ||
         call(49, (word)login, sizeof login, 0, 0, 0, 0) || !same(login, "operator") ||
         call(48, 0, 0, (word)&mask, 0, 0, 0) || mask != (1u << 1)) return 45;
+    struct proc_snapshot before, after;
+    long fd = call(5, (word)record, 0, 0, 0, 0, 0);
+    if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
+        !read_proc_snapshot(2, "replacement", &after) ||
+        before.identity.unique != after.identity.unique || before.identity.parent != after.identity.parent ||
+        before.identity.parent_version != after.identity.parent_version ||
+        before.identity.version >= after.identity.version || before.start_seconds != after.start_seconds ||
+        before.start_micros != after.start_micros) return 87;
     return output(1, "exec child\n", 11) == 11 ? 43 : 41;
 }
 
-static int query_identity(unsigned pid, const char *name) {
+static int query_identity(unsigned pid, const char *name, int trusted) {
     unsigned flags = ~0u;
     char output[128];
-    if (call(169, pid, 0, (word)&flags, sizeof flags, 0, 0) || flags != (name ? 0x20000002 : 0))
+    unsigned expected = name ? (trusted ? 0x24000003 : 0x20000002) : 0;
+    if (call(169, pid, 0, (word)&flags, sizeof flags, 0, 0) || flags != expected)
         return 0;
     long status = call(169, pid, 11, (word)output, sizeof output, 0, 0);
     return name ? !status && same(output + 8, name) : status == -2;
@@ -331,23 +468,84 @@ static const char *identity_name(unsigned stage) {
     return stage == 0 ? "identity-before" : stage == 1 ? "identity-after" : 0;
 }
 
+static int query_der_impl(unsigned pid, int expected, unsigned stage, const unsigned *token) {
+    enum { der_entitlements = 16 };
+    unsigned char blob[] = {
+        0xfa, 0xde, 0x71, 0x72, 0, 0, 0, 23, 0x70, 0x0d, 2, 1, 1,
+        0xb0, 8, 0x30, 6, 0x0c, 1, 'a', 1, 1, stage == 0 ? 0xff : 0
+    };
+    unsigned char data[sizeof blob + 1] = {0xa5};
+    long syscall = token ? 170 : 169;
+    if (expected || stage == 3) {
+        return call(syscall, pid, der_entitlements, (word)data, sizeof data, (word)token, 0) == expected &&
+            data[0] == 0xa5;
+    }
+    if (call(syscall, pid, der_entitlements, (word)data, 7, (word)token, 0) != -34 || data[0] != 0xa5 ||
+        call(syscall, pid, der_entitlements, 1, sizeof blob, (word)token, 0) != -14 ||
+        call(syscall, pid, der_entitlements, (word)data, 8, (word)token, 0) != -34 ||
+        data[0] || data[1] || data[2] || data[3] || data[4] || data[5] || data[6] || data[7] != sizeof blob)
+        return 0;
+    data[sizeof blob] = 0xa5;
+    if (call(syscall, pid, der_entitlements, (word)data, sizeof data, (word)token, 0) ||
+        data[sizeof blob] != 0xa5)
+        return 0;
+    for (unsigned i = 0; i < sizeof blob; ++i)
+        if (data[i] != blob[i]) return 0;
+    return 1;
+}
+
+static int query_der(unsigned pid, int expected, unsigned stage) {
+    return query_der_impl(pid, expected, stage, 0);
+}
+
 static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
+    const int has_der = envp[1] && !same(envp[1], "DER_MODE=plain");
+    const int trusted = has_der && !same(envp[1], "DER_MODE=untrusted");
+    const int tampered = has_der && same(envp[1], "DER_MODE=tampered");
     unsigned timer = identity_timer();
     if (!timer) return 90;
     if (pid == 1) {
+        if (has_der) {
+            unsigned token[8];
+            if (!query_der(0, 0, 3) || !query_der(999, -3, 3) ||
+                !task_audit_token(token) || !query_der_impl(1, 0, 3, token) ||
+                !query_der_impl(999, -3, 3, token) ||
+                call(170, 1, 16, 0, 0, 0, 0) != -22 ||
+                call(170, 1, 16, 0, 0, 1, 0) != -14 ||
+                call(170, 1, 2, 0, 0, (word)token, 0) != -45) return 100;
+            ++token[5];
+            if (!query_der_impl(1, -3, 3, token)) return 100;
+        }
         for (unsigned i = 0; i < 3; ++i) {
             char stage[] = {(char)('0' + i), 0};
             char *args[] = {"before", stage, 0};
             unsigned attrs[64] = {0x80}, child, status;
             word desc[18] = {sizeof attrs, (word)attrs};
             if (spawn(&child, "/sbin/identity-before", desc, args, envp) || child != i + 2 ||
-                !query_identity(child, identity_name(0)) || call(37, child, 19, 0, 0, 0, 0)) return 91;
-            if (!identity_marker(stage[0], 'c', 0, timer) || !query_identity(child, identity_name(i))) return 92;
+                !query_identity(child, identity_name(0), trusted) ||
+                (has_der && !query_der(child, trusted ? 0 : -22, 0))) return 91;
+            if (trusted && i == 0) {
+                // The first suspended child's audit generation is 2.
+                unsigned token[8] = {~0u, 0, 0, 0, 0, child, 0, 2}, flags = 0;
+                if (call(170, child, 0, (word)&flags, sizeof flags, (word)token, 0) ||
+                    flags != 0x24000003 || call(170, child, 0, (word)&flags, sizeof flags, 1, 0) != -14)
+                    return 102;
+                token[7]++;
+                if (call(170, child, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 103;
+                token[7]--;
+                token[5]++;
+                if (call(170, child, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 104;
+            }
+            if (call(37, child, 19, 0, 0, 0, 0)) return 91;
+            unsigned image = trusted && i == 2 ? 0 : i;
+            int der_error = !trusted ? -22 : tampered && i == 1 ? -85 : 0;
+            if (!identity_marker(stage[0], 'c', 0, timer) || !query_identity(child, identity_name(image), trusted) ||
+                (has_der && !query_der(child, der_error, image))) return 92;
             unsigned info[16];
             if (call(336, 2, child, 13, 1, (word)info, sizeof info) != sizeof info ||
                 info[0] != child || info[1] != 1 || !(info[8] & 16) ||
-                !same((char*)(info + 4), i == 0 ? "identity-before" :
-                      i == 1 ? "identity-after" : "identity-unsign")) return 100;
+                !same((char*)(info + 4), image == 0 ? "identity-before" :
+                      image == 1 ? "identity-after" : "identity-unsign")) return 105;
             if (!identity_marker(stage[0], 'p', 1, timer)) return 92;
             if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status ||
                 call(169, child, 0, (word)&status, sizeof status, 0, 0) != -3) return 93;
@@ -360,6 +558,8 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
     if (same(argv[0], "before")) {
         if (stage == '0') {
             if (call(59, (word)"/sbin/missing", (word)argv, (word)envp, 0, 0, 0) != -2) return 96;
+        } else if (trusted && stage == '2') {
+            if (call(59, (word)"/sbin/identity-unsigned", (word)argv, (word)envp, 0, 0, 0) != -13) return 96;
         } else {
             char *args[] = {"after", argv[1], 0};
             const char *replacement = stage == '1' ? "/sbin/identity-after" : "/sbin/identity-unsigned";
@@ -367,9 +567,59 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
             return 97;
         }
     } else if (!same(argv[0], "after") || stage == '0') return 98;
-    if (!query_identity(0, identity_name(stage - '0')) || !identity_marker(stage, 'c', 1, timer) ||
+    unsigned image = trusted && stage == '2' ? 0 : stage - '0';
+    int der_error = !trusted ? -22 : tampered && stage == '1' ? -85 : 0;
+    if (has_der) {
+        unsigned token[8];
+        if (!task_audit_token(token) || token[5] != pid ||
+            !query_der_impl(0, trusted ? der_error : -1, image, token)) return 101;
+        ++token[7];
+        if (!query_der_impl(0, trusted ? -3 : -1, image, token)) return 101;
+    }
+    if (!query_identity(0, identity_name(image), trusted) ||
+        (has_der && (!query_der(0, der_error, image) || !query_der(1, -3, 3))) ||
+        !identity_marker(stage, 'c', 1, timer) ||
         !identity_marker(stage, 'p', 0, timer)) return 99;
     return 0;
+}
+
+struct exit_reason_info {
+    unsigned name_space;
+    word code, flags;
+    unsigned size;
+} __attribute__((packed));
+struct exit_reason_query {
+    struct exit_reason_info info;
+    word address;
+} __attribute__((packed));
+_Static_assert(sizeof(struct exit_reason_info) == 24 && sizeof(struct exit_reason_query) == 32, "exit reason ABI");
+
+static int check_abort_reason(unsigned child, int uses_signal) {
+    struct exit_reason_info basic;
+    unsigned char data[96] = {0};
+    struct exit_reason_query query = {{0}, (word)data};
+    if (call(336, 2, child, 25, 0, (word)&basic, sizeof basic - 1) != -12 ||
+        call(336, 2, child, 25, 0, (word)&basic, sizeof basic) != sizeof basic) return 0;
+    if (basic.name_space != (uses_signal ? 2u : 1u) || basic.code != (uses_signal ? 15 : 42) ||
+        basic.flags != (uses_signal ? 0x205 : 0x206)) return 0;
+    if (call(336, 2, child, 24, 0, (word)&query, sizeof query) != -12) return 0;
+    query.info.size = sizeof data;
+    if (call(336, 2, child, 24, 0, (word)&query, sizeof query) != sizeof query ||
+        query.info.name_space != basic.name_space || query.info.code != basic.code ||
+        query.info.flags != basic.flags || query.info.size != basic.size) return 0;
+    struct item { unsigned type, size; word flags; } __attribute__((packed));
+    struct item *header = (void *)data, *description = (void *)(data + 16);
+    if (header->type != 0x53a20900 || header->size || description->type != 0x1002 ||
+        description->size != 16 || !same((char *)data + 32, uses_signal ? "signal reason" : "spawn probe"))
+        return 0;
+    if (!uses_signal) {
+        struct item *payload = (void *)(data + 48);
+        if (basic.size != 96 || payload->type != 0x1003 || payload->size != 16 || payload->flags != 0x8c ||
+            data[64] != 0x11 || data[65] != 0 || data[66] != 0x33 || data[67] != 0x44) return 0;
+    }
+    if (uses_signal && basic.size != 64) return 0;
+    struct item *end = (void *)(data + basic.size - 16);
+    return end->type == 0xf19158ed && !end->size;
 }
 
 static int critical_child(char *mode, unsigned expected, unsigned policy) {
@@ -388,6 +638,8 @@ static int critical_child(char *mode, unsigned expected, unsigned policy) {
     long result = spawn(&child, path, desc, args, 0);
     if (result == -45 && !child) return 0; // Verified separately by the host test.
     if (result || child != 2) return 32;
+    struct exit_reason_info basic;
+    if (call(336, 2, 1, 25, 0, (word)&basic, sizeof basic) != -13) return 58;
     if ((policy & 2 && same(mode, "critical-nonzero")) || (policy & 1 && same(mode, "critical-trap"))) {
         call(111, 0, 0, 0, 0, 0, 0); // Wait without reaping in the parent.
         return 33;
@@ -396,10 +648,21 @@ static int critical_child(char *mode, unsigned expected, unsigned policy) {
     enum { add = 1, enable = 4, disable = 8 };
     struct proc_event watch = {child, -5, add | disable, 0, 0, 0x84000000, 0, 0, {0}};
     struct proc_event event;
-    if (expected && poll_exit(&watch, &event)) return 35;
+    const int abort_reason = same(mode, "critical-abort") || same(mode, "critical-signal-term");
+    if (abort_reason) {
+        watch.flags = add | enable;
+        word deadline = call(-3, 0, 0, 0, 0, 0, 0) + 2000000000ul;
+        long found = poll_exit(&watch, &event);
+        while (!found && (word)call(-3, 0, 0, 0, 0, 0, 0) < deadline)
+            found = poll_exit(0, &event);
+        if (found != 1 || event.ident != child || event.data != expected ||
+            !check_abort_reason(child, same(mode, "critical-signal-term"))) return 56;
+    } else if (expected && poll_exit(&watch, &event)) return 35;
     if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status != expected) return 34;
     watch.flags = enable;
-    if (expected && (poll_exit(&watch, &event) != 1 || event.ident != child || event.data != expected)) return 36;
+    if (expected && !abort_reason && (poll_exit(&watch, &event) != 1 || event.ident != child || event.data != expected))
+        return 36;
+    if (call(336, 2, child, 25, 0, (word)&basic, sizeof basic) != -3) return 57;
     output(1, "reaped child\n", 13);
     return 0;
 }
@@ -482,7 +745,10 @@ int main(int argc, char **argv, char **envp, char **apple) {
         if (same(argv[1], "critical-zero")) return 0;
         if (same(argv[1], "critical-nonzero")) return 37;
         if (same(argv[1], "critical-trap")) __builtin_trap();
-        if (same(argv[1], "critical-abort")) return call(521, 1, 42, 0, 0, (word)"spawn probe", 0);
+        if (same(argv[1], "critical-abort")) {
+            const unsigned char payload[] = {0x11, 0, 0x33, 0x44};
+            return call(521, 1, 42, (word)payload, sizeof payload, (word)"spawn probe", 0);
+        }
         if (same(argv[1], "critical-signal-term")) return call(521, 2, 15, 0, 0, (word)"signal reason", 1);
         if (same(argv[1], "critical-error")) {
             __asm__ volatile("svc #0");
@@ -498,16 +764,22 @@ int main(int argc, char **argv, char **envp, char **apple) {
         call(322, 1, 1, 0, 0, 0, 0) != -14) return 28;
     int mib[] = {1, 6}, maxproc = 0;
     word bytes = sizeof maxproc;
-    int tree = envp[0] && same(envp[0], "SPAWN_TREE=1");
     word denied = 99;
     word check[] = {(word)&denied, pid, (word)"mach-lookup", 6, (word)"test.service"};
     if (call(381, (word)"Sandbox", 2, (word)check, 0, 0, 0) || denied != 1) return 101;
     check[1] = pid + 1;
     if (call(381, (word)"Sandbox", 2, (word)check, 0, 0, 0) != -1) return 102;
-    if (call(202, (word)mib, 2, (word)&maxproc, (word)&bytes, 0, 0) || maxproc != (tree ? 12 : 9)) return 22;
+    int treeLimit = 0;
+    if (envp[0] && same(envp[0], "SPAWN_TREE=1")) treeLimit = 9;
+    if (envp[0] && same(envp[0], "SPAWN_TREE=2")) treeLimit = 2;
+    if (envp[0] && same(envp[0], "SPAWN_TREE=3")) treeLimit = 3;
+    if (envp[0] && same(envp[0], "SPAWN_TREE=12")) treeLimit = 12;
+    if (call(202, (word)mib, 2, (word)&maxproc, (word)&bytes, 0, 0) ||
+        maxproc != (treeLimit ? treeLimit : 9)) return 22;
     if (envp[0] && same(envp[0], "SPAWN_COALITIONS=1")) return spawn_coalitions(pid);
-    if (envp[0] && same(envp[0], "SPAWN_MEMORY=1")) return registered_memory(pid);
-    if (tree) return spawn_tree(pid, argc, argv);
+    if (envp[0] && (same(envp[0], "SPAWN_MEMORY=1") || same(envp[0], "SPAWN_MEMORY=exec") ||
+                   same(envp[0], "SPAWN_MEMORY=cleared"))) return registered_memory(pid, envp[0]);
+    if (treeLimit) return spawn_tree(pid, argc, argv, envp[0], treeLimit);
     if (envp[0] && (same(envp[0], "EXEC_PROBE=parent") || same(envp[0], "EXEC_PROBE=before") ||
                     same(envp[0], "EXEC_PROBE=after"))) return exec_probe(pid, argc, argv, envp, apple);
     if (pid != 1) {

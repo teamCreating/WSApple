@@ -40,16 +40,17 @@ try {
     $packages = '.venv/Lib/site-packages'
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
+    if ($Test) { Invoke-BuildTool .venv/Scripts/python.exe tests/modules.py }
 
     $desktop = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-municode', '-Ithird_party/idroid',
-                 'src/main.cpp', 'src/desktop.cpp', '-luser32', '-lgdi32', '-lbcrypt', '-lntdll', '-lole32', '-luuid')
+                 'src/main.cpp', 'src/windows/desktop.cpp', '-luser32', '-lgdi32', '-lbcrypt', '-lntdll', '-lole32', '-luuid', '-limm32')
     function Build-TranslatedHost($architecture, $target, $exe) {
         ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture
-        Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" src/unicorn.cpp "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
+        Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" src/execution/unicorn.cpp "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
     }
     Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe
     if ($Arm64) {
-        Invoke-BuildTool $zig c++ -target aarch64-windows-gnu @desktop -DIUWP_NATIVE_BACKEND src/native.cpp -lws2_32 -liphlpapi -lcrypt32 -o build/iuwp-native-arm64.exe
+        Invoke-BuildTool $zig c++ -target aarch64-windows-gnu @desktop -DIUWP_NATIVE_BACKEND src/execution/native.cpp -lws2_32 -liphlpapi -lcrypt32 -o build/iuwp-native-arm64.exe
         Build-TranslatedHost arm64 aarch64-windows-gnu build/iuwp-arm64.exe
     }
     foreach ($source in Get-ChildItem tests/guest/*.c) {

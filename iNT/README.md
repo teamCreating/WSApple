@@ -1,6 +1,8 @@
 # iNT · Windows 上的 Darwin 用户态兼容子系统
 
-我们要让用户把 IPA 导入一次，之后从 Windows 直接打开应用，在独立窗口中操作，重启或更新后保留数据。宿主只面向 **Windows 桌面 x64 和 ARM64**。项目当前以 iOS 27.3 为参考，后续扩展至 macOS 27。原 UWP、AppX 和 AppContainer 实验保存在研究分支 `codex/uwp-research`（`e6216e7`），可用 `git show codex/uwp-research:README.md` 查阅原部署流程。
+本文中的命令均在 `iNT/` 目录执行。跨运行时构建和启动见 [WSApple 工作区](../readme.md)，macOS 运行时见 [WSM](../wsm/README.md)。
+
+把 IPA 导入一次，之后从 Windows 直接打开应用，在独立窗口中操作，重启或更新后保留数据。宿主面向 **Windows 桌面 x64 和 ARM64**，以 iOS 27.3 为参考。原 UWP、AppX 和 AppContainer 实验保存在研究分支 `codex/uwp-research`（`e6216e7`），可用 `git show codex/uwp-research:README.md` 查阅原部署流程。
 
 [Roadmap 2.0](docs/ROADMAP.md) · [iNT 0.5 实施状态](docs/IMPLEMENTATION_STATUS.md) · [架构](docs/ARCHITECTURE.md) · [统一测试入口](docs/TESTING.md) · [双架构离线验证](#双架构离线验证)
 
@@ -99,6 +101,8 @@ Aidoku 默认关闭点按翻页。要在窗口里用鼠标点按翻页，可将�
 持续拖动可用 `--window-settings --scroll --drag-ms 1600` 复测，默认仍为 350 毫秒。`before-Win32-up` 统计发送抬手消息前已读到的提交，`before-scroll-release` 统计 UIKit 处理完抬手前的提交。交互窗口收到至少两个移动点且本批没有后续排队输入时，复用转场缩放逻辑绘制拖动预览，停下后恢复正常分辨率。x64 实测 1.6 秒拖动期间提交两次，350 毫秒快滑仍可能在 UIKit 首次提交前结束。
 
 在 `--window` 启动参数中加 `--guest-env IUWP_DIRECT_COMPOSITION=1` 可试用 D3D11/DirectComposition。该路径让每个 UIWindow 纹理对应独立的合成表面，保留同一套层序和预乘透明度。可同时开启 `IUWP_RETAINED_WINDOWS=1` 让应用桥仅发送变化的纹理。滚动预览有完整边缘纹理时，DirectComposition 通过裁剪和平移同一张列表纹理移动可见内容，沿用固定栏和边缘像素。边缘不足或合成设备故障由原有画面路径处理。`--trace` 输出 `backend=dcomp` 和提交的纹理字节数。[DirectComposition 表面更新](https://learn.microsoft.com/en-us/windows/desktop/api/dcomp/nf-dcomp-idcompositionsurface-begindraw)
+
+在 `run --window --uikit` 的应用标识符前加 `--guest-env IUWP_LAYER_SERVER=1` 即可试用 [X4 图层服务器和 X5 异步滚动](docs/HYBRID_EXPERIMENTS.md)。这个开关包含上面的保留窗口和 DirectComposition。完整覆盖的全宽列表可在 Windows 上直接跟随拖动或执行滚轮动画，UIKit 继续处理真实输入并确认最终位置。只在已验证的图层和缓存范围内生效。用 `--trace` 查看 `DirectComposition list` 的位移、动画时长和上传量。
 
 Windows 还会用最近一次画面做短距离拖动预览。UIKit 桥提供全屏纵向 UITableView 或 UICollectionView 的可见范围和剩余行程。宿主仅平移列表区域内的缓存像素，最多移动可见区域高度的 1/12，新露出的区域优先使用列表图层中被固定栏遮住的内容。空闲刷新时，UIKit 桥将上下两段像素随当前帧提交，合计仍受 64 MiB 限制。首帧和输入后的首次重绘跳过额外绘制。Direct2D 在拖动时按需上传这张纹理，CPU 和 PrintWindow 在临时副本上使用相同的行范围。缺少可用行时沿用边缘底色。有模态控制器、上层窗口像素遮挡或几何条件不满足时跳过预览。拖动取消、新画面到达或松手 1.2 秒后撤销。应用仍由 UIKit 命中测试并决定实际滚动，固定分区标题、自定义手势和动态栏可能造成预览与最终位置不同。
 
@@ -465,7 +469,7 @@ The x64 Unicorn host creates translated system children with guest PIDs separate
 
 Use the device class from your IPSW in place of `d27ap` for other hardware. The tool checks the static trust cache against the BuildManifest digest. The runtime verifies executable pages and checks their CodeDirectory hashes against the supplied cache. Use a trusted local sysroot. This does not authenticate the firmware signing chain.
 
-On Windows x64, run `.venv/Scripts/python.exe -B tests/userspace.py .cache/sysroot --system-data .cache/boot-var --timeout-ms 60000` to check early startup. The script reports the runtime exit separately. With iOS 27.3 (24C69), launchd creates its system domain and runs `/sbin/fsck`, which skips the OS container check. The first mount task exits successfully. The second executes apfs_boot_util in the same worker. With one target-specific Jetsam profile under LaunchDaemons, launchd reads that profile and the original cc_fips_test completes its self-tests. The directory cleaner exits zero. PID 1 then creates a shared Mach memory entry for its configuration and requests launchd_cache_loader. The worker inherits a live Windows section in its first Mach registered port slot and reads the detached configuration signature. The runtime checks the requested CodeDirectory hash against the mounted trust cache and verifies the signed pages. On 24C69 the loader exits zero, launchd completes early boot and creates the mobile user domain. The system starts original xpcproxy workers, which stop inside libxpc. The direct SpringBoard request stops at spawn flag validation.
+On Windows x64, build the matching WSM IPC bridge with `./tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory ./build`. Run `./test.ps1 -Suite SystemBoot -BootSysroot $bootRoot` with the complete firmware directory. The original-boot case uses an isolated guest data volume and records the early checkpoint and runtime exit separately. With iOS 27.3 (24C69), launchd creates its system domain and runs `/sbin/fsck`, which skips the OS container check. The first mount task exits successfully. The second executes apfs_boot_util in the same worker. With one target-specific Jetsam profile under LaunchDaemons, launchd reads that profile and the original cc_fips_test completes its self-tests. The directory cleaner exits zero. PID 1 then creates a shared Mach memory entry for its configuration and requests launchd_cache_loader. The worker inherits a live Windows section in its first Mach registered port slot and reads the detached configuration signature. The runtime checks the requested CodeDirectory hash against the mounted trust cache and verifies the signed pages. On 24C69 the loader exits zero, launchd completes early boot and creates the mobile user domain. An original xpcproxy worker exchanges Mach messages with launchd through its inherited registered right. The private broker includes the host-assigned Darwin PID and guest UID/GID in the audit trailer. The direct SpringBoard request passes the credential and foreground-role checks and stops at additional resource and conclave attributes.
 
 Pass `--system-data` with a separate empty directory dedicated to the guest. The host mounts it at `/private/var` and `/var`. The translated host supports up to eight live descendants across the boot session. Workers share a PID allocator and inherit Job membership. Each parent waits on its own children. Orphan adoption, general descriptor inheritance and shared bootstrap services remain incomplete.
 
@@ -654,6 +658,8 @@ Windows x64 上，iOS 27.3 的 [URLSession 测试](tests/system/urlsession.m)对
 
 应用需要通过 `UIPasteboard.generalPasteboard` 或命名剪贴板读写文本时，在桌面应用库的「剪贴板（仅本次）」勾选「应用内」。这个选项默认关闭。用命令行打开已安装的 EditProbe 时，可以加上 `--local-pasteboard`。
 
+在应用详情点「默认值…」可为当前安装版本保留剪贴板模式，桌面快捷方式同样读取该设置。选择「关闭」可撤销下次启动的默认授权。更新 IPA 会创建新安装版本，其剪贴板默认关闭，应用数据保留。「仅本次」优先于保存的模式。命令行可用 `--no-pasteboard` 仅在本次启动忽略保存的模式。
+
 ```powershell
 .venv/Scripts/python.exe tools/ipa.py --library .cache/desktop-apps run --uikit --window --local-pasteboard --sysroot .cache/sysroot --display 360x780 org.ioswine.fixture.editprobe
 ```
@@ -668,6 +674,8 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 此模式为单次启动建立专用 WSM 会话。应用首次使用剪贴板时，守护进程启动独立的 iUWPPasted 客体，使用临时数据目录并关闭联网。应用退出时回收服务。剪贴板不跨应用共享。即使服务重启后沿用原端口，旧实例的传输授权也会失效。此选项不提供不可信代码沙箱。
 
+需要在两款应用间共享纯文本时，在各自的剪贴板「默认值…」中选择「独立进程」，并关闭它们的窗口。从其中一款应用的详情打开「共享剪贴板文字…」，确认另一款应用和两个当前版本，再点击「打开两款应用」。两款应用使用同一个通用文本板，具名剪贴板和应用数据各自独立。运行时可在任一应用的「默认值…」中关闭其剪贴板授权，另一款应用继续运行。更新应用会使旧版本的共享授权失效。
+
 在 Windows x64 上运行 `.venv/Scripts/python.exe -B tests/pasted.py .cache/sysroot --parallel -v` 可验证强退隔离。测试把同一个受控客户端以两个应用标识安装到临时应用库。两个客户端分别在空通用板上完成 192 KiB 往返后，测试核对进程父子关系，强退第一个客户端，等待它的守护进程和服务退出。第二个客户端再核对原文及修改计数，继续测试 256 KiB 和超限后的恢复。测试使用独立数据目录里的空文件放行第二个客户端，文字经 XPC 传输。此测试尚未覆盖两个不同的真实应用，也未验证不可信代码隔离。
 
 每次启动都从空剪贴板开始。进程退出后内容即消失。当前支持一个通用板、最多 16 个命名板和单项纯文本。服务按需读取文本，每份数据最多 256 KiB。超限后修改计数可能增加，但读取时拿不到文本。文件、URL 类型、富文本和图片暂不支持。
@@ -676,7 +684,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 应用内和 Windows 剪贴板不会自动同步。选择「应用内」或「独立进程」并打开应用窗口后，按 **Ctrl+Shift+C** 从应用内通用板导出文字到 Windows，按 **Ctrl+Shift+V** 从 Windows 导入文字到应用内通用板。这两个操作无需选中文本，不改变当前控件或命名板。导入后，应用就可以读取这段文字。导出后的文字会保留在 Windows 剪贴板中。普通 Ctrl+C、Ctrl+X 和 Ctrl+V 仍操作当前控件。每个快捷键只允许一次指定方向的传输，窗口失焦、服务实例更换或其他应用改写 Windows 剪贴板时会取消传输。
 
-`--frame` 脚本可用 `--key export-pasteboard` 和 `--key import-pasteboard` 复测，数据只在来宾通用板与脚本的临时剪贴板间传输。启动时需指定 `--local-pasteboard` 或 `--isolated-pasteboard`。用 `.venv/Scripts/python.exe tests/board.py .cache/sysroot --isolated -v` 可验证独立进程模式。`tests/board.py` 通过真实按钮写入、覆盖并读回文字，逐个核对 UTF-16 码元和修改计数。没有导入操作的对照组应只读到覆盖后的值。Windows 系统剪贴板往返仍待在独立窗口站实测。
+`--frame` 脚本可用 `--key export-pasteboard` 和 `--key import-pasteboard` 复测，数据只在来宾通用板与脚本的临时剪贴板间传输。使用默认宿主和选定的系统目录启动已安装的 UIKit 应用时，这两个操作可沿用当前安装版本保存的剪贴板授权。也可为本次脚本显式指定 `--local-pasteboard` 或 `--isolated-pasteboard`。用 `.venv/Scripts/python.exe tests/board.py .cache/sysroot --isolated -v` 可验证独立进程模式。`tests/board.py` 通过真实按钮写入、覆盖并读回文字，逐个核对 UTF-16 码元和修改计数。没有导入操作的对照组应只读到覆盖后的值。[Windows 系统剪贴板验收状态](docs/IMPLEMENTATION_STATUS.md)
 
 两种模式复用 [ioswine 的数据提供程序](third_party/ioswine/pasted/README.md)。在「应用内」模式下，宿主校验并挂载独立的 `iUWPPasteboard.dylib`，来宾的 dyld 加载它。只有启用时才允许在进程内登记 `com.apple.pasteboard.pasted`。原版 Pasteboard.framework 负责调用，服务通过匿名 XPC 连接按需读取文本。
 

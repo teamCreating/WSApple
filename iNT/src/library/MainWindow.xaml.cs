@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 using Microsoft.Win32;
+using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -14,12 +15,13 @@ public partial class MainWindow : Window
 {
     private LibraryClient client;
     private Catalog catalog = new([], []);
+    private readonly ObservableCollection<CatalogRow> rows = [];
     private readonly HashSet<string> running = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> switching = new(StringComparer.OrdinalIgnoreCase);
     private string selectionKey = "";
     private bool externalWindow;
     private bool busy;
-    private InstalledApp? Selection => Apps.SelectedItem as InstalledApp;
+    private InstalledApp? Selection => (Apps.SelectedItem as CatalogRow)?.App;
     private string? SizeOption => Display.SelectedValue as string;
     private string? LastId;
 
@@ -27,7 +29,9 @@ public partial class MainWindow : Window
     {
         this.client = client;
         InitializeComponent();
+        Apps.ItemsSource = rows;
         IsolatedOnce.Visibility = LibraryClient.HasIsolatedBoard ? Visibility.Visible : Visibility.Collapsed;
+        SharedClipboard.Visibility = IsolatedOnce.Visibility;
         Title = "iNT · " + Text("LibraryTitle");
         Architecture.Text = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant();
         Display.DisplayMemberPath = "Key";
@@ -92,9 +96,26 @@ public partial class MainWindow : Window
         var visible = catalog.Apps.Where(a => a.Name.Contains(query, StringComparison.CurrentCultureIgnoreCase)
             || a.Identifier.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
         Count.Text = visible.Length.ToString();
-        Apps.ItemsSource = visible;
-        Apps.SelectedItem = visible.FirstOrDefault(a => a.Identifier == identifier) ?? visible.FirstOrDefault();
-        if (Selection != null) Apps.ScrollIntoView(Selection);
+        // Preserve WPF item identity when an installed app's metadata changes.
+        var visibleIds = visible.Select(app => app.Identifier).ToHashSet(StringComparer.Ordinal);
+        for (int index = rows.Count - 1; index >= 0; --index)
+            if (!visibleIds.Contains(rows[index].App.Identifier)) rows.RemoveAt(index);
+        var existing = rows.ToDictionary(row => row.App.Identifier, StringComparer.Ordinal);
+        for (int index = 0; index < visible.Length; ++index)
+        {
+            var app = visible[index];
+            if (!existing.TryGetValue(app.Identifier, out var row))
+            {
+                rows.Insert(index, new CatalogRow(app));
+                continue;
+            }
+            row.Refresh(app);
+            if (rows[index] != row) rows.Move(rows.IndexOf(row), index);
+        }
+        var selected = rows.FirstOrDefault(row => row.App.Identifier == identifier) ?? rows.FirstOrDefault();
+        Apps.SelectedItem = selected;
+        if (selected != null) Apps.ScrollIntoView(selected);
+        if (!ReferenceEquals(Details.DataContext, selected?.App)) ShowSelection(selected?.App);
         EmptyPanel.Visibility = visible.Length > 0 ? Visibility.Collapsed : Visibility.Visible;
         EmptyLabel.Text = Text(catalog.Apps.Length == 0 ? "Empty" : "NoMatches");
         EmptyHint.Visibility = EmptyImport.Visibility = catalog.Apps.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -106,18 +127,20 @@ public partial class MainWindow : Window
         else PasteboardOnce.IsChecked = false;
     }
 
-    private void Selected(object sender, SelectionChangedEventArgs e)
+    private void Selected(object sender, SelectionChangedEventArgs e) => ShowSelection(Selection);
+
+    private void ShowSelection(InstalledApp? app)
     {
         NetworkOnce.IsChecked = PasteboardOnce.IsChecked = IsolatedOnce.IsChecked = false;
-        selectionKey = Selection is { } app ? ShortcutIdentity.AppId(app.Data) : "";
-        Details.DataContext = Selection;
-        GroupSettings.Visibility = Selection is { Embedded: false, Groups.Length: > 0 }
+        selectionKey = app != null ? ShortcutIdentity.AppId(app.Data) : "";
+        Details.DataContext = app;
+        GroupSettings.Visibility = app is { Embedded: false, Groups.Length: > 0 }
             ? Visibility.Visible : Visibility.Collapsed;
-        Details.Visibility = Selection == null ? Visibility.Collapsed : Visibility.Visible;
-        if (Selection != null && LastId != Selection.Identifier)
+        Details.Visibility = app == null ? Visibility.Collapsed : Visibility.Visible;
+        if (app != null && LastId != app.Identifier)
         {
             Display.SelectedIndex = 0;
-            LastId = Selection.Identifier;
+            LastId = app.Identifier;
         }
         UpdateLaunch();
     }
@@ -127,6 +150,12 @@ public partial class MainWindow : Window
         var found = LibraryClient.HasWindow(selectionKey);
         if (found != externalWindow) UpdateLaunch(found);
     }
+
+    private static bool HasSharedClipboardGrant(InstalledApp app) =>
+        app is { Embedded: false, LaunchVersion: not null, PasteboardDefault: "isolated" };
+
+    private bool HasOpenWindow(InstalledApp app) => running.Contains(app.Data) || switching.Contains(app.Data) ||
+        LibraryClient.HasWindow(ShortcutIdentity.AppId(app.Data));
 
     private void UpdateLaunch(bool? found = null)
     {
@@ -139,6 +168,11 @@ public partial class MainWindow : Window
         NetworkOnce.IsEnabled = Launch.IsEnabled && !active;
         PasteboardOnce.IsEnabled = NetworkOnce.IsEnabled && Selection is { Embedded: false };
         IsolatedOnce.IsEnabled = PasteboardOnce.IsEnabled && IsolatedOnce.Visibility == Visibility.Visible;
+        ClipboardSettings.Visibility = Selection is { Embedded: false, LaunchVersion: not null }
+            ? Visibility.Visible : Visibility.Collapsed;
+        ClipboardSettings.IsEnabled = !busy && ClipboardSettings.Visibility == Visibility.Visible;
+        SharedClipboard.IsEnabled = !busy && !active && SharedClipboard.Visibility == Visibility.Visible &&
+            Selection is { } app && HasSharedClipboardGrant(app);
         LaunchLabel.Text = Text(active ? "Running" : "OpenApp");
     }
 
@@ -224,20 +258,32 @@ public partial class MainWindow : Window
             finally { switching.Remove(app.Data); UpdateLaunch(); }
             return;
         }
-        running.Add(app.Data);
         var allowNetwork = NetworkOnce.IsChecked == true;
         var localPasteboard = !app.Embedded && PasteboardOnce.IsChecked == true;
         var isolatedPasteboard = !app.Embedded && IsolatedOnce.IsEnabled && IsolatedOnce.IsChecked == true;
+        var display = SizeOption;
         NetworkOnce.IsChecked = PasteboardOnce.IsChecked = IsolatedOnce.IsChecked = false;
-        UpdateLaunch();
-        Status.Text = Text("Started", app.Name);
-        try
+        while (true)
         {
-            var reused = await client.Run(app.Identifier, SizeOption, allowNetwork, localPasteboard, isolatedPasteboard);
-            Status.Text = Text(reused ? "Reused" : "Closed", app.Name);
+            running.Add(app.Data);
+            UpdateLaunch();
+            Status.Text = Text("Started", app.Name);
+            try
+            {
+                var reused = await client.Run(app.Identifier, display, allowNetwork, localPasteboard, isolatedPasteboard);
+                Status.Text = Text(reused ? "Reused" : "Closed", app.Name);
+                return;
+            }
+            catch (Exception error)
+            {
+                if (!IsVisible) return;
+                Status.Text = Text("Problem");
+                var dialog = new LaunchFailureWindow(app.Name, error.Message) { Owner = this };
+                if (dialog.ShowDialog() != true) return;
+                allowNetwork = localPasteboard = isolatedPasteboard = false;
+            }
+            finally { running.Remove(app.Data); UpdateLaunch(); }
         }
-        catch (Exception error) { ShowError(error); }
-        finally { running.Remove(app.Data); UpdateLaunch(); }
     }
 
     private async void GroupClick(object sender, RoutedEventArgs e)
@@ -250,6 +296,53 @@ public partial class MainWindow : Window
             await ReadCatalog(app.Identifier);
             Status.Text = Text("GroupSaved", app.Name);
         });
+    }
+
+    private async void ClipboardSettingsClick(object sender, RoutedEventArgs e)
+    {
+        if (busy || !ClipboardSettings.IsEnabled || Selection is not { LaunchVersion: { } version } app) return;
+        var dialog = new ClipboardWindow(app) { Owner = this };
+        if (dialog.ShowDialog() != true) return;
+        await WithLibrary(Text("SavingClipboardDefault"), async () => {
+            await client.SetPasteboardDefault(app.Identifier, version, dialog.Mode);
+            await ReadCatalog(app.Identifier);
+            Status.Text = Text("ClipboardDefaultSaved", app.Name);
+        });
+    }
+
+    private async void SharedClipboardClick(object sender, RoutedEventArgs e)
+    {
+        if (!SharedClipboard.IsEnabled || Selection is not { } first || HasOpenWindow(first)) return;
+        var partners = catalog.Apps.Where(app => app.Identifier != first.Identifier && HasSharedClipboardGrant(app) &&
+            !HasOpenWindow(app)).ToArray();
+        if (partners.Length == 0)
+        {
+            Status.Text = Text("SharedClipboardEligibility");
+            return;
+        }
+        var dialog = new SharedClipboardWindow(first, partners) { Owner = this };
+        if (dialog.ShowDialog() != true || dialog.Partner is not { } second) return;
+        if (HasOpenWindow(first) || HasOpenWindow(second))
+        {
+            Status.Text = Text("SharedClipboardEligibility");
+            return;
+        }
+        running.Add(first.Data);
+        running.Add(second.Data);
+        UpdateLaunch();
+        Status.Text = Text("SharedClipboardStarted", first.Name, second.Name);
+        try
+        {
+            await client.RunSharedText(first, second);
+            Status.Text = Text("SharedClipboardClosed");
+        }
+        catch (Exception error) { ShowError(error); }
+        finally
+        {
+            running.Remove(first.Data);
+            running.Remove(second.Data);
+            UpdateLaunch();
+        }
     }
 
     private void DataClick(object sender, RoutedEventArgs e)

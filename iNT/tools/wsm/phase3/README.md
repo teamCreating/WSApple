@@ -12,9 +12,21 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 守护进程在启动管道返回客户端 ID 到会话凭据的 JSON 字典。协调器将对应凭据作为 `WSM_SESSION` 传给授权宿主，并在其 `IUWP_IPC_SERVICES` 中列出要经 WSM 查询的逗号分隔名称。名称列表仅控制路由，权限来自服务端按凭据绑定的授权。普通应用库启动会剥离这些环境变量。监听端凭据只发给各自受管进程。仅能登记自己的名称。已登记服务端口的权利仅限登记与授权查询产生，其他会话端口和一次性回复权仍可按既有 Mach 规则传递。符号 `phase3_named_service` 需要配套更新 DLL 和宿主。
 
-第一个排队请求触发相应服务启动。崩溃时只回收该服务自己的连接，必要时由同名实例重新接收。如果服务启动预算耗尽，撤销该服务端口和后续查询。其他名字保有各自的任务、队列和代次。协调器关闭守护进程标准输入后回收子进程。旧 `--service` 客户端及剪贴板监督方式仍使用原单行凭据协议。当前授权使用可信启动协调器的会话凭据，未与 Windows 或跨用户凭据绑定。
+第一个排队请求触发相应服务启动。崩溃时只回收该服务自己的连接，必要时由同名实例重新接收。如果服务启动预算耗尽，撤销该服务端口和后续查询。其他名字保有各自的任务、队列和代次。可信协调器可经标准输入发送一行 `retire 服务名`，撤销该名称、已有发送权和待处理消息并回收对应工作进程。关闭标准输入会回收整个目录的工作进程。旧 `--service` 客户端及剪贴板监督方式仍使用原单行凭据协议。当前授权使用可信启动协调器的会话凭据，未与 Windows 或跨用户凭据绑定。
 
-使用 `tests/named_session.py <sysroot> --catalog` 复测两个独立的原版 Foundation NSXPCListener 工作进程、共享服务及未授权查询。使用 `--on-demand` 复测旧单服务接口。
+使用 `tests/named_session.py <sysroot> --catalog` 复测原版 Foundation 的请求与回复、客户授权、撤销和其他服务继续运行。使用 `--on-demand` 复测旧单服务接口。
+
+协调器发送 `revoke 客户端ID` 时，目录会撤销该客户端的连接授权和未交付请求。如果某项服务已没有任何客户端授权，目录立即撤销这个服务端口并回收工作进程。只要服务仍有一个授权客户端，就继续使用现有工作进程。
+
+### 成组启动已授权的桌面应用
+
+在 Manager 为每个待启动应用的当前安装版本选择「独立进程」剪贴板模式，再以可信 Windows 启动器传入已安装的 Bundle ID。
+
+```powershell
+python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.FileManager fr.catnotes.app
+```
+
+成组启动适用于 2–16 个不同应用，沿用标准 x64 宿主和安装库。一个监督器在应用请求通用板时按需启动对应的 pasted 工作进程。各工作进程使用独立的服务名、持有者和来宾剪贴板。单独打开应用并选择「独立进程」时，由单服务监督器负责。运行中撤销保存的权限或切换安装版本时，启动器下次检查会撤销相应名称和工作进程。其余应用继续运行。目录的应用和 pasted 工作进程以禁网模式启动。按 Ctrl+C 时，启动器先通过正常的 Win32 窗口关闭流程结束应用，再结束服务监督器。没有窗口或无法在关闭期限内结束的宿主由启动器回收。[Windows 进程组说明](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags)
 
 ### 独立 trustd 的专用会话
 
@@ -24,7 +36,17 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 ### System Mode 启动端口权
 
-`phase3_boot_root` 创建独立于应用和命名服务目录的 WSM 内核。可信 Windows 宿主可调用 `phase3_boot_copy_send` 把已持有的普通发送权复制到新任务，随 Windows 进程启动传递专用管道和新任务自己的端口名。`phase3_boot_attach` 校验该任务确实持有发送权。没有复制接收权，也没有接受任意任务编号作为目标。Windows 启动器通过显式句柄列表传递管道，在客体 dyld 启动前安装 `TASK_BOOTSTRAP_PORT`。x64 的 `tests/cache.py SystemRoot` 以两个独立 Windows 子进程通过标准 Mach 陷入验证查询、请求、一次性回复和退出。需同时更新宿主和 DLL。此通道目前报告 WSM 任务身份，真实固件服务所需的 Darwin 审计凭据映射尚待验证。
+`phase3_boot_root_v3` 创建独立的 System Mode WSM 内核。`phase3_boot_copy_send_v3` 把宿主已持有的普通发送权复制到新任务，随 Windows 进程启动传递专用管道和新任务自己的端口名。`phase3_boot_attach` 校验该任务确实持有发送权。Windows 启动器通过显式句柄列表传递管道，在客体 dyld 启动前安装 bootstrap 端口或继承登记槽。
+
+当登记槽和 bootstrap 指向两个不同的接收端口时，`phase3_boot_copy_send_v4` 在同一把锁下校验两个发送权和子进程的审计身份，再为同一个新任务分配两个独立别名。任一授权失败时，工作进程不取得任何新权利。该版桥提供队列长度查询，宿主可在接收权移交前检查就绪状态并保留待收消息。单端口仍可使用 v3 接口。
+
+宿主创建任务时绑定客体 PID、UID、GID 和审计代数。成功 exec 时，`phase3_boot_exec` 只更新该 worker 已绑定任务的代数。调用通过宿主继承的私有管道传递，TCP 接口拒绝此请求。Mach 审计尾部保留入队时的身份。`phase3_boot_received_audit_v2` 将快照传给宿主，System Mode 需配套更新宿主和 DLL。WSM 传输任务号继续用于连接与端口权利。审计登录会话待实现。
+
+x64 的 `tests/cache.py SystemRoot` 在独立 Windows 子进程验证标准 Mach 请求、一次性回复和退出。凭据夹具通过消息的审计尾部查询子进程签名，核对成功 exec 后旧令牌失效、新令牌可用。
+
+### Hybrid 单服务授权
+
+`phase3_boot_grant_service_v1` 复用发送权复制、任务审计身份和继承管道，并将租约交给受信协调器。应用得到自己的发送权和管道，租约留在协调器。释放租约时复用 WSM 的任务撤销，移除该应用的权利与未投递请求。私有管道在收到撤销后的请求时结束。应用在下一次同步接收轮询或发送权健康检查时感知关闭。其他授权仍通过同一工作进程服务。`build/trust_ports.exe --hybrid-notify` 用配套 DLL 核对等待、空闲和接入前撤销。
 
 完整验证需要先完成[实验宿主构建](../README.md)。
 

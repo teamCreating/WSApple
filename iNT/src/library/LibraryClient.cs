@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -14,17 +15,25 @@ namespace Iuwp.Library;
 
 public record Folders(string Library, string Sysroot)
 {
-    static readonly string Profile = Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), "iUWP");
-    static readonly string Config = Path.Combine(Profile, "library.json");
+    static string Profile()
+    {
+        var profile = Environment.GetEnvironmentVariable("INT_MANAGER_PROFILE");
+        if (string.IsNullOrEmpty(profile))
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "iUWP");
+        if (!Path.IsPathFullyQualified(profile))
+            throw new ArgumentException(App.Text("InvalidManagerProfile"));
+        return Path.GetFullPath(profile);
+    }
 
     public static Folders Load()
     {
-        if (File.Exists(Config))
+        var profile = Profile();
+        var config = Path.Combine(profile, "library.json");
+        if (File.Exists(config))
         {
             try
             {
-                var saved = JsonSerializer.Deserialize<Folders>(File.ReadAllText(Config));
+                var saved = JsonSerializer.Deserialize<Folders>(File.ReadAllText(config));
                 if (saved != null && Path.IsPathFullyQualified(saved.Library) && Path.IsPathFullyQualified(saved.Sysroot))
                     return saved;
                 throw new InvalidDataException();
@@ -34,7 +43,7 @@ public record Folders(string Library, string Sysroot)
                 MessageBox.Show(App.Text("InvalidSettings"), "iNT Manager");
             }
         }
-        return new(Path.Combine(Profile, "Apps"), Path.Combine(LibraryClient.Root, ".cache", "sysroot"));
+        return new(Path.Combine(profile, "Apps"), Path.Combine(LibraryClient.Root, ".cache", "sysroot"));
     }
 
     public void Save()
@@ -44,12 +53,13 @@ public record Folders(string Library, string Sysroot)
             || string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(Library)),
                              Path.TrimEndingDirectorySeparator(Path.GetFullPath(Sysroot)), StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException(App.Text("InvalidFolder"));
-        Directory.CreateDirectory(Profile);
-        var tmp = Path.Combine(Profile, Path.GetRandomFileName());
+        var profile = Profile();
+        Directory.CreateDirectory(profile);
+        var tmp = Path.Combine(profile, Path.GetRandomFileName());
         try
         {
             File.WriteAllText(tmp, JsonSerializer.Serialize(this));
-            File.Move(tmp, Config, true);
+            File.Move(tmp, Path.Combine(profile, "library.json"), true);
         }
         finally { File.Delete(tmp); }
     }
@@ -57,10 +67,23 @@ public record Folders(string Library, string Sysroot)
 
 public sealed record Catalog(InstalledApp[] Apps, string[] Issues);
 
-public sealed record InstalledApp(string Identifier, string Name, string Version, string Build,
-    string? Icon, bool Embedded, string Data, string[]? Groups = null, string? PrivateGroup = null)
+public sealed class CatalogRow(InstalledApp app) : INotifyPropertyChanged
 {
-    // WPF uses this for the default accessible name of a list item.
+    public InstalledApp App { get; private set; } = app;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public void Refresh(InstalledApp updated)
+    {
+        if (ReferenceEquals(App, updated)) return;
+        App = updated;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(App)));
+    }
+}
+
+public sealed record InstalledApp(string Identifier, string Name, string Version, string Build,
+    string? Icon, bool Embedded, string Data, string[]? Groups = null, string? PrivateGroup = null,
+    string? LaunchVersion = null, string? PasteboardDefault = null)
+{
     public override string ToString() => Name;
     public string Label => string.IsNullOrEmpty(Version) ? (string.IsNullOrEmpty(Build) ? App.Text("Unknown") : Build)
         : string.IsNullOrEmpty(Build) || Build == Version ? Version : $"{Version} ({Build})";
@@ -143,7 +166,7 @@ public sealed class LibraryClient(Folders paths)
         foreach (var arg in new[] { "-B", "-X", "utf8", tool, "--library", Paths.Library }.Concat(arguments))
             start.ArgumentList.Add(arg);
         using var child = Process.Start(start)!;
-        bool guest = arguments[0] == "run";
+        bool guest = arguments[0] is "run" or "run-pasteboard-group";
         var stdout = ReadPipe(child.StandardOutput, guest ? 0 : int.MaxValue);
         var stderr = ReadPipe(child.StandardError, 2048, keepTail: guest);
         await child.WaitForExitAsync();
@@ -174,6 +197,18 @@ public sealed class LibraryClient(Folders paths)
     public Task SetPrivateGroup(string identifier, string? name) =>
         Invoke(name == null ? ["private-group", "--clear", "--", identifier]
                             : ["private-group", "--name", name, "--", identifier]);
+
+    public Task SetPasteboardDefault(string identifier, string version, string mode) =>
+        Invoke(["pasteboard-default", "--expected-version=" + version, "--mode", mode, "--", identifier]);
+
+    public Task RunSharedText(InstalledApp first, InstalledApp second)
+    {
+        if (!Directory.Exists(Paths.Sysroot)) throw new DirectoryNotFoundException(App.Text("MissingSystem"));
+        return Invoke(["run-pasteboard-group", "--sysroot", Paths.Sysroot,
+            "--share-text-version", $"{first.Identifier}={first.LaunchVersion}",
+            "--share-text-version", $"{second.Identifier}={second.LaunchVersion}",
+            "--", first.Identifier, second.Identifier]);
+    }
 
     static string HostPath => Path.Combine(Root, "build",
         RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64
@@ -243,19 +278,20 @@ public sealed class LibraryClient(Folders paths)
 
     // Match tools/ipa.py location(). This hint can only activate an existing
     // window. The host verifies both the directory ID and the owning executable.
-    async Task<bool> TryActivateInstalled(string identifier)
+    internal static async Task<bool> TryActivateInstalled(string library, string identifier)
     {
         if (NextWindow(IntPtr.Zero) == IntPtr.Zero ||
             identifier.Length == 0 || identifier.Any(c => !char.IsAsciiLetterOrDigit(c) && c != '.' && c != '-'))
             return false;
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(identifier)));
-        var data = new DirectoryInfo(Path.Combine(Paths.Library, hash, "data"));
+        var data = new DirectoryInfo(Path.Combine(library, hash, "data"));
         static bool OrdinaryDirectory(DirectoryInfo dir) =>
             (dir.Parent == null || OrdinaryDirectory(dir.Parent)) && dir.Exists &&
             !dir.Attributes.HasFlag(FileAttributes.ReparsePoint);
         try
         {
-            return OrdinaryDirectory(data) && await Activate(data.FullName);
+            return OrdinaryDirectory(data) && HasWindow(ShortcutIdentity.AppId(data.FullName)) &&
+                   await Activate(data.FullName);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
@@ -267,7 +303,7 @@ public sealed class LibraryClient(Folders paths)
                                 bool localPasteboard = false, bool isolatedPasteboard = false)
     {
         if (!Directory.Exists(Paths.Sysroot)) throw new DirectoryNotFoundException(App.Text("MissingSystem"));
-        if (await TryActivateInstalled(identifier)) return true;
+        if (await TryActivateInstalled(Paths.Library, identifier)) return true;
         List<string> arguments = ["run", "--window", "--reuse-window", "--sysroot", Paths.Sysroot, "--auto-uikit"];
         if (!string.IsNullOrEmpty(display)) arguments.AddRange(["--display", display]);
         if (allowNetwork) arguments.AddRange(["--network", "client"]);

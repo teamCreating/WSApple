@@ -1,6 +1,6 @@
 #include "trust_fixture.hpp"
-#include "../src/trust_bootstrap.hpp"
-#include "../src/trust_service.hpp"
+#include "../src/services/trust_bootstrap.hpp"
+#include "../src/services/trust_service.hpp"
 #include <thread>
 #include <algorithm>
 #include <bit>
