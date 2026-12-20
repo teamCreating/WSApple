@@ -125,6 +125,27 @@ inline std::span<const uint8_t> ioButtonsProperty(std::string_view key) {
     return {};
 }
 
+// Read-only artwork descriptors from the D27AP /product node. MobileGestalt
+// expects OSData for both strings and little-endian numbers. The framebuffer
+// continues to report the pixel size selected by the boot command.
+inline std::span<const uint8_t> ioProductProperty(std::string_view key) {
+    static constexpr auto name = ioNodeData("product");
+    static constexpr auto idiom = ioNodeData("phone");
+    static constexpr auto subtype = ioNodeData("\xe4\x09\0");
+    static constexpr auto scale = ioNodeData("\x03\0\0");
+    static constexpr auto dynamic = ioNodeData("0");
+    static constexpr auto gamut = ioNodeData("P3");
+    static constexpr auto graphics = ioNodeData("APPLE8");
+    if (key == "name") return name;
+    if (key == "artwork-device-idiom") return idiom;
+    if (key == "artwork-device-subtype") return subtype;
+    if (key == "artwork-scale-factor") return scale;
+    if (key == "artwork-dynamic-displaymode") return dynamic;
+    if (key == "artwork-display-gamut") return gamut;
+    if (key == "graphics-featureset-class") return graphics;
+    return {};
+}
+
 // Call only for a resolved disp0 tree node or an existing framebuffer.
 inline std::span<const uint8_t> ioDisplayProperty(bool framebuffer, std::string_view key) {
     // Single internal panel on D27AP. Expose the device-tree identifiers

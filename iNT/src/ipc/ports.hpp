@@ -1574,6 +1574,10 @@ class Ports {
                 if (auto q = ioPropertyRequest(request, m.id); q && q->key == "home-button-type")
                     std::fprintf(stderr, " buttons-rpc=%u property=home-button-type", m.id);
             }
+            if (trace && kernel.product && m.remote == kernel.product) {
+                if (auto q = ioPropertyRequest(request, m.id); q && !ioProductProperty(q->key).empty())
+                    std::fprintf(stderr, " product-rpc=%u property=%.*s", m.id, int(q->key.size()), q->key.data());
+            }
             if (trace && kernel.scanout && kernel.backlight && m.remote == kernel.backlight) {
                 std::fprintf(stderr, " backlight-rpc=%u", m.id);
                 if (m.id == idroid::gen::MIG_io_registry_entry_get_property_bin ||
@@ -2346,6 +2350,7 @@ public:
         kernel.surfaceRoot = newName();
         kernel.backlight = newName();
         kernel.buttons = d27ap ? newName() : 0;
+        kernel.product = d27ap ? newName() : 0;
     }
     bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;

@@ -779,3 +779,9 @@ gesture-031733 的像素提交 1 至 5 均成功，token 6 撤层后又有 345 �
 cover-033443 核实 Setup 第 23788 行向已失效接收方回复得到 0x10000003，进程继续至 24139 行发送 9d0b。F8 后 backboardd 213951 行唤醒、215296 行读空。SpringBoard 在第 97209 行查询 hw.targettype 失败并在 97235 行中止。前一轮 gesture-031733 第 96941 行有同样错误。复核 24C69 UIKitCore 的触摸输入调用链，查询失败会中止，成功时按机型族和输入类型读取 EventTimingProfiles。该轮窗口虽正常退出，未验证交互或快照。
 
 仅在 D27AP 系统模式提供只读 hw.targettype=D27，保留 hw.target=D27AP。用本地固件核实并加入 D27.Touch.plist 与 D27.Default.plist 所在目录。测试首次误将动态 OID 视作两个字，现按实际一个字核对，Windows 原生内存测试通过，包含名称转编号、两种读取、拒绝写入，以及通用设备、应用模式不提供该键。已使用 2F4E91E8 宿主启动 touch-035137，等待真实触摸。
+
+## 2026-12-21 03:55:21 UTC+08:00 · iOS 5A · 从 D27AP 设备树提供原版素材选择信息
+
+gesture-031733 的 CoreUI 参数含 ArtworkDeviceScaleFactor = 0。复核本地 DeviceTree.d27ap.im4p 和 MobileGestalt 读取路径，在 D27AP 的只读 IODeviceTree:/product 上提供机型类别、素材子类型 2532、倍率 3、动态显示模式、P3 色域和 APPLE8 图形特性集。只提供明确核对过的 OSData，不添加身份信息。保留面板像素尺寸，实际点倍率需在客体另行核对。
+
+直接和递归迭代、无屏设备、重置、按路径取名与类、缓冲区及带外数据均已回归，包含普通设备隔离和错误平面拒绝。四组 trust_ports 及文件锁测试通过。该节点未进入已运行的 touch-035137 构建。
