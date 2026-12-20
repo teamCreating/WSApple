@@ -151,6 +151,59 @@ bool canHoldSend(const SendWait& packet) const {
     return payload <= maxSessionPayload && sections <= maxSessionSections && aliases <= 256;
 }
 
+uint32_t anonymousHandoff(const idroid::ipc::MsgArgs& m, Bytes bytes) const {
+    using namespace idroid::ipc;
+    // libxpc can construct both ends with MPO_ANONYMOUS_SERVICE. Only
+    // bind the freshly exported receive right, never a claimed listener
+    // from the message body. WSM verifies the destination send right and
+    // the service object declared by PID 1. A failed send drops the export.
+    uint32_t anonymousPeer = 0;
+    if (systemTransport() && (m.bits & 0xffff) == copySend && (m.bits & complexMessage) &&
+        m.id == 0x77494e74 && bytes.size() == 104 && field<uint32_t>(bytes.data() + 24) == 2 &&
+        bytes[38] == moveReceive && !bytes[39] &&
+        (bytes[50] == makeSend || bytes[50] == copySend) && !bytes[51]) {
+        auto peerName = field<uint32_t>(bytes.data() + 28);
+        auto callback = field<uint32_t>(bytes.data() + 40);
+        if (peerName != callback && peerName != m.remote && callback != m.remote &&
+            canReceive(peerName) && canReceive(callback)) {
+            const auto& server = ports.at(peerName);
+            const auto& client = ports.at(callback);
+            if (server.anonymousConnection && client.anonymousConnection && !server.shared && !client.shared &&
+                server.movable && !client.movable && server.guarded && client.guarded &&
+                server.strict && client.strict && server.context == client.context) anonymousPeer = peerName;
+        }
+    }
+
+    return anonymousPeer;
+}
+
+// A process can call its own launchd listener. Keep local queue delivery
+// while checking the same WSM service object as a cross-task connection.
+void bindLocalHandoff(uint32_t name, uint32_t destination) {
+    using namespace idroid::ipc;
+    auto& listener = ports.at(destination);
+    auto& peer = ports.at(name);
+    if (!listener.shared || !listener.sends || listener.transit || peer.shared) return;
+    const auto service = listener.shared;
+    auto type = session.call(SessionIpc::type, service);
+    if (!(type & TYPE_RECEIVE)) return;
+    // Local MAKE_SEND rights need not have left the process yet. Publish
+    // one temporarily for the kernel's send-right check.
+    bool temporary = !(type & TYPE_SEND);
+    if (temporary && session.call(SessionIpc::insert, service)) return;
+    auto raw = session.call(SessionIpc::allocate);
+    if (raw) {
+        if (session.servicePort(SessionIpc::ServicePort::bindConnection, raw, service) &&
+            (!peer.sends || !session.call(SessionIpc::insert, raw)) &&
+            !session.call(SessionIpc::limit, raw, peer.limit))
+            peer.shared = raw;
+        else session.call(SessionIpc::destroy, raw);
+    }
+    if (temporary) session.call(SessionIpc::release, service);
+    if (trace) std::fprintf(stderr, " ipc=local-connection name=%x listener=%x bound=%d",
+                            name, destination, bool(peer.shared));
+}
+
 template<class Guest>
 std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
                                    std::vector<uint8_t>& aux, const ReceivePlan& plan) {
@@ -173,27 +226,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     bytes.resize(m.send_size);
     if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
 
-    // libxpc can construct both ends with MPO_ANONYMOUS_SERVICE. Only
-    // bind the freshly exported receive right, never a claimed listener
-    // from the message body. WSM verifies the destination send right and
-    // the service object declared by PID 1. A failed send drops the export.
-    uint32_t anonymousPeer = 0;
-    if (systemTransport() && dest == copySend && !local && (m.bits & complexMessage) &&
-        m.id == 0x77494e74 && bytes.size() == 104 && field<uint32_t>(bytes.data() + 24) == 2 &&
-        bytes[38] == moveReceive && !bytes[39] &&
-        (bytes[50] == makeSend || bytes[50] == copySend) && !bytes[51]) {
-        auto peerName = field<uint32_t>(bytes.data() + 28);
-        auto callback = field<uint32_t>(bytes.data() + 40);
-        if (peerName != callback && peerName != m.remote && callback != m.remote &&
-            canReceive(peerName) && canReceive(callback)) {
-            const auto& server = ports.at(peerName);
-            const auto& client = ports.at(callback);
-            if (server.anonymousConnection && client.anonymousConnection && !server.shared && !client.shared &&
-                server.movable && !client.movable && server.guarded && client.guarded &&
-                server.strict && client.strict && server.context == client.context) anonymousPeer = peerName;
-        }
-    }
-
+    auto anonymousPeer = anonymousHandoff(m, bytes);
     // Allocate counterparts only for explicitly transferred receive rights
     // and callbacks. Keep changes private until WSM accepts the message.
     auto& exports = packet->exports;

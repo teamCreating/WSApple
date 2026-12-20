@@ -1436,10 +1436,12 @@ class Ports {
         if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
         std::vector<uint8_t> payload;
         if (m.bits & complexMessage) {
+            auto anonymous = anonymousHandoff(m, bytes);
             auto capture = [&](const auto& ranges) {
                 return snapshot(guest, ranges, bytes.size() + aux.size(), payload);
             };
             if (auto error = transfer(bytes, remote, destination == moveSend, count, capture)) return error;
+            if (anonymous) bindLocalHandoff(anonymous, remote);
         } else if (destination == moveSend) --port.sends;
         // Keep the reply target private until the receiver acquires its send-once name.
         auto bits = ((destination == moveOnce ? moveOnce : moveSend) << 8) | (reply ? moveOnce : 0);

@@ -972,6 +972,67 @@ static int bootConnectionBinding() {
         CHECK(!supervisor.servicePort(Role::bindConnection, moved, service));
         CHECK(!supervisor.call(SessionIpc::release, sent) && !supervisor.call(SessionIpc::destroy, moved));
     }
+    // Return the registered listeners to the child on a real send-once
+    // reply. Its existing service send name must now also own the receive.
+    auto inbox = trap(M_mach_reply_port);
+    const uint32_t acquire[]{0x1513, 24, port, inbox, 0, 42};
+    std::memcpy(guest.words, acquire, sizeof acquire);
+    CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof acquire}) && !app.blocking);
+    std::vector<uint8_t> message(512), extra;
+    CHECK(!supervisor.poll(service, message, extra));
+    uint32_t once;
+    std::memcpy(&once, message.data() + 8, sizeof once);
+    CHECK(once);
+    const uint32_t handoff[]{0x80000012, 76, once, 0, 0, 43, 4,
+                             service, 0, 16u << 16, other, 0, 16u << 16,
+                             ordinary, 0, 19u << 16, ordinary, 0, 16u << 16};
+    message.resize(sizeof handoff);
+    std::memcpy(message.data(), handoff, sizeof handoff);
+    extra.clear();
+    CHECK(!supervisor.send(message, extra, 0));
+    auto receive = [&](uint32_t name) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        app.fireTimers();
+        return !trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, name}) && !app.blocking;
+    };
+    CHECK(receive(inbox) && guest.words[1] == 76 && guest.words[5] == 43 && guest.words[6] == 4);
+    const auto secondListener = guest.words[10], unregistered = guest.words[13];
+    CHECK(guest.words[7] == port && guest.words[16] == unregistered && secondListener != port &&
+          unregistered != secondListener && unregistered != port && app.canReceive(port) &&
+          app.canReceive(secondListener) && app.canReceive(unregistered));
+    auto match = [&](uint32_t connection, uint32_t listener, uint32_t expected) {
+        uint32_t query[]{0x1513, 40, task, reply, 0, MIG_mach_port_is_connection_for_service,
+                         0, 1, connection, listener};
+        std::memcpy(guest.words, query, sizeof query);
+        return !trap(M_mach_msg_trap, {0, 3, sizeof query, sizeof guest.words, reply}) && !app.blocking &&
+               guest.words[5] == 3340 && guest.words[8] == expected &&
+               (expected ? guest.words[1] == 36 : guest.words[1] == 44 && !guest.words[9] && !guest.words[10]);
+    };
+    // The second declared listener has no WSM send right yet. A local
+    // MAKE_SEND must support the same handoff as an inherited send.
+    CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, secondListener, secondListener, 20}));
+    for (auto dest : {port, secondListener, unregistered}) {
+        auto endpoint = [&](uint32_t flags) {
+            const uint32_t options[]{flags, 6, anonymous, 0};
+            std::memcpy(guest.words, options, sizeof options);
+            return trap(M__kernelrpc_mach_port_construct_trap, {task, 0, 0x5004b9a40ull, 16}) ? 0u : guest.words[4];
+        };
+        auto callback = endpoint(0x28ab), connection = endpoint(0x283f);
+        CHECK(callback && connection && callback != connection && match(connection, dest, 5));
+        uint32_t packet[26]{0x80000013, 104, dest, 0, 0, wint, 2, connection, 0, 16u << 16,
+                            callback, 0, 20u << 16};
+        std::memcpy(packet + 13, properties.data(), properties.size());
+        std::memcpy(guest.words, packet, sizeof packet);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}) && !app.blocking);
+        CHECK(!app.canReceive(connection) && app.canReceive(callback) && match(connection, dest, 5));
+        CHECK(receive(dest) && guest.words[1] == 104 && guest.words[3] == dest && guest.words[5] == wint &&
+              guest.words[6] == 2 && guest.words[7] == connection && guest.words[9] == (16u << 16) &&
+              guest.words[10] == callback && guest.words[12] == (17u << 16));
+        CHECK(app.canReceive(connection) && app.canReceive(callback));
+        CHECK(match(connection, port, dest == port ? 0 : 5));
+        CHECK(match(connection, secondListener, dest == secondListener ? 0 : 5));
+        CHECK(match(connection, unregistered, 5) && match(callback, dest, 5));
+    }
     std::puts("System service connection binding survives receive-right transfer");
     return 0;
 }
