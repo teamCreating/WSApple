@@ -289,3 +289,9 @@ MIFileManager 扫描应用包时会使用 readlink 探测链接。普通文件�
 应对 24C69 实际出现的 0x60003 请求，用匿名 Windows 节为同一命名对象的映射共享页面和清空状态。只接受无来源、无父对象的只读或读写请求，在最后一个别名释放前持续计入 256 个对象、64 MiB 的独立配额，未开放跨进程可写导出。补充 ARM64 用例验证初始清零、子区间双向可见、映射权限、清空和限额。
 
 x64 主机与 mementry 已重建，内存对象、重映射、可执行重映射、Mach 端口、加载器共 5 项通过，trust_ports 默认、service-bootstrap 和 hybrid-notify 三组通过。build/phase5a-namedhid-181437 的真实 backboardd 进程 13 五次 0xc000 队列申请均由 46 变为成功，随后 4811 映射成功。尚未证明设备输入送达或主屏显示。
+
+## 2026-12-20 18:23:12 UTC+08:00 · 让 Foundation 在真实卷根结束父目录遍历
+
+24C69 的 NSFileManager 在检查应用与目录关系时，从目录属性取得 NSURLIsVolumeKey。之前把整个目录组略去，根目录被当成普通目录，随后对空的父目录 URL 做强制转换，在 0x180d80480 中止。现在按已打开对象的归一化挂载路径返回 DIR_MNTSTATUS_MNTPOINT，按目录和文件分别返回真实链接数，保留 PACK_INVAL 的固定槽位与独立有效掩码。
+
+ARM64 boot 用例覆盖根卷、数据卷别名、普通目录及 launchd。重建 x64 主机后，5 项 SystemRoot、Runtime.test_data_operations 和 Installation.test_guest_directory_entries 均通过。build/phase5a-mount-182118 的 lsd 进程 24 已依次扫描 Preferences 与 SpringBoard 的可执行文件，越过旧断点。此轮仍见 iconservicesagent 在 setgid(276) 被拒，应用注册结果另行验证。

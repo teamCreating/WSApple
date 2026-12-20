@@ -132,6 +132,22 @@ static int boot_swap(long writer) {
     return 0;
 }
 
+static int mount_status(const char *path, unsigned type, unsigned mounted) {
+    // URL resource lookup requests directory and file attributes together.
+    const unsigned mask[] = {5, 0x80000008u, 0, 5, 1, 0};
+    unsigned out[10];
+    for (unsigned options = 0; options <= 8; options += 8) {
+        if (call(220, (word)path, (word)mask, (word)out, sizeof out, options, 0) ||
+            out[0] != (options ? 40 : type == 2 ? 36 : 32) ||
+            out[1] != mask[1] || out[2] || out[3] != (type == 2 ? 5 : 0) ||
+            out[4] != (type == 1) || out[5] || out[6] != type) return 0;
+        if (type == 2) {
+            if (!out[7] || out[8] != mounted || (options && out[9])) return 0;
+        } else if (options ? (out[7] || out[8] || !out[9]) : !out[7]) return 0;
+    }
+    return 1;
+}
+
 static int boot_volumes(long executable) {
     // Darwin statfs64 fields from the two returned mount records.
     char volume[2][2168];
@@ -149,6 +165,8 @@ static int boot_volumes(long executable) {
     unsigned identity[3];
     if (call(220, (word)"/", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[2] != 0x1a) return 72;
+    if (!mount_status("/", 2, 1) || !mount_status("/sbin", 2, 0) ||
+        !mount_status("/sbin/launchd", 1, 0)) return 122;
     enum { get_class = 63, set_class = 64, class_d = 4 };
     if (count == 1) {
         if (call(92, executable, get_class, 0, 0, 0, 0) != -22 ||
@@ -189,6 +207,7 @@ static int boot_volumes(long executable) {
     }
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;
+    if (!mount_status("/var", 2, 1) || !mount_status("/private/var/owner", 2, 0)) return 123;
     if (!equal(volume[1] + 72, "apfs") || !equal(volume[1] + 88, "/private/var") ||
         (volume[1][64] & 1)) return 65;
     word temp = (word)"/var/class-d.writing";

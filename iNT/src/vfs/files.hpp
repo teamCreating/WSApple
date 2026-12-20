@@ -1020,6 +1020,10 @@ public:
     }
 
     uint32_t volumeType(uint64_t fd) const { return volumeType(volumeRoot(guestPath(fd))); }
+    bool mountPoint(uint64_t fd) const {
+        auto path = guestPath(fd);
+        return path == volumeRoot(path);
+    }
 
     Result volume(uint64_t fd, uint32_t uid, VolumeInfo& out) const {
         using namespace idroid::darwin;

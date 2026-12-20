@@ -1671,6 +1671,7 @@ class Process {
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
         constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, fileID = 0x02000000;
         constexpr uint32_t fullPath = 0x08000000, returned = 0x80000000;
+        constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
                                    accessed | owner | group | mode | fileID | fullPath | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
@@ -1691,9 +1692,12 @@ class Process {
         // slots were explicitly requested. No unsupported bit is reported.
         if ((attrs.common & returned) && !(options & packInvalid)) {
             attrs.common &= known;
-            attrs.directory = attrs.file = attrs.fork = 0;
+            attrs.directory &= links | mountStatus;
+            attrs.file &= links;
+            attrs.fork = 0;
         }
-        if ((attrs.common & ~known) || attrs.directory || attrs.file || attrs.fork) return {ENOTSUP_, true};
+        if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
+            (attrs.file & ~links) || attrs.fork) return {ENOTSUP_, true};
 
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
@@ -1705,11 +1709,16 @@ class Process {
                 files.close(fd.value);
                 return result;
             }
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 3 + 2 + 2;
+            const bool directory = (info.mode & 0170000) == 0040000;
+            const uint32_t dirBits = directory ? attrs.directory : 0;
+            const uint32_t fileBits = directory ? 0 : attrs.file;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 3 + 2 + 2 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
                 words[next] = attrs.common;
+                words[next + 2] = dirBits;
+                words[next + 3] = fileBits;
                 next += 5;
             }
             size_t nameRef = next;
@@ -1721,7 +1730,7 @@ class Process {
             }
             if (attrs.common & type) {
                 // VREG, VDIR and VCHR are the vnode types exposed by Files.
-                words[next++] = files.device(fd.value) ? 4 : (info.mode & 0170000) == 0040000 ? 2 : 1;
+                words[next++] = files.device(fd.value) ? 4 : directory ? 2 : 1;
             }
             if (attrs.common & object) {
                 words[next++] = uint32_t(info.ino);
@@ -1744,6 +1753,13 @@ class Process {
             }
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
+            // Mixed requests are common during URL traversal. Only mark the
+            // applicable group as returned, even when reserving invalid slots.
+            auto dirs = options & packInvalid ? attrs.directory : dirBits;
+            auto regular = options & packInvalid ? attrs.file : fileBits;
+            if (dirs & links) words[next++] = directory ? info.nlink : 0;
+            if (dirs & mountStatus) words[next++] = directory && files.mountPoint(fd.value) ? 1 : 0;
+            if (regular & links) words[next++] = directory ? 0 : info.nlink;
             auto reference = [&](size_t index, std::string_view value) {
                 words[index] = uint32_t((next - index) * 4);
                 words[index + 1] = uint32_t(value.size() + 1);
