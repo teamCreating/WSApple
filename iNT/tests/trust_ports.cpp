@@ -1337,6 +1337,18 @@ static int bootSendWait() {
     std::memcpy(guest.words + 512, data, sizeof data);
     CHECK(trap(M_mach_msg_trap, {0, 0x11, sizeof msg}) == MACH_SEND_TIMED_OUT);
     CHECK(!app.blocking && app.canReceive(moved));
+    // Timeout expiry leaves the receive right intact and never causes a
+    // late enqueue, even if the reader frees a slot before the next poll.
+    guest.current = 5;
+    CHECK(!trap(M_mach_msg_trap, {0, 0x11, sizeof msg, 0, 0, 40}) && app.blocking);
+    std::this_thread::sleep_for(std::chrono::milliseconds(55));
+    CHECK(take(0x1111));
+    poll();
+    CHECK(completed.size() == 1 && completed[0].first == 5 && completed[0].second == MACH_SEND_TIMED_OUT);
+    CHECK(app.canReceive(moved) && supervisor.poll(service, wire, aux) == MACH_RCV_TIMED_OUT);
+    completed.clear();
+    CHECK(fill());
+    std::memcpy(guest.words, msg, sizeof msg);
     guest.current = 6;
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof msg}) && app.blocking);
     std::memset(guest.words, 0, sizeof guest.words);
@@ -1382,6 +1394,16 @@ static int bootSendWait() {
     CHECK(completed.size() == 3 && completed.back().first == 8 && !completed.back().second);
     CHECK(guest.words[5] == 71 && guest.words[1] == 24 && guest.words[3] == reply);
 
+    // A sibling can drain the queue before the guest's positive timeout.
+    CHECK(fill());
+    const uint32_t timed[]{19, 24, port, 0, 0, 0x1234};
+    std::memcpy(guest.words, timed, sizeof timed);
+    guest.current = 10;
+    CHECK(!trap(M_mach_msg_trap, {0, 0x11, sizeof timed, 0, 0, 5000}) && app.blocking);
+    CHECK(take(0x1111));
+    poll();
+    CHECK(completed.size() == 4 && completed.back().first == 10 && !completed.back().second && take(0x1234));
+
     // Destination death must cancel the pending transfer without consuming it.
     CHECK(fill());
     auto kept = trap(M_mach_reply_port);
@@ -1390,7 +1412,7 @@ static int bootSendWait() {
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof transfer}) && app.blocking);
     CHECK(!supervisor.call(SessionIpc::destroy, service));
     poll();
-    CHECK(completed.size() == 4 && completed.back().second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
+    CHECK(completed.size() == 5 && completed.back().second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
     std::puts("Boot queue backpressure, OOL snapshots, reply and cancellation passed");
     return 0;
 }

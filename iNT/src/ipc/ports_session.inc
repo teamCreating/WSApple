@@ -201,6 +201,7 @@ struct SendWait {
     std::map<uint32_t, uint32_t> localOnce; // name -> local receiver until enqueue
     std::vector<uint32_t> moved;
     size_t total = 0;
+    Clock::time_point deadline = Clock::time_point::max();
     uint64_t bankGeneration = 0;
     uint32_t bankVersion = 0;
     struct Source { uint32_t shared, transit, sends; };
@@ -511,13 +512,16 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         if (std::ranges::find(moved, targetName) != moved.end()) return MACH_SEND_INVALID_RIGHT;
     // The private WSM kernel snapshots the authenticated task at enqueue.
     // Do not put identity data in the guest-controlled auxiliary vector.
-    auto kr = session.send(bytes, aux, uint32_t(m.timeout_ms));
-    // The bridge probes with MACH_SEND_TIMEOUT even when the guest did not
-    // request it. Park only that guest thread. An OOL deallocate range could
-    // be unmapped and reused while parked, so retain its immediate result.
-    if (kr == MACH_SEND_TIMED_OUT && !(m.options & 0x10) && systemTransport() &&
-        once == sessionOnce.end() && deallocate.empty() && guest.memory.hasThreadPointer() &&
-        canHoldSend(*packet)) {
+    // A full queue can belong to a service on another thread of this
+    // same task. A blocking host call would prevent that thread running.
+    // Never park a range that the guest could unmap and reuse meanwhile.
+    const bool timed = m.options & 0x10;
+    const bool park = (!timed || m.timeout_ms) && systemTransport() &&
+                      once == sessionOnce.end() && deallocate.empty() &&
+                      guest.memory.hasThreadPointer() && canHoldSend(*packet);
+    if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
+    auto kr = session.send(bytes, aux, park ? 0u : uint32_t(m.timeout_ms));
+    if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
             if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))
                 continue;
@@ -525,6 +529,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             packet->sources[name] = {port.shared, port.transit, port.sends};
         }
         packet->aux = std::move(aux);
+        sendPoll = std::min(sendPoll, packet->deadline);
         senders.push_back(std::move(packet));
         sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
         return std::nullopt;
@@ -621,10 +626,15 @@ uint32_t retryShared(SendWait& packet) {
 template<class Guest, class Notify>
 void pollSenders(Guest& guest, Notify& notify) {
     if (senders.empty() || (!sessionDisconnected && Clock::now() < sendPoll)) return;
+    sendPoll = Clock::time_point::max();
     for (auto it = senders.begin(); it != senders.end();) {
         auto& packet = **it;
-        auto kr = retryShared(packet);
-        if (kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
+        // Never enqueue an expired packet, even if space became available
+        // while this task was descheduled. Receive time starts at enqueue.
+        bool expired = Clock::now() >= packet.deadline;
+        auto kr = expired ? idroid::ipc::MACH_SEND_TIMED_OUT : retryShared(packet);
+        if (!expired && kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
+            sendPoll = std::min(sendPoll, packet.deadline);
             ++it;
             continue;
         }
@@ -636,7 +646,7 @@ void pollSenders(Guest& guest, Notify& notify) {
         if (kr) notify(plan.wait.thread, kr);
         else if (auto result = finishMessage(guest, plan)) notify(plan.wait.thread, *result);
     }
-    sendPoll = senders.empty() ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(3);
+    if (!senders.empty()) sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
 }
 
 // A subscription controls notification delivery, not whether a port dies.
