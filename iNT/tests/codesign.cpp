@@ -124,6 +124,27 @@ static bool checkFixedProxyRoles() {
     c.uid = 64;
     target.identity.identifier = "com.apple.timed";
     if (ok()) return false;
+    constexpr auto iconAgent = "/System/Library/CoreServices/iconservicesagent";
+    constexpr auto analytics = "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd";
+    role(276, iconAgent, "com.apple.iconservicesagent");
+    c = {276, 276, 2, {276, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 250;
+    if (ok()) return false;
+    c.groups[1] = 299;
+    target.identity.identifier = "com.apple.iconservices.iconservicesagent"; // job label
+    if (ok()) return false;
+    role(263, analytics, "com.apple.analyticsd");
+    c = {263, 263, 3, {263, 250, 299}};
+    if (!ok()) return false;
+    request.path = iconAgent;
+    if (ok()) return false;
+    request.path = analytics;
+    c.gid = 276;
+    if (ok()) return false;
+    c.gid = 263;
+    c.groups[2] = 281;
+    if (ok()) return false;
     role(282, "/usr/libexec/trustd", "com.apple.trustd");
     c = {282, 282, 2, {282, 299}};
     if (ok()) return false;

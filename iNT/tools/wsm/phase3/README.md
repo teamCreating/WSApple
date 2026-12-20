@@ -80,7 +80,7 @@ WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows 
 
 ### System Mode 服务代理
 
-宿主核对 PID 1、启动类别、固定路径、平台信任和 xpcproxy 权限后，用 `phase3_boot_copy_proxy_v1` 授予代理一次降权机会。私有管道的 `phase3_boot_drop_ids_v1` 在内核锁内先改主组再改用户，仅接受 mobile 501、_logd 272、_installd 33、_timed 266 和 _securityd 64 的同号组合。补充组由宿主检查。半途不能 exec，完成降权或执行新镜像后授权失效。普通子进程、Hybrid 和公共接口都没有这项授权。
+宿主核对 PID 1、启动类别、固定路径、平台信任和 xpcproxy 权限后，用 `phase3_boot_copy_proxy_v1` 授予代理一次降权机会。私有管道的 `phase3_boot_drop_ids_v1` 在内核锁内先改主组再改用户，仅接受 mobile 501、_logd 272 和下表账户的同号组合。补充组由宿主检查。半途不能 exec，完成降权或执行新镜像后授权失效。普通子进程、Hybrid 和公共接口都没有这项授权。
 
 下列代理降权后只能以系统服务方式执行对应的已验证镜像，且须满足原有平台签名和启动约束。附属组只校验客体实际请求的成员，不自动授予。
 
@@ -89,6 +89,8 @@ WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows 
 | _installd | 33 | 299 | `/usr/libexec/installd` | `com.apple.installd` |
 | _timed | 266 | 250、281、299 | `/usr/libexec/timed` | `com.apple.timed` |
 | _securityd | 64 | 250、299 | `/usr/libexec/securityd` | `com.apple.securityd` |
+| _iconservices | 276 | 299 | `/System/Library/CoreServices/iconservicesagent` | `com.apple.iconservicesagent` |
+| _analyticsd | 263 | 250、299 | `/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd` | `com.apple.analyticsd` |
 
 只在系统代理请求 64 时使用 _securityd 规则。固件选择 mobile 时保留原规则。_trustd 282 仍禁用。
 

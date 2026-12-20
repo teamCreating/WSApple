@@ -460,7 +460,8 @@ mod tests {
         send(&mut child);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 0), (0, 501), (501, 20), (502, 501), (u32::MAX, 501),
-                           (272, 501), (501, 272), (272, 272), (33, 501), (33, 33), (266, 501), (266, 266)] {
+                           (272, 501), (501, 272), (272, 272), (33, 501), (33, 33), (266, 501), (266, 266),
+                           (276, 501), (276, 276), (263, 501), (263, 263)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
@@ -491,6 +492,16 @@ mod tests {
         check_fixed_proxy_role(64);
     }
 
+    #[test]
+    fn boot_bootstrap_proxy_iconservicesagent_preserves_audit_and_rejects_mixed_ids() {
+        check_fixed_proxy_role(276);
+    }
+
+    #[test]
+    fn boot_bootstrap_proxy_analyticsd_preserves_audit_and_rejects_mixed_ids() {
+        check_fixed_proxy_role(263);
+    }
+
     fn check_fixed_proxy_role(role: u32) {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
@@ -503,7 +514,7 @@ mod tests {
             assert_eq!(child.0.mach_msg(&mut child.1, BUF, 24, 0, 0, 0, 0x11, 0), 0);
         };
         send(&mut child);
-        for (uid, gid) in [(role, 0), (role, role), (0, 263), (0, 34), (0, 282)] {
+        for (uid, gid) in [(role, 0), (role, role), (0, 264), (0, 275), (0, 34), (0, 282)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, role), 0);
@@ -513,7 +524,7 @@ mod tests {
                            (role, 501), (role, 272), (501, 501), (272, 272), (0, 0)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
-        for other in [33, 266, 64, 282].into_iter().filter(|&id| id != role) {
+        for other in [33, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
             for (uid, gid) in [(0, other), (other, role), (role, other), (other, other)] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
             }
@@ -540,7 +551,8 @@ mod tests {
         assert_ne!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
-        for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501), (33, 272), (33, 33), (266, 272), (266, 266)] {
+        for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501), (33, 272), (33, 33), (266, 272), (266, 266),
+                           (276, 272), (276, 276), (263, 272), (263, 263)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
@@ -613,6 +625,8 @@ mod tests {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 266), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 64), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 276), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 263), 0);
             let conn = child.0.allocate(1).unwrap();
             let bound = phase3_boot_service_port_v1(&mut child, 2, conn, alias);
             assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");

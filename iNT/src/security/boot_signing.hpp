@@ -123,6 +123,10 @@ inline constexpr ProxyRole proxyRoles[] = {
     {33,  true,  "/usr/libexec/installd",  "com.apple.installd",  {299}},
     {266, true,  "/usr/libexec/timed",     "com.apple.timed",     {250, 281, 299}},
     {64,  true,  "/usr/libexec/securityd", "com.apple.securityd", {250, 299}},
+    {276, true,  "/System/Library/CoreServices/iconservicesagent",
+                 "com.apple.iconservicesagent", {299}},
+    {263, true,  "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
+                 "com.apple.analyticsd", {250, 299}},
     {282, false, "/usr/libexec/trustd",    "com.apple.trustd",    {299}},
 };
 
