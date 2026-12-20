@@ -141,3 +141,9 @@ trust_ports 三组及 Runtime 的 test_task_dyld_info、test_workqueue 通过。
 为原版容器服务实现数据卷 fchown。用卷序列号、128 位文件 ID 与创建时间定位文件，在每次启动的共享内存中存放最多 1024 项，重命名保留，重启清空。仅客体 root 可创建记录，非 root 仅能在已有属主和组权限内更新。stat、getattrlist、access 及重复 chmod 使用同一视图。未登记对象延续原有身份，宿主 ACL 和系统卷不变。
 
 test_boot_system_data、test_boot_identity、test_boot_drops_spawn_credentials、SystemBoot、Quick、Shared、固件显示三项、Cache 14 项和 Runtime 两项通过。build/phase5a-owner-161631 中 PID 14 的 16 次 fchown 成功，随后 exit(0)，按需又启动 PID 23。backboardd 仍中止，未完成主屏验收。
+
+## 2026-12-20 16:23:44 UTC+08:00 · Phase 5A iOS · IOKit 二进制匹配与通知迭代器
+
+为 io_main 增加 2881、2883、2884 的字典、引用数组和唤醒端口校验。解析小端 0xd3 嵌套属性和已完成对象的引用，限制深度和总量。仅返回注册表中能实际匹配的服务，空 HID 集合返回有效的空迭代器。注册持有 MAKE_SEND，最后一次释放或丢弃排队回复都归还引用。覆盖畸形长度、错误类型、非接收权、迭代和 no-senders。
+
+trust_ports 三组通过。build/phase5a-iter-161954 中 PID 13 的 244 与 204 字节注册均成功（3198、3354 行），未再触发 Cancel failed。后续向同进程 IOHID 服务发送 MIG 70000 的描述符被拒，主线程等待 ulock。SpringBoard 等待真实显示回复，探针预算到期，退出 125。

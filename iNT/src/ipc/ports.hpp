@@ -164,6 +164,7 @@ class Ports {
         bool signalled = false;
     };
     std::map<uint32_t, Semaphore> semaphores;
+    std::map<uint32_t, KernelMessages::IOIterator> ioIterators;
     std::deque<SemaphoreWait> semaphoreWaiters;
     uint32_t threadName = 0, restrictedName = 0;
     uint32_t next = KernelMessages::taskVoucher + 0x100;
@@ -308,14 +309,27 @@ class Ports {
         return true;
     }
 
+    void releaseIterator(uint32_t name) {
+        auto node = ioIterators.extract(name);
+        if (node.empty()) return;
+        auto wake = ports.find(node.mapped().wake);
+        if (wake != ports.end()) {
+            --wake->second.inFlight;
+            checkSenders(wake->second);
+        }
+    }
+
     void discard(const Envelope& envelope) {
         auto& bytes = envelope.bytes;
         if (envelope.memoryReply) releaseEntry(envelope.memoryReply, false);
-        // Drop a never-delivered semaphore when its reply port is destroyed.
+        // Drop a never-delivered object when its reply port is destroyed.
         if (!envelope.local && bytes.size() == 40 && (field<uint32_t>(bytes.data()) & complexMessage)
             && field<uint32_t>(bytes.data() + 36) == (moveSend << 16)) {
             auto name = field<uint32_t>(bytes.data() + 28);
-            if (!kernelSends.contains(name)) semaphores.erase(name);
+            if (!kernelSends.contains(name)) {
+                semaphores.erase(name);
+                releaseIterator(name);
+            }
         }
         queued -= bytes.size() + envelope.aux.size() + envelope.outOfLine.size();
         pendingSessionBytes -= envelope.sectionBytes;
@@ -1210,6 +1224,7 @@ class Ports {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
             if (m.id == idroid::gen::MIG_mach_ports_register ||
+                kernel.ioNotification(m) ||
                 m.id == idroid::gen::MIG_io_service_open_extended ||
                 m.id == idroid::gen::MIG_task_set_special_port_from_user ||
                 m.id == idroid::gen::MIG_host_set_special_port_from_user ||
@@ -1235,7 +1250,25 @@ class Ports {
             uint32_t memoryReply = 0;
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
-            auto bytes = (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
+            auto makeIterator = [&](KernelMessages::IOIterator it) -> std::pair<uint32_t, uint32_t> {
+                if (it.wake && !canReceive(it.wake)) return {invalidRight, 0};
+                auto name = ioIterators.size() < 1024 ? newName() : 0;
+                if (!name) return {shortage, 0};
+                if (it.wake) {
+                    auto& wake = ports.at(it.wake);
+                    ++wake.makeCount;
+                    ++wake.inFlight;
+                }
+                ioIterators.emplace(name, it);
+                if (trace) std::fprintf(stderr, " io-iterator=%x wake=%x service=%x", name, it.wake, it.service);
+                return {success, name};
+            };
+            bool matching = kernel.ioNotification(m) || (kernel.ioMain && m.remote == kernel.ioMain &&
+                (m.id == idroid::gen::MIG_io_service_get_matching_services_bin ||
+                 m.id == idroid::gen::MIG_io_service_get_matching_service_bin));
+            auto bytes = matching ? kernel.matchingReply(m, request, makeIterator) :
+                ioIterators.contains(m.remote) ? kernel.iteratorReply(m, request, ioIterators.at(m.remote)) :
+                (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
@@ -2381,6 +2414,7 @@ public:
             if (!refs) {
                 nameGone(send->first, false);
                 semaphores.erase(send->first);
+                releaseIterator(send->first);
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName) restrictedName = 0;
                 peerTaskNames.erase(send->first);

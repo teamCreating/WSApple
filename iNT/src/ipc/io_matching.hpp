@@ -1,0 +1,76 @@
+#pragma once
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace iuwp {
+// Decode one little-endian OSSerializeBinary matching dictionary. All text
+// views borrow the request. An absent top-level IOProviderClass is valid.
+inline std::optional<std::string_view> ioProviderClass(std::span<const uint8_t> data) {
+    auto word = [&] {
+        uint32_t value;
+        std::memcpy(&value, data.data(), sizeof value);
+        data = data.subspan(4);
+        return value;
+    };
+    if (data.size() < 8 || data.size() % 4 || word() != 0xd3) return std::nullopt;
+    struct Value {
+        uint32_t kind = 0;
+        std::string_view text{};
+        bool string() const { return kind == 8 || kind == 9; }
+    };
+    std::vector<Value> objects;
+    std::optional<std::string_view> provider;
+    unsigned count = 0;
+    auto parse = [&](auto& self, unsigned depth, bool last, Value& out) -> bool {
+        if (depth > 16 || ++count > 2048 || data.size() < 4) return false;
+        auto tag = word(), kind = (tag >> 24) & 127, n = tag & 0xffffff;
+        if (bool(tag >> 31) != last || (!depth && kind != 1)) return false;
+        if (kind == 12) {
+            if (n >= objects.size() || !objects[n].kind) return false;
+            out = objects[n];
+            return true;
+        }
+        // Number objects in preorder. Publish only completed objects, so a
+        // reference cannot point into its own ancestor or trigger expansion.
+        auto index = objects.size();
+        objects.emplace_back();
+        out = {kind, {}};
+        if (kind >= 1 && kind <= 3) {
+            // The end bit belongs to the last child in its parent, including
+            // when that child is itself an empty dictionary, array or set.
+            for (uint32_t i = 0; i < n; ++i) {
+                Value key, value;
+                if (kind == 1 && (!self(self, depth + 1, false, key) || !key.string())) return false;
+                if (!self(self, depth + 1, i + 1 == n, value)) return false;
+                if (!depth && key.text == "IOProviderClass") {
+                    if (provider || !value.string()) return false;
+                    provider = value.text;
+                }
+            }
+        } else if (kind == 4) {
+            if (!n || n > 64 || data.size() < 8) return false;
+            data = data.subspan(8);
+        } else if (kind >= 8 && kind <= 10) {
+            auto padded = (n + 3) & ~3u;
+            if (data.size() < padded) return false;
+            if (kind != 10) {
+                auto s = std::string_view(reinterpret_cast<const char*>(data.data()), n);
+                if (kind == 8 && !s.ends_with('\0')) return false;
+                if (s.ends_with('\0')) s.remove_suffix(1);
+                if (s.find('\0') != s.npos) return false;
+                out.text = s;
+            }
+            data = data.subspan(padded);
+        } else if (kind != 11 || n > 1) return false;
+        objects[index] = out;
+        return true;
+    };
+    Value root;
+    if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
+    return provider.value_or(std::string_view{});
+}
+} // namespace iuwp

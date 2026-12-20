@@ -2,6 +2,7 @@
 // Simple inline MIG replies adapted from iDroid kernel/mig.cpp, 2026-12-16.
 #pragma once
 #include "session_ipc.hpp"
+#include "io_matching.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
 #include "../guest/present.h"
@@ -152,6 +153,69 @@ public:
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0;
+    // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
+    static constexpr uint32_t ioNotify64 = 2884;
+    bool ioNotification(const idroid::ipc::MsgArgs& m) const {
+        return ioMain && m.remote == ioMain &&
+               (m.id == ioNotify64 || m.id == idroid::gen::MIG_io_service_add_notification_bin);
+    }
+    struct IOIterator {
+        uint32_t wake, service;
+        bool consumed = false;
+    };
+    static std::vector<uint8_t> iteratorReply(const idroid::ipc::MsgArgs& m, Bytes request, IOIterator& it) {
+        using namespace idroid::gen;
+        if (request.size() != 24) return response(m, badArguments);
+        switch (m.id) {
+        case MIG_io_iterator_next: return portReply(m, std::exchange(it.consumed, true) ? 0 : it.service);
+        case MIG_io_iterator_reset: it.consumed = false; return response(m, 0);
+        case MIG_io_iterator_is_valid: {
+            uint32_t valid[] = {1};
+            return response(m, 0, valid);
+        }
+        default: return response(m, badId);
+        }
+    }
+    template<class Create>
+    std::vector<uint8_t> matchingReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
+        auto word = [&](size_t pos) { return field<uint32_t>(request.data() + pos); };
+        uint32_t wake = 0;
+        std::string_view event;
+        size_t pos = 32;
+        if (ioNotification(m)) {
+            // One MAKE_SEND wake descriptor, NDR, then a variable MIG string.
+            if (request.size() < 64 || word(24) != 1 || !word(28) || word(36) != (20u << 16) ||
+                request[44] != 1 || word(48)) return response(m, badArguments);
+            wake = word(28);
+            auto n = word(52);
+            if (!n || n > 128 || 64 + ((n + 3) & ~3u) > request.size() || request[55 + n])
+                return response(m, badArguments);
+            event = {reinterpret_cast<const char*>(request.data() + 56), n - 1};
+            if (event != "IOServiceFirstPublish" && event != "IOServicePublish" &&
+                event != "IOServiceFirstMatch" && event != "IOServiceMatched" &&
+                event != "IOServiceTerminate") return response(m, badArguments);
+            pos = 56 + ((n + 3) & ~3u);
+        } else if (request.size() < 36 || request[28] != 1) return response(m, badArguments);
+        auto length = word(pos);
+        pos += 4;
+        if (length > 4096 || length % 4 || length > request.size() - pos) return response(m, badArguments);
+        auto query = request.subspan(pos, length);
+        pos += length;
+        if (wake) {
+            if (request.size() - pos < 4 || word(pos) > 8) return response(m, badArguments);
+            pos += 4 + word(pos) * (m.id == ioNotify64 ? 8 : 4);
+        }
+        if (pos != request.size()) return response(m, badArguments);
+        auto provider = ioProviderClass(query);
+        if (!provider) return response(m, badArguments);
+        // The static registry has one class-only match. Never infer a HID
+        // device or a display from a property constraint we cannot satisfy.
+        auto service = *provider == "AppleMobileFileIntegrity" && field<uint32_t>(query.data() + 4) == 0x81000001 &&
+                       event != "IOServiceTerminate" ? amfiService : 0;
+        if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
+        auto [kr, name] = create(IOIterator{wake, service});
+        return kr ? response(m, kr) : portReply(m, name);
+    }
     std::function<bool(Bytes)> trustedCodeHash;
     uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
@@ -418,22 +482,6 @@ public:
             // IOKit compatibility version from iDroid kernel/iokit.cpp.
             uint32_t version[] = {0x13480000, 0};
             return response(m, 0, version);
-        }
-        if (ioMain && m.remote == ioMain && m.id == MIG_io_service_get_matching_service_bin) {
-            // OSSerializeBinary dictionary with one symbol key and a string value.
-            if (request.size() < 68 || request[28] != 1 ||
-                field<uint32_t>(request.data() + 32) != request.size() - 36 ||
-                field<uint32_t>(request.data() + 36) != 0xd3 ||
-                field<uint32_t>(request.data() + 40) != 0x81000001 ||
-                field<uint32_t>(request.data() + 44) != 0x08000010 ||
-                std::memcmp(request.data() + 48, "IOProviderClass", 16))
-                return response(m, badArguments);
-            auto value = field<uint32_t>(request.data() + 64);
-            size_t count = value & 0xffffff;
-            if ((value >> 24) != 0x89 || ((count + 3) & ~size_t(3)) != request.size() - 68)
-                return response(m, badArguments);
-            auto type = std::string_view(reinterpret_cast<const char*>(request.data() + 68), count);
-            return portReply(m, type == "AppleMobileFileIntegrity" ? amfiService : 0);
         }
         if (amfiClient && m.remote == amfiClient && m.id == MIG_io_connect_method) {
             // AMFI selector 6, static trust lookup. One scalar, one SHA-256

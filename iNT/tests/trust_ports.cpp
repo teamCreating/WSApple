@@ -41,6 +41,63 @@ struct Guest {
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
 
+static int ioNotifications() {
+    Guest guest;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
+    auto reply = trap(M_mach_reply_port), wake = trap(M_mach_reply_port), notify = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, uint32_t size = 24, bool wait = true) {
+        uint32_t head[]{size == 204 ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        return trap(M_mach_msg_trap, {0, wait ? 3u : 1u, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    auto build = [&] {
+        // IOServiceFirstMatch for IOService with IOPropertyMatch.HIDServiceSupport.
+        uint32_t data[45]{1, wake, 0, 20 << 16, 0, 1, 0, 20};
+        std::memcpy(data + 8, "IOServiceFirstMatch", 20);
+        data[13] = 96;
+        auto q = data + 14;
+        q[0] = 0xd3; q[1] = 0x81000002;
+        q[2] = 0x08000010; std::memcpy(q + 3, "IOProviderClass", 16);
+        q[7] = 0x09000009; std::memcpy(q + 8, "IOService", 9);
+        q[11] = 0x08000010; std::memcpy(q + 12, "IOPropertyMatch", 16);
+        q[16] = 0x81000001;
+        q[17] = 0x08000012; std::memcpy(q + 18, "HIDServiceSupport", 18);
+        q[23] = 0x8b000001;
+        data[38] = 3;
+        std::memcpy(msg + 6, data, sizeof data);
+    };
+    for (auto index : {6, 9, 13, 19, 20, 36, 43, 44}) {
+        build();
+        msg[index] = UINT32_MAX;
+        CHECK(!rpc(main, 2884, 204) && msg[1] == 36 && int32_t(msg[8]) == -304);
+    }
+    build();
+    msg[7] = task;
+    CHECK(!rpc(main, 2884, 204) && msg[1] == 36 && msg[8] == 17);
+    build();
+    CHECK(rpc(task, 2884, 204) == idroid::ipc::MACH_SEND_INVALID_HEADER);
+    CHECK(!rpc(main, 2884, 204) && msg[1] == 40 && msg[5] == 2984 && msg[7]);
+    auto it = msg[7];
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    CHECK(!rpc(it, MIG_io_iterator_reset) && msg[1] == 36 && !msg[8]);
+    CHECK(!rpc(it, MIG_io_iterator_is_valid) && !msg[8] && msg[9] == 1);
+    // A queued reply also holds a wake right. Abandoning it and dropping
+    // the visible iterator must release exactly two MAKE_SEND references.
+    build();
+    CHECK(!rpc(main, 2884, 204, false));
+    CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap, {task, wake, 70, 0, notify, 21, 0}));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, it}) && !app.messageSize(notify));
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, reply, 1, UINT32_MAX}));
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, notify}) && msg[5] == 70 && msg[8] == 2);
+    return 0;
+}
+
 static int sameNameCopySend() {
     using namespace idroid::ipc;
     Guest guest;
@@ -695,6 +752,7 @@ int main(int argc, char **argv) {
         return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
+    CHECK(!ioNotifications());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());
     iuwp::trust::Channel channel;
