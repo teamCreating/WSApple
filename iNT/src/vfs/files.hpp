@@ -70,6 +70,7 @@ class Files {
         {2, {nullptr, false, true, false, 2, "/dev/console", idroid::darwin::O_WRONLY_}}
     };
     Mounts mounts;
+    std::shared_ptr<BootMemory> bootData;
     // A boot can place both guest volumes on the same Windows drive.
     // Use the mount order for st_dev and fsid, reserving zero for devices.
     uint32_t guestDevice(uint32_t serial, std::string_view path) const {
@@ -385,16 +386,21 @@ public:
     bool sharedObject(uint64_t fd) const {
         return files.contains(fd) && files.at(fd).description->object;
     }
-    Result createClassD(std::string_view path, uint32_t flags) {
+    void setDataIdentity(std::shared_ptr<BootMemory> pool, const Mounts::Credentials& credentials) {
+        bootData = std::move(pool);
+        mounts.credentials = credentials;
+    }
+    Result createClassD(std::string_view path, uint32_t flags, bool ownerOnly) {
         using namespace idroid::darwin;
         if (!hasSystemData()) return {ENOTSUP_, true};
         std::string name;
         auto result = dataPath(path, AT_FDCWD_, name, false);
         if (result.error) return result;
-        return open(name, flags);
+        if (ownerOnly && !bootData) return {ENOTSUP_, true};
+        return open(name, flags, false, AT_FDCWD_, ownerOnly);
     }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
-                int32_t dir = idroid::darwin::AT_FDCWD_) {
+                int32_t dir = idroid::darwin::AT_FDCWD_, bool ownerOnly = false) {
         using namespace idroid::darwin;
         std::string name;
         auto result = normalize(path, dir, name);
@@ -541,9 +547,39 @@ public:
                 (writable || (flags & O_CREAT_)) ? FILE_NON_DIRECTORY_FILE : 0;
             HANDLE h = nullptr;
             BY_HANDLE_FILE_INFORMATION info{};
+            // Serialize guest data opens with permission publication. Keep the
+            // actual NT create result: O_CREAT on an existing file retains its mode.
+            std::optional<BootMemory::Lock> lock;
+            if (bootData && !readOnlyMount && !metadata && hasSystemData()) {
+                lock.emplace(*bootData);
+                if (!lock->owner) return {EAGAIN_, true};
+                if (ownerOnly && bootData->ownerCount >= std::size(bootData->owners)) return {ENOSPC_, true};
+            }
+            bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
-                                       sharing, h, info))
+                                       sharing, h, info, &created))
                 return {uint32_t(e), true};
+            if (lock && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                BootMemory::FileOwner key{};
+                if (!GetFileInformationByHandleEx(h, FileIdInfo, &key.id, sizeof key.id)) {
+                    auto failed = failure();
+                    CloseHandle(h);
+                    return failed;
+                }
+                std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
+                auto existing = bootData->findOwner(key);
+                auto uid = mounts.credentials.uid;
+                if (existing && existing->ownerOnly && uid && uid != existing->uid) {
+                    CloseHandle(h);
+                    return {EACCES_, true};
+                }
+                if (created && ownerOnly) {
+                    key.uid = uid;
+                    key.gid = mounts.credentials.gid;
+                    key.ownerOnly = true;
+                    bootData->owners[bootData->ownerCount++] = key;
+                }
+            }
             if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) flags |= O_DIRECTORY_;
             // Defer destructive operations until the final handle has been
             // checked for links, including a hard link to a file outside home.

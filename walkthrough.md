@@ -173,3 +173,9 @@ trust_ports 三组通过。build/phase5a-hidopen-162542 的 PID 13 在第 3601 �
 build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100、200，launchd 选中 200。首次因 SpringBoard 同传两个扩展被拒，调整后 build/phase5a-dual-163826 的 PID 15 与 13 均成功进入目标。系统容器服务 PID 28 通过 persona 与签名查询后已创建 Staging 目录，写入 0600 默认类别文件仍返回 ENOTSUP，backboardd 的 BaseBoard 路径查询随后失败。未进入主屏。
 
 新增合成父子进程覆盖权限、重复注册、凭据冲突、受信映像、错误版本和摘要长度及内容。原生 codesign、5 项定向 SystemRoot、SystemBoot、Quick、Shared、3 项固件显示、Cache 14 项和 Runtime 两项均通过。
+
+## 2026-12-20 16:45:50 UTC+08:00 · Phase 5A iOS · 为系统容器元数据保留客体私有读写权限
+
+原版系统容器服务以 open_dprotected_np(0x701, 默认类别, 0, 0600) 写 Staging 下的元数据。仅在已有隔离数据卷上将默认类别解析为合成 Class D。通过 NtCreateFile 返回状态区分实际创建和重开，以文件 ID 记录 0600 和属主，在截断旧文件前检查访问资格。身份随代理降权更新，目录重命名不改变文件归属。这些元数据只在本次启动共享，不提供宿主 ACL 或持久加密。
+
+测试包含跨进程拒绝读取、打开截断和重新创建，验证原内容保留，父进程重开不重置权限。文件变更测试、5 项启动凭据测试、SystemBoot、Quick、Shared、固件显示三项、Cache 14 项、Runtime 两项均通过。build/phase5a-private-164311 中 PID 29 首次创建系统容器，PID 13 通过 BaseBoard 缓存路径查询后访问设备树并查找 CARenderServer，随后在 SystemWake+0x77ac 因未建立系统电源连接中止。lsd 用户容器尚未可用。

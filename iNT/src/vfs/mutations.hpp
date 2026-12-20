@@ -57,7 +57,8 @@ inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info) {
 // Only non-destructive opens are allowed before inspecting the chosen
 // object. Callers can truncate or rename the validated handle afterwards.
 inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG disposition,
-                ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info) {
+                ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info,
+                bool* created = nullptr) {
     if (!parent || !inbox::component(name) || device(name)) return EACCES_;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE) return EINVAL_;
     if (options && options != FILE_DIRECTORY_FILE && options != FILE_NON_DIRECTORY_FILE) return EINVAL_;
@@ -78,6 +79,7 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
         CloseHandle(handle);
         return e;
     }
+    if (created) *created = status.Information == FILE_CREATED;
     result = handle;
     return 0;
 }

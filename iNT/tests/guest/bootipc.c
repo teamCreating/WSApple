@@ -415,6 +415,13 @@ int main(int argc, char **args, char **env) {
             if (!check_dirty_lifecycle(pid, after_exec)) return 77;
             long dir = call(5, (word)"/private/var/owner", 0, 0, 0, 0, 0);
             unsigned info[36];
+            word restricted = (word)"/private/var/restricted";
+            if (call(5, restricted, 0, 0, 0, 0, 0) != -13 ||
+                call(5, restricted, 0x401, 0, 0, 0, 0) != -13 ||
+                call(216, restricted, 0x701, -1, 0, 0600, 0) != -13 ||
+                call(33, restricted, 4, 0, 0, 0, 0) != -13 ||
+                call(338, restricted, (word)info, 0, 0, 0, 0) ||
+                (info[1] & 0777) != 0600 || info[4]) return 122;
             if (dir < 0 || call(123, dir, 0, -1, 0, 0, 0) != -1 ||
                 call(123, dir, -1, 0, 0, 0, 0) != -1 || call(339, dir, (word)info, 0, 0, 0, 0) ||
                 info[4] != child_uid || info[5] != (after_exec ? advisory_group : 501) ||
@@ -579,6 +586,19 @@ int main(int argc, char **args, char **env) {
         }
         if (use_credentials) {
             if (expected == 2 && call(136, (word)"/var/owner", 0755, 0, 0, 0, 0)) return 98;
+            word restricted = (word)"/var/restricted";
+            if (expected == 2) {
+                long file = call(216, (word)"/var/staging", 0x701, 0xffffffffu, 0, 0600, 0);
+                if (file < 0 || output(file, "ok", 2) != 2 || call(6, file, 0, 0, 0, 0, 0) ||
+                    call(128, (word)"/var/staging", restricted, 0, 0, 0, 0)) return 123;
+            } else {
+                char buf[2];
+                long file = call(5, restricted, 0x201, 0644, 0, 0, 0);
+                if (file < 0 || call(6, file, 0, 0, 0, 0, 0)) return 124;
+                file = call(5, restricted, 0, 0, 0, 0, 0);
+                if (file < 0 || call(3, file, (word)buf, 2, 0, 0, 0) != 2 || buf[0] != 'o' ||
+                    buf[1] != 'k' || call(6, file, 0, 0, 0, 0, 0)) return 125;
+            }
             long dir = call(5, (word)"/var/owner", 0, 0, 0, 0, 0);
             if (dir < 0 || call(123, dir, child_uid, 501, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 99;
         }

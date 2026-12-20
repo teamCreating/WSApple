@@ -20,6 +20,7 @@ struct BootMemory {
         FILE_ID_INFO id;
         int64_t created;
         uint32_t uid, gid;
+        bool ownerOnly = false;
     };
     uint32_t ownerCount;
     FileOwner owners[1024];

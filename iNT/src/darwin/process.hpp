@@ -646,6 +646,7 @@ class Process {
         }
         if (!ports.dropProxyIds(next.uid, next.gid)) return {ENOTSUP_, true};
         *credentials = next;
+        if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), next);
         auto& kernel = ports.kernel;
         kernel.uid = next.uid;
         kernel.gid = next.gid;
@@ -1478,6 +1479,7 @@ class Process {
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
+                if (owner->ownerOnly) data.mode &= ~0077;
             }
         }
         return result;
@@ -2645,6 +2647,7 @@ public:
                 ports.enableServiceLauncher();
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
+                if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials);
                 launchPersona = paths.launchPersona;
                 foregroundApplication = paths.foregroundApplication;
                 ports.kernel.uid = credentials->uid;
@@ -3020,12 +3023,15 @@ public:
             // has no device encryption, raw access or authentication API.
             constexpr uint32_t classD = 4;
             auto flags = uint32_t(a[1]);
-            if (a[2] != classD || a[3] || !(flags & O_CREAT_) || (flags & O_ACCMODE_) != O_WRONLY_ ||
-                a[4] != 0644) return {ENOTSUP_, true};
+            // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
+            // only class. Reject explicit requests for unavailable classes.
+            bool useDefault = a[2] == UINT32_MAX || a[2] == UINT64_MAX;
+            if ((!useDefault && a[2] != classD) || a[3] || !(flags & O_CREAT_) ||
+                (flags & O_ACCMODE_) != O_WRONLY_ || (a[4] != 0644 && a[4] != 0600)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[0], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags);
+            auto fd = files.createClassD(path, flags, a[4] == 0600);
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }
