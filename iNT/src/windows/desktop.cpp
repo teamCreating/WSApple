@@ -83,6 +83,7 @@ struct Desktop {
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
+    bool reportedBootPaint = false;
     uint32_t paintedVersion = 0;
     uint64_t paintedAt = 0;
     std::atomic<uint64_t> focusSession{0};
@@ -493,10 +494,20 @@ struct Desktop {
         bool drawn = composed || hardware;
         if (composed) FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         else if (dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
-        if (EndPaint(window, &ps) && boot && drawn && !IsRectEmpty(&bounds) &&
-            !IsRectEmpty(&ps.rcPaint) && !IsIconic(window) && paintedVersion != image.bootVersion) {
-            paintedVersion = image.bootVersion;
-            paintedAt = GetTickCount64();
+        RECT painted{};
+        if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
+            !IsIconic(window) && IsWindowVisible(window)) {
+            const auto& stamp = image.boot;
+            if (paintedVersion != stamp.version) {
+                paintedVersion = stamp.version;
+                paintedAt = GetTickCount64();
+            }
+            if (trace && !reportedBootPaint && image.variedBootRGB()) {
+                std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
+                             "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
+                             image.width, image.height, stamp.sequence);
+                reportedBootPaint = true;
+            }
         }
         if (frameTiming && wheelMotion) {
             auto elapsed = std::chrono::steady_clock::now() - wheelMotion->start;
@@ -1007,7 +1018,7 @@ struct Desktop {
                     // UIKit can send smaller animation frames. Pointer positions
                     // are normalized to the viewport, which only changes shape
                     // when the aspect ratio changes.
-                    if (boot && image.bootVersion != next.bootVersion) {
+                    if (boot && image.boot.version != next.boot.version) {
                         paintedVersion = 0;
                         cancelContact();
                     } else if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)

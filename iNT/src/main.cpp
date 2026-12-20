@@ -471,7 +471,6 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             captured = true;
                             return;
                         }
-                        frame.bootVersion = stamp.version;
                         desktop.present(std::move(frame));
                     }
                     if (last || (window && desktop.cancelled())) break;

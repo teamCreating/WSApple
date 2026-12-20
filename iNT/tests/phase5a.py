@@ -155,14 +155,17 @@ def panel_bitmap(path, width, height):
     return digest.hexdigest(), varied
 
 
-def inspect_panel(folder, display, panels, attempts):
-    """A correlated scanout can establish panel output only."""
-    result = {"path": "panel.bmp", "verified": False}
+def inspect_panel(folder, display, panels, attempts, *, window=False):
+    """Correlate a single capture or the first nonuniform desktop paint."""
+    result = {"verified": False}
+    if not window:
+        result["path"] = "panel.bmp"
+    event = "system-paint" if window else "system-panel"
     try:
         if not panels:
-            raise ValueError("No system-panel record")
+            raise ValueError(f"No {event} record")
         if len(panels) != 1 or not panels[0][1]:
-            raise ValueError("Ambiguous or malformed system-panel record")
+            raise ValueError(f"Ambiguous or malformed {event} record")
         number, match = panels[0]
         pid, version, token, surface, w, h, sequence = map(int, match.groups())
         if (pid <= 1 or version <= 1 or max(pid, version, token, surface, sequence) > 0xffffffff or
@@ -174,10 +177,15 @@ def inspect_panel(folder, display, panels, attempts):
         attempt = candidates[0]
         image = attempt["images"][int(attempt["viaProxy"])]
         if (image["version"] != version or number <= max(attempt["spawnLine"], attempt["launchdLine"]) or
-                not attempt.get("scanoutLine")):
+                not attempt.get("scanoutLine") or (window and (image["uid"], image["gid"]) != (501, 501))):
             raise ValueError("Missing unique scanout for this backboardd image")
         result.update(pid=pid, version=version, token=token, surface=surface, width=w, height=h,
                       sequence=sequence, startupLine=number, worker=attempt["worker"], workerLine=attempt["scanoutLine"])
+        if window:
+            # The desktop logs only its first completed paint with varied RGB.
+            # No screenshot or interaction is implied by this observation.
+            result["verified"] = True
+            return result
         digest, varied = panel_bitmap(folder / "panel.bmp", w, h)
         result.update(sha256=digest, nonUniformRGB=varied, verified=varied)
         if not varied:
@@ -623,9 +631,10 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
     diagnostics = []
     spawns = {}
     panels = []
+    panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
-        if display and not window and line.startswith("system-panel ") and len(panels) < 2:
-            panels.append((number, PANEL.fullmatch(line)))
+        if display and line.startswith(panel_prefix) and len(panels) < 2:
+            panels.append((number, PANEL.fullmatch("system-panel " + line[len(panel_prefix):])))
         if "child-table-full=" in line or "unsupported-spawn-" in line:
             diagnostics.append(line)
         if line.endswith(" getpid[20] -> 1") and line.startswith("pc="):
@@ -672,8 +681,9 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
     correlate_contexts(contexts)
     correlate_queues(queues)
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
-    if display and not window:
-        result["panelOutput"] = inspect_panel(folder, display, panels, backboard["attempts"])
+    if display:
+        result["windowPaint" if window else "panelOutput"] = inspect_panel(
+            folder, display, panels, backboard["attempts"], window=window)
     return result
 
 

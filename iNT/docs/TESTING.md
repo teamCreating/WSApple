@@ -98,6 +98,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 | `map2863Line` | 映射同一连接的队列 |
 | `queueRegistered2867Line` | 以非空端口注册通知 |
 
+窗口模式用 `windowPaint` 单独记录第一次含不同 RGB 像素的绘制。Win32 窗口须处于可见、非最小化状态，绘制区域与显示区域相交并成功完成绘制。父进程的 `system-paint` 和已核验 backboardd 的 `system-scanout` 需要具有相同的 PID、版本、交换令牌、表面、尺寸和帧序号。报告仅保存这些字段和行号。即使匹配成功，仍须观察画面是否为主屏并核对应用切换。
+
 设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
 
 在 SpringBoard 的 `milestones.ioHidQueue` 下可以核对 24C69 的进程间事件队列。请求 `0x1117f`、backboardd 创建 32 KiB 共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。

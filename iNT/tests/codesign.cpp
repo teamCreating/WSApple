@@ -71,11 +71,14 @@ static bool checkBootPanel() {
     source.bgra[0] = 0x42;
     if (!supervisor.take(copy, received) || copy.width != 4 || copy.height != 2 || copy.bgra.size() != 32 ||
         copy.bgra.front() != 0x23 || copy.bgra.back() != 0xff || received.pid != 13 || received.version != 23 ||
-        received.token != 1 || received.surface != 42 || received.sequence != 1 || supervisor.take(copy, received))
+        received.token != 1 || received.surface != 42 || received.sequence != 1 || supervisor.take(copy, received) ||
+        copy.boot.version != 23 || copy.boot.sequence != 1 || copy.variedBootRGB() || source.variedBootRGB())
         return false;
     ++stamp.token;
     return worker.publish(source, stamp) && supervisor.take(copy, received) &&
-           copy.bgra == source.bgra && received.sequence == 2 && received.token == 2;
+           copy.bgra == source.bgra && received.sequence == 2 && received.token == 2 &&
+           copy.boot.pid == 13 && copy.boot.token == 2 && copy.boot.surface == 42 &&
+           copy.boot.sequence == 2 && copy.variedBootRGB();
 }
 
 static bool checkPanelPointers() {

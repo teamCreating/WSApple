@@ -8,9 +8,7 @@
 namespace iuwp::system_process {
 class BootPanel {
 public:
-    struct Stamp {
-        uint32_t pid, version, token, surface, sequence;
-    };
+    using Stamp = BootFrameStamp;
 
 private:
     static constexpr uint32_t capacity = 64;
@@ -202,6 +200,7 @@ public:
         frame.bgra.resize(bytes);
         std::memcpy(frame.bgra.data(), shared + 1, bytes);
         stamp = shared->stamp;
+        frame.boot = stamp;
         consumed = stamp;
         return true;
     }

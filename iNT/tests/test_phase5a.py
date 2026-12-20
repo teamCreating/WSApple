@@ -422,6 +422,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(report["window"])
         self.assertNotIn("panelOutput", report)
+        self.assertFalse(report["windowPaint"]["verified"])
         self.assertFalse((self.evidence / "panel.bmp").exists())
         attempt = report["services"]["com.apple.backboardd"]["attempts"][0]
         self.assertEqual(attempt["milestones"], {"windowHidQueueWake": [{"line": 6}]})
@@ -433,6 +434,31 @@ class BootEvidence(unittest.TestCase):
         (self.evidence / "panel.bmp").write_bytes(BITMAP)
         (self.evidence / "startup.stderr.log").write_text(STARTUP + PANEL, encoding="utf-8")
         self.assertNotIn("panelOutput", phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True))
+
+    def test_window_paint_needs_a_matching_compositor_submission(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + SCANOUT, encoding="utf-8")
+        paint = PANEL.replace("system-panel", "system-paint")
+        recorded = PROXY_IMAGE + BACK_IMAGE + SCANOUT
+
+        def inspect(marker=paint, worker=recorded, display="2x2"):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + marker, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], display, window=True)
+            self.assertNotIn("panelOutput", report)
+            return report["windowPaint"]
+
+        self.assertEqual(inspect(), {"verified": True, "pid": 45, "version": 57, "token": 1, "surface": 42,
+                                     "width": 2, "height": 2, "sequence": 1, "startupLine": len(STARTUP.splitlines()) + 1,
+                                     "worker": "workers/45.stderr.log", "workerLine": 5})
+        for bad in (paint + paint, PANEL, paint.replace("surface=42", "surface=7"),
+                    paint.replace("sequence=1", "sequence=2"), paint.replace("pid=45", "pid=15")):
+            self.assertFalse(inspect(bad)["verified"])
+        for bad in (recorded + SCANOUT, recorded.replace("uid=501", "uid=0"), PROXY_IMAGE + BACK_IMAGE,
+                    PROXY_IMAGE + BACK_IMAGE + STOP + SCANOUT):
+            self.assertFalse(inspect(worker=bad)["verified"])
+        self.assertFalse(inspect(display="3x3")["verified"])
 
     def test_window_wake_requires_the_verified_backboard_image(self):
         def wakes(trace, *, proxy=True, expected=BACK, window=True):
