@@ -503,18 +503,32 @@ int main(int argc, char **args, char **env) {
         if (!use_credentials) {
             word base = 0;
             if (call(-10, task, (word)&base, reader_bytes, 3, 0, 0)) return 21;
+            long data = call(197, 0, 3 * 16384, 3, 0x41002, -1, 0);
+            if (data <= 0) return 127;
+            // Unaligned data addresses and short plain shares stay invalid.
+            for (unsigned i = 0; i < 2; ++i) {
+                word start = data + i;
+                unsigned bad[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                    7,0,(unsigned)start,(unsigned)(start >> 32),i ? 0x500001 : 0x400001};
+                if (call(-31, (word)bad, 3, 68, sizeof bad, reply, 0) || bad[1] != 36 || bad[8] != 4)
+                    return 128;
+            }
             // Drop the first entry right before registering the same pages again.
             // With both slots populated, both entries use the bootstrap port.
-            for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned pass = 0; pass < 4; ++pass) {
+                word start = pass < 2 ? base : (word)data;
                 unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                                     reader_bytes,0,(unsigned)base,(unsigned)(base >> 32),0x400001};
-                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56) return 22;
+                                     pass < 2 ? reader_bytes : 7,0,(unsigned)start,(unsigned)(start >> 32),
+                                     pass < 2 ? 0x400001 : 0x500001};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 ||
+                    make[12] != (pass < 2 ? reader_bytes : 16384) || make[13]) return 22;
                 unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,784,1,make[7],0,19u<<16};
                 if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 783 ||
                     call(-18, task, make[7], 0, 0, 0, 0)) return 23;
                 // Both mappings must observe writes after the second acknowledgement.
-                ((volatile unsigned*)base)[0] = pid + pass;
-                ((volatile unsigned*)base)[last_word] = ~(pid + pass);
+                ((volatile unsigned*)start)[0] = pid + pass;
+                if (pass < 2) ((volatile unsigned*)base)[last_word] = ~(pid + pass);
+                else ((volatile unsigned char*)data)[6] = pid + pass;
             }
             // Neither half may borrow the transport address of the full region.
             for (unsigned half = 0; half < 2; ++half) {
@@ -676,21 +690,31 @@ int main(int argc, char **args, char **env) {
             response[2] = request[2];
             if (call(-31, (word)response, 1, 28, 0, 0, 0)) return 64;
         }
-        const volatile unsigned *alias[2] = {0};
+        const volatile unsigned *alias[4] = {0};
         if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
-            for (unsigned pass = 0; pass < 2; ++pass) {
+            for (unsigned pass = 0; pass < 4; ++pass) {
                 if (call(-31, (word)request, audit_trailer | 0x102, 0, sizeof request, target, 3000) ||
                     request[3] != target || request[5] != 784 || request[1] != 40 ||
                     request[20] != child || request[22] != old_version) return 24;
                 unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
                                     0,0,reader_bytes,0,0,0,1,0,0,0,1,1,1};
+                if (pass >= 2) {
+                    map[14] = 7;
+                    map[18] = 0x33100001;
+                    map[24] = 2;
+                    unsigned denied[32];
+                    for (unsigned i = 0; i < 25; ++i) denied[i] = map[i];
+                    denied[23] = 3;
+                    if (call(-31, (word)denied, 3, 100, sizeof denied, reply, 0) ||
+                        denied[1] != 36 || denied[8] != 17) return 129;
+                }
                 if (call(-31, (word)map, 3, 100, sizeof map, reply, 0) || map[1] != 44 || map[8] ||
                     call(-18, task, request[7], 0, 0, 0, 0)) return 25;
                 alias[pass] = (const volatile unsigned*)(map[9] | ((word)map[10] << 32));
                 unsigned ready[] = {18,24,request[2],0,0,783};
-                if (!alias[pass] || alias[pass][0] != (pass ? child : 0) ||
-                    alias[pass][last_word] != (pass ? ~child : 0) ||
+                if (!alias[pass] || alias[pass][0] != (pass & 1 ? child + pass - 1 : 0) ||
+                    (pass < 2 && alias[pass][last_word] != (pass ? ~child : 0)) ||
                     call(-31, (word)ready, 1, 24, 0, 0, 0)) return 26;
             }
         }
@@ -698,6 +722,9 @@ int main(int argc, char **args, char **env) {
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
         for (unsigned i = 0; i < 2; ++i)
             if (alias[i] && (alias[i][0] != child + 1 || alias[i][last_word] != ~(child + 1))) return 27;
+        for (unsigned i = 2; i < 4; ++i)
+            if (alias[i] && (alias[i][0] != child + 3 || ((const volatile unsigned char*)alias[i])[6] != child + 3))
+                return 130;
         if (secondary && (!set_bootstrap(task, reply, 0) || bootstrap(task, reply))) return 92;
         unsigned info[36];
         if (use_credentials && (call(338, (word)"/var/owner", (word)info, 0, 0, 0, 0) ||

@@ -276,11 +276,14 @@ class Ports {
     uint32_t makeEntry(Guest& guest, uint64_t& length, uint64_t source, uint32_t permission, uint32_t& name) {
         if (trace) std::fprintf(stderr, " memory-entry=%llx+%llx permission=%x",
                                 (unsigned long long)source, (unsigned long long)length, permission);
-        // ioswine vm.c: snapshot the bytes before the sender can unmap the
-        // source. Never disclose unrelated data at the end of the last page.
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
+        constexpr uint32_t useDataAddress = 0x100000;
         constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
-        auto mode = permission & ~(isMask | 3u);
+        // CADisplayStateControl publishes a small, read-only structure at
+        // the start of a page. A live share grants the containing pages,
+        // unlike a VM_COPY snapshot whose unused tail stays zero.
+        const bool dataReader = permission == (vmShare | useDataAddress | 1u);
+        auto mode = dataReader ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
         if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
@@ -290,9 +293,11 @@ class Ports {
             if (!guest.memory.supportsSharedFiles()) return unsupported;
             if (auto error = makeNamed(entry, uint32_t(round_up(length)))) return error;
         } else if (mode == vmShare) {
-            if (source % kPage || length % kPage) return invalidArgument;
+            if (source % kPage || (!dataReader && length % kPage)) return invalidArgument;
+            length = round_up(length);
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
-                                                &entry.section, systemTransport() ? &entry.sessionAddress : nullptr))
+                                                &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
+                                                dataReader))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));
@@ -314,6 +319,10 @@ class Ports {
         auto it = memoryEntries.find(object);
         if (it == memoryEntries.end() || !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
+        // All supported entries start on page boundaries, so returning
+        // the data address of a live alias requires no displacement.
+        constexpr uint32_t returnDataAddress = 0x100000;
+        if (!copy && !entry.shared.empty()) flags &= ~returnDataAddress;
         if (copy > 1 || (!copy && entry.shared.empty()) || (flags & ~0xff004001u)) return unsupported;
         if (inherit > 2 || !length || offset % kPage || offset > entry.size() ||
             length > entry.size() - offset) return invalidArgument;

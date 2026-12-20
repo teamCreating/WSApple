@@ -373,3 +373,9 @@ build/phase5a-jetui-185548 首轮窗口实测的 backboardd 收到 HIDServiceSup
 将本机已从同版 24C69 提取并实跑过的 analyticsd、systemstatusd 两项路径加入 phase5a.paths，为这两项服务及 iconservicesagent 记录各自 launchd、代理和受信镜像证据。辅助进程不能替代两个主目标的镜像验证。build/phase5a-jetui-185548 原始启动日志中，systemstatusd 以优先级 120 和 5 MiB 限制成功启动，PID 31、审计版本 51，并进入原始镜像。
 
 16 项采集单测全部通过，新增路径清单一致性和直接启动、代理启动的组合反例。实际服务响应、图形输出和主屏仍需各自验证。
+
+## 2026-12-20 19:06:09 UTC+08:00 · 支持 QuartzCore 的只读数据地址内存条目
+
+原版 backboardd 收到 0x9d5b 后，为页首 7 字节的 CADisplayStateControl 创建 permission=0x500001 的条目，之前 MIG 4817 返回 46，导致 SpringBoard 得到空端口并在 BLSHOSDisplayInterface.m 第 92 行停下。对齐的只读 VM_SHARE 与 USE_DATA_ADDR 组合现在按完整 16 KiB 页共享，接收端允许 RETURN_DATA_ADDR。复用原有会话租约和整段验证，未修改任何资格检查。VM_COPY 仍保留末页补零行为。
+
+ARM64 bootipc 在两个普通匿名页别名上检查重复注册、释放端口、发送方退出后写入仍可见、上调最大权限失败，并拒绝未对齐地址与普通短共享。3 项跨进程和 5 项 Runtime 回归通过。真机固件主屏和交互另行验证。
