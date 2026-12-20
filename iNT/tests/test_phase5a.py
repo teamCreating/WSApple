@@ -517,11 +517,11 @@ class BootEvidence(unittest.TestCase):
         workers.mkdir()
         (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
 
-        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE, *, key="ioHidQueue"):
             (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
             (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
             report = phase5a.inspect_boot(self.folder, [UUID])
-            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get(key)
 
         call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
                 "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
@@ -566,6 +566,42 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(stopped["backboardd"]["receive11181Line"], 9)
         self.assertNotIn("send11181Line", inspect(client + start + cancel, server + received))
         self.assertNotIn("send11181Line", inspect(client + cancel, server + cancelled))
+        # 24C69 can set up another connection on a different thread in the
+        # same SpringBoard image. The second reply resumes in the same line.
+        second_call = call.replace("9403", "9603").replace("2603", "fb03").replace("thread=2", "thread=35")
+        second_reply = reply.replace("2603", "fb03").replace("32768", "147456").replace(
+            "pc=27 trap[-3] -> abc", "resumed thread=35 -> 0")
+        second = second_call + second_reply + start.replace("9403", "9603")
+        second_server = (server + received).replace("2a403", "2c603").replace("2b303", "2ca03").replace(
+            "+8000", "+24000")
+        both = client + start + second
+        paired = other + server + received + second_server
+        large = "ioHidQueue144KiB"
+        self.assertEqual(inspect(both, paired), result)
+        extra = inspect(both, paired, key=large)
+        self.assertEqual(extra, {"send1117fLine": 7, "receive111e3Line": 8, "resumeLine": 8,
+                                 "entryBytes": 147456, "send11180Line": 9, "backboardd": {
+                                     "pid": 45, "version": 57, "receive1117fLine": 13, "makeEntry4817Line": 14,
+                                     "send111e3Line": 15, "receive11180Line": 16}})
+        self.assertEqual(inspect(both + cancel, paired + cancelled)["send11181Line"], 10)
+        self.assertEqual(inspect(both + cancel, paired + cancelled, key=large), extra)
+        self.assertIsNone(inspect(client, server, key=large))
+        for bad in (client + call + second, call + second + reply + resumed, client + second_call,
+                    both.replace("147456", "32768"), both.replace("9603", "9403"),
+                    client + second.replace("sender=111", "sender=112"),
+                    client + second.replace("version=57", "version=58"),
+                    client + second.replace("pid=45", "pid=46"), second + client, both + second):
+            with self.subTest(second_client=bad):
+                self.assertIsNone(inspect(bad, paired))
+                self.assertIsNone(inspect(bad, paired, key=large))
+        for bad in (server, incoming + second_server + entry + sent, second_server + server,
+                    paired.replace("+24000", "+8000"), paired.replace("2c603", "2a403"),
+                    server + second_server.replace("sender=114", "sender=115"),
+                    server + second_server.replace("version=16", "version=17"),
+                    server + second_server.replace("pid=15", "pid=16"), paired + second_server):
+            with self.subTest(second_server=bad):
+                self.assertIsNone(inspect(both, bad))
+                self.assertIsNone(inspect(both, bad, key=large))
         for bad in (received.replace("2a403", "2c403"), received.replace("sender=114", "sender=115"),
                     received.replace("version=16", "version=17"), received.replace("kr=0", "kr=4")):
             self.assertNotIn("send11180Line", inspect(client + start, server + bad))
@@ -792,6 +828,36 @@ class BootEvidence(unittest.TestCase):
             self.assertNotIn("queueRegistered2867Line", setup(bad))
         self.assertEqual(setup(mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY),
                          {**lines, "map2863Line": 8, "queueRegistered2867Line": 10})
+
+    def test_side_button_and_touch_have_independent_notification_streams(self):
+        power = DEVICE.replace("window-hid", "window-power").replace("1403", "1503")
+        header = WINDOW_IMAGE.replace(DEVICE, DEVICE + power)
+        opening = (HID_OPEN + HID_MAP + HID_NOTIFY).replace("1403", "1503").replace("4603", "4703")
+        wake = WAKE.replace("window-hid", "window-power").replace("7a03", "7b03")
+        off = (MSG + "200000003 5c00001513 b5030000a803 b3100000000 b50300000000 10bc 0 "
+               "panel-method=12 in=0 out=0/0 panel-power=0 mig=2865 ndr=1 arg0=12 arg1=1 kr=0 -> 0\n")
+        on = off.replace("power=0", "power=1")
+
+        def events(data, window=True):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(data, encoding="utf-8")
+            return phase5a.inspect_worker(worker, 45, BACK, True, window=window).get("milestones", {})
+
+        rows = events(header + opening + off + WAKE + wake + WAKE.replace("wake", "drained") +
+                      wake.replace("wake", "drained") + on + STOP + wake)
+        self.assertEqual(rows["windowPowerSetup"], {"deviceLine": 5, "open2862Line": 7,
+                                                    "map2863Line": 8, "queueRegistered2867Line": 9})
+        self.assertNotIn("windowHidSetup", rows)
+        self.assertEqual(rows["windowHidQueueWake"], [{"line": 11, "drainedLine": 13}])
+        self.assertEqual(rows["windowPowerQueueWake"], [{"line": 12, "drainedLine": 14}])
+        self.assertEqual(rows["panelPower"], [{"line": 10, "powered": False}, {"line": 15, "powered": True}])
+        for bad in (header.replace(power, ""), header.replace(power, power * 2),
+                    header.replace("1503", "1403"), header.replace("power pid=45", "power pid=46"),
+                    header.replace("57 device=1503", "58 device=1503")):
+            self.assertNotIn("windowPowerSetup", events(bad + opening))
+        self.assertNotIn("windowPowerSetup", events(header + opening, False))
+        self.assertNotIn("windowPowerQueueWake", events(header + opening.replace("4703", "4803", 1) + wake))
+        self.assertNotIn("panelPower", events(header + opening + on.replace("kr=0", "kr=4")))
 
     def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
         code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)

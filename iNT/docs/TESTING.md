@@ -92,7 +92,7 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在已绘制当前系统画面且有焦点的前台窗口中，单独短按 F9（按下到释放不超过一秒）会向虚拟侧边键发送一次按下和释放。系统熄屏后须等最后一次清层已绘制且同一显示连接完成关屏。单纯撤层不会启用唤醒，熄屏期间不转发触摸。切换焦点、窗口尺寸、显示进程或订阅会取消未完成的按键。该设备只提供 Consumer Power，不转发键盘文字或改变 Windows 电源状态。
 
-核对父进程的 `window-power short-press` 和 backboardd 的 `window-power queue-wake`、同端口的 `queue-drained`。确认唤醒还需看到关屏后新的 `panel-power=1`、面板提交与窗口画面。侧边键通知不计入触摸证据。
+核对父进程的 `window-power short-press` 和 backboardd 的 `window-power queue-wake`、同端口的 `queue-drained`。确认唤醒还需看到关屏后新的 `panel-power=1`、面板提交与窗口画面。侧边键是迭代器的第二项，`windowPowerSetup` 通过该设备的打开请求、连接、映射和通知注册核对，不借用触屏的匹配记录。`windowPowerQueueWake` 只记录已注册侧键的队列通知，`panelPower` 记录虚拟面板接受的开关请求。侧边键通知不计入触摸证据。
 
 窗口采集报告将 `window` 设为真，不生成 `panelOutput`。已核验的 backboardd 在 `milestones.windowHidSetup` 中保留同一设备和连接完成的最长连续步骤。下列字段的值是 `workers/<pid>.stderr.log` 中从 1 开始的物理行号。
 
@@ -110,7 +110,7 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 表示输入进入了设备队列并触发通知。若客体随后将读指针推进到宿主发布的尾部，采集器将同一通知端口对应的 `window-hid queue-drained` 行号记为 `drainedLine`。这只能确认设备队列读空，还需核对 SpringBoard 的响应、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
 
-在 SpringBoard 的 `milestones.ioHidQueue` 下可以核对 24C69 的进程间事件队列。请求 `0x1117f`、backboardd 创建 32 KiB 共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
+SpringBoard 的 `milestones.ioHidQueue` 和可选的 `ioHidQueue144KiB` 分别记录 24C69 的 32 KiB 和 144 KiB 进程间事件队列。两条队列各用独立控制端口，创建顺序及大小须在两端一致。请求 `0x1117f`、backboardd 创建共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
 
 冷启动时可先查 SpringBoard 请求 `0x9d5b`、backboardd 创建只读内存条目并回复 `0x9dbf`、SpringBoard 映射成功的三段记录。若遇到 `instructions_left=0`，单独提高超时无效。可在新目录用 `--timeout-ms 830000 --instruction-limit 6500000000` 重测，并核实系统根包含 `System/Library/Fonts/Core` 的完整顶层文件。
 

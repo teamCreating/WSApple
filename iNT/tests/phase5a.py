@@ -70,8 +70,8 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
                           r" resumed thread=[1-9][0-9]* -> 0")
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
-WINDOW_QUEUE = re.compile(r"window-hid queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
-WINDOW_DEVICE = re.compile(r"window-hid pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
+WINDOW_QUEUE = re.compile(r"window-(?:hid|power) queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
+WINDOW_DEVICE = re.compile(r"window-(?:hid|power) pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                            r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
 WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
                          r"mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0")
@@ -94,7 +94,7 @@ CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=(?P<pid>[1-9][0-9]{0,9}) a
             r" audit-version=(?P<version>[1-9][0-9]{0,9}) ")
 # The host may append an unrelated syscall to the dequeue trace. Its
 # return code says nothing about the thread waiting for the reply.
-CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
+CA_TAIL = (r"(?:resumed thread=(?P<resumed>[1-9][0-9]{0,9}) -> 0|"
            r"pc=[0-9a-f]{1,16} [a-z0-9_]{1,64}\[-?[0-9]{1,4}\][^\r\n]{0,1024})")
 # The private task-name descriptor expands the request by four bytes.
 CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT +
@@ -124,14 +124,17 @@ HID_REQUEST = re.compile(CA_TRAP + rf"400304003 3480131513 (?P<reply>{CA_PORT})(
 # resuming this thread. Require that exact record and a distinct port.
 HID_BOOTSTRAP = (rf"(?: ipc=recv port=(?!\1 ){CA_PORT} id=20000000 size=116 kr=0 sender=[1-9][0-9]{{0,9}}  "
                  r"audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 )?")
-HID_RETURN = re.compile(CA_RX + "111e3 size=44" + CA_AUDIT + r" ipc=entry size=32768 " + HID_BOOTSTRAP + CA_TAIL)
+HID_RETURN = re.compile(CA_RX + r"111e3 size=44 kr=0 sender=(?P<sender>[1-9][0-9]{0,9})  "
+                        r"audit-pid=(?P<pid>[1-9][0-9]{0,9}) audit-uid=501 audit-gid=501 "
+                        r"audit-version=(?P<version>[1-9][0-9]{0,9})  ipc=entry size=(?P<size>32768|147456) "
+                        + HID_BOOTSTRAP + CA_TAIL)
 HID_CONTROL = re.compile(CA_TRAP + rf"400000001 1800130013 (?P<port>{CA_PORT}) (?P<msg>1118[01])00000603 "
                          r"0 0 0 ipc=send port=(?P=port) id=(?P=msg) size=24 kr=0 -> 0")
 HID_IN = re.compile(CA_RX + r"(1117f size=52|1118[01] size=24) kr=0 sender=([1-9][0-9]{0,9})  "
                     r"audit-pid=([1-9][0-9]{0,9}) audit-uid=501 audit-gid=501 audit-version=([1-9][0-9]{0,9}) "
                     r"worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1")
 HID_ENTRY = re.compile(CA_TRAP + rf"200000003 4480001513 (?P<reply>{CA_PORT})00000103 12d100000000 "
-                       r"(?P=reply)00000001 40 0 memory-entry=0\+8000 permission=60003 "
+                       r"(?P=reply)00000001 40 0 memory-entry=0\+(?P<size>8000|24000) permission=60003 "
                        r"mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0")
 HID_REPLY = re.compile(CA_TRAP + rf"400000001 2880000012 (?P<port>{CA_PORT}) 111e300000000 "
                        r"1 0 0 ipc=send port=(?P=port) id=111e3 size=40 kr=0 -> 0")
@@ -458,42 +461,53 @@ def correlate_contexts(traces):
 
 
 class HidQueueClient:
-    """Retain one complete exchange per SpringBoard image."""
+    """Track sequential 32 and 144 KiB exchanges on distinct control ports."""
     def __init__(self, milestones):
-        self.milestones, self.lines = milestones, {}
-        self.request = self.peer = None
+        self.milestones, self.exchanges = milestones, {}
+        self.request = self.reply = self.peer = None
         self.ambiguous = False
-        self.controls = []
 
     def observe(self, number, line):
         if self.ambiguous:
             return
         if " id=1117f " in line:
             call = HID_REQUEST.fullmatch(line)
-            if self.request or not call or call[2].lstrip("0") != call[3] or call[1] == call[3]:
+            if (self.request or not call or call[2].lstrip("0") != call[3] or call[1] == call[3] or
+                    any(port == call[3] for port, *_ in self.exchanges.values())):
                 self.ambiguous = True
                 return
             self.request = call
-            self.lines["send1117fLine"] = number
-        elif self.request and "resumeLine" not in self.lines:
+            self.lines = {"send1117fLine": number}
+        elif " id=1118" in line and (ctrl := HID_CONTROL.fullmatch(line)):
+            for port, _, _, controls in self.exchanges.values():
+                if ctrl[1] == port and len(controls) < 2:
+                    controls.append((ctrl[2], number))
+        elif self.request:
             port, thread = self.request[1], self.request[4]
             reply = None
             if " id=111e3 " in line or line.startswith(f" ipc=recv port={port} "):
                 reply = HID_RETURN.fullmatch(line)
-                if self.peer or not reply or reply[1] != port or reply[4] not in (None, thread):
+                if (self.reply or not reply or reply["rx"] != port or reply["resumed"] not in (None, thread) or
+                        line.count(" id=111e3 ") != 1 or int(reply["size"]) in self.exchanges):
                     self.ambiguous = True
                     return
-                self.peer = int(reply[2]), int(reply[3])
+                peer = int(reply["pid"]), int(reply["version"])
+                if self.peer not in (None, peer) or any(
+                        sender != reply["sender"] for _, sender, _, _ in self.exchanges.values()):
+                    self.ambiguous = True
+                    return
+                self.peer, self.reply = peer, reply
                 self.lines["receive111e3Line"] = number
             if f"resumed thread={thread} " in line:
-                if not self.peer or not (line == f"resumed thread={thread} -> 0" or (reply and reply[4] == thread)):
+                if not self.reply or not (line == f"resumed thread={thread} -> 0" or
+                                          (reply and reply["resumed"] == thread)):
                     self.ambiguous = True
+                    return
                 self.lines["resumeLine"] = number
+                self.exchanges[int(self.reply["size"])] = (self.request[3], self.reply["sender"], self.lines, [])
+                self.request = self.reply = None
         elif " id=111e3 " in line:
             self.ambiguous = True
-        elif self.request and (ctrl := HID_CONTROL.fullmatch(line)) and ctrl[1] == self.request[3]:
-            if len(self.controls) < 2:
-                self.controls.append((ctrl[2], number))
 
 
 class HidQueueServer:
@@ -515,10 +529,14 @@ class HidQueueServer:
                 return
             self.pending = True
             self.request = HID_IN.fullmatch(line)
+            self.size = None
             self.lines = {"receive1117fLine": number}
         elif self.pending and self.request and " memory-entry=" in line:
-            if "makeEntry4817Line" in self.lines or not HID_ENTRY.fullmatch(line):
+            entry = HID_ENTRY.fullmatch(line)
+            if "makeEntry4817Line" in self.lines or not entry:
                 self.lines["invalid"] = True
+            else:
+                self.size = int(entry["size"], 16)
             self.lines["makeEntry4817Line"] = number
         elif " id=111e3 " in line:
             if not self.pending:
@@ -529,46 +547,56 @@ class HidQueueServer:
                 return
             peer = int(self.request[4]), int(self.request[5])
             reply = HID_REPLY.fullmatch(line)
-            if len(self.exchanges) >= 64:
+            if peer not in self.exchanges and len(self.exchanges) >= 64:
                 self.overlap = True
                 return
-            if (peer in self.exchanges or not reply or reply[1] == self.request[1] or
-                    "makeEntry4817Line" not in self.lines or "invalid" in self.lines):
+            entries = self.exchanges.setdefault(peer, {})
+            if (entries is None or not reply or reply[1] == self.request[1] or not self.size or
+                    "invalid" in self.lines or self.size in entries or
+                    any(port == self.request[1] or sender != self.request[3] for port, sender, _, _ in entries.values())):
                 self.exchanges[peer] = None
                 return
             self.lines["send111e3Line"] = number
-            self.exchanges[peer] = (self.request[1], self.request[3], self.lines, [])
+            entries[self.size] = (self.request[1], self.request[3], self.lines, [])
         elif " id=11180 " in line or " id=11181 " in line:
             if ctrl := HID_IN.fullmatch(line):
-                entry = self.exchanges.get((int(ctrl[4]), int(ctrl[5])))
-                if entry and entry[:2] == (ctrl[1], ctrl[3]) and len(entry[3]) < 2:
-                    entry[3].append((ctrl[2].split()[0], number))
+                entries = self.exchanges.get((int(ctrl[4]), int(ctrl[5])))
+                for port, sender, _, controls in (entries or {}).values():
+                    if (port, sender) == (ctrl[1], ctrl[3]) and len(controls) < 2:
+                        controls.append((ctrl[2].split()[0], number))
 
 
 def correlate_queues(queues):
     # Control messages prove neither activity nor input delivery.
     for identity, client in queues.items():
-        if not isinstance(client, HidQueueClient) or client.ambiguous or "resumeLine" not in client.lines:
+        if not isinstance(client, HidQueueClient) or client.ambiguous or client.request or not client.exchanges:
             continue
         server = queues.get(client.peer)
         if (not isinstance(server, HidQueueServer) or server.overlap or server.pending or
                 not server.exchanges.get(identity) or identity[0] == client.peer[0]):
             continue
-        _, _, lines, controls = server.exchanges[identity]
-        back = dict(lines, pid=client.peer[0], version=client.peer[1])
-        row = dict(client.lines, entryBytes=32768, backboardd=back)
-        for msg, sent, received in zip(("11180", "11181"), client.controls, controls):
-            if msg != sent[0] or msg != received[0]:
-                break
-            row[f"send{msg}Line"] = sent[1]
-            back[f"receive{msg}Line"] = received[1]
-        client.milestones["ioHidQueue"] = row
+        # Each call is synchronous. The size sequence must agree on both
+        # sides before we can pair their task-local control ports.
+        entries = server.exchanges[identity]
+        if list(entries) != list(client.exchanges):
+            continue
+        for size, (_, _, lines, sent_controls) in client.exchanges.items():
+            _, _, server_lines, received_controls = entries[size]
+            back = dict(server_lines, pid=client.peer[0], version=client.peer[1])
+            row = dict(lines, entryBytes=size, backboardd=back)
+            for msg, sent, received in zip(("11180", "11181"), sent_controls, received_controls):
+                if msg != sent[0] or msg != received[0]:
+                    break
+                row[f"send{msg}Line"] = sent[1]
+                back[f"receive{msg}Line"] = received[1]
+            client.milestones["ioHidQueue" if size == 32768 else "ioHidQueue144KiB"] = row
 
 
 class WindowHidSetup:
     """Report the longest ordered prefix from one connection, never event delivery."""
-    def __init__(self, device, number):
+    def __init__(self, device, number, *, button=False):
         self.device = device
+        self.button = button
         self.lines = {"deviceLine": number}
         self.connections = {}
 
@@ -576,14 +604,17 @@ class WindowHidSetup:
         if "queueRegistered2867Line" in self.lines:
             return
         if msg_id == 2884 and shape == (204, 0x80001513, 1) and ITERATOR.fullmatch(detail):
-            if f" service={self.device} mig=2884 ndr=3 arg0=0 arg1=1310720 " in detail:
+            if not self.button and f" service={self.device} mig=2884 ndr=3 arg0=0 arg1=1310720 " in detail:
                 self.lines.setdefault("match2884Line", number)
             return
-        if (msg_id == 2862 and shape == (80, 0x80001513, 2) and "match2884Line" in self.lines and
+        # The iterator trace only reports the first device (digitizer).
+        # For the second, require the exact service on the open RPC.
+        if (msg_id == 2862 and shape == (80, 0x80001513, 2) and (self.button or "match2884Line" in self.lines) and
                 (opened := WINDOW_OPEN.fullmatch(detail)) and opened[2] == f"{remote:x}" == self.device and
                 opened[1] != self.device and len(self.connections) < 16):
-            row = {"deviceLine": self.lines["deviceLine"], "match2884Line": self.lines["match2884Line"],
-                   "open2862Line": number}
+            row = {"deviceLine": self.lines["deviceLine"], "open2862Line": number}
+            if not self.button:
+                row["match2884Line"] = self.lines["match2884Line"]
             self.connections[int(opened[1], 16)] = row
         elif row := self.connections.get(remote):
             if (msg_id == 2863 and shape == (72, 0x80001513, 1) and
@@ -624,7 +655,7 @@ class BacklightReads:
             self.lines[field] = number
 
 
-def record_milestone(events, number, line, *, window_hid=False, setup=None, backlight=None):
+def record_milestone(events, number, line, *, window_hid=False, setup=None, button=None, backlight=None):
     """Only retain line numbers, trap outcomes and guest code addresses."""
     if stop := events.get("stop"):
         frames = stop["frames"]
@@ -655,6 +686,15 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None, back
     if (outcome == "0" and flags & 2 and ports >> 32 == counts >> 32 != 0 and not (message & 0xffffffff)):
         if window_hid and setup:
             setup.observe(number, msg_id, remote, (size, bits, descriptors), detail)
+        if window_hid and button:
+            button.observe(number, msg_id, remote, (size, bits, descriptors), detail)
+            if (msg_id == 2865 and (size, bits, descriptors) == (92, 0x1513, 0) and
+                    remote != ports >> 32 and remote != 0xffffffff and
+                    (power := re.fullmatch(r" panel-method=12 in=0 out=0/0 panel-power=([01]) "
+                                          r"mig=2865 ndr=1 arg0=12 arg1=1 kr=0", detail))):
+                rows = events.setdefault("panelPower", [])
+                if len(rows) < 16:
+                    rows.append({"line": number, "powered": power[1] == "1"})
         if (backlight and msg_id == 2889 and bits == 0x1513 and not descriptors and
                 remote != 0xffffffff and remote != ports >> 32):
             backlight.observe(number, remote, size, detail)
@@ -731,8 +771,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     opened, stores = {}, {}
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     backlight = BacklightReads() if track and expected == TARGETS["com.apple.backboardd"] else None
-    pending_wake = None
-    setup = None
+    pending_wake = {}
+    setup = button = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
     icons = IconStateTrace() if context.client else None
     queue = HidQueueClient(milestones) if context.client else HidQueueServer()
@@ -742,7 +782,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         preview = line
         if ".csstore" in line:
             preview = re.sub(r"/InternalDaemon/[^/\s]+/", "/InternalDaemon/<container>/", line)
-        clue = {"line": number, "text": "window-hid" if "window-hid " in line else preview[-360:]}
+        clue = {"line": number, "text": "window-hid" if "window-hid " in line else
+                "window-power" if "window-power " in line else preview[-360:]}
         if line == scanout:
             # Other sequences can be present, but only one exact handoff
             # between this image's dyld registration and its end is valid.
@@ -761,14 +802,21 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                                map(int, marker.groups()[:6])))
             current.update(line=number, path=marker[7], dyldLine=None)
             images.append(current)
-        elif backboard and current and len(images) == target_index + 1 and line.startswith("window-hid pid="):
+        elif (backboard and current and len(images) == target_index + 1 and
+              line.startswith(("window-hid pid=", "window-power pid="))):
             # The host binds the device after the image marker and before dyld.
             device = WINDOW_DEVICE.fullmatch(line)
-            if (setup is None and device and not current["dyldLine"] and
+            power = line.startswith("window-power ")
+            previous = button if power else setup
+            if (previous is None and device and not current["dyldLine"] and
                     device[1] == str(pid) and device[2] == str(current["version"])):
-                setup = WindowHidSetup(device[3], number)
+                value = WindowHidSetup(device[3], number, button=power)
             else:
-                setup = False  # Ambiguous or misplaced identity.
+                value = False  # Ambiguous or misplaced identity.
+            if power:
+                button = value if setup and value and setup.device != value.device else False
+            else:
+                setup = value
         elif current and not current["dyldLine"] and (match := DYLD.match(line)):
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
@@ -789,19 +837,21 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                     icons.observe(number, line)
             window_hid = (backboard and "exit" not in result and "stop" not in milestones and
                           current["uid"] == current["gid"] == 501 and current["version"] > 1)
-            if window_hid and line.startswith("window-hid queue-"):
+            if window_hid and line.startswith(("window-hid queue-", "window-power queue-")):
                 # The plugin owns a single queue. A malformed, superseded or
                 # unmatched marker cannot acknowledge a previous wake.
-                previous, pending_wake = pending_wake, None
-                if marker := WINDOW_QUEUE.fullmatch(line):
+                power = line.startswith("window-power ")
+                previous = pending_wake.pop(power, None)
+                registered = button and "queueRegistered2867Line" in button.lines
+                if (not power or registered) and (marker := WINDOW_QUEUE.fullmatch(line)):
                     if marker[1] == "wake":
-                        samples = milestones.setdefault("windowHidQueueWake", [])
+                        samples = milestones.setdefault("windowPowerQueueWake" if power else "windowHidQueueWake", [])
                         if len(samples) < 16:
                             samples.append({"line": number})
-                            pending_wake = marker[2], samples[-1]
+                            pending_wake[power] = marker[2], samples[-1]
                     elif previous and previous[0] == marker[2]:
                         previous[1]["drainedLine"] = number
-            record_milestone(milestones, number, line, setup=setup, window_hid=window_hid,
+            record_milestone(milestones, number, line, setup=setup, button=button, window_hid=window_hid,
                              backlight=backlight if "exit" not in result else None)
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
@@ -843,6 +893,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     if result["imageVerified"] and track:
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
+        if button and "open2862Line" in button.lines:
+            milestones["windowPowerSetup"] = button.lines
         if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
             if backlight and backlight.lines:
                 milestones["backlightReads"] = backlight.lines

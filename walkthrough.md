@@ -621,3 +621,9 @@ x64 主机构建通过。codesign、pointer、io_digitizer、io_digitizer_event�
 新的数据卷必须保留真实的首次设置流程。补上原版 Setup、InputUI、SetupAssistant 与欢迎页资源提取路径。采集器单独核验 budd，按受信 lsd 的成功打开及原子替换记录检查最终文件中的长度前缀路径和应用标识。限定缓存容器、大小、链接与边界，避免把路径文本当作运行结果。
 
 29 项离线回归通过。24C69 button-234736 中，PID 24 的两份库均见 Setup、InputUI、Spotlight 和 Preferences，PID 35 的 budd 镜像/注册见 549、578 行。该轮含 Setup 和 budd，尚未装入新提取的欢迎页字体与动画。SpringBoard PID 15 首次在创建 PassKitUIFoundation 图层时收到 CALayerInvalidGeometry，待核对缺失界面资源。
+
+## 2026-12-20 23:58:49 UTC+08:00 · iOS 5A 分开核对双进程间队列、侧边键和面板电源
+
+原版 SpringBoard 会依次申请 32 KiB 与 144 KiB 共享事件队列。原先将第二次请求当作冲突，导致首次成功也被丢弃。现在按两个进程身份、队列大小序列、独立控制端口与等待线程分别对照。重叠或无法区分的同尺寸交换仍拒绝关联。虚拟侧边键的设备、打开、映射、通知和队列消费单独记录，面板开关只记录实际返回成功的请求。
+
+30 项离线验证通过。重放 24C69 button-234736，PID 15 和 36 均建立两条队列，backboardd PID 13 的启动通知分别在 24186、85135、259449、294629 行。触屏和侧键分别在 4144、4225 行完成通知注册。旧的 fencecopy 样本只有 32 KiB，不补不存在的事件。进程间队列的创建和启动不能证明触摸被 SpringBoard 处理。
