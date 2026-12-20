@@ -152,20 +152,27 @@ public:
     static constexpr uint32_t systemClock = 0x403, calendarClock = 0x303;
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
-    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0;
+    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
-    static constexpr uint32_t ioNotify64 = 2884;
+    static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
     bool ioNotification(const idroid::ipc::MsgArgs& m) const {
         return ioMain && m.remote == ioMain &&
                (m.id == ioNotify64 || m.id == idroid::gen::MIG_io_service_add_notification_bin);
     }
-    struct IOIterator {
+    struct IOObject {
         uint32_t wake, service;
         bool consumed = false;
+        enum Kind { iterator, interest, connection } kind = iterator;
     };
-    static std::vector<uint8_t> iteratorReply(const idroid::ipc::MsgArgs& m, Bytes request, IOIterator& it) {
+    static std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
+                                               uint32_t refs) {
         using namespace idroid::gen;
         if (request.size() != 24) return response(m, badArguments);
+        if (m.id == MIG_io_object_get_retain_count)
+            return response(m, 0, std::span(&refs, 1));
+        if (it.kind == IOObject::connection && m.id == MIG_io_service_close)
+            return response(m, std::exchange(it.consumed, true) ? invalidArgument : 0);
+        if (it.kind != IOObject::iterator) return response(m, badId);
         switch (m.id) {
         case MIG_io_iterator_next: return portReply(m, std::exchange(it.consumed, true) ? 0 : it.service);
         case MIG_io_iterator_reset: it.consumed = false; return response(m, 0);
@@ -175,6 +182,56 @@ public:
         }
         default: return response(m, badId);
         }
+    }
+    static std::optional<std::string_view> ioString(Bytes request, size_t& pos, size_t limit) {
+        if (pos > request.size() || request.size() - pos < 8 || field<uint32_t>(request.data() + pos)) return {};
+        auto size = field<uint32_t>(request.data() + pos + 4);
+        pos += 8;
+        if (!size || size > limit || ((size + 3) & ~3u) > request.size() - pos) return {};
+        std::string_view text(reinterpret_cast<const char*>(request.data() + pos), size);
+        if (text.find('\0') != size - 1) return {};
+        pos += (size + 3) & ~3u;
+        return text.substr(0, size - 1);
+    }
+    bool powerInterest(const idroid::ipc::MsgArgs& m) const {
+        return powerRoot && m.remote == powerRoot && m.id == ioInterest64;
+    }
+    template<class Create>
+    std::vector<uint8_t> registryReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
+        using namespace idroid::gen;
+        if (m.id == MIG_io_registry_entry_from_path) {
+            size_t pos = 32;
+            auto path = ioString(request, pos, 512);
+            if (!path || pos != request.size() || request[28] != 1) return response(m, badArguments);
+            if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            return response(m, int32_t(0xe00002f0)); // kIOReturnNotFound
+        }
+        if (powerInterest(m)) {
+            if (request.size() < 60 || field<uint32_t>(request.data() + 24) != 1 ||
+                field<uint32_t>(request.data() + 36) != 20u << 16 || request[44] != 1)
+                return response(m, badArguments);
+            auto wake = field<uint32_t>(request.data() + 28);
+            size_t pos = 48;
+            auto kind = ioString(request, pos, 128);
+            if (!wake || !kind || *kind != "IOAppPowerStateInterest" || pos + 4 > request.size())
+                return response(m, badArguments);
+            auto count = field<uint32_t>(request.data() + pos);
+            if (count > 8 || request.size() != pos + 4 + count * 8) return response(m, badArguments);
+            // The guest stays awake for this boot. Hold the notification
+            // right until release without generating sleep transitions.
+            auto [kr, name] = create(IOObject{wake, powerRoot, false, IOObject::interest});
+            return kr ? response(m, kr) : portReply(m, name);
+        }
+        const uint32_t open[] = {2, idroid::ipc::kTaskName, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1, 0, 0, 1, 0};
+        if (request.size() != 24 + sizeof open || std::memcmp(request.data() + 24, open, sizeof open))
+            return response(m, badArguments);
+        auto [kr, name] = create(IOObject{0, m.remote, false, IOObject::connection});
+        if (kr) return response(m, kr);
+        auto bytes = portReply(m, name);
+        bytes.resize(52);
+        bytes[4] = 52;
+        bytes[44] = 1;
+        return bytes;
     }
     template<class Create>
     std::vector<uint8_t> matchingReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
@@ -213,7 +270,7 @@ public:
         auto service = *provider == "AppleMobileFileIntegrity" && field<uint32_t>(query.data() + 4) == 0x81000001 &&
                        event != "IOServiceTerminate" ? amfiService : 0;
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
-        auto [kr, name] = create(IOIterator{wake, service});
+        auto [kr, name] = create(IOObject{wake, service});
         return kr ? response(m, kr) : portReply(m, name);
     }
     std::function<bool(Bytes)> trustedCodeHash;

@@ -98,6 +98,52 @@ static int ioNotifications() {
     return 0;
 }
 
+static int systemPower() {
+    Guest guest;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
+    auto reply = trap(M_mach_reply_port), wake = trap(M_mach_reply_port), notify = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}, bool complex = false) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{complex ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[7]);
+    auto main = msg[7];
+    uint32_t path[15]{0, 1, 0, 42};
+    std::memcpy(path + 4, "IOPower:/IOPowerConnection/IOPMrootDomain", 42);
+    path[3] = 41;
+    CHECK(!rpc(main, MIG_io_registry_entry_from_path, path) && int32_t(msg[8]) == -304);
+    path[3] = 42;
+    CHECK(!rpc(main, MIG_io_registry_entry_from_path, path) && msg[1] == 40 && msg[7]);
+    auto root = msg[7];
+    uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 1, 0, 1, 0};
+    CHECK(!rpc(root, MIG_io_service_open_extended, open, true) && int32_t(msg[8]) == -304);
+    open[10] = 0;
+    CHECK(!rpc(root, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    auto client = msg[7];
+    uint32_t interest[23]{1, wake, 0, 20 << 16, 0, 1, 0, 24};
+    std::memcpy(interest + 8, "IOAppPowerStateInterest", 24);
+    interest[14] = 5;
+    CHECK(!rpc(root, 2869, interest, true) && int32_t(msg[8]) == -304);
+    interest[14] = 4;
+    CHECK(!rpc(root, 2869, interest, true) && msg[1] == 40 && msg[7]);
+    auto token = msg[7];
+    CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap, {task, wake, 70, 0, notify, 21, 0}));
+    CHECK(!rpc(token, MIG_io_iterator_next) && int32_t(msg[8]) == -303);
+    CHECK(!rpc(token, MIG_io_object_get_retain_count) && msg[9] == 1);
+    CHECK(!rpc(client, MIG_io_service_close) && !msg[8] && !app.messageSize(notify));
+    CHECK(!rpc(client, MIG_io_service_close) && msg[8] == 4);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, token}) && app.messageSize(notify) == 36);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, client}));
+    return 0;
+}
+
 static int localTaskName() {
     using namespace idroid::ipc;
     Guest guest;
@@ -781,6 +827,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
+    CHECK(!systemPower());
     CHECK(!localTaskName());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());

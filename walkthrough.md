@@ -179,3 +179,8 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 原版系统容器服务以 open_dprotected_np(0x701, 默认类别, 0, 0600) 写 Staging 下的元数据。仅在已有隔离数据卷上将默认类别解析为合成 Class D。通过 NtCreateFile 返回状态区分实际创建和重开，以文件 ID 记录 0600 和属主，在截断旧文件前检查访问资格。身份随代理降权更新，目录重命名不改变文件归属。这些元数据只在本次启动共享，不提供宿主 ACL 或持久加密。
 
 测试包含跨进程拒绝读取、打开截断和重新创建，验证原内容保留，父进程重开不重置权限。文件变更测试、5 项启动凭据测试、SystemBoot、Quick、Shared、固件显示三项、Cache 14 项、Runtime 两项均通过。build/phase5a-private-164311 中 PID 29 首次创建系统容器，PID 13 通过 BaseBoard 缓存路径查询后访问设备树并查找 CARenderServer，随后在 SystemWake+0x77ac 因未建立系统电源连接中止。lsd 用户容器尚未可用。
+
+## 2026-12-20 16:52:26 UTC+08:00 · 让系统电源连接持有真实的通知权利
+
+- 24C69 的 SystemWake 在注册睡眠通知时因没有 IOPMrootDomain 连接中止。按 IOKit 的路径、连接和通知对象分别处理 2809、2862、2869。校验自任务、连接类型、字符串及引用计数，关闭、丢弃未送达回复、释放最后引用时清理资源。本次会话保持唤醒，不向宿主发电源命令，也不伪造睡眠。
+- trust_ports 三组测试通过，覆盖非法请求、重复关闭及最后一个引用释放触发 no-senders。build/phase5a-power-164736 中 backboardd PID 13 成功打开连接、注册通知，继续到 BackBoardHIDEventFoundation 读取配置时中止。SpringBoard 仍未拿到显示服务回复。
