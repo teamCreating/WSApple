@@ -628,10 +628,11 @@ public:
                id == idroid::gen::MIG_mach_make_memory_entry_64;
     }
     template<class Create, class Destroy, class Entry, class Map, class Remap,
-             class Attributes, class Context, class Connection, class Replace>
+             class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Attributes attributes, Context context, Connection connection, Replace replace) {
+                               Attributes attributes, Context context, References references,
+                               Connection connection, Replace replace) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
         if (ioMain && m.remote == kHostName && m.id == MIG_host_get_io_main && request.size() == 24)
@@ -667,6 +668,14 @@ public:
             bytes[4] = 52;
             bytes[44] = 1;
             return bytes;
+        }
+        if (m.remote == kTaskName && m.id == MIG_mach_port_get_refs) {
+            if (request.size() != 40 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            uint32_t count = 0;
+            auto kr = references(field<uint32_t>(request.data() + 32),
+                                 field<uint32_t>(request.data() + 36), count);
+            return kr ? response(m, kr) : response(m, 0, std::span(&count, 1));
         }
         if (m.remote == kTaskName && m.id == MIG_mach_port_is_connection_for_service) {
             if (request.size() != 40 || request[28] != 1) return response(m, badArguments);

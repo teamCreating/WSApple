@@ -446,6 +446,34 @@ class Ports {
         if (it->second.transit) return it->second.sends ? invalidRight : invalidName;
         return success;
     }
+    // XNU mach_port_get_refs reports this task's user references. A live
+    // name lacking the requested right succeeds with zero, even for a
+    // shared port. Neither queued transfers nor remote holders add urefs.
+    uint32_t portReferences(uint32_t name, uint32_t right, uint32_t& count) {
+        constexpr uint32_t sendRight = 0, receive = 1, once = 2, set = 3, dead = 4;
+        if (right >= 6) return invalidValue; // slot 5 is obsolete MACH_PORT_RIGHT_LABELH
+        if (!name || name == UINT32_MAX) {
+            // MACH_PORT_NULL and MACH_PORT_DEAD are special send values.
+            if (right != sendRight && right != once) return invalidName;
+            count = 1;
+            return success;
+        }
+        refreshSharedName(name);
+        if (auto it = ports.find(name); it != ports.end()) {
+            const auto& p = it->second;
+            if (p.transit && !p.sends) return invalidName;
+            count = right == sendRight ? p.sends : uint32_t(right == receive && !p.transit);
+        } else if (auto it = kernelSends.find(name); it != kernelSends.end()) {
+            count = right == sendRight ? it->second : 0;
+        } else if (auto it = deadNames.find(name); it != deadNames.end()) {
+            count = right == dead ? it->second : 0;
+        } else if (sendOnce.contains(name) || sessionOnce.contains(name)) {
+            count = right == once;
+        } else if (sets.contains(name)) {
+            count = right == set;
+        } else return invalidName;
+        return success;
+    }
     uint32_t portContext(uint32_t name, uint64_t& value, bool set) {
         // XNU osfmk/ipc/mach_port.c. Strict guards are not disclosed by
         // mach_port_get_context and cannot be overwritten with set_context.
@@ -1324,6 +1352,8 @@ class Ports {
                 return attributes(args...);
             }, [&](auto&&... args) {
                 return portContext(args...);
+            }, [&](auto&&... args) {
+                return portReferences(args...);
             }, [&](uint32_t connection, uint32_t service) {
                 if (!canReceive(connection) || !canReceive(service)) return false;
                 bool match = trustServer ? connection == peer && service == listener :

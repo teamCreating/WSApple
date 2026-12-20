@@ -399,6 +399,55 @@ static int localTaskName() {
     return 0;
 }
 
+static bool portRefs(iuwp::Ports& app, Guest& guest, uint32_t task, uint32_t reply,
+                     uint32_t name, uint32_t right, uint32_t refs, int32_t kr = 0,
+                     uint32_t size = 40, uint32_t ndr = 1) {
+    uint32_t msg[]{0x1513, size, task, reply, 0, MIG_mach_port_get_refs, 0, ndr, name, right, 0};
+    std::memcpy(guest.words, msg, sizeof msg);
+    auto& out = guest.words;
+    return !app.trap(guest, M_mach_msg_trap, {0, 3, size, sizeof out, reply}) && !app.blocking &&
+           out[3] == reply && out[5] == 3307 && !out[6] && out[7] == 1 && int32_t(out[8]) == kr &&
+           (kr ? out[1] == 36 : out[1] == 40 && out[9] == refs);
+}
+
+static int localPortReferences() {
+    Guest guest;
+    iuwp::Ports app(123);
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), reply = trap(M_mach_reply_port), port = trap(M_mach_reply_port);
+    auto refs = [&](uint32_t name, uint32_t right, uint32_t n, int32_t kr = 0) {
+        return portRefs(app, guest, task, reply, name, right, n, kr);
+    };
+    CHECK(refs(task, 0, 1) && refs(task, 1, 0));
+    CHECK(refs(port, 1, 1) && refs(port, 0, 0) && refs(port, 4, 0));
+    CHECK(refs(port, 6, 0, 18) && refs(port, UINT32_MAX, 0, 18));
+    CHECK(refs(0xf00103, 4, 0, 15));
+    for (uint32_t name : {0u, UINT32_MAX}) {
+        CHECK(refs(name, 0, 1) && refs(name, 2, 1) && refs(name, 4, 0, 15));
+    }
+    for (auto size : {36u, 44u}) CHECK(portRefs(app, guest, task, reply, port, 1, 0, -304, size));
+    CHECK(portRefs(app, guest, task, reply, port, 1, 0, -304, 40, 0));
+    CHECK(!trap(M__kernelrpc_mach_port_allocate_trap, {task, 3, 0}));
+    const auto set = guest.words[0];
+    CHECK(refs(set, 3, 1) && refs(set, 1, 0));
+    CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 20}));
+    CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 19}));
+    CHECK(refs(port, 0, 2) && refs(port, 1, 1) && refs(port, 4, 0));
+    // A queued destination send and a pending reply are not new user references.
+    const uint32_t packet[]{0x1513, 24, port, reply, 0, 42};
+    std::memcpy(guest.words, packet, sizeof packet);
+    CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}));
+    CHECK(refs(port, 0, 2) && refs(reply, 2, 0));
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, port}) && !app.blocking);
+    const auto once = guest.words[2];
+    CHECK(once && refs(once, 2, 1) && refs(once, 0, 0));
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, port, 1, UINT32_MAX}));
+    CHECK(refs(port, 4, 2) && refs(port, 0, 0) && refs(port, 1, 0));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 1));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 0, 15));
+    return 0;
+}
+
 static int sameNameCopySend() {
     using namespace idroid::ipc;
     Guest guest;
@@ -857,6 +906,8 @@ static int bootTaskNames() {
         auto token = iuwp::BootAudit{21, 501, 501, 3}.token();
         CHECK(!std::memcmp(guest.words + 10, token.data(), sizeof token));
         CHECK(!query(17) && guest.words[8] == 4);
+        // A live peer task name grants no access to its Mach namespace.
+        CHECK(portRefs(app, guest, peerName, reply, inbox, 1, 0, -303));
         CHECK(trap(M_task_name_for_pid, {peerName, 12, 512}) == 5);
         app.kernel.uid = 501;
         CHECK(trap(M_task_name_for_pid, {task, 21, 512}) == 5);
@@ -1025,10 +1076,14 @@ static int bootConnectionBinding() {
         std::memcpy(guest.words, packet, sizeof packet);
         CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}) && !app.blocking);
         CHECK(!app.canReceive(connection) && app.canReceive(callback) && match(connection, dest, 5));
+        CHECK(portRefs(app, guest, task, reply, connection, 1, 0));
+        CHECK(portRefs(app, guest, task, reply, connection, 0, 1));
         CHECK(receive(dest) && guest.words[1] == 104 && guest.words[3] == dest && guest.words[5] == wint &&
               guest.words[6] == 2 && guest.words[7] == connection && guest.words[9] == (16u << 16) &&
               guest.words[10] == callback && guest.words[12] == (17u << 16));
         CHECK(app.canReceive(connection) && app.canReceive(callback));
+        CHECK(portRefs(app, guest, task, reply, connection, 1, 1));
+        CHECK(portRefs(app, guest, task, reply, dest, 4, 0));
         CHECK(match(connection, port, dest == port ? 0 : 5));
         CHECK(match(connection, secondListener, dest == secondListener ? 0 : 5));
         CHECK(match(connection, unregistered, 5) && match(callback, dest, 5));
@@ -1176,6 +1231,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
         return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
+    CHECK(!localPortReferences());
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
     CHECK(!systemPower());
