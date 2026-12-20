@@ -52,6 +52,17 @@ DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit
                    "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
 
 
+CA_SEND = (MSG + "400000003 6c80131513 190300004303 9d0a00000603 190300000005 98 0 "
+           "ipc=send port=4303 id=9d0a size=108 kr=0 -> waiting thread=1\n")
+CA_FAILED = CA_SEND.replace("0 -> waiting thread=1", "1000000a -> 1000000a")
+CA_REQUEST = (" ipc=recv port=20303 id=9d0a size=112 kr=0 sender=113  audit-pid=15 audit-uid=501 "
+              "audit-gid=501 audit-version=16  ipc=ool size=87 resumed thread=35 -> 0\n")
+CA_REPLY = (MSG + "400000001 7880000012 24c03 9d6e00000000 2 0 0 "
+            "ipc=send port=24c03 id=9d6e size=120 kr=0 -> 0\n")
+CA_RECEIVE = (" ipc=recv port=1903 id=9d6e size=120 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+              "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+
+
 PANEL = "system-panel pid=45 version=57 token=1 surface=42 size=2x2 sequence=1\n"
 SCANOUT = PANEL.replace("system-panel", "system-scanout")
 WAKE = "window-hid queue-wake port=7a03\n"
@@ -214,6 +225,64 @@ class BootEvidence(unittest.TestCase):
         ]
         worker.write_text(PROXY_IMAGE + BACK_IMAGE + "".join(bad), encoding="utf-8")
         self.assertEqual(phase5a.inspect_worker(worker, 45, BACK, True)["milestones"], {})
+
+    def test_quartzcore_send_requires_the_verified_client_and_matching_trap(self):
+        worker = self.folder / "15.stderr.log"
+        debug = CA_FAILED.replace("ipc=send", "ipc=unsupported-descriptor kind=kernel disposition=19 ipc=send")
+        bad = [CA_FAILED.replace("1000000a ->", "0 ->"), CA_FAILED.replace("-> 1000000a", "-> 0"),
+               CA_SEND.replace("4303 id", "4403 id"), CA_SEND.replace("190300000005", "170300000005"),
+               CA_SEND.replace("190300000005", "190300000004"), CA_SEND.replace("6c80131513", "7080131513"),
+               CA_SEND.replace("size=108", "size=112"), CA_SEND.replace("9d0a00000603", "9d2900000603"),
+               CA_SEND.replace("400000003", "400000001"), "guest " + CA_SEND]
+        marker, dyld = SPRING_IMAGE.splitlines(keepends=True)
+        worker.write_text(marker + CA_SEND + dyld + CA_FAILED + debug + "".join(bad) +
+                          "pc=11 exit[1] 0 -> 0\n" + CA_SEND, encoding="utf-8")
+        result = phase5a.inspect_worker(worker, 15, SPRING, False)
+        self.assertEqual(result["milestones"], {"quartzCore9d0a": [{"invalidRightLine": 4}, {"invalidRightLine": 5}]})
+        worker.write_text(SPRING_IMAGE.replace("uid=501", "uid=0") + CA_SEND, encoding="utf-8")
+        self.assertEqual(phase5a.inspect_worker(worker, 15, SPRING, False)["milestones"], {})
+
+    def test_quartzcore_reply_requires_both_verified_workers(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]
+
+        client, server = CA_SEND + CA_RECEIVE, CA_REQUEST + CA_REPLY
+        sent = {"quartzCore9d0a": [{"sendLine": 3}]}
+        correlated = {"quartzCore9d0a": [{"sendLine": 3, "receive9d6eLine": 4, "resumeLine": 4, "backboardd": {
+            "pid": 45, "version": 57, "receive9d0aLine": 5, "send9d6eLine": 6}}]}
+        self.assertEqual(inspect(client, server), correlated)
+        serial = inspect(client * 2, server + server.replace("24c03", "24d03"))["quartzCore9d0a"]
+        self.assertEqual([event["backboardd"]["send9d6eLine"] for event in serial], [6, 8])
+        self.assertEqual(inspect(client * 2, server * 2), {"quartzCore9d0a": [{"sendLine": 3}, {"sendLine": 5}]})
+        # The 24C69 trace can resume the waiting thread several lines after dequeue.
+        detached = client.replace("resumed thread=1 -> 0", "pc=27 workq_kernreturn[368] 100 2 -> 0")
+        event = server.replace("resumed thread=35 -> 0", "pc=28 kevent_qos[374] 0 0 -> 0")
+        correlated["quartzCore9d0a"][0]["resumeLine"] = 6
+        self.assertEqual(inspect(detached + "resumed thread=9 -> 0\nresumed thread=1 -> 0\n", event), correlated)
+        self.assertEqual(inspect(CA_RECEIVE + CA_SEND, server), {"quartzCore9d0a": [{"sendLine": 4}]})
+        for bad in (CA_SEND, detached, detached + "resumed thread=1 -> 10004004\n",
+                    client.replace("port=1903", "port=1803"),
+                    client.replace("resumed thread=1", "resumed thread=2"), client.replace("audit-pid=45", "audit-pid=46"),
+                    client.replace("version=57", "version=46"), client.replace("-> 0", "-> 10004004"),
+                    CA_SEND + " resumed thread=1 -> 10004004\n" + CA_RECEIVE):
+            with self.subTest(client=bad):
+                self.assertEqual(inspect(bad, server), sent)
+        for bad in (CA_REQUEST, CA_REPLY + CA_REQUEST, server * 2, CA_REQUEST + server,
+                    server.replace("audit-pid=15", "audit-pid=16"), server.replace("version=16", "version=17"),
+                    server.replace("size=112", "size=108"), server.replace("port=24c03", "port=24b03"),
+                    server.replace("7880000012", "7880000013"), server.replace("size=120", "size=116"),
+                    server.replace("kr=0", "kr=5"), server.replace("ipc=send port=24c03 id=9d6e size=120 kr=0 ", "")):
+            with self.subTest(server=bad):
+                self.assertEqual(inspect(client, bad), sent)
+        self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
+        self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
 
     def test_launchd_correlation(self):
         workers = self.folder / "workers"

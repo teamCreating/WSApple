@@ -2,6 +2,7 @@ System/Library/RunningBoard
 System/Library/BackBoard
 System/Library/FeatureFlags
 System/Library/UserManagement
+System/Library/Fonts/Core
 usr/libexec/usermanagerd
 usr/libexec/wirelessperceptiond
 usr/libexec/containermanagerd

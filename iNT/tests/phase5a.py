@@ -65,6 +65,28 @@ WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 servi
                          r"mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0")
 
 
+# 24C69 QuartzCore. Right names are local to each worker. Check each packed
+# header against its own send trace, and the client reply against its wait.
+CA_PORT = r"[1-9a-f][0-9a-f]{0,5}03"
+CA_TRAP = r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\] [1-9a-f][0-9a-f]{0,15} "
+CA_REQUEST = re.compile(CA_TRAP + rf"400000003 6c80131513 (?P<reply>{CA_PORT})([0-9a-f]{{6}}03) 9d0a[0-9a-f]{{6}}03 "
+                        r"(?P=reply)00000005 98 0( ipc=unsupported-descriptor kind=kernel disposition=19)?"
+                        rf" ipc=send port=({CA_PORT}) id=9d0a size=108 kr=(?:1000000a -> 1000000a|0 -> "
+                        r"(0|waiting thread=[1-9][0-9]{0,9}))")
+CA_REPLY = re.compile(CA_TRAP + rf"400000001 7880000012 (?P<port>{CA_PORT}) 9d6e00000000 2 0 0 "
+                      r"ipc=send port=(?P=port) id=9d6e size=120 kr=0 -> 0")
+CA_RX = rf" ipc=recv port=({CA_PORT}) id="
+CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=([1-9][0-9]{0,9}) audit-uid=501 audit-gid=501"
+            r" audit-version=([1-9][0-9]{0,9}) ")
+# The host may append an unrelated syscall to the dequeue trace. Its
+# return code says nothing about the thread waiting for the reply.
+CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
+           r"pc=[0-9a-f]{1,16} [a-z0-9_]{1,64}\[-?[0-9]{1,4}\][^\r\n]{0,1024})")
+# The private task-name descriptor expands the request by four bytes.
+CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT + r" ipc=ool size=87 " + CA_TAIL)
+CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + CA_TAIL)
+
+
 PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                    r"token=([1-9][0-9]{0,9}) surface=([1-9][0-9]{0,9}) "
                    r"size=([1-9][0-9]{0,4})x([1-9][0-9]{0,4}) sequence=([1-9][0-9]{0,9})")
@@ -141,6 +163,86 @@ def inspect_panel(folder, display, panels, attempts):
     except (OSError, ValueError, OverflowError) as error:
         result["error"] = str(error)
     return result
+
+
+class ContextTrace:
+    """Keep send results independent of any cross-worker correlation."""
+    def __init__(self, client):
+        self.client = client
+        self.rows = []
+        self.pending = None
+        self.pairs = []
+        self.ambiguous = False
+        self.reply_ports = set()
+
+    def observe(self, number, line):
+        if " id=9d0a " in line:
+            if self.pending or len(self.pairs) >= 16 or len(self.rows) >= 16:
+                self.ambiguous = True
+            self.pending = None
+            if len(self.rows) >= 16 or (self.ambiguous and not self.client):
+                return
+            if self.client:
+                call = CA_REQUEST.fullmatch(line)
+                if (not call or call[2].lstrip("0") != call[4] or
+                        call[1] == call[4] or (call[3] and call[5])):
+                    return
+                row = {"sendLine" if call[5] else "invalidRightLine": number}
+                self.rows.append(row)
+                if call[5] and call[5].startswith("waiting"):
+                    self.pending = (row, call[1], call[5].split("=")[1])
+                    self.delivery = None
+            elif request := CA_IN.fullmatch(line):
+                self.pending = (number, request)
+            else:
+                self.ambiguous = True
+        elif " id=9d6e " in line and not self.pending:
+            self.ambiguous = True
+        elif self.pending and self.client:
+            row, port, thread = self.pending
+            reply = None
+            if " id=9d6e " in line or line.startswith(f" ipc=recv port={port} "):
+                reply = CA_RETURN.fullmatch(line)
+                if not reply or self.delivery or reply[1] != port or reply[4] not in (None, thread):
+                    self.pending = None
+                    return
+                self.delivery = ((int(reply[2]), int(reply[3])), number)
+            if f"resumed thread={thread} " in line:
+                self.pending = None
+                if self.delivery and (line == f"resumed thread={thread} -> 0" or
+                                      (reply and reply[4] == thread)):
+                    peer, received = self.delivery
+                    self.pairs.append((peer, row, (received, number)))
+        elif self.pending and " id=9d6e " in line:
+            received, request = self.pending
+            self.pending = None
+            reply = CA_REPLY.fullmatch(line)
+            if not reply or reply[1] == request[1] or reply[1] in self.reply_ports:
+                self.ambiguous = True
+                return
+            self.reply_ports.add(reply[1])
+            self.pairs.append(((int(request[2]), int(request[3])), received, number))
+
+
+def correlate_contexts(traces):
+    # No cross-process transaction ID is logged. Only join complete,
+    # non-overlapping exchanges in order within each verified image pair.
+    pairs = {}
+    for identity, trace in traces.items():
+        if trace is None or trace.ambiguous or trace.pending:
+            continue
+        if trace.client and sum("sendLine" in row for row in trace.rows) != len(trace.pairs):
+            continue
+        for peer, first, last in trace.pairs:
+            key = (identity, peer) if trace.client else (peer, identity)
+            sends, replies = pairs.setdefault(key, ([], []))
+            (sends if trace.client else replies).append((first, last))
+    for (client, server), (sends, replies) in pairs.items():
+        if client[0] == server[0] or len(sends) != len(replies):
+            continue
+        for (row, (reply, resumed)), (received, sent) in zip(sends, replies):
+            row.update(receive9d6eLine=reply, resumeLine=resumed, backboardd={
+                "pid": server[0], "version": server[1], "receive9d0aLine": received, "send9d6eLine": sent})
 
 
 class WindowHidSetup:
@@ -276,7 +378,7 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False):
+def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -290,6 +392,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     setup = None
+    context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
     for number, line in trace_lines(path):
         if not line:
             continue
@@ -324,6 +427,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
+            if "exit" not in result and "stop" not in milestones:
+                context.observe(number, line)
             record_milestone(milestones, number, line, setup=setup, window_hid=(
                 backboard and "exit" not in result and
                 current["uid"] == current["gid"] == 501 and current["version"] > 1))
@@ -359,6 +464,12 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     if result["imageVerified"] and track:
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
+        if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
+            if context.rows:
+                milestones["quartzCore9d0a"] = context.rows
+            if contexts is not None:
+                identity = (pid, target["version"])
+                contexts[identity] = None if identity in contexts else context
         result["milestones"] = milestones
     return result
 
@@ -409,6 +520,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
     backboard = services["com.apple.backboardd"]
     scanout = None
+    contexts = {}
     if len(panels) == 1 and panels[0][1]:
         scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
     for service in services.values():
@@ -420,8 +532,10 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
                                error="Missing matching launchd identity or successful spawn")
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
-                                          scanout if service is backboard else None, window=window))
+                                          scanout if service is backboard else None, window=window,
+                                          contexts=contexts))
             service["imageVerified"] |= attempt["imageVerified"]
+    correlate_contexts(contexts)
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display and not window:
         result["panelOutput"] = inspect_panel(folder, display, panels, backboard["attempts"])
