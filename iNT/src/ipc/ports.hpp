@@ -313,10 +313,11 @@ class Ports {
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
         constexpr uint32_t useDataAddress = 0x100000;
         constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
-        // CADisplayStateControl publishes a small, read-only structure at
-        // the start of a page. A live share grants the containing pages,
-        // unlike a VM_COPY snapshot whose unused tail stays zero.
-        const bool dataReader = permission == (vmShare | useDataAddress | 1u);
+        // CADisplayStateControl uses a data address and IconServices masks
+        // read access with the source protection. Both share the containing
+        // pages live, including the tail of the last page.
+        const bool dataReader = permission == (vmShare | useDataAddress | 1u) ||
+                                permission == (vmShare | isMask | 1u);
         auto mode = dataReader ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
