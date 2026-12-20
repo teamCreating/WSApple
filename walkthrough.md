@@ -41,3 +41,7 @@ Added an opt-in static ARM64 Mach-O probe and Rust integration test to the Power
 The combined suite passed on Windows 11 Pro x64 build 26300 with PowerShell 7.7, Rust 1.100.1 MSVC and Python 3.14. It covered 13 unit tests, two CLI scenarios, 15 WSM preparation tests, 25 iNT launcher tests, the iOS Foundation and sysroot probes and six WSM guest launches. The separate TapLamp test passed using the existing IPA and UIKit bridge. WSM verified 542,284 filesystem entries, 355 registry nodes and 18,577 trust cache entries with zero instruction patches. A separate rootfs metadata and length check found zero errors.
 
 Recorded commands, hashes, volume mappings and remaining limits in [Phase 1](docs/phase1.md). Firmware and generated files stay local. The separate Dynarmic XPACI failure remains open. Dynamic macOS startup, the full Phase 0 baseline, Windows 10 22H2 and Windows on ARM64 remain unverified.
+
+## 2026-12-20T16:20:49+08:00 Enable automatic pushes in the local WSApple checkout
+
+Pushed the two Phase 1 verification commits to origin/codex/phase1. Installed a local `post-commit` hook under `.git/hooks` so a successful commit pushes the current branch to the same name on origin. The hook sets the upstream on first push, skips detached HEAD and branches tracking other destinations, and reports push failures without forcing an update. The hook belongs to this clone and does not change settings for other checkouts.
