@@ -45,6 +45,7 @@ System/Library/Frameworks/QuartzCore.framework
 System/Library/FeatureFlags/Domain
 Applications/Preferences.app/en.lproj
 System/Library/PrivateFrameworks/SpringBoardHome.framework/en.lproj
+System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj
 System/Library/HIDPlugins/SessionFilters/MultitouchSessionFilter.plugin
 System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin
 System/Library/HIDPlugins/SessionFilters/IOHIDDisplaySessionFilter.plugin

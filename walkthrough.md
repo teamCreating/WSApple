@@ -445,3 +445,9 @@ trust_ports 的服务启动、Hybrid 通知和默认测试三组通过，覆盖�
 原版 backboardd 在 namedrw 第 3577 行等位置向触控连接发送 56 字节的 2821 请求，旧实现于消息头阶段返回 0x10000010。根据本机 24C69 的 IOConnectSetCFProperties，限定单个物理复制 OOL、匹配的长度、NDR 和最多 16 KiB 的客体字典。沿用 OSSerializeBinary 解析，跟踪只打印单一简短属性标识符、长度和类型，不记录值。已解析、未实现的写入由 2921 回复返回驱动不支持，订阅和输入队列保持原状。
 
 三组 trust_ports 通过，覆盖错误字典、不可读地址、长度冲突和非物理复制标志。真实运行已越过 ADTNumeric.ttc 并完成五次远程上下文往返，随后 SpringBoardHome 在调用 UIKit 本地化索引时异常退出，下一步核对原始资源。
+
+## 2026-12-20 19:47:40 UTC+08:00 · 补入 SpringBoardHome 加载的原版 UIKit 英文索引
+
+namedrw-193424 的 SpringBoard 首次运行在第 46852 行查询 UIKitCore.framework/en.lproj 失败，48003 行停止。按 24C69 调用栈核对 SpringBoardHome 进入 UILocalizedIndexedCollation.m 第 61 行，断言字典中存在 UICollationKey。补充系统根提取清单和排查记录，不修改客体。
+
+本机从同版固件提取该目录，新增 635 字节原始 UITableViewLocalizedSectionIndex.plist。用 plistlib 确认 UICollationKey 为 en@collation=dictionary、分区标题数为 27。19 项采集回归通过。实际初始化效果待独立窗口运行。

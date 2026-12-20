@@ -102,6 +102,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 冷启动时可先查 SpringBoard 请求 `0x9d5b`、backboardd 创建只读内存条目并回复 `0x9dbf`、SpringBoard 映射成功的三段记录。若遇到 `instructions_left=0`，单独提高超时无效。可在新目录用 `--timeout-ms 830000 --instruction-limit 6500000000` 重测，并核实系统根包含 `System/Library/Fonts/Core` 的完整顶层文件。
 
+在 24C69 上，SpringBoardHome 创建本地化分区索引时依赖 `System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist`。若主线程在 `UILocalizedIndexedCollation.m` 第 61 行断言失败，检查这个目录的访问结果和原版 plist 的 `UICollationKey`。同版固件的英文索引有 27 个分区标题。
+
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
 
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
