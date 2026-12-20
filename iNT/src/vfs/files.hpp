@@ -51,6 +51,7 @@ class Files {
         std::shared_ptr<LegacyQueue> queue;
         PipeEnd pipeEnd = PipeEnd::none;
         bool nonblocking = false;
+        bool usedOfdLocks = false;
     };
     struct File {
         HANDLE handle;
@@ -318,6 +319,68 @@ public:
         return {uint32_t(error), error != 0};
     }
 
+private:
+    Result swapBootFiles(std::string& oldName, std::string& newName) {
+        using namespace idroid::darwin;
+        namespace tx = mutations::txswap;
+        mutations::Path paths[2];
+        mutations::Item probes[2];
+        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName))) return {uint32_t(e), true};
+        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName))) return {uint32_t(e), true};
+        BootMemory::Lock lock(*bootData);
+        if (!lock.owner) return {EAGAIN_, true};
+        for (int i = 0; i < 2; ++i) {
+            // No DELETE on a probe. TxF acquires that access inside the transaction.
+            auto& probe = probes[i];
+            if (int e = probe.lookup(paths[i], true)) return {uint32_t(e), true};
+            if (probe.directory()) return {ENOTSUP_, true};
+            BootMemory::FileOwner key{};
+            if (!GetFileInformationByHandleEx(probe.handle, FileIdInfo, &key.id, sizeof key.id)) return failure();
+            std::memcpy(&key.created, &probe.info.ftCreationTime, sizeof key.created);
+            auto uid = mounts.credentials.uid;
+            auto owner = bootData->findOwner(key);
+            if (owner && owner->ownerOnly && uid && uid != owner->uid) return {EACCES_, true};
+        }
+        if (tx::same(probes[0].info, probes[1].info)) return {0};
+        if (int e = tx::checkParents(paths[0], paths[1])) return {uint32_t(e), true};
+
+        // Match the live file IDs, including descriptors opened via another alias.
+        // Only an unshared, unguarded writer can temporarily release write access.
+        File* attached[2]{};
+        File* writer = nullptr;
+        for (auto& [fd, file] : files) {
+            if (!systemDataFile(fd) || (file.flags & O_DIRECTORY_)) continue;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(file.handle, &info)) return failure();
+            int index = tx::same(info, probes[0].info) ? 0 : tx::same(info, probes[1].info) ? 1 : -1;
+            if (index < 0) continue;
+            if (attached[index] || file.description.use_count() != 1 || file.guard || file.guardFlags)
+                return {EBUSY_, true};
+            attached[index] = &file;
+            if (!file.writable) continue;
+            if (writer || (file.flags & O_APPEND_) || file.description->usedOfdLocks) return {EBUSY_, true};
+            writer = &file;
+        }
+
+        tx::WriterLease lease;
+        if (writer) {
+            int e = lease.suspend(writer->handle, writer->readable);
+            if (e) return {uint32_t(e), true};
+        }
+        int error = mutations::transactionSwap(paths[0], paths[1], probes[0].info, probes[1].info);
+        if (!error) {
+            if (attached[0]) attached[0]->name.swap(newName);
+            if (attached[1]) attached[1]->name.swap(oldName);
+        }
+        if (!lease.restore()) {
+            // The original handle was closed. Retain only the metadata anchor.
+            writer->writable = writer->readable = false;
+            return {EIO_, true};
+        }
+        return {uint32_t(error), error != 0};
+    }
+
+public:
     Result rename(std::string_view from, int32_t source, std::string_view to, int32_t target, uint32_t flags) {
         using namespace idroid::darwin;
         constexpr uint32_t swap = 2, exclusive = 4, noFollowAny = 0x10;
@@ -328,6 +391,7 @@ public:
         if (first.error) return first;
         auto second = dataPath(to, target, newName, false);
         if (second.error) return second;
+        if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
                                 flags & exclusive, flags & swap);
         if (error) return {uint32_t(error), true};
@@ -734,6 +798,8 @@ public:
     Result lock(uint64_t fd, uint32_t command, FileLock& request) {
         auto& file = files.at(fd);
         int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, mounts.cancelled);
+        // OFD lock ownership is keyed by the Windows handle, which must stay stable.
+        if (!error && command >= 90 && command != 92) file.description->usedOfdLocks = true;
         return {uint32_t(error), error != 0};
     }
 

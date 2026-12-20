@@ -3,8 +3,10 @@
 #include "inbox.hpp"
 #include "kernel/darwin.h"
 #include "kernel/path.h"
+#include <bcrypt.h>
 #include <cstring>
 #include <map>
+#include <winioctl.h>
 
 namespace iuwp {
 namespace mutations {
@@ -192,6 +194,8 @@ inline int remove(const std::filesystem::path& home, std::string_view path, bool
         ? 0 : error();
 }
 } // namespace mutations
+
+#include "transaction_swap.hpp"
 
 inline int dataMkdir(const std::filesystem::path& home, std::string_view path) {
     mutations::Path p;

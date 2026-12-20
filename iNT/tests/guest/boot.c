@@ -107,6 +107,31 @@ static int boot_owners(void) {
     return 0;
 }
 
+static int boot_swap(long writer) {
+    const char *a = "/private/var/probe", *b = "/private/var/class-d";
+    long reader = call(5, (word)b, 0, 0, 0, 0, 0);
+    long duplicate = call(41, writer, 0, 0, 0, 0, 0);
+    word before[18], after[18];
+    if (reader < 0 || duplicate < 0 || call(95, writer, 0, 0, 0, 0, 0) ||
+        call(339, writer, (word)before, 0, 0, 0, 0)) return 107;
+    long result = call(488, -2, (word)a, -2, (word)b, 2, 0);
+    if ((result != -16 && result != -45) || call(6, duplicate, 0, 0, 0, 0, 0) ||
+        call(199, writer, 3, 0, 0, 0, 0) != 3) return 108;
+    result = call(488, -2, (word)a, -2, (word)b, 2, 0);
+    if (result && result != -45) return 109;
+    // Without TxF both names must remain intact. With TxF both follow their IDs.
+    char path[1024], bytes[3] = {0};
+    if (call(92, writer, 50, (word)path, 0, 0, 0) || !equal(path, result ? a : b) ||
+        call(92, reader, 50, (word)path, 0, 0, 0) || !equal(path, result ? b : a) ||
+        call(338, (word)(result ? a : b), (word)after, 0, 0, 0, 0) || before[1] != after[1] ||
+        before[10] != after[10] || before[11] != after[11] ||
+        call(3, reader, (word)bytes, 2, 0, 0, 0) != 2 || !equal(bytes, "ok") ||
+        call(199, writer, 0, 1, 0, 0, 0) != 3 || output(writer, "a", 1) != 1 ||
+        call(6, writer, 0, 0, 0, 0, 0) || call(6, reader, 0, 0, 0, 0, 0)) return 110;
+    if (!result && call(488, -2, (word)b, -2, (word)a, 2, 0)) return 111;
+    return 0;
+}
+
 static int boot_volumes(long executable) {
     // Darwin statfs64 fields from the two returned mount records.
     char volume[2][2168];
@@ -154,9 +179,10 @@ static int boot_volumes(long executable) {
         call(488, -2, temp, -2, (word)"/var/class-d", 4, 0)) return 97;
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
-    if (fd < 0 || output(fd, "data", 4) != 4 || call(6, fd, 0, 0, 0, 0, 0)) return 66;
-    if (call(488, -2, (word)"/var/probe", -2, (word)"/var/class-d", 2, 0) != -45 ||
-        call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;
+    if (fd < 0 || output(fd, "data", 4) != 4) return 66;
+    int exchange = boot_swap(fd);
+    if (exchange) return exchange;
+    if (call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;
     char bytes[5] = {0};
     fd = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
     long dir = call(5, (word)"/var", 0, 0, 0, 0, 0);

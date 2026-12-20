@@ -196,3 +196,9 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 - 在已经启用系统 IOKit 且显示尺寸可用时，提供单内屏的 IODeviceTree:/arm-io 子节点和 IOMobileFramebuffer 匹配、连接。disp0 的 name、compatible、device_type 取自本地 D27AP 设备树。只接受可满足的 class-only 查询，未支持的选择器返回 Unsupported。真实 backboardd 与 CARenderServer 仍由启动服务管理。
 - 按 [XNU device.defs](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/device/device.defs) 处理对齐、计数以及缓冲区不足时的 OOL 属性，沿用 [IOReturn.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/iokit/IOKit/IOReturn.h) 的错误码。尺寸由显示配置换算到像素，不产生帧或输入。
 - trust_ports 三组通过，覆盖无屏、枚举耗尽、直接及 OOL 复制、越界、未知属性、打开及关闭连接，393×852 @3x 得 1179×2556。build/phase5a-panel-165629 中 PID 13 第 24244、24246–24247、29184、29543 行依次枚举、读取并匹配、打开，2865 selector 8 实际返回 0。此轮 115 秒超时，未见显示服务完成回复。
+
+## 2026-12-20 17:02:33 UTC+08:00 · 在隔离启动数据卷内原子交换同目录文件
+
+- 原生 usermanagerd 在目标文件已经存在时使用 renameatx_np(RENAME_SWAP)。只在共享启动数据卷的同一 NTFS 目录中处理单链接常规文件，用同一个 TxF 事务执行三次不覆盖改名，确认两个句柄已加入未提交的事务，并在提交前恢复和校验创建时间。这样 ID 与创建时间组成的访问控制键不会随文件名迁移。保留线程已有事务、路径与 ownerOnly 限制，不支持事务时拒绝交换。
+- 仅允许一个可临时释放的独占写描述，持有原文件的属性句柄恢复写入位置。多写者、重复描述、受保护及使用过 OFD 锁的写描述保持拒绝。若事务提交后外部共享冲突使恢复失败，保留属性句柄、禁止读写并返回 EIO，不能撤销已提交的交换。
+- 独立合成 NTFS 用例验证交换、回滚、创建时间、错误分支与跨 UID 拒绝。更新 ARM64 客体夹具验证位置、路径、内容和反向交换，允许不支持事务的平台保持原名。mutations 和四项 SystemRoot 测试通过。真实用户态能否继续加载 persona 还需检查。
