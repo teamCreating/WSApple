@@ -48,6 +48,20 @@ static int boot_audit(const unsigned *message, unsigned pid, unsigned uid, unsig
            trailer[10] == pid && !trailer[11] && trailer[12];
 }
 
+// The test queue uses ordinary words and a dedicated, one-slot callback.
+static int queue_message(const unsigned *m, unsigned port, unsigned id, unsigned size,
+                         unsigned pid, unsigned version) {
+    const unsigned *t = m + size / sizeof(unsigned);
+    return m[1] == size && m[3] == port && m[5] == id && !t[0] && t[1] == 52 &&
+           t[10] == pid && !t[11] && t[12] == version;
+}
+
+static int queue_receive(unsigned m[32], unsigned port, unsigned id, unsigned size,
+                         unsigned pid, unsigned version) {
+    return !call(-31, (word)m, audit_trailer | 0x102, 0, 32 * sizeof(unsigned), port, 3000) &&
+           queue_message(m, port, id, size, pid, version);
+}
+
 static int audited_status(unsigned pid, const unsigned token[8], int expected) {
     unsigned status = 0;
     return call(170, pid, 0, (word)&status, sizeof status, (word)token, 0) == expected &&
@@ -555,14 +569,41 @@ int main(int argc, char **args, char **env) {
             volatile unsigned *ring = map_queue(task, reply, queue[7]);
             if (!ring || ring[0] || ring[last_word]) return 132;
             ring[0] = 16384;
-            ring[2] = 4;
             ring[last_word] = pid;
-            unsigned offer[32] = {0x80001513,40,paired ? secondary : current,reply,0,786,1,queue[7],0,19u<<16};
+            // Offer the producer's control port. The consumer supplies its own
+            // notification right in a 70015-shaped request for the memory entry.
+            unsigned control = call(-26, 0, 0, 0, 0, 0, 0), target = paired ? secondary : current;
+            unsigned offer[] = {0x80000013,40,target,0,0,786,1,control,0,20u<<16};
+            unsigned parent_version = request[19]; // Initial 781 audit trailer.
+            if (!control || call(-31, (word)offer, 1, sizeof offer, 0, 0, 0) ||
+                !queue_receive(request, control, 70015, 52, 1, parent_version) || !request[2] ||
+                request[6] != 1 || !request[7] || request[9] != (17u<<16) ||
+                request[10] || request[11] != 1 || request[12]) return 138;
+            unsigned ping[] = {19,24,request[7],0,0,0};
+            unsigned entry[] = {0x80000012,40,request[2],0,0,70115,1,queue[7],0,19u<<16};
             unsigned mode = 0;
-            if (call(-31, (word)offer, 0x103, 40, sizeof offer, reply, 3000) || offer[5] != 787 ||
-                ring[1] != 4 || call(-11, task, (word)ring, 1, (word)&mode, 0, 0) || mode != 1 ||
+            if (call(-31, (word)entry, 1, sizeof entry, 0, 0, 0) ||
+                !queue_receive(request, control, 70016, 24, 1, parent_version) ||
+                call(-11, task, (word)ring, 1, (word)&mode, 0, 0) || mode != 1 ||
                 call(-18, task, queue[7], 0, 0, 0, 0)) return 133;
-            ring[2] = 8;
+            for (unsigned i = 0; i < 2; ++i) {
+                ring[3 + 2 * i] = 4;
+                ring[4 + 2 * i] = pid + i;
+                ring[2] = 8 * (i + 1);
+                // Send the barrier only after both zero-timeout attempts. The
+                // consumer cannot drain the callback between the two sends.
+                unsigned barrier[32] = {0x1513,24,target,reply,0,788};
+                if (call(-31, (word)ping, 0x11, sizeof ping, 0, 0, 0) ||
+                    call(-31, (word)ping, 0x11, sizeof ping, 0, 0, 0) != 0x10000004 ||
+                    call(-31, (word)barrier, audit_trailer | 0x103, 24, sizeof barrier, reply, 3000) ||
+                    !queue_message(barrier, reply, 787, 24, 1, parent_version) ||
+                    ring[1] != 8 * (i + 1)) return 139;
+            }
+            if (call(-31, (word)ping, 0x11, sizeof ping, 0, 0, 0) != 0x10000003 ||
+                call(-18, task, ping[2], 0, 0, 0, 0) || call(-25, task, control, 0, 0, 0, 0)) return 140;
+            ring[7] = 4;
+            ring[8] = pid + 2;
+            ring[2] = 24;
         }
         if (paired && (call(-18, task, secondary, 0, 0, 0, 0) ||
             !set_bootstrap(task, reply, 0) || bootstrap(task, reply))) return 90;
@@ -741,23 +782,41 @@ int main(int argc, char **args, char **env) {
                     (pass < 2 && alias[pass][last_word] != (pass ? ~child : 0)) ||
                     call(-31, (word)ready, 1, 24, 0, 0, 0)) return 26;
             }
-            if (call(-31, (word)request, audit_trailer | 0x102, 0, sizeof request, target, 3000) ||
-                request[1] != 40 || request[5] != 786 || request[9] != (17u<<16) ||
-                request[20] != child || request[22] != old_version) return 134;
-            consumer = map_queue(task, reply, request[7]);
-            if (!consumer || consumer[0] != 16384 || consumer[1] || consumer[2] != 4 ||
-                consumer[last_word] != child || call(-18, task, request[7], 0, 0, 0, 0)) return 135;
-            consumer[1] = 4;
-            unsigned ack[] = {18,24,request[2],0,0,787}, mode = 1;
+            if (!queue_receive(request, target, 786, 40, child, old_version) ||
+                request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 134;
+            unsigned control = request[7], wake, opts[4] = {2, 1};
+            if (call(-24, task, (word)opts, 0, (word)&wake, 0, 0)) return 141;
+            unsigned bind[32] = {0x80001513,52,control,reply,0,70015,1,wake,0,20u<<16,0,1,0};
+            if (call(-31, (word)bind, audit_trailer | 0x103, 52, sizeof bind, reply, 3000) ||
+                !queue_message(bind, reply, 70115, 40, child, old_version) ||
+                bind[6] != 1 || !bind[7] || bind[9] != (17u<<16)) return 142;
+            consumer = map_queue(task, reply, bind[7]);
+            if (!consumer || consumer[0] != 16384 || consumer[1] || consumer[2] ||
+                consumer[last_word] != child || call(-18, task, bind[7], 0, 0, 0, 0)) return 135;
+            unsigned ready[] = {19,24,control,0,0,70016}, mode = 1;
             if (call(-11, task, (word)consumer, 0, (word)&mode, 0, 0) || mode ||
-                call(-31, (word)ack, 1, sizeof ack, 0, 0, 0)) return 136;
+                call(-31, (word)ready, 1, sizeof ready, 0, 0, 0) ||
+                call(-18, task, control, 0, 0, 0, 0)) return 136;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!queue_receive(request, target, 788, 24, child, old_version) || !request[2]) return 143;
+                unsigned ack[] = {18,24,request[2],0,0,787};
+                if (!queue_receive(request, wake, 0, 24, child, old_version) ||
+                    request[0] != (17u << 8) || request[2] || request[4] ||
+                    call(-31, (word)request, 0x102, 0, sizeof request, wake, 0) != 0x10004003 ||
+                    consumer[1] != 8 * i || consumer[2] != 8 * (i + 1) ||
+                    consumer[3 + 2 * i] != 4 || consumer[4 + 2 * i] != child + i) return 144;
+                consumer[1] = 8 * (i + 1);
+                if ((i && call(-25, task, wake, 0, 0, 0, 0)) ||
+                    call(-31, (word)ack, 1, sizeof ack, 0, 0, 0)) return 145;
+            }
         }
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child ||
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
         if (consumer) {
             unsigned mode = 2;
-            if (consumer[2] != 8 || call(-11, task, (word)consumer, 0, (word)&mode, 0, 0) ||
-                mode != 1 || consumer[0] || consumer[1] || consumer[2] || consumer[last_word]) return 137;
+            if (consumer[1] != 16 || consumer[2] != 24 || consumer[8] != child + 2 ||
+                call(-11, task, (word)consumer, 0, (word)&mode, 0, 0) || mode != 1 ||
+                consumer[0] || consumer[1] || consumer[2] || consumer[8] || consumer[last_word]) return 137;
         }
         for (unsigned i = 0; i < 2; ++i)
             if (alias[i] && (alias[i][0] != child + 1 || alias[i][last_word] != ~(child + 1))) return 27;
