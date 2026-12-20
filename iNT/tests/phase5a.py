@@ -770,7 +770,94 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None):
+# 24C69 requests a task name via XPC. The private descriptor adds four
+# bytes on the wire. Match local port names only within their own process.
+RBS = SERVICES["com.apple.runningboardd"]
+BOARD = TARGETS["com.apple.SpringBoard"]
+TASK_BOOT = re.compile(rf"ipc=boot-adopt port={CA_PORT} task=([1-9][0-9]{{0,9}})")
+TASK_AUDIT = (r" kr=0 sender=(?P<task>[1-9][0-9]{0,9})  audit-pid=(?P<pid>[1-9][0-9]{0,9}) "
+              r"audit-uid=%d audit-gid=%d audit-version=(?P<version>[1-9][0-9]{0,9}) ")
+TASK_REQUEST = re.compile(CA_TRAP + rf"500100231 200131513 (?P<rx>{CA_PORT})(?P<packed>[0-9a-f]{{8}}) "
+                          rf"4000000000000603 0 56ff0000000000 0 vector=192\+40/0\+0 ipc=send port=(?P<port>{CA_PORT}) "
+                          r"id=40000000 size=192 kr=0 -> 0")
+TASK_IN = re.compile(CA_RX + "40000000 size=192" + TASK_AUDIT % (501, 501) +
+                     r" ipc=aux size=40 worker=[1-9][0-9]* flags=6e4002 events=1")
+TASK_TARGET = r" pid=(?P<app>[1-9][0-9]{0,9}) version=(?P<generation>[1-9][0-9]{0,9})"
+TASK_COPY = re.compile(CA_TRAP + rf"500040001 280000012 (?P<port>{CA_PORT}) 2000000000000000 1 0 0 "
+                       r"vector=332\+0/0\+0 ipc=broker-task-copy" + TASK_TARGET +
+                       r" ipc=send port=(?P=port) id=20000000 size=332 kr=0 -> 0")
+TASK_REPLY = re.compile(CA_RX + "20000000 size=336" + TASK_AUDIT % (0, 0) +
+                        " ipc=broker-task-received" + TASK_TARGET + r" live=(?P<live>[01])" + CA_TAIL)
+TASK_DIRECT = re.compile(CA_RX + "77494e74 size=104" + TASK_AUDIT % (501, 501) +
+                         r"worker=[1-9][0-9]* flags=6e4006 events=1")
+
+
+class TaskNameTrace:
+    def __init__(self, program):
+        self.program, self.adopts, self.closed, self.invalid = program, [], False, False
+        self.pending, self.replies, self.direct = None, {}, {}
+
+    def observe(self, number, line, active):
+        if line.startswith("ipc=boot-adopt"):
+            self.adopts.append((number, TASK_BOOT.fullmatch(line)))
+        if " exit[1] " in line or STOP.fullmatch(line) or line.startswith("system child:"):
+            self.closed = True
+            self.invalid |= not active
+        if active and "dyld-images-registered" in line:
+            self.invalid = True
+        if not active or self.closed or self.program not in (RBS, BOARD):
+            return
+        if "ipc=broker-task-" in line:
+            # Never replace an ambiguous first copy or receipt with a later retry.
+            if target := re.search(r"ipc=broker-task-(?:copy|received) pid=([0-9]{1,10}) ", line):
+                packet = TASK_COPY if self.program == RBS else TASK_REPLY
+                self.replies.setdefault(target[1], (number, packet.fullmatch(line), self.pending))
+            self.pending = None
+        elif " id=40000000 " in line:
+            self.pending = (TASK_IN if self.program == RBS else TASK_REQUEST).fullmatch(line)
+        if self.program == BOARD and "ipc=recv " in line:
+            for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
+                self.direct.setdefault(pid, (number, TASK_DIRECT.fullmatch(line)))
+
+    def register(self, traces, images, target):
+        uid = 0 if self.program == RBS else 501
+        if (self.invalid or len(self.adopts) != len(images) or target["uid"] != uid or target["gid"] != uid or
+                any(not m or n >= image["line"] for (n, m), image in zip(self.adopts, images)) or
+                (len(images) == 2 and self.adopts[1][0] <= images[0]["dyldLine"]) or
+                len({m[1] for _, m in self.adopts}) != 1):
+            return
+        self.identity = self.adopts[-1][1][1], str(target["pid"]), str(target["version"])
+        key = target["pid"] if self.program in APP_PATHS else self.program
+        traces[key] = self if key not in traces else None
+
+
+def correlate_task_names(applications, traces, ambiguous):
+    board, broker = traces.get(BOARD), traces.get(RBS)
+    if not board or not broker or {int(board.identity[1]), int(broker.identity[1])} & ambiguous:
+        return
+    for app in applications.values():
+        for attempt in app["attempts"]:
+            target = traces.get(attempt.get("pid"))
+            if not attempt.get("imageVerified") or not target:
+                continue
+            identities = board.identity, broker.identity, target.identity
+            if any(len(set(col)) != 3 or any(not 1 < int(x) <= 0xffffffff for x in col) for col in zip(*identities)):
+                continue
+            _, pid, version = target.identity
+            _, sent, incoming = broker.replies.get(pid, (None,) * 3)
+            number, reply, request = board.replies.get(pid, (None,) * 3)
+            first, direct = board.direct.get(pid, (None, None))
+            if (all((sent, incoming, reply, request, direct)) and request["rx"] == reply["rx"] and
+                    int(request["packed"], 16) == int(request["port"], 16) and
+                    all((m["app"], m["generation"]) == (pid, version) for m in (sent, reply)) and
+                    all((m["task"], m["pid"], m["version"]) == identity
+                        for m, identity in zip((incoming, reply, direct), identities))):
+                attempt["firstTaskNameReply"] = {"springBoardLine": number, "live": reply["live"] == "1",
+                                                 "firstAppAuditLine": first}
+
+
+def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None,
+                   task_names=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -781,6 +868,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     current = None
     milestones = {}
     target_index = 1 if via_proxy else 0
+    names = TaskNameTrace(expected) if task_names is not None and expected in (BOARD, RBS, *APP_PATHS) else None
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened, stores = {}, {}
@@ -794,6 +882,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     for number, line in trace_lines(path):
         if not line:
             continue
+        if names:
+            names.observe(number, line, current and current["dyldLine"] and len(images) == target_index + 1)
         preview = line
         if ".csstore" in line:
             preview = re.sub(r"/InternalDaemon/[^/\s]+/", "/InternalDaemon/<container>/", line)
@@ -897,6 +987,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             return result
     target = images[target_index]
     result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
+    if names and result["imageVerified"] and len(images) == target_index + 1:
+        names.register(task_names, images, target)
     if result["imageVerified"] and target["uid"] == target["gid"] == 501:
         # Keep lsd file access separate from strings seen in the final stores.
         if opened:
@@ -970,7 +1062,7 @@ def application_attempt(applications, jobs, number, line):
     app["attempts"].append(attempt)
 
 
-def verify_applications(folder, applications, jobs, ambiguous):
+def verify_applications(folder, applications, jobs, ambiguous, task_names=None):
     for bundle, app in applications.items():
         for attempt in app["attempts"]:
             pid = attempt.get("pid")
@@ -979,7 +1071,7 @@ def verify_applications(folder, applications, jobs, ambiguous):
                     job[0] != bundle or job[1] <= attempt["spawnLine"]):
                 continue
             attempt["launchdLine"] = job[1]
-            worker = inspect_worker(folder / f"workers/{pid}.stderr.log", pid, app["path"], False)
+            worker = inspect_worker(folder / f"workers/{pid}.stderr.log", pid, app["path"], False, task_names=task_names)
             if not worker["imageVerified"] or len(worker["images"]) != 1:
                 continue
             image = worker["images"][0]
@@ -1034,8 +1126,9 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
 
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
+    task_names = {}
     if result["launchdVerified"]:
-        verify_applications(folder, result["applications"], app_jobs, ambiguous)
+        verify_applications(folder, result["applications"], app_jobs, ambiguous, task_names)
     backboard = services["com.apple.backboardd"]
     scanout = None
     contexts, queues = {}, {}
@@ -1051,8 +1144,9 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
                                           scanout if service is backboard else None, window=window,
-                                          contexts=contexts, queues=queues))
+                                          contexts=contexts, queues=queues, task_names=task_names))
             service["imageVerified"] |= attempt["imageVerified"]
+    correlate_task_names(result["applications"], task_names, ambiguous)
     correlate_contexts(contexts)
     correlate_queues(queues)
     for attempt in services["com.apple.SpringBoard"]["attempts"]:

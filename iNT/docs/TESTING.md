@@ -130,6 +130,10 @@ SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无
 
 应用启动证据单列在 `applications[应用标识].attempts` 中。失败时记录原始启动行、错误码及可识别的拒绝原因，另列动态 UIKit 作业的 `launchdFailures`。同一应用可同时出现多个作业，不能按日志相邻关系配对。可信启动记录要求同一 PID 的唯一成功创建、匹配的 launchd 作业、平台映像、移动用户身份和 dyld 登记。即使 `imageVerified` 为真，仍要分别检查进程是否留存、画面及交互。
 
+若能把 SpringBoard 的请求、RunningBoard 的接收与回信、SpringBoard 的收件及应用首次直接通信匹配到同一组进程，应用启动尝试会附带 `firstTaskNameReply`。其中 `springBoardLine` 和 `firstAppAuditLine` 都是 SpringBoard 工作进程日志的行号。`live` 反映准备投递时能否为该回复分配有效的任务名。匹配不完整时省略该项，后续重试不能替代首次回复。
+
+用 once-014326 与 receiver-020341 回放，前者在第 77584 行得到失效名称，后者在第 75749 行得到有效名称。两轮应用的首条直接审计消息分别到第 78171 和 76342 行才出现。后者的 dmd 也成功打开两份 CoreData 模型并向 Setup 发回消息。仍需单独核对场景就绪、启动覆盖层移除和实际显示。
+
 在 application-010446 冷启动中，Setup 的 PID 38、40 均完成了上述登记。RunningBoard 在首条来自应用的审计消息到达前查询任务名失败，随即要求移除作业。PID 40 还在加载 Wi-Fi 页的表格单元时退出。准备新测试根时，核对 `WiFiKitUI.framework` 下的 `WFAdditionalSetupTableViewCell.nib` 和 `WFBuddyNetworkListCell.nib`。该轮记录了两次 F9 短按及两次侧边键队列读完，第一次之后面板熄屏。窗口正常关闭，尚未核实再次点亮、主屏和应用切换。
 
 在 foreground-013145 冷启动中，Setup 首次打开了 `WFAdditionalSetupTableViewCell.nib`，随后反复查找 `com.apple.dmd`。SpringBoard 同时查询 `com.apple.sleepd.sleepserver`。两项服务对应原版 `/usr/libexec/dmd` 与 `SleepDaemon.framework/sleepd`。补充资源后使用全新数据卷，分别核对报告中的 `services["com.apple.dmd"]`、`services["com.apple.sleepd"]`、来回消息和实际窗口。首次运行保持禁网，不写入注册或激活状态。仅凭缺失服务的重试次数无法确定界面等待的原因。

@@ -162,6 +162,42 @@ class BootEvidence(unittest.TestCase):
                       worker.replace(path, path + ".old"), worker.replace(" f 26 ", " f 27 ")):
             self.assertFalse(inspect(spawn + job, trace)[0]["imageVerified"])
 
+        # Both SpringBoard line numbers are local to its worker, including in the
+        # older capture where a different thread's syscall follows live=0.
+        launch = (f"pc=23a posix_spawn[244] 0 path={phase5a.RBS} task=100 pid=10 host-pid=10 suspended=0 -> 0\n"
+                  "com.apple.xpc.launchd| (system/com.apple.runningboardd [10]) <Notice>: service spawned with pid 10\n")
+        adopt = "ipc=boot-adopt port=1103 task="
+        rbs = (adopt + "108\n" + image(10, phase5a.RBS, 23).replace("=501", "=0") +
+               " ipc=recv port=5103 id=40000000 size=192 kr=0 sender=114  audit-pid=15 audit-uid=501 audit-gid=501 "
+               "audit-version=16  ipc=aux size=40 worker=3 flags=6e4002 events=1\n" +
+               MSG + "500040001 280000012 15103 2000000000000000 1 0 0 vector=332+0/0+0 "
+               "ipc=broker-task-copy pid=38 version=61 ipc=send port=15103 id=20000000 size=332 kr=0 -> 0\n")
+        send = (MSG + "500100231 200131513 b70300003703 4000000000000603 0 56ff0000000000 0 "
+                "vector=192+40/0+0 ipc=send port=3703 id=40000000 size=192 kr=0 -> 0\n")
+        reply = (" ipc=recv port=b703 id=20000000 size=336 kr=0 sender=108  audit-pid=10 audit-uid=0 audit-gid=0 "
+                 "audit-version=23  ipc=broker-task-received pid=38 version=61 live=1resumed thread=2 -> 0\n")
+        direct = (" ipc=recv port=3903 id=77494e74 size=104 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                  "audit-gid=501 audit-version=61 worker=7 flags=6e4006 events=1\n")
+        board = adopt + "114\n" + SPRING_IMAGE + send + reply + direct
+
+        def evidence(sb=board, broker=rbs, app=adopt + "136\n" + worker):
+            (workers / "15.stderr.log").write_text(sb, encoding="utf-8")
+            (workers / "10.stderr.log").write_text(broker, encoding="utf-8")
+            return inspect(launch + spawn + job, app)[0].get("firstTaskNameReply")
+
+        self.assertEqual(evidence(), {"springBoardLine": 5, "live": True, "firstAppAuditLine": 6})
+        earlier = board.replace("1resumed thread=2", "0pc=23fd88d84 fcntl[92] 7 5a 31ecadc08")
+        self.assertEqual(evidence(earlier + send + reply), {"springBoardLine": 5, "live": False, "firstAppAuditLine": 6})
+        for invalid in (board.replace("size=336", "size=332") + send + reply, board.replace("sender=136", "sender=135"),
+                        board.replace("audit-version=23", "audit-version=24"), board.replace("audit-gid=501", "audit-gid=0"),
+                        board.replace(reply, STOP + reply), board.replace("-> 0", "-> 1"), board + SPRING_IMAGE,
+                        board.replace("b7030000", "b8030000"), board.replace("sender=108", "sender=109")):
+            self.assertIsNone(evidence(invalid))
+        for invalid in (rbs.replace("sender=114", "sender=115"), rbs.replace("size=332 kr=0", "size=332 kr=1"),
+                        rbs.replace("version=61", "version=62"), rbs + rbs):
+            self.assertIsNone(evidence(broker=invalid))
+        self.assertIsNone(evidence(app=worker))
+
     def test_proxies_and_pending_waits(self):
         workers = self.folder / "workers"
         workers.mkdir()
