@@ -43,8 +43,18 @@ static void worker(word self, word port, word stack, Event *list, word flags, wo
     if (list && count == 1 && (list->flags & 0x4000)) { // EV_ERROR
         if (port != receipt_port || !(flags & 0x20000) || !(flags & kevent)) fail(44);
         if (flags & 0x400000) {
-            if (receipts != 1 || *(word *)((word)list - 8) != (word)&state ||
-                list->filter != -17 || list->ident != (word)&state || list->data) fail(45);
+            if (*(word *)((word)list - 8) != (word)&state ||
+                list->filter != -17 || list->ident != (word)&state) fail(45);
+            if (receipts == 1) {
+                // Retry the delete using the complete sampled word. Only
+                // bit zero participated in the failed comparison.
+                if (list->data != 70 || list->ext[3] != state) fail(50);
+                ++receipts;
+                list->flags = remove | receipt;
+                work(0x100, (word)list, 1, 0);
+                fail(51);
+            }
+            if (receipts != 2 || list->data || list->ext[3] != state) fail(52);
             ++receipts;
             work(0x100, 0, 0, 0);
         } else {
@@ -60,7 +70,11 @@ static void worker(word self, word port, word stack, Event *list, word flags, wo
             *(word *)((word)list - 8) != list->ident) fail(41);
         ++loops;
         receipt_port = port;
-        list->flags = remove | receipt;
+        state = 0x1234567800000002ull;
+        list->flags = add | remove | enable;
+        list->fflags = 1;
+        list->ext[1] = (word)&state;
+        list->ext[2] = list->ext[3] = 1;
         work(0x100, (word)list, 1, 0);
     } else if (!(flags & kevent)) {
         if (jobs == 2) {
@@ -160,7 +174,7 @@ int main(void) {
     loop.ident = loop.ext[1] = (word)&state;
     if (call8(375, loop.ident, (word)&loop, 1, (word)&result, 1, 0, 0, 0x403) || loops) return 18;
     state = 1;
-    if (call8(375, loop.ident, (word)&loop, 1, (word)&result, 1, 0, 0, 0x403) || loops != 1 || receipts != 2) return 19;
+    if (call8(375, loop.ident, (word)&loop, 1, (word)&result, 1, 0, 0, 0x403) || loops != 1 || receipts != 3) return 19;
     // Neither spin loop issues a syscall. Both contexts must get a time slice.
     if (work(0x20, 0, 1, 0x8ff) || phase != 1) return 20;
     phase = 2;

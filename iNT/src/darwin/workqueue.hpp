@@ -187,10 +187,13 @@ private:
     }
 
     template<class P>
-    static uint32_t inspectQueue(P& p, const Event& e, bool& owned) {
+    static uint32_t inspectQueue(P& p, const Event& e, bool& owned, uint64_t* observed = nullptr) {
         if (!e.ext[1]) return 0;
         uint64_t value;
         if (!p.copyIn(e.ext[1], &value, sizeof value)) return idroid::darwin::EFAULT_;
+        // EV_EXTIDX_WL_VALUE is bidirectional. A caller retrying ESTALE
+        // needs the complete observed word, including the unmasked bits.
+        if (observed) *observed = value;
         if ((value ^ e.ext[3]) & e.ext[2]) return 70; // ESTALE
         owned = (uint32_t(value) & ~3u) != 0;
         return 0;
@@ -200,7 +203,7 @@ private:
     // the waiter, not the workloop itself. They never request a worker upcall.
     template<class P>
     uint32_t syncChange(P& p, uint64_t loop, Event e, std::list<Note>::iterator it,
-                        const SyncWait *continuation) {
+                        const SyncWait *continuation, uint64_t& observed) {
         using namespace idroid::darwin;
         constexpr uint32_t wait = 4, wake = 8, updateQos = 0x10, endOwner = 0x20,
                            discover = 0x80, ignoreStale = 0x100, intermediate = 0x200;
@@ -213,7 +216,7 @@ private:
             if (!(e.flags & disable) || (e.fflags & endOwner)) return EINVAL_;
         }
         bool owned = false;
-        if (auto status = inspectQueue(p, e, owned))
+        if (auto status = inspectQueue(p, e, owned, &observed))
             return status == 70 && (e.fflags & ignoreStale) ? 0 : status;
         // iDroid apply_workloop: a child queue's intermediate owner is a
         // priority inheritance hint. It must not signal the owner's waiter.
@@ -229,6 +232,7 @@ private:
             it = notes.insert(it, Note{e, false, false, false, loop});
         }
         if (waiting && !dropping) {
+            e.ext[3] = observed;
             it->event = e;
             it->waiter = *continuation;
             p.locks.blocking = true;
@@ -255,8 +259,10 @@ private:
     }
 
     template<class P>
-    uint32_t change(P& p, uint64_t loop, Event e, const SyncWait *continuation) {
+    uint32_t change(P& p, uint64_t loop, Event& request, const SyncWait *continuation) {
         using namespace idroid::darwin;
+        // Normalization of a knote must not alter the original receipt.
+        auto e = request;
         bool network = e.filter == -1 || e.filter == -2 || e.filter == -13;
         if (e.filter != -10 && e.filter != -8 && e.filter != -17 && e.filter != -7 &&
             e.filter != -4 && e.filter != proc && !network)
@@ -278,15 +284,15 @@ private:
                 if ((e.flags & remove) || !(e.flags & add)) return ENOENT_;
                 if (!(e.flags & disable)) return EINVAL_;
                 bool owned = false;
-                auto status = inspectQueue(p, e, owned);
+                auto status = inspectQueue(p, e, owned, &request.ext[3]);
                 if (status == 70 && (e.fflags & 0x100)) return 0;
                 return status ? status : ENOENT_;
             }
-            if (command == 4 || command == 8) return syncChange(p, loop, e, it, continuation);
+            if (command == 4 || command == 8) return syncChange(p, loop, e, it, continuation, request.ext[3]);
             if (e.ident != loop) return EINVAL_;
             if (command != 1) return ENOTSUP_; // NOTE_WL_THREAD_REQUEST
             bool owned = false;
-            auto status = inspectQueue(p, e, owned);
+            auto status = inspectQueue(p, e, owned, &request.ext[3]);
             if (status) return status == 70 && (e.fflags & 0x100) ? 0 : status;
             if (e.flags & remove) {
                 if (it != notes.end()) notes.erase(it);

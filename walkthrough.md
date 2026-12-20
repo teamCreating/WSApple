@@ -677,3 +677,9 @@ lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 h
 - 只允许受信 launchd 直接以 501 用户、有效 persona 和原有引导端口发起此类请求。核对用户组，逐层解析 AMFI 的单项 signing-identifier 约束。拒绝额外谓词和不识别的 Sandbox 配置。容器路径须为规范 UUID，并通过客体文件系统读取 MCM 元数据，核对顶层应用标识和数据容器类别；若提供 HOME，必须指向同一容器。
 - 只在现有 D27AP 24C69 启动信任配置下接受已核对的两份原版应用。对照固定路径、CodeDirectory 标识、页签名、CDHash、静态信任类别和受验证的签名槽，两次验证映像。未将类别 14 泛化到其他程序。工作进程能发布受验证的同级身份，普通 exec 清除应用标记，未授予服务代理、启动器或显示发布权。
 - x64 编译、签名及损坏样例、sysctl、46 项 SystemRoot / Cache、31 项证据回归均通过。四份 24C69 实际容器元数据逐一验证自身标识并拒绝错误标识。新启动路径的固件结果待单独核对。
+
+## 2026-12-21 01:15:07 UTC+08:00 · iOS 5A · 在工作循环的 ESTALE 回执中返回最新状态
+
+- application-010031 的 backboardd 第 25125 行开始在同一工作循环的删除操作上重复收到错误 70，SpringBoard 正等待原版 QuartzCore 回复。对照 [XNU 的 EV_EXTIDX_WL_VALUE](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/event_private.h#L256-L261) 和 [工作循环处理](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_event.c#L1999-L2003)，原先只在宿主比较了状态，客体回执始终包含旧值。
+- 仍按原掩码判定过期，读取成功才向回执写入完整 64 位状态。保留 ESTALE 和 IGNORE_ESTALE、EFAULT 以及未成功删除时的注册项。处理工作循环线程请求、同步等待和同步 IPC，其他过滤器仍只修改局部副本。
+- ARM64 客体在删除操作前改变状态，并要求同一工作线程以回执中的完整字重试。旧宿主以 50 退出，新宿主连续两次通过 Runtime.test_workqueue 的 7 个探针。application-010446 是前一个宿主的独立重试，不作为该修复的固件验收。
