@@ -38,6 +38,20 @@ def image(pid, path, version):
 PROXY_IMAGE = image(45, phase5a.PROXY, 46)
 BACK_IMAGE = image(45, BACK, 57)
 SPRING_IMAGE = image(15, SPRING, 16)
+
+
+def icon_save(name, size):
+    folder = "/var/mobile/Library/SpringBoard"
+    tmp = f"{folder}/(A Document Being Saved By SpringBoard)"
+    return (f"pc=a open[5] 11 40100000 0 path={folder} -> 5\n"
+            f"pc=a mkdir[136] 12 1c0 path={tmp} -> 0\n"
+            f"pc=a open[5] 13 40100000 0 path={tmp}/ -> 6\n"
+            f"pc=a openat_dprotected_np[218] 6 14 a02 4 0 1b6 ffffffff path={name} -> 9\n"
+            f"pc=a write[4] 9 15 {size:x} -> {size:x}\n"
+            "pc=a fsync[95] 9 -> 0\n"
+            f"pc=a renameat[465] 6 16 5 17 path={name} path={name} -> 0\n")
+
+
 MSG = "pc=23fd83cd0 mach_msg2_trap[-47] 17ffffdc40 "
 ITERATOR = (MSG + "200000003 f480001513 140300000703 b4400000000 140300000001 30 0 "
             "io-iterator=3403 wake=3303 service=0 mig=2884 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
@@ -263,6 +277,8 @@ class BootEvidence(unittest.TestCase):
         with_aux = server.replace(" ipc=ool", " ipc=aux size=40  ipc=ool")
         self.assertEqual(inspect(vector, with_aux)["quartzCore9d0a"][0],
                          dict(correlated["quartzCore9d0a"][0], auxBytes=40))
+        self.assertEqual(inspect(vector, with_aux.replace("size=87", "size=75")),
+                         inspect(vector, with_aux))
         self.assertEqual(inspect(client, with_aux), sent)
         self.assertEqual(inspect(client, server.replace("size=87", "size=124")), correlated)
         self.assertEqual(inspect(client, server.replace("size=87", "size=75")), correlated)
@@ -299,6 +315,66 @@ class BootEvidence(unittest.TestCase):
                 self.assertEqual(inspect(client, bad), sent)
         self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
         self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
+
+    def test_icon_saves_and_final_preferences_location_are_separate(self):
+        (self.folder / "startup.stderr.log").write_text(STARTUP)
+        workers = self.folder / "workers"
+        workers.mkdir()
+        directory = self.folder / "var/mobile/Library/SpringBoard"
+        directory.mkdir(parents=True)
+        names = ("DesiredIconState.plist", "IconState.plist")
+        data = plistlib.dumps({"iconLists": [[], ["private.bundle", {}, "com.apple.Preferences"]]},
+                              fmt=plistlib.FMT_BINARY)
+        (directory / names[0]).write_bytes(data)
+        trace = (SPRING_IMAGE + icon_save("Other.plist", 100) + icon_save(names[0], 100) +
+                 icon_save(names[1], 100) + icon_save(names[0], len(data)))
+        (workers / "15.stderr.log").write_text(trace)
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        saves = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]["iconStateSaves"]
+        self.assertEqual(set(saves), set(names))
+        self.assertEqual(saves[names[0]]["first"], {"directoryLine": 10, "mkdirLine": 11,
+                         "tempDirectoryLine": 12, "openLine": 13, "writeLine": 14,
+                         "fsyncLine": 15, "renameLine": 16})
+        self.assertEqual(saves[names[0]]["last"], {"renameLine": 30, "bytes": len(data)})
+        self.assertEqual(report["preferencesInFinalIconState"], {names[0]: {"pageIndex0": 1, "iconIndex0": 2}})
+        self.assertNotIn("private.bundle", json.dumps(report))
+        self.assertNotIn("homeScreen", report)
+
+    def test_icon_saves_require_verified_directory_write_sync_and_rename(self):
+        worker = self.folder / "15.stderr.log"
+        save = icon_save("IconState.plist", 100)
+        for trace in (save + SPRING_IMAGE, SPRING_IMAGE + STOP + save,
+                      SPRING_IMAGE + "pc=a exit[1] 0 -> 0\n" + save,
+                      SPRING_IMAGE.replace("uid=501", "uid=0") + save,
+                      SPRING_IMAGE.replace("platform=1", "platform=0") + save,
+                      SPRING_IMAGE + save.replace("pc=a mkdir", "pc=a close[6] 5 -> 0\npc=a mkdir"),
+                      *(SPRING_IMAGE + save.replace(old, new) for old, new in (
+                          ("Library/SpringBoard", "Library/Other"), ("218] 6", "218] 5"),
+                          ("4] 9", "4] 8"), ("64 -> 64", "64 -> 63"), ("95] 9", "95] 7"),
+                          ("465] 6", "465] 7"), ("16 5", "16 6"), ("plist -> 0", "plist -> errno 2"),
+                          ("IconState.plist -> 0", "DesiredIconState.plist -> 0")))):
+            worker.write_text(trace)
+            attempt = phase5a.inspect_worker(worker, 15, SPRING, False)
+            self.assertNotIn("iconStateSaves", attempt.get("milestones", {}))
+
+    def test_icon_plist_only_accepts_one_direct_preferences_entry(self):
+        path = self.folder / "var/mobile/Library/SpringBoard/IconState.plist"
+        path.parent.mkdir(parents=True)
+        prefs = "com.apple.Preferences"
+        def locate():
+            return phase5a.preferences_location(self.folder, path.name, path.stat().st_size)
+
+        for pages in (None, [prefs], [[{"iconLists": [[prefs]]}]], [[prefs, prefs]], [[prefs], None]):
+            path.write_bytes(plistlib.dumps({"iconLists": pages}, fmt=plistlib.FMT_BINARY))
+            self.assertIsNone(locate())
+        for raw in (b"bad", b"bplist00" + b"\xff" * 64, b"bplist00" + bytes(1 << 20)):
+            path.write_bytes(raw)
+            self.assertIsNone(locate())
+        path.write_bytes(plistlib.dumps({"iconLists": [[prefs]]}, fmt=plistlib.FMT_BINARY))
+        self.assertEqual(locate(), {"pageIndex0": 0, "iconIndex0": 0})
+        self.assertIsNone(phase5a.preferences_location(self.folder, path.name, path.stat().st_size - 1))
+        (self.folder / "alias").hardlink_to(path)
+        self.assertIsNone(locate())
 
     def test_launch_services_reports_only_observed_app_files(self):
         path = self.folder / "24.stderr.log"

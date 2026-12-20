@@ -84,6 +84,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 已核验的目标进程在 `services.*.attempts[].milestones` 中记录二进制设备通知注册、HID 请求与回复、显示请求的物理日志行，以及异常停止时可见的客体调用栈。常规请求每类最多保留 16 项，QuartzCore 远程上下文最多保留 64 项。应按同一 PID 和端口对照原始日志。HID 连接成功并不能验证触摸事件，显示请求的 `waiting` 也不能验证首帧。
 
+在 24C69 上，`iconStateSaves` 标出 SpringBoard 首次通过临时文件完整写入、同步并原子替换图标布局的日志行。每种文件另记最后一次匹配的替换行和长度。采集器仅识别实测的连续保存序列及 1 MiB 以内的二进制 plist。若本轮最终文件大小吻合，且“设置”标识在页面列表中直接出现一次，`preferencesInFinalIconState` 会记录从零开始的页号和列表索引。小组件也占列表项。预期布局 `DesiredIconState.plist` 和实际保存的 `IconState.plist` 分开记录，均不能据此推算触摸位置或证明画面已显示。
+
 指定 `--display` 后，采集器会请求 `--boot --frame <新目录>/panel.bmp`。仅原版 backboardd 通过 IOMobileFramebuffer 提交的全屏单层 BGRA 表面能产生这张图。采集器核对进程及审计版本、交换令牌、表面编号、像素尺寸和提交序号，同时检查 BMP 的完整性与 RGB 变化。`panelOutput.verified` 只说明显示路径交付了非纯色图像。还要查看图像和输入记录，才能判定主屏、应用切换及交互。若没有面板提交，不会生成占位图或覆盖已有文件。
 
 在上面的采集命令中添加 `--window` 并换用新的证据目录，可以在窗口中观察系统面板。直接运行宿主时，将 `--frame` 和文件名替换为 `--window`。两种模式都要求指定 `--display`。只有窗口模式向通过身份校验的 backboardd 提供虚拟触摸屏。原版 HID 插件须先匹配服务并订阅通知，窗口还须已绘制当前进程的画面且处于前台并拥有焦点，才会转发主触点或鼠标左键。切换显示进程或重新订阅会清空先前的输入。截帧模式不开启该设备。

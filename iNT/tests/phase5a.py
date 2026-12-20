@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -88,7 +89,7 @@ CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
            r"pc=[0-9a-f]{1,16} [a-z0-9_]{1,64}\[-?[0-9]{1,4}\][^\r\n]{0,1024})")
 # The private task-name descriptor expands the request by four bytes.
 CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT +
-                   r"(?P<aux> ipc=aux size=40 )? ipc=ool size=(?(aux)87|(?:75|87|124)) "
+                   r"(?P<aux> ipc=aux size=40 )? ipc=ool size=(?(aux)(?:75|87)|(?:75|87|124)) "
                    r"(?:worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1|" + CA_TAIL + ")")
 CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + CA_TAIL)
 
@@ -199,6 +200,103 @@ def inspect_panel(folder, display, panels, attempts, *, window=False):
     except (OSError, ValueError, OverflowError) as error:
         result["error"] = str(error)
     return result
+
+
+ICON_DIR = "var/mobile/Library/SpringBoard"
+ICON_TMP = re.escape(f"/{ICON_DIR}/(A Document Being Saved By SpringBoard)")
+ICON_PC = r"pc=[0-9a-f]{1,16} "
+ICON_PTR = r"[0-9a-f]{1,16}"
+ICON_FD = r"[1-9a-f][0-9a-f]{0,7}"
+ICON_OPEN = re.compile(ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=/{ICON_DIR}/? -> ({ICON_FD})")
+# 24C69 writes a sibling temporary file and commits it with renameat.
+# Require the same directory descriptors, a complete write and a synced file.
+ICON_SAVE = re.compile(
+    ICON_PC + rf"mkdir\[136\] {ICON_PTR} 1c0 path={ICON_TMP} -> 0\n" +
+    ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path={ICON_TMP}/ -> (?P<src>{ICON_FD})\n" +
+    ICON_PC + rf"openat_dprotected_np\[218\] (?P=src) {ICON_PTR} a02 4 0 1b6 ffffffff "
+              rf"path=(?P<file>(?:Desired)?IconState\.plist) -> (?P<fd>{ICON_FD})\n" +
+    ICON_PC + rf"write\[4\] (?P=fd) {ICON_PTR} (?P<size>[1-9a-f][0-9a-f]{{0,7}}) -> (?P=size)\n" +
+    ICON_PC + r"fsync\[95\] (?P=fd) -> 0\n" +
+    ICON_PC + rf"renameat\[465\] (?P=src) {ICON_PTR} (?P<dst>{ICON_FD}) {ICON_PTR} "
+              r"path=(?P=file) path=(?P=file) -> 0")
+
+
+class IconStateTrace:
+    def __init__(self):
+        self.directory = None
+        self.steps = []
+        self.saves = {}
+
+    def observe(self, number, line):
+        if match := ICON_OPEN.fullmatch(line):
+            self.directory = number, match[1]
+            self.steps.clear()
+        elif self.directory:
+            start, fd = self.directory
+            if (number - start > 64 or len(line) > 512 or f" close[6] {fd} " in line or
+                    " dup2[" in line or (" open" in line and line.endswith(f" -> {fd}"))):
+                self.directory = None
+                return
+            if " mkdir[136] " in line:
+                self.mkdir = number
+                self.steps.clear()
+            elif not self.steps or number != self.mkdir + len(self.steps):
+                return
+            self.steps.append(line)
+            if len(self.steps) == 6:
+                match = ICON_SAVE.fullmatch("\n".join(self.steps))
+                self.steps.clear()
+                if match and match["dst"] == fd and len({fd, match["src"], match["fd"]}) == 3:
+                    row = self.saves.setdefault(match["file"], {"first": {
+                        "directoryLine": start, "mkdirLine": number - 5, "tempDirectoryLine": number - 4,
+                        "openLine": number - 3, "writeLine": number - 2, "fsyncLine": number - 1,
+                        "renameLine": number}})
+                    row["last"] = {"renameLine": number, "bytes": int(match["size"], 16)}
+
+
+def preferences_location(folder, name, size):
+    """Read only the final, bounded binary plist. Its contents can differ from the first save."""
+    if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
+        return
+    path = folder
+    try:
+        for part in ("", *ICON_DIR.split("/"), name):
+            path /= part
+            info = path.lstat()
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return
+            if part != name and not stat.S_ISDIR(info.st_mode):
+                return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            return
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return
+            data = stream.read(size + 1)
+        if len(data) != size or not data.startswith(b"bplist00"):
+            return
+        offset, ref, count, root, table = struct.unpack_from(">6xBBQQQ", data, -32)
+        if (offset not in (1, 2, 4, 8) or ref not in (1, 2, 4, 8) or not root < count <= 16384 or
+                table < 8 or table + count * offset != size - 32):
+            return
+        state = plistlib.loads(data, fmt=plistlib.FMT_BINARY)
+        pages = state.get("iconLists") if isinstance(state, dict) else None
+        if not isinstance(pages, list) or len(pages) > 64:
+            return
+        found = None
+        for page, items in enumerate(pages):
+            if not isinstance(items, list) or len(items) > 1024:
+                return
+            for index, item in enumerate(items):
+                if not isinstance(item, (str, dict)):
+                    return
+                if item == "com.apple.Preferences":
+                    if found:
+                        return
+                    found = {"pageIndex0": page, "iconIndex0": index}
+        return found
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, plistlib.InvalidFileException):
+        return
 
 
 class ContextTrace:
@@ -543,6 +641,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     setup = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
+    icons = IconStateTrace() if context.client else None
     queue = HidQueueClient(milestones) if context.client else HidQueueServer()
     for number, line in trace_lines(path):
         if not line:
@@ -587,6 +686,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             if "exit" not in result and "stop" not in milestones:
                 context.observe(number, line)
                 queue.observe(number, line)
+                if icons:
+                    icons.observe(number, line)
             record_milestone(milestones, number, line, setup=setup, window_hid=(
                 backboard and "exit" not in result and
                 current["uid"] == current["gid"] == 501 and current["version"] > 1))
@@ -627,6 +728,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
         if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
+            if icons and icons.saves:
+                milestones["iconStateSaves"] = icons.saves
             if context.rows:
                 milestones["quartzCore9d0a"] = context.rows
             identity = (pid, target["version"])
@@ -702,6 +805,10 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
             service["imageVerified"] |= attempt["imageVerified"]
     correlate_contexts(contexts)
     correlate_queues(queues)
+    for attempt in services["com.apple.SpringBoard"]["attempts"]:
+        for name, save in attempt.get("milestones", {}).get("iconStateSaves", {}).items():
+            if position := preferences_location(folder, name, save["last"]["bytes"]):
+                result.setdefault("preferencesInFinalIconState", {})[name] = position
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display:
         result["windowPaint" if window else "panelOutput"] = inspect_panel(
