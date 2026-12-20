@@ -4,7 +4,7 @@ $root = Split-Path -Parent $PSScriptRoot
 $tool = Join-Path $root 'tools\desktop-shortcut.ps1'
 $python = Join-Path $root '.venv\Scripts\pythonw.exe'
 $launcher = Join-Path $root 'tools\ipa.py'
-$shell = New-Object -ComObject WScript.Shell
+$shell = New-Object -ComObject Shell.Application
 $folder = Join-Path ([IO.Path]::GetTempPath()) "iuwp $([guid]::NewGuid())"
 [IO.Directory]::CreateDirectory($folder) | Out-Null
 try {
@@ -22,15 +22,19 @@ try {
         $launcher, $library, $sysroot, $hostPath, $identifier
     $defaultArgs = '"{0}" --library "{1}" run --window --reuse-window {2}' -f $launcher, (Join-Path $env:LOCALAPPDATA 'iUWP\Apps'), $identifier
     foreach ($path in $file, $default) {
-        $link = $shell.CreateShortcut($path)
+        $item = $shell.NameSpace($folder).ParseName([IO.Path]::GetFileName($path))
+        $link = $item.GetLink
+        # ShellLinkObject.Arguments truncates the command at MAX_PATH.
+        $actual = $item.ExtendedProperty('System.Link.Arguments')
         $arguments = if ($path -eq $file) { $expected } else { $defaultArgs }
-        if ($link.TargetPath -ne $python -or $link.WorkingDirectory -ne $root -or $link.Arguments -cne $arguments) {
-            throw "Unexpected shortcut at $path with arguments $($link.Arguments)"
+        if ($link.Path -ne $python -or $link.WorkingDirectory -ne $root -or $actual -cne $arguments) {
+            throw "Unexpected shortcut at $path with arguments $actual"
         }
     }
     foreach ($mode in 'off', 'loopback', 'client') {
         & $tool -Identifier $identifier -Output $networkFile -Network $mode
-        $arguments = $shell.CreateShortcut($networkFile).Arguments
+        $item = $shell.NameSpace($folder).ParseName([IO.Path]::GetFileName($networkFile))
+        $arguments = $item.ExtendedProperty('System.Link.Arguments')
         if ($arguments -cne $defaultArgs.Replace('--reuse-window', "--reuse-window --network $mode")) {
             throw "Unexpected network arguments $arguments"
         }

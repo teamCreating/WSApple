@@ -140,6 +140,7 @@ struct Mounts {
     std::filesystem::path home;
     std::filesystem::path systemData;
     std::filesystem::path bundle;
+    std::filesystem::path installation; // Leased installer directory, independent of the writable home.
     std::filesystem::path sysroot;
     std::filesystem::path runtime;
     std::vector<std::string_view> runtimeLibraries;

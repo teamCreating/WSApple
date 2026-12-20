@@ -963,9 +963,7 @@ int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mo
         catch (const std::system_error&) { /* Optional on filesystems without file IDs. */ }
     }
     // Only use the installer's re-encoded icon beside the versioned bundle.
-    if (!paths.bundleIdentifier.empty() && paths.home.filename() == L"data" &&
-        paths.bundle.parent_path() == paths.home.parent_path())
-        desktop.iconPath = paths.home.parent_path() / L"shell.ico";
+    if (!paths.installation.empty()) desktop.iconPath = paths.installation / L"shell.ico";
     desktop.trace = trace;
     desktop.composition.enabled = std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_DIRECT_COMPOSITION=1") != paths.environment.end();

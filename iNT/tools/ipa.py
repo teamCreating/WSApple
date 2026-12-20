@@ -579,12 +579,24 @@ def frame_count(value):
 def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None, window=False,
         network=None, display=None, frame=None, trace=False, timeout_ms=None, instruction_limit=None, tap=None,
         uikit=False, auto_uikit=False, type_text=None, keys=(), pick_file=None, guest_env=(), cancel_picker=False,
-        local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False):
+        local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False,
+        data_home=None):
     if network is not None and network not in NETWORK_MODES:
         raise ValueError(f"--network must be one of {', '.join(NETWORK_MODES)}")
     home = location(library, identifier)
     check_library(library)
     record, folder = installation(home, identifier)
+    if data_home is not None:
+        # An external session owns this volume, including temporary cleanup.
+        # Never silently recreate it or fall back to the installer's data.
+        data_home = Path(os.path.abspath(data_home))
+        if data_home.name != "data" or data_home.parent.name != home.name:
+            raise ValueError("data home does not match the installed bundle")
+        check_library(data_home)
+        library_root = library.resolve(strict=True)
+        data_root = data_home.resolve(strict=True)
+        if data_root.is_relative_to(library_root) or library_root.is_relative_to(data_root):
+            raise ValueError("external data home and app library must be separate")
     guest_env = list(guest_env)
     group_variable = "IUWP_PRIVATE_APP_GROUP="
     selected = None
@@ -693,7 +705,8 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         # fresh home and cannot provide the original version for this launch.
         if installation(home, identifier)[1] != folder:
             directory(folder)
-        tail = ["--home", prepare_data(home), folder / record["executable"], *args]
+        data = prepare_data(home) if data_home is None else data_home
+        tail = ["--home", data, folder / record["executable"], *args]
         if uikit or local_pasteboard:
             with tempfile.TemporaryDirectory(prefix="iuwp-ui-") as tmp:
                 runtime = Path(tmp)
@@ -810,6 +823,7 @@ def main(argv=None):
     group.add_argument("identifier")
     launch = actions.add_parser("run")
     launch.add_argument("--host", type=Path, help="override the native Windows runtime executable")
+    launch.add_argument("--data-home", type=Path, help="use a prepared application container outside the library")
     launch.add_argument("--window", action="store_true", help="open an interactive desktop window")
     launch.add_argument("--reuse-window", action="store_true",
                         help="restore a running window for this installation, keeping its current permissions")
@@ -874,7 +888,8 @@ def main(argv=None):
             option = "--uikit" if cli.uikit else "--auto-uikit"
             launch.error(f"{option} requires --sysroot and either --window or --display with --frame")
         return run(cli.library, cli.identifier, cli.args, cli.dyld, cli.cache, cli.sysroot,
-                   host=cli.host, window=cli.window, reuse_window=cli.reuse_window, network=cli.network, uikit=cli.uikit, auto_uikit=cli.auto_uikit,
+                   host=cli.host, window=cli.window, reuse_window=cli.reuse_window, network=cli.network,
+                   uikit=cli.uikit, auto_uikit=cli.auto_uikit, data_home=cli.data_home,
                    local_pasteboard=cli.local_pasteboard, isolated_pasteboard=cli.isolated_pasteboard,
                    close_after_frame=cli.close_after_frame,
                    display=cli.display, frame=cli.frame, trace=cli.trace, timeout_ms=cli.timeout_ms,

@@ -1,6 +1,6 @@
 # WSApple Phase 0–6 实施与验收手册
 
-WSApple 从两个已有实现起步。Phase 0–6 是新项目的验收顺序，所有阶段都需要在 WSApple 中重新验证。iNT 和 WSM 的历史结果只用于选择基线、定位差异。Phase 0 的根目录测试命令来自本地集成版本 `7b3585b`，当前分支的 `test.ps1` 提供 Phase 1 回归。
+WSApple 从两个已有实现起步。Phase 0–6 是新项目的验收顺序，所有阶段都需要在 WSApple 中重新验证。iNT 和 WSM 的历史结果只用于选择基线、定位差异。Phase 0 的根目录测试命令来自本地集成版本 `7b3585b`，当前分支的 `test.ps1` 提供 Phase 1 和 Phase 5B iOS 回归。
 
 ## 沿用 WSM 的开发方法
 
@@ -89,6 +89,8 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 **交付证据**　每一步对应的系统日志、界面记录和输入结果。参考 [WSM 图形测试](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/tests/phase5_graphics.rs)和 [图形交接记录](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/docs/phase5-handoff.md#L31-L50)。
 
 ## Phase 5B　独立应用集成到 Windows
+
+**iOS 验收记录**　[快捷方式与复现步骤](phase5b-ios.md)。Windows 11 x64 与 iOS 27.3（24C69）上已通过 Calculator 原窗口唤回、三类环境隔离、FileManager 中文上屏、取消与保存测试。自动化用例发送 Win32 输入法消息，实体键盘选词和任务栏手动切换仍待验证。
 
 **可运行成果**　从 Windows 快捷方式启动应用，后台按需准备服务。用户只看到应用窗口，可使用输入法、任务栏和窗口切换。建立应用、环境、窗口与附属对话框的对应关系。
 

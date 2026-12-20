@@ -1,0 +1,263 @@
+"""Launch real iOS shortcuts with the Windows shell on a private desktop."""
+
+import _winapi
+import argparse
+from contextlib import contextmanager
+import ctypes as ct
+from ctypes import wintypes as wt
+import hashlib
+import json
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from PIL import ImageChops
+
+from ios_editor import exercise_editor
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "iNT/tests"))
+from calculator import digits, frame
+from ipa import launcher
+from lifecycle import Process, Window, enum_proc, isolated_desktop, spawn, user
+from parallel_apps import verified_releases, visible
+
+SHELL = [shutil.which("pwsh"), "-NoProfile", "-NonInteractive", "-File",
+         ROOT / "integration/ios_link.ps1", "-Link"]
+user.GetPropW.argtypes = [wt.HWND, wt.LPCWSTR]
+user.GetPropW.restype = wt.HANDLE
+user.IsWindowVisible.argtypes = [wt.HWND]
+kernel = ct.WinDLL("kernel32", use_last_error=True)
+kernel.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+kernel.CreateJobObjectW.restype = wt.HANDLE
+kernel.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+kernel.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+
+
+def windows(desktop):
+    found = {}
+
+    @enum_proc
+    def visit(hwnd, unused):
+        if user.IsWindowVisible(hwnd):
+            name, pid = ct.create_unicode_buffer(128), wt.DWORD()
+            user.GetClassNameW(hwnd, name, len(name))
+            # Windows creates its own input method surfaces in the host.
+            # Count iNT windows and detect exposed consoles or error dialogs.
+            if name.value in ("iUWP.Desktop", "ConsoleWindowClass", "#32770"):
+                user.GetWindowThreadProcessId(hwnd, ct.byref(pid))
+                found[hwnd] = (pid.value, name.value)
+        return True
+
+    user.EnumDesktopWindows(desktop[1], visit, 0)
+    return found
+
+
+class Shortcut:
+    def __init__(self, options, workspace, desktop, name, identifier, *flags):
+        self.desktop = desktop
+        self.name = name
+        self.link = workspace / (name + ".lnk")
+        self.logs = workspace / name
+        self.logs.mkdir()
+        self.identifier = identifier
+        details = json.loads(subprocess.check_output([
+            *SHELL, self.link, "-Workspace", workspace, "-App", identifier, "-Tool", options.tool,
+            "-Python", sys.executable, "-HostPath", options.host, "-Display", "390x844",
+            "-TraceDirectory", self.logs, *flags]))
+        self.home = Path(details["home"]) if details["home"] else None
+        self.identity = details["id"]
+        if bool(self.home) != bool(self.identity):
+            raise AssertionError("taskbar identity must follow the persistent home")
+
+    @contextmanager
+    def start(self):
+        before = set(self.logs.glob("window-*.log"))
+        output = self.logs / f"shell-{len(before)}.out"
+        errors = output.with_suffix(".err")
+        # The shell proxy waits for a GUI executable, which may itself be
+        # waiting on an error dialog before a native app window exists.
+        job = kernel.CreateJobObjectW(None, None)
+        if not job:
+            raise ct.WinError(ct.get_last_error())
+        child = None
+        try:
+            child = spawn([*SHELL, self.link, "-Launch"], self.desktop[0], output, errors)
+            if not kernel.AssignProcessToJobObject(job, child.handle):
+                raise ct.WinError(ct.get_last_error())
+            end = time.monotonic() + 60
+            while not (logs := set(self.logs.glob("window-*.log")) - before):
+                if any(kind == "#32770" for _, kind in windows(self.desktop).values()):
+                    raise AssertionError(f"launch dialog for {self.name}")
+                if not _winapi.WaitForSingleObject(child.handle, 50) or time.monotonic() > end:
+                    raise AssertionError(f"no host log for {self.name}: {windows(self.desktop)}")
+            log, = logs
+            yield log, output
+            if _winapi.WaitForSingleObject(child.handle, 15000):
+                raise TimeoutError(f"shortcut did not exit: {self.name}")
+            if _winapi.GetExitCodeProcess(child.handle):
+                raise AssertionError(f"shortcut failed: {self.name}")
+        except Exception as exc:
+            if errors.exists():
+                exc.add_note(errors.read_text(errors="replace")[-1000:])
+            for log in set(self.logs.glob("window-*.log")) - before:
+                with log.open("rb") as trace:
+                    trace.seek(max(0, log.stat().st_size - 1500))
+                    exc.add_note(trace.read().decode(errors="replace"))
+            raise
+        finally:
+            if child:
+                if _winapi.WaitForSingleObject(child.handle, 0):
+                    kernel.TerminateJobObject(job, 1)
+                    if _winapi.WaitForSingleObject(child.handle, 5000):
+                        _winapi.TerminateProcess(child.handle, 1)
+                _winapi.CloseHandle(child.handle)
+            _winapi.CloseHandle(job)
+
+    @contextmanager
+    def open(self):
+        previous = windows(self.desktop)
+        with self.start() as (log, output), log.open("rb") as trace:
+            end = time.monotonic() + 40
+            while not (added := windows(self.desktop).keys() - previous.keys()):
+                if time.monotonic() > end:
+                    raise TimeoutError(f"waiting for {self.name}")
+                time.sleep(.05)
+            hwnd, = added
+            pid, kind = windows(self.desktop)[hwnd]
+            if kind != "iUWP.Desktop":
+                raise AssertionError(f"unexpected visible window {kind}")
+            # Keep a handle to the native host, independent of the link target.
+            handle = _winapi.OpenProcess(0x101001, False, pid)  # synchronize, query, terminate
+            try:
+                app = Window(Process(handle=handle, pid=pid), self.desktop[1],
+                             output, trace, self.desktop[0])
+                app.marker(b"frame submitted")
+                app.wait(lambda: visible(app), "visible app", timeout=40)
+                with log.open("rb") as header:
+                    identity = next(line.split(b"desktop app-id=")[1].strip().decode()
+                                    for line in header if b"desktop app-id=" in line)
+                if ((self.identity and self.identity != identity) or not user.GetPropW(hwnd, identity)
+                        or app.hwnd != hwnd or windows(self.desktop).keys() - previous.keys() != {hwnd}):
+                    raise AssertionError(f"shortcut={self.identity}, taskbar={identity}, "
+                                         f"property={user.GetPropW(hwnd, identity)}, HWND={app.hwnd}/{hwnd}, "
+                                         f"windows={windows(self.desktop)}, previous={previous}")
+                print(f"{self.name} PID {pid} HWND {hwnd} {identity}", flush=True)
+                yield app
+                app.close()
+            finally:
+                if _winapi.WaitForSingleObject(handle, 0):
+                    user.PostMessageW(hwnd, 0x10, 0, 0)
+                    if _winapi.WaitForSingleObject(handle, 15000):
+                        _winapi.TerminateProcess(handle, 1)
+                        _winapi.WaitForSingleObject(handle, 10000)
+                _winapi.CloseHandle(handle)
+
+    def restore(self, app):
+        before = windows(self.desktop)
+        app.minimize(True)
+        with self.start() as (log, _):
+            app.wait(lambda: not user.IsIconic(app.hwnd), "shortcut restore", timeout=15)
+        if (before != windows(self.desktop) or not app.owns(app.hwnd)
+                or b"iUWP window reused" not in log.read_bytes()):
+            raise AssertionError("relaunch did not keep the original PID and HWND")
+        print(f"{self.name} restored PID {app.process.pid} HWND {app.hwnd}", flush=True)
+
+
+def calculate(primary, other, record):
+    with primary.open() as app:
+        for key, x, y in (("2", .377, .825), ("3", .618, .825), ("=", .862, .936)):
+            before = digits(frame(app))
+            if key == "3":
+                app.click(.862, .825)  # +
+            app.click(x, y)
+            app.wait(lambda: ImageChops.difference(before, digits(frame(app))).getbbox(), key, timeout=30)
+        result = frame(app)
+        record("calculator-result", result)
+        with other.open() as second:
+            if (app.process.pid == second.process.pid or primary.identity == other.identity
+                    or digits(frame(second)) == digits(result)):
+                raise AssertionError("the isolated app inherited the primary state")
+            second.minimize(True)
+            primary.restore(app)
+            if not user.IsIconic(second.hwnd) or digits(frame(app)) != digits(result):
+                raise AssertionError("wrong environment restored or result changed")
+            record("calculator-restored", frame(app))
+            app.minimize(True)
+            other.restore(second)
+            if not user.IsIconic(app.hwnd):
+                raise AssertionError("isolated shortcut woke the primary window")
+    prefs = Path("Library/Preferences") / f"{primary.identifier}.plist"
+    for shortcut, expected in ((primary, [("2 + 3", "5", 5)]), (other, [])):
+        path = shortcut.home / prefs
+        values = plistlib.loads(path.read_bytes()) if path.exists() else {}
+        history = json.loads(values.get("calculationHistory.v1", "[]"))
+        actual = [(row["expression"], row["result"], row["value"]) for row in history]
+        if actual != expected:
+            raise AssertionError(f"{shortcut.name} history {actual}")
+        print(f"{shortcut.name} history {actual}", flush=True)
+
+
+def temporary_windows(workspace, shortcut):
+    base = workspace / "environments/temporary"
+    if shortcut.home or base.exists():
+        raise AssertionError("shortcut creation allocated a temporary environment")
+    with shortcut.open() as first:
+        original, = base.iterdir()
+        with shortcut.open() as second:
+            if first.hwnd == second.hwnd or len(list(base.iterdir())) != 2:
+                raise AssertionError("temporary window or volume was reused")
+        if list(base.iterdir()) != [original] or not first.owns(first.hwnd):
+            raise AssertionError("the second exit affected the first session")
+    if any(base.iterdir()):
+        raise AssertionError("temporary data left after host exit")
+    print("Two concurrent temporary windows closed and released their own data.", flush=True)
+
+
+def exercise(options):
+    def record(name, image):
+        if options.evidence:
+            image.save(options.evidence / (name + ".png"))
+
+    if options.evidence:
+        options.evidence.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="WSApple iOS ") as temp, isolated_desktop() as desktop:
+        workspace = Path(temp) / "工作 区"
+        info = json.loads(subprocess.check_output([options.tool, "prepare", "--source",
+                                                   options.sysroot, "--out", workspace]))
+        print("iOS", info["firmware"]["version"], info["firmware"]["build"], flush=True)
+        for label, identifier, digest in verified_releases("calculator", "filemanager"):
+            ipa = getattr(options, label)
+            with ipa.open("rb") as source:
+                if hashlib.file_digest(source, "sha256").hexdigest() != digest:
+                    raise ValueError(f"Unexpected release asset for {identifier}")
+            if launcher.install(workspace / "Apps", ipa, expected_id=identifier):
+                raise RuntimeError(f"Installation failed for {identifier}")
+            primary = Shortcut(options, workspace, desktop, label, identifier)
+            if label == "calculator":
+                isolated = Shortcut(options, workspace, desktop, "isolated", identifier,
+                                    "-Isolated", '工作 "A"\\')
+                calculate(primary, isolated, record)
+                temporary_windows(workspace, Shortcut(options, workspace, desktop,
+                                                      "temporary", identifier, "-Temporary"))
+            else:
+                document = primary.home / "Documents/Vault/Example.txt"
+                document.parent.mkdir()
+                document.write_bytes(b"Start")
+                with primary.open() as app:
+                    exercise_editor(app, document, record, lambda: primary.restore(app))
+                if document.read_bytes() != "Start中文测试".encode():
+                    raise AssertionError("saved text changed after closing")
+                print("Cancel preserved Start. Saved Start中文测试 as UTF-8.", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for argument in ("tool", "host", "sysroot", "calculator", "filemanager"):
+        parser.add_argument("--" + argument, type=Path, required=True)
+    parser.add_argument("--evidence", type=Path)
+    exercise(parser.parse_args())

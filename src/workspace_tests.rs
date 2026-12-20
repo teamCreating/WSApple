@@ -125,6 +125,45 @@ fn accepts_a_case_variant_of_the_same_windows_workspace() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn windows_share_the_installed_program_but_use_the_selected_home() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("system");
+    fixtures::ios(&source)?;
+    let root = tmp.path().join("workspace");
+    let ws = prepare(&source, &root, None, None)?;
+    let app = "org.test.notes";
+    let apps = root.join("Apps");
+    let first = ws.select(Environment::Default, Some(app.into()))?;
+    let home = first.home.as_ref().unwrap();
+    let install = apps.join(home.parent().unwrap().file_name().unwrap());
+    assert!(ws.ios_installation(app).is_err());
+    fs::create_dir_all(&install)?;
+    fs::write(install.join("current.json"), b"{}")?;
+    assert_eq!(ws.ios_installation(app)?, install);
+    assert!(ws.ios_installation("org.other").is_err());
+    let second = ws.select(Environment::Isolated("private".into()), Some(app.into()))?;
+    let fresh = ws.select(Environment::Temporary, Some(app.into()))?;
+    for session in [&first, &second, &fresh] {
+        let command = session.window_command(Path::new("python"), None, None, false)?;
+        let args: Vec<_> = command.get_args().collect();
+        let option = |name: &str| args[args.iter().position(|&arg| arg == name).unwrap() + 1];
+        assert_eq!(option("--library"), apps);
+        assert_eq!(option("--data-home"), session.home.as_deref().unwrap());
+        assert_eq!(option("--sysroot"), source);
+        assert_eq!(option("--network"), "off");
+        assert_eq!(option("--"), app);
+        assert!(!args.iter().any(|&arg| arg == "--trace"));
+        for flag in ["--window", "--reuse-window", "--auto-uikit"] {
+            assert!(args.iter().any(|&arg| arg == flag));
+        }
+    }
+    assert_ne!(first.home, second.home);
+    assert_ne!(second.home, fresh.home);
+    assert!(!install.join("data").exists());
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn junction_cannot_redirect_writable_data_to_firmware() -> Result<()> {

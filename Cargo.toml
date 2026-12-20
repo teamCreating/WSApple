@@ -1,5 +1,6 @@
 [package]
 name = "wsapple"
+default-run = "wsapple"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -8,6 +9,10 @@ license = "GPL-3.0-only"
 [[bin]]
 name = "wsapple"
 path = "tools/wsapple.rs"
+
+[[bin]]
+name = "wsapple-window"
+path = "tools/window_main.rs"
 
 [[test]]
 name = "phase1"
@@ -30,6 +35,9 @@ wsm-fwprep = { path = "wsm/crates/wsm-fwprep" }
 
 [dev-dependencies]
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 getrandom = "0.4"

@@ -321,15 +321,8 @@ public sealed class LibraryClient(Folders paths)
         string tmp = Path.Combine(Path.GetDirectoryName(filename)!, Guid.NewGuid() + ".lnk");
         try
         {
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true)!)!;
-            dynamic link = shell.CreateShortcut(tmp);
-            link.TargetPath = Environment.ProcessPath!;
-            link.Arguments = string.Join(" ", args.Select(Quote));
-            link.WorkingDirectory = Root;
-            link.Description = app.Name;
-            var icon = ShortcutIdentity.IconPath(app.Data);
-            if (icon.Length != 0) link.IconLocation = icon + ",0";
-            link.Save();
+            ShortcutIdentity.Create(tmp, Environment.ProcessPath!, Root, string.Join(" ", args.Select(Quote)),
+                                    ShortcutIdentity.IconPath(app.Data), app.Name);
             ShortcutIdentity.Stamp(tmp, app.Data);
             File.Move(tmp, filename, false);
         }

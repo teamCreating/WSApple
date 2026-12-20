@@ -1,10 +1,13 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Phase1')][string]$Suite = 'Phase1',
+    [ValidateSet('Phase1', 'Phase5B', 'Phase5B-iOS')][string]$Suite = 'Phase1',
     [string]$RustBin,
     [string]$IosSysroot,
     [string]$IosBuild = "$PSScriptRoot/iNT/build",
+    [string]$CalculatorIpa,
+    [string]$FileManagerIpa,
+    [string]$Evidence,
     [string]$MacRuntime,
     [string]$MacHost = "$PSScriptRoot/wsm/target/release/wsm.exe",
     [string]$ZigPath = "$PSScriptRoot/iNT/.venv/Lib/site-packages/ziglang/zig.exe"
@@ -25,6 +28,16 @@ try {
     }
     $build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IosBuild)
     if ($IosSysroot) { $system = Convert-Path -LiteralPath $IosSysroot }
+    if ($Suite -ne 'Phase1') {
+        if (!$IosSysroot -or !$CalculatorIpa -or !$FileManagerIpa) {
+            throw 'iOS window acceptance requires -IosSysroot, -CalculatorIpa and -FileManagerIpa'
+        }
+        $windowArgs = @('--calculator', (Convert-Path -LiteralPath $CalculatorIpa),
+                        '--filemanager', (Convert-Path -LiteralPath $FileManagerIpa))
+        if ($Evidence) {
+            $windowArgs += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
+        }
+    }
     if ($MacRuntime) {
         $runtime = Convert-Path -LiteralPath $MacRuntime
         $wsm = Convert-Path -LiteralPath $MacHost
@@ -33,13 +46,19 @@ try {
     Push-Location -LiteralPath $PSScriptRoot
     try {
         Invoke-PhaseCheck cargo test --locked --release
-        Invoke-PhaseCheck cargo test --locked --manifest-path wsm/Cargo.toml -p wsm-fwprep --all-targets
+        if ($Suite -eq 'Phase1') {
+            Invoke-PhaseCheck cargo test --locked --manifest-path wsm/Cargo.toml -p wsm-fwprep --all-targets
+        }
         Invoke-PhaseCheck python -B -m unittest discover -s iNT/tests -p ipa.py -k Launcher
         if ($IosSysroot) {
             Invoke-PhaseCheck cargo build --locked --release
             $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the Cargo target directory' }
             $tool = Join-Path $metadata.target_directory 'release/wsapple.exe'
+            if ($Suite -ne 'Phase1') {
+                Invoke-PhaseCheck python -X utf8 -B -u integration/ios_windows.py --tool $tool --sysroot $system --host "$build/iuwp.exe" @windowArgs
+                return
+            }
             Invoke-PhaseCheck python -B integration/ios_data.py --tool $tool --sysroot $system --host "$build/iuwp.exe" --defaults "$build/defaults" --sysroot-probe "$build/sysroot"
         } else {
             Write-Host 'Real iOS Foundation checks pending. Supply -IosSysroot and the iNT test build to run them.'

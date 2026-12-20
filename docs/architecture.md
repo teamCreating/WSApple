@@ -15,6 +15,8 @@
 
 **进度**　[Phase 1 固件与数据准备](phase1.md)已在 Windows 11 x64 上通过 iOS 27.3 和 macOS 27.3 完整 IPSW 提取、缓存校验、数据隔离和客体写保护测试。macOS 使用静态 ARM64 探针。独立执行器测试已复现 Dynarmic 的 `XPACI` 失败。Phase 0 的本地对照版本 `7b3585b` 未包含在当前分支，完整执行基线仍待复测。
 
+[Phase 5B iOS 独立窗口](phase5b-ios.md)已在同一宿主通过 Windows 快捷方式唤回、环境隔离、中文输入和取消保存测试。此路径使用 iNT 应用运行时。SpringBoard 与独立窗口间的实例交接由 Phase 6 验证。
+
 ## Phase 0–6 开发路线图
 
 沿用 [WSM 的阶段顺序](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/docs/07-roadmap.md#L25-L35)。每个阶段先获得能运行的结果，再用可重复的测试判定是否通过。图中箭头表示验收依赖，工作可以提前并行。

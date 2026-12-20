@@ -35,6 +35,17 @@ fn key(name: &str) -> String {
     format!("{:x}", Sha256::digest(name.as_bytes()))
 }
 
+fn validate_bundle_id(identifier: &str) -> Result<()> {
+    ensure!(
+        !identifier.is_empty()
+            && identifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
+        "invalid bundle identifier"
+    );
+    Ok(())
+}
+
 // Publish a complete volume only once. Re-running WSM initialization on an
 // existing volume would overwrite user preferences and launchd settings.
 fn volume(fw: &Firmware, root: &Path) -> Result<PathBuf> {
@@ -73,16 +84,26 @@ fn ios_home(data: &Path, identifier: &str) -> Result<PathBuf> {
 }
 
 impl Workspace {
+    /// Installed bundles are shared by all environments in one workspace.
+    pub fn ios_installation(&self, identifier: &str) -> Result<PathBuf> {
+        ensure!(
+            self.firmware.platform == Platform::Ios,
+            "window requires an iOS workspace"
+        );
+        validate_bundle_id(identifier)?;
+        let installation = self.ios_library().join(key(identifier));
+        normal_file(&installation.join("current.json"))?;
+        Ok(installation)
+    }
+
+    fn ios_library(&self) -> PathBuf {
+        self.environments.with_file_name("Apps")
+    }
+
     pub fn select(&self, environment: Environment, app: Option<String>) -> Result<Session<'_>> {
         let ios_identifier = if self.firmware.platform == Platform::Ios {
             let identifier = app.as_deref().context("iOS requires --app <bundle-id>")?;
-            ensure!(
-                !identifier.is_empty()
-                    && identifier
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
-                "invalid bundle identifier"
-            );
+            validate_bundle_id(identifier)?;
             Some(identifier)
         } else {
             None
@@ -118,10 +139,7 @@ impl Workspace {
 }
 
 impl Session<'_> {
-    fn command(&self, host: &Path, program: &Path, args: &[OsString]) -> Result<Command> {
-        let workspace = self.workspace;
-        let host = absolute(host)?;
-        normal_file(&host)?;
+    fn child(&self, host: &Path) -> Command {
         let mut command = Command::new(host);
         // A caller might itself be a worker. Do not join its session or
         // inherit its service permissions when starting another environment.
@@ -135,6 +153,14 @@ impl Session<'_> {
         ] {
             command.env_remove(name);
         }
+        command
+    }
+
+    fn command(&self, host: &Path, program: &Path, args: &[OsString]) -> Result<Command> {
+        let workspace = self.workspace;
+        let host = absolute(host)?;
+        normal_file(&host)?;
+        let mut command = self.child(&host);
         match workspace.firmware.platform {
             Platform::Ios => {
                 let program = absolute(program)?;
@@ -165,11 +191,57 @@ impl Session<'_> {
     }
 
     /// Keep the lease until the native host exits, including failure exits.
-    pub fn run(mut self, host: &Path, program: &Path, args: &[OsString]) -> Result<ExitStatus> {
-        let status = self
-            .command(host, program, args)?
+    pub fn run(self, host: &Path, program: &Path, args: &[OsString]) -> Result<ExitStatus> {
+        let cmd = self.command(host, program, args)?;
+        self.wait(cmd)
+    }
+
+    /// Use iNT's version lease, presenter selection and private runtime staging.
+    /// The installed program is shared. The selected container owns the window.
+    pub fn window_command(
+        &self,
+        python: &Path,
+        host: Option<&Path>,
+        display: Option<&str>,
+        trace: bool,
+    ) -> Result<Command> {
+        let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("iNT/tools/ipa.py");
+        normal_file(&launcher)?;
+        let mut cmd = self.child(python);
+        cmd.args(["-B", "-E", "-s", "-X", "utf8"])
+            .arg(launcher)
+            .arg("--library")
+            .arg(self.workspace.ios_library())
+            .args([
+                "run",
+                "--window",
+                "--reuse-window",
+                "--auto-uikit",
+                "--network",
+                "off",
+            ])
+            .arg("--sysroot")
+            .arg(&self.workspace.firmware.system)
+            .arg("--data-home")
+            .arg(self.home.as_ref().context("missing iOS home")?);
+        if let Some(host) = host {
+            cmd.arg("--host").arg(host);
+        }
+        if let Some(display) = display {
+            cmd.arg("--display").arg(display);
+        }
+        if trace {
+            cmd.arg("--trace");
+        }
+        cmd.arg("--")
+            .arg(self.app.as_ref().context("missing bundle ID")?);
+        Ok(cmd)
+    }
+
+    pub fn wait(mut self, mut command: Command) -> Result<ExitStatus> {
+        let status = command
             .status()
-            .with_context(|| format!("launching {}", host.display()));
+            .with_context(|| format!("launching {:?}", command.get_program()));
         if let Some(lease) = self.temporary.take() {
             lease.close().context("cleaning up temporary environment")?;
         }
