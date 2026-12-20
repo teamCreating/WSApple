@@ -39,3 +39,9 @@ Windows x64 上执行 ./test.ps1 -Suite WSM，按顶层程序汇总，排除重�
 以项目缓存中的 Rust 1.98.1 和显式 MSVC、SDK 路径构建图形桥，首次及重复构建均成功，生成 DLL 与图形插件。Rust 1.90.0 构建的测试程序另启用 5 项 GPU 测试，全部通过，包含 /bin/testprog 的 321×240 DXGI 首帧。合计 242 通过、1 失败、12 项未运行。Phase 5 文件内 42 通过、8 项未运行。本机未配置 macOS 运行目录，真实固件、键鼠登录与注销待验。已核对 Markdown 本地链接及 PowerShell 语法。
 
 仓库现有 post-commit 钩子在上一次提交时将 origin 的 codex/wsapple-modules 从 643c3dd 推进至 e41a00a。报告仅提交到本地，本次提交单独指定空钩子目录，不更改仓库配置。
+
+## 2026-12-20 14:13:17 UTC+08:00 · 将本地集成分支的默认远端切换到 WSApple
+
+原配置跟踪 wsapple/main，提交钩子固定推送到指向 iNT 的 origin。将原 origin 重命名为 int，原 wsapple 重命名为 origin，保留已有远端跟踪引用。当前 codex/wsapple-modules 在 teamCreating/WSApple 上使用同名分支，避免直接推送到 main。
+
+本地多个工作树共用提交钩子。备份并调整该钩子，让原先跟踪 iNT 的 89 个分支继续推送到 int，集成分支推送到 origin。逐项比对了远端重命名前后的分支跟踪关系。本次配置仅作用于这份本地仓库，保留 iNT 远端既有历史。
