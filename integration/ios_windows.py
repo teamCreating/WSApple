@@ -9,11 +9,14 @@ import hashlib
 import json
 from pathlib import Path
 import plistlib
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 
 from PIL import ImageChops
 
@@ -21,6 +24,7 @@ from ios_editor import exercise_editor
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "iNT/tests"))
+from cache import macho_commands
 from calculator import digits, frame
 from ipa import launcher
 from lifecycle import Process, Window, enum_proc, isolated_desktop, spawn, user
@@ -218,6 +222,81 @@ def temporary_windows(workspace, shortcut):
     print("Two concurrent temporary windows closed and released their own data.", flush=True)
 
 
+def check_framework(trace, framework, signed_size):
+    # dyld first inspects the file with a read-only mapping. Require the RX
+    # text segment on the verified descriptor before it is closed or reused.
+    verified = re.compile(rb"fcntl\[\d+\] (\w+) .* verified-library=/App/" + re.escape(framework.encode())
+                          + rb" bytes=([1-9]\d*) -> 0\b")
+    mapping = re.compile(rb"mmap\[\d+\] \w+ \w+ 5 \w+ (\w+) 0 -> [1-9a-f][0-9a-f]*\b")
+    closed = re.compile(rb"close\[\d+\] (\w+) ")
+    fd = None
+    for line in trace:
+        if match := verified.search(line):
+            if int(match[2]) != signed_size:
+                raise AssertionError(f"verified code range differs from LC_CODE_SIGNATURE for {framework}")
+            fd = match[1]
+        elif fd and (match := closed.search(line)) and match[1] == fd:
+            fd = None
+        elif fd and (match := mapping.search(line)) and match[1] == fd:
+            print(f"Verified and mapped {framework}", flush=True)
+            return
+    raise AssertionError(f"no verified executable mapping for {framework}")
+
+
+def exercise_routing(workspace, shortcut, ipa, record):
+    location = launcher.location(workspace / "Apps", shortcut.identifier)
+    manifest, bundle = launcher.installation(location, shortcut.identifier)
+    # This release embeds one framework. Read its executable and signature
+    # boundary from the installed metadata independently of the host trace.
+    folder, = (bundle / "Frameworks").glob("*.framework")
+    info = plistlib.loads((folder / "Info.plist").read_bytes())
+    executable = folder / info["CFBundleExecutable"]
+    framework = executable.relative_to(bundle).as_posix()
+    binary = executable.read_bytes()
+    signature, = (at for command, at in macho_commands(binary) if command == 0x1d)
+    signed_size, = struct.unpack_from("<I", binary, signature + 8)
+
+    def selected(image, tab):
+        # All icons can be blue. Only the selected tab has a blue caption.
+        active = []
+        for i in range(3):
+            caption = image.crop((i * 130, 829, (i + 1) * 130, 844))
+            colors = caption.getcolors(caption.width * caption.height)
+            if sum(n for n, (r, g, b) in colors if b - r > 80 and b - g > 40) > 15:
+                active.append(i)
+        return active == [tab]
+
+    with shortcut.open() as app:
+        with open(app.trace.name, "rb") as trace:
+            check_framework(trace, framework, signed_size)
+        app.wait(lambda: selected(frame(app), 0), "routing Query tab", timeout=30)
+        query = frame(app)
+        record("routing-launch", query)
+        app.click(.5, .965)
+        app.marker(b"pointer up")
+        app.marker(b"idle frame submitted after input")
+
+        def favorites():
+            image = frame(app)
+            body = image.crop((0, 0, 390, 790))
+            changed = ImageChops.difference(image, query).crop((0, 0, 390, 790)).convert("L")
+            low, high = body.convert("L").getextrema()
+            return selected(image, 1) and high - low > 80 and sum(changed.histogram()[32:]) > 1000
+
+        app.wait(favorites, "routing Favorites content", timeout=30)
+        record("routing-favorites", frame(app))
+        shortcut.restore(app)
+        app.wait(favorites, "restored routing Favorites", timeout=30)
+        record("routing-restored", frame(app))
+    # This pinned release ships thin arm64 images. Launch must leave both intact.
+    with zipfile.ZipFile(ipa) as archive:
+        prefix, = (name.removesuffix("Info.plist") for name in archive.namelist()
+                   if name.count("/") == 2 and name.endswith(".app/Info.plist"))
+        for relative in ("Info.plist", manifest["executable"], framework):
+            if (bundle / relative).read_bytes() != archive.read(prefix + relative):
+                raise AssertionError(f"installed file differs from the original IPA: {relative}")
+
+
 def exercise(options):
     def record(name, image):
         if options.evidence:
@@ -230,7 +309,8 @@ def exercise(options):
         info = json.loads(subprocess.check_output([options.tool, "prepare", "--source",
                                                    options.sysroot, "--out", workspace]))
         print("iOS", info["firmware"]["version"], info["firmware"]["build"], flush=True)
-        for label, identifier, digest in verified_releases("calculator", "filemanager"):
+        labels = [key for key in ("calculator", "filemanager", "routing") if getattr(options, key)]
+        for label, identifier, digest in verified_releases(*labels):
             ipa = getattr(options, label)
             with ipa.open("rb") as source:
                 if hashlib.file_digest(source, "sha256").hexdigest() != digest:
@@ -244,6 +324,8 @@ def exercise(options):
                 calculate(primary, isolated, record)
                 temporary_windows(workspace, Shortcut(options, workspace, desktop,
                                                       "temporary", identifier, "-Temporary"))
+            elif label == "routing":
+                exercise_routing(workspace, primary, ipa, record)
             else:
                 document = primary.home / "Documents/Vault/Example.txt"
                 document.parent.mkdir()
@@ -257,7 +339,11 @@ def exercise(options):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for argument in ("tool", "host", "sysroot", "calculator", "filemanager"):
+    for argument in ("tool", "host", "sysroot"):
         parser.add_argument("--" + argument, type=Path, required=True)
-    parser.add_argument("--evidence", type=Path)
-    exercise(parser.parse_args())
+    for argument in ("calculator", "filemanager", "routing", "evidence"):
+        parser.add_argument("--" + argument, type=Path)
+    options = parser.parse_args()
+    if bool(options.calculator) != bool(options.filemanager) or not (options.calculator or options.routing):
+        parser.error("supply --calculator and --filemanager together, --routing, or both")
+    exercise(options)

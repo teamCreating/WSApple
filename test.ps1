@@ -10,7 +10,8 @@ param(
     [string]$Evidence,
     [string]$MacRuntime,
     [string]$MacHost = "$PSScriptRoot/wsm/target/release/wsm.exe",
-    [string]$ZigPath = "$PSScriptRoot/iNT/.venv/Lib/site-packages/ziglang/zig.exe"
+    [string]$ZigPath = "$PSScriptRoot/iNT/.venv/Lib/site-packages/ziglang/zig.exe",
+    [string]$RoutingIpa
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,11 +30,18 @@ try {
     $build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IosBuild)
     if ($IosSysroot) { $system = Convert-Path -LiteralPath $IosSysroot }
     if ($Suite -ne 'Phase1') {
-        if (!$IosSysroot -or !$CalculatorIpa -or !$FileManagerIpa) {
-            throw 'iOS window acceptance requires -IosSysroot, -CalculatorIpa and -FileManagerIpa'
+        if (!$IosSysroot -or (!$CalculatorIpa -and !$RoutingIpa) -or
+            ([bool]$CalculatorIpa -ne [bool]$FileManagerIpa)) {
+            throw 'Supply -IosSysroot and either the -CalculatorIpa / -FileManagerIpa pair, -RoutingIpa, or both.'
         }
-        $windowArgs = @('--calculator', (Convert-Path -LiteralPath $CalculatorIpa),
-                        '--filemanager', (Convert-Path -LiteralPath $FileManagerIpa))
+        $windowArgs = @()
+        if ($CalculatorIpa) {
+            $windowArgs += '--calculator', (Convert-Path -LiteralPath $CalculatorIpa),
+                           '--filemanager', (Convert-Path -LiteralPath $FileManagerIpa)
+        }
+        if ($RoutingIpa) {
+            $windowArgs += '--routing', (Convert-Path -LiteralPath $RoutingIpa)
+        }
         if ($Evidence) {
             $windowArgs += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
         }

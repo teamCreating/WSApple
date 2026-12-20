@@ -1847,10 +1847,14 @@ class Process {
         auto read = files.readAt(fd, start, bytes.data(), DWORD(bytes.size()));
         if (read.error) return read;
         if (read.value != bytes.size()) return {EIO_, true};
-        auto limit = signedRange(bytes, offset, size);
+        auto path = files.guestPath(fd);
+        const bool appBundle = files.hasHome() && !files.systemMode() && path.starts_with(Mounts::app);
+        auto limit = signedRange(bytes, offset, size, appBundle);
         if (!limit) return {EACCES_, true};
         if (!copyOut(arg, &*limit, sizeof *limit)) return {EFAULT_, true};
         files.registerCode(fd, start, *limit);
+        if (ports.trace) std::fprintf(stderr, " verified-library=%.*s bytes=%llu",
+            int(path.size()), path.data(), static_cast<unsigned long long>(*limit));
         return {0};
     }
 

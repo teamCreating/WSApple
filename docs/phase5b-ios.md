@@ -76,3 +76,18 @@ Windows 11 Pro x64 build 26300, PowerShell 7.7, Rust 1.100.1 MSVC, Python 3.14.5
 [Editor checks](../integration/ios_editor.py) opened `Documents/Vault/Example.txt` containing `Start`. The test sent Win32 IME composition start, committed UTF-16 characters and composition end. It verified the displayed `取消保存` region survived reactivation. Cancel left the original bytes unchanged. Reopening the document, entering `中文测试` and choosing Save produced exactly `Start中文测试` in UTF-8, including after closing the app.
 
 Windows 10 22H2, Windows on ARM64, manual IME candidate selection and clicking the taskbar remain unverified. This run uses iNT's standalone app runtime. The shared system service session, SpringBoard and transfer between the home screen and Windows have separate [phase checks](phases.md).
+
+### Embedded framework regression
+
+Rebuild the native iNT host first. Use a local, unencrypted copy of 交路查询 (EMURoutingTracker) 2.5.3 build 130 with the SHA-256 recorded under `routing` in the [compatibility catalog](../iNT/docs/compatibility.json). The IPA stays outside Git. Supply `-RoutingIpa` alone for this case or add it to the Calculator and FileManager command above to run all three.
+
+```powershell
+$routing = '.local/phase5b/routing.ipa'
+./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -RoutingIpa $routing -Evidence .local/phase5b/evidence
+```
+
+On 2026-12-21, the Windows 11 x64 host ran all three apps against iOS 27.3 (24C69). The guest's dyld found `EMURoutingTrackerFramework.framework` under `/App/Frameworks`. The earlier host returned `EACCES` from `F_ADDFILESIGS_RETURN` because 53 ordinary SHA-256 slots differed from the unencrypted file. All 85 hashes in the CodeDirectory's pre-encryption table matched, covering 346,576 bytes. The loader now checks one complete table for eligible read-only app libraries. This checks file integrity and grants no signing identity or entitlements. A separate test changed the final covered byte of a disposable copy and dyld rejected it.
+
+The [window regression](../integration/ios_windows.py) checks that the signed range ends at the signature and that dyld maps executable code from the verified file descriptor. It clicks Favorites, minimizes the window and opens the shortcut again. The same PID and HWND retained the selected tab. The two Favorites captures matched byte for byte. After a clean exit, the installed main image, framework and app plist matched the IPA. The optional evidence files are `routing-launch.png`, `routing-favorites.png` and `routing-restored.png`.
+
+Networking stayed off. Online train queries and the widget remain untested. The separate iNT `--frame` path exhausted its default instruction budget on this app and succeeded with `--instruction-limit 3000000000`. The Windows shortcut tests used the normal window settings.
