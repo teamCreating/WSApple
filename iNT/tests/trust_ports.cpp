@@ -1533,6 +1533,50 @@ static int bootExplicitTaskNames() {
         // Private wire markers cannot be injected by a regular OOL descriptor.
         const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
+        // A 24C69 fence transaction carries a physical COPY_SEND array, then
+        // a separate virtual-copy buffer. Both offsets are sender addresses.
+        auto fence = tx.trap(M_mach_reply_port);
+        CHECK(fence && !tx.trap(M__kernelrpc_mach_port_insert_right_trap, {tx.task, fence, fence, 20}));
+        uint32_t transaction[]{0x80000013, 84, tx.dest, 0, 0, 0x9d11, 2,
+                               1024, 0, 0x02130000, 4, 2048, 0, 0x01000100, 4, 0, 1, 2, 4, 1, 1};
+        auto array = tx.guest.words + 256;
+        array[0] = array[3] = fence;
+        array[1] = 0;
+        array[2] = UINT32_MAX;
+        tx.guest.words[512] = 0x76543210;
+        transaction[10] = 64;
+        CHECK(tx.send(transaction) == 0x1000000e);
+        transaction[10] = 4;
+        transaction[9] = 0x02110000;
+        CHECK(tx.send(transaction) == 0x1000000f);
+        transaction[9] = 0x02130000;
+        array[3] = tx.task;
+        CHECK(tx.send(transaction) == MACH_SEND_INVALID_RIGHT);
+        array[3] = fence;
+        CHECK(!tx.send(transaction) && receive(inbox, 24) == MACH_RCV_TOO_LARGE);
+        rx.guest.sessionLimit = 4;
+        rx.guest.nextMapping = 4096;
+        CHECK(!tx.send(transaction));
+        array[3] = 0;
+        tx.guest.words[512] = 0;
+        CHECK(!receive(inbox) && msg[1] == 84 && msg[5] == 0x9d11 && msg[6] == 2);
+        CHECK(msg[7] == 4096 && !msg[8] && msg[9] == 0x02110101 && msg[10] == 4);
+        CHECK(msg[14] == 4 && msg[17] == 2 && msg[18] == 4 && msg[19] == 1 && msg[20] == 1);
+        auto fenceData = uint64_t(msg[11]) | (uint64_t(msg[12]) << 32);
+        CHECK(rx.guest.sessionViews.contains(fenceData) &&
+              *static_cast<uint32_t*>(rx.guest.sessionViews.at(fenceData).owner.get()) == 0x76543210);
+        const auto receivedFence = msg[1024];
+        CHECK(receivedFence && !msg[1025] && msg[1026] == UINT32_MAX && msg[1027] == receivedFence);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, receivedFence, 0, 2));
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, fence, 0, 1));
+        rx.guest.nextMapping = sizeof msg;
+        CHECK(!tx.send(transaction) && receive(inbox) != 0);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, receivedFence, 0, 2));
+        for (int i = 0; i < 2; ++i)
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, receivedFence}));
+        transaction[10] = transaction[14] = transaction[18] = transaction[19] = 0;
+        CHECK(!tx.send(transaction) && !receive(inbox) && msg[1] == 84 && !msg[7] && !msg[8] &&
+              msg[9] == 0x02110101 && !msg[10] && !msg[14]);
         constexpr auto own = iuwp::KernelMessages::taskVoucher;
         CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
         CHECK(!tx.createBank() && tx.guest.words[197] == own);

@@ -29,6 +29,9 @@ std::map<uint32_t, PeerTaskName> peerTaskNames;
 // The private transport binds read-only bank queries to the sending image.
 // A receiver cannot adopt or forward this name as its own voucher.
 static constexpr uint8_t senderBankQuery = 0x44;
+// A zero-byte private marker followed by ordinary port descriptors. WSM
+// translates every right individually. No guest pointer crosses tasks.
+static constexpr uint8_t portArray = 0xc0; // low six bits hold the count
 struct BankView {
     BootAudit audit;
     uint32_t senderTask, receiverVersion;
@@ -346,6 +349,35 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             auto d = takeDescriptor(rest);
             if (!d) return sendTooSmall;
             if (d[11]) {
+                if (trace && d[11] == 2)
+                    std::fprintf(stderr, " ipc=ool-ports count=%u disposition=%u copy=%u deallocate=%u",
+                                 field<uint32_t>(d + 12), unsigned(d[10]), unsigned(d[9]), unsigned(d[8]));
+                if (d[11] == 2 && systemTransport() && !d[8] && !d[9] && d[10] == copySend) {
+                    auto items = field<uint32_t>(d + 12);
+                    if (items > 63 || bytes.size() + items * 12 > 65536) return sendTooLarge;
+                    uint32_t array[63];
+                    if (items && !guest.copyIn(field<uint64_t>(d), array, items * 4)) return sendInvalidMemory;
+                    auto offset = size_t(d - bytes.data());
+                    std::memset(d, 0, 16);
+                    d[9] = 1;
+                    d[10] = uint8_t(portArray | items);
+                    d[11] = 1;
+                    bytes.insert(bytes.begin() + offset + 16, items * 12, 0);
+                    rest = std::span(bytes).subspan(offset + 16);
+                    for (uint32_t j = 0; j < items; ++j) {
+                        auto name = array[j];
+                        // Arrays carry only ordinary send rights, not special
+                        // kernel descriptors with their own translation.
+                        if (name && name != UINT32_MAX && !ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+                        std::memcpy(rest.data() + j * 12, &name, 4);
+                        rest[j * 12 + 10] = copySend;
+                    }
+                    n += items;
+                    auto size = uint32_t(bytes.size());
+                    std::memcpy(bytes.data() + 24, &n, 4);
+                    std::memcpy(bytes.data() + 4, &size, 4);
+                    continue;
+                }
                 if ((d[11] != 1 && d[11] != 3) || d[8] > 1 || d[9] > 1) return sendInvalidType;
                 auto length = field<uint32_t>(d + 12);
                 if (length > maxSessionPayload - total || snapshots.size() >= maxSessionSections)
@@ -713,6 +745,26 @@ void pollShared(uint32_t requested = 0) {
         if (n) {
             size_t total = 0, sections = 0;
             auto rest = std::span(e.bytes).subspan(28);
+            auto importPort = [&](uint32_t raw, uint8_t disposition) {
+                if (!raw || raw == UINT32_MAX) return raw;
+                uint32_t alias = 0;
+                for (auto& [a,p] : ports) if (p.shared == raw) { alias = a; break; }
+                bool fresh = !alias;
+                if (fresh) alias = create();
+                if (!alias) throw std::runtime_error("shared Mach port quota exceeded");
+                auto& p = ports.at(alias);
+                p.shared = raw;
+                if (disposition == moveReceive) {
+                    p.transit = name;
+                    if (!systemTransport() && port.published && (id == 0x77303074 || id == 0x77494e74))
+                        p.connectionFor = name;
+                } else {
+                    if (fresh) p.transit = UINT32_MAX;
+                    else if (p.sends || p.inFlight) session.call(SessionIpc::release, raw);
+                    ++p.inFlight;
+                }
+                return alias;
+            };
             for (uint32_t i = 0; i < n; ++i) {
                 auto d = takeDescriptor(rest);
                 if (d && (d[11] == 1 || d[11] == 3)) {
@@ -728,6 +780,29 @@ void pollShared(uint32_t requested = 0) {
                         size -= 4;
                         std::memcpy(e.bytes.data() + 4, &size, 4);
                     };
+                    if (d[10] >= portArray && d[11] == 1 && !d[8] && d[9] == 1 && !addr && !length && systemTransport()) {
+                        uint32_t items = d[10] - portArray;
+                        if (items >= n - i || rest.size() < items * 12)
+                            throw std::runtime_error("invalid shared port array length");
+                        for (uint32_t j = 0; j < items; ++j) {
+                            auto item = rest.data() + j * 12;
+                            if (item[11] || item[10] != moveSend)
+                                throw std::runtime_error("invalid shared port array disposition");
+                            e.portNames.push_back(importPort(field<uint32_t>(item), moveSend));
+                        }
+                        d[10] = moveSend;
+                        d[11] = 2;
+                        std::memcpy(d + 12, &items, 4);
+                        auto end = size_t(d - e.bytes.data()) + 16;
+                        e.bytes.erase(e.bytes.begin() + end, e.bytes.begin() + end + items * 12);
+                        rest = std::span(e.bytes).subspan(end);
+                        size -= items * 12;
+                        n -= items;
+                        std::memcpy(e.bytes.data() + 4, &size, 4);
+                        std::memcpy(e.bytes.data() + 24, &n, 4);
+                        if (trace) std::fprintf(stderr, " ipc=ool-ports received=%u ", items);
+                        continue;
+                    }
                     if (d[10] == senderBankQuery && d[11] == 1 && !d[8] && d[9] == 1 && !addr && !length) {
                         // Keep the descriptor dead until a signed sibling receives it.
                         if (systemTransport()) e.bankOffsets.push_back(uint32_t(d - e.bytes.data()));
@@ -789,28 +864,13 @@ void pollShared(uint32_t requested = 0) {
                 }
                 if (d[10] != moveReceive && d[10] != moveSend)
                     throw std::runtime_error("unsupported shared Mach right");
-                uint32_t alias = 0;
-                for (auto& [a,p] : ports) if (p.shared == raw) { alias = a; break; }
-                bool fresh = !alias;
-                if (fresh) alias = create();
-                if (!alias) throw std::runtime_error("shared Mach port quota exceeded");
-                auto& p = ports.at(alias);
-                p.shared = raw;
-                if (d[10] == moveReceive) {
-                    p.transit = name;
-                    if (!systemTransport() && port.published && (id == 0x77303074 || id == 0x77494e74))
-                        p.connectionFor = name;
-                } else {
-                    if (fresh) p.transit = UINT32_MAX;
-                    else if (p.sends || p.inFlight) session.call(SessionIpc::release, raw);
-                    ++p.inFlight;
-                }
+                auto alias = importPort(raw, d[10]);
                 std::memcpy(d, &alias, 4);
             }
         }
         if (trace && e.sectionBytes) std::fprintf(stderr, " ipc=ool size=%zu ", e.sectionBytes);
         pendingSessionBytes += e.sectionBytes;
-        queued += size + e.aux.size();
+        queued += size + e.aux.size() + e.portNames.size() * 4;
         port.queue.push_back(std::move(e));
     }
     if (count) checkBootQueues(std::span(batch).first(count));

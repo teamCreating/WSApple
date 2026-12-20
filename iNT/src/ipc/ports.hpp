@@ -58,6 +58,7 @@ class Ports {
         KernelMessages::SwapReply swapReply{};
         std::vector<uint32_t> senderNames{};
         std::vector<uint32_t> bankOffsets{};
+        std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -472,7 +473,7 @@ class Ports {
                 releaseIOObject(name);
             }
         }
-        queued -= bytes.size() + envelope.aux.size() + envelope.outOfLine.size();
+        queued -= bytes.size() + envelope.aux.size() + envelope.outOfLine.size() + envelope.portNames.size() * 4;
         pendingSessionBytes -= envelope.sectionBytes;
     }
 
@@ -884,6 +885,17 @@ class Ports {
                (field<uint32_t>(e.bytes.data()) & complexMessage)
             ? field<uint32_t>(e.bytes.data() + 24) : 0;
     }
+    void finishPortArray(std::span<const uint32_t> names, bool deliver) {
+        for (auto name : names) {
+            if (!name || name == UINT32_MAX) continue;
+            auto it = ports.find(name);
+            if (it == ports.end()) continue;
+            auto& port = it->second;
+            --port.inFlight;
+            if (deliver && port.sends < 65535) ++port.sends;
+            checkSenders(port);
+        }
+    }
     void destroy(uint32_t name) {
         // Drain iteratively, including undelivered receive rights. Guest input
         // controls the depth of this ownership tree.
@@ -927,6 +939,7 @@ class Ports {
             notify(old.noSenders, 71, 0);
             for (auto& e : old.queue) {
                 dropReply(e);
+                finishPortArray(e.portNames, false);
                 auto rest = std::span(e.bytes).subspan(sizeof(Header));
                 auto count = descriptors(e);
                 if (count) rest = rest.subspan(4);
@@ -953,6 +966,7 @@ class Ports {
         Bytes data = envelope.outOfLine;
         size_t section = 0;
         auto names = std::span(envelope.senderNames);
+        auto arrays = std::span(envelope.portNames);
         uint32_t senderName = 0;
         for (size_t i = 0; i < count; ++i) {
             auto desc = takeDescriptor(rest);
@@ -970,6 +984,22 @@ class Ports {
             }
             if (desc[11]) {
                 auto size = field<uint32_t>(desc + 12);
+                if (desc[11] == 2 && envelope.sender == Sender::session) {
+                    auto items = arrays.first(size);
+                    arrays = arrays.subspan(size);
+                    bool deliver = !drop;
+                    if (deliver) {
+                        for (auto& name : items)
+                            if (name && !ports.contains(name)) name = UINT32_MAX;
+                        Bytes payload{reinterpret_cast<const uint8_t*>(items.data()), items.size_bytes()};
+                        auto error = mapPayload(guest, desc, payload);
+                        desc[10] = moveSend;
+                        result |= error;
+                        deliver = !error;
+                    }
+                    finishPortArray(items, deliver);
+                    continue;
+                }
                 if (envelope.sender == Sender::session) {
                     if (!drop && size) {
                         uint64_t address = 0;
