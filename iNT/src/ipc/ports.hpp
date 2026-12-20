@@ -39,6 +39,14 @@ struct PurgeState {
 class Ports {
     enum class Sender { normal, trustd, client, session };
     static constexpr uint32_t trustPid = 2, trustUid = 282;
+    struct PeerIdentity {
+        BootAudit identity;
+        uint32_t senderTask;
+        bool operator==(const PeerIdentity& other) const {
+            return senderTask == other.senderTask && identity.token() == other.identity.token();
+        }
+    };
+    static_assert(sizeof(PeerIdentity) == 20);
     struct Envelope {
         std::vector<uint8_t> bytes, aux;
         uint32_t voucher = 0;
@@ -58,6 +66,7 @@ class Ports {
         uint32_t surfaceReply = 0;
         KernelMessages::SwapReply swapReply{};
         std::vector<uint32_t> senderNames{};
+        std::vector<std::pair<uint32_t, PeerIdentity>> brokerNames{}; // byte offset, authenticated subject
         std::vector<uint32_t> bankOffsets{};
         std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
     };
@@ -207,9 +216,9 @@ class Ports {
     };
 
     uint32_t nameLimit = 4096, nameWarning = 0;
-    uint32_t newName() {
+    uint32_t newName(size_t pending = 0) {
         auto count = ports.size() + sets.size() + kernelSends.size() + sendOnce.size() +
-                     sessionOnce.size() + deadNames.size();
+                     sessionOnce.size() + deadNames.size() + pending;
         if (count >= nameLimit || next > UINT32_MAX - 256) return 0;
         if (nameWarning && count + 1 >= nameWarning) {
             if (trace) std::fprintf(stderr, " mach-port-soft-limit=%u", nameWarning);
@@ -1051,9 +1060,8 @@ class Ports {
                 names = names.subspan(1);
                 if (drop) continue;
                 auto audit = envelope.bootAudit;
-                if (!senderName && publishedImage && audit.pid > 1 && audit.pid != selfPid &&
-                    !session.peerImage(audit.pid, audit.version).empty())
-                    senderName = nameForPeer(audit, true);
+                if (!senderName && audit.pid > 1 && audit.pid != selfPid && liveSender(audit, envelope.senderTask))
+                    senderName = nameForPeer({audit, envelope.senderTask}, true);
                 if (!senderName) senderName = UINT32_MAX;
                 if (senderName != UINT32_MAX) copySendRight(senderName);
                 std::memcpy(desc, &senderName, 4);
@@ -1939,6 +1947,7 @@ class Ports {
                 std::memcpy(bytes.data() + 16, &voucher, 4);
             }
             auto bank = bodyError ? 0u : prepareBankView(envelope);
+            auto brokerNames = prepareBrokerNames(envelope, bodyError, bank);
             bool written = guest.copyOut(m.buf, bytes.data(), size);
             written &= guest.copyOut(m.buf + size, trailer, trailerBytes);
             if (auxBuffer) {
@@ -1955,13 +1964,19 @@ class Ports {
             // A surface port is returned in a scalar. It becomes valid
             // only after full delivery of the reply to the guest.
             if (!written) bodyError |= receiveVmError;
+            for (auto [name, count] : brokerNames) {
+                if (!bodyError) {
+                    peerTaskNames.at(name).delivered = true;
+                    kernelSends[name] += count;
+                } else if (!kernelSends.contains(name)) peerTaskNames.erase(name);
+            }
             if (envelope.memoryReply && !bodyError && memoryEntries.at(envelope.memoryReply).surface)
                 releaseEntry(std::exchange(envelope.memoryReply, 0), true);
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
             if (!bodyError && envelope.sender == Sender::session && systemTransport())
-                observePeer(envelope.bootAudit);
+                observePeer(envelope.bootAudit, envelope.senderTask);
         }
         if (small) {
             dropReply(envelope);
@@ -2250,6 +2265,7 @@ public:
     bool trace = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
+    void enableTaskNameBroker() { taskNameBroker = true; }
     bool canQueryTaskNames() const {
         return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
     }
@@ -2260,13 +2276,13 @@ public:
     }
     std::vector<uint8_t> peerImage(const std::array<uint32_t, 8>& token) {
         if (!publishedImage) return {};
-        auto it = std::ranges::find(observedPeers, token[5], &BootAudit::pid);
-        if (it == observedPeers.end() || it->token() != token) return {};
-        return session.peerImage(it->pid, it->version);
+        auto audit = observedIdentity(token[5]);
+        if (!audit || audit->token() != token) return {};
+        return session.peerImage(audit->pid, audit->version);
     }
     std::optional<BootAudit> observedIdentity(uint32_t pid) const {
-        auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
-        return it == observedPeers.end() ? std::nullopt : std::optional{*it};
+        auto peer = observedPeer(pid);
+        return peer ? std::optional{peer->identity} : std::nullopt;
     }
     void enableIOKit(bool d27ap = false) {
         kernel.ioMain = newName();
@@ -2737,7 +2753,7 @@ public:
             if (!guest.accessible(a[2], sizeof(uint32_t), 2)) return invalidAddress;
             auto pid = uint32_t(a[1]);
             bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
-            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<BootAudit>{};
+            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
             if (!caller || (pid != selfPid && !peer)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);
@@ -2747,7 +2763,7 @@ public:
             if (peer) {
                 name = nameForPeer(*peer, false);
                 if (!name) return shortage;
-                if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->version);
+                if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->identity.version);
             } else {
                 if (!restrictedName) restrictedName = newName();
                 name = restrictedName;

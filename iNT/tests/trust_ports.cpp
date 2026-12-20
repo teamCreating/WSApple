@@ -1992,6 +1992,162 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
     return 0;
 }
 
+static int bootReusedTaskNames(iuwp::SessionIpc& supervisor, uint32_t first, uint32_t second,
+                               auto& broker, uint32_t brokerInbox, auto& rx, uint32_t inbox, auto receive) {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    // Recreate a sibling with identical audit fields and image bytes. Only
+    // its WSM task ID distinguishes the two lifetimes.
+    const iuwp::BootAudit same{32, 501, 501, 55};
+    auto hello = [](SessionIpc& task, uint32_t dest) {
+        const uint32_t message[]{19, 24, dest, 0, 0, 45};
+        std::vector<uint8_t> wire(sizeof message), aux;
+        std::memcpy(wire.data(), message, sizeof message);
+        return task.send(wire, aux, 0);
+    };
+    uint32_t oldTask, oldName, oldPeer;
+    {
+        auto grant = supervisor.copyBootstrap(first, same, second);
+        SessionIpc target;
+        CHECK(grant.name && grant.second && target.bootChild(grant) && target.publishImage(same.version, {9}));
+        oldTask = target.call(SessionIpc::pid);
+        CHECK(oldTask && !hello(target, grant.name) && !receive(broker, brokerInbox));
+        CHECK(!hello(target, grant.second) && !receive(rx, inbox));
+        CHECK(!broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}));
+        oldName = broker.guest.words[128];
+        CHECK(!broker.sendName(oldName, 19) && !receive(rx, inbox));
+        oldPeer = rx.guest.words[7];
+        CHECK(!rx.trap(M_pid_for_task, {oldPeer, 516}) && rx.guest.words[129] == same.pid);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!broker.ports.peerImage(same.token()).empty()) {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(broker.trap(M_pid_for_task, {oldName, 516}) == 4 && rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    auto grant = supervisor.copyBootstrap(first, same, second);
+    SessionIpc replacement;
+    CHECK(grant.name && grant.second && replacement.bootChild(grant) && replacement.publishImage(same.version, {9}));
+    CHECK(replacement.call(SessionIpc::pid) != oldTask);
+    // WSM has dequeued both messages, but neither guest accepted the audit.
+    CHECK(!hello(replacement, grant.name) && receive(broker, brokerInbox, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(!hello(replacement, grant.second) && receive(rx, inbox, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}) == 5 && !broker.guest.words[128]);
+    CHECK(broker.sendName(oldName, 19) == MACH_SEND_INVALID_RIGHT && rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    CHECK(!hello(replacement, grant.name) && !receive(broker, brokerInbox));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}));
+    const auto name = broker.guest.words[128];
+    CHECK(name && name != oldName && !broker.sendName(name, 19) && !receive(rx, inbox));
+    CHECK(rx.guest.words[7] == UINT32_MAX);
+    CHECK(!hello(replacement, grant.second) && !receive(rx, inbox));
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox));
+    const auto peer = rx.guest.words[7];
+    CHECK(peer != oldPeer && !rx.trap(M_pid_for_task, {peer, 516}) && rx.guest.words[129] == same.pid);
+    CHECK(broker.trap(M_pid_for_task, {oldName, 516}) == 4 && broker.sendName(oldName, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    return 0;
+}
+
+template<class Service>
+static int bootBrokeredTaskNames() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto first = supervisor.call(SessionIpc::allocate), second = supervisor.call(SessionIpc::allocate);
+    for (auto name : {service, first, second}) CHECK(name && !supervisor.call(SessionIpc::insert, name));
+    const iuwp::BootAudit root{10, 0, 0, 22}, mobile{16, 501, 501, 17}, subject{31, 501, 501, 51};
+    auto targetGrant = supervisor.copyBootstrap(first, subject, second);
+    SessionIpc target;
+    CHECK(targetGrant.name && targetGrant.second && target.bootChild(targetGrant));
+    CHECK(target.publishImage(subject.version, {7, 8, 9}));
+    auto receive = [](Service& s, uint32_t name, uint32_t capacity = sizeof(Guest::words)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s.ports.fireTimers();
+        return s.trap(M_mach_msg_trap, {0, 0x03000102, 0, capacity, name});
+    };
+    // Each service gets its own receive right and a send right to the other.
+    // The subject independently holds a send right to both services.
+    auto start = [&](Service& s, iuwp::BootAudit audit, uint32_t incoming, uint32_t outgoing, uint32_t& inbox) {
+        auto grant = supervisor.copyBootstrap(service, audit);
+        CHECK(!s.start(grant, audit));
+        const uint32_t request[]{0x1513, 24, s.dest, s.reply, 0, 42};
+        std::vector<uint8_t> wire(512), aux;
+        CHECK(!s.send(request) && !supervisor.poll(service, wire, aux));
+        uint32_t once;
+        std::memcpy(&once, wire.data() + 8, 4);
+        const uint32_t reply[]{0x80000012, 52, once, 0, 0, 43, 2, incoming, 0, 16 << 16, outgoing, 0, 19 << 16};
+        wire.resize(sizeof reply);
+        std::memcpy(wire.data(), reply, sizeof reply);
+        aux.clear();
+        CHECK(once && !supervisor.send(wire, aux, 0) && !receive(s, s.reply));
+        inbox = s.guest.words[7];
+        s.dest = s.guest.words[10];
+        CHECK(s.ports.canReceive(inbox) && s.dest && !s.ports.canReceive(s.dest));
+        return 0;
+    };
+    auto observe = [&](Service& s, uint32_t inbox, uint32_t dest) {
+        const uint32_t hello[]{19, 24, dest, 0, 0, 44};
+        std::vector<uint8_t> wire(sizeof hello), aux;
+        std::memcpy(wire.data(), hello, sizeof hello);
+        return !target.send(wire, aux, 0) && !receive(s, inbox) && s.guest.words[5] == 44 &&
+               !s.ports.peerImage(subject.token()).empty();
+    };
+    Service broker(root.pid), rx(mobile.pid);
+    uint32_t brokerInbox, inbox;
+    CHECK(!start(broker, root, first, second, brokerInbox) && !start(rx, mobile, second, first, inbox));
+    CHECK(observe(broker, brokerInbox, targetGrant.name));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, subject.pid, 512}));
+    auto name = broker.guest.words[128];
+    CHECK(name && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    broker.ports.enableTaskNameBroker();
+    CHECK(broker.sendName(name, 17) == MACH_SEND_INVALID_RIGHT);
+    CHECK(portRefs(broker.ports, broker.guest, broker.task, broker.reply, name, 0, 1));
+    auto& msg = rx.guest.words;
+    // A broker's message cannot establish the recipient's observation.
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox) && msg[7] == UINT32_MAX);
+    CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+    CHECK(observe(rx, inbox, targetGrant.second));
+    CHECK(!broker.sendName(name, 19) && receive(rx, inbox, 24) == MACH_RCV_TOO_LARGE);
+    const uint32_t failure[]{0x80000013, 56, broker.dest, 0, 0, 107, 2,
+                             name, 0, 19 << 16, 2048, 0, 0x01000100, 4};
+    CHECK(!broker.send(failure) && receive(rx, inbox) && msg[5] == 107 && msg[7] == UINT32_MAX);
+    // The XPC reply carries the broker's audit trailer and the subject's
+    // read-only task name. The right is installed only after full copyout.
+    const uint32_t lookup[]{0x1513, 24, rx.dest, rx.reply, 0, 0x40000000};
+    CHECK(!rx.send(lookup) && !receive(broker, brokerInbox));
+    const auto once = broker.guest.words[2];
+    const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1, name, 0, 19 << 16, 0xfeedbeef};
+    CHECK(once && !broker.send(response) && !receive(rx, rx.reply));
+    const auto peer = msg[7];
+    CHECK(peer && peer != UINT32_MAX && msg[1] == sizeof response && msg[5] == 0x20000000 &&
+          msg[9] == (17u << 16) && msg[10] == 0xfeedbeef && msg[12] == 52 &&
+          !std::memcmp(msg + 16, root.token().data(), sizeof root.token()));
+    CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, peer, 0, 1));
+    CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == subject.pid);
+    const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, 15, 8};
+    std::memcpy(msg, info, sizeof info);
+    CHECK(!rx.trap(M_mach_msg_trap, {0, 3, sizeof info, sizeof msg, rx.reply}) && !msg[8] && msg[9] == 8 &&
+          !std::memcmp(msg + 10, subject.token().data(), sizeof subject.token()));
+    CHECK(portRefs(rx.ports, rx.guest, peer, rx.reply, inbox, 1, 0, -303));
+    rx.ports.enableTaskNameBroker();
+    CHECK(!rx.ports.canQueryTaskNames());
+    CHECK(rx.trap(M_task_name_for_pid, {rx.task, subject.pid, 512}) == 5 && !msg[128]);
+    CHECK(rx.sendName(peer, 19) == MACH_SEND_INVALID_RIGHT && rx.sendName(peer, 17) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
+    CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox));
+    const auto current = msg[7];
+    CHECK(!rx.trap(M_pid_for_task, {current, 516}) && msg[129] == subject.pid);
+    CHECK(!broker.sendName(name, 19) && SessionIpc::bootExec(targetGrant, subject.version + 1));
+    CHECK(!receive(rx, inbox) && msg[7] == UINT32_MAX);
+    CHECK(rx.trap(M_pid_for_task, {current, 516}) == 4 && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!bootReusedTaskNames(supervisor, first, second, broker, brokerInbox, rx, inbox, receive));
+    std::puts("Brokered task names require independent live peer audits");
+    return 0;
+}
+
 static int bootExplicitTaskNames() {
     using namespace idroid::ipc;
     using iuwp::SessionIpc;
@@ -2009,7 +2165,7 @@ static int bootExplicitTaskNames() {
             ports.kernel.gid = audit.gid;
             ports.kernel.auditVersion = audit.version;
             ports.publishServiceImage({1, 2, 3});
-            CHECK(!ports.canQueryTaskNames());
+            CHECK(ports.canQueryTaskNames() == (audit.uid == 0));
             task = trap(M_task_self_trap);
             reply = trap(M_mach_reply_port);
             const uint32_t get[]{0x1513, 36, task, reply, 0, MIG_task_get_special_port_from_user, 0, 1, 4};
@@ -2033,6 +2189,7 @@ static int bootExplicitTaskNames() {
             return send(packet);
         }
     };
+    CHECK(!bootBrokeredTaskNames<Service>());
     SessionIpc supervisor;
     CHECK(supervisor.bootRoot({1, 0, 0, 1}));
     const auto service = supervisor.call(SessionIpc::allocate);

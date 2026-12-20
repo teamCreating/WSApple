@@ -2931,6 +2931,9 @@ public:
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                    if (paths.bootTrust && paths.systemMode() && executablePath == "/usr/libexec/runningboardd" &&
+                        paths.signing.identifier == "com.apple.runningboardd" && !credentials->uid && !credentials->gid)
+                        ports.enableTaskNameBroker();
                     if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
