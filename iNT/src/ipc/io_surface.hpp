@@ -30,13 +30,13 @@ inline bool validSurfaceLayout(const IOSurfaceLayout& p) {
 // backing store or visibility. Validate the entire dictionary before allocating.
 inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
     enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name,
-                 CacheMode, MapCache, Casting, Region, Count };
+                 CacheMode, MapCache, Casting, Region, Superbuffer, Protection, Count };
     constexpr std::array<std::string_view, Count> keys{
         "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
         "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
         "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal", "IOSurfaceName",
         "IOSurfaceCacheMode", "IOSurfaceMapCacheAttribute", "IOSurfacePixelSizeCastingAllowed",
-        "IOSurfaceMemoryRegion"};
+        "IOSurfaceMemoryRegion", "IOSurfaceAllocateFromSuperbuffer", "IOSurfaceProtectionOptions"};
     std::array<std::optional<uint32_t>, Count> fields{};
     auto word = [&] {
         uint32_t v;
@@ -100,6 +100,9 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             fields[field] = numbers[next++] = value;
         }
     }
+    // IconServices spells out the default allocation and protection.
+    // Check resolved values too, including references to other numbers.
+    if (fields[Superbuffer].value_or(0) || fields[Protection].value_or(0)) return std::nullopt;
     constexpr uint32_t maxBytes = 256u << 20;
     uint32_t w = fields[Width].value_or(0), h = fields[Height].value_or(0);
     if (!data.empty() || !w || !h || w > 16384 || h > 16384 || !fields[Format] ||

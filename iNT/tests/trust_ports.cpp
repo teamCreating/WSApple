@@ -967,6 +967,31 @@ static int mobileFramebuffer() {
     panel[pool] ^= 1;
     panel[flag] = 0x0b000002;
     CHECK(!layout());
+    // IconServices requests ordinary, unprotected BGRA icon storage.
+    panel = {0xd3, 0x81000009};
+    intField("IOSurfaceCacheMode", 0); intField("IOSurfaceWidth", 192);
+    intField("IOSurfacePixelFormat", 0x42475241); intField("IOSurfaceBytesPerRow", 768);
+    intField("IOSurfaceHeight", 192);
+    intField("IOSurfaceAllocateFromSuperbuffer", 0);
+    auto superbuffer = panel.size() - 2;
+    intField("IOSurfaceProtectionOptions", 0);
+    auto protection = panel.size() - 2;
+    intField("IOSurfaceBytesPerElement", 4);
+    keyField("IOSurfaceName");
+    textField(0x89000000, "iconservicesagent");
+    const iuwp::IOSurfaceLayout icon{192, 192, 768, 0, 0x42475241, 147456, 4};
+    CHECK(layout() == icon);
+    for (auto index : {superbuffer, protection}) {
+        panel[index] = 1;
+        CHECK(!layout());
+        panel[index] = 0;
+    }
+    // An integer reference to width must not bypass the zero-only rule.
+    panel[protection - 1] = 0x0c000004;
+    panel.erase(panel.begin() + protection, panel.begin() + protection + 2);
+    CHECK(!layout());
+    panel[protection - 1] = 0x0c000002;
+    CHECK(layout() == icon);
     // SpringBoard 24C69 on D27. The full-screen intermediate has padding
     // and a different format from the final BGRA framebuffer.
     panel = {0xd3, 0x8100000a};
