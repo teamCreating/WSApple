@@ -1354,6 +1354,16 @@ class Ports {
             const auto io = ioObjects.find(m.remote);
             const bool touch = kernel.digitizer && io != ioObjects.end() &&
                 io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.digitizer;
+            const bool panel = trace && kernel.framebuffer && io != ioObjects.end() &&
+                io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.framebuffer;
+            if (panel && m.id == IODigitizerClient::notify64 && m.send_size == 60 &&
+                m.bits == (expected | 0x80000000u)) {
+                // Trace the request kind even if the RPC is not implemented.
+                // Never print the guest's callback address or reference value.
+                uint32_t words[15];
+                if (guest.copyIn(m.buf, words, sizeof words) && words[6] == 1 && words[9] == (20u << 16))
+                    std::fprintf(stderr, " panel-notify=%u install=%d", words[12], int(words[7] != 0));
+            }
             if (m.id == idroid::gen::MIG_mach_ports_register ||
                 (touch && digitizer.complex(m.id)) ||
                 kernel.ioNotification(m) || kernel.registryInterest(m) ||
@@ -1370,6 +1380,21 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (panel && m.id == idroid::gen::MIG_io_connect_method) {
+                if (auto q = ioMethodRequest(request)) {
+                    std::fprintf(stderr, " panel-method=%u in=%zu out=%u/%u", q->selector,
+                                 q->input.size(), q->scalarCapacity, q->inlineCapacity);
+                    if (q->selector == 5 && q->input.size() == 0x830) {
+                        auto word = [&](size_t n) { return field<uint32_t>(q->input.data() + n); };
+                        std::fprintf(stderr, " token=%u pending=%u surface=%u layers=%u size=%ux%u",
+                                     word(0xd8), io->second.pending, word(0xdc), word(0x18c), word(0xf4), word(0xf8));
+                    }
+                    if (q->selector == 6 && q->scalarCount == 3)
+                        std::fprintf(stderr, " fence=%u mode=%x", uint32_t(q->scalars[0]), uint32_t(q->scalars[1]));
+                    if (q->selector == 12 && q->scalarCount == 1)
+                        std::fprintf(stderr, " panel-power=%u", uint32_t(q->scalars[0]));
+                }
+            }
             if (!localDisplay && m.remote == kernel.bootstrap) {
                 auto body = Bytes(request).subspan(sizeof(Header));
                 if (trustServer) {

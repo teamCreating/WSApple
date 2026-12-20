@@ -337,7 +337,14 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 std::memcpy(d + 12, &length, 4);
                 continue;
             }
-            if (!ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+            if (!ports.contains(name)) {
+                if (trace) {
+                    auto kind = !kernelSends.contains(name) ? "unknown" :
+                        name == KernelMessages::taskVoucher ? "voucher" : "kernel";
+                    std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
+                }
+                return MACH_SEND_INVALID_RIGHT;
+            }
             auto& port = ports.at(name);
             uint32_t raw = port.shared;
             if (d[10] == moveReceive || d[10] == makeSend) {
