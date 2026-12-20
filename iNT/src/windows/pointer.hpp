@@ -191,10 +191,14 @@ private:
         if (elapsedOnly && (now <= duration || now - duration <= lastPointerTime)) return false;
         auto start = std::max(lastPointerTime + 1, now > duration ? now - duration : uint64_t{1});
         pushAt(IUWP_POINTER_DOWN, 1, from, start);
-        for (unsigned i = 1; i < 10; ++i) {
-            auto f = i / 10.f;
+        // The whole shortcut enters an empty queue at once. Sample at the
+        // retained resolution so move coalescing cannot skip its midpoint.
+        constexpr unsigned steps = IUWP_MOVE_HISTORY + 1;
+        static_assert(steps + 1 <= capacity);
+        for (unsigned i = 1; i < steps; ++i) {
+            auto f = float(i) / steps;
             pushAt(IUWP_POINTER_MOVE, 1, {from.x + (to.x - from.x) * f,
-                   from.y + (to.y - from.y) * f}, start + i * duration / 10);
+                   from.y + (to.y - from.y) * f}, start + i * duration / steps);
         }
         return pushAt(IUWP_POINTER_UP, 1, to, start + duration);
     }

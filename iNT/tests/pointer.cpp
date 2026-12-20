@@ -81,11 +81,12 @@ int main() {
         unsigned moves = 0;
         while (auto event = contacts.poll()) {
             CHECK(event->id == start->id && event->x == start->x && event->y < previous.y);
-            CHECK(event->time_ns > previous.time_ns && previous.phase != IUWP_POINTER_UP);
+            CHECK(event->time_ns - previous.time_ns == 70'000'000 && previous.phase != IUWP_POINTER_UP);
+            CHECK(std::abs((previous.y - event->y) - 0.107f) < 0.00001f);
             if (event->phase == IUWP_POINTER_MOVE) ++moves;
             previous = *event;
         }
-        CHECK(moves >= 2 && previous.phase == IUWP_POINTER_UP && previous.y < 0.5f);
+        CHECK(moves == IUWP_MOVE_HISTORY && previous.phase == IUWP_POINTER_UP && previous.y < 0.5f);
         CHECK(previous.time_ns - start->time_ns == 350'000'000);
         CHECK(contacts.push(IUWP_POINTER_DOWN, 1));
         CHECK(!swipe(true, 3000) && !swipe(false, 3010) && contacts.contact() == 1);
@@ -108,7 +109,7 @@ int main() {
         CHECK(first && first->phase == IUWP_POINTER_DOWN);
         auto last = *first;
         while (auto sample = contacts.poll()) {
-            CHECK(sample->time_ns > last.time_ns && sample->id == first->id);
+            CHECK(sample->time_ns - last.time_ns == 70'000'000ULL * divisor && sample->id == first->id);
             last = *sample;
         }
         CHECK(last.phase == IUWP_POINTER_UP && last.time_ns - first->time_ns == duration * 1'000'000);
