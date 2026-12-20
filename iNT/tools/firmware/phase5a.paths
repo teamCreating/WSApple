@@ -29,6 +29,11 @@ System/Library/PrivateFrameworks/SpotlightUIInternal.framework
 System/Library/PrivateFrameworks/SpotlightUIShared.framework
 System/Library/PrivateFrameworks/SearchUI.framework
 System/Library/PrivateFrameworks/CoreMaterial.framework
+System/Library/PrivateFrameworks/CoverSheet.framework
+System/Library/PrivateFrameworks/ControlCenterUI.framework
+System/Library/PrivateFrameworks/ControlCenterUIKit.framework
+System/Library/PrivateFrameworks/BaseBoardUI.framework
+System/Library/PrivateFrameworks/ScreenshotServices.framework
 System/Library/HIDPlugins
 System/Library/PrivateFrameworks/SpringBoard.framework
 System/Library/PrivateFrameworks/SpringBoardHome.framework

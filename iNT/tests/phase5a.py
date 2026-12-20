@@ -71,10 +71,12 @@ WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 servi
 # header against its own send trace, and the client reply against its wait.
 CA_PORT = r"[1-9a-f][0-9a-f]{0,5}03"
 CA_TRAP = r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\] [1-9a-f][0-9a-f]{0,15} "
-CA_REQUEST = re.compile(CA_TRAP + rf"400000003 6c80131513 (?P<reply>{CA_PORT})([0-9a-f]{{6}}03) 9d0a[0-9a-f]{{6}}03 "
-                        r"(?P=reply)00000005 98 0( ipc=unsupported-descriptor kind=kernel disposition=19)?"
-                        rf" ipc=send port=({CA_PORT}) id=9d0a size=108 kr=(?:1000000a -> 1000000a|0 -> "
-                        r"(0|waiting thread=[1-9][0-9]{0,9}))")
+CA_REQUEST = re.compile(CA_TRAP + r"(?:(?P<vector>500000003 280131513)|400000003 6c80131513) "
+                        rf"(?P<reply>{CA_PORT})(?P<packed>[0-9a-f]{{6}}03) 9d0a[0-9a-f]{{6}}03 "
+                        r"(?P=reply)00000005 (?(vector)2 0 vector=108\+40/152\+128|98 0)"
+                        r"(?P<error> ipc=unsupported-descriptor kind=kernel disposition=19)?"
+                        rf" ipc=send port=(?P<port>{CA_PORT}) id=9d0a size=108 kr=(?:1000000a -> 1000000a|0 -> "
+                        r"(?P<wait>0|waiting thread=[1-9][0-9]{0,9}))")
 CA_REPLY = re.compile(CA_TRAP + rf"400000001 7880000012 (?P<port>{CA_PORT}) 9d6e00000000 2 0 0 "
                       r"ipc=send port=(?P=port) id=9d6e size=120 kr=0 -> 0")
 CA_RX = rf" ipc=recv port=({CA_PORT}) id="
@@ -85,7 +87,9 @@ CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=([1-9][0-9]{0,9}) audit-ui
 CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
            r"pc=[0-9a-f]{1,16} [a-z0-9_]{1,64}\[-?[0-9]{1,4}\][^\r\n]{0,1024})")
 # The private task-name descriptor expands the request by four bytes.
-CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT + r" ipc=ool size=87 " + CA_TAIL)
+CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT +
+                   r"(?P<aux> ipc=aux size=40 )? ipc=ool size=(?(aux)87|(?:75|87|124)) "
+                   r"(?:worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1|" + CA_TAIL + ")")
 CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + CA_TAIL)
 
 
@@ -209,20 +213,22 @@ class ContextTrace:
 
     def observe(self, number, line):
         if " id=9d0a " in line:
-            if self.pending or len(self.pairs) >= 16 or len(self.rows) >= 16:
+            if self.pending or len(self.pairs) >= 64 or len(self.rows) >= 64:
                 self.ambiguous = True
             self.pending = None
-            if len(self.rows) >= 16 or (self.ambiguous and not self.client):
+            if len(self.rows) >= 64 or (self.ambiguous and not self.client):
                 return
             if self.client:
                 call = CA_REQUEST.fullmatch(line)
-                if (not call or call[2].lstrip("0") != call[4] or
-                        call[1] == call[4] or (call[3] and call[5])):
+                if (not call or call["packed"].lstrip("0") != call["port"] or
+                        call["reply"] == call["port"] or (call["error"] and call["wait"])):
                     return
-                row = {"sendLine" if call[5] else "invalidRightLine": number}
+                row = {"sendLine" if call["wait"] else "invalidRightLine": number}
+                if call["vector"]:
+                    row["auxBytes"] = 40
                 self.rows.append(row)
-                if call[5] and call[5].startswith("waiting"):
-                    self.pending = (row, call[1], call[5].split("=")[1])
+                if call["wait"] and call["wait"].startswith("waiting"):
+                    self.pending = (row, call["reply"], call["wait"].split("=")[1])
                     self.delivery = None
             elif request := CA_IN.fullmatch(line):
                 self.pending = (number, request)
@@ -253,7 +259,7 @@ class ContextTrace:
                 self.ambiguous = True
                 return
             self.reply_ports.add(reply[1])
-            self.pairs.append(((int(request[2]), int(request[3])), received, number))
+            self.pairs.append(((int(request[2]), int(request[3])), received, (number, bool(request["aux"]))))
 
 
 def correlate_contexts(traces):
@@ -272,7 +278,9 @@ def correlate_contexts(traces):
     for (client, server), (sends, replies) in pairs.items():
         if client[0] == server[0] or len(sends) != len(replies):
             continue
-        for (row, (reply, resumed)), (received, sent) in zip(sends, replies):
+        if any(("auxBytes" in row) != aux for (row, _), (_, (_, aux)) in zip(sends, replies)):
+            continue
+        for (row, (reply, resumed)), (received, (sent, _)) in zip(sends, replies):
             row.update(receive9d6eLine=reply, resumeLine=resumed, backboardd={
                 "pid": server[0], "version": server[1], "receive9d0aLine": received, "send9d6eLine": sent})
 

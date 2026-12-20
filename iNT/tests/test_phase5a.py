@@ -258,6 +258,22 @@ class BootEvidence(unittest.TestCase):
         correlated = {"quartzCore9d0a": [{"sendLine": 3, "receive9d6eLine": 4, "resumeLine": 4, "backboardd": {
             "pid": 45, "version": 57, "receive9d0aLine": 5, "send9d6eLine": 6}}]}
         self.assertEqual(inspect(client, server), correlated)
+        vector = client.replace("400000003 6c80131513", "500000003 280131513").replace(
+            "98 0 ipc=send", "2 0 vector=108+40/152+128 ipc=send")
+        with_aux = server.replace(" ipc=ool", " ipc=aux size=40  ipc=ool")
+        self.assertEqual(inspect(vector, with_aux)["quartzCore9d0a"][0],
+                         dict(correlated["quartzCore9d0a"][0], auxBytes=40))
+        self.assertEqual(inspect(client, with_aux), sent)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=124")), correlated)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=75")), correlated)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=88")), sent)
+        self.assertEqual(inspect(client, server.replace("resumed thread=35 -> 0",
+                                                       "worker=1 flags=3e0000 events=1")), correlated)
+        self.assertEqual(inspect(vector, with_aux.replace("size=87", "size=124")),
+                         {"quartzCore9d0a": [{"sendLine": 3, "auxBytes": 40}]})
+        self.assertEqual(inspect(vector, server), {"quartzCore9d0a": [{"sendLine": 3, "auxBytes": 40}]})
+        self.assertEqual(inspect(vector.replace("108+40", "108+48"), with_aux), {})
+        self.assertEqual(inspect(vector.replace("500000003", "400000003"), with_aux), {})
         serial = inspect(client * 2, server + server.replace("24c03", "24d03"))["quartzCore9d0a"]
         self.assertEqual([event["backboardd"]["send9d6eLine"] for event in serial], [6, 8])
         self.assertEqual(inspect(client * 2, server * 2), {"quartzCore9d0a": [{"sendLine": 3}, {"sendLine": 5}]})
