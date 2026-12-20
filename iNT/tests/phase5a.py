@@ -37,6 +37,7 @@ SERVICES = {
     "com.apple.systemstatusd": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
     "com.apple.mobile.installd": "/usr/libexec/installd",
     "com.apple.dmd": "/usr/libexec/dmd",
+    "com.apple.managedconfiguration.profiled": "/usr/libexec/profiled",
     "com.apple.sleepd": "/System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd",
     "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
     "com.apple.securityd": "/usr/libexec/securityd",

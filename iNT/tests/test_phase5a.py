@@ -349,7 +349,7 @@ class BootEvidence(unittest.TestCase):
                        "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
                        "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
                        "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",
-                       "WiFiKitUI.framework", "DeviceManagement.framework",
+                       "WiFiKitUI.framework", "ManagedConfiguration.framework", "DeviceManagement.framework",
                        "DeviceManagement.framework/DMDEffectivePolicies.momd",
                        "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
@@ -360,7 +360,7 @@ class BootEvidence(unittest.TestCase):
         startup = STARTUP
         budd = "com.apple.purplebuddy.budd"
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
-                  budd, "com.apple.dmd", "com.apple.sleepd")
+                  budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")

@@ -817,3 +817,9 @@ F9 在 211851 和 221225 行关电再上电，231369 行恢复送显。第三次
 - d27-040553 的 Setup 第 23309 行向 QuartzCore 发送 68 字节 0x9d09 时，端口描述符 21 被 iNT 拒绝。WSM 传输层已有 MAKE_SEND_ONCE 语义，之前 iNT 只在处理已有本地一次性别名时使用这条路径。
 - 限定为系统传输，复用 exportPort 对接收权和挂起发送的检查。成功排队时由 WSM 构造独立的一次性权利，不消耗本地已有别名，不授予普通发送权或额外任务身份。
 - 使用两端启动服务实测原请求形状、重复回复、释放通知、短收处置、同包同接收端的两份独立权利和后续描述符无效时整包回滚。四组 trust_ports 均通过，原版 Setup 实测待冷启动核对。
+
+## 2026-12-21 04:41:05 UTC+08:00 · iOS 5A · 收集原版配置服务和系统自带的默认限制
+
+- d27-040553 中 SpringBoard 查询 com.apple.managedconfiguration.profiled.public 18 次，Setup 查询 12 次。SpringBoard 读取 ManagedConfiguration.framework/defaultRestrictions.plist 也返回路径不存在。核对 24C69 合并作业，其受管配置服务由 mobile 账户按需启动。
+- 诊断提取清单增加 usr/libexec/profiled 和 ManagedConfiguration.framework 的直属文件。记录该服务真实镜像和代理的验证结果，保留原版限制配置及客体本身的决定。未修改服务启动策略、默认配置、激活状态或用户选择。另查到 PosterBoard 声明应用沙盒，不套用 Setup 的启动策略。
+- 同版 D27 固件暂存 18 个文件，包含默认配置和可执行文件，未纳入 Git。36 项离线 5A 测试通过，包括服务标签到镜像的对应及资源目录检查。为保留系统盘余量，对本次较早启动中 44 份超过 2 MiB 的诊断日志启用 NTFS 文件压缩，前后哈希一致且路径不变。
