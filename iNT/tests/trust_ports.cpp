@@ -1617,6 +1617,51 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    // The first export makes a send right only for the peer. A later local
+    // MAKE_SEND must be transferable through that same WSM endpoint.
+    for (bool localMessage : {false, true}) {
+        const auto callback = trap(M_mach_reply_port);
+        auto forward = [&](uint32_t disposition) {
+            const uint32_t packet[]{0x80000013, 40, port, 0, 0, 0x40000000, 1, callback, 0, disposition << 16};
+            std::memcpy(guest.words, packet, sizeof packet);
+            return trap(M_mach_msg_trap, {0, 0x11, sizeof packet});
+        };
+        CHECK(callback && !forward(20) && take(0x40000000) && word(9) == (17u << 16));
+        const auto remote = word(7);
+        CHECK(remote && supervisor.call(SessionIpc::type, remote) == TYPE_SEND);
+        CHECK(forward(19) == MACH_SEND_INVALID_RIGHT && forward(17) == MACH_SEND_INVALID_RIGHT);
+        if (localMessage) {
+            const auto carrier = trap(M_mach_reply_port);
+            const uint32_t local[]{0x80000014, 40, carrier, 0, 0, 42, 1, callback, 0, 20 << 16};
+            std::memcpy(guest.words, local, sizeof local);
+            CHECK(carrier && !trap(M_mach_msg_trap, {0, 0x103, sizeof local, sizeof guest.words, carrier}));
+            CHECK(guest.words[5] == 42 && guest.words[7] == callback && guest.words[9] == (17u << 16));
+        } else {
+            CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, callback, callback, 20}));
+        }
+        CHECK(fill() && forward(17) == MACH_SEND_TIMED_OUT && take(0x1111));
+        CHECK(app.canReceive(callback) && portRefs(app, guest, task, reply, callback, 0, 1));
+        CHECK(!forward(19) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
+        CHECK(portRefs(app, guest, task, reply, callback, 0, 1));
+        CHECK(!forward(17) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
+        CHECK(app.canReceive(callback) && portRefs(app, guest, task, reply, callback, 0, 0));
+        CHECK(forward(19) == MACH_SEND_INVALID_RIGHT && forward(17) == MACH_SEND_INVALID_RIGHT);
+        // Transfer the receiver after acquiring another local reference.
+        // One branch keeps an alias, the other moves both rights at once.
+        CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, callback, callback, 20}));
+        if (localMessage) {
+            const uint32_t both[]{0x80000013, 52, port, 0, 0, 43, 2, callback, 0, 16 << 16,
+                                  callback, 0, 17 << 16};
+            std::memcpy(guest.words, both, sizeof both);
+            CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof both}) && take(43) &&
+                  word(7) == remote && word(10) == remote && word(12) == (17u << 16));
+        } else {
+            CHECK(!forward(16) && take(0x40000000) && word(7) == remote);
+            CHECK(!forward(17) && take(0x40000000) && word(7) == remote);
+        }
+        CHECK(!app.canReceive(callback));
+        CHECK(!supervisor.call(SessionIpc::destroy, remote));
+    }
     for (uint32_t name : {0u, UINT32_MAX}) {
         for (uint32_t disposition : {19u, 20u, 21u, 22u}) {
             const uint32_t msg[]{0x80000013, 56, port, 0, 0, 0x2db7, 1, name, 0, disposition << 16, 0, 1, 0, 0};

@@ -639,3 +639,9 @@ button-234736 中 PKGlyphView 缺少设备图形，设置图层位置时坐标�
 从本地 24C69 恢复固件核对 DeviceTree.d27ap.im4p 的 /buttons。MobileGestalt 查询 IODeviceTree:/buttons 的 home-button-type。按原版四字节小端 OSData 返回 2，名称、compatible 和 device_type 均为带终止符的 buttons。这个只读设备树节点独立于显示附加和电源键事件设备。沿用已核验启动映像与静态信任配置的硬件判断，与 hw.model 范围一致。保持 SpringBoard、键盘与锁屏决策由客体处理。
 
 x64 构建通过，默认测试宿主及独立验证宿主已更新。trust_ports 四组通过，覆盖默认关闭、无屏幕、树遍历及重置、缓冲和 OOL 返回、错误平面、同名属性与节点隔离。SystemRoot 与 Cache 共 46 项及 Runtime.test_sysctl 通过。新冷启动 lifecycle-000915 的 runningboardd PID 10 在 1529 和 2102 行成功打开域清单及 com.apple.frontboard.plist。仍需验证原版应用激活和交互。
+
+## 2026-12-21 00:23:51 UTC+08:00 · iOS 5A 同步导出接收权之后新取得的本地发送权
+
+lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 home-button-type。InputUI PID 31 经 RunningBoard 启动并建立键盘连接，但保存 XPC 端点时在 5711 行返回 0x1000000a。SpringBoard 74077 行也出现传输层拒绝。两条原日志均未暴露描述符名称，不能仅凭错误码断定来源。
+
+用旧版端口夹具复现。先导出只有接收权的端口，再通过 insert_right 或本地消息取得发送权，后续跨进程复制被 WSM 拒绝。现在仅对系统任务已核对的本地发送权，在 WSM 仍持同一接收权时临时同步一次。超时、失败和排队均释放，重试重新核对快照。接收权移交后根据剩余发送引用保留或关闭别名。未放宽服务授权或无效名称校验。x64 主机构建成功，四组端口回归通过。镜像验证使用独立的 mirror-002329 目录。

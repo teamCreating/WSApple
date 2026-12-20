@@ -206,6 +206,42 @@ struct SendWait {
     uint32_t bankVersion = 0;
     struct Source { uint32_t shared, transit, sends; };
     std::map<uint32_t, Source> sources;
+    std::set<uint32_t> localSends;
+
+    // An exported receiver can acquire its first local send right later,
+    // through either insert_right or a local message. Mirror one uref for
+    // the enqueue only. Never promote a send-only alias or a retired name.
+    uint32_t enqueue(std::vector<uint8_t>& auxiliary, uint32_t timeout, bool trace) {
+        using namespace idroid::ipc;
+        struct Mirrors {
+            SessionIpc& ipc;
+            std::vector<uint32_t> names;
+            ~Mirrors() {
+                for (auto raw : names) if (raw) ipc.call(SessionIpc::release, raw);
+            }
+        } mirrors{ipc, {}};
+        mirrors.names.reserve(localSends.size());
+        for (auto name : localSends) {
+            auto raw = sources.at(name).shared;
+            if (ipc.call(SessionIpc::type, raw) != TYPE_RECEIVE) continue;
+            if (ipc.call(SessionIpc::insert, raw)) return MACH_SEND_INVALID_RIGHT;
+            mirrors.names.push_back(raw);
+        }
+        auto kr = ipc.send(bytes, auxiliary, timeout);
+        if (mirrors.names.empty()) return kr;
+        if (trace) std::fprintf(stderr, " ipc=local-send-mirrors count=%zu kr=%x", mirrors.names.size(), kr);
+        // After a receive-right move retain backing only for a surviving
+        // send-only alias. All failures, including queue waits, unwind now.
+        if (!kr) for (auto name : moved) {
+            if (!localSends.contains(name)) continue;
+            const auto& source = sources.at(name);
+            auto consumed = used.find(name);
+            if (consumed != used.end() && source.sends <= consumed->second) continue;
+            auto mirror = std::ranges::find(mirrors.names, source.shared);
+            if (mirror != mirrors.names.end()) *mirror = 0;
+        }
+        return kr;
+    }
 
     SendWait(SessionIpc& session, const ReceivePlan& receive) : ipc(session), plan(receive) {}
     ~SendWait() {
@@ -522,6 +558,11 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (!raw) raw = exportPort(name);
             } else return rejected("disposition");
             if (!raw) return rejected("export");
+            if (port.shared && !port.transit && port.sends && systemTransport() &&
+                (d[10] == copySend || d[10] == moveReceive)) {
+                packet->sources[name] = {port.shared, port.transit, port.sends};
+                packet->localSends.insert(name);
+            }
             std::memcpy(d, &raw, 4);
         }
     }
@@ -537,7 +578,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                       once == sessionOnce.end() && deallocate.empty() &&
                       guest.memory.hasThreadPointer() && canHoldSend(*packet);
     if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
-    auto kr = session.send(bytes, aux, park ? 0u : uint32_t(m.timeout_ms));
+    auto kr = packet->enqueue(aux, park ? 0u : uint32_t(m.timeout_ms), trace);
     if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
@@ -638,7 +679,7 @@ uint32_t retryShared(SendWait& packet) {
         if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0))
             return MACH_SEND_INVALID_RIGHT;
     }
-    return session.send(packet.bytes, packet.aux, 0);
+    return packet.enqueue(packet.aux, 0, trace);
 }
 
 template<class Guest, class Notify>
