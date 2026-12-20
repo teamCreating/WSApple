@@ -104,7 +104,7 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在 `--window` 后加 `--capture-window-frame` 可同时保存面板送给窗口的首个含不同 RGB 像素的帧。此时启动器向宿主传入 `--boot --window --frame <新文件>`。位图保存在证据目录的 `panel.bmp`，仅限本地核查。采集器校验位图格式、尺寸、颜色差异和三份记录的帧标记，全部匹配时才将 `firstFrame` 标为 `verified`。若窗口跳过了被保存的帧，仍能单独检查 `windowPaint`，不能用其他帧的位图证明那次绘制。
 
-设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
+设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 表示输入进入了设备队列并触发通知。若客体随后将读指针推进到宿主发布的尾部，采集器将同一通知端口对应的 `window-hid queue-drained` 行号记为 `drainedLine`。这只能确认设备队列读空，还需核对 SpringBoard 的响应、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
 
 在 SpringBoard 的 `milestones.ioHidQueue` 下可以核对 24C69 的进程间事件队列。请求 `0x1117f`、backboardd 创建 32 KiB 共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
 

@@ -61,7 +61,7 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
                           r" resumed thread=[1-9][0-9]* -> 0")
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
-WINDOW_WAKE = re.compile(r"window-hid queue-wake port=(?!ffffffff$)[1-9a-f][0-9a-f]{0,7}")
+WINDOW_QUEUE = re.compile(r"window-hid queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
 WINDOW_DEVICE = re.compile(r"window-hid pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                            r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
 WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
@@ -572,12 +572,6 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None):
     if stop := STOP.fullmatch(line):
         events["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
         return
-    if window_hid and WINDOW_WAKE.fullmatch(line):
-        # A queued wake does not establish that the guest consumed an event.
-        samples = events.setdefault("windowHidQueueWake", [])
-        if len(samples) < 16:
-            samples.append({"line": number})
-        return
     if received := DISPLAY_RECV.fullmatch(line):
         samples = events.setdefault("displayReceive5b91d9", [])
         if len(samples) < 16:
@@ -669,6 +663,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened = {}
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
+    pending_wake = None
     setup = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
     icons = IconStateTrace() if context.client else None
@@ -718,9 +713,21 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                 queue.observe(number, line)
                 if icons:
                     icons.observe(number, line)
-            record_milestone(milestones, number, line, setup=setup, window_hid=(
-                backboard and "exit" not in result and
-                current["uid"] == current["gid"] == 501 and current["version"] > 1))
+            window_hid = (backboard and "exit" not in result and "stop" not in milestones and
+                          current["uid"] == current["gid"] == 501 and current["version"] > 1)
+            if window_hid and line.startswith("window-hid queue-"):
+                # The plugin owns a single queue. A malformed, superseded or
+                # unmatched marker cannot acknowledge a previous wake.
+                previous, pending_wake = pending_wake, None
+                if marker := WINDOW_QUEUE.fullmatch(line):
+                    if marker[1] == "wake":
+                        samples = milestones.setdefault("windowHidQueueWake", [])
+                        if len(samples) < 16:
+                            samples.append({"line": number})
+                            pending_wake = marker[2], samples[-1]
+                    elif previous and previous[0] == marker[2]:
+                        previous[1]["drainedLine"] = number
+            record_milestone(milestones, number, line, setup=setup, window_hid=window_hid)
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
             del result["recentLookups"][:-5]

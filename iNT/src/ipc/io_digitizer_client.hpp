@@ -14,7 +14,7 @@ class IODigitizerClient {
     uint64_t base = 0;
     IODataQueue queue;
     uint32_t owner = 0;
-    bool closing = false, revokePending = false, retired = false;
+    bool closing = false, revokePending = false, retired = false, unread = false;
     std::function<bool(bool)> subscribe;
     PollPointer poll;
 
@@ -58,6 +58,7 @@ public:
             // The old queue can contain unread input. A new subscriber must
             // map a fresh page to get a clean empty-to-nonempty transition.
             retired = true;
+            unread = false;
             revokePending = !subscribe(false);
             drop(std::exchange(wake, 0));
         }
@@ -168,6 +169,15 @@ public:
         return KernelMessages::response(m, 0, std::array<uint32_t, 4>{
             uint32_t(base), uint32_t(base >> 32), queue.page, 0});
     }
+    // Only the plugin advances head. Reuse reserve's header and tail
+    // checks, including its wrap handling. No event payload is inspected.
+    bool takeDrained() {
+        if (!unread || !view || !wake || retired) return false;
+        auto slot = queue.reserve(view.get(), 376);
+        if (!slot || !slot->empty) return false;
+        unread = false;
+        return true;
+    }
     // Space is checked before taking a point, including room for a wakeup.
     // The guest can't run between reserve and put on this worker.
     void drain(auto notify) {
@@ -182,6 +192,7 @@ public:
             if (!data) continue;
             bool signal = false;
             if (!queue.put(view.get(), *data, signal)) break;
+            unread = true;
             if (signal) notify();
         }
     }

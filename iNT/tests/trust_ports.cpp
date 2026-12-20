@@ -313,6 +313,7 @@ static int digitizerRPC() {
     CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 1);
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
     CHECK(!rpc(client, 2864, unmap, true) && status(4) && views.contains(address));
+    app.trace = true;
     CHECK(app.pollDigitizer() && !app.messageSize(wake));
     point = IuwpPointer{IUWP_POINTER_DOWN, 1, 0.25f, 0.75f, 1000000000};
     CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24 && !app.messageSize(discovery));
@@ -325,12 +326,20 @@ static int digitizerRPC() {
     // head in the actual mapped page before the final lift.
     point = IuwpPointer{IUWP_POINTER_MOVE, 1, 0.5f, 0.5f, 1010000000};
     CHECK(app.pollDigitizer() && !point && word(8) == 760 && !app.messageSize(wake));
+    uint32_t malformed = 4;
+    std::memcpy(page + 4, &malformed, 4);
+    std::memcpy(page + 8, &malformed, 4);
+    CHECK(app.pollDigitizer() && !app.messageSize(wake)); // Forged tail cannot acknowledge an event.
+    uint32_t tail = 760;
+    std::memcpy(page + 8, &tail, 4);
     std::memcpy(page + 4, page + 8, 4);
+    CHECK(app.pollDigitizer() && app.pollDigitizer() && !app.messageSize(wake));
     point = IuwpPointer{IUWP_POINTER_UP, 1, 0.5f, 0.5f, 1020000000};
     CHECK(app.pollDigitizer() && !point && word(8) == 1140 && word(760 + 96) == 3);
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && !msg[5]);
     notify[1] = 0;
     CHECK(!rpc(client, 2867, notify, true) && status(0) && !subscribed && stops == 1 && !app.pollDigitizer());
+    app.trace = false;
     notify[1] = wake;
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
     unmap[8] ^= 1;

@@ -660,6 +660,14 @@ class BootEvidence(unittest.TestCase):
         for end in (STOP, "pc=ab exit[1] 0 -> 0\n", image(45, "/other", 58)):
             self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + end + WAKE))
         self.assertEqual(wakes(BACK_IMAGE + WAKE * 20, proxy=False), [{"line": n} for n in range(3, 19)])
+        drained = WAKE.replace("queue-wake", "queue-drained")
+        self.assertEqual(wakes(BACK_IMAGE + drained, proxy=False), [])
+        self.assertEqual(wakes(BACK_IMAGE + WAKE + drained * 2, proxy=False), [{"line": 3, "drainedLine": 4}])
+        for gap in (drained.replace("7a03", "7b03"), drained.rstrip() + " x=123\n", STOP, "pc=ab exit[1] 0 -> 0\n"):
+            self.assertEqual(wakes(BACK_IMAGE + WAKE + gap + drained, proxy=False), [{"line": 3}])
+        self.assertEqual(wakes(BACK_IMAGE + WAKE * 2 + drained, proxy=False),
+                         [{"line": 3}, {"line": 4, "drainedLine": 5}])
+        self.assertNotIn("drainedLine", wakes(BACK_IMAGE + WAKE * 17 + drained, proxy=False)[-1])
 
     def test_window_hid_setup_keeps_one_authenticated_connection(self):
         def setup(suffix, image=WINDOW_IMAGE, window=True):

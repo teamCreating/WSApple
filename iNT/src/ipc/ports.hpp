@@ -2268,6 +2268,8 @@ public:
         if (!name || !canReceive(name)) return false;
         auto& port = ports.at(name);
         if (port.shared) return false;
+        if (digitizer.takeDrained() && trace)
+            std::fprintf(stderr, "\nwindow-hid queue-drained port=%x\n", name);
         if (!port.full() && queued + sizeof(Header) <= maxQueuedBytes) {
             digitizer.drain([&] {
                 Header h{moveSend << 8, sizeof(Header), 0, name, 0, 0};
