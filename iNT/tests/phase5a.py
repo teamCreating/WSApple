@@ -1,0 +1,250 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
+import argparse
+from hashlib import file_digest
+import json
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import subprocess
+import sys
+
+from userspace import default_host, executable_uuids, spawn_diagnostics
+
+
+TARGETS = {
+    "com.apple.SpringBoard": "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    "com.apple.backboardd": "/usr/libexec/backboardd",
+}
+SERVICES = {
+    **TARGETS,
+    "com.apple.notifyd": "/usr/sbin/notifyd",
+    "com.apple.runningboardd": "/usr/libexec/runningboardd",
+    "com.apple.logd": "/usr/libexec/logd",
+    "com.apple.cfprefsd.xpc.daemon": "/usr/sbin/cfprefsd",
+    "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
+}
+PROXY = "/usr/libexec/xpcproxy"
+SPAWN = re.compile(r"^pc=[0-9a-f]+ posix_spawn\[244\] .*?\bpath=(\S+) .*? pid=(\d+) host-pid=\d+ suspended=[01] -> 0$")
+SERVICE = re.compile(r"com\.apple\.xpc\.launchd\|.*?\((?:user/\d+|system)/([\w.-]+)(?: \[(\d+)\])?\) "
+                     r"<(\w+)>: (.*)")
+IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) version=(\d+) platform=([01]) path=(/.+)")
+DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
+
+
+def disable_missing_jobs(sysroot, data):
+    """Only seed the new /var. Leave launchd's signed job database untouched."""
+    with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
+        config = plistlib.load(source)
+    if not isinstance(config, dict) or not isinstance(config.get("LaunchDaemons"), dict):
+        raise ValueError("Missing LaunchDaemons dictionary in launchd.plist")
+    # Some firmware versions contain several entries for the same Label.
+    # A label-wide override is safe only when all entries agree on a path.
+    programs = {}
+    for job in config["LaunchDaemons"].values():
+        if not isinstance(job, dict):
+            continue
+        label, args = job.get("Label"), job.get("ProgramArguments")
+        program = job.get("Program", args[0] if isinstance(args, list) and args else None)
+        if not isinstance(label, str) or not label:
+            continue
+        if not isinstance(program, str) or programs.setdefault(label, program) != program:
+            programs[label] = None
+    missing = {}
+    for label, program in programs.items():
+        if not program:
+            continue
+        path = PurePosixPath(program)
+        if path.root != "/" or ".." in path.parts or any(c in program for c in "\\:\0"):
+            continue
+        candidate = sysroot.joinpath(*path.parts[1:])
+        if candidate.resolve().is_relative_to(sysroot) and not candidate.exists():
+            missing[label] = program
+    output = data / "db/com.apple.xpc.launchd/disabled.plist"
+    output.parent.mkdir(parents=True)
+    with output.open("xb") as stream:
+        plistlib.dump(dict.fromkeys(missing, True), stream, fmt=plistlib.FMT_BINARY)
+    return dict(sorted(missing.items()))
+
+
+def inspect_worker(path, pid, expected, via_proxy):
+    """Join each dyld registration only to the current image in this PID's file."""
+    images, errors, waits = [], [], {}
+    result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
+              "imageVerified": False, "pendingWaits": waits, "recentLookups": [], "recentErrors": errors}
+    if not path.is_file():
+        result["error"] = "Missing worker log"
+        return result
+    current = None
+    for number, line in trace_lines(path):
+        if not line:
+            continue
+        clue = {"line": number, "text": line[-360:]}
+        if line.startswith("system-image"):
+            current = None
+            waits.clear()
+            result["recentLookups"].clear()
+            marker = IMAGE.fullmatch(line)
+            if not marker:
+                result["error"] = "Malformed system-image marker"
+                continue
+            current = dict(zip(("pid", "parent", "uid", "gid", "version", "platform"),
+                               map(int, marker.groups()[:6])))
+            current.update(line=number, path=marker[7], dyldLine=None)
+            images.append(current)
+        elif current and not current["dyldLine"] and (match := DYLD.match(line)):
+            if int(match[1], 16) == pid:
+                current["dyldLine"] = number
+        if "boot-lookup=" in line:
+            result["recentLookups"].append(clue)
+            del result["recentLookups"][:-5]
+        if " exit[1] " in line:
+            result["exit"] = clue
+        if match := re.search(r"-> waiting thread=(\d+)", line):
+            waits[match[1]] = clue
+        if match := re.search(r"resumed thread=(\d+)", line):
+            waits.pop(match[1], None)
+        if "-> errno " in line or line.startswith(("iuwp:", "system child:")):
+            errors.append(clue)
+            del errors[:-5]
+        result["lastLine"] = clue
+
+    # A successful proxy, an execve request and a marker without guest dyld
+    # activity are separate checkpoints. None implies the next one.
+    if not images or "error" in result:
+        return result
+    for image in images:
+        if image["pid"] != pid or image["parent"] != 1 or image["version"] == 0:
+            result["error"] = "Worker identity mismatch"
+            return result
+    if via_proxy:
+        first = images[0]
+        result["proxyVerified"] = first["path"] == PROXY and first["platform"] == 1 and bool(first["dyldLine"])
+        if not result["proxyVerified"] or len(images) < 2 or images[1]["version"] <= first["version"]:
+            return result
+    target = images[1] if via_proxy else images[0]
+    result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
+    return result
+
+
+def trace_lines(path):
+    # Guest writes can contain form feeds and bare CRs. Count physical log
+    # lines just as a search for the evidence in the raw file would.
+    with path.open(encoding="utf-8", errors="replace", newline="\n") as stream:
+        for number, raw in enumerate(stream, 1):
+            yield number, raw.rstrip("\r\n")
+
+
+def inspect_boot(folder, identifiers):
+    services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
+                for name, path in SERVICES.items()}
+    result = {"services": services}
+    diagnostics = []
+    spawns = {}
+    for number, line in trace_lines(folder / "startup.stderr.log"):
+        if "child-table-full=" in line or "unsupported-spawn-" in line:
+            diagnostics.append(line)
+        if line.endswith(" getpid[20] -> 1") and line.startswith("pc="):
+            result.setdefault("launchdPidLine", number)
+        if "hello, launchd UUID: " in line and "com.apple.xpc.launchd|" in line:
+            if line.split("hello, launchd UUID: ")[-1].strip().lower() in identifiers:
+                result.setdefault("launchdUUIDLine", number)
+        if line.startswith("iuwp:"):
+            result["runtimeDiagnostic"] = {"line": number, "text": line[-360:]}
+        if "posix_spawn[244]" in line and (spawn := SPAWN.match(line)):
+            spawns[int(spawn[2])] = (spawn[1], number)
+        if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
+            continue
+        label, pid, level, message = event.groups()
+        if label not in services:
+            continue
+        service = services[label]
+        if level in ("Error", "Emergency") or "spawn failed" in message:
+            service["launchdErrors"].append({"line": number, "text": message[:360]})
+            del service["launchdErrors"][:-5]
+        if pid and message in (f"xpcproxy spawned with pid {pid}", f"service spawned with pid {pid}"):
+            service["attempts"].append({"pid": int(pid), "launchdLine": number,
+                                        "viaProxy": message.startswith("xpcproxy")})
+
+    result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
+    result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
+    for service in services.values():
+        for attempt in service["attempts"]:
+            pid, proxy = attempt["pid"], attempt["viaProxy"]
+            program, attempt["spawnLine"] = spawns.get(pid, (None, None))
+            if not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
+                attempt.update(imageVerified=False, proxyVerified=False,
+                               error="Missing matching launchd identity or successful spawn")
+                continue
+            attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy))
+            service["imageVerified"] |= attempt["imageVerified"]
+    result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("sysroot", type=Path)
+    parser.add_argument("--host", type=Path, default=default_host())
+    parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
+    parser.add_argument("--timeout-ms", type=int, default=120000)
+    parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
+    parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--disable-missing-jobs", action="store_true",
+                        help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
+    args = parser.parse_args(argv)
+    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
+        parser.error("execution limits must be positive and --boot-process-limit must be 2..64")
+    root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
+    if folder.is_relative_to(root):
+        parser.error("--evidence-dir must be outside the firmware")
+    data, workers = folder / "var", folder / "workers"
+    try:
+        folder.mkdir(parents=True)
+        data.mkdir()
+        workers.mkdir()
+    except OSError as error:
+        parser.error(str(error))
+    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", "off", "--trace",
+               "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
+               "--boot-process-limit", str(args.boot_process_limit)]
+    if args.display:
+        command.extend(["--display", args.display])
+    report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
+              "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
+              "display": args.display, "bootProcessLimit": args.boot_process_limit,
+              "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
+              "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
+              "interaction": "unverified", "phase5A": "unverified"}
+    try:
+        report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
+        with host.open("rb") as executable:
+            report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
+        if args.disable_missing_jobs:
+            report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            report["disabledJobs"] = disable_missing_jobs(root, data)
+        with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+            try:
+                run = subprocess.run(command, env={**os.environ, "IUWP_BOOT_TRACE_DIR": str(workers)},
+                                     stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                report["runtimeExitCode"] = run.returncode
+            except subprocess.TimeoutExpired as error:
+                report.update(timedOut=True, error=str(error))
+        report.update(inspect_boot(folder, report["launchdUUIDs"]))
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        report["error"] = str(error)
+    output = folder / "phase5a.json"
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Target images verified: {report['targetImagesVerified']}. First frame and interaction unverified.")
+    print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
+    if "error" in report:
+        print(report["error"], file=sys.stderr)
+    return int(not report["targetImagesVerified"] or report["runtimeExitCode"] != 0 or "error" in report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

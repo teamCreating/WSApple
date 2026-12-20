@@ -20,13 +20,22 @@ impl Drop for ServiceLease {
     }
 }
 
+enum ChildRole {
+    Ordinary,
+    VerifiedProxy,
+    Service(Arc<AtomicBool>),
+}
+
 fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootAudit,
-               revoked: Option<Arc<AtomicBool>>) -> Option<(Arc<Kernel>, u64, u32, u32)> {
+               role: ChildRole) -> Option<(Arc<Kernel>, u64, u32, u32)> {
     let (kernel, parent) = root.0.local_task()?;
-    let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit).ok()?;
+    let proxy = matches!(role, ChildRole::VerifiedProxy);
+    let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy).ok()?;
     let server = kernel.clone();
     if std::thread::Builder::new().spawn(move || {
-        pipe.serve_task(&server, child, || revoked.as_ref().is_some_and(|state| state.load(Ordering::Acquire)));
+        pipe.serve_task(&server, child, || {
+            matches!(&role, ChildRole::Service(revoked) if revoked.load(Ordering::Acquire))
+        });
     }).is_err() {
         kernel.detach(child);
         return None;
@@ -62,7 +71,7 @@ pub unsafe extern "C" fn phase3_boot_copy_send_v3(
     version: u32,
 ) -> u32 {
     let pipe = unsafe { Pipe::from_handles(input, output) };
-    serve_child(root, name, 0, pipe, BootAudit { pid, uid, gid, version }, None)
+    serve_child(root, name, 0, pipe, BootAudit { pid, uid, gid, version }, ChildRole::Ordinary)
         .map_or(0, |(_, _, granted, _)| granted)
 }
 
@@ -91,7 +100,40 @@ pub unsafe extern "C" fn phase3_boot_copy_send_v4(
         return 0;
     }
     let audit = BootAudit { pid, uid, gid, version };
-    let Some((_, _, granted, extra)) = serve_child(root, name, second_name, pipe, audit, None) else {
+    let Some((_, _, granted, extra)) = serve_child(root, name, second_name, pipe, audit, ChildRole::Ordinary) else {
+        return 0;
+    };
+    *second_alias = extra;
+    granted
+}
+
+/// Authorize the original xpcproxy image to drop to mobile or _logd, GID first.
+/// As in v4, both send rights are granted atomically. A zero second name
+/// requests a single right.
+///
+/// # Safety
+/// Same handle and alias ownership as phase3_boot_copy_send_v4. The supervisor
+/// must have verified the child image and its xpcproxy entitlement.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_copy_proxy_v1(
+    root: &mut Task,
+    name: u32,
+    input: RawHandle,
+    output: RawHandle,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    version: u32,
+    second_name: u32,
+    second_alias: &mut u32,
+) -> u32 {
+    let pipe = unsafe { Pipe::from_handles(input, output) };
+    *second_alias = 0;
+    if second_name == name {
+        return 0;
+    }
+    let audit = BootAudit { pid, uid, gid, version };
+    let Some((_, _, granted, extra)) = serve_child(root, name, second_name, pipe, audit, ChildRole::VerifiedProxy) else {
         return 0;
     };
     *second_alias = extra;
@@ -117,7 +159,7 @@ pub unsafe extern "C" fn phase3_boot_grant_service_v1(
     *lease = std::ptr::null_mut();
     let revoked = Arc::new(AtomicBool::new(false));
     let Some((kernel, task, granted, _)) =
-        serve_child(root, name, 0, pipe, BootAudit { pid, uid, gid, version }, Some(revoked.clone()))
+        serve_child(root, name, 0, pipe, BootAudit { pid, uid, gid, version }, ChildRole::Service(revoked.clone()))
     else {
         return 0;
     };
@@ -167,12 +209,174 @@ pub extern "C" fn phase3_boot_exec(child: &mut Task, version: u32) -> u32 {
     child.0.advance_boot_audit(version)
 }
 
+/// Supply the complete resulting identity for one guest setgid or setuid.
+/// The private pipe selects the task. Only a committed change returns zero.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_drop_ids_v1(child: &mut Task, uid: u32, gid: u32) -> u32 {
+    child.0.drop_boot_ids(uid, gid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BUF;
     use std::os::windows::io::IntoRawHandle;
     use std::time::{Duration, Instant};
+
+    fn proxy(root: &mut Task, service: u32, second: u32, uid: u32, gid: u32) -> Option<(Box<Task>, u32)> {
+        let (parent_read, child_write) = std::io::pipe().unwrap();
+        let (child_read, parent_write) = std::io::pipe().unwrap();
+        let mut extra = u32::MAX;
+        let alias = unsafe {
+            phase3_boot_copy_proxy_v1(
+                root, service, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                2, uid, gid, 2, second, &mut extra,
+            )
+        };
+        if alias == 0 {
+            assert_eq!(extra, 0);
+            return None;
+        }
+        let child = unsafe {
+            phase3_boot_attach(child_read.into_raw_handle(), child_write.into_raw_handle(), alias)
+        };
+        assert!(!child.is_null());
+        let mut child = unsafe { Box::from_raw(child) };
+        if second == 0 {
+            assert_eq!(extra, 0);
+        } else {
+            assert_ne!(alias, extra);
+            assert_eq!(child.0.port_type(extra), Ok(1 << 16));
+        }
+        Some((child, alias))
+    }
+
+    #[test]
+    fn boot_bootstrap_proxy_mobile_drop_preserves_enqueued_audit() {
+        use crate::ipc::{Reply, Request};
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        let (mut child, alias) = proxy(&mut root, service, 0, 0, 0).unwrap();
+        let (kernel, _) = root.0.local_task().unwrap();
+        assert!(matches!(
+            kernel.dispatch(child.0.pid().into(), Request::BootDropIds(0, 501)),
+            Reply::Value(Err(_))
+        ));
+        let send = |child: &mut Task| {
+            for (i, word) in [19, 24, alias, 0, 0, 0x4455].into_iter().enumerate() {
+                assert!(child.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+            }
+            assert_eq!(child.0.mach_msg(&mut child.1, BUF, 24, 0, 0, 0, 0x11, 0), 0);
+        };
+        send(&mut child);
+        for (uid, gid) in [(0, 0), (501, 0), (501, 501), (0, 20), (0, u32::MAX)] {
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
+        }
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+        send(&mut child);
+        assert_ne!(phase3_boot_exec(&mut child, 3), 0);
+        for (uid, gid) in [(0, 0), (0, 501), (501, 20), (502, 501), (u32::MAX, 501),
+                           (272, 501), (501, 272), (272, 272)] {
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
+        }
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 0), 0);
+        send(&mut child);
+        assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+        send(&mut child);
+        for (uid, gid, version) in [(0, 0, 2), (0, 501, 2), (501, 501, 2), (501, 501, 3)] {
+            assert_eq!(root.0.mach_msg(&mut root.1, 0, 0, BUF, 64, service, 0x102, 0), 0);
+            assert_eq!(root.0.last_sender(), child.0.pid());
+            assert_eq!(root.0.last_boot_audit(), Some(BootAudit { pid: 2, uid, gid, version }));
+        }
+    }
+
+    #[test]
+    fn boot_bootstrap_proxy_logd_requires_matching_ids_before_exec() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        let (mut child, alias) = proxy(&mut root, service, 0, 0, 0).unwrap();
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 272, 0), 0);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
+        assert_ne!(phase3_boot_exec(&mut child, 3), 0);
+        for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501)] {
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
+        }
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
+        assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+        for (i, word) in [19, 24, alias, 0, 0, 0x4455].into_iter().enumerate() {
+            assert!(child.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+        }
+        assert_eq!(child.0.mach_msg(&mut child.1, BUF, 24, 0, 0, 0, 0x11, 0), 0);
+        assert_eq!(root.0.mach_msg(&mut root.1, 0, 0, BUF, 64, service, 0x102, 0), 0);
+        assert_eq!(root.0.last_boot_audit(), Some(BootAudit { pid: 2, uid: 272, gid: 272, version: 3 }));
+    }
+
+    #[test]
+    fn boot_bootstrap_proxy_grant_requires_pid_one_and_expires_on_exec() {
+        for (pid, uid, gid) in [(3, 0, 0), (1, 501, 0), (1, 0, 501), (1, 0, 0)] {
+            let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(pid, uid, gid, 1)) };
+            let service = root.0.allocate(1).unwrap();
+            let second = root.0.allocate(1).unwrap();
+            assert_eq!(root.0.insert(service, service, 20), 0);
+            let before = root.0.stats().unwrap();
+            assert_ne!(phase3_boot_drop_ids_v1(&mut root, 0, 501), 0);
+            if (pid, uid, gid) != (1, 0, 0) {
+                assert!(proxy(&mut root, service, 0, 0, 0).is_none());
+                assert_eq!(root.0.stats().unwrap(), before);
+                continue;
+            }
+            assert!(proxy(&mut root, service, 0, 501, 0).is_none());
+            assert!(proxy(&mut root, service, 0, 0, 501).is_none());
+            assert!(proxy(&mut root, service, service, 0, 0).is_none());
+            assert!(proxy(&mut root, service, second, 0, 0).is_none());
+            assert_eq!(root.0.stats().unwrap(), before);
+            assert_eq!(root.0.insert(second, second, 20), 0);
+            let (mut child, _) = proxy(&mut root, service, second, 0, 0).unwrap();
+            assert_ne!(phase3_boot_exec(&mut child, 2), 0);
+            assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
+        }
+    }
+
+    #[test]
+    fn boot_bootstrap_ordinary_and_leased_root_children_cannot_drop_ids() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        let second = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        assert_eq!(root.0.insert(second, second, 20), 0);
+        for pid in 2..=4 {
+            let (parent_read, child_write) = std::io::pipe().unwrap();
+            let (child_read, parent_write) = std::io::pipe().unwrap();
+            let input = parent_read.into_raw_handle();
+            let output = parent_write.into_raw_handle();
+            let mut lease = std::ptr::null_mut();
+            let alias = unsafe {
+                match pid {
+                    2 => phase3_boot_copy_send_v3(&mut root, service, input, output, pid, 0, 0, pid),
+                    3 => phase3_boot_copy_send_v4(&mut root, service, input, output, pid, 0, 0, pid, second, &mut 0),
+                    _ => phase3_boot_grant_service_v1(&mut root, service, input, output, pid, 0, 0, pid, &mut lease),
+                }
+            };
+            assert_ne!(alias, 0);
+            let child = unsafe {
+                phase3_boot_attach(child_read.into_raw_handle(), child_write.into_raw_handle(), alias)
+            };
+            assert!(!child.is_null());
+            let mut child = unsafe { Box::from_raw(child) };
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+            if !lease.is_null() {
+                unsafe { phase3_boot_revoke_service_v1(lease) };
+            }
+        }
+    }
 
     #[test]
     fn boot_bootstrap_grants_two_rights_to_one_audited_task() {
@@ -343,6 +547,7 @@ mod tests {
     fn boot_bootstrap_default_task_has_no_audit_identity() {
         let mut client = Client::default();
         assert_ne!(client.advance_boot_audit(2), 0);
+        assert_ne!(client.drop_boot_ids(0, 501), 0);
         let mut vm = staging().unwrap();
         let receive = client.allocate(1).unwrap();
         assert_eq!(client.insert(receive, receive, 20), 0);

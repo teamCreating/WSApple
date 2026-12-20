@@ -23,7 +23,7 @@ struct BootstrapEndpoint;
 struct NotificationEndpoint;
 struct SharedEntry;
 namespace codesign { class BootTrust; }
-namespace system_process { class Table; }
+namespace system_process { class Table; struct IdentityUpdates; }
 
 // Boot children pass only synthetic descriptors. This table never grants a host handle.
 struct BootDescriptor {
@@ -64,7 +64,7 @@ struct Mounts {
     uint32_t systemGroup = 0, systemSession = 0, systemSignalMask = 0;
     uint32_t systemPortHardLimit = 0;
     // Private worker state. Only the host maps it into the process.
-    uint32_t* systemDirtyStatus = nullptr;
+    system_process::IdentityUpdates* systemIdentity = nullptr;
     using Login = std::array<char, 256>;
     Login systemLogin{};
     std::vector<BootDescriptor> systemFiles;

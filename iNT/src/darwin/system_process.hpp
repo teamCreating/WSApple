@@ -614,7 +614,9 @@ public:
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
-        auto endpoint = wantsBootstrap ? grantBootstrap(audit) : BootstrapEndpoint{};
+        const bool proxy = !application && state.parent == 1 && policy.systemService() &&
+                           !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
+        auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
         if (needsBootstrap && !suspended) return {ENOTSUP_, true};
         auto executableHandle = duplicate(program.handle);

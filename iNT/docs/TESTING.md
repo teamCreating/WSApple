@@ -67,3 +67,15 @@
 单独复测两款真实应用同桌面运行和强退后存活，可运行 `.venv/Scripts/python.exe -B tests/parallel_apps.py .cache/sysroot <Aidoku IPA> <UTM Remote IPA>`。测试临时安装两个固定公开版本，关闭网络，检查两个窗口的进程身份，在强退 UTM Remote 后验证 Aidoku 设置页并正常关闭。
 
 T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/board.py` 按改动选择用例。系统启动、文件隔离和应用数据修改应使用临时目录及现有安全回归。输出保留在本地，固件、IPA 或应用私有数据不进入 Git。
+
+### iOS 5A 进程证据
+
+在 WSApple 根目录用 `./build.ps1 -Target iNT -Bridge` 配套构建 x64 宿主和私有桥。`$bootRoot` 应包含 SpringBoard、backboardd、原始 launchd.plist、账户和组文件及配套系统服务。每次使用固件目录外的新输出目录。
+
+```powershell
+./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
+    --evidence-dir build/ios-5a --boot-process-limit 32 --display 393x852@3 `
+    --timeout-ms 135000 --instruction-limit 2500000000
+```
+
+`phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。

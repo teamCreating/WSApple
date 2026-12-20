@@ -103,6 +103,7 @@ class Process {
     std::map<uint64_t, Coalition> coalitions;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
+    system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
     bool foregroundApplication = false;
@@ -594,6 +595,54 @@ class Process {
                processSigning->verifiedInitParent && processTrust;
     }
 
+    Result setServiceCredentials(int number, const Args& a) {
+        using namespace idroid::darwin;
+        using namespace idroid::gen;
+        if (credentials && ports.kernel.uid) return {EPERM_, true};
+        if (!credentials || !systemIdentity || !processSigning || !processSigning->serviceProxy ||
+            ports.kernel.parentPid != 1 || executablePath != "/usr/libexec/xpcproxy")
+            return {ENOSYS_, true};
+        // The signed proxy uses setgid -> initgroups -> setuid. Keep the
+        // intermediate state local to this image and never retain group zero.
+        constexpr uint32_t mobile = 501, logd = 272;
+        const auto id = uint32_t(a[0]);
+        auto next = *credentials;
+        if (number == B_initgroups) {
+            if (!next.gid || uint32_t(a[2]) != spawn_abi::noMembershipUid) return {EPERM_, true};
+            if (!id || id > next.groups.size()) return {EINVAL_, true};
+            next.groups.fill(0);
+            if (!copyIn(a[1], next.groups.data(), id * sizeof(uint32_t))) return {EFAULT_, true};
+            next.groupCount = id;
+            if (next.groups[0] != next.gid) return {EPERM_, true};
+            // Supplementary memberships of mobile in the supported system
+            // launch profile: analyticsusers, accessory_mobile_share, systemusers.
+            for (auto group : std::span(next.groups).first(id).subspan(1)) {
+                if (next.gid != mobile || (group != 250 && group != 286 && group != 299))
+                    return {EPERM_, true};
+            }
+            *credentials = next;
+            return {0};
+        }
+        if (id != mobile && id != logd) return {EPERM_, true};
+        if (number == B_setuid) {
+            if (next.gid != id) return {EPERM_, true};
+            next.uid = id;
+        } else {
+            if (next.gid) return {EPERM_, true};
+            next.gid = id;
+            next.groups = {id};
+            next.groupCount = 1;
+        }
+        if (!ports.dropProxyIds(next.uid, next.gid)) return {ENOTSUP_, true};
+        *credentials = next;
+        auto& kernel = ports.kernel;
+        kernel.uid = next.uid;
+        kernel.gid = next.gid;
+        systemIdentity->publish(*processSigning, kernel.auditVersion,
+            system_process::shortInfo(ports.selfPid, kernel.parentPid, groupId, sessionId, executablePath, next));
+        return {0};
+    }
+
     Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession,
                             system_process::Startup& state) {
         using namespace idroid::darwin;
@@ -909,6 +958,7 @@ class Process {
     Result spawn(const Args& a) {
         using namespace idroid::darwin;
         if (!children) return {ENOSYS_, true};
+        if (credentials && !credentials->valid()) return {EPERM_, true};
         std::string path;
         if (auto result = copyPath(a[1], path); result.error) return result;
         system_process::Startup state{};
@@ -1045,8 +1095,9 @@ class Process {
             state.registeredBootstrap = ports.kernel.registered[0] != 0;
         }
         auto child = children->create(processRoot, systemData, path, state, args, env, descriptors,
-                                      [&](BootAudit audit) {
-                                          return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap, special.has_value(), audit);
+                                      [&](BootAudit audit, bool proxy) {
+                                          return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,
+                                              special.has_value(), audit, proxy && canSetSystemSpawnPolicy());
                                       },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
@@ -2375,7 +2426,8 @@ public:
                 ports.kernel.auditVersion = paths.systemAuditVersion;
                 uniqueInfo.version = int32_t(paths.systemAuditVersion);
                 portHardLimit = paths.systemPortHardLimit;
-                dirtyStatus = paths.systemDirtyStatus;
+                systemIdentity = paths.systemIdentity;
+                dirtyStatus = systemIdentity ? &systemIdentity->dirtyStatus : nullptr;
             }
             processSigning = paths.signing;
             ports.kernel.parentPid = paths.systemParent;
@@ -2386,6 +2438,10 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
+                if (ports.trace && paths.systemPid)
+                    std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
+                        ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,
+                        unsigned(bool(paths.signing.flags & codesign::bootStatusPlatform)), executablePath.c_str());
             }
         }
         // A system application holds framework resources while allocating
@@ -3009,8 +3065,9 @@ public:
             return copyOut(a[1], credentials->groups.data(), credentials->groupCount * sizeof(uint32_t))
                 ? Result{credentials->groupCount} : Result{EFAULT_, true};
         }
-        case B_setuid: case B_seteuid: case B_setreuid: case B_setgid: case B_setegid:
-        case B_setregid: case B_setgroups: case B_initgroups:
+        case B_setuid: case B_setgid: case B_initgroups: return setServiceCredentials(number, a);
+        case B_seteuid: case B_setreuid: case B_setegid:
+        case B_setregid: case B_setgroups:
             return credentials && ports.kernel.uid ? Result{EPERM_, true} : Result{ENOSYS_, true};
         case B_proc_rlimit_control:
             if (int32_t(a[0]) != -1 && uint32_t(a[0]) != ports.selfPid) return {ESRCH_, true};

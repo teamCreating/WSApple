@@ -45,3 +45,13 @@ Windows x64 上执行 ./test.ps1 -Suite WSM，按顶层程序汇总，排除重�
 原配置跟踪 wsapple/main，提交钩子固定推送到指向 iNT 的 origin。将原 origin 重命名为 int，原 wsapple 重命名为 origin，保留已有远端跟踪引用。当前 codex/wsapple-modules 在 teamCreating/WSApple 上使用同名分支，避免直接推送到 main。
 
 本地多个工作树共用提交钩子。备份并调整该钩子，让原先跟踪 iNT 的 89 个分支继续推送到 int，集成分支推送到 origin。逐项比对了远端重命名前后的分支跟踪关系。本次配置仅作用于这份本地仓库，保留 iNT 远端既有历史。
+
+## 2026-12-20 15:08:31 UTC+08:00 · iOS 5A 真实服务镜像启动与取证
+
+基于 af5c16b，在 Windows 10 x64 用 Unicorn 和 24C69 arm64e 系统根启动。原先的进程表会被没有可执行文件的任务占满。另用空数据卷按路径停用 724 个缺失任务，保留未筛选组做对照，未改动固件。原始日志中 backboardd 的代理在 setgid(501) 返回 ENOSYS，notifyd 在 setexec 时因两个任务槽指向同一发送权而中断。
+
+为受信 PID 1 启动的原版 xpcproxy 增加受限的 mobile 和 _logd 降权。验证补充组，私有桥与父进程同步身份，排队消息保留发送时快照。复用同一任务发送权时分别计数两个槽。新增独立采证脚本和负例，关联 launchd 生成记录、镜像身份、审计版本和 dyld 注册，避免把代理当成目标服务。
+
+本地 build/phase5a-groups-150343/phase5a.json 与 workers 日志记录了 SpringBoard PID 13 第 2、31 行，backboardd PID 12 第 560、589 行，notifyd PID 15 第 358、387 行和 logd PID 14 第 635、664 行。SpringBoard 收到了通知中心的答复。backboardd 在注册 logd 时遇到 0x10000004，logd_helper 访问未映射内存，launchd 随后断言退出，宿主返回 125。仅双镜像进入成立，首帧、输入和应用切换均未通过。
+
+私有桥 16 项测试、采证 7 项单测、端口双引用与 Hybrid 回归、SystemBoot 既有 5 组、Quick 3 组及 Shared 均通过。固件和原始运行日志仅留在本机。构建及采证方法见 iNT/docs/TESTING.md。

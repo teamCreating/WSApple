@@ -1787,8 +1787,11 @@ public:
         return it != ports.end() && it->second.sends && !it->second.specialReply &&
                !timers.contains(name) && !it->second.published && !it->second.connectionFor;
     }
+    bool dropProxyIds(uint32_t uid, uint32_t gid) {
+        return session.dropProxyIds(uid, gid);
+    }
     BootstrapEndpoint copyChildBootstrap(bool registered, uint32_t special, bool explicitSpecial,
-                                         BootAudit childAudit) {
+                                         BootAudit childAudit, bool serviceProxy) {
         auto it = ports.find(registered ? kernel.registered[0] : special);
         // Registered slot zero and TASK_BOOTSTRAP_PORT are independent rights.
         auto second = registered ? special : 0;
@@ -1834,7 +1837,7 @@ public:
         Shadow primary{session, port};
         Shadow secondary{session, second ? ports.at(second) : port};
         if (!primary.prepare() || (second && !secondary.prepare())) return {};
-        auto child = session.copyBootstrap(primary.raw, childAudit, secondary.raw);
+        auto child = session.copyBootstrap(primary.raw, childAudit, secondary.raw, serviceProxy);
         if (!child.name) return {};
         primary.commit();
         if (second) secondary.commit();
@@ -1845,8 +1848,12 @@ public:
 
     void adoptChildBootstrap(BootstrapEndpoint& endpoint, bool registered) {
         auto raw = endpoint.name;
+        // A service setexec can select registered[0] itself as TASK_BOOTSTRAP_PORT.
+        // This is one existing task right with two slot references. A fresh
+        // cross-worker paired grant must still carry distinct names.
+        const bool alias = endpoint.attached && registered && raw == endpoint.second;
         if (!raw || !session.bootChild(endpoint) ||
-            (endpoint.second && (!registered || raw == endpoint.second ||
+            (endpoint.second && (!registered || (raw == endpoint.second && !alias) ||
              session.call(SessionIpc::type, endpoint.second) != idroid::ipc::TYPE_SEND)))
             throw std::runtime_error("cannot attach inherited bootstrap right");
         auto name = create();
@@ -1858,7 +1865,10 @@ public:
         port.bootstrapShadow = true;
         inheritedBootstrap = name;
         (registered ? kernel.registered[0] : kernel.bootstrapPort) = name;
-        if (endpoint.second) {
+        if (alias) {
+            ++port.inFlight;
+            kernel.bootstrapPort = name;
+        } else if (endpoint.second) {
             auto second = create();
             if (!second) throw std::runtime_error("cannot allocate secondary launch bootstrap port");
             auto& port2 = ports.at(second);

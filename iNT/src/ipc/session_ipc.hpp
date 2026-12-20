@@ -195,10 +195,17 @@ public:
         task = attached.get();
         return task != nullptr;
     }
-    BootstrapEndpoint copyBootstrap(uint32_t name, BootAudit identity, uint32_t second = 0) {
+    BootstrapEndpoint copyBootstrap(uint32_t name, BootAudit identity, uint32_t second = 0,
+                                    bool serviceProxy = false) {
         if (!bootCopy || !task || (second && !bootCopyPair)) return {};
+        // Older bridges still carry ordinary rights, but cannot change credentials.
+        auto grantProxy = serviceProxy ? std::bit_cast<decltype(bootCopyPair)>(
+            GetProcAddress(bootBridge(), "phase3_boot_copy_proxy_v1")) : nullptr;
         uint32_t alias = 0;
         auto child = copyInherited([&](HANDLE input, HANDLE output) {
+            if (grantProxy)
+                return grantProxy(task, name, input, output, identity.pid, identity.uid, identity.gid,
+                                  identity.version, second, &alias);
             if (second)
                 return bootCopyPair(task, name, input, output, identity.pid, identity.uid, identity.gid,
                                     identity.version, second, &alias);
@@ -207,6 +214,12 @@ public:
         if (second && !alias) return {};
         child.second = alias;
         return child;
+    }
+    bool dropProxyIds(uint32_t uid, uint32_t gid) {
+        if (!bootSession() || !attached) return false;
+        auto drop = std::bit_cast<uint32_t(*)(void*, uint32_t, uint32_t)>(
+            GetProcAddress(bootBridge(), "phase3_boot_drop_ids_v1"));
+        return drop && !drop(task, uid, gid);
     }
     NotificationGrant copyNotificationService(uint32_t sendRight, BootAudit identity) {
         if (!bootCopy || !task || !NotificationEndpoint::validIdentity(identity)) return {};

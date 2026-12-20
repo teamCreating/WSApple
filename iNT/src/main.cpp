@@ -30,8 +30,7 @@
 namespace iuwp {
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
-                            const inbox::Entry* pinned = nullptr,
-                            system_process::IdentityUpdates* identities = nullptr) {
+                            const inbox::Entry* pinned = nullptr) {
     auto resolved = system_process::executable(paths.sysroot, paths.executableName, paths.executable);
     if (resolved.error) throw std::runtime_error("invalid system executable " + paths.executableName);
     inbox::Entry program;
@@ -80,6 +79,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     paths.execBudget = std::make_shared<Mounts::ExecutionBudget>();
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
+        if (!request.credentials.valid()) return {EPERM_, true};
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
@@ -138,6 +138,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             target.registeredBootstrap = request.registered != 0;
             endpoint->name = target.registeredBootstrap ? request.registered : request.bootstrap;
             endpoint->second = target.registeredBootstrap ? request.bootstrap : 0;
+            if (trace) std::fprintf(stderr, " setexec-ports=%x/%x", request.registered, request.bootstrap);
             if (!endpoint->name) return {ENOTSUP_, true};
             target.systemBootstrap = std::move(endpoint);
         }
@@ -161,7 +162,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
-        if (identities) identities->publish(paths.signing, paths.systemAuditVersion,
+        if (paths.systemIdentity) paths.systemIdentity->publish(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
                                       paths.systemSession, paths.executableName, paths.credentials));
     }
@@ -320,10 +321,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
         view.reset();
         data.reset();
         bool trace = std::wstring_view(argv[5]) == L"1";
-        auto identity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
-        if (identity) paths.systemDirtyStatus = &identity->dirtyStatus;
+        paths.systemIdentity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
         int status = paths.applicationChild ? runApplicationChild(paths, trace, arguments, program) :
-            runSystemProcess(paths, trace, arguments, &program, identity);
+            runSystemProcess(paths, trace, arguments, &program);
         return status >= 0 && status <= 255 ? int(guestExitTag) | status : 0x100;
     } catch (const SignaledExit& error) {
         if (identityView && error.reason)

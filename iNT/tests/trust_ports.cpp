@@ -253,6 +253,46 @@ static int trustAuditSnapshot() {
     return 0;
 }
 
+static int serviceBootstrapAlias() {
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    auto service = supervisor.call(SessionIpc::allocate);
+    CHECK(service && !supervisor.call(SessionIpc::insert, service));
+    auto grant = supervisor.copyBootstrap(service, {42, 0, 0, 2});
+    CHECK(grant.name);
+    {
+        iuwp::Ports proxy(42);
+        proxy.adoptChildBootstrap(grant, true);
+        CHECK(proxy.inheritedSend(proxy.kernel.registered[0]) == grant.name);
+        CHECK(!proxy.dropProxyIds(0, 501)); // Ordinary boot grants cannot change IDs.
+    }
+    CHECK(SessionIpc::bootExec(grant, 3));
+    grant.second = grant.name;
+    iuwp::Ports daemon(42);
+    daemon.adoptChildBootstrap(grant, true);
+    const auto name = daemon.kernel.bootstrapPort;
+    CHECK(name && daemon.kernel.registered[0] == name && daemon.inheritedSend(name) == grant.name);
+    Guest guest;
+    auto task = daemon.trap(guest, M_task_self_trap, {});
+    auto reply = daemon.trap(guest, M_mach_reply_port, {});
+    const uint32_t clearBootstrap[]{0x80001513, 52, task, reply, 0, MIG_task_set_special_port_from_user,
+                                    1, 0, 0, 19u << 16, 0, 1, 4};
+    const uint32_t clearRegistered[]{0x80001513, 64, task, reply, 0, MIG_mach_ports_register,
+                                     3, 0, 0, 19u << 16, 0, 0, 19u << 16, 0, 0, 19u << 16};
+    auto clear = [&](const auto& msg) {
+        std::memcpy(guest.words, msg, sizeof msg);
+        return !daemon.trap(guest, M_mach_msg_trap, {0, 3, sizeof msg, sizeof guest.words, reply}) &&
+               guest.words[5] == msg[5] + 100 && !guest.words[8];
+    };
+    CHECK(clear(clearBootstrap) && !daemon.kernel.bootstrapPort);
+    CHECK(daemon.inheritedSend(name) == grant.name);
+    CHECK(clear(clearRegistered) && !daemon.kernel.registered[0]);
+    CHECK(!daemon.inheritedSend(name));
+    std::puts("Service exec shared bootstrap and registered right passed");
+    return 0;
+}
+
 static int hybridNotificationRight() {
     using iuwp::SessionIpc;
     using idroid::ipc::TYPE_SEND;
@@ -389,6 +429,7 @@ static int hybridNotificationRight() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap") return serviceBootstrapAlias();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
     CHECK(!partialDelivery());

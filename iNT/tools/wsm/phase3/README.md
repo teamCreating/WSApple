@@ -77,3 +77,9 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1
 - 上游三个测试集单独链接已有 Dynarmic 静态库。强退死亡通知和系统句柄回收也在上游测试覆盖。
 
 WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows x64 的 Cargo 元数据显示依赖均可选 MIT，unicode-ident 另含 Unicode-3.0。分发时需保留相应许可、声明和 GPL 对应源码。CPU 宿主相关依赖沿用[原实验说明](../README.md)。
+
+### System Mode 服务代理
+
+宿主核对 PID 1、启动类别、固定路径、平台信任和 xpcproxy 权限后，用 `phase3_boot_copy_proxy_v1` 授予代理一次降权机会。私有管道的 `phase3_boot_drop_ids_v1` 在内核锁内先改主组再改用户，仅接受 mobile 501 和 _logd 272 的同号组合。补充组由宿主检查。半途不能 exec，完成降权或执行新镜像后授权失效。普通子进程、Hybrid 和公共接口都没有这项授权。
+
+代理在同一个任务中可将已注册的发送权同时用作 bootstrap 端口。宿主保留一个端口名及两个槽引用，最后一个槽释放后才归还底层权利。配套 DLL 与宿主构建后可用 `build/trust_ports.exe --service-bootstrap` 验证。

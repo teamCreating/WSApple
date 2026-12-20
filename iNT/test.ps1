@@ -117,6 +117,7 @@ try {
     Invoke-RegressionCase SystemBoot boot-app-policy $bootAppPolicy @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
     $bootPorts = @('tests/cache.py', '-k', 'boot_applies_port_hard_limit')
     Invoke-RegressionCase SystemBoot boot-port-space $bootPorts @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
+    Invoke-RegressionCase SystemBoot phase5a-evidence @('tests/test_phase5a.py') @('tests/phase5a.py', 'tests/test_phase5a.py')
     if ($BootSysroot) {
         $originalBoot = @('tests/userspace.py', $BootSysroot, '--host', $hostFile,
                           '--evidence-dir', (Join-Path $report.FullName 'original-boot'),
