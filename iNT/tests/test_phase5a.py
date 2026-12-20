@@ -669,6 +669,31 @@ class BootEvidence(unittest.TestCase):
                          [{"line": 3}, {"line": 4, "drainedLine": 5}])
         self.assertNotIn("drainedLine", wakes(BACK_IMAGE + WAKE * 17 + drained, proxy=False)[-1])
 
+    def test_backlight_reads_require_one_live_compositor_service(self):
+        def read(size, key, plane):
+            return (MSG + f"200000003 {size:x}00001513 1b0300000f03 b4900000000 1b0300000000 48 0 "
+                    f"backlight-rpc=2889 property={key} mig=2889 ndr=1 arg0=0 arg1={plane} kr=0 -> 0\n")
+
+        def observed(lines, image=PROXY_IMAGE + BACK_IMAGE):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(image + lines, encoding="utf-8")
+            result = phase5a.inspect_worker(worker, 45, BACK, True)
+            return result.get("milestones", {}).get("backlightReads", {})
+
+        params = read(92, "IODisplayParameters", 1)
+        calibration = read(116, "backlight-calibration-parameters", 10)
+        curve = read(108, "backlight-marketing-table", 10)
+        full = params + calibration + curve
+        self.assertEqual(observed(full + params), {"parametersLine": 5, "calibrationLine": 6, "curveLine": 7})
+        for invalid in (calibration.replace("f03", "e03"), calibration.replace("740000", "700000"),
+                        calibration.replace("kr=0", "kr=-536870160"), calibration.replace("b49", "b48"),
+                        calibration.replace("-> 0", "-> waiting thread=1"), STOP + calibration,
+                        "pc=ab exit[1] 0 -> 0\n" + calibration, ""):
+            self.assertEqual(observed(params + invalid + curve), {"parametersLine": 5})
+        self.assertFalse(observed(calibration + curve))
+        self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("uid=501", "uid=0")))
+        self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("f 2d ", "f 2e ")))
+
     def test_window_hid_setup_keeps_one_authenticated_connection(self):
         def setup(suffix, image=WINDOW_IMAGE, window=True):
             worker = self.folder / "45.stderr.log"

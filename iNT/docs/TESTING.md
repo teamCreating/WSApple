@@ -116,6 +116,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。向量形式的请求还要匹配两端的 40 字节辅助数据长度，报告用 `auxBytes` 标明。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
 
+在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
+
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。

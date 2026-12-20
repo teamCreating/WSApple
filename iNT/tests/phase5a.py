@@ -560,7 +560,27 @@ class WindowHidSetup:
             self.lines = row.copy()
 
 
-def record_milestone(events, number, line, *, window_hid=False, setup=None):
+class BacklightReads:
+    """The three successful property reads used to initialize the 24C69 panel."""
+    steps = ((92, "IODisplayParameters", 1, "parametersLine"),
+             (116, "backlight-calibration-parameters", 10, "calibrationLine"),
+             (108, "backlight-marketing-table", 10, "curveLine"))
+
+    def __init__(self):
+        self.service = None
+        self.lines = {}
+
+    def observe(self, number, remote, size, detail):
+        if len(self.lines) == len(self.steps) or (self.service and self.service != remote):
+            return
+        expected, key, plane_bytes, field = self.steps[len(self.lines)]
+        if size == expected and detail == (f" backlight-rpc=2889 property={key}"
+                                          f" mig=2889 ndr=1 arg0=0 arg1={plane_bytes} kr=0"):
+            self.service = remote
+            self.lines[field] = number
+
+
+def record_milestone(events, number, line, *, window_hid=False, setup=None, backlight=None):
     """Only retain line numbers, trap outcomes and guest code addresses."""
     if stop := events.get("stop"):
         frames = stop["frames"]
@@ -588,9 +608,12 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None):
     detail, outcome = trap[2], trap[3]
     if not remote or not (flags & 1):
         return
-    if (window_hid and setup and outcome == "0" and flags & 2 and
-            ports >> 32 == counts >> 32 != 0 and not (message & 0xffffffff)):
-        setup.observe(number, msg_id, remote, (size, bits, descriptors), detail)
+    if (outcome == "0" and flags & 2 and ports >> 32 == counts >> 32 != 0 and not (message & 0xffffffff)):
+        if window_hid and setup:
+            setup.observe(number, msg_id, remote, (size, bits, descriptors), detail)
+        if (backlight and msg_id == 2889 and bits == 0x1513 and not descriptors and
+                remote != 0xffffffff and remote != ports >> 32):
+            backlight.observe(number, remote, size, detail)
     if (msg_id == 2884 and size >= 56 and bits == 0x80001513 and descriptors == 1 and
             outcome == "0" and ITERATOR.fullmatch(detail)):
         event = "ioIterator2884"
@@ -663,6 +686,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened = {}
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
+    backlight = BacklightReads() if track and expected == TARGETS["com.apple.backboardd"] else None
     pending_wake = None
     setup = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
@@ -727,7 +751,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                             pending_wake = marker[2], samples[-1]
                     elif previous and previous[0] == marker[2]:
                         previous[1]["drainedLine"] = number
-            record_milestone(milestones, number, line, setup=setup, window_hid=window_hid)
+            record_milestone(milestones, number, line, setup=setup, window_hid=window_hid,
+                             backlight=backlight if "exit" not in result else None)
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
             del result["recentLookups"][:-5]
@@ -765,6 +790,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
         if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
+            if backlight and backlight.lines:
+                milestones["backlightReads"] = backlight.lines
             if icons and icons.saves:
                 milestones["iconStateSaves"] = icons.saves
             if context.rows:
