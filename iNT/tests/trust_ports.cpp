@@ -1626,6 +1626,35 @@ static int bootExplicitTaskNames() {
         transaction[10] = transaction[14] = transaction[18] = transaction[19] = 0;
         CHECK(!tx.send(transaction) && !receive(inbox) && msg[1] == 84 && !msg[7] && !msg[8] &&
               msg[9] == 0x02110101 && !msg[10] && !msg[14]);
+        // The original client schedules layer updates with send-once
+        // completion descriptors. A failed send must leave ownership local.
+        auto completion = tx.trap(M_mach_reply_port);
+        auto extract = [&]() -> uint32_t {
+            const uint32_t request[]{0x1513, 40, tx.task, tx.reply, 0, MIG_mach_port_extract_right, 0, 1, completion, 21};
+            if (tx.send(request) || tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, tx.reply})) return 0;
+            return tx.guest.words[9] == (18u << 16) ? tx.guest.words[7] : 0;
+        };
+        auto completed = [&](uint32_t id) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            tx.ports.fireTimers();
+            return !tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, completion}) && tx.guest.words[5] == id;
+        };
+        auto first = extract(), second = extract();
+        CHECK(first && second && first != second);
+        uint32_t commit[]{0x80000013, 52, tx.dest, 0, 0, 0x9c42, 2,
+                          first, 0, 18u << 16, first, 0, 18u << 16};
+        CHECK(tx.send(commit) == MACH_SEND_INVALID_RIGHT);
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, first, 2, 1));
+        commit[10] = second;
+        CHECK(!tx.send(commit) && tx.send(commit) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!receive(inbox) && msg[5] == 0x9c42 && msg[9] == (18u << 16) && msg[12] == (18u << 16));
+        auto a = msg[7], b = msg[10];
+        CHECK(a && b && a != b && portRefs(rx.ports, rx.guest, rx.task, rx.reply, a, 2, 1));
+        const uint32_t done[]{18, 24, a, 0, 0, 55};
+        CHECK(!rx.send(done) && rx.send(done) != 0 && completed(55));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, b}) && completed(71));
+        first = extract();
+        CHECK(first && !tx.sendName(first, 18) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
         constexpr auto own = iuwp::KernelMessages::taskVoucher;
         CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
         CHECK(!tx.createBank() && tx.guest.words[197] == own);

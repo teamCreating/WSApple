@@ -197,6 +197,7 @@ struct SendWait {
     std::vector<uint8_t> bytes, aux;
     std::vector<std::shared_ptr<void>> snapshots;
     std::map<uint32_t, uint32_t> exports, used;
+    std::map<uint32_t, uint32_t> localOnce; // name -> local receiver until enqueue
     std::vector<uint32_t> moved;
     size_t total = 0;
     uint64_t bankGeneration = 0;
@@ -405,6 +406,18 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
                 continue;
             }
+            if (d[10] == 18 && systemTransport()) {
+                // A local send-once name is not a WSM name. Export the
+                // receiver and let WSM make exactly one right on enqueue.
+                auto alias = sendOnce.find(name);
+                if (alias == sendOnce.end() || !packet->localOnce.emplace(name, alias->second).second)
+                    return MACH_SEND_INVALID_RIGHT;
+                auto raw = exportPort(alias->second);
+                if (!raw) return MACH_SEND_INVALID_RIGHT;
+                std::memcpy(d, &raw, 4);
+                d[10] = 21;
+                continue;
+            }
             const bool bank = name == KernelMessages::taskVoucher;
             if (auto it = memoryEntries.find(name); bank || name == restrictedName || it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
@@ -487,6 +500,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             std::memcpy(d, &raw, 4);
         }
     }
+    for (auto [_, targetName] : packet->localOnce)
+        if (std::ranges::find(moved, targetName) != moved.end()) return MACH_SEND_INVALID_RIGHT;
     // The private WSM kernel snapshots the authenticated task at enqueue.
     // Do not put identity data in the guest-controlled auxiliary vector.
     auto kr = session.send(bytes, aux, uint32_t(m.timeout_ms));
@@ -515,6 +530,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
 }
 
 void commitShared(SendWait& packet) {
+    for (auto [name, _] : packet.localOnce) {
+        sendOnce.erase(name);
+        nameGone(name, false);
+    }
     for (auto [name, raw] : packet.exports) ports.at(name).shared = raw;
     packet.exports.clear();
     for (auto name : packet.moved) {
@@ -567,6 +586,10 @@ uint32_t retryShared(SendWait& packet) {
         return MACH_SEND_INVALID_RIGHT;
     // Another guest thread may have destroyed, transferred or exported a
     // right while this thread slept. Never apply stale changes after enqueue.
+    for (auto [name, target] : packet.localOnce) {
+        auto once = sendOnce.find(name);
+        if (once == sendOnce.end() || once->second != target) return MACH_SEND_INVALID_RIGHT;
+    }
     for (auto [name, source] : packet.sources) {
         auto it = ports.find(name);
         if (it == ports.end() || it->second.shared != source.shared ||
@@ -862,6 +885,9 @@ void pollShared(uint32_t requested = 0) {
                     if (!emptyPortDisposition(d[10])) throw std::runtime_error("invalid empty port disposition");
                     continue;
                 }
+                // Keep a WSM send-once right private until actual copyout.
+                // Unlike ordinary sends these must not merge by destination.
+                if (d[10] == 18 && systemTransport()) continue;
                 if (d[10] != moveReceive && d[10] != moveSend)
                     throw std::runtime_error("unsupported shared Mach right");
                 auto alias = importPort(raw, d[10]);

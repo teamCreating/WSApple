@@ -901,7 +901,15 @@ class Ports {
     }
     // Keep the receive name private until the descriptor leaves its queue.
     // A discarded send-once right generates MACH_NOTIFY_SEND_ONCE.
-    uint32_t finishOnce(uint32_t target, bool deliver) {
+    uint32_t finishOnce(uint32_t target, bool deliver, bool shared) {
+        if (!target || target == UINT32_MAX) return target;
+        if (shared) {
+            if (sessionDisconnected || session.lost()) return UINT32_MAX;
+            auto name = deliver ? newName() : 0;
+            if (name) sessionOnce.emplace(name, target);
+            else session.call(SessionIpc::release, target);
+            return name;
+        }
         auto it = ports.find(target);
         if (it == ports.end()) return UINT32_MAX;
         --it->second.queuedOnce;
@@ -979,7 +987,7 @@ class Ports {
                     auto desc = takeDescriptor(rest);
                     if (desc[11]) continue;
                     auto right = field<uint32_t>(desc);
-                    if (desc[10] == 18) finishOnce(right, false);
+                    if (desc[10] == 18) finishOnce(right, false, e.sender == Sender::session);
                     else if (desc[10] == moveReceive) pending.push_back(right);
                     else if (auto found = ports.find(right); found != ports.end()) {
                         --found->second.inFlight;
@@ -1057,7 +1065,7 @@ class Ports {
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) continue;
             if (desc[10] == 18) {
-                auto alias = finishOnce(name, !drop);
+                auto alias = finishOnce(name, !drop, envelope.sender == Sender::session);
                 if (!drop && !alias) result |= receiveVmError;
                 std::memcpy(desc, &alias, 4);
                 continue;
