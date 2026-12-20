@@ -987,9 +987,8 @@ class Process {
                 return value;
             };
             auto flags = field<uint16_t>(input.data() + 0x40);
-            constexpr uint16_t inactiveFatal = 8;
-            if (flags == abi::jetsamSet || flags == (abi::jetsamSet | abi::useEffectivePriority) ||
-                (policy.replace && flags == (abi::jetsamSet | inactiveFatal))) {
+            if (abi::serviceJetsam(flags, policy.replace, field<int32_t>(input.data() + 0x48),
+                                   field<int32_t>(input.data() + 0x4c))) {
                 std::ranges::fill(input.subspan(0x40, 2), 0);
                 limits.jetsamPriority = int32_t(take(0x44));
                 auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));

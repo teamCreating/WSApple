@@ -8,6 +8,16 @@
 #include <iomanip>
 #include <limits>
 
+static bool checkServiceJetsam() {
+    using namespace iuwp::spawn_abi;
+    iuwp::Mounts::Membership limits{};
+    return serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
+           limits.memoryLimitMB == 5 && !limits.inactiveMemoryLimitMB && // one limit for both states
+           !serviceJetsam(0x8008, false, 5, 4) && !serviceJetsam(0x8008, false, -1, -1) &&
+           !serviceJetsam(0x8009, false, 5, 5) && !serviceJetsam(8, false, 5, 5) &&
+           serviceJetsam(0x8008, true, 32, 3) && serviceJetsam(0x8001, false, -1, -1);
+}
+
 static bool checkInheritedServiceIdentity() {
     using namespace iuwp::spawn_abi;
     PosixCredentials c{0xf0000, 0, 0, 0, {}, noMembershipUid, {}};
@@ -506,6 +516,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;
     if (!checkInheritedServiceIdentity()) return 19;
+    if (!checkServiceJetsam()) return 20;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

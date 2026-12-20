@@ -56,7 +56,13 @@ inline bool inheritedServicePersona(const Persona& p) {
     return p.id && p.flags == (credentialUid | credentialGid | credentialGroups) &&
            !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
 }
-constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1;
+constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, inactiveFatal = 8;
+inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_t inactive) {
+    if (flags == jetsamSet || flags == (jetsamSet | useEffectivePriority)) return true;
+    // The same footprint limit applies from the first private page. Keep
+    // mixed limits on initial launches unsupported for this flag combination.
+    return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
+}
 
 enum Flag : uint16_t {
     resetIds = 0x1, setGroup = 0x2, setSignalDefault = 0x4, setSignalMask = 0x8,
