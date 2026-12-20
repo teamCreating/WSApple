@@ -1281,10 +1281,7 @@ class Ports {
             bool matching = kernel.ioNotification(m) || (kernel.ioMain && m.remote == kernel.ioMain &&
                 (m.id == idroid::gen::MIG_io_service_get_matching_services_bin ||
                  m.id == idroid::gen::MIG_io_service_get_matching_service_bin));
-            bool registry = kernel.powerInterest(m) || (kernel.ioMain && m.remote == kernel.ioMain &&
-                m.id == idroid::gen::MIG_io_registry_entry_from_path) ||
-                (kernel.powerRoot && m.remote == kernel.powerRoot && m.id == idroid::gen::MIG_io_service_open_extended);
-            auto bytes = registry ? kernel.registryReply(m, request, makeIOObject) :
+            auto bytes = kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
                                                                     kernelSends.at(m.remote)) :
@@ -1520,7 +1517,7 @@ class Ports {
                                   uint32_t(context), uint32_t(context >> 32), 0, 0};
             // Install transferred rights only when the message leaves the queue.
             bodyError = copyout(guest, envelope, false);
-            // The kernel display service returns a single OOL plist.
+            // Kernel display and IOKit replies carry a single OOL payload.
             if (!local && !envelope.outOfLine.empty())
                 bodyError = mapPayload(guest, bytes.data() + 28, envelope.outOfLine);
             if (!local && !envelope.localDescriptor && size >= 40 && (field<uint32_t>(bytes.data()) & 0x80000000u) &&
@@ -1852,6 +1849,9 @@ public:
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
         kernel.powerRoot = newName();
+        kernel.armIO = newName();
+        kernel.displayNode = newName();
+        kernel.framebuffer = newName();
     }
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);

@@ -3,6 +3,8 @@
 #pragma once
 #include "session_ipc.hpp"
 #include "io_matching.hpp"
+#include "io_registry.hpp"
+#include "io_method.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
 #include "../guest/present.h"
@@ -153,6 +155,7 @@ public:
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
+    uint32_t armIO = 0, displayNode = 0, framebuffer = 0;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
     static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
     bool ioNotification(const idroid::ipc::MsgArgs& m) const {
@@ -164,9 +167,17 @@ public:
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
     };
-    static std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
-                                               uint32_t refs) {
+    std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
+                                       uint32_t refs) const {
         using namespace idroid::gen;
+        if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
+            !it.consumed && framebuffer && it.service == framebuffer && display.available()) {
+            auto q = ioMethodRequest(request);
+            if (!q) return response(m, badArguments);
+            if (q->selector != 8) return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
+            auto words = ioDisplaySize(*q, display.width, display.height, display.scale);
+            return words ? response(m, 0, *words) : response(m, int32_t(0xe00002c2));
+        }
         if (request.size() != 24) return response(m, badArguments);
         if (m.id == MIG_io_object_get_retain_count)
             return response(m, 0, std::span(&refs, 1));
@@ -183,28 +194,58 @@ public:
         default: return response(m, badId);
         }
     }
-    static std::optional<std::string_view> ioString(Bytes request, size_t& pos, size_t limit) {
-        if (pos > request.size() || request.size() - pos < 8 || field<uint32_t>(request.data() + pos)) return {};
-        auto size = field<uint32_t>(request.data() + pos + 4);
-        pos += 8;
-        if (!size || size > limit || ((size + 3) & ~3u) > request.size() - pos) return {};
-        std::string_view text(reinterpret_cast<const char*>(request.data() + pos), size);
-        if (text.find('\0') != size - 1) return {};
-        pos += (size + 3) & ~3u;
-        return text.substr(0, size - 1);
-    }
     bool powerInterest(const idroid::ipc::MsgArgs& m) const {
         return powerRoot && m.remote == powerRoot && m.id == ioInterest64;
     }
-    template<class Create>
-    std::vector<uint8_t> registryReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
+    bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
-        if (m.id == MIG_io_registry_entry_from_path) {
+        if (!ioMain || !m.remote) return false;
+        if (m.remote == ioMain) return m.id == MIG_io_registry_entry_from_path;
+        if (m.remote == powerRoot) return powerInterest(m) || m.id == MIG_io_service_open_extended;
+        if (!display.available()) return false;
+        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
+        if (m.remote == framebuffer && m.id == MIG_io_service_open_extended) return true;
+        return (m.remote == displayNode || m.remote == framebuffer) &&
+               (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf);
+    }
+    template<class Create, class Write>
+    std::vector<uint8_t> registryReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create,
+                                       std::vector<uint8_t>& outOfLine, Write write) const {
+        using namespace idroid::gen;
+        constexpr auto notFound = int32_t(0xe00002f0);
+        if (m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_entry_get_child_iterator) {
             size_t pos = 32;
-            auto path = ioString(request, pos, 512);
-            if (!path || pos != request.size() || request[28] != 1) return response(m, badArguments);
+            bool children = m.id == MIG_io_registry_entry_get_child_iterator;
+            auto path = ioString(request, pos, children ? 128 : 512);
+            if (!path || pos != request.size() || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            if (children) {
+                if (*path != "IODeviceTree") return response(m, notFound);
+                auto [kr, name] = create(IOObject{0, displayNode});
+                return kr ? response(m, kr) : portReply(m, name);
+            }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
-            return response(m, int32_t(0xe00002f0)); // kIOReturnNotFound
+            if (display.available() && *path == "IODeviceTree:/arm-io") return portReply(m, armIO);
+            if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
+            return response(m, notFound);
+        }
+        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf) {
+            auto q = ioPropertyRequest(request, m.id);
+            if (!q) return response(m, badArguments);
+            auto data = ioDisplayProperty(m.remote == framebuffer, q->key);
+            if (data.empty()) return response(m, notFound);
+            uint32_t written = 0;
+            if (q->fits(data.size())) {
+                if (!write(q->address, data.data(), data.size())) return response(m, 1);
+                written = uint32_t(data.size());
+            } else outOfLine.assign(data.begin(), data.end());
+            // Both variants carry one OOL descriptor, even after a direct copy.
+            auto n = uint32_t(outOfLine.size()), size = q->buffered ? 64u : 56u;
+            uint32_t words[]{0x80001200, size, 0, m.local, 0, m.id + 100, 1, 0, 0, 0x01000101, n,
+                             0, 1, q->buffered ? written : n, 0, n};
+            std::vector<uint8_t> bytes(size);
+            std::memcpy(bytes.data(), words, size);
+            return bytes;
         }
         if (powerInterest(m)) {
             if (request.size() < 60 || field<uint32_t>(request.data() + 24) != 1 ||
@@ -265,10 +306,13 @@ public:
         if (pos != request.size()) return response(m, badArguments);
         auto provider = ioProviderClass(query);
         if (!provider) return response(m, badArguments);
-        // The static registry has one class-only match. Never infer a HID
-        // device or a display from a property constraint we cannot satisfy.
-        auto service = *provider == "AppleMobileFileIntegrity" && field<uint32_t>(query.data() + 4) == 0x81000001 &&
-                       event != "IOServiceTerminate" ? amfiService : 0;
+        // Only class-only queries can be satisfied without evaluating other
+        // predicates. Termination notifications never enumerate live devices.
+        uint32_t service = 0;
+        if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
+            if (*provider == "AppleMobileFileIntegrity") service = amfiService;
+            if (*provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+        }
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
         auto [kr, name] = create(IOObject{wake, service});
         return kr ? response(m, kr) : portReply(m, name);

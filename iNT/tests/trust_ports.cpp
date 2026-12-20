@@ -144,6 +144,85 @@ static int systemPower() {
     return 0;
 }
 
+static int mobileFramebuffer() {
+    Guest guest;
+    guest.nextMapping = 8192;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}, bool complex = false) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{complex ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    uint32_t match[16]{0, 1, 52, 0xd3, 0x81000001, 0x08000010};
+    std::memcpy(match + 6, "IOProviderClass", 16);
+    match[10] = 0x89000013;
+    std::memcpy(match + 11, "IOMobileFramebuffer", 19);
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && !msg[7]);
+
+    app.setDisplay({393, 852, 3});
+    uint32_t path[10]{0, 1, 0, 21}, plane[8]{0, 1, 0, 13};
+    std::memcpy(path + 4, "IODeviceTree:/arm-io", 21);
+    std::memcpy(plane + 4, "IODeviceTree", 13);
+    CHECK(!rpc(main, MIG_io_registry_entry_from_path, path) && msg[1] == 40 && msg[7]);
+    auto arm = msg[7];
+    CHECK(!rpc(arm, MIG_io_registry_entry_get_child_iterator, plane) && msg[1] == 40 && msg[7]);
+    auto it = msg[7];
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7]);
+    auto node = msg[7];
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+
+    auto property = [&](bool buffered, uint32_t address = 0, uint32_t length = 0, bool missing = false) {
+        // Empty plane, "device_type" and zero options. Both keys include the final NUL.
+        uint32_t body[15]{0, 1, 0, 1, 0, 0, 12};
+        std::memcpy(body + 7, missing ? "missing_key" : "device_type", 12);
+        body[11] = address;
+        body[13] = length;
+        return rpc(node, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
+                   std::span<const uint32_t>(body, buffered ? 15 : 11));
+    };
+    auto checkType = [&](size_t address) {
+        auto p = msg + address / 4;
+        return p[0] == 0xd3 && p[1] == 0x8a000012 && !std::memcmp(p + 2, "display-subsystem", 18);
+    };
+    constexpr uint32_t buffer = 4096;
+    msg[buffer / 4] = 0xabcdef;
+    CHECK(!property(true, buffer, 27) && msg[0] == 0x80001200 && msg[1] == 64 && msg[6] == 1 &&
+          msg[7] == 8192 && !msg[8] && msg[9] == 0x01000101 && msg[10] == 28 && !msg[11] && msg[12] == 1 &&
+          !msg[13] && !msg[14] && msg[15] == 28 && checkType(8192) && msg[buffer / 4] == 0xabcdef);
+    CHECK(!property(true, buffer, 28) && msg[1] == 64 && !msg[7] && !msg[8] && !msg[10] &&
+          msg[13] == 28 && !msg[14] && !msg[15] && checkType(buffer));
+    CHECK(!property(false) && msg[1] == 56 && msg[7] == 8220 && !msg[8] && msg[10] == 28 &&
+          msg[13] == 28 && checkType(8220));
+    CHECK(!property(true, sizeof msg - 4, 28) && msg[1] == 36 && msg[8]);
+    CHECK(!property(true, buffer, 28, true) && msg[1] == 36 && msg[8]);
+
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && msg[7]);
+    auto service = msg[7];
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, match) && msg[1] == 40 && msg[7]);
+    it = msg[7];
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == service);
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
+    CHECK(!rpc(service, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    auto client = msg[7];
+    uint32_t size[15]{0, 1, 8};
+    size[10] = 2;
+    CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 68 && msg[5] == 2965 &&
+          !msg[8] && !msg[9] && msg[10] == 2 && msg[11] == 1179 && !msg[12] &&
+          msg[13] == 2556 && !msg[14] && !msg[15] && !msg[16]);
+    CHECK(!rpc(client, MIG_io_service_close) && msg[1] == 36 && !msg[8]);
+    CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 36 && msg[8]);
+    return 0;
+}
+
 static int localTaskName() {
     using namespace idroid::ipc;
     Guest guest;
@@ -828,6 +907,7 @@ int main(int argc, char **argv) {
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
     CHECK(!systemPower());
+    CHECK(!mobileFramebuffer());
     CHECK(!localTaskName());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());

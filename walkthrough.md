@@ -190,3 +190,9 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 - 加入 System/Library/BackBoard 提取路径。24C69 在这里提供一个 EventProcessorConfiguration.plist，原始文件只留在本机的隔离固件目录。没有可选 override 仍由原框架正常回退。
 - 在 build/phase5a-hid-165155 的 48 进程诊断中，PID 13 第 22031 行成功打开配置，第 26685–26686 行收取 PID 15 的 0x5b9175 并发送 60 字节 0x5b91d9。PID 15 第 3325 行发出请求，第 6593 行从 PID 13 版本 23 收到回复。随后分别在 AMFI 匹配断言和 FrontBoardServices 停止，不能算主屏、首帧或输入通过。
 - 单独记录回复发出、线程恢复时的投递与审计来源。离线 10 项测试通过，重新解析两份工人日志与上述行号相符。
+
+## 2026-12-20 16:59:13 UTC+08:00 · 让原生 IOMobileFramebuffer 能枚举内屏并读取像素尺寸
+
+- 在已经启用系统 IOKit 且显示尺寸可用时，提供单内屏的 IODeviceTree:/arm-io 子节点和 IOMobileFramebuffer 匹配、连接。disp0 的 name、compatible、device_type 取自本地 D27AP 设备树。只接受可满足的 class-only 查询，未支持的选择器返回 Unsupported。真实 backboardd 与 CARenderServer 仍由启动服务管理。
+- 按 [XNU device.defs](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/device/device.defs) 处理对齐、计数以及缓冲区不足时的 OOL 属性，沿用 [IOReturn.h](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/iokit/IOKit/IOReturn.h) 的错误码。尺寸由显示配置换算到像素，不产生帧或输入。
+- trust_ports 三组通过，覆盖无屏、枚举耗尽、直接及 OOL 复制、越界、未知属性、打开及关闭连接，393×852 @3x 得 1179×2556。build/phase5a-panel-165629 中 PID 13 第 24244、24246–24247、29184、29543 行依次枚举、读取并匹配、打开，2865 selector 8 实际返回 0。此轮 115 秒超时，未见显示服务完成回复。
