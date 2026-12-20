@@ -319,14 +319,16 @@ public:
 
     Result rename(std::string_view from, int32_t source, std::string_view to, int32_t target, uint32_t flags) {
         using namespace idroid::darwin;
-        constexpr uint32_t exclusive = 4, noFollowAny = 0x10;
-        if (flags & ~(exclusive | noFollowAny)) return {ENOTSUP_, true};
+        constexpr uint32_t swap = 2, exclusive = 4, noFollowAny = 0x10;
+        if (flags & ~(swap | exclusive | noFollowAny)) return {ENOTSUP_, true};
+        if ((flags & swap) && (flags & exclusive)) return {EINVAL_, true};
         std::string oldName, newName;
         auto first = dataPath(from, source, oldName, false);
         if (first.error) return first;
         auto second = dataPath(to, target, newName, false);
         if (second.error) return second;
-        auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName), flags & exclusive);
+        auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
+                                flags & exclusive, flags & swap);
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -382,6 +384,14 @@ public:
     }
     bool sharedObject(uint64_t fd) const {
         return files.contains(fd) && files.at(fd).description->object;
+    }
+    Result createClassD(std::string_view path, uint32_t flags) {
+        using namespace idroid::darwin;
+        if (!hasSystemData()) return {ENOTSUP_, true};
+        std::string name;
+        auto result = dataPath(path, AT_FDCWD_, name, false);
+        if (result.error) return result;
+        return open(name, flags);
     }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
                 int32_t dir = idroid::darwin::AT_FDCWD_) {

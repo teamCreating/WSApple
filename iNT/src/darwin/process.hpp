@@ -2803,6 +2803,21 @@ public:
         case B_recvmsg: case B_recvmsg_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
             return network.syscall(*this, number, a);
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]));
+        case B_open_dprotected_np: {
+            // The isolated, host-backed system volume can model Class D
+            // (available regardless of lock state) for new guest data. It
+            // has no device encryption, raw access or authentication API.
+            constexpr uint32_t classD = 4;
+            auto flags = uint32_t(a[1]);
+            if (a[2] != classD || a[3] || !(flags & O_CREAT_) || (flags & O_ACCMODE_) != O_WRONLY_ ||
+                a[4] != 0644) return {ENOTSUP_, true};
+            std::string path;
+            auto result = copyPath(a[0], path);
+            if (result.error) return result;
+            auto fd = files.createClassD(path, flags);
+            if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
+            return fd;
+        }
         case B_chdir: {
             auto fd = openFile(a[0], O_DIRECTORY_, true);
             if (fd.error) return fd;

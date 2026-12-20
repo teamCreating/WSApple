@@ -208,7 +208,7 @@ inline int dataRmdir(const std::filesystem::path& home, std::string_view path) {
 }
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
-                      std::string_view to, bool exclusive = false) {
+                      std::string_view to, bool exclusive = false, bool swap = false) {
     using namespace idroid::darwin;
     mutations::Path oldPath, newPath;
     if (int e = oldPath.resolve(home, from)) return e;
@@ -220,6 +220,10 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     if (int e = newPath.resolve(home, to)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
+    // Darwin checks for a missing swap target before exchanging names.
+    // Callers can then create the first version with RENAME_EXCL. Never
+    // approximate an atomic exchange with two independent host renames.
+    if (swap) return probe ? probe : ENOTSUP_;
     if (!probe) {
         bool same = source.info.dwVolumeSerialNumber == target.info.dwVolumeSerialNumber &&
                     source.info.nFileIndexHigh == target.info.nFileIndexHigh &&

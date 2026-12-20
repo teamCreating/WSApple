@@ -25,6 +25,10 @@ SERVICES = {
     "com.apple.logd_helper": "/usr/libexec/logd_helper",
     "com.apple.cfprefsd.xpc.daemon": "/usr/sbin/cfprefsd",
     "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
+    "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
+    "com.apple.lsd": "/usr/libexec/lsd",
+    "com.apple.containermanagerd": "/usr/libexec/containermanagerd",
+    "com.apple.containermanagerd.system": "/usr/libexec/containermanagerd_system",
 }
 PROXY = "/usr/libexec/xpcproxy"
 SPAWN = re.compile(r"^pc=[0-9a-f]+ posix_spawn\[244\] .*?\bpath=(\S+) .*? pid=(\d+) host-pid=\d+ suspended=[01] -> 0$")
@@ -195,6 +199,8 @@ def main(argv=None):
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
     parser.add_argument("--prepare-log-dirs", action="store_true",
                         help="create empty diagnostics and launchd log directories on the new data volume")
+    parser.add_argument("--prepare-user-dirs", action="store_true",
+                        help="create empty home and session directories for guest-generated test data")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
@@ -220,7 +226,7 @@ def main(argv=None):
               "display": args.display, "bootProcessLimit": args.boot_process_limit,
               "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
-              "preparedLogDirs": [],
+              "preparedLogDirs": [], "preparedUserDirs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "interaction": "unverified", "phase5A": "unverified"}
     try:
@@ -232,9 +238,13 @@ def main(argv=None):
             with bridge.open("rb") as library:
                 report["bridgeSha256"] = file_digest(library, "sha256").hexdigest()
         if args.prepare_log_dirs:
-            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd"):
+            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
                 (data / directory).mkdir(parents=True)
                 report["preparedLogDirs"].append(directory)
+        if args.prepare_user_dirs:
+            for directory in ("root/Library", "mobile/Library/MobileContainerManager", "keybags"):
+                (data / directory).mkdir(parents=True)
+                report["preparedUserDirs"].append(directory)
         if args.disable_missing_jobs:
             report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
                                     "are disabled in this run's new /var. Job dependencies and timing may change.")

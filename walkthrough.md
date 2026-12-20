@@ -109,3 +109,9 @@ SystemBoot、Quick、Shared 及三项显示回归通过。build/phase5a-dev-1538
 Mach 本地和跨 worker 通路统一把空端口与死名转换为接收端权利类型，不导入额外权利。仿照 [XNU 的 workloop 更新](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_event.c) 先检查同步 IPC 的队列值，过期可按标志忽略。宿主没有 Mach 优先级继承链，遵循 [ipc_pset.c 的无链分支](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_pset.c) 返回 ENOENT，不创建工作线程或删除已有等待。对 Jetsam 两个正值的限额采用现有 memorystatus 活动态选择，保留已有用量，在下次收费时应用切换。
 
 验收用 build/phase5a-sync-154320。workers/15.stderr.log 第 1025 行和 13.stderr.log 第 1740 行中 SpringBoard 与 backboardd 收到 logd 的 0x2db7 并恢复。两者继续查询 RunningBoard。PID 22 lsd 带 16/12 MiB 限额成功替换 xpcproxy，但访问 containermanagerd 后在 libsystem_c.dylib+0x79a54 终止。未确认 UI 服务就绪。C++ 端口及 Hybrid、独立 native_memory 单双限额探针、Runtime.test_workqueue、SystemBoot、Quick、Shared 与三个固件显示回归通过。
+
+## 2026-12-20 15:52:21 UTC+08:00 · iOS 5A 让原版 usermanagerd 初始化隔离数据卷
+
+对照 build/phase5a-root-154539，仅准备 root 和 mobile 的目录不能修复缺失的 persona 清单。新增 --prepare-user-dirs，在每次新建的诊断卷中仅创建空家目录和 keybags 目录，不导入任何真实设备数据。--prepare-log-dirs 补充 logs，证据收集覆盖用户管理、容器管理及 LaunchServices。参考 [Apple 的保护类说明](https://support.apple.com/en-by/guide/security/secb010e978a/web) 和 [XNU 的文件系统接口](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)，仅支持 Class D、无原始访问选项、0644、写入创建的系统数据文件。虚拟卷沿用宿主存储，未实现 iOS 硬件加密或锁屏保护。交换文件名时先检查目标是否存在，缺失返回 ENOENT，已有两个不同文件仍不支持原子交换。
+
+build/phase5a-swap-155100 中，PID 6 在第 929、1547 行自行把新会话和 persona 清单重命名成功，第 1650 行的再次交换仍返回 ENOTSUP。PID 18 读到 persona.kb 并越过此前的 abort。SpringBoard 与 backboardd 均进入 RunningBoard 交互，lsd 仍未取得 primary-persona 容器。测试覆盖错误类别、非零 dpflags、系统卷、重复创建及缺失交换目标。目录变更、证据 7 项、SystemBoot、Quick、Shared、三个固件显示回归全部通过。

@@ -111,9 +111,21 @@ static int boot_volumes(void) {
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;
     if (!equal(volume[1] + 72, "apfs") || !equal(volume[1] + 88, "/private/var") ||
         (volume[1][64] & 1)) return 65;
+    word temp = (word)"/var/class-d.writing";
+    if (call(216, temp, 0xe01, 1, 0, 0644, 0) != -45 ||
+        call(216, temp, 0xe01, 4, 1, 0644, 0) != -45 ||
+        call(216, (word)"/sbin/launchd", 0xe01, 4, 0, 0644, 0) != -30) return 96;
+    long created = call(216, temp, 0xe01, 4, 0, 0644, 0);
+    if (created < 0 || output(created, "ok", 2) != 2 ||
+        call(6, created, 0, 0, 0, 0, 0) || call(216, temp, 0xe01, 4, 0, 0644, 0) != -17 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 2, 0) != -2 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 6, 0) != -22 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 4, 0)) return 97;
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
     if (fd < 0 || output(fd, "data", 4) != 4 || call(6, fd, 0, 0, 0, 0, 0)) return 66;
+    if (call(488, -2, (word)"/var/probe", -2, (word)"/var/class-d", 2, 0) != -45 ||
+        call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;
     char bytes[5] = {0};
     fd = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
     long dir = call(5, (word)"/var", 0, 0, 0, 0, 0);
