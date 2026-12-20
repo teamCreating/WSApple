@@ -257,3 +257,7 @@ phase5a-xattr-173553 中 mobileactivationd 成功写入容器属性，重启进�
 ## 2026-12-20 17:46:44 UTC+08:00 · 保留原版 dyld 的空策略标记并启动 installd
 
 动态主程序加载时识别 24C69 的精确零长度 __RESTRICT,__restrict 标记。按原序号保留空槽，映像头原封不动交给 dyld，紧随的 __LINKEDIT 正常映射。仍拒绝含有文件数据、非空节、伪造节名或直接执行模式的空段。合成 Mach-O 测试、签名验证、Runtime.test_loader 及两项启动回归通过。phase5a-marker-174505 的 PID 36 经平台检查后以 UID/GID 33 完成 installd 的 setexec 和 dyld 登记。
+
+## 2026-12-20 17:51:17 UTC+08:00 · 按固件配置核对 timed 与 securityd 的代理身份
+
+24C69 隔离启动 phase5a-marker-174505 实际请求降权到 _timed 266 和 _securityd 64。将这两个身份与 _installd 纳入同一张配置表，校验等号 UID/GID、附属组子集且无重复、固定路径、签名标识和原有平台策略。保持固件自行选择账户，禁止混用其它角色。同步更新 WSM 代理和运行文档。独立 Release 会话测试 28 项、签名与三组端口测试均通过。

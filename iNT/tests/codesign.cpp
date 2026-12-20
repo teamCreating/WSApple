@@ -47,7 +47,7 @@ static bool checkRestrictMarker() {
     return !accepts(bad);
 }
 
-static bool checkInstalldProxy() {
+static bool checkFixedProxyRoles() {
     using namespace iuwp;
     using namespace iuwp::codesign;
     Mounts source{};
@@ -57,15 +57,45 @@ static bool checkInstalldProxy() {
     source.signing.serviceProxy = true;
     source.signing.identifier = "com.apple.xpc.proxy";
     Mounts::Exec request{};
-    request.path = "/usr/libexec/installd";
     request.systemService = true;
     auto& c = request.credentials;
-    c = {33, 33, 2, {33, 299}};
     BootSigning target{};
     target.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
-    target.identity.identifier = "com.apple.installd";
     target.member = StaticTrustEntry{2, 0, 1};
     auto ok = [&] { return allowsProxyTarget(source, request, target); };
+    auto role = [&](uint32_t id, std::string_view path, std::string_view identifier) {
+        request.path = path;
+        target.identity.identifier = identifier;
+        c = {id, id, 1, {id}};
+    };
+    role(266, "/usr/libexec/timed", "com.apple.timed");
+    c = {266, 266, 4, {266, 250, 281, 299}};
+    if (!ok()) return false;
+    c.groups[2] = 299;
+    if (ok()) return false;
+    c.groups[2] = 286;
+    if (ok()) return false;
+    c.groups[2] = 0;
+    if (ok()) return false;
+    c.groups[2] = 281;
+    request.path = "/usr/libexec/securityd";
+    if (ok()) return false;
+    role(64, "/usr/libexec/securityd", "com.apple.securityd");
+    c = {64, 64, 3, {64, 250, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 281;
+    if (ok()) return false;
+    c.groups[1] = 250;
+    c.uid = 266;
+    if (ok()) return false;
+    c.uid = 64;
+    target.identity.identifier = "com.apple.timed";
+    if (ok()) return false;
+    role(282, "/usr/libexec/trustd", "com.apple.trustd");
+    c = {282, 282, 2, {282, 299}};
+    if (ok()) return false;
+    role(33, "/usr/libexec/installd", "com.apple.installd");
+    c = {33, 33, 2, {33, 299}};
     if (!ok()) return false;
     c.groupCount = 1;
     if (!ok()) return false;
@@ -300,7 +330,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerImage()) return 12;
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
-    if (!checkInstalldProxy()) return 15;
+    if (!checkFixedProxyRoles()) return 15;
     if (!checkRestrictMarker()) return 16;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;

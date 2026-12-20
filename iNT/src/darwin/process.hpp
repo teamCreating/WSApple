@@ -679,8 +679,8 @@ class Process {
             if (!copyIn(a[1], next.groups.data(), id * sizeof(uint32_t))) return {EFAULT_, true};
             next.groupCount = id;
             if (next.groups[0] != next.gid) return {EPERM_, true};
-            if (next.gid == codesign::installdId) {
-                if (!codesign::installdGroups(next)) return {EPERM_, true};
+            if (const auto* role = codesign::proxyRole(next.gid)) {
+                if (!role->allowsGroups(next)) return {EPERM_, true};
                 *credentials = next;
                 return {0};
             }
@@ -693,9 +693,11 @@ class Process {
             *credentials = next;
             return {0};
         }
-        if (id != mobile && id != logd &&
-            (id != codesign::installdId || processSigning->identifier != "com.apple.xpc.proxy"))
-            return {EPERM_, true};
+        if (id != mobile && id != logd) {
+            const auto* role = codesign::proxyRole(id);
+            if (!role || !role->enabled || processSigning->identifier != "com.apple.xpc.proxy")
+                return {EPERM_, true};
+        }
         if (number == B_setuid) {
             if (next.gid != id) return {EPERM_, true};
             next.uid = id;

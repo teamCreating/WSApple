@@ -80,9 +80,17 @@ WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows 
 
 ### System Mode 服务代理
 
-宿主核对 PID 1、启动类别、固定路径、平台信任和 xpcproxy 权限后，用 `phase3_boot_copy_proxy_v1` 授予代理一次降权机会。私有管道的 `phase3_boot_drop_ids_v1` 在内核锁内先改主组再改用户，仅接受 mobile 501、_logd 272 和 _installd 33 的同号组合。补充组由宿主检查。半途不能 exec，完成降权或执行新镜像后授权失效。普通子进程、Hybrid 和公共接口都没有这项授权。
+宿主核对 PID 1、启动类别、固定路径、平台信任和 xpcproxy 权限后，用 `phase3_boot_copy_proxy_v1` 授予代理一次降权机会。私有管道的 `phase3_boot_drop_ids_v1` 在内核锁内先改主组再改用户，仅接受 mobile 501、_logd 272、_installd 33、_timed 266 和 _securityd 64 的同号组合。补充组由宿主检查。半途不能 exec，完成降权或执行新镜像后授权失效。普通子进程、Hybrid 和公共接口都没有这项授权。
 
-_installd 仅允许主组 33 和可选的附属组 systemusers 299。降权后的代理只能以系统服务方式执行 `/usr/libexec/installd`，签名标识须为 `com.apple.installd`，并继续满足固件的系统服务启动约束。
+下列代理降权后只能以系统服务方式执行对应的已验证镜像，且须满足原有平台签名和启动约束。附属组只校验客体实际请求的成员，不自动授予。
+
+| 账户 | UID 和主组 | 可选附属组 | 执行路径 | 签名标识 |
+| --- | --- | --- | --- | --- |
+| _installd | 33 | 299 | `/usr/libexec/installd` | `com.apple.installd` |
+| _timed | 266 | 250、281、299 | `/usr/libexec/timed` | `com.apple.timed` |
+| _securityd | 64 | 250、299 | `/usr/libexec/securityd` | `com.apple.securityd` |
+
+只在系统代理请求 64 时使用 _securityd 规则。固件选择 mobile 时保留原规则。_trustd 282 仍禁用。
 
 代理在同一个任务中可将已注册的发送权同时用作 bootstrap 端口。宿主保留一个端口名及两个槽引用，最后一个槽释放后才归还底层权利。配套 DLL 与宿主构建后可用 `build/trust_ports.exe --service-bootstrap` 验证。
 
