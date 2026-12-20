@@ -91,6 +91,29 @@ int main() {
         CHECK(!swipe(true, 3000) && !swipe(false, 3010) && contacts.contact() == 1);
         CHECK(contacts.push(IUWP_POINTER_UP, 1));
     }
+    for (uint32_t divisor : {4u, 12u, 64u}) {
+        BootPointerGate gate(divisor);
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        const uint64_t duration = 350 * divisor;
+        CHECK(!gate.offer(1, 3, 200));
+        auto swipe = [&](uint64_t released, uint64_t paint) {
+            return !gate.swipeKey(contacts, true, frame, paint, released - 10) &&
+                   gate.swipeKey(contacts, false, frame, paint, released);
+        };
+        CHECK(!swipe(199 + duration, 100) && contacts.empty());
+        CHECK(!swipe(299 + duration, 300) && contacts.empty());
+        CHECK(swipe(300 + duration, 300));
+        auto first = contacts.poll();
+        CHECK(first && first->phase == IUWP_POINTER_DOWN);
+        auto last = *first;
+        while (auto sample = contacts.poll()) {
+            CHECK(sample->time_ns > last.time_ns && sample->id == first->id);
+            last = *sample;
+        }
+        CHECK(last.phase == IUWP_POINTER_UP && last.time_ns - first->time_ns == duration * 1'000'000);
+        CHECK((last.time_ns - first->time_ns) / divisor == 350'000'000);
+    }
     {
         // Four rows above the list, eight below. Composite the translucent
         // subtree over the gutter before accepting the independent visual.

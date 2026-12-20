@@ -455,7 +455,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     if (capture && (!*capture || std::filesystem::exists(capture)))
         throw std::runtime_error("boot frame requires a new output file");
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
-    iuwp::BootPointerGate pointers;
+    iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
     };

@@ -183,9 +183,10 @@ public:
 private:
     // Publish all samples under one lock. A shortcut must fit in the
     // elapsed interval, including after a previous physical contact.
-    bool swipeLocked(PointerPosition from, PointerPosition to, bool elapsedOnly) {
+    static constexpr uint64_t swipeMs = 350;
+    bool swipeLocked(PointerPosition from, PointerPosition to, bool elapsedOnly, uint64_t durationMs) {
         if (active || count) return false;
-        constexpr uint64_t ms = 1'000'000, duration = 350 * ms;
+        const auto duration = durationMs * 1'000'000;
         auto now = timestamp();
         if (elapsedOnly && (now <= duration || now - duration <= lastPointerTime)) return false;
         auto start = std::max(lastPointerTime + 1, now > duration ? now - duration : uint64_t{1});
@@ -201,7 +202,7 @@ private:
 public:
     bool swipe(PointerPosition from, PointerPosition to) {
         std::lock_guard lock(mutex);
-        return swipeLocked(from, to, false);
+        return swipeLocked(from, to, false, swipeMs);
     }
 
     bool pushKey(uint32_t key, std::u16string_view text = {}, ClipboardAction clipboard = {}) {
@@ -291,6 +292,7 @@ class BootPointerGate {
     uint64_t heldAt = 0;
     uint32_t swipeGeneration = 0;
     uint64_t swipePressed = 0;
+    const uint64_t swipeHostMs;
 
     bool acceptLocked(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
         if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
@@ -303,6 +305,10 @@ class BootPointerGate {
         return true;
     }
 public:
+    // The digitizer converts host timestamps to guest ticks. Reserve the
+    // entire 350 ms guest gesture on the same painted input route.
+    explicit BootPointerGate(uint32_t clockDivisor = 1)
+        : swipeHostMs(PointerQueue::swipeMs * clockDivisor) {}
     std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
     std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
     void cancelButton() { heldRoute = 0; swipeGeneration = 0; }
@@ -319,8 +325,8 @@ public:
             return false;
         }
         if (generation != previous || eventTime < swipePressed || eventTime - swipePressed > 1000 ||
-            eventTime - since < 350 || eventTime - paintedAt < 350) return false;
-        return queue.swipeLocked({0.5f, 0.995f}, {0.5f, 0.46f}, true);
+            eventTime - since < swipeHostMs || eventTime - paintedAt < swipeHostMs) return false;
+        return queue.swipeLocked({0.5f, 0.995f}, {0.5f, 0.46f}, true, swipeHostMs);
     }
     bool buttonKey(bool down, const BootFrameStamp& painted, uint64_t paintedAt, uint64_t eventTime) {
         swipeGeneration = 0;
