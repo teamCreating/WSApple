@@ -1,0 +1,162 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -45,6 +45,7 @@
+     FinishReceive(bool),
+     BootExec(u32),
+     BootDropIds(u32, u32),
++    BootServicePort(u32, u32, u32),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+ pub(crate) struct Packet {
+@@ -164,6 +165,14 @@
+             return INVALID_RIGHT;
+         }
+         self.code(Request::BootDropIds(uid, gid))
++    }
++    pub(crate) fn boot_service_port(&mut self, action: u32, port: u32, listener: u32) -> u32 {
++        match &self.service {
++            Service::Local(kernel, task) => kernel.boot_service_port(*task, action, port, listener).err().unwrap_or(0),
++            Service::Private(_) if matches!(action, 2 | 3) =>
++                self.code(Request::BootServicePort(action, port, listener)),
++            _ => INVALID_RIGHT,
++        }
+     }
+     pub fn pid(&self) -> u32 {
+         self.pid
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -4,6 +4,10 @@
+ use std::time::{Duration, Instant};
+
+ type Id = u64;
++
++#[path = "../boot_port.rs"]
++mod boot_port;
++use boot_port::BootPort;
+
+ #[derive(Default)]
+ pub(crate) struct Kernel {
+@@ -57,6 +61,7 @@
+     access: Access,
+     boot_audit: Option<BootAudit>,
+     boot_proxy: bool,
++    boot_system: bool,
+     space: Space,
+     // Keep the section alive until the receiver has opened its own view.
+     pending: Vec<SharedMapping>,
+@@ -85,6 +90,7 @@
+
+ #[derive(Default)]
+ struct Port {
++    boot: BootPort,
+     limit: Option<u32>,
+     kernel_owner: Option<Id>,
+     semaphore: Option<Semaphore>,
+@@ -402,6 +408,7 @@
+             for (target, n) in notices {
+                 let sequence = self.serial();
+                 if let Some(dest) = self.ports.get_mut(&target) {
++                    dest.boot.used();
+                     dest.queue.push_back(Message::dead_name(sequence, n));
+                 }
+             }
+@@ -500,7 +507,8 @@
+                 Ok(0)
+             }
+             Request::Allocate(1) => {
+-                let id = self.port(Port::default());
++                let boot = if self.tasks[&t].boot_system { BootPort::Fresh(t) } else { BootPort::Ordinary };
++                let id = self.port(Port { boot, ..Port::default() });
+                 Ok(self.space(t).grant(Transfer { id, kind: 16 }))
+             }
+             Request::Allocate(3) => Ok(s.add(Right::Set)),
+@@ -548,6 +556,7 @@
+                     let id = s.take(target, d)?.id;
+                     s.names.insert(n, Right::Dead(count.saturating_add(1)));
+                     let seq = self.serial();
++                    self.ports.get_mut(&id).unwrap().boot.used();
+                     self.ports
+                         .get_mut(&id)
+                         .unwrap()
+@@ -555,7 +564,12 @@
+                         .push_back(Message::dead_name(seq, n));
+                     return Ok(0);
+                 }
+-                s.notify(n, target, d)
++                let object = s.get(target).ok().and_then(Right::object);
++                let previous = s.notify(n, target, d)?;
++                if let Some(port) = object.and_then(|id| self.ports.get_mut(&id)) {
++                    port.boot.used();
++                }
++                Ok(previous)
+             }
+             Request::CheckIn(key) => {
+                 if !self.managed.is_empty() && self.managed.get(&key).copied().unwrap_or_default() == 0 {
+@@ -584,6 +598,7 @@
+                 if self.services.contains_key(&key) {
+                     return Err(13);
+                 }
++                self.ports.get_mut(&id).unwrap().boot.used();
+                 self.services.insert(key, id);
+                 Ok(0)
+             }
+@@ -789,6 +804,7 @@
+             return Err(INVALID_RIGHT);
+         }
+         task.boot_audit = Some(audit);
++        task.boot_system = true;
+         Ok(())
+     }
+
+@@ -837,7 +853,7 @@
+     // Validate all COPY_SEND rights before allocating a child. Creation and
+     // both grants occur under one lock, without moving the parent's rights.
+     pub(crate) fn bootstrap_child(
+-        &self, parent: Id, send: u32, second: u32, audit: BootAudit, proxy: bool,
++        &self, parent: Id, send: u32, second: u32, audit: BootAudit, proxy: bool, system: bool,
+     ) -> Kr<(Id, u32, u32)> {
+         let mut state = self.state.lock().unwrap();
+         let creator = state.tasks.get(&parent).and_then(|task| task.boot_audit).ok_or(INVALID_RIGHT)?;
+@@ -855,10 +871,14 @@
+         };
+         let transfer = copy(send)?;
+         let extra = if second == 0 { None } else { Some(copy(second)?) };
++        for grant in [Some(transfer), extra].into_iter().flatten() {
++            state.ports.get_mut(&grant.id).unwrap().boot.used();
++        }
+         let child = Self::attach_locked(&mut state, Access::Unrestricted);
+         let task = state.tasks.get_mut(&child).unwrap();
+         task.boot_audit = Some(audit);
+         task.boot_proxy = proxy;
++        task.boot_system = system;
+         let space = state.space(child);
+         let name = space.grant(transfer);
+         let alias = extra.map_or(0, |right| space.grant(right));
+@@ -871,7 +891,8 @@
+             return Reply::Value(Err(INVALID_NAME));
+         }
+         let result = match req {
+-            Request::BootExec(_) | Request::BootDropIds(..) => return Reply::Value(Err(INVALID_RIGHT)),
++            Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..) =>
++                return Reply::Value(Err(INVALID_RIGHT)),
+             Request::Stats => return Reply::Stats(state.stats()),
+             Request::Status(n) => {
+                 let Ok(r) = state.tasks[&t].space.get(n) else {
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -165,6 +165,12 @@
+                     next = state.ports[&ancestor].transit;
+                 }
+             }
++            // A failed send must not consume the creator's chance to label a
++            // fresh port. Mark first use only after all rights are validated.
++            for (_, right) in &msg.transfers {
++                state.ports.get_mut(&right.id).unwrap().boot.used();
++            }
++            state.ports.get_mut(&dest.id).unwrap().boot.used();
+             for id in msg.receivers() {
+                 state.ports.get_mut(&id).unwrap().transit = Some(dest.id)
+             }

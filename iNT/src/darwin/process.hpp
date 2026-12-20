@@ -2430,6 +2430,8 @@ public:
             };
         }
         if (paths.init || paths.systemParent) {
+            if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher)
+                ports.enableServiceLauncher();
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
                 foregroundApplication = paths.foregroundApplication;

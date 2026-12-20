@@ -30,7 +30,8 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
                role: ChildRole) -> Option<(Arc<Kernel>, u64, u32, u32)> {
     let (kernel, parent) = root.0.local_task()?;
     let proxy = matches!(role, ChildRole::VerifiedProxy);
-    let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy).ok()?;
+    let system = !matches!(role, ChildRole::Service(_));
+    let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy, system).ok()?;
     let server = kernel.clone();
     if std::thread::Builder::new().spawn(move || {
         pipe.serve_task(&server, child, || {
@@ -216,12 +217,151 @@ pub extern "C" fn phase3_boot_drop_ids_v1(child: &mut Task, uid: u32, gid: u32) 
     child.0.drop_boot_ids(uid, gid)
 }
 
+/// Operate on task-local WSM names. Action 1 marks a launchd service,
+/// action 2 binds a fresh connection to a service send right, and action 3
+/// checks both receive rights. No action consumes a right.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_service_port_v1(
+    task: &mut Task, action: u32, port: u32, listener: u32,
+) -> u32 {
+    task.0.boot_service_port(action, port, listener)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::BUF;
     use std::os::windows::io::IntoRawHandle;
     use std::time::{Duration, Instant};
+
+    fn worker(root: &mut Task, name: u32, pid: u32) -> (Box<Task>, u32) {
+        let (parent_read, child_write) = std::io::pipe().unwrap();
+        let (child_read, parent_write) = std::io::pipe().unwrap();
+        let alias = unsafe {
+            phase3_boot_copy_send_v3(
+                root, name, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                pid, 501, 501, pid,
+            )
+        };
+        assert_ne!(alias, 0);
+        let child = unsafe {
+            phase3_boot_attach(child_read.into_raw_handle(), child_write.into_raw_handle(), alias)
+        };
+        assert!(!child.is_null());
+        (unsafe { Box::from_raw(child) }, alias)
+    }
+
+    fn send_right(task: &mut Task, dest: u32, name: u32, disposition: u32, id: u32) -> u32 {
+        let words = [0x80000013, 40, dest, 0, 0, id, 1, name, 0, disposition << 16];
+        for (i, word) in words.into_iter().enumerate() {
+            assert!(task.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+        }
+        task.0.mach_msg(&mut task.1, BUF, 40, 0, 0, 0, 0x11, 0)
+    }
+
+    fn received_right(task: &mut Task, port: u32) -> u32 {
+        assert_eq!(task.0.mach_msg(&mut task.1, 0, 0, BUF, 64, port, 0x102, 0), 0);
+        task.1.read_u32(BUF + 28).unwrap()
+    }
+
+    #[test]
+    fn boot_bootstrap_service_connection_survives_both_receive_transfers() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let bootstrap = root.0.allocate(1).unwrap();
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(bootstrap, bootstrap, 20), 0);
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, service, 0), 0);
+        let (mut client, target) = worker(&mut root, service, 2);
+        let (mut server, parent) = worker(&mut root, bootstrap, 3);
+        let connection = client.0.allocate(1).unwrap();
+        assert_ne!(phase3_boot_service_port_v1(&mut client, 1, connection, 0), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut client, 2, connection, target), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut client, 3, connection, target), 0);
+        // Queue a connection before the service has checked in. An otherwise
+        // identical handshake cannot turn a plain port into a connection.
+        let plain = client.0.allocate(1).unwrap();
+        assert_eq!(send_right(&mut client, target, connection, 16, 0x1234), 0);
+        assert_eq!(send_right(&mut client, target, plain, 16, 0x77303074), 0);
+        drop(client);
+        let inbox = server.0.allocate(1).unwrap();
+        assert_eq!(send_right(&mut server, parent, inbox, 20, 0x100), 0);
+        let sender = received_right(&mut root, bootstrap);
+        assert_eq!(send_right(&mut root, sender, service, 16, 0x101), 0);
+        let listener = received_right(&mut server, inbox);
+        let bound = received_right(&mut server, listener);
+        let unbound = received_right(&mut server, listener);
+        assert_eq!(phase3_boot_service_port_v1(&mut server, 3, bound, listener), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut server, 3, bound, inbox), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut server, 3, unbound, listener), 0);
+        assert_eq!(server.0.insert(listener, listener, 20), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut server, 2, unbound, listener), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut server, 2, bound, listener), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut server, 3, bound, listener), 0);
+    }
+
+    #[test]
+    fn boot_bootstrap_service_connection_rejects_rebinding_and_name_reuse() {
+        use crate::ipc::{Reply, Request};
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        let other = root.0.allocate(1).unwrap();
+        let conn = root.0.allocate(1).unwrap();
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 1, service, other), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 4, service, 0), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, service, 0), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 1, service, 0), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 2, conn, service), 0);
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        assert_eq!(root.0.insert(other, other, 20), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 2, conn, other), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, other, 0), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 2, service, other), 0);
+        let (kernel, task) = root.0.local_task().unwrap();
+        assert!(matches!(
+            kernel.dispatch(task, Request::BootServicePort(2, conn, service)), Reply::Value(Err(_))
+        ));
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 2, conn, service), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 2, conn, other), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 3, conn, other), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 3, conn, service), 0);
+        assert_eq!(root.0.destroy(service), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 3, conn, service), 0);
+        let replacement = root.0.allocate(1).unwrap();
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, replacement, 0), 0);
+        assert_eq!(root.0.insert(service, replacement, 16), 0);
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 3, conn, service), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 2, conn, service), 0);
+        assert_eq!(root.0.destroy(conn), 0);
+        let fresh = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(conn, fresh, 16), 0);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 3, conn, service), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 2, conn, service), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 3, conn, service), 0);
+    }
+
+    #[test]
+    fn boot_bootstrap_service_registration_requires_unused_port_and_launchd() {
+        for (pid, uid, gid) in [(2, 0, 0), (1, 501, 0), (1, 0, 501)] {
+            let mut task = unsafe { Box::from_raw(phase3_boot_root_v3(pid, uid, gid, 1)) };
+            let port = task.0.allocate(1).unwrap();
+            assert_ne!(phase3_boot_service_port_v1(&mut task, 1, port, 0), 0);
+        }
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let dest = root.0.allocate(1).unwrap();
+        let port = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(dest, dest, 20), 0);
+        assert_ne!(send_right(&mut root, dest, port, 19, 10), 0);
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, port, 0), 0);
+        assert_eq!(send_right(&mut root, dest, port, 20, 11), 0);
+        assert_eq!(received_right(&mut root, dest), port);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 1, dest, 0), 0);
+        let exported = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(exported, exported, 20), 0);
+        let _client = worker(&mut root, exported, 2);
+        assert_ne!(phase3_boot_service_port_v1(&mut root, 1, exported, 0), 0);
+    }
 
     fn proxy(root: &mut Task, service: u32, second: u32, uid: u32, gid: u32) -> Option<(Box<Task>, u32)> {
         let (parent_read, child_write) = std::io::pipe().unwrap();
@@ -350,6 +490,7 @@ mod tests {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
         let second = root.0.allocate(1).unwrap();
+        assert_eq!(phase3_boot_service_port_v1(&mut root, 1, service, 0), 0);
         assert_eq!(root.0.insert(service, service, 20), 0);
         assert_eq!(root.0.insert(second, second, 20), 0);
         for pid in 2..=4 {
@@ -372,6 +513,9 @@ mod tests {
             assert!(!child.is_null());
             let mut child = unsafe { Box::from_raw(child) };
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+            let conn = child.0.allocate(1).unwrap();
+            let bound = phase3_boot_service_port_v1(&mut child, 2, conn, alias);
+            assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");
             if !lease.is_null() {
                 unsafe { phase3_boot_revoke_service_v1(lease) };
             }
@@ -550,6 +694,7 @@ mod tests {
         assert_ne!(client.drop_boot_ids(0, 501), 0);
         let mut vm = staging().unwrap();
         let receive = client.allocate(1).unwrap();
+        assert_ne!(client.boot_service_port(1, receive, 0), 0);
         assert_eq!(client.insert(receive, receive, 20), 0);
         for (i, word) in [19, 24, receive, 0, 0, 0x7711].into_iter().enumerate() {
             assert!(vm.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));

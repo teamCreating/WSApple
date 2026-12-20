@@ -1252,6 +1252,9 @@ class Ports {
                 if (!canReceive(connection) || !canReceive(service)) return false;
                 bool match = trustServer ? connection == peer && service == listener :
                              ports.at(connection).connectionFor == service && ports.at(service).published;
+                if (systemTransport() && (ports.at(connection).shared || ports.at(service).shared))
+                    match = session.servicePort(SessionIpc::ServicePort::matches,
+                                                ports.at(connection).shared, ports.at(service).shared);
                 if (trace) std::fprintf(stderr, " connection=%x service=%x match=%d", connection, service, match);
                 return match;
             }, [&](uint32_t& slot, uint32_t name, bool validateOnly = false) {
@@ -1756,6 +1759,7 @@ public:
     uint32_t selfPid;
     bool trace = false;
     bool localPasteboard = false;
+    void enableServiceLauncher() { serviceLauncher = true; }
     void enableIOKit() {
         kernel.ioMain = newName();
         kernel.amfiService = newName();
@@ -2212,13 +2216,30 @@ public:
             port.tempOwner = opts.flags & 0x04; // MPO_TEMPOWNER also enables donation.
             port.importance = port.tempOwner || (opts.flags & (0x08 | 0x40));
             port.movable = !(opts.flags & 0x80); // MPO_IMMOVABLE_RECEIVE
+            if (opts.flags & queueLimit) port.limit = opts.limit;
+            if (opts.flags & insertSend) port.sends = 1;
             if (opts.flags & 0x800) { // MPO_CONNECTION_PORT
                 auto service = ports.find(uint32_t(opts.reserved));
                 if (service != ports.end() && service->second.published && service->second.sends)
                     port.connectionFor = service->first;
+                if (systemTransport() && service != ports.end() && service->second.shared && service->second.sends) {
+                    // The sender can discard its service send right immediately
+                    // after construct. Resolve the binding while it still owns it.
+                    auto raw = session.call(SessionIpc::allocate);
+                    if (raw && session.servicePort(SessionIpc::ServicePort::bindConnection,
+                                                   raw, service->second.shared)) {
+                        if ((port.sends && session.call(SessionIpc::insert, raw)) ||
+                            (port.limit && session.call(SessionIpc::limit, raw, port.limit))) {
+                            session.call(SessionIpc::destroy, raw);
+                            destroy(name);
+                            return shortage;
+                        }
+                        port.shared = raw;
+                    } else if (raw) session.call(SessionIpc::destroy, raw);
+                    if (trace) std::fprintf(stderr, " ipc=connection-port name=%x listener=%x bound=%d",
+                                            name, service->first, bool(port.shared));
+                }
             }
-            if (opts.flags & queueLimit) port.limit = opts.limit;
-            if (opts.flags & insertSend) port.sends = 1;
             port.makeCount = port.sends;
             guest.copyOut(a[3], &name, sizeof name);
             return success;

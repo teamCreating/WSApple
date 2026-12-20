@@ -71,3 +71,11 @@ Windows x64 上执行 ./test.ps1 -Suite WSM，按顶层程序汇总，排除重�
 SystemBoot、Quick、Shared 及端口、Hybrid 测试通过。单槽队列回归验证改写原缓冲区后的 OOL 快照、组合收发、接收权一次转移和目标消失，另重复 8 次通过。build/phase5a-shared-151345/workers/12.stderr.log 已将原断言位置转为发送等待，宿主仍在预算结束时退出 125。
 
 更正上一条的故障因果。新建日志目录后 logd.0.log 成功写入，仍在同一位置中断。日志给出 Connection interrupted，worker 16 第 814 行显示真实 logd_helper 对 3240 号 MIG 请求返回 match=0，跨任务传递中还需保留服务端口与连接的身份关联。
+
+## 2026-12-20 15:22:07 UTC+08:00 · iOS 5A 跨进程服务端口校验
+
+由受信 launchd 在导出服务端口前声明属性，客户端在持有服务发送权时为连接记录底层端口对象。MIG 3240 在服务进程根据两个实际接收权检查关联，端口名复用和仅有相同握手 ID 都不能通过。加入 24C69 补充路径清单，采证器可选建立日志目录并记录桥摘要。固件清单仅代表本次实际补入的资源。
+
+将已提取的 870 个文件加入独立系统根，在新数据卷禁用 714 个缺失任务。build/phase5a-bind-151912/workers/19.stderr.log 第 1041 行首次得到 match=1，1047 行收到来自 logd PID 16 的实际请求。1048 行 csops_audittoken 因两者同为 PID 1 子进程而返回 ESRCH。仍不能判定 logd、主屏或输入就绪。usermanagerd 另报缺少 persona 数据。
+
+私有桥 19 项单测、C++ 端口和 Hybrid 测试、SystemBoot 6 组、Quick 3 组与 Shared 通过。新增负例验证普通端口和不匹配的服务不能通过相同握手。

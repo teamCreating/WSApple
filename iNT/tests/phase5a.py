@@ -22,6 +22,7 @@ SERVICES = {
     "com.apple.notifyd": "/usr/sbin/notifyd",
     "com.apple.runningboardd": "/usr/libexec/runningboardd",
     "com.apple.logd": "/usr/libexec/logd",
+    "com.apple.logd_helper": "/usr/libexec/logd_helper",
     "com.apple.cfprefsd.xpc.daemon": "/usr/sbin/cfprefsd",
     "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
 }
@@ -192,6 +193,8 @@ def main(argv=None):
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
     parser.add_argument("--boot-process-limit", type=int, default=24)
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--prepare-log-dirs", action="store_true",
+                        help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
@@ -217,12 +220,21 @@ def main(argv=None):
               "display": args.display, "bootProcessLimit": args.boot_process_limit,
               "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
+              "preparedLogDirs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "interaction": "unverified", "phase5A": "unverified"}
     try:
         report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
         with host.open("rb") as executable:
             report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
+        bridge = host.with_name("iuwp_phase3.dll")
+        if bridge.is_file():
+            with bridge.open("rb") as library:
+                report["bridgeSha256"] = file_digest(library, "sha256").hexdigest()
+        if args.prepare_log_dirs:
+            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd"):
+                (data / directory).mkdir(parents=True)
+                report["preparedLogDirs"].append(directory)
         if args.disable_missing_jobs:
             report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
                                     "are disabled in this run's new /var. Job dependencies and timing may change.")

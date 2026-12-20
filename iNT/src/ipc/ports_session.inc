@@ -13,6 +13,7 @@ size_t pendingSessionBytes = 0;
 std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
+bool serviceLauncher = false;
 
 bool systemTransport() const {
     // Hybrid notification grants use the same audit protocol, but do not
@@ -152,6 +153,12 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         auto raw = session.call(SessionIpc::allocate);
         if (!raw) return 0;
         exports[name] = raw;
+        // Only the authenticated launchd can create a service. Record this on
+        // the underlying right before *either* kind of right leaves PID 1.
+        if (serviceLauncher && selfPid == 1 && port.launchGuard && systemTransport()) {
+            bool declared = session.servicePort(SessionIpc::ServicePort::declare, raw);
+            if (trace) std::fprintf(stderr, " ipc=service-port name=%x declared=%d", name, declared);
+        }
         if (port.sends && session.call(SessionIpc::insert, raw)) return 0;
         if (port.limit) session.call(SessionIpc::limit, raw, port.limit);
         return raw;
@@ -541,7 +548,8 @@ void pollShared(uint32_t requested = 0) {
                 p.shared = raw;
                 if (d[10] == moveReceive) {
                     p.transit = name;
-                    if (port.published && (id == 0x77303074 || id == 0x77494e74)) p.connectionFor = name;
+                    if (!systemTransport() && port.published && (id == 0x77303074 || id == 0x77494e74))
+                        p.connectionFor = name;
                 } else {
                     if (fresh) p.transit = UINT32_MAX;
                     else if (p.sends || p.inFlight) session.call(SessionIpc::release, raw);

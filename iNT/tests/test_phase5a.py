@@ -155,7 +155,7 @@ class BootEvidence(unittest.TestCase):
             "k": {"Label": "svc.a", "ProgramArguments": ["/missing"]},
         }})
         config.write_bytes(original)
-        code, report = self.run_collector("--disable-missing-jobs", "--display", "390x844@3",
+        code, report = self.run_collector("--disable-missing-jobs", "--prepare-log-dirs", "--display", "390x844@3",
                                           "--timeout-ms", "15000", "--boot-process-limit", "40")
         self.assertEqual(code, 0)
         self.assertTrue(report["targetImagesVerified"])
@@ -164,6 +164,9 @@ class BootEvidence(unittest.TestCase):
         disabled = self.evidence / "var/db/com.apple.xpc.launchd/disabled.plist"
         self.assertEqual(plistlib.loads(disabled.read_bytes()), {"svc.a": True, "svc.b": True})
         self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(report["preparedLogDirs"], ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd"])
+        for directory in report["preparedLogDirs"]:
+            self.assertTrue((self.evidence / "var" / directory).is_dir())
         self.assertFalse((self.root / "var").exists())
         self.assertIn("390x844@3", report["command"])
         self.assertEqual((self.evidence / "startup.stdout.log").read_bytes(), b"raw\xff")
@@ -177,6 +180,7 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(report["targetImagesVerified"])
         self.assertIn("execution budget", report["runtimeDiagnostic"]["text"])
         self.assertFalse(report["disableMissingJobs"])
+        self.assertEqual(report["preparedLogDirs"], [])
         self.assertFalse((self.evidence / "var/db").exists())
 
     def test_timeout_preserves_checkpoints(self):

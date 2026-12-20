@@ -395,6 +395,50 @@ static int bootSendWait() {
     return 0;
 }
 
+static int bootConnectionBinding() {
+    using iuwp::SessionIpc;
+    using Role = SessionIpc::ServicePort;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    auto service = supervisor.call(SessionIpc::allocate);
+    auto other = supervisor.call(SessionIpc::allocate);
+    CHECK(service && other && supervisor.servicePort(Role::declare, service));
+    CHECK(supervisor.servicePort(Role::declare, other));
+    CHECK(!supervisor.call(SessionIpc::insert, service));
+    auto grant = supervisor.copyBootstrap(service, {12, 501, 501, 2});
+    CHECK(grant.name);
+    iuwp::Ports app(12);
+    app.adoptChildBootstrap(grant, false);
+    Guest guest;
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    const auto task = trap(M_task_self_trap);
+    const auto reply = trap(M_mach_reply_port);
+    const uint32_t getBootstrap[]{0x1513, 36, task, reply, 0, MIG_task_get_special_port_from_user, 0, 1, 4};
+    std::memcpy(guest.words, getBootstrap, sizeof getBootstrap);
+    CHECK(!trap(M_mach_msg_trap, {0, 3, sizeof getBootstrap, sizeof guest.words, reply}));
+    const auto port = guest.words[7];
+    CHECK(port && port == app.kernel.bootstrapPort);
+    for (bool bound : {false, true}) {
+        // Identical XPC handshake IDs cannot confer the connection role.
+        const uint32_t options[]{bound ? 0x810u : 0x10u, 0, port, 0};
+        std::memcpy(guest.words, options, sizeof options);
+        CHECK(!trap(M__kernelrpc_mach_port_construct_trap, {task, 0, 0, 16}));
+        const auto connection = guest.words[4];
+        const uint32_t msg[]{0x80000013, 40, port, 0, 0, 0x77303074, 1, connection, 0, 16 << 16};
+        std::memcpy(guest.words, msg, sizeof msg);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof msg}) && !app.blocking);
+        std::vector<uint8_t> bytes(512), aux;
+        CHECK(!supervisor.poll(service, bytes, aux));
+        uint32_t imported;
+        std::memcpy(&imported, bytes.data() + 28, sizeof imported);
+        CHECK(imported && !supervisor.servicePort(Role::matches, imported, other));
+        CHECK(supervisor.servicePort(Role::matches, imported, service) == bound);
+        CHECK(!supervisor.call(SessionIpc::destroy, imported));
+    }
+    std::puts("System service connection binding survives receive-right transfer");
+    return 0;
+}
+
 static int hybridNotificationRight() {
     using iuwp::SessionIpc;
     using idroid::ipc::TYPE_SEND;
@@ -531,7 +575,8 @@ static int hybridNotificationRight() {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap") return serviceBootstrapAlias() || bootSendWait();
+    if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
+        return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
     CHECK(!partialDelivery());

@@ -32,6 +32,8 @@ impl Pipe {
             let reply = match request {
                 Request::BootExec(version) => Reply::Value(kernel.exec_boot_audit(task, version)),
                 Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
+                Request::BootServicePort(action @ (2 | 3), port, listener) =>
+                    Reply::Value(kernel.boot_service_port(task, action, port, listener)),
                 request => kernel.dispatch(task, request),
             };
             if revoked() || write_frame(&mut self.1, &reply).is_err() {

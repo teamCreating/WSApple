@@ -235,6 +235,13 @@ public:
         return {{std::move(endpoint), identity}, {lease, revoke}};
     }
     bool bootSession() const { return task && bootAudit; }
+    enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
+    bool servicePort(ServicePort operation, uint32_t port, uint32_t listener = 0) {
+        if (!bootSession() || !port) return false;
+        using Access = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t);
+        static auto access = std::bit_cast<Access>(GetProcAddress(bootBridge(), "phase3_boot_service_port_v1"));
+        return access && !access(task, uint32_t(operation), port, listener);
+    }
     // Only the bridge with the paired grant ABI exports the queue-depth
     // operation. Older v3 bridges can continue to poll a single right.
     bool queuedReceives() const { return bootSession() && bootCopyPair; }
