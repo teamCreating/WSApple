@@ -412,6 +412,8 @@ class Ports {
     static void traceSurfaceMethod(const IOMethodRequest& q) {
         std::fprintf(stderr, " surface-method=%u scalars=%u in=%zu out=%u/%u", q.selector,
                      q.scalarCount, q.input.size(), q.scalarCapacity, q.inlineCapacity);
+        if (q.selector == 35 && q.scalarCount == 2 && q.scalars[1] <= UINT32_MAX)
+            std::fprintf(stderr, " options=%x", uint32_t(q.scalars[1]));
         if (q.selector != 0 || q.scalarCount != 1) return;
         std::fprintf(stderr, " child=%d", int(q.scalars[0] != 0));
         IOPropertyInfo fields[16]{};
@@ -430,7 +432,8 @@ class Ports {
             if (f.kind == 4 && f.scalar <= UINT32_MAX &&
                 (key == "IOSurfaceWidth" || key == "IOSurfaceHeight" || key == "IOSurfacePixelFormat" ||
                  key == "IOSurfaceBytesPerElement" || key == "IOSurfaceBytesPerRow" || key == "IOSurfaceAllocSize" ||
-                 key == "IOSurfaceElementWidth" || key == "IOSurfaceElementHeight" || key == "IOSurfaceOffset"))
+                 key == "IOSurfaceElementWidth" || key == "IOSurfaceElementHeight" || key == "IOSurfaceOffset" ||
+                 key == "IOSurfaceCacheMode" || key == "IOSurfaceMapCacheAttribute"))
                 std::fprintf(stderr, "=%u", uint32_t(f.scalar));
         }
     }
@@ -1523,6 +1526,12 @@ class Ports {
                         std::fprintf(stderr, " token=%u pending=%u surface=%u masks=%x/%x background=%x size=%ux%u",
                                      word(0xd8), io->second.pending, word(0xdc), word(0x18c), word(0x190),
                                      word(0x194), word(0xf4), word(0xf8));
+                        if (word(0xdc)) {
+                            std::fprintf(stderr, " dst=%ux%u origin=%d extra=%d events=%d",
+                                word(0x154), word(0x158), int(bool(word(0xec) | word(0xf0) | word(0x14c) | word(0x150))),
+                                int(bool(word(0xe0) | word(0xe4) | word(0xe8))),
+                                int(std::ranges::any_of(q->input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; })));
+                        }
                     }
                     if (q->selector == 6 && q->scalarCount == 3)
                         std::fprintf(stderr, " fence=%u mode=%x", uint32_t(q->scalars[0]), uint32_t(q->scalars[1]));

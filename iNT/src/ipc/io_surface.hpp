@@ -15,11 +15,14 @@ struct IOSurfaceLayout {
 // Private, linear BGRA only. Unknown keys could request a different layout,
 // backing store or visibility. Validate the entire dictionary before allocating.
 inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
-    enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name, Count };
+    enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name,
+                 CacheMode, MapCache, Casting, Region, Count };
     constexpr std::array<std::string_view, Count> keys{
         "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
         "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
-        "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal", "IOSurfaceName"};
+        "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal", "IOSurfaceName",
+        "IOSurfaceCacheMode", "IOSurfaceMapCacheAttribute", "IOSurfacePixelSizeCastingAllowed",
+        "IOSurfaceMemoryRegion"};
     std::array<std::optional<uint32_t>, Count> fields{};
     auto word = [&] {
         uint32_t v;
@@ -50,7 +53,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         tag = word();
         if (bool(tag >> 31) != (i + 1 == pairs)) return std::nullopt;
         uint32_t kind = (tag >> 24) & 127, n = tag & 0xffffff;
-        if (field == Name) {
+        if (field == Name || field == Region) {
             // IOSurfaceCreate adds the caller's image name on 24C69. It is a
             // label only, never a lookup key or a transferable surface right.
             if ((kind != 8 && kind != 9) || !n || n > 256) return std::nullopt;
@@ -60,12 +63,17 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             if (kind == 8 && !name.ends_with('\0')) return std::nullopt;
             if (name.ends_with('\0')) name.remove_suffix(1);
             if (name.empty() || name.find('\0') != name.npos) return std::nullopt;
+            // QuartzCore's graphics pools are placement hints. The backing
+            // stays CPU-coherent and private regardless of the cache hints.
+            if (field == Region && name != "PurpleGfxMem" && name != "PurpleGfxMem2")
+                return std::nullopt;
             data = data.subspan(bytes);
             fields[field] = 0;
             ++next;
-        } else if (field == Global) {
-            if (kind != 11 || n) return std::nullopt;
-            fields[field] = 0;
+        } else if (field == Global || field == Casting) {
+            // Permission to cast does not change the requested pixel layout.
+            if (kind != 11 || n > 1 || (field == Global && n)) return std::nullopt;
+            fields[field] = n;
             ++next;
         } else if (kind == 12) {
             if (n >= next || !numbers[n]) return std::nullopt;

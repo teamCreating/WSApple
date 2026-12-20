@@ -233,7 +233,12 @@ public:
             client.completed[client.slot++ % client.completed.size()] = token;
             return 0;
         }
-        if (!scanout || word(0x18c) != 1 || word(0x190) || word(0xe0) || word(0xe4) || word(0xe8) ||
+        // A primary plane may be accompanied by explicit clears of the
+        // two unused layers and an opaque black background.
+        const bool primary = word(0x18c) == 1 && !word(0x190);
+        const bool replace = word(0x18c) == 0x80000007 && word(0x190) == 0x80000006 &&
+                             word(0x194) == 0xff000000;
+        if (!scanout || (!primary && !replace) || word(0xe0) || word(0xe4) || word(0xe8) ||
             std::ranges::any_of(q.input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; }))
             return Store::unsupported; // No overlays, cursor or Metal events.
         if (!panelPowered) return Store::busy;

@@ -634,6 +634,38 @@ static int mobileFramebuffer() {
     named[40] = 0x8900000c;
     named[42] = 0;
     CHECK(!rpc(client, MIG_io_connect_method, named) && msg[1] == 36 && msg[8] == 0xe00002c2 && views.empty());
+    // The display renderer allocates a padded 1179 x 2556 BGRA buffer.
+    std::vector<uint32_t> panel{0xd3, 0x8100000b};
+    auto textField = [&](uint32_t type, std::string_view value) {
+        panel.push_back(type | uint32_t(value.size()));
+        auto i = panel.size();
+        panel.resize(i + (value.size() + 3) / 4);
+        std::memcpy(panel.data() + i, value.data(), value.size());
+        return i;
+    };
+    auto keyField = [&](const char* value) { textField(0x08000000, {value, std::strlen(value) + 1}); };
+    auto intField = [&](const char* key, uint32_t value) {
+        keyField(key);
+        panel.insert(panel.end(), {0x04000020, value, 0});
+    };
+    intField("IOSurfaceWidth", 1179); intField("IOSurfaceBytesPerElement", 4);
+    intField("IOSurfacePixelFormat", 0x42475241); intField("IOSurfaceBytesPerRow", 4864);
+    intField("IOSurfaceHeight", 2556); intField("IOSurfaceCacheMode", 0);
+    intField("IOSurfaceAllocSize", 12435456); intField("IOSurfaceMapCacheAttribute", 1);
+    keyField("IOSurfacePixelSizeCastingAllowed");
+    auto flag = panel.size();
+    panel.push_back(0x0b000001);
+    keyField("IOSurfaceMemoryRegion");
+    auto pool = textField(0x09000000, "PurpleGfxMem");
+    keyField("IOSurfaceName");
+    textField(0x89000000, "RenderProbe");
+    auto layout = [&] { return iuwp::ioSurfaceLayout({reinterpret_cast<const uint8_t*>(panel.data()), panel.size() * 4}); };
+    CHECK(panel.size() * 4 == 436 && layout() && layout()->stride == 4864 && layout()->allocSize == 12435456);
+    panel[pool] ^= 1;
+    CHECK(!layout());
+    panel[pool] ^= 1;
+    panel[flag] = 0x0b000002;
+    CHECK(!layout());
     for (auto index : {4, 5, 33, 39}) {
         auto saved = create[index];
         create[index] = index == 39 ? 0x11f : 1; // Parent, non-BGRA or insufficient capacity.
@@ -771,6 +803,11 @@ static int mobileFramebuffer() {
     CHECK(method(fb, power) && !method(fb, end) && !attempts);
     power[4] = 1;
     CHECK(method(fb, power) && !method(fb, end) && attempts == 1 && !method(fb, wait));
+    swap[0x18c / 4] = 0x80000007;
+    swap[0x190 / 4] = 0x80000007;
+    swap[0x194 / 4] = 0xff000000;
+    CHECK(!method(fb, end));
+    swap[0x190 / 4] = 0x80000006;
     CHECK(method(fb, end) && attempts == 2 && !presented);
     std::memset(pixelsIn, 0, 448);
     CHECK(captured.width == 17 && captured.height == 3 && captured.layers == 1 && captured.bgra == expected);
