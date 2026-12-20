@@ -31,7 +31,10 @@ struct Guest {
     }
     uint32_t words[4096]{};
     size_t current = 0;
-    struct { bool hasThreadPointer() const { return true; } } memory;
+    struct {
+        bool hasThreadPointer() const { return true; }
+        bool supportsSharedFiles() const { return false; }
+    } memory;
     bool accessible(uint64_t at, size_t n, int, bool releasable = false) const {
         return !releasable && at <= sizeof words && n <= sizeof words - at;
     }

@@ -24,6 +24,13 @@
 namespace iuwp {
 using Args = std::array<uint64_t, 8>;
 
+// Named objects remain resident until explicitly emptied or released. The
+// state belongs to the object, even when only a subrange is currently mapped.
+struct PurgeState {
+    uint32_t mode = 0;
+    std::shared_ptr<SharedEntry> named{};
+};
+
 class Ports {
     enum class Sender { normal, trustd, client, session };
     static constexpr uint32_t trustPid = 2, trustUid = 282;
@@ -154,10 +161,12 @@ class Ports {
         std::vector<std::shared_ptr<void>> shared{};
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
+        std::shared_ptr<PurgeState> purge{};
         size_t size() const { return shared.empty() ? bytes.size() : shared.size() * kPage; }
     };
     std::map<uint32_t, MemoryEntry> memoryEntries;
     size_t entryBytes = 0;
+    std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
     struct Semaphore { uint32_t count; bool lifo; };
     struct SemaphoreWait {
@@ -240,6 +249,27 @@ class Ports {
         return name;
     }
 
+    uint32_t makeNamed(MemoryEntry& entry, uint32_t size) {
+        // A surviving one-page alias can pin a whole section after the last
+        // send right dies. Bound the live objects independently of port names.
+        std::erase_if(namedObjects, [](const auto& weak) { return weak.expired(); });
+        size_t available = 64u << 20;
+        for (const auto& weak : namedObjects) available -= weak.lock()->named->length;
+        if (namedObjects.size() >= 256 || size > available) return shortage;
+
+        // A new, unnamed paging-file section is zero-filled, including the
+        // last page. No registered-entry handle or session export is created.
+        IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr));
+        auto section = SharedEntry::map(std::move(handle), size, entry.protection);
+        if (!section) return shortage;
+        entry.purge = std::make_shared<PurgeState>();
+        entry.purge->named = section;
+        for (size_t offset = 0; offset < size; offset += kPage)
+            entry.shared.emplace_back(entry.purge, static_cast<uint8_t*>(section->view.get()) + offset);
+        namedObjects.emplace_back(entry.purge);
+        return success;
+    }
+
     template<class Guest>
     uint32_t makeEntry(Guest& guest, uint64_t& length, uint64_t source, uint32_t permission, uint32_t& name) {
         if (trace) std::fprintf(stderr, " memory-entry=%llx+%llx permission=%x",
@@ -247,12 +277,17 @@ class Ports {
         // ioswine vm.c: snapshot the bytes before the sender can unmap the
         // source. Never disclose unrelated data at the end of the last page.
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
+        constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
         auto mode = permission & ~(isMask | 3u);
-        if (mode != vmCopy && mode != vmShare) return unsupported;
+        if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
         if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
         MemoryEntry entry{{}, permission & 3u, 1};
-        if (mode == vmShare) {
+        if (mode == namedPurgable) {
+            if (source || (permission & isMask)) return invalidArgument;
+            if (!guest.memory.supportsSharedFiles()) return unsupported;
+            if (auto error = makeNamed(entry, uint32_t(round_up(length)))) return error;
+        } else if (mode == vmShare) {
             if (source % kPage || length % kPage) return invalidArgument;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr))
@@ -288,7 +323,7 @@ class Ports {
         if (!entry.shared.empty()) {
             auto size = round_up(length);
             auto backing = std::span(entry.shared).subspan(offset / kPage, size / kPage);
-            if (!copy) return guest.mapPages(address, size, mask, flags, current, maximum, backing);
+            if (!copy) return guest.mapPages(address, size, mask, flags, current, maximum, backing, 0, entry.purge);
             std::vector<uint8_t> snapshot(size);
             for (size_t i = 0; i < backing.size(); ++i)
                 std::memcpy(snapshot.data() + i * kPage, backing[i].get(), kPage);

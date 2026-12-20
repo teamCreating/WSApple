@@ -74,7 +74,7 @@ class Process {
         unsigned prot, maximum;
         bool releasable, media = false;
         std::shared_ptr<Files::Media> source{};
-        std::shared_ptr<uint32_t> purgeState{};
+        std::shared_ptr<PurgeState> purgeState{};
         std::shared_ptr<void> view{};
         bool permanent = false;
         bool charged = false;
@@ -1970,7 +1970,7 @@ class Process {
     static constexpr uint32_t purgeable = 2; // XNU VM_FLAGS_PURGABLE
 
     void makePurgeable(uint64_t address, uint64_t size) {
-        auto state = std::make_shared<uint32_t>(0);
+        auto state = std::make_shared<PurgeState>();
         for (auto p = address; p < address + size; p += kPage) pages.at(p).purgeState = state;
     }
 
@@ -2072,7 +2072,7 @@ class Process {
         if (it == pages.end()) return krAddress;
         auto state = it->second.purgeState;
         if (!state) return krArgument;
-        auto previous = *state;
+        auto previous = state->mode;
         if (!accessible(a[3], sizeof previous, 2)) return krAddress;
         if (!a[2]) {
             // XNU vm_purgable.h. A volatile object may retain its contents
@@ -2082,14 +2082,17 @@ class Process {
             constexpr uint32_t mode = 3, empty = 2, options = 0x13770;
             if ((requested & ~(mode | options)) || (requested & mode) == mode) return krArgument;
             requested &= mode;
-            if (requested == empty) {
+            if (state->named) {
+                if (!(it->second.prot & 2)) return krProtection;
+                if (requested == empty) std::memset(state->named->view.get(), 0, state->named->length);
+            } else if (requested == empty) {
                 for (const auto& [addr, page] : pages)
                     if (page.purgeState == state && !(page.prot & 2)) return krProtection;
                 std::array<uint8_t, kPage> zero{};
                 for (const auto& [addr, page] : pages)
                     if (page.purgeState == state) memory.write(addr, zero.data(), zero.size());
             }
-            if (!requested || previous != empty) *state = requested;
+            if (!requested || previous != empty) state->mode = requested;
         }
         memory.write(a[3], &previous, sizeof previous);
         return krSuccess;
@@ -2212,11 +2215,14 @@ class Process {
     }
     uint32_t mapPages(uint64_t& address, uint64_t size, uint64_t mask, uint32_t flags,
                       uint32_t prot, uint32_t maximum, std::span<const std::shared_ptr<void>> backing,
-                      uint64_t source = 0) {
+                      uint64_t source = 0, const std::shared_ptr<PurgeState>& purge = {}) {
         if (auto error = prepareMapping(address, size, mask, flags)) return error;
         if (source) promotePages(source, size, backing);
-        for (size_t i = 0; i < backing.size(); ++i)
-            reserve(address + i * kPage, kPage, prot, {}, true, maximum, {}, backing[i]);
+        for (size_t i = 0; i < backing.size(); ++i) {
+            auto p = address + i * kPage;
+            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i]);
+            if (purge) pages.at(p).purgeState = purge;
+        }
         return krSuccess;
     }
 
