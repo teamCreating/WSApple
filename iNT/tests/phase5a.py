@@ -59,6 +59,10 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
 WINDOW_WAKE = re.compile(r"window-hid queue-wake port=(?!ffffffff$)[1-9a-f][0-9a-f]{0,7}")
+WINDOW_DEVICE = re.compile(r"window-hid pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
+                           r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
+WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
+                         r"mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0")
 
 
 PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
@@ -139,7 +143,46 @@ def inspect_panel(folder, display, panels, attempts):
     return result
 
 
-def record_milestone(events, number, line, *, window_hid=False):
+class WindowHidSetup:
+    """Report the longest ordered prefix from one connection, never event delivery."""
+    def __init__(self, device, number):
+        self.device = device
+        self.lines = {"deviceLine": number}
+        self.connections = {}
+
+    def observe(self, number, msg_id, remote, shape, detail):
+        if "queueRegistered2867Line" in self.lines:
+            return
+        if msg_id == 2884 and shape == (204, 0x80001513, 1) and ITERATOR.fullmatch(detail):
+            if f" service={self.device} mig=2884 ndr=3 arg0=0 arg1=1310720 " in detail:
+                self.lines.setdefault("match2884Line", number)
+            return
+        if (msg_id == 2862 and shape == (80, 0x80001513, 2) and "match2884Line" in self.lines and
+                (opened := WINDOW_OPEN.fullmatch(detail)) and opened[2] == f"{remote:x}" == self.device and
+                opened[1] != self.device and len(self.connections) < 16):
+            row = {"deviceLine": self.lines["deviceLine"], "match2884Line": self.lines["match2884Line"],
+                   "open2862Line": number}
+            self.connections[int(opened[1], 16)] = row
+        elif row := self.connections.get(remote):
+            if (msg_id == 2863 and shape == (72, 0x80001513, 1) and
+                    detail == " mig=2863 ndr=3 arg0=0 arg1=1245184 kr=0"):
+                row.setdefault("map2863Line", number)
+            elif msg_id == 2867 and shape == (60, 0x80001513, 1):
+                # The trace prints request[28] as ndr. It is the low byte of
+                # the port descriptor here: 03 for local names, 00 to clear.
+                if detail == " mig=2867 ndr=3 arg0=0 arg1=1310720 kr=0" and "map2863Line" in row:
+                    row["queueRegistered2867Line"] = number
+                elif detail == " mig=2867 ndr=0 arg0=0 arg1=1310720 kr=0":
+                    del self.connections[remote]
+            elif msg_id in (2816, 2864) or (msg_id == 2865 and detail == " mig=2865 ndr=1 arg0=1 arg1=1 kr=0"):
+                del self.connections[remote]
+        else:
+            return
+        if len(row) > len(self.lines):
+            self.lines = row.copy()
+
+
+def record_milestone(events, number, line, *, window_hid=False, setup=None):
     """Only retain line numbers, trap outcomes and guest code addresses."""
     if stop := events.get("stop"):
         frames = stop["frames"]
@@ -173,6 +216,9 @@ def record_milestone(events, number, line, *, window_hid=False):
     detail, outcome = trap[2], trap[3]
     if not remote or not (flags & 1):
         return
+    if (window_hid and setup and outcome == "0" and flags & 2 and
+            ports >> 32 == counts >> 32 != 0 and not (message & 0xffffffff)):
+        setup.observe(number, msg_id, remote, (size, bits, descriptors), detail)
     if (msg_id == 2884 and size >= 56 and bits == 0x80001513 and descriptors == 1 and
             outcome == "0" and ITERATOR.fullmatch(detail)):
         event = "ioIterator2884"
@@ -242,6 +288,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     milestones = {}
     target_index = 1 if via_proxy else 0
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
+    backboard = track and window and expected == TARGETS["com.apple.backboardd"]
+    setup = None
     for number, line in trace_lines(path):
         if not line:
             continue
@@ -264,12 +312,20 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                                map(int, marker.groups()[:6])))
             current.update(line=number, path=marker[7], dyldLine=None)
             images.append(current)
+        elif backboard and current and len(images) == target_index + 1 and line.startswith("window-hid pid="):
+            # The host binds the device after the image marker and before dyld.
+            device = WINDOW_DEVICE.fullmatch(line)
+            if (setup is None and device and not current["dyldLine"] and
+                    device[1] == str(pid) and device[2] == str(current["version"])):
+                setup = WindowHidSetup(device[3], number)
+            else:
+                setup = False  # Ambiguous or misplaced identity.
         elif current and not current["dyldLine"] and (match := DYLD.match(line)):
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
-            record_milestone(milestones, number, line, window_hid=(
-                window and expected == TARGETS["com.apple.backboardd"] and "exit" not in result and
+            record_milestone(milestones, number, line, setup=setup, window_hid=(
+                backboard and "exit" not in result and
                 current["uid"] == current["gid"] == 501 and current["version"] > 1))
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
@@ -301,6 +357,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     target = images[target_index]
     result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
     if result["imageVerified"] and track:
+        if setup and "match2884Line" in setup.lines:
+            milestones["windowHidSetup"] = setup.lines
         result["milestones"] = milestones
     return result
 

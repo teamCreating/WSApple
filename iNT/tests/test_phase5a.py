@@ -55,6 +55,16 @@ DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit
 PANEL = "system-panel pid=45 version=57 token=1 surface=42 size=2x2 sequence=1\n"
 SCANOUT = PANEL.replace("system-panel", "system-scanout")
 WAKE = "window-hid queue-wake port=7a03\n"
+DEVICE = "window-hid pid=45 version=57 device=1403 enabled=1\n"
+WINDOW_IMAGE = PROXY_IMAGE + BACK_IMAGE.replace("pc=", DEVICE + "pc=")
+HID_MATCH = (MSG + "200000003 cc80001513 1a0300000703 b4400000000 1a0300000001 30 0 "
+             "io-iterator=3c03 wake=3b03 service=1403 mig=2884 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
+HID_OPEN = (MSG + "200000003 5080001513 1a0300001403 b2e00000000 1a0300000002 3c 0 "
+            "io-connection=4603 wake=0 service=1403 mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0 -> 0\n")
+HID_MAP = (MSG + "200000003 4880001513 1a0300004603 b2f00000000 1a0300000001 3c 0 "
+           "mig=2863 ndr=3 arg0=0 arg1=1245184 kr=0 -> 0\n")
+HID_NOTIFY = (MSG + "200000003 3c80001513 4e0300004603 b3300000000 4e0300000001 2c 0 "
+              "mig=2867 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
 PIXELS = b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x57\xff"
 BITMAP = (struct.pack("<2sIHHI", b"BM", 70, 0, 0, 54) +
           struct.pack("<IiiHHIIiiII", 40, 2, -2, 1, 32, 0, 16, 0, 0, 0, 0) + PIXELS)
@@ -299,6 +309,39 @@ class BootEvidence(unittest.TestCase):
         for end in (STOP, "pc=ab exit[1] 0 -> 0\n", image(45, "/other", 58)):
             self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + end + WAKE))
         self.assertEqual(wakes(BACK_IMAGE + WAKE * 20, proxy=False), [{"line": n} for n in range(3, 19)])
+
+    def test_window_hid_setup_keeps_one_authenticated_connection(self):
+        def setup(suffix, image=WINDOW_IMAGE, window=True):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(image + suffix, encoding="utf-8")
+            result = phase5a.inspect_worker(worker, 45, BACK, True, window=window)
+            return result.get("milestones", {}).get("windowHidSetup", {})
+
+        opened = HID_MATCH + HID_OPEN
+        mapped = opened + HID_MAP
+        full = mapped + HID_NOTIFY
+        lines = {"deviceLine": 4, "match2884Line": 6, "open2862Line": 7}
+        self.assertEqual(setup(full), {**lines, "map2863Line": 8, "queueRegistered2867Line": 9})
+        self.assertFalse(setup(full, window=False))
+        for image in (WINDOW_IMAGE.replace("hid pid=45", "hid pid=46"),
+                      WINDOW_IMAGE.replace("57 device", "58 device"), WINDOW_IMAGE.replace("enabled=1", "enabled=0"),
+                      WINDOW_IMAGE.replace(DEVICE, DEVICE * 2), WINDOW_IMAGE.replace("device=1403", "device=1503"),
+                      WINDOW_IMAGE.replace("uid=501", "uid=0"), WINDOW_IMAGE.replace("f 2d ", "f 2e "),
+                      PROXY_IMAGE + DEVICE + BACK_IMAGE, PROXY_IMAGE + BACK_IMAGE + DEVICE):
+            self.assertFalse(setup(full, image))
+        clear = HID_NOTIFY.replace("ndr=3", "ndr=0")
+        # The original failing plugin clears its notify port even after a failed map.
+        self.assertEqual(setup(opened + HID_MAP.replace("kr=0", "kr=-536870201") + clear), lines)
+        for tail in (clear, clear + HID_NOTIFY, STOP + HID_NOTIFY, "pc=ab exit[1] 0 -> 0\n" + HID_NOTIFY,
+                     HID_NOTIFY.replace("4603", "4703"), HID_NOTIFY.replace("kr=0", "kr=17"),
+                     HID_NOTIFY.replace("b33", "b32"), HID_NOTIFY.replace("3c80", "4080"),
+                     HID_NOTIFY.replace("-> 0", "-> waiting thread=1")):
+            self.assertEqual(setup(mapped + tail), {**lines, "map2863Line": 8})
+        for bad in (HID_OPEN + HID_MATCH + HID_MAP + HID_NOTIFY, full.replace("00001403", "00001503"),
+                    mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY.replace("4603", "4703")):
+            self.assertNotIn("queueRegistered2867Line", setup(bad))
+        self.assertEqual(setup(mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY),
+                         {**lines, "map2863Line": 8, "queueRegistered2867Line": 10})
 
     def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
         code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)
