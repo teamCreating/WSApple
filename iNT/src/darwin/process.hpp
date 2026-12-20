@@ -1542,7 +1542,7 @@ class Process {
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
-                if (owner->ownerOnly) data.mode &= ~0077;
+                if (owner->privateMode) data.mode &= uint16_t(~0777u | owner->privateMode);
             }
         }
         return result;
@@ -3192,12 +3192,18 @@ public:
             // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
             // only class. Reject explicit requests for unavailable classes.
             bool useDefault = a[2] == UINT32_MAX || a[2] == UINT64_MAX;
+            // XNU retains only ACCESSPERMS after the creation mask.
+            // The initial descriptor follows the requested access mode.
+            // Reopening an existing object never reapplies this argument.
+            auto access = flags & O_ACCMODE_;
+            auto mode = uint32_t(a[4]) & 0755u; // default system creation mask 0022
             if ((!useDefault && a[2] != classD) || a[3] || !(flags & O_CREAT_) ||
-                (flags & O_ACCMODE_) != O_WRONLY_ || (a[4] != 0644 && a[4] != 0600)) return {ENOTSUP_, true};
+                (access != O_WRONLY_ && access != O_RDWR_) ||
+                (mode != 0644 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[0], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags, a[4] == 0600);
+            auto fd = files.createClassD(path, flags, mode == 0644 ? 0 : uint16_t(mode));
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }

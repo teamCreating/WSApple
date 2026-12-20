@@ -161,6 +161,20 @@ static int boot_volumes(long executable) {
         call(92, -1, get_class, 0, 0, 0, 0) != -9) return 104;
     int ownership = boot_owners();
     if (ownership) return ownership;
+    // 24C69 system symlinks select the data volume without following
+    // Windows links or making the rest of /Library writable.
+    {
+        const char* aliases[] = {"/Library/Keychains", "/Library/Preferences", "/tmp"};
+        const char* targets[] = {"/private/var/Keychains", "/var/preferences", "/var/tmp"};
+        unsigned status[36];
+        for (unsigned i = 0; i < 3; ++i) {
+            if (call(136, (word)aliases[i], 0700, 0, 0, 0, 0) ||
+                call(338, (word)targets[i], (word)status, 0, 0, 0, 0) ||
+                call(137, (word)targets[i], 0, 0, 0, 0, 0) ||
+                call(338, (word)aliases[i], (word)status, 0, 0, 0, 0) != -2) return 118;
+        }
+        if (call(136, (word)"/Library/KeychainsOther", 0700, 0, 0, 0, 0) != -30) return 119;
+    }
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;
     if (!equal(volume[1] + 72, "apfs") || !equal(volume[1] + 88, "/private/var") ||

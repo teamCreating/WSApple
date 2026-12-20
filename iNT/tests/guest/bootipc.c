@@ -416,12 +416,29 @@ int main(int argc, char **args, char **env) {
             long dir = call(5, (word)"/private/var/owner", 0, 0, 0, 0, 0);
             unsigned info[36];
             word restricted = (word)"/private/var/restricted";
+            if (call(136, (word)"/Library/Keychains", 0700, 0, 0, 0, 0) != -13 ||
+                call(136, (word)"/var/keychains", 0700, 0, 0, 0, 0) != -13 ||
+                call(5, (word)"/private/var/KEYCHA~1/test", 0, 0, 0, 0, 0) != -13) return 125;
             if (call(5, restricted, 0, 0, 0, 0, 0) != -13 ||
                 call(5, restricted, 0x401, 0, 0, 0, 0) != -13 ||
                 call(216, restricted, 0x701, -1, 0, 0600, 0) != -13 ||
                 call(33, restricted, 4, 0, 0, 0, 0) != -13 ||
                 call(338, restricted, (word)info, 0, 0, 0, 0) ||
                 (info[1] & 0777) != 0600 || info[4]) return 122;
+            // The creator gets the requested O_RDWR descriptor. Future opens
+            // must observe the stored 0200, including after truncation or exec.
+            word private_file = (word)"/private/var/write-only";
+            if (!after_exec) {
+                long file = call(216, private_file, 0x702, 4, 0, 0x4e8080, 0);
+                if (file < 0 || call(339, file, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0200 ||
+                    info[4] != child_uid || call(3, file, (word)info, 1, 0, 0, 0) ||
+                    call(6, file, 0, 0, 0, 0, 0)) return 123;
+            }
+            long writer = call(216, private_file, 0x701, 4, 0, 0644, 0);
+            if (writer < 0 || call(339, writer, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0200 ||
+                call(6, writer, 0, 0, 0, 0, 0) || call(5, private_file, 0, 0, 0, 0, 0) != -13 ||
+                call(216, private_file, 0x702, 4, 0, 0600, 0) != -13 ||
+                (after_exec && call(10, private_file, 0, 0, 0, 0, 0))) return 124;
             if (dir < 0 || call(123, dir, 0, -1, 0, 0, 0) != -1 ||
                 call(123, dir, -1, 0, 0, 0, 0) != -1 || call(339, dir, (word)info, 0, 0, 0, 0) ||
                 info[4] != child_uid || info[5] != (after_exec ? advisory_group : 501) ||

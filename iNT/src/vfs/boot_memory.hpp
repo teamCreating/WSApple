@@ -20,7 +20,7 @@ struct BootMemory {
         FILE_ID_INFO id;
         int64_t created;
         uint32_t uid, gid;
-        bool ownerOnly = false;
+        uint16_t privateMode = 0;
         // The two backup metadata keys live only in this boot tree.
         struct Attribute {
             bool present = false;

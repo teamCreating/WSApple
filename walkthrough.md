@@ -269,3 +269,9 @@ phase5a-xattr-173553 中 mobileactivationd 成功写入容器属性，重启进�
 ## 2026-12-20 17:56:22 UTC+08:00 · 接通系统面板输出与独立证据校验
 
 为 --boot 的 --frame 或 --window 建立一次启动独占的有界 BGRA 共享区。宿主校验 backboardd 的身份、父进程、平台、签名标识和系统服务上下文，面板与应用呈现接口分离。父进程支持创建全新 BMP 或将画面交给现有 Windows 渲染器。采集器对照 worker 与父进程同一帧的身份、令牌、表面和序号，检查像素布局、RGB 差异并记录摘要。无帧时不生成占位图。共享区正反例、5 项 SystemRoot 和 12 项离线采集测试通过，尚无真实主屏或触摸证据。
+
+## 2026-12-20 18:06:14 UTC+08:00 · 按 APFS 原始链接映射隔离数据卷并保留创建权限
+
+调用现有固件读取器的目录查询与 Readlink 确认 24C69 上 /Library/Keychains → ../private/var/Keychains、/Library/Preferences → ../private/var/preferences 和 /tmp → private/var/tmp。只在挂载隔离数据卷后按完整路径分量改写，其他系统目录仍只读。为非 root 和非 _securityd 账户拒绝私有目录的大小写及短名变体。Class D 创建支持 O_RDWR，按当前模型的 0022 掩码保留 0200 或 0600，重开和截断不改原始权限。
+
+重编译 ARM64 探针后 SystemRoot 与 Cache 合计 46 项通过。phase5a-dirlink-180150 中 securityd 已能在数据卷建目录，mobileactivationd 本轮未在迁移断点中止。SpringBoard PID 16 与 43 均在 SBApplicationController.m 第 233 行因 FBSApplicationLibrary 取不到系统应用信息而中止，调用栈 0x22a645784。原始启动对照 phase5a-unfiltered-175459 和本轮都未观测到面板提交，运行时达到执行预算后退出 125。

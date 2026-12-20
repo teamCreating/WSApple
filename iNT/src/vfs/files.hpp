@@ -265,9 +265,30 @@ private:
             if (ch != '/' || !used || name[used - 1] != '/') name[used++] = ch;
         name.resize(used);
         // Preserve Darwin's root aliases without following host symlinks.
-        if (mounts.systemMode() && (within(name, "/etc") || within(name, "/var") || within(name, "/tmp"))) {
+        if (hasSystemData() && within(name, "/Library/Keychains")) {
+            name.replace(0, sizeof("/Library") - 1, Mounts::systemDataRoot);
+        } else if (hasSystemData() && within(name, "/Library/Preferences")) {
+            name.replace(0, sizeof("/Library/Preferences") - 1, "/private/var/preferences");
+        } else if (hasSystemData() && within(name, "/tmp")) {
+            name.insert(0, Mounts::systemDataRoot);
+        } else if (mounts.systemMode() && (within(name, "/etc") || within(name, "/var") || within(name, "/tmp"))) {
             name.insert(0, "/private");
-            if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+        }
+        if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+        if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&
+            mounts.credentials.uid != 64) {
+            // Keep the private system daemon's directory out of unrelated
+            // guest accounts. Reject alternate NT case and short names too.
+            auto relative = dataRelative(name);
+            auto first = relative.substr(0, relative.find('/'));
+            if (first.find('~') != first.npos) return {EACCES_, true};
+            if (!first.empty()) {
+                wchar_t component[255];
+                auto n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, first.data(), int(first.size()),
+                                             component, int(std::size(component)));
+                if (!n || CompareStringOrdinal(component, n, L"Keychains", 9, TRUE) == CSTR_EQUAL)
+                    return {EACCES_, true};
+            }
         }
         return {0};
     }
@@ -339,7 +360,7 @@ private:
             std::memcpy(&key.created, &probe.info.ftCreationTime, sizeof key.created);
             auto uid = mounts.credentials.uid;
             auto owner = bootData->findOwner(key);
-            if (owner && owner->ownerOnly && uid && uid != owner->uid) return {EACCES_, true};
+            if (owner && owner->privateMode && uid && uid != owner->uid) return {EACCES_, true};
         }
         if (tx::same(probes[0].info, probes[1].info)) return {0};
         if (int e = tx::checkParents(paths[0], paths[1])) return {uint32_t(e), true};
@@ -454,17 +475,17 @@ public:
         bootData = std::move(pool);
         mounts.credentials = credentials;
     }
-    Result createClassD(std::string_view path, uint32_t flags, bool ownerOnly) {
+    Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode) {
         using namespace idroid::darwin;
         if (!hasSystemData()) return {ENOTSUP_, true};
         std::string name;
         auto result = dataPath(path, AT_FDCWD_, name, false);
         if (result.error) return result;
-        if (ownerOnly && !bootData) return {ENOTSUP_, true};
-        return open(name, flags, false, AT_FDCWD_, ownerOnly);
+        if (privateMode && !bootData) return {ENOTSUP_, true};
+        return open(name, flags, false, AT_FDCWD_, privateMode);
     }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
-                int32_t dir = idroid::darwin::AT_FDCWD_, bool ownerOnly = false) {
+                int32_t dir = idroid::darwin::AT_FDCWD_, uint16_t privateMode = 0) {
         using namespace idroid::darwin;
         std::string name;
         auto result = normalize(path, dir, name);
@@ -617,7 +638,7 @@ public:
             if (bootData && !readOnlyMount && !metadata && hasSystemData()) {
                 lock.emplace(*bootData);
                 if (!lock->owner) return {EAGAIN_, true};
-                if (ownerOnly && bootData->ownerCount >= std::size(bootData->owners)) return {ENOSPC_, true};
+                if (privateMode && bootData->ownerCount >= std::size(bootData->owners)) return {ENOSPC_, true};
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
@@ -633,14 +654,16 @@ public:
                 std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
                 auto existing = bootData->findOwner(key);
                 auto uid = mounts.credentials.uid;
-                if (existing && existing->ownerOnly && uid && uid != existing->uid) {
+                if (existing && existing->privateMode && uid &&
+                    (uid != existing->uid || (readable && !(existing->privateMode & 0400)) ||
+                     (writable && !(existing->privateMode & 0200)))) {
                     CloseHandle(h);
                     return {EACCES_, true};
                 }
-                if (created && ownerOnly) {
+                if (created && privateMode) {
                     key.uid = uid;
                     key.gid = mounts.credentials.gid;
-                    key.ownerOnly = true;
+                    key.privateMode = privateMode;
                     bootData->owners[bootData->ownerCount++] = key;
                 }
             }
