@@ -1547,6 +1547,19 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (trace && kernel.scanout && kernel.backlight && m.remote == kernel.backlight) {
+                std::fprintf(stderr, " backlight-rpc=%u", m.id);
+                if (m.id == idroid::gen::MIG_io_registry_entry_get_property_bin ||
+                    m.id == idroid::gen::MIG_io_registry_entry_get_property_bin_buf) {
+                    if (auto q = ioPropertyRequest(request, m.id)) {
+                        const char* key = "other";
+                        for (auto known : {"IODisplayParameters", "backlight-control",
+                                           "backlight-calibration-parameters", "backlight-marketing-table"})
+                            if (q->key == known) key = known;
+                        std::fprintf(stderr, " property=%s", key);
+                    }
+                }
+            }
             if (panel && m.id == idroid::gen::MIG_io_connect_method) {
                 if (auto q = ioMethodRequest(request)) {
                     std::fprintf(stderr, " panel-method=%u in=%zu out=%u/%u", q->selector,
@@ -2255,6 +2268,7 @@ public:
         kernel.displayNode = newName();
         kernel.framebuffer = newName();
         kernel.surfaceRoot = newName();
+        kernel.backlight = newName();
     }
     bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;

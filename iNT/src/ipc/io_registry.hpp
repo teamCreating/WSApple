@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace iuwp {
 // MIG c_string[*:limit] includes the terminal NUL, but not padding.
@@ -55,6 +56,54 @@ inline std::optional<IOPropertyRequest> ioPropertyRequest(std::span<const uint8_
         if (query.address > UINT64_MAX - query.capacity) return std::nullopt;
     }
     return query;
+}
+
+// The virtual panel starts at full brightness. Keep its normalized range
+// separate from the framebuffer's on/off state and the host monitor.
+inline std::vector<uint8_t> ioBacklightProperty(std::string_view key) {
+    if (key == "backlight-control") return {0xd3, 0, 0, 0, 1, 0, 0, 0x8b};
+    std::vector<uint8_t> data;
+    auto word = [&](uint32_t value) {
+        for (unsigned i = 0; i < 32; i += 8) data.push_back(uint8_t(value >> i));
+    };
+    auto symbol = [&](std::string_view name) {
+        word(0x08000000 | uint32_t(name.size() + 1));
+        data.insert(data.end(), name.begin(), name.end());
+        data.push_back(0);
+        while (data.size() % 4) data.push_back(0);
+    };
+    auto number = [&](std::string_view name, uint32_t value, bool last) {
+        symbol(name);
+        word(last ? 0x84000020 : 0x04000020);
+        word(value);
+        word(0);
+    };
+    word(0xd3);
+    // Virtual SDR panel. Use the same 16.16 luminance anchors for the
+    // nominal curve and the panel, so no per-unit correction is needed.
+    constexpr uint32_t low = 5u << 16, middle = 140u << 16, high = 400u << 16;
+    if (key == "IODisplayParameters") {
+        word(0x81000001);
+        symbol("brightness");
+        word(0x81000003);
+        number("min", 0, false);
+        number("max", 65535, false);
+        number("value", 65535, true);
+    } else if (key == "backlight-calibration-parameters") {
+        word(0x81000006);
+        number("lMaxProduct", high, false);
+        number("lMidProduct", middle, false);
+        number("lMinProduct", low, false);
+        number("lMaxPanel", high, false);
+        number("lMidPanel", middle, false);
+        number("lMinPanel", low, true);
+    } else if (key == "backlight-marketing-table") {
+        // CoreBrightness consumes a packed OSData array, not OSNumbers.
+        word(0x8a000014);
+        for (auto sample : {low, (low + middle) / 2, middle, (middle + high) / 2, high})
+            word(sample);
+    } else return {};
+    return data;
 }
 
 // Call only for a resolved disp0 tree node or an existing framebuffer.

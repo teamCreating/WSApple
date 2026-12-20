@@ -473,6 +473,76 @@ static int mobileFramebuffer() {
     CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
 
     app.setDisplay({393, 852, 3});
+    {
+        // CoreBrightness looks up one property, then checks the service class.
+        uint32_t query[18]{0, 1, 60, 0xd3, 0x81000001, 0x08000010};
+        std::memcpy(query + 6, "IOPropertyMatch", 16);
+        query[10] = 0x81000001;
+        query[11] = 0x08000012;
+        std::memcpy(query + 12, "backlight-control", 18);
+        query[17] = 0x8b000001;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && !msg[7]);
+        app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
+        CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, query) && msg[1] == 40 && msg[7]);
+        auto iterator = msg[7];
+        CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7]);
+        auto light = msg[7];
+        CHECK(light == app.kernel.backlight && light != app.kernel.framebuffer);
+        CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+        query[17] = 0x8b000000;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && !msg[7]);
+        query[17] = 0x8b000001;
+        query[11] ^= 1;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && int32_t(msg[8]) == -304);
+        uint32_t conforms[9]{0, 1, 0, 18};
+        std::memcpy(conforms + 4, "AppleARMBacklight", 18);
+        CHECK(!rpc(light, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+        conforms[4] ^= 1;
+        CHECK(!rpc(light, MIG_io_object_conforms_to, conforms) && !msg[8] && !msg[9]);
+        uint32_t params[17]{0, 1, 0, 1, 0, 0, 20};
+        std::memcpy(params + 7, "IODisplayParameters", 20);
+        params[13] = 4096;
+        params[15] = 128;
+        CHECK(!rpc(light, MIG_io_registry_entry_get_property_bin_buf, params) && msg[1] == 64 &&
+              !msg[7] && !msg[10] && msg[13] == 92 && !msg[15]);
+        const auto data = msg + 1024;
+        CHECK(data[0] == 0xd3 && data[1] == 0x81000001 && data[2] == 0x0800000b &&
+              !std::memcmp(data + 3, "brightness", 11) && data[6] == 0x81000003);
+        CHECK(!std::memcmp(data + 8, "min", 4) && data[9] == 0x04000020 && !data[10] && !data[11]);
+        CHECK(!std::memcmp(data + 13, "max", 4) && data[14] == 0x04000020 && data[15] == 65535 && !data[16]);
+        CHECK(!std::memcmp(data + 18, "value", 6) && data[20] == 0x84000020 && data[21] == 65535 && !data[22]);
+        params[7] ^= 1;
+        CHECK(!rpc(light, MIG_io_registry_entry_get_property_bin_buf, params) && msg[8] == 0xe00002f0);
+        // Read the two calibration properties on the IOService plane
+        // with kIORegistryIterateRecursively | kIORegistryIterateParents.
+        auto readLight = [&](std::string_view key) {
+            uint32_t body[24]{0, 1, 0, 10};
+            std::memcpy(body + 4, "IOService", 10);
+            body[8] = uint32_t(key.size() + 1);
+            auto end = 9 + (key.size() + 4) / 4;
+            if (end + 5 > std::size(body)) return 0u;
+            std::memcpy(body + 9, key.data(), key.size());
+            body[end] = 3;
+            body[end + 1] = 4096;
+            body[end + 3] = 512;
+            if (rpc(light, MIG_io_registry_entry_get_property_bin_buf, std::span(body, end + 5)) ||
+                msg[1] != 64 || msg[7] || msg[10] || msg[15]) return 0u;
+            return msg[13];
+        };
+        CHECK(readLight("backlight-control") == 8 && data[0] == 0xd3 && data[1] == 0x8b000001);
+        auto bytes = readLight("backlight-calibration-parameters");
+        iuwp::IOPropertyInfo fields[6]{};
+        CHECK(bytes && bytes <= 512 && iuwp::ioServiceMatch({reinterpret_cast<const uint8_t*>(data), bytes}, fields));
+        const char* names[]{"lMaxProduct", "lMidProduct", "lMinProduct", "lMaxPanel", "lMidPanel", "lMinPanel"};
+        for (size_t i = 0; i < 6; ++i)
+            CHECK(fields[i].key == names[i] && fields[i].kind == 4 && fields[i].scalar == fields[i % 3].scalar);
+        CHECK(readLight("backlight-marketing-table") == 28 && data[0] == 0xd3 && data[1] == 0x8a000014);
+        CHECK(data[2] == fields[2].scalar && data[4] == fields[1].scalar && data[6] == fields[0].scalar);
+        for (size_t i = 2; i < 6; ++i) CHECK(data[i] && data[i] < data[i + 1]);
+        CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, light}));
+        CHECK(rpc(light, MIG_io_object_conforms_to, conforms) == idroid::ipc::MACH_SEND_INVALID_DEST);
+        app.kernel.scanout = {};
+    }
     uint32_t path[10]{0, 1, 0, 21}, plane[8]{0, 1, 0, 13};
     std::memcpy(path + 4, "IODeviceTree:/arm-io", 21);
     std::memcpy(plane + 4, "IODeviceTree", 13);
@@ -794,6 +864,11 @@ static int mobileFramebuffer() {
     app.kernel.initiallyBlank = [&] { return blank; };
     CHECK(!method(fb, clear));
     blank = true;
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 1;
+    clearBody[0x194 / 4] = 0;
+    CHECK(!method(fb, clear) && !method(fb, drain));
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
+    clearBody[0x194 / 4] = 0xff000000;
     for (auto offset : {0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x2e8, 0x82c}) {
         clearBody[offset / 4] ^= 1;
         CHECK(!method(fb, clear) && !method(fb, drain));
@@ -878,10 +953,25 @@ static int mobileFramebuffer() {
           screen.take(panelCopy, shown) && !shown.surface && !shown.epoch && shown.token == removed &&
           !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB() && panelCopy.bgra.size() == expected.size());
     for (size_t i = 0; i < panelCopy.bgra.size(); ++i) CHECK(panelCopy.bgra[i] == (i % 4 == 3 ? 255 : 0));
+    // A second primary withdrawal retains the same backdrop and ownership.
+    previous = removed;
+    CHECK(method(other, begin));
+    cancel[4] = clearBody[0xd8 / 4] = msg[11];
+    CHECK(!method(other, clear) && removed == previous && method(other, cancel));
+    CHECK(method(fb, begin));
+    wait[4] = clearBody[0xd8 / 4] = msg[11];
+    for (auto offset : {0xd8, 0xe0, 0x194, 0x2e8, 0x82c}) {
+        clearBody[offset / 4] ^= 1;
+        CHECK(!method(fb, clear) && !method(fb, wait) && !method(fb, drain) && removed == previous);
+        clearBody[offset / 4] ^= 1;
+    }
+    CHECK(method(fb, clear) && removed == wait[4] && method(fb, wait) && method(fb, drain) &&
+          !method(fb, clear) && attempts == 3 && !presented);
+    CHECK(screen.take(panelCopy, shown) && !shown.surface && !shown.epoch &&
+          shown.token == removed && !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB());
     previous = removed;
     CHECK(method(fb, begin));
     wait[4] = clearBody[0xd8 / 4] = msg[11];
-    CHECK(!method(fb, clear));
     clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
     clearBody[0x194 / 4] = 0xff000000;
     CHECK(method(fb, clear) && removed == wait[4] && method(fb, drain) && method(fb, wait));

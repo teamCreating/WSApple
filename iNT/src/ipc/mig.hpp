@@ -161,8 +161,9 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
-    uint32_t digitizer = 0;
+    uint32_t digitizer = 0, backlight = 0;
     static constexpr uint64_t digitizerID = 0x100002001ull;
+    static constexpr uint64_t backlightID = 0x100002002ull;
     bool panelPowered = true;
     // Separate from the application's IUWP_PRESENT_* service. Success means
     // that the host has committed this exact frame, not just queued a repaint.
@@ -243,17 +244,19 @@ public:
             // A NULL SwapSetLayer sets both bits. With bit 31 absent the
             // background is unchanged. Do not infer one from black pixels.
             const bool primary = word(0x18c) == 1 && word(0x190) == 1;
-            if (primary) {
+            if (primary && !black) return Store::bad;
+            if (primary && primaryVisible) {
                 auto nonzero = [](uint8_t b) { return b != 0; };
-                if (!primaryVisible || !black || word(0x194) ||
+                if (word(0x194) ||
                     std::ranges::any_of(q.input.subspan(0xdc, 0x18c - 0xdc), nonzero) ||
                     std::ranges::any_of(q.input.subspan(0x2e8, 0x28), nonzero)) return Store::bad;
             } else {
-                // The power-off transaction clears all three layers and sets black.
+                // QuartzCore can repeat the primary withdrawal before the
+                // power-off clear. Both still advance the panel token.
                 std::array<uint32_t, 0x830 / 4> clear{};
                 clear[0xd8 / 4] = token;
-                clear[0x18c / 4] = clear[0x190 / 4] = 0x80000007;
-                clear[0x194 / 4] = 0xff000000;
+                clear[0x18c / 4] = clear[0x190 / 4] = primary ? 1 : 0x80000007;
+                if (!primary) clear[0x194 / 4] = 0xff000000;
                 if (std::memcmp(clear.data(), q.input.data(), sizeof clear)) return Store::bad;
             }
             if (black) {
@@ -384,7 +387,8 @@ public:
         }
     }
     bool registryInterest(const idroid::ipc::MsgArgs& m) const {
-        return m.remote && (m.remote == powerRoot || m.remote == digitizer) && m.id == ioInterest64;
+        return m.remote && (m.remote == powerRoot || m.remote == digitizer || m.remote == backlight) &&
+               m.id == ioInterest64;
     }
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
@@ -393,15 +397,16 @@ public:
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
         if (!display.available()) return false;
-        if (m.remote == digitizer) {
+        if (m.remote == digitizer || (m.remote == backlight && scanout)) {
             switch (m.id) {
+            case MIG_io_object_get_class: return m.remote == backlight;
+            case MIG_io_service_open_extended: return m.remote == digitizer;
             case MIG_io_object_conforms_to:
             case MIG_io_registry_entry_get_name:
             case MIG_io_registry_entry_get_registry_entry_id:
             case MIG_io_service_match_property_table_bin:
             case MIG_io_registry_entry_get_property_bin:
             case MIG_io_registry_entry_get_property_bin_buf:
-            case MIG_io_service_open_extended:
             case ioInterest64: return true;
             default: return false;
             }
@@ -420,9 +425,11 @@ public:
         using namespace idroid::gen;
         constexpr auto notFound = int32_t(0xe00002f0);
         const bool touch = digitizer && m.remote == digitizer;
-        if (touch && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        const bool light = backlight && m.remote == backlight;
+        if ((touch || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            return response(m, 0, std::array<uint32_t, 2>{uint32_t(digitizerID), uint32_t(digitizerID >> 32)});
+            auto id = touch ? digitizerID : backlightID;
+            return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
         if (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class) {
             if (request.size() != 24) return response(m, badArguments);
@@ -432,10 +439,11 @@ public:
                 return response(m, 0, words);
             };
             if (touch) return label("WSAppleTouchScreen");
+            if (light) return label("AppleARMBacklight");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if (touch && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
+        if ((touch || light) && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             uint32_t matches = 0;
@@ -443,14 +451,14 @@ public:
                 size_t pos = 32;
                 auto name = ioString(request, pos, 128);
                 if (!name || pos != request.size()) return response(m, badArguments);
-                matches = *name == "IOHIDEventService" || *name == "IOService" ||
+                matches = *name == (touch ? "IOHIDEventService" : "AppleARMBacklight") || *name == "IOService" ||
                           *name == "IORegistryEntry" || *name == "OSObject";
             } else {
                 auto size = field<uint32_t>(request.data() + 32);
                 if (size > 4096 || size != request.size() - 36) return response(m, badArguments);
                 auto match = ioServiceMatch(request.subspan(36));
                 if (!match) return response(m, badArguments);
-                matches = match->hidPropertyTable;
+                matches = touch ? match->hidPropertyTable : match->backlightPropertyTable;
             }
             return response(m, 0, std::span(&matches, 1));
         }
@@ -490,9 +498,9 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (touch) {
+            if (light || touch) {
                 if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
-                property = ioDigitizerProperty(q->key, IODataQueue::capacity);
+                property = light ? ioBacklightProperty(q->key) : ioDigitizerProperty(q->key, IODataQueue::capacity);
                 data = property;
             } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
             if (data.empty()) return response(m, notFound);
@@ -516,7 +524,7 @@ public:
             auto wake = field<uint32_t>(request.data() + 28);
             size_t pos = 48;
             auto kind = ioString(request, pos, 128);
-            if (!wake || !kind || *kind != (touch ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+            if (!wake || !kind || *kind != (touch || light ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
                 pos + 4 > request.size())
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
@@ -576,6 +584,9 @@ public:
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            // 24C69 CoreBrightness enumerates the built-in backlight by
+            // property before checking AppleARMBacklight conformance.
+            if (match->backlightControl && display.available() && scanout) service = backlight;
             if (match->name == "IOCoreSurfaceRoot" && display.available()) service = surfaceRoot;
         }
         if (match->hidServiceSupport && event != "IOServiceTerminate" && display.available())
