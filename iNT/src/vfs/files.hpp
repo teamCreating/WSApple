@@ -520,7 +520,10 @@ public:
                                           base == mounts.sysroot) ? &readOnlyRoots : nullptr;
             if (int e = item.resolve(base, path, roots, firmware)) return {uint32_t(e), true};
             ULONG disposition = !(flags & O_CREAT_) ? FILE_OPEN : flags & O_EXCL_ ? FILE_CREATE : FILE_OPEN_IF;
-            ULONG options = (flags & O_DIRECTORY_) ? FILE_DIRECTORY_FILE : metadata ? 0 : FILE_NON_DIRECTORY_FILE;
+            // Darwin permits an existing directory to be opened O_RDONLY
+            // without O_DIRECTORY. Inspect the pinned handle for its type.
+            ULONG options = (flags & O_DIRECTORY_) ? FILE_DIRECTORY_FILE :
+                (writable || (flags & O_CREAT_)) ? FILE_NON_DIRECTORY_FILE : 0;
             HANDLE h = nullptr;
             BY_HANDLE_FILE_INFORMATION info{};
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,

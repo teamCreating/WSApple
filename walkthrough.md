@@ -85,3 +85,9 @@ SystemBoot、Quick、Shared 及端口、Hybrid 测试通过。单槽队列回归
 真实 logd_helper 要核对 logd 发来的审计令牌。将受信启动来源沿 worker 和受限 setexec 传递，只为签名通过的系统服务发布私有快照。WSM 在接收成功后记录同一父任务下的对端身份，宿主仅在消息交付给客体后接受完全相符的令牌。双方 exec、退出、过期版本和未交付的消息均不能取得旧数据。继续由原 csops_audittoken 路径检查平台签名并复制真实权限数据。
 
 私有桥 21 项测试通过，C++ 代码签名测试通过，涵盖不可信镜像、代理、错版本和截断快照。build/phase5a-peer-152431/workers/19.stderr.log 第 1051 行验证 logd PID 16 版本 23 并取得 1013 字节 DER，连接阶段已通过。worker 16 第 1963 行只读打开 timesync 目录收到 EISDIR，logd 显式退出 1。预研结果仍不代表主屏可用。
+
+## 2026-12-20 15:29:31 UTC+08:00 · iOS 5A 只读打开目录
+
+logd 先用 O_DIRECTORY 成功打开 timesync，随后对同一路径执行普通只读 openat 得到 EISDIR。改为让现有只读对象由已核验的最终句柄决定类型，保留写入、创建、显式目录和重解析点检查。boot.c 回归检查 openat 以目录为基准打开 launchd，以及直接读取目录收到 EISDIR。
+
+SystemBoot 6 组、Quick、Shared、端口和 Hybrid 回归全部通过。24C69 扩充根的 build/phase5a-dir-152751/workers/16.stderr.log 已创建 0000000000000002.timesync，紧随其后 kern.bootsessionuuid 查询返回 ENOENT 并在 libsystem_trace.dylib+0x109f4 中断。

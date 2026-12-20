@@ -123,6 +123,12 @@ static int boot_volumes(void) {
 
 static int boot_files(long executable) {
     long root = call(5, (word)"/", 0, 0, 0, 0, 0);
+    long directory = call(463, -2, (word)"/sbin", 0, 0, 0, 0);
+    char byte;
+    if (directory < 0 || call(3, directory, (word)&byte, 1, 0, 0, 0) != -21) return 91;
+    long relative = call(463, directory, (word)"launchd", 0, 0, 0, 0);
+    if (relative < 0 || call(6, relative, 0, 0, 0, 0, 0) ||
+        call(6, directory, 0, 0, 0, 0, 0)) return 92;
     word flags = ~0UL;
     if (root < 0 || call(242, (word)"/", 0x40084a6a, (word)&flags, 0, 0, 0) || flags ||
         call(245, root, ~0u, (word)&flags, 0, 0, 0) != -45) return 31;
