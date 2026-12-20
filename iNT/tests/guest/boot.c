@@ -158,6 +158,49 @@ static int relative_class_d(void) {
     return 0;
 }
 
+static int boot_snapshots(void) {
+    static const char scene[] = "sceneID:com.apple.purplebuddy-default";
+    if (call(136, (word)"/var/Snapshots", 0700, 0, 0, 0, 0)) return 127;
+    long dir = call(5, (word)"/private/var/Snapshots", 0x100000, 0, 0, 0, 0);
+    if (dir < 0 || call(475, dir, (word)scene, 0700, 0, 0, 0)) return 128;
+    // The host spelling and any DOS alias must not open the existing scene.
+    long alias = call(463, dir, (word)"SCENEI~1.PUR", 0, 0, 0, 0);
+    if ((alias != -2 && alias != -13) ||
+        call(463, dir, (word)"sceneID\uF03Acom.apple.purplebuddy-default", 0, 0, 0, 0) != -13 ||
+        call(475, dir, (word)"other:com.apple.purplebuddy-default", 0700, 0, 0, 0) != -13 ||
+        call(475, dir, (word)"sceneID:com.apple.purplebuddy-default:$DATA", 0700, 0, 0, 0) != -13) return 129;
+    // Exercise both rename endpoints, then keep using the directory descriptor.
+    if (call(488, dir, (word)scene, dir, (word)"pending", 4, 0) ||
+        call(488, dir, (word)"pending", dir, (word)scene, 4, 0) ||
+        call(128, (word)"/var/Snapshots", (word)"/private/var/moved", 0, 0, 0, 0)) return 130;
+    word buffer[64];
+    long bytes = call(344, dir, (word)buffer, sizeof buffer, 0, 0, 0);
+    if (bytes <= 0 || (word)bytes > sizeof buffer) return 131;
+    unsigned found = 0;
+    for (long pos = 0; pos < bytes;) {
+        struct Entry { word ino, next; unsigned short size, length; unsigned char type; char name[]; };
+        const struct Entry *e = (const void *)((const char *)buffer + pos);
+        if (bytes - pos < 24 || e->size > bytes - pos || (e->size & 7) ||
+            e->size < 22 + e->length || e->name[e->length]) return 131;
+        if (!equal(e->name, ".") && !equal(e->name, "..")) {
+            if (e->type != 4 || e->length != sizeof scene - 1 || !equal(e->name, scene)) return 131;
+            ++found;
+        }
+        pos += e->size;
+    }
+    // getattrlistbulk reopens the enumerated leaf relative to the renamed parent.
+    unsigned attrs[] = {5, 0x80000009u, 0, 0, 0, 0};
+    if (found != 1 || call(199, dir, 0, 0, 0, 0, 0) ||
+        call(461, dir, (word)attrs, (word)buffer, sizeof buffer, 0x20, 0) != 1 ||
+        !equal((const char *)buffer + 36, scene)) return 132;
+    long file = call(463, dir, (word)"sceneID:com.apple.purplebuddy-default/snapshot", 0xa02, 0600, 0, 0);
+    char path[1024];
+    if (file < 0 || output(file, "scene", 5) != 5 || call(92, file, 50, (word)path, 0, 0, 0) ||
+        !equal(path, "/private/var/moved/sceneID:com.apple.purplebuddy-default/snapshot") ||
+        call(6, file, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 133;
+    return 0;
+}
+
 static int boot_volume_attributes(void) {
     unsigned attrs[] = {5, 0x80000200, 0xc0062000, 0, 0, 0};
     unsigned out[36];
@@ -259,6 +302,8 @@ static int boot_volumes(long executable) {
     if (ownership) return ownership;
     int save = relative_class_d();
     if (save) return save;
+    int snapshots = boot_snapshots();
+    if (snapshots) return snapshots;
     // 24C69 system symlinks select the data volume without following
     // Windows links or making the rest of /Library writable.
     {

@@ -446,6 +446,10 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual((data / "probe").read_bytes(), b"data")
         self.assertEqual((data / "layout").read_bytes(), b"saved")
         self.assertFalse((data / "owner/layout.writing").exists())
+        scene = data / "moved" / "sceneID\uf03acom.apple.purplebuddy-default"
+        self.assertFalse((data / "Snapshots").exists())
+        self.assertEqual(list(scene.parent.iterdir()), [scene])
+        self.assertEqual((scene / "snapshot").read_bytes(), b"scene")
         self.assertEqual(original.read_bytes(), b"firmware")
 
     def test_system_data_requires_separate_boot_directory(self):

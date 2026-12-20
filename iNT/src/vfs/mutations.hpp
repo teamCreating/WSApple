@@ -137,10 +137,34 @@ public:
     void clear() { roots.clear(); }
 };
 
+// SplashBoard uses this component for a scene's snapshot directory. Keep the
+// mapping independent of the parent so a directory rename stays reversible.
+inline constexpr wchar_t sceneSeparator = L'\uf03a';
+inline bool sceneName(std::wstring_view name, wchar_t separator) {
+    if (!name.starts_with(L"sceneID") || name.size() <= 8 || name[7] != separator) return false;
+    auto id = name.substr(8);
+    return id.ends_with(L"-default") && id.front() != L'.' && id.find(L'.') != id.npos &&
+           id.find(L"..") == id.npos &&
+           id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == id.npos;
+}
+
+inline bool sceneAlias(std::wstring_view name) {
+    // Windows may assign SCENEI~1.APP or a shorter hashed stem. Do not
+    // accept an 8.3 alias as a second name for a mapped component.
+    auto stem = name.substr(0, name.find(L'.'));
+    auto tilde = stem.find(L'~');
+    return stem.size() <= 8 && tilde != stem.npos && tilde >= 2 && tilde + 1 < stem.size() &&
+           CompareStringOrdinal(stem.data(), 2, L"SC", 2, TRUE) == CSTR_EQUAL &&
+           stem.find_first_not_of(L"0123456789", tilde + 1) == stem.npos;
+}
+
 struct Path {
     std::deque<inbox::Entry> chain;
     HANDLE parent = nullptr;
     std::wstring leaf;
+    bool systemData;
+
+    explicit Path(bool systemData = false) : systemData(systemData) {}
 
     int resolve(const std::filesystem::path& home, std::string_view relative,
                 MountRoots* pinned = nullptr, bool firmware = false) {
@@ -160,6 +184,10 @@ struct Path {
             int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, part.data(), int(part.size()), wide, 255);
             if (!n) return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG_ : EINVAL_;
             leaf.assign(wide, n);
+            if (systemData) {
+                if (leaf.find(sceneSeparator) != leaf.npos || sceneAlias(leaf)) return EACCES_;
+                if (sceneName(leaf, L':')) leaf[7] = sceneSeparator;
+            }
             if (!inbox::component(leaf) || device(leaf)) return EACCES_;
             if (sep == relative.npos) return 0;
             // Keep every ancestor open without FILE_SHARE_DELETE, including
@@ -183,8 +211,8 @@ struct Item : inbox::Entry {
     bool directory() const { return info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY; }
 };
 
-inline int remove(const std::filesystem::path& home, std::string_view path, bool directory) {
-    Path p;
+inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData) {
+    Path p(systemData);
     if (int e = p.resolve(home, path)) return e;
     Item item;
     if (int e = item.lookup(p)) return e;
@@ -197,26 +225,26 @@ inline int remove(const std::filesystem::path& home, std::string_view path, bool
 
 #include "transaction_swap.hpp"
 
-inline int dataMkdir(const std::filesystem::path& home, std::string_view path) {
-    mutations::Path p;
+inline int dataMkdir(const std::filesystem::path& home, std::string_view path, bool systemData = false) {
+    mutations::Path p(systemData);
     if (int e = p.resolve(home, path)) return e;
     mutations::Item dir;
     return mutations::open(p.parent, p.leaf, FILE_TRAVERSE, FILE_CREATE, FILE_DIRECTORY_FILE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, dir.handle, dir.info);
 }
 
-inline int dataUnlink(const std::filesystem::path& home, std::string_view path) {
-    return mutations::remove(home, path, false);
+inline int dataUnlink(const std::filesystem::path& home, std::string_view path, bool systemData = false) {
+    return mutations::remove(home, path, false, systemData);
 }
 
-inline int dataRmdir(const std::filesystem::path& home, std::string_view path) {
-    return mutations::remove(home, path, true);
+inline int dataRmdir(const std::filesystem::path& home, std::string_view path, bool systemData = false) {
+    return mutations::remove(home, path, true, systemData);
 }
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
-                      std::string_view to, bool exclusive = false, bool swap = false) {
+                      std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false) {
     using namespace idroid::darwin;
-    mutations::Path oldPath, newPath;
+    mutations::Path oldPath(systemData), newPath(systemData);
     if (int e = oldPath.resolve(home, from)) return e;
     mutations::Item source, target;
     if (int e = source.lookup(oldPath)) return e;

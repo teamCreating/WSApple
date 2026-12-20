@@ -351,7 +351,7 @@ public:
         if (result.error) return result;
         // Keep the verified parent chain open until the timestamp update
         // completes. The leaf must also pass the link and device checks.
-        mutations::Path item;
+        mutations::Path item(hasSystemData());
         if (int e = item.resolve(dataDirectory(), dataRelative(name)))
             return {uint32_t(e), true};
         mutations::Item leaf;
@@ -366,7 +366,7 @@ public:
         auto result = dataPath(path, dir, name, operation != Change::unlink);
         if (result.error) return result;
         auto action = operation == Change::mkdir ? dataMkdir : operation == Change::rmdir ? dataRmdir : dataUnlink;
-        auto error = action(dataDirectory(), dataRelative(name));
+        auto error = action(dataDirectory(), dataRelative(name), hasSystemData());
         return {uint32_t(error), error != 0};
     }
 
@@ -374,7 +374,7 @@ private:
     Result swapBootFiles(std::string& oldName, std::string& newName) {
         using namespace idroid::darwin;
         namespace tx = mutations::txswap;
-        mutations::Path paths[2];
+        mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
         if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName))) return {uint32_t(e), true};
         if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName))) return {uint32_t(e), true};
@@ -444,7 +444,7 @@ public:
         if (second.error) return second;
         if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
-                                flags & exclusive, flags & swap);
+                                flags & exclusive, flags & swap, hasSystemData());
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -649,7 +649,7 @@ public:
         // /Data. Keep validated image contents stable until the fd closes.
         DWORD sharing = FILE_SHARE_READ | FILE_SHARE_DELETE | (readOnlyMount && !metadata ? 0 : FILE_SHARE_WRITE);
         if (!path.empty()) {
-            mutations::Path item;
+            mutations::Path item(hasSystemData() && !readOnlyMount && within(name, dataRoot()));
             // Only the host prefix and fixed firmware roots are pinned.
             // Reopen and inspect the final handle on every stat/open.
             auto roots = readOnlyMount && (base == mounts.bundle || base == mounts.runtime ||
@@ -1276,10 +1276,17 @@ public:
                 dir.offset += step;
                 continue;
             }
+            auto leaf = std::wstring_view(reinterpret_cast<const wchar_t*>(record.data() + header),
+                                          entry.FileNameLength / sizeof(wchar_t));
+            std::wstring scene;
+            if (systemDataFile(fd) && mutations::sceneName(leaf, mutations::sceneSeparator)) {
+                scene = leaf;
+                scene[7] = L':';
+                leaf = scene;
+            }
             char name[1024]; // Darwin __DARWIN_MAXPATHLEN
-            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                reinterpret_cast<const wchar_t*>(record.data() + header),
-                int(entry.FileNameLength / sizeof(wchar_t)), name, sizeof name - 1, nullptr, nullptr);
+            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf.data(),
+                int(leaf.size()), name, sizeof name - 1, nullptr, nullptr);
             if (!length) {
                 if (!used) return {EIO_, true};
                 break;
