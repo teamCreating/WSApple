@@ -100,6 +100,8 @@ $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHm
 
 应用的 `applications.*.attempts[].backboardd` 在单个客户端端口和服务端端口可配对时记录 `quartzCore9c42` 的发送、接收行号及字节数。队列满时，以实际重发成功的行为准，另核对等待线程的恢复。若两端还记录了后续注销，会附上 `quartzCore9d0b`。多端口、无法解析的混杂消息或超过 128 次提交时可能省略该字段。收发成功只反映进程间通讯。
 
+另查 `applications.*.attempts[].backboardd.quartzCoreSync`。24C69 的 Setup 用 68 字节 `0x9d09` 传递一次性回复权，随后单独等待 36 字节的 `sync`。报告逐次列出请求发出、开始等待、backboardd 收件与回信、原线程收件的行号。两次收件的审计信息必须分别与发送进程匹配，端口名只在各自进程内比对。等待期间其他线程可以运行。遇到并发请求、等待被替换、端口重复或回信不完整时不生成这组数据。该项独立于整组 `0x9c42`，二者都不能单独证明图层可见。
+
 在 24C69 上，`iconStateSaves` 标出 SpringBoard 首次通过临时文件完整写入、同步并原子替换图标布局的日志行。每种文件另记最后一次匹配的替换行和长度。采集器仅识别实测的连续保存序列及 1 MiB 以内的二进制 plist。若本轮最终文件大小吻合，且“设置”标识在页面列表中直接出现一次，`preferencesInFinalIconState` 会记录从零开始的页号和列表索引。小组件也占列表项。预期布局 `DesiredIconState.plist` 和实际保存的 `IconState.plist` 分开记录，均不能据此推算触摸位置或证明画面已显示。
 
 指定 `--display` 后，采集器会请求 `--boot --frame <新目录>/panel.bmp`。仅原版 backboardd 通过 IOMobileFramebuffer 提交的全屏单层 BGRA 表面能产生这张图。采集器核对进程及审计版本、交换令牌、表面编号、像素尺寸和提交序号，同时检查 BMP 的完整性与 RGB 变化。`panelOutput.verified` 只说明显示路径交付了非纯色图像。还要查看图像和输入记录，才能判定主屏、应用切换及交互。若没有面板提交，不会生成占位图或覆盖已有文件。
@@ -140,11 +142,17 @@ SpringBoard 的 `milestones.ioHidQueue` 和可选的 `ioHidQueue144KiB` 分别�
 
 空白数据卷可能进入首次设置。检查 `com.apple.purplebuddy.budd` 镜像和 dyld 记录，并核对 SetupAssistantSupportUI.framework 的字体及 Hello、HelloText、Welcome 子目录。固件提取命令只复制所列目录的顶层文件，遗漏子目录会使原版欢迎页缺少动画资源。保持原始首次设置状态，分开记录欢迎页、锁屏和主屏。
 
+配置服务另查 `services["com.apple.managedconfiguration.profiled"]`。核对 xpcproxy 换入同版 `/usr/libexec/profiled`、读取 ManagedConfiguration.framework 中的 `defaultRestrictions.plist` 及查询者收到的回复。服务启动不代表设置流程已经完成。
+
 若创建锁屏提示时出现 `CALayerInvalidGeometry`，检查 PassKitUIFoundation.framework 中的 `Payment_glyph*.caar` 是否可读。若 RunningBoard 报告找不到域属性，核对 `/System/Library/LifecyclePolicy/domains.plist` 和同级 `DomainAttributes/com.apple.frontboard.plist` 是否来自同版固件，并检查 runningboardd 的打开记录。单独提取 RunningBoard 目录不包含这两份策略。
 
 预热键盘时还会读取 TextInput.framework 的 `Keyboard-default.plist`、TextInputUI.framework 的 `KBLayouts_iPhone.dat` 和 `KBLayouts_Dynamic.dat`。若回车键标题为空，检查这些资源以及 `/System/Library/TextInput` 下的英语和多语种键盘包。iOS 系统窗口不会把宿主键盘文字传给这些组件。
 
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。向量形式的请求还要匹配两端的 40 字节辅助数据长度，报告用 `auxBytes` 标明。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
+
+SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次性回复端口。另查 backboardd 发出的 28 字节同编号回复和 SpringBoard 对应线程的恢复。24C69 的回信可带空的 MOVE_SEND 字段。若日志含 `1c00131112` 和 `kr=10000010`，先核实本次使用的宿主、桥库和会话进程是否都已更新。跨进程共享的线性 `w30r` 表面用于图层合成，最终送显仍要求 BGRA。
+
+在没有 IOAcceleratorES 的虚拟设备上，24C69 的 QuartzCore 曾在 backboardd 中重试 300 次，每次等待 100 毫秒。可核对重复的服务查询及 `__semwait_signal`。这段等待约占 30 秒客体时间，在 8 倍时钟下就需要约 4 分钟宿主时间。设置启动预算时需另计后续初始化和窗口操作耗时。
 
 在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
 

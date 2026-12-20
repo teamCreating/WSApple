@@ -926,14 +926,24 @@ class ApplicationTrace:
             # Verified application workers are collected before the services.
             self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
 
-    def observe_sync(self, number, line):
+    def observe_sync(self, number, line, waits):
         # A server reply carries no requester identity. A second request
         # before the reply makes the whole sequence ambiguous.
         if self.sync is None:
             return
         sequence = SYNC_CLIENT if self.sent else SYNC_SERVER
         step = len(self.sync) % len(sequence)
-        if not (self.sent and step) and " id=9d09 " not in line and " id=73796e63 " not in line:
+        packet = " id=9d09 " in line or " id=73796e63 " in line
+        if self.sent and step == 2:
+            # Another thread may commit layers while the main thread is
+            # parked. Require the same pending receive and no port reuse.
+            start, blocked = self.sync[-1]
+            port = blocked["port"]
+            if (waits.get(blocked["thread"], {}).get("line") != start or
+                    (not packet and (f"port={port} " in line or f" {port}00000000 " in line))):
+                self.sync = None
+                return
+        if not packet and not (self.sent and step == 1):
             return
         match = sequence[step].fullmatch(line)
         if not match or len(self.sync) >= len(sequence) * AppTransactions.limit:
@@ -953,7 +963,7 @@ class ApplicationTrace:
             return
         if self.program not in (RBS, BOARD):
             if self.sent or self.received:
-                self.observe_sync(number, line)
+                self.observe_sync(number, line, waits)
             if self.sent:
                 self.sent.observe_send(number, line)
             elif self.received and "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
@@ -1006,7 +1016,7 @@ def correlate_sync(client, server, received):
         if (request["port"] != app_port or incoming["rx"] != back_port or
                 (incoming["task"], incoming["pid"], incoming["version"]) != client.identity or
                 (reply["task"], reply["pid"], reply["version"]) != server.identity or
-                wait != send + 1 or resume != wait + 1 or blocked["thread"] != reply["thread"] or
+                wait != send + 1 or blocked["thread"] != reply["thread"] or
                 blocked["port"] != reply["rx"] or reply["rx"] == app_port or reply["rx"] in app_replies or
                 incoming["set"] == back_port or response["port"] in (incoming["set"], back_port) or
                 response["port"] in back_replies or (client.sent.last and resume >= client.sent.last) or

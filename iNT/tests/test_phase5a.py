@@ -233,6 +233,13 @@ class BootEvidence(unittest.TestCase):
                          {"pid": 45, "version": 57, "quartzCoreSync": rows})
         # Numeric port names can coincide across processes.
         self.assertIn("quartzCoreSync", evidence(client, server.replace("4c103", "cc03").replace("48703", "12c03")))
+        work = "resumed thread=34 -> 0\npc=a trap[-3] -> 1234\n"
+        work += wait.replace("12c03", "11503").replace("thread=1", "thread=34")
+        self.assertEqual(evidence(send + wait + work + reply, server)["quartzCoreSync"],
+                         [dict(rows[0], sendSyncLine=8, receiveSyncLine=9)])
+        for interruption in ("resumed thread=1 -> 10004003\n", wait, wait.replace("thread=1", "thread=34"),
+                             reply.replace("id=73796e63", "id=71").replace("thread=1", "thread=34")):
+            self.assertIsNone(evidence(send + wait + interruption + reply, server))
         for bad in (send + reply, send + wait, wait + send + reply, client + send, client + client,
                     client.replace("4480", "4481"), client.replace("603 1 0", "603 0 0"),
                     client.replace("port=cc03", "port=cd03"), client.replace("port=12c03", "port=12d03"),
