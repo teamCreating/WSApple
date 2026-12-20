@@ -74,6 +74,16 @@ class SessionIpc {
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
+    struct SectionRelease {
+        decltype(releaseSection) release;
+        std::shared_ptr<void> module;
+        void* client;
+        void* start;
+        uint64_t address;
+        uint32_t length;
+        const void* lease;
+        void operator()(void*) const noexcept { release(client, address, length, lease); }
+    };
     uint32_t (*named)(void*, const char*, size_t, uint32_t) = nullptr;
     std::vector<std::string> extraServices;
     static bool applicationService(std::string_view name) {
@@ -300,10 +310,15 @@ public:
         const void* lease = nullptr;
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
-        return {view, [release = releaseSection, owner = module, client = lease ? nullptr : task,
-                       addr, length, lease](void*) {
-            release(client, addr, length, lease);
-        }};
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease}};
+    }
+    // Aliasing page views retain the original section even after the last
+    // memory-entry right is released. Imported leases have no sender address.
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+        auto release = std::get_deleter<SectionRelease>(first);
+        if (!task || !release || release->lease || release->client != task ||
+            release->length != length || release->start != first.get()) return 0;
+        return release->address;
     }
 };
 } // namespace iuwp

@@ -1813,6 +1813,18 @@ class Process {
             *section = SharedEntry::map(std::move(handle), uint32_t(size), 3);
             if (!*section) return krSpace;
             (*section)->protection = access;
+        } else if (sessionAddress && pages.at(source).purgeState) {
+            // Re-register only the same complete purgeable mapping. A partial
+            // or replaced range may still form a local entry, but cannot export it.
+            const auto& first = pages.at(source);
+            *sessionAddress = ports.readerAddress(first.view, size);
+            for (auto p = source + kPage; *sessionAddress && p < source + size; p += kPage) {
+                const auto& page = pages.at(p);
+                if (page.purgeState != first.purgeState || page.view.owner_before(first.view) ||
+                    first.view.owner_before(page.view) ||
+                    page.view.get() != static_cast<uint8_t*>(first.view.get()) + (p - source))
+                    *sessionAddress = 0;
+            }
         }
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);

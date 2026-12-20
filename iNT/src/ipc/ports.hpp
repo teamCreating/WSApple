@@ -1623,6 +1623,9 @@ public:
     std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length) {
         return length <= maxSessionPayload ? session.mapping(address, length) : nullptr;
     }
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+        return session.readerAddress(first, length);
+    }
     bool blocking = false;
     bool awaitingService() const { return !pendingTrust.empty(); }
     void waitForService(Clock::time_point when) { trustClient->waitUntil(when); }

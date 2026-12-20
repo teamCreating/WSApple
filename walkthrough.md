@@ -115,3 +115,11 @@ Mach 本地和跨 worker 通路统一把空端口与死名转换为接收端权�
 对照 build/phase5a-root-154539，仅准备 root 和 mobile 的目录不能修复缺失的 persona 清单。新增 --prepare-user-dirs，在每次新建的诊断卷中仅创建空家目录和 keybags 目录，不导入任何真实设备数据。--prepare-log-dirs 补充 logs，证据收集覆盖用户管理、容器管理及 LaunchServices。参考 [Apple 的保护类说明](https://support.apple.com/en-by/guide/security/secb010e978a/web) 和 [XNU 的文件系统接口](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/vfs/vfs_syscalls.c)，仅支持 Class D、无原始访问选项、0644、写入创建的系统数据文件。虚拟卷沿用宿主存储，未实现 iOS 硬件加密或锁屏保护。交换文件名时先检查目标是否存在，缺失返回 ENOENT，已有两个不同文件仍不支持原子交换。
 
 build/phase5a-swap-155100 中，PID 6 在第 929、1547 行自行把新会话和 persona 清单重命名成功，第 1650 行的再次交换仍返回 ENOTSUP。PID 18 读到 persona.kb 并越过此前的 abort。SpringBoard 与 backboardd 均进入 RunningBoard 交互，lsd 仍未取得 primary-persona 容器。测试覆盖错误类别、非零 dpflags、系统卷、重复创建及缺失交换目标。目录变更、证据 7 项、SystemBoot、Quick、Shared、三个固件显示回归全部通过。
+
+## 2026-12-20 15:58:46 UTC+08:00 · iOS 5A 共享缓冲区重注册与不筛选作业的启动对照
+
+服务断开后，调用方可能释放原先的内存入口，再次传递同一组实时页面。改为保留 WSM 出站映射的任务、长度和起点信息，重新捕获时核对所有页面的所有权、地址连续性和可清理对象，禁止借用外来映射或截取半段发送。双页回归在入口释放后两次注册并映射，校验两份别名都能看到最后一次写入，前后两半单独传递均返回 MACH_SEND_INVALID_MEMORY。
+
+SystemBoot 含原版早期检查点共 7 组通过，详见 iNT/build/test-results/8bb5f923-ba00-4850-8926-4e63ac7ea8d4/results.json。原版早期检查点仍在预算内停止，仅判定早期事件。Quick、Shared、三项显示回归通过。build/phase5a-all-reader-155323 未设置 --disable-missing-jobs，只准备空日志和用户目录。225 秒、64 进程、网络关闭，宿主 SHA-256 c42f5961b37a37732589f0154777b3a394a35272cd4acf61785aeef302254137，桥 1ae0058fac7571043751fb700a9a0246e65d40a62ac9d7f889752527a52960a8。PID 15 的 SpringBoard 和 PID 47 的 backboardd 均通过镜像校验，分别查询 RunningBoard 62 次。启动早期出现 19 次进程表已满，lsd 尝试 16 次。最后等待超过预算，退出 125，尚未取得主屏帧或触摸结果。
+
+只在忽略的构建目录中额外编译了诊断副本，限定解析容器管理回复的错误字段。build/phase5a-xcode-155732/workers/23.stderr.log 第 1918 行的 ReplyErrorExtended 给出 ErrorType 149，ErrorCategory 和 ErrorPOSIXErrno 均为 0。签名查询针对已构造的错误回复，空审计令牌是后续诊断，不作为放宽检查的理由。
