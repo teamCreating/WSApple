@@ -78,7 +78,19 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
     --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
 ```
 
+要复测 24C69 的 D27AP 触摸路径，在具备该版系统文件和 `tools/firmware/phase5a.paths` 所列资源的本地系统根上运行以下诊断。此命令会停用缺少可执行文件的作业并调慢客体时钟。另用上面的默认时钟保留未筛选的启动记录。
+
+```powershell
+$evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHmmss))
+./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
+    --evidence-dir $evidence --boot-process-limit 64 --display 390x844@3 `
+    --prepare-log-dirs --prepare-user-dirs --disable-missing-jobs --boot-clock-divisor 4 `
+    --timeout-ms 1800000 --instruction-limit 12500000000 --window --capture-window-frame
+```
+
 `--prepare-user-dirs` 在新数据卷上预建空目录，包括各服务创建临时文件所需的 `/var/tmp`。报告列出创建的目录，并记录宿主及同目录下已有的 `iuwp_phase3.dll`、`phase3-sessiond.exe` 的 SHA-256，便于核对运行时版本。
+
+核对显示时，区分素材倍率、显示点尺寸和送显像素数。D27AP 的 `/product` 提供原版素材属性。纵向 `390x844@3` 和 `393x852@3` 两档的 `/chosen/display-scale` 为 3，选择器 28 返回 460。检查 MobileGestaltHelper 的 `chosen-rpc=2889 property=display-scale`、`panel-method=28` 和 SpringBoard 的 `product-rpc=2889 property=artwork-scale-factor` 是否成功。再独立核对 FrontBoard 的实际点尺寸和 backboardd 的像素尺寸。
 
 `phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
@@ -95,6 +107,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 在上面的采集命令中添加 `--window` 并换用新的证据目录，可以在窗口中观察系统面板。直接运行宿主时，将 `--frame` 和文件名替换为 `--window`。两种模式都要求指定 `--display`。只有窗口模式向通过身份校验的 backboardd 提供虚拟触摸屏。原版 HID 插件须先匹配服务并订阅通知，窗口还须已绘制当前进程的画面且处于前台并拥有焦点，才会转发主触点或鼠标左键。切换显示进程或重新订阅会清空先前的输入。截帧模式不开启该设备。
 
 系统窗口有焦点且屏幕已点亮时，单独短按 F8 可以从底部中央向上滑动。它通过已订阅的虚拟触摸屏发送一组带时间戳的触点。按下至释放不超过一秒，画面和触摸订阅至少已稳定 350 毫秒。已有触点、积压输入或刚刚结束的手势会阻止新手势。先检查主进程的 `window-hid swipe-up`，再检查 backboardd 的 `window-hid queue-wake` 和 `queue-drained`，最后观察客体画面。快捷键不会直接启动应用或改变锁定状态。
+
+首次触摸时，SpringBoard 应能查询 `hw.targettype` 并打开 `/System/Library/EventTimingProfiles/D27.Touch.plist`。这个属性的值为 `D27`，与返回 `D27AP` 的 `hw.target` 分开。检查同一 PID 后续是否出现 `stop pc=` 或 `system child:`，并观察点亮后的触摸。进程仍在运行和读取触摸配置都不足以确认页面切换。
 
 在已绘制当前系统画面且有焦点的前台窗口中，单独短按 F9（按下到释放不超过一秒）会向虚拟侧边键发送一次按下和释放。系统熄屏后须等最后一次清层已绘制且同一显示连接完成关屏。单纯撤层不会启用唤醒，熄屏期间不转发触摸。切换焦点、窗口尺寸、显示进程或订阅会取消未完成的按键。该设备只提供 Consumer Power，不转发键盘文字或改变 Windows 电源状态。
 
