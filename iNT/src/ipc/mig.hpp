@@ -178,6 +178,10 @@ public:
         uint32_t wake, service;
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
+        // The projected device tree has just one branch, arm-io -> disp0.
+        // Ordinary matching and child iterators have no second entry.
+        uint32_t descendant = 0;
+        uint8_t cursor = 0;
         // Only live framebuffer connections use these. Tokens are unique
         // across the task, and become usable when SwapBegin is copied out.
         uint32_t offered = 0, pending = 0, slot = 0;
@@ -303,8 +307,10 @@ public:
             return response(m, std::exchange(it.consumed, true) ? invalidArgument : 0);
         if (it.kind != IOObject::iterator) return response(m, badId);
         switch (m.id) {
-        case MIG_io_iterator_next: return portReply(m, std::exchange(it.consumed, true) ? 0 : it.service);
-        case MIG_io_iterator_reset: it.consumed = false; return response(m, 0);
+        case MIG_io_iterator_next:
+            if (it.cursor >= 2) return portReply(m, 0);
+            return portReply(m, it.cursor++ == 0 ? it.service : it.descendant);
+        case MIG_io_iterator_reset: it.cursor = 0; return response(m, 0);
         case MIG_io_iterator_is_valid: {
             uint32_t valid[] = {1};
             return response(m, 0, valid);
@@ -318,7 +324,8 @@ public:
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
         if (!ioMain || !m.remote) return false;
-        if (m.remote == ioMain) return m.id == MIG_io_registry_entry_from_path;
+        if (m.remote == ioMain)
+            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
         if (!display.available()) return false;
         if (m.remote == digitizer) {
@@ -334,6 +341,8 @@ public:
             default: return false;
             }
         }
+        if ((m.remote == armIO || m.remote == displayNode) &&
+            (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class)) return true;
         if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
         if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
             return true;
@@ -350,12 +359,16 @@ public:
             if (request.size() != 24) return response(m, badArguments);
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(digitizerID), uint32_t(digitizerID >> 32)});
         }
-        if (touch && m.id == MIG_io_registry_entry_get_name) {
+        if (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class) {
             if (request.size() != 24) return response(m, badArguments);
-            constexpr char label[] = "WSAppleTouchScreen";
-            std::array<uint32_t, 2 + (sizeof label + 3) / 4> words{0, sizeof label};
-            std::memcpy(words.data() + 2, label, sizeof label);
-            return response(m, 0, words);
+            auto label = [&]<size_t N>(const char (&text)[N]) {
+                std::array<uint32_t, 2 + (N + 3) / 4> words{0, N};
+                std::memcpy(words.data() + 2, text, N);
+                return response(m, 0, words);
+            };
+            if (touch) return label("WSAppleTouchScreen");
+            if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            return m.remote == armIO ? label("arm-io") : label("disp0");
         }
         if (touch && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
@@ -375,6 +388,21 @@ public:
                 matches = match->hidPropertyTable;
             }
             return response(m, 0, std::span(&matches, 1));
+        }
+        if (m.id == MIG_io_registry_create_iterator) {
+            // XNU device.defs: io_name_t followed by a four-byte options word.
+            size_t pos = 32;
+            auto plane = ioString(request, pos, 128);
+            if (!plane || request.size() - pos != 4 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            if (*plane != "IODeviceTree") return response(m, notFound);
+            constexpr uint32_t recursive = 1; // kIORegistryIterateRecursively
+            auto options = field<uint32_t>(request.data() + pos);
+            if (options & ~recursive) return response(m, int32_t(0xe00002c7));
+            IOObject it{0, display.available() ? armIO : 0};
+            if (it.service && (options & recursive)) it.descendant = displayNode;
+            auto [kr, name] = create(it);
+            return kr ? response(m, kr) : portReply(m, name);
         }
         if (m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_entry_get_child_iterator) {
             size_t pos = 32;

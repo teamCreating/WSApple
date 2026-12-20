@@ -421,6 +421,13 @@ static int mobileFramebuffer() {
     std::memcpy(match + 11, "IOMobileFramebuffer", 19);
     CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && !msg[7]);
 
+    // MobileGestalt uses IORegistryCreateIterator with the recursive bit.
+    uint32_t tree[9]{0, 1, 0, 13};
+    std::memcpy(tree + 4, "IODeviceTree", 13);
+    tree[8] = 1;
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7]);
+    CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+
     app.setDisplay({393, 852, 3});
     uint32_t path[10]{0, 1, 0, 21}, plane[8]{0, 1, 0, 13};
     std::memcpy(path + 4, "IODeviceTree:/arm-io", 21);
@@ -432,6 +439,43 @@ static int mobileFramebuffer() {
     CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7]);
     auto node = msg[7];
     CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+
+    // The same nodes as the direct path and child iterator, in depth-first
+    // order. Flat and recursive cursors must be independent and resettable.
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[5] == 2906 && msg[7]);
+    auto recursive = msg[7];
+    tree[8] = 0;
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7] && msg[7] != recursive);
+    auto flat = msg[7];
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[7] == arm);
+    CHECK(!rpc(flat, MIG_io_iterator_next) && msg[7] == arm);
+    CHECK(!rpc(flat, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[7] == node);
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    CHECK(!rpc(recursive, MIG_io_iterator_reset) && msg[1] == 36 && !msg[8]);
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[7] == arm);
+    CHECK(!rpc(recursive, MIG_io_iterator_next) && msg[7] == node);
+    CHECK(!rpc(arm, MIG_io_registry_entry_get_name) && msg[1] == 52 && !msg[8] && !msg[9] &&
+          msg[10] == 7 && !std::memcmp(msg + 11, "arm-io", 7));
+    CHECK(!rpc(node, MIG_io_registry_entry_get_name) && msg[1] == 52 && !msg[8] && !msg[9] &&
+          msg[10] == 6 && !std::memcmp(msg + 11, "disp0", 6));
+    for (auto entry : {arm, node}) {
+        CHECK(!rpc(entry, MIG_io_object_get_class) && msg[1] == 60 && !msg[8] && !msg[9] &&
+              msg[10] == 16 && !std::memcmp(msg + 11, "IORegistryEntry", 16));
+    }
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, plane) && int32_t(msg[8]) == -304); // missing options
+    tree[8] = 2;
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[8] == 0xe00002c7);
+    tree[8] = 1;
+    tree[4] ^= 1;
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[8] == 0xe00002f0);
+    tree[4] ^= 1;
+    for (auto i : {0, 1, 2, 3, 7}) {
+        tree[i] ^= 1;
+        CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && int32_t(msg[8]) == -304);
+        tree[i] ^= 1;
+    }
 
     auto property = [&](bool buffered, uint32_t address = 0, uint32_t length = 0, bool missing = false) {
         // Empty plane, "device_type" and zero options. Both keys include the final NUL.
