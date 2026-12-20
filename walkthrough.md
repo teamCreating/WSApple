@@ -379,3 +379,9 @@ build/phase5a-jetui-185548 首轮窗口实测的 backboardd 收到 HIDServiceSup
 原版 backboardd 收到 0x9d5b 后，为页首 7 字节的 CADisplayStateControl 创建 permission=0x500001 的条目，之前 MIG 4817 返回 46，导致 SpringBoard 得到空端口并在 BLSHOSDisplayInterface.m 第 92 行停下。对齐的只读 VM_SHARE 与 USE_DATA_ADDR 组合现在按完整 16 KiB 页共享，接收端允许 RETURN_DATA_ADDR。复用原有会话租约和整段验证，未修改任何资格检查。VM_COPY 仍保留末页补零行为。
 
 ARM64 bootipc 在两个普通匿名页别名上检查重复注册、释放端口、发送方退出后写入仍可见、上调最大权限失败，并拒绝未对齐地址与普通短共享。3 项跨进程和 5 项 Runtime 回归通过。真机固件主屏和交互另行验证。
+
+## 2026-12-20 19:07:42 UTC+08:00 · 让 IOKit 客户端通过 Ports 映射实际进程的队列和表面
+
+24C69 窗口日志 bindui-190147 中 backboardd 已从第二个匹配迭代器取到 0x1403，打开 0x4603 后 MIG 2863 返回 0xe00002c7。真实 Process 的私有方法对 IOKit 模板不可见，requires 因而误选不支持的分支。用已有友元 Ports 内部的窄接口转发映射、按所有者解除映射和写回，供触控及 IOSurface 的请求与资源回收共用。前台焦点、签名、连接及通知检查不变。
+
+将测试 Guest 的映射方法设为私有后可复现问题，增加了错误任务、重复映射和订阅前不可取输入的检查。修复后 trust_ports 三组运行通过。

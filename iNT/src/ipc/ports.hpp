@@ -369,6 +369,22 @@ class Ports {
         return true;
     }
 
+    // The guest's mapping APIs are private to Ports. Passing Process directly
+    // to IOKit would make its requires checks silently select "unsupported".
+    template<class Guest>
+    class IOMemory {
+        Guest& task;
+    public:
+        explicit IOMemory(Guest& guest) : task(guest) {}
+        uint32_t mapSessionView(uint64_t& base, uint32_t length, const std::shared_ptr<void>& view) {
+            return task.mapSessionView(base, length, view);
+        }
+        void unmapSessionView(uint64_t base, uint32_t length, const std::shared_ptr<void>& view) {
+            task.unmapSessionView(base, length, view);
+        }
+        bool copyOut(uint64_t p, const void* data, size_t n) { return task.copyOut(p, data, n); }
+    };
+
     bool isSurfaceClient(const KernelMessages::IOObject& obj) const {
         return obj.kind == KernelMessages::IOObject::connection && !obj.consumed &&
                kernel.surfaceRoot && obj.service == kernel.surfaceRoot;
@@ -1397,13 +1413,14 @@ class Ports {
                 ++port.inFlight;
                 return true;
             };
+            IOMemory memory(guest);
             auto bytes = touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
-                digitizer.request(m, request, guest, io->second, retainWake,
+                digitizer.request(m, request, memory, io->second, retainWake,
                                   [this](uint32_t wake) { releaseIOWake(wake); }) :
                 kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
-                                                                    kernelSends.at(m.remote), guest, surfaces, surfaceReply, swapReply) :
+                                                                    kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
                 (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
@@ -2294,7 +2311,8 @@ public:
     uint32_t trap(Guest& guest, int64_t number, const Args& a) {
         using namespace idroid::gen;
         using namespace idroid::ipc;
-        surfaces.collect(guest);
+        IOMemory memory(guest);
+        surfaces.collect(memory);
         switch (number) {
         case M_iokit_user_client_trap: {
             if (a[0] > UINT32_MAX || a[1] > UINT32_MAX || a[2] > UINT32_MAX ||
@@ -2302,7 +2320,7 @@ public:
             auto it = ioObjects.find(uint32_t(a[0]));
             if (it == ioObjects.end() || !kernelSends.contains(it->first) || !isSurfaceClient(it->second))
                 return IOSurfaceStore::unsupported;
-            return surfaces.trap(guest, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+            return surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
         }
         case M_task_self_trap: return copySendRight(kTaskName);
         case M_mk_timer_create_trap: {
@@ -2622,7 +2640,7 @@ public:
             if (!refs) {
                 nameGone(send->first, false);
                 semaphores.erase(send->first);
-                digitizer.unmapOwner(send->first, guest);
+                digitizer.unmapOwner(send->first, memory);
                 releaseIOObject(send->first);
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;

@@ -16,6 +16,9 @@ struct Guest {
     std::map<uint64_t, SessionView> sessionViews;
     size_t sessionLimit = 0;
     uint64_t nextSessionView = 0x100000000ull;
+private:
+    // Match Process: only Ports can map and retire guest session views.
+    friend class iuwp::Ports;
     uint32_t mapSessionView(uint64_t& address, uint32_t length, std::shared_ptr<void> owner) {
         if (!length || !owner || sessionViews.size() >= sessionLimit) return 3;
         address = nextSessionView;
@@ -30,6 +33,7 @@ struct Guest {
             owner.owner_before(entry->second.owner)) std::abort();
         sessionViews.erase(entry);
     }
+public:
     uint32_t words[4096]{};
     size_t current = 0;
     struct {
@@ -262,12 +266,17 @@ static int digitizerRPC() {
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && !subscribed);
     CHECK(!rpc(client, 2863, map, true) && status(3) && views.empty());
     guest.sessionLimit = 1;
+    map[1] = wake;
+    CHECK(!rpc(client, 2863, map, true) && status(uint32_t(-304)) && views.empty());
+    map[1] = task;
     map[11] = 0;
     CHECK(!rpc(client, 2863, map, true) && status(uint32_t(-304)) && views.empty());
     map[11] = 1;
     CHECK(!rpc(client, 2863, map, true) && msg[1] == 52 && !msg[8] && msg[11] == 16384 && !msg[12]);
     auto address = msg[9] | (uint64_t(msg[10]) << 32);
     CHECK(address > UINT32_MAX && views.size() == 1 && views.contains(address) && views.at(address).length == 16384);
+    CHECK(!rpc(client, 2863, map, true) && status(0xe00002d5) && views.size() == 1 && views.contains(address));
+    CHECK(!subscribed && !app.pollDigitizer());
     uint32_t unmap[]{1, task, 0, 19 << 16, 0, 1, 0, uint32_t(address), uint32_t(address >> 32)};
     auto* page = static_cast<uint8_t*>(views.at(address).owner.get());
     auto word = [&](size_t offset) {
