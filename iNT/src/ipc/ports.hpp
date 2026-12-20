@@ -88,6 +88,7 @@ class Ports {
         bool strict = false, importance = false, tempOwner = false, specialReply = false;
         std::deque<Envelope> queue;
         uint32_t reservedReplies = 0;
+        uint32_t queuedOnce = 0; // local send-once descriptors awaiting copyout
         bool full(bool once = false) const {
             return queue.size() + reservedReplies >= maxQueueLimit || (!once && queue.size() >= limit);
         }
@@ -543,7 +544,7 @@ class Ports {
     // A pending reply and an armed notification also own send-once rights,
     // even before the receiving task acquires a name for the right.
     uint32_t sendOnceCount(uint32_t name) const {
-        uint32_t count = ports.at(name).reservedReplies;
+        uint32_t count = ports.at(name).reservedReplies + ports.at(name).queuedOnce;
         for (auto& [_, target] : sendOnce) count += target == name;
         for (auto& [_, request] : deathNotices) count += request.target == name;
         for (auto& [_, port] : ports) {
@@ -790,7 +791,7 @@ class Ports {
     // The receive right follows the containing message until copyout. Validate
     // every descriptor and aggregate move counts before modifying any name.
     template<class Capture>
-    uint32_t transfer(std::vector<uint8_t>& bytes, uint32_t remote, bool movingDestination,
+    uint32_t transfer(std::vector<uint8_t>& bytes, uint32_t remote, bool movingDestination, uint32_t onceDestination,
                       std::optional<uint32_t> packedCount, Capture capture) {
         using namespace idroid::ipc;
         if (bytes.size() < 28) return sendTooSmall;
@@ -800,6 +801,7 @@ class Ports {
         std::vector<uint8_t*> ranges;
         struct Change { unsigned sends = 0, held = 0, made = 0; bool receive = false; };
         std::map<uint32_t, Change> changes;
+        std::map<uint32_t, uint32_t> onceTargets;
         if (movingDestination) changes[remote].sends = 1;
         for (size_t i = 0; i < count; ++i) {
             auto desc = takeDescriptor(rest);
@@ -812,6 +814,13 @@ class Ports {
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) {
                 if (!emptyPortDisposition(desc[10])) return MACH_SEND_INVALID_RIGHT;
+                continue;
+            }
+            if (desc[10] == 18) {
+                auto once = sendOnce.find(name);
+                if (once == sendOnce.end() || name == onceDestination || !canReceive(once->second) ||
+                    !onceTargets.emplace(name, once->second).second) return MACH_SEND_INVALID_RIGHT;
+                std::memcpy(desc, &once->second, 4);
                 continue;
             }
             auto& delta = changes[name];
@@ -852,6 +861,11 @@ class Ports {
         }
         if (!ranges.empty())
             if (auto error = capture(ranges)) return error;
+        for (auto [name, target] : onceTargets) {
+            sendOnce.erase(name);
+            ++ports.at(target).queuedOnce;
+            nameGone(name, false);
+        }
         for (auto& [name, delta] : changes) {
             if (auto entry = memoryEntries.find(name); name == restrictedName || entry != memoryEntries.end()) {
                 if (name == restrictedName) queuedTaskNames += delta.held;
@@ -884,6 +898,17 @@ class Ports {
         return (e.local || e.localDescriptor || field<uint32_t>(e.bytes.data() + 20) == 69) &&
                (field<uint32_t>(e.bytes.data()) & complexMessage)
             ? field<uint32_t>(e.bytes.data() + 24) : 0;
+    }
+    // Keep the receive name private until the descriptor leaves its queue.
+    // A discarded send-once right generates MACH_NOTIFY_SEND_ONCE.
+    uint32_t finishOnce(uint32_t target, bool deliver) {
+        auto it = ports.find(target);
+        if (it == ports.end()) return UINT32_MAX;
+        --it->second.queuedOnce;
+        auto name = deliver ? newName() : 0;
+        if (name) sendOnce.emplace(name, target);
+        else notify(target, 71, 0);
+        return name;
     }
     void finishPortArray(std::span<const uint32_t> names, bool deliver) {
         for (auto name : names) {
@@ -933,6 +958,13 @@ class Ports {
             if (!services.empty()) std::erase_if(services, [&](const auto& e) { return e.second == dying; });
             timers.erase(dying);
             auto& old = detached.mapped();
+            for (auto once = sendOnce.begin(); once != sendOnce.end();) {
+                if (once->second != dying) { ++once; continue; }
+                auto alias = once->first;
+                once = sendOnce.erase(once);
+                deadNames[alias] = 1;
+                nameGone(alias, true);
+            }
             if (old.shared) session.call(SessionIpc::destroy, old.shared);
             if (old.sends) deadNames[dying] = old.sends;
             nameGone(dying, old.sends != 0);
@@ -947,7 +979,8 @@ class Ports {
                     auto desc = takeDescriptor(rest);
                     if (desc[11]) continue;
                     auto right = field<uint32_t>(desc);
-                    if (desc[10] == moveReceive) pending.push_back(right);
+                    if (desc[10] == 18) finishOnce(right, false);
+                    else if (desc[10] == moveReceive) pending.push_back(right);
                     else if (auto found = ports.find(right); found != ports.end()) {
                         --found->second.inFlight;
                         checkSenders(found->second);
@@ -1023,6 +1056,12 @@ class Ports {
             }
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) continue;
+            if (desc[10] == 18) {
+                auto alias = finishOnce(name, !drop);
+                if (!drop && !alias) result |= receiveVmError;
+                std::memcpy(desc, &alias, 4);
+                continue;
+            }
             if (releaseLocalDescriptor(name, !drop)) continue;
             auto it = ports.find(name);
             if (it == ports.end()) {
@@ -1085,7 +1124,7 @@ class Ports {
         auto callback = field<uint32_t>(request.data() + 40);
         if (name == callback || !canReceive(name) || !canReceive(callback) ||
             !ports.at(name).sends || !ports.at(name).queue.empty()) return MACH_SEND_INVALID_RIGHT;
-        if (auto error = transfer(request, m.remote, false, count,
+        if (auto error = transfer(request, m.remote, false, 0, count,
                                   [](auto&) { return MACH_SEND_INVALID_DATA; })) return error;
         bool hid = m.remote == kernel.hidPort;
         bool trustd = m.remote == kernel.trustPort;
@@ -1529,7 +1568,22 @@ class Ports {
                 return true;
             };
             IOMemory memory(guest);
-            auto bytes = bankViews.contains(m.remote) ? bankViewReply(m, request) :
+            uint32_t extractTarget = 0;
+            auto extractOnce = [&]() {
+                if (m.bits != expected || request.size() != 40 || field<uint32_t>(request.data() + 24) ||
+                    field<uint32_t>(request.data() + 28) != 1) return KernelMessages::response(m, -304);
+                auto name = field<uint32_t>(request.data() + 32);
+                if (field<uint32_t>(request.data() + 36) != makeSendOnce)
+                    return KernelMessages::response(m, invalidValue);
+                if (auto error = receiveRight(name)) return KernelMessages::response(m, error);
+                extractTarget = name;
+                auto response = KernelMessages::portReply(m, name);
+                response[38] = 18;
+                return response;
+            };
+            auto bytes = m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
+                extractOnce() :
+                bankViews.contains(m.remote) ? bankViewReply(m, request) :
                 touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
                 digitizer.request(m, request, memory, io->second, retainWake,
                                   [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
@@ -1621,7 +1675,10 @@ class Ports {
             // A special-port reply carries a guest right with a kernel
             // sender. Retain it until copyout or destruction of the queue.
             auto& envelope = reply->second.queue.back();
-            if (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_ports_lookup &&
+            if (extractTarget) {
+                ++ports.at(extractTarget).queuedOnce;
+                envelope.localDescriptor = true;
+            } else if (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_ports_lookup &&
                 envelope.bytes.size() == 64) {
                 for (auto name : kernel.registered) {
                     if (!name) continue;
@@ -1687,7 +1744,8 @@ class Ports {
             auto capture = [&](const auto& ranges) {
                 return snapshot(guest, ranges, bytes.size() + aux.size(), payload);
             };
-            if (auto error = transfer(bytes, remote, destination == moveSend, count, capture)) return error;
+            if (auto error = transfer(bytes, remote, destination == moveSend,
+                                      destination == moveOnce ? m.remote : 0, count, capture)) return error;
             if (anonymous) bindLocalHandoff(anonymous, remote);
         } else if (destination == moveSend) --port.sends;
         // Keep the reply target private until the receiver acquires its send-once name.

@@ -879,6 +879,55 @@ static int localPortReferences() {
     return 0;
 }
 
+static int localSendOnceDescriptors() {
+    using namespace idroid::ipc;
+    Guest guest;
+    iuwp::Ports app(123);
+    auto trap = [&](int n, iuwp::Args args = {}) { return app.trap(guest, n, args); };
+    auto task = trap(M_task_self_trap), reply = trap(M_mach_reply_port);
+    auto target = trap(M_mach_reply_port), queue = trap(M_mach_reply_port);
+    auto& w = guest.words;
+    auto send = [&](const auto& msg) {
+        std::memcpy(w, msg, sizeof msg);
+        return trap(M_mach_msg_trap, {0, 1, sizeof msg});
+    };
+    auto receive = [&](uint32_t name, uint32_t bytes = sizeof(Guest::words), uint32_t flags = 0) {
+        return trap(M_mach_msg_trap, {0, 0x102 | flags, 0, bytes, name});
+    };
+    uint32_t extract[]{0x1513, 40, task, reply, 0, MIG_mach_port_extract_right, 0, 0, target, 21};
+    CHECK(!send(extract) && !receive(reply) && w[1] == 36 && int32_t(w[8]) == -304);
+    extract[7] = 1; extract[9] = 19;
+    CHECK(!send(extract) && !receive(reply) && w[1] == 36 && w[8] == 18);
+    extract[9] = 21; extract[8] = task;
+    CHECK(!send(extract) && !receive(reply) && w[1] == 36 && w[8] == 17);
+    extract[8] = target;
+    CHECK(!send(extract) && receive(reply, 24, 4) == MACH_RCV_TOO_LARGE);
+    CHECK(!receive(reply) && w[1] == 40 && w[5] == 3315 && w[6] == 1 && w[9] == (18u << 16));
+    auto once = w[7];
+    CHECK(once && once != target && portRefs(app, guest, task, reply, once, 2, 1));
+    const uint32_t twice[]{0x80000014, 52, queue, 0, 0, 1, 2, once, 0, 18u << 16, once, 0, 18u << 16};
+    CHECK(send(twice) == MACH_SEND_INVALID_RIGHT);
+    uint32_t packet[]{0x80000012, 40, once, 0, 0, 0x9c42, 1, once, 0, 18u << 16};
+    CHECK(send(packet) == MACH_SEND_INVALID_RIGHT);
+    packet[0] = 0x80000014; packet[2] = queue;
+    CHECK(!send(packet) && send(packet) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!receive(queue) && w[5] == 0x9c42 && w[7] && w[7] != once && w[9] == (18u << 16));
+    const uint32_t completion[]{18, 24, w[7], 0, 0, 42};
+    CHECK(!send(completion) && send(completion) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!receive(target) && w[5] == 42);
+    CHECK(!send(extract) && receive(reply, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(!receive(target) && w[5] == 71);
+    CHECK(!send(extract) && !receive(reply));
+    packet[7] = w[7];
+    CHECK(!send(packet) && !trap(M__kernelrpc_mach_port_mod_refs_trap, {task, queue, 1, UINT32_MAX}));
+    CHECK(!receive(target) && w[5] == 71);
+    CHECK(!send(extract) && !receive(reply));
+    once = w[7];
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, target, 1, UINT32_MAX}));
+    CHECK(portRefs(app, guest, task, reply, once, 4, 1));
+    return 0;
+}
+
 static int sameNameCopySend() {
     using namespace idroid::ipc;
     Guest guest;
@@ -1962,6 +2011,7 @@ int main(int argc, char **argv) {
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!localPortReferences());
+    CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
     CHECK(!digitizerRPC());
