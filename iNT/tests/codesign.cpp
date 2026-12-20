@@ -5,6 +5,7 @@
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <limits>
 
 static bool checkBootPanel() {
     using namespace iuwp;
@@ -15,6 +16,8 @@ static bool checkBootPanel() {
     if (!mapping) return false;
     BootPanel worker(display, mapping.get());
     mapping.reset();
+    if (supervisor.windowEnabled() || worker.windowEnabled() || worker.setPointerSubscription(13, 23, true))
+        return false;
     BootPanel::Stamp stamp{13, 23, 1, 42, 0}, received{};
     Frame source{}, copy{};
     source.width = 4;
@@ -37,6 +40,94 @@ static bool checkBootPanel() {
     ++stamp.token;
     return worker.publish(source, stamp) && supervisor.take(copy, received) &&
            copy.bgra == source.bgra && received.sequence == 2 && received.token == 2;
+}
+
+static bool checkPanelPointers() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel panel(display, nullptr, true);
+    auto mapping = duplicate(panel.handle());
+    if (!mapping) return false;
+    BootPanel worker(display, mapping.get()), other(display, mapping.get());
+    BootPanel::Stamp owner{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 4;
+    frame.height = 2;
+    frame.bgra.resize(32);
+    if (!panel.windowEnabled() || !worker.windowEnabled() ||
+        panel.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(1, 23, true) ||
+        !worker.setPointerSubscription(13, 23, true) || panel.pointerGeneration(owner) ||
+        !worker.publish(frame, owner) || panel.pointerGeneration(owner) ||
+        !panel.take(copy, shown) || worker.pointerGeneration(shown)) return false;
+    const auto id = panel.pointerGeneration(shown);
+    if (!id || !worker.setPointerSubscription(13, 23, true) || id != panel.pointerGeneration(shown) ||
+        other.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(14, 23, false))
+        return false;
+
+    // Fill all slots and leave UP at the source until space is available.
+    unsigned tick = 0;
+    PollPointer trail = [&]() -> std::optional<IuwpPointer> {
+        if (tick == 65) return {};
+        ++tick;
+        auto phase = tick == 1 ? IUWP_POINTER_DOWN : tick == 65 ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
+        return IuwpPointer{phase, 1, 0.25f, 1, tick};
+    };
+    if (worker.pumpPointers(id, trail) || panel.pumpPointers(id + 1, trail) || tick) return false;
+    for (unsigned i = 0; i < 4; ++i) if (panel.pumpPointers(id, trail) != 16) return false;
+    if (panel.pumpPointers(id, trail) || tick != 64 || other.popPointer(13, 23) ||
+        panel.popPointer(13, 23) || worker.popPointer(13, 24) || worker.popPointer(14, 23))
+        return false;
+    ++owner.token;
+    if (!worker.publish(frame, owner) || panel.pointerGeneration(shown) != id) return false;
+    for (unsigned i = 1; i <= 65; ++i) {
+        auto p = worker.popPointer(13, 23);
+        if (!p || p->time_ns != i || p->id != 1 || p->x != 0.25f || p->y != 1 ||
+            p->phase != (i == 1 ? IUWP_POINTER_DOWN : i == 65 ? IUWP_POINTER_UP : IUWP_POINTER_MOVE))
+            return false;
+        if (i == 1 && panel.pumpPointers(id, trail) != 1) return false;
+    }
+    if (worker.popPointer(13, 23)) return false;
+    constexpr uint32_t touch = 0x10007;
+    auto send = [&](uint32_t route, IuwpPointer p) {
+        return panel.pumpPointers(route, [&, sent = false]() mutable -> std::optional<IuwpPointer> {
+            if (sent) return {};
+            sent = true;
+            return p;
+        });
+    };
+    if (send(id, {IUWP_POINTER_MOVE, touch, 0, 0, 66}) ||
+        send(id, {IUWP_POINTER_DOWN, touch, std::numeric_limits<float>::quiet_NaN(), 0, 66}) ||
+        send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 65}) ||
+        !send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 66}) ||
+        send(id, {IUWP_POINTER_UP, 1, 0, 0, 67}) ||
+        !send(id, {IUWP_POINTER_CANCEL, touch, 0, 0, 67})) return false;
+    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerGeneration(shown) ||
+        !worker.setPointerSubscription(13, 23, true) || worker.popPointer(13, 23)) return false;
+    auto second = panel.pointerGeneration(shown);
+    if (!second || second == id || send(id, {IUWP_POINTER_DOWN, 1, 0, 0, 68}) ||
+        !send(second, {IUWP_POINTER_DOWN, 1, 0, 0, 68})) return false;
+    BootPanel::Stamp replacement{13, 24, 1, 42, 0};
+    if (!other.setPointerSubscription(13, 24, true) || !other.publish(frame, replacement) ||
+        worker.popPointer(13, 23) || other.popPointer(13, 24) || panel.pointerGeneration(shown) ||
+        worker.publish(frame, owner) || !panel.take(copy, shown)) return false;
+    auto third = panel.pointerGeneration(shown);
+    if (!third || third == second || send(second, {IUWP_POINTER_UP, 1, 0, 0, 69}) ||
+        !send(third, {IUWP_POINTER_DOWN, touch, 0, 0, 70}) ||
+        !worker.setPointerSubscription(13, 23, false) || !other.popPointer(13, 24)) return false;
+    {
+        BootPanel fresh(display, mapping.get());
+        BootPanel::Stamp next{14, 25, 1, 42, 0};
+        if (!fresh.publish(frame, next) || !panel.take(copy, shown) || panel.pointerGeneration(shown) ||
+            !fresh.setPointerSubscription(14, 25, true) ||
+            !send(panel.pointerGeneration(shown), {IUWP_POINTER_DOWN, 1, 0, 0, 71})) return false;
+    }
+    if (panel.pointerGeneration(shown) || !worker.setPointerSubscription(14, 25, true) ||
+        worker.popPointer(14, 25) || !send(panel.pointerGeneration(shown), {IUWP_POINTER_DOWN, 1, 0, 0, 72}))
+        return false;
+    panel.closePointers();
+    return !worker.windowEnabled() && !worker.popPointer(14, 25) && !panel.pointerGeneration(shown) &&
+           !worker.setPointerSubscription(14, 25, true);
 }
 
 static bool checkRestrictMarker() {
@@ -387,6 +478,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkFixedProxyRoles()) return 15;
     if (!checkRestrictMarker()) return 16;
     if (!checkBootPanel()) return 17;
+    if (!checkPanelPointers()) return 18;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
