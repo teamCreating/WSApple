@@ -16,6 +16,25 @@ bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool publishedImage = false;
 std::deque<BootAudit> observedPeers;
+std::map<uint32_t, BootAudit> peerTaskNames;
+
+std::optional<BootAudit> livePeer(uint32_t pid) {
+    if (!canQueryTaskNames()) return {};
+    auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
+    // The private bridge checks the sender is a live signed sibling at
+    // the delivered audit version. Guest-supplied PIDs alone never suffice.
+    if (it == observedPeers.end() || session.peerImage(pid, it->version).empty()) return {};
+    return *it;
+}
+
+std::optional<BootAudit> taskNameIdentity(uint32_t name) {
+    if (name && name == restrictedName) return BootAudit{selfPid, kernel.uid, kernel.gid, kernel.auditVersion};
+    auto it = peerTaskNames.find(name);
+    if (it == peerTaskNames.end()) return {};
+    auto peer = livePeer(it->second.pid);
+    if (!peer || peer->token() != it->second.token()) return {};
+    return peer;
+}
 
 void observePeer(BootAudit audit) {
     if (!publishedImage || audit.pid <= 1 || audit.pid == selfPid || !audit.version) return;

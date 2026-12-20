@@ -1235,7 +1235,9 @@ class Ports {
             uint32_t memoryReply = 0;
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
-            auto bytes = m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
+            auto bytes = (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
+                kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
+                m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
                 auto name = semaphores.size() < 4096 ? newName() : 0;
@@ -1774,6 +1776,9 @@ public:
     bool trace = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
+    bool canQueryTaskNames() const {
+        return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
+    }
     void publishServiceImage(const std::vector<uint8_t>& bytes) {
         publishedImage = systemTransport() && session.publishImage(kernel.auditVersion, bytes);
         if (trace) std::fprintf(stderr, "ipc=boot-image pid=%u version=%u published=%d\n",
@@ -2194,21 +2199,41 @@ public:
         case M_thread_self_trap: return threadSelf();
         case M_task_name_for_pid: {
             if (!guest.accessible(a[2], sizeof(uint32_t), 2)) return invalidAddress;
-            if (a[0] != kTaskName || !kernelSends.contains(kTaskName) || uint32_t(a[1]) != selfPid) {
+            auto pid = uint32_t(a[1]);
+            bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
+            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<BootAudit>{};
+            if (!caller || (pid != selfPid && !peer)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);
                 return 5; // KERN_FAILURE
             }
-            if (!restrictedName) restrictedName = newName();
-            auto name = copySendRight(restrictedName);
-            if (!name) return shortage;
+            uint32_t name = 0;
+            if (peer) {
+                for (const auto& [port, identity] : peerTaskNames)
+                    if (identity.token() == peer->token()) { name = port; break; }
+                if (!name) {
+                    if (peerTaskNames.size() >= 64 || !(name = newName())) return shortage;
+                    peerTaskNames.emplace(name, *peer);
+                }
+                if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->version);
+            } else {
+                if (!restrictedName) restrictedName = newName();
+                name = restrictedName;
+            }
+            if (!copySendRight(name)) return shortage;
             guest.copyOut(a[2], &name, sizeof name);
             return success;
         }
-        case M_pid_for_task:
-            if ((a[0] != kTaskName && a[0] != restrictedName) || !kernelSends.contains(uint32_t(a[0])))
-                return invalidArgument;
-            return guest.copyOut(a[1], &selfPid, sizeof selfPid) ? success : invalidAddress;
+        case M_pid_for_task: {
+            if (a[0] > UINT32_MAX || !kernelSends.contains(uint32_t(a[0]))) return invalidArgument;
+            auto pid = selfPid;
+            if (a[0] != kTaskName) {
+                auto identity = taskNameIdentity(uint32_t(a[0]));
+                if (!identity) return invalidArgument;
+                pid = identity->pid;
+            }
+            return guest.copyOut(a[1], &pid, sizeof pid) ? success : invalidAddress;
+        }
         case M_task_dyld_process_info_notify_get_trap: {
             // This task has no external process observers.
             uint32_t count = 0;
@@ -2358,6 +2383,7 @@ public:
                 semaphores.erase(send->first);
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName) restrictedName = 0;
+                peerTaskNames.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));
             }

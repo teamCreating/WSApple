@@ -375,6 +375,20 @@ public:
     KernelMessages(Image::Code images, bool pac, uint32_t process)
         : allImages(images), arm64e(pac), pid(process) {}
 
+    // A task name is not a task control right. Only expose the audit
+    // identity, and never route other flavors through the caller's task.
+    static std::vector<uint8_t> taskNameReply(const idroid::ipc::MsgArgs& m, Bytes request,
+                                               std::optional<BootAudit> identity) {
+        if (m.id != idroid::gen::MIG_task_info_from_user) return response(m, badId);
+        if (request.size() != 40 || request[28] != 1) return response(m, badArguments);
+        if (!identity || field<uint32_t>(request.data() + 32) != 15 ||
+            field<uint32_t>(request.data() + 36) < 8) return response(m, invalidArgument);
+        auto [target, user, group, version] = *identity;
+        std::array<uint32_t, 9> info{8, user, user, group, user, group, target, target, 1};
+        if (version) std::ranges::copy(identity->token(), info.begin() + 1);
+        return response(m, 0, info);
+    }
+
     bool setDyldInfo(uint64_t address, uint32_t size) {
         // XNU task_set_dyld_info: dyld may move the loader's initial
         // image info once. The kernel only stores the guest range.
@@ -740,14 +754,7 @@ public:
         auto flavor = field<uint32_t>(request.data() + 32);
         auto capacity = field<uint32_t>(request.data() + 36);
         if (m.id == MIG_task_info_from_user && m.remote == kTaskName && flavor == 15) {
-            if (capacity < 8) return response(m, invalidArgument);
-            // TASK_AUDIT_TOKEN. Boot credentials and version come from the host process table.
-            std::array<uint32_t, 9> info{8, uid, uid, gid, uid, gid, pid, pid, 1};
-            if (auditVersion) {
-                auto token = BootAudit{pid, uid, gid, auditVersion}.token();
-                std::ranges::copy(token, info.begin() + 1);
-            }
-            return response(m, 0, info);
+            return taskNameReply(m, request, BootAudit{pid, uid, gid, auditVersion});
         }
         if (m.id == MIG_task_info_from_user && m.remote == kTaskName && flavor == 13) {
             if (capacity < 2) return response(m, invalidArgument);

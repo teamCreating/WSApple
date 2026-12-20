@@ -129,3 +129,9 @@ SystemBoot 含原版早期检查点共 7 组通过，详见 iNT/build/test-resul
 将四个容器框架目录加入补充清单。从 24C69 原 IPSW 提取 31 个文件，与原 1750 个文件组成 build/phase5a-mcm-24C69。修改 TESTING.md，列出空数据目录、未筛选启动命令和容器故障判读。build/phase5a-mcm-160030 的容器服务读到 User.plist 后在 ICU 的 C++ 类型检查中中断，PC 0x2cf405ad8。对照 [A64 LDRAA/LDRAB](https://www.scs.stanford.edu/~zyedidia/arm64/ldra.html) 和 [QEMU 的 trans_LDRA](https://github.com/qemu/qemu/blob/master/target/arm/tcg/translate-a64.c)，为固定版本 Unicorn 修正指令的寄存器操作数，保持两把数据密钥各自的既有认证路径和异常行为。补丁随构建签名更新，仅施加在临时构建索引。
 
 同一份 cache.c 探针经 ld64 链接，旧宿主复现 UC_ERR_READ_UNMAPPED，新宿主通过正负偏移和基址回写检查。Cache 14 项、SystemBoot、Quick、Shared 和三个固件显示回归通过。build/phase5a-isa-160406 使用 3ec88b1a40cc0496d8f5a4154dac0316456825dde01a4c1629ea6b9147077c46，PID 14 已到 /private/var/mobile/Containers 初始化并退出 0，主屏仍未就绪，结束码 125。另用构建目录内的诊断副本定位到 build/phase5a-cmcode-160602/workers/23.stderr.log 第 5613 行，容器服务的错误从 149 变成 91。
+
+## 2026-12-20 16:14:58 UTC+08:00 · Phase 5A iOS · 允许 RunningBoard 查询已交付消息的对端身份
+
+原版 runningboardd 会对自己的受限 task name 查询 TASK_AUDIT_TOKEN，然后核验发起请求的服务。复用现有 WSM 交付记录、映像校验和实时版本检查，仅向有已验证映像的 PID 1 直属 root 服务提供已观察到的在世对端的名字。名字上只实现审计身份与 PID 查询，最后一个发送权释放后回收，拒绝任务控制和其他信息。补上同一准入条件下的 mach-task-name 自查。
+
+trust_ports 三组及 Runtime 的 test_task_dyld_info、test_workqueue 通过。build/phase5a-taskname-161005 中原版 runningboardd 成功核验 PID 13、15，SpringBoard 首次向 com.apple.backboard.display.services 请求显示信息。backboardd 注册 HID 通知失败后连续退出，launchd 随后走关机路径，宿主退出 125。尚无首帧或输入证据。

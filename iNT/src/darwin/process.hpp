@@ -474,6 +474,15 @@ class Process {
             // is still checked separately on each descriptor.
             struct { uint64_t result, pid, operation, type, argument; } check{};
             if (!copyIn(a[2], &check, sizeof check)) return {EFAULT_, true};
+            if (!check.type && !check.argument && files.systemMode()) {
+                if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
+                std::string op;
+                auto result = copyPath(check.operation, op);
+                if (result.error) return result;
+                if (op != "mach-task-name") return {ENOSYS_, true};
+                uint64_t denied = !ports.canQueryTaskNames();
+                return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
+            }
             if (check.type == 6 && files.systemMode()) { // Mach service name filter
                 std::string op, service;
                 auto result = copyPath(check.operation, op);
