@@ -1721,6 +1721,9 @@ class Ports {
                 return mapMemory(guest, addr, args...);
             }, [&](auto&... args) {
                 return guest.remap(args...);
+            }, [&](uint64_t address, KernelMessages::RegionInfo& info) -> uint32_t {
+                if constexpr (requires { guest.vmRegion(address, info); }) return guest.vmRegion(address, info);
+                return unsupported;
             }, [&](auto&&... args) {
                 return attributes(args...);
             }, [&](auto&&... args) {

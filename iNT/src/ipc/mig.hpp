@@ -930,11 +930,15 @@ public:
         return id == idroid::gen::MIG__mach_make_memory_entry ||
                id == idroid::gen::MIG_mach_make_memory_entry_64;
     }
-    template<class Create, class Destroy, class Entry, class Map, class Remap,
+    struct RegionInfo {
+        uint64_t address, length, offset;
+        uint32_t protection, maximum, shared;
+    };
+    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region,
              class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Attributes attributes, Context context, References references,
+                               Region region, Attributes attributes, Context context, References references,
                                Connection connection, Replace replace) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
@@ -1109,6 +1113,27 @@ public:
             if (request.size() != 24) return response(m, badArguments);
             ++synchronization;
             return response(m, 0);
+        }
+        if (m.id == MIG_mach_vm_region && m.remote == kTaskName) {
+            if (request.size() != 48 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            // XNU vm_region.h: VM_REGION_BASIC_INFO_64 is nine natural_t values.
+            auto flavor = field<uint32_t>(request.data() + 40);
+            auto capacity = field<uint32_t>(request.data() + 44);
+            if (flavor != 9 || capacity < 9 || capacity > 10) return response(m, invalidArgument);
+            RegionInfo info{};
+            auto kr = region(field<uint64_t>(request.data() + 32), info);
+            if (kr) return response(m, kr);
+            // The complex success reply has a null object_name descriptor, no RetCode.
+            uint32_t out[] = {0x80000000u | (18u << 8), 104, 0, m.local, 0, m.id + 100,
+                              1, 0, 0, 17u << 16, 0, 1, uint32_t(info.address), uint32_t(info.address >> 32),
+                              uint32_t(info.length), uint32_t(info.length >> 32), 9,
+                              info.protection, info.maximum, 1, info.shared, 0,
+                              uint32_t(info.offset), uint32_t(info.offset >> 32), 0, 0};
+            static_assert(sizeof out == 104);
+            std::vector<uint8_t> bytes(sizeof out);
+            std::memcpy(bytes.data(), out, sizeof out);
+            return bytes;
         }
         if (makesMemoryEntry(m.id) && m.remote == kTaskName) {
             // mach_vm.defs / iDroid: a null parent descriptor precedes NDR.

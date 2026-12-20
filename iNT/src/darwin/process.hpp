@@ -78,6 +78,14 @@ class Process {
         std::shared_ptr<void> view{};
         bool permanent = false;
         bool charged = false;
+        // Keep allocation boundaries through partial unmaps and protection
+        // changes. Untouched dyld mappings get their bounds from the cache.
+        uint32_t regionPages = 0;
+        uint64_t regionBase = 0;
+        void setRegion(uint64_t base, uint64_t size) {
+            regionBase = base;
+            regionPages = uint32_t(size / kPage);
+        }
     };
     Memory& memory;
     Workqueue work;
@@ -352,6 +360,7 @@ class Process {
         else if (!media) memory.map(base, size, prot, data);
         for (auto p = base; p < base + size; p += kPage) {
             Page page{prot, maximum ? maximum : prot, releasable, bool(media), media};
+            page.setRegion(base, size);
             // A subsequent remap can start in the middle of a file view.
             if (view) page.view = {view, static_cast<uint8_t*>(view.get()) + (p - base)};
             pages.emplace(p, std::move(page));
@@ -2152,6 +2161,56 @@ class Process {
     enum : uint32_t { krSuccess = 0, krAddress = 1, krProtection = 2, krSpace = 3,
                       krArgument = 4, krUnsupported = 46 };
 
+    uint32_t vmRegion(uint64_t address, KernelMessages::RegionInfo& info) const {
+        if (address >= guest_hi()) return krAddress;
+        auto query = round_down(address);
+        auto resident = pages.lower_bound(query);
+        auto hit = resident == pages.end() ? guest_hi() : resident->first;
+        auto mapping = cache ? cache->regionAtOrAfter(query) : nullptr;
+        if (mapping) hit = std::min(hit, std::max(query, mapping->address));
+        if (hit >= guest_hi()) return krAddress;
+
+        // Consult only mapping metadata. Never fault in the cache or lazy media.
+        Page original{};
+        auto pageAt = [&](uint64_t p) -> const Page& {
+            if (auto it = pages.find(p); it != pages.end()) return it->second;
+            if (auto it = pendingCache.find(p); it != pendingCache.end()) return it->second;
+            return original;
+        };
+        const auto& page = pageAt(hit);
+        uint64_t origin = page.regionBase, limit = origin + uint64_t(page.regionPages) * kPage, offset = 0;
+        if (!page.regionPages) {
+            if (!mapping || !cache->permissions(hit, original.prot, original.maximum)) return krAddress;
+            origin = mapping->address;
+            limit = origin + mapping->size;
+            offset = mapping->fileOffset;
+        }
+        auto same = [&](const Page& other) {
+            return page.regionBase == other.regionBase && page.regionPages == other.regionPages &&
+                   page.prot == other.prot && page.maximum == other.maximum && bool(page.view) == bool(other.view);
+        };
+        auto start = origin, end = limit;
+        if (!page.regionPages && same(original)) {
+            // Skip entire cold spans, stopping at the nearest changed page.
+            auto trim = [&](const auto& overrides) {
+                for (auto it = overrides.lower_bound(start); it != overrides.end() && it->first < end; ++it) {
+                    if (same(it->second)) continue;
+                    if (it->first < hit) start = it->first + kPage;
+                    else { end = it->first; break; }
+                }
+            };
+            trim(pages);
+            trim(pendingCache);
+        } else {
+            start = hit;
+            end = start + kPage;
+            while (start > origin && same(pageAt(start - kPage))) start -= kPage;
+            while (end < limit && same(pageAt(end))) end += kPage;
+        }
+        info = {start, end - start, offset + (start - origin), page.prot, page.maximum, uint32_t(bool(page.view))};
+        return krSuccess;
+    }
+
     uint32_t machAllocate(const Args& a, bool map) {
         if (a[0] != idroid::ipc::kTaskName) return krArgument;
         uint64_t address;
@@ -2258,6 +2317,7 @@ class Process {
             pendingCache.erase(p);
             auto& page = pages[p];
             page = Page{prot, maximum, false};
+            page.setRegion(address, size);
             page.permanent = true;
         }
         memory.protect(address, size, prot);
@@ -2430,7 +2490,9 @@ class Process {
         for (size_t i = 0; i < backing.size(); ++i) {
             auto p = address + i * kPage;
             reserve(p, kPage, prot, {}, true, maximum, {}, backing[i]);
-            if (purge) pages.at(p).purgeState = purge;
+            auto& page = pages.at(p);
+            page.setRegion(address, size);
+            if (purge) page.purgeState = purge;
         }
         return krSuccess;
     }

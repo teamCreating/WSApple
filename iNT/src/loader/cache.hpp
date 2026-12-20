@@ -283,6 +283,12 @@ public:
     bool overlaps(uint64_t address, uint64_t length) const {
         return address < limit && address + length > first;
     }
+    // A VM query can start in a hole between cache mappings.
+    const ioswine::dsc::MapSlide* regionAtOrAfter(uint64_t address) const {
+        if (auto mapping = find(address)) return &mapping->table;
+        auto next = mappings.lower_bound(address);
+        return next == mappings.end() ? nullptr : &next->second.table;
+    }
     bool permissions(uint64_t address, unsigned& protection, unsigned& maximum) const {
         auto mapping = find(address);
         if (!mapping || address % kPage) return false;
