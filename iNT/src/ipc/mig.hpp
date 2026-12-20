@@ -162,7 +162,14 @@ public:
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
-    uint32_t buttons = 0, product = 0;
+    uint32_t buttons = 0, product = 0, chosen = 0;
+    // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
+    // The dimensions selected by the caller still drive the actual panel.
+    bool knownPhonePanel() const {
+        return chosen && display.scale == 3 &&
+               ((display.width == 390 && display.height == 844) ||
+                (display.width == 393 && display.height == 852));
+    }
     static constexpr uint64_t digitizerID = 0x100002001ull;
     static constexpr uint64_t backlightID = 0x100002002ull;
     static constexpr uint64_t powerButtonID = 0x100002003ull;
@@ -187,9 +194,9 @@ public:
         uint32_t wake, service;
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
-        // Recursive device tree (arm-io, disp0, buttons, product) or window HID services
-        // (touch, optional side button). Each iterator owns its cursor.
-        uint32_t second = 0, third = 0, fourth = 0;
+        // The first iterator result is service. Subsequent results belong
+        // to the same device-tree walk or window HID service list.
+        std::array<uint32_t, 4> following{};
         uint8_t cursor = 0;
         // Only live framebuffer connections use these. Tokens are unique
         // across the task, and become usable when SwapBegin is copied out.
@@ -339,6 +346,10 @@ public:
             auto words = ioDisplaySize(q, display.width, display.height, display.scale);
             return words ? response(m, 0, *words) : response(m, bad);
         }
+        case 28: // IOMobileFramebufferGetDotPitch
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            if (!knownPhonePanel()) return response(m, unsupported);
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{460}));
         case 18: // IsMainDisplay
         case 25: // GetDigitalOutState: the internal panel stays attached when powered down.
             if (!scalarOnly(0, 1)) return response(m, bad);
@@ -399,8 +410,9 @@ public:
         if (it.kind != IOObject::iterator) return response(m, badId);
         switch (m.id) {
         case MIG_io_iterator_next: {
-            const uint32_t nodes[]{it.service, it.second, it.third, it.fourth};
-            return portReply(m, it.cursor < std::size(nodes) ? nodes[it.cursor++] : 0);
+            if (it.cursor > it.following.size()) return portReply(m, 0);
+            auto index = it.cursor++;
+            return portReply(m, index ? it.following[index - 1] : it.service);
         }
         case MIG_io_iterator_reset: it.cursor = 0; return response(m, 0);
         case MIG_io_iterator_is_valid: {
@@ -423,7 +435,7 @@ public:
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
-        if (m.remote == buttons || m.remote == product)
+        if (m.remote == buttons || m.remote == product || m.remote == chosen)
             return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (!display.available()) return false;
@@ -476,6 +488,7 @@ public:
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
+            if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
         if ((hid || light) && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
@@ -508,15 +521,9 @@ public:
             auto options = field<uint32_t>(request.data() + pos);
             if (options & ~recursive) return response(m, int32_t(0xe00002c7));
             IOObject it{0, display.available() ? armIO : buttons};
-            if (!display.available()) it.second = product;
-            else if (options & recursive) {
-                it.second = displayNode;
-                it.third = buttons;
-                it.fourth = product;
-            } else {
-                it.second = buttons;
-                it.third = product;
-            }
+            if (!display.available()) it.following = {product, chosen};
+            else if (options & recursive) it.following = {displayNode, buttons, product, chosen};
+            else it.following = {buttons, product, chosen};
             auto [kr, name] = create(it);
             return kr ? response(m, kr) : portReply(m, name);
         }
@@ -534,6 +541,7 @@ public:
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
             if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
             if (product && *path == "IODeviceTree:/product") return portReply(m, product);
+            if (chosen && *path == "IODeviceTree:/chosen") return portReply(m, chosen);
             if (display.available() && *path == "IODeviceTree:/arm-io") return portReply(m, armIO);
             if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
             return response(m, notFound);
@@ -543,7 +551,13 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (m.remote && (m.remote == buttons || m.remote == product)) {
+            if (chosen && m.remote == chosen) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                static constexpr auto name = ioNodeData("chosen");
+                static constexpr auto triple = ioNodeData("\x03\0\0");
+                if (q->key == "name") data = name;
+                if (q->key == "display-scale" && knownPhonePanel()) data = triple;
+            } else if (m.remote && (m.remote == buttons || m.remote == product)) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
                 data = m.remote == product ? ioProductProperty(q->key) : ioButtonsProperty(q->key);
             } else if (light || hid) {
@@ -642,7 +656,7 @@ public:
             service = digitizer;
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
         IOObject it{wake, service};
-        if (match->hidServiceSupport && service) it.second = powerButton;
+        if (match->hidServiceSupport && service) it.following[0] = powerButton;
         auto [kr, name] = create(it);
         return kr ? response(m, kr) : portReply(m, name);
     }

@@ -539,13 +539,15 @@ static int deviceTreeButtons(bool d27ap) {
     auto main = msg[7];
     uint32_t tree[9]{0, 1, 0, 13};
     std::memcpy(tree + 4, "IODeviceTree", 13);
-    // Both nodes belong to the hardware profile even without an attached display.
-    auto buttons = app.kernel.buttons, product = app.kernel.product;
+    // Profile nodes exist even without an attached display.
+    auto buttons = app.kernel.buttons, product = app.kernel.product, chosen = app.kernel.chosen;
+    CHECK(bool(chosen) == d27ap && (!d27ap || (chosen != product && chosen != buttons)));
     CHECK(bool(buttons) == d27ap && bool(product) == d27ap && (!d27ap || buttons != product));
     auto profileNodes = [&](uint32_t it) {
         if (d27ap) {
             CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == buttons);
             CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == product);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == chosen);
         }
         CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
         return 0;
@@ -554,9 +556,11 @@ static int deviceTreeButtons(bool d27ap) {
     CHECK(!profileNodes(msg[7]));
     app.setDisplay({390, 844, 3});
     for (auto [node, fullName] : {std::pair{buttons, "IODeviceTree:/buttons"},
-                                  std::pair{product, "IODeviceTree:/product"}}) {
-        uint32_t path[10]{0, 1, 0, 22};
-        std::memcpy(path + 4, fullName, 22);
+                                  std::pair{product, "IODeviceTree:/product"},
+                                  std::pair{chosen, "IODeviceTree:/chosen"}}) {
+        const auto length = uint32_t(std::strlen(fullName) + 1);
+        uint32_t path[10]{0, 1, 0, length};
+        std::memcpy(path + 4, fullName, length);
         CHECK(!rpc(main, MIG_io_registry_entry_from_path, path));
         if (!d27ap) {
             CHECK(msg[1] == 36 && msg[8] == 0xe00002f0);
@@ -564,7 +568,7 @@ static int deviceTreeButtons(bool d27ap) {
         }
         CHECK(msg[1] == 40 && msg[7] == node && node != app.kernel.armIO && node != app.kernel.displayNode);
         CHECK(!rpc(node, MIG_io_registry_entry_get_name) && msg[1] == 52 && !msg[8] && !msg[9] &&
-              msg[10] == 8 && !std::memcmp(msg + 11, fullName + 14, 8));
+              msg[10] == length - 14 && !std::memcmp(msg + 11, fullName + 14, length - 14));
         CHECK(!rpc(node, MIG_io_object_get_class) && msg[1] == 60 && !msg[8] && !msg[9] &&
               msg[10] == 16 && !std::memcmp(msg + 11, "IORegistryEntry", 16));
     }
@@ -621,6 +625,35 @@ static int deviceTreeButtons(bool d27ap) {
     CHECK(!property(product, "artwork-dynamic-displaymode", "0"));
     CHECK(!property(product, "artwork-display-gamut", "P3"));
     CHECK(!property(product, "graphics-featureset-class", "APPLE8"));
+    CHECK(!property(chosen, "display-scale", 3u));
+    iuwp::KernelMessages::IOObject client{0, app.kernel.framebuffer};
+    iuwp::KernelMessages::SwapReply offer{};
+    iuwp::IOSurfaceStore surfaces;
+    iuwp::IOMethodRequest pitch{};
+    pitch.selector = 28;
+    pitch.scalarCapacity = 1;
+    auto dotPitch = [&](uint32_t status) {
+        auto reply = app.kernel.framebufferMethod({}, pitch, client, surfaces, offer);
+        return reply.size() == (status ? 36 : 60) && iuwp::field<uint32_t>(reply.data() + 32) == status &&
+               (status || (iuwp::field<uint32_t>(reply.data() + 40) == 1 &&
+                           iuwp::field<uint64_t>(reply.data() + 44) == 460));
+    };
+    CHECK(dotPitch(d27ap ? 0 : 0xe00002c7));
+    app.setDisplay({393, 852, 3});
+    CHECK(dotPitch(d27ap ? 0 : 0xe00002c7));
+    pitch.scalarCapacity = 2;
+    CHECK(dotPitch(0xe00002c2));
+    pitch.scalarCapacity = 1;
+    app.setDisplay({393, 852, 2});
+    CHECK(dotPitch(0xe00002c7));
+    app.setDisplay({392, 852, 3});
+    CHECK(dotPitch(0xe00002c7));
+    if (chosen) {
+        uint32_t query[16]{0, 1, 0, 1, 0, 0, 14};
+        std::memcpy(query + 7, "display-scale", 14);
+        CHECK(!rpc(chosen, MIG_io_registry_entry_get_property_bin_buf, query) &&
+              msg[1] == 36 && msg[8] == 0xe00002f0);
+    }
     return 0;
 }
 

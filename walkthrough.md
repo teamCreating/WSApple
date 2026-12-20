@@ -785,3 +785,9 @@ cover-033443 核实 Setup 第 23788 行向已失效接收方回复得到 0x10000
 gesture-031733 的 CoreUI 参数含 ArtworkDeviceScaleFactor = 0。复核本地 DeviceTree.d27ap.im4p 和 MobileGestalt 读取路径，在 D27AP 的只读 IODeviceTree:/product 上提供机型类别、素材子类型 2532、倍率 3、动态显示模式、P3 色域和 APPLE8 图形特性集。只提供明确核对过的 OSData，不添加身份信息。保留面板像素尺寸，实际点倍率需在客体另行核对。
 
 直接和递归迭代、无屏设备、重置、按路径取名与类、缓冲区及带外数据均已回归，包含普通设备隔离和错误平面拒绝。四组 trust_ports 及文件锁测试通过。该节点未进入已运行的 touch-035137 构建。
+
+## 2026-12-21 03:58:19 UTC+08:00 · iOS 5A · 向 MobileGestalt 报告已选面板的倍率和点密度
+
+gesture-031733 的 MobileGestaltHelper 在第 3326 行读取尺寸，下一行的 IOMobileFramebufferGetDotPitch 返回不支持。原版 FBS currentMode 报告 589.5×1278 点。24C69 以 IODeviceTree:/chosen 的四字节 display-scale 和 framebuffer 选择器 28 的标量输出参与屏幕分类。核实 1170×2532 与 1179×2556 的纵向三倍模式都在表中采用 460。仅 D27AP 以及对应的两档明确配置提供这两个字段，保持原有的面板像素来源。只有有效选择才提供运行时倍率，不把设备树中的启动前零占位作为固定倍率。
+
+设备树迭代列表改为首项加后续项，兼容 HID 列表与树的递归顺序。四种 trust_ports 和文件锁回归通过，覆盖已知尺寸、不匹配尺寸和倍率、通用模式、错误标量容量和属性的 OSData 布局。现有 touch-035137 启动未包含该更改，需要另行观察 MobileGestalt 和 FBS。
