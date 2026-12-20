@@ -198,6 +198,11 @@ public:
     bool hasHome() const { return !mounts.home.empty(); }
     bool systemMode() const { return mounts.systemMode(); }
     bool hasSystemData() const { return systemMode() && !mounts.systemData.empty(); }
+    bool inDataGroup(uint32_t gid) const {
+        const auto& c = mounts.credentials;
+        auto groups = std::span(c.groups).first(c.groupCount);
+        return std::ranges::find(groups, gid) != groups.end();
+    }
     bool standaloneApp() const {
         return mounts.bundle.empty() && !mounts.executable.empty() && mounts.executableName.starts_with(Mounts::app);
     }
@@ -281,7 +286,9 @@ private:
             // guest accounts. Reject alternate NT case and short names too.
             auto relative = dataRelative(name);
             auto first = relative.substr(0, relative.find('/'));
-            if (first.find('~') != first.npos) return {EACCES_, true};
+            auto tail = first.find('~');
+            if (first.size() <= 8 && tail != first.npos && tail && tail + 1 < first.size() &&
+                first.find_first_not_of("0123456789", tail + 1) == first.npos) return {EACCES_, true};
             if (!first.empty()) {
                 wchar_t component[255];
                 auto n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, first.data(), int(first.size()),
@@ -654,11 +661,13 @@ public:
                 std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
                 auto existing = bootData->findOwner(key);
                 auto uid = mounts.credentials.uid;
-                if (existing && existing->privateMode && uid &&
-                    (uid != existing->uid || (readable && !(existing->privateMode & 0400)) ||
-                     (writable && !(existing->privateMode & 0200)))) {
-                    CloseHandle(h);
-                    return {EACCES_, true};
+                if (existing && existing->privateMode && uid) {
+                    auto shift = uid == existing->uid ? 6 : inDataGroup(existing->gid) ? 3 : 0;
+                    auto allowed = existing->privateMode >> shift;
+                    if ((readable && !(allowed & 4)) || (writable && !(allowed & 2))) {
+                        CloseHandle(h);
+                        return {EACCES_, true};
+                    }
                 }
                 if (created && privateMode) {
                     key.uid = uid;

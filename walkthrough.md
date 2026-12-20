@@ -275,3 +275,7 @@ phase5a-xattr-173553 中 mobileactivationd 成功写入容器属性，重启进�
 调用现有固件读取器的目录查询与 Readlink 确认 24C69 上 /Library/Keychains → ../private/var/Keychains、/Library/Preferences → ../private/var/preferences 和 /tmp → private/var/tmp。只在挂载隔离数据卷后按完整路径分量改写，其他系统目录仍只读。为非 root 和非 _securityd 账户拒绝私有目录的大小写及短名变体。Class D 创建支持 O_RDWR，按当前模型的 0022 掩码保留 0200 或 0600，重开和截断不改原始权限。
 
 重编译 ARM64 探针后 SystemRoot 与 Cache 合计 46 项通过。phase5a-dirlink-180150 中 securityd 已能在数据卷建目录，mobileactivationd 本轮未在迁移断点中止。SpringBoard PID 16 与 43 均在 SBApplicationController.m 第 233 行因 FBSApplicationLibrary 取不到系统应用信息而中止，调用栈 0x22a645784。原始启动对照 phase5a-unfiltered-175459 和本轮都未观测到面板提交，运行时达到执行预算后退出 125。
+
+## 2026-12-20 18:09:36 UTC+08:00 · 允许 LaunchServices 创建同组只读的缓存文件
+
+lsd 请求以 0660 创建 Class D 文件。按当前系统创建掩码 0022 将其记录为 0640。运行时分别检查所有者、有效组或附属组以及其他用户的权限，先检查再截断。保留私有目录的短名保护，并把范围收窄到带数字尾缀的短名。ARM64 凭据探针覆盖同组可读、禁止写入和截断、非成员拒绝及 exec 前后一致，5 项 SystemRoot 通过。phase5a-lsmode-180818 的 PID 24 先后创建并改名两份真实 csstore，主库大小 229376 字节。仅凭文件存在和传输成功不能证明 SpringBoard 的记录有效。

@@ -416,6 +416,14 @@ int main(int argc, char **args, char **env) {
             long dir = call(5, (word)"/private/var/owner", 0, 0, 0, 0, 0);
             unsigned info[36];
             word restricted = (word)"/private/var/restricted";
+            word shared_name = (word)"/private/var/group-readable";
+            char byte;
+            long group_file = call(5, shared_name, 0, 0, 0, 0, 0);
+            if (group_file < 0 || call(3, group_file, (word)&byte, 1, 0, 0, 0) != 1 || byte != 'x' ||
+                call(6, group_file, 0, 0, 0, 0, 0) || call(33, shared_name, 4, 0, 0, 0, 0) ||
+                call(33, shared_name, 2, 0, 0, 0, 0) != -13 || call(5, shared_name, 0x401, 0, 0, 0, 0) != -13 ||
+                call(216, shared_name, 0x702, 4, 0, 0660, 0) != -13 ||
+                call(5, (word)"/var/other-group", 0, 0, 0, 0, 0) != -13) return 126;
             if (call(136, (word)"/Library/Keychains", 0700, 0, 0, 0, 0) != -13 ||
                 call(136, (word)"/var/keychains", 0700, 0, 0, 0, 0) != -13 ||
                 call(5, (word)"/private/var/KEYCHA~1/test", 0, 0, 0, 0, 0) != -13) return 125;
@@ -605,6 +613,14 @@ int main(int argc, char **args, char **env) {
             if (expected == 2 && call(136, (word)"/var/owner", 0755, 0, 0, 0, 0)) return 98;
             word restricted = (word)"/var/restricted";
             if (expected == 2) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    word path = (word)(i ? "/var/other-group" : "/var/group-readable");
+                    unsigned stat[36];
+                    long writer = call(216, path, 0xa02, 4, 0, 0660, 0);
+                    if (writer < 0 || call(339, writer, (word)stat, 0, 0, 0, 0) || (stat[1] & 0777) != 0640 ||
+                        call(123, writer, -1, i ? 777 : advisory_group, 0, 0, 0) ||
+                        output(writer, "x", 1) != 1 || call(6, writer, 0, 0, 0, 0, 0)) return 127;
+                }
                 long file = call(216, (word)"/var/staging", 0x701, 0xffffffffu, 0, 0600, 0);
                 if (file < 0 || output(file, "ok", 2) != 2 || call(6, file, 0, 0, 0, 0, 0) ||
                     call(128, (word)"/var/staging", restricted, 0, 0, 0, 0)) return 123;

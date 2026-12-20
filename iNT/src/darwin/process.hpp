@@ -1853,7 +1853,7 @@ class Process {
         if ((mode & 2) && sealed) return {EROFS_, true};
         // Match statFile's virtual ownership. The guest does not change
         // credentials, so real and effective IDs select the same bits.
-        auto permission = uint32_t(info.mode) >> (owner ? 6 : 0);
+        auto permission = uint32_t(info.mode) >> (owner ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0);
         return (mode & ~permission) ? Result{EACCES_, true} : Result{0};
     }
 
@@ -3196,10 +3196,11 @@ public:
             // The initial descriptor follows the requested access mode.
             // Reopening an existing object never reapplies this argument.
             auto access = flags & O_ACCMODE_;
-            auto mode = uint32_t(a[4]) & 0755u; // default system creation mask 0022
+            constexpr uint32_t creationMask = 0022;
+            auto mode = uint32_t(a[4]) & 0777u & ~creationMask;
             if ((!useDefault && a[2] != classD) || a[3] || !(flags & O_CREAT_) ||
                 (access != O_WRONLY_ && access != O_RDWR_) ||
-                (mode != 0644 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
+                (mode != 0644 && mode != 0640 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[0], path);
             if (result.error) return result;
