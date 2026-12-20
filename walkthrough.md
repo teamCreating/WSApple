@@ -475,3 +475,9 @@ x64 构建、BootPanel 和 codesign、21 项采集测试以及 46 项 SystemRoot
 collate-194820 的 backboardd 已确认四项请求名称。通用 MIG 日志将 2821 外部描述符的地址和标志误解为 NDR 和参数，并只显示传输成功。现在仅为这类触控调用分列 kr 与 driver-kr，四个已观察的属性以外只记录 other 和类型，不打印值、未识别的名称或描述符地址片段。
 
 三组端口测试通过。实测普通未知键只显示 other，合法字典写入为 kr=0、driver-kr=e00002c7，坏字典为 e00002c2，长度、标志与地址错误不含设备成功记录。原版 SpringBoard 在第 47623 行成功打开此前缺失的本地化索引文件。
+
+## 2026-12-20 20:04:03 UTC+08:00 · 为首次主屏布局提供 Spotlight 原版应用及搜索资源
+
+collate-194820 已成功读取 UIKit 英文索引，随后第 49179 行在 FrontBoardServices 终止。对照本机 24C69 的 SBApplicationSceneHandleRequest、applicationWithBundleIdentifier: 和 FBSSceneClientIdentity，缺失的是 com.apple.Spotlight 的进程身份。此轮 lsd 只在 5618 和 5778 行读到“设置”的清单和程序，两份 csstore 均没有 Spotlight 路径。补入原始 Spotlight.app、英文资源、相关搜索框架与实际查询过的 CoreMaterial 材质资源，未更改应用身份或框架断言。
+
+新根核对 Spotlight 可执行文件 129504 字节、标识 com.apple.Spotlight。采集器在已核验 lsd 的启动记录中单列这两个应用成功打开的文件，忽略代理、错误身份、文件名不匹配、失败打开及停止后的记录。22 项离线回归通过，当前尚未实测新根的场景创建。

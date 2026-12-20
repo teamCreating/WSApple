@@ -284,6 +284,29 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
         self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
 
+    def test_launch_services_reports_only_observed_app_files(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        extra = (Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths").read_text().splitlines()
+        for app in ("Preferences", "Spotlight"):
+            self.assertIn(f"Applications/{app}.app", extra)
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Spotlight.app/Info.plist -> 4\n"
+        program = info.replace("Info.plist", "Spotlight")
+        prefs = program.replace("Spotlight", "Preferences")
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            return phase5a.inspect_worker(path, 24, lsd, True).get("applicationOpens")
+
+        self.assertEqual(inspect(proxy + service + info + info + program + prefs),
+                         {"Spotlight": {"infoLine": 5, "executableLine": 7}, "Preferences": {"executableLine": 8}})
+        for trace in (proxy + info + service, proxy + service + STOP + info,
+                      proxy + service.replace("platform=1", "platform=0") + info,
+                      proxy + service + info.replace("-> 4", "-> errno 2"),
+                      proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
+            self.assertIsNone(inspect(trace))
+
     def test_hid_queue_requires_one_authenticated_exchange(self):
         workers = self.folder / "workers"
         workers.mkdir()

@@ -108,6 +108,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在 24C69 上，SpringBoardHome 创建本地化分区索引时依赖 `System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist`。若主线程在 `UILocalizedIndexedCollation.m` 第 61 行断言失败，检查这个目录的访问结果和原版 plist 的 `UICollationKey`。同版固件的英文索引有 27 个分区标题。
 
+主屏首次布局还会请求 `com.apple.Spotlight` 的场景。若 FrontBoardServices 在 `identityForProcessIdentity:` 收到空参数，先核对 `Applications/Spotlight.app` 的原始清单及可执行文件，并用新数据目录重建 LaunchServices 索引。`services["com.apple.lsd"].attempts` 各次启动下的 `applicationOpens` 仅记录 mobile 域 lsd 首次成功打开 Spotlight 和 Preferences 清单、可执行文件的行号。还需独立核对应用登记结果及 SpringBoard 的场景请求。
+
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
 
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。

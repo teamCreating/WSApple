@@ -47,6 +47,8 @@ SERVICE = re.compile(r"com\.apple\.xpc\.launchd\|.*?\((?:user/\d+|system)/([\w.-
                      r"<(\w+)>: (.*)")
 IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) version=(\d+) platform=([01]) path=(/.+)")
 DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
+APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                      r"path=/Applications/(Preferences|Spotlight)\.app/(Info\.plist|\1) -> [0-9a-f]{1,8}")
 
 
 MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
@@ -528,6 +530,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     milestones = {}
     target_index = 1 if via_proxy else 0
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
+    lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
+    opened = {}
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     setup = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
@@ -565,6 +569,12 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         elif current and not current["dyldLine"] and (match := DYLD.match(line)):
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
+        elif lsd and current and current["dyldLine"] and len(images) == target_index + 1:
+            if STOP.fullmatch(line) or " exit[1] " in line:
+                lsd = False
+            elif match := APP_OPEN.fullmatch(line):
+                field = "infoLine" if match[2] == "Info.plist" else "executableLine"
+                opened.setdefault(match[1], {}).setdefault(field, number)
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
             if "exit" not in result and "stop" not in milestones:
                 context.observe(number, line)
@@ -601,6 +611,10 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             return result
     target = images[target_index]
     result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
+    if opened and result["imageVerified"] and target["uid"] == target["gid"] == 501:
+        # Open calls establish file access only. Registration and activation
+        # require separate evidence from the store and the running app.
+        result["applicationOpens"] = opened
     if result["imageVerified"] and track:
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
