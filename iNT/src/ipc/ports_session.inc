@@ -13,7 +13,7 @@ static constexpr uint8_t entryReader = 0x41;
 // supplied by the transport. Guest OOL pad bytes are always cleared.
 static constexpr uint8_t senderTaskName = 0x42;
 static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
-static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
+static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear pixels
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
 static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
 size_t pendingSessionBytes = 0;

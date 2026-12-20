@@ -504,8 +504,8 @@ static int systemPower() {
     return 0;
 }
 
-static std::array<uint32_t, 45> linearBGRA() {
-    // IOSurfaceCreate, parent 0, private 17 x 3 BGRA with implicit row padding.
+static std::array<uint32_t, 45> linearSurface(uint32_t format) {
+    // IOSurfaceCreate, parent 0, private 17 x 3 with implicit row padding.
     std::array<uint32_t, 45> create{0, 1, 0, 1, 0, 0, 112};
     auto dict = create.data() + 7;
     dict[0] = 0xd3; dict[1] = 0x81000003;
@@ -514,7 +514,7 @@ static std::array<uint32_t, 45> linearBGRA() {
     dict[10] = 0x08000010; std::memcpy(dict + 11, "IOSurfaceHeight", 16);
     dict[15] = 0x04000020; dict[16] = 3;
     dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
-    dict[25] = 0x84000020; dict[26] = 0x42475241;
+    dict[25] = 0x84000020; dict[26] = format;
     create[39] = 0xc68;
     return create;
 }
@@ -886,7 +886,7 @@ static int mobileFramebuffer() {
     CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 92 && !msg[8] && msg[9] == 40 &&
           msg[10] == 63 && msg[11] == 63 && msg[12] == 262144 && !msg[13] && msg[14] == 16384 && !msg[15] &&
           msg[16] == 16384 && !msg[17] && msg[18] == 0x10000 && !msg[19] && !msg[20] && !msg[21] && !msg[22]);
-    auto create = linearBGRA();
+    auto create = linearSurface(0x42475241);
     auto dict = create.data() + 7;
     iuwp::IOPropertyInfo fields[3]{};
     auto properties = std::span(reinterpret_cast<const uint8_t*>(dict), 112);
@@ -967,9 +967,28 @@ static int mobileFramebuffer() {
     panel[pool] ^= 1;
     panel[flag] = 0x0b000002;
     CHECK(!layout());
+    // SpringBoard 24C69 on D27. The full-screen intermediate has padding
+    // and a different format from the final BGRA framebuffer.
+    panel = {0xd3, 0x8100000a};
+    intField("IOSurfaceWidth", 1170); intField("IOSurfaceBytesPerElement", 4);
+    intField("IOSurfacePixelFormat", 0x77333072); intField("IOSurfaceBytesPerRow", 4864);
+    intField("IOSurfaceHeight", 2532); intField("IOSurfaceCacheMode", 1024);
+    intField("IOSurfaceAllocSize", 12320768); intField("IOSurfaceMapCacheAttribute", 2);
+    keyField("IOSurfacePixelSizeCastingAllowed");
+    panel.push_back(0x0b000001);
+    keyField("IOSurfaceName");
+    textField(0x89000000, "SpringBoard");
+    const iuwp::IOSurfaceLayout wide{1170, 2532, 4864, 0, 0x77333072, 12320768, 4};
+    CHECK(panel.size() * 4 == 392 && layout() == wide);
+    auto invalidWide = wide;
+    invalidWide.allocSize = wide.stride * wide.height - 1;
+    CHECK(!iuwp::validSurfaceLayout(invalidWide));
+    invalidWide = wide;
+    invalidWide.bytesPerElement = 3;
+    CHECK(!iuwp::validSurfaceLayout(invalidWide));
     for (auto index : {4, 5, 33, 39}) {
         auto saved = create[index];
-        create[index] = index == 39 ? 0x11f : 1; // Parent, non-BGRA or insufficient capacity.
+        create[index] = index == 39 ? 0x11f : 1; // Parent, unknown format or insufficient capacity.
         CHECK(!rpc(client, MIG_io_connect_method, create) && msg[1] == 36 && msg[8] && views.empty());
         create[index] = saved;
     }
@@ -1107,6 +1126,13 @@ static int mobileFramebuffer() {
     CHECK(!method(fb, end)); // The configured panel is larger than this surface.
     app.kernel.display = {17, 3, 1};
     CHECK(!method(fb, end) && msg[8] == 0xe00002d5 && !surfaceTrap(3, source));
+    // Same dimensions and bytes per element, but never a BGRA scanout.
+    CHECK(!rpc(client, MIG_io_connect_method, linearSurface(0x77333072)) &&
+          created() && msg[28] == 0x77333072);
+    swap[0xdc / 4] = msg[16];
+    CHECK(!method(fb, end) && msg[8] == iuwp::IOSurfaceStore::unsupported && !attempts);
+    CHECK(!surfaceTrap(5, swap[0xdc / 4]) && views.size() == 2);
+    swap[0xdc / 4] = source;
     for (auto offset : {0xd8, 0xdc, 0xe0, 0xec, 0xf4, 0x14c, 0x158, 0x18c, 0x190, 0x2e8, 0x30c}) {
         swap[offset / 4] ^= 0x80000000;
         CHECK(!method(fb, end));
@@ -1961,7 +1987,7 @@ static int bootTaskNames() {
 
 // Exercise the stock IOSurfaceCreateMachPort / IOSurfaceLookupFromMachPort ABI
 // through the two published boot services below, including the private WSM hop.
-static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
+static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, uint32_t format) {
     using namespace idroid::ipc;
     auto rpc = [](auto& endpoint, uint32_t dest, std::span<const uint32_t> body,
                   uint32_t method = MIG_io_connect_method, uint32_t capacity = sizeof(Guest::words)) {
@@ -1989,10 +2015,10 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
         client = msg[7];
         return 0;
     };
-    auto descriptor = [](const auto& msg) {
+    auto descriptor = [format](const auto& msg) {
         return msg[1] == 340 && msg[5] == 2965 && !msg[8] && msg[9] == 0x120 && msg[16] &&
                msg[18] == 384 && msg[20] == 17 && msg[22] == 3 && msg[24] == 128 && !msg[26] &&
-               msg[28] == 0x42475241 && msg[34] == 0x01010004 && !msg[82] && !msg[83] && !msg[84];
+               msg[28] == format && msg[34] == 0x01010004 && !msg[82] && !msg[83] && !msg[84];
     };
     auto pixels = [](auto& endpoint) -> uint32_t* {
         auto& msg = endpoint.guest.words;
@@ -2006,7 +2032,7 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
     auto& sent = tx.guest.words;
     auto& msg = rx.guest.words;
     auto& views = rx.guest.sessionViews;
-    CHECK(!rpc(tx, source, linearBGRA()) && descriptor(sent));
+    CHECK(!rpc(tx, source, linearSurface(format)) && descriptor(sent));
     const auto id = sent[16];
     auto* from = pixels(tx);
     CHECK(from);
@@ -2646,7 +2672,8 @@ static int bootExplicitTaskNames() {
         // Private wire markers cannot be injected by a regular OOL descriptor.
         const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
-        CHECK(!bootSurfacePorts(tx, rx, inbox, receive));
+        for (auto format : {0x42475241u, 0x77333072u})
+            CHECK(!bootSurfacePorts(tx, rx, inbox, receive, format));
         // A 24C69 fence transaction carries a physical COPY_SEND array, then
         // a separate virtual-copy buffer. Both offsets are sender addresses.
         auto fence = tx.trap(M_mach_reply_port);

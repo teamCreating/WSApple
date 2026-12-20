@@ -8,6 +8,11 @@
 #include <string_view>
 
 namespace iuwp {
+inline constexpr uint32_t surfaceBGRA = 0x42475241;
+// kCVPixelFormatType_30RGBLEPackedWideGamut. QuartzCore uses this as a
+// four-byte intermediate. Keep the original bits and format across tasks.
+inline constexpr uint32_t surfaceW30R = 0x77333072;
+
 struct IOSurfaceLayout {
     uint32_t width, height, stride, offset, format, allocSize, bytesPerElement;
     bool operator==(const IOSurfaceLayout&) const = default;
@@ -15,12 +20,13 @@ struct IOSurfaceLayout {
 
 inline bool validSurfaceLayout(const IOSurfaceLayout& p) {
     return p.width && p.height && p.width <= 16384 && p.height <= 16384 &&
-           p.format == 0x42475241 && p.bytesPerElement == 4 && p.stride >= p.width * 4 &&
+           (p.format == surfaceBGRA || p.format == surfaceW30R) &&
+           p.bytesPerElement == 4 && p.stride >= p.width * 4 &&
            p.stride <= 262144 && !(p.stride % 4) && !(p.offset % 64) &&
            uint64_t(p.stride) * p.height + p.offset <= p.allocSize && p.allocSize <= (256u << 20);
 }
 
-// Private, linear BGRA only. Unknown keys could request a different layout,
+// Private, linear, single-plane only. Unknown keys could request a different layout,
 // backing store or visibility. Validate the entire dictionary before allocating.
 inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
     enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name,
@@ -94,9 +100,9 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             fields[field] = numbers[next++] = value;
         }
     }
-    constexpr uint32_t bgra = 0x42475241, maxBytes = 256u << 20;
+    constexpr uint32_t maxBytes = 256u << 20;
     uint32_t w = fields[Width].value_or(0), h = fields[Height].value_or(0);
-    if (!data.empty() || !w || !h || w > 16384 || h > 16384 || fields[Format] != bgra ||
+    if (!data.empty() || !w || !h || w > 16384 || h > 16384 || !fields[Format] ||
         fields[Bytes].value_or(4) != 4 || fields[ElemW].value_or(1) != 1 ||
         fields[ElemH].value_or(1) != 1) return std::nullopt;
     uint32_t stride = fields[Stride].value_or((w * 4 + 63) & ~63u);
@@ -104,7 +110,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     uint64_t end = offset + uint64_t(stride) * h;
     if (end > maxBytes) return std::nullopt;
     uint32_t size = fields[Alloc].value_or(uint32_t(end));
-    IOSurfaceLayout p{w, h, stride, offset, bgra, size, 4};
+    IOSurfaceLayout p{w, h, stride, offset, *fields[Format], size, 4};
     if (!validSurfaceLayout(p)) return std::nullopt;
     return p;
 }

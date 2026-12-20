@@ -298,7 +298,9 @@ public:
         if (!source) return missing;
         if (!source->displayable) return busy;
         const auto& p = source->layout;
-        if (p.format != 0x42475241 || p.bytesPerElement != 4 || p.width != width || p.height != height)
+        // The display sink only accepts BGRA. Packed 10-bit intermediates
+        // must be rendered by the guest before they can be presented.
+        if (p.format != surfaceBGRA || p.bytesPerElement != 4 || p.width != width || p.height != height)
             return unsupported;
         const uint64_t pitch = uint64_t(width) * 4;
         if (!pitch || !height || pitch > p.stride || uint64_t(p.stride) * height + p.offset > p.allocSize)
