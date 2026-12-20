@@ -2,6 +2,7 @@ System/Library/RunningBoard
 System/Library/FeatureFlags
 System/Library/UserManagement
 usr/libexec/usermanagerd
+usr/libexec/wirelessperceptiond
 usr/libexec/containermanagerd
 usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper
@@ -18,6 +19,8 @@ System/Library/PrivateFrameworks/SpringBoardHome.framework
 System/Library/PrivateFrameworks/SpringBoardFoundation.framework
 System/Library/PrivateFrameworks/SpringBoardDisplay.framework
 System/Library/PrivateFrameworks/BackBoardServices.framework
+System/Library/PrivateFrameworks/AttentionAwareness.framework
+System/Library/PrivateFrameworks/WirelessPerception.framework
 System/Library/PrivateFrameworks/BackBoardHIDEventProcessors.framework
 System/Library/PrivateFrameworks/BackBoardHIDTouchEventProcessor.framework
 System/Library/PrivateFrameworks/FrontBoard.framework

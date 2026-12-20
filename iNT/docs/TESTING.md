@@ -80,7 +80,9 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 `phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
-在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源和原版“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。
+已核验的目标进程在 `services.*.attempts[].milestones` 中记录二进制设备通知注册、HID 请求与回复、显示请求的物理日志行，以及异常停止时可见的客体调用栈。每类请求最多保留 16 项。应按同一 PID 和端口对照原始日志。HID 连接成功并不能验证触摸事件，显示请求的 `waiting` 也不能验证首帧。
+
+在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源和原版“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
 `--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library`、`mobile/Library/MobileContainerManager` 和 `keybags`，由客体的 usermanagerd 生成测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
 

@@ -36,6 +36,14 @@ def image(pid, path, version):
 PROXY_IMAGE = image(45, phase5a.PROXY, 46)
 BACK_IMAGE = image(45, BACK, 57)
 SPRING_IMAGE = image(15, SPRING, 16)
+MSG = "pc=23fd83cd0 mach_msg2_trap[-47] 17ffffdc40 "
+ITERATOR = (MSG + "200000003 f480001513 140300000703 b4400000000 140300000001 30 0 "
+            "io-iterator=3403 wake=3303 service=0 mig=2884 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
+REQUEST = MSG + "403304003 6880131513 160300003b03 1117000000603 160300000004 6c 0 -> waiting thread=1\n"
+REPLY = MSG + "400000001 2880000012 4503 111d400000000 1 0 0 -> 0\n"
+DISPLAY = (MSG + "400304003 1800131513 160300003803 5b917500000603 160300000000 44 0 "
+           "ipc=send port=3803 id=5b9175 size=24 kr=0 -> waiting thread=1\n")
+STOP = "stop pc=18959fa54 lr=18959fa54 thread=1 sp=17ffffe0e0 fp=17ffffe120\n"
 
 
 class BootEvidence(unittest.TestCase):
@@ -97,6 +105,58 @@ class BootEvidence(unittest.TestCase):
             with self.subTest(trace=trace):
                 worker.write_text(PROXY_IMAGE + trace, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
+
+    def test_verified_image_milestones(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        wireless = "com.apple.wirelessperceptiond"
+        startup = STARTUP + (
+            f"pc=23a posix_spawn[244] 0 path={phase5a.PROXY} task=100 pid=25 host-pid=1010 suspended=0 -> 0\n"
+            f"com.apple.xpc.launchd| (user/501/{wireless} [25]) <Notice>: xpcproxy spawned with pid 25\n")
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+        (workers / "25.stderr.log").write_text(image(25, phase5a.PROXY, 28) +
+            image(25, "/usr/libexec/wirelessperceptiond", 39) + REQUEST, encoding="utf-8")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + DISPLAY + image(15, "/other", 71) + DISPLAY,
+                                              encoding="utf-8")
+        marker, dyld = BACK_IMAGE.splitlines(keepends=True)
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + REQUEST + marker + REPLY + dyld +
+            ITERATOR + REQUEST + REPLY + "frame[0]=123\n" + STOP + "frame[0]=18959f99c\nframe[1]=2cf406d9c\n"
+            "frame[3]=123\nframe[2]=456\n", encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertTrue(report["targetImagesVerified"])
+        services = report["services"]
+        self.assertTrue(services[wireless]["imageVerified"])
+        self.assertNotIn("milestones", services[wireless]["attempts"][0])
+        self.assertEqual(services["com.apple.SpringBoard"]["attempts"][0]["milestones"],
+                         {"displaySend5b9175": [{"line": 3, "trap": "waiting"}]})
+        self.assertEqual(services["com.apple.backboardd"]["attempts"][0]["milestones"], {
+            "ioIterator2884": [{"line": 7, "trap": "0"}],
+            "hidRequest70000": [{"line": 8, "trap": "waiting"}],
+            "hidReply70100": [{"line": 9, "trap": "0"}],
+            "stop": {"line": 11, "pc": "0x18959fa54", "frames": [
+                {"line": 12, "pc": "0x18959f99c"}, {"line": 13, "pc": "0x2cf406d9c"}]},
+        })
+
+    def test_rejects_failed_and_misplaced_milestones(self):
+        worker = self.folder / "45.stderr.log"
+        for invalid in (BACK_IMAGE.replace("pid=45", "pid=46"), BACK_IMAGE.replace("f 2d ", "f 2e "),
+                        BACK_IMAGE.replace("platform=1", "platform=0"), BACK_IMAGE.replace(BACK, "/other")):
+            worker.write_text(PROXY_IMAGE + invalid + REQUEST + STOP, encoding="utf-8")
+            self.assertNotIn("milestones", phase5a.inspect_worker(worker, 45, BACK, True))
+        bad = [
+            ITERATOR.replace("kr=0", "kr=5"), ITERATOR.replace(" -> 0", " -> errno 4e"),
+            ITERATOR.replace("io-iterator=3403", "io-iterator=0"), ITERATOR.replace("b44", "b43"),
+            ITERATOR.replace("f480001513", "f400001513"), ITERATOR.replace("140300000001", "140300000000"),
+            REQUEST.replace("waiting thread=1", "1000000a"), REQUEST.replace("403304003", "403304002"),
+            REQUEST.replace("160300003b03 1117000000603", "1117000000603 160300003b03"),
+            REQUEST.replace(" ->", " ipc=send port=3b03 id=11170 size=104 kr=1000000a ->"),
+            REPLY.replace(" -> 0", " -> 10004004"), "guest output " + REPLY,
+            DISPLAY.replace("kr=0", "kr=5"), DISPLAY.replace("port=3803", "port=4703"),
+            DISPLAY.replace("5b917500000603", "5b917600000603"), "frame[0]=123\n",
+            "guest output " + STOP, STOP.replace("pc=", "bogus="),
+        ]
+        worker.write_text(PROXY_IMAGE + BACK_IMAGE + "".join(bad), encoding="utf-8")
+        self.assertEqual(phase5a.inspect_worker(worker, 45, BACK, True)["milestones"], {})
 
     def test_launchd_correlation(self):
         workers = self.folder / "workers"

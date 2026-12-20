@@ -19,6 +19,7 @@ TARGETS = {
 }
 SERVICES = {
     **TARGETS,
+    "com.apple.wirelessperceptiond": "/usr/libexec/wirelessperceptiond",
     "com.apple.notifyd": "/usr/sbin/notifyd",
     "com.apple.runningboardd": "/usr/libexec/runningboardd",
     "com.apple.logd": "/usr/libexec/logd",
@@ -36,6 +37,56 @@ SERVICE = re.compile(r"com\.apple\.xpc\.launchd\|.*?\((?:user/\d+|system)/([\w.-
                      r"<(\w+)>: (.*)")
 IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) version=(\d+) platform=([01]) path=(/.+)")
 DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
+
+
+MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
+                  r" -> (0|waiting thread=[1-9][0-9]*)")
+ITERATOR = re.compile(r" io-iterator=[1-9a-f][0-9a-f]{0,7} wake=[1-9a-f][0-9a-f]{0,7} service=[0-9a-f]{1,8}"
+                      r" mig=2884 ndr=[0-9]+ arg0=[0-9]+ arg1=[0-9]+ kr=0")
+STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
+FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
+
+
+def record_milestone(events, number, line):
+    """Only retain line numbers, trap outcomes and guest code addresses."""
+    if stop := events.get("stop"):
+        frames = stop["frames"]
+        if (len(frames) < 32 and number == stop["line"] + len(frames) + 1 and
+                (frame := FRAME.fullmatch(line)) and frame[1] == str(len(frames)) and
+                int(frame[2], 16) < (1 << 47)):
+            frames.append({"line": number, "pc": "0x" + frame[2]})
+        return
+    if stop := STOP.fullmatch(line):
+        events["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
+        return
+    if not (trap := MSG2.fullmatch(line)):
+        return
+
+    # mach_msg2 packs the message ID into the high half of x4. Match the
+    # actual send layout, never a coincidental substring of a port or PC.
+    _, flags, header, ports, message, counts, _, _ = (int(x, 16) for x in trap[1].split())
+    remote, msg_id = ports & 0xffffffff, message >> 32
+    size, bits, descriptors = header >> 32, header & 0xffffffff, counts & 0xffffffff
+    detail, outcome = trap[2], trap[3]
+    if not remote or not (flags & 1):
+        return
+    if (msg_id == 2884 and size >= 56 and bits == 0x80001513 and descriptors == 1 and
+            outcome == "0" and ITERATOR.fullmatch(detail)):
+        event = "ioIterator2884"
+    elif msg_id == 70000 and (size, bits, descriptors) == (104, 0x80131513, 4) and not detail:
+        event = "hidRequest70000"
+    elif msg_id == 70100 and (size, bits, descriptors) == (40, 0x80000012, 1) and not detail and outcome == "0":
+        event = "hidReply70100"
+    elif (msg_id == 0x5b9175 and size == 24 and not descriptors and
+          detail == f" ipc=send port={remote:x} id=5b9175 size=24 kr=0"):
+        event = "displaySend5b9175"
+    else:
+        return
+    # A send followed by a wait is distinct from a completed trap. Neither
+    # implies a paired reply, a displayed frame, or delivered input.
+    samples = events.setdefault(event, [])
+    if len(samples) < 16:
+        samples.append({"line": number, "trap": "0" if outcome == "0" else "waiting"})
 
 
 def disable_missing_jobs(sysroot, data):
@@ -82,6 +133,9 @@ def inspect_worker(path, pid, expected, via_proxy):
         result["error"] = "Missing worker log"
         return result
     current = None
+    milestones = {}
+    target_index = 1 if via_proxy else 0
+    track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     for number, line in trace_lines(path):
         if not line:
             continue
@@ -101,6 +155,8 @@ def inspect_worker(path, pid, expected, via_proxy):
         elif current and not current["dyldLine"] and (match := DYLD.match(line)):
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
+        elif track and current and current["dyldLine"] and len(images) == target_index + 1:
+            record_milestone(milestones, number, line)
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
             del result["recentLookups"][:-5]
@@ -128,8 +184,10 @@ def inspect_worker(path, pid, expected, via_proxy):
         result["proxyVerified"] = first["path"] == PROXY and first["platform"] == 1 and bool(first["dyldLine"])
         if not result["proxyVerified"] or len(images) < 2 or images[1]["version"] <= first["version"]:
             return result
-    target = images[1] if via_proxy else images[0]
+    target = images[target_index]
     result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
+    if result["imageVerified"] and track:
+        result["milestones"] = milestones
     return result
 
 

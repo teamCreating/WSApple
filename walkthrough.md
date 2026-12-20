@@ -159,3 +159,9 @@ trust_ports 三组通过。build/phase5a-iter-161954 中 PID 13 的 244 与 204 
 原版 backboardd 对本进程已接收的 HID 端口发起 70000，首描述符为自己受限 task name 的 COPY_SEND。现在同进程 transfer 预检、排队、取回和丢弃均独立跟踪该权利。显式排除控制端口及 MAKE_SEND，未扩展跨进程能力。增加排队持有、无可见引用、最后释放和销毁未读队列的测试。
 
 trust_ports 三组通过。build/phase5a-hidopen-162542 的 PID 13 在第 3601 行成功发送，第 3644 行真实处理程序返回 70100，3648 行主线程恢复，随后成功向新连接发送 70003。这仅证实 HID 连接打开。另一次诊断 build/phase5a-waitstack-162413 的调用栈将后续主线程等待定位到 AttentionAwareness 经 WirelessPerception 发起的 dispatch group。
+
+## 2026-12-20 16:35:20 UTC+08:00 · Phase 5A iOS · 补齐无线感知服务并记录目标进程的消息证据
+
+对照 build/phase5a-hidopen-162542，加入同版本 wirelessperceptiond 及两个框架的目录顶层文件。build/phase5a-wireless-162702 中 PID 25 收到 PID 13 实际请求，PID 13 第 3823 行收到回复、3832 行唤醒此前停住的 dispatch group，随后进入窗口服务器创建流程。BaseBoard 在系统容器路径返回空值后抛出异常。PID 28 在调用方身份查询时遇到未实现的 persona(10)，与 lsd 的错误序列相同。
+
+证据收集器关联 wirelessperceptiond 受信映像，按已核验的目标 PID 和 dyld 注册边界记录 2884、70000、70100、显示 0x5b9175 及异常栈的原始位置。九项离线测试通过。回放该轮日志能够定位 PID 13 的两次 HID 回复和 PID 15 的显示等待，仍未证明首帧、输入或应用切换。
