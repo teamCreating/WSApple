@@ -8,6 +8,125 @@
 #include <iomanip>
 #include <limits>
 
+static bool checkApplicationContainer() {
+    using iuwp::system_process::matchesApplicationContainer;
+    constexpr std::string_view identifier = "org.example.fixture";
+    // A synthetic bplist with two-byte offsets, one-byte references, a
+    // nested identifier and the same integer used in two top-level fields.
+    std::vector<uint8_t> data{'b','p','l','i','s','t','0','0'};
+    std::vector<uint8_t> offsets;
+    auto object = [&](std::initializer_list<uint8_t> bytes) {
+        const auto pos = data.size();
+        offsets.push_back(uint8_t(pos >> 8));
+        offsets.push_back(uint8_t(pos));
+        data.insert(data.end(), bytes);
+        return pos;
+    };
+    auto string = [&](std::string_view value) {
+        const auto pos = object({0x5f, 0x10, uint8_t(value.size())});
+        data.insert(data.end(), value.begin(), value.end());
+        return pos;
+    };
+    const auto root = object({0xd4, 1, 2, 3, 4, 5, 6, 7, 6});
+    const auto key = string("MCMMetadataIdentifier");
+    string("MCMMetadataContentClass");
+    string("MCMMetadataInfo");
+    const auto extra = string("MCMMetadataInfX");
+    string(identifier);
+    const auto content = object({0x10, 2});
+    const auto nested = object({0xd1, 1, 8});
+    string("org.example.nested");
+    const auto table = data.size();
+    data.insert(data.end(), offsets.begin(), offsets.end());
+    const auto trailer = data.size();
+    data.resize(trailer + 32);
+    data[trailer + 6] = 2;
+    data[trailer + 7] = 1;
+    data[trailer + 15] = 9;
+    data[trailer + 31] = uint8_t(table);
+    if (!matchesApplicationContainer(data, identifier) ||
+        matchesApplicationContainer(data, "org.example.nested") ||
+        matchesApplicationContainer(data, "")) return false;
+    for (size_t n = 0; n < data.size(); ++n)
+        if (matchesApplicationContainer(std::span<const uint8_t>(data).first(n), identifier)) return false;
+    auto rejects = [&](size_t pos, uint8_t replacement) {
+        auto altered = data;
+        altered[pos] = replacement;
+        return !matchesApplicationContainer(altered, identifier);
+    };
+    return rejects(7, '1') && rejects(content + 1, 12) && rejects(content, 0x51) &&
+           rejects(extra + 3 + 14, 'o') && rejects(root + 1, 8) && rejects(root + 8, 9) &&
+           rejects(nested + 2, 0) && rejects(key + 1, 0x13) && rejects(key + 2, 255) &&
+           rejects(table + 3, 8) && rejects(table + 4, 255) && rejects(trailer + 6, 3) &&
+           rejects(trailer + 7, 0) && rejects(trailer + 8, 255) && rejects(trailer + 23, 9) &&
+           rejects(trailer + 24, 255) && rejects(trailer + 31, uint8_t(table - 1));
+}
+
+static bool checkApplicationConstraint() {
+    using namespace iuwp::codesign;
+    std::array<uint8_t, 77> request{
+        0x70,75, 2,1,1, 0xb0,70,
+        0x30,9, 12,4,'c','c','a','t', 2,1,0,
+        0x30,9, 12,4,'c','o','m','p', 2,1,1,
+        0x30,35, 12,4,'r','e','q','s', 0xb0,27,
+        0x30,25, 12,18,'s','i','g','n','i','n','g','-','i','d','e','n','t','i','f','i','e','r', 12,3,'a','b','c',
+        0x30,9, 12,4,'v','e','r','s', 2,1,1
+    };
+    auto id = spawnSigningIdentifier(request);
+    if (!id || !derKeyIs(*id, "abc")) return false;
+    for (size_t i = 0; i < request.size(); ++i) {
+        if (spawnSigningIdentifier(iuwp::Bytes(request).first(i))) return false;
+        auto bad = request;
+        bad[i] ^= 0xff;
+        if (spawnSigningIdentifier(bad)) return false;
+    }
+    using namespace iuwp::spawn_abi;
+    auto path = std::string(mobileContainers) + "A0123456-1234-ABCD-9876-123456789ABC";
+    if (!applicationContainer(path) || applicationContainer(path + "/..") ||
+        applicationContainer(path.substr(1))) return false;
+    path.back() = '/';
+    if (applicationContainer(path)) return false;
+    iuwp::Mounts::Credentials user{501, 501, 4, {501, 250, 299, 286}};
+    if (!mobileGroups(user)) return false;
+    user.groups[2] = 250;
+    if (mobileGroups(user)) return false;
+    user.groups[2] = 99;
+    return !mobileGroups(user);
+}
+
+static bool checkSystemApplications() {
+    using namespace iuwp::codesign;
+    for (const auto& app : systemApplications) {
+        BootSigning signedApp{};
+        signedApp.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        signedApp.identity.identifier = app.identifier;
+        signedApp.identity.cdHash = app.hash;
+        signedApp.identity.derEntitlementsError = 0;
+        signedApp.identity.derEntitlements = {1};
+        signedApp.member = StaticTrustEntry{2, 0, 14};
+        auto allowed = [&] { return signedApp.allowsSystemApplication(app.executable, 1); };
+        if (!allowed() || signedApp.allowsSystemService(1) ||
+            signedApp.allowsSystemApplication(app.executable, 2) ||
+            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1)) return false;
+        auto reject = [&](auto change) {
+            auto other = signedApp;
+            change(other);
+            return !other.allowsSystemApplication(app.executable, 1);
+        };
+        if (!reject([](auto& a) { a.identity.cdHash[0] ^= 1; }) ||
+            !reject([](auto& a) { a.identity.identifier += ".other"; }) ||
+            !reject([](auto& a) { a.identity.flags &= ~bootStatusPlatform; }) ||
+            !reject([](auto& a) { a.identity.derEntitlements.clear(); }) ||
+            !reject([](auto& a) { a.identity.derEntitlementsError = 1; }) ||
+            !reject([](auto& a) { a.identity.serviceProxy = true; }) ||
+            !reject([](auto& a) { a.member.reset(); }) ||
+            !reject([](auto& a) { a.member->constraintCategory = 1; }) ||
+            !reject([](auto& a) { a.member->flags = 1; }) ||
+            !reject([](auto& a) { a.embedded = EmbeddedLaunchPolicy::unsupported; })) return false;
+    }
+    return true;
+}
+
 static bool checkSpawnPolicyLayout() {
     using namespace iuwp::spawn_abi;
     constexpr size_t page = 16384;
@@ -615,6 +734,9 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkServiceJetsam()) return 20;
     if (!checkPanelButton()) return 21;
     if (!checkSpawnPolicyLayout()) return 22;
+    if (!checkSystemApplications()) return 23;
+    if (!checkApplicationContainer()) return 24;
+    if (!checkApplicationConstraint()) return 25;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

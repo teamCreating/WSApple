@@ -47,6 +47,9 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     if (paths.init || paths.systemPid) {
         auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
+        if (paths.systemApplication && (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+            !checked.allowsSystemApplication(paths.executableName, paths.systemParent)))
+            throw std::runtime_error("invalid system application image");
         paths.signing = std::move(checked.identity);
         if (paths.init) {
             if (image.hasCodeSignature && !(paths.signing.flags & codesign::bootStatusSigned))
@@ -84,6 +87,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
+        target.systemApplication = false;
         target.replaceImage = {};
         target.nanoAllocator = false;
         if (!request.keepBootstrap) target.systemBootstrap.reset();
@@ -224,7 +228,11 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
-            state.systemService > 1 ||
+            state.systemService > 1 || state.systemApplication > 1 ||
+            (state.systemApplication && (state.systemService || !state.foregroundApplication ||
+                !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+                state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
+                state.credentials.uid != 501 || state.credentials.gid != 501)) ||
             (state.posixCredentials && !state.credentials.uid) ||
             ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
@@ -291,6 +299,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
         paths.systemService = state.systemService != 0;
+        paths.systemApplication = state.systemApplication != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
         paths.systemAuditVersion = state.auditVersion;

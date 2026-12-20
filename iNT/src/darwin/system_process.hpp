@@ -3,6 +3,7 @@
 
 #include "../vfs/files.hpp"
 #include "spawn_abi.hpp"
+#include "application_container.hpp"
 #include "persona.hpp"
 #include "../loader/link.hpp"
 #include "../security/boot_signing.hpp"
@@ -73,7 +74,7 @@ struct Startup {
     Mounts::Login login{};
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
     uint32_t launchPersona = 0;
-    uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0;
+    uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0, systemApplication = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
     uint64_t parentUniqueId = 0;
@@ -625,6 +626,14 @@ public:
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
             auto image = parse(file, mode);
             auto checked = codesign::bootSigning(image, file, trust.get());
+            if (policy.systemApplication() &&
+                (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
+                 !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
+                 !spawn_abi::mobileGroups(state.credentials) || checked.identity.identifier != policy.signingIdentifier ||
+                 !checked.allowsSystemApplication(guest, state.parent))) {
+                if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
+                return {EACCES_, true};
+            }
             signing = std::move(checked.identity);
             if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
@@ -642,7 +651,10 @@ public:
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=port-limit-image");
                 return {EACCES_, true};
             }
-            if (policy.systemService()) {
+            if (policy.systemApplication()) {
+                if (trace) std::fprintf(stderr, " system-application-image-category=%u",
+                                        unsigned(checked.member->constraintCategory));
+            } else if (policy.systemService()) {
                 // Only a verified System Mode init can request this path.
                 // The pinned image was opened below the read-only guest root.
                 if (!checked.allowsSystemService(state.parent)) {
@@ -696,6 +708,7 @@ public:
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
         state.systemService = !application && state.parent == 1 && policy.systemService();
+        state.systemApplication = policy.systemApplication();
         const bool proxy = state.systemService &&
                            !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
         Handle panelWriter;

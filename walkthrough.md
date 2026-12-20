@@ -670,3 +670,10 @@ lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 h
 - broker-003402 的 launchd 由 RunningBoard 请求启动原版 Setup，多次遇到 spawn-launch=3、spawn-type=0x100，首个请求在启动日志 57156 行。依照 Apple 公开 XNU 的 cs_blobs.h、spawn_internal.h 和 24C69 libsystem_sandbox 的 setter 布局，分别处理应用和系统服务的参数，不把两种签名约束混在一起。
 - 仅解析 APP_DEFAULT、非替换、无附加安全和崩溃标志的应用请求。识别 MacHeader、144 字节策略项和 0x450 字节 Sandbox 结构。检查边界、长度、字符串和终止符，忽略未初始化尾部。记录可打印策略名、配置名和容器类别及长度，不记录容器值和原始策略数据。应用实际生成仍返回 ENOTSUP，待核对与签名一致的启动条件。
 - 新的布局与拒绝测试通过，codesign 检查 13 个签名页及损坏副本。x64 编译、sysctl 和 46 项 SystemRoot / Cache 回归通过。
+
+## 2026-12-21 01:02:15 UTC+08:00 · iOS 5A · 核对前台应用的启动约束、签名与原版数据容器
+
+- 在 apptrace-004619 中，原版 launchd 第 106532 行给 Setup 提交 APP_DEFAULT、前台角色、移动用户 persona、两个 MAC 策略和应用数据容器。按 24C69 libsystem_kernel 的 setter 核对默认 CPU 监控、按需文件及遥测字段。虚拟卷只有本地文件，不向 Windows 发送遥测。图标服务的三次 0xc70 只读请求均已成功。SpringBoard 当时仍在 Setup 启动失败后退出，未形成有效首帧。
+- 只允许受信 launchd 直接以 501 用户、有效 persona 和原有引导端口发起此类请求。核对用户组，逐层解析 AMFI 的单项 signing-identifier 约束。拒绝额外谓词和不识别的 Sandbox 配置。容器路径须为规范 UUID，并通过客体文件系统读取 MCM 元数据，核对顶层应用标识和数据容器类别；若提供 HOME，必须指向同一容器。
+- 只在现有 D27AP 24C69 启动信任配置下接受已核对的两份原版应用。对照固定路径、CodeDirectory 标识、页签名、CDHash、静态信任类别和受验证的签名槽，两次验证映像。未将类别 14 泛化到其他程序。工作进程能发布受验证的同级身份，普通 exec 清除应用标记，未授予服务代理、启动器或显示发布权。
+- x64 编译、签名及损坏样例、sysctl、46 项 SystemRoot / Cache、31 项证据回归均通过。四份 24C69 实际容器元数据逐一验证自身标识并拒绝错误标识。新启动路径的固件结果待单独核对。

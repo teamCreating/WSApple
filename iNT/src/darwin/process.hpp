@@ -851,7 +851,8 @@ class Process {
         return {0};
     }
 
-    Result spawnPersona(spawn_abi::Block block, std::span<uint8_t> attrs, system_process::Startup& state) {
+    Result spawnPersona(spawn_abi::Block block, std::span<uint8_t> attrs, system_process::Startup& state,
+                        bool systemApplication) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
         if (!canSetSystemSpawnPolicy() || !processSigning->personaManager) return {EPERM_, true};
@@ -880,44 +881,96 @@ class Process {
         auto pool = children->sharedMemory();
         BootMemory::Lock lock(*pool);
         if (!lock.owner) return {EAGAIN_, true};
-        if (!children->personas().find(p.id)) return {ESRCH_, true};
+        auto persona = children->personas().find(p.id);
+        if (!persona) return {ESRCH_, true};
+        if (systemApplication && (!state.posixCredentials || !abi::mobileGroups(child) ||
+            child.groupCount != state.credentials.groupCount || persona->uid != child.uid ||
+            !std::equal(child.groups.begin(), child.groups.begin() + child.groupCount,
+                        state.credentials.groups.begin()))) return {EPERM_, true};
         state.launchPersona = p.id;
         state.credentials = child;
         std::ranges::fill(pointer, 0);
         return {0};
     }
 
-    // Keep policy data, tokens and addresses out of the diagnostic log.
-    void traceApplicationPolicy(spawn_abi::Block block) {
-        spawn_abi::MacHeader header{};
-        if (!block.valid() || block.size < sizeof header || block.size > kPage ||
-            block.pointer > UINT64_MAX - block.size || !copyIn(block.pointer, &header, sizeof header)) return;
-        std::fprintf(stderr, " spawn-mac=%d/%d", header.count, header.capacity);
-        if (!header.valid(block.size, kPage)) return;
+    Result applicationPolicy(spawn_abi::Block block, std::span<uint8_t> input, spawn_abi::Policy& policy) {
+        using namespace idroid::darwin;
+        namespace abi = spawn_abi;
+        constexpr size_t offset = (abi::Descriptor::extensionCount - abi::Descriptor::macIndex) * 8;
+        auto pointer = input.subspan(input.size() - offset, 8);
+        if (!block.valid() || block.size < sizeof(abi::MacHeader) || block.size > kPage ||
+            block.pointer > UINT64_MAX - block.size || field<uint64_t>(pointer.data()) != block.pointer)
+            return {EINVAL_, true};
+        abi::MacHeader header{};
+        if (!copyIn(block.pointer, &header, sizeof header)) return {EFAULT_, true};
+        if (!header.valid(block.size, kPage)) return {EINVAL_, true};
+        if (ports.trace) std::fprintf(stderr, " spawn-mac=%d/%d", header.count, header.capacity);
+        if (header.count != 2) return {ENOTSUP_, true};
         for (int32_t i = 0; i < header.count; ++i) {
-            spawn_abi::MacExtension ext{};
+            abi::MacExtension ext{};
             auto addr = block.pointer + sizeof header + i * sizeof ext;
-            if (!copyIn(addr, &ext, sizeof ext) || !ext.valid(kPage)) return;
+            if (!copyIn(addr, &ext, sizeof ext)) return {EFAULT_, true};
+            if (!ext.valid(kPage)) return {EINVAL_, true};
             std::string_view name(ext.policy.data());
-            if (std::ranges::any_of(name, [](unsigned char ch) { return ch < 33 || ch > 126; })) return;
-            std::fprintf(stderr, " spawn-mac[%d]=%s/%llu", i, ext.policy.data(), (unsigned long long)ext.length);
-            spawn_abi::SandboxAttributes attr{};
-            if (name != "Sandbox" || ext.length != sizeof attr || !copyIn(ext.data, &attr, sizeof attr) ||
-                !attr.valid()) continue;
-            std::string_view profile(attr.profile.data()), container(attr.container.data());
-            const char* kind = container.empty() ? "empty" :
-                container.starts_with("/private/var/mobile/Containers/Data/Application/") ? "private-app" :
-                container.starts_with("/var/mobile/Containers/Data/Application/") ? "mobile-app" :
-                container.starts_with("com.apple.") ? "apple-id" :
-                container.starts_with('/') ? "path" : "id";
-            if (std::ranges::all_of(profile, [](unsigned char ch) { return ch >= 33 && ch <= 126; }))
-                std::fprintf(stderr, " sandbox-profile=%s sandbox-container=%s/%u",
-                             attr.profile.data(), kind, attr.containerLength);
+            if (name == "Sandbox" && policy.container.empty()) {
+                abi::SandboxAttributes attr{};
+                if (ext.length != sizeof attr) return {EINVAL_, true};
+                if (!copyIn(ext.data, &attr, sizeof attr)) return {EFAULT_, true};
+                if (!attr.valid() || attr.profileLength || !abi::applicationContainer(attr.container.data()))
+                    return {ENOTSUP_, true};
+                policy.container = attr.container.data();
+                if (ports.trace) std::fprintf(stderr, " sandbox-container=private-app/%u", attr.containerLength);
+            } else if (name == "AMFI" && policy.signingIdentifier.empty()) {
+                std::vector<uint8_t> constraint(size_t(ext.length));
+                if (!copyIn(ext.data, constraint.data(), constraint.size())) return {EFAULT_, true};
+                auto id = codesign::spawnSigningIdentifier(constraint);
+                if (ports.trace) std::fprintf(stderr, " spawn-constraint=%llu identifier=%d",
+                                              (unsigned long long)ext.length, int(bool(id)));
+                if (!id) return {ENOTSUP_, true};
+                policy.signingIdentifier.assign(id->begin(), id->end());
+            } else return {ENOTSUP_, true};
         }
+        std::ranges::fill(pointer, 0);
+        return {0};
+    }
+
+    // Resolve the data container through the same guest mount as launchd.
+    // Its on-disk UUID is not the UUID field in the metadata dictionary.
+    Result checkApplicationContainer(const spawn_abi::Policy& policy, const std::vector<std::string>& env) {
+        using namespace idroid::darwin;
+        if (!files.hasSystemData() || !spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
+        bool home = false;
+        for (std::string_view entry : env) {
+            if (!entry.starts_with("HOME=")) continue;
+            entry.remove_prefix(5);
+            if (home || (entry != policy.container &&
+                entry != std::string_view(policy.container).substr(sizeof("/private") - 1))) {
+                if (ports.trace) std::fprintf(stderr, " app-container=home-mismatch");
+                return {EACCES_, true};
+            }
+            home = true;
+        }
+        auto file = files.open(policy.container + "/.com.apple.mobile_container_manager.metadata.plist", O_RDONLY_);
+        if (file.error) return file;
+        stat64_ info{};
+        auto result = files.stat(file.value, info);
+        if (!result.error) {
+            if (info.size <= 0 || info.size > 65536) result = {EINVAL_, true};
+            else {
+                std::vector<uint8_t> bytes(size_t(info.size));
+                result = files.readAt(file.value, 0, bytes.data(), DWORD(bytes.size()));
+                if (!result.error && (result.value != bytes.size() ||
+                    !system_process::matchesApplicationContainer(bytes, policy.signingIdentifier)))
+                    result = {EACCES_, true};
+            }
+        }
+        files.close(file.value);
+        if (ports.trace) std::fprintf(stderr, " app-container=%s home=%d", result.error ? "rejected" : "matched", home);
+        return result.error ? result : Result{0};
     }
 
     Result spawnAttributes(spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
-                           spawn_abi::Block personaBlock,
+                           spawn_abi::Block mac, spawn_abi::Block personaBlock,
                            spawn_abi::Block posixCred, spawn_abi::Block conclave,
                            system_process::Startup& state,
                            bool& closeUnlisted, bool& suspended, spawn_abi::Policy& policy) {
@@ -994,6 +1047,20 @@ class Process {
                 (!policy.systemService() && actions.size)) unsupported = "setexec-options";
         }
         if (!unsupported && !policy.systemService()) unsupported = policy.unsupportedBehavior();
+        if (!unsupported && policy.systemApplication()) {
+            if (input.size() != abi::ios27AttributeBytes || !canSetSystemSpawnPolicy() || !groups.size ||
+                !personaBlock.size || !posixCred.size || conclave.size || !(attr.flags & abi::setSession))
+                return {ENOTSUP_, true};
+            auto result = applicationPolicy(mac, input, policy);
+            if (result.error) return result;
+            // 24C69 requests local-file materialization and process telemetry.
+            // The private volume has no dataless files or host telemetry sink.
+            if (field<uint32_t>(input.data() + 0x80) == 0xc &&
+                field<uint32_t>(input.data() + 0x98) == 6) {
+                std::ranges::fill(input.subspan(0x80, 4), 0);
+                std::ranges::fill(input.subspan(0x98, 4), 0);
+            }
+        }
         if (!unsupported && (attr.flags & ~supported)) unsupported = "flags";
         auto portLimit = input.subspan(abi::portSpaceHardLimitOffset, sizeof(uint32_t));
         if (!unsupported && !policy.replace) {
@@ -1011,7 +1078,7 @@ class Process {
             if (requested && requested != abi::uiFocal) return {ENOTSUP_, true};
             // The default iOS role for APP_DEFAULT is foreground too.
             state.foregroundApplication = 1;
-            std::ranges::fill(role, 0);
+            if (!policy.systemApplication()) std::ranges::fill(role, 0);
         }
         if (!unsupported && (policy.systemService() || policy.systemApplication())) {
             auto& limits = state.membership;
@@ -1032,7 +1099,7 @@ class Process {
                 }
                 if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
             }
-            if (policy.replace && field<uint64_t>(input.data() + 0x28) == 0xfe &&
+            if ((policy.replace || policy.systemApplication()) && field<uint64_t>(input.data() + 0x28) == 0xfe &&
                 !field<uint64_t>(input.data() + 0x30)) {
                 // No CPU monitor interval. Retain the worker's execution budget.
                 take(0x28);
@@ -1080,7 +1147,8 @@ class Process {
         // credentials first, then the matching persona and its group list.
         if (!unsupported && personaBlock.size) {
             if (policy.replace) return {ENOTSUP_, true};
-            if (auto result = spawnPersona(personaBlock, input, state); result.error) return result;
+            if (auto result = spawnPersona(personaBlock, input, state, policy.systemApplication()); result.error)
+                return result;
             // spawnPersona already checked the IDs, group list and live persona.
             // Keep the original root identity as inheritance on the worker wire.
             if (state.posixCredentials && !state.credentials.uid) {
@@ -1252,18 +1320,15 @@ class Process {
                     std::fprintf(stderr, " spawn-extension[%zu]=%llu", i, (unsigned long long)desc.extensions[i].size);
             auto conclave = desc.extensions[6];
             if (!conclave.valid() || (conclave.size && !desc.attributes.size)) return {EINVAL_, true};
-            if (auto result = spawnAttributes(desc.attributes, actions, groups, personaBlock, posixCred, conclave, state,
+            auto mac = desc.extensions[spawn_abi::Descriptor::macIndex];
+            if (auto result = spawnAttributes(desc.attributes, actions, groups, mac, personaBlock, posixCred, conclave, state,
                                               closeUnlisted, suspended, policy); result.error) {
-                if (ports.trace && policy.launchType == spawn_abi::applicationLaunch && ports.selfPid == 1)
-                    traceApplicationPolicy(desc.extensions[spawn_abi::Descriptor::macIndex]);
                 if (ports.trace && policy.replace && actions.size) {
                     std::vector<spawn_abi::PortAction> requests;
                     readSpawnPorts(actions, requests);
                 }
                 return result;
             }
-            // Application policy must be evaluated separately from services.
-            if (policy.systemApplication()) return {ENOTSUP_, true};
             if (actions.size) {
                 if (application) return {ENOTSUP_, true};
                 std::vector<spawn_abi::PortAction> requests;
@@ -1290,6 +1355,7 @@ class Process {
                 }
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
+                if (i == spawn_abi::Descriptor::macIndex && policy.systemApplication()) continue;
                 if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
                     i == spawn_abi::Descriptor::credentialsIndex) continue;
                 auto extension = desc.extensions[i];
@@ -1310,6 +1376,9 @@ class Process {
         size_t remaining = system_process::maxText - path.size() - 1;
         if (auto result = spawnStrings(a[3], args, remaining); result.error) return result;
         if (auto result = spawnStrings(a[4], env, remaining); result.error) return result;
+        if (policy.systemApplication()) {
+            if (auto result = checkApplicationContainer(policy, env); result.error) return result;
+        }
         if (policy.replace && args.empty()) return {EINVAL_, true};
         if (policy.replace && !policy.systemService()) {
             return replaceProcessImage({std::move(path), std::move(args), std::move(env),
@@ -1325,6 +1394,7 @@ class Process {
         }
         // A port action supplying registered memory replaces that slot only.
         auto bootstrap = special.value_or(ports.kernel.bootstrapPort);
+        if (policy.systemApplication() && (!bootstrap || registered || suspended)) return {ENOTSUP_, true};
         if (policy.replace) {
             if (registered || !watchPorts.empty() || ports.kernel.registered[1] || ports.kernel.registered[2] ||
                 desc.extensions[2].size || desc.extensions[4].size) return {ENOTSUP_, true};
@@ -2965,14 +3035,14 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
-                if (paths.systemService && paths.systemParent == 1 && paths.systemBootstrap &&
+                if ((paths.systemService || paths.systemApplication) && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
-                    if (paths.bootTrust && paths.systemMode() && executablePath == "/usr/libexec/runningboardd" &&
+                    if (paths.systemService && paths.bootTrust && paths.systemMode() && executablePath == "/usr/libexec/runningboardd" &&
                         paths.signing.identifier == "com.apple.runningboardd" && !credentials->uid && !credentials->gid)
                         ports.enableTaskNameBroker();
-                    if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
+                    if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
                         ports.kernel.initiallyBlank = [panel = children->panel] { return panel->initiallyBlank(); };

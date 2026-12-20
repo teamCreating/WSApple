@@ -113,6 +113,23 @@ inline bool requiresKernelParent(Bytes input) {
         requirements->empty() && constraintByte(*dictionary, "vers", 0x02, 1) && dictionary->empty();
 }
 
+// The launchd spawn constraint is an assertion about the selected file.
+// Only a single signing identifier is supported. Reject extra predicates,
+// noncanonical encodings and partially consumed dictionaries.
+inline std::optional<Bytes> spawnSigningIdentifier(Bytes input) {
+    auto dictionary = coreEntitlementsDictionary(input);
+    if (!dictionary || !constraintByte(*dictionary, "ccat", 0x02, 0) ||
+        !constraintByte(*dictionary, "comp", 0x02, 1)) return {};
+    auto requirements = constraintField(*dictionary, "reqs", 0xb0);
+    if (!requirements || !constraintByte(*dictionary, "vers", 0x02, 1) || !dictionary->empty()) return {};
+    auto id = constraintField(*requirements, "signing-identifier", 0x0c);
+    if (!id || id->empty() || id->size() > 255 || !requirements->empty()) return {};
+    for (auto c : *id)
+        if (!(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+            !(c >= '0' && c <= '9') && c != '.' && c != '-') return {};
+    return id;
+}
+
 inline bool requiresSystemServiceFromInit(Bytes input) {
     auto dictionary = coreEntitlementsDictionary(input);
     return dictionary && constraintByte(*dictionary, "ccat", 0x02, 1) &&
