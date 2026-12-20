@@ -22,6 +22,15 @@ System/Library/PrivateFrameworks/FontServices.framework/Support/fontservicesd
 usr/libexec/splashboardd
 Applications/Preferences.app
 System/Library/PrivateFrameworks/Preferences.framework
+Applications/InputUI.app
+Applications/Setup.app
+Applications/Setup.app/en.lproj
+Applications/Setup.app/LaunchScreen.storyboardc
+System/Library/PrivateFrameworks/SetupAssistant.framework
+System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework
+System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/Hello
+System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/HelloText
+System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/Welcome
 Applications/Spotlight.app
 Applications/Spotlight.app/en.lproj
 System/Library/PrivateFrameworks/Spotlight.framework

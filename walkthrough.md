@@ -615,3 +615,9 @@ calib 中 SpringBoard PID 16 完成启动看门狗，系统日志记录 CoverShe
 24C69 锁屏空闲后由 SpringBoard 关闭 digitizer，继续向空屏转发触摸会混淆撤层与唤醒。仅在已验证的 backboardd 系统窗口提供独立的内置 Consumer Power 设备。焦点窗口单按 F9 才产生短按。按下和释放以真实时间戳、相同设备 ID 写入两条 Keyboard 记录，在一处发布队尾。切换订阅、焦点、显示代际或关闭窗口时取消未完成按键。清层后须同一连接确认关屏、窗口已绘制对应的空帧，方能接收新的侧键。此改动不改变 Windows 电源，未转发通用键盘事件。
 
 x64 主机构建通过。codesign、pointer、io_digitizer、io_digitizer_event、trust_ports 的默认、service-bootstrap、hybrid-notify 和 boot-statuses 均通过，覆盖双设备并发、环回、只剩一个槽、按键释放、失焦与显示接管。原版 24C69 独立诊断目录 button-234736 中 backboardd PID 13 分别映射触屏和侧边键并完成通知注册，见 3491、3494、3798、3803、4144、4225 行。注册成功尚不能证明唤醒。
+
+## 2026-12-20 23:52:20 UTC+08:00 · iOS 5A 追踪首次设置程序、budd 和 LaunchServices 缓存
+
+新的数据卷必须保留真实的首次设置流程。补上原版 Setup、InputUI、SetupAssistant 与欢迎页资源提取路径。采集器单独核验 budd，按受信 lsd 的成功打开及原子替换记录检查最终文件中的长度前缀路径和应用标识。限定缓存容器、大小、链接与边界，避免把路径文本当作运行结果。
+
+29 项离线回归通过。24C69 button-234736 中，PID 24 的两份库均见 Setup、InputUI、Spotlight 和 Preferences，PID 35 的 budd 镜像/注册见 549、578 行。该轮含 Setup 和 budd，尚未装入新提取的欢迎页字体与动画。SpringBoard PID 15 首次在创建 PassKitUIFoundation 图层时收到 CALayerInvalidGeometry，待核对缺失界面资源。

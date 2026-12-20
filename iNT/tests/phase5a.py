@@ -31,6 +31,7 @@ SERVICES = {
     "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
     "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
     "com.apple.lsd": "/usr/libexec/lsd",
+    "com.apple.purplebuddy.budd": "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd",
     "com.apple.iconservices.iconservicesagent": "/System/Library/CoreServices/iconservicesagent",
     "com.apple.analyticsd": "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
     "com.apple.systemstatusd": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
@@ -48,8 +49,16 @@ SERVICE = re.compile(r"com\.apple\.xpc\.launchd\|.*?\((?:user/\d+|system)/([\w.-
                      r"<(\w+)>: (.*)")
 IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) version=(\d+) platform=([01]) path=(/.+)")
 DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
+APP_IDS = {"InputUI": "com.apple.InputUI", "Preferences": "com.apple.Preferences",
+           "Setup": "com.apple.purplebuddy", "Spotlight": "com.apple.Spotlight"}
 APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
-                      r"path=/Applications/(Preferences|Spotlight)\.app/(Info\.plist|\1) -> [0-9a-f]{1,8}")
+                      rf"path=/Applications/({'|'.join(APP_IDS)})\.app/(Info\.plist|\1) -> [0-9a-f]{{1,8}}")
+# 24C69 lsd commits each store by renaming a sibling file in its own container.
+LS_RENAME = re.compile(
+    r"pc=[0-9a-f]{1,16} rename\[128\] [0-9a-f]{1,16} [0-9a-f]{1,16} path=/private/"
+    r"(?P<store>var/mobile/Containers/Data/InternalDaemon/[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}/"
+    r"Library/Caches/(?P<system>SystemDataOnly-)?com\.apple\.LaunchServices-35651616-v2)"
+    r"\([0-9a-f]{8}~\)\.csstore path=/private/(?P=store)\.csstore -> 0")
 
 
 MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
@@ -266,26 +275,61 @@ class IconStateTrace:
                     row["last"] = {"renameLine": number, "bytes": int(match["size"], 16)}
 
 
-def preferences_location(folder, name, size):
-    """Read only the final, bounded binary plist. Its contents can differ from the first save."""
-    if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
-        return
+def read_observed_file(folder, relative, limit, expected_size=None):
+    """Read one allowlisted guest path below the evidence folder, without following links."""
     path = folder
     try:
-        for part in ("", *ICON_DIR.split("/"), name):
+        parts = relative.split("/")
+        if any(part in ("", ".", "..") or "\\" in part or ":" in part for part in parts):
+            return
+        for index, part in enumerate(("", *parts)):
             path /= part
             info = path.lstat()
             if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 return
-            if part != name and not stat.S_ISDIR(info.st_mode):
+            if index < len(parts) and not stat.S_ISDIR(info.st_mode):
                 return
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+        size = info.st_size
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not 0 < size <= limit or
+                (expected_size is not None and size != expected_size)):
             return
         with path.open("rb") as stream:
             if not os.path.samestat(info, os.fstat(stream.fileno())):
                 return
             data = stream.read(size + 1)
-        if len(data) != size or not data.startswith(b"bplist00"):
+        if len(data) == size:
+            return data
+    except OSError:
+        return
+
+
+def application_cache_markers(folder, store):
+    """Report only paired 24C69 CSStore strings, never a registration or launch claim."""
+    data = read_observed_file(folder, store + ".csstore", 1 << 20)
+    if not data or len(data) < 20 or not data.startswith(b"bdsl\x02\x00"):
+        return
+    end, mirror = struct.unpack_from("<II", data, 12)
+    if end != mirror or not 20 <= end <= len(data):
+        return
+
+    def contains(value):
+        # Match the aligned, length-prefixed string, excluding plist fragments
+        # and any trailing capacity beyond the observed end of the store.
+        token = struct.pack("<I", len(value)) + value.encode("ascii") + bytes(-len(value) % 4)
+        offset = data.find(token, 20, end)
+        return offset >= 0 and offset % 4 == 0
+
+    return [app for app, identifier in APP_IDS.items()
+            if contains(f"/Applications/{app}.app/") and contains(identifier)]
+
+
+def preferences_location(folder, name, size):
+    """Read only the final, bounded binary plist. Its contents can differ from the first save."""
+    if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
+        return
+    try:
+        data = read_observed_file(folder, f"{ICON_DIR}/{name}", 1 << 20, size)
+        if not data or not data.startswith(b"bplist00"):
             return
         offset, ref, count, root, table = struct.unpack_from(">6xBBQQQ", data, -32)
         if (offset not in (1, 2, 4, 8) or ref not in (1, 2, 4, 8) or not root < count <= 16384 or
@@ -684,7 +728,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     target_index = 1 if via_proxy else 0
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
-    opened = {}
+    opened, stores = {}, {}
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     backlight = BacklightReads() if track and expected == TARGETS["com.apple.backboardd"] else None
     pending_wake = None
@@ -695,7 +739,10 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     for number, line in trace_lines(path):
         if not line:
             continue
-        clue = {"line": number, "text": "window-hid" if "window-hid " in line else line[-360:]}
+        preview = line
+        if ".csstore" in line:
+            preview = re.sub(r"/InternalDaemon/[^/\s]+/", "/InternalDaemon/<container>/", line)
+        clue = {"line": number, "text": "window-hid" if "window-hid " in line else preview[-360:]}
         if line == scanout:
             # Other sequences can be present, but only one exact handoff
             # between this image's dyld registration and its end is valid.
@@ -731,6 +778,9 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             elif match := APP_OPEN.fullmatch(line):
                 field = "infoLine" if match[2] == "Info.plist" else "executableLine"
                 opened.setdefault(match[1], {}).setdefault(field, number)
+            elif match := LS_RENAME.fullmatch(line):
+                scope = "systemDataOnly" if match["system"] else "main"
+                stores[scope] = number, match["store"]
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
             if "exit" not in result and "stop" not in milestones:
                 context.observe(number, line, waits)
@@ -782,10 +832,14 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             return result
     target = images[target_index]
     result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
-    if opened and result["imageVerified"] and target["uid"] == target["gid"] == 501:
-        # Open calls establish file access only. Registration and activation
-        # require separate evidence from the store and the running app.
-        result["applicationOpens"] = opened
+    if result["imageVerified"] and target["uid"] == target["gid"] == 501:
+        # Keep lsd file access separate from strings seen in the final stores.
+        if opened:
+            result["applicationOpens"] = opened
+        if path.parent.name == "workers":
+            for scope, (number, store) in stores.items():
+                if apps := application_cache_markers(path.parent.parent, store):
+                    result.setdefault("applicationCacheMarkers", {})[scope] = {"renameLine": number, "apps": apps}
     if result["imageVerified"] and track:
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines

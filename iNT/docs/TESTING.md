@@ -116,7 +116,9 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在 24C69 上，SpringBoardHome 创建本地化分区索引时依赖 `System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist`。若主线程在 `UILocalizedIndexedCollation.m` 第 61 行断言失败，检查这个目录的访问结果和原版 plist 的 `UICollationKey`。同版固件的英文索引有 27 个分区标题。
 
-主屏首次布局还会请求 `com.apple.Spotlight` 的场景。若 FrontBoardServices 在 `identityForProcessIdentity:` 收到空参数，先核对 `Applications/Spotlight.app` 的原始清单及可执行文件，并用新数据目录重建 LaunchServices 索引。`services["com.apple.lsd"].attempts` 各次启动下的 `applicationOpens` 仅记录 mobile 域 lsd 首次成功打开 Spotlight 和 Preferences 清单、可执行文件的行号。还需独立核对应用登记结果及 SpringBoard 的场景请求。
+主屏首次布局还会请求 `com.apple.Spotlight` 的场景。若 FrontBoardServices 在 `identityForProcessIdentity:` 收到空参数，先核对 `Applications/Spotlight.app` 的原始清单及可执行文件，并用新数据目录重建 LaunchServices 索引。`services["com.apple.lsd"].attempts` 各次启动下的 `applicationOpens` 记录 mobile 域 lsd 成功打开 Setup、InputUI、Spotlight、Preferences 清单和程序的首个行号。若观察到该进程成功替换 24C69 的 LaunchServices 缓存，`applicationCacheMarkers` 列出 `main` 和 `systemDataOnly` 各自替换的行号，以及最终文件内同时含有相应长度前缀路径和应用标识的应用。只检查 1 MiB 内的单链接常规文件。字符串共存并不证明应用登记完成或已启动。
+
+空白数据卷可能进入首次设置。检查 `com.apple.purplebuddy.budd` 镜像和 dyld 记录，并核对 SetupAssistantSupportUI.framework 的字体及 Hello、HelloText、Welcome 子目录。固件提取命令只复制所列目录的顶层文件，遗漏子目录会使原版欢迎页缺少动画资源。保持原始首次设置状态，分开记录欢迎页、锁屏和主屏。
 
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。向量形式的请求还要匹配两端的 40 字节辅助数据长度，报告用 `auxBytes` 标明。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
 

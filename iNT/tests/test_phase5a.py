@@ -159,12 +159,16 @@ class BootEvidence(unittest.TestCase):
         workers = self.folder / "workers"
         workers.mkdir()
         startup = STARTUP
-        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent")
+        budd = "com.apple.purplebuddy.budd"
+        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent", budd)
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
+        self.assertNotIn(budd, phase5a.TARGETS)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
-            self.assertIn(executable.lstrip("/"), extra)
+            resource = executable.rsplit("/", 1)[0] if label == budd else executable
+            self.assertIn(resource.lstrip("/"), extra)
             proxy = pid != 31
             program = phase5a.PROXY if proxy else executable
             kind = "xpcproxy" if proxy else "service"
@@ -427,12 +431,15 @@ class BootEvidence(unittest.TestCase):
         path = self.folder / "24.stderr.log"
         lsd = phase5a.SERVICES["com.apple.lsd"]
         extra = (Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths").read_text().splitlines()
-        for app in ("Preferences", "Spotlight"):
+        for app in ("InputUI", "Preferences", "Setup", "Spotlight"):
             self.assertIn(f"Applications/{app}.app", extra)
+        for name in ("en.lproj", "LaunchScreen.storyboardc"):
+            self.assertIn(f"Applications/Setup.app/{name}", extra)
         proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
         info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Spotlight.app/Info.plist -> 4\n"
         program = info.replace("Info.plist", "Spotlight")
         prefs = program.replace("Spotlight", "Preferences")
+        setup = info.replace("Spotlight", "Setup") + program.replace("Spotlight", "Setup").replace(" 4 0 ", " 100 0 ")
 
         def inspect(trace):
             path.write_text(trace, encoding="utf-8")
@@ -440,11 +447,70 @@ class BootEvidence(unittest.TestCase):
 
         self.assertEqual(inspect(proxy + service + info + info + program + prefs),
                          {"Spotlight": {"infoLine": 5, "executableLine": 7}, "Preferences": {"executableLine": 8}})
+        self.assertEqual(inspect(proxy + service + setup + prefs + program.replace("Spotlight", "InputUI")),
+                         {"Setup": {"infoLine": 5, "executableLine": 6}, "Preferences": {"executableLine": 7},
+                          "InputUI": {"executableLine": 8}})
         for trace in (proxy + info + service, proxy + service + STOP + info,
                       proxy + service.replace("platform=1", "platform=0") + info,
                       proxy + service + info.replace("-> 4", "-> errno 2"),
+                      proxy + service + prefs.replace("/Preferences.app/", "/Setup.app/"),
+                      proxy + service + setup.replace("/Setup.app/", "/setup.app/"),
                       proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
             self.assertIsNone(inspect(trace))
+
+    def test_launch_services_cache_markers_require_paired_values_in_one_observed_store(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        path = workers / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        folder = f"var/mobile/Containers/Data/InternalDaemon/{UUID.upper()}/Library/Caches"
+        name = "com.apple.LaunchServices-35651616-v2"
+        main = self.folder / folder / f"{name}.csstore"
+        system = main.with_name("SystemDataOnly-" + main.name)
+        main.parent.mkdir(parents=True)
+
+        def rename(stem):
+            target = f"/private/{folder}/{stem}"
+            return f"pc=ab rename[128] ac ad path={target}(b07870ca~).csstore path={target}.csstore -> 0\n"
+
+        def store(*strings):
+            fields = b"".join(struct.pack("<I", len(s)) + s + bytes(-len(s) % 4) for s in strings)
+            end = 20 + len(fields)
+            return struct.pack("<4sH6xII", b"bdsl", 2, end, end) + fields
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            report = phase5a.inspect_worker(path, 24, lsd, True)
+            self.assertNotIn("applicationOpens", report)
+            self.assertNotIn("private-text", json.dumps(report))
+            self.assertNotIn(UUID.upper(), json.dumps(report))
+            return report.get("applicationCacheMarkers")
+
+        setup, buddy = b"/Applications/Setup.app/", b"com.apple.purplebuddy"
+        prefs, settings = b"/Applications/Preferences.app/", b"com.apple.Preferences"
+        commit = rename(main.stem)
+        trace = proxy + service + commit
+        self.assertIsNone(inspect(trace))
+        main.write_bytes(store(setup, buddy, prefs, b"private-text"))
+        system.write_bytes(store(prefs, settings, buddy))
+        self.assertEqual(inspect(trace + rename(system.stem)), {
+            "main": {"renameLine": 5, "apps": ["Setup"]},
+            "systemDataOnly": {"renameLine": 6, "apps": ["Preferences"]}})
+        for invalid in (proxy + commit + service, proxy + service + STOP + commit,
+                        trace.replace("uid=501", "uid=0"), trace.replace("platform=1", "platform=0"),
+                        trace.replace("-> 0\n", "-> errno 2\n", 1), trace.replace("csstore -> 0", "csstore -> errno 2"),
+                        trace.replace(UUID.upper(), "INVALID", 1), trace.replace(name, "Other", 1)):
+            self.assertIsNone(inspect(invalid))
+        valid = store(setup, buddy)
+        for bad in (store(setup, settings), store(prefs, buddy), store(setup, buddy + b".budd"),
+                    store(setup + b"Extra/", buddy), store(setup) + store(buddy), b"bad", valid[:-1],
+                    valid.replace(b"bdsl", b"bad!"), valid + bytes(1 << 20)):
+            main.write_bytes(bad)
+            self.assertIsNone(inspect(trace))
+        main.write_bytes(valid)
+        (self.folder / "alias").hardlink_to(main)
+        self.assertIsNone(inspect(trace))
 
     def test_hid_queue_requires_one_authenticated_exchange(self):
         workers = self.folder / "workers"
