@@ -270,6 +270,11 @@ public:
                     // SwapSetTimestamps can fill seven independent uint64_t
                     // slots. They are informational, never pointers or fences.
                     std::memcpy(clear.data(), q.input.data(), 7 * sizeof(uint64_t));
+                    // QuartzCore's second SwapDebugInfo word can mark a
+                    // NULL layer. Leave all other debug fields zero.
+                    auto flags = field<uint64_t>(q.input.data() + 0x48);
+                    if (flags & ~uint64_t{0x2e}) return Store::bad;
+                    clear[0x48 / 4] = uint32_t(flags);
                     // Even with a NULL surface, 24C69 SwapSetLayer maps
                     // the low nibble through an eight-value mode table
                     // and expands flag bits 5, 31, 6..10 into bytes.

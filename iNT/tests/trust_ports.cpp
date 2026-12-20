@@ -1084,7 +1084,7 @@ static int mobileFramebuffer() {
     CHECK(!method(fb, clear) && !method(fb, drain));
     clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
     clearBody[0x194 / 4] = 0xff000000;
-    for (auto offset : {0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x19c, 0x2e8, 0x808, 0x82c}) {
+    for (auto offset : {0x48, 0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x19c, 0x2e8, 0x808, 0x82c}) {
         clearBody[offset / 4] ^= 1;
         CHECK(!method(fb, clear) && !method(fb, drain));
         clearBody[offset / 4] ^= 1;
@@ -1175,7 +1175,7 @@ static int mobileFramebuffer() {
     CHECK(!method(other, clear) && removed == previous && method(other, cancel));
     CHECK(method(fb, begin));
     wait[4] = clearBody[0xd8 / 4] = msg[11];
-    for (auto offset : {0x38, 0xd8, 0xe0, 0x194, 0x1a0, 0x2e8, 0x394, 0x58c, 0x82c}) {
+    for (auto offset : {0x38, 0x40, 0x48, 0x4c, 0x50, 0xd8, 0xe0, 0x194, 0x1a0, 0x2e8, 0x394, 0x58c, 0x82c}) {
         clearBody[offset / 4] ^= 1;
         CHECK(!method(fb, clear) && !method(fb, wait) && !method(fb, drain) && removed == previous);
         clearBody[offset / 4] ^= 1;
@@ -1183,6 +1183,11 @@ static int mobileFramebuffer() {
     // The NULL primary still carries mode and single-byte flags. Check
     // each range without consuming the token on malformed requests.
     for (unsigned i = 0; i < 14; ++i) clearBody[i] = i + 1;
+    for (auto flag : {0x10, 0x100}) {
+        clearBody[0x48 / 4] = flag;
+        CHECK(!method(fb, clear) && !method(fb, wait) && removed == previous);
+    }
+    clearBody[0x48 / 4] = 0x2e;
     clearBody[0x19c / 4] = 8;
     CHECK(!method(fb, clear) && removed == previous);
     clearBody[0x19c / 4] = 7;
@@ -1196,6 +1201,7 @@ static int mobileFramebuffer() {
           !method(fb, clear) && attempts == 3 && !presented);
     clearBody[0x19c / 4] = 0;
     std::fill_n(clearBody, 14, 0u);
+    clearBody[0x48 / 4] = 0;
     for (auto offset : {0x396, 0x398, 0x3af, 0x3b1, 0x3b3, 0x58e, 0x808}) clearBytes[offset] = 0;
     CHECK(screen.take(panelCopy, shown) && !shown.surface && !shown.epoch &&
           shown.token == removed && !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB());
