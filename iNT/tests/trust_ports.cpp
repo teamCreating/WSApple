@@ -892,6 +892,69 @@ static int bootConnectionBinding() {
         CHECK(supervisor.servicePort(Role::matches, imported, service) == bound);
         CHECK(!supervisor.call(SessionIpc::destroy, imported));
     }
+    // 24C69 wINt. libxpc constructs the two strict, guarded endpoints
+    // before it knows the service, then moves only the first receive right.
+    constexpr uint32_t wint = 0x77494e74, magic = 0x42133742, anonymous = 0xfffffffe;
+    auto properties = dictionary([](Writer& w) { w.text("lp", "fixture"); w.boolean("mx", false); });
+    std::memcpy(properties.data(), &magic, sizeof magic);
+    CHECK(properties.size() == 52 && ioswine::xpc::decode(properties, magic));
+    const auto ordinary = supervisor.call(SessionIpc::allocate);
+    CHECK(ordinary && !supervisor.call(SessionIpc::insert, ordinary));
+    auto plainGrant = supervisor.copyBootstrap(ordinary, {13, 501, 501, 3});
+    CHECK(plainGrant.name);
+    iuwp::Ports plain(13);
+    plain.adoptChildBootstrap(plainGrant, false);
+    auto plainTask = plain.trap(guest, M_task_self_trap, {});
+    auto plainReply = plain.trap(guest, M_mach_reply_port, {});
+    std::memcpy(guest.words, getBootstrap, sizeof getBootstrap);
+    guest.words[2] = plainTask;
+    guest.words[3] = plainReply;
+    CHECK(!plain.trap(guest, M_mach_msg_trap, {0, 3, sizeof getBootstrap, sizeof guest.words, plainReply}));
+    auto plainPort = guest.words[7];
+    CHECK(plainPort && plainPort == plain.kernel.bootstrapPort);
+
+    enum SampleKind { make, copy, ordinaryFirst, ordinarySecond, movableCallback, differentContext, wrongID, notService };
+    for (auto sample : {make, copy, ordinaryFirst, ordinarySecond, movableCallback, differentContext, wrongID, notService}) {
+        auto& sender = sample == notService ? plain : app;
+        auto senderTask = sample == notService ? plainTask : task;
+        auto dest = sample == notService ? plainPort : port;
+        auto listener = sample == notService ? ordinary : service;
+        auto invoke = [&](int number, iuwp::Args args) { return sender.trap(guest, number, args); };
+        auto construct = [&](uint32_t flags, uint64_t context) {
+            const uint32_t options[]{flags, 6, anonymous, 0};
+            std::memcpy(guest.words, options, sizeof options);
+            return invoke(M__kernelrpc_mach_port_construct_trap, {senderTask, 0, context, 16}) ? 0u : guest.words[4];
+        };
+        constexpr uint64_t guard = 0x5004b9a40ull;
+        auto callback = construct(sample == ordinarySecond ? 0x20ab : sample == movableCallback ? 0x282b : 0x28ab, guard);
+        auto connection = construct(sample == ordinaryFirst ? 0x203f : 0x283f, guard + (sample == differentContext));
+        CHECK(callback && connection && callback != connection);
+        if (sample == copy)
+            CHECK(!invoke(M__kernelrpc_mach_port_insert_right_trap, {senderTask, callback, callback, 20}));
+        const auto id = sample == wrongID ? wint + 1 : wint;
+        uint32_t packet[26]{0x80000013, 104, dest, 0, 0, id, 2, connection, 0, 16u << 16,
+                            callback, 0, (sample == copy ? 19u : 20u) << 16};
+        std::memcpy(packet + 13, properties.data(), properties.size());
+        std::memcpy(guest.words, packet, sizeof packet);
+        CHECK(!invoke(M_mach_msg_trap, {0, 1, sizeof packet}) && !sender.blocking);
+        CHECK(!sender.canReceive(connection) && sender.canReceive(callback));
+        std::vector<uint8_t> bytes(512), aux;
+        CHECK(!supervisor.poll(listener, bytes, aux));
+        uint32_t received[13];
+        std::memcpy(received, bytes.data(), sizeof received);
+        CHECK(received[1] == 104 && received[5] == id && received[6] == 2 &&
+              received[9] == (16u << 16) && received[12] == (17u << 16) &&
+              !std::memcmp(bytes.data() + 52, properties.data(), properties.size()));
+        auto moved = received[7], sent = received[10];
+        CHECK(moved && sent && moved != sent && supervisor.call(SessionIpc::type, moved) == idroid::ipc::TYPE_RECEIVE &&
+              supervisor.call(SessionIpc::type, sent) == idroid::ipc::TYPE_SEND);
+        CHECK(supervisor.servicePort(Role::matches, moved, service) == (sample == make || sample == copy));
+        CHECK(!supervisor.servicePort(Role::matches, moved, other));
+        CHECK(!supervisor.servicePort(Role::matches, moved, ordinary));
+        CHECK(!supervisor.servicePort(Role::matches, sent, service));
+        CHECK(!supervisor.servicePort(Role::bindConnection, moved, service));
+        CHECK(!supervisor.call(SessionIpc::release, sent) && !supervisor.call(SessionIpc::destroy, moved));
+    }
     std::puts("System service connection binding survives receive-right transfer");
     return 0;
 }

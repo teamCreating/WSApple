@@ -173,6 +173,27 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     bytes.resize(m.send_size);
     if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
 
+    // libxpc can construct both ends with MPO_ANONYMOUS_SERVICE. Only
+    // bind the freshly exported receive right, never a claimed listener
+    // from the message body. WSM verifies the destination send right and
+    // the service object declared by PID 1. A failed send drops the export.
+    uint32_t anonymousPeer = 0;
+    if (systemTransport() && dest == copySend && !local && (m.bits & complexMessage) &&
+        m.id == 0x77494e74 && bytes.size() == 104 && field<uint32_t>(bytes.data() + 24) == 2 &&
+        bytes[38] == moveReceive && !bytes[39] &&
+        (bytes[50] == makeSend || bytes[50] == copySend) && !bytes[51]) {
+        auto peerName = field<uint32_t>(bytes.data() + 28);
+        auto callback = field<uint32_t>(bytes.data() + 40);
+        if (peerName != callback && peerName != m.remote && callback != m.remote &&
+            canReceive(peerName) && canReceive(callback)) {
+            const auto& server = ports.at(peerName);
+            const auto& client = ports.at(callback);
+            if (server.anonymousConnection && client.anonymousConnection && !server.shared && !client.shared &&
+                server.movable && !client.movable && server.guarded && client.guarded &&
+                server.strict && client.strict && server.context == client.context) anonymousPeer = peerName;
+        }
+    }
+
     // Allocate counterparts only for explicitly transferred receive rights
     // and callbacks. Keep changes private until WSM accepts the message.
     auto& exports = packet->exports;
@@ -187,6 +208,11 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         auto raw = session.call(SessionIpc::allocate);
         if (!raw) return 0;
         exports[name] = raw;
+        if (name == anonymousPeer) {
+            bool bound = session.servicePort(SessionIpc::ServicePort::bindConnection, raw, target);
+            if (trace) std::fprintf(stderr, " ipc=anonymous-connection name=%x listener=%x bound=%d",
+                                    name, m.remote, bound);
+        }
         // Only the authenticated launchd can create a service. Record this on
         // the underlying right before *either* kind of right leaves PID 1.
         if (serviceLauncher && selfPid == 1 && port.launchGuard && systemTransport()) {

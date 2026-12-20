@@ -60,6 +60,7 @@ class Ports {
         uint32_t sequence = 0;
         uint32_t transit = 0; // queue that currently holds this receive right
         uint32_t connectionFor = 0; // stable task-local listener identity
+        bool anonymousConnection = false;
         bool published = false, bootstrapShadow = false;
         bool movable = true;
         uint32_t makeCount = 0, inFlight = 0;
@@ -2368,6 +2369,10 @@ public:
             if (opts.flags & queueLimit) port.limit = opts.limit;
             if (opts.flags & insertSend) port.sends = 1;
             if (opts.flags & 0x800) { // MPO_CONNECTION_PORT
+                // Anonymous connection ports have no service right at construct.
+                // The first XPC handoff can bind one to its actual destination.
+                port.anonymousConnection = (opts.flags & 0x1dc00) == 0x800 &&
+                                           uint32_t(opts.reserved) == UINT32_MAX - 1;
                 auto service = ports.find(uint32_t(opts.reserved));
                 if (service != ports.end() && service->second.published && service->second.sends)
                     port.connectionFor = service->first;
