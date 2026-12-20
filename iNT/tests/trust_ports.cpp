@@ -2731,6 +2731,23 @@ static int bootExplicitTaskNames() {
             tx.ports.fireTimers();
             return !tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, completion}) && tx.guest.words[5] == id;
         };
+        // SpringBoard's synchronous commit passes MAKE_SEND_ONCE in the
+        // header. The 28-byte reply has a typed null, not another right.
+        uint32_t requestCommit[23]{0x1513, 92, tx.dest, completion, 0, 0x9c42};
+        CHECK(!tx.send(requestCommit) && !receive(inbox) && msg[0] == 0x1112 &&
+              msg[1] == 92 && msg[2] && msg[3] == inbox && msg[5] == 0x9c42);
+        const auto commitReply = msg[2];
+        uint32_t ack[]{0x1112, 28, commitReply, rx.reply, 0, 0x9c42, 0x12345678};
+        CHECK(rx.send(ack) == MACH_SEND_INVALID_HEADER);
+        ack[3] = 0;
+        ack[0] = 0x1012;
+        CHECK(rx.send(ack) == MACH_SEND_INVALID_HEADER);
+        ack[0] = 0x1112;
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, commitReply, 2, 1));
+        CHECK(!rx.send(ack) && rx.send(ack) != 0 && completed(0x9c42));
+        CHECK(tx.guest.words[0] == 0x1211 && tx.guest.words[1] == 28 && !tx.guest.words[2] &&
+              tx.guest.words[3] == completion && tx.guest.words[6] == ack[6]);
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, completion, 1, 1));
         // Setup's 24C69 QuartzCore request makes a completion right directly
         // from a receive name, without extracting an intermediate alias.
         uint32_t synchronize[17]{0x80000013, 68, tx.dest, 0, 0, 0x9d09, 1, tx.dest, 0, 21u << 16};

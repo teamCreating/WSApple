@@ -430,7 +430,11 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         if (!p.sends || (dest != copySend && dest != moveSend)) return MACH_SEND_INVALID_RIGHT;
         target = p.shared;
     }
-    if ((local != 21 && local != 0) || bool(local) != bool(m.local)) return MACH_SEND_INVALID_HEADER;
+    // QuartzCore replies on a send-once right with MOVE_SEND on a
+    // MACH_PORT_NULL reply field. Preserve its type, but export no right.
+    const bool typedNull = once != sessionOnce.end() && !m.local &&
+                           m.bits == ((moveSend << 8) | 18u) && systemTransport();
+    if (!typedNull && local != (m.local ? 21u : 0u)) return MACH_SEND_INVALID_HEADER;
     auto packet = std::make_unique<SendWait>(session, plan);
     auto& bytes = packet->bytes;
     bytes.resize(m.send_size);
@@ -982,7 +986,10 @@ void pollShared(uint32_t requested = 0) {
             auto& newest = newestSenderTask[audit.pid];
             newest = std::max(newest, sender);
         }
-        if (e.bytes[0] && e.bytes[0] != 18)
+        const bool typedNull = systemTransport() &&
+                               field<uint32_t>(e.bytes.data()) == ((18u << 8) | moveSend) &&
+                               !field<uint32_t>(e.bytes.data() + 8);
+        if (e.bytes[0] && e.bytes[0] != 18 && !typedNull)
             throw std::runtime_error("unsupported session reply disposition");
         auto n = descriptors(e);
         if (n) {

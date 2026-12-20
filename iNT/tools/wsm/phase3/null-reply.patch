@@ -1,0 +1,29 @@
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -119,10 +119,13 @@
+         let reply = word(b, 12);
+         let remote = bits & 255;
+         let local = (bits >> 8) & 255;
++        // QuartzCore replies on a real MOVE_SEND_ONCE destination with
++        // a typed MACH_PORT_NULL. Preserve MOVE_SEND without a transfer.
++        let null_reply = bits == 0x1112 && reply == 0 && state.tasks[&t].boot_system;
+         if !(17..=21).contains(&remote)
+             || word(b, 16) != 0
+             || bits & 0xff0000 != 0
+-            || (reply == 0 && local != 0)
++            || (reply == 0 && local != 0 && !null_reply)
+             || (reply != 0 && !(17..=21).contains(&local))
+         {
+             return Err(BAD_HEADER);
+@@ -145,7 +148,9 @@
+             }
+             let mut transfers = Vec::new();
+             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
+-            if reply != 0 {
++            if null_reply {
++                new_bits |= local;
++            } else if reply != 0 {
+                 let right = space.take(reply, local).map_err(|_| 0x10000009u32)?;
+                 // Bootstrap rights are scoped to their authenticated
+                 // endpoints. Ordinary task ports and reply rights transfer.
