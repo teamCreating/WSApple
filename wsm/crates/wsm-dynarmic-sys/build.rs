@@ -1,6 +1,13 @@
 use std::path::{Path, PathBuf};
 
 fn find_vs_ninja() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH")
+        && let Some(ninja) = std::env::split_paths(&paths)
+            .map(|dir| dir.join("ninja.exe"))
+            .find(|path| path.is_file())
+    {
+        return Some(ninja);
+    }
     let candidates = [
         r"C:\Program Files (x86)\Microsoft Visual Studio\2026\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
         r"C:\Program Files\Microsoft Visual Studio\2026\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe",
