@@ -5,6 +5,7 @@
 #include "io_matching.hpp"
 #include "io_registry.hpp"
 #include "io_method.hpp"
+#include "io_surface_store.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
 #include "../guest/present.h"
@@ -167,20 +168,36 @@ public:
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
     };
+    static std::vector<uint8_t> surfaceMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q,
+                                              auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) {
+        if (q.selector == 13) {
+            if (q.scalarCount || !q.input.empty() || q.inputLength || q.scalarCapacity ||
+                q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
+            return response(m, 0, surfaceLimits);
+        }
+        if (q.selector != 0 && q.selector != 4) return response(m, int32_t(IOSurfaceStore::unsupported));
+        IOSurfaceStore::Output descriptor{};
+        if (q.scalarCount != 1 || q.scalarCapacity || q.inputLength || q.outputLength ||
+            q.inlineCapacity < descriptor.size() || q.scalars[0] > UINT32_MAX ||
+            (q.selector == 0 ? q.scalars[0] != 0 : !q.input.empty())) return response(m, int32_t(IOSurfaceStore::bad));
+        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor) :
+                                    surfaces.lookup(uint32_t(q.scalars[0]), descriptor);
+        if (kr) return response(m, int32_t(kr));
+        pending = IOSurfaceStore::id(descriptor);
+        if (!surfaces.holdReply(pending)) throw std::logic_error("missing IOSurface reply reference");
+        std::array<uint32_t, 4 + sizeof descriptor / 4> words{sizeof descriptor};
+        std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
+        return response(m, 0, words);
+    }
     std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
-                                       uint32_t refs) const {
+                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) const {
         using namespace idroid::gen;
         if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
             !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
             display.available()) {
             auto q = ioMethodRequest(request);
             if (!q) return response(m, badArguments);
-            if (it.service == surfaceRoot) {
-                if (q->selector != 13) return response(m, int32_t(0xe00002c7));
-                if (q->scalarCount || !q->input.empty() || q->inputLength || q->scalarCapacity ||
-                    q->inlineCapacity != 40 || q->outputLength) return response(m, int32_t(0xe00002c2));
-                return response(m, 0, surfaceLimits);
-            }
+            if (it.service == surfaceRoot) return surfaceMethod(m, *q, guest, surfaces, pending);
             if (q->selector != 8) return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             auto words = ioDisplaySize(*q, display.width, display.height, display.scale);
             return words ? response(m, 0, *words) : response(m, int32_t(0xe00002c2));

@@ -9,6 +9,26 @@ using namespace idroid::gen;
 
 // Only the guest memory and the daemon's responses are synthetic.
 struct Guest {
+    // Shared mappings use a separate, opt-in guest address range. A removal
+    // must match the original backing, address and unrounded length.
+    struct SessionView { uint32_t length; std::shared_ptr<void> owner; };
+    std::map<uint64_t, SessionView> sessionViews;
+    size_t sessionLimit = 0;
+    uint64_t nextSessionView = 0x100000000ull;
+    uint32_t mapSessionView(uint64_t& address, uint32_t length, std::shared_ptr<void> owner) {
+        if (!length || !owner || sessionViews.size() >= sessionLimit) return 3;
+        address = nextSessionView;
+        nextSessionView += (uint64_t(length) + 0x3fff) & ~0x3fffull;
+        sessionViews.emplace(address, SessionView{length, std::move(owner)});
+        return 0;
+    }
+    void unmapSessionView(uint64_t address, uint32_t length, std::shared_ptr<void> owner) {
+        auto entry = sessionViews.find(address);
+        if (entry == sessionViews.end() || entry->second.length != length ||
+            entry->second.owner.get() != owner.get() || entry->second.owner.owner_before(owner) ||
+            owner.owner_before(entry->second.owner)) std::abort();
+        sessionViews.erase(entry);
+    }
     uint32_t words[4096]{};
     size_t current = 0;
     struct { bool hasThreadPointer() const { return true; } } memory;
@@ -242,8 +262,95 @@ static int mobileFramebuffer() {
     CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 92 && !msg[8] && msg[9] == 40 &&
           msg[10] == 63 && msg[11] == 63 && msg[12] == 262144 && !msg[13] && msg[14] == 16384 && !msg[15] &&
           msg[16] == 16384 && !msg[17] && msg[18] == 0x10000 && !msg[19] && !msg[20] && !msg[21] && !msg[22]);
+    // IOSurfaceCreate, parent 0, private 17 x 3 BGRA with implicit row padding.
+    uint32_t create[45]{0, 1, 0, 1, 0, 0, 112};
+    auto dict = create + 7;
+    dict[0] = 0xd3; dict[1] = 0x81000003;
+    dict[2] = 0x0800000f; std::memcpy(dict + 3, "IOSurfaceWidth", 15);
+    dict[7] = 0x04000020; dict[8] = 17;
+    dict[10] = 0x08000010; std::memcpy(dict + 11, "IOSurfaceHeight", 16);
+    dict[15] = 0x04000020; dict[16] = 3;
+    dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
+    dict[25] = 0x84000020; dict[26] = 0x42475241;
+    create[39] = 0xc68;
+    auto& views = guest.sessionViews;
+    auto surfaceTrap = [&](uint32_t index, uint32_t id, uint64_t options = 0, uint64_t seed = 0) {
+        return trap(M_iokit_user_client_trap, {client, index, id, options, seed});
+    };
+    auto created = [&] {
+        return msg[1] == 340 && msg[5] == 2965 && !msg[8] && msg[9] == 0x120 && msg[16] &&
+               !msg[82] && !msg[83] && !msg[84];
+    };
+    auto sendOnly = [&](uint32_t port, std::span<const uint32_t> body) {
+        uint32_t bytes = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{0x1513, bytes, client, port, 0, MIG_io_connect_method};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 1, bytes});
+    };
+    guest.sessionLimit = 1; // A failed state mapping must unwind the pixel mapping.
+    CHECK(!rpc(client, MIG_io_connect_method, create) && msg[1] == 36 && msg[8] == 0xe00002bd && views.empty());
+    guest.sessionLimit = 4;
+    for (auto index : {4, 5, 33, 39}) {
+        auto saved = create[index];
+        create[index] = index == 39 ? 0x11f : 1; // Parent, non-BGRA or insufficient capacity.
+        CHECK(!rpc(client, MIG_io_connect_method, create) && msg[1] == 36 && msg[8] && views.empty());
+        create[index] = saved;
+    }
+    // MACH_RCV_LARGE retains a pending create. A destructive short receive drops it.
+    auto pending = trap(M_mach_reply_port);
+    CHECK(!sendOnly(pending, create) && app.messageSize(pending) == 340 && views.size() == 2);
+    CHECK(trap(M_mach_msg_trap, {0, 6, 0, 24, pending}) == idroid::ipc::MACH_RCV_TOO_LARGE);
+    CHECK(app.messageSize(pending) == 340 && views.size() == 2);
+    CHECK(trap(M_mach_msg_trap, {0, 2, 0, 24, pending}) == idroid::ipc::MACH_RCV_TOO_LARGE);
+    CHECK(!rpc(client, MIG_io_connect_method, limits) && !msg[8] && views.empty());
+
+    CHECK(!rpc(client, MIG_io_connect_method, create) && created() && views.size() == 2);
+    uint32_t descriptor[72];
+    std::memcpy(descriptor, msg + 10, sizeof descriptor);
+    auto id = descriptor[6];
+    auto field64 = [&](unsigned i) { return descriptor[i] | uint64_t(descriptor[i + 1]) << 32; };
+    auto pixels = field64(0), state = field64(2);
+    CHECK(pixels && state && pixels != state && field64(4) == state + 0x2000 &&
+          views.contains(pixels) && views.at(pixels).length == 384 &&
+          views.contains(state) && views.at(state).length == 0x4000);
+    CHECK(field64(8) == 384 && field64(10) == 17 && field64(12) == 3 && field64(14) == 128 &&
+          !field64(16) && descriptor[18] == 0x42475241 && descriptor[24] == 0x01010004);
+    auto data = static_cast<uint8_t*>(views.at(pixels).owner.get());
+    CHECK(!data[0] && !data[383]);
+    CHECK(surfaceTrap(3, id) && surfaceTrap(2, id, 4) && surfaceTrap(2, id, 0, sizeof msg));
+    CHECK(!surfaceTrap(2, id, 0, buffer) && msg[buffer / 4] == 1);
+    CHECK(surfaceTrap(2, id) == 0xe00002d5 && surfaceTrap(3, id, 0, sizeof msg));
+    data[383] = 0x5a;
+    CHECK(!surfaceTrap(3, id, 0, buffer) && msg[buffer / 4] == 2 && surfaceTrap(3, id));
+    CHECK(!surfaceTrap(2, id, 1) && !surfaceTrap(3, id, 1, buffer) && msg[buffer / 4] == 2);
+
+    uint32_t lookup[17]{0, 1, 4, 1, id, 1};
+    lookup[11] = 0xc68;
+    CHECK(!rpc(client, MIG_io_connect_method, lookup) && msg[1] == 36 && msg[8]);
+    lookup[5] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, lookup) && created() && views.size() == 2 &&
+          !std::memcmp(descriptor, msg + 10, sizeof descriptor));
+    CHECK(!surfaceTrap(5, id) && views.size() == 2 &&
+          static_cast<uint8_t*>(views.at(pixels).owner.get())[383] == 0x5a);
+    // A queued lookup holds a reference, inaccessible until copyout. Losing
+    // the receive right after the last visible release must remove both maps.
+    CHECK(!sendOnly(pending, lookup) && app.messageSize(pending) == 340);
+    CHECK(!surfaceTrap(5, id) && views.size() == 2 && surfaceTrap(2, id) && surfaceTrap(5, id));
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, pending, 1, UINT32_MAX}));
+    CHECK(!rpc(client, MIG_io_connect_method, lookup) && msg[1] == 36 && msg[8] && views.empty());
+    CHECK(!rpc(client, MIG_io_connect_method, create) && created() && msg[16] != id);
+    id = msg[16];
+    CHECK(!surfaceTrap(5, id) && views.empty() && surfaceTrap(5, id));
+    CHECK(!rpc(client, MIG_io_connect_method, create) && created() && views.size() == 2);
+    id = msg[16];
+    pending = trap(M_mach_reply_port);
+    lookup[4] = id;
+    CHECK(!sendOnly(pending, lookup) && app.messageSize(pending) == 340);
     CHECK(!rpc(client, MIG_io_service_close) && msg[1] == 36 && !msg[8]);
+    CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof msg, pending}) && msg[1] == 36 && msg[8] && views.empty());
     CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 36 && msg[8]);
+    CHECK(surfaceTrap(2, id) && views.empty());
     return 0;
 }
 

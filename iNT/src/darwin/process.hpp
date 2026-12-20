@@ -1909,6 +1909,26 @@ class Process {
         return krSuccess;
     }
 
+    // Clients can unmap and replace any part of a surface before releasing
+    // it. Remove only runs still backed by the original lease at that offset.
+    void unmapSessionView(uint64_t address, uint32_t length, const std::shared_ptr<void>& owner) {
+        if (!owner || !length || address % kPage || !range_in_guest(address, round_up(length))) return;
+        const uint64_t end = address + round_up(length);
+        auto belongs = [&](uint64_t p) {
+            auto it = pages.find(p);
+            if (it == pages.end()) return false;
+            const auto& view = it->second.view;
+            return view.get() == static_cast<uint8_t*>(owner.get()) + (p - address) &&
+                   !view.owner_before(owner) && !owner.owner_before(view);
+        };
+        for (uint64_t p = address; p < end;) {
+            if (!belongs(p)) { p += kPage; continue; }
+            auto start = p;
+            do p += kPage; while (p < end && belongs(p));
+            machChange({idroid::ipc::kTaskName, start, p - start}, true);
+        }
+    }
+
     uint32_t mapAnonymous(uint64_t& address, uint64_t length, uint64_t mask,
                           uint32_t flags, uint32_t prot, uint32_t maximum, Bytes initial = {}) {
         if (ports.trace) std::fprintf(stderr, " addr=%llx size=%llx mask=%llx flags=%x prot=%u/%u",

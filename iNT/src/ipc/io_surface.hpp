@@ -1,0 +1,82 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <span>
+#include <string_view>
+
+namespace iuwp {
+struct IOSurfaceLayout {
+    uint32_t width, height, stride, offset, format, allocSize, bytesPerElement;
+};
+
+// Private, linear BGRA only. Unknown keys could request a different layout,
+// backing store or visibility. Validate the entire dictionary before allocating.
+inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
+    enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Count };
+    constexpr std::array<std::string_view, Count> keys{
+        "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
+        "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
+        "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal"};
+    std::array<std::optional<uint32_t>, Count> fields{};
+    auto word = [&] {
+        uint32_t v;
+        std::memcpy(&v, data.data(), 4);
+        data = data.subspan(4);
+        return v;
+    };
+    if (data.size() < 8 || data.size() % 4 || word() != 0xd3) return std::nullopt;
+    uint32_t root = word(), pairs = root & 0xffffff;
+    if ((root >> 24) != 0x81 || pairs > Count) return std::nullopt;
+    // Number objects in preorder, excluding references. Only integer values
+    // may be reused. A reference to a key would repeat an existing key.
+    std::array<std::optional<uint32_t>, 1 + 2 * Count> numbers{};
+    unsigned next = 1;
+    for (uint32_t i = 0; i < pairs; ++i) {
+        if (data.size() < 8) return std::nullopt;
+        uint32_t tag = word(), len = tag & 0xffffff, padded = (len + 3) & ~3u;
+        if (((tag >> 24) != 8 && (tag >> 24) != 9) || padded > data.size() - 4) return std::nullopt;
+        auto key = std::string_view(reinterpret_cast<const char*>(data.data()), len);
+        if ((tag >> 24) == 8 && !key.ends_with('\0')) return std::nullopt;
+        if (key.ends_with('\0')) key.remove_suffix(1);
+        data = data.subspan(padded);
+        auto pos = std::find(keys.begin(), keys.end(), key);
+        if (pos == keys.end()) return std::nullopt;
+        auto field = pos - keys.begin();
+        if (fields[field]) return std::nullopt;
+        ++next;
+        tag = word();
+        if (bool(tag >> 31) != (i + 1 == pairs)) return std::nullopt;
+        uint32_t kind = (tag >> 24) & 127, n = tag & 0xffffff;
+        if (field == Global) {
+            if (kind != 11 || n) return std::nullopt;
+            fields[field] = 0;
+            ++next;
+        } else if (kind == 12) {
+            if (n >= next || !numbers[n]) return std::nullopt;
+            fields[field] = numbers[n];
+        } else {
+            if (kind != 4 || (n != 8 && n != 16 && n != 32 && n != 64) || data.size() < 8)
+                return std::nullopt;
+            uint32_t value = word();
+            if (word() || (n < 32 && value >= (1u << n))) return std::nullopt;
+            fields[field] = numbers[next++] = value;
+        }
+    }
+    constexpr uint32_t bgra = 0x42475241, maxBytes = 256u << 20;
+    uint32_t w = fields[Width].value_or(0), h = fields[Height].value_or(0);
+    if (!data.empty() || !w || !h || w > 16384 || h > 16384 || fields[Format] != bgra ||
+        fields[Bytes].value_or(4) != 4 || fields[ElemW].value_or(1) != 1 ||
+        fields[ElemH].value_or(1) != 1) return std::nullopt;
+    uint32_t stride = fields[Stride].value_or((w * 4 + 63) & ~63u);
+    uint32_t offset = fields[Offset].value_or(0);
+    if (stride < w * 4 || stride > 262144 || stride % 4 || offset % 64) return std::nullopt;
+    uint64_t end = offset + uint64_t(stride) * h;
+    if (end > maxBytes) return std::nullopt;
+    uint32_t size = fields[Alloc].value_or(uint32_t(end));
+    if (size < end || size > maxBytes) return std::nullopt;
+    return IOSurfaceLayout{w, h, stride, offset, bgra, size, 4};
+}
+} // namespace iuwp

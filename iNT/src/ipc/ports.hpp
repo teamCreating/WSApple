@@ -43,6 +43,7 @@ class Ports {
         bool localDescriptor = false;
         bool holdsDestinationSend = false;
         uint32_t memoryReply = 0;
+        uint32_t surfaceReply = 0;
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -165,6 +166,7 @@ class Ports {
     };
     std::map<uint32_t, Semaphore> semaphores;
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
+    IOSurfaceStore surfaces;
     std::deque<SemaphoreWait> semaphoreWaiters;
     uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
     uint32_t next = KernelMessages::taskVoucher + 0x100;
@@ -319,9 +321,18 @@ class Ports {
         return true;
     }
 
+    bool isSurfaceClient(const KernelMessages::IOObject& obj) const {
+        return obj.kind == KernelMessages::IOObject::connection && !obj.consumed &&
+               kernel.surfaceRoot && obj.service == kernel.surfaceRoot;
+    }
+    void retireSurfacesIfClosed() {
+        if (std::ranges::none_of(ioObjects, [&](auto& entry) { return isSurfaceClient(entry.second); }))
+            surfaces.retireAll();
+    }
     void releaseIOObject(uint32_t name) {
         auto node = ioObjects.extract(name);
         if (node.empty()) return;
+        if (isSurfaceClient(node.mapped())) retireSurfacesIfClosed();
         auto wake = ports.find(node.mapped().wake);
         if (wake != ports.end()) {
             --wake->second.inFlight;
@@ -332,6 +343,7 @@ class Ports {
     void discard(const Envelope& envelope) {
         auto& bytes = envelope.bytes;
         if (envelope.memoryReply) releaseEntry(envelope.memoryReply, false);
+        if (envelope.surfaceReply) surfaces.finishReply(envelope.surfaceReply, false);
         // Drop a never-delivered object when its reply port is destroyed.
         if (!envelope.local && (bytes.size() == 40 || bytes.size() == 52) &&
             (field<uint32_t>(bytes.data()) & complexMessage) && field<uint32_t>(bytes.data() + 24) == 1
@@ -1256,10 +1268,12 @@ class Ports {
                     if (m.id == 0x40000325 || m.id == 0x40000388) return checkInService(m, body);
                 } else if (auto code = namedService(m, body)) return *code;
             }
-            const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) : 108;
+            const bool surface = ioObjects.contains(m.remote) && isSurfaceClient(ioObjects.at(m.remote));
+            const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) :
+                                  surface ? 52 + sizeof(IOSurfaceStore::Output) : 108;
             if (queued + maxReply > (4u << 20)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> outOfLine;
-            uint32_t memoryReply = 0;
+            uint32_t memoryReply = 0, surfaceReply = 0;
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
             auto makeIOObject = [&](KernelMessages::IOObject it) -> std::pair<uint32_t, uint32_t> {
@@ -1284,7 +1298,7 @@ class Ports {
             auto bytes = kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
-                                                                    kernelSends.at(m.remote)) :
+                                                                    kernelSends.at(m.remote), guest, surfaces, surfaceReply) :
                 (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
@@ -1346,11 +1360,16 @@ class Ports {
             if (trace && m.remote == kernel.renderPort)
                 std::fprintf(stderr, " render_mig=%u ool=%zu", m.id, outOfLine.size());
             auto cost = bytes.size() + outOfLine.size();
-            if (queued + cost > (4u << 20)) return MACH_SEND_TIMED_OUT;
+            if (queued + cost > maxQueuedBytes) {
+                if (surfaceReply) surfaces.finishReply(surfaceReply, false);
+                return MACH_SEND_TIMED_OUT;
+            }
+            if (surface && m.id == MIG_io_service_close) retireSurfacesIfClosed();
             queued += cost;
             reply->second.queue.push_back({std::move(bytes), {}, 0, false,
                                            m.remote == KernelMessages::bootstrap, std::move(outOfLine)});
             reply->second.queue.back().memoryReply = memoryReply;
+            reply->second.queue.back().surfaceReply = surfaceReply;
             // A special-port reply carries a guest right with a kernel
             // sender. Retain it until copyout or destruction of the queue.
             auto& envelope = reply->second.queue.back();
@@ -1451,6 +1470,16 @@ class Ports {
         if (q.empty()) return MACH_RCV_TIMED_OUT;
         auto& envelope = q.front();
         auto& bytes = envelope.bytes;
+        if (envelope.surfaceReply && !surfaces.hasPending(envelope.surfaceReply)) {
+            // The last user client closed before this reply was delivered.
+            // Never expose addresses from an already retired mapping.
+            queued -= bytes.size() - 36;
+            bytes.resize(36);
+            uint32_t size = 36, kr = IOSurfaceStore::missing;
+            std::memcpy(bytes.data() + 4, &size, 4);
+            std::memcpy(bytes.data() + 32, &kr, 4);
+            envelope.surfaceReply = 0;
+        }
         auto auxSize = uint32_t(envelope.aux.size());
         auto trailerBytes = trailerSize(uint32_t(m.options));
         auto size = uint32_t(bytes.size());
@@ -1531,6 +1560,8 @@ class Ports {
             }
             guest.copyOut(m.buf, bytes.data(), size);
             guest.copyOut(m.buf + size, trailer, trailerBytes);
+            if (envelope.surfaceReply && !bodyError)
+                surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (!bodyError && envelope.sender == Sender::session && systemTransport())
                 observePeer(envelope.bootAudit);
             if (auxBuffer) {
@@ -2125,7 +2156,16 @@ public:
     uint32_t trap(Guest& guest, int64_t number, const Args& a) {
         using namespace idroid::gen;
         using namespace idroid::ipc;
+        surfaces.collect(guest);
         switch (number) {
+        case M_iokit_user_client_trap: {
+            if (a[0] > UINT32_MAX || a[1] > UINT32_MAX || a[2] > UINT32_MAX ||
+                a[5] || a[6] || a[7]) return IOSurfaceStore::bad;
+            auto it = ioObjects.find(uint32_t(a[0]));
+            if (it == ioObjects.end() || !kernelSends.contains(it->first) || !isSurfaceClient(it->second))
+                return IOSurfaceStore::unsupported;
+            return surfaces.trap(guest, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+        }
         case M_task_self_trap: return copySendRight(kTaskName);
         case M_mk_timer_create_trap: {
             auto name = create();
