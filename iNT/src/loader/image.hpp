@@ -110,11 +110,25 @@ inline Image parse(Bytes file, LoadMode mode = LoadMode::direct, uint64_t slide 
             if (s.base > UINT64_MAX - slide) throw std::runtime_error("segment slide overflow");
             s.base += slide;
             if (s.base < kGuestLo || (!cached && s.base % kPage) || s.base >= guest_hi() ||
-                !s.size || s.size > guest_hi() - s.base || s.bytes > s.size ||
+                s.size > guest_hi() - s.base || s.bytes > s.size ||
                 (!cached && (s.offset > file.size() || s.bytes > file.size() - s.offset)) ||
                 s.protection > 7 || (s.protection & 6) == 6 ||
                 (s.protection & ~seg.maxprot))
                 throw std::runtime_error("invalid segment range or protection");
+            if (!s.size) {
+                // The system dyld reads this policy marker from the original
+                // load commands. Keep its ordinal but map no pages over the
+                // next segment, which can start at exactly the same address.
+                constexpr char restrictName[16] = "__RESTRICT";
+                a64::section_64 marker{"__restrict", "__RESTRICT", seg.vmaddr, 0, uint32_t(seg.fileoff),
+                                       0, 0, 0, 0, 0, 0, 0};
+                if (mode != LoadMode::dynamic || seg.nsects != 1 || seg.flags != 4 ||
+                    seg.initprot != 3 || seg.maxprot != 3 || seg.fileoff > UINT32_MAX ||
+                    std::memcmp(seg.segname, restrictName, sizeof restrictName) ||
+                    std::memcmp(p + sizeof seg, &marker, sizeof marker))
+                    throw std::runtime_error("invalid empty segment");
+                continue;
+            }
             mapped += round_up(s.size);
             if (!cached && mapped > maxMapped) throw std::runtime_error("image exceeds memory budget");
             if (cached && !std::memcmp(seg.segname, "__LINKEDIT", 11)) result.linkedit = s;

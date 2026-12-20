@@ -6,6 +6,47 @@
 #include <iostream>
 #include <iomanip>
 
+static bool checkRestrictMarker() {
+    using namespace a64;
+    constexpr uint64_t base = 0x100000000, next = base + 0x4000;
+    using Seg = segment_command_64;
+    struct Commands {
+        Seg text, marker;
+        section_64 section;
+        Seg linkedit;
+        entry_point_command entry;
+    } commands{
+        {LC_SEGMENT_64, sizeof(Seg), "__TEXT", base, 0x4000, 0, 0x4000, 5, 5, 0, 0},
+        {LC_SEGMENT_64, sizeof(Seg) + sizeof(section_64), "__RESTRICT", next, 0, 0x4000, 0, 3, 3, 1, 4},
+        {"__restrict", "__RESTRICT", next, 0, 0x4000, 0, 0, 0, 0, 0, 0, 0},
+        {LC_SEGMENT_64, sizeof(Seg), "__LINKEDIT", next, 0x4000, 0x4000, 4, 1, 1, 0, 0},
+        {LC_MAIN, sizeof(entry_point_command), 0x1000, 0}
+    };
+    mach_header_64 header{MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, 4, sizeof commands, MH_DYLDLINK, 0};
+    std::vector<uint8_t> bytes(0x4004);
+    std::memcpy(bytes.data(), &header, sizeof header);
+    auto accepts = [&](Commands input, iuwp::LoadMode mode = iuwp::LoadMode::dynamic) {
+        auto p = bytes.data() + sizeof header;
+        std::memcpy(p, &input, sizeof input);
+        try {
+            auto image = iuwp::parse(bytes, mode);
+            return image.segments.size() == 2 && image.byOrdinal.size() == 3 &&
+                !image.byOrdinal[1].size && image.byOrdinal[2].base == next &&
+                !std::memcmp(p, &input, sizeof input);
+        } catch (const std::runtime_error&) { return false; }
+    };
+    if (!accepts(commands) || accepts(commands, iuwp::LoadMode::direct)) return false;
+    auto bad = commands;
+    bad.section.size = 1;
+    if (accepts(bad)) return false;
+    bad = commands;
+    bad.marker.filesize = 1;
+    if (accepts(bad)) return false;
+    bad = commands;
+    bad.section.sectname[2] = 'X';
+    return !accepts(bad);
+}
+
 static bool checkInstalldProxy() {
     using namespace iuwp;
     using namespace iuwp::codesign;
@@ -260,6 +301,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkInstalldProxy()) return 15;
+    if (!checkRestrictMarker()) return 16;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
