@@ -491,7 +491,7 @@ impl Presenter {
                 .map(PathBuf::from);
         }
         if let Some(dir) = &self.capture_dir
-            && self.capture_due()
+            && (kernel.capture_next.swap(false, Ordering::Relaxed) || self.capture_due())
             && let Err(error) = capture_frame(dir, self.completed, w, h, &rendered)
         {
             eprintln!(

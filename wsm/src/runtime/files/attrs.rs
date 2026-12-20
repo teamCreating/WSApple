@@ -7,7 +7,7 @@ const RETURNED: u32 = 0x8000_0000;
 const ERROR: u32 = 0x2000_0000;
 const PACK_INVALID: u64 = 8;
 const REPORT_FULLSIZE: u64 = 4;
-const VALID: [u32; 5] = [0xbe27_ffff, 0xc01a_f081, 0x3f, 0x36af, 0];
+const VALID: [u32; 5] = [0xfe27_ffff, 0xc01a_f081, 0x3f, 0x36af, 0];
 
 #[derive(Clone, Copy)]
 struct Attributes([u32; 5]);
@@ -122,6 +122,7 @@ impl Attributes {
                     (0, 0x20_0000) => {
                         bytes.extend((if writable { 7u32 } else { 5u32 }).to_le_bytes())
                     }
+                    (0, 0x4000_0000) => bytes.extend(0u32.to_le_bytes()), // ATTR_CMN_DATA_PROTECT_FLAGS
                     (1, 1) => bytes.extend(volume_type(st.dev).to_le_bytes()),
                     (1, 0x4000) => bytes.extend(volume_flags(st.dev).to_le_bytes()),
                     (1, 0x20000) => {

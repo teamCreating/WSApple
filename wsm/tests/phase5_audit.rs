@@ -77,6 +77,37 @@ fn audit_session_right_survives_transit_and_releases_without_clock_alias() {
 }
 
 #[test]
+fn local_console_hostid_and_audit_trail_state() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let a = p.ctx.sp - 4096;
+    let size = a + 8;
+    let value = a + 16;
+    p.vm.write_u32(a, 1); // CTL_KERN
+    p.vm.write_u32(a + 4, 11); // KERN_HOSTID
+    p.vm.write_u64(size, 4);
+    p.vm.write_u64(value, u64::MAX);
+    assert_eq!(trap(&mut p, 202, &[a, 2, value, size, 0, 0]), 0);
+    assert_eq!(p.vm.read_u64(size), Some(4));
+    assert_eq!(p.vm.read_u64(value), Some(0xffff_ffff_0000_0000));
+    assert!(p.vm.guest_write_bytes(a + 32, b"kern.hostid\0"));
+    p.vm.write_u32(value, 1);
+    assert_eq!(trap(&mut p, 274, &[a + 32, 11, value, size, 0, 0]), 0);
+    assert_eq!(p.vm.read_u32(value), Some(0));
+    for cmd in [20, 37] {
+        p.vm.write_u64(value, u64::MAX);
+        assert_eq!(trap(&mut p, 351, &[cmd, value, 4]), 0);
+        assert_eq!(p.vm.read_u64(value), Some(0xffff_ffff_0000_0002));
+        assert_eq!(trap(&mut p, 351, &[cmd, value, 8]), 0);
+        assert_eq!(p.vm.read_u64(value), Some(2));
+        assert_eq!(trap(&mut p, 351, &[cmd, value, 6]), 22);
+        assert_eq!(trap(&mut p, 351, &[cmd, 0, 4]), 78);
+    }
+    assert_eq!(trap(&mut p, 23, &[501]), 0);
+    assert_eq!(trap(&mut p, 351, &[37, value, 4]), 1);
+}
+
+#[test]
 fn shared_audit_flags_permissions_and_abi_errors() {
     let fixture = Fixture::new();
     let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();

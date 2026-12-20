@@ -135,8 +135,10 @@ pub struct GuestVfs {
     plugin_root: Option<PathBuf>,
     pub(crate) storage_classes: Vec<String>,
     index: FsMetaView<IndexData>,
-    /// Only dynamic nodes need tables. Firmware inode N corresponds to
-    /// record N - 2 in the immutable, sorted fsmeta index.
+    /// Read-only installed paths, numbered immediately after the firmware
+    /// index so that both names have independent, stable inode identities.
+    policy: Vec<FsMetaEntry>,
+    /// Only dynamic nodes need tables.
     ino_to_path: HashMap<(u32, u64), String>,
     path_to_ino: HashMap<String, (u32, u64)>,
     next_dynamic_ino: u64,
@@ -165,6 +167,42 @@ fn empty_index() -> IndexData {
         }
         .to_bytes(),
     )
+}
+
+// Fresh Data volumes lack the installer's PAM files. Project only the policy
+// subtree and its parent, preserving the firmware metadata and file backing.
+fn pam_policy(index: &FsMetaView<IndexData>, rootfs: &Path) -> Vec<FsMetaEntry> {
+    const TEMPLATE: &str = "/System/Library/Templates/Data";
+    const ETC: &str = "/System/Library/Templates/Data/private/etc";
+    let Some(start) = index.find(ETC) else {
+        return Vec::new();
+    };
+    let missing =
+        |path: &str| checked_child(rootfs, path).is_ok_and(|p| matches!(p.try_exists(), Ok(false)));
+    let installed = !missing("private/etc");
+    let mut policy = Vec::new();
+    for i in start..index.len() {
+        let path = index.path(i).unwrap();
+        if !path.starts_with(ETC) {
+            break;
+        }
+        let guest = &path[TEMPLATE.len()..];
+        if !(matches!(guest, "/private/etc" | "/private/etc/pam.d")
+            || guest.starts_with("/private/etc/pam.d/"))
+            || index.find(guest).is_some()
+            || (installed && !missing(&guest[1..]))
+        {
+            continue;
+        }
+        let mut entry = index.get(i).unwrap().clone();
+        entry.guest_path = guest.to_string();
+        // Never let directory fallback expose unrelated template files.
+        if entry.is_dir() {
+            entry.host_rel_path.clear();
+        }
+        policy.push(entry);
+    }
+    policy
 }
 
 impl GuestVfs {
@@ -196,7 +234,8 @@ impl GuestVfs {
         };
 
         let index = FsMetaView::new(data).map_err(|e| format!("read fsmeta.bin: {e}"))?;
-        let next_dynamic_ino = index.len() as u64 + 1_000_000;
+        let policy = pam_policy(&index, &rootfs_dir);
+        let next_dynamic_ino = (index.len() + policy.len()) as u64 + 1_000_000;
         let mut vfs = Self {
             runtime_dir,
             rootfs_dir,
@@ -211,6 +250,7 @@ impl GuestVfs {
                 })
                 .and_then(|dll| dll.parent().map(Path::to_owned)),
             index,
+            policy,
             ino_to_path: HashMap::new(),
             path_to_ino: HashMap::new(),
             next_dynamic_ino,
@@ -239,6 +279,7 @@ impl GuestVfs {
             storage_classes: Vec::new(),
             runtime_dir,
             index: FsMetaView::new(empty_index()).unwrap(),
+            policy: Vec::new(),
             ino_to_path: HashMap::new(),
             path_to_ino: HashMap::new(),
             next_dynamic_ino: 1_000_000,
@@ -256,13 +297,23 @@ impl GuestVfs {
         vfs
     }
 
-    fn root_index(&self, canonical_path: &str) -> Option<usize> {
-        self.index.find(canonical_path)
+    fn root_entry(&self, path: &str) -> Option<(usize, &FsMetaEntry)> {
+        if let Some(i) = self.index.find(path) {
+            return Some((i, self.index.get(i)?));
+        }
+        if !path.starts_with("/private/etc") {
+            return None;
+        }
+        let i = self
+            .policy
+            .binary_search_by(|e| e.guest_path.as_str().cmp(path))
+            .ok()?;
+        Some((self.index.len() + i, &self.policy[i]))
     }
 
     pub fn intern_ino(&mut self, dev: u32, canonical_path: &str) -> (u32, u64) {
         if dev == firmware_device(canonical_path)
-            && let Some(i) = self.root_index(canonical_path)
+            && let Some((i, _)) = self.root_entry(canonical_path)
         {
             return (dev, i as u64 + 2);
         }
@@ -284,7 +335,11 @@ impl GuestVfs {
     pub fn path_for_dev_ino(&self, dev: u32, ino: u64) -> Option<&str> {
         if matches!(dev, GUEST_DEV_ROOTFS | GUEST_DEV_PREBOOT)
             && let Some(i) = ino.checked_sub(2).and_then(|n| usize::try_from(n).ok())
-            && let Some(path) = self.index.path(i)
+            && let Some(path) = self.index.path(i).or_else(|| {
+                self.policy
+                    .get(i - self.index.len())
+                    .map(|e| e.guest_path.as_str())
+            })
         {
             return (firmware_device(path) == dev && !self.path_to_ino.contains_key(path))
                 .then_some(path);
@@ -431,7 +486,7 @@ impl GuestVfs {
         match canonical_path {
             // SetupAssistant resolves installed-system paths through the
             // Data volume role. Keep all resolution in the guest namespace.
-            "/.resolve/33" if self.root_index(canonical_path).is_none() => {
+            "/.resolve/33" if self.index.find(canonical_path).is_none() => {
                 return Some("..".to_string());
             }
             "/var" => {
@@ -460,7 +515,7 @@ impl GuestVfs {
             }
             _ => {}
         }
-        let e = self.index.lookup(canonical_path)?;
+        let e = self.lookup_fsmeta(canonical_path)?;
         if e.is_symlink() && !e.symlink_target.is_empty() {
             Some(e.symlink_target.clone())
         } else {
@@ -594,8 +649,7 @@ impl GuestVfs {
         }
 
         // 3. Check `fsmeta.bin` index
-        if let Some(i) = self.root_index(&canonical) {
-            let entry = self.index.get(i).unwrap();
+        if let Some((i, entry)) = self.root_entry(&canonical) {
             let host_path = if entry.host_rel_path.is_empty() {
                 if canonical == "/" {
                     Some(self.rootfs_dir.clone())
@@ -668,7 +722,8 @@ impl GuestVfs {
     }
 
     pub fn lookup_fsmeta(&self, canonical_path: &str) -> Option<&FsMetaEntry> {
-        self.index.lookup(canonical_path)
+        self.root_entry(&normalize_guest_path(canonical_path))
+            .map(|(_, e)| e)
     }
 
     pub fn read_dir(&mut self, canonical_dir: &str) -> Result<Vec<GuestDirEntry>, i32> {
@@ -733,7 +788,7 @@ impl GuestVfs {
         {
             scan_dirs.push((GUEST_DEV_DATA, overlay_dir));
         }
-        if entries.len() <= 2
+        if (entries.len() <= 2 || dir == "/private/etc/pam.d")
             && !(self.plugin_root.is_some() && dir == "/Library/GPUBundles")
             && matches!(st.dev, GUEST_DEV_ROOTFS | GUEST_DEV_PREBOOT)
             && let Some(host_dir) = st.host_path
@@ -781,6 +836,19 @@ impl GuestVfs {
             }
         }
 
+        if dir == "/private" || dir.starts_with("/private/etc") {
+            for (i, entry) in self.policy.iter().enumerate() {
+                if let Some(name) = entry.guest_path.strip_prefix(&prefix)
+                    && !name.contains('/')
+                {
+                    entries.entry(name.into()).or_insert_with(|| GuestDirEntry {
+                        name: name.into(),
+                        ino: (self.index.len() + i) as u64 + 2,
+                        d_type: mode_to_dtype(entry.mode),
+                    });
+                }
+            }
+        }
         self.enumerate_vaults(&dir, &mut entries);
         if self.plugin_root.is_some() {
             let child = match dir.as_str() {
@@ -944,6 +1012,106 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|e| e.name == "GPUBundles")
+        );
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn pam_template_has_read_only_installed_names_and_distinct_inodes() {
+        let root = tempfile::tempdir().unwrap();
+        let template = "/System/Library/Templates/Data/private/etc";
+        let node = |path: &str, mode, target: &str| FsMetaEntry {
+            guest_path: path.into(),
+            host_rel_path: path[1..].into(),
+            symlink_target: target.into(),
+            mode,
+            uid: 0,
+            gid: 0,
+            bsd_flags: 0,
+            size: 0,
+            xattrs: BTreeMap::new(),
+        };
+        let dir = S_IFDIR | 0o755;
+        let file = S_IFREG | 0o444;
+        let source = format!("{template}/pam.d/other");
+        let installed = "/private/etc/pam.d/other";
+        let rootfs = root.path().join("rootfs");
+        let host = rootfs.join(&source[1..]);
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, b"template").unwrap();
+        fs::write(rootfs.join(&template[1..]).join("passwd"), []).unwrap();
+        let entries = vec![
+            node("/private", dir, ""),
+            node("/etc", S_IFLNK | 0o755, "private/etc"),
+            node(template, dir, ""),
+            node(&format!("{template}/passwd"), file, ""),
+            node(&format!("{template}/pam.d"), dir, ""),
+            node(&format!("{template}/pam.d.bak"), file, ""),
+            node(&source, file, ""),
+            node(&format!("{template}/pam.d/link"), S_IFLNK | 0o755, "other"),
+            node(&format!("{template}/pam.d/login"), file, ""),
+            node("/private/etc/pam.d/login", S_IFREG | 0o644, ""),
+        ];
+        FsMetaIndex { entries }
+            .write_to_file(root.path().join("fsmeta.bin"))
+            .unwrap();
+        let mut vfs = GuestVfs::open(root.path()).unwrap();
+        let original = vfs.stat_canonical(&source).unwrap();
+        let alias = vfs.stat("/", "/etc/pam.d/link", true).unwrap();
+        assert_eq!(alias.canonical_path, installed);
+        assert_eq!(alias.dev, GUEST_DEV_ROOTFS);
+        assert_eq!(alias.host_path, original.host_path);
+        assert_eq!(fs::read(alias.host_path.unwrap()).unwrap(), b"template");
+        assert_eq!(alias.mode, file);
+        assert_ne!(alias.ino, original.ino);
+        assert_eq!(vfs.intern_ino(alias.dev, installed).1, alias.ino);
+        assert_eq!(vfs.lookup_fsmeta(installed).unwrap().guest_path, installed);
+        assert!(vfs.data_overlay_host_path(installed).is_none());
+        assert_eq!(
+            vfs.stat("/", "/etc/pam.d/login", true).unwrap().mode,
+            S_IFREG | 0o644
+        );
+        assert_eq!(vfs.stat("/", "/etc/passwd", true).unwrap_err(), 2);
+        assert_eq!(vfs.stat("/", "/etc/pam.d.bak", true).unwrap_err(), 2);
+        for (parent, expected) in [
+            ("/private", &["etc"][..]),
+            ("/private/etc", &["pam.d"][..]),
+            ("/private/etc/pam.d", &["link", "login", "other"][..]),
+        ] {
+            let entries = vfs.read_dir(parent).unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .skip(2)
+                    .map(|e| e.name.as_str())
+                    .eq(expected.iter().copied())
+            );
+            for entry in entries.iter().skip(2) {
+                let st = vfs.stat(parent, &entry.name, false).unwrap();
+                assert_eq!(entry.ino, st.ino);
+                assert_eq!(entry.d_type, mode_to_dtype(st.mode));
+                assert_eq!(
+                    vfs.path_for_dev_ino(st.dev, st.ino),
+                    Some(st.canonical_path.as_str())
+                );
+            }
+        }
+        let mut reopened = GuestVfs::open(root.path()).unwrap();
+        assert_eq!(reopened.stat_canonical(installed).unwrap().ino, alias.ino);
+        let host = rootfs.join(&installed[1..]);
+        fs::create_dir_all(host.parent().unwrap()).unwrap();
+        fs::write(&host, b"installed").unwrap();
+        let mut with_policy = GuestVfs::open(root.path()).unwrap();
+        assert_eq!(
+            with_policy.stat_canonical(installed).unwrap().host_path,
+            Some(host)
+        );
+        assert!(
+            with_policy
+                .read_dir("/private/etc/pam.d")
+                .unwrap()
+                .iter()
+                .any(|e| e.name == "other")
         );
     }
 

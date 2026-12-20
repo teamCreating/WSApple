@@ -99,6 +99,30 @@ struct Native {
     state: Box<State>,
 }
 
+// Preserve the OS-selected origin where possible. Only the client area scales,
+// since the caption and resize borders have a fixed size at the window's DPI.
+fn initial_bounds(
+    work: RECT,
+    [x, y]: [i32; 2],
+    [frame_w, frame_h]: [i32; 2],
+    [width, height]: [u32; 2],
+) -> [i32; 4] {
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
+    let scale = (f64::from(work_w - frame_w) / f64::from(width))
+        .min(f64::from(work_h - frame_h) / f64::from(height))
+        .min(1.0);
+    let scaled = |size| (f64::from(size) * scale).round().max(1.0) as i32;
+    let w = (frame_w + scaled(width)).min(work_w);
+    let h = (frame_h + scaled(height)).min(work_h);
+    [
+        x.clamp(work.left, work.right - w),
+        y.clamp(work.top, work.bottom - h),
+        w,
+        h,
+    ]
+}
+
 impl Native {
     fn new(width: u32, height: u32) -> windows::core::Result<Self> {
         static CLASS: OnceLock<windows::core::Result<()>> = OnceLock::new();
@@ -144,6 +168,41 @@ impl Native {
             state.cursor.set(Some(LoadCursorW(None, IDC_ARROW)?));
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, std::ptr::from_ref(&*state) as isize);
             Ok(Self { hwnd, state })
+        }
+    }
+
+    fn show(&self, width: u32, height: u32) -> windows::core::Result<()> {
+        // Measure the hidden window on its own thread, after CW_USEDEFAULT
+        // selected a monitor. Keep the swap chain at the guest resolution.
+        unsafe {
+            let monitor = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            GetWindowRect(self.hwnd, &mut outer)?;
+            GetClientRect(self.hwnd, &mut client)?;
+            let [x, y, w, h] = initial_bounds(
+                info.rcWork,
+                [outer.left, outer.top],
+                [
+                    outer.right - outer.left - client.right,
+                    outer.bottom - outer.top - client.bottom,
+                ],
+                [width, height],
+            );
+            SetWindowPos(
+                self.hwnd,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
         }
     }
 }
@@ -267,10 +326,9 @@ impl Window {
                         return;
                     }
                 };
-                if visible {
-                    unsafe {
-                        let _ = ShowWindow(native.hwnd, SW_SHOW);
-                    }
+                if visible && let Err(e) = native.show(width, height) {
+                    let _ = ready.send(Err(format!("showing WSM window: {e}")));
+                    return;
                 }
                 if ready.send(Ok(native.hwnd.0 as isize)).is_err() {
                     return;
@@ -391,6 +449,42 @@ impl Drop for Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_window_fits_above_taskbar_with_caption_and_borders() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            initial_bounds(work, [160, 90], [16, 39], [1920, 1080]),
+            [124, 0, 1796, 1040]
+        );
+        assert_eq!(
+            initial_bounds(work, [80, 50], [16, 39], [1280, 720]),
+            [80, 50, 1296, 759]
+        );
+    }
+
+    #[test]
+    fn initial_window_respects_secondary_monitor_and_scaled_borders() {
+        let work = RECT {
+            left: -1280,
+            top: -200,
+            right: 0,
+            bottom: 824,
+        };
+        assert_eq!(
+            initial_bounds(work, [-1300, 100], [24, 58], [1920, 1080]),
+            [-1280, 59, 1280, 765]
+        );
+        assert_eq!(
+            initial_bounds(work, [-100, -240], [24, 58], [800, 600]),
+            [-824, -200, 824, 658]
+        );
+    }
 
     #[test]
     fn d3d12_readback() {

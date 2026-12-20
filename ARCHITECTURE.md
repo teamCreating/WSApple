@@ -27,9 +27,22 @@ flowchart TD
 
 ## 两种 WSM 用法
 
-工作区的 `wsm/` 来自 WSApple 的 `429c994`，完整运行时由 Cargo 构建。iNT 的 [x64 会话桥](iNT/tools/wsm/phase3/README.md)仍基于 `875f781`，在隔离的缓存中应用补丁，提供有版本的 C 接口、按客户端授权的服务、审计身份及撤销。切换宿主时无需复制另一方的 DLL 或服务程序。更新桥时需一起构建 iNT 宿主、DLL 和会话服务。
+工作区的 `wsm/` 在 `429c994` 基础上合入了 [WSM 697e412](https://github.com/teamCreating/wsm/commit/697e412f620551f779b6ca6be27ccbb10743f21b)。Mach IPC 请求和应答已扩展，使用同一次构建的 `wsm.exe` 与 `wsm-sessiond.exe`。iNT 的 [x64 会话桥](iNT/tools/wsm/phase3/README.md)仍基于 `875f781`，在隔离的缓存中应用补丁，提供有版本的 C 接口、按客户端授权的服务、审计身份及撤销。切换宿主时无需复制另一方的 DLL 或服务程序。更新桥时需一起构建 iNT 宿主、DLL 和会话服务。
 
 iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)使用 `96c22ae` 的接口。它与 WSM 共用 Dynarmic 的依赖准备过程，但使用独立的代码缓存、寄存器传输和时钟适配。Rust 工作区的原生桥按时间片返回调度器。两个构建目录不能交叉复用原生桥的静态库。
+
+## macOS 图形登录与阶段归属
+
+WSM 的 Phase 5 对应此处的 **Phase 5A · 完整用户态与真实交互** 中的 macOS 路径。下表按功能列出此次合入对各阶段的影响。底层能力可单独回归，阶段验收仍按 WSApple 的双平台目标进行。
+
+| WSApple 阶段 | 本次接入的能力 | 验证入口 |
+| --- | --- | --- |
+| 2 · 执行与内存 | Dynarmic 遇到部分未译码的 FP16 SIMD 指令时由运行时模拟，供桌面渲染使用 | [FP16 单测](wsm/src/runtime/fp16.rs) |
+| 3 · Mach IPC | MIG 3215 提取端口权，3218 支持接收端属性，任务终止时中断等待 | [端口测试](wsm/tests/phase5_identity.rs)、[消息队列](wsm/src/ipc/kernel/queue.rs) |
+| 4 · 引导与服务 | 终止目标进程并交付退出状态、审计、图形服务启动范围，以及从系统模板只读映射 PAM 配置 | [子进程](wsm/tests/phase4_spawn.rs)、[审计](wsm/tests/phase5_audit.rs)、[VFS](wsm/src/vfs.rs) |
+| 5A · macOS 图形登录 | 窗口适配 Windows 工作区、光标测量、键鼠输入和 Aqua 会话识别 | [图形测试](wsm/tests/phase5_graphics.rs)、[上游实测边界](wsm/README.md#phase-5-系统服务与图形登录开发中) |
+
+当前仍按整屏呈现。独立 App 窗口提取与归属属于 Phase 5B，同一实例跨桌面切换属于 Phase 6。两者及 iOS 主屏均需各自验证。
 
 ## 开发与验证
 

@@ -1,6 +1,7 @@
 //! macOS Darwin worker. CPU and private mappings stay local, Mach objects live in the session.
 
 mod boot;
+mod fp16;
 mod mach;
 mod mktimer;
 mod signature;
@@ -72,6 +73,7 @@ const EINVAL: i32 = 22;
 const ENOTTY: i32 = 25;
 const ERANGE: i32 = 34;
 const ENOTSUP: i32 = 45;
+const ENOSYS: i32 = 78;
 const ENOATTR: i32 = 93;
 
 #[derive(Debug)]
@@ -288,6 +290,11 @@ impl DarwinProcess {
         let mut sample_at = std::time::Instant::now();
         let sample_images = std::env::var("WSM_SAMPLE_IMAGES").ok();
         loop {
+            if let Some(sig) = self.ipc.pending_termination() {
+                let code = 128 + sig as i32;
+                self.exit_code = Some(code);
+                return Ok(code);
+            }
             if let Some(images) = &sample_images && std::time::Instant::now() >= sample_at {
                 sample_at = std::time::Instant::now() + std::time::Duration::from_secs(36);
                 let image = self.loaded.canonical_exe_path.rsplit('/').next().unwrap();
@@ -340,6 +347,9 @@ impl DarwinProcess {
                 }
                 StepExit::UndefinedInsn { pc, code } => {
                     let word = self.vm.read_u32(pc).unwrap_or(0);
+                    if code == 0 && fp16::try_emulate(&mut self.ctx, word) {
+                        continue;
+                    }
                     let mut regs = String::new();
                     for r in 0..8 {
                         regs.push_str(&format!(" x{r}={:#x}", self.ctx.x[r]));
@@ -731,7 +741,10 @@ impl DarwinProcess {
             59 | 244 => self.sys_spawn(num, [a0, a1, a2, a3, a4]),
             7 | 400 => self.sys_wait4(a0 as i32, a1, a2 as u32, a3),
             // exit(status)
-            1 => return Ok(Some(a0 as i32)),
+            1 => {
+                if self.trace_exec && self.loaded.canonical_exe_path.ends_with("/loginwindow") { self.sample_stacks(); }
+                return Ok(Some(a0 as i32))
+            },
             // read(fd, buf, count) / read_nocancel
             3 | 396 => self.sys_read(a0 as i32, a1, a2 as usize),
             // write(fd, buf, count) / write_nocancel
@@ -1129,6 +1142,27 @@ impl DarwinProcess {
                 let call = a1 as i32;
                 if policy == "Sandbox" && call == 2 {
                     self.sandbox_check(a2);
+                } else if policy == "Sandbox" && call == 5 {
+                    // SYSCALL_EXTENSION_ISSUE: write a non-empty token to args.out_token (+0x20).
+                    let ok = self
+                        .vm
+                        .read_u64(a2.wrapping_add(0x20))
+                        .is_some_and(|out| out != 0 && self.vm.guest_write_bytes(out, b"wsm-ext\0"));
+                    if ok {
+                        self.set_bsd_ok(0);
+                    } else {
+                        self.set_bsd_err(EFAULT);
+                    }
+                } else if policy == "Sandbox" && call == 6 {
+                    // SYSCALL_EXTENSION_CONSUME: write a positive handle to *args.out_handle (+0x10).
+                    if let Some(out) = self.vm.read_u64(a2.wrapping_add(0x10))
+                        && out != 0
+                        && !self.vm.write_u64(out, 1)
+                    {
+                        self.set_bsd_err(EFAULT);
+                    } else {
+                        self.set_bsd_ok(0);
+                    }
                 } else if policy == "Sandbox" && call == 0x105 {
                     self.sys_storage_class(a2);
                 } else if policy == "AMFI" && call == 90 {
@@ -1186,6 +1220,10 @@ impl DarwinProcess {
             }
             // readlinkat(fd, path, buf, bufsize)
             473 => self.sys_readlinkat(a0 as i32, a1, a2, a3 as usize),
+            // __gettid / pthread_getugid_np: ESRCH when no per-thread identity is set.
+            286 => self.set_bsd_err(3),
+            // __persona: ESRCH when no kernel persona is assigned to the process.
+            494 => self.set_bsd_err(3),
             // csrctl
             483 => self.set_bsd_err(EPERM),
             // getentropy(buf, buflen)
@@ -1203,13 +1241,32 @@ impl DarwinProcess {
                     self.set_bsd_ok(0);
                 }
             }
-            // terminate_with_payload (520) / abort_with_payload (521)
-            520 | 521 => {
-                let (ns, code, message) = if num == 521 {
-                    (a0, a1, a4)
+            // terminate_with_payload(pid, reason_namespace, reason_code, payload, payload_size, reason_string, reason_flags)
+            520 => {
+                let target_pid = a0 as i32;
+                let (ns, code, message) = (a1, a2, a5);
+                if target_pid <= 0 {
+                    self.set_bsd_err(EINVAL);
                 } else {
-                    (a1, a2, a5)
-                };
+                    let reason = self
+                        .vm
+                        .read_cstring(message, 512)
+                        .unwrap_or_else(|| "<no reason>".into());
+                    if self.trace_syscalls || self.trace_exec {
+                        eprintln!(
+                            "[wsm] guest terminate_with_payload(pid={target_pid}, ns={ns:#x}, code={code:#x}): {reason}"
+                        );
+                    }
+                    match self.ipc.terminate_process(target_pid as u32, 9) {
+                        Ok(()) if target_pid as u32 == self.ipc.pid() => return Ok(Some(137)),
+                        Ok(()) => self.set_bsd_ok(0),
+                        Err(errno) => self.set_bsd_err(errno),
+                    }
+                }
+            }
+            // abort_with_payload(reason_namespace, reason_code, payload, payload_size, reason_string, reason_flags)
+            521 => {
+                let (ns, code, message) = (a0, a1, a4);
                 if self.trace_syscalls {
                     let mut fp = self.ctx.x[29];
                     for _ in 0..20 {
@@ -1249,6 +1306,8 @@ impl DarwinProcess {
 
     fn sys_audit(&mut self, num: u32, a0: u64, a1: u64, a2: u64) -> Result<(), i32> {
         use crate::ipc::{AuditInfo, AuditRequest as Op};
+        const OLDGETCOND: u32 = 20;
+        const GETCOND: u32 = 37;
         const GETPINFO_ADDR: u32 = 28;
         const GETSINFO_ADDR: u32 = 32;
         const GETSFLAGS: u32 = 39;
@@ -1258,6 +1317,26 @@ impl DarwinProcess {
             353 | 354 => (0, a0, 4),
             _ => (0, a0, (a1 as u32 as usize).min(48)),
         };
+        if num == 351 && matches!(cmd, GETCOND | OLDGETCOND) {
+            // Audit sessions exist independently of the BSM trail. WSM
+            // has no audit log writer, so XNU reports AUC_NOAUDIT.
+            const AUC_NOAUDIT: u64 = 2;
+            if !(1..=56).contains(&size) {
+                return Err(EINVAL);
+            }
+            if self.credentials.user[1] != 0 {
+                return Err(EPERM);
+            }
+            if !matches!(size, 4 | 8) {
+                return Err(EINVAL);
+            }
+            // auditon maps failure of its GET copyout to ENOSYS.
+            return self
+                .vm
+                .guest_write_bytes(ptr, &AUC_NOAUDIT.to_le_bytes()[..size])
+                .then_some(())
+                .ok_or(ENOSYS);
+        }
         let mut data = [0u8; 56];
         if num == 351
             && !matches!(
@@ -1285,7 +1364,11 @@ impl DarwinProcess {
             }),
             _ => Op::Current,
         };
-        let info = self.ipc.audit(request)?;
+        let info = self.ipc.audit(request);
+        if self.trace_exec && (self.loaded.canonical_exe_path.ends_with("/loginwindow") || num==358) {
+            eprintln!("audit-check pid={} sys={num} cmd={cmd} asid={} auid={} current={} terminal={} flags={:x} result={:?}",self.ipc.pid(),word(36),word(0),self.credentials.audit.asid,word(16),word(40),info.as_ref().map(|a|(a.auid,a.asid,a.flags)));
+        }
+        let info=info?;
         if !matches!(cmd, GETPINFO_ADDR | GETSINFO_ADDR) {
             self.credentials.audit = info;
         }
@@ -2027,6 +2110,9 @@ impl DarwinProcess {
             [1, 4] => Some(b"Darwin Kernel Version 26.3.0: WSM ARM64\0".to_vec()),
             [1, 8] => Some(262144u32.to_le_bytes().to_vec()), // kern.argmax (262144)
             [1, 10] => Some(b"wsm-mac\0".to_vec()),           // kern.hostname
+            // kern.hostid is a 32-bit value, initially zero until set.
+            // libbsm uses it for the local console's terminal address.
+            [1, 11] => Some(0u32.to_le_bytes().to_vec()),
             [1, 21] => {
                 // kern.boottime (struct timeval: 16 bytes)
                 let bt_sec = (self.clock.boot_time_usec() / 1_000_000) as i64;
@@ -2254,10 +2340,11 @@ fn sysctl_name_to_oid(name: &str) -> Option<Vec<i32>> {
         "kern.version" => Some(vec![1, 4]),
         "kern.argmax" => Some(vec![1, 8]),
         "kern.hostname" => Some(vec![1, 10]),
+        "kern.hostid" => Some(vec![1, 11]),
         "kern.boottime" => Some(vec![1, 21]),
         "kern.osversion" => Some(vec![1, 65]),
         "hw.machine" => Some(vec![6, 1]),
-        "hw.model" => Some(vec![6, 2]),
+        "hw.model" | "hw.product" => Some(vec![6, 2]),
         "hw.ncpu" | "hw.physicalcpu" | "hw.logicalcpu" | "hw.physicalcpu_max"
         | "hw.logicalcpu_max" => Some(vec![6, 3]),
         "hw.pagesize" | "vm.pagesize" => Some(vec![6, 7]),

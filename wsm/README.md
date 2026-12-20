@@ -41,7 +41,18 @@ cargo test --locked --release --no-fail-fast --test phase5_launchctl --test phas
 
 手动启动完整服务集可运行 `cargo run --locked --release -- run --runtime .\runtime-out --phase5 --trace-exec /sbin/launchd`。该命令使用现有 `Data/` 及其中的服务设置。省略 `--phase5` 时沿用 Phase 4 核心服务配置。窗口呈现另需完成[图形后端构建步骤](docs/reims-vgpu.md)。
 
-[WindowServer 图形测试](tests/phase5_graphics.rs)已在 26C62 隔离会话中确认真实 WindowServer 通过 reims-vgpu 和 DXGI 呈现 1920×1080 登录画面。Windows 前台的 `WSM — macOS` 窗口可见壁纸、时钟、测试账户和密码框。参见[图形实测](docs/reims-vgpu.md#真实固件验证)。键鼠登录、进入用户桌面和注销返回仍待验证。
+**WSApple 将这部分归入 [Phase 5A 的 macOS 图形登录](../ARCHITECTURE.md#macos-图形登录与阶段归属)。** 上游在 26C62 隔离会话中通过 reims-vgpu 和 DXGI 呈现了 1920×1080 登录画面。[输入和认证记录](docs/phase5-handoff-3.md)与[后续实测](docs/phase5-handoff-4.md)表明，键鼠输入和 PAM 认证已进入用户图形会话，`gui/501` 存活超过 440 秒，但画面仍为黑屏。后续的桌面服务和 FP16 修复尚待真实桌面复验。
+
+![上游 WSM 在 Windows x64 上呈现的 macOS 登录界面](docs/images/lock-screen.png)
+
+[图形测试](tests/phase5_graphics.rs)默认跳过需要固件、`WSM_REIMS_DLL` 和交互式 Windows 桌面的用例。观察到 Aqua 进程只证明会话已创建。WSApple 还需验证桌面可见且能操作、注销后返回可交互登录页。图形探测限制了启动代理的范围，完整系统服务需另行验收。
+
+在 `wsm/` 目录下用以下命令复测本次合入涉及的无固件用例。使用同一次构建的 `wsm.exe` 和 `wsm-sessiond.exe`，以保持 IPC 协议一致。
+
+```powershell
+cargo test --locked --release -p wsm --lib --test phase4_spawn --test phase5_audit --test phase5_identity --test phase5_graphics --no-fail-fast -- --test-threads=1
+cargo test --locked --release -p wsm-display --lib initial_window_ -- --test-threads=1
+```
 
 ## Phase 4 核心服务启动与 XPC 验收
 

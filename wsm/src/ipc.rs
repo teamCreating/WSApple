@@ -212,6 +212,7 @@ pub(crate) enum Request {
     Modify(u32, u32, i32),
     Deallocate(u32),
     Destroy(u32),
+    Extract(u32, u32),
     Insert(u32, u32, u32),
     Member(u32, u32, i32),
     Type(u32),
@@ -253,6 +254,12 @@ pub(crate) enum Request {
     FsUnwatch(u32),
     FsRead(u32, u32),
     FsNotify(u32, u32, Vec<u8>),
+    EnableDonation(u32),
+    CaptureNextFrame,
+    TerminationEpoch,
+    PendingTermination,
+    TerminateProcess(u32, u32),
+    ExitStatus(u32),
 }
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Packet {
@@ -308,6 +315,9 @@ pub(crate) enum Reply {
     TooLarge(u32, Option<u32>),
     FsInterest(String),
     FsRecords(Vec<u8>),
+    Extracted(u32, u8),
+    TerminationEpoch(String),
+    ExitStatus(Option<u32>),
 }
 
 enum Service {
@@ -319,6 +329,9 @@ pub struct Client {
     pid: u32,
     endpoint: Option<String>,
     fs_interest: Option<SharedMapping>,
+    termination_epoch: Option<SharedMapping>,
+    last_termination_epoch: u32,
+    terminated: Option<u32>,
 }
 impl Drop for Client {
     fn drop(&mut self) {
@@ -419,6 +432,9 @@ impl Client {
             pid: task as u32,
             endpoint: None,
             fs_interest: None,
+            termination_epoch: None,
+            last_termination_epoch: 0,
+            terminated: None,
         }
     }
     pub fn from_env() -> Result<Self, String> {
@@ -436,6 +452,9 @@ impl Client {
             pid,
             endpoint: None,
             fs_interest: None,
+            termination_epoch: None,
+            last_termination_epoch: 0,
+            terminated: None,
         })
     }
     pub(crate) fn configure_child(
@@ -525,6 +544,13 @@ impl Client {
             Reply::Value(Err(e)) => Err(e),
             _ => Err(INVALID_VALUE),
         }
+    }
+    /// Read the guest audit token without retaining a task-name right.
+    pub fn process_audit_token(&mut self, pid: u32) -> Kr<[u32; 8]> {
+        let name = self.task_name(pid)?;
+        let result = self.task_audit(name);
+        let _ = self.deallocate(name);
+        result
     }
     pub fn process_alive(&mut self, pid: u32) -> bool {
         self.process_generation(pid).is_some()
@@ -626,6 +652,9 @@ impl Client {
     pub(crate) fn assert_guard(&mut self, name: u32, guard: u64) -> u32 {
         self.code(Request::AssertGuard(name, guard))
     }
+    pub(crate) fn enable_donation(&mut self, name: u32) -> u32 {
+        self.code(Request::EnableDonation(name))
+    }
     pub fn set_qlimit(&mut self, name: u32, limit: u32) -> u32 {
         self.code(Request::Limit(name, limit))
     }
@@ -657,6 +686,11 @@ impl Client {
             Reply::BootUuid(uuid) => Some(uuid),
             _ => None,
         }
+    }
+    /// Request one additional desktop snapshot in the session's opt-in
+    /// capture directory. Multiple requests before the next swap coalesce.
+    pub fn capture_next_frame(&mut self) -> Kr<()> {
+        self.value(Request::CaptureNextFrame).map(|_| ())
     }
     /// The latest completed desktop submission, excluding cursor-only updates.
     pub fn last_presentation(&mut self) -> Kr<Option<crate::surface::Presentation>> {
@@ -702,6 +736,56 @@ impl Client {
     }
     pub fn insert(&mut self, name: u32, source: u32, disposition: u32) -> u32 {
         self.code(Request::Insert(name, source, disposition))
+    }
+    pub fn extract(&mut self, name: u32, disposition: u32) -> Kr<(u32, u8)> {
+        match self.call(Request::Extract(name, disposition)) {
+            Reply::Extracted(port, kind) => Ok((port, kind)),
+            Reply::Value(Err(e)) => Err(e),
+            _ => Err(5),
+        }
+    }
+    pub(crate) fn terminate_process(&mut self, pid: u32, signal: u32) -> Result<(), i32> {
+        self.value(Request::TerminateProcess(pid, signal))
+            .map(drop)
+            .map_err(|e| e as i32)
+    }
+    pub(crate) fn exit_status(&mut self, pid: u32) -> Option<u32> {
+        match self.call(Request::ExitStatus(pid)) {
+            Reply::ExitStatus(status) => status,
+            _ => None,
+        }
+    }
+    pub(crate) fn pending_termination(&mut self) -> Option<u32> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        if self.terminated.is_some() {
+            return self.terminated;
+        }
+        if self.termination_epoch.is_none()
+            && let Reply::TerminationEpoch(name) = self.call(Request::TerminationEpoch)
+        {
+            self.termination_epoch = SharedMapping::open(&name, 4).ok();
+        }
+        let changed = match &self.termination_epoch {
+            Some(mapping) => {
+                // SAFETY: a page-aligned, four-byte section used only for atomic access.
+                let epoch = unsafe { AtomicU32::from_ptr(mapping.page_ptr(0).cast()) }
+                    .load(Ordering::Acquire);
+                if epoch == self.last_termination_epoch {
+                    false
+                } else {
+                    self.last_termination_epoch = epoch;
+                    true
+                }
+            }
+            None => false,
+        };
+        if changed
+            && let Ok(sig) = self.value(Request::PendingTermination)
+            && sig != 0
+        {
+            self.terminated = Some(sig);
+        }
+        self.terminated
     }
     pub fn member(&mut self, port: u32, set: u32, trap: i32) -> u32 {
         self.code(Request::Member(port, set, trap))

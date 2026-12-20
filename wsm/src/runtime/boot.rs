@@ -32,6 +32,45 @@ const GRAPHICS: &[&str] = &[
     "com.apple.security.agent.login",
     "com.apple.security.authhost",
     "com.apple.loginwindow",
+    "com.apple.sessionlogoutd",
+    "com.apple.coreservices.appleevents",
+];
+
+// The merged registry also contains LaunchAgents, some of whose labels
+// differ from their filenames. Match filenames in both views. Limit only
+// the graphics probe: unrelated cloud, Siri and telephony agents otherwise
+// consume most of the host's memory when the Aqua domain is initialized.
+const GRAPHICS_AGENTS: &[&str] = &[
+    "com.apple.UserEventAgent-LoginWindow",
+    "com.apple.UserEventAgent-Aqua",
+    "com.apple.MenuBarAgent",
+    "com.apple.controlcenter.PreloginSystemBannerRenderer",
+    "com.apple.accessibility.AXVisualSupportAgent",
+    "com.apple.universalaccessd",
+    "com.apple.imklaunchagent",
+    "com.apple.distnoted.xpc.agent",
+    "com.apple.cfprefsd.xpc.agent",
+    "com.apple.lsd",
+    "com.apple.pluginkit.pkd",
+    "com.apple.secinitd",
+    "com.apple.secd",
+    "com.apple.trustd.agent",
+    "com.apple.containermanagerd",
+    "com.apple.CoreAuthentication.agent",
+    "com.apple.pboard",
+    "com.apple.WindowManager",
+    "com.apple.SystemUIServer",
+    "com.apple.Dock",
+    "com.apple.Finder",
+    "com.apple.wallpaper",
+    "com.apple.controlcenter",
+    "com.apple.TextInputMenuAgent",
+    "com.apple.talagent",
+    "com.apple.coreservices.sharedfilelistd",
+    "com.apple.coreservices.uiagent",
+    "com.apple.pbs",
+    "com.apple.uikitsystemapp",
+    "com.apple.iconservices.iconservicesagent",
 ];
 
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
@@ -175,7 +214,9 @@ impl Profile {
     }
 
     pub(super) fn filter_directory(self, path: &str, entries: &mut Vec<GuestDirEntry>) {
-        if self != Self::Unfiltered && path.ends_with("/LaunchDaemons") {
+        if self == Self::GraphicsProbe && path.ends_with("/LaunchAgents") {
+            entries.retain(|e| matches!(e.name.as_str(), "." | "..") || graphics_agent(&e.name));
+        } else if self != Self::Unfiltered && path.ends_with("/LaunchDaemons") {
             entries.retain(|e| {
                 matches!(e.name.as_str(), "." | "..")
                     || e.name
@@ -205,7 +246,8 @@ impl Profile {
                 .get_mut("LaunchDaemons")
                 .and_then(Value::as_dictionary_mut)
                 .ok_or(EINVAL)?;
-            jobs.retain(|_, job| match self {
+            jobs.retain(|file, job| match self {
+                Self::GraphicsProbe if file.contains("/LaunchAgents/") => graphics_agent(file),
                 Self::Core => job.as_dictionary_mut().is_some_and(core_job),
                 Self::LaunchServicesProbe | Self::GraphicsProbe => job
                     .as_dictionary()
@@ -223,6 +265,11 @@ impl Profile {
         view.rewind().map_err(errno)?;
         Ok(view)
     }
+}
+
+fn graphics_agent(path: &str) -> bool {
+    path.rsplit('/').next().and_then(|s| s.strip_suffix(".plist"))
+        .is_some_and(|stem| GRAPHICS_AGENTS.contains(&stem))
 }
 
 fn core_job(job: &mut plist::Dictionary) -> bool {

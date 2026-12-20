@@ -12,6 +12,8 @@ const MACH_SEND_INVALID_DEST: u32 = 0x1000_0003;
 const MACH_SEND_INVALID_RIGHT: u32 = 0x1000_000a;
 const MACH_PORT_RECEIVE_STATUS: u32 = 2;
 const MACH_PORT_LIMITS_INFO: u32 = 1;
+const MACH_PORT_IMPORTANCE_RECEIVER: u32 = 5;
+const MACH_PORT_DENAP_RECEIVER: u32 = 6;
 const MAP_MEM_USE_DATA_ADDR: u32 = 0x100000;
 const VM_FLAGS_RETURN_DATA_ADDR: u32 = 0x100000;
 const MAP_MEM_VM_SHARE: u32 = 0x400000;
@@ -280,12 +282,6 @@ impl DarwinProcess {
                 x[3] as u32
             );
         }
-        if self.trace_exec && (self.loaded.canonical_exe_path.ends_with("/SecurityAgent") || self.loaded.canonical_exe_path.ends_with("/loginwindow")) && (options & 1 != 0 || (result != 0 && result != 0x10004003)) {
-            let code = x[4] >> 32;
-            if result != 0x10000004 {
-                eprintln!("gui-msg pid={} tid={} id={code} dest={:x} bytes={send_size} -> {result:x}", self.ipc.pid(), self.thread_id(), x[3] as u32);
-            }
-        }
         if poll {
             let timeout_flag = match result {
                 0x10000004 => 0x10,
@@ -308,12 +304,15 @@ impl DarwinProcess {
 
 // Mach MIG uses 4-byte packing even when addresses and offsets are 64-bit.
 // Every accepted request must include all fields used by its handler.
-fn request_size(id: u32) -> usize {
+fn request_size(id: u32, send_size: u32) -> usize {
     match id {
         3458 => 36,
         206 | 415 | 3201 | 3204..=3206 | 3228 | 3409 => 36,
-        200 | 3207 | 3212 | 3226 | 3227 | 3240 | 3405 | 3418 | 3419 | 617203..=617205 => 40,
+        200 | 3207 | 3212 | 3215 | 3226 | 3227 | 3240 | 3405 | 3418 | 3419 | 617203..=617205 => 40,
         3208 | 3217 | 3229 => 44,
+        // mach_port_set_attributes carries a variable array. A receiver
+        // option has zero words, whereas a queue limit has one.
+        3218 if send_size == 44 => 44,
         3218 | 3616 | 3802 | 4801 => 48,
         3410 | 3214 | 3242 | 3801 | 4800 => 52,
         3803 | 4802 | 617206 => 56,
@@ -461,7 +460,7 @@ impl DarwinProcess {
             return MACH_SEND_INVALID_DATA;
         }
         let id = word(&request, 20);
-        let required = request_size(id);
+        let required = request_size(id, send_size);
         if (send_size as usize) < required {
             return MACH_SEND_MSG_TOO_SMALL;
         }
@@ -488,7 +487,7 @@ impl DarwinProcess {
             }
             self.io_call(&bytes, id)
         } else {
-            self.mig_call(&request, id)
+            self.mig_call(&request, id, send_size)
         };
         let reply = match result {
             // Leave the request in place. The current virtual CPU retries
@@ -523,7 +522,7 @@ impl DarwinProcess {
         0
     }
 
-    fn mig_call(&mut self, request: &[u8], id: u32) -> Result<Reply, u32> {
+    fn mig_call(&mut self, request: &[u8], id: u32, send_size: u32) -> Result<Reply, u32> {
         use Reply::*;
         let w = |n| word(request, n);
         let d = |n| wide(request, n);
@@ -633,6 +632,10 @@ impl DarwinProcess {
                 .request_notification(w(48), w(52), w(56), w(28), request[38] as u32)
                 .map(|p| Port(p, 18)),
             3214 => Ok(Code(self.ipc.insert(w(48), w(28), request[38] as u32))),
+            3215 => self
+                .ipc
+                .extract(w(32), w(36))
+                .map(|(extracted, kind)| Port(extracted, kind)),
             3228 => self.ipc.port_context(w(32)).map(Address),
             3229 => Ok(Code(self.ipc.set_context(w(32), d(36)))),
             3217 => self.port_attributes(w(32), w(36), w(40)).map(Info),
@@ -644,7 +647,13 @@ impl DarwinProcess {
             // mach_port_assert_attributes(MACH_PORT_GUARD_INFO)
             3242 if w(36) == 8 && w(40) == 2 => Ok(Code(self.ipc.assert_guard(w(32), d(44)))),
             3242 => Err(invalid),
-            3218 if w(36) == MACH_PORT_LIMITS_INFO && w(40) == 1 => {
+            3218 if send_size == 44
+                && matches!(w(36), MACH_PORT_IMPORTANCE_RECEIVER | MACH_PORT_DENAP_RECEIVER)
+                && w(40) == 0 =>
+            {
+                Ok(Code(self.ipc.enable_donation(w(32))))
+            }
+            3218 if send_size == 48 && w(36) == MACH_PORT_LIMITS_INFO && w(40) == 1 => {
                 Ok(Code(self.ipc.set_qlimit(w(32), w(44))))
             }
             3218 => Err(invalid),

@@ -14,6 +14,7 @@ mod remote_map;
 pub(crate) struct Kernel {
     state: Mutex<State>,
     presenter: Mutex<display::Presenter>,
+    capture_next: std::sync::atomic::AtomicBool,
     changed: Condvar,
 }
 #[derive(Default)]
@@ -28,6 +29,8 @@ struct State {
     hid: hid::Hid,
     fs_events: fsevents::Subscriptions,
     display: display::DisplayState,
+    termination_epoch: Option<SharedMapping>,
+    exit_status: BTreeMap<u32, u32>,
     timers: BTreeMap<Id, Option<(Instant, u64)>>,
     fileports: BTreeMap<Id, fileport::Fileport>,
     memory_entries: BTreeMap<Id, (SharedMapping, u32, u64)>,
@@ -42,6 +45,7 @@ struct State {
 #[derive(Default)]
 struct Task {
     deny_attach: bool,
+    terminated: Option<u32>,
     remote_map: Option<remote_map::Pending>,
     credentials: Credentials,
     name_port: Id,
@@ -138,6 +142,7 @@ struct Port {
     make_send_count: u32,
     no_senders: Option<(Id, u32)>,
     limit: Option<u32>,
+    importance_donation: bool,
     kernel_owner: Option<Id>,
     semaphore: Option<Semaphore>,
     queue: VecDeque<Message>,
@@ -780,13 +785,59 @@ impl State {
         }))
     }
 
-    fn task_for_pid(&self, pid: u32) -> Option<&Task> {
-        let id = if pid == 1 {
+    fn task_id_for_pid(&self, pid: u32) -> Option<Id> {
+        if pid == 1 {
             self.init
         } else {
             Some(pid as Id).filter(|id| Some(*id) != self.init)
-        };
-        self.tasks.get(&id?)
+        }
+    }
+
+    fn task_for_pid(&self, pid: u32) -> Option<&Task> {
+        self.tasks.get(&self.task_id_for_pid(pid)?)
+    }
+
+    fn bump_termination_epoch(&mut self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        if self.termination_epoch.is_none() {
+            self.termination_epoch = SharedMapping::create(4).ok();
+        }
+        if let Some(mapping) = &self.termination_epoch {
+            // SAFETY: a page-aligned, four-byte section used only for atomic access.
+            let word = unsafe { AtomicU32::from_ptr(mapping.page_ptr(0).cast()) };
+            word.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn terminate_process(&mut self, caller: Id, pid: u32, signal: u32) -> Kr<u32> {
+        if pid == 0 {
+            return Err(22); // EINVAL
+        }
+        let target_id = self.task_id_for_pid(pid).ok_or(3u32)?; // ESRCH
+        if !self.tasks.contains_key(&target_id) {
+            return Err(3); // ESRCH
+        }
+        // XNU never permits terminating launchd (PID 1).
+        if self.init == Some(target_id) {
+            return Err(1); // EPERM
+        }
+        let caller_uid = self.tasks[&caller].credentials.user;
+        let target_uid = self.tasks[&target_id].credentials.user;
+        let allowed = target_id == caller
+            || caller_uid[1] == 0
+            || caller_uid[0] == target_uid[0]
+            || caller_uid[0] == target_uid[2]
+            || caller_uid[1] == target_uid[0]
+            || caller_uid[1] == target_uid[2];
+        if !allowed {
+            return Err(1); // EPERM
+        }
+        if signal != 0 {
+            self.tasks.get_mut(&target_id).unwrap().terminated = Some(signal);
+            self.exit_status.insert(pid, signal & 0x7f);
+            self.bump_termination_epoch();
+        }
+        Ok(0)
     }
 
     fn simple(&mut self, t: Id, req: Request) -> Kr<u32> {
@@ -1029,6 +1080,20 @@ impl State {
                 if !port.strict_guard || guard != port.context {
                     return Err(4);
                 }
+                Ok(0)
+            }
+            Request::EnableDonation(n) => {
+                if matches!(n, 0 | u32::MAX) {
+                    return Err(INVALID_RIGHT);
+                }
+                let id = s.get(n)?.receiver()?;
+                let port = self.ports.get_mut(&id).unwrap();
+                if port.kernel_owner.is_some() || self.timers.contains_key(&id) {
+                    return Err(4);
+                }
+                // Like XNU, both receiver flavors mark the underlying port.
+                // WSM has no App Nap or host priority donation to schedule.
+                port.importance_donation = true;
                 Ok(0)
             }
             Request::Limit(n, limit) => {
@@ -1324,6 +1389,10 @@ impl Kernel {
     pub(crate) fn detach(&self, t: Id) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
+            let pid = if state.init == Some(t) { 1 } else { t as u32 };
+            if let Some(sig) = task.terminated {
+                state.exit_status.insert(pid, sig & 0x7f);
+            }
             state.display.detach(t);
             state.fs_events.detach(t);
             if state.init == Some(t) {
@@ -1454,7 +1523,45 @@ impl Kernel {
                     Err(kr) => Reply::Value(Err(kr)),
                 }
             }
+            Request::Extract(name, disposition) => {
+                if !(16..=21).contains(&disposition) {
+                    return Reply::Value(Err(INVALID_VALUE));
+                }
+                match state.space(t).take(name, disposition) {
+                    Ok(transfer) => {
+                        if disposition == 20 {
+                            let port = state.ports.get_mut(&transfer.id).unwrap();
+                            port.make_send_count = port.make_send_count.wrapping_add(1);
+                        }
+                        let extracted = state.space(t).grant(transfer);
+                        Reply::Extracted(extracted, transfer.kind)
+                    }
+                    Err(e) => Reply::Value(Err(e)),
+                }
+            }
+            Request::TerminationEpoch => {
+                if state.termination_epoch.is_none() {
+                    state.termination_epoch = SharedMapping::create(4).ok();
+                }
+                return match &state.termination_epoch {
+                    Some(mapping) => Reply::TerminationEpoch(mapping.name().to_owned()),
+                    None => Reply::Value(Err(5)),
+                };
+            }
+            Request::PendingTermination => {
+                return Reply::Value(Ok(state.tasks[&t].terminated.unwrap_or(0)));
+            }
+            Request::TerminateProcess(pid, signal) => {
+                Reply::Value(state.terminate_process(t, pid, signal))
+            }
+            Request::ExitStatus(pid) => {
+                return Reply::ExitStatus(state.exit_status.remove(&pid));
+            }
             Request::Audit(request) => Reply::Audit(state.audit(t, request)),
+            Request::CaptureNextFrame => {
+                self.capture_next.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Reply::Value(Ok(0));
+            }
             Request::LastPresentation => {
                 return Reply::LastPresentation(state.display.last.clone());
             }
@@ -1574,6 +1681,9 @@ impl Kernel {
                 words[1] = state.ports[object].seqno;
                 words[3] = state.ports[object].limit.unwrap_or(5);
                 words[4] = state.ports[object].queue.len() as u32;
+                if state.ports[object].importance_donation {
+                    words[9] |= 0x08; // MACH_PORT_STATUS_FLAG_IMP_DONATION
+                }
                 words[6] = (state.hid.notifies(*object)
                     || state.tasks.values().any(|task| {
                         task.stashed().any(|id| id == object)
@@ -1707,9 +1817,29 @@ impl Kernel {
         }
         state.sem(id)?.waiters.push_back(t);
         loop {
+            if state
+                .tasks
+                .get(&t)
+                .is_some_and(|task| task.terminated.is_some())
+            {
+                if let Ok(sem) = state.sem(id) {
+                    sem.waiters.retain(|&x| x != t);
+                }
+                return Err(14); // KERN_ABORTED
+            }
             state = self.wait(state, deadline);
             if !state.tasks.contains_key(&t) {
                 return Err(37);
+            }
+            if state
+                .tasks
+                .get(&t)
+                .is_some_and(|task| task.terminated.is_some())
+            {
+                if let Ok(sem) = state.sem(id) {
+                    sem.waiters.retain(|&x| x != t);
+                }
+                return Err(14); // KERN_ABORTED
             }
             let sem = state.sem(id)?;
             if sem.ready.remove(&t) {

@@ -427,7 +427,6 @@ impl DarwinProcess {
             (4, 8) if n >= 2 => values[..2].copy_from_slice(&[1920, 1080]),
             (4, 12) if count == 1 && n == 0 => {
                 self.iokit.panel_on = input[0] != 0;
-                eprintln!("framebuffer panel power {input:?}");
             }
             (4, 18) if n > 0 => values[0] = 1,
             (4, 25) if n > 0 => values[0] = self.iokit.panel_on.into(),
