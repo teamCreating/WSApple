@@ -887,6 +887,35 @@ class Process {
         return {0};
     }
 
+    // Keep policy data, tokens and addresses out of the diagnostic log.
+    void traceApplicationPolicy(spawn_abi::Block block) {
+        spawn_abi::MacHeader header{};
+        if (!block.valid() || block.size < sizeof header || block.size > kPage ||
+            block.pointer > UINT64_MAX - block.size || !copyIn(block.pointer, &header, sizeof header)) return;
+        std::fprintf(stderr, " spawn-mac=%d/%d", header.count, header.capacity);
+        if (!header.valid(block.size, kPage)) return;
+        for (int32_t i = 0; i < header.count; ++i) {
+            spawn_abi::MacExtension ext{};
+            auto addr = block.pointer + sizeof header + i * sizeof ext;
+            if (!copyIn(addr, &ext, sizeof ext) || !ext.valid(kPage)) return;
+            std::string_view name(ext.policy.data());
+            if (std::ranges::any_of(name, [](unsigned char ch) { return ch < 33 || ch > 126; })) return;
+            std::fprintf(stderr, " spawn-mac[%d]=%s/%llu", i, ext.policy.data(), (unsigned long long)ext.length);
+            spawn_abi::SandboxAttributes attr{};
+            if (name != "Sandbox" || ext.length != sizeof attr || !copyIn(ext.data, &attr, sizeof attr) ||
+                !attr.valid()) continue;
+            std::string_view profile(attr.profile.data()), container(attr.container.data());
+            const char* kind = container.empty() ? "empty" :
+                container.starts_with("/private/var/mobile/Containers/Data/Application/") ? "private-app" :
+                container.starts_with("/var/mobile/Containers/Data/Application/") ? "mobile-app" :
+                container.starts_with("com.apple.") ? "apple-id" :
+                container.starts_with('/') ? "path" : "id";
+            if (std::ranges::all_of(profile, [](unsigned char ch) { return ch >= 33 && ch <= 126; }))
+                std::fprintf(stderr, " sandbox-profile=%s sandbox-container=%s/%u",
+                             attr.profile.data(), kind, attr.containerLength);
+        }
+    }
+
     Result spawnAttributes(spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
                            spawn_abi::Block personaBlock,
                            spawn_abi::Block posixCred, spawn_abi::Block conclave,
@@ -935,13 +964,18 @@ class Process {
         policy.replace = (attr.flags & abi::setExec) != 0;
         if (ports.trace) std::fprintf(stderr, " spawn-flags=%x spawn-type=%x spawn-crash=%x spawn-launch=%u spawn-security=%x",
             unsigned(attr.flags), policy.processType, policy.crashBehavior, unsigned(policy.launchType), policy.taskSecurity);
+        if (ports.trace && policy.launchType == abi::applicationLaunch && ports.selfPid == 1)
+            std::fprintf(stderr, " app-jetsam=%x/%d/%d/%d app-role=%u app-threads=%u",
+                unsigned(field<uint16_t>(input.data() + 0x40)), field<int32_t>(input.data() + 0x44),
+                field<int32_t>(input.data() + 0x48), field<int32_t>(input.data() + 0x4c),
+                field<uint32_t>(input.data() + 0x58), field<uint32_t>(input.data() + 0x5c));
         constexpr uint16_t supported = abi::resetIds | abi::setGroup | abi::setSignalDefault |
             abi::setSignalMask | abi::setExec | abi::startSuspended | abi::nanoAllocator | abi::setSession | abi::closeUnlisted;
         state.nanoAllocator = (attr.flags & abi::nanoAllocator) != 0;
         const char* unsupported = nullptr;
-        if (policy.launchType && !policy.systemService()) unsupported = "launch-type";
+        if (policy.launchType && !policy.systemService() && !policy.systemApplication()) unsupported = "launch-type";
         else if (policy.taskSecurity) unsupported = "task-security";
-        else if (policy.systemService()) {
+        else if (policy.systemService() || policy.systemApplication()) {
             if (policy.replace) {
                 if (!processSigning || !processSigning->serviceProxy || ports.kernel.parentPid != 1)
                     unsupported = "service-proxy";
@@ -979,7 +1013,7 @@ class Process {
             state.foregroundApplication = 1;
             std::ranges::fill(role, 0);
         }
-        if (!unsupported && policy.systemService()) {
+        if (!unsupported && (policy.systemService() || policy.systemApplication())) {
             auto& limits = state.membership;
             auto take = [&](size_t offset) {
                 auto value = field<uint32_t>(input.data() + offset);
@@ -1220,12 +1254,16 @@ class Process {
             if (!conclave.valid() || (conclave.size && !desc.attributes.size)) return {EINVAL_, true};
             if (auto result = spawnAttributes(desc.attributes, actions, groups, personaBlock, posixCred, conclave, state,
                                               closeUnlisted, suspended, policy); result.error) {
+                if (ports.trace && policy.launchType == spawn_abi::applicationLaunch && ports.selfPid == 1)
+                    traceApplicationPolicy(desc.extensions[spawn_abi::Descriptor::macIndex]);
                 if (ports.trace && policy.replace && actions.size) {
                     std::vector<spawn_abi::PortAction> requests;
                     readSpawnPorts(actions, requests);
                 }
                 return result;
             }
+            // Application policy must be evaluated separately from services.
+            if (policy.systemApplication()) return {ENOTSUP_, true};
             if (actions.size) {
                 if (application) return {ENOTSUP_, true};
                 std::vector<spawn_abi::PortAction> requests;

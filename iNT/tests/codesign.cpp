@@ -8,6 +8,48 @@
 #include <iomanip>
 #include <limits>
 
+static bool checkSpawnPolicyLayout() {
+    using namespace iuwp::spawn_abi;
+    constexpr size_t page = 16384;
+    if (!MacHeader{2, 1}.valid(296, page) || !MacHeader{2, 2}.valid(296, page) ||
+        MacHeader{2, 0}.valid(296, page) || MacHeader{2, 3}.valid(296, page) ||
+        MacHeader{-1, -1}.valid(296, page) || MacHeader{2, 1}.valid(295, page) ||
+        MacHeader{128, 1}.valid(8 + 128 * 144, page)) return false;
+    MacExtension ext{{"Sandbox"}, 0x4000, 1104};
+    if (!ext.valid(page)) return false;
+    for (auto invalid : std::array<uint64_t, 3>{0, 16385, UINT64_MAX}) {
+        ext.length = invalid;
+        if (ext.valid(page)) return false;
+    }
+    ext.length = 1104;
+    ext.data = UINT64_MAX - 1000;
+    if (ext.valid(page)) return false;
+    ext.data = 0x4000;
+    ext.policy.fill('a');
+    if (ext.valid(page)) return false;
+    SandboxAttributes sb{0, 0x450, 3, 0, {"app"}, {}};
+    sb.profile.back() = 'x';
+    if (!sb.valid()) return false;
+    sb.profileLength = 4;
+    if (sb.valid()) return false;
+    sb.profileLength = 3;
+    sb.containerLength = 1024;
+    if (sb.valid()) return false;
+    std::array<uint8_t, ios27AttributeBytes> bytes{};
+    bytes[0xa8] = 3;
+    bytes[0x25] = 1;
+    auto policy = readPolicy(bytes);
+    if (policy.systemService() || !policy.systemApplication() || !defaultExtensions(bytes, policy)) return false;
+    policy.replace = true;
+    if (policy.systemApplication()) return false;
+    policy.replace = false;
+    policy.taskSecurity = 1;
+    if (policy.systemApplication()) return false;
+    policy.taskSecurity = 0;
+    policy.processType = daemonAdaptive;
+    return !policy.systemApplication();
+}
+
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
     iuwp::Mounts::Membership limits{};
@@ -572,6 +614,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkInheritedServiceIdentity()) return 19;
     if (!checkServiceJetsam()) return 20;
     if (!checkPanelButton()) return 21;
+    if (!checkSpawnPolicyLayout()) return 22;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

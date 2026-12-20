@@ -664,3 +664,9 @@ lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 h
 - 在 broker-003402 中，iconservicesagent 为 Setup 图标构造 XPC 回复时，申请从页边界开始的 0xc70 字节只读共享内存，权限 0x400041。原实现以长度没有按页对齐为由返回 KERN_INVALID_ARGUMENT，随后原版进程停止。
 - 对 VM_SHARE、VM_PROT_IS_MASK 和 READ 的这一组合，按实际页粒度复用现有实时只读映射。逐页检查原始权限，保留写保护、源地址对齐和映射范围限制。同页剩余字节与现有只读共享方式一致，对接收方可见。
 - 重新构建 arm64 bootipc，旧宿主复现失败。新 x64 宿主通过 bootstrap 与 registered 两个跨进程用例，涵盖页尾写入可见、拒绝写权限升级和拒绝跨越下一页。
+
+## 2026-12-21 00:48:18 UTC+08:00 · iOS 5A · 识别应用启动类型并验证 Sandbox 参数布局
+
+- broker-003402 的 launchd 由 RunningBoard 请求启动原版 Setup，多次遇到 spawn-launch=3、spawn-type=0x100，首个请求在启动日志 57156 行。依照 Apple 公开 XNU 的 cs_blobs.h、spawn_internal.h 和 24C69 libsystem_sandbox 的 setter 布局，分别处理应用和系统服务的参数，不把两种签名约束混在一起。
+- 仅解析 APP_DEFAULT、非替换、无附加安全和崩溃标志的应用请求。识别 MacHeader、144 字节策略项和 0x450 字节 Sandbox 结构。检查边界、长度、字符串和终止符，忽略未初始化尾部。记录可打印策略名、配置名和容器类别及长度，不记录容器值和原始策略数据。应用实际生成仍返回 ENOTSUP，待核对与签名一致的启动条件。
+- 新的布局与拒绝测试通过，codesign 检查 13 个签名页及损坏副本。x64 编译、sysctl 和 46 项 SystemRoot / Cache 回归通过。
