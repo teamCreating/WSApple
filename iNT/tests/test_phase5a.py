@@ -1257,7 +1257,8 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(report["preparedLogDirs"], ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"])
         for directory in report["preparedLogDirs"]:
             self.assertTrue((self.evidence / "var" / directory).is_dir())
-        self.assertEqual(report["preparedUserDirs"], ["root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"])
+        self.assertEqual(report["preparedUserDirs"], [
+            "root/Library", "mobile/Library/MobileContainerManager", "mobile/Library/Caches", "keybags", "tmp"])
         for directory in report["preparedUserDirs"]:
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
         self.assertFalse((self.root / "var").exists())
@@ -1279,6 +1280,7 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse((self.evidence / "var/tmp").exists())
         self.assertEqual(report["preparedLogDirs"], [])
         self.assertEqual(report["preparedUserDirs"], [])
+        self.assertFalse((self.evidence / "var/mobile/Library/Caches").exists())
         self.assertFalse((self.evidence / "var/keybags").exists())
         self.assertFalse((self.evidence / "var/db").exists())
 

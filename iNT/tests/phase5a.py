@@ -1481,7 +1481,10 @@ def main(argv=None):
                 (data / directory).mkdir(parents=True)
                 report["preparedLogDirs"].append(directory)
         if args.prepare_user_dirs:
-            for directory in ("root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"):
+            # containermanagerd can start before SpringBoard creates the
+            # mobile cache parent. Let each service create its own children.
+            for directory in ("root/Library", "mobile/Library/MobileContainerManager",
+                              "mobile/Library/Caches", "keybags", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
         if args.disable_missing_jobs:
