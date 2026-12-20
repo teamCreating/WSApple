@@ -403,16 +403,17 @@ def main(argv=None):
         report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
         with host.open("rb") as executable:
             report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
-        bridge = host.with_name("iuwp_phase3.dll")
-        if bridge.is_file():
-            with bridge.open("rb") as library:
-                report["bridgeSha256"] = file_digest(library, "sha256").hexdigest()
+        for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
+            binary = host.with_name(name)
+            if binary.is_file():
+                with binary.open("rb") as stream:
+                    report[field] = file_digest(stream, "sha256").hexdigest()
         if args.prepare_log_dirs:
             for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
                 (data / directory).mkdir(parents=True)
                 report["preparedLogDirs"].append(directory)
         if args.prepare_user_dirs:
-            for directory in ("root/Library", "mobile/Library/MobileContainerManager", "keybags"):
+            for directory in ("root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
         if args.disable_missing_jobs:

@@ -301,12 +301,17 @@ class BootEvidence(unittest.TestCase):
             "k": {"Label": "svc.a", "ProgramArguments": ["/missing"]},
         }})
         config.write_bytes(original)
+        self.host.with_name("phase3-sessiond.exe").write_bytes(b"offline session server")
+        self.host.with_name("iuwp_phase3.dll").write_bytes(b"offline bridge")
         code, report = self.run_collector("--disable-missing-jobs", "--prepare-log-dirs", "--prepare-user-dirs",
                                           "--display", "390x844@3",
                                           "--timeout-ms", "15000", "--boot-process-limit", "40")
         self.assertEqual(code, 0)
         self.assertTrue(report["targetImagesVerified"])
         self.assertEqual(report["disabledJobs"], {"svc.a": "/missing", "svc.b": "/usr/libexec/absent"})
+        self.assertEqual(report["hostSha256"], sha256(b"offline host").hexdigest())
+        self.assertEqual(report["bridgeSha256"], sha256(b"offline bridge").hexdigest())
+        self.assertEqual(report["sessiondSha256"], sha256(b"offline session server").hexdigest())
         self.assertIn("limitation", report)
         disabled = self.evidence / "var/db/com.apple.xpc.launchd/disabled.plist"
         self.assertEqual(plistlib.loads(disabled.read_bytes()), {"svc.a": True, "svc.b": True})
@@ -314,7 +319,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(report["preparedLogDirs"], ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"])
         for directory in report["preparedLogDirs"]:
             self.assertTrue((self.evidence / "var" / directory).is_dir())
-        self.assertEqual(report["preparedUserDirs"], ["root/Library", "mobile/Library/MobileContainerManager", "keybags"])
+        self.assertEqual(report["preparedUserDirs"], ["root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"])
         for directory in report["preparedUserDirs"]:
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
         self.assertFalse((self.root / "var").exists())
@@ -332,6 +337,8 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(report["targetImagesVerified"])
         self.assertIn("execution budget", report["runtimeDiagnostic"]["text"])
         self.assertFalse(report["disableMissingJobs"])
+        self.assertNotIn("sessiondSha256", report)
+        self.assertFalse((self.evidence / "var/tmp").exists())
         self.assertEqual(report["preparedLogDirs"], [])
         self.assertEqual(report["preparedUserDirs"], [])
         self.assertFalse((self.evidence / "var/keybags").exists())

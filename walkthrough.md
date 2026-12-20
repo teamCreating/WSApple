@@ -307,3 +307,9 @@ x64 主机及 ARM64 boot 重建通过。5 项 SystemRoot、数据操作及应用
 从 24C69 的 LaunchDaemon、公开账户组和原始可执行文件的 CodeDirectory 交叉核对两个服务。允许受信 xpcproxy 降到 276 或 263 后只执行其对应的固定路径与签名标识，特别区分图标服务的任务名与签名名。保留先 GID 后同号 UID、附属组白名单、执行后撤销及 Hybrid 隔离，未启用 282。更新对应 Rust 约束、反例以及服务表。
 
 C++ codesign 回归通过，重建的 WSM 库 30 项测试全部通过。仅在本机测试根补入原版 analyticsd。build/phase5a-icons-182715 中，图标服务 PID 35 以 276 进入，analyticsd PID 21 以 263 进入，后者因 /var/tmp 缺失退出。lsd PID 24 的卷查询已成功，写出 237192 和 245760 字节两份 csstore，都含 SpringBoard 和 Preferences.app。仍需单独核实应用库实际返回值、首帧及交互。
+
+## 2026-12-20 18:30:13 UTC+08:00 · 在隔离数据卷准备服务临时目录并记录会话服务版本
+
+24C69 的 analyticsd 尝试在 /var/tmp 下创建自己的子目录，父目录缺失时会直接退出。在显式 --prepare-user-dirs 下只创建空的 tmp 并记录，默认运行不改变目录。为排查此前宿主与旧会话服务混用的问题，报告同时记录同目录的 phase3-sessiond.exe 与桥接 DLL 摘要，不将文件存在作为服务就绪证据。
+
+更新 TESTING.md 和选项开关、目录为空、独立摘要及缺文件的回归。test_phase5a.py 的 12 项测试全部通过。

@@ -78,6 +78,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
     --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
 ```
 
+`--prepare-user-dirs` 在新数据卷上预建空目录，包括各服务创建临时文件所需的 `/var/tmp`。报告列出创建的目录，并记录宿主及同目录下已有的 `iuwp_phase3.dll`、`phase3-sessiond.exe` 的 SHA-256，便于核对运行时版本。
+
 `phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
 已核验的目标进程在 `services.*.attempts[].milestones` 中记录二进制设备通知注册、HID 请求与回复、显示请求的物理日志行，以及异常停止时可见的客体调用栈。每类请求最多保留 16 项。应按同一 PID 和端口对照原始日志。HID 连接成功并不能验证触摸事件，显示请求的 `waiting` 也不能验证首帧。
