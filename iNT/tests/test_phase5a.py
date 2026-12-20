@@ -107,6 +107,61 @@ class BootEvidence(unittest.TestCase):
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(redirect_stderr(StringIO()))
 
+    def test_uikit_spawn_failures_are_separate_from_service_attempts(self):
+        path = "/Applications/Setup.app/Setup"
+        failed = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                  "unsupported-spawn-policy=additional-attributes spawn-mac=2/2 -> errno 2d\n")
+        job = ("pc=23fd8802c write[4] 3 500 9dcom.apple.xpc.launchd|2026-12-20 16:53:15.703049 "
+               "(user/501/UIKitApplication:com.apple.purplebuddy[c6ec][rb-legacy]) <Error>: "
+               f"Service could not initialize: posix_spawn({path}) failed, error 0x2d - Operation not supported\n")
+        log = self.folder / "startup.stderr.log"
+        first = len(STARTUP.splitlines()) + 1
+        wrong = (job.replace("501/", "502/") + job.replace("c6ec", "other") +
+                 job.replace("purplebuddy", "Spotlight") + failed.replace("launch=3", "launch=1") +
+                 failed.replace("spawn-launch", "path=/Applications/Spotlight.app/Spotlight spawn-launch") +
+                 failed.replace(" -> errno", " -> 0 pc=10 -> errno") + failed.replace(path, path + ".old"))
+        log.write_text(STARTUP + failed + job + wrong, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"], {"com.apple.purplebuddy": {
+            "path": path, "attempts": [{"spawnLine": first, "errno": 45, "failure": "unsupportedPolicy",
+                                       "policy": "additional-attributes"}],
+            "launchdFailures": [{"line": first + 1, "errno": 45}]}})
+        self.assertEqual(set(report["services"]), set(phase5a.SERVICES))
+        self.assertFalse(report["targetImagesVerified"])
+
+    def test_uikit_direct_launch_needs_matching_job_and_worker(self):
+        path = "/Applications/Setup.app/Setup"
+        bundle = "com.apple.purplebuddy"
+        spawn = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                 "app-container=matched home=1 system-application-image-category=14 "
+                 "ipc=boot-copy port=1c03 task=100 pid=38 host-pid=54420 suspended=0 -> 0\n")
+        job = ("pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
+               f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [38]) <Notice>: service spawned with pid 38\n")
+        worker = image(38, path, 61)
+        workers = self.folder / "workers"
+        workers.mkdir()
+
+        def inspect(events, trace=worker, identifiers=(UUID,)):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + events, encoding="utf-8")
+            (workers / "38.stderr.log").write_text(trace, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, identifiers)
+            self.assertFalse(report["targetImagesVerified"])
+            return report["applications"].get(bundle, {}).get("attempts", [])
+
+        first = len(STARTUP.splitlines()) + 1
+        self.assertEqual(inspect(spawn + job), [{
+            "spawnLine": first, "pid": 38, "launchdLine": first + 1, "imageVerified": True,
+            "worker": "workers/38.stderr.log", "version": 61, "imageLine": 1, "dyldLine": 2}])
+        self.assertFalse(inspect(spawn + job, identifiers=())[0]["imageVerified"])
+        for events in (job + spawn, spawn + job + job, spawn + spawn + job, spawn + job.replace("[38]", "[39]"),
+                       spawn + job.replace(bundle, "com.apple.Spotlight"), spawn + job.replace("501/", "0/"),
+                       spawn.replace("matched", "rejected") + job, spawn.replace("category=14", "category=0") + job):
+            self.assertFalse(any(row["imageVerified"] for row in inspect(events)))
+        for trace in ("", worker.splitlines()[0], worker + worker, worker.replace("gid=501", "gid=0"),
+                      worker.replace("platform=1", "platform=0"), worker.replace("parent=1", "parent=2"),
+                      worker.replace(path, path + ".old"), worker.replace(" f 26 ", " f 27 ")):
+            self.assertFalse(inspect(spawn + job, trace)[0]["imageVerified"])
+
     def test_proxies_and_pending_waits(self):
         workers = self.folder / "workers"
         workers.mkdir()
@@ -168,7 +223,8 @@ class BootEvidence(unittest.TestCase):
                        "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",
                        "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
                        "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
-                       "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome"):
+                       "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",
+                       "WiFiKitUI.framework"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
 
     def test_application_support_images(self):

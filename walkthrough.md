@@ -683,3 +683,7 @@ lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 h
 - application-010031 的 backboardd 第 25125 行开始在同一工作循环的删除操作上重复收到错误 70，SpringBoard 正等待原版 QuartzCore 回复。对照 [XNU 的 EV_EXTIDX_WL_VALUE](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/event_private.h#L256-L261) 和 [工作循环处理](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_event.c#L1999-L2003)，原先只在宿主比较了状态，客体回执始终包含旧值。
 - 仍按原掩码判定过期，读取成功才向回执写入完整 64 位状态。保留 ESTALE 和 IGNORE_ESTALE、EFAULT 以及未成功删除时的注册项。处理工作循环线程请求、同步等待和同步 IPC，其他过滤器仍只修改局部副本。
 - ARM64 客体在删除操作前改变状态，并要求同一工作线程以回执中的完整字重试。旧宿主以 50 退出，新宿主连续两次通过 Runtime.test_workqueue 的 7 个探针。application-010446 是前一个宿主的独立重试，不作为该修复的固件验收。
+
+## 2026-12-21 01:25:46 UTC+08:00 · iOS 5A · 核对 UIKit 应用启动和 Wi-Fi 页面资源
+
+启动报告新增 applications，联合核对 launchd 动态作业、应用标识、PID、移动用户、受信任原版镜像和 dyld 记录，区分创建失败与已经启动。application-010446 原日志回放核实 Setup PID 38 和 40，未把启动当成进入主屏。RunningBoard 首次查询任务名失败并要求移除作业。PID 40 在 Wi-Fi 表格单元路径异常，固件清单补入 WiFiKitUI.framework，已在本地对照 D27AP 24C69 核验 12 个资源文件（含两个 nib），不提交固件。33 项离线测试通过。本轮窗口返回 0 并核实 1179×2556 非纯色扫描帧，两次 F9 的事件队列都被读取，第一次之后熄屏，尚未核实再次亮屏、主屏及设置切换。

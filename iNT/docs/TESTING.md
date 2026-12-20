@@ -128,6 +128,10 @@ SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无
 
 在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
 
+应用启动证据单列在 `applications[应用标识].attempts` 中。失败时记录原始启动行、错误码及可识别的拒绝原因，另列动态 UIKit 作业的 `launchdFailures`。同一应用可同时出现多个作业，不能按日志相邻关系配对。可信启动记录要求同一 PID 的唯一成功创建、匹配的 launchd 作业、平台映像、移动用户身份和 dyld 登记。即使 `imageVerified` 为真，仍要分别检查进程是否留存、画面及交互。
+
+在 application-010446 冷启动中，Setup 的 PID 38、40 均完成了上述登记。RunningBoard 在首条来自应用的审计消息到达前查询任务名失败，随即要求移除作业。PID 40 还在加载 Wi-Fi 页的表格单元时退出。准备新测试根时，核对 `WiFiKitUI.framework` 下的 `WFAdditionalSetupTableViewCell.nib` 和 `WFBuddyNetworkListCell.nib`。该轮记录了两次 F9 短按及两次侧边键队列读完，第一次之后面板熄屏。窗口正常关闭，尚未核实再次点亮、主屏和应用切换。
+
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。

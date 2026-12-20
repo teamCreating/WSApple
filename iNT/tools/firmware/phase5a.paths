@@ -33,6 +33,7 @@ System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/Hello
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/HelloText
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/Welcome
+System/Library/PrivateFrameworks/WiFiKitUI.framework
 Applications/Spotlight.app
 Applications/Spotlight.app/en.lproj
 System/Library/PrivateFrameworks/Spotlight.framework

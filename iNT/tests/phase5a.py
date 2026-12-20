@@ -51,6 +51,19 @@ IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) ver
 DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
 APP_IDS = {"InputUI": "com.apple.InputUI", "Preferences": "com.apple.Preferences",
            "Setup": "com.apple.purplebuddy", "Spotlight": "com.apple.Spotlight"}
+APP_PATHS = {f"/Applications/{name}.app/{name}": bundle for name, bundle in APP_IDS.items()}
+UIKIT_JOB = (
+    r"pc=[0-9a-f]{1,16} write\[4\] 3 [0-9a-f]{1,16} [0-9a-f]{1,8}com\.apple\.xpc\.launchd\|"
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6} "
+    r"\(user/501/UIKitApplication:([A-Za-z0-9.-]+)\[[0-9a-f]{4}\]\[rb-legacy\]")
+UIKIT_JOB_SUCCESS = re.compile(UIKIT_JOB + r" \[([1-9][0-9]{0,9})\]\) <Notice>: service spawned with pid \2")
+UIKIT_JOB_FAILURE = re.compile(
+    UIKIT_JOB + r"\) <Error>: Service could not initialize: "
+    r"posix_spawn\((/Applications/\w+\.app/\w+)\) failed, error 0x([1-9a-f][0-9a-f]{0,3}) - [^|>\r\n]+")
+UIKIT_SPAWN = re.compile(
+    r"pc=[0-9a-f]{1,16} posix_spawn\[244\](?: [0-9a-f]{1,16}){5} path=(/Applications/\w+\.app/\w+) "
+    r"([A-Za-z0-9/ ._=\[\]-]+) (?:-> errno ([1-9a-f][0-9a-f]{0,3})|"
+    r"pid=([1-9][0-9]{0,9}) host-pid=[1-9][0-9]{0,9} suspended=0 -> 0)")
 APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
                       rf"path=/Applications/({'|'.join(APP_IDS)})\.app/(Info\.plist|\1) -> [0-9a-f]{{1,8}}")
 # 24C69 lsd commits each store by renaming a sibling file in its own container.
@@ -919,12 +932,68 @@ def trace_lines(path):
             yield number, raw.rstrip("\r\n")
 
 
+def application_attempt(applications, jobs, number, line):
+    # launchd can interleave multiple jobs for one bundle. Keep its failures
+    # separate from the syscall evidence. Never retain argv or container paths.
+    if job := UIKIT_JOB_SUCCESS.fullmatch(line):
+        pid = int(job[2])
+        jobs[pid] = (job[1], number) if pid not in jobs else None
+        return
+    if job := UIKIT_JOB_FAILURE.fullmatch(line):
+        bundle, path, code = job.groups()
+        if APP_PATHS.get(path) == bundle:
+            app = applications.setdefault(bundle, {"path": path, "attempts": []})
+            app.setdefault("launchdFailures", []).append({"line": number, "errno": int(code, 16)})
+        return
+    if not (spawn := UIKIT_SPAWN.fullmatch(line)) or not (bundle := APP_PATHS.get(spawn[1])):
+        return
+    fields = spawn[2].split()
+    if ([f for f in fields if f.startswith("spawn-launch=")] != ["spawn-launch=3"] or
+            any(f.startswith(("pc=", "path=", "pid=", "host-pid=")) for f in fields)):
+        return
+    attempt = {"spawnLine": number}
+    if spawn[3]:
+        attempt.update(errno=int(spawn[3], 16), failure="spawn")
+        for field in fields:
+            if policy := re.fullmatch(r"unsupported-spawn-policy=([a-z-]{1,64})", field):
+                attempt.update(failure="unsupportedPolicy", policy=policy[1])
+            elif field in ("app-container=home-mismatch", "app-container=rejected"):
+                attempt["failure"] = field
+    else:
+        if ([f for f in fields if f.startswith(("app-container=", "system-application-image-category="))]
+                != ["app-container=matched", "system-application-image-category=14"]):
+            return
+        attempt.update(pid=int(spawn[4]), imageVerified=False)
+    app = applications.setdefault(bundle, {"path": spawn[1], "attempts": []})
+    app["attempts"].append(attempt)
+
+
+def verify_applications(folder, applications, jobs, ambiguous):
+    for bundle, app in applications.items():
+        for attempt in app["attempts"]:
+            pid = attempt.get("pid")
+            job = jobs.get(pid)
+            if (not job or pid in ambiguous or not 1 < pid <= 0xffffffff or
+                    job[0] != bundle or job[1] <= attempt["spawnLine"]):
+                continue
+            attempt["launchdLine"] = job[1]
+            worker = inspect_worker(folder / f"workers/{pid}.stderr.log", pid, app["path"], False)
+            if not worker["imageVerified"] or len(worker["images"]) != 1:
+                continue
+            image = worker["images"][0]
+            if (image["uid"] == image["gid"] == 501 and 1 < image["version"] <= 0xffffffff and
+                    ("exit" not in worker or worker["exit"]["line"] > image["dyldLine"])):
+                attempt.update(imageVerified=True, worker=worker["worker"], version=image["version"],
+                               imageLine=image["line"], dyldLine=image["dyldLine"])
+
+
 def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in SERVICES.items()}
-    result = {"services": services}
+    result = {"services": services, "applications": {}}
     diagnostics = []
     spawns = {}
+    app_jobs, ambiguous = {}, set()
     panels = []
     captures = []
     panel_prefix = "system-paint " if window else "system-panel "
@@ -935,6 +1004,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
             panels.append((number, PANEL.fullmatch("system-panel " + line[len(panel_prefix):])))
         if "child-table-full=" in line or "unsupported-spawn-" in line:
             diagnostics.append(line)
+        if "UIKitApplication:" in line or ("posix_spawn[244]" in line and "path=/Applications/" in line):
+            application_attempt(result["applications"], app_jobs, number, line)
         if line.endswith(" getpid[20] -> 1") and line.startswith("pc="):
             result.setdefault("launchdPidLine", number)
         if "hello, launchd UUID: " in line and "com.apple.xpc.launchd|" in line:
@@ -943,6 +1014,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if line.startswith("iuwp:"):
             result["runtimeDiagnostic"] = {"line": number, "text": line[-360:]}
         if "posix_spawn[244]" in line and (spawn := SPAWN.match(line)):
+            if int(spawn[2]) in spawns:
+                ambiguous.add(int(spawn[2]))
             spawns[int(spawn[2])] = (spawn[1], number)
         if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
             continue
@@ -959,6 +1032,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
 
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
+    if result["launchdVerified"]:
+        verify_applications(folder, result["applications"], app_jobs, ambiguous)
     backboard = services["com.apple.backboardd"]
     scanout = None
     contexts, queues = {}, {}
