@@ -951,7 +951,7 @@ class Ports {
         if (shared) {
             if (sessionDisconnected || session.lost()) return UINT32_MAX;
             auto name = deliver ? newName() : 0;
-            if (name) sessionOnce.emplace(name, target);
+            if (name) sessionOnce.emplace(name, SessionReply{target});
             else session.call(SessionIpc::release, target);
             return name;
         }
@@ -1889,6 +1889,7 @@ class Ports {
             if (auxBuffer && !guest.accessible(auxBuffer, auxSize ? auxSize : 8, 2))
                 return MACH_RCV_INVALID_DATA;
             bool local = envelope.local;
+            SessionReply* reply = nullptr;
             if (local && bytes[0] == 18) {
                 auto target = field<uint32_t>(bytes.data() + 8);
                 bool remote = envelope.sender == Sender::session;
@@ -1896,7 +1897,7 @@ class Ports {
                 if (!name) return MACH_RCV_INVALID_DATA;
                 if (remote) {
                     if (session.lost()) name = UINT32_MAX;
-                    else sessionOnce.emplace(name, target);
+                    else reply = &sessionOnce.emplace(name, SessionReply{target}).first->second;
                 } else if (name != UINT32_MAX) sendOnce.emplace(name, target);
                 std::memcpy(bytes.data() + 8, &name, 4);
             }
@@ -1976,8 +1977,10 @@ class Ports {
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
-            if (!bodyError && envelope.sender == Sender::session && systemTransport())
+            if (!bodyError && envelope.sender == Sender::session && systemTransport()) {
                 observePeer(envelope.bootAudit, envelope.senderTask);
+                if (reply && taskNameBroker) reply->requester = {envelope.bootAudit, envelope.senderTask};
+            }
         }
         if (small) {
             dropReply(envelope);
@@ -2914,7 +2917,7 @@ public:
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
             if (!dropOnce) return invalidRight;
-            session.call(SessionIpc::release, once->second);
+            session.call(SessionIpc::release, once->second.raw);
             sessionOnce.erase(once);
             nameGone(uint32_t(a[1]), false);
             return success;

@@ -2275,6 +2275,107 @@ static int bootForegroundTaskNames() {
     return 0;
 }
 
+template<class Service>
+static int bootForegroundTaskReplies() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto first = supervisor.call(SessionIpc::allocate), second = supervisor.call(SessionIpc::allocate);
+    for (auto name : {service, first, second}) CHECK(name && !supervisor.call(SessionIpc::insert, name));
+    const iuwp::BootAudit proxy{10, 0, 0, 21}, root{10, 0, 0, 22};
+    const iuwp::BootAudit requester{16, 501, 501, 17}, subject{38, 501, 501, 61};
+    auto brokerGrant = supervisor.copyBootstrap(service, proxy, 0, true);
+    {
+        SessionIpc initial;
+        CHECK(brokerGrant.name && initial.bootChild(brokerGrant) && SessionIpc::bootExec(brokerGrant, root.version));
+    }
+    auto rxGrant = supervisor.copyBootstrap(service, requester);
+    auto grant = supervisor.copyBootstrap(second, subject);
+    SessionIpc target;
+    CHECK(grant.name && target.bootChild(grant) && supervisor.markForeground(subject));
+    CHECK(target.publishImage(subject.version, {7, 8, 9}));
+    Service broker(root.pid), rx(requester.pid);
+    CHECK(!broker.start(brokerGrant, root) && !rx.start(rxGrant, requester));
+    broker.ports.enableTaskNameBroker();
+    auto receive = [](Service& s, uint32_t port) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s.ports.fireTimers();
+        return s.trap(M_mach_msg_trap, {0, 0x03000102, 0, sizeof(Guest::words), port});
+    };
+    // The target has a direct route to the requester only. The broker's
+    // authority for this task comes solely from launchd's foreground grant.
+    auto connect = [&](Service& s, uint32_t incoming, uint32_t outgoing, uint32_t& inbox) {
+        const uint32_t request[]{0x1513, 24, s.dest, s.reply, 0, 42};
+        std::vector<uint8_t> wire(512), aux;
+        CHECK(!s.send(request) && !supervisor.poll(service, wire, aux));
+        uint32_t once;
+        std::memcpy(&once, wire.data() + 8, 4);
+        const uint32_t reply[]{0x80000012, 52, once, 0, 0, 43, 2, incoming, 0, 16 << 16, outgoing, 0, 19 << 16};
+        wire.resize(sizeof reply);
+        std::memcpy(wire.data(), reply, sizeof reply);
+        aux.clear();
+        CHECK(once && !supervisor.send(wire, aux, 0) && !receive(s, s.reply));
+        inbox = s.guest.words[7];
+        s.dest = s.guest.words[10];
+        CHECK(s.ports.canReceive(inbox) && s.dest && !s.ports.canReceive(s.dest));
+        return 0;
+    };
+    uint32_t brokerInbox, inbox;
+    CHECK(!connect(broker, first, second, brokerInbox) && !connect(rx, second, first, inbox));
+    auto& request = broker.guest.words;
+    auto& reply = rx.guest.words;
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, subject.pid, 512}));
+    const auto name = request[128];
+    CHECK(name && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    auto ask = [&] {
+        const uint32_t lookup[]{0x1513, 24, rx.dest, rx.reply, 0, 0x40000000};
+        return !rx.send(lookup) && !receive(broker, brokerInbox) && request[2] && request[5] == 0x40000000;
+    };
+    auto answer = [&](uint32_t once, uint32_t disposition = 19) {
+        const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1, name, 0, disposition << 16, 0xfeedbeef};
+        return broker.send(response);
+    };
+    // A complete request permits a reply, but cannot introduce the target.
+    CHECK(ask() && !answer(request[2]) && !receive(rx, rx.reply) && reply[7] == UINT32_MAX);
+    CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+    const uint32_t hello[]{19, 24, grant.name, 0, 0, 44};
+    std::vector<uint8_t> wire(sizeof hello), aux;
+    std::memcpy(wire.data(), hello, sizeof hello);
+    CHECK(!target.send(wire, aux, 0) && !receive(rx, inbox) && reply[5] == 44);
+    CHECK(!rx.ports.peerImage(subject.token()).empty() && ask());
+    const auto once = request[2];
+    CHECK(answer(once, 17) == MACH_SEND_INVALID_RIGHT && !answer(once) && !receive(rx, rx.reply));
+    const auto peer = reply[7];
+    CHECK(peer && peer != UINT32_MAX && reply[5] == 0x20000000 && reply[9] == (17u << 16) &&
+          reply[10] == 0xfeedbeef && !std::memcmp(reply + 16, root.token().data(), sizeof root.token()));
+    CHECK(answer(once) && !rx.trap(M_pid_for_task, {peer, 516}) && reply[129] == subject.pid);
+    const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, 15, 8};
+    CHECK(!rx.send(info) && !receive(rx, rx.reply) && !reply[8] && reply[9] == 8 &&
+          !std::memcmp(reply + 10, subject.token().data(), sizeof subject.token()));
+    CHECK(!broker.ports.observedIdentity(subject.pid) && broker.ports.peerImage(subject.token()).empty());
+    CHECK(broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+
+    // A SEND_ONCE descriptor is not the request header's own reply right.
+    const auto callback = rx.trap(M_mach_reply_port);
+    const uint32_t extract[]{0x1513, 40, rx.task, rx.reply, 0, MIG_mach_port_extract_right, 0, 1, callback, 21};
+    CHECK(callback && !rx.send(extract) && !receive(rx, rx.reply) && reply[7] && reply[9] == (18u << 16));
+    const uint32_t descriptor[]{0x80000013, 40, rx.dest, 0, 0, 101, 1, reply[7], 0, 18u << 16};
+    CHECK(!rx.send(descriptor) && !receive(broker, brokerInbox) && request[7] && request[9] == (18u << 16));
+    CHECK(answer(request[7]) == MACH_SEND_INVALID_RIGHT);
+
+    // Even a known requester cannot authorize a reply via a partial copyout.
+    const uint32_t partial[]{0x80001513, 44, rx.dest, rx.reply, 0, 102, 1, 2048, 0, 0x01000100, 4};
+    constexpr uint32_t vmError = 0x1000400c | 0x1000;
+    CHECK(!rx.send(partial) && receive(broker, brokerInbox) == vmError && request[2]);
+    CHECK(answer(request[2]) == MACH_SEND_INVALID_RIGHT);
+    CHECK(ask() && SessionIpc::bootExec(rxGrant, requester.version + 1));
+    CHECK(answer(request[2]) == MACH_SEND_INVALID_RIGHT);
+    std::puts("Foreground names travel only on live requesters' one-shot replies");
+    return 0;
+}
+
 static int bootExplicitTaskNames() {
     using namespace idroid::ipc;
     using iuwp::SessionIpc;
@@ -2318,6 +2419,7 @@ static int bootExplicitTaskNames() {
     };
     CHECK(!bootBrokeredTaskNames<Service>());
     CHECK(!bootForegroundTaskNames<Service>());
+    CHECK(!bootForegroundTaskReplies<Service>());
     SessionIpc supervisor;
     CHECK(supervisor.bootRoot({1, 0, 0, 1}));
     const auto service = supervisor.call(SessionIpc::allocate);

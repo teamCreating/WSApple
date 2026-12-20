@@ -16,7 +16,11 @@ static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge s
 static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
 size_t pendingSessionBytes = 0;
-std::map<uint32_t, uint32_t> sessionOnce;
+struct SessionReply {
+    uint32_t raw;
+    PeerIdentity requester{}; // Only a successfully received header reply right.
+};
+std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
@@ -92,8 +96,7 @@ uint32_t nameForPeer(PeerIdentity peer, bool delivered, size_t pending = 0) {
     return name;
 }
 
-// The broker and the recipient must each have received the target's own
-// message. The snapshot is never a source of peer observations or memory.
+// A forwarded snapshot is never a source of peer observations or memory.
 std::optional<PeerIdentity> observedPeer(uint32_t pid) const {
     auto task = newestSenderTask.find(pid);
     if (task == newestSenderTask.end()) return {};
@@ -106,10 +109,16 @@ bool knownTarget(const PeerIdentity& target) {
     return observedPeer(target.identity.pid) == target && liveSender(target.identity, target.senderTask);
 }
 
-bool canCopyTaskName(uint32_t name, const PeerIdentity& target) {
+bool canCopyTaskName(uint32_t name, const PeerIdentity& target, const SessionReply* reply = nullptr) {
     auto peer = peerTaskNames.find(name);
-    return taskNameBroker && canQueryTaskNames() && selfPid > 1 && kernelSends.contains(name) &&
-           peer != peerTaskNames.end() && peer->second.target == target && knownTarget(target);
+    if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || !kernelSends.contains(name) ||
+        peer == peerTaskNames.end() || peer->second.target != target) return false;
+    if (knownTarget(target)) return true;
+    // A launch grant can answer a live sibling's own one-shot request.
+    // It never authorizes ordinary sends, a descriptor or a parked retry.
+    // The receiver must still know the target independently at copyout.
+    return reply && reply->requester.senderTask && knownTarget(reply->requester) &&
+           foregroundPeer(target.identity.pid) == target;
 }
 
 // Leave dead placeholders on incomplete delivery. As with bank queries,
@@ -395,7 +404,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     uint32_t target;
     if (once != sessionOnce.end()) {
         if (dest != 18) return MACH_SEND_INVALID_RIGHT;
-        target = once->second;
+        target = once->second.raw;
     } else {
         auto& p = ports.at(m.remote);
         if (!p.sends || (dest != copySend && dest != moveSend)) return MACH_SEND_INVALID_RIGHT;
@@ -548,7 +557,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 it != memoryEntries.end() || peer != peerTaskNames.end()) {
                 if (peer != peerTaskNames.end()) {
                     if (d[10] != copySend) return rejected("task-name-disposition");
-                    if (!canCopyTaskName(name, peer->second.target)) return rejected("task-name-broker");
+                    auto reply = once == sessionOnce.end() ? nullptr : &once->second;
+                    if (!canCopyTaskName(name, peer->second.target, reply)) return rejected("task-name-broker");
                 } else {
                     auto send = kernelSends.find(name);
                     if (send == kernelSends.end() || send->second <= used[name] ||
@@ -815,8 +825,8 @@ void pollSenders(Guest& guest, Notify& notify) {
 // Resolve unmonitored rights on use instead of polling every name on a timer.
 void refreshSharedName(uint32_t name) {
     if (auto once = sessionOnce.find(name); once != sessionOnce.end()) {
-        if (session.call(SessionIpc::type, once->second) == idroid::ipc::TYPE_DEAD_NAME) {
-            session.call(SessionIpc::release, once->second);
+        if (session.call(SessionIpc::type, once->second.raw) == idroid::ipc::TYPE_DEAD_NAME) {
+            session.call(SessionIpc::release, once->second.raw);
             sessionOnce.erase(once);
             deadNames[name] = 1;
             nameGone(name, true);
