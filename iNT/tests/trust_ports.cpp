@@ -260,6 +260,23 @@ static int digitizerRPC() {
     method[4] = 0;
     CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8] && !msg[9] && !msg[10]);
     CHECK(!rpc(client, MIG_io_connect_method, method) && status(0xe00002d5));
+    // No property is writable yet. A valid RPC must still return the driver's
+    // IOReturn, without consuming a right or starting a subscription.
+    uint32_t serialized[]{0xd3, 0x81000001, 0x09000004, 0x74736554, 0x8b000001};
+    std::memcpy(msg + 1024, serialized, sizeof serialized);
+    uint32_t props[]{1, 4096, 0, 0x01000000, sizeof serialized, 0, 1, sizeof serialized};
+    auto set = [&] { return rpc(client, MIG_io_connect_set_properties, props, true); };
+    CHECK(!set() && msg[1] == 40 && msg[5] == 2921 && !msg[8] && msg[9] == 0xe00002c7);
+    msg[1028] = 0x8b000002;
+    CHECK(!set() && msg[1] == 40 && !msg[8] && msg[9] == 0xe00002c2);
+    props[7] -= 4;
+    CHECK(!set() && status(uint32_t(-304)));
+    props[7] += 4;
+    props[3] |= 1;
+    CHECK(!set() && status(uint32_t(-304)));
+    props[3] = 0x01000000;
+    props[1] = sizeof msg - 4;
+    CHECK(!set() && status(1) && !subscribed && !starts);
     uint32_t map[]{1, task, 0, 19 << 16, 0, 1, 0, 0, 0, 0, 0, 1};
     uint32_t notify[]{1, wake, 0, 20 << 16, 0, 1, 0, 0, 0};
     auto& views = guest.sessionViews;

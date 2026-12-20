@@ -393,6 +393,7 @@ class Ports {
         Guest& task;
     public:
         explicit IOMemory(Guest& guest) : task(guest) {}
+        bool copyIn(uint64_t p, void* data, size_t n) { return task.copyIn(p, data, n); }
         uint32_t mapSessionView(uint64_t& base, uint32_t length, const std::shared_ptr<void>& view) {
             return task.mapSessionView(base, length, view);
         }
@@ -1474,7 +1475,7 @@ class Ports {
             auto bytes = bankViews.contains(m.remote) ? bankViewReply(m, request) :
                 touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
                 digitizer.request(m, request, memory, io->second, retainWake,
-                                  [this](uint32_t wake) { releaseIOWake(wake); }) :
+                                  [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
                 kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),

@@ -76,10 +76,10 @@ public:
     bool complex(uint32_t id) const {
         using namespace idroid::gen;
         return id == MIG_io_connect_map_memory_into_task || id == MIG_io_connect_unmap_memory_from_task ||
-               id == notify64;
+               id == MIG_io_connect_set_properties || id == notify64;
     }
     std::vector<uint8_t> request(const idroid::ipc::MsgArgs& m, Bytes input, auto& guest,
-                                  KernelMessages::IOObject& object, auto retain, auto drop) {
+                                  KernelMessages::IOObject& object, auto retain, auto drop, bool trace) {
         using namespace idroid::gen;
         auto reply = [&](int32_t kr) { return KernelMessages::response(m, kr); };
         auto word = [&](size_t pos) { return field<uint32_t>(input.data() + pos); };
@@ -114,6 +114,27 @@ public:
         }
         if (!complex(m.id)) return reply(-303);
         if (owner != m.remote) return reply(4);
+        if (m.id == MIG_io_connect_set_properties) {
+            // IOConnectSetCFProperties uses one physical-copy OOL descriptor.
+            // IOKit reports the driver's status separately from the MIG status.
+            if (input.size() != 56 || word(24) != 1 || word(36) != 0x01000000 ||
+                word(44) || word(48) != 1 || word(40) != word(52) || !word(40) ||
+                word(40) > 16384 || !wide(28)) return reply(bad);
+            if (wide(28) > UINT64_MAX - word(40)) return reply(1);
+            std::vector<uint8_t> data(word(40));
+            if (!guest.copyIn(wide(28), data.data(), data.size())) return reply(1);
+            IOPropertyInfo info{};
+            auto parsed = ioServiceMatch(data, &info);
+            if (trace) {
+                // Never log values, guest addresses or arbitrary binary strings.
+                std::fprintf(stderr, " hid-properties bytes=%zu", data.size());
+                if (!info.key.empty() && info.key.size() <= 64 &&
+                    info.key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+                        std::string_view::npos)
+                    std::fprintf(stderr, " key=%.*s kind=%u", int(info.key.size()), info.key.data(), info.kind);
+            }
+            return KernelMessages::response(m, 0, std::array<uint32_t, 1>{parsed ? unsupported : 0xe00002c2u});
+        }
         bool mapping = m.id == MIG_io_connect_map_memory_into_task;
         if (input.size() != (mapping ? 72u : 60u) || word(24) != 1 || word(32) ||
             word(40) || word(44) != 1 || word(48)) return reply(bad);

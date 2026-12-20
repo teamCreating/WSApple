@@ -14,7 +14,13 @@ struct IOServiceMatch {
     bool hidServiceSupport = false; // Exact IOService + IOPropertyMatch query.
     bool hidPropertyTable = false;  // Direct io_service_match_property_table_bin.
 };
-inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> data) {
+struct IOPropertyInfo {
+    std::string_view key;
+    uint32_t kind = 0;
+};
+inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> data,
+                                                    IOPropertyInfo* single = nullptr) {
+    IOPropertyInfo property{};
     auto word = [&] {
         uint32_t value;
         std::memcpy(&value, data.data(), sizeof value);
@@ -53,6 +59,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
                 Value key, value;
                 if (kind == 1 && (!self(self, depth + 1, false, key) || !key.string())) return false;
                 if (!self(self, depth + 1, i + 1 == n, value)) return false;
+                if (!depth && n == 1) property = {key.text, value.kind};
                 // Both dictionaries must be exact. Never discard additional
                 // constraints such as device usage pairs or an IONameMatch.
                 if (kind == 1 && n == 1 && key.text == "HIDServiceSupport")
@@ -88,6 +95,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     };
     Value root;
     if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
+    if (single) *single = property;
     return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{}),
                           hid && provider == "IOService", root.hidProperty};
 }
