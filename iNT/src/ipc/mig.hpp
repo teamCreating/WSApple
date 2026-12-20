@@ -162,6 +162,7 @@ public:
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
+    uint32_t buttons = 0;
     static constexpr uint64_t digitizerID = 0x100002001ull;
     static constexpr uint64_t backlightID = 0x100002002ull;
     static constexpr uint64_t powerButtonID = 0x100002003ull;
@@ -186,9 +187,9 @@ public:
         uint32_t wake, service;
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
-        // Recursive device tree (arm-io, disp0) or window HID services
+        // Recursive device tree (arm-io, disp0, buttons) or window HID services
         // (touch, optional side button). Each iterator owns its cursor.
-        uint32_t second = 0;
+        uint32_t second = 0, third = 0;
         uint8_t cursor = 0;
         // Only live framebuffer connections use these. Tokens are unique
         // across the task, and become usable when SwapBegin is copied out.
@@ -383,9 +384,10 @@ public:
             return response(m, std::exchange(it.consumed, true) ? invalidArgument : 0);
         if (it.kind != IOObject::iterator) return response(m, badId);
         switch (m.id) {
-        case MIG_io_iterator_next:
-            if (it.cursor >= 2) return portReply(m, 0);
-            return portReply(m, it.cursor++ == 0 ? it.service : it.second);
+        case MIG_io_iterator_next: {
+            const uint32_t nodes[]{it.service, it.second, it.third};
+            return portReply(m, it.cursor < std::size(nodes) ? nodes[it.cursor++] : 0);
+        }
         case MIG_io_iterator_reset: it.cursor = 0; return response(m, 0);
         case MIG_io_iterator_is_valid: {
             uint32_t valid[] = {1};
@@ -407,6 +409,9 @@ public:
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
+        if (m.remote == buttons)
+            return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
+                   m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (!display.available()) return false;
         if (isHidService(m.remote) || (m.remote == backlight && scanout)) {
             switch (m.id) {
@@ -455,6 +460,7 @@ public:
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            if (m.remote == buttons) return label("buttons");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
         if ((hid || light) && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
@@ -486,8 +492,13 @@ public:
             constexpr uint32_t recursive = 1; // kIORegistryIterateRecursively
             auto options = field<uint32_t>(request.data() + pos);
             if (options & ~recursive) return response(m, int32_t(0xe00002c7));
-            IOObject it{0, display.available() ? armIO : 0};
-            if (it.service && (options & recursive)) it.second = displayNode;
+            IOObject it{0, display.available() ? armIO : buttons};
+            if (display.available()) {
+                if (options & recursive) {
+                    it.second = displayNode;
+                    it.third = buttons;
+                } else it.second = buttons;
+            }
             auto [kr, name] = create(it);
             return kr ? response(m, kr) : portReply(m, name);
         }
@@ -503,6 +514,7 @@ public:
                 return kr ? response(m, kr) : portReply(m, name);
             }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
             if (display.available() && *path == "IODeviceTree:/arm-io") return portReply(m, armIO);
             if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
             return response(m, notFound);
@@ -512,7 +524,10 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (light || hid) {
+            if (buttons && m.remote == buttons) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                data = ioButtonsProperty(q->key);
+            } else if (light || hid) {
                 if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
                 property = light ? ioBacklightProperty(q->key) :
                                    ioDigitizerProperty(q->key, IODataQueue::capacity, button);

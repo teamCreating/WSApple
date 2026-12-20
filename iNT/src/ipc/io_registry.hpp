@@ -106,22 +106,33 @@ inline std::vector<uint8_t> ioBacklightProperty(std::string_view key) {
     return data;
 }
 
-// Call only for a resolved disp0 tree node or an existing framebuffer.
 // Each value is one complete OSSerializeBinary object. OSData includes
 // the terminal NUL in its count, but excludes the alignment padding.
+template<size_t N>
+constexpr auto ioNodeData(const char (&value)[N]) {
+    static_assert(N < 256);
+    std::array<uint8_t, 8 + ((N + 3) & ~size_t(3))> out{0xd3, 0, 0, 0, uint8_t(N), 0, 0, 0x8a};
+    for (size_t i = 0; i < N; ++i) out[i + 8] = uint8_t(value[i]);
+    return out;
+}
+
+inline std::span<const uint8_t> ioButtonsProperty(std::string_view key) {
+    // DeviceTree.d27ap.im4p uses four bytes of OSData, not an OSNumber.
+    static constexpr auto type = ioNodeData("\x02\0\0");
+    static constexpr auto name = ioNodeData("buttons");
+    if (key == "home-button-type") return type;
+    if (key == "name" || key == "compatible" || key == "device_type") return name;
+    return {};
+}
+
+// Call only for a resolved disp0 tree node or an existing framebuffer.
 inline std::span<const uint8_t> ioDisplayProperty(bool framebuffer, std::string_view key) {
-    static constexpr auto data = []<size_t N>(const char (&value)[N]) {
-        static_assert(N < 256);
-        std::array<uint8_t, 8 + ((N + 3) & ~size_t(3))> out{0xd3, 0, 0, 0, uint8_t(N), 0, 0, 0x8a};
-        for (size_t i = 0; i < N; ++i) out[i + 8] = uint8_t(value[i]);
-        return out;
-    };
     // Single internal panel on D27AP. Expose the device-tree identifiers
     // as data, distinct from the separately matched framebuffer service.
-    static constexpr auto name = data("disp0");
-    static constexpr auto compatible = data("disp0,t8110");
-    static constexpr auto subsystem = data("display-subsystem");
-    static constexpr auto display = data("display");
+    static constexpr auto name = ioNodeData("disp0");
+    static constexpr auto compatible = ioNodeData("disp0,t8110");
+    static constexpr auto subsystem = ioNodeData("display-subsystem");
+    static constexpr auto display = ioNodeData("display");
     static constexpr uint8_t yes[]{0xd3, 0, 0, 0, 1, 0, 0, 0x8b};
     if (key == "device_type") {
         if (framebuffer) return display;

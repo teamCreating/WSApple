@@ -519,6 +519,86 @@ static std::array<uint32_t, 45> linearBGRA() {
     return create;
 }
 
+static int deviceTreeButtons(bool d27ap) {
+    Guest guest;
+    guest.nextMapping = 8192;
+    iuwp::Ports app(123);
+    if (d27ap) app.enableIOKit(true);
+    else app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{0x1513, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    uint32_t path[10]{0, 1, 0, 22};
+    std::memcpy(path + 4, "IODeviceTree:/buttons", 22);
+    uint32_t tree[9]{0, 1, 0, 13};
+    std::memcpy(tree + 4, "IODeviceTree", 13);
+    // Buttons belong to the hardware profile even without an attached display.
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7]);
+    auto headless = msg[7];
+    CHECK(!rpc(headless, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.buttons);
+    CHECK(!rpc(headless, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    app.setDisplay({390, 844, 3});
+    CHECK(!rpc(main, MIG_io_registry_entry_from_path, path));
+    if (!d27ap) {
+        CHECK(!app.kernel.buttons && msg[1] == 36 && msg[8] == 0xe00002f0);
+        return 0;
+    }
+    auto buttons = msg[7];
+    CHECK(msg[1] == 40 && buttons && buttons == app.kernel.buttons && buttons != app.kernel.armIO &&
+          buttons != app.kernel.displayNode);
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_name) && msg[1] == 52 && !msg[8] && !msg[9] &&
+          msg[10] == 8 && !std::memcmp(msg + 11, "buttons", 8));
+    CHECK(!rpc(buttons, MIG_io_object_get_class) && msg[1] == 60 && !msg[8] && !msg[9] &&
+          msg[10] == 16 && !std::memcmp(msg + 11, "IORegistryEntry", 16));
+    for (auto options : {0u, 1u}) {
+        tree[8] = options;
+        CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7]);
+        auto it = msg[7];
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) CHECK(!rpc(it, MIG_io_iterator_reset) && msg[1] == 36 && !msg[8]);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.armIO);
+            if (options) CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.displayNode);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == buttons);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+        }
+    }
+    // D27AP stores home-button-type as four little-endian bytes, not an OSNumber.
+    constexpr uint32_t value[]{0xd3, 0x8a000004, 2};
+    uint32_t query[17]{0, 1, 0, 1, 0, 0, 17};
+    std::memcpy(query + 7, "home-button-type", 17);
+    query[13] = 4096;
+    query[15] = sizeof value;
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_property_bin_buf, query) && msg[1] == 64 &&
+          !msg[7] && !msg[10] && msg[13] == sizeof value && !msg[15] &&
+          !std::memcmp(msg + 1024, value, sizeof value));
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_property_bin, std::span(query).first(13)) && msg[1] == 56 &&
+          msg[7] == 8192 && msg[10] == sizeof value && msg[13] == sizeof value &&
+          !std::memcmp(msg + 2048, value, sizeof value));
+    CHECK(!rpc(app.kernel.displayNode, MIG_io_registry_entry_get_property_bin_buf, query) &&
+          msg[1] == 36 && msg[8] == 0xe00002f0);
+    uint32_t scoped[20]{};
+    std::memcpy(scoped, tree, 8 * sizeof(uint32_t));
+    std::memcpy(scoped + 8, query + 5, 12 * sizeof(uint32_t));
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_property_bin_buf, scoped) && msg[1] == 64 &&
+          msg[13] == sizeof value && !std::memcmp(msg + 1024, value, sizeof value));
+    scoped[4] ^= 1;
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_property_bin_buf, scoped) &&
+          msg[1] == 36 && msg[8] == 0xe00002f0);
+    query[7] ^= 1;
+    CHECK(!rpc(buttons, MIG_io_registry_entry_get_property_bin_buf, query) &&
+          msg[1] == 36 && msg[8] == 0xe00002f0);
+    return 0;
+}
+
 static int mobileFramebuffer() {
     Guest guest;
     guest.nextMapping = 8192;
@@ -2513,6 +2593,8 @@ int main(int argc, char **argv) {
     CHECK(!ioNotifications());
     CHECK(!digitizerRPC());
     CHECK(!systemPower());
+    CHECK(!deviceTreeButtons(false));
+    CHECK(!deviceTreeButtons(true));
     CHECK(!mobileFramebuffer());
     CHECK(!localTaskName());
     CHECK(!partialDelivery());

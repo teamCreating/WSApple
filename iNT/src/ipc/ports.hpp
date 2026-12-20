@@ -1551,6 +1551,10 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (trace && kernel.buttons && m.remote == kernel.buttons) {
+                if (auto q = ioPropertyRequest(request, m.id); q && q->key == "home-button-type")
+                    std::fprintf(stderr, " buttons-rpc=%u property=home-button-type", m.id);
+            }
             if (trace && kernel.scanout && kernel.backlight && m.remote == kernel.backlight) {
                 std::fprintf(stderr, " backlight-rpc=%u", m.id);
                 if (m.id == idroid::gen::MIG_io_registry_entry_get_property_bin ||
@@ -2263,7 +2267,7 @@ public:
         auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
         return it == observedPeers.end() ? std::nullopt : std::optional{*it};
     }
-    void enableIOKit() {
+    void enableIOKit(bool d27ap = false) {
         kernel.ioMain = newName();
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
@@ -2273,6 +2277,7 @@ public:
         kernel.framebuffer = newName();
         kernel.surfaceRoot = newName();
         kernel.backlight = newName();
+        kernel.buttons = d27ap ? newName() : 0;
     }
     bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;

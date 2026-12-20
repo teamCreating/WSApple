@@ -2889,8 +2889,12 @@ public:
                 throw std::runtime_error("cannot attach inherited notification service");
             uniqueInfo.version = int32_t(ports.kernel.auditVersion);
         }
+        // Pin sysctl and IODeviceTree to the same verified system profile.
+        auto hardware = Sysctls::Hardware::generic;
         if (paths.bootTrust && (paths.signing.flags & codesign::bootStatusPlatform)) {
-            ports.enableIOKit();
+            if (paths.systemMode() && paths.bootTrust->matchesSystemLaunchProfile())
+                hardware = Sysctls::Hardware::d27ap;
+            ports.enableIOKit(hardware == Sysctls::Hardware::d27ap);
             ports.kernel.trustedCodeHash = [trust = paths.bootTrust](Bytes bytes) {
                 codesign::CdHash hash{};
                 if (bytes.size() != hash.size()) return false;
@@ -2993,13 +2997,6 @@ public:
             auto data = idroid::commpage::page(address == kCommpage, ports.kernel.memorySize,
                                                 bool(image.auth), memory.hasThreadPointer());
             if (address == kCommpage) {
-                // Only verified platform images under the pinned 24C69 boot
-                // profile inherit its device identity. A Jetsam plist alone
-                // does not identify the hardware.
-                auto hardware = Sysctls::Hardware::generic;
-                if (paths.systemMode() && (paths.signing.flags & codesign::bootStatusPlatform) &&
-                    paths.bootTrust && paths.bootTrust->matchesSystemLaunchProfile())
-                    hardware = Sysctls::Hardware::d27ap;
                 sysctls.configure(data, bool(image.auth), children ? int32_t(children->limit()) : 1,
                                   paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
                                   hardware);

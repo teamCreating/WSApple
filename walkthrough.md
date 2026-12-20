@@ -633,3 +633,9 @@ x64 主机构建通过。codesign、pointer、io_digitizer、io_digitizer_event�
 button-234736 中 PKGlyphView 缺少设备图形，设置图层位置时坐标无效。补入 24C69 的 PassKitUIFoundation、LocalAuthenticationPrivateUI、SpringBoardUIServices 及锁屏资源后，glyph-235317 的 PID 16 在 65405、65442 行已打开 Payment_glyph 和 Payment_glyph_phone 两个归档，继续到密码提示界面。此轮在键盘预热的回车键标题字典初始化时异常，未提交新画面。原版 runningboardd 另报缺少 com.apple.frontboard 域的生命周期属性。
 
 按同版固件补充 TextInput、TextInputUI、UIKitCore 键盘文件、英语和多语种包以及 LifecyclePolicy 顶层和 DomainAttributes。两组新增文件分别有 230 和 440 个，与新测试根逐字节核对一致，两份默认键盘字典包含 UI-Cancel。31 项离线回归通过。版本库只记录资源路径、说明和测试，不含固件资产、身份数据或启动日志。
+
+## 2026-12-21 00:12:08 UTC+08:00 · iOS 5A 按原始 D27AP 设备树提供按键类型
+
+从本地 24C69 恢复固件核对 DeviceTree.d27ap.im4p 的 /buttons。MobileGestalt 查询 IODeviceTree:/buttons 的 home-button-type。按原版四字节小端 OSData 返回 2，名称、compatible 和 device_type 均为带终止符的 buttons。这个只读设备树节点独立于显示附加和电源键事件设备。沿用已核验启动映像与静态信任配置的硬件判断，与 hw.model 范围一致。保持 SpringBoard、键盘与锁屏决策由客体处理。
+
+x64 构建通过，默认测试宿主及独立验证宿主已更新。trust_ports 四组通过，覆盖默认关闭、无屏幕、树遍历及重置、缓冲和 OOL 返回、错误平面、同名属性与节点隔离。SystemRoot 与 Cache 共 46 项及 Runtime.test_sysctl 通过。新冷启动 lifecycle-000915 的 runningboardd PID 10 在 1529 和 2102 行成功打开域清单及 com.apple.frontboard.plist。仍需验证原版应用激活和交互。
