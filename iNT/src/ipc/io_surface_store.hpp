@@ -17,6 +17,11 @@ namespace iuwp {
 class IOSurfaceStore {
 public:
     using Output = std::array<uint8_t, 0x120>;
+    struct Shared {
+        std::shared_ptr<void> view;
+        uint64_t address;
+        uint32_t length;
+    };
     struct View {
         IOSurfaceLayout layout;
         std::shared_ptr<const uint8_t> backing;
@@ -32,13 +37,54 @@ public:
 
 private:
     static constexpr uint32_t page = 0x4000, maxBytes = 256u << 20;
+    // [host-only header][guest status][guest pixels]. The first page must
+    // never be mapped in the guest. Only the lock is mutable in this header.
+    static constexpr uint32_t maxShared = 16u << 20, magic = 0x31505549;
+    inline static std::atomic_uint64_t serial{0x100001000ull};
+    // A receiver can map the same section at several different host addresses.
+    // Include creation time so PID reuse cannot alias a surviving old section.
+    static FILETIME creatorTime() {
+        FILETIME created{}, exit{}, kernel{}, user{};
+        GetProcessTimes(GetCurrentProcess(), &created, &exit, &kernel, &user);
+        return created;
+    }
+    struct Header {
+        uint32_t tag, creator;
+        uint64_t serial;
+        IOSurfaceLayout layout;
+        LONG lock;
+        FILETIME created;
+    };
+    static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
+        if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
+            length > maxShared || length % page) return nullptr;
+        auto h = static_cast<const Header*>(view.get());
+        if (h->tag != magic || !h->creator || !h->serial || !validSurfaceLayout(h->layout) ||
+            ((h->layout.allocSize + page - 1) & ~(page - 1)) != length - 2 * page) return nullptr;
+        return h;
+    }
     struct Entry {
         IOSurfaceLayout layout{};
         std::shared_ptr<void> pixels, state;
         uint64_t base = 0, status = 0;
         uint32_t refs = 1, pending = 0;
         bool locked = false;
+        std::shared_ptr<Shared> shared;
+        Header* header() const { return static_cast<Header*>(shared->view.get()); }
         bool held() const { return refs > pending; }
+        bool busy() const {
+            return locked || (shared && InterlockedCompareExchange(&header()->lock, 0, 0));
+        }
+        bool acquire() {
+            if (locked || (shared && InterlockedCompareExchange(&header()->lock, 1, 0))) return false;
+            locked = true;
+            return true;
+        }
+        void unlock() {
+            if (locked && shared) InterlockedExchange(&header()->lock, 0);
+            locked = false;
+        }
+        ~Entry() { unlock(); }
     };
     std::map<uint32_t, Entry> entries;
     uint32_t last = 0;
@@ -54,6 +100,15 @@ private:
             VirtualFree(data, 0, MEM_RELEASE);
             *budget -= bytes;
         }};
+    }
+    void attach(Entry& e, const std::shared_ptr<Shared>& shared) {
+        e.shared = shared;
+        e.layout = e.header()->layout;
+        auto ptr = static_cast<uint8_t*>(shared->view.get());
+        const auto length = shared->length;
+        *charged += length;
+        e.state = {ptr + page, [budget = charged, length, shared](void*) { *budget -= length; }};
+        e.pixels = {e.state, ptr + 2 * page};
     }
     static void put(void* data, uint32_t offset, auto value) {
         std::memcpy(static_cast<uint8_t*>(data) + offset, &value, sizeof value);
@@ -74,7 +129,7 @@ private:
         put(out.data(), 0x40, uint64_t(p.offset));
         put(out.data(), 0x48, p.format);
         put(out.data(), 0x60, 0x01010000u | p.bytesPerElement);
-        put(out.data(), 0x78, 0x100001000ull + n);
+        put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
     }
     template<class Guest>
     static constexpr bool maps = requires(Guest& g, uint64_t& base, uint32_t len, const std::shared_ptr<void>& owner) {
@@ -88,6 +143,17 @@ private:
         }
     }
 
+    uint32_t mapEntry(auto& guest, uint32_t n, Entry& e, Output& out) {
+        if (!guest.mapSessionView(e.base, e.layout.allocSize, e.pixels)) {
+            if (!guest.mapSessionView(e.status, page, e.state)) {
+                describe(e, n, out);
+                return 0;
+            }
+            guest.unmapSessionView(e.base, e.layout.allocSize, e.pixels);
+        }
+        entries.erase(n);
+        return noMemory;
+    }
 public:
     IOSurfaceStore() = default;
     IOSurfaceStore(const IOSurfaceStore&) = delete;
@@ -104,23 +170,60 @@ public:
                 size + page > maxBytes - charged->load()) return noMemory;
             const auto n = ++last;
             auto& e = entries[n];
-            e.layout = *p;
-            e.pixels = allocate(size);
-            e.state = allocate(page);
-            if (!e.pixels || !e.state || guest.mapSessionView(e.base, p->allocSize, e.pixels)) {
-                entries.erase(n);
-                return noMemory;
+            if constexpr (requires(uint64_t& a) { guest.sharedSurface(a, size); }) {
+                const auto length = size + 2 * page;
+                if (length <= maxShared && length <= maxBytes - charged->load()) {
+                    uint64_t address = 0;
+                    auto view = guest.sharedSurface(address, length);
+                    if (view && address && !(uintptr_t(view.get()) % alignof(Header))) {
+                        std::memset(view.get(), 0, length);
+                        new (view.get()) Header{magic, GetCurrentProcessId(), ++serial, *p, 0, creatorTime()};
+                        attach(e, std::make_shared<Shared>(Shared{std::move(view), address, length}));
+                    }
+                }
             }
-            put(e.state.get(), 0, 0x100001000ull + n);
+            if (!e.shared) {
+                e.layout = *p;
+                e.pixels = allocate(size);
+                e.state = allocate(page);
+                if (!e.pixels || !e.state) {
+                    entries.erase(n);
+                    return noMemory;
+                }
+            }
+            put(e.state.get(), 0, e.shared ? e.header()->serial : 0x100001000ull + n);
             put(e.state.get(), 12, 1u);
             put(e.state.get(), 45, uint8_t(1));
-            if (guest.mapSessionView(e.status, page, e.state)) {
-                guest.unmapSessionView(e.base, p->allocSize, e.pixels);
-                entries.erase(n);
-                return noMemory;
+            return mapEntry(guest, n, e, out);
+        }
+    }
+    std::shared_ptr<Shared> share(uint32_t n) const {
+        auto it = entries.find(n);
+        return it != entries.end() && it->second.held() ? it->second.shared : nullptr;
+    }
+    static std::shared_ptr<Shared> imported(std::shared_ptr<void> view, uint32_t length) {
+        if (!checked(view, length)) return {};
+        return std::make_shared<Shared>(Shared{std::move(view), 0, length});
+    }
+    uint32_t fromPort(auto& guest, const std::shared_ptr<Shared>& shared, Output& out) {
+        if constexpr (!maps<decltype(guest)>) return unsupported;
+        else {
+            if (!shared) return bad;
+            auto h = checked(shared->view, shared->length);
+            if (!h) return bad;
+            for (auto& [n, e] : entries) {
+                if (e.shared && e.header()->creator == h->creator && e.header()->serial == h->serial &&
+                    !CompareFileTime(&e.header()->created, &h->created)) {
+                    if (e.layout != h->layout) return bad;
+                    return lookup(n, out);
+                }
             }
-            describe(e, n, out);
-            return 0;
+            if (last == UINT32_MAX || entries.size() >= 256 || shared->length > maxBytes - charged->load())
+                return noMemory;
+            auto n = ++last;
+            auto& e = entries[n];
+            attach(e, shared);
+            return mapEntry(guest, n, e, out);
         }
     }
     uint32_t retain(uint32_t n) {
@@ -165,7 +268,7 @@ public:
         return true;
     }
     void retireAll() {
-        for (auto& [n, e] : entries) e.refs = e.pending = 0;
+        for (auto& [n, e] : entries) { e.unlock(); e.refs = e.pending = 0; }
         retired = true;
     }
     void collect(auto& guest) {
@@ -185,7 +288,7 @@ public:
         auto it = entries.find(n);
         if (it == entries.end() || !it->second.held()) return {};
         auto& e = it->second;
-        return View{e.layout, {e.pixels, static_cast<const uint8_t*>(e.pixels.get())}, !e.locked};
+        return View{e.layout, {e.pixels, static_cast<const uint8_t*>(e.pixels.get())}, !e.busy()};
     }
 
     // Only the current task's delivered, unlocked mappings can be scanned out.
@@ -204,9 +307,12 @@ public:
         try {
             pixels.resize(size_t(pitch * height));
         } catch (const std::bad_alloc&) { return noMemory; }
+        auto& e = entries.at(id);
+        if (e.shared && InterlockedCompareExchange(&e.header()->lock, 1, 0)) return busy;
         auto src = source->backing.get() + p.offset;
         for (size_t y = 0; y < height; ++y)
             std::memcpy(pixels.data() + y * pitch, src + y * p.stride, size_t(pitch));
+        if (e.shared) InterlockedExchange(&e.header()->lock, 0);
         return 0;
     }
 
@@ -218,26 +324,30 @@ public:
         auto state = static_cast<uint8_t*>(e.state.get());
         if (index < 2) {
             if (options > 1 || seedOut) return bad;
-            uint64_t count;
-            std::memcpy(&count, state + 24, sizeof count);
-            if (index ? !count : count == UINT64_MAX) return bad;
-            put(state, 24, index ? count - 1 : count + 1);
-            return 0;
+            auto count = reinterpret_cast<LONG64*>(state + 24);
+            auto value = uint64_t(InterlockedCompareExchange64(count, 0, 0));
+            if (index ? !value : value == UINT64_MAX) return bad;
+            auto previous = InterlockedCompareExchange64(count, index ? value - 1 : value + 1, value);
+            return uint64_t(previous) == value ? 0 : busy;
         }
         if (index == 2 || index == 3) {
             if (options & ~3ull) return unsupported;
-            if (index == 2 && e.locked) return busy;
+            if (index == 2 && !e.acquire()) return busy;
             if (index == 3 && !e.locked) return bad;
             uint32_t seed;
             std::memcpy(&seed, state + 12, sizeof seed);
             if (index == 3 && !(options & 1)) ++seed;
             if (seedOut) {
-                if constexpr (requires { guest.copyOut(seedOut, &seed, sizeof seed); }) {
-                    if (!guest.copyOut(seedOut, &seed, sizeof seed)) return bad;
-                } else return unsupported;
+                uint32_t error = unsupported;
+                if constexpr (requires { guest.copyOut(seedOut, &seed, sizeof seed); })
+                    error = guest.copyOut(seedOut, &seed, sizeof seed) ? 0 : bad;
+                if (error) {
+                    if (index == 2) e.unlock();
+                    return error;
+                }
             }
             put(state, 12, seed);
-            e.locked = index == 2;
+            if (index == 3) e.unlock();
             return 0;
         }
         if (index != 4 && index != 5) return unsupported;

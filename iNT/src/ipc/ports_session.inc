@@ -13,6 +13,7 @@ static constexpr uint8_t entryReader = 0x41;
 // supplied by the transport. Guest OOL pad bytes are always cleared.
 static constexpr uint8_t senderTaskName = 0x42;
 static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
+static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
 size_t pendingSessionBytes = 0;
 std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
@@ -446,12 +447,17 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
+                if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
+                    return MACH_SEND_INVALID_RIGHT;
                 const bool named = entry.purge && entry.purge->prefix;
                 auto length = uint32_t(entry.size() + (named ? kPage : 0));
                 if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
-                if (temporary) {
+                if (entry.surface) {
+                    temporary = entry.surface->address;
+                    snapshots.push_back(entry.surface->view);
+                } else if (temporary) {
                     snapshots.push_back(entry.shared.front());
                 } else {
                     auto view = session.mapping(temporary, length);
@@ -463,7 +469,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
-                d[10] = named ? entryNamed : entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
+                d[10] = entry.surface ? entrySurface : named ? entryNamed :
+                        entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
                 continue;
@@ -840,7 +847,9 @@ void pollShared(uint32_t requested = 0) {
                         continue;
                     }
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
-                    if (d[10] && (d[11] != 1 || (!named && d[10] != (entrySnapshot | 1) &&
+                    // WSM copy_out marks every nonempty mapping for deallocation.
+                    const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
+                    if (d[10] && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
@@ -849,6 +858,13 @@ void pollShared(uint32_t requested = 0) {
                         auto view = session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
+                        if (surface) {
+                            auto shared = IOSurfaceStore::imported(std::move(view), length);
+                            auto alias = publishedImage && sender && audit.pid > 1 ? queueSurface(shared) : 0;
+                            restorePort(alias ? alias : UINT32_MAX);
+                            if (trace) std::fprintf(stderr, " ipc=surface size=%u accepted=%d ", length, int(bool(alias)));
+                            continue;
+                        }
                         if (d[10]) {
                             if (named) length -= kPage;
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)

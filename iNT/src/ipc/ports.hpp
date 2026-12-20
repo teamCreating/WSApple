@@ -170,7 +170,12 @@ class Ports {
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
         std::shared_ptr<PurgeState> purge{};
-        size_t size() const { return shared.empty() ? bytes.size() : shared.size() * kPage; }
+        // Surface rights share the queue accounting, never mach_vm_map.
+        std::shared_ptr<IOSurfaceStore::Shared> surface{};
+        size_t size() const {
+            if (surface) return surface->length;
+            return shared.empty() ? bytes.size() : shared.size() * kPage;
+        }
     };
     std::map<uint32_t, MemoryEntry> memoryEntries;
     size_t entryBytes = 0;
@@ -336,7 +341,7 @@ class Ports {
                        uint64_t offset, uint32_t copy, uint32_t inherit) {
         if (!object) return guest.mapAnonymous(address, length, mask, flags, current, maximum);
         auto it = memoryEntries.find(object);
-        if (it == memoryEntries.end() || !kernelSends.contains(object)) return invalidArgument;
+        if (it == memoryEntries.end() || it->second.surface || !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
         // All supported entries start on page boundaries, so returning
         // the data address of a live alias requires no displacement.
@@ -388,13 +393,38 @@ class Ports {
         return true;
     }
 
+    uint32_t queueSurface(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
+        if (!surface || memoryEntries.size() >= 256 || surface->length > (64u << 20) - entryBytes) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 1};
+        entry.surface = surface;
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += surface->length;
+        return name;
+    }
+
     // The guest's mapping APIs are private to Ports. Passing Process directly
     // to IOKit would make its requires checks silently select "unsupported".
     template<class Guest>
     class IOMemory {
         Guest& task;
+        Ports& owner;
     public:
-        explicit IOMemory(Guest& guest) : task(guest) {}
+        uint32_t pendingSurfacePort = 0;
+        IOMemory(Guest& guest, Ports& ports) : task(guest), owner(ports) {}
+        std::shared_ptr<void> sharedSurface(uint64_t& address, uint32_t length) {
+            if (!owner.systemTransport() || !owner.publishedImage || owner.sessionDisconnected) return {};
+            return owner.session.mapping(address, length);
+        }
+        uint32_t createSurfacePort(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
+            return pendingSurfacePort = owner.queueSurface(surface);
+        }
+        std::shared_ptr<IOSurfaceStore::Shared> surfacePort(uint32_t name) const {
+            auto it = owner.memoryEntries.find(name);
+            if (it == owner.memoryEntries.end() || !owner.kernelSends.contains(name)) return {};
+            return it->second.surface;
+        }
         bool copyIn(uint64_t p, void* data, size_t n) { return task.copyIn(p, data, n); }
         uint32_t mapSessionView(uint64_t& base, uint32_t length, const std::shared_ptr<void>& view) {
             return task.mapSessionView(base, length, view);
@@ -1584,7 +1614,7 @@ class Ports {
                 ++port.inFlight;
                 return true;
             };
-            IOMemory memory(guest);
+            IOMemory memory(guest, *this);
             uint32_t extractTarget = 0;
             auto extractOnce = [&]() {
                 if (m.bits != expected || request.size() != 40 || field<uint32_t>(request.data() + 24) ||
@@ -1678,6 +1708,7 @@ class Ports {
                 std::fprintf(stderr, " render_mig=%u ool=%zu", m.id, outOfLine.size());
             auto cost = bytes.size() + outOfLine.size();
             if (queued + cost > maxQueuedBytes) {
+                if (memory.pendingSurfacePort) releaseEntry(memory.pendingSurfacePort, false);
                 if (surfaceReply) surfaces.finishReply(surfaceReply, false);
                 if (swapReply.token) ioObjects.at(swapReply.client).offered = 0;
                 return MACH_SEND_TIMED_OUT;
@@ -1686,7 +1717,7 @@ class Ports {
             queued += cost;
             reply->second.queue.push_back({std::move(bytes), {}, 0, false,
                                            m.remote == KernelMessages::bootstrap, std::move(outOfLine)});
-            reply->second.queue.back().memoryReply = memoryReply;
+            reply->second.queue.back().memoryReply = memory.pendingSurfacePort ? memory.pendingSurfacePort : memoryReply;
             reply->second.queue.back().surfaceReply = surfaceReply;
             reply->second.queue.back().swapReply = swapReply;
             // A special-port reply carries a guest right with a kernel
@@ -1899,6 +1930,11 @@ class Ports {
                     kernelSends[bank] += uint32_t(envelope.bankOffsets.size());
                 } else bodyError |= receiveVmError;
             }
+            // A surface port is returned in a scalar. It becomes valid
+            // only after full delivery of the reply to the guest.
+            if (!written) bodyError |= receiveVmError;
+            if (envelope.memoryReply && !bodyError && memoryEntries.at(envelope.memoryReply).surface)
+                releaseEntry(std::exchange(envelope.memoryReply, 0), true);
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
@@ -2515,7 +2551,7 @@ public:
     uint32_t trap(Guest& guest, int64_t number, const Args& a) {
         using namespace idroid::gen;
         using namespace idroid::ipc;
-        IOMemory memory(guest);
+        IOMemory memory(guest, *this);
         surfaces.collect(memory);
         switch (number) {
         case M_iokit_user_client_trap: {

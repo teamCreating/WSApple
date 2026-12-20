@@ -417,6 +417,21 @@ static int systemPower() {
     return 0;
 }
 
+static std::array<uint32_t, 45> linearBGRA() {
+    // IOSurfaceCreate, parent 0, private 17 x 3 BGRA with implicit row padding.
+    std::array<uint32_t, 45> create{0, 1, 0, 1, 0, 0, 112};
+    auto dict = create.data() + 7;
+    dict[0] = 0xd3; dict[1] = 0x81000003;
+    dict[2] = 0x0800000f; std::memcpy(dict + 3, "IOSurfaceWidth", 15);
+    dict[7] = 0x04000020; dict[8] = 17;
+    dict[10] = 0x08000010; std::memcpy(dict + 11, "IOSurfaceHeight", 16);
+    dict[15] = 0x04000020; dict[16] = 3;
+    dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
+    dict[25] = 0x84000020; dict[26] = 0x42475241;
+    create[39] = 0xc68;
+    return create;
+}
+
 static int mobileFramebuffer() {
     Guest guest;
     guest.nextMapping = 8192;
@@ -576,17 +591,8 @@ static int mobileFramebuffer() {
     CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 92 && !msg[8] && msg[9] == 40 &&
           msg[10] == 63 && msg[11] == 63 && msg[12] == 262144 && !msg[13] && msg[14] == 16384 && !msg[15] &&
           msg[16] == 16384 && !msg[17] && msg[18] == 0x10000 && !msg[19] && !msg[20] && !msg[21] && !msg[22]);
-    // IOSurfaceCreate, parent 0, private 17 x 3 BGRA with implicit row padding.
-    uint32_t create[45]{0, 1, 0, 1, 0, 0, 112};
-    auto dict = create + 7;
-    dict[0] = 0xd3; dict[1] = 0x81000003;
-    dict[2] = 0x0800000f; std::memcpy(dict + 3, "IOSurfaceWidth", 15);
-    dict[7] = 0x04000020; dict[8] = 17;
-    dict[10] = 0x08000010; std::memcpy(dict + 11, "IOSurfaceHeight", 16);
-    dict[15] = 0x04000020; dict[16] = 3;
-    dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
-    dict[25] = 0x84000020; dict[26] = 0x42475241;
-    create[39] = 0xc68;
+    auto create = linearBGRA();
+    auto dict = create.data() + 7;
     iuwp::IOPropertyInfo fields[3]{};
     auto properties = std::span(reinterpret_cast<const uint8_t*>(dict), 112);
     CHECK(iuwp::ioServiceMatch(properties, fields) && fields[0].key == "IOSurfaceWidth" &&
@@ -613,7 +619,7 @@ static int mobileFramebuffer() {
     guest.sessionLimit = 4;
     // IOSurfaceCreate supplies a descriptive name even if the caller does not.
     uint32_t named[54]{};
-    std::memcpy(named, create, sizeof create);
+    std::ranges::copy(create, named);
     named[6] += 36; ++named[8]; named[32] &= 0x7fffffff;
     named[35] = 0x0800000e;
     std::memcpy(named + 36, "IOSurfaceName", 14);
@@ -718,7 +724,7 @@ static int mobileFramebuffer() {
     // A second surface includes both a nonzero starting offset and row padding.
     // Exercise the real 2865 path with an independent, synchronous host sink.
     uint32_t padded[53]{};
-    std::memcpy(padded, create, sizeof create);
+    std::ranges::copy(create, padded);
     padded[6] += 32; ++padded[8]; padded[32] &= 0x7fffffff;
     padded[35] = 0x08000010;
     std::memcpy(padded + 36, "IOSurfaceOffset", 16);
@@ -1472,6 +1478,122 @@ static int bootTaskNames() {
     return 0;
 }
 
+// Exercise the stock IOSurfaceCreateMachPort / IOSurfaceLookupFromMachPort ABI
+// through the two published boot services below, including the private WSM hop.
+static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
+    using namespace idroid::ipc;
+    auto rpc = [](auto& endpoint, uint32_t dest, std::span<const uint32_t> body,
+                  uint32_t method = MIG_io_connect_method, uint32_t capacity = sizeof(Guest::words)) {
+        auto& msg = endpoint.guest.words;
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t bits = method == MIG_io_service_open_extended ? 0x80001513u : 0x1513u;
+        uint32_t head[]{bits, size, dest, endpoint.reply, 0, method};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return endpoint.trap(M_mach_msg_trap, {0, 3, size, capacity, endpoint.reply});
+    };
+    auto connect = [&](auto& endpoint, uint32_t& client) {
+        endpoint.ports.enableIOKit();
+        endpoint.ports.setDisplay({393, 852, 3});
+        endpoint.guest.sessionLimit = 2;
+        auto& msg = endpoint.guest.words;
+        CHECK(!rpc(endpoint, endpoint.trap(M_host_self_trap), {}, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+        uint32_t root[15]{0, 1, 48, 0xd3, 0x81000001, 0x0800000c};
+        std::memcpy(root + 6, "IONameMatch", 12);
+        root[9] = 0x89000011;
+        std::memcpy(root + 10, "IOCoreSurfaceRoot", 17);
+        CHECK(!rpc(endpoint, msg[7], root, MIG_io_service_get_matching_service_bin) && msg[1] == 40 && msg[7]);
+        uint32_t open[]{2, endpoint.task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
+        CHECK(!rpc(endpoint, msg[7], open, MIG_io_service_open_extended) && msg[1] == 52 && msg[7] && !msg[12]);
+        client = msg[7];
+        return 0;
+    };
+    auto descriptor = [](const auto& msg) {
+        return msg[1] == 340 && msg[5] == 2965 && !msg[8] && msg[9] == 0x120 && msg[16] &&
+               msg[18] == 384 && msg[20] == 17 && msg[22] == 3 && msg[24] == 128 && !msg[26] &&
+               msg[28] == 0x42475241 && msg[34] == 0x01010004 && !msg[82] && !msg[83] && !msg[84];
+    };
+    auto pixels = [](auto& endpoint) -> uint32_t* {
+        auto& msg = endpoint.guest.words;
+        auto& views = endpoint.guest.sessionViews;
+        auto base = msg[10] | (uint64_t(msg[11]) << 32);
+        if (views.size() != 2 || !views.contains(base) || views.at(base).length != 384) return nullptr;
+        return static_cast<uint32_t*>(views.at(base).owner.get());
+    };
+    uint32_t source, target;
+    CHECK(!connect(tx, source) && !connect(rx, target));
+    auto& sent = tx.guest.words;
+    auto& msg = rx.guest.words;
+    auto& views = rx.guest.sessionViews;
+    CHECK(!rpc(tx, source, linearBGRA()) && descriptor(sent));
+    const auto id = sent[16];
+    auto* from = pixels(tx);
+    CHECK(from);
+    from[0] = 0xff345678;
+    uint32_t make[19]{0, 1, 35, 2, id};
+    make[14] = 1;
+    for (auto i : {4, 5, 6, 7, 13, 14}) {
+        auto saved = make[i];
+        make[i] = i == 4 || i == 14 ? 0 : 1;
+        CHECK(!rpc(tx, source, make) && sent[1] == 36 && sent[8]);
+        make[i] = saved;
+    }
+    CHECK(rpc(tx, source, make, MIG_io_connect_method, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(!rpc(tx, source, make) && sent[1] == 60 && sent[5] == 2965 && !sent[8] && !sent[9] &&
+          sent[10] == 1 && sent[11] && sent[11] != UINT32_MAX && !sent[12] && !sent[13] && !sent[14]);
+    const auto port = sent[11];
+    uint32_t lookup[17]{0, 1, 4, 1, id};
+    lookup[11] = 0xc68;
+    CHECK(!rpc(rx, target, lookup) && msg[1] == 36 && msg[8] && views.empty());
+    CHECK(!tx.sendName(port, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && views.empty());
+    CHECK(!tx.sendName(port, 19) && !receive(inbox) && msg[1] == 40 && msg[5] == 101 && msg[6] == 1 &&
+          msg[7] && msg[7] != UINT32_MAX && msg[9] == (17u << 16));
+    const auto name = msg[7];
+    CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, port, 0, 1));
+    CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, name, 0, 1));
+    uint32_t take[17]{0, 1, 34, 1, name};
+    take[11] = 0xc68;
+    for (auto i : {4, 5, 11, 12}) {
+        auto saved = take[i];
+        take[i] = i == 4 ? rx.dest : i == 11 ? 0x11f : 1;
+        CHECK(!rpc(rx, target, take) && msg[1] == 36 && msg[8] && views.empty());
+        take[i] = saved;
+    }
+    CHECK(rpc(rx, target, take, MIG_io_connect_method, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, name, 0, 1) && views.empty());
+    CHECK(!rpc(rx, target, take) && descriptor(msg));
+    lookup[4] = msg[16];
+    auto* to = pixels(rx);
+    CHECK(to && to[0] == from[0]);
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 2, id}));
+    CHECK(rx.trap(M_iokit_user_client_trap, {target, 2, lookup[4]}) == iuwp::IOSurfaceStore::busy);
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 3, id}));
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 2, lookup[4]}));
+    // Last pixel of row 2, skipping the alignment padding.
+    to[2 * 32 + 16] = 0xffabcdef;
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 3, lookup[4]}));
+    CHECK(from[2 * 32 + 16] == 0xffabcdef);
+    from[0] = 0xff998877;
+    CHECK(to[0] == 0xff998877);
+    uint32_t saved[72];
+    std::memcpy(saved, msg + 10, sizeof saved);
+    CHECK(!rpc(rx, target, take) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
+    CHECK(!rpc(rx, target, lookup) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
+
+    CHECK(rx.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, port}));
+    CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, id}) && tx.guest.sessionViews.empty());
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, name}));
+    CHECK(!rpc(rx, target, take) && msg[1] == 36 && msg[8]);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}));
+        CHECK(views.size() == 2 && to[0] == 0xff998877);
+    }
+    CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}) && views.empty());
+    CHECK(!rpc(rx, target, lookup) && msg[1] == 36 && msg[8]);
+    return 0;
+}
+
 static int bootExplicitTaskNames() {
     using namespace idroid::ipc;
     using iuwp::SessionIpc;
@@ -1619,6 +1741,7 @@ static int bootExplicitTaskNames() {
         // Private wire markers cannot be injected by a regular OOL descriptor.
         const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
+        CHECK(!bootSurfacePorts(tx, rx, inbox, receive));
         // A 24C69 fence transaction carries a physical COPY_SEND array, then
         // a separate virtual-copy buffer. Both offsets are sender addresses.
         auto fence = tx.trap(M_mach_reply_port);

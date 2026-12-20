@@ -197,13 +197,27 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
-        if (q.selector != 0 && q.selector != 4) return response(m, int32_t(IOSurfaceStore::unsupported));
+        if (q.selector == 35) { // IOSurfaceClientCreateMachPortWithOptions
+            if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
+                q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
+                return response(m, int32_t(IOSurfaceStore::bad));
+            if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
+            auto surface = surfaces.share(uint32_t(q.scalars[0]));
+            if (!surface) return response(m, int32_t(IOSurfaceStore::missing));
+            auto name = guest.createSurfacePort(surface);
+            if (!name) return response(m, int32_t(IOSurfaceStore::noMemory));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{name}));
+        }
+        if (q.selector != 0 && q.selector != 4 && q.selector != 34)
+            return response(m, int32_t(IOSurfaceStore::unsupported));
         IOSurfaceStore::Output descriptor{};
         if (q.scalarCount != 1 || q.scalarCapacity || q.inputLength || q.outputLength ||
             q.inlineCapacity < descriptor.size() || q.scalars[0] > UINT32_MAX ||
             (q.selector == 0 ? q.scalars[0] != 0 : !q.input.empty())) return response(m, int32_t(IOSurfaceStore::bad));
+        auto value = uint32_t(q.scalars[0]);
         auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor) :
-                                    surfaces.lookup(uint32_t(q.scalars[0]), descriptor);
+                  q.selector == 34 ? surfaces.fromPort(guest, guest.surfacePort(value), descriptor) :
+                                     surfaces.lookup(value, descriptor);
         if (kr) return response(m, int32_t(kr));
         pending = IOSurfaceStore::id(descriptor);
         if (!surfaces.holdReply(pending)) throw std::logic_error("missing IOSurface reply reference");
