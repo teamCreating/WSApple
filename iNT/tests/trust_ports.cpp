@@ -1334,6 +1334,11 @@ static int bootExplicitTaskNames() {
             std::memcpy(guest.words, packet.data(), packet.size_bytes());
             return trap(M_mach_msg_trap, {0, 0x11, packet.size_bytes()});
         }
+        uint32_t createBank(uint32_t previous = 0) {
+            const uint32_t recipe[]{3, 610, previous, 0};
+            std::memcpy(guest.words + 192, recipe, sizeof recipe);
+            return trap(M_host_create_mach_voucher_trap, {trap(M_host_self_trap), 768, sizeof recipe, 788});
+        }
         uint32_t sendName(uint32_t name, uint32_t disposition) {
             const uint32_t packet[]{0x80000013, 40, dest, 0, 0, 101, 1, name, 0, disposition << 16};
             return send(packet);
@@ -1356,7 +1361,12 @@ static int bootExplicitTaskNames() {
         return rx.trap(M_mach_msg_trap, {0, 0x03000102, 0, capacity, name});
     };
     const auto token = sender.token();
-    uint32_t peer;
+    uint32_t peer, bank = 0;
+    auto queryBank = [&](uint32_t command, uint32_t key = 3, uint32_t id = MIG_mach_voucher_attr_command) {
+        const uint32_t request[]{0x1513, 48, bank, rx.reply, 0, id, 0, 1, key, command, 0, 4};
+        std::memcpy(msg, request, sizeof request);
+        return rx.trap(M_mach_msg_trap, {0, 3, sizeof request, sizeof msg, rx.reply});
+    };
     auto query = [&](uint32_t flavor) {
         const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
         std::memcpy(msg, info, sizeof info);
@@ -1436,6 +1446,58 @@ static int bootExplicitTaskNames() {
         peer = msg[7];
         CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == sender.pid);
         CHECK(!query(15) && !msg[8] && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
+
+        // Private wire markers cannot be injected by a regular OOL descriptor.
+        const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
+        CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
+        constexpr auto own = iuwp::KernelMessages::taskVoucher;
+        CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!tx.createBank() && tx.guest.words[197] == own);
+        CHECK(!rx.createBank() && msg[197] == own);
+        CHECK(tx.sendName(own, 20) == MACH_SEND_INVALID_RIGHT);
+        const uint32_t duplicate[]{0x80000013, 52, tx.dest, 0, 0, 106, 2, own, 0, 17 << 16, own, 0, 17 << 16};
+        CHECK(tx.send(duplicate) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!tx.sendName(own, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE);
+        CHECK(!tx.sendName(own, 19) && !receive(inbox) && msg[1] == 40 && msg[9] == (17u << 16));
+        bank = msg[7];
+        CHECK(bank && bank != UINT32_MAX && bank != own && bank != peer && bank != rx.task);
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, own, 0, 1));
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 1));
+        CHECK(!queryBank(3) && msg[1] == 44 && !msg[8] && msg[9] == 4 && msg[10] == UINT32_MAX);
+        CHECK(!queryBank(4) && !msg[8] && msg[9] == 4 && !msg[10]);
+        CHECK(!queryBank(5) && msg[8] == 4);
+        CHECK(!queryBank(3, 1) && msg[8] == 4);
+        CHECK(!queryBank(3, 3, MIG_task_info_from_user) && int32_t(msg[8]) == -303);
+        CHECK(rx.trap(M_pid_for_task, {bank, 516}) == 4 && rx.createBank(bank) == 4);
+        const uint32_t header[]{0x130013, 24, rx.dest, 0, bank, 222};
+        CHECK(rx.send(header) == 0x10000005);
+        CHECK(rx.sendName(bank, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(rx.sendName(bank, 17) == MACH_SEND_INVALID_RIGHT);
+
+        // Failed mapping must not install the view or increment its refs.
+        rx.guest.sessionLimit = 0;
+        const uint32_t failure[]{0x80000013, 56, tx.dest, 0, 0, 107, 2,
+                                 own, 0, 19 << 16, 2048, 0, 0x01000100, 4};
+        CHECK(!tx.send(failure) && receive(inbox) && msg[5] == 107 && msg[7] == UINT32_MAX);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 1));
+        CHECK(!tx.sendName(own, 17) && !receive(inbox) && msg[7] == bank);
+        CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 2));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, bank}));
+
+        // An exec invalidates both a delivered name and a queued descriptor.
+        CHECK(!tx.createBank() && !tx.sendName(own, 17));
+        rx.ports.fireTimers();
+        CHECK(SessionIpc::bootExec(child, 4));
+        CHECK(!queryBank(3) && msg[8] == 4);
+        CHECK(!receive(inbox) && msg[7] == UINT32_MAX);
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, bank}));
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 0, 15));
+        tx.ports.kernel.auditVersion = 4;
+        tx.ports.publishServiceImage({4, 5, 6});
+        CHECK(!tx.createBank() && !tx.sendName(own, 19) && !receive(inbox) && msg[7] != bank);
+        bank = msg[7];
+        CHECK(!queryBank(4) && !msg[8] && !msg[10]);
     }
     // The bridge observes a closed child pipe asynchronously.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -1446,7 +1508,16 @@ static int bootExplicitTaskNames() {
     CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
     CHECK(!query(15) && msg[8] == 4);
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
-    std::puts("Explicit task names grant only the sender's live audit identity to a signed boot sibling");
+    // Pipe closure and removal of the final peer image are asynchronous.
+    const auto closedBy = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        CHECK(!queryBank(4));
+        if (msg[8] == 4) break;
+        CHECK(!msg[8] && std::chrono::steady_clock::now() < closedBy);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, bank}));
+    std::puts("Signed boot siblings can query only live task names and read-only bank views");
     return 0;
 }
 

@@ -57,6 +57,7 @@ class Ports {
         uint32_t surfaceReply = 0;
         KernelMessages::SwapReply swapReply{};
         std::vector<uint32_t> senderNames{};
+        std::vector<uint32_t> bankOffsets{};
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -251,6 +252,7 @@ class Ports {
     uint32_t copySendRight(uint32_t name) {
         if (!name) return 0;
         auto& refs = kernelSends[name];
+        if (name == KernelMessages::taskVoucher && !refs) ++bankGeneration;
         if (refs < 65535) ++refs;
         return name;
     }
@@ -1469,7 +1471,8 @@ class Ports {
                 return true;
             };
             IOMemory memory(guest);
-            auto bytes = touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
+            auto bytes = bankViews.contains(m.remote) ? bankViewReply(m, request) :
+                touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
                 digitizer.request(m, request, memory, io->second, retainWake,
                                   [this](uint32_t wake) { releaseIOWake(wake); }) :
                 kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
@@ -1743,18 +1746,25 @@ class Ports {
                 std::memcpy(bytes.data(), &bits, 4);
                 std::memcpy(bytes.data() + 16, &voucher, 4);
             }
-            guest.copyOut(m.buf, bytes.data(), size);
-            guest.copyOut(m.buf + size, trailer, trailerBytes);
+            auto bank = bodyError ? 0u : prepareBankView(envelope);
+            bool written = guest.copyOut(m.buf, bytes.data(), size);
+            written &= guest.copyOut(m.buf + size, trailer, trailerBytes);
+            if (auxBuffer) {
+                uint64_t empty = 0;
+                if (auxSize) written &= guest.copyOut(auxBuffer, envelope.aux.data(), auxSize);
+                else written &= guest.copyOut(auxBuffer, &empty, sizeof empty);
+            }
+            if (bank) {
+                if (written) {
+                    bankViews.emplace(bank, BankView{envelope.bootAudit, envelope.senderTask, kernel.auditVersion});
+                    kernelSends[bank] += uint32_t(envelope.bankOffsets.size());
+                } else bodyError |= receiveVmError;
+            }
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
             if (!bodyError && envelope.sender == Sender::session && systemTransport())
                 observePeer(envelope.bootAudit);
-            if (auxBuffer) {
-                uint64_t empty = 0;
-                if (auxSize) guest.copyOut(auxBuffer, envelope.aux.data(), auxSize);
-                else guest.copyOut(auxBuffer, &empty, sizeof empty);
-            }
         }
         if (small) {
             dropReply(envelope);
@@ -2454,6 +2464,7 @@ public:
                 if (!guest.copyIn(a[1] + off, recipe, sizeof recipe)) return invalidAddress;
                 auto [key, command, previous, size] = recipe;
                 if (size > a[2] - off - sizeof recipe) return invalidArgument;
+                if (bankViews.contains(previous)) return invalidArgument;
                 if (size || (key != 3 && key != UINT32_MAX)) return unsupported;
                 if (key == 3 && command == 610) have = true;
                 else if (command == 2) have = false;
@@ -2696,6 +2707,7 @@ public:
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
                 peerTaskNames.erase(send->first);
+                bankViews.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));
             }

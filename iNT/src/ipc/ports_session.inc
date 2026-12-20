@@ -26,6 +26,51 @@ struct PeerTaskName {
 };
 std::map<uint32_t, PeerTaskName> peerTaskNames;
 
+// The private transport binds read-only bank queries to the sending image.
+// A receiver cannot adopt or forward this name as its own voucher.
+static constexpr uint8_t senderBankQuery = 0x44;
+struct BankView {
+    BootAudit audit;
+    uint32_t senderTask, receiverVersion;
+};
+std::map<uint32_t, BankView> bankViews;
+std::map<uint32_t, uint32_t> newestSenderTask;
+uint64_t bankGeneration = 0;
+
+bool liveBankView(const BankView& v) {
+    auto it = newestSenderTask.find(v.audit.pid);
+    return systemTransport() && publishedImage && !sessionDisconnected &&
+           v.receiverVersion == kernel.auditVersion && v.senderTask &&
+           it != newestSenderTask.end() && it->second == v.senderTask &&
+           !session.peerImage(v.audit.pid, v.audit.version).empty();
+}
+
+// Reserve only a name. Do not grant any reference until copyout succeeds.
+uint32_t prepareBankView(Envelope& e) {
+    if (e.bankOffsets.empty() || e.sender != Sender::session || !kernel.auditVersion ||
+        selfPid <= 1 || e.bootAudit.pid <= 1 || e.bootAudit.pid == selfPid ||
+        !liveBankView({e.bootAudit, e.senderTask, kernel.auditVersion})) return 0;
+    uint32_t name = 0;
+    for (const auto& [port, v] : bankViews) {
+        if (v.senderTask != e.senderTask || v.receiverVersion != kernel.auditVersion ||
+            v.audit.token() != e.bootAudit.token()) continue;
+        if (e.bankOffsets.size() > 65535u - kernelSends.at(port)) return 0;
+        name = port;
+        break;
+    }
+    if (!name && (bankViews.size() >= 64 || !(name = newName()))) return 0;
+    for (auto offset : e.bankOffsets) std::memcpy(e.bytes.data() + offset, &name, 4);
+    return name;
+}
+
+std::vector<uint8_t> bankViewReply(const idroid::ipc::MsgArgs& m, Bytes request) {
+    if (!liveBankView(bankViews.at(m.remote))) return KernelMessages::response(m, invalidArgument);
+    if (m.id == idroid::gen::MIG_mach_voucher_attr_command &&
+        (request.size() != 48 || field<uint32_t>(request.data() + 24) ||
+         field<uint32_t>(request.data() + 28) != 1)) return KernelMessages::response(m, -304);
+    return KernelMessages::bankVoucherQuery(m, request);
+}
+
 uint32_t nameForPeer(BootAudit peer, bool delivered) {
     for (auto& [port, entry] : peerTaskNames) {
         if (entry.identity.token() != peer.token()) continue;
@@ -151,6 +196,8 @@ struct SendWait {
     std::map<uint32_t, uint32_t> exports, used;
     std::vector<uint32_t> moved;
     size_t total = 0;
+    uint64_t bankGeneration = 0;
+    uint32_t bankVersion = 0;
     struct Source { uint32_t shared, transit, sends; };
     std::map<uint32_t, Source> sources;
 
@@ -326,7 +373,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
                 continue;
             }
-            if (auto it = memoryEntries.find(name); name == restrictedName || it != memoryEntries.end()) {
+            const bool bank = name == KernelMessages::taskVoucher;
+            if (auto it = memoryEntries.find(name); bank || name == restrictedName || it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= used[name] ||
                     (d[10] != moveSend && d[10] != copySend)) return MACH_SEND_INVALID_RIGHT;
@@ -336,11 +384,16 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 bytes.insert(bytes.begin() + offset + 12, 4, 0);
                 d = bytes.data() + offset;
                 rest = std::span(bytes).subspan(offset + 16);
-                if (name == restrictedName) {
+                if (name == restrictedName || bank) {
                     if (!systemTransport() || !publishedImage) return MACH_SEND_INVALID_RIGHT;
+                    if (bank) {
+                        if (selfPid <= 1 || !kernel.auditVersion) return MACH_SEND_INVALID_RIGHT;
+                        packet->bankGeneration = bankGeneration;
+                        packet->bankVersion = kernel.auditVersion;
+                    }
                     std::memset(d, 0, 12);
                     d[9] = 1;
-                    d[10] = senderTaskName;
+                    d[10] = bank ? senderBankQuery : senderTaskName;
                     d[11] = 1;
                     continue;
                 }
@@ -373,7 +426,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             if (!ports.contains(name)) {
                 if (trace) {
                     auto kind = !kernelSends.contains(name) ? "unknown" :
-                        name == KernelMessages::taskVoucher ? "voucher" : "kernel";
+                        bankViews.contains(name) ? "bank-view" : "kernel";
                     std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
                 }
                 return MACH_SEND_INVALID_RIGHT;
@@ -412,7 +465,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         once == sessionOnce.end() && deallocate.empty() && guest.memory.hasThreadPointer() &&
         canHoldSend(*packet)) {
         for (auto [name, _] : used) {
-            if (name == restrictedName || memoryEntries.contains(name)) continue;
+            if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))
+                continue;
             const auto& port = ports.at(name);
             packet->sources[name] = {port.shared, port.transit, port.sends};
         }
@@ -450,14 +504,14 @@ void commitShared(SendWait& packet) {
         }
     }
     for (auto [name, n] : packet.used) {
-        if (name == restrictedName || memoryEntries.contains(name)) {
+        if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name)) {
             auto& refs = kernelSends.at(name);
             refs -= n;
             if (!refs) {
                 nameGone(name, false);
                 kernelSends.erase(name);
                 if (name == restrictedName && !queuedTaskNames) restrictedName = 0;
-                else collectEntry(name);
+                else if (memoryEntries.contains(name)) collectEntry(name);
             }
             continue;
         }
@@ -476,6 +530,9 @@ uint32_t retryShared(SendWait& packet) {
     if (sessionDisconnected || !sharedSendTarget(remote) || !ports.contains(remote) ||
         !ports.at(remote).sends || ports.at(remote).shared != field<uint32_t>(packet.bytes.data() + 8))
         return MACH_SEND_INVALID_DEST;
+    if (packet.bankVersion && (!publishedImage || !systemTransport() ||
+        kernel.auditVersion != packet.bankVersion || bankGeneration != packet.bankGeneration))
+        return MACH_SEND_INVALID_RIGHT;
     // Another guest thread may have destroyed, transferred or exported a
     // right while this thread slept. Never apply stale changes after enqueue.
     for (auto [name, source] : packet.sources) {
@@ -487,7 +544,8 @@ uint32_t retryShared(SendWait& packet) {
     for (auto [name, n] : packet.used) {
         if (packet.sources.contains(name)) continue;
         auto send = kernelSends.find(name);
-        if ((name != restrictedName && !memoryEntries.contains(name)) || send == kernelSends.end() ||
+        if ((name != restrictedName && name != KernelMessages::taskVoucher &&
+             !memoryEntries.contains(name)) || send == kernelSends.end() ||
             !send->second || send->second < n) return MACH_SEND_INVALID_RIGHT;
     }
     for (auto name : packet.moved) {
@@ -619,6 +677,13 @@ void pollShared(uint32_t requested = 0) {
         e.sender = Sender::session;
         e.senderTask = sender;
         e.bootAudit = audit;
+        // WSM assigns monotonically increasing task IDs. A reused PID (even
+        // with the same audit version) cannot revive a queued or old name.
+        if (systemTransport() && sender && audit.pid > 1 &&
+            (newestSenderTask.contains(audit.pid) || newestSenderTask.size() < 1024)) {
+            auto& newest = newestSenderTask[audit.pid];
+            newest = std::max(newest, sender);
+        }
         if (e.bytes[0] && e.bytes[0] != 18)
             throw std::runtime_error("unsupported session reply disposition");
         auto n = descriptors(e);
@@ -640,6 +705,12 @@ void pollShared(uint32_t requested = 0) {
                         size -= 4;
                         std::memcpy(e.bytes.data() + 4, &size, 4);
                     };
+                    if (d[10] == senderBankQuery && d[11] == 1 && !d[8] && d[9] == 1 && !addr && !length) {
+                        // Keep the descriptor dead until a signed sibling receives it.
+                        if (systemTransport()) e.bankOffsets.push_back(uint32_t(d - e.bytes.data()));
+                        restorePort(UINT32_MAX);
+                        continue;
+                    }
                     if (d[10] == senderTaskName && d[11] == 1 && !addr && !length && systemTransport()) {
                         // Leave a null placeholder while queued. Short receives
                         // and disposal must not allocate rights in this task.

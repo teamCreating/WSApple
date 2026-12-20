@@ -764,6 +764,18 @@ public:
     KernelMessages(Image::Code images, bool pac, uint32_t process)
         : allImages(images), arm64e(pac), pid(process) {}
 
+    static std::vector<uint8_t> bankVoucherQuery(const idroid::ipc::MsgArgs& m, Bytes request) {
+        if (m.id != idroid::gen::MIG_mach_voucher_attr_command) return response(m, badId);
+        if (request.size() != 48 || request[28] != 1) return response(m, badArguments);
+        auto key = field<uint32_t>(request.data() + 32);
+        auto command = field<uint32_t>(request.data() + 36);
+        if (key != 3 || (command != 3 && command != 4) ||
+            field<uint32_t>(request.data() + 40) || field<uint32_t>(request.data() + 44) < 4)
+            return response(m, invalidArgument);
+        // No assigned persona and no permission to adopt one.
+        uint32_t payload[] = {4, command == 3 ? UINT32_MAX : 0};
+        return response(m, 0, payload);
+    }
     // A task name is not a task control right. Only expose the audit
     // identity, and never route other flavors through the caller's task.
     static std::vector<uint8_t> taskNameReply(const idroid::ipc::MsgArgs& m, Bytes request,
@@ -888,17 +900,8 @@ public:
             std::copy_n(info.begin(), count, result.begin() + 1);
             return response(m, 0, std::span(result).first(1 + count));
         }
-        if (m.remote == taskVoucher && m.id == MIG_mach_voucher_attr_command) {
-            if (request.size() != 48 || request[28] != 1) return response(m, badArguments);
-            auto key = field<uint32_t>(request.data() + 32);
-            auto command = field<uint32_t>(request.data() + 36);
-            if (key != 3 || (command != 3 && command != 4) ||
-                field<uint32_t>(request.data() + 40) || field<uint32_t>(request.data() + 44) < 4)
-                return response(m, invalidArgument);
-            // No assigned persona and no permission to adopt one.
-            uint32_t payload[] = {4, command == 3 ? UINT32_MAX : 0};
-            return response(m, 0, payload);
-        }
+        if (m.remote == taskVoucher && m.id == MIG_mach_voucher_attr_command)
+            return bankVoucherQuery(m, request);
         if (renderPort && m.remote == renderPort) {
             if (m.id == 40233) {
                 using namespace ioswine::scene;
