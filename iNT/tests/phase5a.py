@@ -80,9 +80,9 @@ CA_REQUEST = re.compile(CA_TRAP + r"(?:(?P<vector>500000003 280131513)|400000003
                         r"(?P<wait>0|waiting thread=[1-9][0-9]{0,9}))")
 CA_REPLY = re.compile(CA_TRAP + rf"400000001 7880000012 (?P<port>{CA_PORT}) 9d6e00000000 2 0 0 "
                       r"ipc=send port=(?P=port) id=9d6e size=120 kr=0 -> 0")
-CA_RX = rf" ipc=recv port=({CA_PORT}) id="
-CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=([1-9][0-9]{0,9}) audit-uid=501 audit-gid=501"
-            r" audit-version=([1-9][0-9]{0,9}) ")
+CA_RX = rf" ipc=recv port=(?P<rx>{CA_PORT}) id="
+CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=(?P<pid>[1-9][0-9]{0,9}) audit-uid=501 audit-gid=501"
+            r" audit-version=(?P<version>[1-9][0-9]{0,9}) ")
 # The host may append an unrelated syscall to the dequeue trace. Its
 # return code says nothing about the thread waiting for the reply.
 CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
@@ -91,7 +91,19 @@ CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
 CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT +
                    r"(?P<aux> ipc=aux size=40 )? ipc=ool size=(?(aux)(?:75|87)|(?:75|87|124)) "
                    r"(?:worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1|" + CA_TAIL + ")")
-CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + CA_TAIL)
+# Two observed 24C69 deliveries of the auxiliary request. The second
+# dequeue must be a different port and message with the exact same peer.
+CA_WORKER = r"worker=[1-9][0-9]{0,9} flags=6e4004 events=1"
+CA_AUX_IN = (CA_RX + "9d0a size=112(?P<peer>" + CA_AUDIT + ")" +
+             r"(?P<aux> ipc=aux size=40 ) ipc=ool size=87 ")
+CA_VECTOR_IN = re.compile(CA_TRAP + rf"50300080e 200000000 0 0 {CA_PORT}00000000 2 0 "
+                          r"vector=0\+0/16384\+128" + CA_AUX_IN + " -> 0")
+CA_JOINED_IN = re.compile(CA_AUX_IN + rf" ipc=recv port=(?!(?P=rx) ){CA_PORT} "
+                          r"id=10000000 size=320(?P=peer) ipc=aux size=40 " + CA_WORKER)
+# A worker notification still requires a later successful resume of the waiting thread.
+CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + "(?:" + CA_TAIL + "|" + CA_WORKER + ")")
+CA_OTHER_WAIT = re.compile(CA_TRAP + rf"507000806 200000000 (?P<other>{CA_PORT})00000000 0 (?P=other)00000000 2 ffffffff "
+                           r"vector=0\+0/3072\+128 -> waiting thread=([1-9][0-9]{0,9})")
 
 
 # 24C69 IOHID queue. The shared entry expands one port descriptor by four
@@ -309,7 +321,11 @@ class ContextTrace:
         self.ambiguous = False
         self.reply_ports = set()
 
-    def observe(self, number, line):
+    def observe(self, number, line, waits):
+        if line.count(" id=9d0a") + line.count(" id=9d6e") > 1:
+            self.ambiguous = True
+            self.pending = None
+            return
         if " id=9d0a " in line:
             if self.pending or len(self.pairs) >= 64 or len(self.rows) >= 64:
                 self.ambiguous = True
@@ -328,7 +344,8 @@ class ContextTrace:
                 if call["wait"] and call["wait"].startswith("waiting"):
                     self.pending = (row, call["reply"], call["wait"].split("=")[1])
                     self.delivery = None
-            elif request := CA_IN.fullmatch(line):
+                    self.other = None
+            elif request := (CA_IN.fullmatch(line) or CA_VECTOR_IN.fullmatch(line) or CA_JOINED_IN.fullmatch(line)):
                 self.pending = (number, request)
             else:
                 self.ambiguous = True
@@ -339,12 +356,24 @@ class ContextTrace:
             reply = None
             if " id=9d6e " in line or line.startswith(f" ipc=recv port={port} "):
                 reply = CA_RETURN.fullmatch(line)
-                if not reply or self.delivery or reply[1] != port or reply[4] not in (None, thread):
+                if not reply or self.delivery or reply[1] != port:
                     self.pending = None
                     return
+                if reply[4] not in (None, thread):
+                    # The scheduler can resume a different receive-only waiter.
+                    # Require it to repeat exactly that wait before our thread resumes.
+                    prior = waits.get(reply[4])
+                    other = prior and CA_OTHER_WAIT.fullmatch(prior["text"])
+                    if (not other or other[1] == port or other[2] != reply[4] or
+                            prior["line"] >= row["sendLine"] or "auxBytes" not in row):
+                        self.pending = None
+                        return
+                    self.other = (reply[4], prior["text"])
                 self.delivery = ((int(reply[2]), int(reply[3])), number)
             if f"resumed thread={thread} " in line:
                 self.pending = None
+                if self.other and waits.get(self.other[0], {}).get("text") != self.other[1]:
+                    return
                 if self.delivery and (line == f"resumed thread={thread} -> 0" or
                                       (reply and reply[4] == thread)):
                     peer, received = self.delivery
@@ -353,11 +382,12 @@ class ContextTrace:
             received, request = self.pending
             self.pending = None
             reply = CA_REPLY.fullmatch(line)
-            if not reply or reply[1] == request[1] or reply[1] in self.reply_ports:
+            if not reply or reply[1] == request["rx"] or reply[1] in self.reply_ports:
                 self.ambiguous = True
                 return
             self.reply_ports.add(reply[1])
-            self.pairs.append(((int(request[2]), int(request[3])), received, (number, bool(request["aux"]))))
+            peer = int(request["pid"]), int(request["version"])
+            self.pairs.append((peer, received, (number, bool(request["aux"]))))
 
 
 def correlate_contexts(traces):
@@ -684,7 +714,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                 opened.setdefault(match[1], {}).setdefault(field, number)
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
             if "exit" not in result and "stop" not in milestones:
-                context.observe(number, line)
+                context.observe(number, line, waits)
                 queue.observe(number, line)
                 if icons:
                     icons.observe(number, line)

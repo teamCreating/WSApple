@@ -316,6 +316,53 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
         self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
 
+    def test_quartzcore_vector_and_scheduler_dequeue_replay(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def paired(client, request):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE + request + CA_REPLY, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            events = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]["quartzCore9d0a"]
+            return [row for row in events if "backboardd" in row]
+
+        vector = CA_SEND.replace("400000003 6c80131513", "500000003 280131513").replace(
+            "98 0 ipc=send", "2 0 vector=108+40/152+128 ipc=send")
+        aux = CA_REQUEST.partition("resumed")[0].replace(" ipc=ool", " ipc=aux size=40  ipc=ool")
+        trap = MSG + "50300080e 200000000 0 0 9c0300000000 2 0 vector=0+0/16384+128" + aux + " -> 0\n"
+        worker = "worker=2 flags=6e4004 events=1\n"
+        sibling = (" ipc=recv port=2b603 id=10000000 size=320 kr=0 sender=113  audit-pid=15 audit-uid=501 "
+                   "audit-gid=501 audit-version=16  ipc=aux size=40 " + worker)
+        client = vector + CA_RECEIVE
+        for request in (trap, aux + sibling):
+            self.assertEqual(paired(client, request)[0]["backboardd"]["receive9d0aLine"], 5)
+        for bad in (trap.replace("50300080e", "50300080f"), trap.replace("16384", "3072"),
+                    trap.replace(" -> 0", " -> 10004004"), trap.replace("size=40", "size=41"),
+                    aux + sibling.replace("2b603", "20303"), aux + sibling.replace("sender=113", "sender=112"),
+                    aux + sibling.replace("version=16", "version=17"), aux + sibling.replace("kr=0", "kr=1"),
+                    aux + sibling.replace("10000000", "9d0a"), aux + sibling.replace("10000000", "9d6e"),
+                    aux + "pc=21 trap[-3] -> 0" + CA_REQUEST, aux + sibling.rstrip() + sibling):
+            with self.subTest(request=bad):
+                self.assertFalse(paired(client, bad))
+
+        detached = CA_SEND + CA_RECEIVE.replace("resumed thread=1 -> 0\n", worker)
+        resumed = "resumed thread=1 -> 0\n"
+        self.assertEqual(paired(detached + resumed, CA_REQUEST)[0]["resumeLine"], 5)
+        for suffix in ("", "resumed thread=2 -> 0\n", "resumed thread=1 -> 10004004\n"):
+            self.assertFalse(paired(detached + suffix, CA_REQUEST))
+
+        other = (MSG + "507000806 200000000 fa0300000000 0 fa0300000000 2 ffffffff "
+                 "vector=0+0/3072+128 -> waiting thread=35\n")
+        mixed = client.replace("resumed thread=1", "resumed thread=35")
+        row = paired(other + mixed + other + resumed, trap)[0]
+        self.assertEqual((row["receive9d6eLine"], row["resumeLine"]), (5, 7))
+        for bad in (mixed + other + resumed, other + mixed + resumed, other + mixed + other,
+                    (other + mixed + other + resumed).replace("fa03", "1903"),
+                    other + mixed + other.replace("fa03", "ab03") + resumed):
+            self.assertFalse(paired(bad, trap))
+
     def test_icon_saves_and_final_preferences_location_are_separate(self):
         (self.folder / "startup.stderr.log").write_text(STARTUP)
         workers = self.folder / "workers"
