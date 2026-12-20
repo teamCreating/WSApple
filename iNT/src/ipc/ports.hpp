@@ -1834,6 +1834,10 @@ public:
         if (it == observedPeers.end() || it->token() != token) return {};
         return session.peerImage(it->pid, it->version);
     }
+    std::optional<BootAudit> observedIdentity(uint32_t pid) const {
+        auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
+        return it == observedPeers.end() ? std::nullopt : std::optional{*it};
+    }
     void enableIOKit() {
         kernel.ioMain = newName();
         kernel.amfiService = newName();

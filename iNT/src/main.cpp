@@ -293,6 +293,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!state.applicationChild) paths.display = state.display;
         paths.membership = state.membership;
         paths.credentials = state.credentials;
+        paths.launchPersona = state.launchPersona;
         paths.systemLogin = state.login;
         paths.registeredBootstrap = state.registeredBootstrap;
         paths.nanoAllocator = state.nanoAllocator;

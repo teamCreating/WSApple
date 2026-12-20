@@ -165,3 +165,11 @@ trust_ports 三组通过。build/phase5a-hidopen-162542 的 PID 13 在第 3601 �
 对照 build/phase5a-hidopen-162542，加入同版本 wirelessperceptiond 及两个框架的目录顶层文件。build/phase5a-wireless-162702 中 PID 25 收到 PID 13 实际请求，PID 13 第 3823 行收到回复、3832 行唤醒此前停住的 dispatch group，随后进入窗口服务器创建流程。BaseBoard 在系统容器路径返回空值后抛出异常。PID 28 在调用方身份查询时遇到未实现的 persona(10)，与 lsd 的错误序列相同。
 
 证据收集器关联 wirelessperceptiond 受信映像，按已核验的目标 PID 和 dyld 注册边界记录 2884、70000、70100、显示 0x5b9175 及异常栈的原始位置。九项离线测试通过。回放该轮日志能够定位 PID 13 的两次 HID 回复和 PID 15 的显示等待，仍未证明首帧、输入或应用切换。
+
+## 2026-12-20 16:41:37 UTC+08:00 · Phase 5A iOS · 注册并传递原版用户管理服务创建的启动身份
+
+按 [XNU persona 数据结构](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/persona.h) 与 [系统调用](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/sys_persona.c) 建立每次启动最多 64 个记录的共享表。支持受信且具授权的服务注册 V2、按类型枚举、查询及已观测在世对端的启动身份。24C69 的 op10 要求完整匹配已交付的审计令牌。验证 launchd 的第 3 号扩展、目标平台身份及显式凭据，若同时携带 POSIX 凭据则要求 UID/GID 一致。代理替换映像时保留绑定。只为通过审核的 csops_audittoken 提供已验证映像的 [固定 20 字节 CDHash](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_proc.c)，未实现动态销毁或任意切换 persona。
+
+build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100、200，launchd 选中 200。首次因 SpringBoard 同传两个扩展被拒，调整后 build/phase5a-dual-163826 的 PID 15 与 13 均成功进入目标。系统容器服务 PID 28 通过 persona 与签名查询后已创建 Staging 目录，写入 0600 默认类别文件仍返回 ENOTSUP，backboardd 的 BaseBoard 路径查询随后失败。未进入主屏。
+
+新增合成父子进程覆盖权限、重复注册、凭据冲突、受信映像、错误版本和摘要长度及内容。原生 codesign、5 项定向 SystemRoot、SystemBoot、Quick、Shared、3 项固件显示、Cache 14 项和 Runtime 两项均通过。

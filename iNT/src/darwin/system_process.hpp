@@ -3,6 +3,7 @@
 
 #include "../vfs/files.hpp"
 #include "spawn_abi.hpp"
+#include "persona.hpp"
 #include "../loader/link.hpp"
 #include "../security/boot_signing.hpp"
 #include "../ipc/session_ipc.hpp"
@@ -70,6 +71,7 @@ struct Startup {
     Mounts::Credentials credentials{};
     Mounts::Login login{};
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
+    uint32_t launchPersona = 0;
     uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
@@ -129,7 +131,7 @@ inline Handle duplicate(HANDLE original) {
     return Handle(copy);
 }
 
-enum class SigningQuery : uint32_t { status = 0, identifier = 11, derEntitlements = 16 };
+enum class SigningQuery : uint32_t { status = 0, cdHash = 5, identifier = 11, derEntitlements = 16 };
 
 // Use the same ARM64 ABI for the process's own answer and the parent's
 // snapshot. The snapshot follows the executable across a successful exec.
@@ -150,12 +152,15 @@ struct QueryIdentity {
     std::vector<uint8_t> derEntitlements{};
     uint32_t auditVersion = 0;
     ProcShortInfo info{};
+    uint32_t launchPersona = 0;
+    codesign::CdHash cdHash{};
 
     static QueryIdentity from(const Mounts::Signing& signing, SigningQuery query, uint32_t version) {
         return {signing.flags, uint32_t(signing.identifier.size()),
             query == SigningQuery::identifier ? signing.identifier : std::string{},
             signing.derEntitlementsError,
-            query == SigningQuery::derEntitlements ? signing.derEntitlements : std::vector<uint8_t>{}, version};
+            query == SigningQuery::derEntitlements ? signing.derEntitlements : std::vector<uint8_t>{},
+            version, {}, 0, signing.cdHash};
     }
 };
 
@@ -164,14 +169,17 @@ struct QueryIdentity {
 struct PeerImage {
     static constexpr size_t maxIdentifier = 32 * 1024;
     struct Header {
-        uint32_t pid, version, flags, identifierSize, derError, derSize;
+        uint32_t pid, version, flags, identifierSize, derError, derSize, launchPersona;
+        codesign::CdHash cdHash;
     };
-    static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version) {
+    static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version,
+                                       uint32_t launchPersona = 0) {
         if (pid <= 1 || !version || !(signing.flags & codesign::bootStatusPlatform) ||
             signing.serviceProxy || signing.identifier.size() > maxIdentifier ||
             signing.derEntitlements.size() > Mounts::Signing::maxDerEntitlements) return {};
         Header header{pid, version, signing.flags, uint32_t(signing.identifier.size()),
-                      signing.derEntitlementsError, uint32_t(signing.derEntitlements.size())};
+                      signing.derEntitlementsError, uint32_t(signing.derEntitlements.size()), launchPersona,
+                      signing.cdHash};
         std::vector<uint8_t> data(sizeof header + header.identifierSize + header.derSize);
         std::memcpy(data.data(), &header, sizeof header);
         auto next = std::ranges::copy(signing.identifier, data.begin() + sizeof header).out;
@@ -187,6 +195,8 @@ struct PeerImage {
             h.derSize > Mounts::Signing::maxDerEntitlements ||
             data.size() != sizeof h + h.identifierSize + h.derSize) return false;
         identity = {h.flags, h.identifierSize, {}, h.derError, {}, h.version};
+        identity.launchPersona = h.launchPersona;
+        identity.cdHash = h.cdHash;
         if (query == SigningQuery::identifier)
             identity.identifier.assign(reinterpret_cast<const char*>(data.data() + sizeof h), h.identifierSize);
         if (query == SigningQuery::derEntitlements)
@@ -203,6 +213,7 @@ struct IdentityUpdates {
 
     struct Slot {
         uint32_t flags, length, derError, derLength, auditVersion;
+        codesign::CdHash cdHash;
         std::array<char, sizeof(ProcShortInfo)> info;
         std::array<char, maxIdentifier> identifier;
         std::array<uint8_t, Mounts::Signing::maxDerEntitlements> derEntitlements;
@@ -235,6 +246,8 @@ struct IdentityUpdates {
             std::atomic_ref(slot.info[i]).store(reinterpret_cast<const char*>(&info)[i]);
         std::atomic_ref(slot.flags).store(signing.flags);
         std::atomic_ref(slot.auditVersion).store(version);
+        for (size_t i = 0; i < slot.cdHash.size(); ++i)
+            std::atomic_ref(slot.cdHash[i]).store(signing.cdHash[i]);
         std::atomic_ref(slot.length).store(uint32_t(size));
         if (size <= slot.identifier.size())
             for (size_t i = 0; i < size; ++i)
@@ -262,6 +275,9 @@ struct IdentityUpdates {
             const auto& slot = slots[current % slots.size()];
             const auto flags = load(slot.flags);
             const auto version = load(slot.auditVersion);
+            codesign::CdHash cdHash{};
+            if (query == SigningQuery::cdHash)
+                for (size_t i = 0; i < cdHash.size(); ++i) cdHash[i] = load(slot.cdHash[i]);
             const auto size = load(slot.length);
             std::string identifier;
             if (query == SigningQuery::identifier && size <= slot.identifier.size()) {
@@ -285,7 +301,7 @@ struct IdentityUpdates {
             for (size_t i = 0; i < sizeof info; ++i)
                 reinterpret_cast<char*>(&info)[i] = load(slot.info[i]);
             if (load(generation) == current) {
-                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info};
+                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info, 0, cdHash};
                 return {1};
             }
         }
@@ -374,6 +390,7 @@ class Table {
     struct BootState {
         IdentityCounters counters;
         BootSession session;
+        persona::Table personas;
         BootMemory memory;
     };
     Handle job;
@@ -433,6 +450,7 @@ public:
         return productVersion ? boot->counters.productVersion : boot->counters.releaseType;
     }
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
+    persona::Table& personas() { return boot->personas; } // Protected by BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool live(uint32_t pid) const {
         auto it = std::ranges::find(children, pid, &Child::pid);
@@ -610,7 +628,7 @@ public:
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
                 return {8, true}; // Darwin ENOEXEC.
             }
-            if (state.posixCredentials && !(signing.flags & codesign::bootStatusPlatform)) {
+            if ((state.posixCredentials || state.launchPersona) && !(signing.flags & codesign::bootStatusPlatform)) {
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=credential-image");
                 return {EACCES_, true};
             }

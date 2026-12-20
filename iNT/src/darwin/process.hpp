@@ -92,6 +92,7 @@ class Process {
     std::map<uint64_t, Coalition> coalitions;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
+    uint32_t launchPersona = 0;
     system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
@@ -653,6 +654,98 @@ class Process {
         return {0};
     }
 
+    Result personaCall(const Args& a) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !processSigning || !files.systemMode()) return {ENOSYS_, true};
+        const auto op = a[0];
+        if (op != 1 && op != 4 && op != 5 && op != 6 && op != 9 && op != 10) return {ENOSYS_, true};
+        if (a[1] || a[5]) return {EINVAL_, true};
+        bool manager = processSigning->personaManager && !credentials->uid;
+        if ((op == 1 || op == 9) && !manager) return {EPERM_, true};
+        uint64_t count = 0;
+        if (!copyIn(a[4], &count, sizeof count)) return {EFAULT_, true};
+        if (op != 9 && count != (op == 10 ? 8u : 1u)) return {EINVAL_, true};
+        if (op == 4) {
+            if (!launchPersona) return {ESRCH_, true};
+            return copyOut(a[3], &launchPersona, 4) ? Result{0} : Result{EFAULT_, true};
+        }
+        uint32_t version = 0;
+        if (!copyIn(a[2], &version, 4)) return {EFAULT_, true};
+        if (version != 1 && version != 2) return {EINVAL_, true};
+        auto bytes = version == 2 ? sizeof(persona::Info) : offsetof(persona::Info, uid);
+        auto& table = children->personas();
+        auto pool = children->sharedMemory();
+        if (op == 1 || op == 9) {
+            persona::Info info{};
+            if (!copyIn(a[2], &info, bytes)) return {EFAULT_, true};
+            if (ports.trace) std::fprintf(stderr, " persona-id=%u type=%u uid=%u", info.id, info.type, info.uid);
+            if (op == 1) {
+                if (!accessible(a[2], bytes, 2) || !accessible(a[3], 4, 2)) return {EFAULT_, true};
+                BootMemory::Lock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                if (auto error = table.insert(info)) return {error, true};
+                copyOut(a[2], &info, bytes);
+                copyOut(a[3], &info.id, 4);
+                return {0};
+            }
+            // launchd filters these IDs by UID using a subsequent v2 info call.
+            if (info.id != UINT32_MAX || info.name[0] || !info.type || info.type > 8)
+                return {EINVAL_, true};
+            std::array<uint32_t, persona::Table::capacity> ids{};
+            uint64_t found = 0;
+            {
+                BootMemory::Lock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                for (size_t i = 0; i < table.count; ++i)
+                    if (table.records[i].type == info.type) ids[found++] = table.records[i].id;
+            }
+            if (!copyOut(a[4], &found, sizeof found)) return {EFAULT_, true};
+            if (!found) return {ESRCH_, true};
+            if (count && !copyOut(a[3], ids.data(), std::min(count, found) * 4)) return {EFAULT_, true};
+            return {0};
+        }
+        auto id = launchPersona;
+        if (op == 5) {
+            uint32_t requested = 0;
+            if (!copyIn(a[3], &requested, 4)) return {EFAULT_, true};
+            if (requested) id = requested;
+            if (id != launchPersona && !manager && !processSigning->personaReadAll) return {EPERM_, true};
+        } else {
+            // The audit variant accepts only the complete live identity delivered
+            // by WSM. A PID, a stale token or an unassigned task has no fallback.
+            auto self = BootAudit{ports.selfPid, credentials->uid, credentials->gid, ports.kernel.auditVersion};
+            auto token = self.token();
+            if (op == 10) {
+                if (!copyIn(a[3], token.data(), sizeof token)) return {EFAULT_, true};
+            } else {
+                uint32_t pid;
+                if (!copyIn(a[3], &pid, 4)) return {EFAULT_, true};
+                if (pid != self.pid) {
+                    auto observed = ports.observedIdentity(pid);
+                    if (!observed) return {ESRCH_, true};
+                    token = observed->token();
+                }
+            }
+            if (token != self.token()) {
+                if (!manager && !processSigning->personaProcInfo) return {EPERM_, true};
+                system_process::QueryIdentity identity;
+                if (!token[5] || token[5] == self.pid || !system_process::PeerImage::decode(
+                        ports.peerImage(token), token[5], token[7], system_process::SigningQuery::status, identity))
+                    return {ESRCH_, true};
+                id = identity.launchPersona;
+            }
+            if (ports.trace) std::fprintf(stderr, " persona-pid=%u version=%u", token[5], token[7]);
+        }
+        if (ports.trace) std::fprintf(stderr, " persona-id=%u", id);
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto found = table.find(id);
+        if (!found) return {ESRCH_, true};
+        auto info = *found;
+        info.version = version;
+        return copyOut(a[2], &info, bytes) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession,
                             system_process::Startup& state) {
         using namespace idroid::darwin;
@@ -692,7 +785,41 @@ class Process {
         return {0};
     }
 
+    Result spawnPersona(spawn_abi::Block block, std::span<uint8_t> attrs, system_process::Startup& state) {
+        using namespace idroid::darwin;
+        namespace abi = spawn_abi;
+        if (!canSetSystemSpawnPolicy() || !processSigning->personaManager) return {EPERM_, true};
+        constexpr auto offset = (abi::Descriptor::extensionCount - abi::Descriptor::personaIndex) * sizeof(uint64_t);
+        auto pointer = attrs.subspan(attrs.size() - offset, sizeof(uint64_t));
+        if (field<uint64_t>(pointer.data()) != block.pointer) return {EINVAL_, true};
+        abi::Persona p{};
+        if (block.size != sizeof p) return {ERANGE_, true};
+        if (!copyIn(block.pointer, &p, sizeof p)) return {EFAULT_, true};
+        if (ports.trace) std::fprintf(stderr, " spawn-persona=%u flags=%x ids=%u/%u groups=%u/%u",
+            p.id, p.flags, p.uid, p.gid, p.groupCount, p.membershipUid);
+        constexpr auto ids = abi::credentialUid | abi::credentialGid;
+        if (p.flags != ids && p.flags != (ids | abi::credentialGroups)) return {ENOTSUP_, true};
+        Mounts::Credentials child{p.uid, p.gid, 1, {p.gid}};
+        if (p.flags & abi::credentialGroups) {
+            if (p.membershipUid != abi::noMembershipUid) return {ENOTSUP_, true};
+            child.groupCount = p.groupCount;
+            child.groups = p.groups;
+        }
+        if (!child.valid()) return {EINVAL_, true};
+        if (state.posixCredentials &&
+            (child.uid != state.credentials.uid || child.gid != state.credentials.gid)) return {EPERM_, true};
+        auto pool = children->sharedMemory();
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        if (!children->personas().find(p.id)) return {ESRCH_, true};
+        state.launchPersona = p.id;
+        state.credentials = child;
+        std::ranges::fill(pointer, 0);
+        return {0};
+    }
+
     Result spawnAttributes(spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
+                           spawn_abi::Block personaBlock,
                            spawn_abi::Block posixCred, spawn_abi::Block conclave,
                            system_process::Startup& state,
                            bool& closeUnlisted, bool& suspended, spawn_abi::Policy& policy) {
@@ -846,6 +973,12 @@ class Process {
             auto result = spawnCredentials(posixCred, input, (attr.flags & abi::setSession) != 0, state);
             if (result.error) return result;
         }
+        // launchd supplies both extensions for SpringBoard. Apply POSIX
+        // credentials first, then the matching persona and its group list.
+        if (!unsupported && personaBlock.size) {
+            if (policy.replace) return {ENOTSUP_, true};
+            if (auto result = spawnPersona(personaBlock, input, state); result.error) return result;
+        }
         if (!unsupported && !abi::defaultExtensions(input, policy)) {
             unsupported = "additional-attributes";
             if (ports.trace)
@@ -998,9 +1131,10 @@ class Process {
             auto actions = desc.extensions[0];
             if (!actions.valid() || (actions.size && !desc.attributes.size)) return {EINVAL_, true};
             auto groups = desc.extensions[2];
+            auto personaBlock = desc.extensions[spawn_abi::Descriptor::personaIndex];
             auto posixCred = desc.extensions[spawn_abi::Descriptor::credentialsIndex];
-            if (!groups.valid() || !posixCred.valid() ||
-                ((groups.size || posixCred.size) && !desc.attributes.size)) return {EINVAL_, true};
+            if (!groups.valid() || !posixCred.valid() || !personaBlock.valid() ||
+                ((groups.size || posixCred.size || personaBlock.size) && !desc.attributes.size)) return {EINVAL_, true};
             if (ports.trace) std::fprintf(stderr, " spawn-ports=%llu spawn-groups=%llu",
                 (unsigned long long)actions.size, (unsigned long long)groups.size);
             if (ports.trace) for (size_t i = 1; i < desc.extensions.size(); ++i)
@@ -1008,7 +1142,7 @@ class Process {
                     std::fprintf(stderr, " spawn-extension[%zu]=%llu", i, (unsigned long long)desc.extensions[i].size);
             auto conclave = desc.extensions[6];
             if (!conclave.valid() || (conclave.size && !desc.attributes.size)) return {EINVAL_, true};
-            if (auto result = spawnAttributes(desc.attributes, actions, groups, posixCred, conclave, state,
+            if (auto result = spawnAttributes(desc.attributes, actions, groups, personaBlock, posixCred, conclave, state,
                                               closeUnlisted, suspended, policy); result.error) {
                 if (ports.trace && policy.replace && actions.size) {
                     std::vector<spawn_abi::PortAction> requests;
@@ -1042,7 +1176,8 @@ class Process {
                 }
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
-                if (i == 2 || i == 6 || i == spawn_abi::Descriptor::credentialsIndex) continue;
+                if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
+                    i == spawn_abi::Descriptor::credentialsIndex) continue;
                 auto extension = desc.extensions[i];
                 if (!extension.valid()) return {EINVAL_, true};
                 if (extension.size) {
@@ -2510,6 +2645,7 @@ public:
                 ports.enableServiceLauncher();
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
+                launchPersona = paths.launchPersona;
                 foregroundApplication = paths.foregroundApplication;
                 ports.kernel.uid = credentials->uid;
                 ports.kernel.gid = credentials->gid;
@@ -2531,7 +2667,7 @@ public:
                 if (paths.systemService && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
                     ports.publishServiceImage(system_process::PeerImage::encode(
-                        paths.signing, ports.selfPid, paths.systemAuditVersion));
+                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
                 if (ports.trace && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
                         ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,
@@ -2784,7 +2920,7 @@ public:
                 if (!(processSigning->flags & codesign::bootStatusPlatform))
                     return auditFailure({EPERM_, true}, "untrusted-caller");
                 if (!a[4]) return auditFailure({EINVAL_, true}, "null-token");
-                if (query != SigningQuery::status && query != SigningQuery::identifier &&
+                if (query != SigningQuery::status && query != SigningQuery::identifier && query != SigningQuery::cdHash &&
                     query != SigningQuery::derEntitlements) return auditFailure({ENOTSUP_, true}, "operation");
             }
             if (query == SigningQuery::derEntitlements && !credentials) return {ENOTSUP_, true};
@@ -2826,6 +2962,12 @@ public:
                 if (a[3] < sizeof signing.flags) return {EINVAL_, true};
                 if (ports.trace) std::fprintf(stderr, " flags=%x", signing.flags);
                 return copyOut(a[2], &signing.flags, sizeof signing.flags) ? Result{0} : Result{EFAULT_, true};
+            }
+            if (query == SigningQuery::cdHash) {
+                // CS_OPS_CDHASH is fixed-size and refers to this verified image generation.
+                if (!audited) return {ENOTSUP_, true};
+                if (a[3] != signing.cdHash.size()) return {EINVAL_, true};
+                return copyOut(a[2], signing.cdHash.data(), signing.cdHash.size()) ? Result{0} : Result{EFAULT_, true};
             }
             if (query == SigningQuery::derEntitlements) {
                 if (signing.derEntitlementsError) return {signing.derEntitlementsError, true};
@@ -2955,6 +3097,7 @@ public:
             }
             return {0};
         }
+        case B_persona: return personaCall(a);
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
         case B_fchown: return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]));

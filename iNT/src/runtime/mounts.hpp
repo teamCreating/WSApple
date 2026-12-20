@@ -71,6 +71,7 @@ struct Mounts {
     bool systemService = false;
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
+    uint32_t launchPersona = 0;
     uint32_t parentVersion = 0;
     uint64_t processUniqueId = 0, parentUniqueId = 0;
     uint32_t systemGroup = 0, systemSession = 0, systemSignalMask = 0;
@@ -116,6 +117,8 @@ struct Mounts {
         bool serviceProxy = false;
         bool lowSpaceWritesEntitled = false;
         std::vector<uint8_t> derEntitlements{};
+        bool personaManager = false, personaProcInfo = false, personaReadAll = false;
+        std::array<uint8_t, 20> cdHash{};
     };
     Signing signing;
     std::shared_ptr<const codesign::BootTrust> bootTrust;

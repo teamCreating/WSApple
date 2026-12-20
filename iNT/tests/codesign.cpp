@@ -17,8 +17,20 @@ static bool checkPeerImage() {
     image.serviceProxy = true;
     if (!PeerImage::encode(image, 2, 3).empty()) return false;
     image.serviceProxy = false;
-    auto bytes = PeerImage::encode(image, 2, 3);
+    image.cdHash.front() = 0x41;
+    image.cdHash.back() = 0x12;
+    auto bytes = PeerImage::encode(image, 2, 3, 200);
     QueryIdentity result{};
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
+        result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
+    auto updates = std::make_unique<IdentityUpdates>();
+    updates->publish(image, 3, {});
+    image.cdHash.back() = 0x34;
+    if (updates->read(result, SigningQuery::cdHash).value != 1 ||
+        result.cdHash.back() != 0x12 || result.auditVersion != 3) return false;
+    updates->publish(image, 4, {});
+    if (updates->read(result, SigningQuery::cdHash).value != 1 ||
+        result.cdHash != image.cdHash || result.auditVersion != 4) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::derEntitlements, result) ||
         result.derEntitlements != image.derEntitlements || result.derEntitlementsError ||
         !result.identifier.empty() || result.auditVersion != 3 || result.flags != image.flags) return false;
@@ -28,6 +40,36 @@ static bool checkPeerImage() {
         PeerImage::decode(bytes, 2, 4, SigningQuery::status, result)) return false;
     bytes.pop_back();
     return !PeerImage::decode(bytes, 2, 3, SigningQuery::status, result);
+}
+
+static bool checkPersonas() {
+    using namespace iuwp::persona;
+    Table table{};
+    Info first{};
+    first.version = 2;
+    first.type = 6;
+    first.id = 511;
+    first.uid = 501;
+    first.name[0] = 'a';
+    first.gid = 42;
+    if (table.insert(first) || first.gid || !table.find(511) || table.find(511)->uid != 501) return false;
+    auto second = first;
+    second.id = UINT32_MAX;
+    if (table.insert(second) != 17) return false;
+    second.name[0] = 'b';
+    if (table.insert(second) || second.id != 501) return false;
+    second.name[0] = 'c';
+    if (table.insert(second) != 17) return false;
+    second.id = 0;
+    if (table.insert(second) || second.id != 521) return false;
+    second.name.fill('d');
+    if (table.insert(second) != 22 || table.count != 3) return false;
+    for (uint32_t i = 3; i < Table::capacity; ++i) {
+        second.name = {char(i)};
+        second.id = 0;
+        if (table.insert(second) || second.id != 501 + 10 * i) return false;
+    }
+    return table.insert(second) == 28 && !table.find(1141);
 }
 
 static bool checkSelfConstraint() {
@@ -114,6 +156,7 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
+    if (!checkPersonas()) return 13;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

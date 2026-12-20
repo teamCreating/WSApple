@@ -108,6 +108,10 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
         verifiedBooleanEntitlement(*code, "com.apple.private.xpc.is.xpcproxy");
     identity.lowSpaceWritesEntitled = entry &&
         verifiedBooleanEntitlement(*code, "com.apple.private.vfs.allow-low-space-writes");
+    identity.personaManager = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-mgmt");
+    identity.personaProcInfo = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-proc-info");
+    identity.personaReadAll = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-read-all");
+    identity.cdHash = code->hash;
     if (entry) {
         auto der = verifiedSpecialBlob(*code, SpecialSlot::derEntitlements);
         if (!der) {

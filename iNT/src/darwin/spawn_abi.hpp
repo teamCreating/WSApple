@@ -15,7 +15,7 @@ struct Block {
 };
 struct Descriptor {
     Block attributes, actions;
-    static constexpr size_t extensionCount = 7, credentialsIndex = 4;
+    static constexpr size_t extensionCount = 7, personaIndex = 3, credentialsIndex = 4;
     std::array<Block, extensionCount> extensions;
 };
 static_assert(sizeof(Descriptor) == 144);
@@ -33,6 +33,12 @@ struct PosixCredentials {
     std::array<char, 256> login;
 };
 static_assert(sizeof(PosixCredentials) == 340);
+struct Persona {
+    uint32_t id, flags, uid, gid, groupCount;
+    std::array<uint32_t, 16> groups;
+    uint32_t membershipUid;
+};
+static_assert(sizeof(Persona) == 88);
 // KAUTH_UID_NONE from XNU bsd/sys/kauth.h disables external group lookup.
 constexpr uint32_t noMembershipUid = UINT32_MAX - 100u;
 enum CredentialFlag : uint32_t {

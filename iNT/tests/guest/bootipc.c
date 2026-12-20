@@ -141,6 +141,100 @@ static int check_child_credentials(unsigned pid) {
     return spawn_boot_child(&denied, desc, argv) == -1 && !denied ? 0 : 23;
 }
 
+enum { persona_id = 7301, persona_type = 2 };
+struct persona_info {
+    unsigned version, id, type, gid, count, groups[16], gmuid;
+    char name[256];
+    unsigned uid;
+};
+struct spawn_persona {
+    unsigned id, flags, uid, gid, count, groups[16], gmuid;
+};
+_Static_assert(sizeof(struct persona_info) == 348, "Darwin kpersona_info v2");
+_Static_assert(sizeof(struct spawn_persona) == 88, "Darwin persona spawn extension");
+
+static long persona(unsigned op, struct persona_info *info, unsigned *ids, word *count) {
+    return call(494, op, 0, (word)info, (word)ids, (word)count, 0);
+}
+
+static int persona_child(unsigned pid) {
+    static struct persona_info answer = {.version = 2};
+    unsigned id = 0, token[8];
+    word count = 1;
+    if (persona(4, 0, &id, &count) || id != persona_id ||
+        !task_audit_token(token) || token[5] != pid || token[1] != child_uid || token[2] != child_gid ||
+        persona(1, &answer, &id, &count) != -1 || persona(9, &answer, &id, &count) != -1) return 110;
+    count = 8;
+    if (persona(10, &answer, token, &count) || answer.id != persona_id || answer.type != persona_type ||
+        answer.uid != child_uid || !same(answer.name, "fixture-mobile")) return 111;
+    unsigned groups[2];
+    if (call(79, 2, (word)groups, 0, 0, 0, 0) != 2 ||
+        groups[0] != child_gid || groups[1] != advisory_group) return 112;
+    unsigned char hash[21] = {[20] = 0xa5};
+    if (call(170, pid, 5, (word)hash, 19, (word)token, 0) != -22 ||
+        call(170, pid, 5, (word)hash, 21, (word)token, 0) != -22 ||
+        call(170, pid, 5, (word)hash, 20, (word)token, 0) || hash[20] != 0xa5 ||
+        output(1, hash, 20) != 20) return 122;
+    ++token[7];
+    if (persona(10, &answer, token, &count) != -1 ||
+        call(170, pid, 5, (word)hash, 20, (word)token, 0) != -3) return 123;
+    return 37;
+}
+
+static int persona_parent(const char *mode) {
+    static struct persona_info create = {.version = 2, .id = persona_id, .type = persona_type,
+                                         .name = "fixture-mobile", .uid = child_uid};
+    static struct persona_info filter = {.version = 2, .id = ~0u, .type = persona_type};
+    static struct persona_info answer = {.version = 2};
+    static struct spawn_persona launch = {persona_id, 0x70000, child_uid, child_gid, 2,
+                                           {child_gid, advisory_group}, ~0u - 100u};
+    static word attr[32], desc[18];
+    const char *volatile argv[3];
+    argv[0] = "boot-ipc-child";
+    argv[1] = "persona";
+    argv[2] = 0;
+    desc[0] = sizeof attr;
+    desc[1] = (word)attr;
+    desc[10] = sizeof launch; // extensions[3], four pointers from the end of the attribute block.
+    desc[11] = attr[28] = (word)&launch;
+    unsigned child = 0, status, id = 0;
+    word count = 1;
+    if (same(mode, "BOOT_PERSONA=unverified") || same(mode, "BOOT_PERSONA=no-entitlement"))
+        return persona(1, &create, &id, &count) == -1 && persona(9, &filter, &id, &count) == -1 &&
+               spawn_boot_child(&child, desc, argv) == -1 && !child && !id ? 0 : 113;
+    if (persona(9, &filter, &id, &count) != -3 || count) return 114;
+    count = 1;
+    if (persona(1, &create, &id, &count) || id != persona_id || create.id != id ||
+        persona(1, &create, &id, &count) != -17) return 115;
+    count = id = 0;
+    if (persona(9, &filter, 0, &count) || count != 1 || persona(9, &filter, &id, &count) ||
+        id != persona_id || persona(5, &answer, &id, &count) || answer.id != id ||
+        answer.type != persona_type || answer.uid != child_uid || !same(answer.name, "fixture-mobile")) return 116;
+    if (same(mode, "BOOT_PERSONA=untrusted-child"))
+        return spawn_boot_child(&child, desc, argv) == -13 && !child ? 0 : 117;
+    attr[28] = 0;
+    if (spawn_boot_child(&child, desc, argv) != -22 || child) return 118;
+    attr[28] = (word)&launch;
+    ++launch.id;
+    if (spawn_boot_child(&child, desc, argv) != -3 || child) return 119;
+    launch.id = id;
+    if (spawn_boot_child(&child, desc, argv) || !child || call(7, child, (word)&status, 0, 0, 0, 0) != child ||
+        status != (37 << 8)) return 120;
+    // launchd can supply both extensions. The IDs must agree, while the
+    // persona supplies the supplementary group missing from the POSIX block.
+    static struct posix_credentials cred = {.flags = 0x30000, .uid = child_uid + 1, .gid = child_gid};
+    prepare_credentials(desc, attr, &cred, sizeof attr);
+    child = 0;
+    if (spawn_boot_child(&child, desc, argv) != -1 || child) return 124;
+    cred.uid = child_uid;
+    ++cred.gid;
+    if (spawn_boot_child(&child, desc, argv) != -1 || child) return 125;
+    cred.gid = child_gid;
+    if (spawn_boot_child(&child, desc, argv) || !child || call(7, child, (word)&status, 0, 0, 0, 0) != child ||
+        status != (37 << 8)) return 126;
+    return output(1, "persona OK\n", 11) == 11 ? 0 : 121;
+}
+
 enum { darwin_role = 6, ui_focal = 1 };
 
 static int foreground_child(int after_exec) {
@@ -270,12 +364,16 @@ int main(int argc, char **args, char **env) {
     const unsigned reply = call(-26, 0, 0, 0, 0, 0, 0);
     const unsigned pid = call(20, 0, 0, 0, 0, 0, 0);
     if (pid > 1 && argc == 2) {
+        if (same(args[1], "persona")) return persona_child(pid);
         if (same(args[1], "foreground")) return foreground_child(0);
         if (same(args[1], "foreground-exec")) return foreground_child(1);
         if (same(args[1], "port-limited")) return port_limit_child(task, 1);
         if (same(args[1], "port-default")) return port_limit_child(task, 0);
     }
     const char *mode = env[0] ? env[0] : "";
+    if (pid == 1 && (same(mode, "BOOT_PERSONA=accepted") || same(mode, "BOOT_PERSONA=unverified") ||
+                     same(mode, "BOOT_PERSONA=untrusted-child") || same(mode, "BOOT_PERSONA=no-entitlement")))
+        return persona_parent(mode);
     if (pid == 1 && (same(mode, "BOOT_FOREGROUND=accepted") || same(mode, "BOOT_FOREGROUND=unverified") ||
                      same(mode, "BOOT_FOREGROUND=untrusted-child"))) return foreground_parent(mode);
     if (pid == 1 && (same(mode, "BOOT_PORT_LIMIT=accepted") || same(mode, "BOOT_PORT_LIMIT=unverified") ||
