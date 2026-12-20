@@ -51,6 +51,7 @@ inline std::optional<PointerPosition> mapPointer(double width, double height,
 struct WheelBatch { uint64_t sequence; float delta; };
 
 class PointerQueue {
+    friend class BootPointerGate;
     static constexpr size_t capacity = 64;
     std::mutex mutex;
     std::array<PendingInput, capacity> events{};
@@ -266,6 +267,43 @@ public:
             if (!event.key) return event.pointer;
         }
         return {};
+    }
+};
+
+// The supervisor thread offers the current subscription. Only the HWND
+// thread knows which compositor image was actually painted. A new route
+// cannot drain the old queue, even if its first frame is still pending.
+class BootPointerGate {
+    std::mutex mutex;
+    uint32_t version = 0, generation = 0;
+    uint64_t since = 0;
+    bool enabled = false, active = false;
+public:
+    bool offer(uint32_t audit, uint32_t subscription, uint64_t now) {
+        std::lock_guard lock(mutex);
+        // A busy panel can temporarily return zero. Do not reset an active
+        // contact unless the subscription actually changed.
+        enabled = audit && subscription;
+        if (!enabled) return false;
+        if (version != audit || generation != subscription) {
+            version = audit;
+            generation = subscription;
+            since = now;
+            active = false;
+        }
+        return active;
+    }
+    bool accept(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
+        std::lock_guard lock(mutex);
+        if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
+            return false;
+        if (!active) {
+            std::lock_guard clear(queue.mutex);
+            queue.active.reset();
+            while (queue.count) queue.pop();
+            active = true;
+        }
+        return true;
     }
 };
 } // namespace iuwp

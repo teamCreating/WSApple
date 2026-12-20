@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "io_digitizer_event.hpp"
+#include "mig.hpp"
+
+namespace iuwp {
+// The event service plugin is the sole consumer. Neither a client nor a
+// notification port can outlive its subscription and acquire a new stream.
+class IODigitizerClient {
+    static constexpr uint32_t unsupported = 0xe00002c7, busy = 0xe00002d5;
+    static constexpr int32_t bad = -304;
+    std::shared_ptr<void> view;
+    std::weak_ptr<void> outstanding;
+    uint64_t base = 0;
+    IODataQueue queue;
+    uint32_t owner = 0;
+    bool closing = false, revokePending = false, retired = false;
+    std::function<bool(bool)> subscribe;
+    PollPointer poll;
+
+    void detach(auto& guest) {
+        if constexpr (requires { guest.unmapSessionView(base, queue.page, view); }) {
+            if (view) guest.unmapSessionView(base, queue.page, view);
+        }
+        view.reset();
+        base = 0;
+    }
+    uint32_t map(auto& guest) {
+        if constexpr (requires { guest.mapSessionView(base, queue.page, view);
+                                 guest.unmapSessionView(base, queue.page, view); }) {
+            // Aliases retained by the guest stay charged until the last page
+            // is gone. Never reuse storage with a previous read cursor.
+            if (!outstanding.expired()) return busy;
+            auto* p = VirtualAlloc(nullptr, queue.page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!p) return 3;
+            view = std::shared_ptr<void>(p, [](void* data) { VirtualFree(data, 0, MEM_RELEASE); });
+            outstanding = view;
+            retired = false;
+            queue.reset(p);
+            if (auto kr = guest.mapSessionView(base, queue.page, view)) {
+                view.reset();
+                base = 0;
+                return kr;
+            }
+            return 0;
+        } else return unsupported;
+    }
+
+public:
+    static constexpr uint32_t notify64 = 2867;
+    uint32_t wake = 0;
+    void bind(std::function<bool(bool)> control, PollPointer source) {
+        subscribe = std::move(control);
+        poll = std::move(source);
+    }
+    void unsubscribe(auto drop) {
+        if (wake) {
+            // The old queue can contain unread input. A new subscriber must
+            // map a fresh page to get a clean empty-to-nonempty transition.
+            retired = true;
+            revokePending = !subscribe(false);
+            drop(std::exchange(wake, 0));
+        }
+    }
+    void unmapOwner(uint32_t name, auto& guest) {
+        if (owner && owner == name) detach(guest);
+    }
+    void release(uint32_t name, auto drop) {
+        if (!owner || owner != name) return;
+        unsubscribe(drop);
+        owner = 0;
+        closing = false;
+        view.reset();
+        base = 0;
+    }
+    bool complex(uint32_t id) const {
+        using namespace idroid::gen;
+        return id == MIG_io_connect_map_memory_into_task || id == MIG_io_connect_unmap_memory_from_task ||
+               id == notify64;
+    }
+    std::vector<uint8_t> request(const idroid::ipc::MsgArgs& m, Bytes input, auto& guest,
+                                  KernelMessages::IOObject& object, auto retain, auto drop) {
+        using namespace idroid::gen;
+        auto reply = [&](int32_t kr) { return KernelMessages::response(m, kr); };
+        auto word = [&](size_t pos) { return field<uint32_t>(input.data() + pos); };
+        auto wide = [&](size_t pos) { return field<uint64_t>(input.data() + pos); };
+        if (object.consumed) return reply(4);
+        if (m.id == MIG_io_service_close) {
+            if (input.size() != 24) return reply(bad);
+            if (owner == m.remote) {
+                detach(guest);
+                release(m.remote, drop);
+            }
+            object.consumed = true;
+            return reply(0);
+        }
+        if (m.id == MIG_io_connect_method) {
+            auto method = ioMethodRequest(input);
+            if (!method) return reply(bad);
+            auto& q = *method;
+            if (q.selector > 1 || q.scalarCount != 1 || q.scalars[0] || !q.input.empty() ||
+                q.inputLength || q.outputLength || q.inlineCapacity || q.scalarCapacity) return reply(unsupported);
+            if (!q.selector) {
+                if (owner) return reply(busy);
+                owner = m.remote;
+            } else {
+                // The stock plugin stops delivery before it unregisters
+                // notifications and explicitly unmaps its original address.
+                if (owner != m.remote || closing) return reply(4);
+                closing = true;
+                unsubscribe(drop);
+            }
+            return KernelMessages::response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+        }
+        if (!complex(m.id)) return reply(-303);
+        if (owner != m.remote) return reply(4);
+        bool mapping = m.id == MIG_io_connect_map_memory_into_task;
+        if (input.size() != (mapping ? 72u : 60u) || word(24) != 1 || word(32) ||
+            word(40) || word(44) != 1 || word(48)) return reply(bad);
+        if (m.id == notify64) {
+            auto port = word(28);
+            if (word(36) != (20u << 16) || wide(52)) return reply(bad);
+            if (!port) {
+                unsubscribe(drop);
+                return reply(0);
+            }
+            if (closing || retired || !view || wake) return reply(busy);
+            if (revokePending && !subscribe(false)) return reply(busy);
+            revokePending = false;
+            if (!retain(port)) return reply(17);
+            if (!subscribe(true)) {
+                drop(port);
+                return reply(busy);
+            }
+            wake = port;
+            return reply(0);
+        }
+        if (word(28) != idroid::ipc::kTaskName || word(36) != (19u << 16)) return reply(bad);
+        if (!mapping) {
+            if (!view || wide(52) != base || wake) return reply(4);
+            detach(guest);
+            return reply(0);
+        }
+        if (closing) return reply(4);
+        if (wide(52) || wide(60) || word(68) != 1) return reply(bad);
+        if (auto kr = map(guest)) return reply(int32_t(kr));
+        return KernelMessages::response(m, 0, std::array<uint32_t, 4>{
+            uint32_t(base), uint32_t(base >> 32), queue.page, 0});
+    }
+    // Space is checked before taking a point, including room for a wakeup.
+    // The guest can't run between reserve and put on this worker.
+    void drain(auto notify) {
+        if (!wake || !view) return;
+        for (int i = 0; i < 16 && queue.reserve(view.get(), 376); ++i) {
+            auto p = poll();
+            if (!p) break;
+            using namespace idroid::commpage;
+            auto ticks = p->time_ns / kTimebaseNumer * kTimebaseDenom +
+                         p->time_ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
+            auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
+            if (!data) continue;
+            bool signal = false;
+            if (!queue.put(view.get(), *data, signal)) break;
+            if (signal) notify();
+        }
+    }
+};
+} // namespace iuwp

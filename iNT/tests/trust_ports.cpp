@@ -65,6 +65,23 @@ struct Guest {
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (false)
 
+static std::array<uint32_t, 45> hidFirstMatch(uint32_t wake) {
+    // IOServiceFirstMatch for IOService with IOPropertyMatch.HIDServiceSupport.
+    std::array<uint32_t, 45> data{1, wake, 0, 20 << 16, 0, 1, 0, 20};
+    std::memcpy(data.data() + 8, "IOServiceFirstMatch", 20);
+    data[13] = 96;
+    auto q = data.data() + 14;
+    q[0] = 0xd3; q[1] = 0x81000002;
+    q[2] = 0x08000010; std::memcpy(q + 3, "IOProviderClass", 16);
+    q[7] = 0x09000009; std::memcpy(q + 8, "IOService", 9);
+    q[11] = 0x08000010; std::memcpy(q + 12, "IOPropertyMatch", 16);
+    q[16] = 0x81000001;
+    q[17] = 0x08000012; std::memcpy(q + 18, "HIDServiceSupport", 18);
+    q[23] = 0x8b000001;
+    data[38] = 3;
+    return data;
+}
+
 static int ioNotifications() {
     Guest guest;
     iuwp::Ports app(123);
@@ -80,22 +97,7 @@ static int ioNotifications() {
     };
     CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
     auto main = msg[7];
-    auto build = [&] {
-        // IOServiceFirstMatch for IOService with IOPropertyMatch.HIDServiceSupport.
-        uint32_t data[45]{1, wake, 0, 20 << 16, 0, 1, 0, 20};
-        std::memcpy(data + 8, "IOServiceFirstMatch", 20);
-        data[13] = 96;
-        auto q = data + 14;
-        q[0] = 0xd3; q[1] = 0x81000002;
-        q[2] = 0x08000010; std::memcpy(q + 3, "IOProviderClass", 16);
-        q[7] = 0x09000009; std::memcpy(q + 8, "IOService", 9);
-        q[11] = 0x08000010; std::memcpy(q + 12, "IOPropertyMatch", 16);
-        q[16] = 0x81000001;
-        q[17] = 0x08000012; std::memcpy(q + 18, "HIDServiceSupport", 18);
-        q[23] = 0x8b000001;
-        data[38] = 3;
-        std::memcpy(msg + 6, data, sizeof data);
-    };
+    auto build = [&] { std::ranges::copy(hidFirstMatch(wake), msg + 6); };
     {
         build();
         std::vector<uint32_t> q(msg + 20, msg + 44);
@@ -157,6 +159,187 @@ static int ioNotifications() {
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, it}) && !app.messageSize(notify));
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, reply, 1, UINT32_MAX}));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, notify}) && msg[5] == 70 && msg[8] == 2);
+    return 0;
+}
+
+static int digitizerRPC() {
+    Guest guest;
+    guest.nextMapping = 8192;
+    std::optional<IuwpPointer> point;
+    bool foreground = false, subscribed = false;
+    unsigned starts = 0, stops = 0;
+    auto control = [&](bool enable) {
+        if (enable && !foreground) return false;
+        subscribed = enable;
+        if (enable) ++starts; else ++stops;
+        return true;
+    };
+    auto source = [&] { return std::exchange(point, std::nullopt); };
+    iuwp::Ports app(123);
+    app.kernel.display = {393, 852, 3};
+    CHECK(!app.enableDigitizer(control, source) && !app.kernel.digitizer);
+    app.kernel.display = {};
+    app.enableIOKit();
+    CHECK(!app.enableDigitizer(control, source) && !app.kernel.digitizer);
+    app.kernel.display = {393, 852, 3};
+    CHECK(!app.enableDigitizer({}, source) && !app.enableDigitizer(control, {}));
+    CHECK(app.enableDigitizer(control, source) && app.kernel.digitizer);
+    CHECK(!app.enableDigitizer(control, source) && !app.pollDigitizer());
+
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto discovery = trap(M_mach_reply_port), wake = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}, bool complex = false) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{complex ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    auto status = [&](uint32_t code) { return msg[1] == 36 && msg[8] == code; };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    auto match = hidFirstMatch(discovery);
+    auto terminate = match;
+    terminate[7] = 19;
+    std::memcpy(terminate.data() + 8, "IOServiceTerminate", 19);
+    CHECK(!rpc(main, 2884, terminate, true) && msg[1] == 40 && msg[7]);
+    CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    CHECK(!rpc(main, 2884, match, true) && msg[1] == 40 && msg[7]);
+    auto iterator = msg[7];
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.digitizer);
+    auto device = msg[7];
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    uint32_t conforms[9]{0, 1, 0, 18};
+    std::memcpy(conforms + 4, "IOHIDEventService", 18);
+    CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+    conforms[4] ^= 1;
+    CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && !msg[9]);
+    constexpr auto sender = iuwp::KernelMessages::digitizerID;
+    CHECK(!rpc(device, MIG_io_registry_entry_get_registry_entry_id) && msg[1] == 44 && !msg[8] &&
+          (msg[9] | (uint64_t(msg[10]) << 32)) == sender);
+    uint32_t table[12]{0, 1, 36, 0xd3};
+    std::copy_n(match.data() + 30, 8, table + 4); // IOPropertyMatch subdictionary
+    CHECK(!rpc(device, MIG_io_service_match_property_table_bin, table) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+    table[11] = 0x8b000000;
+    CHECK(!rpc(device, MIG_io_service_match_property_table_bin, table) && msg[1] == 40 && !msg[8] && !msg[9]);
+    table[2] -= 4;
+    CHECK(!rpc(device, MIG_io_service_match_property_table_bin, table) && status(uint32_t(-304)));
+    CHECK(!rpc(device, MIG_io_registry_entry_get_name) && msg[1] == 64 && !msg[8] && !msg[9] &&
+          msg[10] == 19 && !std::memcmp(msg + 11, "WSAppleTouchScreen", 19));
+
+    constexpr uint32_t buffer = 4096;
+    auto property = [&]<size_t N>(const char (&key)[N], bool buffered) {
+        constexpr size_t n = 7 + (N + 3) / 4;
+        uint32_t body[n + 5]{0, 1, 0, 1, 0, 0, N};
+        std::memcpy(body + 7, key, N);
+        body[n + 1] = buffer;
+        body[n + 3] = 64;
+        return rpc(device, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
+                   std::span<const uint32_t>(body, n + (buffered ? 5 : 1)));
+    };
+    auto value = msg + buffer / 4;
+    CHECK(!property("QueueSize", true) && msg[1] == 64 && !msg[10] && msg[13] == 16 &&
+          value[0] == 0xd3 && value[1] == 0x84000020 && value[2] == 16372 && !value[3]);
+    CHECK(!property("HIDEventServiceProperties", false) && msg[1] == 56 && msg[7] == 8192 && !msg[8] &&
+          msg[10] == msg[13] && msg[10] > 8 && msg[2048] == 0xd3 && msg[2049] == 0x8100000a);
+    CHECK(!property("VendorID", true) && status(0xe00002f0));
+
+    uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
+    CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && status(uint32_t(-304)));
+    open[10] = 0x65737563; // 'esuc'
+    CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    auto client = msg[7];
+    uint32_t method[17]{0, 1, 0, 1, 1};
+    CHECK(!rpc(client, MIG_io_connect_method, method) && status(0xe00002c7));
+    method[4] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8] && !msg[9] && !msg[10]);
+    CHECK(!rpc(client, MIG_io_connect_method, method) && status(0xe00002d5));
+    uint32_t map[]{1, task, 0, 19 << 16, 0, 1, 0, 0, 0, 0, 0, 1};
+    uint32_t notify[]{1, wake, 0, 20 << 16, 0, 1, 0, 0, 0};
+    auto& views = guest.sessionViews;
+    CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && !subscribed);
+    CHECK(!rpc(client, 2863, map, true) && status(3) && views.empty());
+    guest.sessionLimit = 1;
+    map[11] = 0;
+    CHECK(!rpc(client, 2863, map, true) && status(uint32_t(-304)) && views.empty());
+    map[11] = 1;
+    CHECK(!rpc(client, 2863, map, true) && msg[1] == 52 && !msg[8] && msg[11] == 16384 && !msg[12]);
+    auto address = msg[9] | (uint64_t(msg[10]) << 32);
+    CHECK(address > UINT32_MAX && views.size() == 1 && views.contains(address) && views.at(address).length == 16384);
+    uint32_t unmap[]{1, task, 0, 19 << 16, 0, 1, 0, uint32_t(address), uint32_t(address >> 32)};
+    auto* page = static_cast<uint8_t*>(views.at(address).owner.get());
+    auto word = [&](size_t offset) {
+        uint32_t v;
+        std::memcpy(&v, page + offset, sizeof v);
+        return v;
+    };
+    CHECK(word(0) == 16372 && !word(4) && !word(8));
+    notify[1] = task;
+    CHECK(!rpc(client, 2867, notify, true) && status(17) && !subscribed);
+    notify[1] = wake;
+    CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && !app.pollDigitizer());
+    foreground = true;
+    CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 1);
+    CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
+    CHECK(!rpc(client, 2864, unmap, true) && status(4) && views.contains(address));
+    CHECK(app.pollDigitizer() && !app.messageSize(wake));
+    point = IuwpPointer{IUWP_POINTER_DOWN, 1, 0.25f, 0.75f, 1000000000};
+    CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24 && !app.messageSize(discovery));
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && msg[3] == wake && !msg[5]);
+    CHECK(word(0) == 16372 && !word(4) && word(8) == 380 && word(12) == 376);
+    CHECK(word(16) == 24000000 && !word(20)); // One second at the guest 125/3 timebase.
+    CHECK((word(24) | (uint64_t(word(28)) << 32)) == sender && word(40) == 2 &&
+          word(44) == 160 && word(48) == 11 && word(96) == 7 && word(228) == 1 && word(236) == 11);
+    // Wake only on the empty-to-nonempty transition. Advance the consumer's
+    // head in the actual mapped page before the final lift.
+    point = IuwpPointer{IUWP_POINTER_MOVE, 1, 0.5f, 0.5f, 1010000000};
+    CHECK(app.pollDigitizer() && !point && word(8) == 760 && !app.messageSize(wake));
+    std::memcpy(page + 4, page + 8, 4);
+    point = IuwpPointer{IUWP_POINTER_UP, 1, 0.5f, 0.5f, 1020000000};
+    CHECK(app.pollDigitizer() && !point && word(8) == 1140 && word(760 + 96) == 3);
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && !msg[5]);
+    notify[1] = 0;
+    CHECK(!rpc(client, 2867, notify, true) && status(0) && !subscribed && stops == 1 && !app.pollDigitizer());
+    notify[1] = wake;
+    CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
+    unmap[8] ^= 1;
+    CHECK(!rpc(client, 2864, unmap, true) && status(4) && views.contains(address));
+    unmap[8] ^= 1;
+    CHECK(!rpc(client, 2864, unmap, true) && status(0) && views.empty());
+    method[2] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
+    CHECK(!rpc(client, MIG_io_service_close) && status(0));
+    CHECK(!rpc(client, MIG_io_connect_method, method) && status(4) && stops == 1);
+
+    // IOHIDEventServicePlugin cancels the stream before it clears the wake
+    // port and passes the original 64-bit address to IOConnectUnmapMemory.
+    CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    client = msg[7];
+    method[2] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
+    CHECK(!rpc(client, 2863, map, true) && msg[1] == 52 && !msg[8] && msg[11] == 16384 && !msg[12]);
+    unmap[7] = msg[9];
+    unmap[8] = msg[10];
+    notify[1] = wake;
+    CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 2);
+    method[2] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
+    notify[1] = 0;
+    CHECK(!rpc(client, 2867, notify, true) && status(0) && !subscribed && stops == 2 && !app.pollDigitizer());
+    CHECK(!rpc(client, 2864, unmap, true) && status(0) && views.empty());
+    CHECK(!rpc(client, MIG_io_service_close) && status(0) && stops == 2);
+    // A client may drop its final send right without unmapping or closing.
+    CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7]);
+    client = msg[7];
+    method[2] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, method) && !msg[8]);
+    CHECK(!rpc(client, 2863, map, true) && !msg[8] && views.size() == 1);
+    notify[1] = wake;
+    CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, client}) &&
+          views.empty() && !app.pollDigitizer() && !subscribed && stops == 3);
     return 0;
 }
 
@@ -1354,6 +1537,7 @@ int main(int argc, char **argv) {
     CHECK(!localPortReferences());
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
+    CHECK(!digitizerRPC());
     CHECK(!systemPower());
     CHECK(!mobileFramebuffer());
     CHECK(!localTaskName());

@@ -4,6 +4,8 @@
 #include "session_ipc.hpp"
 #include "io_matching.hpp"
 #include "io_registry.hpp"
+#include "io_digitizer.hpp"
+#include "io_data_queue.hpp"
 #include "io_method.hpp"
 #include "io_surface_store.hpp"
 #include "../loader/image.hpp"
@@ -76,6 +78,7 @@ class KernelMessages {
         return 0;
     }
 
+public:
     static std::vector<uint8_t> response(const idroid::ipc::MsgArgs& m, int32_t kr,
                                          std::span<const uint32_t> payload = {}) {
         // Delivered send-once reply, NDR for little-endian ARM64, return code.
@@ -87,6 +90,7 @@ class KernelMessages {
         return bytes;
     }
 
+private:
     template<class Read>
     uint32_t windowScene(Frame& frame, uint64_t pixels, uint64_t commands, Read& read) {
         IuwpRetainedScene input{};
@@ -157,6 +161,8 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
+    uint32_t digitizer = 0;
+    static constexpr uint64_t digitizerID = 0x100002001ull;
     bool panelPowered = true;
     // Separate from the application's IUWP_PRESENT_* service. Success means
     // that the host has committed this exact frame, not just queued a repaint.
@@ -306,15 +312,28 @@ public:
         default: return response(m, badId);
         }
     }
-    bool powerInterest(const idroid::ipc::MsgArgs& m) const {
-        return powerRoot && m.remote == powerRoot && m.id == ioInterest64;
+    bool registryInterest(const idroid::ipc::MsgArgs& m) const {
+        return m.remote && (m.remote == powerRoot || m.remote == digitizer) && m.id == ioInterest64;
     }
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
         if (!ioMain || !m.remote) return false;
         if (m.remote == ioMain) return m.id == MIG_io_registry_entry_from_path;
-        if (m.remote == powerRoot) return powerInterest(m) || m.id == MIG_io_service_open_extended;
+        if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
         if (!display.available()) return false;
+        if (m.remote == digitizer) {
+            switch (m.id) {
+            case MIG_io_object_conforms_to:
+            case MIG_io_registry_entry_get_name:
+            case MIG_io_registry_entry_get_registry_entry_id:
+            case MIG_io_service_match_property_table_bin:
+            case MIG_io_registry_entry_get_property_bin:
+            case MIG_io_registry_entry_get_property_bin_buf:
+            case MIG_io_service_open_extended:
+            case ioInterest64: return true;
+            default: return false;
+            }
+        }
         if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
         if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
             return true;
@@ -326,6 +345,37 @@ public:
                                        std::vector<uint8_t>& outOfLine, Write write) const {
         using namespace idroid::gen;
         constexpr auto notFound = int32_t(0xe00002f0);
+        const bool touch = digitizer && m.remote == digitizer;
+        if (touch && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+            if (request.size() != 24) return response(m, badArguments);
+            return response(m, 0, std::array<uint32_t, 2>{uint32_t(digitizerID), uint32_t(digitizerID >> 32)});
+        }
+        if (touch && m.id == MIG_io_registry_entry_get_name) {
+            if (request.size() != 24) return response(m, badArguments);
+            constexpr char label[] = "WSAppleTouchScreen";
+            std::array<uint32_t, 2 + (sizeof label + 3) / 4> words{0, sizeof label};
+            std::memcpy(words.data() + 2, label, sizeof label);
+            return response(m, 0, words);
+        }
+        if (touch && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
+            if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            uint32_t matches = 0;
+            if (m.id == MIG_io_object_conforms_to) {
+                size_t pos = 32;
+                auto name = ioString(request, pos, 128);
+                if (!name || pos != request.size()) return response(m, badArguments);
+                matches = *name == "IOHIDEventService" || *name == "IOService" ||
+                          *name == "IORegistryEntry" || *name == "OSObject";
+            } else {
+                auto size = field<uint32_t>(request.data() + 32);
+                if (size > 4096 || size != request.size() - 36) return response(m, badArguments);
+                auto match = ioServiceMatch(request.subspan(36));
+                if (!match) return response(m, badArguments);
+                matches = match->hidPropertyTable;
+            }
+            return response(m, 0, std::span(&matches, 1));
+        }
         if (m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_entry_get_child_iterator) {
             size_t pos = 32;
             bool children = m.id == MIG_io_registry_entry_get_child_iterator;
@@ -345,7 +395,13 @@ public:
         if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf) {
             auto q = ioPropertyRequest(request, m.id);
             if (!q) return response(m, badArguments);
-            auto data = ioDisplayProperty(m.remote == framebuffer, q->key);
+            std::vector<uint8_t> property;
+            std::span<const uint8_t> data;
+            if (touch) {
+                if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
+                property = ioDigitizerProperty(q->key, IODataQueue::capacity);
+                data = property;
+            } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
             if (data.empty()) return response(m, notFound);
             uint32_t written = 0;
             if (q->fits(data.size())) {
@@ -360,23 +416,25 @@ public:
             std::memcpy(bytes.data(), words, size);
             return bytes;
         }
-        if (powerInterest(m)) {
+        if (registryInterest(m)) {
             if (request.size() < 60 || field<uint32_t>(request.data() + 24) != 1 ||
                 field<uint32_t>(request.data() + 36) != 20u << 16 || request[44] != 1)
                 return response(m, badArguments);
             auto wake = field<uint32_t>(request.data() + 28);
             size_t pos = 48;
             auto kind = ioString(request, pos, 128);
-            if (!wake || !kind || *kind != "IOAppPowerStateInterest" || pos + 4 > request.size())
+            if (!wake || !kind || *kind != (touch ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+                pos + 4 > request.size())
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
             if (count > 8 || request.size() != pos + 4 + count * 8) return response(m, badArguments);
             // The guest stays awake for this boot. Hold the notification
             // right until release without generating sleep transitions.
-            auto [kr, name] = create(IOObject{wake, powerRoot, false, IOObject::interest});
+            auto [kr, name] = create(IOObject{wake, m.remote, false, IOObject::interest});
             return kr ? response(m, kr) : portReply(m, name);
         }
-        const uint32_t open[] = {2, idroid::ipc::kTaskName, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1, 0, 0, 1, 0};
+        const uint32_t open[] = {2, idroid::ipc::kTaskName, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1,
+                                 touch ? 0x65737563u : 0u, 0, 1, 0}; // 'esuc'
         if (request.size() != 24 + sizeof open || std::memcmp(request.data() + 24, open, sizeof open))
             return response(m, badArguments);
         auto [kr, name] = create(IOObject{0, m.remote, false, IOObject::connection});
@@ -427,6 +485,8 @@ public:
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             if (match->name == "IOCoreSurfaceRoot" && display.available()) service = surfaceRoot;
         }
+        if (match->hidServiceSupport && event != "IOServiceTerminate" && display.available())
+            service = digitizer;
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
         auto [kr, name] = create(IOObject{wake, service});
         return kr ? response(m, kr) : portReply(m, name);

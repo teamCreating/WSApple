@@ -2,6 +2,7 @@
 #include "kernel/gen/trap_names.inc"
 #include "kernel/ipc_types.h"
 #include "mig.hpp"
+#include "io_digitizer_client.hpp"
 #include "../services/frontboard.hpp"
 #include "../services/trust.hpp"
 #include "../services/trust_bootstrap.hpp"
@@ -177,6 +178,7 @@ class Ports {
     };
     std::map<uint32_t, Semaphore> semaphores;
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
+    IODigitizerClient digitizer;
     IOSurfaceStore surfaces;
     std::deque<SemaphoreWait> semaphoreWaiters;
     uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
@@ -366,15 +368,19 @@ class Ports {
         if (std::ranges::none_of(ioObjects, [&](auto& entry) { return isSurfaceClient(entry.second); }))
             surfaces.retireAll();
     }
-    void releaseIOObject(uint32_t name) {
-        auto node = ioObjects.extract(name);
-        if (node.empty()) return;
-        if (isSurfaceClient(node.mapped())) retireSurfacesIfClosed();
-        auto wake = ports.find(node.mapped().wake);
+    void releaseIOWake(uint32_t name) {
+        auto wake = ports.find(name);
         if (wake != ports.end()) {
             --wake->second.inFlight;
             checkSenders(wake->second);
         }
+    }
+    void releaseIOObject(uint32_t name) {
+        auto node = ioObjects.extract(name);
+        if (node.empty()) return;
+        if (isSurfaceClient(node.mapped())) retireSurfacesIfClosed();
+        digitizer.release(name, [this](uint32_t wake) { releaseIOWake(wake); });
+        releaseIOWake(node.mapped().wake);
     }
 
     KernelMessages::IOObject* swapOwner(KernelMessages::SwapReply offer) {
@@ -840,6 +846,7 @@ class Ports {
             // can itself enqueue a notification addressed to this port.
             auto detached = ports.extract(it);
             auto dying = detached.key();
+            if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
@@ -1319,8 +1326,12 @@ class Ports {
         if (localDisplay || kernelSends.contains(m.remote)) {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
+            const auto io = ioObjects.find(m.remote);
+            const bool touch = kernel.digitizer && io != ioObjects.end() &&
+                io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.digitizer;
             if (m.id == idroid::gen::MIG_mach_ports_register ||
-                kernel.ioNotification(m) || kernel.powerInterest(m) ||
+                (touch && digitizer.complex(m.id)) ||
+                kernel.ioNotification(m) || kernel.registryInterest(m) ||
                 m.id == idroid::gen::MIG_io_service_open_extended ||
                 m.id == idroid::gen::MIG_task_set_special_port_from_user ||
                 m.id == idroid::gen::MIG_host_set_special_port_from_user ||
@@ -1368,7 +1379,19 @@ class Ports {
             bool matching = kernel.ioNotification(m) || (kernel.ioMain && m.remote == kernel.ioMain &&
                 (m.id == idroid::gen::MIG_io_service_get_matching_services_bin ||
                  m.id == idroid::gen::MIG_io_service_get_matching_service_bin));
-            auto bytes = kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
+            auto retainWake = [this](uint32_t name) {
+                if (!canReceive(name)) return false;
+                auto& port = ports.at(name);
+                if (port.shared || port.specialReply || port.makeCount == UINT32_MAX || port.inFlight == UINT32_MAX)
+                    return false;
+                ++port.makeCount;
+                ++port.inFlight;
+                return true;
+            };
+            auto bytes = touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
+                digitizer.request(m, request, guest, io->second, retainWake,
+                                  [this](uint32_t wake) { releaseIOWake(wake); }) :
+                kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
                                                                     kernelSends.at(m.remote), guest, surfaces, surfaceReply, swapReply) :
@@ -1966,6 +1989,30 @@ public:
         kernel.displayNode = newName();
         kernel.framebuffer = newName();
         kernel.surfaceRoot = newName();
+    }
+    bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
+        if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;
+        kernel.digitizer = newName();
+        if (!kernel.digitizer) return false;
+        digitizer.bind(std::move(control), std::move(source));
+        return true;
+    }
+    bool pollDigitizer() {
+        const auto name = digitizer.wake;
+        if (!name || !canReceive(name)) return false;
+        auto& port = ports.at(name);
+        if (port.shared) return false;
+        if (!port.full() && queued + sizeof(Header) <= maxQueuedBytes) {
+            digitizer.drain([&] {
+                Header h{moveSend << 8, sizeof(Header), 0, name, 0, 0};
+                std::vector<uint8_t> data(sizeof h);
+                std::memcpy(data.data(), &h, sizeof h);
+                port.queue.push_back({std::move(data), {}});
+                queued += sizeof h;
+                if (trace) std::fprintf(stderr, "\nwindow-hid queue-wake port=%x\n", name);
+            });
+        }
+        return true;
     }
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);
@@ -2566,6 +2613,7 @@ public:
             if (!refs) {
                 nameGone(send->first, false);
                 semaphores.erase(send->first);
+                digitizer.unmapOwner(send->first, guest);
                 releaseIOObject(send->first);
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;

@@ -2681,6 +2681,7 @@ public:
         ports.blocking = locks.blocking = false;
         auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
         ports.fireTimers();
+        auto watchPointer = ports.pollDigitizer();
         auto next = ports.pollReceivers(*this, [&](size_t thread, uint32_t value) {
             notify(thread, std::exchange(threads[thread].bsdSemaphore, false)
                 ? semaphoreResult(value) : Result{value});
@@ -2689,6 +2690,8 @@ public:
         });
         checkPortHardLimit(previousEntries);
         next = std::min({next, locks.expire(), ports.nextTimer(), network.pollWaits(notify)});
+        if (watchPointer)
+            next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(8));
         while (!locks.completed.empty()) {
             auto [index, result] = locks.completed.front();
             locks.completed.pop_front();
@@ -2920,6 +2923,16 @@ public:
                     if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
+                        if (children->panel->windowEnabled()) {
+                            auto panel = children->panel;
+                            auto pid = ports.selfPid;
+                            auto version = paths.systemAuditVersion;
+                            ports.enableDigitizer(
+                                [panel, pid, version](bool enable) {
+                                    return panel->setPointerSubscription(pid, version, enable);
+                                },
+                                [panel, pid, version] { return panel->popPointer(pid, version); });
+                        }
                         ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion, log = ports.trace]
                             (Frame frame, uint32_t token, uint32_t surface) {

@@ -443,7 +443,8 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     using namespace iuwp::system_process;
     if (capture && (!*capture || std::filesystem::exists(capture)))
         throw std::runtime_error("boot frame requires a new output file");
-    auto panel = std::make_shared<BootPanel>(paths.display);
+    auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
+    iuwp::BootPointerGate pointers;
     auto run = [&](const iuwp::Mounts& desktop) {
         // Keep the desktop's application presentation and input RPCs out of
         // launchd. Only the verified system compositor can publish a swap.
@@ -457,10 +458,10 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         std::atomic<bool> stop = false;
         std::thread reader([&] {
             try {
+                BootPanel::Stamp stamp{};
                 for (;;) {
                     bool last = stop.load();
                     iuwp::Frame frame{};
-                    BootPanel::Stamp stamp{};
                     if (panel->take(frame, stamp)) {
                         if (capture) {
                             saveFrame(capture, frame, true);
@@ -470,12 +471,19 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             captured = true;
                             return;
                         }
+                        frame.bootVersion = stamp.version;
                         desktop.present(std::move(frame));
                     }
-                    if (last) return;
+                    if (last || (window && desktop.cancelled())) break;
+                    if (window && stamp.sequence) {
+                        auto generation = panel->pointerGeneration(stamp);
+                        if (pointers.offer(stamp.version, generation, GetTickCount64()))
+                            panel->pumpPointers(generation, desktop.pollPointer);
+                    }
                     Sleep(8);
                 }
             } catch (...) { failure = std::current_exception(); }
+            if (window) panel->closePointers();
         });
         int result = 125;
         std::exception_ptr bootFailure;
@@ -488,7 +496,8 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         if (capture && !captured && !result) throw std::runtime_error("no system display frame submitted");
         return result;
     };
-    return window ? iuwp::runDesktop(L"iNT · iOS", paths, run, trace, iuwp::DesktopLaunch::direct) : run(paths);
+    return window ? iuwp::runDesktop(L"iNT · iOS", paths, run, trace, iuwp::DesktopLaunch::direct, &pointers)
+                  : run(paths);
 }
 
 static uint32_t editingKey(std::wstring_view name) {

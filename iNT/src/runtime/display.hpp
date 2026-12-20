@@ -27,6 +27,7 @@ struct Frame {
     uint64_t retainedStamp = 0, retainedBaseStamp = 0, changedLayers = 0;
     // Full-width scroll subtree, including both bands outside its viewport.
     std::vector<uint8_t> listTexture{};
+    uint32_t bootVersion = 0; // Host-only compositor audit version, assigned on panel copyout.
 
     int listShiftFrom(const Frame& previous) const {
         int dy = int(previous.list.down) - int(list.down);
