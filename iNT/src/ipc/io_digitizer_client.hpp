@@ -4,6 +4,8 @@
 #include "mig.hpp"
 
 namespace iuwp {
+using PollPowerButton = std::function<std::optional<std::pair<uint64_t, uint64_t>>()>;
+
 // The event service plugin is the sole consumer. Neither a client nor a
 // notification port can outlive its subscription and acquire a new stream.
 class IODigitizerClient {
@@ -17,6 +19,14 @@ class IODigitizerClient {
     bool closing = false, revokePending = false, retired = false, unread = false;
     std::function<bool(bool)> subscribe;
     PollPointer poll;
+    PollPowerButton press;
+
+    static uint64_t machTicks(uint64_t ns) {
+        using namespace idroid::commpage;
+        if (ns > INT64_MAX) return 0;
+        return ns / kTimebaseNumer * kTimebaseDenom + ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
+    }
+    static constexpr size_t keyBytes = IOPowerPress::value_type{}.size();
 
     void detach(auto& guest) {
         if constexpr (requires { guest.unmapSessionView(base, queue.page, view); }) {
@@ -52,6 +62,10 @@ public:
     void bind(std::function<bool(bool)> control, PollPointer source) {
         subscribe = std::move(control);
         poll = std::move(source);
+    }
+    void bindPowerButton(std::function<bool(bool)> control, PollPowerButton source) {
+        subscribe = std::move(control);
+        press = std::move(source);
     }
     void unsubscribe(auto drop) {
         if (wake) {
@@ -173,25 +187,33 @@ public:
     // checks, including its wrap handling. No event payload is inspected.
     bool takeDrained() {
         if (!unread || !view || !wake || retired) return false;
-        auto slot = queue.reserve(view.get(), 376);
+        auto slot = queue.reserve(view.get(), press ? keyBytes : 376);
         if (!slot || !slot->empty) return false;
         unread = false;
         return true;
     }
-    // Space is checked before taking a point, including room for a wakeup.
+    // Space is checked before taking input, including room for a wakeup.
     // The guest can't run between reserve and put on this worker.
     void drain(auto notify) {
         if (!wake || !view) return;
-        for (int i = 0; i < 16 && queue.reserve(view.get(), 376); ++i) {
-            auto p = poll();
-            if (!p) break;
-            using namespace idroid::commpage;
-            auto ticks = p->time_ns / kTimebaseNumer * kTimebaseDenom +
-                         p->time_ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
-            auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
-            if (!data) continue;
+        for (int i = 0; i < 16; ++i) {
             bool signal = false;
-            if (!queue.put(view.get(), *data, signal)) break;
+            if (press) {
+                if (!queue.canPutPair(view.get(), keyBytes)) break;
+                auto times = press();
+                if (!times) break;
+                auto data = ioPowerButtonEvents(machTicks(times->first), machTicks(times->second),
+                                                KernelMessages::powerButtonID);
+                if (!data) continue;
+                if (!queue.putPair(view.get(), *data, signal)) break;
+            } else {
+                if (!queue.reserve(view.get(), 376)) break;
+                auto p = poll();
+                if (!p) break;
+                auto data = ioDigitizerEvent(*p, machTicks(p->time_ns), KernelMessages::digitizerID);
+                if (!data) continue;
+                if (!queue.put(view.get(), *data, signal)) break;
+            }
             unread = true;
             if (signal) notify();
         }

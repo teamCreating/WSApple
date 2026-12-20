@@ -171,6 +171,8 @@ static int digitizerRPC() {
     Guest guest;
     guest.nextMapping = 8192;
     std::optional<IuwpPointer> point;
+    std::optional<std::pair<uint64_t, uint64_t>> press;
+    bool buttonSubscribed = false;
     bool foreground = false, subscribed = false;
     unsigned starts = 0, stops = 0;
     auto control = [&](bool enable) {
@@ -216,12 +218,43 @@ static int digitizerRPC() {
     CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.digitizer);
     auto device = msg[7];
     CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    // Enabling the side button must not change the touch-only snapshot
+    // already handed out. New notification and lookup cursors see both.
+    auto buttonControl = [&](bool enable) { buttonSubscribed = enable; return true; };
+    auto buttonSource = [&] { return std::exchange(press, std::nullopt); };
+    CHECK(!app.enablePowerButton({}, buttonSource) && !app.enablePowerButton(buttonControl, {}));
+    CHECK(app.enablePowerButton(buttonControl, buttonSource) && !app.enablePowerButton(buttonControl, buttonSource));
+    auto button = app.kernel.powerButton;
+    CHECK(button && button != device);
+    CHECK(!rpc(iterator, MIG_io_iterator_reset) && status(0));
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[7] == device);
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && !msg[7]);
+    uint32_t query[27]{0, 1, 96};
+    std::copy_n(match.data() + 14, 24, query + 3);
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && msg[7] == device);
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, query) && msg[1] == 40 && msg[7]);
+    auto services = msg[7];
+    CHECK(!rpc(main, 2884, match, true) && msg[1] == 40 && msg[7] && msg[7] != services);
+    auto published = msg[7];
+    for (auto expected : {device, button, 0u}) {
+        for (auto cursor : {services, published})
+            CHECK(!rpc(cursor, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == expected);
+    }
+    CHECK(!rpc(main, 2884, terminate, true) && msg[1] == 40 && msg[7]);
+    CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
     uint32_t conforms[9]{0, 1, 0, 18};
     std::memcpy(conforms + 4, "IOHIDEventService", 18);
+    CHECK(!rpc(button, MIG_io_object_get_class) && msg[10] == 18 && !std::memcmp(msg + 11, conforms + 4, 18));
+    CHECK(!rpc(button, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+    CHECK(!rpc(button, MIG_io_registry_entry_get_name) && msg[10] == 19 &&
+          !std::memcmp(msg + 11, "WSApplePowerButton", 19));
     CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
     conforms[4] ^= 1;
     CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && !msg[9]);
     constexpr auto sender = iuwp::KernelMessages::digitizerID;
+    constexpr auto buttonID = iuwp::KernelMessages::powerButtonID;
+    CHECK(buttonID != sender && !rpc(button, MIG_io_registry_entry_get_registry_entry_id) && msg[1] == 44 &&
+          !msg[8] && (msg[9] | (uint64_t(msg[10]) << 32)) == buttonID);
     CHECK(!rpc(device, MIG_io_registry_entry_get_registry_entry_id) && msg[1] == 44 && !msg[8] &&
           (msg[9] | (uint64_t(msg[10]) << 32)) == sender);
     uint32_t table[12]{0, 1, 36, 0xd3};
@@ -235,21 +268,32 @@ static int digitizerRPC() {
           msg[10] == 19 && !std::memcmp(msg + 11, "WSAppleTouchScreen", 19));
 
     constexpr uint32_t buffer = 4096;
-    auto property = [&]<size_t N>(const char (&key)[N], bool buffered) {
+    auto property = [&]<size_t N>(uint32_t service, const char (&key)[N], bool buffered) {
         constexpr size_t n = 7 + (N + 3) / 4;
         uint32_t body[n + 5]{0, 1, 0, 1, 0, 0, N};
         std::memcpy(body + 7, key, N);
         body[n + 1] = buffer;
-        body[n + 3] = 64;
-        return rpc(device, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
+        body[n + 3] = 1024;
+        return rpc(service, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
                    std::span<const uint32_t>(body, n + (buffered ? 5 : 1)));
     };
     auto value = msg + buffer / 4;
-    CHECK(!property("QueueSize", true) && msg[1] == 64 && !msg[10] && msg[13] == 16 &&
+    CHECK(!property(device, "QueueSize", true) && msg[1] == 64 && !msg[10] && msg[13] == 16 &&
           value[0] == 0xd3 && value[1] == 0x84000020 && value[2] == 16372 && !value[3]);
-    CHECK(!property("HIDEventServiceProperties", false) && msg[1] == 56 && msg[7] == 8192 && !msg[8] &&
+    CHECK(!property(device, "HIDEventServiceProperties", false) && msg[1] == 56 && msg[7] == 8192 && !msg[8] &&
           msg[10] == msg[13] && msg[10] > 8 && msg[2048] == 0xd3 && msg[2049] == 0x8100000a);
-    CHECK(!property("VendorID", true) && status(0xe00002f0));
+    CHECK(!property(device, "VendorID", true) && status(0xe00002f0));
+    CHECK(!property(button, "HIDEventServiceProperties", true) && msg[1] == 64 && !msg[10] && msg[13] <= 1024);
+    std::array<iuwp::IOPropertyInfo, 10> info{};
+    CHECK(iuwp::ioServiceMatch({reinterpret_cast<const uint8_t*>(value), msg[13]}, info));
+    CHECK(info[1].key == "Built-In" && info[1].kind == 11 && info[1].scalar == 1 &&
+          info[2].key == "DisplayIntegrated" && info[2].kind == 11 && !info[2].scalar &&
+          info[5].key == "PrimaryUsagePage" && info[5].scalar == 0x0c &&
+          info[6].key == "PrimaryUsage" && info[6].scalar == 0x30 &&
+          info[9].key == "QueueSize" && info[9].scalar == 16372);
+    CHECK(!property(button, "DeviceUsagePairs", true) && msg[13] == 72 && value[1] == 0x82000001 &&
+          value[2] == 0x81000002 && !std::memcmp(value + 4, "DeviceUsagePage", 16) && value[9] == 0x0c &&
+          !std::memcmp(value + 12, "DeviceUsage", 12) && value[16] == 0x30);
 
     uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
     CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && status(uint32_t(-304)));
@@ -313,15 +357,48 @@ static int digitizerRPC() {
     CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 1);
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
     CHECK(!rpc(client, 2864, unmap, true) && status(4) && views.contains(address));
+
+    // The two plugins own separate mappings, notification rights and
+    // subscription lifetimes, even when both sources become ready together.
+    auto buttonWake = trap(M_mach_reply_port);
+    CHECK(!rpc(button, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && msg[7] != client);
+    auto buttonClient = msg[7];
+    CHECK(!rpc(buttonClient, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
+    CHECK(!rpc(buttonClient, 2863, map, true) && status(3) && views.size() == 1 && subscribed);
+    guest.sessionLimit = 2;
+    CHECK(!rpc(buttonClient, 2863, map, true) && msg[1] == 52 && !msg[8] && msg[11] == 16384 && !msg[12]);
+    auto buttonAddress = msg[9] | (uint64_t(msg[10]) << 32);
+    CHECK(buttonAddress != address && views.size() == 2 && views.contains(buttonAddress));
+    auto* buttonPage = static_cast<uint8_t*>(views.at(buttonAddress).owner.get());
+    CHECK(buttonPage != page && !buttonSubscribed);
+    notify[1] = buttonWake;
+    CHECK(!rpc(buttonClient, 2867, notify, true) && status(0) && buttonSubscribed && subscribed);
     app.trace = true;
-    CHECK(app.pollDigitizer() && !app.messageSize(wake));
+    CHECK(app.pollDigitizer() && !app.messageSize(wake) && !app.messageSize(buttonWake));
+    press.emplace(900000000, 980000000);
     point = IuwpPointer{IUWP_POINTER_DOWN, 1, 0.25f, 0.75f, 1000000000};
-    CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24 && !app.messageSize(discovery));
+    CHECK(app.pollDigitizer() && !point && !press && app.messageSize(wake) == 24 &&
+          app.messageSize(buttonWake) == 24 && !app.messageSize(discovery));
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, buttonWake}) && msg[1] == 24 &&
+          msg[3] == buttonWake && !msg[5] && !app.messageSize(buttonWake) && app.messageSize(wake) == 24);
+    const uint32_t header[]{16372, 0, 128};
+    CHECK(!std::memcmp(buttonPage, header, sizeof header));
+    auto keyboard = [&](size_t offset, uint32_t ticks, uint32_t down) {
+        const uint32_t record[]{60, ticks, 0, uint32_t(buttonID), uint32_t(buttonID >> 32), 1, 0, 1,
+                                32, 3, 1, 0, 0x0030000c, down, 0, 1};
+        return !std::memcmp(buttonPage + sizeof header + offset, record, sizeof record);
+    };
+    CHECK(keyboard(0, 21600000, 1) && keyboard(64, 23520000, 0));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && msg[3] == wake && !msg[5]);
     CHECK(word(0) == 16372 && !word(4) && word(8) == 380 && word(12) == 376);
     CHECK(word(16) == 24000000 && !word(20)); // One second at the guest 125/3 timebase.
     CHECK((word(24) | (uint64_t(word(28)) << 32)) == sender && word(40) == 2 &&
           word(44) == 160 && word(48) == 11 && word(96) == 7 && word(228) == 1 && word(236) == 11);
+    std::memcpy(buttonPage + 4, buttonPage + 8, 4);
+    CHECK(app.pollDigitizer() && !word(4) && word(8) == 380 && !app.messageSize(buttonWake));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, buttonClient}) &&
+          !buttonSubscribed && subscribed && views.size() == 1 && views.contains(address));
+    guest.sessionLimit = 1;
     // Wake only on the empty-to-nonempty transition. Advance the consumer's
     // head in the actual mapped page before the final lift.
     point = IuwpPointer{IUWP_POINTER_MOVE, 1, 0.5f, 0.5f, 1010000000};

@@ -84,7 +84,7 @@ struct Desktop {
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
     bool reportedBootPaint = false;
-    uint32_t paintedEpoch = 0;
+    BootFrameStamp paintedBoot{};
     uint64_t paintedAt = 0;
     std::atomic<uint64_t> focusSession{0};
     uint64_t pendingFocus = 0;
@@ -498,10 +498,10 @@ struct Desktop {
         if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
             !IsIconic(window) && IsWindowVisible(window)) {
             const auto& stamp = image.boot;
-            if (paintedEpoch != stamp.epoch) {
-                paintedEpoch = stamp.epoch;
+            if (paintedBoot.epoch != stamp.epoch || (!stamp.epoch && paintedBoot.sequence != stamp.sequence)) {
                 paintedAt = GetTickCount64();
             }
+            paintedBoot = stamp;
             if (trace && !reportedBootPaint && image.variedBootRGB()) {
                 std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
                              "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
@@ -579,15 +579,21 @@ struct Desktop {
         } else setShift(destination);
     }
 
-    bool acceptsPointer() {
-        if (!boot) return true;
+    std::optional<uint64_t> bootMessageTime() const {
         if (closing || finished || GetFocus() != window || GetForegroundWindow() != window ||
-            !IsWindowVisible(window) || IsIconic(window)) return false;
+            !IsWindowVisible(window) || IsIconic(window)) return {};
         // A queued DOWN may predate the paint or subscription. Reconstruct
         // its timestamp across the 32-bit message clock's wrap.
         auto now = GetTickCount64();
         auto age = DWORD(now) - DWORD(GetMessageTime());
-        if (age > now || !boot->accept(pointers, paintedEpoch, paintedAt, now - age)) return false;
+        if (age > now) return {};
+        return now - age;
+    }
+
+    bool acceptsPointer() {
+        if (!boot) return true;
+        auto time = bootMessageTime();
+        if (!time || !boot->accept(pointers, paintedBoot.epoch, paintedAt, *time)) return false;
         if (GetCapture() == window && !pointers.contact()) ReleaseCapture();
         return true;
     }
@@ -742,6 +748,19 @@ struct Desktop {
                 break;
             case WM_KEYDOWN:
                 if (!self->boot && self->shortcut(w, l)) return 0;
+                if (self->boot && w == VK_F9 && (l & (1u << 30))) return 0;
+                [[fallthrough]];
+            case WM_KEYUP:
+                if (self->boot && w == VK_F9) {
+                    auto time = self->bootMessageTime();
+                    if (!time || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 ||
+                        GetKeyState(VK_MENU) < 0 || GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
+                        self->boot->cancelButton();
+                    else if (self->boot->buttonKey(message == WM_KEYDOWN, self->paintedBoot,
+                                                   self->paintedAt, *time) && self->trace)
+                        std::fprintf(stderr, "\nwindow-power short-press sequence=%u\n", self->paintedBoot.sequence);
+                    return 0;
+                }
                 break;
             // Let the default IME window manage composition. WM_IME_CHAR
             // delivers committed UTF-16 to this Unicode window exactly once.
@@ -777,6 +796,7 @@ struct Desktop {
                 self->resetImePlacement();
                 [[fallthrough]];
             case WM_CANCELMODE:
+                if (self->boot) self->boot->cancelButton();
                 self->endPreview();
                 self->cancelContact();
                 break;
@@ -787,7 +807,8 @@ struct Desktop {
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
             case WM_SIZE:
-                self->paintedEpoch = 0;
+                self->paintedBoot = {};
+                if (self->boot) self->boot->cancelButton();
                 self->endPreview();
                 self->cancelContact();
                 self->scene.show(w != SIZE_MINIMIZED);
@@ -1018,8 +1039,10 @@ struct Desktop {
                     // UIKit can send smaller animation frames. Pointer positions
                     // are normalized to the viewport, which only changes shape
                     // when the aspect ratio changes.
-                    if (boot && image.boot.epoch != next.boot.epoch) {
-                        paintedEpoch = 0;
+                    if (boot && (image.boot.epoch != next.boot.epoch ||
+                                 (!next.boot.epoch && image.boot.sequence != next.boot.sequence))) {
+                        paintedBoot = {};
+                        boot->cancelButton();
                         cancelContact();
                     } else if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)
                         cancelContact();

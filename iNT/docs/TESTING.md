@@ -90,6 +90,10 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在上面的采集命令中添加 `--window` 并换用新的证据目录，可以在窗口中观察系统面板。直接运行宿主时，将 `--frame` 和文件名替换为 `--window`。两种模式都要求指定 `--display`。只有窗口模式向通过身份校验的 backboardd 提供虚拟触摸屏。原版 HID 插件须先匹配服务并订阅通知，窗口还须已绘制当前进程的画面且处于前台并拥有焦点，才会转发主触点或鼠标左键。切换显示进程或重新订阅会清空先前的输入。截帧模式不开启该设备。
 
+在已绘制当前系统画面且有焦点的前台窗口中，单独短按 F9（按下到释放不超过一秒）会向虚拟侧边键发送一次按下和释放。系统熄屏后须等最后一次清层已绘制且同一显示连接完成关屏。单纯撤层不会启用唤醒，熄屏期间不转发触摸。切换焦点、窗口尺寸、显示进程或订阅会取消未完成的按键。该设备只提供 Consumer Power，不转发键盘文字或改变 Windows 电源状态。
+
+核对父进程的 `window-power short-press` 和 backboardd 的 `window-power queue-wake`、同端口的 `queue-drained`。确认唤醒还需看到关屏后新的 `panel-power=1`、面板提交与窗口画面。侧边键通知不计入触摸证据。
+
 窗口采集报告将 `window` 设为真，不生成 `panelOutput`。已核验的 backboardd 在 `milestones.windowHidSetup` 中保留同一设备和连接完成的最长连续步骤。下列字段的值是 `workers/<pid>.stderr.log` 中从 1 开始的物理行号。
 
 | 字段 | 该行可确认的动作 |

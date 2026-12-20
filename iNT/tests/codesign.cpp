@@ -171,6 +171,55 @@ static bool checkPanelPointers() {
            !worker.setPointerSubscription(14, 25, true);
 }
 
+static bool checkPanelButton() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 1};
+    BootPanel panel(display, nullptr, true);
+    BootPanel worker(display, panel.handle()), other(display, panel.handle());
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 2;
+    frame.height = 1;
+    frame.bgra.resize(8);
+    auto route = [&] { return panel.buttonRoute(shown, GetTickCount64()); };
+    if (panel.setButtonSubscription(13, 23, true) || worker.setButtonSubscription(1, 23, true) ||
+        !worker.setButtonSubscription(13, 23, true) || route() ||
+        !worker.publish(frame, stamp) || !panel.take(copy, shown) ||
+        other.setButtonSubscription(13, 23, true) || panel.pointerGeneration(shown)) return false;
+    auto first = route();
+    if (!first || panel.pressButton(first, 0, 1) || panel.pressButton(first, 2, 1) ||
+        panel.pressButton(first, 1, 1000000002) || !panel.pressButton(first, 1, 2) ||
+        panel.pressButton(first, 3, 4) || other.popButton(13, 23) || worker.popButton(13, 24) ||
+        worker.popButton(13, 23) != std::pair<uint64_t, uint64_t>{1, 2} ||
+        worker.popButton(13, 23) || panel.pressButton(first, 2, 3) ||
+        !panel.pressButton(first, 3, 4)) return false;
+    // Neither a withdrawal nor a different client's stale power transition
+    // can arm a blank screen. The last contact stream remains revoked.
+    if (!worker.clear(13, 23, 1, 2) || route() || worker.popButton(13, 23) ||
+        !panel.take(copy, shown) || route() || !worker.clear(13, 23, 2, 3)) return false;
+    worker.panelPower(13, 23, 2);
+    worker.panelPower(13, 24, 3);
+    if (!panel.take(copy, shown) || route()) return false;
+    worker.panelPower(13, 23, 3);
+    auto wake = route();
+    if (!wake || wake == first || panel.pointerGeneration(shown) || panel.pressButton(first, 5, 6) ||
+        !panel.pressButton(wake, 5, 6) || !worker.popButton(13, 23) ||
+        !panel.pressButton(wake, 7, 8) || !worker.setButtonSubscription(13, 23, false) ||
+        !worker.setButtonSubscription(13, 23, true) || worker.popButton(13, 23) ||
+        !route() || route() == wake) return false;
+    worker.panelPower(13, 23, 0);
+    if (route() || panel.pressButton(wake, 9, 10)) return false;
+    stamp.token = 4;
+    if (!worker.publish(frame, stamp) || !panel.take(copy, shown) ||
+        !panel.pressButton(route(), 11, 12) || !other.setButtonSubscription(14, 24, true)) return false;
+    stamp = {14, 24, 1, 43, 0};
+    if (!other.publish(frame, stamp) || route() || worker.popButton(13, 23) ||
+        !panel.take(copy, shown) || other.popButton(14, 24) || !panel.pressButton(route(), 13, 14)) return false;
+    panel.closePointers();
+    return !route() && !other.popButton(14, 24);
+}
+
 static bool checkRestrictMarker() {
     using namespace a64;
     constexpr uint64_t base = 0x100000000, next = base + 0x4000;
@@ -522,6 +571,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPanelPointers()) return 18;
     if (!checkInheritedServiceIdentity()) return 19;
     if (!checkServiceJetsam()) return 20;
+    if (!checkPanelButton()) return 21;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

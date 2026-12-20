@@ -37,6 +37,22 @@ int main() {
         CHECK(!gate.offer(24, 3, 13) && !gate.accept(contacts, 23, 5, 14));
         CHECK(!gate.offer(24, 3, 15) && gate.accept(contacts, 24, 15, 16));
         CHECK(contacts.empty() && gate.offer(24, 3, 17));
+        BootFrameStamp painted{13, 23, 1, 42, 1, 1};
+        uint32_t route = 1, taps = 0;
+        gate.buttonRoute = [&](const BootFrameStamp&, uint64_t) { return route; };
+        gate.pressButton = [&](uint32_t id, uint64_t down, uint64_t up) {
+            ++taps;
+            return id == route && down && up >= down;
+        };
+        CHECK(!gate.buttonKey(true, {}, 0, 0) && !gate.buttonKey(false, painted, 1, 2));
+        CHECK(!gate.buttonKey(true, painted, 2, 1) && !gate.buttonKey(false, painted, 2, 3));
+        CHECK(!gate.buttonKey(true, painted, 1, 2));
+        gate.cancelButton();
+        CHECK(!gate.buttonKey(false, painted, 1, 3) && !gate.buttonKey(true, painted, 1, 4));
+        ++route;
+        CHECK(!gate.buttonKey(false, painted, 1, 5) && !taps);
+        CHECK(!gate.buttonKey(true, painted, 1, 6) && gate.buttonKey(false, painted, 1, 7));
+        CHECK(!gate.buttonKey(false, painted, 1, 8) && taps == 1);
     }
     {
         // Four rows above the list, eight below. Composite the translucent

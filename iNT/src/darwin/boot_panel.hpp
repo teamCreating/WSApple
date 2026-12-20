@@ -3,6 +3,7 @@
 #pragma once
 #include "../runtime/display.hpp"
 #include <stdexcept>
+#include <utility>
 #include <windows.h>
 
 namespace iuwp::system_process {
@@ -28,12 +29,18 @@ private:
             return true;
         }
     };
+    struct Button {
+        uint32_t generation;
+        uint64_t since, down, up;
+    };
     struct Header {
         LONG busy;
         Stamp stamp;
         LONG window;
         uint32_t serial;
         Contacts contacts;
+        Button button;
+        uint32_t offToken;
     };
     struct Lock {
         Header* owner = nullptr;
@@ -52,6 +59,7 @@ private:
     // Local to the verified worker view, including a subscription made
     // before its first frame. No other inherited view may drain this queue.
     uint32_t subscriber = 0, version = 0, generation = 0;
+    uint32_t buttonPid = 0, buttonAudit = 0, buttonGeneration = 0;
 
     bool owns(uint32_t pid, uint32_t audit) const {
         return shared->stamp.pid == pid && shared->stamp.version == audit;
@@ -59,6 +67,15 @@ private:
     void arm() {
         if (shared->serial != UINT32_MAX)
             generation = shared->contacts.generation = ++shared->serial;
+    }
+    void resetButton() {
+        shared->button = {};
+        buttonGeneration = 0;
+        if (buttonPid && owns(buttonPid, buttonAudit) && windowEnabled() &&
+            (shared->stamp.surface || shared->offToken) && shared->serial != UINT32_MAX) {
+            buttonGeneration = ++shared->serial;
+            shared->button = {buttonGeneration, GetTickCount64(), 0, 0};
+        }
     }
 
 public:
@@ -87,7 +104,10 @@ public:
     BootPanel& operator=(const BootPanel&) = delete;
     ~BootPanel() {
         if (section) closePointers();
-        else if (generation) setPointerSubscription(subscriber, version, false);
+        else {
+            if (generation) setPointerSubscription(subscriber, version, false);
+            if (buttonGeneration) setButtonSubscription(buttonPid, buttonAudit, false);
+        }
         UnmapViewOfFile(shared);
         if (section) CloseHandle(section);
     }
@@ -99,7 +119,72 @@ public:
     void closePointers() {
         if (!section || !InterlockedExchange(&shared->window, 0)) return;
         Lock lock(shared);
-        if (lock.owner) shared->contacts = {};
+        if (lock.owner) {
+            shared->contacts = {};
+            shared->button = {};
+        }
+    }
+
+    bool setButtonSubscription(uint32_t pid, uint32_t audit, bool enabled) {
+        if (section || pid <= 1 || audit <= 1 ||
+            (buttonPid && (buttonPid != pid || buttonAudit != audit))) return false;
+        Lock lock(shared);
+        if (!lock.owner || !windowEnabled()) return false;
+        if (!enabled) {
+            if (!buttonPid) return false;
+            if (buttonGeneration && shared->button.generation == buttonGeneration) shared->button = {};
+            buttonPid = buttonAudit = buttonGeneration = 0;
+            return true;
+        }
+        if (!owns(pid, audit) && audit <= shared->stamp.version) return false;
+        if (owns(pid, audit) && shared->button.generation != buttonGeneration) return false;
+        if (buttonPid) return true;
+        if (shared->serial == UINT32_MAX) return false;
+        buttonPid = pid;
+        buttonAudit = audit;
+        if (owns(pid, audit)) resetButton();
+        return true;
+    }
+
+    // A temporary withdrawal isn't a power-off. Only the compositor that
+    // cleared the last visible surface can arm a wake from that blank frame.
+    void panelPower(uint32_t pid, uint32_t audit, uint32_t offToken) {
+        if (section) return;
+        Lock lock(shared);
+        if (!lock.owner || !owns(pid, audit) || shared->stamp.surface ||
+            (offToken && shared->stamp.token != offToken)) return;
+        shared->offToken = offToken;
+        resetButton();
+    }
+
+    uint32_t buttonRoute(const Stamp& painted, uint64_t eventTime) const {
+        if (!section || !painted.sequence) return 0;
+        Lock lock(shared);
+        if (!lock.owner || !windowEnabled() || !owns(painted.pid, painted.version) ||
+            shared->stamp.epoch != painted.epoch || eventTime < shared->button.since) return 0;
+        if (!painted.epoch && (painted.sequence != shared->stamp.sequence ||
+            !shared->offToken || painted.token != shared->offToken)) return 0;
+        return shared->button.generation;
+    }
+
+    bool pressButton(uint32_t route, uint64_t down, uint64_t up) {
+        if (!section || !route || !down || up <= down || up - down > 1000000000) return false;
+        Lock lock(shared);
+        if (!lock.owner || !windowEnabled()) return false;
+        auto& button = shared->button;
+        if (route != button.generation || button.down || down <= button.up) return false;
+        button.down = down;
+        button.up = up;
+        return true;
+    }
+
+    std::optional<std::pair<uint64_t, uint64_t>> popButton(uint32_t pid, uint32_t audit) {
+        if (!buttonGeneration || pid != buttonPid || audit != buttonAudit) return {};
+        Lock lock(shared, 1);
+        if (!lock.owner || !windowEnabled() || !owns(pid, audit)) return {};
+        auto& button = shared->button;
+        if (button.generation != buttonGeneration || !button.down) return {};
+        return std::pair{std::exchange(button.down, 0), button.up};
     }
 
     bool setPointerSubscription(uint32_t pid, uint32_t audit, bool enabled) {
@@ -184,6 +269,8 @@ public:
         generation = 0;
         std::fill_n(reinterpret_cast<uint32_t*>(shared + 1), bytes / 4, 0xff000000u);
         shared->stamp = {pid, audit, token, 0, shared->stamp.sequence + 1};
+        shared->offToken = 0;
+        resetButton();
         return true;
     }
 
@@ -206,6 +293,10 @@ public:
         next.epoch = start ? next.sequence : shared->stamp.epoch;
         std::memcpy(shared + 1, frame.bgra.data(), bytes);
         shared->stamp = next;
+        if (start) {
+            shared->offToken = 0;
+            resetButton();
+        }
         return true;
     }
 

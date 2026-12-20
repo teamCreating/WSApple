@@ -445,6 +445,12 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         throw std::runtime_error("boot frame requires a new output file");
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
     iuwp::BootPointerGate pointers;
+    pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
+        return panel->buttonRoute(painted, time);
+    };
+    pointers.pressButton = [panel](uint32_t route, uint64_t down, uint64_t up) {
+        return panel->pressButton(route, down, up);
+    };
     auto run = [&](const iuwp::Mounts& desktop) {
         // Keep the desktop's application presentation and input RPCs out of
         // launchd. Only the verified system compositor can publish a swap.

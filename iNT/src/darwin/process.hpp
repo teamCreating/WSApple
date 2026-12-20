@@ -2976,6 +2976,16 @@ public:
                 [panel, pid, version] { return panel->popPointer(pid, version); });
             if (ports.trace) std::fprintf(stderr, "window-hid pid=%u version=%u device=%x enabled=%d\n",
                                           pid, version, ports.kernel.digitizer, int(enabled));
+            if (enabled) {
+                ports.kernel.panelPower = [panel, pid, version](uint32_t token) {
+                    panel->panelPower(pid, version, token);
+                };
+                auto button = ports.enablePowerButton(
+                    [panel, pid, version](bool enable) { return panel->setButtonSubscription(pid, version, enable); },
+                    [panel, pid, version] { return panel->popButton(pid, version); });
+                if (ports.trace) std::fprintf(stderr, "window-power pid=%u version=%u device=%x enabled=%d\n",
+                                              pid, version, ports.kernel.powerButton, int(button));
+            }
         }
         for (auto address : {kCommpage, kCommpageRo}) {
             if (cache && cache->overlaps(address, kPage))

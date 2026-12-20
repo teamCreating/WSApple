@@ -278,7 +278,27 @@ class BootPointerGate {
     uint32_t version = 0, generation = 0;
     uint64_t since = 0;
     bool enabled = false, active = false;
+    // The desktop thread owns the key latch. Send complete short presses
+    // only, so focus loss can never leave a guest key held down.
+    uint32_t heldRoute = 0;
+    uint64_t heldAt = 0;
 public:
+    std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
+    std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
+    void cancelButton() { heldRoute = 0; }
+    bool buttonKey(bool down, const BootFrameStamp& painted, uint64_t paintedAt, uint64_t eventTime) {
+        auto previous = std::exchange(heldRoute, 0);
+        if (!painted.sequence || eventTime < paintedAt || !buttonRoute || !pressButton) return false;
+        auto route = buttonRoute(painted, eventTime);
+        if (!route) return false;
+        auto time = PointerQueue::timestamp();
+        if (down) {
+            heldRoute = route;
+            heldAt = time;
+            return false;
+        }
+        return route == previous && pressButton(route, heldAt, time);
+    }
     bool offer(uint32_t audit, uint32_t subscription, uint64_t now) {
         std::lock_guard lock(mutex);
         // A busy panel can temporarily return zero. Do not reset an active

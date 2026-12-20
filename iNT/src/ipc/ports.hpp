@@ -190,7 +190,7 @@ class Ports {
     };
     std::map<uint32_t, Semaphore> semaphores;
     std::map<uint32_t, KernelMessages::IOObject> ioObjects;
-    IODigitizerClient digitizer;
+    IODigitizerClient digitizer, powerButton;
     IOSurfaceStore surfaces;
     std::deque<SemaphoreWait> semaphoreWaiters;
     uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
@@ -483,6 +483,7 @@ class Ports {
         if (node.empty()) return;
         if (isSurfaceClient(node.mapped())) retireSurfacesIfClosed();
         digitizer.release(name, [this](uint32_t wake) { releaseIOWake(wake); });
+        powerButton.release(name, [this](uint32_t wake) { releaseIOWake(wake); });
         releaseIOWake(node.mapped().wake);
     }
 
@@ -993,6 +994,7 @@ class Ports {
             auto detached = ports.extract(it);
             auto dying = detached.key();
             if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
+            if (powerButton.wake == dying) powerButton.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
@@ -1519,8 +1521,10 @@ class Ports {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
             const auto io = ioObjects.find(m.remote);
-            const bool touch = kernel.digitizer && io != ioObjects.end() &&
-                io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.digitizer;
+            IODigitizerClient* hid = nullptr;
+            if (io != ioObjects.end() && io->second.kind == KernelMessages::IOObject::connection &&
+                kernel.isHidService(io->second.service))
+                hid = io->second.service == kernel.powerButton ? &powerButton : &digitizer;
             const bool panel = trace && kernel.framebuffer && io != ioObjects.end() &&
                 io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.framebuffer;
             if (panel && m.id == IODigitizerClient::notify64 && m.send_size == 60 &&
@@ -1532,7 +1536,7 @@ class Ports {
                     std::fprintf(stderr, " panel-notify=%u install=%d", words[12], int(words[7] != 0));
             }
             if (m.id == idroid::gen::MIG_mach_ports_register ||
-                (touch && digitizer.complex(m.id)) ||
+                (hid && hid->complex(m.id)) ||
                 kernel.ioNotification(m) || kernel.registryInterest(m) ||
                 m.id == idroid::gen::MIG_io_service_open_extended ||
                 m.id == idroid::gen::MIG_task_set_special_port_from_user ||
@@ -1644,9 +1648,9 @@ class Ports {
             auto bytes = m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
                 extractOnce() :
                 bankViews.contains(m.remote) ? bankViewReply(m, request) :
-                touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
-                digitizer.request(m, request, memory, io->second, retainWake,
-                                  [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
+                hid && m.id != idroid::gen::MIG_io_object_get_retain_count ?
+                hid->request(m, request, memory, io->second, retainWake,
+                             [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
                 kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
@@ -1706,7 +1710,7 @@ class Ports {
                              field<uint32_t>(request.data() + request.size() - sizeof(uint32_t)),
                              returnedPort ? field<uint32_t>(bytes.data() + 28) : 0,
                              returnedPort ? 0 : field<int32_t>(bytes.data() + 32));
-            } else if (trace && touch && m.id == MIG_io_connect_set_properties) {
+            } else if (trace && hid && m.id == MIG_io_connect_set_properties) {
                 // Offsets 28..39 contain an OOL pointer and copy flags, not
                 // the NDR and scalar arguments of an ordinary inline request.
                 std::fprintf(stderr, " mig=%u kr=%d", m.id, field<int32_t>(bytes.data() + 32));
@@ -2277,24 +2281,38 @@ public:
         digitizer.bind(std::move(control), std::move(source));
         return true;
     }
-    bool pollDigitizer() {
-        const auto name = digitizer.wake;
+    bool enablePowerButton(std::function<bool(bool)> control, PollPowerButton source) {
+        if (!kernel.digitizer || kernel.powerButton || !control || !source) return false;
+        kernel.powerButton = newName();
+        if (!kernel.powerButton) return false;
+        powerButton.bindPowerButton(std::move(control), std::move(source));
+        return true;
+    }
+private:
+    bool pollHidClient(IODigitizerClient& client, const char* label) {
+        const auto name = client.wake;
         if (!name || !canReceive(name)) return false;
         auto& port = ports.at(name);
         if (port.shared) return false;
-        if (digitizer.takeDrained() && trace)
-            std::fprintf(stderr, "\nwindow-hid queue-drained port=%x\n", name);
+        if (client.takeDrained() && trace)
+            std::fprintf(stderr, "\n%s queue-drained port=%x\n", label, name);
         if (!port.full() && queued + sizeof(Header) <= maxQueuedBytes) {
-            digitizer.drain([&] {
+            client.drain([&] {
                 Header h{moveSend << 8, sizeof(Header), 0, name, 0, 0};
                 std::vector<uint8_t> data(sizeof h);
                 std::memcpy(data.data(), &h, sizeof h);
                 port.queue.push_back({std::move(data), {}});
                 queued += sizeof h;
-                if (trace) std::fprintf(stderr, "\nwindow-hid queue-wake port=%x\n", name);
+                if (trace) std::fprintf(stderr, "\n%s queue-wake port=%x\n", label, name);
             });
         }
         return true;
+    }
+public:
+    bool pollDigitizer() {
+        const bool touch = pollHidClient(digitizer, "window-hid");
+        const bool button = pollHidClient(powerButton, "window-power");
+        return touch || button;
     }
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);
@@ -2894,6 +2912,7 @@ public:
                 nameGone(send->first, false);
                 semaphores.erase(send->first);
                 digitizer.unmapOwner(send->first, memory);
+                powerButton.unmapOwner(send->first, memory);
                 releaseIOObject(send->first);
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
