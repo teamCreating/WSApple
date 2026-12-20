@@ -135,13 +135,29 @@ std::map<uint32_t, uint32_t> prepareBrokerNames(Envelope& e, uint32_t error, uin
     return grants;
 }
 
+// RunningBoard starts monitoring a launch as soon as launchd returns its PID.
+// A grant can answer local name/audit queries before the app's first send.
+// Never populate the receive history or authorize a descriptor from it.
+std::optional<PeerIdentity> foregroundPeer(uint32_t pid) {
+    if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || pid <= 1 || pid == selfPid ||
+        kernel.gid || !systemTransport() || sessionDisconnected) return {};
+    BootAudit audit{};
+    auto task = session.foregroundTask(pid, audit);
+    if (!task || audit.pid != pid || !audit.version || audit.uid != 501 || audit.gid != 501) return {};
+    auto newest = newestSenderTask.find(pid);
+    if (newest != newestSenderTask.end() && newest->second > task) return {};
+    return PeerIdentity{audit, task};
+}
+
 std::optional<PeerIdentity> livePeer(uint32_t pid) {
     if (!canQueryTaskNames()) return {};
     auto peer = observedPeer(pid);
     // The private bridge checks the sender is a live signed sibling at
     // the delivered audit version. Guest-supplied PIDs alone never suffice.
-    if (!peer || !liveSender(peer->identity, peer->senderTask)) return {};
-    return peer;
+    if (peer && liveSender(peer->identity, peer->senderTask)) return peer;
+    auto granted = foregroundPeer(pid);
+    if (trace && granted) std::fprintf(stderr, " ipc=foreground-task pid=%u version=%u", pid, granted->identity.version);
+    return granted;
 }
 
 std::optional<BootAudit> taskNameIdentity(uint32_t name) {
@@ -152,7 +168,9 @@ std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     // An explicit send right grants this one audit query even to a mobile
     // receiver. It never grants a general task_name_for_pid lookup.
     if (!entry.delivered && !canQueryTaskNames()) return {};
-    if (!knownTarget(entry.target)) return {};
+    // A sender-name descriptor can precede a failed OOL mapping. Its
+    // delivery must neither create nor cancel the independent launch grant.
+    if (!knownTarget(entry.target) && foregroundPeer(entry.target.identity.pid) != entry.target) return {};
     return entry.target.identity;
 }
 

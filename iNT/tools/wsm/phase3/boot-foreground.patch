@@ -1,0 +1,79 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -51,6 +51,8 @@
+     BootPublishImage(u32, Vec<u8>),
+     BootPeerImage(u32, u32),
+     BootStatuses(Vec<u32>),
++    BootEnableTaskNameBroker,
++    BootForegroundTask(u32),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+ pub(crate) struct Packet {
+@@ -89,6 +91,7 @@
+     BootMessage(Packet, u32, BootAudit),
+     BootImage(Vec<u8>),
+     BootStatuses(Vec<[u32; 2]>),
++    BootForegroundTask(u32, BootAudit),
+ }
+
+ enum Service {
+@@ -193,6 +196,22 @@
+         }
+         match self.call(Request::BootPeerImage(pid, version)) {
+             Reply::BootImage(bytes) => Ok(bytes),
++            Reply::Value(Err(e)) => Err(e),
++            _ => Err(INVALID_RIGHT),
++        }
++    }
++    pub(crate) fn enable_task_name_broker(&mut self) -> u32 {
++        if !matches!(self.service, Service::Private(_)) {
++            return INVALID_RIGHT;
++        }
++        self.code(Request::BootEnableTaskNameBroker)
++    }
++    pub(crate) fn foreground_task(&mut self, pid: u32) -> Kr<(u32, BootAudit)> {
++        if !matches!(self.service, Service::Private(_)) {
++            return Err(INVALID_RIGHT);
++        }
++        match self.call(Request::BootForegroundTask(pid)) {
++            Reply::BootForegroundTask(id, audit) if id != 0 && audit.pid == pid => Ok((id, audit)),
+             Reply::Value(Err(e)) => Err(e),
+             _ => Err(INVALID_RIGHT),
+         }
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -850,8 +850,12 @@
+             return Err(INVALID_RIGHT);
+         }
+         audit.version = version;
++        let proxy = task.boot_proxy;
+         task.boot_proxy = false;
+         state.end_boot_image(task_id);
++        if proxy {
++            state.tasks.get_mut(&task_id).unwrap().image.role = boot_image::LaunchRole::ProxyService;
++        }
+         Ok(0)
+     }
+
+@@ -911,6 +915,9 @@
+         task.boot_system = system;
+         if system && (creator.pid, creator.uid, creator.gid) == (1, 0, 0) {
+             task.image.parent = Some(parent);
++            if !proxy && (audit.uid, audit.gid) == (501, 501) {
++                task.image.role = boot_image::LaunchRole::DirectMobile;
++            }
+         }
+         let space = state.space(child);
+         let name = space.grant(transfer);
+@@ -953,7 +960,8 @@
+         }
+         let result = match req {
+             Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..)
+-            | Request::BootPublishImage(..) | Request::BootPeerImage(..) | Request::BootStatuses(_) =>
++            | Request::BootPublishImage(..) | Request::BootPeerImage(..) | Request::BootStatuses(_)
++            | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_) =>
+                 return Reply::Value(Err(INVALID_RIGHT)),
+             Request::Stats => return Reply::Stats(state.stats()),
+             Request::Status(n) => {

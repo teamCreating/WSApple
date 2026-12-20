@@ -38,6 +38,10 @@ impl Pipe {
                     Reply::Value(kernel.publish_boot_image(task, version, bytes)),
                 Request::BootPeerImage(pid, version) => kernel.peer_boot_image(task, pid, version)
                     .map(Reply::BootImage).unwrap_or_else(|e| Reply::Value(Err(e))),
+                Request::BootEnableTaskNameBroker => Reply::Value(kernel.enable_task_name_broker(task)),
+                Request::BootForegroundTask(pid) => kernel.foreground_task(task, pid)
+                    .map(|(id, audit)| Reply::BootForegroundTask(id, audit))
+                    .unwrap_or_else(|e| Reply::Value(Err(e))),
                 Request::BootStatuses(ports) => kernel.boot_statuses(task, &ports)
                     .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
                 request => kernel.dispatch(task, request),

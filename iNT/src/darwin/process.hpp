@@ -1428,6 +1428,7 @@ class Process {
                                           return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,
                                               special.has_value(), audit, proxy && canSetSystemSpawnPolicy());
                                       },
+                                      [&](BootAudit audit) { return ports.markForeground(audit); },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
                                       policy, ports.trace, registered);
@@ -3039,8 +3040,12 @@ public:
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
-                    if (paths.systemService && paths.bootTrust && paths.systemMode() && executablePath == "/usr/libexec/runningboardd" &&
-                        paths.signing.identifier == "com.apple.runningboardd" && !credentials->uid && !credentials->gid)
+                    constexpr codesign::CdHash runningBoardHash{
+                        0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
+                    if (paths.systemService && paths.bootTrust && paths.systemMode() &&
+                        executablePath == "/usr/libexec/runningboardd" && paths.signing.identifier == "com.apple.runningboardd" &&
+                        !credentials->uid && !credentials->gid && paths.signing.cdHash == runningBoardHash &&
+                        paths.bootTrust->matchesSystemLaunchProfile())
                         ports.enableTaskNameBroker();
                     if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&

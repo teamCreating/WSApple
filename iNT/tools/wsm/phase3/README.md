@@ -40,6 +40,10 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 当登记槽和 bootstrap 指向两个不同的接收端口时，`phase3_boot_copy_send_v4` 在同一把锁下校验两个发送权和子进程的审计身份，再为同一个新任务分配两个独立别名。任一授权失败时，工作进程不取得任何新权利。该版桥提供队列长度查询，宿主可在接收权移交前检查就绪状态并保留待收消息。单端口仍可使用 v3 接口。
 
+24C69 的 runningboardd 在收到应用首条消息之前就会查询新进程的任务名。launchd 成功创建通过前台启动策略的原版应用后，在放行工作线程之前用 `phase3_boot_mark_foreground_v1` 标记该引导授权的初始审计身份。宿主校验 runningboardd 的固件、路径、签名和账户并发布镜像后，才能调用 `phase3_boot_enable_task_name_broker_v1`。私有桥再检查调用者是否为 root xpcproxy 首次换入的服务。
+
+`phase3_boot_foreground_task_v1` 仅返回同一父任务授权的应用任务编号和审计身份，供调用者本地查询 PID 和审计令牌。每次使用时都要核验任务和镜像代数。查询不记录消息送达，不能据此读取签名、建立凭证或转发任务名。实际收信后沿用原有规则。任一端换入新镜像或退出都会终止原授权。运行这条前台启动路径须使用配套的私有桥。
+
 `phase3_boot_statuses` 供 launchd 和独立系统工作进程一次查询同一任务的 1 至 256 个接收端口。按传入顺序返回每个端口的消息数和是否仍有发送权，重复名称保留各自的位置。查询不取走消息，也不改动上一次接收的审计信息。宿主每次轮询重新取样，在实际接收时仍单独读取指定端口。旧库缺少此接口或批量查询失败时，宿主逐项查询。用配套库运行 `build/trust_ports.exe --boot-statuses` 可核对本地与私有管道两种路径。
 
 在 System Mode 的消息体中，若复制的发送权在入队前已成为死名，接收方得到 `MACH_PORT_DEAD`，发送方保留原死名引用。宿主处理已观察到的死亡，配套私有桥在队列锁内检查并发发生的死亡。此规则也适用于已经展开的端口数组。未知名称仍会导致整条消息失败，死名不能用作发送目标。使用配套 DLL 运行 `build/trust_ports.exe --service-bootstrap` 可检查带有一次性完成通知的图层提交。

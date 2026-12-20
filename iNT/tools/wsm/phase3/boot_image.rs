@@ -2,9 +2,22 @@
 //! Signed-image metadata for authenticated siblings on the private boot pipe.
 use super::*;
 
+// Bound to one image of a direct launchd child. Neither PID reuse nor
+// republishing after exec restores the previous authorization.
+#[derive(Default, PartialEq)]
+pub(super) enum LaunchRole {
+    #[default]
+    None,
+    DirectMobile,
+    ProxyService,
+    Foreground,
+    TaskNameBroker,
+}
+
 #[derive(Default)]
 pub(super) struct BootImage {
     pub(super) parent: Option<Id>,
+    pub(super) role: LaunchRole,
     bytes: Option<Vec<u8>>,
     pub(super) pending: Option<(Id, u32)>,
     // WSM task IDs outlive numeric PID reuse. Keep only the current version.
@@ -51,6 +64,56 @@ impl State {
 }
 
 impl Kernel {
+    // Only the local supervisor can confirm a completed foreground launch.
+    // Match its full grant, including the initial audit version.
+    pub(crate) fn mark_foreground(&self, parent: Id, audit: BootAudit) -> Kr<u32> {
+        let mut state = self.state.lock().unwrap();
+        let root = state.tasks.get(&parent).and_then(|task| task.boot_audit).ok_or(INVALID_RIGHT)?;
+        if state.stopped || (root.pid, root.uid, root.gid) != (1, 0, 0)
+            || (audit.uid, audit.gid) != (501, 501) || audit.pid <= 1 {
+            return Err(INVALID_RIGHT);
+        }
+        let child = state.tasks.values_mut().find(|task| {
+            task.boot_system && task.image.parent == Some(parent) && task.boot_audit == Some(audit)
+                && task.image.role == LaunchRole::DirectMobile
+        }).ok_or(INVALID_RIGHT)?;
+        child.image.role = LaunchRole::Foreground;
+        Ok(0)
+    }
+
+    // The trusted worker verifies runningboardd's signing profile. The
+    // private pipe supplies the caller, never a caller-selected PID.
+    pub(crate) fn enable_task_name_broker(&self, t: Id) -> Kr<u32> {
+        let mut state = self.state.lock().unwrap();
+        let (_, audit) = state.image_worker(t)?;
+        let image = &mut state.tasks.get_mut(&t).unwrap().image;
+        if (audit.uid, audit.gid) != (0, 0) || image.bytes.is_none()
+            || image.role != LaunchRole::ProxyService {
+            return Err(INVALID_RIGHT);
+        }
+        image.role = LaunchRole::TaskNameBroker;
+        Ok(0)
+    }
+
+    // This lookup neither receives a message nor grants image access.
+    pub(crate) fn foreground_task(&self, t: Id, pid: u32) -> Kr<(u32, BootAudit)> {
+        let state = self.state.lock().unwrap();
+        let (parent, caller) = state.image_worker(t)?;
+        let image = &state.tasks[&t].image;
+        if pid <= 1 || pid == caller.pid || (caller.uid, caller.gid) != (0, 0)
+            || image.bytes.is_none() || image.role != LaunchRole::TaskNameBroker {
+            return Err(INVALID_RIGHT);
+        }
+        let (&id, _) = state.tasks.iter().find(|(_, task)| {
+            task.image.role == LaunchRole::Foreground && task.boot_audit.is_some_and(|a| a.pid == pid)
+        }).ok_or(INVALID_RIGHT)?;
+        let (source, audit) = state.image_worker(id)?;
+        if source != parent || (audit.uid, audit.gid) != (501, 501) {
+            return Err(INVALID_RIGHT);
+        }
+        Ok((u32::try_from(id).map_err(|_| INVALID_RIGHT)?, audit))
+    }
+
     pub(crate) fn publish_boot_image(&self, t: Id, version: u32, bytes: Vec<u8>) -> Kr<u32> {
         let mut state = self.state.lock().unwrap();
         let (_, audit) = state.image_worker(t)?;

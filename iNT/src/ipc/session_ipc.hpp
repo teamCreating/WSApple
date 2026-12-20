@@ -245,6 +245,29 @@ public:
         return {{std::move(endpoint), identity}, {lease, revoke}};
     }
     bool bootSession() const { return task && bootAudit; }
+    bool markForeground(BootAudit audit) {
+        if (!bootSession() || !bootCopy || !NotificationEndpoint::validIdentity(audit)) return false;
+        using Mark = uint32_t(*)(const void*, uint32_t, uint32_t, uint32_t, uint32_t);
+        static auto mark = std::bit_cast<Mark>(GetProcAddress(bootBridge(), "phase3_boot_mark_foreground_v1"));
+        return mark && !mark(task, audit.pid, audit.uid, audit.gid, audit.version);
+    }
+    bool enableTaskNameBroker() {
+        if (!bootSession() || !attached) return false;
+        using Enable = uint32_t(*)(void*);
+        static auto enable = std::bit_cast<Enable>(GetProcAddress(bootBridge(), "phase3_boot_enable_task_name_broker_v1"));
+        return enable && !enable(task);
+    }
+    uint32_t foregroundTask(uint32_t pid, BootAudit& out) {
+        out = {};
+        if (!bootSession() || !attached || pid <= 1 || pid > INT32_MAX) return 0;
+        using Query = uint32_t(*)(void*, uint32_t, BootAudit*);
+        static auto query = std::bit_cast<Query>(GetProcAddress(bootBridge(), "phase3_boot_foreground_task_v1"));
+        BootAudit audit;
+        auto id = query ? query(task, pid, &audit) : 0;
+        if (!id || audit.pid != pid || !NotificationEndpoint::validIdentity(audit)) return 0;
+        out = audit;
+        return id;
+    }
     static constexpr uint32_t maxPeerImage = 100 * 1024;
     bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
         if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;

@@ -2266,7 +2266,17 @@ public:
     bool trace = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
-    void enableTaskNameBroker() { taskNameBroker = true; }
+    bool markForeground(BootAudit audit) {
+        return serviceLauncher && selfPid == 1 && !kernel.uid && !kernel.gid && systemTransport() &&
+               !sessionDisconnected && session.markForeground(audit);
+    }
+    void enableTaskNameBroker() {
+        taskNameBroker = true;
+        if (systemTransport() && canQueryTaskNames() && !sessionDisconnected) {
+            const bool enabled = session.enableTaskNameBroker();
+            if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, enabled);
+        }
+    }
     bool canQueryTaskNames() const {
         return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
     }

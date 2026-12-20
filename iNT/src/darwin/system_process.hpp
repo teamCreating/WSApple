@@ -593,11 +593,11 @@ public:
         return std::nullopt;
     }
 
-    template<class BootstrapGrant>
+    template<class BootstrapGrant, class ForegroundGrant>
     Result create(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
                   std::string_view guest, Startup state,
                   const std::vector<std::string>& argv, const std::vector<std::string>& env,
-                  std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap,
+                  std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap, ForegroundGrant grantForeground,
                   const std::shared_ptr<const codesign::BootTrust>& trust, const Mounts* application,
                   bool suspended, bool wantsBootstrap, const spawn_abi::Policy& policy, bool trace,
                   const std::shared_ptr<SharedEntry>& entry) {
@@ -719,7 +719,7 @@ public:
         }
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
-        if (needsBootstrap && !suspended) return {ENOTSUP_, true};
+        if (needsBootstrap && (!suspended || state.systemApplication)) return {ENOTSUP_, true};
         auto executableHandle = duplicate(program.handle);
         Handle section;
         if (entry) {
@@ -842,11 +842,21 @@ public:
         // Leave CPU priority boosts enabled for adaptive workers. Their
         // scheduling remains local to Windows, independent of Mach importance.
         if (policy.processType == spawn_abi::daemonAdaptive) flags |= NORMAL_PRIORITY_CLASS;
-        if (suspended) flags |= CREATE_SUSPENDED;
+        // Bind the initial audit generation only after successful creation,
+        // before either the child or the caller can act on this launch.
+        if (suspended || state.systemApplication) flags |= CREATE_SUSPENDED;
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
-        children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, Handle(process.hProcess),
+        Handle worker(process.hProcess);
+        if (state.systemApplication) {
+            if (!grantForeground(audit) || (!suspended && ResumeThread(thread.get()) == DWORD(-1))) {
+                TerminateProcess(worker.get(), 1);
+                if (trace) std::fprintf(stderr, " foreground-task-unavailable");
+                return {EAGAIN_, true};
+            }
+        }
+        children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, std::move(worker),
                             suspended ? std::move(thread) : Handle{}, needsBootstrap, policy.crashBehavior,
                             state.foregroundApplication != 0, std::move(signing), std::move(identityView),
                             shortInfo(state.pid, state.parent, state.group, state.session, guest, state.credentials)});
