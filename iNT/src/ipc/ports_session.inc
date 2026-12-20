@@ -558,7 +558,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (!raw) raw = exportPort(name);
             } else return rejected("disposition");
             if (!raw) return rejected("export");
-            if (port.shared && !port.transit && port.sends && systemTransport() &&
+            // While a local queue holds the receiver, its existing send
+            // urefs are still usable. UINT32_MAX denotes a remote owner.
+            if (port.shared && port.sends && systemTransport() && port.transit != UINT32_MAX &&
+                (!port.transit || ports.contains(port.transit)) &&
                 (d[10] == copySend || d[10] == moveReceive)) {
                 packet->sources[name] = {port.shared, port.transit, port.sends};
                 packet->localSends.insert(name);

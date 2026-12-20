@@ -1641,6 +1641,15 @@ static int bootSendWait() {
         }
         CHECK(fill() && forward(17) == MACH_SEND_TIMED_OUT && take(0x1111));
         CHECK(app.canReceive(callback) && portRefs(app, guest, task, reply, callback, 0, 1));
+        // The local queue holds the receive right, but this task still has
+        // its own send reference. Forwarding must not dequeue the receiver.
+        const auto waiting = trap(M_mach_reply_port);
+        const uint32_t pending[]{0x80000014, 40, waiting, 0, 0, 44, 1, callback, 0, 16 << 16};
+        std::memcpy(guest.words, pending, sizeof pending);
+        CHECK(waiting && !trap(M_mach_msg_trap, {0, 1, sizeof pending}) && !app.canReceive(callback));
+        CHECK(!forward(19) && take(0x40000000) && word(7) == remote && !app.canReceive(callback));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, waiting}));
+        CHECK(guest.words[5] == 44 && guest.words[7] == callback && app.canReceive(callback));
         CHECK(!forward(19) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
         CHECK(portRefs(app, guest, task, reply, callback, 0, 1));
         CHECK(!forward(17) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
