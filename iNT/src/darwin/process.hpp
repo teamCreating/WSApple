@@ -2160,7 +2160,7 @@ class Process {
         if (it == pages.end()) return krAddress;
         auto state = it->second.purgeState;
         if (!state) return krArgument;
-        auto previous = state->mode;
+        auto previous = uint32_t(InterlockedCompareExchange(state->control(), 0, 0));
         if (!accessible(a[3], sizeof previous, 2)) return krAddress;
         if (!a[2]) {
             // XNU vm_purgable.h. A volatile object may retain its contents
@@ -2180,7 +2180,14 @@ class Process {
                 for (const auto& [addr, page] : pages)
                     if (page.purgeState == state) memory.write(addr, zero.data(), zero.size());
             }
-            if (!requested || previous != empty) state->mode = requested;
+            // Preserve EMPTY across aliases until a nonvolatile request
+            // observes it, and return the mode replaced by this caller.
+            for (;;) {
+                auto next = requested && previous == empty ? empty : requested;
+                auto actual = uint32_t(InterlockedCompareExchange(state->control(), LONG(next), LONG(previous)));
+                if (actual == previous) break;
+                previous = actual;
+            }
         }
         memory.write(a[3], &previous, sizeof previous);
         return krSuccess;

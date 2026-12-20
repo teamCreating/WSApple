@@ -32,6 +32,13 @@ static unsigned registered(unsigned task, unsigned reply) {
 
 enum { audit_trailer = 3u << 24, reader_bytes = 2 * 16384, last_word = reader_bytes / sizeof(unsigned) - 1 };
 
+static volatile unsigned *map_queue(unsigned task, unsigned reply, unsigned entry) {
+    unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,entry,0,19u<<16,0,1,
+                        0,0,reader_bytes,0,0x3fff,0,1,0,0,0,3,3,2};
+    if (call(-31, (word)map, 3, 100, sizeof map, reply, 0) || map[1] != 44 || map[8]) return 0;
+    return (volatile unsigned*)(map[9] | ((word)map[10] << 32));
+}
+
 static int boot_audit(const unsigned *message, unsigned pid, unsigned uid, unsigned gid) {
     if (message[1] != 28) return 0;
     const unsigned *trailer = message + 28 / sizeof(unsigned);
@@ -540,6 +547,22 @@ int main(int argc, char **args, char **env) {
                 if (call(-31, (word)send, 1, sizeof send, 0, 0, 0) != 0x1000000c ||
                     call(-18, task, part[7], 0, 0, 0, 0)) return 96;
             }
+            // IOHIDEventQueue's producer and consumer both update cursors.
+            unsigned queue[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                  reader_bytes,0,0,0,0x60003};
+            if (call(-31, (word)queue, 3, 68, sizeof queue, reply, 0) || queue[1] != 56 ||
+                queue[12] != reader_bytes || queue[13]) return 131;
+            volatile unsigned *ring = map_queue(task, reply, queue[7]);
+            if (!ring || ring[0] || ring[last_word]) return 132;
+            ring[0] = 16384;
+            ring[2] = 4;
+            ring[last_word] = pid;
+            unsigned offer[32] = {0x80001513,40,paired ? secondary : current,reply,0,786,1,queue[7],0,19u<<16};
+            unsigned mode = 0;
+            if (call(-31, (word)offer, 0x103, 40, sizeof offer, reply, 3000) || offer[5] != 787 ||
+                ring[1] != 4 || call(-11, task, (word)ring, 1, (word)&mode, 0, 0) || mode != 1 ||
+                call(-18, task, queue[7], 0, 0, 0, 0)) return 133;
+            ring[2] = 8;
         }
         if (paired && (call(-18, task, secondary, 0, 0, 0, 0) ||
             !set_bootstrap(task, reply, 0) || bootstrap(task, reply))) return 90;
@@ -691,6 +714,7 @@ int main(int argc, char **args, char **env) {
             if (call(-31, (word)response, 1, 28, 0, 0, 0)) return 64;
         }
         const volatile unsigned *alias[4] = {0};
+        volatile unsigned *consumer = 0;
         if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
             for (unsigned pass = 0; pass < 4; ++pass) {
@@ -717,9 +741,24 @@ int main(int argc, char **args, char **env) {
                     (pass < 2 && alias[pass][last_word] != (pass ? ~child : 0)) ||
                     call(-31, (word)ready, 1, 24, 0, 0, 0)) return 26;
             }
+            if (call(-31, (word)request, audit_trailer | 0x102, 0, sizeof request, target, 3000) ||
+                request[1] != 40 || request[5] != 786 || request[9] != (17u<<16) ||
+                request[20] != child || request[22] != old_version) return 134;
+            consumer = map_queue(task, reply, request[7]);
+            if (!consumer || consumer[0] != 16384 || consumer[1] || consumer[2] != 4 ||
+                consumer[last_word] != child || call(-18, task, request[7], 0, 0, 0, 0)) return 135;
+            consumer[1] = 4;
+            unsigned ack[] = {18,24,request[2],0,0,787}, mode = 1;
+            if (call(-11, task, (word)consumer, 0, (word)&mode, 0, 0) || mode ||
+                call(-31, (word)ack, 1, sizeof ack, 0, 0, 0)) return 136;
         }
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child ||
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
+        if (consumer) {
+            unsigned mode = 2;
+            if (consumer[2] != 8 || call(-11, task, (word)consumer, 0, (word)&mode, 0, 0) ||
+                mode != 1 || consumer[0] || consumer[1] || consumer[2] || consumer[last_word]) return 137;
+        }
         for (unsigned i = 0; i < 2; ++i)
             if (alias[i] && (alias[i][0] != child + 1 || alias[i][last_word] != ~(child + 1))) return 27;
         for (unsigned i = 2; i < 4; ++i)

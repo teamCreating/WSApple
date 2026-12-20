@@ -28,8 +28,11 @@ using Args = std::array<uint64_t, 8>;
 // Named objects remain resident until explicitly emptied or released. The
 // state belongs to the object, even when only a subrange is currently mapped.
 struct PurgeState {
-    uint32_t mode = 0;
+    LONG mode = 0;
     std::shared_ptr<SharedEntry> named{};
+    // Only the payload pages after this private prefix are guest-visible.
+    std::shared_ptr<void> prefix{};
+    LONG* control() { return prefix ? static_cast<LONG*>(prefix.get()) : &mode; }
 };
 
 class Ports {
@@ -252,7 +255,7 @@ class Ports {
         return name;
     }
 
-    uint32_t makeNamed(MemoryEntry& entry, uint32_t size) {
+    uint32_t makeNamed(MemoryEntry& entry, uint32_t size, std::shared_ptr<void> imported = {}) {
         // A surviving one-page alias can pin a whole section after the last
         // send right dies. Bound the live objects independently of port names.
         std::erase_if(namedObjects, [](const auto& weak) { return weak.expired(); });
@@ -260,13 +263,24 @@ class Ports {
         for (const auto& weak : namedObjects) available -= weak.lock()->named->length;
         if (namedObjects.size() >= 256 || size > available) return shortage;
 
-        // A new, unnamed paging-file section is zero-filled, including the
-        // last page. No registered-entry handle or session export is created.
-        IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr));
-        auto section = SharedEntry::map(std::move(handle), size, entry.protection);
-        if (!section) return shortage;
+        // Only a freshly allocated, complete object can acquire an outgoing
+        // transport address. An imported lease cannot be forwarded.
+        auto view = std::move(imported);
+        if (!view && systemTransport() && entry.protection == 3 && size <= maxSessionPayload - kPage) {
+            view = session.mapping(entry.sessionAddress, size + kPage);
+            if (!view) return shortage;
+        }
         entry.purge = std::make_shared<PurgeState>();
-        entry.purge->named = section;
+        auto& section = entry.purge->named;
+        if (view) {
+            entry.purge->prefix = view;
+            section = std::make_shared<SharedEntry>(SharedEntry{
+                {}, {view, static_cast<uint8_t*>(view.get()) + kPage}, size, entry.protection});
+        } else {
+            IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr));
+            section = SharedEntry::map(std::move(handle), size, entry.protection);
+            if (!section) return shortage;
+        }
         for (size_t offset = 0; offset < size; offset += kPage)
             entry.shared.emplace_back(entry.purge, static_cast<uint8_t*>(section->view.get()) + offset);
         namedObjects.emplace_back(entry.purge);

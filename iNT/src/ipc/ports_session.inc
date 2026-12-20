@@ -12,6 +12,7 @@ static constexpr uint8_t entryReader = 0x41;
 // Private zero-length descriptor. Its only identity is the audit record
 // supplied by the transport. Guest OOL pad bytes are always cleared.
 static constexpr uint8_t senderTaskName = 0x42;
+static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
 size_t pendingSessionBytes = 0;
 std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
@@ -347,7 +348,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
-                auto length = uint32_t(entry.size());
+                const bool named = entry.purge && entry.purge->prefix;
+                auto length = uint32_t(entry.size() + (named ? kPage : 0));
                 if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
@@ -363,7 +365,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
-                d[10] = entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
+                d[10] = named ? entryNamed : entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
                 continue;
@@ -645,7 +647,8 @@ void pollShared(uint32_t requested = 0) {
                         restorePort(0);
                         continue;
                     }
-                    if (d[10] && (d[11] != 1 || (d[10] != (entrySnapshot | 1) &&
+                    const bool named = d[10] == entryNamed && length > kPage && systemTransport();
+                    if (d[10] && (d[11] != 1 || (!named && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
@@ -655,12 +658,16 @@ void pollShared(uint32_t requested = 0) {
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
                         if (d[10]) {
+                            if (named) length -= kPage;
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
                                 throw std::runtime_error("shared memory entry quota exceeded");
                             auto alias = newName();
                             if (!alias) throw std::runtime_error("shared memory entry name quota exceeded");
                             MemoryEntry imported{{}, d[10] & 3u, 1};
-                            if (d[10] == entryReader) {
+                            if (named) {
+                                if (makeNamed(imported, length, std::move(view)))
+                                    throw std::runtime_error("shared named entry quota exceeded");
+                            } else if (d[10] == entryReader) {
                                 for (size_t p = 0; p < length; p += kPage)
                                     imported.shared.emplace_back(view, static_cast<uint8_t*>(view.get()) + p);
                             } else {
