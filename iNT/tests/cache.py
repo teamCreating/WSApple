@@ -369,6 +369,47 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertGreater(struct.unpack("<q", p.stdout)[0], 1)
 
+    def test_boot_clock(self):
+        image = self.install_init()
+        cmd = [HOST, "--boot", "--sysroot", self.root]
+        flag = "--boot-clock-divisor"
+        for args in (["0"], ["65"], ["-1"], ["+2"], ["2x"], ["4", flag, "4"], ["2", "--network", "loopback"]):
+            with self.subTest(args=args):
+                p = subprocess.run([*cmd, flag, *args], capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 125)
+                self.assertIn(flag.encode(), p.stderr)
+        p = subprocess.run([HOST, flag, "2", image], capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125)
+        self.assertIn(flag.encode(), p.stderr)
+        # The real guest checks the clock on both relative and absolute
+        # timer delivery and sleeps via a timed Mach receive in between.
+        image.write_bytes((BUILD / "timer").read_bytes())
+        for divisor in (1, 4, 64):
+            with self.subTest(divisor=divisor):
+                p = subprocess.run([*cmd, flag, str(divisor)], capture_output=True, timeout=10)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+
+    def test_boot_clock_shared_epoch(self):
+        image = self.install_init()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        (image.parent / "spawn-child").write_bytes(probe)
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--boot-clock-divisor", "4",
+                            "--guest-env", "SPAWN_CLOCK=1"], capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        # Child and parent stdout buffers can flush in either order.
+        samples = sorted(struct.iter_unpack("<7Q", p.stdout), key=lambda row: row[-1])
+        self.assertEqual([row[-1] for row in samples], [0, 1, 2])
+        self.assertEqual(len({row[:2] for row in samples}), 1)
+        previous = 0
+        for sec, us, before, wall_sec, wall_us, after, _ in samples:
+            self.assertLessEqual(previous, before)
+            elapsed = (wall_sec - sec) * 1_000_000 + wall_us - us
+            # The epoch and the wall clock are both truncated to microseconds.
+            self.assertLessEqual(before // 24, elapsed)
+            self.assertLessEqual(elapsed, after // 24 + 1)
+            previous = after
+
     def test_boot_jetsam_profile(self):
         self.install_init()
         folder = self.root / "System/Library/LaunchDaemons"

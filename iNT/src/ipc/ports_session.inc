@@ -707,11 +707,17 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     // same task. A blocking host call would prevent that thread running.
     // Never park a range that the guest could unmap and reuse meanwhile.
     const bool timed = m.options & 0x10;
-    const bool park = (!timed || m.timeout_ms) && systemTransport() &&
+    const auto timeoutMs = uint32_t(m.timeout_ms);
+    const bool park = (!timed || timeoutMs) && systemTransport() &&
                       once == sessionOnce.end() && deallocate.empty() &&
                       guest.memory.hasThreadPointer() && canHoldSend(*packet);
-    if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
-    auto kr = packet->enqueue(aux, park ? 0u : uint32_t(m.timeout_ms), trace);
+    if (park && timed) packet->deadline = messageDeadline(timeoutMs);
+    // A parked send only probes WSM. A synchronous send passes its guest
+    // timeout to a host API whose millisecond count is limited to 32 bits.
+    uint32_t timeout = 0;
+    if (!park && timed && timeoutMs)
+        timeout = boundedSendWait(timeoutMs, Clock::now(), executionDeadline);
+    auto kr = packet->enqueue(aux, timeout, trace);
     if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {

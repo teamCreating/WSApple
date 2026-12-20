@@ -12,12 +12,62 @@ namespace idroid::commpage {
 inline constexpr uint32_t kTimebaseNumer = 125, kTimebaseDenom = 3;
 inline constexpr uint64_t kFrequency = 24000000;
 using Ticks = std::chrono::duration<int64_t, std::ratio<1, kFrequency>>;
+
+// A translated boot runs one guest process per host process. Anchor the
+// calendar once in init and carry that same value through every spawn.
+// Dividing time since the host steady epoch keeps absolute deadlines and
+// input timestamps comparable across all workers, even after exec.
+struct BootClock {
+    static constexpr uint32_t maxDivisor = 64;
+    uint64_t wallEpochNs = 0;
+    uint64_t anchorNs = 0;
+    uint32_t divisor = 1;
+
+    bool valid() const {
+        return divisor == 1 ? !wallEpochNs && !anchorNs :
+               divisor >= 2 && divisor <= maxDivisor && wallEpochNs && wallEpochNs <= anchorNs && anchorNs <= INT64_MAX;
+    }
+    uint64_t processStartMicros(uint64_t unixMicros) const {
+        if (divisor == 1) return unixMicros;
+        auto anchor = anchorNs / 1000;
+        return unixMicros >= anchor ? anchor + (unixMicros - anchor) / divisor :
+                                      anchor - (anchor - unixMicros) / divisor;
+    }
+};
+inline BootClock bootClock{}; // Set before any guest or window thread starts.
+inline uint32_t clockDivisor() { return bootClock.divisor; }
+inline uint64_t steadyNanos() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+inline uint64_t calendarNanos() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
+inline bool startBootClock(uint32_t divisor) {
+    if (!divisor || divisor > BootClock::maxDivisor) return false;
+    BootClock clock{};
+    if (divisor > 1) {
+        clock.divisor = divisor;
+        clock.anchorNs = calendarNanos();
+        clock.wallEpochNs = clock.anchorNs - steadyNanos() / divisor;
+        if (!clock.valid()) return false;
+    }
+    bootClock = clock;
+    return true;
+}
+inline uint64_t guestTicks(uint64_t hostNs) {
+    auto ns = hostNs / clockDivisor();
+    return ns / kTimebaseNumer * kTimebaseDenom + ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
+}
 inline uint64_t absolute_time() {
-    return std::chrono::duration_cast<Ticks>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return guestTicks(steadyNanos());
+}
+inline uint64_t wallNanos() {
+    return clockDivisor() == 1 ? calendarNanos() : bootClock.wallEpochNs + steadyNanos() / clockDivisor();
 }
 inline uint64_t wallMicros() {
-    return std::chrono::duration_cast<std::chrono::microseconds>(
-               std::chrono::system_clock::now().time_since_epoch()).count();
+    return wallNanos() / 1000;
 }
 
 inline std::vector<uint8_t> page(bool dynamic, uint64_t memory, bool pac, bool fastTLS) {
@@ -46,7 +96,8 @@ inline std::vector<uint8_t> page(bool dynamic, uint64_t memory, bool pac, bool f
     put(0x037, shift);
     put(0x038, memory);
     // No direct counter access. Darwin uses traps -3 and -4 for time.
-    if (dynamic) put(0x0a0, wallMicros() - absolute_time() / (kFrequency / 1000000));
+    if (dynamic) put(0x0a0, clockDivisor() == 1 ? wallMicros() - absolute_time() / (kFrequency / 1000000)
+                                               : bootClock.wallEpochNs / 1000);
     return data;
 }
 } // namespace idroid::commpage

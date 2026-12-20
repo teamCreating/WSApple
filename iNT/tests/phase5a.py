@@ -1252,6 +1252,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     return result
 
 
+def boot_clock_divisor(value):
+    if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 64:
+        raise argparse.ArgumentTypeError("expected a decimal integer from 1 to 64")
+    return int(value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("sysroot", type=Path)
@@ -1260,6 +1266,8 @@ def main(argv=None):
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
     parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
+                        help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
     parser.add_argument("--window", action="store_true",
                         help="show the boot display in a window (requires --display)")
@@ -1272,6 +1280,9 @@ def main(argv=None):
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
+    if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
+        parser.error("--boot-clock-divisor may only be specified once")
+    divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
     if args.window and not args.display:
         parser.error("--window requires --display")
     if args.capture_window_frame and not args.window:
@@ -1291,6 +1302,8 @@ def main(argv=None):
     command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", "off", "--trace",
                "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
                "--boot-process-limit", str(args.boot_process_limit)]
+    if args.boot_clock_divisor:
+        command.extend(["--boot-clock-divisor", str(divisor)])
     if args.display:
         command.extend(["--display", args.display])
         if args.window:
@@ -1300,7 +1313,7 @@ def main(argv=None):
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
-              "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",

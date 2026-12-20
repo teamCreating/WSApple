@@ -3059,12 +3059,48 @@ static int hybridNotificationRight() {
     return 0;
 }
 
+static int bootClockTests() {
+    using namespace std::chrono;
+    using namespace idroid::commpage;
+    using Time = steady_clock::time_point;
+    CHECK(bootClock.valid() && clockDivisor() == 1);
+    CHECK(!startBootClock(0) && !startBootClock(65));
+    CHECK(!BootClock{1}.valid());
+    CHECK(guestTicks(125) == 3 && iuwp::machDeadline(1) == Time(nanoseconds(42)));
+    for (auto divisor : {2u, 4u, 7u, 64u}) {
+        CHECK(startBootClock(divisor));
+        auto anchor = bootClock.anchorNs / 1000;
+        CHECK(bootClock.processStartMicros(anchor + 13 * divisor) == anchor + 13);
+        CHECK(bootClock.processStartMicros(anchor - 7 * divisor) == anchor - 7);
+        CHECK(wallMicros() >= anchor);
+        auto pageData = page(true, 0, false, false);
+        uint64_t epoch;
+        std::memcpy(&epoch, pageData.data() + 0xa0, sizeof epoch);
+        CHECK(epoch == bootClock.wallEpochNs / 1000);
+        for (uint64_t tick : {1ull, 2ull, 3ull, 24'000'000ull, 9'000'000'000'001ull}) {
+            auto hostNs = duration_cast<nanoseconds>(iuwp::machDeadline(tick).time_since_epoch()).count();
+            CHECK(guestTicks(hostNs) == tick && guestTicks(hostNs - 1) < tick);
+        }
+        CHECK(iuwp::guestDelay(Time{}, 1'000'000) == milliseconds(divisor));
+        CHECK(iuwp::boundedSendWait(1000, Time{}, Time::max()) == 1000 * divisor);
+        CHECK(iuwp::boundedSendWait(1000, Time{}, Time(microseconds(12'999))) == 12);
+        CHECK(iuwp::boundedSendWait(UINT32_MAX, Time{}, Time::max()) == UINT32_MAX);
+        CHECK(iuwp::boundedSendWait(1, Time(seconds(1)), Time{}) == 0);
+        CHECK(iuwp::guestDelay(Time::max() - nanoseconds(3), 2) == nanoseconds(3));
+        CHECK(iuwp::machDeadline(UINT64_MAX) == Time::max());
+        CHECK(iuwp::guestDelay(Time{}, UINT64_MAX) == Time::max().time_since_epoch());
+    }
+    CHECK(startBootClock(1) && !bootClock.anchorNs && !bootClock.wallEpochNs);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
         return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
+    CHECK(!bootClockTests());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());

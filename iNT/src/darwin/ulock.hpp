@@ -52,12 +52,10 @@ class Ulocks {
         return op & noErrno ? Result{0ull - error} : Result{error, true};
     }
     static Time limit(uint32_t op, uint64_t value) {
-        using namespace std::chrono;
         if (!value) return Time::max();
-        auto now = Clock::now();
         if (op & deadline) return machDeadline(value);
-        if (value > uint64_t(duration_cast<nanoseconds>(Time::max() - now).count())) return Time::max();
-        return now + duration_cast<Clock::duration>(nanoseconds(value));
+        auto now = Clock::now();
+        return now + guestDelay(now, value);
     }
 public:
     struct Completion { size_t thread; Result result; };

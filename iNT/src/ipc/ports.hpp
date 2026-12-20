@@ -112,6 +112,10 @@ class Ports {
         uint32_t bits, size, remote, local, voucher, id;
     };
     using Clock = std::chrono::steady_clock;
+    static Clock::time_point messageDeadline(uint32_t milliseconds) {
+        auto now = Clock::now();
+        return now + guestDelay(now, uint64_t(milliseconds) * 1'000'000);
+    }
     struct ReceiveWait {
         size_t thread;
         idroid::ipc::MsgArgs message;
@@ -2023,7 +2027,7 @@ class Ports {
         if (result != MACH_RCV_TIMED_OUT || !guest.memory.hasThreadPointer()) return result;
         if (w.message.options & 0x100) { // MACH_RCV_TIMEOUT starts at receive.
             if (!plan.timeout) return result;
-            w.deadline = Clock::now() + std::chrono::milliseconds(plan.timeout);
+            w.deadline = messageDeadline(plan.timeout);
         }
         receivers.push_back(w);
         return std::nullopt;
@@ -2273,6 +2277,7 @@ public:
         e.ext[3] = aux;
     }
     uint32_t selfPid;
+    Clock::time_point executionDeadline = Clock::time_point::max();
     bool trace = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
@@ -2769,7 +2774,10 @@ public:
             if (timed && !sec && !nsec) return timedOut;
             if (!guest.memory.hasThreadPointer()) return unsupported;
             auto deadline = Clock::time_point::max();
-            if (timed) deadline = Clock::now() + std::chrono::seconds(sec) + std::chrono::nanoseconds(nsec);
+            if (timed) {
+                auto now = Clock::now();
+                deadline = now + guestDelay(now, uint64_t(sec) * 1'000'000'000 + nsec);
+            }
             semaphoreWaiters.push_back({guest.current, name, deadline});
             blocking = true;
             return success;

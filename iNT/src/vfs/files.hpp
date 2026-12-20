@@ -120,6 +120,7 @@ class Files {
     }
 
 public:
+    std::chrono::steady_clock::time_point executionDeadline = std::chrono::steady_clock::time_point::max();
     static FILE_ID_INFO identity(const std::filesystem::path& path) {
         auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -851,7 +852,9 @@ public:
     }
     Result lock(uint64_t fd, uint32_t command, FileLock& request) {
         auto& file = files.at(fd);
-        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, mounts.cancelled);
+        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, [this] {
+            return std::chrono::steady_clock::now() >= executionDeadline || (mounts.cancelled && mounts.cancelled());
+        });
         // OFD lock ownership is keyed by the Windows handle, which must stay stable.
         if (!error && command >= 90 && command != 92) file.description->usedOfdLocks = true;
         return {uint32_t(error), error != 0};

@@ -11,6 +11,7 @@
 #include "exit_reason.hpp"
 #include "proc_info.hpp"
 #include "boot_panel.hpp"
+#include "kernel/commpage.h"
 #include <atomic>
 #include <chrono>
 #include <type_traits>
@@ -69,6 +70,7 @@ struct BootSession {
 
 struct Startup {
     Display display{};
+    idroid::commpage::BootClock clock{};
     Mounts::Membership membership{};
     Mounts::Credentials credentials{};
     Mounts::Login login{};
@@ -569,7 +571,8 @@ public:
                 handles[count++] = child.process.get();
         if (!count) return;
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
-        if (remaining > 0) WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(remaining));
+        if (remaining > 0)
+            WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
     }
 
     template<class Write>

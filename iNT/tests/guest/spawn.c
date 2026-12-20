@@ -721,7 +721,27 @@ static int app_parent(int expect_tamper, const char *otherApp) {
     return 0;
 }
 
+// Compare the init and child clock epochs independently of host speed.
+static int clock_sample(word sequence) {
+    int mib[] = {1, 21};
+    word sample[7], bytes = 2 * sizeof(word);
+    sample[6] = sequence;
+    if (call(202, (word)mib, 2, (word)sample, (word)&bytes, 0, 0) || bytes != 2 * sizeof(word)) return 1;
+    sample[2] = call(-3, 0, 0, 0, 0, 0, 0);
+    if (call(116, (word)&sample[3], 0, (word)&sample[5], 0, 0, 0)) return 2;
+    return output(1, sample, sizeof sample) != sizeof sample;
+}
+
+static int clock_tree(void) {
+    unsigned pid, status;
+    char *args[] = {"spawn-child", "--clock-sample", 0};
+    if (clock_sample(0) || spawn(&pid, "/sbin/spawn-child", 0, args, 0)) return 1;
+    if (call(7, pid, (word)&status, 0, 0, 0, 0) != pid || status) return 2;
+    return clock_sample(2);
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
+    if (argc == 2 && same(argv[1], "--clock-sample")) return clock_sample(1);
     if (argc == 2 && same(argv[1], "--app-child")) return app_helper();
     if (argc == 3 && same(argv[1], "--app-parent")) return app_parent(0, argv[2]);
     if (argc == 3 && same(argv[1], "--app-tamper")) return app_parent(1, argv[2]);
@@ -729,6 +749,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     if (pid == 1) {
         unsigned policy = 2;
         for (char **entry = envp; *entry; ++entry) {
+            if (same(*entry, "SPAWN_CLOCK=1")) return clock_tree();
             if (same(*entry, "SPAWN_POLICY=1")) policy = 1;
             if (same(*entry, "SPAWN_POLICY=3")) policy = 3;
             if (same(*entry, "SPAWN_POLICY=4")) policy = 4;

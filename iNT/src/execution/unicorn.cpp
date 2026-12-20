@@ -549,6 +549,7 @@ public:
             remainingInstructions = paths.execBudget->remaining;
             if (!remainingInstructions) throw std::runtime_error("guest exceeded execution budget");
         }
+        process.limitSynchronousWaits(deadline);
         for (size_t i = 0; i <= image.initializers.size(); ++i) {
             set(UC_ARM64_REG_SP, process.sp);
             if (!image.viaDyld) {

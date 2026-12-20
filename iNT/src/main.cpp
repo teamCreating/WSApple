@@ -223,7 +223,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
         Startup state;
         std::memcpy(&state, view.get(), sizeof state);
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
-        if (state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
+        if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
+            state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
             state.arguments > maxStrings || state.environment > maxStrings ||
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
@@ -244,6 +245,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         } else if (!state.parent || state.parent >= state.pid || state.networkMode ||
                    !state.pidMapping || !state.identityMapping ||
                    state.auditVersion <= Table::initAuditVersion || state.auditVersion > INT32_MAX) return 125;
+        idroid::commpage::bootClock = state.clock;
         inbox::Entry program;
         program.handle = reinterpret_cast<HANDLE>(state.executable);
         if (GetFileType(program.handle) != FILE_TYPE_DISK ||
@@ -598,6 +600,7 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t instructions = 0;
     uint32_t timeout = 0;
     uint32_t bootProcessLimit = 0;
+    uint32_t bootClockDivisor = 0;
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
@@ -797,6 +800,20 @@ int wmain(int argc, wchar_t** argv) {
             systemData = argv[first++];
             continue;
         }
+        if (arg == L"--boot-clock-divisor") {
+            wchar_t* end = nullptr;
+            auto input = first + 1 < argc ? argv[first + 1] : L"";
+            auto value = std::wcstoul(input, &end, 10);
+            if (bootClockDivisor || *input < L'0' || *input > L'9' || *end ||
+                !value || value > idroid::commpage::BootClock::maxDivisor) {
+                std::fprintf(stderr, "expected one --boot-clock-divisor between 1 and %u\n",
+                             idroid::commpage::BootClock::maxDivisor);
+                return 125;
+            }
+            bootClockDivisor = uint32_t(value);
+            first += 2;
+            continue;
+        }
         if (arg == L"--boot-process-limit" || arg == L"--process-limit") {
             wchar_t* end = nullptr;
             auto input = first + 1 < argc ? argv[first + 1] : L"";
@@ -822,6 +839,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--system-data requires --boot\n");
         return 125;
     }
+    if (bootClockDivisor && (!boot || (bootClockDivisor > 1 && network != iuwp::NetworkMode::off))) {
+        std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
+        return 125;
+    }
     if (bootProcessLimit && !boot) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
@@ -829,7 +850,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -882,6 +903,9 @@ int wmain(int argc, wchar_t** argv) {
         paths.environment = std::move(environment);
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {
+            if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
+            if (trace && bootClockDivisor > 1)
+                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);
             paths.init = true;
             paths.bootProcessLimit = bootProcessLimit;
             if (systemData) iuwp::mountSystemData(paths, systemData);

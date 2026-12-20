@@ -1293,6 +1293,7 @@ class Process {
         state.group = groupId;
         state.session = sessionId;
         state.timeout = childTimeout;
+        state.clock = idroid::commpage::bootClock;
         state.instructions = childInstructions;
         state.signalMask = threads[current].signalMask;
         spawn_abi::Descriptor desc{};
@@ -1576,7 +1577,7 @@ class Process {
         constexpr uint64_t windowsEpochMicros = 11'644'473'600'000'000ull;
         const auto micros = ((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10;
         if (micros < windowsEpochMicros) return {EIO_, true};
-        const auto unixMicros = micros - windowsEpochMicros;
+        const auto unixMicros = idroid::commpage::bootClock.processStartMicros(micros - windowsEpochMicros);
         ProcBsdInfo info{};
         info.flags = flags;
         info.status = running;
@@ -2743,6 +2744,9 @@ class Process {
 public:
     // One Windows app process hosts one guest. PID 1 is reserved for launchd.
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
+    void limitSynchronousWaits(std::chrono::steady_clock::time_point deadline) {
+        ports.executionDeadline = files.executionDeadline = deadline;
+    }
     bool waiting() const {
         return locks.blocking || ports.blocking || network.blocking ||
             threads[current].signalWait || threads[current].childWait.has_value();

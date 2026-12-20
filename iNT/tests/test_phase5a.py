@@ -813,6 +813,7 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
             self.assertIn("--boot", command)
             self.assertIn("--trace", command)
+            self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
@@ -843,6 +844,33 @@ class BootEvidence(unittest.TestCase):
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", run):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
+
+    def test_boot_clock_divisor_is_opt_in_and_keeps_host_timeout(self):
+        flag = "--boot-clock-divisor"
+        for index, (options, expected) in enumerate((((), 1), ((flag, "1"), 1), ((flag + "=64",), 64))):
+            with self.subTest(options=options):
+                self.evidence = self.folder / f"clock-{index}"
+                self.args[-1] = str(self.evidence)
+                code, report = self.run_collector("--timeout-ms", "15001", *options)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["bootClockDivisor"], expected)
+                self.assertEqual(report["timeoutMs"], 15001)
+                command = report["command"]
+                self.assertEqual(command[command.index("--timeout-ms") + 1], "15001")
+                self.assertEqual(command.count(flag), int(bool(options)))
+                if options:
+                    self.assertEqual(command[command.index(flag) + 1], str(expected))
+
+    def test_boot_clock_divisor_rejects_invalid_or_duplicate_values_before_launch(self):
+        flag = "--boot-clock-divisor"
+        invalid = ["", "0", "65", "-1", "+1", "1.5", "0x10", "1_0", " 1", "1 ", "\uFF11"]
+        with patch.object(subprocess, "run") as run:
+            for options in [(flag, v) for v in invalid] + [(flag,), (flag, "2", flag, "2"), (flag + "=1", flag, "3")]:
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, *options])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
 
     def test_window_requires_display(self):
         with patch.object(subprocess, "run") as run, self.assertRaises(SystemExit):

@@ -1,4 +1,5 @@
 #pragma once
+#include "../runtime/deadline.hpp"
 #include "../vfs/files.hpp"
 #include "necp.hpp"
 #include "../vfs/legacy_queue.hpp"
@@ -254,6 +255,12 @@ class Network {
     };
     std::map<size_t, Waiting> waits;
 
+    // poll, select and kevent also wait on local descriptors with networking off.
+    static Clock::time_point waitDeadline(std::chrono::nanoseconds timeout) {
+        const auto now = Clock::now();
+        return now + guestDelay(now, uint64_t(timeout.count()));
+    }
+
     Result defer(size_t thread, Attempt attempt, Clock::time_point deadline = Clock::time_point::max()) {
         if (auto result = attempt()) return *result;
 #ifdef IUWP_NATIVE_BACKEND
@@ -401,7 +408,7 @@ class Network {
         if (count && !p.copyIn(address, entries.data(), count * sizeof(PollFd))) return {EFAULT_, true};
         std::vector<uint64_t> original;
         for (auto& e : entries) original.push_back(p.files.generation(e.fd));
-        auto deadline = timeout < 0 ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(timeout);
+        auto deadline = timeout < 0 ? Clock::time_point::max() : waitDeadline(std::chrono::milliseconds(timeout));
         return defer(p.current, [&p, address, entries = std::move(entries), original = std::move(original),
                                  deadline]() mutable -> std::optional<Result> {
             unsigned ready = 0;
@@ -448,8 +455,8 @@ class Network {
             struct { int64_t seconds, nanos; } ts;
             if (!p.copyIn(timeout, &ts, sizeof ts)) return {EFAULT_, true};
             if (ts.seconds < 0 || ts.nanos < 0 || ts.nanos >= 1000000000) return {EINVAL_, true};
-            deadline = Clock::now() + std::chrono::seconds(std::min<int64_t>(ts.seconds, INT32_MAX))
-                                   + std::chrono::nanoseconds(ts.nanos);
+            deadline = waitDeadline(std::chrono::seconds(std::min<int64_t>(ts.seconds, INT32_MAX)) +
+                                    std::chrono::nanoseconds(ts.nanos));
         }
         auto result = queue->submit(p, a[1], int32_t(a[2]), wide);
         if (result.error || !count) return result;
@@ -475,8 +482,8 @@ class Network {
             struct Timeout { int64_t seconds; int32_t micros, padding; } tv;
             if (!p.copyIn(a[4], &tv, sizeof tv)) return {EFAULT_, true};
             if (tv.seconds < 0 || tv.micros < 0 || tv.micros >= 1000000) return {EINVAL_, true};
-            deadline = Clock::now() + std::chrono::seconds(std::min<int64_t>(tv.seconds, INT32_MAX)) +
-                       std::chrono::microseconds(tv.micros);
+            deadline = waitDeadline(std::chrono::seconds(std::min<int64_t>(tv.seconds, INT32_MAX)) +
+                                    std::chrono::microseconds(tv.micros));
         }
         using Sets = std::array<std::array<uint32_t, Files::descriptorLimit / 32>, 3>;
         Sets inputs{};

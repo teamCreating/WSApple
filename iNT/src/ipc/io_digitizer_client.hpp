@@ -22,9 +22,8 @@ class IODigitizerClient {
     PollPowerButton press;
 
     static uint64_t machTicks(uint64_t ns) {
-        using namespace idroid::commpage;
         if (ns > INT64_MAX) return 0;
-        return ns / kTimebaseNumer * kTimebaseDenom + ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
+        return idroid::commpage::guestTicks(ns);
     }
     static constexpr size_t keyBytes = IOPowerPress::value_type{}.size();
 

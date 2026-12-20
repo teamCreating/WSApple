@@ -3,6 +3,7 @@
 // and kernel/kevent.cpp for a cooperatively scheduled Darwin process.
 #pragma once
 #include "../ipc/ports.hpp"
+#include "../runtime/deadline.hpp"
 #include "../vfs/files.hpp"
 #include "../vfs/vnode.hpp"
 #include "kernel/commpage.h"
@@ -161,17 +162,18 @@ private:
         else if (e.data < 0) input = 0;
         e.flags |= clear;
         uint64_t delay;
-        auto room = uint64_t(duration_cast<nanoseconds>(Time::max() - now).count());
+        // Timer registration reports ERANGE instead of saturating a wait.
+        auto room = uint64_t(duration_cast<nanoseconds>(Time::max() - now).count()) / clockDivisor();
         if (unit) {
             if (input > UINT64_MAX / unit) return ERANGE_;
             delay = input * unit;
             if (e.fflags & absolute) {
-                auto wall = uint64_t(duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count());
+                auto wall = wallNanos();
                 delay -= std::min(wall, delay);
             }
         } else {
             if (e.fflags & absolute) {
-                auto ticks = uint64_t(duration_cast<Ticks>(now.time_since_epoch()).count());
+                auto ticks = guestTicks(uint64_t(duration_cast<nanoseconds>(now.time_since_epoch()).count()));
                 input -= std::min(ticks, input);
             }
             // Divide first to avoid overflowing on long Mach deadlines.
@@ -180,7 +182,7 @@ private:
                     (input % kTimebaseDenom * kTimebaseNumer + kTimebaseDenom - 1) / kTimebaseDenom;
         }
         if (delay > room) return ERANGE_;
-        auto interval = ceil<Clock::duration>(nanoseconds(delay));
+        auto interval = guestDelay(now, delay);
         n.deadline = now + interval;
         if (!(e.fflags & absolute)) n.interval = interval;
         return 0;
