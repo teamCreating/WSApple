@@ -124,8 +124,14 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 `build/trust_ports.exe --service-bootstrap` 覆盖这两种来源、满队列、复制与移动发送权，以及同一消息转移收发权。跟踪中的 `ipc=local-send-mirrors` 仅记录本次补充的引用数和入队结果，不输出端口名称及消息内容。
 
+### 系统任务间传递图层的只读文件映射
+
+在系统数据卷中，QuartzCore 会把只读的 `MAP_SHARED` 文件视图交给 `mach_make_memory_entry_64`。对权限 `0x500001`，源范围从文件首字节开始，向上取整到 16 KiB 页后必须连续、同源且完整落在视图和文件内。允许只传较大文件的前几页。宿主使用映射保留的只读句柄，不按文件名重新打开。
+
+`file-reader.patch` 和 `phase3_file_section` 通过私有描述符 `0x4d` 交付只读文件节，沿用 16 MiB 上限。接收方取得独立引用，原有写入者的更新对其可见。当前与最大权限均只读，拒绝转发、截取已交付的映射或回退到普通 OOL 快照。宿主、DLL 和 sessiond 需配套构建。在 iNT 目录运行 `./.venv/Scripts/python.exe -B tests/cache.py -k boot_inherits_bootstrap_file_reader` 检查映射边界、权限和生命周期。
+
 ### 系统任务间传递 IOSurface
 
-已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
+已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA 或 `w30r`，直接送显只接受 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
 
 私有通道用 OOL 填充字节 0x45 标记整页共享区。首个 16 KiB 页保存宿主校验的布局和互斥锁，其后是客体状态页和像素页。整个区域上限为 16 MiB，客体只能映射后两部分。接收方不能再跨任务转发，普通内存映射也不能使用此发送权。调用 `build/trust_ports.exe --service-bootstrap` 可验证短接收、跨任务读写和锁、重复查找及释放。异常终止持锁进程后的锁恢复仍未实现。
