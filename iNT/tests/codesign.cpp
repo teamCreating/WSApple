@@ -21,7 +21,16 @@ static bool checkInheritedServiceIdentity() {
         *field = saved;
     }
     c.login[4] = 'x';
-    return !inheritedServiceIdentity(c);
+    if (inheritedServiceIdentity(c)) return false;
+    Persona p{200, 0x70000, 0, 0, 0, {}, noMembershipUid};
+    if (!inheritedServicePersona(p)) return false;
+    for (auto field : {&p.id, &p.flags, &p.uid, &p.gid, &p.groupCount, &p.membershipUid}) {
+        auto saved = *field;
+        *field = saved ? 0 : 1;
+        if (inheritedServicePersona(p)) return false;
+        *field = saved;
+    }
+    return true;
 }
 
 static bool checkBootPanel() {

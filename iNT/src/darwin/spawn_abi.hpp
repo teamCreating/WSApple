@@ -52,6 +52,10 @@ inline bool inheritedServiceIdentity(const PosixCredentials& c) {
     return c.flags == all && !c.uid && !c.gid && !c.groupCount && c.membershipUid == noMembershipUid &&
            (!c.login[0] || !std::memcmp(c.login.data(), "root", 5));
 }
+inline bool inheritedServicePersona(const Persona& p) {
+    return p.id && p.flags == (credentialUid | credentialGid | credentialGroups) &&
+           !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
+}
 constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1;
 
 enum Flag : uint16_t {

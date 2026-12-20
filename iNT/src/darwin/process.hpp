@@ -866,7 +866,10 @@ class Process {
         constexpr auto ids = abi::credentialUid | abi::credentialGid;
         if (p.flags != ids && p.flags != (ids | abi::credentialGroups)) return {ENOTSUP_, true};
         Mounts::Credentials child{p.uid, p.gid, 1, {p.gid}};
-        if (p.flags & abi::credentialGroups) {
+        // A matching explicit empty list represents no supplementary
+        // groups. Preserve the primary gid already checked for launchd.
+        bool inherit = state.posixCredentials && !state.credentials.uid && abi::inheritedServicePersona(p);
+        if (!inherit && (p.flags & abi::credentialGroups)) {
             if (p.membershipUid != abi::noMembershipUid) return {ENOTSUP_, true};
             child.groupCount = p.groupCount;
             child.groups = p.groups;
