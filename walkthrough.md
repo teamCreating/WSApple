@@ -723,3 +723,9 @@ once-014326 的 SpringBoard L77584 接到原版 RunningBoard 的一次性回信�
 scene-021511 的禁网独立卷中，Setup 反复查找 SetupAssistantUI.framework，SpringBoard 也多次访问 MaterialKit.framework、ShellSceneKit.framework。补到按路径提取的固件清单。用原版 24C69 D27AP 恢复包提取并逐一比对 8 个文件，含 SetupAssistantUI 的 Localizable、Pearl 字符串表和 MaterialKit 的材质资源。98 项清单无重复，测试根已有此次新增三项。既有的 Spotlight、Preferences 与 SpringBoardHome 的 en.lproj 在该测试根中仍无单独目录。
 
 本地只读调用跟踪核对了 Setup 第 13445 行 makeKeyAndVisible 建立的远程上下文和第 17896 行 UIKit 收到场景销毁回调后的释放路径。窗口有真实电池图标，第 771265 行与主机第 65215 行确认 1179×2556 的首帧，关窗返回 0。尚未见到可交互的设置助理或主屏。诊断代码、固件和日志保留在本地。
+
+## 2026-12-21 02:40:38 UTC+08:00 · iOS 5A · 将原版应用的图形提交和注销与 backboardd 收件对应
+
+仅在应用和 backboardd 镜像与审计身份明确、两侧各自端口一致、完整消息序列和字节数匹配时，保存 9c42 提交的收发行号及可选的 9d0b 记录。遇到混杂、超限或不一致时省略，保持图形通讯与界面可用性分开。34 项离线单测通过。once、receiver 日志各有 5 笔可配对提交，scene-021511 有 6 笔，最后的销毁消息在 38 第 17897 行和 13 第 732199 行。
+
+利用本地临时 ARM64 测试程序调用同版客体 libcompression 的 compression_decode_buffer，读取该次新卷的诊断记录。FrontBoard 明确记录 PID 38 的 scene-create watchdog transgression，实际墙钟限额为 9.38 秒。其后的 process-launch 超时单独发生。此前仅凭图形日志和进程仍存活未能识别这个原因。所有原始固件及运行数据保留在本机。

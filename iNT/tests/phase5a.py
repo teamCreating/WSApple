@@ -774,6 +774,7 @@ def disable_missing_jobs(sysroot, data):
 # bytes on the wire. Match local port names only within their own process.
 RBS = SERVICES["com.apple.runningboardd"]
 BOARD = TARGETS["com.apple.SpringBoard"]
+BACK = TARGETS["com.apple.backboardd"]
 TASK_BOOT = re.compile(rf"ipc=boot-adopt port={CA_PORT} task=([1-9][0-9]{{0,9}})")
 TASK_AUDIT = (r" kr=0 sender=(?P<task>[1-9][0-9]{0,9})  audit-pid=(?P<pid>[1-9][0-9]{0,9}) "
               r"audit-uid=%d audit-gid=%d audit-version=(?P<version>[1-9][0-9]{0,9}) ")
@@ -792,10 +793,54 @@ TASK_DIRECT = re.compile(CA_RX + "77494e74 size=104" + TASK_AUDIT % (501, 501) +
                          r"worker=[1-9][0-9]* flags=6e4006 events=1")
 
 
-class TaskNameTrace:
-    def __init__(self, program):
+# 24C69 one-way QuartzCore messages. The packed byte count and complex
+# bit must agree with the send trace and descriptor count.
+APP_SEND = re.compile(CA_TRAP + r"400000001 (?P<bytes>[1-9a-f][0-9a-f]{1,3})(?:(?P<complex>8)|0)0130013 "
+                      rf"(?P<rx>{CA_PORT}) (?P<id>9c42|9d0b)00000603 (?(complex)1|0) 0 0 "
+                      r"ipc=send port=(?P=rx) id=(?P=id) size=(?P<size>[1-9][0-9]{1,4}) kr=0 -> 0")
+APP_RECEIVE = re.compile(rf"(?P<vector>{CA_TRAP}50300080e 200000000 0 0 {CA_PORT}00000000 2 0 "
+                         r"vector=0\+0/16384\+128)?" + CA_RX + r"(?P<id>9c42|9d0b) size=(?P<size>[1-9][0-9]{1,4})" +
+                         TASK_AUDIT % (501, 501) + "(?(vector) -> 0|" + CA_TAIL + ")")
+
+
+class AppTransactions:
+    """One local port per side. Never infer presentation from a delivery."""
+    def __init__(self, peer=None):
+        self.peer, self.port, self.last = peer, None, None
+        self.commits = []
+
+    def observe(self, number, line):
+        if self.commits is None:
+            return
+        if line.count(" ipc=") != 1 or line.count(" id=") != 1:
+            self.commits = None
+            return
+        packet = (APP_RECEIVE if self.peer else APP_SEND).fullmatch(line)
+        size = int(packet["size"]) if packet else 0
+        valid = packet and self.port in (None, packet["rx"]) and self.last is None
+        if valid:
+            if self.peer:
+                valid = (packet["task"], packet["pid"], packet["version"]) == self.peer
+            else:
+                valid = int(packet["bytes"], 16) == size
+        if " id=9d0b " in line:
+            self.last = number if valid and size == 24 and (self.peer or not packet["complex"]) else False
+        elif valid and 72 <= size <= 16384 and size % 4 == 0 and len(self.commits) < 64:
+            self.port = packet["rx"]
+            self.commits.append((size, number))
+        else:
+            self.commits = None
+
+
+class ApplicationTrace:
+    def __init__(self, program, traces):
         self.program, self.adopts, self.closed, self.invalid = program, [], False, False
         self.pending, self.replies, self.direct = None, {}, {}
+        self.sent = AppTransactions() if APP_PATHS.get(program) in (APP_IDS["Setup"], APP_IDS["Preferences"]) else None
+        self.received = {}
+        if program == BACK:
+            # Verified application workers are collected before the services.
+            self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
 
     def observe(self, number, line, active):
         if line.startswith("ipc=boot-adopt"):
@@ -805,7 +850,16 @@ class TaskNameTrace:
             self.invalid |= not active
         if active and "dyld-images-registered" in line:
             self.invalid = True
-        if not active or self.closed or self.program not in (RBS, BOARD):
+        if not active or self.closed:
+            return
+        if self.program not in (RBS, BOARD):
+            if " id=9c42 " in line or " id=9d0b " in line:
+                if self.sent and "ipc=send " in line:
+                    self.sent.observe(number, line)
+                elif self.received and "ipc=recv " in line:
+                    for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
+                        if pid in self.received:
+                            self.received[pid].observe(number, line)
             return
         if "ipc=broker-task-" in line:
             # Never replace an ambiguous first copy or receipt with a later retry.
@@ -831,6 +885,34 @@ class TaskNameTrace:
         traces[key] = self if key not in traces else None
 
 
+def distinct_identities(*identities):
+    return all(len(set(col)) == len(identities) and all(1 < int(x) <= 0xffffffff for x in col)
+               for col in zip(*identities))
+
+
+def correlate_transactions(applications, traces, ambiguous):
+    server = traces.get(BACK)
+    if not server or int(server.identity[1]) in ambiguous:
+        return
+    for app in applications.values():
+        for attempt in app["attempts"]:
+            client = traces.get(attempt.get("pid"))
+            if not attempt.get("imageVerified") or not client or not client.sent:
+                continue
+            sent, received = client.sent, server.received.get(client.identity[1])
+            if (not received or not distinct_identities(client.identity, server.identity) or
+                    not sent.commits or not received.commits or
+                    [s for s, _ in sent.commits] != [s for s, _ in received.commits]):
+                continue
+            # Only join complete, ordered sequences. The two port namespaces are independent.
+            rows = [{"bytes": size, "sendLine": tx, "receiveLine": rx}
+                    for (size, tx), (_, rx) in zip(sent.commits, received.commits)]
+            attempt["backboardd"] = {"pid": int(server.identity[1]), "version": int(server.identity[2]),
+                                     "quartzCore9c42": rows}
+            if sent.last and received.last:
+                attempt["backboardd"]["quartzCore9d0b"] = {"sendLine": sent.last, "receiveLine": received.last}
+
+
 def correlate_task_names(applications, traces, ambiguous):
     board, broker = traces.get(BOARD), traces.get(RBS)
     if not board or not broker or {int(board.identity[1]), int(broker.identity[1])} & ambiguous:
@@ -841,7 +923,7 @@ def correlate_task_names(applications, traces, ambiguous):
             if not attempt.get("imageVerified") or not target:
                 continue
             identities = board.identity, broker.identity, target.identity
-            if any(len(set(col)) != 3 or any(not 1 < int(x) <= 0xffffffff for x in col) for col in zip(*identities)):
+            if not distinct_identities(*identities):
                 continue
             _, pid, version = target.identity
             _, sent, incoming = broker.replies.get(pid, (None,) * 3)
@@ -868,7 +950,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     current = None
     milestones = {}
     target_index = 1 if via_proxy else 0
-    names = TaskNameTrace(expected) if task_names is not None and expected in (BOARD, RBS, *APP_PATHS) else None
+    names = (ApplicationTrace(expected, task_names) if task_names is not None and
+             expected in (BOARD, RBS, BACK, *APP_PATHS) else None)
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened, stores = {}, {}
@@ -1147,6 +1230,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                                           contexts=contexts, queues=queues, task_names=task_names))
             service["imageVerified"] |= attempt["imageVerified"]
     correlate_task_names(result["applications"], task_names, ambiguous)
+    correlate_transactions(result["applications"], task_names, ambiguous)
     correlate_contexts(contexts)
     correlate_queues(queues)
     for attempt in services["com.apple.SpringBoard"]["attempts"]:

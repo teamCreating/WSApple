@@ -40,6 +40,17 @@ BACK_IMAGE = image(45, BACK, 57)
 SPRING_IMAGE = image(15, SPRING, 16)
 
 
+def uikit_launch(name):
+    path = f"/Applications/{name}.app/{name}"
+    bundle = phase5a.APP_IDS[name]
+    spawn = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+             "app-container=matched home=1 system-application-image-category=14 "
+             "ipc=boot-copy port=1c03 task=100 pid=38 host-pid=54420 suspended=0 -> 0\n")
+    job = ("pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
+           f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [38]) <Notice>: service spawned with pid 38\n")
+    return path, bundle, spawn, job, image(38, path, 61)
+
+
 def icon_save(name, size):
     folder = "/var/mobile/Library/SpringBoard"
     tmp = f"{folder}/(A Document Being Saved By SpringBoard)"
@@ -130,14 +141,7 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["targetImagesVerified"])
 
     def test_uikit_direct_launch_needs_matching_job_and_worker(self):
-        path = "/Applications/Setup.app/Setup"
-        bundle = "com.apple.purplebuddy"
-        spawn = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
-                 "app-container=matched home=1 system-application-image-category=14 "
-                 "ipc=boot-copy port=1c03 task=100 pid=38 host-pid=54420 suspended=0 -> 0\n")
-        job = ("pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
-               f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [38]) <Notice>: service spawned with pid 38\n")
-        worker = image(38, path, 61)
+        path, bundle, spawn, job, worker = uikit_launch("Setup")
         workers = self.folder / "workers"
         workers.mkdir()
 
@@ -197,6 +201,56 @@ class BootEvidence(unittest.TestCase):
                         rbs.replace("version=61", "version=62"), rbs + rbs):
             self.assertIsNone(evidence(broker=invalid))
         self.assertIsNone(evidence(app=worker))
+
+    def test_uikit_quartzcore_requires_same_local_ports_and_ordered_deliveries(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        adopt = "ipc=boot-adopt port=1103 task=111\n"
+        back = adopt + PROXY_IMAGE + adopt + BACK_IMAGE
+        first = MSG + "400000001 8e480130013 ca03 9c4200000603 1 0 0 ipc=send port=ca03 id=9c42 size=2276 kr=0 -> 0\n"
+        second = MSG + "400000001 4800130013 ca03 9c4200000603 0 0 0 ipc=send port=ca03 id=9c42 size=72 kr=0 -> 0\n"
+        last = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        vector = MSG + "50300080e 200000000 0 0 9e0300000000 2 0 vector=0+0/16384+128"
+        packet = (" ipc=recv port=47903 id=9c42 size=2276 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                  "audit-gid=501 audit-version=61 ")
+        one = vector + packet + " -> 0\n"
+        prefix = packet.replace("2276", "72") + "pc=abc "
+        two = prefix + "_kernelrpc_mach_port_deallocate_trap[-18] 103 48003 -> 0\n"
+        end = packet.replace("9c42", "9d0b").replace("2276", "24") + "resumed thread=35 -> 0\n"
+        client, server = first + second + last, one + two + end
+
+        def evidence(tx=client, rx=server, name="Setup", proxy=back, startup=STARTUP):
+            _, bundle, spawn, job, worker = uikit_launch(name)
+            (self.folder / "startup.stderr.log").write_text(startup + spawn + job, encoding="utf-8")
+            (workers / "38.stderr.log").write_text(adopt.replace("111", "136") + worker + tx, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(proxy + rx, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            return report["applications"][bundle]["attempts"][0].get("backboardd")
+
+        commits = {"pid": 45, "version": 57, "quartzCore9c42": [
+            {"bytes": 2276, "sendLine": 4, "receiveLine": 7}, {"bytes": 72, "sendLine": 5, "receiveLine": 8}]}
+        both = dict(commits, quartzCore9d0b={"sendLine": 6, "receiveLine": 9})
+        self.assertEqual(evidence(), both)
+        self.assertEqual(evidence(name="Preferences"), both)
+        for syscall in ("trap[-3] -> a044205905c", "madvise[75] 50049c000 4000 7 -> 0"):
+            self.assertEqual(evidence(rx=one + prefix + syscall + "\n"), commits)
+        self.assertIsNone(evidence(name="InputUI"))
+        self.assertIsNone(evidence(proxy=back.replace("uid=501", "uid=0")))
+        self.assertIsNone(evidence(startup=STARTUP + STARTUP))
+        for invalid in (first, STOP + client, client + first, client.replace("8e48", "8e58"),
+                        client.replace("ca03 id", "cb03 id"), client.replace("00000603 1", "00000603 0"),
+                        client.replace("kr=0", "kr=1"), client.replace("-> 0", "-> 1"),
+                        first.replace("ca03", "cb03") + second + last, last + first + second):
+            self.assertIsNone(evidence(tx=invalid))
+        for invalid in (two + one + end, one + end, server + two, one + two.rstrip() + two + end,
+                        one + STOP + two, server.replace("kr=0", "kr=1"),
+                        server.replace("sender=136", "sender=111"), server.replace("audit-version=61", "audit-version=62"),
+                        server.replace("pid=38", "pid=39"), server.replace("gid=501", "gid=0"), server.replace("72", "80"),
+                        one + two.replace("47903", "48903") + end, server.replace("-> 0", "-> 1")):
+            self.assertIsNone(evidence(rx=invalid))
+        for missing in ("", end + end, end.replace("24", "28"), end.replace("47903", "48903"), end.replace("61", "62")):
+            self.assertEqual(evidence(rx=one + two + missing), commits)
+        self.assertEqual(evidence(tx=first + second + last.replace("ca03", "cb03")), commits)
 
     def test_proxies_and_pending_waits(self):
         workers = self.folder / "workers"
