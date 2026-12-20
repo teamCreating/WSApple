@@ -114,7 +114,7 @@ SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无
 
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
-在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源和原版“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
+在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
 `--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library`、`mobile/Library/MobileContainerManager` 和 `keybags`，由客体的 usermanagerd 生成测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
 

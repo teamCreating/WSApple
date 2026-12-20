@@ -481,3 +481,9 @@ collate-194820 的 backboardd 已确认四项请求名称。通用 MIG 日志将
 collate-194820 已成功读取 UIKit 英文索引，随后第 49179 行在 FrontBoardServices 终止。对照本机 24C69 的 SBApplicationSceneHandleRequest、applicationWithBundleIdentifier: 和 FBSSceneClientIdentity，缺失的是 com.apple.Spotlight 的进程身份。此轮 lsd 只在 5618 和 5778 行读到“设置”的清单和程序，两份 csstore 均没有 Spotlight 路径。补入原始 Spotlight.app、英文资源、相关搜索框架与实际查询过的 CoreMaterial 材质资源，未更改应用身份或框架断言。
 
 新根核对 Spotlight 可执行文件 129504 字节、标识 com.apple.Spotlight。采集器在已核验 lsd 的启动记录中单列这两个应用成功打开的文件，忽略代理、错误身份、文件名不匹配、失败打开及停止后的记录。22 项离线回归通过，当前尚未实测新根的场景创建。
+
+## 2026-12-20 20:08:57 UTC+08:00 · 更新 iNT 的系统启动状态与首次主屏布局实测
+
+移除 README 和实施状态中已过时的启动限制，标明九进程默认值、显式预算、backboardd 代理和 SpringBoard 直接启动实测，区分筛选后的冷启动、空屏清层、共享队列与真正的主屏操作。
+
+新根 spotlight-200646 的 lsd 在第 6114、6718 行打开原版 Spotlight 清单和程序。系统与用户两份 LaunchServices 缓存均包含 Spotlight 和 Preferences 的程序包路径。核对文档链接、标题和 git diff --check。尚待验证原版场景是否继续建立。
