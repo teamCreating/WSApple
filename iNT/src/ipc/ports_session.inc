@@ -669,7 +669,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             }
             auto& port = ports.at(name);
             uint32_t raw = port.shared;
-            if (d[10] == moveReceive || d[10] == makeSend) {
+            // A direct MAKE_SEND_ONCE descriptor carries the receive name.
+            // As for header replies, WSM creates the right at enqueue. No
+            // existing local send-once alias is consumed in commitShared.
+            if (d[10] == moveReceive || d[10] == makeSend || (d[10] == 21 && systemTransport())) {
                 if (d[10] == moveReceive) {
                     // A launch watch retains a send reference until the service
                     // takes ownership. Other local transfers still pin the port.

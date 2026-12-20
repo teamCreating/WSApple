@@ -2731,6 +2731,35 @@ static int bootExplicitTaskNames() {
             tx.ports.fireTimers();
             return !tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, completion}) && tx.guest.words[5] == id;
         };
+        // Setup's 24C69 QuartzCore request makes a completion right directly
+        // from a receive name, without extracting an intermediate alias.
+        uint32_t synchronize[17]{0x80000013, 68, tx.dest, 0, 0, 0x9d09, 1, tx.dest, 0, 21u << 16};
+        CHECK(tx.send(synchronize) == MACH_SEND_INVALID_RIGHT);
+        // A later invalid descriptor must leave no outstanding notification.
+        // Unlike moving a single alias twice, making two rights is valid.
+        uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 54, 2,
+                        completion, 0, 21u << 16, tx.dest, 0, 21u << 16};
+        CHECK(tx.send(pair) == MACH_SEND_INVALID_RIGHT);
+        pair[10] = completion;
+        CHECK(!tx.send(pair) && !receive(inbox) && msg[5] == 54 && msg[6] == 2 &&
+              msg[7] != msg[10] && msg[9] == (18u << 16) && msg[12] == (18u << 16));
+        for (auto right : {msg[7], msg[10]}) {
+            const uint32_t answer[]{18, 24, right, 0, 0, 54};
+            CHECK(right && right != UINT32_MAX && !rx.send(answer) && completed(54));
+        }
+        synchronize[7] = completion;
+        CHECK(!tx.send(synchronize) && !receive(inbox) && msg[1] == 68 && msg[5] == 0x9d09 &&
+              msg[6] == 1 && msg[7] && msg[7] != UINT32_MAX && msg[9] == (18u << 16));
+        const auto direct = msg[7];
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, direct, 2, 1));
+        CHECK(!tx.send(synchronize) && !receive(inbox) && msg[7] && msg[7] != direct &&
+              msg[7] != UINT32_MAX && msg[9] == (18u << 16));
+        const auto nextDirect = msg[7];
+        const uint32_t synced[]{18, 24, direct, 0, 0, 53};
+        CHECK(!rx.send(synced) && rx.send(synced) != 0 && completed(53));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, nextDirect}) && completed(71));
+        CHECK(!tx.send(synchronize) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, completion, 1, 1));
         auto first = extract(), second = extract();
         CHECK(first && second && first != second);
         uint32_t commit[]{0x80000013, 52, tx.dest, 0, 0, 0x9c42, 2,
