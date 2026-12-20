@@ -87,6 +87,28 @@ CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT + r" ipc=ool size=87 " + C
 CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + CA_TAIL)
 
 
+# 24C69 IOHID queue. The shared entry expands one port descriptor by four
+# bytes on the private wire. The reply right is local to each task.
+HID_REQUEST = re.compile(CA_TRAP + rf"400304003 3480131513 (?P<reply>{CA_PORT})([0-9a-f]{{6}}03) "
+                         rf"1117f00000603 (?P=reply)00000001 30 0 ipc=send port=({CA_PORT}) "
+                         r"id=1117f size=52 kr=0 -> waiting thread=([1-9][0-9]{0,9})")
+# The scheduler may dequeue a bootstrap reply for another port before
+# resuming this thread. Require that exact record and a distinct port.
+HID_BOOTSTRAP = (rf"(?: ipc=recv port=(?!\1 ){CA_PORT} id=20000000 size=116 kr=0 sender=[1-9][0-9]{{0,9}}  "
+                 r"audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 )?")
+HID_RETURN = re.compile(CA_RX + "111e3 size=44" + CA_AUDIT + r" ipc=entry size=32768 " + HID_BOOTSTRAP + CA_TAIL)
+HID_CONTROL = re.compile(CA_TRAP + rf"400000001 1800130013 (?P<port>{CA_PORT}) (?P<msg>1118[01])00000603 "
+                         r"0 0 0 ipc=send port=(?P=port) id=(?P=msg) size=24 kr=0 -> 0")
+HID_IN = re.compile(CA_RX + r"(1117f size=52|1118[01] size=24) kr=0 sender=([1-9][0-9]{0,9})  "
+                    r"audit-pid=([1-9][0-9]{0,9}) audit-uid=501 audit-gid=501 audit-version=([1-9][0-9]{0,9}) "
+                    r"worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1")
+HID_ENTRY = re.compile(CA_TRAP + rf"200000003 4480001513 (?P<reply>{CA_PORT})00000103 12d100000000 "
+                       r"(?P=reply)00000001 40 0 memory-entry=0\+8000 permission=60003 "
+                       r"mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0")
+HID_REPLY = re.compile(CA_TRAP + rf"400000001 2880000012 (?P<port>{CA_PORT}) 111e300000000 "
+                       r"1 0 0 ipc=send port=(?P=port) id=111e3 size=40 kr=0 -> 0")
+
+
 PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                    r"token=([1-9][0-9]{0,9}) surface=([1-9][0-9]{0,9}) "
                    r"size=([1-9][0-9]{0,4})x([1-9][0-9]{0,4}) sequence=([1-9][0-9]{0,9})")
@@ -245,6 +267,114 @@ def correlate_contexts(traces):
                 "pid": server[0], "version": server[1], "receive9d0aLine": received, "send9d6eLine": sent})
 
 
+class HidQueueClient:
+    """Retain one complete exchange per SpringBoard image."""
+    def __init__(self, milestones):
+        self.milestones, self.lines = milestones, {}
+        self.request = self.peer = None
+        self.ambiguous = False
+        self.controls = []
+
+    def observe(self, number, line):
+        if self.ambiguous:
+            return
+        if " id=1117f " in line:
+            call = HID_REQUEST.fullmatch(line)
+            if self.request or not call or call[2].lstrip("0") != call[3] or call[1] == call[3]:
+                self.ambiguous = True
+                return
+            self.request = call
+            self.lines["send1117fLine"] = number
+        elif self.request and "resumeLine" not in self.lines:
+            port, thread = self.request[1], self.request[4]
+            reply = None
+            if " id=111e3 " in line or line.startswith(f" ipc=recv port={port} "):
+                reply = HID_RETURN.fullmatch(line)
+                if self.peer or not reply or reply[1] != port or reply[4] not in (None, thread):
+                    self.ambiguous = True
+                    return
+                self.peer = int(reply[2]), int(reply[3])
+                self.lines["receive111e3Line"] = number
+            if f"resumed thread={thread} " in line:
+                if not self.peer or not (line == f"resumed thread={thread} -> 0" or (reply and reply[4] == thread)):
+                    self.ambiguous = True
+                self.lines["resumeLine"] = number
+        elif " id=111e3 " in line:
+            self.ambiguous = True
+        elif self.request and (ctrl := HID_CONTROL.fullmatch(line)) and ctrl[1] == self.request[3]:
+            if len(self.controls) < 2:
+                self.controls.append((ctrl[2], number))
+
+
+class HidQueueServer:
+    """One backboardd can serve multiple SpringBoard launches."""
+    def __init__(self):
+        self.exchanges = {}
+        self.pending = self.overlap = False
+        self.request = None
+        self.lines = {}
+
+    def observe(self, number, line):
+        if self.overlap:
+            return
+        if " id=1117f " in line:
+            # Include other clients in overlap detection. The reply trace has
+            # no audit fields, so an overlapping request cannot be paired.
+            if self.pending:
+                self.overlap = True
+                return
+            self.pending = True
+            self.request = HID_IN.fullmatch(line)
+            self.lines = {"receive1117fLine": number}
+        elif self.pending and self.request and " memory-entry=" in line:
+            if "makeEntry4817Line" in self.lines or not HID_ENTRY.fullmatch(line):
+                self.lines["invalid"] = True
+            self.lines["makeEntry4817Line"] = number
+        elif " id=111e3 " in line:
+            if not self.pending:
+                self.overlap = True
+                return
+            self.pending = False
+            if not self.request:
+                return
+            peer = int(self.request[4]), int(self.request[5])
+            reply = HID_REPLY.fullmatch(line)
+            if len(self.exchanges) >= 64:
+                self.overlap = True
+                return
+            if (peer in self.exchanges or not reply or reply[1] == self.request[1] or
+                    "makeEntry4817Line" not in self.lines or "invalid" in self.lines):
+                self.exchanges[peer] = None
+                return
+            self.lines["send111e3Line"] = number
+            self.exchanges[peer] = (self.request[1], self.request[3], self.lines, [])
+        elif " id=11180 " in line or " id=11181 " in line:
+            if ctrl := HID_IN.fullmatch(line):
+                entry = self.exchanges.get((int(ctrl[4]), int(ctrl[5])))
+                if entry and entry[:2] == (ctrl[1], ctrl[3]) and len(entry[3]) < 2:
+                    entry[3].append((ctrl[2].split()[0], number))
+
+
+def correlate_queues(queues):
+    # Control messages prove neither activity nor input delivery.
+    for identity, client in queues.items():
+        if not isinstance(client, HidQueueClient) or client.ambiguous or "resumeLine" not in client.lines:
+            continue
+        server = queues.get(client.peer)
+        if (not isinstance(server, HidQueueServer) or server.overlap or server.pending or
+                not server.exchanges.get(identity) or identity[0] == client.peer[0]):
+            continue
+        _, _, lines, controls = server.exchanges[identity]
+        back = dict(lines, pid=client.peer[0], version=client.peer[1])
+        row = dict(client.lines, entryBytes=32768, backboardd=back)
+        for msg, sent, received in zip(("11180", "11181"), client.controls, controls):
+            if msg != sent[0] or msg != received[0]:
+                break
+            row[f"send{msg}Line"] = sent[1]
+            back[f"receive{msg}Line"] = received[1]
+        client.milestones["ioHidQueue"] = row
+
+
 class WindowHidSetup:
     """Report the longest ordered prefix from one connection, never event delivery."""
     def __init__(self, device, number):
@@ -378,7 +508,7 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None):
+def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -393,6 +523,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     setup = None
     context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
+    queue = HidQueueClient(milestones) if context.client else HidQueueServer()
     for number, line in trace_lines(path):
         if not line:
             continue
@@ -429,6 +560,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
             if "exit" not in result and "stop" not in milestones:
                 context.observe(number, line)
+                queue.observe(number, line)
             record_milestone(milestones, number, line, setup=setup, window_hid=(
                 backboard and "exit" not in result and
                 current["uid"] == current["gid"] == 501 and current["version"] > 1))
@@ -467,8 +599,10 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
             if context.rows:
                 milestones["quartzCore9d0a"] = context.rows
+            identity = (pid, target["version"])
+            if queues is not None:
+                queues[identity] = None if identity in queues else queue
             if contexts is not None:
-                identity = (pid, target["version"])
                 contexts[identity] = None if identity in contexts else context
         result["milestones"] = milestones
     return result
@@ -520,7 +654,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
     backboard = services["com.apple.backboardd"]
     scanout = None
-    contexts = {}
+    contexts, queues = {}, {}
     if len(panels) == 1 and panels[0][1]:
         scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
     for service in services.values():
@@ -533,9 +667,10 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
                                           scanout if service is backboard else None, window=window,
-                                          contexts=contexts))
+                                          contexts=contexts, queues=queues))
             service["imageVerified"] |= attempt["imageVerified"]
     correlate_contexts(contexts)
+    correlate_queues(queues)
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display and not window:
         result["panelOutput"] = inspect_panel(folder, display, panels, backboard["attempts"])

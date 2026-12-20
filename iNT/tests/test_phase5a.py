@@ -284,6 +284,81 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
         self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
 
+    def test_hid_queue_requires_one_authenticated_exchange(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+
+        call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
+                "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
+        reply = (" ipc=recv port=2603 id=111e3 size=44 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57  ipc=entry size=32768 pc=27 trap[-3] -> abc\n")
+        resumed = "resumed thread=2 -> 0\n"
+        start = (MSG + "400000001 1800130013 9403 1118000000603 0 0 0 "
+                 "ipc=send port=9403 id=11180 size=24 kr=0 -> 0\n")
+        incoming = (" ipc=recv port=2a403 id=1117f size=52 kr=0 sender=114  audit-pid=15 audit-uid=501 "
+                    "audit-gid=501 audit-version=16 worker=6 flags=6e4005 events=1\n")
+        entry = (MSG + "200000003 4480001513 2550300000103 12d100000000 2550300000001 40 0 "
+                 "memory-entry=0+8000 permission=60003 mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0\n")
+        sent = (MSG + "400000001 2880000012 2b303 111e300000000 1 0 0 "
+                "ipc=send port=2b303 id=111e3 size=40 kr=0 -> 0\n")
+        received = incoming.replace("1117f size=52", "11180 size=24")
+        other = (incoming + entry + sent + received).replace("=501", "=272").replace("pid=15", "pid=17")
+        other = other.replace("2a403", "5703").replace("2b303", "7003").replace("+8000", "+c000")
+        client, server = call + reply + resumed, incoming + entry + sent
+        # Match the two local conversations, never logd's earlier 48 KiB reply.
+        result = inspect(client + start, other + server + received)
+        self.assertEqual(result, {"send1117fLine": 3, "receive111e3Line": 4, "resumeLine": 5,
+                                  "entryBytes": 32768, "send11180Line": 6, "backboardd": {
+                                      "pid": 45, "version": 57, "receive1117fLine": 9, "makeEntry4817Line": 10,
+                                      "send111e3Line": 11, "receive11180Line": 12}})
+        # A new image after a relaunch must not invalidate the old evidence.
+        restarted = (server + received).replace("pid=15", "pid=37").replace("version=16", "version=61")
+        restarted = restarted.replace("2a403", "3b703").replace("2b303", "3ce03").replace("sender=114", "sender=135")
+        self.assertEqual(inspect(client + start, other + server + received + restarted), result)
+        self.assertEqual(inspect(client + start, restarted + server + received), result)
+        interleaved = (" ipc=recv port=9c03 id=20000000 size=116 kr=0 sender=100  "
+                       "audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 ")
+        together = call + reply.split("pc=27")[0] + interleaved + resumed
+        joined = inspect(together + start, server + received)
+        self.assertEqual(joined["receive111e3Line"], joined["resumeLine"])
+        self.assertIsNone(inspect(together.replace("9c03", "2603"), server))
+        self.assertIsNone(inspect(together.replace("thread=2 -> 0", "thread=1 -> 0"), server))
+        # A stop is evidence only when present at both ends, in order.
+        cancel = start.replace("11180", "11181")
+        cancelled = received.replace("11180", "11181")
+        stopped = inspect(client + start + cancel, server + received + cancelled)
+        self.assertEqual(stopped["send11181Line"], 7)
+        self.assertEqual(stopped["backboardd"]["receive11181Line"], 9)
+        self.assertNotIn("send11181Line", inspect(client + start + cancel, server + received))
+        self.assertNotIn("send11181Line", inspect(client + cancel, server + cancelled))
+        for bad in (received.replace("2a403", "2c403"), received.replace("sender=114", "sender=115"),
+                    received.replace("version=16", "version=17"), received.replace("kr=0", "kr=4")):
+            self.assertNotIn("send11180Line", inspect(client + start, server + bad))
+        for bad in (start.replace("9403", "9603"), start.replace("kr=0", "kr=4"), start.replace("11180", "11181", 1)):
+            self.assertNotIn("send11180Line", inspect(client + bad, server + received))
+        self.assertIsNone(inspect(client, server, PROXY_IMAGE))
+        for bad in (call, call + reply, call + STOP + reply + resumed, client * 2, call + reply * 2 + resumed,
+                    client.replace("00009403", "00009503"), client.replace("port=2603", "port=2703"),
+                    client.replace("version=57", "version=46"), client.replace("pid=45", "pid=46"),
+                    client.replace("thread=2 -> 0", "thread=3 -> 0"), client.replace("size=44", "size=40"),
+                    client.replace("entry size=32768", "entry size=49152"), client.replace("kr=0", "kr=4"),
+                    client.replace("thread=2 -> 0", "thread=2 -> 10004004")):
+            with self.subTest(client=bad):
+                self.assertIsNone(inspect(bad, server))
+        for bad in (other, incoming + other + entry + sent, incoming + sent, server * 2, incoming + entry * 2 + sent,
+                    server.replace("pid=15", "pid=17"), server.replace("version=16", "version=17"),
+                    server.replace("0+8000", "0+c000"), server.replace("60003", "60001"),
+                    server.replace("kr=0", "kr=4"), server.replace("2b303", "2a403"), server.replace("size=40", "size=44")):
+            with self.subTest(server=bad):
+                self.assertIsNone(inspect(client, bad))
+
     def test_launchd_correlation(self):
         workers = self.folder / "workers"
         workers.mkdir()

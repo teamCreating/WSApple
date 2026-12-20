@@ -100,6 +100,8 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
 
+在 SpringBoard 的 `milestones.ioHidQueue` 下可以核对 24C69 的进程间事件队列。请求 `0x1117f`、backboardd 创建 32 KiB 共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
+
 冷启动时可先查 SpringBoard 请求 `0x9d5b`、backboardd 创建只读内存条目并回复 `0x9dbf`、SpringBoard 映射成功的三段记录。若遇到 `instructions_left=0`，单独提高超时无效。可在新目录用 `--timeout-ms 830000 --instruction-limit 6500000000` 重测，并核实系统根包含 `System/Library/Fonts/Core` 的完整顶层文件。
 
 在 24C69 上，SpringBoardHome 创建本地化分区索引时依赖 `System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist`。若主线程在 `UILocalizedIndexedCollation.m` 第 61 行断言失败，检查这个目录的访问结果和原版 plist 的 `UICollationKey`。同版固件的英文索引有 27 个分区标题。

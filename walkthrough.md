@@ -451,3 +451,9 @@ trust_ports 的服务启动、Hybrid 通知和默认测试三组通过，覆盖�
 namedrw-193424 的 SpringBoard 首次运行在第 46852 行查询 UIKitCore.framework/en.lproj 失败，48003 行停止。按 24C69 调用栈核对 SpringBoardHome 进入 UILocalizedIndexedCollation.m 第 61 行，断言字典中存在 UICollationKey。补充系统根提取清单和排查记录，不修改客体。
 
 本机从同版固件提取该目录，新增 635 字节原始 UITableViewLocalizedSectionIndex.plist。用 plistlib 确认 UICollationKey 为 en@collation=dictionary、分区标题数为 27。19 项采集回归通过。实际初始化效果待独立窗口运行。
+
+## 2026-12-20 19:50:25 UTC+08:00 · 分别关联 SpringBoard 初次启动和重启后的 HID 队列
+
+按两端的进程、镜像版本及各端本地端口配对请求 0x1117f、32 KiB 读写条目、0x111e3 回复及线程恢复，启动和停止消息必须双端可见且顺序正确。排除并发请求、重复身份和非目标设备队列，识别同一行另一端口上的 launchd 回复。记录的是控制消息，不把队列建立当作输入消费。
+
+20 项离线采集测试通过。重放 namedrw-193424 后，两次启动分别记录 PID 16 第 12828 至 12844 行、PID 37 第 15177 至 15189 行，backboardd 在 18308 和 59296 行收到启动请求。未合并 PID 17 的 48 KiB 队列。旧版 casclear 中传输失败，没有生成此项。
