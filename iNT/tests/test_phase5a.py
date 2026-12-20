@@ -273,6 +273,25 @@ class BootEvidence(unittest.TestCase):
             self.assertIsNone(evidence(invalid, worker))
         for invalid in (grant, mutex + grant.replace("403", "503"), mutex.replace("thread=8", "thread=9") + grant):
             self.assertIsNone(evidence(second, invalid))
+        owner6 = "pc=23fd8a0d8 psynch_mutexwait[301] 50058d098 f4000000f502 f400 6 20a0 -> waiting thread=10\n"
+        grant6 = queued + "resumed thread=10 -> f503\n"
+        self.assertEqual(evidence(second, owner6 + grant6)["quartzCore9c42"][0]["receiveLine"], 8)
+        self.assertIsNone(evidence(second, owner6.replace(" 6 ", " 0 ") + grant6))
+
+        # A successful dequeue can share its line with the result of an
+        # unrelated ulock_wait2. Only an outstanding matching wait qualifies.
+        ulock = "pc=23fd83ae4 ulock_wait2[544] 1050002 1eddf972c 5e02 0 0 -> waiting thread=9\n"
+        sent92 = second.replace("4800", "5c00").replace("72", "92")
+        received92 = packet.replace("2276", "92") + "resumed thread=9 -> 1\n"
+        self.assertEqual(evidence(sent92, ulock + received92)["quartzCore9c42"], [
+            {"bytes": 92, "sendLine": 4, "receiveLine": 8}])
+        for invalid in (received92, ulock + "resumed thread=9 -> 0\n" + received92,
+                        ulock.replace("thread=9", "thread=8") + received92,
+                        ulock.replace("1050002", "1050001") + received92,
+                        ulock + received92.replace("-> 1", "-> 2"),
+                        ulock + received92.replace("kr=0", "kr=1"),
+                        ulock + received92.replace("version=61", "version=62")):
+            self.assertIsNone(evidence(sent92, invalid))
 
         short = second.replace("4800", "3c00").replace("72", "60")
         delivered = one.replace("2276", "60")

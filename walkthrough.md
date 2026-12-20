@@ -823,3 +823,9 @@ F9 在 211851 和 221225 行关电再上电，231369 行恢复送显。第三次
 - d27-040553 中 SpringBoard 查询 com.apple.managedconfiguration.profiled.public 18 次，Setup 查询 12 次。SpringBoard 读取 ManagedConfiguration.framework/defaultRestrictions.plist 也返回路径不存在。核对 24C69 合并作业，其受管配置服务由 mobile 账户按需启动。
 - 诊断提取清单增加 usr/libexec/profiled 和 ManagedConfiguration.framework 的直属文件。记录该服务真实镜像和代理的验证结果，保留原版限制配置及客体本身的决定。未修改服务启动策略、默认配置、激活状态或用户选择。另查到 PosterBoard 声明应用沙盒，不套用 Setup 的启动策略。
 - 同版 D27 固件暂存 18 个文件，包含默认配置和可执行文件，未纳入 Git。36 项离线 5A 测试通过，包括服务标签到镜像的对应及资源目录检查。为保留系统盘余量，对本次较早启动中 44 份超过 2 MiB 的诊断日志启用 NTFS 文件压缩，前后哈希一致且路径不变。
+
+## 2026-12-21 04:59:09 UTC+08:00 · iOS 5A · 复核新面板上的图层提交证据
+
+- wide-043108 中进程 16 在第 86144、86292、90097 行创建全屏 w30r 成功。进程 13 在 313921、315054 等行接收 12353536 字节的共享表面。宿主第 55777 行收到 1170 × 2532 首帧，触摸两次入队并读空，正常关窗退出 0。实际画面仍只有电池，未通过主屏或交互验收。
+- 收件记录会和另一线程从锁等待恢复的结果写在同一行。对 92 字节的提交核对 ulock_wait2 操作、当前未完成等待、线程号及返回值。对 psynch_mutexwait 按线程编号解析持有者，仍要求等待者和票号逐项一致。保留 Mach 返回码、独立端口、完整审计身份及整组按序字节数检查。
+- 加入对无等待、已恢复、错误线程与状态码的反例。36 项离线测试通过。原始日志回放已逐笔配对 68 次提交，含 Setup 第 15383 行到 backboardd 第 297607 行。新宿主 5F8C1886 已通过 3 项 Runtime、48 项 SystemRoot/Cache、6 项 SystemBoot、Shared 和 3 项 Quick。另在 managed-044932 确认 profiled 进程 36 经 xpcproxy 换入并打开原版默认限制文件，SpringBoard 收到了两条回复。

@@ -811,8 +811,14 @@ APP_RECEIVE = re.compile(rf"(?P<vector>{CA_TRAP}50300080e 200000000 0 0 {CA_PORT
 APP_QUEUED = re.compile(CA_RX + r"9c42 size=(?P<size>72|80|1888)" + TASK_AUDIT % (501, 501) +
                         r"(?:worker=[1-9][0-9]* flags=3e0000 events=1|"
                         r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> (?P<grant>[1-9a-f][0-9a-f]{0,5}03))")
+# The current owner is a thread ID, independent of the waiting thread and ticket.
 APP_MUTEX = re.compile(r"pc=[0-9a-f]{1,16} psynch_mutexwait\[301\] [1-9a-f][0-9a-f]{0,15} "
-                       r"([1-9a-f][0-9a-f]{0,5}00)([0-9a-f]{6}02) \1 [35] 20a0 -> waiting thread=([1-9][0-9]{0,9})")
+                       r"([1-9a-f][0-9a-f]{0,5}00)([0-9a-f]{6}02) \1 [1-9a-f][0-9a-f]{0,7} 20a0 "
+                       r"-> waiting thread=([1-9][0-9]{0,9})")
+APP_ULOCK_RX = re.compile(CA_RX + r"9c42 size=(?P<size>92)" + TASK_AUDIT % (501, 501) +
+                          r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> 1")
+APP_ULOCK_WAIT = re.compile(r"pc=[0-9a-f]{1,16} ulock_wait2\[544\] 1050002 [1-9a-f][0-9a-f]{0,15} "
+                            r"[1-9a-f][0-9a-f]{0,5}02 0 0 -> waiting thread=([1-9][0-9]{0,9})")
 # A second dequeue may share a line only on a different port with the same full audit.
 APP_JOINED = re.compile(CA_RX + r"9c42 size=(?P<size>10512)(?P<peer>" + TASK_AUDIT % (501, 501) +
                         rf") ipc=recv port=(?!(?P=rx) ){CA_PORT} id=10000000 size=1136(?P=peer)" + CA_WORKER)
@@ -862,13 +868,19 @@ class AppTransactions:
                 self.commits = None
                 return
         elif self.peer:
-            packet = APP_RECEIVE.fullmatch(line) or APP_QUEUED.fullmatch(line)
-            if packet and packet.re is APP_QUEUED and packet["thread"]:
-                # pollShared can dequeue a message just before another thread
-                # resumes. Only accept a known mutex wait and its ticket | 3.
-                wait = waits and APP_MUTEX.fullmatch(waits.get(packet["thread"], {}).get("text", ""))
-                if not wait or wait[3] != packet["thread"] or (int(wait[2], 16) | 3) != int(packet["grant"], 16):
-                    packet = None
+            packet = APP_RECEIVE.fullmatch(line) or APP_QUEUED.fullmatch(line) or APP_ULOCK_RX.fullmatch(line)
+            if packet and packet.re is not APP_RECEIVE and packet["thread"]:
+                # pollShared can dequeue before an unrelated lock wait resumes.
+                # The trailing value belongs to that wait, never the Mach result.
+                prior = (waits or {}).get(packet["thread"], {}).get("text", "")
+                if packet.re is APP_ULOCK_RX:
+                    wait = APP_ULOCK_WAIT.fullmatch(prior)
+                    if not wait or wait[1] != packet["thread"]:
+                        packet = None
+                else:
+                    wait = APP_MUTEX.fullmatch(prior)
+                    if not wait or wait[3] != packet["thread"] or (int(wait[2], 16) | 3) != int(packet["grant"], 16):
+                        packet = None
         else:
             packet = APP_SEND.fullmatch(line)
         size = int(packet["size"]) if packet else 0
