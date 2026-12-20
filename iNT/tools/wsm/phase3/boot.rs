@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Capability handoff for a freshly created System Mode child.
 use super::{Client, Task, staging};
-use crate::ipc::{BOOT_IMAGE_LIMIT, BootAudit, Kernel};
+use crate::ipc::{BOOT_IMAGE_LIMIT, BOOT_STATUS_LIMIT, BootAudit, Kernel};
 use crate::private::Pipe;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
@@ -227,6 +227,29 @@ pub extern "C" fn phase3_boot_service_port_v1(
     task.0.boot_service_port(action, port, listener)
 }
 
+/// Read [queued messages, has senders] for each task-local receive name.
+/// A failed batch writes nothing, allowing the host to retry individual probes.
+///
+/// # Safety
+/// The host owns the task exclusively. Ports and counts refer to aligned
+/// host buffers with len readable and 2 * len writable u32 entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_statuses(
+    task: *mut Task, ports: *const u32, counts: *mut u32, len: u32,
+) -> u32 {
+    if task.is_null() || ports.is_null() || counts.is_null() ||
+        !(1..=BOOT_STATUS_LIMIT).contains(&(len as usize)) {
+        return super::INVALID;
+    }
+    let names = unsafe { std::slice::from_raw_parts(ports, len as usize) };
+    let rows = match unsafe { &mut *task }.0.boot_statuses(names) {
+        Ok(rows) if rows.len() == names.len() => rows,
+        _ => return super::INVALID,
+    };
+    unsafe { std::ptr::copy_nonoverlapping(rows.as_flattened().as_ptr(), counts, rows.len() * 2); }
+    0
+}
+
 /// Publish an opaque snapshot for the current verified platform image.
 ///
 /// # Safety
@@ -306,6 +329,7 @@ mod tests {
 
     include!("boot_image_tests.rs");
     include!("send_once_tests.rs");
+    include!("boot_status_tests.rs");
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {
@@ -632,7 +656,9 @@ mod tests {
             assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");
             if !lease.is_null() {
                 assert_ne!(publish_image(&mut child, pid, b"leased"), 0);
+                assert!(child.0.boot_statuses(&[conn]).is_err());
                 unsafe { phase3_boot_revoke_service_v1(lease) };
+                assert!(child.0.boot_statuses(&[conn]).is_err());
             }
         }
     }

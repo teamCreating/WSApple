@@ -595,6 +595,26 @@ void refreshSharedName(uint32_t name) {
         destroy(name);
 }
 
+bool canPollQueue(const Port& port) const {
+    return !port.transit && port.queue.empty() && queued + 65536 + 1024 <= maxQueuedBytes &&
+           pendingSessionBytes <= maxSessionPayload;
+}
+
+void checkBootQueues(std::span<Port*> batch) {
+    uint32_t names[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
+    for (size_t i = 0; i < batch.size(); ++i) names[i] = batch[i]->shared;
+    const bool snapshot = batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size()));
+    for (size_t i = 0; i < batch.size(); ++i) {
+        auto& port = *batch[i];
+        // An earlier NO_SENDERS in this batch can have filled a local queue.
+        if (!canPollQueue(port)) continue;
+        port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
+        if (!port.pendingMessages && !port.sends && !port.inFlight && port.noSenders &&
+            !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared)))
+            notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
+    }
+}
+
 void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
     if (!requested && now < sessionPoll) return;
@@ -609,6 +629,9 @@ void pollShared(uint32_t requested = 0) {
             refreshSharedName(name);
         }
     }
+    std::array<Port*, SessionIpc::maxStatuses> batch;
+    size_t count = 0;
+    const bool readiness = !requested && systemTransport() && session.queuedReceives();
     for (auto& [name, port] : ports) {
         if (requested && name != requested) continue;
         if (!port.shared) continue;
@@ -631,15 +654,15 @@ void pollShared(uint32_t requested = 0) {
                 dead.push_back(name);
             continue;
         }
-        if (port.transit || !port.queue.empty() || queued + 65536 + 1024 > maxQueuedBytes ||
-            pendingSessionBytes > maxSessionPayload) continue;
+        if (!canPollQueue(port)) continue;
         // Readiness must not consume a boot service's first message.
         // The dispatcher transfers its queue together with the receive right.
-        if (!requested && systemTransport() && session.queuedReceives()) {
-            port.pendingMessages = session.call(SessionIpc::queuedMessages, port.shared);
-            if (!port.pendingMessages && !port.sends && !port.inFlight && port.noSenders &&
-                !session.call(SessionIpc::senders, port.shared))
-                notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
+        if (readiness) {
+            batch[count++] = &port;
+            if (count == batch.size()) {
+                checkBootQueues(batch);
+                count = 0;
+            }
             continue;
         }
         port.pendingMessages = 0;
@@ -790,6 +813,7 @@ void pollShared(uint32_t requested = 0) {
         queued += size + e.aux.size();
         port.queue.push_back(std::move(e));
     }
+    if (count) checkBootQueues(std::span(batch).first(count));
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
         // rights and queued data, but retire remote aliases exactly once.

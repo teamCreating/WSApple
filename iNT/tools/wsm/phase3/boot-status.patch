@@ -1,0 +1,80 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -17,4 +17,5 @@
+ const LIMIT: usize = 64 * 1024;
+ pub(crate) const BOOT_IMAGE_LIMIT: usize = 100 * 1024;
++pub(crate) const BOOT_STATUS_LIMIT: usize = 256;
+
+ #[derive(Serialize, Deserialize)]
+@@ -50,4 +51,5 @@
+     BootPublishImage(u32, Vec<u8>),
+     BootPeerImage(u32, u32),
++    BootStatuses(Vec<u32>),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+@@ -87,4 +89,5 @@
+     BootMessage(Packet, u32, BootAudit),
+     BootImage(Vec<u8>),
++    BootStatuses(Vec<[u32; 2]>),
+ }
+
+@@ -192,4 +195,15 @@
+             Reply::BootImage(bytes) => Ok(bytes),
+             Reply::Value(Err(e)) => Err(e),
++            _ => Err(INVALID_RIGHT),
++        }
++    }
++    pub(crate) fn boot_statuses(&mut self, ports: &[u32]) -> Kr<Vec<[u32; 2]>> {
++        match &self.service {
++            Service::Local(kernel, task) => kernel.boot_statuses(*task, ports),
++            Service::Private(_) => match self.call(Request::BootStatuses(ports.to_vec())) {
++                Reply::BootStatuses(rows) if rows.len() == ports.len() => Ok(rows),
++                Reply::Value(Err(e)) => Err(e),
++                _ => Err(INVALID_RIGHT),
++            },
+             _ => Err(INVALID_RIGHT),
+         }
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -919,4 +919,32 @@
+     }
+
++    // Snapshot Status words 4 and 6 with one bounded set of receive objects.
++    // As in phase3_v2_control, an invalid or send-only name reads as zero.
++    pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
++        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) { return Err(INVALID_VALUE); }
++        let state = self.state.lock().unwrap();
++        let task = state.tasks.get(&t).filter(|t| t.boot_system && t.boot_audit.is_some())
++            .ok_or(INVALID_RIGHT)?;
++        if state.stopped { return Err(INVALID_RIGHT); }
++
++        let mut no_senders = BTreeSet::new();
++        let objects: Vec<_> = names.iter().map(|&name| {
++            let right = task.space.get(name).ok()?;
++            let id = right.receiver().ok()?;
++            if right.counts()[0] == 0 { no_senders.insert(id); }
++            Some(id)
++        }).collect();
++        for right in state.tasks.values().flat_map(|task| task.space.names.values()) {
++            if no_senders.is_empty() { break; }
++            if let Right::Port { object, sends: 1.., .. } = right {
++                no_senders.remove(object);
++            }
++        }
++        Ok(objects.into_iter().map(|object| match object {
++            Some(id) => [state.ports[&id].queue.len() as u32, u32::from(!no_senders.contains(&id))],
++            None => [0, 0],
++        }).collect())
++    }
++
+     pub(crate) fn dispatch(&self, t: Id, req: Request) -> Reply {
+         let mut state = self.state.lock().unwrap();
+@@ -926,5 +954,5 @@
+         let result = match req {
+             Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..)
+-            | Request::BootPublishImage(..) | Request::BootPeerImage(..) =>
++            | Request::BootPublishImage(..) | Request::BootPeerImage(..) | Request::BootStatuses(_) =>
+                 return Reply::Value(Err(INVALID_RIGHT)),
+             Request::Stats => return Reply::Stats(state.stats()),

@@ -273,6 +273,15 @@ public:
     // Only the bridge with the paired grant ABI exports the queue-depth
     // operation. Older v3 bridges can continue to poll a single right.
     bool queuedReceives() const { return bootSession() && bootCopyPair; }
+    // Optional, task-local readiness snapshot. Each pair holds the queued
+    // message count and the presence of send rights. Never receives data.
+    static constexpr uint32_t maxStatuses = 256;
+    bool bootStatuses(const uint32_t* names, uint32_t* counts, uint32_t count) {
+        if (!queuedReceives() || !count || count > maxStatuses) return false;
+        using Statuses = uint32_t(*)(void*, const uint32_t*, uint32_t*, uint32_t);
+        static auto read = std::bit_cast<Statuses>(GetProcAddress(bootBridge(), "phase3_boot_statuses"));
+        return read && !read(task, names, counts, count);
+    }
     static bool bootExec(BootstrapEndpoint& endpoint, uint32_t version) {
         auto dll = bootBridge();
         if (!dll || !endpoint.attached) return false;

@@ -1091,6 +1091,41 @@ static int trustAuditSnapshot() {
     return 0;
 }
 
+// Neither the local launchd path nor the private pipe may dequeue a message
+// when polling readiness, including repeated names in the same batch.
+static int bootStatuses() {
+    using iuwp::SessionIpc;
+    SessionIpc root, worker;
+    CHECK(root.bootRoot({1, 0, 0, 1}));
+    const auto service = root.call(SessionIpc::allocate);
+    CHECK(service && !root.call(SessionIpc::insert, service));
+    auto grant = root.copyBootstrap(service, {42, 501, 501, 2});
+    CHECK(grant.name && worker.bootChild(grant));
+    for (auto task : {&root, &worker}) {
+        auto empty = task->call(SessionIpc::allocate);
+        auto active = task->call(SessionIpc::allocate);
+        CHECK(empty && active && !task->call(SessionIpc::insert, active));
+        const uint32_t message[]{19, 24, active, 0, 0, 123};
+        std::vector<uint8_t> bytes(sizeof message), aux;
+        std::memcpy(bytes.data(), message, sizeof message);
+        CHECK(!task->send(bytes, aux, 0));
+        const uint32_t ports[]{empty, active, 0, active};
+        uint32_t counts[8]{};
+        CHECK(!task->bootStatuses(ports, counts, 0) &&
+              !task->bootStatuses(ports, counts, SessionIpc::maxStatuses + 1));
+        CHECK(task->bootStatuses(ports, counts, 4));
+        const uint32_t expected[]{0, 0, 1, 1, 0, 0, 1, 1};
+        CHECK(std::ranges::equal(counts, expected));
+        bytes.resize(256);
+        CHECK(!task->poll(active, bytes, aux) && !std::memcmp(bytes.data() + 20, message + 5, 4));
+        CHECK(task->bootStatuses(ports, counts, 4) && !counts[2] && counts[3] && !counts[6] && counts[7]);
+        CHECK(!task->call(SessionIpc::release, active));
+        CHECK(task->bootStatuses(ports, counts, 4) && !counts[3] && !counts[7]);
+    }
+    std::puts("Boot status batches preserve queue order and send-right state");
+    return 0;
+}
+
 static int serviceBootstrapAlias() {
     using iuwp::SessionIpc;
     SessionIpc supervisor;
@@ -1877,6 +1912,7 @@ static int hybridNotificationRight() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
         return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
                bootExplicitTaskNames();
