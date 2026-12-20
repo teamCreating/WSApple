@@ -30,18 +30,21 @@ static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64
         }
         require(!result.error);
         uint32_t pair[2]{};
-        memory.read(oid, pair, sizeof pair);
-        require(pair[0] == 6 && pair[1] == leaf);
+        memory.read(length, &n, sizeof n);
+        const uint64_t words = leaf ? 2 : 1;
+        require(n == words * sizeof(uint32_t));
+        memory.read(oid, pair, n);
+        require(leaf ? pair[0] == 6 && pair[1] == leaf : pair[0] >= 0x1000);
         for (bool named : {false, true}) {
             char text[16];
             n = sizeof text;
             memory.write(length, &n, sizeof n);
-            require(!sys.query(process, {named ? name : oid, named ? key.size() : 2, output, length}, named).error);
+            require(!sys.query(process, {named ? name : oid, named ? key.size() : words, output, length}, named).error);
             memory.read(length, &n, sizeof n);
             memory.read(output, text, sizeof text);
             require(n == value.size() + 1 && text[n - 1] == 0 && std::string_view(text, n - 1) == value);
         }
-        result = sys.query(process, {oid, 2, 0, 0, name, key.size()}, false);
+        result = sys.query(process, {oid, words, 0, 0, name, key.size()}, false);
         require(result.error && result.value == idroid::darwin::EPERM_);
     };
     for (bool system : {true, false}) {
@@ -52,6 +55,7 @@ static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64
             check("hw.model", 2, identified ? "D27AP" : "");
             check("hw.target", 26, identified ? "D27AP" : "");
             check("hw.product", 27, identified ? "iPhone14,7" : "");
+            check("hw.targettype", 0, identified ? "D27" : "");
         }
     }
 }

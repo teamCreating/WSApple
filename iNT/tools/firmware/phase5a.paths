@@ -2,6 +2,7 @@ System/Library/RunningBoard
 System/Library/LifecyclePolicy
 System/Library/LifecyclePolicy/DomainAttributes
 System/Library/BackBoard
+System/Library/EventTimingProfiles
 System/Library/FeatureFlags
 System/Library/UserManagement
 System/Library/Fonts/Core

@@ -85,6 +85,8 @@ public:
             add("hw.model", "D27AP", 6, 2);
             add("hw.target", "D27AP", 6, 26);
             add("hw.product", "iPhone14,7", 6, 27);
+            // UIKit uses the target family for EventTimingProfiles/<family>.Touch.plist.
+            add("hw.targettype", "D27");
         } else {
             add("hw.machine", "arm64", 6, 1);
         }
