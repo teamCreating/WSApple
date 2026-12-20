@@ -579,6 +579,11 @@ int main(int argc, char **args, char **env) {
             // QuartzCore shares an aligned, non-page-sized data range. The
             // rounded tail must also be writable before any page is promoted.
             word pixels = data + 16384;
+            // The second child uses QuartzCore's anonymous purgeable allocation.
+            if (pid == 3) {
+                pixels = 0;
+                if (call(-10, task, (word)&pixels, reader_bytes, 0x33000003, 0, 0)) return 157;
+            }
             if (call(-14, task, pixels + 16384, 16384, 0, 1, 0)) return 148;
             for (unsigned pass = 0; pass < 3; ++pass) {
                 unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
@@ -595,6 +600,11 @@ int main(int argc, char **args, char **env) {
                     call(-18, task, make[7], 0, 0, 0, 0) ||
                     ((volatile unsigned*)pixels)[4096] != pid + pass) return 152;
                 ((volatile unsigned*)pixels)[0] = pid + pass;
+                if (pid == 3 && pass == 1) {
+                    unsigned mode = 2;
+                    if (call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode ||
+                        call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode != 2) return 158;
+                }
             }
             // IOHIDEventQueue's producer and consumer both update cursors.
             unsigned queue[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
@@ -828,8 +838,11 @@ int main(int argc, char **args, char **env) {
                 if (!queue_receive(request, target, 789, 40, child, old_version) ||
                     request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 153;
                 pixels[i] = map_queue(task, reply, request[7]);
-                if (!pixels[i] || pixels[i][0] != (i ? child + 1 : 0) ||
-                    pixels[i][4096] != (i ? child + 1 : 0) ||
+                unsigned expected = i && child != 3 ? child + 1 : 0;
+                unsigned mode = 0;
+                if (!pixels[i] || pixels[i][0] != expected || pixels[i][4096] != expected ||
+                    (i && (pixels[0][0] != expected || pixels[0][4096] != expected)) ||
+                    call(-11, task, (word)pixels[i], 1, (word)&mode, 0, 0) != 4 ||
                     call(-18, task, request[7], 0, 0, 0, 0)) return 154;
                 pixels[i][4096] = child + i + 1;
                 unsigned ready[] = {18,24,request[2],0,0,790};

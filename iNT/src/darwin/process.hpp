@@ -2350,9 +2350,12 @@ class Process {
             const auto& page = pages.at(p);
             if (masked) access &= page.prot;
             if (!(access & 1) || (access & ~page.prot)) return krProtection;
-            // A read-only memory entry can observe the owner's purgeable
-            // buffer. Only the source mapping controls its purge state.
-            if (page.purgeState && (!section || access != 1)) return krUnsupported;
+            // A data-address entry shares pixels, not purge control. Allow
+            // writes only within one anonymous object owned by the source.
+            if (dataShare && access == 3 && page.purgeState != pages.at(source).purgeState)
+                return krUnsupported;
+            if (page.purgeState && (!section || (access != 1 && (!dataShare || page.purgeState->named))))
+                return krUnsupported;
             if (!page.releasable || page.permanent || page.media || (page.maximum & 4))
                 return krUnsupported;
             if (page.view) fresh = false;
