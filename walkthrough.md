@@ -699,3 +699,7 @@ lifecycle-000915 的原版 SpringBoard PID 16、backboardd PID 13 都已读到 h
 foreground-013145 的原版 Setup 只启动一个实例（37/60），首次前台查询两次成功。原版 runningboardd（10/22）向 SpringBoard 回复 332 字节时因尚未直接收过应用消息而拒绝 COPY_SEND，导致 libxpc 异常，重启后的服务（39/64）才完成转交。Setup 已打开 Wi-Fi 表格布局、提交 CA 消息且没有再次触发上次异常，关闭窗口时尚无可采集帧，宿主按预期报 125。观察到服务查找重试，原因继续排查。
 
 对完整收件成功、消息头自带的一次性回复权记录发件人的真实 WSM 任务号和审计身份。只允许已获授权的 RunningBoard 在回信时使用仍有效的前台授权，重新核对请求者，接收端仍须独立看到应用发出的消息。未观察、普通发送、描述符回调权、部分投递、重复使用、请求者换镜像均有独立回归。trust_ports 四组、Runtime 的 sysctl 和工作队列、SystemRoot 与 Cache 共 46 项通过。
+
+## 2026-12-21 01:46:44 UTC+08:00 · iOS 5A · 核对首次启动所需的按需服务
+
+foreground-013145 中 Setup 与 SpringBoard 分别持续查询 com.apple.dmd 和 com.apple.sleepd.sleepserver，两个作业的可执行文件都不在测试根。按合并 launchd 原始作业补充 usr/libexec/dmd、SleepDaemon.framework 的路径和证据检查。仅在本地从同版 24C69 D27AP IPSW 提取并逐项比对 5 个文件，沿用原有签名、凭据、禁网和独立新卷。once-014326 启动后确认原版 sleepd PID 17 从 xpcproxy 换入，审计代数 18 到 27，移动账户和 dyld 登记通过；仍须核查实际消息和界面。更新离线回归，33 项通过。为避免耗尽系统盘，本轮起证据保存在 D:/WSApple-iUWP-5A 下。

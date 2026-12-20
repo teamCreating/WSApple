@@ -12,6 +12,8 @@ usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
 usr/libexec/installd
+usr/libexec/dmd
+System/Library/PrivateFrameworks/SleepDaemon.framework
 usr/libexec/mobileactivationd
 usr/libexec/securityd
 usr/libexec/timed

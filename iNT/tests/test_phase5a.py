@@ -232,14 +232,15 @@ class BootEvidence(unittest.TestCase):
         workers.mkdir()
         startup = STARTUP
         budd = "com.apple.purplebuddy.budd"
-        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent", budd)
+        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
+                  budd, "com.apple.dmd", "com.apple.sleepd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
         self.assertNotIn(budd, phase5a.TARGETS)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
-            resource = executable.rsplit("/", 1)[0] if label == budd else executable
+            resource = executable.rsplit("/", 1)[0] if label in (budd, "com.apple.sleepd") else executable
             self.assertIn(resource.lstrip("/"), extra)
             proxy = pid != 31
             program = phase5a.PROXY if proxy else executable
