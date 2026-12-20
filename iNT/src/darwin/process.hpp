@@ -2922,16 +2922,6 @@ public:
                     if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
-                        if (children->panel->windowEnabled()) {
-                            auto panel = children->panel;
-                            auto pid = ports.selfPid;
-                            auto version = paths.systemAuditVersion;
-                            ports.enableDigitizer(
-                                [panel, pid, version](bool enable) {
-                                    return panel->setPointerSubscription(pid, version, enable);
-                                },
-                                [panel, pid, version] { return panel->popPointer(pid, version); });
-                        }
                         ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion, log = ports.trace]
                             (Frame frame, uint32_t token, uint32_t surface) {
@@ -2962,6 +2952,18 @@ public:
         }
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
+        // Only the verified compositor acquired scanout above. Device
+        // registration also needs the logical display installed by setDisplay.
+        if (ports.kernel.scanout && children && children->panel && children->panel->windowEnabled()) {
+            auto panel = children->panel;
+            auto pid = ports.selfPid;
+            auto version = paths.systemAuditVersion;
+            auto enabled = ports.enableDigitizer(
+                [panel, pid, version](bool enable) { return panel->setPointerSubscription(pid, version, enable); },
+                [panel, pid, version] { return panel->popPointer(pid, version); });
+            if (ports.trace) std::fprintf(stderr, "window-hid pid=%u version=%u device=%x enabled=%d\n",
+                                          pid, version, ports.kernel.digitizer, int(enabled));
+        }
         for (auto address : {kCommpage, kCommpageRo}) {
             if (cache && cache->overlaps(address, kPage))
                 throw std::runtime_error("shared cache overlaps commpage");

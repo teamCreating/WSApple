@@ -181,7 +181,7 @@ static int digitizerRPC() {
     app.kernel.display = {};
     app.enableIOKit();
     CHECK(!app.enableDigitizer(control, source) && !app.kernel.digitizer);
-    app.kernel.display = {393, 852, 3};
+    app.setDisplay({393, 852, 3});
     CHECK(!app.enableDigitizer({}, source) && !app.enableDigitizer(control, {}));
     CHECK(app.enableDigitizer(control, source) && app.kernel.digitizer);
     CHECK(!app.enableDigitizer(control, source) && !app.pollDigitizer());

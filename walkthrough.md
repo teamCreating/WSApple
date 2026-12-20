@@ -361,3 +361,9 @@ build/phase5a-persona-184933 已见 systemstatusd 的 inherited-service-ids，�
 采集脚本新增显式 --window，必须提供 --display；默认显示探针仍走独立的 --frame。只有核验原始 backboardd 映像及 dyld 注册后，窗口模式才提取至多 16 条完整设备唤醒记录的行号。窗口报告不产生 BMP 判定，不将通知推断为客体消费、首帧、主屏或交互。更新 TESTING.md 与无固件回归。
 
 15 项离线测试全部通过，包括未认证进程、错误模式、退出后日志和新选项的参数检查。build/phase5a-jetui-185548 已进入窗口启动测试，运行结果另行核实。
+
+## 2026-12-20 18:59:27 UTC+08:00 · 在设置逻辑显示器后注册触摸屏
+
+build/phase5a-jetui-185548 首轮窗口实测的 backboardd 收到 HIDServiceSupport 匹配请求却返回空迭代器。此前在确定受信合成器时提前注册设备，Ports 仍未安装显示参数。现在复用已授权的 scanout 检查，在 setDisplay 之后向该窗口的工作进程登记设备，记录进程、版本、设备名及结果，不记录输入内容。
+
+回归改用真实的 setDisplay 入口并先检查无显示参数时的拒绝行为。trust_ports 三组通过，配套的 x64 宿主 bindui 已重建成功，实际插件能否完成连接需下轮固件启动确认。
