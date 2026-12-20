@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "../guest/present.h"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <optional>
+
+namespace iuwp {
+// Pure conversion for the single foreground contact accepted by BootPanel.
+// The caller owns contact sequencing, converts time_ns to guest Mach ticks
+// and supplies the registry ID of the connected digitizer.
+inline std::optional<std::array<uint8_t, 376>> ioDigitizerEvent(
+        const IuwpPointer& event, uint64_t machTimestamp, uint64_t sender) {
+    static_assert(std::endian::native == std::endian::little);
+    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
+    // mapPointer already removed letterboxing. Captured contacts may reach 1.
+    auto coordinate = [](float value) { return std::isfinite(value) && value >= 0 && value <= 1; };
+    if (!coordinate(event.x) || !coordinate(event.y) ||
+        (event.id != 1 && (event.id >> 16) != 1) ||
+        !event.time_ns || event.time_ns > INT64_MAX || !machTimestamp || machTimestamp > INT64_MAX ||
+        !sender || sender == UINT64_MAX) return {};
+
+    // Same phase policy as ioswine/touch.m. The hand collection stays in
+    // range while a lift or cancellation ends its only finger's proximity.
+    constexpr uint32_t range = 1, touch = 2, position = 4, cancel = 0x80;
+    uint32_t mask;
+    switch (event.phase) {
+    case IUWP_POINTER_DOWN:   mask = range | touch | position; break;
+    case IUWP_POINTER_MOVE:   mask = position; break;
+    case IUWP_POINTER_UP:     mask = range | touch; break;
+    case IUWP_POINTER_CANCEL: mask = range | touch | cancel; break;
+    default: return {};
+    }
+    const bool pressed = event.phase == IUWP_POINTER_DOWN || event.phase == IUWP_POINTER_MOVE;
+    constexpr uint32_t absolute = 1, collection = 2, inRange = 0x10000, touching = 0x20000;
+    constexpr uint32_t displayIntegrated = 0x80000;
+    constexpr uint32_t digitizer = 11, hand = 3, finger = 2;
+    constexpr size_t headerBytes = 28, dataBytes = 160, nodeBytes = headerBytes + dataBytes;
+    static_assert(nodeBytes * 2 == 376);
+    std::array<uint8_t, 376> bytes{};
+    // 24C69 IOHIDEventReadBytesInternal emits a header for EVERY node.
+    // IODataQueueEntry's length word belongs to the queue, outside this array.
+    auto node = [&](bool child) {
+        auto* header = bytes.data() + (child ? nodeBytes : 0);
+        auto* data = header + headerBytes;
+        const uint32_t options = absolute | displayIntegrated | (child ? 0 : collection) |
+                                 ((!child || pressed) ? inRange : 0) | (pressed ? touching : 0);
+        const uint32_t count = child ? 1 : 2;
+        std::memcpy(header, &machTimestamp, 8);
+        std::memcpy(header + 8, &sender, 8);
+        std::memcpy(header + 16, &options, 4);
+        // attributeLength at +20 is zero.
+        std::memcpy(header + 24, &count, 4);
+        auto word = [&](size_t offset, uint32_t value) { std::memcpy(data + offset, &value, 4); };
+        auto real = [&](size_t offset, double value) { std::memcpy(data + offset, &value, 8); };
+        word(0, dataBytes);
+        word(4, digitizer);
+        word(8, options);
+        data[12] = child ? 1 : 0;
+        real(0x10, event.x);
+        real(0x18, event.y);
+        // Slot index at +0x28 is zero. Keep Windows IDs out of HID identities.
+        word(0x2c, child ? finger : hand);
+        word(0x34, mask);
+        if (child) {
+            word(0x30, 2); // Single finger identity used by ioswine/touch.m.
+            real(0x40, pressed ? 1.0 : 0.0);
+            // IOHIDEventCreateDigitizerFingerEvent defaults to quality mode.
+            // The window source reports no contact radii, so both remain zero.
+            word(0x58, 2);
+            real(0x60, 1.0);
+            real(0x68, 1.0);
+            real(0x70, 1.0);
+        } else {
+            word(0x38, mask); // IOHIDEventAppendEvent aggregates child masks.
+        }
+    };
+    node(false);
+    node(true);
+    return bytes;
+}
+} // namespace iuwp
