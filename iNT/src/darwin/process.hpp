@@ -1669,11 +1669,12 @@ class Process {
         using namespace idroid::darwin;
         constexpr uint32_t name = 1, device = 2, fsid = 4, type = 8, object = 0x20;
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
-        constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, fileID = 0x02000000;
+        constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, flags = 0x40000;
+        constexpr uint32_t fileID = 0x02000000;
         constexpr uint32_t fullPath = 0x08000000, returned = 0x80000000;
         constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
-                                   accessed | owner | group | mode | fileID | fullPath | returned;
+                                   accessed | owner | group | mode | flags | fileID | fullPath | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
         struct Attributes {
             uint16_t count, reserved;
@@ -1686,8 +1687,69 @@ class Process {
             std::fprintf(stderr, " attrs=%x/%x/%x/%x/%x", attrs.common, attrs.volume,
                          attrs.directory, attrs.file, attrs.fork);
         if (bulk && (attrs.common & (name | returned)) != (name | returned)) return {EINVAL_, true};
-        if (attrs.volume || (options & ~(noFollow | reportFullSize | packInvalid | extended)))
-            return {ENOTSUP_, true};
+        if (options & ~(noFollow | reportFullSize | packInvalid | extended)) return {ENOTSUP_, true};
+        auto copyRecord = [&](uint32_t* words, size_t count) -> Result {
+            auto length = std::min<uint64_t>(size, count * 4);
+            if (length < sizeof(uint32_t)) return {0};
+            words[0] = uint32_t(options & reportFullSize ? count * 4 : length);
+            return copyOut(dest, words, length) ? Result{0} : Result{EFAULT_, true};
+        };
+        if (attrs.volume) {
+            constexpr uint32_t volName = 0x2000, capabilities = 0x20000, uuid = 0x40000;
+            constexpr uint32_t attributes = 0x40000000, volume = 0x80000000;
+            constexpr uint32_t supported = capabilities | attributes;
+            if (bulk || !files.hasSystemData() || attrs.directory || attrs.file || attrs.fork ||
+                !(attrs.volume & volume) || (attrs.volume & ~(volume | supported | volName | uuid)) ||
+                (attrs.common & ~(returned | created))) return {ENOTSUP_, true};
+            if (!(attrs.common & returned) &&
+                ((options & packInvalid) || (attrs.common & created) || (attrs.volume & (volName | uuid))))
+                return {EINVAL_, true};
+
+            // Use the same opened object and mount checks as statfs64, including
+            // for a path below the volume root. Never export host identifiers.
+            auto fd = openFile(path, 0, true);
+            if (fd.error) return fd;
+            VolumeInfo info{};
+            auto status = files.volume(fd.value, ports.kernel.uid, info);
+            files.close(fd.value);
+            if (status.error) return status;
+            std::string_view mount(info.f_mntonname);
+            if (mount != "/" && mount != Mounts::systemDataRoot) return {ENOTSUP_, true};
+
+            // XNU getvolattrlist. The projection has no volume creation time,
+            // name or UUID. PACK_INVAL reserves those slots with validity clear.
+            std::array<uint32_t, 1 + 5 + 4 + 2 + 8 + 4 + 10 + 1> words{};
+            size_t next = 1;
+            if (attrs.common & returned) {
+                words[next] = returned;
+                words[next + 1] = attrs.volume & supported; // ATTR_VOL_INFO only selects the volume
+                next += 5;
+            }
+            bool fixed = options & packInvalid;
+            if (fixed && (attrs.common & created)) next += 4;
+            size_t nameRef = next;
+            if (fixed && (attrs.volume & volName)) next += 2;
+            if (attrs.volume & capabilities) {
+                // capabilities[4], valid[4]. Only claim VOL_CAP_INT_ATTRLIST.
+                words[next + 1] = words[next + 5] = 2;
+                next += 8;
+            }
+            if (fixed && (attrs.volume & uuid)) next += 4;
+            if (attrs.volume & attributes) {
+                // validattr and nativeattr. These attributes are VFS projections.
+                words[next] = known;
+                words[next + 1] = supported;
+                words[next + 2] = links | mountStatus;
+                words[next + 3] = links;
+                next += 10;
+            }
+            if (fixed && (attrs.volume & volName)) {
+                words[nameRef] = uint32_t((next - nameRef) * 4);
+                words[nameRef + 1] = 1; // empty NUL-terminated string, padded to four bytes
+                ++next;
+            }
+            return copyRecord(words.data(), next);
+        }
         // With RETURNED_ATTRS, omit unsupported fields unless their fixed
         // slots were explicitly requested. No unsupported bit is reported.
         if ((attrs.common & returned) && !(options & packInvalid)) {
@@ -1712,7 +1774,7 @@ class Process {
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 3 + 2 + 2 + 3;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
@@ -1747,6 +1809,7 @@ class Process {
             if (attrs.common & owner) words[next++] = info.uid;
             if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
+            if (attrs.common & flags) words[next++] = info.flags;
             if (attrs.common & fileID) {
                 words[next++] = uint32_t(info.ino);
                 words[next++] = uint32_t(info.ino >> 32);
@@ -1778,10 +1841,7 @@ class Process {
                 memory.write(dest + used, words.data(), length);
                 return {length};
             }
-            auto length = std::min<uint64_t>(size, next * 4);
-            if (length < sizeof(uint32_t)) return {0};
-            words[0] = uint32_t(options & reportFullSize ? next * 4 : length);
-            return copyOut(dest, words.data(), length) ? Result{0} : Result{EFAULT_, true};
+            return copyRecord(words.data(), next);
         };
         if (!bulk) {
             std::string requested;

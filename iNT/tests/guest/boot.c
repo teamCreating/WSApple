@@ -132,6 +132,56 @@ static int boot_swap(long writer) {
     return 0;
 }
 
+static int boot_volume_attributes(void) {
+    unsigned attrs[] = {5, 0x80000200, 0xc0062000, 0, 0, 0};
+    unsigned out[36];
+    // RETURNED_ATTRS, volume creation time, name reference, capabilities,
+    // UUID, valid/native attributes and one padded NUL for the missing name.
+    const unsigned expected[35] = {
+        [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
+        [13] = 2, [17] = 2, [24] = 0x8a079e2f, [25] = 0x40020000, [26] = 5, [27] = 1
+    };
+    const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned j = 0; j < 36; ++j) out[j] = ~0u;
+        if (call(220, (word)paths[i], (word)attrs, (word)out, sizeof out, 9, 0) ||
+            out[35] != ~0u) return 81;
+        for (unsigned j = 0; j < 35; ++j) if (out[j] != expected[j]) return 81;
+    }
+    word path = (word)"/var";
+    // Without PACK_INVAL, unsupported attributes consume no bytes.
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 96 || out[1] != 0x80000000 || out[2] != 0x40020000 ||
+        out[7] != 2 || out[11] != 2 || out[14] != expected[24] || out[15] != expected[25])
+        return 82;
+    attrs[1] = 0x80000000;
+    attrs[2] = 0x80020000;
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 56 || out[1] != attrs[1] || out[2] != 0x20000 || out[7] != 2 || out[11] != 2)
+        return 83;
+    attrs[1] = 0;
+    if (call(220, path, (word)attrs, (word)out, 36, 0, 0) || out[0] != 36 ||
+        out[1] || out[2] != 2 || out[3] || out[4] || out[5] || out[6] != 2 || out[7] || out[8] ||
+        call(220, path, (word)attrs, (word)out, 4, 0, 0) || out[0] != 4 ||
+        call(220, path, (word)attrs, (word)out, 4, 4, 0) || out[0] != 36 ||
+        call(220, path, (word)attrs, (word)out, sizeof out, 8, 0) != -22 ||
+        call(220, path, (word)attrs, 1, sizeof out, 0, 0) != -14 ||
+        call(220, (word)"/var/nonexistent", (word)attrs, (word)out, sizeof out, 0, 0) != -2)
+        return 84;
+    attrs[2] = 0xc0000000;
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0x20, 0) ||
+        out[0] != 44 || out[1] != expected[24] || out[2] != expected[25]) return 85;
+    attrs[2] = 0x80040000; // no UUID to return without a validity mask
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) != -22) return 85;
+    attrs[1] = 0x80040000; // Flags match stat64 even when the host has NT-specific attributes.
+    attrs[2] = 0;
+    unsigned status[36];
+    if (call(338, path, (word)status, 0, 0, 0, 0) ||
+        call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 28 || out[1] != attrs[1] || out[6] != status[29]) return 85;
+    return 0;
+}
+
 static int mount_status(const char *path, unsigned type, unsigned mounted) {
     // URL resource lookup requests directory and file attributes together.
     const unsigned mask[] = {5, 0x80000008u, 0, 5, 1, 0};
@@ -177,6 +227,8 @@ static int boot_volumes(long executable) {
         call(92, executable, set_class, class_d, 0, 0, 0) != -30 ||
         call(92, 1, set_class, class_d, 0, 0, 0) != -45 ||
         call(92, -1, get_class, 0, 0, 0, 0) != -9) return 104;
+    int attributes = boot_volume_attributes();
+    if (attributes) return attributes;
     int ownership = boot_owners();
     if (ownership) return ownership;
     // 24C69 system symlinks select the data volume without following

@@ -295,3 +295,9 @@ x64 主机与 mementry 已重建，内存对象、重映射、可执行重映射
 24C69 的 NSFileManager 在检查应用与目录关系时，从目录属性取得 NSURLIsVolumeKey。之前把整个目录组略去，根目录被当成普通目录，随后对空的父目录 URL 做强制转换，在 0x180d80480 中止。现在按已打开对象的归一化挂载路径返回 DIR_MNTSTATUS_MNTPOINT，按目录和文件分别返回真实链接数，保留 PACK_INVAL 的固定槽位与独立有效掩码。
 
 ARM64 boot 用例覆盖根卷、数据卷别名、普通目录及 launchd。重建 x64 主机后，5 项 SystemRoot、Runtime.test_data_operations 和 Installation.test_guest_directory_entries 均通过。build/phase5a-mount-182118 的 lsd 进程 24 已依次扫描 Preferences 与 SpringBoard 的可执行文件，越过旧断点。此轮仍见 iconservicesagent 在 setgid(276) 被拒，应用注册结果另行验证。
+
+## 2026-12-20 18:26:13 UTC+08:00 · 按 Darwin 有效掩码返回系统卷属性
+
+为 CoreServicesInternal 的 0x80000200/0xc0062000 查询实现精确的固定字段和属性引用布局，卷与路径都经过现有 VFS 校验。仅声明支持属性列表接口和已实现的字段。无法从投影取得的卷名、创建时间及 UUID 在 PACK_INVAL 模式保留空位并清除有效位，未向客体传递宿主卷标识。目录和文件属性分别列出，普通对象的 BSD 标记与 stat64 一致。
+
+x64 主机及 ARM64 boot 重建通过。5 项 SystemRoot、数据操作及应用目录枚举共 7 项通过，覆盖根卷、数据卷、卷内文件、短缓冲区、错误地址、未挂载路径和无有效掩码请求。挂载点修复已单独实测，卷能力的真实启动效果留待下一轮核实。
