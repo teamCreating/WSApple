@@ -367,3 +367,9 @@ build/phase5a-persona-184933 已见 systemstatusd 的 inherited-service-ids，�
 build/phase5a-jetui-185548 首轮窗口实测的 backboardd 收到 HIDServiceSupport 匹配请求却返回空迭代器。此前在确定受信合成器时提前注册设备，Ports 仍未安装显示参数。现在复用已授权的 scanout 检查，在 setDisplay 之后向该窗口的工作进程登记设备，记录进程、版本、设备名及结果，不记录输入内容。
 
 回归改用真实的 setDisplay 入口并先检查无显示参数时的拒绝行为。trust_ports 三组通过，配套的 x64 宿主 bindui 已重建成功，实际插件能否完成连接需下轮固件启动确认。
+
+## 2026-12-20 18:59:30 UTC+08:00 · 固定应用服务的原始镜像清单与启动证据
+
+将本机已从同版 24C69 提取并实跑过的 analyticsd、systemstatusd 两项路径加入 phase5a.paths，为这两项服务及 iconservicesagent 记录各自 launchd、代理和受信镜像证据。辅助进程不能替代两个主目标的镜像验证。build/phase5a-jetui-185548 原始启动日志中，systemstatusd 以优先级 120 和 5 MiB 限制成功启动，PID 31、审计版本 51，并进入原始镜像。
+
+16 项采集单测全部通过，新增路径清单一致性和直接启动、代理启动的组合反例。实际服务响应、图形输出和主屏仍需各自验证。

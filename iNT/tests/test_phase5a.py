@@ -120,6 +120,29 @@ class BootEvidence(unittest.TestCase):
                 worker.write_text(PROXY_IMAGE + trace, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
 
+    def test_application_support_images(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        startup = STARTUP
+        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent")
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = paths.read_text(encoding="utf-8").splitlines()
+        for pid, label in enumerate(labels, 31):
+            executable = phase5a.SERVICES[label]
+            self.assertIn(executable.lstrip("/"), extra)
+            proxy = pid != 31
+            program = phase5a.PROXY if proxy else executable
+            kind = "xpcproxy" if proxy else "service"
+            startup += (f"pc=23a posix_spawn[244] 0 path={program} task=100 pid={pid} host-pid={pid+1000} suspended=0 -> 0\n"
+                        f"com.apple.xpc.launchd| (user/501/{label} [{pid}]) <Notice>: {kind} spawned with pid {pid}\n")
+            trace = image(pid, phase5a.PROXY, pid+1) if proxy else ""
+            (workers / f"{pid}.stderr.log").write_text(trace + image(pid, executable, pid+2), encoding="utf-8")
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertFalse(report["targetImagesVerified"])
+        for label in labels:
+            self.assertTrue(report["services"][label]["imageVerified"])
+
     def test_verified_image_milestones(self):
         workers = self.folder / "workers"
         workers.mkdir()

@@ -15,6 +15,8 @@ usr/libexec/timed
 usr/libexec/trustd
 System/Library/PrivateFrameworks/MobileActivation.framework
 System/Library/CoreServices/iconservicesagent
+System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd
+System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd
 System/Library/PrivateFrameworks/FontServices.framework/Support/fontservicesd
 usr/libexec/splashboardd
 Applications/Preferences.app
