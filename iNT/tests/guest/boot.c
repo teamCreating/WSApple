@@ -177,6 +177,41 @@ static int boot_volumes(long executable) {
         call(488, -2, temp, -2, (word)"/var/class-d", 2, 0) != -2 ||
         call(488, -2, temp, -2, (word)"/var/class-d", 6, 0) != -22 ||
         call(488, -2, temp, -2, (word)"/var/class-d", 4, 0)) return 97;
+    // The MobileBackup exclusion is a 22-byte value without a trailing NUL.
+    // boot_owners created /var/owner. Exercise both data-volume aliases and
+    // verify that the attribute follows the object through a rename.
+    {
+        const word key = (word)"com.apple.metadata:com_apple_backup_excludeItem";
+        static const char marker[] = "com.apple.MobileBackup";
+        enum { len = sizeof marker - 1, nofollow = 1, create = 2, replace = 4 };
+        const word value = (word)marker, directory = (word)"/var/owner", alias = (word)"/private/var/owner";
+        const word moved = (word)"/private/var/backup-moved", file = (word)"/var/class-d";
+        const word sealed = (word)"/sbin/launchd";
+        char result[len + 1];
+        result[len] = 0x5a;
+        if (call(234, directory, key, 0, 0, 0, nofollow) != -93 ||
+            call(236, directory, key, value, len, 0, replace) != -93 ||
+            call(236, directory, key, value, len, 1, 0) != -22 ||
+            call(236, directory, key, value, len, 0, create | replace) != -22 ||
+            call(236, directory, key, value, len, 0, nofollow | create)) return 112;
+        if (call(236, alias, key, value, len, 0, create) != -17 ||
+            call(236, alias, key, value, len, 0, nofollow | replace) ||
+            call(234, alias, key, 0, 0, 0, 0) != len ||
+            call(234, directory, key, (word)result, len, 1, 0) != -22 ||
+            call(234, directory, key, (word)result, len - 1, 0, nofollow) != -34) return 113;
+        if (call(128, directory, moved, 0, 0, 0, 0) ||
+            call(234, alias, key, 0, 0, 0, 0) != -2 ||
+            call(234, moved, key, (word)result, sizeof result, 0, nofollow) != len ||
+            result[len] != 0x5a) return 114;
+        for (unsigned i = 0; i < len; ++i) if (result[i] != marker[i]) return 115;
+        if (call(234, file, key, 0, 0, 0, 0) != -93 || call(236, file, key, value, len, 0, 0) ||
+            call(238, moved, key, nofollow, 0, 0, 0) || call(238, moved, key, 0, 0, 0, 0) != -93 ||
+            call(128, moved, directory, 0, 0, 0, 0) || call(234, directory, key, 0, 0, 0, 0) != -93 ||
+            call(234, file, key, (word)result, len, 0, 0) != len || call(238, file, key, 0, 0, 0, 0) ||
+            call(234, file, key, 0, 0, 0, 0) != -93) return 116;
+        if (call(236, sealed, key, value, len, 0, 0) != -30 ||
+            call(238, sealed, key, nofollow, 0, 0, 0) != -30) return 117;
+    }
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
     if (fd < 0 || output(fd, "data", 4) != 4) return 66;

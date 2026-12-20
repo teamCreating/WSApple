@@ -21,6 +21,12 @@ struct BootMemory {
         int64_t created;
         uint32_t uid, gid;
         bool ownerOnly = false;
+        // The two backup metadata keys live only in this boot tree.
+        struct Attribute {
+            bool present = false;
+            uint8_t length = 0;
+            uint8_t bytes[64]{};
+        } backup[2]{};
     };
     uint32_t ownerCount;
     FileOwner owners[1024];

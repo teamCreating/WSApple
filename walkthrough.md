@@ -237,3 +237,7 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 ## 2026-12-20 17:36:20 UTC+08:00 · 提取并跟踪 SpringBoard 所依赖的服务映像
 
 把 mobileactivationd 和 MobileActivation.framework 加入 Phase 5A 固件路径。采集器按 launchd 真实标签单独核对 com.apple.mobileactivationd 与 com.apple.mobile.installd 的代理、目标路径、平台位和 dyld 登记。10 项离线测试通过。重读 phase5a-local-172912，9 次 mobileactivationd 启动都切换到目标映像，15 次 installd 启动都停在代理阶段。映像通过并不证明服务已响应。
+
+## 2026-12-20 17:36:53 UTC+08:00 · 为隔离数据卷实现备份属性的读写和删除
+
+客体 getxattr、setxattr、removexattr 通过现有路径解析固定对象，用启动树共享的文件 ID、卷号和创建时间保存两个备份元数据键。每个值上限 64 字节，限定 root 或登记过的所有者，拒绝只读卷变更、未知键和不支持的选项。属性只在本次启动内有效，不写宿主扩展属性。ARM64 boot_volumes 验证原始 22 字节值、别名、重命名、短缓冲、冲突标记、删除和只读保护。重新编译宿主和客体后，SystemRoot 的数据卷、身份、persona、降权 4 项均通过。

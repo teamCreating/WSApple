@@ -1573,6 +1573,74 @@ class Process {
         return {0};
     }
 
+    Result backupAttribute(uint64_t fd, unsigned index, const Args& a, bool set, bool remove) {
+        using namespace idroid::darwin;
+        if (files.readOnlyMount(fd)) return {uint32_t(set || remove ? EROFS_ : ENOTSUP_), true};
+        if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
+        BootMemory::FileOwner key{};
+        stat64_ data{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error) return result;
+        BootMemory::FileOwner::Attribute value{};
+        if (set) {
+            if (a[3] > sizeof value.bytes) return {ENOTSUP_, true};
+            if (a[3] && !copyIn(a[2], value.bytes, a[3])) return {EFAULT_, true};
+            value.present = true;
+            value.length = uint8_t(a[3]);
+        }
+        {
+            auto pool = children->sharedMemory();
+            BootMemory::Lock lock(*pool);
+            if (!lock.owner) return {EAGAIN_, true};
+            auto owner = pool->findOwner(key);
+            // The default uid reported by stat is caller-relative. Do not
+            // infer ownership from it or publish metadata on behalf of it.
+            if (credentials->uid && (!owner || owner->uid != credentials->uid)) return {EACCES_, true};
+            bool present = owner && owner->backup[index].present;
+            if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
+            if (present && set && (a[5] & 2)) return {EEXIST_, true};
+            if (!owner) {
+                if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
+                owner = &pool->owners[pool->ownerCount++];
+                *owner = key;
+                owner->uid = credentials->uid;
+                owner->gid = credentials->gid;
+            }
+            if (set || remove) owner->backup[index] = value;
+            else value = owner->backup[index];
+        }
+        if (set || remove) {
+            vnodes.fileChanged(files, fd, VnodeWatch::attributed);
+            return {0};
+        }
+        if (a[2] && a[3]) {
+            if (a[3] < value.length) return {ERANGE_, true};
+            if (value.length && !copyOut(a[2], value.bytes, value.length)) return {EFAULT_, true};
+        }
+        return {value.length};
+    }
+
+    Result pathExtendedAttribute(const Args& a, bool set, bool remove) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        constexpr uint32_t noFollow = 1, create = 2, replace = 4;
+        auto flags = uint32_t(remove ? a[2] : a[5]);
+        if ((!remove && uint32_t(a[4])) || (flags & ~(noFollow | (set ? create | replace : 0))) ||
+            ((flags & create) && (flags & replace))) return {EINVAL_, true};
+        std::string name;
+        auto read = copyPath(a[1], name, 128, false);
+        if (read.error) return read;
+        unsigned index;
+        if (name == "com.apple.metadata:com_apple_backup_excludeItem") index = 0;
+        else if (name == "com.apple.MobileBackup") index = 1;
+        else return {ENOTSUP_, true};
+        auto fd = openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true);
+        if (fd.error) return fd;
+        auto result = backupAttribute(fd.value, index, a, set, remove);
+        files.close(fd.value);
+        return result;
+    }
+
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
         auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
@@ -3298,6 +3366,8 @@ public:
         case B_getattrlist: return pathAttributes(a[0], a[1], a[2], a[3], a[4]);
         case B_getattrlistbulk: return pathAttributes(a[0], a[1], a[2], a[3], a[4], true);
         case B_fstat64: return statFile(a[0], a[1], false);
+        case B_getxattr: case B_setxattr: case B_removexattr:
+            return pathExtendedAttribute(a, number == B_setxattr, number == B_removexattr);
         case B_flistxattr: {
             // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
             constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;
