@@ -188,6 +188,7 @@ class Ports {
         std::vector<std::shared_ptr<void>> shared{};
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
+        uint32_t dataOffset = 0;
         std::shared_ptr<PurgeState> purge{};
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
@@ -322,7 +323,7 @@ class Ports {
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
         constexpr uint32_t useDataAddress = 0x100000;
         constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
-        // CADisplayStateControl and QuartzCore use aligned data addresses.
+        // QuartzCore also shares read-only data inside the first page.
         // IconServices masks read access with the source protection. All
         // share the containing pages live, including the final page's tail.
         const bool dataShare = permission == (vmShare | useDataAddress | 1u) ||
@@ -338,11 +339,18 @@ class Ports {
             if (!guest.memory.supportsSharedFiles()) return unsupported;
             if (auto error = makeNamed(entry, uint32_t(round_up(length)))) return error;
         } else if (mode == vmShare) {
+            // MAP_MEM_USE_DATA_ADDR retains the byte displacement, while
+            // protection and accounting apply to all containing pages.
+            if (permission == (vmShare | useDataAddress | 1u)) {
+                entry.dataOffset = uint32_t(source % kPage);
+                source -= entry.dataOffset;
+            }
             if (source % kPage || (!dataShare && length % kPage)) return invalidArgument;
-            length = round_up(length);
+            length = round_up(length + entry.dataOffset);
+            if (length > (64u << 20) - entryBytes) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
-                                                dataShare))
+                                                dataShare, entry.dataOffset))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));
@@ -351,8 +359,8 @@ class Ports {
         name = newName();
         if (!name) return shortage;
         if (mode == vmShare) guest.promotePages(source, length, entry.shared);
-        length = entry.size();
-        entryBytes += length;
+        length = entry.size() - entry.dataOffset;
+        entryBytes += entry.size();
         memoryEntries.emplace(name, std::move(entry));
         return success;
     }
@@ -364,22 +372,26 @@ class Ports {
         auto it = memoryEntries.find(object);
         if (it == memoryEntries.end() || it->second.surface || !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
-        // All supported entries start on page boundaries, so returning
-        // the data address of a live alias requires no displacement.
         constexpr uint32_t returnDataAddress = 0x100000;
+        const auto displacement = flags & returnDataAddress ? entry.dataOffset : 0;
         if (!copy && !entry.shared.empty()) flags &= ~returnDataAddress;
         if (copy > 1 || (!copy && entry.shared.empty()) || (flags & ~0xff004001u)) return unsupported;
         if (inherit > 2 || !length || offset % kPage || offset > entry.size() ||
-            length > entry.size() - offset) return invalidArgument;
+            length > entry.size() - offset || displacement > entry.size() - offset - length)
+            return invalidArgument;
         constexpr uint32_t isMask = 0x40;
         if ((current | maximum) & ~(isMask | 7u)) return invalidArgument;
         if (current & isMask) current &= entry.protection;
         if (maximum & isMask) maximum &= entry.protection;
         if ((current & ~maximum) || (maximum & ~entry.protection)) return invalidRight;
         if (!entry.shared.empty()) {
-            auto size = round_up(length);
+            auto size = round_up(length + displacement);
             auto backing = std::span(entry.shared).subspan(offset / kPage, size / kPage);
-            if (!copy) return guest.mapPages(address, size, mask, flags, current, maximum, backing, 0, entry.purge);
+            if (!copy) {
+                auto kr = guest.mapPages(address, size, mask, flags, current, maximum, backing, 0, entry.purge);
+                if (!kr) address += displacement;
+                return kr;
+            }
             std::vector<uint8_t> snapshot(size);
             for (size_t i = 0; i < backing.size(); ++i)
                 std::memcpy(snapshot.data() + i * kPage, backing[i].get(), kPage);
@@ -2157,11 +2169,17 @@ public:
         if (hard) nameLimit = std::min(nameLimit, hard);
         nameWarning = soft;
     }
-    std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length) {
-        return length <= maxSessionPayload ? session.mapping(address, length) : nullptr;
+    std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length, uint32_t dataOffset) {
+        // A private prefix travels with displaced data, never into the guest.
+        const auto prefix = dataOffset ? kPage : 0;
+        if (length > maxSessionPayload - prefix) return {};
+        auto view = session.mapping(address, uint32_t(length + prefix), dataOffset);
+        if (!view || !prefix) return view;
+        std::memcpy(view.get(), &dataOffset, sizeof dataOffset);
+        return {view, static_cast<uint8_t*>(view.get()) + prefix};
     }
-    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
-        return session.readerAddress(first, length);
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length, uint32_t dataOffset) const {
+        return session.readerAddress(first, length, dataOffset ? kPage : 0, dataOffset);
     }
     bool blocking = false;
     bool awaitingService() const { return !pendingTrust.empty(); }
@@ -2404,6 +2422,8 @@ public:
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);
         if (it == memoryEntries.end() || !kernelSends.contains(name)) return {};
+        // The bootstrap section ABI cannot describe a displaced entry.
+        if (it->second.dataOffset) return {};
         return it->second.section;
     }
     void adoptRegisteredEntry(const std::shared_ptr<SharedEntry>& entry) {

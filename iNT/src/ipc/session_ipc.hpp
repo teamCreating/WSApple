@@ -82,6 +82,7 @@ class SessionIpc {
         uint64_t address;
         uint32_t length;
         const void* lease;
+        uint32_t dataOffset;
         void operator()(void*) const noexcept { release(client, address, length, lease); }
     };
     uint32_t (*named)(void*, const char*, size_t, uint32_t) = nullptr;
@@ -353,18 +354,20 @@ public:
     }
     // addr is zero for an outgoing snapshot, or a WSM VM address on receive.
     // An incoming view can outlive both the queued message and this client.
-    std::shared_ptr<void> mapping(uint64_t& addr, uint32_t length) {
+    std::shared_ptr<void> mapping(uint64_t& addr, uint32_t length, uint32_t dataOffset = 0) {
         const void* lease = nullptr;
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
-        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease}};
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
     }
     // Aliasing page views retain the original section even after the last
     // memory-entry right is released. Imported leases have no sender address.
-    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length,
+                           uint32_t prefix, uint32_t dataOffset) const {
         auto release = std::get_deleter<SectionRelease>(first);
         if (!task || !release || release->lease || release->client != task ||
-            release->length != length || release->start != first.get()) return 0;
+            release->dataOffset != dataOffset || release->length != length + prefix ||
+            static_cast<uint8_t*>(release->start) + prefix != first.get()) return 0;
         return release->address;
     }
 };

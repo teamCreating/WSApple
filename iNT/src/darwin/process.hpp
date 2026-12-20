@@ -2401,7 +2401,7 @@ class Process {
     using SharedPages = std::vector<std::shared_ptr<void>>;
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
-                          uint64_t* sessionAddress = nullptr, bool dataShare = false) {
+                          uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
@@ -2423,7 +2423,7 @@ class Process {
         std::shared_ptr<void> transport;
         const bool sessionShare = sessionAddress && (dataShare || (access == 1 && pages.at(source).purgeState));
         if (fresh && sessionShare) {
-            transport = ports.readerMapping(*sessionAddress, uint32_t(size));
+            transport = ports.readerMapping(*sessionAddress, uint32_t(size), dataOffset);
             if (!transport) return krSpace;
         } else if (section && fresh) {
             IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(size), nullptr));
@@ -2434,7 +2434,7 @@ class Process {
             // Re-register only the same complete live mapping. A partial
             // or replaced range may still form a local entry, but cannot export it.
             const auto& first = pages.at(source);
-            *sessionAddress = ports.readerAddress(first.view, size);
+            *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
             for (auto p = source + kPage; *sessionAddress && p < source + size; p += kPage) {
                 const auto& page = pages.at(p);
                 if (page.purgeState != first.purgeState || page.view.owner_before(first.view) ||

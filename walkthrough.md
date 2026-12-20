@@ -896,3 +896,9 @@ pointer、io_digitizer、io_digitizer_event 三项本机构建和回归通过。
 在 24C69 的两次对照中，SpringBoard 每轮 13 次、backboardd 每轮 1 次 mach_vm_region 都得到 MIG_BAD_ID。核对 QuartzCore 实际读取的是 VM_REGION_BASIC_INFO_64 的最大保护字段。仅处理本任务、正确 NDR、flavor 9 与容量 9 或 10 的请求。成功回复包含空对象名和 9 个自然字，不转交端口。记录普通分配和别名的区域边界，依据当前与最大权限、共享状态、空洞及覆盖页分段。冷缓存从已有地图和保护覆盖查询，不为此调入数据。当前模型没有各映射历史继承参数，继承值采用 VM_INHERIT_COPY；共享位按已建视图返回，非缓存偏移相对于本次映射计算。
 
 重新编译 x64 宿主与不依赖 libSystem 的 ARM64 cacheprotect。稀疏缓存文件偏移高于 4 GiB 的范围、权限分裂、删除中页后跳过空洞、固定地址补洞、永久覆盖、无效容量及错误任务均通过。cache.py 中上述 2 项缓存测试及 6 项引导测试共 8 项通过。正式冷启动另行核对 RPC 结果和画面。
+
+## 2026-12-21 07:16:36 UTC+08:00 · iOS 5A · 保留图层只读内存的页内数据起点
+
+touchflow-065701 使用 c10face 的独立计数版。SpringBoard 和 Setup 的 24 个 0x500003 均成功，已采集的区域查询错误归零，iconservicesagent 的 80 次 BGRA 创建也成功。QuartzCore 仍报告 5 个 KERN_INVALID_ARGUMENT，均是 0x500001 且数据起点偏移 32 字节。参照 WSM runtime/mach.rs，在只读 MAP_MEM_USE_DATA_ADDR 路径把条目区间扩展至包含首尾数据的完整页，按完整大小检查权限及配额，回报扣除前部偏移的长度。跨进程用客体不可见的前缀传递偏移，接收方仅在 VM_FLAGS_RETURN_DATA_ADDR 下返回数据地址。登记的映射所有者、范围与偏移必须全匹配，拒绝截取更小视图或套用旧偏移，启动注册槽不能表达偏移时拒绝导出。
+
+ARM64 跨进程回归加入 1 和 32 字节起点、跨页尾、页基址和数据地址、只读保护、超界、重复导出及禁止复用其他偏移。前一版宿主复现失败（162），新 x64 宿主 20 项缓存及启动测试、trust_ports 通过，已刷新 iNT/build/iuwp.exe。该轮计数版退出 0。新数据卷上尝试的 backboardd 显示偏好没有改变 P3 和三次 w30r 快照，未加入默认配置。两次 F8 在原版锁屏都走到按下、移动和抬起，但未出现 Home 或有效设置页面。

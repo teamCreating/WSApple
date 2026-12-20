@@ -528,10 +528,10 @@ int main(int argc, char **args, char **env) {
             long data = call(197, 0, 3 * 16384, 3, 0x41002, -1, 0);
             long icon = call(197, 0, 16384, 3, 0x41001, 0x49000000, 0);
             if (data <= 0 || icon <= 0) return 127;
-            // Live entries require aligned sources. Plain and masked
-            // writable shares still require a whole number of pages.
+            // Only read-only data-address entries accept a displacement.
+            // Plain and masked writable shares require whole pages.
             static const struct { unsigned offset, permission; } invalid[] = {
-                {0, 0x400001}, {1, 0x500001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003}
+                {0, 0x400001}, {1, 0x400001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003}
             };
             for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
                 word start = data + invalid[i].offset;
@@ -606,6 +606,35 @@ int main(int argc, char **args, char **env) {
                         call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode != 2) return 158;
                 }
             }
+            // Retain the data address across re-export, including a range
+            // which crosses the page boundary only because of the offset.
+            word buffer = 0;
+            unsigned displacement = pid == 2 ? 32 : 1;
+            if (call(-10, task, (word)&buffer, reader_bytes, 1, 0, 0)) return 159;
+            volatile unsigned char *bytes = (volatile unsigned char*)buffer;
+            bytes[0] = 42;
+            bytes[displacement] = pid;
+            bytes[displacement + 16383] = pid + 1;
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                word start = buffer + displacement;
+                unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                     16384,0,(unsigned)start,(unsigned)(start >> 32),0x500001};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 ||
+                    make[12] != reader_bytes - displacement || make[13]) return 160;
+                unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,791,1,make[7],0,19u<<16};
+                if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 792 ||
+                    call(-18, task, make[7], 0, 0, 0, 0)) return 161;
+                bytes[displacement] += 1;
+            }
+            // Reusing an outgoing section must not reuse its old data offset.
+            word shifted = buffer + displacement + 1;
+            unsigned different[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                      16384,0,(unsigned)shifted,(unsigned)(shifted >> 32),0x500001};
+            if (call(-31, (word)different, 3, 68, sizeof different, reply, 0) ||
+                different[1] != 56 || different[12] != reader_bytes - displacement - 1) return 170;
+            unsigned mismatch[] = {0x80000013,40,paired ? secondary : current,0,0,793,1,different[7],0,19u<<16};
+            if (call(-31, (word)mismatch, 1, sizeof mismatch, 0, 0, 0) != 0x1000000c ||
+                call(-18, task, different[7], 0, 0, 0, 0)) return 171;
             // IOHIDEventQueue's producer and consumer both update cursors.
             unsigned queue[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
                                   reader_bytes,0,0,0,0x60003};
@@ -801,6 +830,7 @@ int main(int argc, char **args, char **env) {
         }
         const volatile unsigned *alias[reader_passes] = {0};
         volatile unsigned *pixels[2] = {0};
+        const volatile unsigned char *displaced[2] = {0};
         volatile unsigned *consumer = 0;
         if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
@@ -848,6 +878,36 @@ int main(int argc, char **args, char **env) {
                 unsigned ready[] = {18,24,request[2],0,0,790};
                 if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 155;
             }
+            unsigned displacement = child == 2 ? 32 : 1;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!queue_receive(request, target, 791, 40, child, old_version) ||
+                    request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 162;
+                for (unsigned pass = 0; pass < 4; ++pass) {
+                    unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
+                                        0,0,16384,0,0,0,0x33100001,0,0,0,1,1,2};
+                    if (pass == 0) map[23] = 3;
+                    if (pass == 1) map[14] = reader_bytes - displacement + 1;
+                    if (pass == 2) map[18] = 1;
+                    if (call(-31, (word)map, 3, 100, sizeof map, reply, 0)) return 163;
+                    if (pass < 2) {
+                        if (map[1] != 36 || map[8] != (pass ? 4 : 17)) return 164;
+                        continue;
+                    }
+                    if (map[1] != 44 || map[8]) return 165;
+                    word addr = map[9] | ((word)map[10] << 32);
+                    const volatile unsigned char *view = (const volatile unsigned char*)addr;
+                    if (pass == 2) {
+                        if (addr % 16384 || view[0] != 42 || view[displacement] != child + i) return 166;
+                    } else {
+                        if (addr % 16384 != displacement || view[0] != child + i || view[16383] != child + 1)
+                            return 167;
+                        displaced[i] = view;
+                    }
+                }
+                unsigned ready[] = {18,24,request[2],0,0,792};
+                if (call(-18, task, request[7], 0, 0, 0, 0) ||
+                    call(-31, (word)ready, 1, 24, 0, 0, 0)) return 168;
+            }
             if (!queue_receive(request, target, 786, 40, child, old_version) ||
                 request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 134;
             unsigned control = request[7], wake, opts[4] = {2, 1};
@@ -891,6 +951,8 @@ int main(int argc, char **args, char **env) {
                 return 130;
         for (unsigned i = 0; i < 2; ++i)
             if (pixels[i] && (pixels[i][0] != child + 2 || pixels[i][4096] != child + 2)) return 156;
+        for (unsigned i = 0; i < 2; ++i)
+            if (displaced[i] && displaced[i][0] != child + 2) return 169;
         const volatile unsigned char *icon = (const volatile unsigned char*)alias[icon_pass];
         if (icon && (alias[icon_pass][0] != child + icon_pass || icon[icon_bytes - 1] != child ||
                      icon[16383] != child + 1)) return 147;

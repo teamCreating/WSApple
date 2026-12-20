@@ -16,6 +16,7 @@ static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge s
 static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear pixels
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
 static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
+static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page then read-only data
 static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
 size_t pendingSessionBytes = 0;
 struct SessionReply {
@@ -639,7 +640,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
                     return rejected("surface");
                 const bool named = entry.purge && entry.purge->prefix;
-                auto length = uint32_t(entry.size() + (named ? kPage : 0));
+                auto length = uint32_t(entry.size() + (named || entry.dataOffset ? kPage : 0));
                 if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
@@ -660,6 +661,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 d[9] = 1;
                 d[10] = entry.surface ? entrySurface : named ? entryNamed :
                         !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
+                        entry.dataOffset ? entryDisplacedReader :
                         entry.protection == 3 ? entryReadWrite : entryReader;
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
@@ -1070,7 +1072,8 @@ void pollShared(uint32_t requested = 0) {
                     }
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
                     // WSM copy_out marks every nonempty mapping for deallocation.
-                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite) &&
+                    const bool displaced = d[10] == entryDisplacedReader && length > kPage;
+                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite || displaced) &&
                                       d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
@@ -1100,7 +1103,7 @@ void pollShared(uint32_t requested = 0) {
                             continue;
                         }
                         if (d[10]) {
-                            if (named) length -= kPage;
+                            if (named || displaced) length -= kPage;
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
                                 throw std::runtime_error("shared memory entry quota exceeded");
                             auto alias = newName();
@@ -1110,8 +1113,15 @@ void pollShared(uint32_t requested = 0) {
                                 if (makeNamed(imported, length, std::move(view)))
                                     throw std::runtime_error("shared named entry quota exceeded");
                             } else if (live) {
+                                auto data = static_cast<uint8_t*>(view.get());
+                                if (displaced) {
+                                    std::memcpy(&imported.dataOffset, data, sizeof imported.dataOffset);
+                                    if (!imported.dataOffset || imported.dataOffset >= kPage)
+                                        throw std::runtime_error("invalid shared entry data offset");
+                                    data += kPage;
+                                }
                                 for (size_t p = 0; p < length; p += kPage)
-                                    imported.shared.emplace_back(view, static_cast<uint8_t*>(view.get()) + p);
+                                    imported.shared.emplace_back(view, data + p);
                             } else {
                                 imported.bytes.resize(length);
                                 std::memcpy(imported.bytes.data(), view.get(), length);
