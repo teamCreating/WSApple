@@ -1535,6 +1535,12 @@ class Ports {
                              field<uint32_t>(request.data() + request.size() - sizeof(uint32_t)),
                              returnedPort ? field<uint32_t>(bytes.data() + 28) : 0,
                              returnedPort ? 0 : field<int32_t>(bytes.data() + 32));
+            } else if (trace && touch && m.id == MIG_io_connect_set_properties) {
+                // Offsets 28..39 contain an OOL pointer and copy flags, not
+                // the NDR and scalar arguments of an ordinary inline request.
+                std::fprintf(stderr, " mig=%u kr=%d", m.id, field<int32_t>(bytes.data() + 32));
+                if (bytes.size() == 40)
+                    std::fprintf(stderr, " driver-kr=%x", field<uint32_t>(bytes.data() + 36));
             } else if (trace && request.size() >= 40 && m.remote != KernelMessages::bootstrap) {
                 std::fprintf(stderr, " mig=%u ndr=%u arg0=%u arg1=%u kr=%d", m.id,
                     unsigned(request[28]), field<uint32_t>(request.data() + 32),

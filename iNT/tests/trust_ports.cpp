@@ -266,6 +266,7 @@ static int digitizerRPC() {
     std::memcpy(msg + 1024, serialized, sizeof serialized);
     uint32_t props[]{1, 4096, 0, 0x01000000, sizeof serialized, 0, 1, sizeof serialized};
     auto set = [&] { return rpc(client, MIG_io_connect_set_properties, props, true); };
+    app.trace = true;
     CHECK(!set() && msg[1] == 40 && msg[5] == 2921 && !msg[8] && msg[9] == 0xe00002c7);
     msg[1028] = 0x8b000002;
     CHECK(!set() && msg[1] == 40 && !msg[8] && msg[9] == 0xe00002c2);
@@ -277,6 +278,7 @@ static int digitizerRPC() {
     props[3] = 0x01000000;
     props[1] = sizeof msg - 4;
     CHECK(!set() && status(1) && !subscribed && !starts);
+    app.trace = false;
     uint32_t map[]{1, task, 0, 19 << 16, 0, 1, 0, 0, 0, 0, 0, 1};
     uint32_t notify[]{1, wake, 0, 20 << 16, 0, 1, 0, 0, 0};
     auto& views = guest.sessionViews;
