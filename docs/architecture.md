@@ -13,7 +13,7 @@
 | macOS 应用集成 | 已在无桌面环境查询应用注册信息 | 从 Windows 直接打开文本编辑器，输入、保存并唤回 |
 | iOS 应用集成 | Calculator 已能在 Windows 打开并唤回 | 在主屏和 Windows 间移交同一实例，保留计算状态 |
 
-**进度**　[Phase 1 固件与数据准备](phase1.md)已通过两端合成回归和真实 iOS 系统目录验证，真实 macOS 固件待验证。Phase 0 的本地集成对照版本 `7b3585b` 未包含在当前分支，执行基线和 Dynarmic `XPACI` 已知失败仍需单独复测。
+**进度**　[Phase 1 固件与数据准备](phase1.md)已在 Windows 11 x64 上通过 iOS 27.3 和 macOS 27.3 完整 IPSW 提取、缓存校验、数据隔离和客体写保护测试。macOS 使用静态 ARM64 探针。独立执行器测试已复现 Dynarmic 的 `XPACI` 失败。Phase 0 的本地对照版本 `7b3585b` 未包含在当前分支，完整执行基线仍待复测。
 
 ## Phase 0–6 开发路线图
 

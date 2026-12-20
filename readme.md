@@ -10,4 +10,4 @@ Phase 0–4 建立共用基础。Phase 5A 验证完整用户态，Phase 5B 并�
 
 Phase 1 已提供统一的 `wsapple prepare`、`verify` 和 `run` 入口。在 PowerShell 7 中运行 `cargo build --locked --release` 构建工具，运行 `./test.ps1 -Suite Phase1` 复测两个平台的合成样本。
 
-合成回归和真实 iOS 27.3 系统目录验证已通过。完整 iOS IPSW 提取、真实 macOS 固件及 Windows 10 22H2 仍待验证。Phase 0 的执行基线单独记录。
+Windows 11 x64 上已通过 iOS 27.3（24C69）与 macOS 27.3（26C62）真实 IPSW 提取、缓存校验、三类数据环境重开和客体写保护测试。macOS 使用静态 ARM64 探针。详见 [Phase 1 验收记录](docs/phase1.md)。Windows 10 22H2 和 ARM64 宿主仍待验证。

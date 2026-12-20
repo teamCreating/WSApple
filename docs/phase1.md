@@ -31,7 +31,7 @@ $guest = (Resolve-Path .\iNT\build\sysroot).Path
 & $tool run --workspace $workspace --host $iosHost --app org.wsapple.probe --isolated work --show-paths -- $guest
 ```
 
-For macOS, supply a guest path after `--`. This example requires a prepared runtime and a WSM host.
+For macOS, supply a guest path after `--`. This example requires a prepared runtime and a WSM host with dynamic arm64e support. The Phase 1 guest test below uses a static executable.
 
 ```powershell
 $mac = Join-Path $PWD '.local\mac'
@@ -53,29 +53,79 @@ Temporary sessions use independent directories. The launcher cleans its own dire
 
 ## Reproduce the checks
 
-The first command needs Python 3 and the Rust build environment. It generates the fixtures locally and requires no Apple images. The second adds real iOS checks with the iNT test build. Use `-RustBin <directory>` if Cargo is outside PATH.
+Run `./test.ps1 -Suite Phase1` with Python 3 and Rust to check generated fixtures without Apple images. For the two real systems below, use x64 Developer PowerShell 7 with MSVC, CMake, Ninja, Rust and uv. If Cargo is outside PATH, supply `-RustBin <directory>` to the test script.
+
+### Build the hosts and extract the two restore images
+
+The [WSM dependency script](../tools/prepare-wsm.ps1) uses the [iNT source lock](../iNT/tools/wsm/sources.lock) and its Windows x64 adaptations. Run it once in a fresh checkout. It leaves a pre-existing vendor directory alone. The iNT test build provides the host, probe executables and Zig 0.14.1.
 
 ```powershell
-./test.ps1 -Suite Phase1
-./test.ps1 -Suite Phase1 -IosSysroot .\iNT\.cache\sysroot -IosBuild .\iNT\build
+./iNT/build.ps1 -Test
+./iNT/tools/build-firmware.ps1
+./tools/prepare-wsm.ps1
+cargo build --locked --release --manifest-path wsm/Cargo.toml -p wsm -p wsm-fwprep --bins
+cargo build --locked --release
+```
+
+The downloads total 37.6 GB. The fetcher resolves the specified builds through ipsw.me and downloads them from Apple. Check both digest confirmations before preparing each workspace. A preallocated file can have the final size while still incomplete. Use new output paths for a fresh extraction.
+
+```powershell
+$images = '.local/firmware'
+pwsh -NoProfile -File ./wsm/scripts/fetch-ipsw.ps1 -Device 'iPhone14,7' -Build 24C69 -OutDir $images
+pwsh -NoProfile -File ./wsm/scripts/fetch-ipsw.ps1 -Device 'MacBookAir10,1' -Build 26C62 -OutDir $images
+./target/release/wsapple.exe prepare --source "$images/iPhone14,7_27.3_24C69_Restore.ipsw" --board d27ap --out .local/ios-24C69
+./target/release/wsapple.exe prepare --source "$images/UniversalMac_27.3_26C62_Restore.ipsw" --board j313ap --out .local/mac-26C62
+```
+
+### Recheck existing workspaces
+
+The guest tests register the two extracted systems in disposable workspaces. The saved default volumes are left clean. Either guest check can be selected separately. Use `-IosBuild`, `-MacHost` or `-ZigPath` to override the default build locations.
+
+```powershell
+./target/release/wsapple.exe verify --workspace .local/ios-24C69
+./target/release/wsapple.exe verify --workspace .local/mac-26C62
+./wsm/target/release/wsm-fwprep.exe verify --dir .local/mac-26C62/firmware
+./test.ps1 -Suite Phase1 -IosSysroot .local/ios-24C69/firmware -MacRuntime .local/mac-26C62/firmware
 ```
 
 ### Results on 2026-12-20
 
-The host was Windows 11 Pro x64 build 26300 with PowerShell 7.7, Rust 1.100.1 MSVC and Python 3.14. The suite passed 13 WSApple unit tests, both [CLI scenarios](../integration/phase1.rs), 15 wsm-fwprep tests and 25 iNT launcher tests. WSM's ignored `inspect_cryptex_fext` requires an external restore image and sidecar.
+**Both real IPSW extractions and guest data checks passed** on Windows 11 Pro x64 build 26300 with PowerShell 7.7, Rust 1.100.1 MSVC and Python 3.14. WSApple used the Phase 1 preparer from `f1ffc04` and the WSM host build from `7a86e84`. Both images matched the catalog's SHA-256 and SHA-1. The product, board and build were checked in `BuildManifest.plist`. Each extracted `SystemVersion.plist` matched the expected version and build. The saved inventories matched `verify` before and after testing.
+
+| 27.3 restore image | Bytes | IPSW SHA-256 |
+| --- | ---: | --- |
+| iPhone14,7 · 24C69 · d27ap | 11,638,570,565 | `a847a17a4acb3d44819581c376b27cbcdd4f6af8f6bb6d3eac3166145c08c048` |
+| UniversalMac · 26C62 · j313ap | 25,967,679,363 | `4a7db30fe135832b8955753c21722894324640f6cf772a5cb7522cda31d9cb87` |
+
+| Inventory including main cache | iOS | macOS |
+| --- | --- | --- |
+| Cache files | 87 | 82 |
+| Cache bytes | 6,423,150,592 | 7,228,473,344 |
+| Main UUID | `99834770-A62C-3B37-8AA4-E418CDD0ED4B` | `E5C038AD-820A-3CD0-B4AC-962803B1EDB0` |
+| Main SHA-256 | `d6654bde76572cb880023627daeea1aef713990aacd5854372eebe2623d0c6ec` | `d1a57d0b9bc7bf738c28a0429c71361fbb3829c111026daab3e042435e6b111d` |
+| Unchanged loader SHA-256 | `450420ec6ca567a0561de7afe8c31074e05e8497e0803d977c0d27f9187376f3` | `342c96ea9563c51b6bfbdc78f04a4e25552c7a6fb6b5408bbf8e4e4c4b2efde3` |
+
+**iOS.** The iNT app-mode extraction produced 152 files, including all 23 [resource paths](../iNT/tools/firmware/uikit.paths) and `libobjc-trampolines.dylib`. The [Foundation probe](../integration/ios_data.py) ran `org.wsapple.defaults` with networking off under iNT and Unicorn. All nine invocations printed `defaults ok` and exited 0. The [sysroot probe](../iNT/tests/guest/sysroot.c) printed `dyld_v1`, observed `EROFS` on a write-open of `/usr/lib/dyld` and exited 0. The separate [TapLamp check](../iNT/tests/firmware.py) passed the off and on frame, text and input assertions using the existing test IPA and UIKit bridge.
+
+**macOS.** WSM verified 542,284 filesystem entries, 355 registry nodes, 18,577 static trust cache entries, the initial Data volume and zero instruction patches. A separate pass matched the types and sizes of 332,842 files (38,276,758,472 bytes), checked 191,970 directories and found 17,472 symlinks with recorded targets. This checks file lengths and metadata. Per-file content hashes cover the cache inventory.
+
+The [macOS test](../integration/mac_data.rs) installed the same [static ARM64 Mach-O](../integration/mac_data.c) in each selected volume at `/private/tmp/mac_data` before calling the WSApple session launcher. All six WSM runs exited 0. The guest checked the mapped `dyld_v1` header, read the system loader, observed `EROFS` on write-open and checked its marker under `/Users/wsm/Documents`. Both platforms wrote A, B and C, then read A, B and no marker after changing the host working directory. Temporary volumes were removed.
+
+**Cache rejection.** Disposable copies of both real cache sets were tested with `dyld_shared_cache_arm64e.01` removed, then with the last byte changed while preserving the UUID and size. In each case `wsapple run --temporary` exited 1 and named the file before allocating a session or starting the host. Restoring the file returned both copies to their original inventories.
+
+### Synthetic regressions
+
+The suite also passed 13 WSApple unit tests, both [CLI scenarios](../integration/phase1.rs), 15 wsm-fwprep tests and 25 iNT launcher tests.
 
 | Input | Coverage and result |
 | --- | --- |
 | Synthetic iOS 17.1 (21B74) | The iNT extractor protocol ran with a test double. A build mismatch rolled back preparation. A prepared sysroot passed the marker checks. |
 | Synthetic macOS 15.3 (24D60, j313ap) | WSM extracted a generated IPSW, verified its runtime and mapped `/Users/wsm/Documents/probe.txt` through its real GuestVfs. The marker checks passed. Neither `/usr/lib/dyld` nor a sibling had a writable overlay. The loader bytes stayed unchanged. |
-| Real iOS 27.3 (24C69) sysroot | The [Foundation probe](../integration/ios_data.py) ran `org.wsapple.defaults` through an existing iNT build with networking off. All nine calls printed `defaults ok` and exited 0. Reopening returned A, B and an empty domain. The [guest sysroot probe](../iNT/tests/guest/sysroot.c) printed `dyld_v1`, observed `EROFS` on a write-open of `/usr/lib/dyld` and exited 0. |
 
 Both synthetic sets used main UUID `11111111-1111-1111-1111-111111111111` and member UUID `22222222-2222-2222-2222-222222222222`. Both rejected a missing member and a content change preserving length and UUID before launching the host. Both propagated exit code 37 and removed the failed temporary session.
 
-The real iOS inventory contained 87 files totaling 6,423,150,592 bytes. Its main cache UUID was `99834770-A62C-3B37-8AA4-E418CDD0ED4B` with SHA-256 `d6654bde76572cb880023627daeea1aef713990aacd5854372eebe2623d0c6ec`. The loader SHA-256 remained `450420ec6ca567a0561de7afe8c31074e05e8497e0803d977c0d27f9187376f3`. The existing iNT host had SHA-256 `7ca090eb554d0aaf929ed9a0a99a3e5afe9f1acdbae79ec4e17f06579705481a`.
+### Scope and remaining checks
 
-### Pending verification
-
-- A complete iOS IPSW is still needed for end-to-end extraction. The local partial image identified as 27.3 (24C69, d27ap) failed segment authentication during UIKit extraction. No workspace was published.
-- Real macOS preparation, the same application checks under a native WSM host and guest syscall-level write denial remain pending until a complete IPSW or prepared runtime is available.
+- The macOS probe uses a static entry point and exercises the mapped cache and guest file syscalls. Dynamic macOS command startup belongs to Phase 2. The separate [Dynarmic regression](../wsm/tests/vm_and_dynarmic.rs) stopped at `XPACI` with `UndefinedInsn` at `0x100040008`. Seven of eight VM tests and all three loader tests passed.
+- The ignored upstream `inspect_cryptex_fext` diagnostic assumes a developer-specific path and block layout and was skipped.
 - Windows 10 22H2 and Windows on ARM64 remain untested. The separate Phase 0 execution baseline is outside these results.
