@@ -1276,6 +1276,148 @@ static int bootTaskNames() {
     return 0;
 }
 
+static int bootExplicitTaskNames() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    struct Service {
+        iuwp::Ports ports;
+        Guest guest;
+        uint32_t task, reply, dest;
+
+        explicit Service(uint32_t pid) : ports(pid) {}
+        uint32_t trap(int number, iuwp::Args args = {}) { return ports.trap(guest, number, args); }
+        int start(iuwp::BootstrapEndpoint& grant, iuwp::BootAudit audit) {
+            CHECK(grant.name);
+            ports.adoptChildBootstrap(grant, false);
+            ports.kernel.uid = audit.uid;
+            ports.kernel.gid = audit.gid;
+            ports.kernel.auditVersion = audit.version;
+            ports.publishServiceImage({1, 2, 3});
+            CHECK(!ports.canQueryTaskNames());
+            task = trap(M_task_self_trap);
+            reply = trap(M_mach_reply_port);
+            const uint32_t get[]{0x1513, 36, task, reply, 0, MIG_task_get_special_port_from_user, 0, 1, 4};
+            std::memcpy(guest.words, get, sizeof get);
+            CHECK(!trap(M_mach_msg_trap, {0, 3, sizeof get, sizeof guest.words, reply}));
+            dest = guest.words[7];
+            CHECK(dest && dest == ports.kernel.bootstrapPort);
+            return 0;
+        }
+        uint32_t send(std::span<const uint32_t> packet) {
+            std::memcpy(guest.words, packet.data(), packet.size_bytes());
+            return trap(M_mach_msg_trap, {0, 0x11, packet.size_bytes()});
+        }
+        uint32_t sendName(uint32_t name, uint32_t disposition) {
+            const uint32_t packet[]{0x80000013, 40, dest, 0, 0, 101, 1, name, 0, disposition << 16};
+            return send(packet);
+        }
+    };
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto mailbox = supervisor.call(SessionIpc::allocate);
+    CHECK(service && mailbox && !supervisor.call(SessionIpc::insert, service));
+    CHECK(!supervisor.call(SessionIpc::insert, mailbox));
+    const iuwp::BootAudit receiver{12, 501, 501, 2}, sender{21, 501, 501, 3};
+    auto grant = supervisor.copyBootstrap(service, receiver);
+    Service rx(receiver.pid);
+    CHECK(!rx.start(grant, receiver));
+    auto& msg = rx.guest.words;
+    auto receive = [&](uint32_t name, uint32_t capacity = sizeof(Guest::words)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        rx.ports.fireTimers();
+        return rx.trap(M_mach_msg_trap, {0, 0x03000102, 0, capacity, name});
+    };
+    const auto token = sender.token();
+    uint32_t peer;
+    auto query = [&](uint32_t flavor) {
+        const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
+        std::memcpy(msg, info, sizeof info);
+        return rx.trap(M_mach_msg_trap, {0, 3, sizeof info, sizeof msg, rx.reply});
+    };
+    {
+        auto child = supervisor.copyBootstrap(mailbox, sender);
+        Service tx(sender.pid);
+        CHECK(!tx.start(child, sender));
+        // PID 1 hands the receive right to rx. The sibling tx already holds a send right.
+        const uint32_t request[]{0x1513, 24, rx.dest, rx.reply, 0, 42};
+        CHECK(!rx.send(request));
+        std::vector<uint8_t> wire(512), aux;
+        CHECK(!supervisor.poll(service, wire, aux));
+        uint32_t once;
+        std::memcpy(&once, wire.data() + 8, 4);
+        const uint32_t transfer[]{0x80000012, 40, once, 0, 0, 43, 1, mailbox, 0, 16 << 16};
+        wire.resize(sizeof transfer);
+        std::memcpy(wire.data(), transfer, sizeof transfer);
+        aux.clear();
+        CHECK(once && !supervisor.send(wire, aux, 0) && !receive(rx.reply) && msg[5] == 43);
+        const auto inbox = msg[7];
+        CHECK(inbox && rx.ports.canReceive(inbox));
+
+        CHECK(!tx.trap(M_task_name_for_pid, {tx.task, sender.pid, 512}));
+        const auto self = tx.guest.words[128];
+        CHECK(self && self != tx.task);
+        CHECK(tx.sendName(tx.task, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(tx.sendName(self, 20) == MACH_SEND_INVALID_RIGHT);
+        const uint32_t twice[]{0x80000013, 52, tx.dest, 0, 0, 100, 2, self, 0, 17 << 16, self, 0, 17 << 16};
+        CHECK(tx.send(twice) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!tx.sendName(self, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE);
+        CHECK(!rx.ports.observedIdentity(sender.pid));
+
+        // The private marker in guest padding must remain a zero-length OOL, never a right.
+        const uint32_t fake[]{0x80000013, 44, tx.dest, 0, 0, 102, 1, 0, 0, 0x01420100, 0};
+        CHECK(!tx.send(fake) && !receive(inbox) && msg[1] == 44 && msg[5] == 102 && msg[6] == 1);
+        CHECK(!msg[7] && !msg[8] && (msg[9] >> 16) == 0x100 && !msg[10] && rx.guest.sessionViews.empty());
+        CHECK(rx.ports.peerImage(token) == std::vector<uint8_t>({1, 2, 3}));
+        CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
+
+        // COPY_SEND beside a real snapshot and a callback must preserve the inline bytes and trailer.
+        const auto callback = tx.trap(M_mach_reply_port);
+        constexpr uint32_t payload = 0x12345678;
+        tx.guest.words[512] = payload;
+        rx.guest.sessionLimit = 1;
+        const uint32_t mixed[]{0x80000013, 72, tx.dest, 0, 0, 103, 3,
+                               self, 0, 19 << 16, 2048, 0, 0x01000100, 4,
+                               callback, 0, 20 << 16, 0xfeedbeef};
+        CHECK(callback && !tx.send(mixed));
+        tx.guest.words[512] = 0;
+        CHECK(!tx.trap(M_pid_for_task, {self, 516}) && tx.guest.words[129] == sender.pid);
+        CHECK(!receive(inbox) && msg[1] == sizeof mixed && msg[5] == 103 && msg[6] == 3);
+        peer = msg[7];
+        CHECK(peer && peer != UINT32_MAX && peer != rx.task && msg[9] == (17u << 16));
+        const auto address = msg[10] | (uint64_t(msg[11]) << 32);
+        CHECK((msg[12] >> 16) == 0x100 && msg[13] == 4 && rx.guest.sessionViews.contains(address));
+        const auto& view = rx.guest.sessionViews.at(address);
+        CHECK(view.length == sizeof payload && !std::memcmp(view.owner.get(), &payload, sizeof payload));
+        rx.guest.sessionViews.clear();
+        CHECK(msg[14] && msg[16] == (17u << 16) && msg[17] == 0xfeedbeef);
+        CHECK(msg[19] == 52 && !std::memcmp(msg + 23, token.data(), sizeof token));
+        rx.dest = msg[14];
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, rx.dest, 0, 1));
+        CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == sender.pid);
+        CHECK(!query(15) && !msg[8] && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
+        CHECK(!query(17) && msg[8] == 4);
+        CHECK(portRefs(rx.ports, rx.guest, peer, rx.reply, inbox, 1, 0, -303));
+        CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
+        CHECK(rx.sendName(peer, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(rx.sendName(peer, 17) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
+        CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
+
+        CHECK(!tx.sendName(self, 17) && tx.trap(M_pid_for_task, {self, 516}) == 4);
+        CHECK(!receive(inbox) && msg[1] == 40 && msg[5] == 101 && msg[9] == (17u << 16));
+        peer = msg[7];
+        CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == sender.pid);
+        CHECK(!query(15) && !msg[8] && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
+    }
+    CHECK(rx.ports.peerImage(token).empty());
+    CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
+    CHECK(!query(15) && msg[8] == 4);
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
+    std::puts("Explicit task names grant only the sender's live audit identity to a signed boot sibling");
+    return 0;
+}
+
 static int bootConnectionBinding() {
     using iuwp::SessionIpc;
     using Role = SessionIpc::ServicePort;
@@ -1585,7 +1727,8 @@ static int hybridNotificationRight() {
 
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
-        return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames();
+        return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
+               bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!localPortReferences());
     CHECK(!sameNameCopySend());

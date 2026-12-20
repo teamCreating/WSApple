@@ -9,6 +9,9 @@ static constexpr size_t maxSessionSections = 64;
 // snapshots and live readers. Regular guest OOL padding is cleared on send.
 static constexpr uint8_t entrySnapshot = 0x80;
 static constexpr uint8_t entryReader = 0x41;
+// Private zero-length descriptor. Its only identity is the audit record
+// supplied by the transport. Guest OOL pad bytes are always cleared.
+static constexpr uint8_t senderTaskName = 0x42;
 size_t pendingSessionBytes = 0;
 std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
@@ -16,7 +19,23 @@ bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool publishedImage = false;
 std::deque<BootAudit> observedPeers;
-std::map<uint32_t, BootAudit> peerTaskNames;
+struct PeerTaskName {
+    BootAudit identity;
+    bool delivered;
+};
+std::map<uint32_t, PeerTaskName> peerTaskNames;
+
+uint32_t nameForPeer(BootAudit peer, bool delivered) {
+    for (auto& [port, entry] : peerTaskNames) {
+        if (entry.identity.token() != peer.token()) continue;
+        entry.delivered |= delivered;
+        return port;
+    }
+    if (peerTaskNames.size() >= 64) return 0;
+    auto name = newName();
+    if (name) peerTaskNames.emplace(name, PeerTaskName{peer, delivered});
+    return name;
+}
 
 std::optional<BootAudit> livePeer(uint32_t pid) {
     if (!canQueryTaskNames()) return {};
@@ -31,9 +50,12 @@ std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     if (name && name == restrictedName) return BootAudit{selfPid, kernel.uid, kernel.gid, kernel.auditVersion};
     auto it = peerTaskNames.find(name);
     if (it == peerTaskNames.end()) return {};
-    auto peer = livePeer(it->second.pid);
-    if (!peer || peer->token() != it->second.token()) return {};
-    return peer;
+    const auto& entry = it->second;
+    // An explicit send right grants this one audit query even to a mobile
+    // receiver. It never grants a general task_name_for_pid lookup.
+    if (!entry.delivered && !canQueryTaskNames()) return {};
+    if (peerImage(entry.identity.token()).empty()) return {};
+    return entry.identity;
 }
 
 void observePeer(BootAudit audit) {
@@ -303,17 +325,30 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
                 continue;
             }
-            if (auto it = memoryEntries.find(name); it != memoryEntries.end()) {
+            if (auto it = memoryEntries.find(name); name == restrictedName || it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= used[name] ||
                     (d[10] != moveSend && d[10] != copySend)) return MACH_SEND_INVALID_RIGHT;
                 if (d[10] == moveSend) ++used[name];
+                if (bytes.size() > 65536 - 4) return sendTooLarge;
+                auto offset = size_t(d - bytes.data());
+                bytes.insert(bytes.begin() + offset + 12, 4, 0);
+                d = bytes.data() + offset;
+                rest = std::span(bytes).subspan(offset + 16);
+                if (name == restrictedName) {
+                    if (!systemTransport() || !publishedImage) return MACH_SEND_INVALID_RIGHT;
+                    std::memset(d, 0, 12);
+                    d[9] = 1;
+                    d[10] = senderTaskName;
+                    d[11] = 1;
+                    continue;
+                }
                 const auto& entry = it->second;
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
                 auto length = uint32_t(entry.size());
-                if (bytes.size() > 65536 - 4 || length > maxSessionPayload - total ||
+                if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
                 if (temporary) {
@@ -325,10 +360,6 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     snapshots.push_back(std::move(view));
                 }
                 total += length;
-                auto offset = size_t(d - bytes.data());
-                bytes.insert(bytes.begin() + offset + 12, 4, 0);
-                d = bytes.data() + offset;
-                rest = std::span(bytes).subspan(offset + 16);
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
@@ -379,7 +410,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         once == sessionOnce.end() && deallocate.empty() && guest.memory.hasThreadPointer() &&
         canHoldSend(*packet)) {
         for (auto [name, _] : used) {
-            if (memoryEntries.contains(name)) continue;
+            if (name == restrictedName || memoryEntries.contains(name)) continue;
             const auto& port = ports.at(name);
             packet->sources[name] = {port.shared, port.transit, port.sends};
         }
@@ -417,13 +448,14 @@ void commitShared(SendWait& packet) {
         }
     }
     for (auto [name, n] : packet.used) {
-        if (memoryEntries.contains(name)) {
+        if (name == restrictedName || memoryEntries.contains(name)) {
             auto& refs = kernelSends.at(name);
             refs -= n;
             if (!refs) {
                 nameGone(name, false);
                 kernelSends.erase(name);
-                collectEntry(name);
+                if (name == restrictedName && !queuedTaskNames) restrictedName = 0;
+                else collectEntry(name);
             }
             continue;
         }
@@ -453,7 +485,7 @@ uint32_t retryShared(SendWait& packet) {
     for (auto [name, n] : packet.used) {
         if (packet.sources.contains(name)) continue;
         auto send = kernelSends.find(name);
-        if (!memoryEntries.contains(name) || send == kernelSends.end() ||
+        if ((name != restrictedName && !memoryEntries.contains(name)) || send == kernelSends.end() ||
             !send->second || send->second < n) return MACH_SEND_INVALID_RIGHT;
     }
     for (auto name : packet.moved) {
@@ -596,6 +628,23 @@ void pollShared(uint32_t requested = 0) {
                 if (d && (d[11] == 1 || d[11] == 3)) {
                     auto addr = field<uint64_t>(d);
                     auto length = field<uint32_t>(d + 12);
+                    auto restorePort = [&](uint32_t alias) {
+                        auto offset = size_t(d - e.bytes.data());
+                        std::memset(d, 0, 12);
+                        std::memcpy(d, &alias, 4);
+                        d[10] = moveSend;
+                        e.bytes.erase(e.bytes.begin() + offset + 12, e.bytes.begin() + offset + 16);
+                        rest = std::span(e.bytes).subspan(offset + 12);
+                        size -= 4;
+                        std::memcpy(e.bytes.data() + 4, &size, 4);
+                    };
+                    if (d[10] == senderTaskName && d[11] == 1 && !addr && !length && systemTransport()) {
+                        // Leave a null placeholder while queued. Short receives
+                        // and disposal must not allocate rights in this task.
+                        e.senderNames.push_back(i);
+                        restorePort(0);
+                        continue;
+                    }
                     if (d[10] && (d[11] != 1 || (d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
@@ -620,15 +669,7 @@ void pollShared(uint32_t requested = 0) {
                             }
                             memoryEntries.emplace(alias, std::move(imported));
                             entryBytes += length;
-                            // Restore the original port descriptor before Mach copyout.
-                            auto offset = size_t(d - e.bytes.data());
-                            std::memset(d, 0, 12);
-                            std::memcpy(d, &alias, 4);
-                            d[10] = moveSend;
-                            e.bytes.erase(e.bytes.begin() + offset + 12, e.bytes.begin() + offset + 16);
-                            rest = std::span(e.bytes).subspan(offset + 12);
-                            size -= 4;
-                            std::memcpy(e.bytes.data() + 4, &size, 4);
+                            restorePort(alias);
                             if (trace) std::fprintf(stderr, " ipc=entry size=%u ", length);
                             continue;
                         }

@@ -53,6 +53,7 @@ class Ports {
         uint32_t memoryReply = 0;
         uint32_t surfaceReply = 0;
         KernelMessages::SwapReply swapReply{};
+        std::vector<uint32_t> senderNames{};
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -909,8 +910,22 @@ class Ports {
         auto rest = std::span(envelope.bytes).subspan(28);
         Bytes data = envelope.outOfLine;
         size_t section = 0;
+        auto names = std::span(envelope.senderNames);
+        uint32_t senderName = 0;
         for (size_t i = 0; i < count; ++i) {
             auto desc = takeDescriptor(rest);
+            if (!names.empty() && names.front() == i) {
+                names = names.subspan(1);
+                if (drop) continue;
+                auto audit = envelope.bootAudit;
+                if (!senderName && publishedImage && audit.pid > 1 && audit.pid != selfPid &&
+                    !session.peerImage(audit.pid, audit.version).empty())
+                    senderName = nameForPeer(audit, true);
+                if (!senderName) senderName = UINT32_MAX;
+                if (senderName != UINT32_MAX) copySendRight(senderName);
+                std::memcpy(desc, &senderName, 4);
+                continue;
+            }
             if (desc[11]) {
                 auto size = field<uint32_t>(desc + 12);
                 if (envelope.sender == Sender::session) {
@@ -2489,12 +2504,8 @@ public:
             }
             uint32_t name = 0;
             if (peer) {
-                for (const auto& [port, identity] : peerTaskNames)
-                    if (identity.token() == peer->token()) { name = port; break; }
-                if (!name) {
-                    if (peerTaskNames.size() >= 64 || !(name = newName())) return shortage;
-                    peerTaskNames.emplace(name, *peer);
-                }
+                name = nameForPeer(*peer, false);
+                if (!name) return shortage;
                 if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->version);
             } else {
                 if (!restrictedName) restrictedName = newName();
