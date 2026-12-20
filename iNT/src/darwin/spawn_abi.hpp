@@ -45,6 +45,13 @@ enum CredentialFlag : uint32_t {
     credentialUid = 0x10000, credentialGid = 0x20000,
     credentialGroups = 0x40000, credentialLogin = 0x80000,
 };
+// A service in the system persona may spell out launchd's existing root
+// identity with no supplementary groups. This shape never grants new IDs.
+inline bool inheritedServiceIdentity(const PosixCredentials& c) {
+    constexpr auto all = credentialUid | credentialGid | credentialGroups | credentialLogin;
+    return c.flags == all && !c.uid && !c.gid && !c.groupCount && c.membershipUid == noMembershipUid &&
+           (!c.login[0] || !std::memcmp(c.login.data(), "root", 5));
+}
 constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1;
 
 enum Flag : uint16_t {

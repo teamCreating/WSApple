@@ -810,7 +810,7 @@ class Process {
         return copyOut(a[2], &info, bytes) ? Result{0} : Result{EFAULT_, true};
     }
 
-    Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession,
+    Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession, bool servicePersona,
                             system_process::Startup& state) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
@@ -828,9 +828,11 @@ class Process {
         constexpr uint32_t supported = userGroup | abi::credentialGroups | abi::credentialLogin;
         if ((request.flags & ~supported) || (request.flags & userGroup) != userGroup)
             return {ENOTSUP_, true};
-        if (!request.uid || !request.gid) return {EPERM_, true};
+        bool inherit = servicePersona && newSession && !credentials->uid && credentials->valid() &&
+                       abi::inheritedServiceIdentity(request);
+        if ((!request.uid || !request.gid) && !inherit) return {EPERM_, true};
         Mounts::Credentials child{request.uid, request.gid, 1, {request.gid}};
-        if (request.flags & abi::credentialGroups) {
+        if (!inherit && (request.flags & abi::credentialGroups)) {
             if (request.membershipUid != abi::noMembershipUid) return {ENOTSUP_, true};
             child.groupCount = request.groupCount;
             child.groups = request.groups;
@@ -1034,7 +1036,8 @@ class Process {
             state.credentials.groups = {state.credentials.gid};
         }
         if (!unsupported && posixCred.size) {
-            auto result = spawnCredentials(posixCred, input, (attr.flags & abi::setSession) != 0, state);
+            auto result = spawnCredentials(posixCred, input, (attr.flags & abi::setSession) != 0,
+                                           policy.systemService() && personaBlock.size && !policy.replace, state);
             if (result.error) return result;
         }
         // launchd supplies both extensions for SpringBoard. Apply POSIX
@@ -1042,6 +1045,13 @@ class Process {
         if (!unsupported && personaBlock.size) {
             if (policy.replace) return {ENOTSUP_, true};
             if (auto result = spawnPersona(personaBlock, input, state); result.error) return result;
+            // spawnPersona already checked the IDs, group list and live persona.
+            // Keep the original root identity as inheritance on the worker wire.
+            if (state.posixCredentials && !state.credentials.uid) {
+                if (!state.launchPersona) return {EPERM_, true};
+                state.posixCredentials = 0;
+                if (ports.trace) std::fprintf(stderr, " inherited-service-ids");
+            }
         }
         if (!unsupported && !abi::defaultExtensions(input, policy)) {
             unsupported = "additional-attributes";

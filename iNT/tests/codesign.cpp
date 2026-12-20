@@ -1,11 +1,28 @@
 #include "../src/security/boot_signing.hpp"
 #include "../src/security/lwcr.hpp"
 #include "../src/darwin/system_process.hpp"
+#include "../src/darwin/spawn_abi.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
 #include <limits>
+
+static bool checkInheritedServiceIdentity() {
+    using namespace iuwp::spawn_abi;
+    PosixCredentials c{0xf0000, 0, 0, 0, {}, noMembershipUid, {}};
+    if (!inheritedServiceIdentity(c)) return false;
+    std::memcpy(c.login.data(), "root", 5);
+    if (!inheritedServiceIdentity(c)) return false;
+    for (auto field : {&c.flags, &c.uid, &c.gid, &c.groupCount, &c.membershipUid}) {
+        auto saved = *field;
+        *field ^= 1;
+        if (inheritedServiceIdentity(c)) return false;
+        *field = saved;
+    }
+    c.login[4] = 'x';
+    return !inheritedServiceIdentity(c);
+}
 
 static bool checkBootPanel() {
     using namespace iuwp;
@@ -479,6 +496,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkRestrictMarker()) return 16;
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;
+    if (!checkInheritedServiceIdentity()) return 19;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
