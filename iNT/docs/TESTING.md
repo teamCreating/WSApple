@@ -88,9 +88,21 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在上面的采集命令中添加 `--window` 并换用新的证据目录，可以在窗口中观察系统面板。直接运行宿主时，将 `--frame` 和文件名替换为 `--window`。两种模式都要求指定 `--display`。只有窗口模式向通过身份校验的 backboardd 提供虚拟触摸屏。原版 HID 插件须先匹配服务并订阅通知，窗口还须已绘制当前进程的画面且处于前台并拥有焦点，才会转发主触点或鼠标左键。切换显示进程或重新订阅会清空先前的输入。截帧模式不开启该设备。
 
-窗口采集报告将 `window` 设为真，不生成 `panelOutput`。已验证的 backboardd 在 `milestones.windowHidQueueWake` 中最多保留前 16 个设备通知行号。没有通知时该字段缺省。
+窗口采集报告将 `window` 设为真，不生成 `panelOutput`。已核验的 backboardd 在 `milestones.windowHidSetup` 中保留同一设备和连接完成的最长连续步骤。下列字段的值是 `workers/<pid>.stderr.log` 中从 1 开始的物理行号。
 
-使用 `--trace` 时可以核查匹配、映射和订阅的 MIG 调用 2884、2863、2867。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
+| 字段 | 该行可确认的动作 |
+| --- | --- |
+| `deviceLine` | 当前版本的 backboardd 获得窗口设备 |
+| `match2884Line` | 匹配迭代器返回该设备 |
+| `open2862Line` | 打开该设备的 IOKit 连接 |
+| `map2863Line` | 映射同一连接的队列 |
+| `queueRegistered2867Line` | 以非空端口注册通知 |
+
+设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
+
+冷启动时可先查 SpringBoard 请求 `0x9d5b`、backboardd 创建只读内存条目并回复 `0x9dbf`、SpringBoard 映射成功的三段记录。再核对 QuartzCore 创建远程上下文的 `0x9d0a` 和 `0x9d6e`。各进程内的端口名独立分配，跨进程核对要使用接收日志中的发送者 PID 和审计版本。若 225 秒预算不足，可在新目录用 `--timeout-ms 540000` 重测。
+
+在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源和原版“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
