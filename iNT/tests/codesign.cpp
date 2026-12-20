@@ -114,6 +114,8 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
+    if (iuwp::system_process::BootSession::create().uuid ==
+        iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {

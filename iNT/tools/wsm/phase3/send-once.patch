@@ -1,0 +1,118 @@
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -386,6 +386,7 @@
+             self.parked.remove(&id);
+             self.services.retain(|_, v| *v != id);
+             for msg in p.queue {
++                self.discard_replies(&msg);
+                 todo.extend(msg.receivers())
+             }
+             let mut notices = Vec::new();
+@@ -455,7 +456,11 @@
+                     }
+                 }
+             }
+-            (2, _) => s.remove(n),
++            (2, Right::Once(id)) => {
++                let id = *id;
++                s.remove(n);
++                self.abandoned_reply(id);
++            }
+             _ => return Err(INVALID_RIGHT),
+         }
+         Ok(0)
+@@ -518,6 +523,9 @@
+             Request::Allocate(4) => Ok(s.add(Right::Dead(1))),
+             Request::Modify(n, r, d) => self.modify(t, n, r, d),
+             Request::Destroy(n) => {
++                if matches!(s.get(n)?, Right::Once(_)) {
++                    return self.modify(t, n, 2, -1);
++                }
+                 if matches!(s.get(n)?, Right::Set) {
+                     return self.modify(t, n, 3, -1);
+                 }
+@@ -750,11 +758,15 @@
+                 .values()
+                 .filter_map(|r| r.receiver().ok())
+                 .collect();
++            // A revoked client can have forwarded another task's reply right.
++            // Collect those first and resolve them after removing dead ports.
++            let mut abandoned = Vec::new();
+             for (&id, port) in &mut state.ports {
+                 if revoked {
+                     port.queue.retain(|message| {
+                         if Id::from(message.sender) != t { return true; }
+                         dead.extend(message.receivers());
++                        abandoned.extend(message.replies());
+                         false
+                     });
+                 }
+@@ -786,6 +798,14 @@
+                 state.parked.insert(id);
+             }
+             state.kill(dead);
++            for id in abandoned {
++                state.abandoned_reply(id);
++            }
++            for right in task.space.names.values() {
++                if let Right::Once(id) = right {
++                    state.abandoned_reply(*id);
++                }
++            }
+             self.changed.notify_all();
+         }
+     }
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -28,6 +28,9 @@
+             sequence,
+         }
+     }
++    pub(super) fn replies(&self) -> impl Iterator<Item = Id> + '_ {
++        self.transfers.iter().filter_map(|(_, t)| (t.kind == 18).then_some(t.id))
++    }
+     pub(super) fn receivers(&self) -> impl Iterator<Item = Id> + '_ {
+         self.transfers
+             .iter()
+@@ -35,6 +38,31 @@
+     }
+ }
+ impl State {
++    // MACH_NOTIFY_SEND_ONCE is sent by the kernel, never by the worker
++    // which dropped the right. Like a normal reply it bypasses the qlimit.
++    pub(super) fn abandoned_reply(&mut self, id: Id) {
++        let sequence = self.serial();
++        if let Some(port) = self.ports.get_mut(&id) {
++            let mut bytes = vec![0; 24];
++            put(&mut bytes, 0, 18 << 8);
++            put(&mut bytes, 4, 24);
++            put(&mut bytes, 20, 71);
++            port.boot.used();
++            port.queue.push_back(Message {
++                sender: 0,
++                boot_audit: None,
++                packet: Packet { bytes, ..Default::default() },
++                transfers: vec![],
++                mappings: vec![],
++                sequence,
++            });
++        }
++    }
++    pub(super) fn discard_replies(&mut self, msg: &Message) {
++        for id in msg.replies() {
++            self.abandoned_reply(id);
++        }
++    }
+     fn ready(&self, t: Id, n: u32) -> Kr<Option<(u32, Id)>> {
+         let task = self.tasks.get(&t).ok_or(BAD_RECEIVER)?;
+         let names = &task.space.names;
+@@ -206,6 +234,7 @@
+                 return Ok(Reply::TooLarge(size));
+             }
+             let msg = q.pop_front().unwrap();
++            state.discard_replies(&msg);
+             state.kill(msg.receivers());
+             return Err(0x10004004);
+         }

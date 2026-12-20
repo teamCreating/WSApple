@@ -330,6 +330,18 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    app.setDisplay({393, 852, 3});
+    for (auto name : {"com.apple.backboard.display.services", "com.apple.CARenderServer"}) {
+        auto body = dictionary([&](Writer& w) { w.text("name", name); });
+        CHECK(ioswine::xpc::lookupName(body) == name);
+        for (uint32_t id : {0x400000cfu, 0x40000324u}) {
+            const uint32_t header[]{19, uint32_t(24 + body.size()), port, 0, 0, id};
+            std::memcpy(guest.words, header, sizeof header);
+            std::memcpy(guest.words + 6, body.data(), body.size());
+            CHECK(!trap(M_mach_msg_trap, {0, 1, header[1]}) && take(id));
+            CHECK(!std::memcmp(wire.data() + 24, body.data(), body.size()));
+        }
+    }
     std::vector<std::pair<size_t, uint32_t>> completed;
     auto poll = [&] {
         app.blocking = false;
@@ -382,6 +394,15 @@ static int bootSendWait() {
     poll();
     CHECK(completed.size() == 2 && completed[1].first == 7 && !completed[1].second && guest.words[5] == 0x2222);
 
+    // A server dropping its send-once right must wake exactly the waiting RPC.
+    std::memcpy(guest.words, request, sizeof request);
+    guest.current = 8;
+    CHECK(!trap(M_mach_msg_trap, {0, 3, sizeof request, sizeof guest.words, reply}) && app.blocking);
+    CHECK(take(0x2d53) && word(2) && !supervisor.call(SessionIpc::release, word(2)));
+    poll();
+    CHECK(completed.size() == 3 && completed.back().first == 8 && !completed.back().second);
+    CHECK(guest.words[5] == 71 && guest.words[1] == 24 && guest.words[3] == reply);
+
     // Destination death must cancel the pending transfer without consuming it.
     CHECK(fill());
     auto kept = trap(M_mach_reply_port);
@@ -390,7 +411,7 @@ static int bootSendWait() {
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof transfer}) && app.blocking);
     CHECK(!supervisor.call(SessionIpc::destroy, service));
     poll();
-    CHECK(completed.size() == 3 && completed[2].second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
+    CHECK(completed.size() == 4 && completed.back().second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
     std::puts("Boot queue backpressure, OOL snapshots, reply and cancellation passed");
     return 0;
 }

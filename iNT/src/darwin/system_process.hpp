@@ -42,6 +42,28 @@ struct BootString {
     }
 };
 
+struct BootSession {
+    std::array<uint8_t, 4> salt{};
+    std::array<char, 37> uuid{};
+
+    static BootSession create() {
+        BootSession session;
+        uint8_t bytes[16];
+        if (!randomBytes(session.salt.data(), session.salt.size()) || !randomBytes(bytes, sizeof bytes))
+            throw std::runtime_error("cannot initialize boot session");
+        bytes[6] = (bytes[6] & 15) | 0x40;
+        bytes[8] = (bytes[8] & 63) | 0x80;
+        size_t pos = 0;
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (size_t i = 0; i < sizeof bytes; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) session.uuid[pos++] = '-';
+            session.uuid[pos++] = hex[bytes[i] >> 4];
+            session.uuid[pos++] = hex[bytes[i] & 15];
+        }
+        return session;
+    }
+};
+
 struct Startup {
     Display display{};
     Mounts::Membership membership{};
@@ -351,6 +373,7 @@ class Table {
     // so sharedMemory() returns an alias owning the complete mapped view.
     struct BootState {
         IdentityCounters counters;
+        BootSession session;
         BootMemory memory;
     };
     Handle job;
@@ -393,6 +416,7 @@ public:
         children.reserve(processLimit - 1);
         if (nested) return;
         boot->counters = {1, initAuditVersion, processLimit};
+        boot->session = BootSession::create();
         job.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION config{};
         config.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -404,6 +428,7 @@ public:
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
+    const BootSession& session() const { return boot->session; }
     BootString& bootString(bool productVersion) {
         return productVersion ? boot->counters.productVersion : boot->counters.releaseType;
     }

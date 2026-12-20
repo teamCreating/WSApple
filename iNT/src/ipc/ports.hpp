@@ -1167,14 +1167,16 @@ class Ports {
             m.bits &= ~0xff0000u;
         }
         bool localDisplay = false;
-        if (kernel.display.available() && m.remote == kernel.bootstrapPort &&
+        if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
             ports.contains(m.remote) && ports.at(m.remote).shared && ports.at(m.remote).sends) {
             std::vector<uint8_t> body(m.send_size - sizeof(Header));
             if (!guest.copyIn(m.buf + sizeof(Header), body.data(), body.size())) return MACH_SEND_INVALID_DATA;
             auto name = ioswine::xpc::lookupName(body);
             if (trace && name) std::fprintf(stderr, " boot-lookup=%.*s pid=%u ", int(name->size()), name->data(), selfPid);
-            if (name && kernel.displayService(*name)) {
+            // In a system boot the display and render services belong to
+            // backboardd. A configured screen size cannot replace its listener.
+            if (!systemTransport() && kernel.display.available() && name && kernel.displayService(*name)) {
                 localDisplay = true;
                 m.remote = kernel.bootstrap;
             }
@@ -2306,12 +2308,14 @@ public:
             else deadNames.erase(dead);
             return success;
         }
+        const bool dropOnce = number == M__kernelrpc_mach_port_deallocate_trap ||
+            (number == M__kernelrpc_mach_port_mod_refs_trap && a[2] == 2 && int32_t(a[3]) == -1);
         if (auto once = sessionOnce.find(uint32_t(a[1])); once != sessionOnce.end()) {
             if (number == M__kernelrpc_mach_port_type_trap) {
                 uint32_t type = TYPE_SEND_ONCE;
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
-            if (number != M__kernelrpc_mach_port_deallocate_trap) return invalidRight;
+            if (!dropOnce) return invalidRight;
             session.call(SessionIpc::release, once->second);
             sessionOnce.erase(once);
             nameGone(uint32_t(a[1]), false);
@@ -2322,7 +2326,7 @@ public:
                 uint32_t type = TYPE_SEND_ONCE;
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
-            if (number != M__kernelrpc_mach_port_deallocate_trap) return invalidRight;
+            if (!dropOnce) return invalidRight;
             notify(once->second, 71, 0);
             sendOnce.erase(once);
             return success;

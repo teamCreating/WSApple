@@ -91,3 +91,9 @@ SystemBoot、Quick、Shared 及端口、Hybrid 测试通过。单槽队列回归
 logd 先用 O_DIRECTORY 成功打开 timesync，随后对同一路径执行普通只读 openat 得到 EISDIR。改为让现有只读对象由已核验的最终句柄决定类型，保留写入、创建、显式目录和重解析点检查。boot.c 回归检查 openat 以目录为基准打开 launchd，以及直接读取目录收到 EISDIR。
 
 SystemBoot 6 组、Quick、Shared、端口和 Hybrid 回归全部通过。24C69 扩充根的 build/phase5a-dir-152751/workers/16.stderr.log 已创建 0000000000000002.timesync，紧随其后 kern.bootsessionuuid 查询返回 ENOENT 并在 libsystem_trace.dylib+0x109f4 中断。
+
+## 2026-12-20 15:35:16 UTC+08:00 · iOS 5A 启动会话、真实图形服务查询与等待方唤醒
+
+把每次启动的 UUID 和盐保存在父子进程共享的宿主状态中。kern.bootsessionuuid 为只读值，exec 与 worker 使用同一会话生成可执行文件启动哈希。--boot 携带显示参数时仍让 launchd 分发 backboard.display.services 和 CARenderServer 查询。同步请求无人应答时，WSM 私有桥根据被放弃的 send-once 权利投递一次 MACH_NOTIFY_SEND_ONCE，补上 Mach 释放入口。
+
+私有桥 25 项通过，新增 4 项重复五轮通过。C++ 端口、签名、SystemBoot 六组、Quick、Shared 和 24C69 上的 frontboard、render_displays、display 三项回归通过，后三项只验证单应用模式。build/phase5a-uuid-153145 中真实 logd 首次不再中断于 bootsessionuuid，开始打开 /dev/oslog，因 EROFS 中断。runningboardd 查询 lsd.mapdb，SpringBoard 查询两个偏好服务后因日志连接失效而中断。两项目标镜像均经验证，175 秒结束码 125，未见主屏首帧。

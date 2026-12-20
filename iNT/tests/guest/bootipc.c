@@ -284,11 +284,22 @@ int main(int argc, char **args, char **env) {
     if (current == ~0u) return 1;
     word key = (word)"/boot-ipc";
     long fd = call(266, key, pid == 1 ? 0xa02 : 0, 0644, 0, 0, 0);
-    if (fd < 0 || (pid == 1 && call(201, fd, 4, 0, 0, 0, 0))) return 28;
+    if (fd < 0 || (pid == 1 && call(201, fd, 4 + 37, 0, 0, 0, 0))) return 28;
     long view = call(197, 0, 16384, pid == 1 ? 3 : 1, 1, fd, 0);
     if (view <= 0 || call(6, fd, 0, 0, 0, 0, 0)) return 30;
     volatile unsigned *shared = (volatile unsigned*)view;
     if (pid > 1 && *shared != pid) return 31;
+    char uuid[37];
+    word length = sizeof uuid;
+    const char keyName[] = "kern.bootsessionuuid";
+    if (call(274, (word)keyName, sizeof keyName - 1, (word)uuid, (word)&length, 0, 0) ||
+        length != sizeof uuid || uuid[36] || uuid[14] != '4' || uuid[8] != '-' || uuid[23] != '-' ||
+        call(274, (word)keyName, sizeof keyName - 1, 0, 0, (word)uuid, sizeof uuid) != -1) return 93;
+    volatile char *bootUUID = (volatile char*)(shared + 1);
+    for (unsigned i = 0; i < sizeof uuid; ++i) {
+        if (pid == 1) bootUUID[i] = uuid[i];
+        else if (bootUUID[i] != uuid[i]) return 94;
+    }
     if (pid > 1) {
         const char *child_mode = argc == 2 ? args[1] : "";
         if (same(child_mode, "bootstrap-detached")) return !current && !registered(task, reply) ? 37 : 81;

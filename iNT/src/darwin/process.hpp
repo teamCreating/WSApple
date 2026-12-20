@@ -24,29 +24,18 @@
 
 namespace iuwp {
 // XNU kern_exec.c hashes a per-boot salt, the NUL-terminated session UUID
-// and the executable's 20-byte CodeDirectory hash. One host owns one boot.
-inline std::string executableBootHash(Bytes file) {
+// and the executable's 20-byte CodeDirectory hash. Workers inherit the
+// same session as PID 1, even when running in different host processes.
+inline std::string executableBootHash(Bytes file, const system_process::Table* boot) {
     auto signature = codesign::signature(file);
     if (!signature) return {};
     auto cd = codesign::directory(file.subspan(signature->dataoff, signature->datasize));
     if (cd.empty()) return {};
-    static const auto session = [] {
-        std::array<uint8_t, 4 + 37 + 20> input{};
-        uint8_t uuid[16];
-        if (!randomBytes(input.data(), 4) || !randomBytes(uuid, sizeof uuid))
-            throw std::runtime_error("cannot initialize boot session");
-        uuid[6] = (uuid[6] & 15) | 0x40;
-        uuid[8] = (uuid[8] & 63) | 0x80;
-        size_t pos = 4;
-        constexpr char hex[] = "0123456789ABCDEF";
-        for (size_t i = 0; i < sizeof uuid; ++i) {
-            if (i == 4 || i == 6 || i == 8 || i == 10) input[pos++] = '-';
-            input[pos++] = hex[uuid[i] >> 4];
-            input[pos++] = hex[uuid[i] & 15];
-        }
-        return input;
-    }();
-    auto input = session;
+    static const auto standalone = system_process::BootSession::create();
+    const auto& session = boot ? boot->session() : standalone;
+    std::array<uint8_t, 4 + 37 + 20> input{};
+    auto next = std::ranges::copy(session.salt, input.begin()).out;
+    std::ranges::copy(session.uuid, next);
     uint8_t digest[32];
     auto sha256 = [&](Bytes bytes) {
         if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
@@ -2575,7 +2564,7 @@ public:
             add("th_port", {ports.threadSelf()});
             addFile("executable_file", paths.executable, args.front());
             addFile("dyld_file", paths.interpreter, image.interpreter);
-            if (auto hash = executableBootHash(file); !hash.empty())
+            if (auto hash = executableBootHash(file, paths.systemMode() ? children.get() : nullptr); !hash.empty())
                 pointers.push_back(push(hash.c_str(), hash.size() + 1));
         }
         pointers.push_back(0);

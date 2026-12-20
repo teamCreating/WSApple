@@ -305,6 +305,7 @@ mod tests {
     }
 
     include!("boot_image_tests.rs");
+    include!("send_once_tests.rs");
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {

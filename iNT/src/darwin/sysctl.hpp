@@ -110,6 +110,7 @@ public:
         if (bootSession) {
             add("kern.osproductversion", "");
             add("kern.osreleasetype", "");
+            add("kern.bootsessionuuid", bootSession->session().uuid);
         }
     }
 
