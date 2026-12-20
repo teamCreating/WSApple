@@ -30,6 +30,9 @@ SERVICES = {
     "com.apple.lsd": "/usr/libexec/lsd",
     "com.apple.mobile.installd": "/usr/libexec/installd",
     "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
+    "com.apple.securityd": "/usr/libexec/securityd",
+    "com.apple.timed": "/usr/libexec/timed",
+    "com.apple.trustd": "/usr/libexec/trustd",
     "com.apple.containermanagerd": "/usr/libexec/containermanagerd",
     "com.apple.containermanagerd.system": "/usr/libexec/containermanagerd_system",
 }

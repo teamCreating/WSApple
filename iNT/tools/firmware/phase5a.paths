@@ -10,6 +10,9 @@ usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
 usr/libexec/installd
 usr/libexec/mobileactivationd
+usr/libexec/securityd
+usr/libexec/timed
+usr/libexec/trustd
 System/Library/PrivateFrameworks/MobileActivation.framework
 System/Library/CoreServices/iconservicesagent
 System/Library/PrivateFrameworks/FontServices.framework/Support/fontservicesd

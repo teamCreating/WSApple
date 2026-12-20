@@ -249,3 +249,7 @@ backboardd 加载的 libEDR 循环查询服务端口的 DEAD_NAME 引用数，�
 ## 2026-12-20 17:43:06 UTC+08:00 · 限制并验证 installd 服务代理的降权和目标
 
 24C69 的系统作业由原版 xpcproxy 切换到 _installd。同步扩展 C++ 和 Phase 3 会话层的单次降权，只允许主组与 UID 33、可选附属组 299。切换映像还需 PID 1 父进程、系统服务启动、代理与目标路径、两端标识符、平台签名及原有固件启动策略同时通过。C++ 签名测试、4 项 SystemRoot、Rust Release 26 项通过。phase5a-refsids-174125 中 PID 29 已真实走完 setgid、initgroups 和 setuid，随后在解析含零长度 __RESTRICT 段的 installd 时返回 ENOEXEC。backboardd 此轮查询 libEDR 服务的死名称、发送及接收引用均返回成功。
+
+## 2026-12-20 17:44:51 UTC+08:00 · 对照采集原版迁移所需的系统服务
+
+phase5a-xattr-173553 中 mobileactivationd 成功写入容器属性，重启进程读回 22 字节。后续日志出现 securityd 与 timed.xpc 查找失败，迁移中止在 0x10034c914。依据 24C69 的 launchd.plist 补充 securityd、timed 和 trustd 原始路径及映像核对。隔离根目录现有 1791 个文件，原始固件和提取内容留在本机构建目录。10 项采集器测试通过。该对照保留原版服务的授权判断，不推定激活或迁移成功。
