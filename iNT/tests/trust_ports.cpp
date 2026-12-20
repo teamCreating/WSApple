@@ -330,6 +330,19 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    for (uint32_t name : {0u, UINT32_MAX}) {
+        for (uint32_t disposition : {19u, 20u, 21u, 22u}) {
+            const uint32_t msg[]{0x80000013, 56, port, 0, 0, 0x2db7, 1, name, 0, disposition << 16, 0, 1, 0, 0};
+            std::memcpy(guest.words, msg, sizeof msg);
+            auto kr = trap(M_mach_msg_trap, {0, 1, sizeof msg});
+            if (disposition == 22) {
+                CHECK(kr == MACH_SEND_INVALID_RIGHT);
+            } else {
+                CHECK(!kr && take(0x2db7) && word(7) == name);
+                CHECK(word(9) == ((disposition == 21 ? 18u : 17u) << 16));
+            }
+        }
+    }
     app.setDisplay({393, 852, 3});
     for (auto name : {"com.apple.backboard.display.services", "com.apple.CARenderServer"}) {
         auto body = dictionary([&](Writer& w) { w.text("name", name); });
@@ -384,7 +397,7 @@ static int bootSendWait() {
     CHECK(take(0x1111));
     poll();
     CHECK(completed.size() == 1 && take(0x2d53) && word(2));
-    const uint32_t response[]{18, 24, word(2), 0, 0, 0x2222};
+    const uint32_t response[]{0x80000012, 56, word(2), 0, 0, 0x2db7, 1, 0, 0, 19u << 16, 0, 1, 0, 0};
     poll();
     CHECK(completed.size() == 1 && supervisor.poll(service, wire, aux) == MACH_RCV_TIMED_OUT);
     wire.resize(sizeof response);
@@ -392,7 +405,8 @@ static int bootSendWait() {
     aux.clear();
     CHECK(!supervisor.send(wire, aux, 0));
     poll();
-    CHECK(completed.size() == 2 && completed[1].first == 7 && !completed[1].second && guest.words[5] == 0x2222);
+    CHECK(completed.size() == 2 && completed[1].first == 7 && !completed[1].second && guest.words[5] == 0x2db7);
+    CHECK(guest.words[1] == 56 && guest.words[6] == 1 && !guest.words[7] && guest.words[9] == (17u << 16));
 
     // A server dropping its send-once right must wake exactly the waiting RPC.
     std::memcpy(guest.words, request, sizeof request);

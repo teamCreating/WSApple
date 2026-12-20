@@ -103,3 +103,9 @@ SystemBoot 6 组、Quick、Shared、端口和 Hybrid 回归全部通过。24C69 
 系统模式的 /dev 由已实现的设备组成，查询不存在的节点返回 ENOENT，拒绝在其中创建文件。这样真实 logd 能使用自身的无内核日志设备分支。按 [XNU 的 mmap 检查](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_mman.c) 支持 timesync 使用的私有只读 MAP_RESILIENT_CODESIGN 数据快照，保留普通 EOF 和签名校验，禁止写入、执行和提权。fchmodat 沿用已有目录相对解析，仅接受当前权限与请求相符的操作。
 
 SystemBoot、Quick、Shared 及三项显示回归通过。build/phase5a-dev-153826/workers/16.stderr.log 第 1742–1748 行四次设置 0755 成功，第 2074 行 /dev/oslog 返回 ENOENT，第 2237–2238 行 logd 接收并映射真实 256 KiB 日志缓冲区，第 2545 行起回复 0x2db7。接收侧仍拒绝描述符，PID 1 在 libdispatch.dylib+0x3cefc 中断，退出码 125。
+
+## 2026-12-20 15:44:57 UTC+08:00 · iOS 5A 通过日志回复与 LaunchServices 启动
+
+Mach 本地和跨 worker 通路统一把空端口与死名转换为接收端权利类型，不导入额外权利。仿照 [XNU 的 workloop 更新](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_event.c) 先检查同步 IPC 的队列值，过期可按标志忽略。宿主没有 Mach 优先级继承链，遵循 [ipc_pset.c 的无链分支](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/ipc/ipc_pset.c) 返回 ENOENT，不创建工作线程或删除已有等待。对 Jetsam 两个正值的限额采用现有 memorystatus 活动态选择，保留已有用量，在下次收费时应用切换。
+
+验收用 build/phase5a-sync-154320。workers/15.stderr.log 第 1025 行和 13.stderr.log 第 1740 行中 SpringBoard 与 backboardd 收到 logd 的 0x2db7 并恢复。两者继续查询 RunningBoard。PID 22 lsd 带 16/12 MiB 限额成功替换 xpcproxy，但访问 containermanagerd 后在 libsystem_c.dylib+0x79a54 终止。未确认 UI 服务就绪。C++ 端口及 Hybrid、独立 native_memory 单双限额探针、Runtime.test_workqueue、SystemBoot、Quick、Shared 与三个固件显示回归通过。

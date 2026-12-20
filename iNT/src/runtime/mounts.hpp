@@ -38,9 +38,20 @@ struct Mounts {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};
         int32_t jetsamPriority = -1;
-        uint32_t memoryLimitMB = 0, threadLimit = 0, role = 0;
+        uint32_t memoryLimitMB = 0, inactiveMemoryLimitMB = 0;
+        uint32_t threadLimit = 0, role = 0;
         uint32_t crashCount = 0, throttleSeconds = 0;
         uint32_t portSoftLimit = 0, portHardLimit = 0;
+
+        bool setMemoryLimits(int32_t active, int32_t inactive) {
+            // Equal defaults keep the existing uncapped behavior. Mixed
+            // default and explicit limits need a platform-specific default.
+            if (active < -1 || inactive < -1 || (active != inactive && (active <= 0 || inactive <= 0)))
+                return false;
+            memoryLimitMB = active > 0 ? uint32_t(active) : 0;
+            inactiveMemoryLimitMB = active == inactive ? 0 : uint32_t(inactive);
+            return true;
+        }
     };
     Membership membership{};
     struct Credentials {

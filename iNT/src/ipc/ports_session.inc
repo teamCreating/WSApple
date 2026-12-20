@@ -221,7 +221,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 continue;
             }
             auto name = field<uint32_t>(d);
-            if (!name || name == UINT32_MAX) continue;
+            if (!name || name == UINT32_MAX) {
+                if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
+                continue;
+            }
             if (auto it = memoryEntries.find(name); it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= used[name] ||
@@ -550,10 +553,15 @@ void pollShared(uint32_t requested = 0) {
                     std::memset(d, 0, 8);
                     continue;
                 }
-                if (!d || d[11] || (d[10] != moveReceive && d[10] != moveSend))
+                if (!d || d[11])
                     throw std::runtime_error("unsupported shared Mach descriptor");
                 auto raw = field<uint32_t>(d);
-                if (!raw || raw == UINT32_MAX) continue;
+                if (!raw || raw == UINT32_MAX) {
+                    if (!emptyPortDisposition(d[10])) throw std::runtime_error("invalid empty port disposition");
+                    continue;
+                }
+                if (d[10] != moveReceive && d[10] != moveSend)
+                    throw std::runtime_error("unsupported shared Mach right");
                 uint32_t alias = 0;
                 for (auto& [a,p] : ports) if (p.shared == raw) { alias = a; break; }
                 bool fresh = !alias;

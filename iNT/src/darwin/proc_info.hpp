@@ -60,13 +60,17 @@ struct MemoryStatusPriority {
     int32_t limitMiB = -1; // This boot session has no physical-footprint limit.
     uint32_t state = 0;
 
+    static bool active(int32_t priority, uint32_t activity) {
+        return (activity & proc_dirty::tracked) ? bool(activity & proc_dirty::dirty) : priority > 0;
+    }
+
     void observe(uint32_t activity, bool suspended) {
         constexpr uint32_t suspendedFlag = 0x01, trackedFlag = 0x08, idleFlag = 0x10,
                            dirtyFlag = 0x20, activeFlag = 0x80;
         const bool tracked = activity & proc_dirty::tracked, dirty = activity & proc_dirty::dirty;
         state = (suspended ? suspendedFlag : 0) | (tracked ? trackedFlag : 0) | (dirty ? dirtyFlag : 0);
         if (activity & proc_dirty::allowsIdleExit) state |= idleFlag;
-        if (tracked ? dirty : priority > 0) state |= activeFlag;
+        if (active(priority, activity)) state |= activeFlag;
     }
 };
 static_assert(sizeof(MemoryStatusPriority) == 24);

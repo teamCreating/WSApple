@@ -292,10 +292,22 @@ class Process {
     size_t mediaPages = 0;
     size_t loadedMediaPages = 0;
     size_t chargedPages = 0;
+    uint64_t privateLimitBytes() const {
+        auto limit = membership.memoryLimitMB;
+        if (membership.inactiveMemoryLimitMB) {
+            // Select the same state reported by memorystatus_control. Keep
+            // existing charges across transitions and check each new charge.
+            const auto activity = dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0u;
+            const auto priority = membership.jetsamPriority < 0 ?
+                MemoryStatusPriority::defaultPriority : membership.jetsamPriority;
+            if (!MemoryStatusPriority::active(priority, activity)) limit = membership.inactiveMemoryLimitMB;
+        }
+        return uint64_t(limit) << 20;
+    }
     void chargePrivate(uint64_t address, Page& page) {
         if (!membership.memoryLimitMB || page.charged || page.media || page.view ||
             (cache && cache->overlaps(address, kPage))) return;
-        if (chargedPages >= (uint64_t(membership.memoryLimitMB) << 20) / kPage)
+        if (chargedPages >= privateLimitBytes() / kPage)
             throw std::runtime_error("guest exceeded private memory footprint limit");
         page.charged = true;
         ++chargedPages;
@@ -308,7 +320,7 @@ class Process {
         // With CPU page tracking, charge private writes separately from
         // virtual reservations. Keep the host mapping cap in both modes.
         if (membership.memoryLimitMB && !memory.canPageIn())
-            budget = std::min(budget, uint64_t(membership.memoryLimitMB) << 20);
+            budget = std::min(budget, privateLimitBytes());
         auto used = (pages.size() - cachePages - mediaPages - replaced) * kPage;
         return used >= budget ? 0 : budget - used;
     }
@@ -776,11 +788,11 @@ class Process {
                 std::ranges::fill(input.subspan(0x40, 2), 0);
                 limits.jetsamPriority = int32_t(take(0x44));
                 auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
-                // Equal foreground and background limits need no state transition.
-                if (active != inactive || active < -1) return {ENOTSUP_, true};
-                if (active > 0) limits.memoryLimitMB = uint32_t(active);
-                if (ports.trace) std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d",
-                                              limits.jetsamPriority, active);
+                if (ports.trace) {
+                    std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
+                    if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
+                }
+                if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
             }
             if (policy.replace && field<uint64_t>(input.data() + 0x28) == 0xfe &&
                 !field<uint64_t>(input.data() + 0x30)) {

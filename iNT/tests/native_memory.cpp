@@ -9,10 +9,69 @@ static void require(bool value) {
     if (!value) throw std::runtime_error("native mapping test failed");
 }
 
+// Exercise both the reservation budget and the page-in backend's private
+// write accounting without running a privileged launchd or a service proxy.
+static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual) {
+    struct ProbeMemory : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool tracking = false;
+        bool canPageIn() const override { return tracking; }
+    } memory(image);
+    memory.tracking = pageIn;
+    Mounts paths;
+    auto identity = std::make_unique<system_process::IdentityUpdates>();
+    paths.systemIdentity = identity.get();
+    paths.systemParent = 1;
+    paths.systemPid = 2;
+    auto& limits = paths.membership;
+    require(limits.setMemoryLimits(-1, -1) && !limits.memoryLimitMB);
+    require(limits.setMemoryLimits(0, 0) && !limits.memoryLimitMB);
+    require(!limits.setMemoryLimits(-2, -2) && !limits.setMemoryLimits(8, -1));
+    limits.jetsamPriority = 100;
+    // The hello fixture reserves a 16 MiB main stack before the first mmap.
+    require(limits.setMemoryLimits(32, dual ? 3 : 32));
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    auto check = [&](bool fits) {
+        constexpr uint64_t size = 4ull << 20;
+        auto allocation = process.syscall(idroid::gen::B_mmap, {0, size, 3, 0x1002, UINT64_MAX});
+        if (!pageIn && !fits) {
+            require(allocation.error && allocation.value == idroid::darwin::ENOMEM_);
+            return;
+        }
+        require(!allocation.error);
+        if (pageIn) {
+            bool exceeded = false;
+            try {
+                for (uint64_t offset = 0; offset < size; offset += kPage)
+                    require(process.pageProtection(allocation.value + offset, false, true) == 3);
+            } catch (const std::runtime_error& error) {
+                if (std::string_view(error.what()) != "guest exceeded private memory footprint limit") throw;
+                exceeded = true;
+            }
+            require(exceeded == !fits);
+        }
+        require(!process.syscall(idroid::gen::B_munmap, {allocation.value, size}).error);
+    };
+    auto dirtyControl = [&](unsigned operation, unsigned value) {
+        require(!process.syscall(idroid::gen::B_proc_info, {8, paths.systemPid, operation, value}).error);
+    };
+    check(true); // Positive priority before tracking starts.
+    dirtyControl(1, 1);
+    check(!dual);
+    dirtyControl(2, 1);
+    check(true);
+    dirtyControl(2, 0);
+    check(!dual);
+}
+
 int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    for (bool pageIn : {false, true})
+        for (bool dual : {false, true})
+            checkMemoryLimits(image, bytes, pageIn, dual);
     for (int pass = 0; pass < 2; ++pass) {
         WindowsMemory memory(image);
         Process process(memory);

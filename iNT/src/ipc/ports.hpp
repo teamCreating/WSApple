@@ -536,6 +536,14 @@ class Ports {
         return desc;
     }
 
+    // A null or dead port carries no rights, but MIG still checks the
+    // receive disposition in the descriptor (including firehose replies).
+    static bool emptyPortDisposition(uint8_t& disposition) {
+        if (disposition == copySend || disposition == makeSend) disposition = moveSend;
+        if (disposition == 21) disposition = 18; // MAKE_SEND_ONCE -> MOVE_SEND_ONCE
+        return disposition == moveReceive || disposition == moveSend || disposition == 18;
+    }
+
     template<class Guest>
     uint32_t snapshot(Guest& guest, const std::vector<uint8_t*>& ranges, size_t inlineBytes,
                       std::vector<uint8_t>& payload) {
@@ -619,8 +627,7 @@ class Ports {
             }
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) {
-                if (desc[10] == makeSend || desc[10] == copySend) desc[10] = moveSend;
-                if (desc[10] != moveSend && desc[10] != moveReceive) return MACH_SEND_INVALID_RIGHT;
+                if (!emptyPortDisposition(desc[10])) return MACH_SEND_INVALID_RIGHT;
                 continue;
             }
             auto& delta = changes[name];
