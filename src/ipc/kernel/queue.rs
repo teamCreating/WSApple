@@ -235,6 +235,13 @@ impl Kernel {
         // Stage every move in a private namespace until the destination has space.
         // On wake, repeat lookup because the port may have died while sleeping.
         loop {
+            if state
+                .tasks
+                .get(&t)
+                .is_some_and(|task| task.terminated.is_some())
+            {
+                return Err(0x10000007); // MACH_SEND_INTERRUPTED
+            }
             let mut space = state.tasks.get(&t).ok_or(INVALID_DEST)?.space.clone();
             let dest = space.take(dst, remote).map_err(|_| INVALID_DEST)?;
             let port = state.ports.get(&dest.id).ok_or(INVALID_DEST)?;
@@ -372,6 +379,13 @@ impl Kernel {
     ) -> Kr<Reply> {
         let until = deadline(timeout);
         let (member, id) = loop {
+            if state
+                .tasks
+                .get(&t)
+                .is_some_and(|task| task.terminated.is_some())
+            {
+                return Err(0x10004005); // MACH_RCV_INTERRUPTED
+            }
             if let Some(pending) = &mut state.tasks.get_mut(&t).ok_or(INVALID_NAME)?.remote_map
                 && let Some(request) = pending.claim()
             {
@@ -418,49 +432,6 @@ impl Kernel {
             mappings,
             ..
         } = msg;
-        if std::env::var_os("WSM_IPC_GRAPH").is_some() {
-            let image = |pid| state.tasks.get(&pid).and_then(|task| task.image.as_ref()).and_then(|im| im.0.rsplit('/').next()).unwrap_or("?");
-            let from = image(sender_pid as Id);
-            let to = image(t);
-            if matches!(from,"SecurityAgent"|"loginwindow") || matches!(to,"SecurityAgent"|"loginwindow") {
-                let code=word(&packet.bytes,20);
-                if (to=="WindowServer" && matches!(code,30263|30264|30429|30025|30051|30407|30048|30393|30399|30568|30013)) || (from=="WindowServer" && matches!(code,30363|30113|40309)) {
-                    let words=packet.bytes.chunks_exact(4).map(|b| word(b,0)).collect::<Vec<_>>();
-                    eprintln!("window-info {from}>{to} {code} {words:x?}");
-                    if matches!(code,30263|30429) && let Some(m)=mappings.first() {
-                        let bytes=unsafe{std::slice::from_raw_parts(m.page_ptr(0),m.len().min(128))};
-                        let extra=bytes.chunks_exact(4).map(|b| word(b,0)).collect::<Vec<_>>();
-                        eprintln!("window-geometry {code} {extra:x?}");
-                    }
-                }
-                eprintln!("graph {from}>{to} id={} size={size} rights={} oid={id} member={member:x}",word(&packet.bytes,20),transfers.len());
-            }
-        }
-        if std::env::var_os("WSM_DUMP_CA_TXN").is_some() {
-            let image = |pid| state.tasks.get(&pid).and_then(|task| task.image.as_ref()).and_then(|im| im.0.rsplit('/').next()).unwrap_or("?");
-            let from = image(sender_pid as Id);
-            let to = image(t);
-            let code = word(&packet.bytes, 20);
-            if from == "SecurityAgent" && to == "WindowServer" && matches!(code, 40002 | 40003 | 40004 | 30429 | 30430) {
-                let hex = |slice: &[u8]| slice.iter().map(|b| format!("{b:02x}")).collect::<String>();
-                let inline_n = packet.bytes.len().min(512);
-                eprintln!(
-                    "ca-txn-dump id={code} oid={id} member={member:x} size={size} rights={} mappings={} inline_hex={}",
-                    transfers.len(),
-                    mappings.len(),
-                    hex(&packet.bytes[..inline_n]),
-                );
-                if let Some(m) = mappings.first() {
-                    let ool_n = m.len().min(512);
-                    let bytes = unsafe { std::slice::from_raw_parts(m.page_ptr(0), ool_n) };
-                    eprintln!(
-                        "ca-txn-dump-ool id={code} oid={id} ool_len={} ool_hex={}",
-                        m.len(),
-                        hex(bytes),
-                    );
-                }
-            }
-        }
         let mut trailer = trailer(options, seqno, sender_pid, context);
         if sender_pid != 0 && trailer.len() >= 20 {
             put(&mut trailer, 12, credentials.user[1]);

@@ -178,11 +178,17 @@ impl DarwinProcess {
                 .all(|w| w.deadline.is_none_or(|d| d > Instant::now()))
             && self.watch_workq()
         {
+            if self.ipc.pending_termination().is_some() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(2));
             self.dispatch_workq_event();
         }
-        let t = &mut self.threads;
-        while !t.waiting.is_empty() {
+        loop {
+            if self.threads.waiting.is_empty() || self.ipc.pending_termination().is_some() {
+                break;
+            }
+            let t = &mut self.threads;
             let now = Instant::now();
             let mut earliest = None;
             for _ in 0..t.waiting.len() {
@@ -213,8 +219,13 @@ impl DarwinProcess {
             }
             // A process-private ulock with no runnable threads is blocked.
             // Sleep without burning a host core until its first deadline.
-            std::thread::sleep(earliest.map_or(Duration::from_secs(1), |d| d - now));
+            std::thread::sleep(
+                earliest
+                    .map_or(Duration::from_millis(50), |d| d - now)
+                    .min(Duration::from_millis(50)),
+            );
         }
+        let t = &mut self.threads;
         if let Some((thread, context)) = t.ready.pop_front() {
             let old = std::mem::replace(&mut t.current, thread);
             let regs = std::mem::replace(&mut self.ctx, context);

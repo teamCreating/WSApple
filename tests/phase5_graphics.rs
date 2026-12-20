@@ -14,6 +14,12 @@ use wsm::surface::{CursorPresentation, Presentation};
 use wsm::{ipc::Client, session::Session};
 #[path = "common/directory.rs"]
 mod directory;
+#[path = "common/cursor.rs"]
+mod cursor;
+#[path = "common/gui_session.rs"]
+mod gui_session;
+#[path = "common/win_input.rs"]
+mod win_input;
 
 const WINDOW_SERVER: &str =
     "/System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer";
@@ -211,7 +217,19 @@ fn window_server_desktop() {
     assert!(std::env::var_os("WSM_REIMS_DLL").is_some());
     let runtime = std::env::var_os("WSM_RUNTIME_DIR").unwrap_or_else(|| "runtime-out".into());
     let data = tempfile::tempdir().unwrap();
-    directory::local_user(&data, &runtime);
+    let password = directory::local_user(&data, &runtime);
+    let login = std::env::var("WSM_TEST_LOGIN").as_deref() == Ok("1");
+    if let Ok(root)=std::env::var("WSM_LS_FIXTURE") {
+        for dir in std::fs::read_dir(root).unwrap().flatten() {
+            let dest=data.path().join(".wsm-vaults").join(dir.file_name());
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(format!("{}:wsm.storage",dest.display()),"com.apple.LaunchServices.dv").unwrap();
+            std::fs::write(format!("{}:wsm.datavault",dest.display()),[0x80]).unwrap();
+            for f in std::fs::read_dir(dir.path()).unwrap().flatten() {
+                if !f.file_name().to_string_lossy().contains("~"){std::fs::copy(f.path(),dest.join(f.file_name())).unwrap();}
+            }
+        }
+    }
     // Model an installed system with an existing local account. Only the
     // isolated fixture has finished Setup Assistant.
     std::fs::File::create_new(data.path().join("private/var/db/.AppleSetupDone")).unwrap();
@@ -314,6 +332,17 @@ fn window_server_desktop() {
     let mut saw_widespread = false;
     let mut content = Content::default();
     let mut cursor = Cursor::default();
+    let mut measure = std::env::var("WSM_MEASURE_CURSOR").as_deref() == Ok("1");
+    let mut submitted = None;
+    let mut mouse_at = None;
+    let mut next_probe = Duration::ZERO;
+    let mut aqua = None;
+    let snap = |ipc: &mut Client, stage: &str| {
+        if std::env::var_os("WSM_CAPTURE_FRAMES_DIR").is_some() {
+            ipc.capture_next_frame().unwrap();
+            eprintln!("login: capture {stage}");
+        }
+    };
     let require_stable = std::env::var("WSM_REQUIRE_STABLE_CONTENT").as_deref() != Ok("0");
     let require_movement = std::env::var("WSM_REQUIRE_CURSOR_MOVEMENT").as_deref() == Ok("1");
     let observe = std::env::var("WSM_OBSERVE_SECONDS")
@@ -325,7 +354,11 @@ fn window_server_desktop() {
         .max(10);
     loop {
         assert!(init.try_wait().unwrap().is_none(), "launchd exited");
+        for (pid, path) in rx.try_iter() {
+            jobs.insert(path,pid);
+        }
         for path in [LOGIND, WINDOW_SERVER, LOGIN] {
+            if path == LOGIN && submitted.is_some() { continue; }
             assert!(
                 ipc.process_alive(jobs[path]),
                 "{path} PID {} exited",
@@ -356,6 +389,37 @@ fn window_server_desktop() {
             if let Some(layer) = ipc.last_cursor_presentation().unwrap() {
                 cursor.observe(layer, &frame);
             }
+            if measure && content.stable(elapsed) && let Some(window) = win_input::Window::find(session.id()) {
+                cursor::measure(&window, &mut ipc, &frame);
+                measure = false;
+            }
+            if login && content.stable(elapsed) && content.start.is_some_and(|start|elapsed-start>Duration::from_secs(34) && frame.widespread_count >= 64) && submitted.is_none() {
+                if let Some(window) = win_input::Window::find(session.id()) {
+                    if mouse_at.is_none() {
+                        eprintln!("login: moving to password field at {elapsed:?}");
+                        window.move_to(0.49,0.89);
+                        mouse_at=Some(elapsed);
+                    }else if elapsed >= mouse_at.unwrap()+Duration::from_secs(5){
+                        eprintln!("login: click at {elapsed:?} cursor={:?}",ipc.last_cursor_presentation().unwrap());
+                        window.click(0.49,0.89);
+                        thread::sleep(Duration::from_secs(8));
+                        window.type_ascii(&password);
+                        thread::sleep(Duration::from_secs(5));
+                        window.tap(0x1c);
+                        let elapsed = presented.unwrap().elapsed();
+                        eprintln!("login: submitted test account at {elapsed:?}");
+                        submitted=Some(elapsed);
+                        next_probe=elapsed+Duration::from_secs(25);
+                    }
+                }
+            }
+            if submitted.is_some() && elapsed >= next_probe {
+
+                next_probe=elapsed+Duration::from_secs(40);
+                let domain=gui_session::probe(&worker,&mut ipc,Duration::from_secs(45)).unwrap();
+                eprintln!("login: gui/501 {domain:?} at {elapsed:?}");
+                if let gui_session::State::Running{pid,..}=domain {snap(&mut ipc,"aqua");aqua=Some(pid);}
+            }
             if elapsed >= Duration::from_secs(observe) {
                 eprintln!("WindowServer last frame {frame:?}");
                 eprintln!(
@@ -370,6 +434,8 @@ fn window_server_desktop() {
                     !require_movement || cursor.moved,
                     "no visible WindowServer cursor displacement of at least 32 pixels on either axis"
                 );
+                assert!(!measure,"cursor timing was requested but never ran");
+                assert!(!login || aqua.is_some(),"no live Aqua session for wsmtest");
                 if std::env::var_os("WSM_REQUIRE_CONTENT").is_some() {
                     assert!(
                         saw_content,

@@ -425,3 +425,82 @@ fn mig_register_and_set_special_validate_copy_send_descriptors() {
         }
     }
 }
+
+#[test]
+fn terminate_with_payload_enforces_permissions_and_kills_target_only() {
+    use wsm::{ipc::Client, session::Session};
+
+    let f = Fixture::new();
+    // Child blocks forever in a Mach receive on a freshly allocated port.
+    // mach_reply_port (-26), then mach_msg_trap(sp, MACH_RCV_MSG=2, 0, 64, port, 0, 0) (-31).
+    let sub_x16 = |imm: u32| 0xd100_0010 | (imm << 10);
+    install(
+        &f,
+        &[
+            0xd102_03ff, // sub sp, sp, #128
+            mov(16, 0),
+            sub_x16(26),
+            SVC,
+            0xaa00_03e4, // mov x4, x0 (rcv_name)
+            0x9100_03e0, // mov x0, sp
+            mov(1, 2),   // MACH_RCV_MSG
+            mov(2, 0),
+            mov(3, 64),
+            mov(5, 0),
+            mov(6, 0),
+            mov(16, 0),
+            sub_x16(31),
+            SVC,
+        ],
+    );
+    let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    let mut init = f.spawn("/").unwrap();
+    init.ipc = Client::connect(session.connect().unwrap()).unwrap();
+    init.ipc.claim_init().unwrap();
+    let mut nonroot = f.spawn("/").unwrap();
+    nonroot.ipc = Client::connect(session.connect().unwrap()).unwrap();
+    assert_eq!(trap(&mut nonroot, 23, &[501]), 0); // setuid(501)
+
+    let reason = init.loaded.initial_sp - 256;
+    assert!(init.vm.guest_write_bytes(reason, b"Fast logout\0"));
+
+    // Invalid PIDs and missing PIDs.
+    assert_eq!(trap(&mut init, 520, &[0, 7, 7, 0, 0, reason, 0]), 22); // EINVAL
+    assert_eq!(
+        trap(&mut init, 520, &[(-1i64) as u64, 7, 7, 0, 0, reason, 0]),
+        22
+    );
+    assert_eq!(trap(&mut init, 520, &[999_999, 7, 7, 0, 0, reason, 0]), 3); // ESRCH
+    // Nobody can terminate PID 1 (launchd).
+    assert_eq!(trap(&mut init, 520, &[1, 7, 7, 0, 0, reason, 0]), 1); // EPERM
+    assert_eq!(trap(&mut nonroot, 520, &[1, 7, 7, 0, 0, reason, 0]), 1);
+
+    // Spawn a child owned by root (init) that blocks in Mach receive.
+    let args = request(&mut init, 0, 0);
+    assert_eq!(trap(&mut init, 244, &args), 0);
+    let child = init.vm.read_u32(args[0]).unwrap();
+    let status = args[0] + 8;
+
+    // Unprivileged UID 501 cannot terminate root's child.
+    let nonroot_reason = nonroot.loaded.initial_sp - 256;
+    assert!(nonroot.vm.guest_write_bytes(nonroot_reason, b"denied\0"));
+    assert_eq!(
+        trap(
+            &mut nonroot,
+            520,
+            &[u64::from(child), 7, 7, 0, 0, nonroot_reason, 0]
+        ),
+        1
+    ); // EPERM
+
+    // Root terminates the child; init itself survives and reaps WTERMSIG == 9.
+    assert_eq!(
+        trap(&mut init, 520, &[u64::from(child), 7, 7, 0, 0, reason, 0]),
+        0
+    );
+    assert_eq!(
+        trap(&mut init, 7, &[u64::from(child), status, 0, 0]),
+        child as i32
+    );
+    assert_eq!(init.vm.read_u32(status), Some(9));
+}

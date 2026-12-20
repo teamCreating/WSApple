@@ -2,6 +2,8 @@
 
 WSM 研究如何在 Windows x64 上执行 Apple Silicon 版 macOS 用户程序。项目借鉴 iDroid 的用户态架构，独立实现 AArch64 执行器和 Darwin 内核接口。运行无需虚拟机或 WSL。无图形模式独立运行，Phase 5 的窗口呈现使用 [reims-vgpu](docs/reims-vgpu.md)。**当前自带测试指令片段无需固件，但 WSM 正式运行 macOS 用户空间必须由用户在本地提供官方 Apple Silicon macOS IPSW 固件**（用于提取 `/usr/lib/dyld`、`dyld_shared_cache`、`launchd`、`WindowServer` 与系统框架），仓库本身不分发任何 Apple 专有文件。
 
+![WSM 运行在一台 x64 的 Windows PC 上。](docs/images/lock-screen.png)
+
 **Phase 0 至 Phase 4 已通过阶段验收。** WSM 内置解释器、基线 JIT 和 **`x86sim/dynarmic`**（`0BSD`），支持 16 KiB 客体虚拟内存、ARM64 Commpage v3、24 MHz QPC 时钟、`GuestVfs` 与 Mach-O / `dyld_shared_cache` 装载。每个 Darwin 工作进程可通过会话服务传递 Mach 端口权和共享内存。真实 `/usr/lib/dyld` 与 `libSystem.B.dylib` 已能运行官方 macOS arm64e 的 `/bin/echo`、`/bin/pwd` 和 `/bin/ls`。
 
 ## 在 Windows x64 运行

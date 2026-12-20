@@ -542,6 +542,9 @@ impl DarwinProcess {
         }
         let started = retry.map_or_else(Instant::now, |(start, _)| start);
         loop {
+            if self.ipc.pending_termination().is_some() {
+                return Err(4); // EINTR
+            }
             let mut sleep = Duration::MAX;
             // One pass per call delivers level-triggered notes at most once.
             let mut notes = queue.0.borrow_mut();
@@ -603,7 +606,7 @@ impl DarwinProcess {
                 self.events.pending.insert(tid, (started, timeout));
                 return Ok(None);
             }
-            self.events.wait(sleep)?;
+            self.events.wait(sleep.min(Duration::from_millis(50)))?;
         }
     }
 

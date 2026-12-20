@@ -42,6 +42,99 @@ fn write_words(p: &mut DarwinProcess, words: &[u32]) -> u64 {
     msg
 }
 
+#[test]
+fn event_ports_accept_empty_receiver_options_without_changing_queue_limits() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let set = |p: &mut DarwinProcess, port, flavor, count, data: Option<u32>| {
+        let size = if data.is_some() { 48 } else { 44 };
+        let mut words = vec![0x1513, size, MACH_PORT_TASK_SELF, 0x9003, 0, 3218, 0, 1, port, flavor, count];
+        words.extend(data);
+        let msg = write_words(p, &words);
+        assert_eq!(trap(p, -31, &[msg, 0x103, size.into(), 128, 0x9003, 100, 0]), 0);
+        assert_eq!(p.vm.read_u32(msg + 20), Some(3318));
+        p.vm.read_u32(msg + 32).unwrap()
+    };
+    for flavor in [5, 6] {
+        let port = p.ipc.allocate(1).unwrap();
+        assert_eq!(set(&mut p, port, 1, 1, Some(17)), 0);
+        assert_eq!(set(&mut p, port, 1, 1, None), 4);
+        assert_eq!(set(&mut p, port, flavor, 1, None), 4);
+        assert_eq!(set(&mut p, port, flavor, 0, Some(7)), 4);
+        assert_eq!(p.ipc.status(port).unwrap()[9] & 8, 0);
+        assert_eq!(set(&mut p, port, flavor, 0, None), 0);
+        assert_eq!(set(&mut p, port, flavor, 0, None), 0);
+        let status = p.ipc.status(port).unwrap();
+        assert_eq!(status[3], 17);
+        assert_eq!(status[9] & 8, 8);
+        assert_ne!(set(&mut p, MACH_PORT_TASK_SELF, flavor, 0, None), 0);
+    }
+}
+
+#[test]
+fn mach_port_extract_right_creates_and_moves_rights_with_correct_reply_layout() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    let port = p.ipc.allocate(1).unwrap();
+    let extract = |p: &mut DarwinProcess, name: u32, disposition: u32| -> Result<(u32, u8), u32> {
+        let msg = write_words(
+            p,
+            &[
+                0x1513,
+                40,
+                MACH_PORT_TASK_SELF,
+                0x9003,
+                0,
+                3215,
+                0,
+                1,
+                name,
+                disposition,
+            ],
+        );
+        assert_eq!(trap(p, -31, &[msg, 0x103, 40, 128, 0x9003, 100, 0]), 0);
+        assert_eq!(p.vm.read_u32(msg + 20), Some(3315));
+        if p.vm.read_u32(msg + 4) == Some(36) {
+            assert_eq!(p.vm.read_u32(msg), Some(0x1200));
+            return Err(p.vm.read_u32(msg + 32).unwrap());
+        }
+        assert_eq!(p.vm.read_u32(msg), Some(0x8000_1200));
+        assert_eq!(p.vm.read_u32(msg + 4), Some(40));
+        assert_eq!(p.vm.read_u32(msg + 24), Some(1));
+        let extracted = p.vm.read_u32(msg + 28).unwrap();
+        let meta = p.vm.read_u32(msg + 36).unwrap();
+        assert_eq!(meta >> 24, 0); // MACH_MSG_PORT_DESCRIPTOR
+        Ok((extracted, ((meta >> 16) & 0xff) as u8))
+    };
+
+    // MAKE_SEND_ONCE (21) yields a distinct send-once right with disposition 18.
+    let (once, kind) = extract(&mut p, port, 21).unwrap();
+    assert_eq!(kind, 18);
+    assert_ne!(once, port);
+    assert_eq!(p.ipc.port_type(once), Ok(1 << 18));
+    assert_eq!(p.ipc.deallocate(once), 0);
+
+    // MAKE_SEND (20) grants a send right on the same name with disposition 17.
+    let (send, kind) = extract(&mut p, port, 20).unwrap();
+    assert_eq!((send, kind), (port, 17));
+    assert_eq!(p.ipc.refs(port, 0), Ok(1));
+
+    // COPY_SEND (19) increments send user refs.
+    let (copied, kind) = extract(&mut p, port, 19).unwrap();
+    assert_eq!((copied, kind), (port, 17));
+    assert_eq!(p.ipc.refs(port, 0), Ok(2));
+
+    // MOVE_SEND (17) transfers back into self, preserving total refs.
+    let (moved, kind) = extract(&mut p, port, 17).unwrap();
+    assert_eq!((moved, kind), (port, 17));
+    assert_eq!(p.ipc.refs(port, 0), Ok(2));
+
+    // Invalid disposition and unknown port fail cleanly without mutating rights.
+    assert_eq!(extract(&mut p, port, 99), Err(18));
+    assert_eq!(extract(&mut p, 0xdead, 21), Err(15));
+    assert_eq!(p.ipc.refs(port, 0), Ok(2));
+}
+
 fn rpc(p: &mut DarwinProcess, port: u32, id: u32, flavor: u32, count: u32) -> u64 {
     let size = match id {
         CREATE => 24,
@@ -187,6 +280,9 @@ fn transferred_token_identifies_a_live_task_without_granting_control() {
     let name = port_rpc(&mut q, received, RESOLVE, NAME).unwrap();
     assert_eq!(trap(&mut q, -46, &[name.into(), buf]), 0);
     assert_eq!(q.vm.read_u32(buf), Some(1));
+    let before = q.ipc.refs(name, 0);
+    assert_eq!(q.ipc.process_audit_token(1), Ok(audit(&mut q, name)));
+    assert_eq!(q.ipc.refs(name, 0), before);
     let too_short = rpc(&mut q, name, TASK_INFO, AUDIT_TOKEN, 7);
     assert_eq!(q.vm.read_u32(too_short + 32), Some(4));
     let dyld = rpc(&mut q, name, TASK_INFO, 17, 5);

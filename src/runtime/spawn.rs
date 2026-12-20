@@ -476,7 +476,10 @@ impl DarwinProcess {
                 found = true;
                 match child.try_wait() {
                     Ok(Some(result)) => {
-                        let code = (result.code().unwrap_or(1) as u32 & 255) << 8;
+                        let code = self
+                            .ipc
+                            .exit_status(pid)
+                            .unwrap_or_else(|| (result.code().unwrap_or(1) as u32 & 255) << 8);
                         if status != 0 && !self.vm.write_u32(status, code)
                             || usage != 0 && !self.vm.guest_write_bytes(usage, &[0; 144])
                         {
@@ -494,6 +497,9 @@ impl DarwinProcess {
             }
             if options & 1 != 0 {
                 return self.set_bsd_ok(0);
+            }
+            if self.ipc.pending_termination().is_some() {
+                return self.set_bsd_err(4); // EINTR
             }
             std::thread::sleep(Duration::from_millis(1));
         }
