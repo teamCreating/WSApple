@@ -202,9 +202,66 @@ class BootEvidence(unittest.TestCase):
             self.assertIsNone(evidence(broker=invalid))
         self.assertIsNone(evidence(app=worker))
 
-    def test_uikit_quartzcore_requires_same_local_ports_and_ordered_deliveries(self):
+    def quartzcore_evidence(self, tx, rx, name="Setup", proxy=None, startup=STARTUP):
         workers = self.folder / "workers"
-        workers.mkdir()
+        workers.mkdir(exist_ok=True)
+        adopt = "ipc=boot-adopt port=1103 task=111\n"
+        if proxy is None:
+            proxy = adopt + PROXY_IMAGE + adopt + BACK_IMAGE
+        _, bundle, spawn, job, worker = uikit_launch(name)
+        (self.folder / "startup.stderr.log").write_text(startup + spawn + job, encoding="utf-8")
+        (workers / "38.stderr.log").write_text(adopt.replace("111", "136") + worker + tx, encoding="utf-8")
+        (workers / "45.stderr.log").write_text(proxy + rx, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        return report["applications"][bundle]["attempts"][0].get("backboardd")
+
+    def test_uikit_quartzcore_sync_requires_two_ordered_audited_sides(self):
+        send = MSG + "400000001 4480130013 cc03 9d0900000603 1 0 0 ipc=send port=cc03 id=9d09 size=68 kr=0 -> 0\n"
+        wait = MSG + "400000102 0 0 0 12c0300000000 68 3e8 -> waiting thread=1\n"
+        reply = (" ipc=recv port=12c03 id=73796e63 size=36 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+        incoming = (MSG + "50300080e 200000000 0 0 a20300000000 2 0 vector=0+0/16384+128 "
+                    "ipc=recv port=48703 id=9d09 size=68 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                    "audit-gid=501 audit-version=61  -> 0\n")
+        answer = MSG + "400000001 2400000012 4c103 73796e6300000000 0 0 0 ipc=send port=4c103 id=73796e63 size=36 kr=0 -> 0\n"
+        client, server = send + wait + reply, incoming + answer
+        second, other = client.replace("12c03", "13103"), server.replace("4c103", "4c203")
+        evidence = self.quartzcore_evidence
+        rows = [{"send9d09Line": 4, "waitLine": 5, "receive9d09Line": 7, "sendSyncLine": 9, "receiveSyncLine": 6},
+                {"send9d09Line": 7, "waitLine": 8, "receive9d09Line": 10, "sendSyncLine": 11, "receiveSyncLine": 9}]
+        self.assertEqual(evidence(client + second, incoming + "pc=abc trap[-3] -> 1\n" + answer + other),
+                         {"pid": 45, "version": 57, "quartzCoreSync": rows})
+        # Numeric port names can coincide across processes.
+        self.assertIn("quartzCoreSync", evidence(client, server.replace("4c103", "cc03").replace("48703", "12c03")))
+        for bad in (send + reply, send + wait, wait + send + reply, client + send, client + client,
+                    client.replace("4480", "4481"), client.replace("603 1 0", "603 0 0"),
+                    client.replace("port=cc03", "port=cd03"), client.replace("port=12c03", "port=12d03"),
+                    client.replace("12c03", "cc03"), client.replace("3e8", "3e7"), client.replace("kr=0", "kr=1"),
+                    client.replace("resumed thread=1", "resumed thread=2"), client.replace("sender=111", "sender=112"),
+                    client.replace("pid=45", "pid=46"), client.replace("version=57", "version=58"),
+                    client.replace("uid=501", "uid=0"), client.replace("size=36", "size=40"), send + STOP + wait + reply):
+            self.assertIsNone(evidence(bad, server), bad)
+        for bad in (answer + incoming, incoming, server + answer, incoming + incoming + answer, server + other,
+                    server.replace("sender=136", "sender=111"), server.replace("pid=38", "pid=39"),
+                    server.replace("version=61", "version=62"), server.replace("gid=501", "gid=0"),
+                    server.replace("2400000012", "2400000013"), server.replace("size=68", "size=72"),
+                    server.replace("4c103", "48703"), server.replace("port=4c103", "port=4c203"),
+                    server.replace("-> 0", "-> 1"), incoming + STOP + answer):
+            self.assertIsNone(evidence(client, bad), bad)
+        self.assertIsNone(evidence(client + second, server + server))
+        self.assertIsNone(evidence(client + client, server + other))
+        self.assertIsNone(evidence(client + second.replace("cc03", "cd03"), server + other))
+        self.assertIsNone(evidence(client + second, server + other.replace("48703", "48803")))
+        commit = MSG + "400000001 4800130013 cc03 9c4200000603 0 0 0 ipc=send port=cc03 id=9c42 size=72 kr=0 -> 0\n"
+        received = incoming.replace("9d09", "9c42").replace("68", "72")
+        baseline = evidence(commit, received)
+        self.assertIn("quartzCore9c42", baseline)
+        self.assertIn("quartzCoreSync", evidence(commit + client, received + server))
+        self.assertEqual(evidence(commit + client.replace("cc03", "cd03"), received + server), baseline)
+        self.assertEqual(evidence(commit + client, received + incoming), baseline)
+        self.assertNotIn("quartzCoreSync", evidence(commit + client, server + received))
+
+    def test_uikit_quartzcore_requires_same_local_ports_and_ordered_deliveries(self):
         adopt = "ipc=boot-adopt port=1103 task=111\n"
         back = adopt + PROXY_IMAGE + adopt + BACK_IMAGE
         first = MSG + "400000001 8e480130013 ca03 9c4200000603 1 0 0 ipc=send port=ca03 id=9c42 size=2276 kr=0 -> 0\n"
@@ -219,13 +276,8 @@ class BootEvidence(unittest.TestCase):
         end = packet.replace("9c42", "9d0b").replace("2276", "24") + "resumed thread=35 -> 0\n"
         client, server = first + second + last, one + two + end
 
-        def evidence(tx=client, rx=server, name="Setup", proxy=back, startup=STARTUP):
-            _, bundle, spawn, job, worker = uikit_launch(name)
-            (self.folder / "startup.stderr.log").write_text(startup + spawn + job, encoding="utf-8")
-            (workers / "38.stderr.log").write_text(adopt.replace("111", "136") + worker + tx, encoding="utf-8")
-            (workers / "45.stderr.log").write_text(proxy + rx, encoding="utf-8")
-            report = phase5a.inspect_boot(self.folder, [UUID])
-            return report["applications"][bundle]["attempts"][0].get("backboardd")
+        def evidence(tx=client, rx=server, **kwargs):
+            return self.quartzcore_evidence(tx, rx, **kwargs)
 
         commits = {"pid": 45, "version": 57, "quartzCore9c42": [
             {"bytes": 2276, "sendLine": 4, "receiveLine": 7}, {"bytes": 72, "sendLine": 5, "receiveLine": 8}]}

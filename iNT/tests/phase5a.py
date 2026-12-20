@@ -823,6 +823,22 @@ APP_ULOCK_WAIT = re.compile(r"pc=[0-9a-f]{1,16} ulock_wait2\[544\] 1050002 [1-9a
 APP_JOINED = re.compile(CA_RX + r"9c42 size=(?P<size>10512)(?P<peer>" + TASK_AUDIT % (501, 501) +
                         rf") ipc=recv port=(?!(?P=rx) ){CA_PORT} id=10000000 size=1136(?P=peer)" + CA_WORKER)
 
+# 24C69 synchronizes via a one-shot descriptor, then a separate timed receive.
+SYNC_CLIENT = (
+    re.compile(CA_TRAP + rf"400000001 4480130013 (?P<port>{CA_PORT}) 9d0900000603 1 0 0 "
+               r"ipc=send port=(?P=port) id=9d09 size=68 kr=0 -> 0"),
+    re.compile(CA_TRAP + rf"400000102 0 0 0 (?P<port>{CA_PORT})00000000 68 3e8 "
+               r"-> waiting thread=(?P<thread>[1-9][0-9]{0,9})"),
+    re.compile(CA_RX + "73796e63 size=36" + TASK_AUDIT % (501, 501) +
+               r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> 0"),
+)
+SYNC_SERVER = (
+    re.compile(CA_TRAP + rf"50300080e 200000000 0 0 (?P<set>{CA_PORT})00000000 2 0 "
+               r"vector=0\+0/16384\+128" + CA_RX + "9d09 size=68" + TASK_AUDIT % (501, 501) + " -> 0"),
+    re.compile(CA_TRAP + rf"400000001 2400000012 (?P<port>{CA_PORT}) 73796e6300000000 0 0 0 "
+               r"ipc=send port=(?P=port) id=73796e63 size=36 kr=0 -> 0"),
+)
+
 
 class AppTransactions:
     """One local port per side. Never infer presentation from a delivery."""
@@ -905,9 +921,25 @@ class ApplicationTrace:
         self.pending, self.replies, self.direct = None, {}, {}
         self.sent = AppTransactions() if APP_PATHS.get(program) in (APP_IDS["Setup"], APP_IDS["Preferences"]) else None
         self.received = {}
+        self.sync = []
         if program == BACK:
             # Verified application workers are collected before the services.
             self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
+
+    def observe_sync(self, number, line):
+        # A server reply carries no requester identity. A second request
+        # before the reply makes the whole sequence ambiguous.
+        if self.sync is None:
+            return
+        sequence = SYNC_CLIENT if self.sent else SYNC_SERVER
+        step = len(self.sync) % len(sequence)
+        if not (self.sent and step) and " id=9d09 " not in line and " id=73796e63 " not in line:
+            return
+        match = sequence[step].fullmatch(line)
+        if not match or len(self.sync) >= len(sequence) * AppTransactions.limit:
+            self.sync = None
+        else:
+            self.sync.append((number, match))
 
     def observe(self, number, line, active, waits):
         if line.startswith("ipc=boot-adopt"):
@@ -920,6 +952,8 @@ class ApplicationTrace:
         if not active or self.closed:
             return
         if self.program not in (RBS, BOARD):
+            if self.sent or self.received:
+                self.observe_sync(number, line)
             if self.sent:
                 self.sent.observe_send(number, line)
             elif self.received and "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
@@ -956,6 +990,40 @@ def distinct_identities(*identities):
                for col in zip(*identities))
 
 
+def correlate_sync(client, server, received):
+    tx, rx = client.sync, server.sync
+    if not tx or not rx or len(tx) % 3 or len(rx) != len(tx) // 3 * 2:
+        return
+    # Bind each side to its own QuartzCore channel. A complete 9c42 history
+    # is optional because a sync can succeed after an unrecognized commit.
+    app_port = client.sent.port or tx[0][1]["port"]
+    back_port = received.port or rx[0][1]["rx"]
+    app_replies, back_replies = set(), set()
+    rows = []
+    for i in range(len(tx) // 3):
+        (send, request), (wait, blocked), (resume, reply) = tx[3 * i:3 * i + 3]
+        (receive, incoming), (answer, response) = rx[2 * i:2 * i + 2]
+        if (request["port"] != app_port or incoming["rx"] != back_port or
+                (incoming["task"], incoming["pid"], incoming["version"]) != client.identity or
+                (reply["task"], reply["pid"], reply["version"]) != server.identity or
+                wait != send + 1 or resume != wait + 1 or blocked["thread"] != reply["thread"] or
+                blocked["port"] != reply["rx"] or reply["rx"] == app_port or reply["rx"] in app_replies or
+                incoming["set"] == back_port or response["port"] in (incoming["set"], back_port) or
+                response["port"] in back_replies or (client.sent.last and resume >= client.sent.last) or
+                (received.last and answer >= received.last)):
+            return
+        # On the same channel the request cannot overtake an earlier commit.
+        if (client.sent.commits is not None and received.commits is not None and
+                [size for size, line in client.sent.commits if line < send] !=
+                [size for size, line in received.commits if line < receive]):
+            return
+        app_replies.add(reply["rx"])
+        back_replies.add(response["port"])
+        rows.append(dict(send9d09Line=send, waitLine=wait, receive9d09Line=receive,
+                         sendSyncLine=answer, receiveSyncLine=resume))
+    return rows
+
+
 def correlate_transactions(applications, traces, ambiguous):
     server = traces.get(BACK)
     if not server or int(server.identity[1]) in ambiguous:
@@ -966,17 +1034,22 @@ def correlate_transactions(applications, traces, ambiguous):
             if not attempt.get("imageVerified") or not client or not client.sent:
                 continue
             sent, received = client.sent, server.received.get(client.identity[1])
-            if (not received or not distinct_identities(client.identity, server.identity) or
-                    sent.wait or not sent.commits or not received.commits or
+            if not received or not distinct_identities(client.identity, server.identity):
+                continue
+            back = {"pid": int(server.identity[1]), "version": int(server.identity[2])}
+            if sync := correlate_sync(client, server, received):
+                back["quartzCoreSync"] = sync
+                attempt["backboardd"] = back
+            if (sent.wait or not sent.commits or not received.commits or
                     [s for s, _ in sent.commits] != [s for s, _ in received.commits]):
                 continue
             # Only join complete, ordered sequences. The two port namespaces are independent.
             rows = [{"bytes": size, "sendLine": tx, "receiveLine": rx}
                     for (size, tx), (_, rx) in zip(sent.commits, received.commits)]
-            attempt["backboardd"] = {"pid": int(server.identity[1]), "version": int(server.identity[2]),
-                                     "quartzCore9c42": rows}
+            attempt["backboardd"] = back
+            back["quartzCore9c42"] = rows
             if sent.last and received.last:
-                attempt["backboardd"]["quartzCore9d0b"] = {"sendLine": sent.last, "receiveLine": received.last}
+                back["quartzCore9d0b"] = {"sendLine": sent.last, "receiveLine": received.last}
 
 
 def correlate_task_names(applications, traces, ambiguous):
