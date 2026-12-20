@@ -167,6 +167,8 @@ public:
     // Separate from the application's IUWP_PRESENT_* service. Success means
     // that the host has committed this exact frame, not just queued a repaint.
     std::function<bool(Frame, uint32_t token, uint32_t surface)> scanout;
+    std::function<bool()> initiallyBlank;
+    uint32_t clearedSwap = 0;
     uint32_t nextSwap = 0;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
     static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
@@ -216,7 +218,21 @@ public:
             q.inlineCapacity || q.inputLength || q.outputLength) return Store::bad;
         auto word = [&](size_t offset) { return field<uint32_t>(q.input.data() + offset); };
         const uint32_t token = word(0xd8), id = word(0xdc);
-        if (!token || token != client.pending || !id) return Store::bad;
+        if (!token || token != client.pending) return Store::bad;
+        if (!id) {
+            // QuartzCore clears layers 0..2 and sets a black background
+            // before power-off. On an empty panel this is a synchronous
+            // no-op. It must never create pixels or arm pointer delivery.
+            std::array<uint32_t, 0x830 / 4> clear{};
+            clear[0xd8 / 4] = token;
+            clear[0x18c / 4] = clear[0x190 / 4] = 0x80000007;
+            clear[0x194 / 4] = 0xff000000;
+            if (!panelPowered || !scanout || !initiallyBlank || token != nextSwap ||
+                std::memcmp(clear.data(), q.input.data(), sizeof clear) || !initiallyBlank()) return Store::bad;
+            clearedSwap = std::exchange(client.pending, 0);
+            client.completed[client.slot++ % client.completed.size()] = token;
+            return 0;
+        }
         if (!scanout || word(0x18c) != 1 || word(0x190) || word(0xe0) || word(0xe4) || word(0xe8) ||
             std::ranges::any_of(q.input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; }))
             return Store::unsupported; // No overlays, cursor or Metal events.
@@ -231,6 +247,7 @@ public:
         frame.height = height;
         if (auto error = surfaces.snapshot(id, width, height, frame.bgra)) return error;
         if (!scanout(std::move(frame), token, id)) return 0xe00002bc; // kIOReturnError
+        clearedSwap = 0;
         client.pending = 0;
         client.completed[client.slot++ % client.completed.size()] = token;
         return 0;
@@ -248,6 +265,7 @@ public:
             if (!scanout) return response(m, unsupported);
             if (client.pending || client.offered) return response(m, int32_t(IOSurfaceStore::busy));
             if (nextSwap == UINT32_MAX) return response(m, int32_t(IOSurfaceStore::noMemory));
+            clearedSwap = 0;
             client.offered = ++nextSwap;
             offer = {m.remote, client.offered};
             return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{client.offered}));
@@ -268,6 +286,7 @@ public:
             return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{1}));
         case 12: // RequestPowerChange on the guest's virtual panel
             if (!scalarOnly(1, 0) || q.scalars[0] > 1) return response(m, bad);
+            clearedSwap = 0;
             panelPowered = q.scalars[0] != 0;
             break;
         case 6: {
@@ -279,6 +298,9 @@ public:
                     return response(m, unsupported);
                 break;
             }
+            if (q.scalars[1] == 2 && !q.scalars[2] && clearedSwap && !client.pending && !client.offered &&
+                std::ranges::find(client.completed, clearedSwap) != client.completed.end() &&
+                initiallyBlank && initiallyBlank()) break;
             auto mode = q.scalars[1] & ~uint64_t(0x80000000);
             if (q.scalars[2] || (mode != 3 && mode != 4)) return response(m, unsupported);
             if (panelPowered != (mode == 3)) return response(m, int32_t(0xe00002d5)); // kIOReturnBusy

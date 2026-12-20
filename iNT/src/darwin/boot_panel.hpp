@@ -165,6 +165,14 @@ public:
         return point;
     }
 
+    // A display can be cleared without posting pixels only while the
+    // shared panel has never received a frame from any compositor.
+    bool initiallyBlank() const {
+        if (section) return false;
+        Lock lock(shared);
+        return lock.owner && !shared->stamp.sequence;
+    }
+
     bool publish(const Frame& frame, Stamp& next) {
         if (section || next.pid <= 1 || next.version <= 1 || !next.token || !next.surface ||
             frame.width != width || frame.height != height || frame.layers != 1 ||

@@ -2923,6 +2923,7 @@ public:
                     if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
+                        ports.kernel.initiallyBlank = [panel = children->panel] { return panel->initiallyBlank(); };
                         ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion, log = ports.trace]
                             (Frame frame, uint32_t token, uint32_t surface) {

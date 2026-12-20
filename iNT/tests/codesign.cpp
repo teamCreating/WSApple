@@ -91,10 +91,12 @@ static bool checkPanelPointers() {
     frame.width = 4;
     frame.height = 2;
     frame.bgra.resize(32);
-    if (!panel.windowEnabled() || !worker.windowEnabled() ||
+    if (!panel.windowEnabled() || !worker.windowEnabled() || panel.initiallyBlank() ||
+        !worker.initiallyBlank() || !other.initiallyBlank() ||
         panel.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(1, 23, true) ||
         !worker.setPointerSubscription(13, 23, true) || panel.pointerGeneration(owner) ||
-        !worker.publish(frame, owner) || panel.pointerGeneration(owner) ||
+        !worker.publish(frame, owner) || worker.initiallyBlank() || other.initiallyBlank() ||
+        panel.pointerGeneration(owner) ||
         !panel.take(copy, shown) || worker.pointerGeneration(shown)) return false;
     const auto id = panel.pointerGeneration(shown);
     if (!id || !worker.setPointerSubscription(13, 23, true) || id != panel.pointerGeneration(shown) ||

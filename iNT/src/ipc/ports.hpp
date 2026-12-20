@@ -1401,8 +1401,9 @@ class Ports {
                                  q->input.size(), q->scalarCapacity, q->inlineCapacity);
                     if (q->selector == 5 && q->input.size() == 0x830) {
                         auto word = [&](size_t n) { return field<uint32_t>(q->input.data() + n); };
-                        std::fprintf(stderr, " token=%u pending=%u surface=%u layers=%u size=%ux%u",
-                                     word(0xd8), io->second.pending, word(0xdc), word(0x18c), word(0xf4), word(0xf8));
+                        std::fprintf(stderr, " token=%u pending=%u surface=%u masks=%x/%x background=%x size=%ux%u",
+                                     word(0xd8), io->second.pending, word(0xdc), word(0x18c), word(0x190),
+                                     word(0x194), word(0xf4), word(0xf8));
                     }
                     if (q->selector == 6 && q->scalarCount == 3)
                         std::fprintf(stderr, " fence=%u mode=%x", uint32_t(q->scalars[0]), uint32_t(q->scalars[1]));

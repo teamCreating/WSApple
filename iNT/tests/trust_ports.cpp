@@ -678,6 +678,33 @@ static int mobileFramebuffer() {
         captured = std::move(frame);
         return true;
     };
+    // A compositor's initial power-off clears three empty layers. No
+    // synthetic frame, application presentation or ordinary swap is posted.
+    uint32_t clear[15 + 0x830 / 4]{0, 1, 5, 0, 0x830}, drain[21]{0, 1, 6, 3, 0, 0, 2};
+    auto clearBody = clear + 5;
+    CHECK(!method(fb, drain) && method(fb, begin));
+    clearBody[0xd8 / 4] = msg[11];
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
+    clearBody[0x194 / 4] = 0xff000000;
+    CHECK(!method(fb, clear) && !method(fb, drain));
+    bool blank = false;
+    app.kernel.initiallyBlank = [&] { return blank; };
+    CHECK(!method(fb, clear));
+    blank = true;
+    for (auto offset : {0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x2e8, 0x82c}) {
+        clearBody[offset / 4] ^= 1;
+        CHECK(!method(fb, clear) && !method(fb, drain));
+        clearBody[offset / 4] ^= 1;
+    }
+    CHECK(!method(other, clear) && method(fb, clear) && !method(fb, clear));
+    CHECK(method(fb, drain) && !method(other, drain) && !attempts && !presented);
+    drain[6] |= 0x80000000;
+    CHECK(!method(fb, drain));
+    drain[6] = 2;
+    CHECK(method(fb, begin) && msg[11]);
+    cancel[4] = msg[11];
+    CHECK(!method(fb, drain) && method(fb, cancel) && !method(fb, drain));
+    blank = false;
     pending = trap(M_mach_reply_port);
     CHECK(!sendOnly(pending, begin, fb) && app.messageSize(pending) == 60 && !method(fb, begin));
     CHECK(trap(M_mach_msg_trap, {0, 2, 0, 24, pending}) == idroid::ipc::MACH_RCV_TOO_LARGE);
@@ -1410,7 +1437,12 @@ static int bootExplicitTaskNames() {
         CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == sender.pid);
         CHECK(!query(15) && !msg[8] && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
     }
-    CHECK(rx.ports.peerImage(token).empty());
+    // The bridge observes a closed child pipe asynchronously.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!rx.ports.peerImage(token).empty()) {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
     CHECK(!query(15) && msg[8] == 4);
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
