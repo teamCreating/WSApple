@@ -97,3 +97,9 @@ SystemBoot 6 组、Quick、Shared、端口和 Hybrid 回归全部通过。24C69 
 把每次启动的 UUID 和盐保存在父子进程共享的宿主状态中。kern.bootsessionuuid 为只读值，exec 与 worker 使用同一会话生成可执行文件启动哈希。--boot 携带显示参数时仍让 launchd 分发 backboard.display.services 和 CARenderServer 查询。同步请求无人应答时，WSM 私有桥根据被放弃的 send-once 权利投递一次 MACH_NOTIFY_SEND_ONCE，补上 Mach 释放入口。
 
 私有桥 25 项通过，新增 4 项重复五轮通过。C++ 端口、签名、SystemBoot 六组、Quick、Shared 和 24C69 上的 frontboard、render_displays、display 三项回归通过，后三项只验证单应用模式。build/phase5a-uuid-153145 中真实 logd 首次不再中断于 bootsessionuuid，开始打开 /dev/oslog，因 EROFS 中断。runningboardd 查询 lsd.mapdb，SpringBoard 查询两个偏好服务后因日志连接失效而中断。两项目标镜像均经验证，175 秒结束码 125，未见主屏首帧。
+
+## 2026-12-20 15:39:29 UTC+08:00 · iOS 5A 让 logd 建立共享日志通道
+
+系统模式的 /dev 由已实现的设备组成，查询不存在的节点返回 ENOENT，拒绝在其中创建文件。这样真实 logd 能使用自身的无内核日志设备分支。按 [XNU 的 mmap 检查](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_mman.c) 支持 timesync 使用的私有只读 MAP_RESILIENT_CODESIGN 数据快照，保留普通 EOF 和签名校验，禁止写入、执行和提权。fchmodat 沿用已有目录相对解析，仅接受当前权限与请求相符的操作。
+
+SystemBoot、Quick、Shared 及三项显示回归通过。build/phase5a-dev-153826/workers/16.stderr.log 第 1742–1748 行四次设置 0755 成功，第 2074 行 /dev/oslog 返回 ENOENT，第 2237–2238 行 logd 接收并映射真实 256 KiB 日志缓冲区，第 2545 行起回复 0x2db7。接收侧仍拒绝描述符，PID 1 在 libdispatch.dylib+0x3cefc 中断，退出码 125。

@@ -116,12 +116,27 @@ static int boot_volumes(void) {
     if (fd < 0 || output(fd, "data", 4) != 4 || call(6, fd, 0, 0, 0, 0, 0)) return 66;
     char bytes[5] = {0};
     fd = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
+    long dir = call(5, (word)"/var", 0, 0, 0, 0, 0);
+    if (dir < 0 || call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
+        call(467, dir, (word)"probe", 0600, 0, 0, 0) != -45 ||
+        call(467, dir, (word)"probe", 0644, 1, 0, 0) != -22 ||
+        call(6, dir, 0, 0, 0, 0, 0)) return 93;
+    // A private read-only MAP_RESILIENT_CODESIGN data mapping like logd's
+    // timesync reader. It cannot be promoted to writable or executable.
+    long view = call(197, 0, 4, 1, 0x42002, fd, 0);
+    if (view < 0 || !equal((const char *)view, "data") ||
+        call(74, view, 4, 3, 0, 0, 0) != -13 || call(74, view, 4, 5, 0, 0, 0) != -13 ||
+        call(73, view, 4, 0, 0, 0, 0) || call(197, 0, 4, 5, 0x2002, fd, 0) != -1 ||
+        call(197, 0, 4, 1, 0x3002, -1, 0) != -22 ||
+        call(197, 0, 4, 1, 0x2002, fd, 0x4000) != -22) return 94;
     if (fd < 0 || call(3, fd, (word)bytes, 4, 0, 0, 0) != 4 || !equal(bytes, "data") ||
         call(6, fd, 0, 0, 0, 0, 0) || output(1, bytes, 4) != 4) return 67;
     return 0;
 }
 
 static int boot_files(long executable) {
+    if (call(398, (word)"/dev/oslog", 2, 0, 0, 0, 0) != -2 ||
+        call(5, (word)"/dev/missing", 0x202, 0600, 0, 0, 0) != -30) return 95;
     long root = call(5, (word)"/", 0, 0, 0, 0, 0);
     long directory = call(463, -2, (word)"/sbin", 0, 0, 0, 0);
     char byte;

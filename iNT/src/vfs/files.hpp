@@ -441,6 +441,11 @@ public:
             files.emplace(fd, File{nullptr, readable, writable, false, stream, name, flags});
             return {fd};
         }
+        // System Mode exposes only the devices registered above. A probe
+        // for an absent node (e.g. logd opening /dev/oslog O_RDWR) must
+        // fail at lookup, before the firmware mount's write check.
+        if (systemMode() && path.starts_with("/dev/"))
+            return {uint64_t((flags & O_CREAT_) ? EROFS_ : ENOENT_), true};
         std::filesystem::path base;
         bool readOnlyMount = false, firmware = false;
         if (path == "/App" || path.starts_with(Mounts::app)) {

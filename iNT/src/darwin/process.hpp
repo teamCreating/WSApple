@@ -1483,9 +1483,10 @@ class Process {
         return files.setTimes(path, times[0], times[1]);
     }
 
-    Result changeMode(uint64_t target, uint32_t mode, bool byPath) {
+    Result changeMode(uint64_t target, uint32_t mode, bool byPath,
+                      int32_t dir = idroid::darwin::AT_FDCWD_) {
         using namespace idroid::darwin;
-        auto fd = byPath ? openFile(target, 0, true) : Result{target};
+        auto fd = byPath ? openFile(target, 0, true, dir) : Result{target};
         if (fd.error) return fd;
         stat64_ info{};
         auto result = files.stat(fd.value, info);
@@ -2023,13 +2024,18 @@ class Process {
 
     Result allocate(const Args& a) {
         using namespace idroid::darwin;
-        constexpr unsigned mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
+        constexpr unsigned mapResilientCodesign = 0x2000, mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
         bool shared = a[3] & MAP_SHARED_;
         if (!a[1] || a[1] > maxMapped || a[2] > 7 || shared == bool(a[3] & MAP_PRIVATE_) ||
             (a[3] & ~uint64_t(MAP_SHARED_ | MAP_PRIVATE_ | MAP_FIXED_ | MAP_ANON_ |
-                              MAP_NORESERVE_ | mapResilientMedia | mapUnix03)))
+                              MAP_NORESERVE_ | mapResilientCodesign | mapResilientMedia | mapUnix03)))
             return {EINVAL_, true};
         bool fixed = a[3] & MAP_FIXED_, file = !(a[3] & MAP_ANON_);
+        // Support logd's private, read-only timesync snapshots. Keep the
+        // ordinary file and EOF checks, and never grant write or execute.
+        bool readOnlySnapshot = a[3] & mapResilientCodesign;
+        if (readOnlySnapshot && (!file || shared)) return {EINVAL_, true};
+        if (readOnlySnapshot && (a[2] & 6)) return {EPERM_, true};
         // XNU kern_mman.c ignores MAP_RESILIENT_MEDIA for shared mappings.
         // A private resource can instead supply zeroes for unavailable pages.
         bool resilient = !shared && (a[3] & mapResilientMedia);
@@ -2101,7 +2107,7 @@ class Process {
         }
         if (replaced && machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
             return {EACCES_, true};
-        auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient) ? 1 : 3;
+        auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient || readOnlySnapshot) ? 1 : 3;
         reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view));
         if (vmFlags & purgeable) makePurgeable(base, size);
         return {base};
@@ -2856,6 +2862,9 @@ public:
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
+        case B_fchmodat:
+            if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
+            return changeMode(a[1], uint32_t(a[2]), true, int32_t(a[0]));
         case B_utimes: return changeTimes(a[0], a[1]);
         case B_faccessat:
             if (a[3] & ~uint64_t(AT_EACCESS_ | AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
