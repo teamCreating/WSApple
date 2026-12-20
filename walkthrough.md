@@ -153,3 +153,9 @@ trust_ports 三组通过。build/phase5a-iter-161954 中 PID 13 的 244 与 204 
 容器管理服务在 fchown 成功后对刚打开的目录发起 fcntl(64, 4)，此前会收到 EINVAL。将 F_GETPROTECTIONCLASS 与 F_SETPROTECTIONCLASS 限定为与既有 open_dprotected_np 一致的隔离卷 Class D 模型。只支持查询和重复确认，拒绝更改类别、越界参数、系统卷和非文件对象，不提供硬件文件加密。
 
 已重建 AArch64 boot 客体与 Windows x64 宿主，test_boot_system_data、test_boot_identity、test_boot_drops_spawn_credentials 通过。
+
+## 2026-12-20 16:27:02 UTC+08:00 · Phase 5A iOS · 保持进程内 HID 消息中的受限任务名称
+
+原版 backboardd 对本进程已接收的 HID 端口发起 70000，首描述符为自己受限 task name 的 COPY_SEND。现在同进程 transfer 预检、排队、取回和丢弃均独立跟踪该权利。显式排除控制端口及 MAKE_SEND，未扩展跨进程能力。增加排队持有、无可见引用、最后释放和销毁未读队列的测试。
+
+trust_ports 三组通过。build/phase5a-hidopen-162542 的 PID 13 在第 3601 行成功发送，第 3644 行真实处理程序返回 70100，3648 行主线程恢复，随后成功向新连接发送 70003。这仅证实 HID 连接打开。另一次诊断 build/phase5a-waitstack-162413 的调用栈将后续主线程等待定位到 AttentionAwareness 经 WirelessPerception 发起的 dispatch group。

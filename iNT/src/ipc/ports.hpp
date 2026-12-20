@@ -166,7 +166,7 @@ class Ports {
     std::map<uint32_t, Semaphore> semaphores;
     std::map<uint32_t, KernelMessages::IOIterator> ioIterators;
     std::deque<SemaphoreWait> semaphoreWaiters;
-    uint32_t threadName = 0, restrictedName = 0;
+    uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
     uint32_t next = KernelMessages::taskVoucher + 0x100;
     size_t queued = 0;
     uint64_t nextActivity = 1;
@@ -306,6 +306,16 @@ class Ports {
         if (deliver) copySendRight(name);
         --it->second.inFlight;
         collectEntry(name);
+        return true;
+    }
+
+    // Self-directed Mach RPCs (including IOHIDEventSystem) can carry a
+    // restricted task name. The queue owns a reference independently of
+    // visible urefs. It never conveys a task control right to another task.
+    bool releaseLocalDescriptor(uint32_t name, bool deliver) {
+        if (!name || name != restrictedName) return releaseEntry(name, deliver);
+        if (deliver) copySendRight(name);
+        if (!--queuedTaskNames && !kernelSends.contains(name)) restrictedName = 0;
         return true;
     }
 
@@ -645,7 +655,7 @@ class Ports {
                 continue;
             }
             auto& delta = changes[name];
-            if (memoryEntries.contains(name)) {
+            if (name == restrictedName || memoryEntries.contains(name)) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= delta.sends ||
                     (desc[10] != copySend && desc[10] != moveSend)) return MACH_SEND_INVALID_RIGHT;
@@ -683,8 +693,9 @@ class Ports {
         if (!ranges.empty())
             if (auto error = capture(ranges)) return error;
         for (auto& [name, delta] : changes) {
-            if (auto entry = memoryEntries.find(name); entry != memoryEntries.end()) {
-                entry->second.inFlight += delta.held;
+            if (auto entry = memoryEntries.find(name); name == restrictedName || entry != memoryEntries.end()) {
+                if (name == restrictedName) queuedTaskNames += delta.held;
+                else entry->second.inFlight += delta.held;
                 auto& refs = kernelSends.at(name);
                 refs -= delta.sends;
                 if (!refs) {
@@ -767,7 +778,7 @@ class Ports {
                     else if (auto found = ports.find(right); found != ports.end()) {
                         --found->second.inFlight;
                         checkSenders(found->second);
-                    } else releaseEntry(right, false);
+                    } else releaseLocalDescriptor(right, false);
                 }
                 discard(e);
             }
@@ -808,7 +819,7 @@ class Ports {
             }
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) continue;
-            if (releaseEntry(name, !drop)) continue;
+            if (releaseLocalDescriptor(name, !drop)) continue;
             auto it = ports.find(name);
             if (it == ports.end()) {
                 // ioswine drops stale bootstrap references as MACH_PORT_NULL.
@@ -2416,7 +2427,7 @@ public:
                 semaphores.erase(send->first);
                 releaseIterator(send->first);
                 if (send->first == threadName) threadName = 0;
-                if (send->first == restrictedName) restrictedName = 0;
+                if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
                 peerTaskNames.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));

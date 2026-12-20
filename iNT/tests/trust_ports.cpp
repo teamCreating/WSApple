@@ -98,6 +98,34 @@ static int ioNotifications() {
     return 0;
 }
 
+static int localTaskName() {
+    using namespace idroid::ipc;
+    Guest guest;
+    iuwp::Ports app(123);
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), queue = trap(M_mach_reply_port);
+    CHECK(!trap(M_task_name_for_pid, {task, 123, 0}));
+    auto name = guest.words[0];
+    CHECK(name && name != task);
+    auto send = [&](uint32_t right, uint32_t disposition) {
+        uint32_t packet[]{0x80000014u, 40, queue, 0, 0, 70000, 1, right, 0, disposition << 16};
+        std::memcpy(guest.words, packet, sizeof packet);
+        return trap(M_mach_msg_trap, {0, 1, sizeof packet});
+    };
+    CHECK(send(task, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(send(name, 20) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!send(name, 19) && !send(name, 17));
+    CHECK(send(name, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(trap(M_pid_for_task, {name, 0}) == 4);
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, queue}));
+    CHECK(guest.words[7] == name && guest.words[9] == (17u << 16));
+    CHECK(!trap(M_pid_for_task, {name, 0}) && guest.words[0] == 123);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, name}));
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, queue, 1, UINT32_MAX}));
+    CHECK(!trap(M_task_name_for_pid, {task, 123, 0}) && guest.words[0] != name);
+    return 0;
+}
+
 static int sameNameCopySend() {
     using namespace idroid::ipc;
     Guest guest;
@@ -753,6 +781,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
+    CHECK(!localTaskName());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());
     iuwp::trust::Channel channel;
