@@ -224,7 +224,9 @@ class BootEvidence(unittest.TestCase):
                        "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
                        "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
                        "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",
-                       "WiFiKitUI.framework"):
+                       "WiFiKitUI.framework", "DeviceManagement.framework",
+                       "DeviceManagement.framework/DMDEffectivePolicies.momd",
+                       "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
 
     def test_application_support_images(self):

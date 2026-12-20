@@ -703,3 +703,7 @@ foreground-013145 的原版 Setup 只启动一个实例（37/60），首次前�
 ## 2026-12-21 01:46:44 UTC+08:00 · iOS 5A · 核对首次启动所需的按需服务
 
 foreground-013145 中 Setup 与 SpringBoard 分别持续查询 com.apple.dmd 和 com.apple.sleepd.sleepserver，两个作业的可执行文件都不在测试根。按合并 launchd 原始作业补充 usr/libexec/dmd、SleepDaemon.framework 的路径和证据检查。仅在本地从同版 24C69 D27AP IPSW 提取并逐项比对 5 个文件，沿用原有签名、凭据、禁网和独立新卷。once-014326 启动后确认原版 sleepd PID 17 从 xpcproxy 换入，审计代数 18 到 27，移动账户和 dyld 登记通过；仍须核查实际消息和界面。更新离线回归，33 项通过。为避免耗尽系统盘，本轮起证据保存在 D:/WSApple-iUWP-5A 下。
+
+## 2026-12-21 02:01:24 UTC+08:00 · iOS 5A · 补全原版 dmd 的 CoreData 模型资源清单
+
+once-014326 已证实初始 runningboardd 发往 SpringBoard 的 332 字节回信在首次应用消息前成功，接收方此时尚无直接应用观察，首次拿到失效名称。sleepd 17/27 正常回送消息。dmd 41/67 等重复在 CoreData 初始化模型时收到空 URL；对应原版代码从 DeviceManagement.framework 取 DMDEffectivePolicies.momd，另一个静态引用为 DMDConfigurationDatabaseModel.momd。补全三个目录清单，从本地 D27AP IPSW 分别提取并比对 10 个文件。两份 VersionInfo 均按 VersionHashes 和 VersionChecksums 的唯一模型名匹配原版 .mom，核实为可解析的 NSKeyedArchiver。未写管理配置或模拟返回值。33 项离线测试通过。关窗前仍在等待首帧，宿主返回 125。

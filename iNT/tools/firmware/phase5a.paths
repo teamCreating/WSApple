@@ -13,6 +13,9 @@ usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
 usr/libexec/installd
 usr/libexec/dmd
+System/Library/PrivateFrameworks/DeviceManagement.framework
+System/Library/PrivateFrameworks/DeviceManagement.framework/DMDEffectivePolicies.momd
+System/Library/PrivateFrameworks/DeviceManagement.framework/DMDConfigurationDatabaseModel.momd
 System/Library/PrivateFrameworks/SleepDaemon.framework
 usr/libexec/mobileactivationd
 usr/libexec/securityd

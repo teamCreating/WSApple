@@ -134,6 +134,8 @@ SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无
 
 在 foreground-013145 冷启动中，Setup 首次打开了 `WFAdditionalSetupTableViewCell.nib`，随后反复查找 `com.apple.dmd`。SpringBoard 同时查询 `com.apple.sleepd.sleepserver`。两项服务对应原版 `/usr/libexec/dmd` 与 `SleepDaemon.framework/sleepd`。补充资源后使用全新数据卷，分别核对报告中的 `services["com.apple.dmd"]`、`services["com.apple.sleepd"]`、来回消息和实际窗口。首次运行保持禁网，不写入注册或激活状态。仅凭缺失服务的重试次数无法确定界面等待的原因。
 
+在 once-014326 中，sleepd 已同 SpringBoard 双向通信，dmd 在 CoreData 打开模型时收到空 URL 并退出。固件工具不递归提取目录，需分别提取 `DeviceManagement.framework` 及其 `DMDEffectivePolicies.momd` 和 `DMDConfigurationDatabaseModel.momd`。检查每个目录的 `VersionInfo.plist` 及其指定的原版模型文件。只创建同名目录无法让 CoreData 加载数据模型。
+
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
