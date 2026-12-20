@@ -717,3 +717,9 @@ once-014326 的 SpringBoard L77584 接到原版 RunningBoard 的一次性回信�
 ## 2026-12-21 02:20:42 UTC+08:00 · iOS 5A · 关联应用首次任务名回复与真实直接通信
 
 采集器复用进程日志扫描，在已验证 SpringBoard、runningboardd 和前台应用的镜像及代数内匹配任务号、发送和接收、应用首条审计消息。仅在证据一致时写入 firstTaskNameReply。两处行号都来自 SpringBoard 日志，后续成功不能覆盖首次失败。对 once-014326 和 receiver-020341 独立回放，分别得到 77584/false/78171 和 75749/true/76342。后者确证 dmd 在 2381、4429 行打开两份原版 CoreData 模型并与 Setup 通信，未再反复崩溃。应用仍注销了远端渲染客户端，该轮无可验证首帧，关窗后返回 125。已记录到实施状态。Quick、Shared 和 SystemBoot 六组（含离线取证正反例）通过。
+
+## 2026-12-21 02:33:09 UTC+08:00 · iOS 5A · 补充首次窗口和场景框架资源
+
+scene-021511 的禁网独立卷中，Setup 反复查找 SetupAssistantUI.framework，SpringBoard 也多次访问 MaterialKit.framework、ShellSceneKit.framework。补到按路径提取的固件清单。用原版 24C69 D27AP 恢复包提取并逐一比对 8 个文件，含 SetupAssistantUI 的 Localizable、Pearl 字符串表和 MaterialKit 的材质资源。98 项清单无重复，测试根已有此次新增三项。既有的 Spotlight、Preferences 与 SpringBoardHome 的 en.lproj 在该测试根中仍无单独目录。
+
+本地只读调用跟踪核对了 Setup 第 13445 行 makeKeyAndVisible 建立的远程上下文和第 17896 行 UIKit 收到场景销毁回调后的释放路径。窗口有真实电池图标，第 771265 行与主机第 65215 行确认 1179×2556 的首帧，关窗返回 0。尚未见到可交互的设置助理或主屏。诊断代码、固件和日志保留在本地。

@@ -34,6 +34,7 @@ Applications/Setup.app
 Applications/Setup.app/en.lproj
 Applications/Setup.app/LaunchScreen.storyboardc
 System/Library/PrivateFrameworks/SetupAssistant.framework
+System/Library/PrivateFrameworks/SetupAssistantUI.framework
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/Hello
 System/Library/PrivateFrameworks/SetupAssistantSupportUI.framework/HelloText
@@ -47,6 +48,8 @@ System/Library/PrivateFrameworks/SpotlightUIShared.framework
 System/Library/PrivateFrameworks/SearchUI.framework
 System/Library/PrivateFrameworks/CoreMaterial.framework
 System/Library/PrivateFrameworks/CoverSheet.framework
+System/Library/PrivateFrameworks/MaterialKit.framework
+System/Library/PrivateFrameworks/ShellSceneKit.framework
 System/Library/PrivateFrameworks/ControlCenterUI.framework
 System/Library/PrivateFrameworks/ControlCenterUIKit.framework
 System/Library/PrivateFrameworks/BaseBoardUI.framework
