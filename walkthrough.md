@@ -184,3 +184,9 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 
 - 24C69 的 SystemWake 在注册睡眠通知时因没有 IOPMrootDomain 连接中止。按 IOKit 的路径、连接和通知对象分别处理 2809、2862、2869。校验自任务、连接类型、字符串及引用计数，关闭、丢弃未送达回复、释放最后引用时清理资源。本次会话保持唤醒，不向宿主发电源命令，也不伪造睡眠。
 - trust_ports 三组测试通过，覆盖非法请求、重复关闭及最后一个引用释放触发 no-senders。build/phase5a-power-164736 中 backboardd PID 13 成功打开连接、注册通知，继续到 BackBoardHIDEventFoundation 读取配置时中止。SpringBoard 仍未拿到显示服务回复。
+
+## 2026-12-20 16:53:41 UTC+08:00 · 从原版 BackBoard 配置走到真实的主屏信息往返
+
+- 加入 System/Library/BackBoard 提取路径。24C69 在这里提供一个 EventProcessorConfiguration.plist，原始文件只留在本机的隔离固件目录。没有可选 override 仍由原框架正常回退。
+- 在 build/phase5a-hid-165155 的 48 进程诊断中，PID 13 第 22031 行成功打开配置，第 26685–26686 行收取 PID 15 的 0x5b9175 并发送 60 字节 0x5b91d9。PID 15 第 3325 行发出请求，第 6593 行从 PID 13 版本 23 收到回复。随后分别在 AMFI 匹配断言和 FrontBoardServices 停止，不能算主屏、首帧或输入通过。
+- 单独记录回复发出、线程恢复时的投递与审计来源。离线 10 项测试通过，重新解析两份工人日志与上述行号相符。

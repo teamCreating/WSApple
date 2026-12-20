@@ -43,6 +43,9 @@ MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){
                   r" -> (0|waiting thread=[1-9][0-9]*)")
 ITERATOR = re.compile(r" io-iterator=[1-9a-f][0-9a-f]{0,7} wake=[1-9a-f][0-9a-f]{0,7} service=[0-9a-f]{1,8}"
                       r" mig=2884 ndr=[0-9]+ arg0=[0-9]+ arg1=[0-9]+ kr=0")
+DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=60 kr=0 sender=[1-9a-f][0-9a-f]{0,7} "
+                          r" audit-pid=([1-9][0-9]{0,9}) audit-uid=[0-9]+ audit-gid=[0-9]+ audit-version=([1-9][0-9]{0,9})"
+                          r" resumed thread=[1-9][0-9]* -> 0")
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
 
@@ -58,6 +61,11 @@ def record_milestone(events, number, line):
         return
     if stop := STOP.fullmatch(line):
         events["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
+        return
+    if received := DISPLAY_RECV.fullmatch(line):
+        samples = events.setdefault("displayReceive5b91d9", [])
+        if len(samples) < 16:
+            samples.append({"line": number, "senderPid": int(received[1]), "senderVersion": int(received[2])})
         return
     if not (trap := MSG2.fullmatch(line)):
         return
@@ -80,6 +88,9 @@ def record_milestone(events, number, line):
     elif (msg_id == 0x5b9175 and size == 24 and not descriptors and
           detail == f" ipc=send port={remote:x} id=5b9175 size=24 kr=0"):
         event = "displaySend5b9175"
+    elif (msg_id == 0x5b91d9 and (size, bits, descriptors) == (60, 0x12, 0) and outcome == "0" and
+          detail == f" ipc=send port={remote:x} id=5b91d9 size=60 kr=0"):
+        event = "displayReply5b91d9"
     else:
         return
     # A send followed by a wait is distinct from a completed trap. Neither

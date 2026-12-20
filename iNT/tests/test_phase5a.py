@@ -44,6 +44,10 @@ REPLY = MSG + "400000001 2880000012 4503 111d400000000 1 0 0 -> 0\n"
 DISPLAY = (MSG + "400304003 1800131513 160300003803 5b917500000603 160300000000 44 0 "
            "ipc=send port=3803 id=5b9175 size=24 kr=0 -> waiting thread=1\n")
 STOP = "stop pc=18959fa54 lr=18959fa54 thread=1 sp=17ffffe0e0 fp=17ffffe120\n"
+DISPLAY_REPLY = (MSG + "400000001 3c00000012 48103 5b91d900000000 0 0 0 "
+                 "ipc=send port=48103 id=5b91d9 size=60 kr=0 -> 0\n")
+DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                   "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
 
 
 class BootEvidence(unittest.TestCase):
@@ -137,6 +141,13 @@ class BootEvidence(unittest.TestCase):
                 {"line": 12, "pc": "0x18959f99c"}, {"line": 13, "pc": "0x2cf406d9c"}]},
         })
 
+    def test_display_reply_and_delivery_are_separate(self):
+        events = {}
+        phase5a.record_milestone(events, 1, DISPLAY_REPLY.rstrip())
+        self.assertEqual(events, {"displayReply5b91d9": [{"line": 1, "trap": "0"}]})
+        phase5a.record_milestone(events, 2, DISPLAY_RECEIVE.rstrip())
+        self.assertEqual(events["displayReceive5b91d9"], [{"line": 2, "senderPid": 45, "senderVersion": 57}])
+
     def test_rejects_failed_and_misplaced_milestones(self):
         worker = self.folder / "45.stderr.log"
         for invalid in (BACK_IMAGE.replace("pid=45", "pid=46"), BACK_IMAGE.replace("f 2d ", "f 2e "),
@@ -152,6 +163,9 @@ class BootEvidence(unittest.TestCase):
             REQUEST.replace(" ->", " ipc=send port=3b03 id=11170 size=104 kr=1000000a ->"),
             REPLY.replace(" -> 0", " -> 10004004"), "guest output " + REPLY,
             DISPLAY.replace("kr=0", "kr=5"), DISPLAY.replace("port=3803", "port=4703"),
+            DISPLAY_REPLY.replace("3c00000012", "4000000012"), DISPLAY_REPLY.replace(" -> 0", " -> waiting thread=1"),
+            DISPLAY_RECEIVE.replace(" -> 0", " -> 10004004"), DISPLAY_RECEIVE.replace("audit-pid=45", "audit-pid=0"),
+            DISPLAY_RECEIVE.replace("id=5b91d9", "id=47"), "guest output " + DISPLAY_RECEIVE,
             DISPLAY.replace("5b917500000603", "5b917600000603"), "frame[0]=123\n",
             "guest output " + STOP, STOP.replace("pc=", "bogus="),
         ]
