@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstring>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -13,6 +14,24 @@ struct BootMemory {
         uint32_t uid, gid, mode, offset;
         LONG length;
     };
+    // Boot-local data volume overrides. Keep the full Windows file ID
+    // and creation time so renames retain ownership and reused names do not.
+    struct FileOwner {
+        FILE_ID_INFO id;
+        int64_t created;
+        uint32_t uid, gid;
+    };
+    uint32_t ownerCount;
+    FileOwner owners[1024];
+    FileOwner* findOwner(const FileOwner& key) { // Caller holds Lock.
+        for (uint32_t i = 0; i < ownerCount; ++i) {
+            auto& item = owners[i];
+            if (item.created == key.created && item.id.VolumeSerialNumber == key.id.VolumeSerialNumber &&
+                !std::memcmp(&item.id.FileId, &key.id.FileId, sizeof key.id.FileId)) return &item;
+        }
+        return nullptr;
+    }
+
     LONG busy;
     uint32_t used, count;
     Object objects[128];

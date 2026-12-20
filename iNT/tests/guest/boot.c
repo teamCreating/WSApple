@@ -89,6 +89,24 @@ static int session(long pid) {
     return 0;
 }
 
+static int boot_owners(void) {
+    word name = (word)"/var/owner", moved = (word)"/private/var/renamed";
+    unsigned info[36], attr[] = {5, 0x18000, 0, 0, 0, 0}, ids[3];
+    if (call(136, name, 0755, 0, 0, 0, 0)) return 99;
+    long fd = call(5, name, 0x1100100, 0, 0, 0, 0);
+    if (fd < 0 || call(123, fd, 501, 501, 0, 0, 0) ||
+        call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
+        call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
+        info[4] != 502 || info[5] != 20 || call(6, fd, 0, 0, 0, 0, 0) ||
+        call(123, fd, 0, 0, 0, 0, 0) != -9) return 100;
+    if (call(128, name, moved, 0, 0, 0, 0) || call(136, name, 0755, 0, 0, 0, 0) ||
+        call(338, name, (word)info, 0, 0, 0, 0) || info[4] || info[5] ||
+        call(338, moved, (word)info, 0, 0, 0, 0) || info[4] != 502 || info[5] != 20 ||
+        call(220, moved, (word)attr, (word)ids, sizeof ids, 0, 0) ||
+        ids[0] != sizeof ids || ids[1] != 502 || ids[2] != 20) return 101;
+    return 0;
+}
+
 static int boot_volumes(void) {
     // Darwin statfs64 fields from the two returned mount records.
     char volume[2][2168];
@@ -107,6 +125,8 @@ static int boot_volumes(void) {
     if (call(220, (word)"/", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[2] != 0x1a) return 72;
     if (count == 1) return 0;
+    int ownership = boot_owners();
+    if (ownership) return ownership;
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;
     if (!equal(volume[1] + 72, "apfs") || !equal(volume[1] + 88, "/private/var") ||
@@ -150,6 +170,8 @@ static int boot_files(long executable) {
     if (call(398, (word)"/dev/oslog", 2, 0, 0, 0, 0) != -2 ||
         call(5, (word)"/dev/missing", 0x202, 0600, 0, 0, 0) != -30) return 95;
     long root = call(5, (word)"/", 0, 0, 0, 0, 0);
+    if (call(123, root, 501, 501, 0, 0, 0) != -30 || call(123, 1, 501, 501, 0, 0, 0) != -45)
+        return 102;
     long directory = call(463, -2, (word)"/sbin", 0, 0, 0, 0);
     char byte;
     if (directory < 0 || call(3, directory, (word)&byte, 1, 0, 0, 0) != -21) return 91;

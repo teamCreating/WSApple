@@ -892,7 +892,12 @@ public:
         return {ENOTSUP_, true};
     }
 
-    Result stat(uint64_t fd, idroid::darwin::stat64_& out) {
+    bool systemDataFile(uint64_t fd) const {
+        const auto& file = files.at(fd);
+        return hasSystemData() && file.handle && !file.readOnlyMount && within(file.name, Mounts::systemDataRoot);
+    }
+
+    Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         auto h = files.at(fd).handle;
@@ -942,6 +947,7 @@ public:
             return {time.QuadPart / perSecond - epoch, time.QuadPart % perSecond * 100};
         };
         out = {};
+        if (key) *key = {id, basic.CreationTime.QuadPart, 0, 0};
         out.dev = int32_t(guestDevice(uint32_t(id.VolumeSerialNumber), files.at(fd).name));
         std::memcpy(&out.ino, id.FileId.Identifier, sizeof out.ino);
         out.mode = standard.Directory ? 0040555 : 0100444;

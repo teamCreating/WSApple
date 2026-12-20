@@ -637,7 +637,10 @@ class SystemRoot(unittest.TestCase):
     def test_boot_drops_spawn_credentials(self):
         if not HOST.resolve().with_name("iuwp_phase3.dll").is_file():
             self.skipTest("build the matching x64 WSM IPC bridge to test boot audit credentials")
-        self.check_boot_spawn_policy("BOOT_CREDENTIALS", b"registered IPC OK\n", b"credential-image")
+        data = self.root.parent / "credential-data"
+        data.mkdir()
+        self.check_boot_spawn_policy("BOOT_CREDENTIALS", b"registered IPC OK\n", b"credential-image",
+                                     "--system-data", data)
 
     def test_boot_sets_foreground_policy(self):
         self.check_boot_spawn_policy("BOOT_FOREGROUND", b"foreground policy OK\n", b"app-default-image")
@@ -645,7 +648,7 @@ class SystemRoot(unittest.TestCase):
     def test_boot_applies_port_hard_limit(self):
         self.check_boot_spawn_policy("BOOT_PORT_LIMIT", b"port hard limit OK\n", b"port-limit-image")
 
-    def check_boot_spawn_policy(self, key, expected, image_failure):
+    def check_boot_spawn_policy(self, key, expected, image_failure, *options):
         folder = self.root / "sbin"
         folder.mkdir()
         object_file = BUILD / "bootipc.o"
@@ -667,7 +670,7 @@ class SystemRoot(unittest.TestCase):
                     entries.append((child_hash, 0))
                 trust.write_bytes(fixture_trust(*entries))
                 p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "10000",
-                                    "--guest-env", f"{key}={mode}"],
+                                    "--guest-env", f"{key}={mode}", *options],
                                    capture_output=True, timeout=15)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 if mode == "accepted":

@@ -135,3 +135,9 @@ SystemBoot 含原版早期检查点共 7 组通过，详见 iNT/build/test-resul
 原版 runningboardd 会对自己的受限 task name 查询 TASK_AUDIT_TOKEN，然后核验发起请求的服务。复用现有 WSM 交付记录、映像校验和实时版本检查，仅向有已验证映像的 PID 1 直属 root 服务提供已观察到的在世对端的名字。名字上只实现审计身份与 PID 查询，最后一个发送权释放后回收，拒绝任务控制和其他信息。补上同一准入条件下的 mach-task-name 自查。
 
 trust_ports 三组及 Runtime 的 test_task_dyld_info、test_workqueue 通过。build/phase5a-taskname-161005 中原版 runningboardd 成功核验 PID 13、15，SpringBoard 首次向 com.apple.backboard.display.services 请求显示信息。backboardd 注册 HID 通知失败后连续退出，launchd 随后走关机路径，宿主退出 125。尚无首帧或输入证据。
+
+## 2026-12-20 16:17:37 UTC+08:00 · Phase 5A iOS · 同一次系统启动内共享数据卷文件属主
+
+为原版容器服务实现数据卷 fchown。用卷序列号、128 位文件 ID 与创建时间定位文件，在每次启动的共享内存中存放最多 1024 项，重命名保留，重启清空。仅客体 root 可创建记录，非 root 仅能在已有属主和组权限内更新。stat、getattrlist、access 及重复 chmod 使用同一视图。未登记对象延续原有身份，宿主 ACL 和系统卷不变。
+
+test_boot_system_data、test_boot_identity、test_boot_drops_spawn_credentials、SystemBoot、Quick、Shared、固件显示三项、Cache 14 项和 Runtime 两项通过。build/phase5a-owner-161631 中 PID 14 的 16 次 fchown 成功，随后 exit(0)，按需又启动 PID 23。backboardd 仍中止，未完成主屏验收。

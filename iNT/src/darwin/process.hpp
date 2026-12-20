@@ -1330,15 +1330,63 @@ class Process {
         return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
     }
 
+    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data) {
+        BootMemory::FileOwner key{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
+        data.uid = ports.kernel.uid;
+        data.gid = ports.kernel.gid;
+        if (children && credentials && files.systemDataFile(fd)) {
+            auto pool = children->sharedMemory();
+            BootMemory::Lock lock(*pool);
+            if (!lock.owner) return {idroid::darwin::EAGAIN_, true};
+            if (auto owner = pool->findOwner(key)) {
+                data.uid = owner->uid;
+                data.gid = owner->gid;
+            }
+        }
+        return result;
+    }
+
+    Result changeOwner(uint64_t fd, uint32_t uid, uint32_t gid) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        BootMemory::FileOwner key{};
+        stat64_ data{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error) return result;
+        if (files.readOnlyMount(fd)) return {EROFS_, true};
+        if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
+        if (uid == UINT32_MAX && gid == UINT32_MAX) return {0};
+        auto pool = children->sharedMemory();
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = pool->findOwner(key);
+        // The caller-relative fallback for unregistered files is not proof
+        // of ownership. Only root may create the first record.
+        if (credentials->uid) {
+            auto groups = std::span(credentials->groups).first(credentials->groupCount);
+            if (!owner || owner->uid != credentials->uid || (uid != UINT32_MAX && uid != owner->uid) ||
+                (gid != UINT32_MAX && gid != owner->gid && std::ranges::find(groups, gid) == groups.end()))
+                return {EPERM_, true};
+        }
+        if (!owner) {
+            if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
+            owner = &pool->owners[pool->ownerCount++];
+            *owner = key;
+            owner->uid = credentials->uid;
+            owner->gid = credentials->gid;
+        }
+        if (uid != UINT32_MAX) owner->uid = uid;
+        if (gid != UINT32_MAX) owner->gid = gid;
+        return {0};
+    }
+
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
         auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
-        auto result = files.stat(file.value, data);
-        if (!result.error && !files.readOnlyMount(file.value) && !files.device(file.value)) {
-            data.uid = ports.kernel.uid;
-            data.gid = ports.kernel.gid;
-        }
+        auto result = fileStatus(file.value, data);
         if (byPath) files.close(file.value);
         if (result.error) return result;
         if (!copyOut(buffer, &data, sizeof data)) return {idroid::darwin::EFAULT_, true};
@@ -1384,7 +1432,7 @@ class Process {
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = files.stat(fd.value, info);
+            auto result = fileStatus(fd.value, info);
             if (result.error) {
                 files.close(fd.value);
                 return result;
@@ -1419,9 +1467,8 @@ class Process {
             if (attrs.common & modified) time(info.mtime);
             if (attrs.common & changed) time(info.ctime);
             if (attrs.common & accessed) time(info.atime);
-            bool owned = !files.readOnlyMount(fd.value) && !files.device(fd.value);
-            if (attrs.common & owner) words[next++] = owned ? ports.kernel.uid : info.uid;
-            if (attrs.common & group) words[next++] = owned ? ports.kernel.gid : info.gid;
+            if (attrs.common & owner) words[next++] = info.uid;
+            if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
             if (attrs.common & fileID) {
                 words[next++] = uint32_t(info.ino);
@@ -1510,13 +1557,14 @@ class Process {
         auto fd = byPath ? openFile(target, 0, true, dir) : Result{target};
         if (fd.error) return fd;
         stat64_ info{};
-        auto result = files.stat(fd.value, info);
+        auto result = fileStatus(fd.value, info);
         // Archive extractors reapply the archived mode after creating an
         // entry. Accept only an exact match on a guest-owned data file.
         // Changing mode bits would require persistent guest metadata.
         if (!result.error) {
             if (files.readOnlyMount(fd.value)) result = {EROFS_, true};
-            else if (files.device(fd.value)) result = {EPERM_, true};
+            else if (files.device(fd.value) || (ports.kernel.uid && info.uid != ports.kernel.uid))
+                result = {EPERM_, true};
             else if ((info.mode & 07777) != (mode & 07777)) result = {ENOTSUP_, true};
         }
         if (byPath) files.close(fd.value);
@@ -1529,9 +1577,9 @@ class Process {
         auto file = openFile(address, 0, true, dir);
         if (file.error) return file;
         stat64_ info{};
-        auto result = files.stat(file.value, info);
+        auto result = fileStatus(file.value, info);
         bool sealed = files.readOnlyMount(file.value);
-        bool owner = !sealed && !files.device(file.value);
+        bool owner = !sealed && !files.device(file.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
         files.close(file.value);
         if (result.error) return result;
         if ((mode & 2) && sealed) return {EROFS_, true};
@@ -2909,6 +2957,7 @@ public:
         }
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
+        case B_fchown: return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]));
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
         case B_fchmodat:
             if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};

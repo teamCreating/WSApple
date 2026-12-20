@@ -315,6 +315,12 @@ int main(int argc, char **args, char **env) {
             int error = check_child_credentials(pid);
             if (error) return error;
             if (!check_dirty_lifecycle(pid, after_exec)) return 77;
+            long dir = call(5, (word)"/private/var/owner", 0, 0, 0, 0, 0);
+            unsigned info[36];
+            if (dir < 0 || call(123, dir, 0, -1, 0, 0, 0) != -1 ||
+                call(123, dir, -1, 0, 0, 0, 0) != -1 || call(339, dir, (word)info, 0, 0, 0, 0) ||
+                info[4] != child_uid || info[5] != (after_exec ? advisory_group : 501) ||
+                call(123, dir, -1, advisory_group, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 97;
         }
         if (via_slot) {
             if (!!current != paired) return 12;
@@ -473,6 +479,11 @@ int main(int argc, char **args, char **env) {
                 call(-18, task, secondary, 0, 0, 0, 0)) return 91;
             argv[1] = "registered-pair";
         }
+        if (use_credentials) {
+            if (expected == 2 && call(136, (word)"/var/owner", 0755, 0, 0, 0, 0)) return 98;
+            long dir = call(5, (word)"/var/owner", 0, 0, 0, 0, 0);
+            if (dir < 0 || call(123, dir, child_uid, 501, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 99;
+        }
         if (spawn_boot_child(&child, use_credentials ? desc : 0, argv) || child != expected) return 6;
         if (use_credentials && (call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0))) return 32;
         unsigned request[32] = {0};
@@ -537,6 +548,9 @@ int main(int argc, char **args, char **env) {
         for (unsigned i = 0; i < 2; ++i)
             if (alias[i] && (alias[i][0] != child + 1 || alias[i][last_word] != ~(child + 1))) return 27;
         if (secondary && (!set_bootstrap(task, reply, 0) || bootstrap(task, reply))) return 92;
+        unsigned info[36];
+        if (use_credentials && (call(338, (word)"/var/owner", (word)info, 0, 0, 0, 0) ||
+            info[4] != child_uid || info[5] != advisory_group)) return 100;
         if (use_credentials && (!audited_status(child, request + 12, -3) ||
             dirty_control(child, dirty_get, 0) != -3)) return 65;
     }
