@@ -93,6 +93,27 @@ struct BootSigning {
     }
 };
 
+// The verified system launch profile uses _installd as uid/gid 33.
+// Its only supplementary group on this root is systemusers (299).
+inline constexpr uint32_t installdId = 33;
+
+inline bool installdGroups(const Mounts::Credentials& c) {
+    return c.gid == installdId && c.groups[0] == installdId &&
+        (c.groupCount == 1 || (c.groupCount == 2 && c.groups[1] == 299));
+}
+
+// Apply the extra restriction only to the original proxy's first exec.
+// Check the pinned binary's identifier, not the launchd job label or argv.
+inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
+    const auto& c = request.credentials;
+    if (!source.signing.serviceProxy || (c.uid != installdId && c.gid != installdId)) return true;
+    return source.systemService && source.systemParent == 1 &&
+        source.executableName == "/usr/libexec/xpcproxy" && source.signing.identifier == "com.apple.xpc.proxy" &&
+        request.systemService && c.uid == installdId && installdGroups(c) &&
+        request.path == "/usr/libexec/installd" && target.identity.identifier == "com.apple.installd" &&
+        target.allowsSystemService(source.systemParent);
+}
+
 inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* cache = nullptr) {
     auto code = verifiedCodeDirectory(file);
     if (!code) return {};

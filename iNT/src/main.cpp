@@ -98,6 +98,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             next.image = parse(next.bytes, LoadMode::dynamic);
             next.image.trace = trace;
             auto checked = codesign::bootSigning(next.image, next.bytes, paths.bootTrust.get());
+            if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
             if (request.systemService) {
                 if (trace) std::fprintf(stderr, " setexec-category=%u embedded=%u",
                     checked.member ? unsigned(checked.member->constraintCategory) : 0, unsigned(checked.embedded));

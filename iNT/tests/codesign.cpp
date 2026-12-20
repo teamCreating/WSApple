@@ -6,6 +6,66 @@
 #include <iostream>
 #include <iomanip>
 
+static bool checkInstalldProxy() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    Mounts source{};
+    source.systemService = true;
+    source.systemParent = 1;
+    source.executableName = "/usr/libexec/xpcproxy";
+    source.signing.serviceProxy = true;
+    source.signing.identifier = "com.apple.xpc.proxy";
+    Mounts::Exec request{};
+    request.path = "/usr/libexec/installd";
+    request.systemService = true;
+    auto& c = request.credentials;
+    c = {33, 33, 2, {33, 299}};
+    BootSigning target{};
+    target.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+    target.identity.identifier = "com.apple.installd";
+    target.member = StaticTrustEntry{2, 0, 1};
+    auto ok = [&] { return allowsProxyTarget(source, request, target); };
+    if (!ok()) return false;
+    c.groupCount = 1;
+    if (!ok()) return false;
+    c.groupCount = 2;
+    for (auto group : {0u, 33u, 250u, 286u, 501u}) {
+        c.groups[1] = group;
+        if (ok()) return false;
+    }
+    c = {33, 33, 3, {33, 299, 299}};
+    if (ok()) return false;
+    c = {33, 33, 1, {501}};
+    if (ok()) return false;
+    for (auto uid : {0u, 263u, 272u, 501u}) {
+        c = {uid, 33, 1, {33}};
+        if (ok()) return false;
+        c = {33, uid, 1, {uid}};
+        if (ok()) return false;
+    }
+    c = {33, 33, 2, {33, 299}};
+    request.systemService = false;
+    if (ok()) return false;
+    request.systemService = true;
+    request.path = "/usr/libexec/logd";
+    if (ok()) return false;
+    request.path = "/usr/libexec/installd";
+    target.identity.identifier = "com.apple.mobile.installd";
+    if (ok()) return false;
+    target.identity.identifier = "com.apple.installd";
+    target.identity.flags &= ~bootStatusPlatform;
+    if (ok()) return false;
+    target.identity.flags |= bootStatusPlatform;
+    target.member->constraintCategory = 2;
+    if (ok()) return false;
+    target.member->constraintCategory = 1;
+    source.systemParent = 2;
+    if (ok()) return false;
+    source.systemParent = 1;
+    source.signing.identifier = "org.example.proxy";
+    return !ok();
+}
+
 static bool checkPeerImage() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -199,6 +259,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerImage()) return 12;
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
+    if (!checkInstalldProxy()) return 15;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

@@ -460,7 +460,7 @@ mod tests {
         send(&mut child);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 0), (0, 501), (501, 20), (502, 501), (u32::MAX, 501),
-                           (272, 501), (501, 272), (272, 272)] {
+                           (272, 501), (501, 272), (272, 272), (33, 501), (33, 33)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
@@ -477,6 +477,41 @@ mod tests {
     }
 
     #[test]
+    fn boot_bootstrap_proxy_installd_preserves_audit_and_rejects_mixed_ids() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        let (mut child, alias) = proxy(&mut root, service, 0, 0, 0).unwrap();
+        let send = |child: &mut Task| {
+            for (i, word) in [19, 24, alias, 0, 0, 0x4455].into_iter().enumerate() {
+                assert!(child.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+            }
+            assert_eq!(child.0.mach_msg(&mut child.1, BUF, 24, 0, 0, 0, 0x11, 0), 0);
+        };
+        send(&mut child);
+        for (uid, gid) in [(33, 0), (33, 33), (0, 263), (0, 34)] {
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
+        }
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
+        send(&mut child);
+        assert_ne!(phase3_boot_exec(&mut child, 3), 0);
+        for (uid, gid) in [(0, 33), (0, 501), (0, 272), (501, 33), (272, 33),
+                           (33, 501), (33, 272), (501, 501), (272, 272), (0, 0)] {
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
+        }
+        assert_eq!(phase3_boot_drop_ids_v1(&mut child, 33, 33), 0);
+        send(&mut child);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 33, 33), 0);
+        assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+        assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
+        send(&mut child);
+        for (uid, gid, version) in [(0, 0, 2), (0, 33, 2), (33, 33, 2), (33, 33, 3)] {
+            assert_eq!(root.0.mach_msg(&mut root.1, 0, 0, BUF, 64, service, 0x102, 0), 0);
+            assert_eq!(root.0.last_boot_audit(), Some(BootAudit { pid: 2, uid, gid, version }));
+        }
+    }
+
+    #[test]
     fn boot_bootstrap_proxy_logd_requires_matching_ids_before_exec() {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
@@ -486,7 +521,7 @@ mod tests {
         assert_ne!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
-        for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501)] {
+        for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501), (33, 272), (33, 33)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
@@ -556,6 +591,7 @@ mod tests {
             assert!(!child.is_null());
             let mut child = unsafe { Box::from_raw(child) };
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
             let conn = child.0.allocate(1).unwrap();
             let bound = phase3_boot_service_port_v1(&mut child, 2, conn, alias);
             assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");

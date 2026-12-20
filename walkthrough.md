@@ -245,3 +245,7 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 ## 2026-12-20 17:40:08 UTC+08:00 · 支持本任务查询 Mach 端口引用数
 
 backboardd 加载的 libEDR 循环查询服务端口的 DEAD_NAME 引用数，旧实现对 MIG 3207 一律报告未知方法。现按当前任务权利表返回发送、接收、一次性发送、端口集及死名称的用户引用数，区分有效名称上没有该权利与无效名称。排队的消息和其它任务的持有数不计入。独立构建 trust_ports 的默认、service-bootstrap、hybrid-notify 三组通过，覆盖转移前后、错误长度、跨任务拒绝和特殊名称。
+
+## 2026-12-20 17:43:06 UTC+08:00 · 限制并验证 installd 服务代理的降权和目标
+
+24C69 的系统作业由原版 xpcproxy 切换到 _installd。同步扩展 C++ 和 Phase 3 会话层的单次降权，只允许主组与 UID 33、可选附属组 299。切换映像还需 PID 1 父进程、系统服务启动、代理与目标路径、两端标识符、平台签名及原有固件启动策略同时通过。C++ 签名测试、4 项 SystemRoot、Rust Release 26 项通过。phase5a-refsids-174125 中 PID 29 已真实走完 setgid、initgroups 和 setuid，随后在解析含零长度 __RESTRICT 段的 installd 时返回 ENOEXEC。backboardd 此轮查询 libEDR 服务的死名称、发送及接收引用均返回成功。
