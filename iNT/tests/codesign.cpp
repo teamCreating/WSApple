@@ -1,4 +1,5 @@
 #include "../src/security/boot_signing.hpp"
+#include "../src/security/lwcr.hpp"
 #include "../src/darwin/system_process.hpp"
 #include <filesystem>
 #include <fstream>
@@ -70,6 +71,46 @@ static bool checkPersonas() {
         if (table.insert(second) || second.id != 501 + 10 * i) return false;
     }
     return table.insert(second) == 28 && !table.find(1141);
+}
+
+static bool checkPeerRequirement() {
+    using namespace iuwp::codesign;
+    using enum ConstraintResult;
+    std::array<uint8_t, 90> query{
+        0x70,88, 2,1,1, 0xb0,83,
+        0x30,9, 12,4,'c','c','a','t', 2,1,0,
+        0x30,9, 12,4,'c','o','m','p', 2,1,1,
+        0x30,48, 12,4,'r','e','q','s', 0xb0,40,
+        0x30,38, 12,12,'e','n','t','i','t','l','e','m','e','n','t','s', 0xb0,22,
+        0x30,20, 12,6,'$','q','u','e','r','y', 0x30,10, 0x30,8, 2,1,1, 12,3,'a','b','c',
+        0x30,9, 12,4,'v','e','r','s', 2,1,1
+    };
+    auto key = lwcrEntitlementExistsKey(query);
+    if (!key || !derKeyIs(*key, "abc")) return false;
+    for (size_t i = 0; i < query.size(); ++i)
+        if (lwcrEntitlementExistsKey(iuwp::Bytes(query).first(i))) return false;
+    for (auto i : {17, 28, 73, 76, 89}) {
+        auto bad = query;
+        bad[i] = 0xff;
+        if (lwcrEntitlementExistsKey(bad)) return false;
+    }
+    std::vector<uint8_t> blob{
+        0xfa,0xde,0x71,0x72, 0,0,0,25, 0x70,15, 2,1,1, 0xb0,10,
+        0x30,8, 12,3,'a','b','c', 1,1,0xff
+    };
+    if (matchEntitlementExists(blob, *key) != match || matchEntitlementExists({}, *key) != noMatch) return false;
+    blob[19] = 'x';
+    if (matchEntitlementExists(blob, *key) != noMatch) return false;
+    blob[19] = 'a';
+    blob.back() = 0;
+    if (matchEntitlementExists(blob, *key) != invalid) return false;
+    blob.back() = 0xff;
+    auto duplicate = blob;
+    duplicate.insert(duplicate.end(), blob.begin() + 15, blob.end());
+    for (auto i : {7, 9, 14}) duplicate[i] += 10;
+    if (matchEntitlementExists(duplicate, *key) != invalid) return false;
+    blob.pop_back();
+    return matchEntitlementExists(blob, *key) == invalid;
 }
 
 static bool checkSelfConstraint() {
@@ -157,6 +198,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPersonas()) return 13;
+    if (!checkPeerRequirement()) return 14;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

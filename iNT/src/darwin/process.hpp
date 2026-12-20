@@ -9,6 +9,7 @@
 #include "../vfs/files.hpp"
 #include "../network/network.hpp"
 #include "../security/codesign.hpp"
+#include "../security/lwcr.hpp"
 #include "system_process.hpp"
 #include "proc_info.hpp"
 #include "../security/detached_signing.hpp"
@@ -445,8 +446,61 @@ class Process {
         reserve(cache->dynamicAddress, round_up(cache->dynamicSize), 1, data, false);
     }
 
+    // AMFI 0x66 is used both while constructing an XPC peer requirement
+    // and when testing a delivered audit token. Apply the same rules to both.
+    Result queryConstraint(uint64_t address) {
+        using namespace idroid::darwin;
+        using codesign::ConstraintResult;
+        using system_process::SigningQuery;
+        struct Request {
+            std::array<uint32_t, 8> token;
+            uint64_t constraint;
+            uint32_t length, pad;
+            uint64_t output;
+            uint32_t capacity, pad2;
+        } q{};
+        struct Match {
+            ConstraintResult code = ConstraintResult::invalid;
+            char reason[1024]{};
+        } result;
+        static_assert(sizeof q == 64 && sizeof result == 0x404);
+        if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+        if (q.capacity != sizeof result || !q.length || q.length > 0x4000) return {EINVAL_, true};
+        std::vector<uint8_t> input(q.length);
+        if (!copyIn(q.constraint, input.data(), input.size())) return {EFAULT_, true};
+        auto key = codesign::lwcrEntitlementExistsKey(input);
+        const auto& k = ports.kernel;
+        const auto self = BootAudit{ports.selfPid, k.uid, k.gid, k.auditVersion};
+        if (key && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
+            system_process::QueryIdentity identity;
+            bool verified = false;
+            if (q.token == self.token()) {
+                identity = system_process::QueryIdentity::from(*processSigning, SigningQuery::derEntitlements,
+                                                                k.auditVersion);
+                verified = true;
+            } else if (q.token[5] != ports.selfPid && k.parentPid == 1) {
+                // peerImage also checks the full observed token and live image version.
+                verified = system_process::PeerImage::decode(ports.peerImage(q.token), q.token[5], q.token[7],
+                                                             SigningQuery::derEntitlements, identity);
+            }
+            if (verified && !identity.derEntitlementsError)
+                result.code = codesign::matchEntitlementExists(identity.derEntitlements, *key);
+        }
+        if (result.code == ConstraintResult::invalid)
+            std::strcpy(result.reason, "Unverified identity or unsupported requirement");
+        if (ports.trace) std::fprintf(stderr, " constraint-pid=%u version=%u supported=%d result=%u",
+            q.token[5], q.token[7], int(key.has_value()), uint32_t(result.code));
+        return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
+        if (a[1] == 0x66 && files.systemMode()) {
+            char policy[sizeof "AMFI"];
+            if (!copyIn(a[0], policy, sizeof policy)) return {EFAULT_, true};
+            if (std::memcmp(policy, "AMFI", sizeof policy)) return {ENOSYS_, true};
+            return queryConstraint(a[2]);
+        }
         if (a[1] == 90 && (files.hasRuntime() || files.hasHome())) {
             // amfi_check_dyld_policy_self layout from iDroid bsd.cpp. dyld
             // resolves bundle-relative install names in the guest namespace.

@@ -202,3 +202,8 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 - 原生 usermanagerd 在目标文件已经存在时使用 renameatx_np(RENAME_SWAP)。只在共享启动数据卷的同一 NTFS 目录中处理单链接常规文件，用同一个 TxF 事务执行三次不覆盖改名，确认两个句柄已加入未提交的事务，并在提交前恢复和校验创建时间。这样 ID 与创建时间组成的访问控制键不会随文件名迁移。保留线程已有事务、路径与 ownerOnly 限制，不支持事务时拒绝交换。
 - 仅允许一个可临时释放的独占写描述，持有原文件的属性句柄恢复写入位置。多写者、重复描述、受保护及使用过 OFD 锁的写描述保持拒绝。若事务提交后外部共享冲突使恢复失败，保留属性句柄、禁止读写并返回 EIO，不能撤销已提交的交换。
 - 独立合成 NTFS 用例验证交换、回滚、创建时间、错误分支与跨 UID 拒绝。更新 ARM64 客体夹具验证位置、路径、内容和反向交换，允许不支持事务的平台保持原名。mutations 和四项 SystemRoot 测试通过。真实用户态能否继续加载 persona 还需检查。
+
+## 2026-12-20 17:06:54 UTC+08:00 · 按验证过的镜像和完整审计令牌处理 XPC 权限存在性要求
+
+- build/phase5a-lwcr-headless-170059 中 libxpc 构造 [entitlement exists](https://developer.apple.com/documentation/xpc/xpc_peer_requirement_create_entitlement_exists?language=objc) 要求时，未实现的 AMFI 0x66 让布尔结果与清零的结果码矛盾。仅支持已确认的 CE DER v1 单一查询，要求完全消费结构。本进程校验完整 token，对端只用已投递且仍有效的版本化镜像。只认签名验证已通过的 DER 槽内唯一、规范的真布尔授权。缺失返回不匹配，未支持的值、约束及未知身份返回无效，不能授予权限。
+- 代码签名测试通过，包括截断、错误命令、版本、额外键、重复授权及拒绝假布尔值。build/phase5a-peer-170540 未传显示配置作为对照，PID 13 第 21705 行返回 supported=1 result=1，未再次出现 matched 断言，PID 15 仍因显示列表为空停止。第 6 号进程第 1965 行的文件交换也成功。
