@@ -755,3 +755,9 @@ clock4-024734 首次收到有效任务名在 SpringBoard 第 72806 行，早于�
 clock4-024734 的 SpringBoard 在第 94761 行已建好 Snapshots，随后创建 sceneID:com.apple.purplebuddy-default 及打开 PNG 均得到 EACCES。系统数据卷按分量识别含点的默认场景标识，在 UTF-16 宿主名中将限定位置的冒号换成 U+F03A。按分量处理使父目录改名后仍能反向枚举。保留目录描述符和 F_GETPATH 中的客体拼写，拒绝直接提交保留字符、场景短名及其他含冒号的路径。普通应用、固件和 NT 最终分量检查保持原有规则。
 
 新增 ARM64 boot.c 在原宿主上重现返回 128，在 049AAC2A 的 x64 构建上通过 SystemRoot.test_boot_system_data，确认重命名、相对打开、两种目录枚举和宿主实存内容。独立 mutations 回归通过，包含应用卷拒绝、附加数据流拒绝和场景目录删除。这里验证的是文件操作，尚需用真实 SpringBoard 检查合成结果。
+
+## 2026-12-21 03:28:55 UTC+08:00 · iOS 5A · 统一一次性回复目的端在发送前死亡的错误
+
+swipe-030747 的进程路径复核为旧 clock 宿主。这轮有两次送显、窗口首帧及关窗退出 0，但不用于判断 F8。Setup 第 23696 行向 11b03 回复 XPC 时收到 0x1000000a，随即在 libxpc 断点退出。SpringBoard 第 95392 行已销毁对应接收端。对照 clock4-024734 第 94811 和 94824 行，成功顺序是先收件再销毁。
+
+WSM 在发送时发现目的端已消失会返回 MACH_SEND_INVALID_DEST。iNT 若先处理死亡通知，会从一次性权限表删除该名字，随后被当成权限错误。仅对 MOVE_SEND_ONCE 目的端已转为 dead name 的情形与 WSM 对齐，保留引用计数，未知名、已消费名和错误描述符仍拒绝。增加本地、跨进程传递描述符后销毁接收端的回归。四种 trust_ports 模式和文件锁测试通过。e4d8ab0 的 SystemRoot 与 Cache 48 项及采集器 36 项全部通过。

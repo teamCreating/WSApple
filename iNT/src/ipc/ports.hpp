@@ -1795,7 +1795,12 @@ class Ports {
             return MACH_SEND_INVALID_HEADER;
         if (reply && !canReceive(m.local)) return MACH_SEND_INVALID_RIGHT;
         auto once = sendOnce.find(m.remote);
-        if (destination == moveOnce && once == sendOnce.end()) return MACH_SEND_INVALID_RIGHT;
+        if (destination == moveOnce && once == sendOnce.end()) {
+            // A death notification can retire a reply right before libxpc
+            // answers. Match the session transport's result for a lost
+            // receiver, retaining the dead-name reference for its owner.
+            return deadNames.contains(m.remote) ? MACH_SEND_INVALID_DEST : MACH_SEND_INVALID_RIGHT;
+        }
         auto remote = destination == moveOnce ? once->second : m.remote;
         if (trustServer && answer && destination == moveOnce && remote == answer) {
             if (m.bits != moveOnce || m.id != 0x20000000u || m.send_size < 44) {

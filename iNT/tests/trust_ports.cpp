@@ -1290,6 +1290,10 @@ static int localSendOnceDescriptors() {
     once = w[7];
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, target, 1, UINT32_MAX}));
     CHECK(portRefs(app, guest, task, reply, once, 4, 1));
+    const uint32_t late[]{18, 24, once, 0, 0, 42};
+    CHECK(send(late) == MACH_SEND_INVALID_DEST && portRefs(app, guest, task, reply, once, 4, 1));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, once}));
+    CHECK(send(late) == MACH_SEND_INVALID_RIGHT);
     return 0;
 }
 
@@ -2637,6 +2641,18 @@ static int bootExplicitTaskNames() {
         CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, b}) && completed(71));
         first = extract();
         CHECK(first && !tx.sendName(first, 18) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
+        // A reply descriptor can outlive its receiver. Observing the death
+        // before sending must preserve the invalid-destination result.
+        first = extract();
+        CHECK(first && !tx.sendName(first, 18) && !receive(inbox) && msg[9] == (18u << 16));
+        const auto lateName = msg[7];
+        CHECK(lateName && lateName != UINT32_MAX && portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 2, 1));
+        CHECK(!tx.trap(M__kernelrpc_mach_port_mod_refs_trap, {tx.task, completion, 1, UINT32_MAX}));
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 4, 1));
+        const uint32_t late[]{18, 24, lateName, 0, 0, 0x20000000};
+        CHECK(rx.send(late) == MACH_SEND_INVALID_DEST);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 4, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, lateName}));
         // The render server may retire a fence after returning its send
         // right, but before the client commits the layers using that fence.
         auto retired = rx.trap(M_mach_reply_port);
