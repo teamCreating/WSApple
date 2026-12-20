@@ -224,3 +224,8 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 - build/phase5a-exit-171407 的 15 号进程退出栈回到 DataMigrationCheckIn 的 XPC 错误回调；build/phase5a-conn-171836 第 3158–3159 行确认 libxpc 使用 MPO_ANONYMOUS_SERVICE。参照 [XNU mach_port.c](https://raw.githubusercontent.com/apple-oss-distributions/xnu/main/osfmk/ipc/mach_port.c) 区分匿名和具名构造，不把 -2 当成服务名。
 - 兼容实现只在一对原始、同上下文、受保护的匿名端点首次 wINt 移交时尝试绑定可移动的接收端。WSM 仍验证实际目标发送权和 PID 1 声明的服务对象，失败不获得连接身份，不能借消息 ID 通过 3240。原有具名端口检查不变。
 - trust_ports 三组及真实 WSM 连接测试通过。覆盖两种回调发送方式、普通端口、可移动回调、上下文不一致、错误 ID、非服务目标、错误服务和转交后再绑定。build/phase5a-handoff-172209 中 PID 15 向 3b03 移交，PID 13 第 3712 行对 2e03 取到 match=1、kr=0。
+
+## 2026-12-20 17:27:39 UTC+08:00 · 区分内屏开关状态与帧交换完成
+
+- 通过 build/phase5a-exit-171407 记录的真实参数确认 #6(0, 0x80000003, 0) 为查询开屏完成；此前一轮反复等待。单内屏用 #18 表示主屏，#25 表示已连接，#12 接受开关状态，#6 的零 token 模式 3/4 只在电源状态一致时完成，否则返回 Busy。非零交换 token 不走这条路径，未向宿主发电源命令。
+- trust_ports 三组通过，包括面板关机时仍连接、反向等待、无效请求及拒绝用电源状态满足交换。build/phase5a-on-check-172607 的 13 号进程第 5828、11534、11542、11561 行实际调用 #18、25、12、6 均成功。该次诊断另加载了本机原始 mobileactivationd 供后续排查。

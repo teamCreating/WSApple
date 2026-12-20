@@ -238,6 +238,23 @@ static int mobileFramebuffer() {
     CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 68 && msg[5] == 2965 &&
           !msg[8] && !msg[9] && msg[10] == 2 && msg[11] == 1179 && !msg[12] &&
           msg[13] == 2556 && !msg[14] && !msg[15] && !msg[16]);
+    uint32_t panelState[15]{0, 1, 18}, power[17]{0, 1, 12, 1}, waitPower[21]{0, 1, 6, 3, 0, 0, 0x80000003};
+    panelState[10] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, panelState) && msg[1] == 60 && msg[10] == 1 && msg[11] == 1);
+    CHECK(!rpc(client, MIG_io_connect_method, power) && msg[1] == 52 && !msg[8]);
+    CHECK(!rpc(client, MIG_io_connect_method, waitPower) && msg[8] == 0xe00002d5);
+    panelState[2] = 25;
+    CHECK(!rpc(client, MIG_io_connect_method, panelState) && msg[1] == 60 && msg[11] == 1);
+    waitPower[6] = 4;
+    CHECK(!rpc(client, MIG_io_connect_method, waitPower) && msg[1] == 52 && !msg[8]);
+    power[4] = 2;
+    CHECK(!rpc(client, MIG_io_connect_method, power) && msg[8] == 0xe00002c2);
+    power[4] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, power) && !msg[8]);
+    waitPower[6] = 0x80000003;
+    CHECK(!rpc(client, MIG_io_connect_method, waitPower) && !msg[8]);
+    waitPower[4] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, waitPower) && msg[8] == 0xe00002c7);
     CHECK(!rpc(client, MIG_io_service_close) && msg[1] == 36 && !msg[8]);
     CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 36 && msg[8]);
 

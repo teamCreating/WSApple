@@ -157,6 +157,7 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
+    bool panelPowered = true;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
     static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
     bool ioNotification(const idroid::ipc::MsgArgs& m) const {
@@ -189,8 +190,40 @@ public:
         std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
         return response(m, 0, words);
     }
+    std::vector<uint8_t> framebufferMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q) {
+        constexpr auto bad = int32_t(0xe00002c2), unsupported = int32_t(0xe00002c7);
+        auto scalarOnly = [&](unsigned in, unsigned out) {
+            return q.scalarCount == in && q.scalarCapacity == out && q.input.empty() &&
+                   !q.inputLength && !q.inlineCapacity && !q.outputLength;
+        };
+        switch (q.selector) {
+        case 8: {
+            auto words = ioDisplaySize(q, display.width, display.height, display.scale);
+            return words ? response(m, 0, *words) : response(m, bad);
+        }
+        case 18: // IsMainDisplay
+        case 25: // GetDigitalOutState: the internal panel stays attached when powered down.
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{1}));
+        case 12: // RequestPowerChange on the guest's virtual panel
+            if (!scalarOnly(1, 0) || q.scalars[0] > 1) return response(m, bad);
+            panelPowered = q.scalars[0] != 0;
+            break;
+        case 6: {
+            // QuartzCore uses a zero token for power events. A swap fence
+            // cannot be completed by a power transition.
+            if (!scalarOnly(3, 0)) return response(m, bad);
+            auto mode = q.scalars[1] & ~uint64_t(0x80000000);
+            if (q.scalars[0] || q.scalars[2] || (mode != 3 && mode != 4)) return response(m, unsupported);
+            if (panelPowered != (mode == 3)) return response(m, int32_t(0xe00002d5)); // kIOReturnBusy
+            break;
+        }
+        default: return response(m, unsupported);
+        }
+        return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+    }
     std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
-                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) const {
+                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) {
         using namespace idroid::gen;
         if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
             !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
@@ -198,9 +231,7 @@ public:
             auto q = ioMethodRequest(request);
             if (!q) return response(m, badArguments);
             if (it.service == surfaceRoot) return surfaceMethod(m, *q, guest, surfaces, pending);
-            if (q->selector != 8) return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
-            auto words = ioDisplaySize(*q, display.width, display.height, display.scale);
-            return words ? response(m, 0, *words) : response(m, int32_t(0xe00002c2));
+            return framebufferMethod(m, *q);
         }
         if (request.size() != 24) return response(m, badArguments);
         if (m.id == MIG_io_object_get_retain_count)
