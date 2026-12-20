@@ -1154,21 +1154,33 @@ class Process {
     Result procDirtyControl(uint32_t pid, uint32_t operation, uint32_t control) {
         using namespace idroid::darwin;
         using namespace proc_dirty;
-        // XNU bsd/sys/proc_info.h. Other commands have idle-exit or
-        // shutdown effects and require the corresponding Jetsam policy.
-        constexpr uint32_t track = 1, set = 2, get = 3;
+        // XNU bsd/sys/proc_info.h and memorystatus_validate_track_flags.
+        constexpr uint32_t track = 1, set = 2, get = 3, clear = 4;
         if (!credentials) return {ENOTSUP_, true};
         if (pid != ports.selfPid) {
             if (!children || !children->has(pid)) return {ESRCH_, true};
             return operation == get ? children->dirtyStatus(pid) : Result{ENOTSUP_, true};
         }
         if (operation == get)
-            return {dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0u};
+            return {dirtyStatus ? std::atomic_ref(*dirtyStatus).load() & visible : 0u};
         if (!dirtyStatus) return {EPERM_, true};
         auto flags = std::atomic_ref(*dirtyStatus);
+        constexpr uint32_t deferrals = defer | deferAlways;
         if (operation == track) {
-            if (control & ~tracked) return {ENOTSUP_, true};
-            flags.fetch_or(control);
+            if (control & ~(tracked | allowsIdleExit | deferrals)) return {ENOTSUP_, true};
+            const auto policy = control & deferrals;
+            if (((control & allowsIdleExit) && !(control & tracked)) ||
+                (policy && !(control & allowsIdleExit)) || policy == deferrals) return {EINVAL_, true};
+            // Record the requested policy for this task across exec. This
+            // session does not force idle exits under host memory pressure.
+            auto next = flags.load() | (control & (tracked | allowsIdleExit));
+            if (policy) next = (next & ~(deferrals << policyShift)) | (policy << policyShift);
+            flags.store(next);
+            return {0};
+        }
+        if (operation == clear) {
+            if (!control || (control & ~deferrals)) return {EINVAL_, true};
+            flags.fetch_and(~(deferrals << policyShift));
             return {0};
         }
         if (operation != set) return {ENOTSUP_, true};

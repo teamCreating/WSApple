@@ -64,19 +64,25 @@ static long memory_status(unsigned pid, unsigned *state) {
 
 static int check_dirty_lifecycle(unsigned pid, int after_exec) {
     unsigned state;
+    unsigned idle = pid == 3 ? 2 : 0;
     if (memory_status(pid, &state) != -1) return 0;
     if (dirty_control(1, dirty_get, 0) != -3) return 0;
     if (after_exec) {
-        return dirty_control(pid, dirty_get, 0) == 5 &&
+        return dirty_control(pid, dirty_get, 0) == (5 | idle) &&
             !dirty_control(pid, dirty_set, 0) && dirty_control(pid, dirty_set, 0) == -37 &&
-            dirty_control(pid, dirty_get, 0) == 1;
+            dirty_control(pid, dirty_get, 0) == (1 | idle);
     }
     return !dirty_control(pid, dirty_get, 0) && dirty_control(pid, dirty_set, 1) == -22 &&
-        !dirty_control(pid, dirty_track, 0) && dirty_control(pid, dirty_track, 3) == -45 &&
+        !dirty_control(pid, dirty_track, 0) && dirty_control(pid, dirty_track, 2) == -22 &&
+        dirty_control(pid, dirty_track, 5) == -22 && dirty_control(pid, dirty_track, 23) == -22 &&
+        dirty_control(pid, dirty_track, 0x80) == -45 &&
         !dirty_control(pid, dirty_get, 0) && !dirty_control(pid, dirty_track, 1) &&
         !dirty_control(pid, dirty_track, 1) && dirty_control(pid, dirty_get, 0) == 1 &&
+        (!idle || (!dirty_control(pid, dirty_track, 3) && !dirty_control(pid, dirty_track, 7) &&
+                   dirty_control(pid, dirty_get, 0) == 3 && !dirty_control(pid, 4, 4) &&
+                   !dirty_control(pid, dirty_track, 19) && dirty_control(pid, dirty_get, 0) == 3)) &&
         !dirty_control(pid, dirty_set, 1) && dirty_control(pid, dirty_set, 1) == -37 &&
-        dirty_control(pid, dirty_get, 0) == 5;
+        dirty_control(pid, dirty_get, 0) == (5 | idle);
 }
 
 enum { child_uid = 501, child_gid = 20, advisory_group = 80 };
@@ -455,9 +461,10 @@ int main(int argc, char **args, char **env) {
             for (unsigned i = 0; i < 8; ++i) old_token[i] = request[12 + i];
             if (!audited_status(child, old_token, 0)) return 60;
             unsigned state;
-            if (memory_status(child, &state) != 24 || state != (8 | 0x20 | 0x80)) return 87;
-            if (dirty_control(child, dirty_get, 0) != 5 || dirty_control(child, dirty_set, 0) != -45 ||
-                dirty_control(child, dirty_get, 0) != 5) return 78;
+            unsigned idle = child == 3 ? 2 : 0;
+            if (memory_status(child, &state) != 24 || state != (8 | 0x20 | 0x80 | (idle ? 0x10 : 0))) return 87;
+            if (dirty_control(child, dirty_get, 0) != (5 | idle) || dirty_control(child, dirty_set, 0) != -45 ||
+                dirty_control(child, dirty_get, 0) != (5 | idle)) return 78;
             char identity[128], ordinary[128];
             if (call(170, child, 11, (word)identity, sizeof identity, (word)old_token, 0) ||
                 call(169, child, 11, (word)ordinary, sizeof ordinary, 0, 0) ||
@@ -475,7 +482,8 @@ int main(int argc, char **args, char **env) {
                 !audited_status(child, request + 12, 0))) return 63;
             if (use_credentials) {
                 unsigned state;
-                if (dirty_control(child, dirty_get, 0) != 1 || memory_status(child, &state) != 24 || state != 8)
+                if (dirty_control(child, dirty_get, 0) != (child == 3 ? 3 : 1) ||
+                    memory_status(child, &state) != 24 || state != (child == 3 ? 0x18u : 8u))
                     return 79;
             }
             response[2] = request[2];

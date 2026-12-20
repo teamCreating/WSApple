@@ -55,3 +55,11 @@ Windows x64 上执行 ./test.ps1 -Suite WSM，按顶层程序汇总，排除重�
 本地 build/phase5a-groups-150343/phase5a.json 与 workers 日志记录了 SpringBoard PID 13 第 2、31 行，backboardd PID 12 第 560、589 行，notifyd PID 15 第 358、387 行和 logd PID 14 第 635、664 行。SpringBoard 收到了通知中心的答复。backboardd 在注册 logd 时遇到 0x10000004，logd_helper 访问未映射内存，launchd 随后断言退出，宿主返回 125。仅双镜像进入成立，首帧、输入和应用切换均未通过。
 
 私有桥 16 项测试、采证 7 项单测、端口双引用与 Hybrid 回归、SystemBoot 既有 5 组、Quick 3 组及 Shared 均通过。固件和原始运行日志仅留在本机。构建及采证方法见 iNT/docs/TESTING.md。
+
+## 2026-12-20 15:14:17 UTC+08:00 · iOS 5A 服务活动跟踪和 logd_helper
+
+7ed5318 的未筛选 24C69 固件回放保留全部 launchd 任务，进程预算 64，时间 200000 ms。build/phase5a-alljobs-150701/phase5a.json 确认 SpringBoard PID 14 和 backboardd PID 45 的镜像和 dyld，宿主最终 125。logd_helper 在初始化时请求跟踪标志 7，旧宿主返回 ENOTSUP，libxpc 在初始化失败的日志路径中读取地址 0x1c。
+
+对照 [XNU 活动跟踪校验](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c) 分开处理请求位和公开状态位，保留延迟策略，拒绝缺少前置位及同时选中两种延迟的组合。GET 读到 3，置脏后读到 7，父进程查询和 Jetsam 列表都可见空闲退出资格。保留原有不启用空闲退出的子进程对照。仅模拟标志和查询，未实现内存压力下的实际回收。
+
+单独编译本次活动跟踪修复及 bootipc 后，SystemBoot 6 组均通过。build/phase5a-dirty-151219/workers/16.stderr.log 中真实 logd_helper 已接受请求并处理 IPC。logd 的下一处故障是 /private/var/db/diagnostics/logd.0.log 打开失败和 0x10001ee38 断点。仍未验证图形会话。

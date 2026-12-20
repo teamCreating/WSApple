@@ -427,7 +427,7 @@ public:
         auto record = child(pid);
         if (!record || !record->identityView) return {idroid::darwin::ESRCH_, true};
         const auto updates = static_cast<const IdentityUpdates*>(record->identityView.get());
-        return {IdentityUpdates::load(updates->dirtyStatus)};
+        return {IdentityUpdates::load(updates->dirtyStatus) & proc_dirty::visible};
     }
     std::optional<MemoryStatusPriority> memoryStatusPriority(uint32_t pid) {
         auto record = child(pid);
