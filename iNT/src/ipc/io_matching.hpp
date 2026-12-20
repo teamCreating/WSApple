@@ -8,8 +8,9 @@
 
 namespace iuwp {
 // Decode one little-endian OSSerializeBinary matching dictionary. All text
-// views borrow the request. An absent top-level IOProviderClass is valid.
-inline std::optional<std::string_view> ioProviderClass(std::span<const uint8_t> data) {
+// views borrow the request. An unsupported valid predicate has no match.
+struct IOServiceMatch { std::string_view provider, name; };
+inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> data) {
     auto word = [&] {
         uint32_t value;
         std::memcpy(&value, data.data(), sizeof value);
@@ -23,7 +24,7 @@ inline std::optional<std::string_view> ioProviderClass(std::span<const uint8_t> 
         bool string() const { return kind == 8 || kind == 9; }
     };
     std::vector<Value> objects;
-    std::optional<std::string_view> provider;
+    std::optional<std::string_view> provider, name;
     unsigned count = 0;
     auto parse = [&](auto& self, unsigned depth, bool last, Value& out) -> bool {
         if (depth > 16 || ++count > 2048 || data.size() < 4) return false;
@@ -50,6 +51,10 @@ inline std::optional<std::string_view> ioProviderClass(std::span<const uint8_t> 
                     if (provider || !value.string()) return false;
                     provider = value.text;
                 }
+                if (!depth && key.text == "IONameMatch" && value.string()) {
+                    if (name) return false;
+                    name = value.text;
+                }
             }
         } else if (kind == 4) {
             if (!n || n > 64 || data.size() < 8) return false;
@@ -71,6 +76,6 @@ inline std::optional<std::string_view> ioProviderClass(std::span<const uint8_t> 
     };
     Value root;
     if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
-    return provider.value_or(std::string_view{});
+    return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{})};
 }
 } // namespace iuwp

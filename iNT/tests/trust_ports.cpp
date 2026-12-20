@@ -220,6 +220,30 @@ static int mobileFramebuffer() {
           msg[13] == 2556 && !msg[14] && !msg[15] && !msg[16]);
     CHECK(!rpc(client, MIG_io_service_close) && msg[1] == 36 && !msg[8]);
     CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 36 && msg[8]);
+
+    // IOSurface.framework locates the root by registry name, not class.
+    uint32_t root[15]{0, 1, 48, 0xd3, 0x81000001, 0x0800000c};
+    std::memcpy(root + 6, "IONameMatch", 12);
+    root[9] = 0x89000011;
+    std::memcpy(root + 10, "IOCoreSurfaceRoot", 17);
+    root[10] ^= 1;
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, root) && msg[1] == 40 && !msg[7]);
+    root[10] ^= 1;
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, root) && msg[1] == 40 && msg[7]);
+    it = msg[7];
+    CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] && msg[7] != service);
+    CHECK(!rpc(msg[7], MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    client = msg[7];
+    CHECK(!rpc(client, MIG_io_connect_method, size) && msg[1] == 36 && msg[8] == 0xe00002c7);
+    uint32_t limits[15]{0, 1, 13};
+    limits[9] = 39;
+    CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 36 && msg[8] == 0xe00002c2);
+    limits[9] = 40;
+    CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 92 && !msg[8] && msg[9] == 40 &&
+          msg[10] == 63 && msg[11] == 63 && msg[12] == 262144 && !msg[13] && msg[14] == 16384 && !msg[15] &&
+          msg[16] == 16384 && !msg[17] && msg[18] == 0x10000 && !msg[19] && !msg[20] && !msg[21] && !msg[22]);
+    CHECK(!rpc(client, MIG_io_service_close) && msg[1] == 36 && !msg[8]);
+    CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 36 && msg[8]);
     return 0;
 }
 

@@ -66,6 +66,15 @@ constexpr std::array<uint32_t, 4 + 2 * N> ioScalarOutput(const std::array<uint64
     return words;
 }
 
+// IOCoreSurfaceRoot selector 13. The two alignments are masks. The three
+// 64-bit limits describe individual dimensions, not an allocation guarantee.
+inline constexpr uint32_t surfaceAlignment = 64, surfaceMaxRow = 262144, surfaceMaxDimension = 16384;
+inline constexpr std::array<uint32_t, 14> surfaceLimits{
+    40, surfaceAlignment - 1, surfaceAlignment - 1, surfaceMaxRow, 0,
+    surfaceMaxDimension, 0, surfaceMaxDimension, 0, 1u << 16, 0, // ABI version 1 at +34
+    0, 0, 0 // no scalar or out-of-line output
+};
+
 // IOMobileFramebuffer GetDisplaySize. Use the configured display in pixels.
 inline std::optional<std::array<uint32_t, 8>> ioDisplaySize(const IOMethodRequest& q,
                                                             double width, double height, double scale) {

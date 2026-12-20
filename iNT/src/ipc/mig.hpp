@@ -155,7 +155,7 @@ public:
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
-    uint32_t armIO = 0, displayNode = 0, framebuffer = 0;
+    uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
     static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
     bool ioNotification(const idroid::ipc::MsgArgs& m) const {
@@ -171,9 +171,16 @@ public:
                                        uint32_t refs) const {
         using namespace idroid::gen;
         if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
-            !it.consumed && framebuffer && it.service == framebuffer && display.available()) {
+            !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
+            display.available()) {
             auto q = ioMethodRequest(request);
             if (!q) return response(m, badArguments);
+            if (it.service == surfaceRoot) {
+                if (q->selector != 13) return response(m, int32_t(0xe00002c7));
+                if (q->scalarCount || !q->input.empty() || q->inputLength || q->scalarCapacity ||
+                    q->inlineCapacity != 40 || q->outputLength) return response(m, int32_t(0xe00002c2));
+                return response(m, 0, surfaceLimits);
+            }
             if (q->selector != 8) return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             auto words = ioDisplaySize(*q, display.width, display.height, display.scale);
             return words ? response(m, 0, *words) : response(m, int32_t(0xe00002c2));
@@ -204,7 +211,8 @@ public:
         if (m.remote == powerRoot) return powerInterest(m) || m.id == MIG_io_service_open_extended;
         if (!display.available()) return false;
         if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
-        if (m.remote == framebuffer && m.id == MIG_io_service_open_extended) return true;
+        if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
+            return true;
         return (m.remote == displayNode || m.remote == framebuffer) &&
                (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf);
     }
@@ -304,14 +312,15 @@ public:
             pos += 4 + word(pos) * (m.id == ioNotify64 ? 8 : 4);
         }
         if (pos != request.size()) return response(m, badArguments);
-        auto provider = ioProviderClass(query);
-        if (!provider) return response(m, badArguments);
-        // Only class-only queries can be satisfied without evaluating other
-        // predicates. Termination notifications never enumerate live devices.
+        auto match = ioServiceMatch(query);
+        if (!match) return response(m, badArguments);
+        // Never skip extra predicates. Termination notifications never
+        // enumerate live devices. Registry names and classes are distinct.
         uint32_t service = 0;
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
-            if (*provider == "AppleMobileFileIntegrity") service = amfiService;
-            if (*provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
+            if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            if (match->name == "IOCoreSurfaceRoot" && display.available()) service = surfaceRoot;
         }
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
         auto [kr, name] = create(IOObject{wake, service});

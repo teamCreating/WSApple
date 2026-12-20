@@ -207,3 +207,8 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 
 - build/phase5a-lwcr-headless-170059 中 libxpc 构造 [entitlement exists](https://developer.apple.com/documentation/xpc/xpc_peer_requirement_create_entitlement_exists?language=objc) 要求时，未实现的 AMFI 0x66 让布尔结果与清零的结果码矛盾。仅支持已确认的 CE DER v1 单一查询，要求完全消费结构。本进程校验完整 token，对端只用已投递且仍有效的版本化镜像。只认签名验证已通过的 DER 槽内唯一、规范的真布尔授权。缺失返回不匹配，未支持的值、约束及未知身份返回无效，不能授予权限。
 - 代码签名测试通过，包括截断、错误命令、版本、额外键、重复授权及拒绝假布尔值。build/phase5a-peer-170540 未传显示配置作为对照，PID 13 第 21705 行返回 supported=1 result=1，未再次出现 matched 断言，PID 15 仍因显示列表为空停止。第 6 号进程第 1965 行的文件交换也成功。
+
+## 2026-12-20 17:13:14 UTC+08:00 · 让 QuartzCore 通过 IOCoreSurfaceRoot 取得缓冲区限制
+
+- build/phase5a-keys-170722 第 89994 行确认 2881 按 IONameMatch 查找 IOCoreSurfaceRoot。新增名称匹配并与 IOProviderClass 分开，仅在已配置的启动显示中接受这一组单键查询。类型 0 连接的 2865 selector 13 按现有 WSM 虚拟设备上限返回 40 字节，包括 64 字节对齐、行长上限 262144、宽高各 16384 和 ABI 版本 1。尚未提供表面分配、锁定或扫描输出。
+- trust_ports 三组通过，覆盖错误名称、连接类型分流、短输出缓冲、版本字段及关闭。build/phase5a-surface-170907 中 backboardd PID 13 第 88639 行 selector 13 成功，88678 行原生 QuartzCore 发出 0x9db9。SpringBoard PID 15 第 15030 和 15048 行先收到主屏回复再收到 543 字节的显示列表，已越过空列表断言。PID 15、41、46 后续均自行 exit(0)，不能当作成功的用户会话。

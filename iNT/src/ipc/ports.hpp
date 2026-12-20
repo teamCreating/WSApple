@@ -1852,6 +1852,7 @@ public:
         kernel.armIO = newName();
         kernel.displayNode = newName();
         kernel.framebuffer = newName();
+        kernel.surfaceRoot = newName();
     }
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);
