@@ -12,6 +12,11 @@
 #include <vector>
 
 namespace iuwp {
+// Only the host panel reader sets this stamp on a desktop frame.
+struct BootFrameStamp {
+    uint32_t pid, version, token, surface, sequence;
+    uint32_t epoch = 0; // First visible sequence after a clear or a change of compositor.
+};
 struct Frame {
     uint32_t width, height;
     std::vector<uint8_t> bgra;
@@ -27,6 +32,16 @@ struct Frame {
     uint64_t retainedStamp = 0, retainedBaseStamp = 0, changedLayers = 0;
     // Full-width scroll subtree, including both bands outside its viewport.
     std::vector<uint8_t> listTexture{};
+    BootFrameStamp boot{};
+
+    bool variedBootRGB() const {
+        if (!boot.sequence || !boot.surface || !width || !height || width > 16384 || height > 16384 ||
+            bgra.size() != uint64_t(width) * height * 4) return false;
+        // A change in alpha alone does not distinguish visible content.
+        for (size_t n = 4; n < bgra.size(); n += 4)
+            if (std::memcmp(bgra.data(), bgra.data() + n, 3)) return true;
+        return false;
+    }
 
     int listShiftFrom(const Frame& previous) const {
         int dy = int(previous.list.down) - int(list.down);

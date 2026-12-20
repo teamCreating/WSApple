@@ -1,33 +1,42 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Compiled inside the pinned checkout's parent. Keep WSM's original module files intact.
+// Built in a private cache from this workspace's WSM modules.
 #![allow(dead_code)]
 extern crate self as wsm_dynarmic_sys;
-#[path = "wsm/crates/wsm-dynarmic-sys/src/lib.rs"]
+#[path = "local/crates/wsm-dynarmic-sys/src/lib.rs"]
 mod ffi;
 pub use ffi::*;
 #[path = "pages.rs"]
 mod vm;
-#[path = "wsm/src/commpage.rs"]
+mod shared;
 mod commpage;
 #[path = "cpu.rs"]
 mod dynarmic;
 
 use commpage::HostClock;
 use dynarmic::{DynarmicCpu, StepExit, ThreadContext};
-use vm::{MappedFile, VmSpace, GUEST_PAGE_SIZE, PROT_WRITE};
+use vm::{MappedFile, VmSpace, GUEST_PAGE_SIZE, PROT_READ, PROT_WRITE};
 #[cfg(test)]
-use vm::{PROT_EXEC, PROT_READ};
+use vm::PROT_EXEC;
 
 fn casp(word: u32) -> bool {
     word & 0xffa0_7c00 == 0x4820_7c00
 }
 
-// Dynarmic treats PAC HINT aliases as NOPs and requires fastmem for CASP.
-// Break only in the translation stream. Guest code loads see the original.
-fn decode_instruction(word: u32) -> u32 {
-    if casp(word) || (word & 0xffff_f01f == 0xd503_201f && matches!((word >> 5) & 127, 7|8|10|12|14|24..=31)) {
-        0xd420_0000
-    } else { word }
+mod arm64e {
+    use super::{ThreadContext, VmSpace, casp};
+
+    // Dynarmic treats PAC HINT aliases as NOPs and requires fastmem for CASP.
+    // Break only in the translation stream. Guest code loads see the original.
+    pub(super) fn translate(word: u32) -> u32 {
+        if casp(word) || (word & 0xffff_f01f == 0xd503_201f && matches!((word >> 5) & 127, 7|8|10|12|14|24..=31)) {
+            0xd420_0000
+        } else { word }
+    }
+
+    // Forward the original fault and PC to Guest::run and the iOS C++ handler.
+    pub(super) fn emulate(_: &mut VmSpace, _: &mut ThreadContext, _: u64) -> bool {
+        false
+    }
 }
 
 fn data_address(addr: u64) -> u64 {
@@ -51,7 +60,7 @@ impl Guest {
         Ok(Self { cpu, vm, clock, regs: ThreadContext::default(), saved: Vec::new(), image: None })
     }
     fn run(&mut self) -> StepExit {
-        let event = self.cpu.run_until_event(&mut self.vm, &self.clock, &mut self.regs);
+        let event = self.cpu.run_slice(&mut self.vm, &self.clock, &mut self.regs);
         if let StepExit::UndefinedInsn {pc, ..} = event {
             if let Some(word) = self.vm.fetch_code_u32(pc).filter(|&w| casp(w)) {
                 return self.compare_pair(pc, word).unwrap_or(event);
@@ -66,7 +75,7 @@ impl Guest {
         let rs = ((word >> 16) & 31) as usize;
         let rn = ((word >> 5) & 31) as usize;
         let rt = (word & 31) as usize;
-        let addr = if rn == 31 { self.regs.sp } else { self.regs.x[rn] };
+        let addr = data_address(if rn == 31 { self.regs.sp } else { self.regs.x[rn] });
         if (rs | rt) & 1 != 0 || addr & 15 != 0 { return None; }
         let pair = |r| {
             let lo = self.regs.x[r] as u128;
@@ -83,7 +92,7 @@ impl Guest {
         self.regs.x[rs] = old as u64;
         if rs != 30 { self.regs.x[rs+1] = (old >> 64) as u64; }
         self.regs.pc = pc + 4;
-        self.cpu.clear_monitor();
+        self.cpu.clear_exclusive_state();
         Some(StepExit::Halted {reason: 0})
     }
 }
@@ -115,20 +124,23 @@ unsafe extern "C" fn probe_open(g: &mut Guest, name: *const u16, units: usize, s
 unsafe extern "C" fn probe_map(g: &mut Guest, addr: u64, len: u64, prot: u32, p: *const u8, n: usize) -> bool {
     if n as u64 > len { return false; }
     let data = if n == 0 { &[] } else { unsafe { std::slice::from_raw_parts(p, n) } };
+    // Process::protectPages enforces the Darwin maximum. Private backing
+    // can become writable after a read-only mapping or a PROT_NONE reserve.
+    let backing_max = prot | PROT_READ | PROT_WRITE;
     // Process::load supplies a subslice of the mapped Mach-O for each segment.
     // Never map file bytes beyond filesize into the zero-filled tail.
     if let Some(file) = &g.image {
         let offset = (p as usize).wrapping_sub(file.as_slice().as_ptr() as usize);
         let full = n as u64 / GUEST_PAGE_SIZE * GUEST_PAGE_SIZE;
         if full != 0 && offset <= file.len() && n <= file.len() - offset {
-            if g.vm.map_file_fixed(addr, full, file.clone(), offset as u64, prot, prot, prot & PROT_WRITE != 0).is_err() {
+            if g.vm.map_file_fixed(addr, full, file.clone(), offset as u64, prot, backing_max, prot & PROT_WRITE != 0).is_err() {
                 return false;
             }
             return full == len || g.vm.map_bytes_fixed(addr + full, len - full, &data[full as usize..],
-                                                        prot, prot, false).is_ok();
+                                                        prot, backing_max, false).is_ok();
         }
     }
-    g.vm.map_bytes_fixed(addr, len, data, prot, prot, false).is_ok()
+    g.vm.map_bytes_fixed(addr, len, data, prot, backing_max, false).is_ok()
 }
 
 #[unsafe(no_mangle)]
@@ -148,14 +160,14 @@ extern "C" fn probe_protect(g: &mut Guest, addr: u64, len: u64, prot: u32) -> bo
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn probe_read(g: &Guest, addr: u64, p: *mut u8, n: usize) -> bool {
-    n == 0 || g.vm.read_bytes(addr, unsafe { std::slice::from_raw_parts_mut(p, n) })
+    n == 0 || g.vm.read_bytes(data_address(addr), unsafe { std::slice::from_raw_parts_mut(p, n) })
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn probe_write(g: &mut Guest, addr: u64, p: *const u8, n: usize) -> bool {
     // Kernel copyout, loader fixups and commpage setup. Process checks
     // permissions before copyout. JIT stores still use guest_write_bytes.
-    n == 0 || g.vm.write_bytes_force(addr, unsafe { std::slice::from_raw_parts(p, n) })
+    n == 0 || g.vm.host_copyout(data_address(addr), unsafe { std::slice::from_raw_parts(p, n) })
 }
 
 #[unsafe(no_mangle)]
@@ -251,7 +263,7 @@ extern "C" fn probe_tls(g: &mut Guest, value: u64) {
 
 #[unsafe(no_mangle)]
 extern "C" fn probe_switch(g: &mut Guest, previous: usize, next: usize) {
-    if previous != next { g.cpu.clear_monitor(); }
+    if previous != next { g.cpu.clear_exclusive_state(); }
     g.saved.resize_with(g.saved.len().max(1 + previous.max(next)), ThreadContext::default);
     g.saved[previous] = std::mem::take(&mut g.regs);
     g.regs = std::mem::take(&mut g.saved[next]);
@@ -284,6 +296,38 @@ fn indirect_loop_yields_without_a_syscall() {
         assert_eq!(unsafe { iuwp_used_ticks() }, budget);
         assert_eq!(g.regs.pc, code);
     }
+}
+
+#[test]
+fn instruction_cache_flush_keeps_the_slice_budget() {
+    let mut g = Guest::new().unwrap();
+    let code = 0x1_0000_0000;
+    let rx = PROT_READ | PROT_EXEC;
+    // ic ivau,x0; subs x1,x1,#1; b.ne -4; svc #0x80
+    let bytes: Vec<u8> = [0xd50b7520u32, 0xf1000421, 0x54ffffe1, 0xd4001001]
+        .into_iter().flat_map(u32::to_le_bytes).collect();
+    g.vm.map_bytes_fixed(code, GUEST_PAGE_SIZE, &bytes, rx, rx, false).unwrap();
+    g.regs.pc = code;
+    g.regs.x[..2].copy_from_slice(&[code, 1024]);
+    unsafe { iuwp_set_ticks(64) };
+    assert_eq!(g.run(), StepExit::Halted { reason: 0 });
+    assert!(unsafe { iuwp_used_ticks() } >= 64);
+    assert!(g.regs.x[1] > 0);
+    unsafe { iuwp_set_ticks(4096) };
+    assert_eq!(g.run(), StepExit::Svc(0x80));
+    assert_eq!(g.regs.x[1], 0);
+}
+
+#[test]
+fn private_pages_can_gain_write_after_a_guard_reservation() {
+    let mut g = Guest::new().unwrap();
+    let base = 0x1_0000_0000;
+    unsafe { assert!(probe_map(&mut g, base, GUEST_PAGE_SIZE, 0, std::ptr::null(), 0)) }
+    assert!(!g.vm.write_u64(base, 17));
+    assert!(probe_protect(&mut g, base, GUEST_PAGE_SIZE, PROT_READ | PROT_WRITE));
+    assert!(g.vm.write_u64(base, 17));
+    assert_eq!(g.vm.read_u64(base), Some(17));
+    assert!(!probe_protect(&mut g, base, GUEST_PAGE_SIZE, PROT_EXEC));
 }
 
 #[test]
@@ -401,6 +445,9 @@ fn borrowed_views_track_permissions_and_outlive_an_alias() {
         assert!(g.vm.map_host_view(a, GUEST_PAGE_SIZE, rw, view));
         assert!(g.vm.map_host_view(b, GUEST_PAGE_SIZE, PROT_READ, view));
     }
+    assert!(!g.vm.host_copyout(b - 1, &[1, 2]));
+    assert_eq!(g.vm.read_u64(b - 8), Some(0));
+    assert_eq!(g.vm.read_u64(b), Some(0));
     g.regs.pc = code;
     g.regs.x[..4].copy_from_slice(&[a, 17, 0, b]);
     assert_eq!(g.run(), StepExit::Svc(0x80));

@@ -90,13 +90,12 @@ class SharedCache {
             throw std::runtime_error("invalid cache mapping count");
         for (size_t i = 0; i < count; ++i) {
             auto m = file.get<MapSlide>(offset + i * sizeof(MapSlide));
-            if (!m.size || (m.address | m.size | m.fileOffset) % kPage ||
-                m.address < first || m.address >= limit || m.size > limit - m.address ||
-                m.protection > 7 || (m.protection & ~m.maxProtection) || (m.protection & 6) == 6)
+            file.bounds(m.fileOffset, m.size);
+            if (!wsapple::abi::valid_cache_mapping(m.address, m.size, m.fileOffset, file.length,
+                                                    first, limit, m.protection, m.maxProtection))
                 throw std::runtime_error("invalid dyld cache mapping");
             if (i == 0 && m.address - first != (expected ? expected->offset : 0))
                 throw std::runtime_error("dyld subcache address mismatch");
-            file.bounds(m.fileOffset, m.size);
             Mapping entry{m, &file};
             if (m.slideSize) {
                 file.bounds(m.slideOffset, m.slideSize);
@@ -193,9 +192,7 @@ public:
             auto sub = main.get<Subcache>(start + i * sizeof(Subcache));
             auto end = std::find(std::begin(sub.suffix), std::end(sub.suffix), char{});
             std::string suffix(sub.suffix, end);
-            if (end == std::end(sub.suffix) || suffix.size() < 2 || suffix.front() != '.' ||
-                suffix.back() == '.' || suffix.find_first_not_of(
-                    ".-_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ") != suffix.npos)
+            if (end == std::end(sub.suffix) || !wsapple::abi::valid_suffix(suffix))
                 throw std::runtime_error("invalid dyld subcache suffix");
             auto subpath = path;
             subpath += suffix;

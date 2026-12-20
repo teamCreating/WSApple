@@ -3,14 +3,15 @@
 // Guest capabilities, two read-only mappings and a host monotonic clock.
 #pragma once
 #include "vm.h"
-#include <bit>
 #include <chrono>
 #include <cstring>
 #include <vector>
 
 namespace idroid::commpage {
-inline constexpr uint32_t kTimebaseNumer = 125, kTimebaseDenom = 3;
-inline constexpr uint64_t kFrequency = 24000000;
+namespace abi = wsapple::abi;
+inline constexpr uint32_t kTimebaseNumer = abi::MACH_TIMEBASE_NUMER;
+inline constexpr uint32_t kTimebaseDenom = abi::MACH_TIMEBASE_DENOM;
+inline constexpr uint64_t kFrequency = abi::APPLE_TIMEBASE_HZ;
 using Ticks = std::chrono::duration<int64_t, std::ratio<1, kFrequency>>;
 inline uint64_t absolute_time() {
     return std::chrono::duration_cast<Ticks>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -25,7 +26,7 @@ inline std::vector<uint8_t> page(bool dynamic, uint64_t memory, bool pac, bool f
     auto put = [&](size_t offset, auto value) {
         std::memcpy(data.data() + offset, &value, sizeof value);
     };
-    constexpr uint8_t shift = std::countr_zero(vm::kPage);
+    constexpr uint8_t shift = abi::GUEST_PAGE_SHIFT;
     constexpr uint8_t ncpu = 1;
     // Cache64, AdvSIMD, VFP, normal memory, event instructions, FMA, uniprocessor.
     uint64_t caps = 0x20 | 0x100 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x8000 |
@@ -34,19 +35,19 @@ inline std::vector<uint8_t> page(bool dynamic, uint64_t memory, bool pac, bool f
     if (pac) caps |= 0x8000000000000ull;
     std::memcpy(data.data(), "commpage 64-bit", 16);
     put(0x010, caps);
-    put(0x01e, uint16_t(3));
+    put(abi::COMMPAGE_VERSION_OFFSET, abi::COMMPAGE_VERSION);
     put(0x020, uint32_t(caps));
-    put(0x024, shift);
-    put(0x025, shift);
-    put(0x026, uint16_t(64));
+    put(abi::COMMPAGE_USER_SHIFT_32_OFFSET, shift);
+    put(abi::COMMPAGE_USER_SHIFT_64_OFFSET, shift);
+    put(abi::COMMPAGE_CACHE_LINE_OFFSET, abi::COMMPAGE_CACHE_LINE_SIZE);
     put(0x02f, uint8_t(1));
     put(0x034, ncpu);
     put(0x035, ncpu);
     put(0x036, ncpu);
-    put(0x037, shift);
+    put(abi::COMMPAGE_KERNEL_SHIFT_OFFSET, shift);
     put(0x038, memory);
     // No direct counter access. Darwin uses traps -3 and -4 for time.
-    if (dynamic) put(0x0a0, wallMicros() - absolute_time() / (kFrequency / 1000000));
+    if (dynamic) put(abi::COMMPAGE_BOOT_TIME_OFFSET, wallMicros() - absolute_time() / (kFrequency / 1000000));
     return data;
 }
 } // namespace idroid::commpage

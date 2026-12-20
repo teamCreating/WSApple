@@ -269,6 +269,19 @@ private:
         if (e.filter == -17) { // EVFILT_WORKLOOP
             if (!loop) return EINVAL_;
             auto command = e.fflags & 0x8000000f;
+            if (command == 0x80000000) { // NOTE_WL_SYNC_IPC
+                // XNU filt_wlupdate_sync_ipc checks the queue word before
+                // trying to extend an existing Mach priority inheritance
+                // chain. No such chain exists in this scheduler. Report
+                // ENOENT without creating a worker or touching a waiter.
+                if (it != notes.end() || (e.fflags & (0x10 | 0x80))) return EINVAL_;
+                if ((e.flags & remove) || !(e.flags & add)) return ENOENT_;
+                if (!(e.flags & disable)) return EINVAL_;
+                bool owned = false;
+                auto status = inspectQueue(p, e, owned);
+                if (status == 70 && (e.fflags & 0x100)) return 0;
+                return status ? status : ENOENT_;
+            }
             if (command == 4 || command == 8) return syncChange(p, loop, e, it, continuation);
             if (e.ident != loop) return EINVAL_;
             if (command != 1) return ENOTSUP_; // NOTE_WL_THREAD_REQUEST

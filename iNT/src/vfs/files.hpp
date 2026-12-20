@@ -51,6 +51,7 @@ class Files {
         std::shared_ptr<LegacyQueue> queue;
         PipeEnd pipeEnd = PipeEnd::none;
         bool nonblocking = false;
+        bool usedOfdLocks = false;
     };
     struct File {
         HANDLE handle;
@@ -70,6 +71,7 @@ class Files {
         {2, {nullptr, false, true, false, 2, "/dev/console", idroid::darwin::O_WRONLY_}}
     };
     Mounts mounts;
+    std::shared_ptr<BootMemory> bootData;
     // A boot can place both guest volumes on the same Windows drive.
     // Use the mount order for st_dev and fsid, reserving zero for devices.
     uint32_t guestDevice(uint32_t serial, std::string_view path) const {
@@ -196,6 +198,11 @@ public:
     bool hasHome() const { return !mounts.home.empty(); }
     bool systemMode() const { return mounts.systemMode(); }
     bool hasSystemData() const { return systemMode() && !mounts.systemData.empty(); }
+    bool inDataGroup(uint32_t gid) const {
+        const auto& c = mounts.credentials;
+        auto groups = std::span(c.groups).first(c.groupCount);
+        return std::ranges::find(groups, gid) != groups.end();
+    }
     bool standaloneApp() const {
         return mounts.bundle.empty() && !mounts.executable.empty() && mounts.executableName.starts_with(Mounts::app);
     }
@@ -240,7 +247,8 @@ private:
         return mounts.systemMode() && (root == "/" || root == Mounts::systemDataRoot) ? apfsVolumeType : 1;
     }
 
-    Result normalize(std::string_view path, int32_t dir, std::string& name) const {
+    Result normalize(std::string_view path, int32_t dir, std::string& name,
+                     std::string_view* link = nullptr) const {
         using namespace idroid::darwin;
         if (path.empty()) return {ENOENT_, true};
         if (!path.starts_with('/')) {
@@ -263,9 +271,40 @@ private:
             if (ch != '/' || !used || name[used - 1] != '/') name[used++] = ch;
         name.resize(used);
         // Preserve Darwin's root aliases without following host symlinks.
-        if (mounts.systemMode() && (within(name, "/etc") || within(name, "/var") || within(name, "/tmp"))) {
-            name.insert(0, "/private");
-            if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+        if (mounts.systemMode()) {
+            struct Alias { std::string_view path, target; bool data; };
+            const Alias aliases[] = {
+                {"/var", "private/var", false}, {"/etc", "private/etc", false},
+                {"/tmp", hasSystemData() ? "private/var/tmp" : "private/tmp", false},
+                {"/Library/Keychains", "../private/var/Keychains", true},
+                {"/Library/Preferences", "../private/var/preferences", true}
+            };
+            for (const auto& alias : aliases) {
+                if ((alias.data && !hasSystemData()) || !within(name, alias.path)) continue;
+                if (link && name == alias.path) *link = alias.target;
+                auto dest = alias.target;
+                if (dest.starts_with("../")) dest.remove_prefix(3);
+                name.replace(1, alias.path.size() - 1, dest);
+                break;
+            }
+        }
+        if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+        if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&
+            mounts.credentials.uid != 64) {
+            // Keep the private system daemon's directory out of unrelated
+            // guest accounts. Reject alternate NT case and short names too.
+            auto relative = dataRelative(name);
+            auto first = relative.substr(0, relative.find('/'));
+            auto tail = first.find('~');
+            if (first.size() <= 8 && tail != first.npos && tail && tail + 1 < first.size() &&
+                first.find_first_not_of("0123456789", tail + 1) == first.npos) return {EACCES_, true};
+            if (!first.empty()) {
+                wchar_t component[255];
+                auto n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, first.data(), int(first.size()),
+                                             component, int(std::size(component)));
+                if (!n || CompareStringOrdinal(component, n, L"Keychains", 9, TRUE) == CSTR_EQUAL)
+                    return {EACCES_, true};
+            }
         }
         return {0};
     }
@@ -285,6 +324,19 @@ private:
     }
 
 public:
+    Result readLink(std::string_view path, int32_t dir, std::string_view& target) {
+        using namespace idroid::darwin;
+        target = {};
+        std::string name;
+        auto result = normalize(path, dir, name, &target);
+        if (result.error || !target.empty()) return result;
+        // Resolve through the normal VFS, including all mount and reparse
+        // point checks. A missing leaf and a non-link have distinct errors.
+        auto fd = open(name, 0, true);
+        if (fd.error) return fd;
+        close(fd.value);
+        return {EINVAL_, true};
+    }
     static constexpr uint64_t descriptorLimit = 256;
 private:
     std::array<uint64_t, descriptorLimit> generations{};
@@ -317,16 +369,81 @@ public:
         return {uint32_t(error), error != 0};
     }
 
+private:
+    Result swapBootFiles(std::string& oldName, std::string& newName) {
+        using namespace idroid::darwin;
+        namespace tx = mutations::txswap;
+        mutations::Path paths[2];
+        mutations::Item probes[2];
+        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName))) return {uint32_t(e), true};
+        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName))) return {uint32_t(e), true};
+        BootMemory::Lock lock(*bootData);
+        if (!lock.owner) return {EAGAIN_, true};
+        for (int i = 0; i < 2; ++i) {
+            // No DELETE on a probe. TxF acquires that access inside the transaction.
+            auto& probe = probes[i];
+            if (int e = probe.lookup(paths[i], true)) return {uint32_t(e), true};
+            if (probe.directory()) return {ENOTSUP_, true};
+            BootMemory::FileOwner key{};
+            if (!GetFileInformationByHandleEx(probe.handle, FileIdInfo, &key.id, sizeof key.id)) return failure();
+            std::memcpy(&key.created, &probe.info.ftCreationTime, sizeof key.created);
+            auto uid = mounts.credentials.uid;
+            auto owner = bootData->findOwner(key);
+            if (owner && owner->privateMode && uid && uid != owner->uid) return {EACCES_, true};
+        }
+        if (tx::same(probes[0].info, probes[1].info)) return {0};
+        if (int e = tx::checkParents(paths[0], paths[1])) return {uint32_t(e), true};
+
+        // Match the live file IDs, including descriptors opened via another alias.
+        // Only an unshared, unguarded writer can temporarily release write access.
+        File* attached[2]{};
+        File* writer = nullptr;
+        for (auto& [fd, file] : files) {
+            if (!systemDataFile(fd) || (file.flags & O_DIRECTORY_)) continue;
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(file.handle, &info)) return failure();
+            int index = tx::same(info, probes[0].info) ? 0 : tx::same(info, probes[1].info) ? 1 : -1;
+            if (index < 0) continue;
+            if (attached[index] || file.description.use_count() != 1 || file.guard || file.guardFlags)
+                return {EBUSY_, true};
+            attached[index] = &file;
+            if (!file.writable) continue;
+            if (writer || (file.flags & O_APPEND_) || file.description->usedOfdLocks) return {EBUSY_, true};
+            writer = &file;
+        }
+
+        tx::WriterLease lease;
+        if (writer) {
+            int e = lease.suspend(writer->handle, writer->readable);
+            if (e) return {uint32_t(e), true};
+        }
+        int error = mutations::transactionSwap(paths[0], paths[1], probes[0].info, probes[1].info);
+        if (!error) {
+            if (attached[0]) attached[0]->name.swap(newName);
+            if (attached[1]) attached[1]->name.swap(oldName);
+        }
+        if (!lease.restore()) {
+            // The original handle was closed. Retain only the metadata anchor.
+            writer->writable = writer->readable = false;
+            return {EIO_, true};
+        }
+        return {uint32_t(error), error != 0};
+    }
+
+public:
     Result rename(std::string_view from, int32_t source, std::string_view to, int32_t target, uint32_t flags) {
         using namespace idroid::darwin;
-        constexpr uint32_t exclusive = 4, noFollowAny = 0x10;
-        if (flags & ~(exclusive | noFollowAny)) return {ENOTSUP_, true};
+        constexpr uint32_t swap = 2, exclusive = 4, noFollowAny = 0x10;
+        if (flags & ~(swap | exclusive | noFollowAny)) return {ENOTSUP_, true};
+        if ((flags & swap) && (flags & exclusive)) return {EINVAL_, true};
         std::string oldName, newName;
         auto first = dataPath(from, source, oldName, false);
         if (first.error) return first;
         auto second = dataPath(to, target, newName, false);
         if (second.error) return second;
-        auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName), flags & exclusive);
+        if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
+        auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
+                                flags & exclusive, flags & swap);
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -383,8 +500,21 @@ public:
     bool sharedObject(uint64_t fd) const {
         return files.contains(fd) && files.at(fd).description->object;
     }
+    void setDataIdentity(std::shared_ptr<BootMemory> pool, const Mounts::Credentials& credentials) {
+        bootData = std::move(pool);
+        mounts.credentials = credentials;
+    }
+    Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir) {
+        using namespace idroid::darwin;
+        if (!hasSystemData()) return {ENOTSUP_, true};
+        std::string name;
+        auto result = dataPath(path, dir, name, false);
+        if (result.error) return result;
+        if (privateMode && !bootData) return {ENOTSUP_, true};
+        return open(name, flags, false, AT_FDCWD_, privateMode);
+    }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
-                int32_t dir = idroid::darwin::AT_FDCWD_) {
+                int32_t dir = idroid::darwin::AT_FDCWD_, uint16_t privateMode = 0) {
         using namespace idroid::darwin;
         std::string name;
         auto result = normalize(path, dir, name);
@@ -441,6 +571,11 @@ public:
             files.emplace(fd, File{nullptr, readable, writable, false, stream, name, flags});
             return {fd};
         }
+        // System Mode exposes only the devices registered above. A probe
+        // for an absent node (e.g. logd opening /dev/oslog O_RDWR) must
+        // fail at lookup, before the firmware mount's write check.
+        if (systemMode() && path.starts_with("/dev/"))
+            return {uint64_t((flags & O_CREAT_) ? EROFS_ : ENOENT_), true};
         std::filesystem::path base;
         bool readOnlyMount = false, firmware = false;
         if (path == "/App" || path.starts_with(Mounts::app)) {
@@ -520,12 +655,49 @@ public:
                                           base == mounts.sysroot) ? &readOnlyRoots : nullptr;
             if (int e = item.resolve(base, path, roots, firmware)) return {uint32_t(e), true};
             ULONG disposition = !(flags & O_CREAT_) ? FILE_OPEN : flags & O_EXCL_ ? FILE_CREATE : FILE_OPEN_IF;
-            ULONG options = (flags & O_DIRECTORY_) ? FILE_DIRECTORY_FILE : metadata ? 0 : FILE_NON_DIRECTORY_FILE;
+            // Darwin permits an existing directory to be opened O_RDONLY
+            // without O_DIRECTORY. Inspect the pinned handle for its type.
+            ULONG options = (flags & O_DIRECTORY_) ? FILE_DIRECTORY_FILE :
+                (writable || (flags & O_CREAT_)) ? FILE_NON_DIRECTORY_FILE : 0;
             HANDLE h = nullptr;
             BY_HANDLE_FILE_INFORMATION info{};
+            // Serialize guest data opens with permission publication. Keep the
+            // actual NT create result: O_CREAT on an existing file retains its mode.
+            std::optional<BootMemory::Lock> lock;
+            if (bootData && !readOnlyMount && !metadata && hasSystemData()) {
+                lock.emplace(*bootData);
+                if (!lock->owner) return {EAGAIN_, true};
+                if (privateMode && bootData->ownerCount >= std::size(bootData->owners)) return {ENOSPC_, true};
+            }
+            bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
-                                       sharing, h, info))
+                                       sharing, h, info, &created))
                 return {uint32_t(e), true};
+            if (lock && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                BootMemory::FileOwner key{};
+                if (!GetFileInformationByHandleEx(h, FileIdInfo, &key.id, sizeof key.id)) {
+                    auto failed = failure();
+                    CloseHandle(h);
+                    return failed;
+                }
+                std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
+                auto existing = bootData->findOwner(key);
+                auto uid = mounts.credentials.uid;
+                if (existing && existing->privateMode && uid) {
+                    auto shift = uid == existing->uid ? 6 : inDataGroup(existing->gid) ? 3 : 0;
+                    auto allowed = existing->privateMode >> shift;
+                    if ((readable && !(allowed & 4)) || (writable && !(allowed & 2))) {
+                        CloseHandle(h);
+                        return {EACCES_, true};
+                    }
+                }
+                if (created && privateMode) {
+                    key.uid = uid;
+                    key.gid = mounts.credentials.gid;
+                    key.privateMode = privateMode;
+                    bootData->owners[bootData->ownerCount++] = key;
+                }
+            }
             if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) flags |= O_DIRECTORY_;
             // Defer destructive operations until the final handle has been
             // checked for links, including a hard link to a file outside home.
@@ -680,6 +852,8 @@ public:
     Result lock(uint64_t fd, uint32_t command, FileLock& request) {
         auto& file = files.at(fd);
         int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, mounts.cancelled);
+        // OFD lock ownership is keyed by the Windows handle, which must stay stable.
+        if (!error && command >= 90 && command != 92) file.description->usedOfdLocks = true;
         return {uint32_t(error), error != 0};
     }
 
@@ -705,6 +879,17 @@ public:
             f.description->nonblocking = (arg & O_NONBLOCK_) != 0;
             return {0};
         case 51: case 85: return sync(fd); // F_FULLFSYNC, F_BARRIERFSYNC
+        case 63: case 64: { // F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS
+            if (!hasSystemData()) return {EINVAL_, true};
+            if (cmd == 64 && f.readOnlyMount) return {EROFS_, true};
+            if (!systemDataFile(fd)) return {ENOTSUP_, true};
+            // The isolated data volume has one synthetic class, as in
+            // open_dprotected_np. Only confirmation of that class is supported.
+            constexpr uint32_t classD = 4;
+            if (cmd == 63) return {classD};
+            if (arg != classD) return {ENOTSUP_, true};
+            return {0};
+        }
         case 50: case 102: // F_GETPATH / F_GETPATH_NOFIRMLINK
             if (f.description->socket || f.description->necp || f.description->queue) return {EBADF_, true};
             if (f.name.size() >= 1024) return {ENAMETOOLONG_, true};
@@ -835,6 +1020,10 @@ public:
     }
 
     uint32_t volumeType(uint64_t fd) const { return volumeType(volumeRoot(guestPath(fd))); }
+    bool mountPoint(uint64_t fd) const {
+        auto path = guestPath(fd);
+        return path == volumeRoot(path);
+    }
 
     Result volume(uint64_t fd, uint32_t uid, VolumeInfo& out) const {
         using namespace idroid::darwin;
@@ -874,7 +1063,12 @@ public:
         return {ENOTSUP_, true};
     }
 
-    Result stat(uint64_t fd, idroid::darwin::stat64_& out) {
+    bool systemDataFile(uint64_t fd) const {
+        const auto& file = files.at(fd);
+        return hasSystemData() && file.handle && !file.readOnlyMount && within(file.name, Mounts::systemDataRoot);
+    }
+
+    Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         auto h = files.at(fd).handle;
@@ -924,6 +1118,7 @@ public:
             return {time.QuadPart / perSecond - epoch, time.QuadPart % perSecond * 100};
         };
         out = {};
+        if (key) *key = {id, basic.CreationTime.QuadPart, 0, 0};
         out.dev = int32_t(guestDevice(uint32_t(id.VolumeSerialNumber), files.at(fd).name));
         std::memcpy(&out.ino, id.FileId.Identifier, sizeof out.ino);
         out.mode = standard.Directory ? 0040555 : 0100444;

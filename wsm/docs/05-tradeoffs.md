@@ -6,7 +6,7 @@
 
 ## 1. Phase 2 采用 x86sim/dynarmic
 
-Windows x64 上的 [Dynarmic 适配器](../src/dynarmic.rs) 通过 [C++ 桥接层](../crates/wsm-dynarmic-sys) 使用 A64 前端、x64 代码生成、页表和精确故障回调。真实 Darwin 程序按事件运行。差分测试用 `Step` 遵守指令预算，保留解释器与基线 JIT 作对照。[指令测试](../tests/vm_and_dynarmic.rs) 覆盖 LSE、LDAPR、TLS、取指缓存失效和精确缺页。[固件测试](../tests/phase2_firmware.rs) 覆盖 dyld 与 libSystem 的真实启动路径。
+Windows x64 上的 [Dynarmic 适配器](../../engines/dynarmic/mod.rs) 通过 [C++ 桥接层](../crates/wsm-dynarmic-sys) 使用 A64 前端、x64 代码生成、页表和精确故障回调。真实 Darwin 程序按事件运行。差分测试用 `Step` 遵守指令预算，保留解释器与基线 JIT 作对照。[指令测试](../tests/vm_and_dynarmic.rs) 覆盖 LSE、LDAPR、TLS、取指缓存失效和精确缺页。[固件测试](../tests/phase2_firmware.rs) 覆盖 dyld 与 libSystem 的真实启动路径。
 
 早期 MSVC 试验编译过 Unicorn 2.1.3，Rust 回调适配未完成。下表区分当前实现和后续备选方案。
 

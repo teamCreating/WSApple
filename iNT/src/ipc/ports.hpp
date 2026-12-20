@@ -2,6 +2,7 @@
 #include "kernel/gen/trap_names.inc"
 #include "kernel/ipc_types.h"
 #include "mig.hpp"
+#include "io_digitizer_client.hpp"
 #include "../services/frontboard.hpp"
 #include "../services/trust.hpp"
 #include "../services/trust_bootstrap.hpp"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -22,6 +24,16 @@
 
 namespace iuwp {
 using Args = std::array<uint64_t, 8>;
+
+// Named objects remain resident until explicitly emptied or released. The
+// state belongs to the object, even when only a subrange is currently mapped.
+struct PurgeState {
+    LONG mode = 0;
+    std::shared_ptr<SharedEntry> named{};
+    // Only the payload pages after this private prefix are guest-visible.
+    std::shared_ptr<void> prefix{};
+    LONG* control() { return prefix ? static_cast<LONG*>(prefix.get()) : &mode; }
+};
 
 class Ports {
     enum class Sender { normal, trustd, client, session };
@@ -42,6 +54,11 @@ class Ports {
         bool localDescriptor = false;
         bool holdsDestinationSend = false;
         uint32_t memoryReply = 0;
+        uint32_t surfaceReply = 0;
+        KernelMessages::SwapReply swapReply{};
+        std::vector<uint32_t> senderNames{};
+        std::vector<uint32_t> bankOffsets{};
+        std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -58,6 +75,7 @@ class Ports {
         uint32_t sequence = 0;
         uint32_t transit = 0; // queue that currently holds this receive right
         uint32_t connectionFor = 0; // stable task-local listener identity
+        bool anonymousConnection = false;
         bool published = false, bootstrapShadow = false;
         bool movable = true;
         uint32_t makeCount = 0, inFlight = 0;
@@ -70,6 +88,7 @@ class Ports {
         bool strict = false, importance = false, tempOwner = false, specialReply = false;
         std::deque<Envelope> queue;
         uint32_t reservedReplies = 0;
+        uint32_t queuedOnce = 0; // local send-once descriptors awaiting copyout
         bool full(bool once = false) const {
             return queue.size() + reservedReplies >= maxQueueLimit || (!once && queue.size() >= limit);
         }
@@ -85,6 +104,11 @@ class Ports {
         uint32_t auxCapacity;
         Clock::time_point deadline;
         bool sharedReply;
+    };
+    struct ReceivePlan {
+        ReceiveWait wait;
+        uint32_t timeout;
+        bool badVector;
     };
     std::deque<ReceiveWait> receivers;
     static_assert(sizeof(Header) == 24);
@@ -145,10 +169,17 @@ class Ports {
         std::vector<std::shared_ptr<void>> shared{};
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
-        size_t size() const { return shared.empty() ? bytes.size() : shared.size() * kPage; }
+        std::shared_ptr<PurgeState> purge{};
+        // Surface rights share the queue accounting, never mach_vm_map.
+        std::shared_ptr<IOSurfaceStore::Shared> surface{};
+        size_t size() const {
+            if (surface) return surface->length;
+            return shared.empty() ? bytes.size() : shared.size() * kPage;
+        }
     };
     std::map<uint32_t, MemoryEntry> memoryEntries;
     size_t entryBytes = 0;
+    std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
     struct Semaphore { uint32_t count; bool lifo; };
     struct SemaphoreWait {
@@ -158,8 +189,11 @@ class Ports {
         bool signalled = false;
     };
     std::map<uint32_t, Semaphore> semaphores;
+    std::map<uint32_t, KernelMessages::IOObject> ioObjects;
+    IODigitizerClient digitizer;
+    IOSurfaceStore surfaces;
     std::deque<SemaphoreWait> semaphoreWaiters;
-    uint32_t threadName = 0, restrictedName = 0;
+    uint32_t threadName = 0, restrictedName = 0, queuedTaskNames = 0;
     uint32_t next = KernelMessages::taskVoucher + 0x100;
     size_t queued = 0;
     uint64_t nextActivity = 1;
@@ -225,26 +259,69 @@ class Ports {
     uint32_t copySendRight(uint32_t name) {
         if (!name) return 0;
         auto& refs = kernelSends[name];
+        if (name == KernelMessages::taskVoucher && !refs) ++bankGeneration;
         if (refs < 65535) ++refs;
         return name;
+    }
+
+    uint32_t makeNamed(MemoryEntry& entry, uint32_t size, std::shared_ptr<void> imported = {}) {
+        // A surviving one-page alias can pin a whole section after the last
+        // send right dies. Bound the live objects independently of port names.
+        std::erase_if(namedObjects, [](const auto& weak) { return weak.expired(); });
+        size_t available = 64u << 20;
+        for (const auto& weak : namedObjects) available -= weak.lock()->named->length;
+        if (namedObjects.size() >= 256 || size > available) return shortage;
+
+        // Only a freshly allocated, complete object can acquire an outgoing
+        // transport address. An imported lease cannot be forwarded.
+        auto view = std::move(imported);
+        if (!view && systemTransport() && entry.protection == 3 && size <= maxSessionPayload - kPage) {
+            view = session.mapping(entry.sessionAddress, size + kPage);
+            if (!view) return shortage;
+        }
+        entry.purge = std::make_shared<PurgeState>();
+        auto& section = entry.purge->named;
+        if (view) {
+            entry.purge->prefix = view;
+            section = std::make_shared<SharedEntry>(SharedEntry{
+                {}, {view, static_cast<uint8_t*>(view.get()) + kPage}, size, entry.protection});
+        } else {
+            IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr));
+            section = SharedEntry::map(std::move(handle), size, entry.protection);
+            if (!section) return shortage;
+        }
+        for (size_t offset = 0; offset < size; offset += kPage)
+            entry.shared.emplace_back(entry.purge, static_cast<uint8_t*>(section->view.get()) + offset);
+        namedObjects.emplace_back(entry.purge);
+        return success;
     }
 
     template<class Guest>
     uint32_t makeEntry(Guest& guest, uint64_t& length, uint64_t source, uint32_t permission, uint32_t& name) {
         if (trace) std::fprintf(stderr, " memory-entry=%llx+%llx permission=%x",
                                 (unsigned long long)source, (unsigned long long)length, permission);
-        // ioswine vm.c: snapshot the bytes before the sender can unmap the
-        // source. Never disclose unrelated data at the end of the last page.
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
-        auto mode = permission & ~(isMask | 3u);
-        if (mode != vmCopy && mode != vmShare) return unsupported;
+        constexpr uint32_t useDataAddress = 0x100000;
+        constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
+        // CADisplayStateControl publishes a small, read-only structure at
+        // the start of a page. A live share grants the containing pages,
+        // unlike a VM_COPY snapshot whose unused tail stays zero.
+        const bool dataReader = permission == (vmShare | useDataAddress | 1u);
+        auto mode = dataReader ? vmShare : permission & ~(isMask | 3u);
+        if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
         if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
         MemoryEntry entry{{}, permission & 3u, 1};
-        if (mode == vmShare) {
-            if (source % kPage || length % kPage) return invalidArgument;
+        if (mode == namedPurgable) {
+            if (source || (permission & isMask)) return invalidArgument;
+            if (!guest.memory.supportsSharedFiles()) return unsupported;
+            if (auto error = makeNamed(entry, uint32_t(round_up(length)))) return error;
+        } else if (mode == vmShare) {
+            if (source % kPage || (!dataReader && length % kPage)) return invalidArgument;
+            length = round_up(length);
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
-                                                &entry.section, systemTransport() ? &entry.sessionAddress : nullptr))
+                                                &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
+                                                dataReader))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));
@@ -264,8 +341,12 @@ class Ports {
                        uint64_t offset, uint32_t copy, uint32_t inherit) {
         if (!object) return guest.mapAnonymous(address, length, mask, flags, current, maximum);
         auto it = memoryEntries.find(object);
-        if (it == memoryEntries.end() || !kernelSends.contains(object)) return invalidArgument;
+        if (it == memoryEntries.end() || it->second.surface || !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
+        // All supported entries start on page boundaries, so returning
+        // the data address of a live alias requires no displacement.
+        constexpr uint32_t returnDataAddress = 0x100000;
+        if (!copy && !entry.shared.empty()) flags &= ~returnDataAddress;
         if (copy > 1 || (!copy && entry.shared.empty()) || (flags & ~0xff004001u)) return unsupported;
         if (inherit > 2 || !length || offset % kPage || offset > entry.size() ||
             length > entry.size() - offset) return invalidArgument;
@@ -277,7 +358,7 @@ class Ports {
         if (!entry.shared.empty()) {
             auto size = round_up(length);
             auto backing = std::span(entry.shared).subspan(offset / kPage, size / kPage);
-            if (!copy) return guest.mapPages(address, size, mask, flags, current, maximum, backing);
+            if (!copy) return guest.mapPages(address, size, mask, flags, current, maximum, backing, 0, entry.purge);
             std::vector<uint8_t> snapshot(size);
             for (size_t i = 0; i < backing.size(); ++i)
                 std::memcpy(snapshot.data() + i * kPage, backing[i].get(), kPage);
@@ -302,16 +383,131 @@ class Ports {
         return true;
     }
 
+    // Self-directed Mach RPCs (including IOHIDEventSystem) can carry a
+    // restricted task name. The queue owns a reference independently of
+    // visible urefs. It never conveys a task control right to another task.
+    bool releaseLocalDescriptor(uint32_t name, bool deliver) {
+        if (!name || name != restrictedName) return releaseEntry(name, deliver);
+        if (deliver) copySendRight(name);
+        if (!--queuedTaskNames && !kernelSends.contains(name)) restrictedName = 0;
+        return true;
+    }
+
+    uint32_t queueSurface(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
+        if (!surface || memoryEntries.size() >= 256 || surface->length > (64u << 20) - entryBytes) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 1};
+        entry.surface = surface;
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += surface->length;
+        return name;
+    }
+
+    // The guest's mapping APIs are private to Ports. Passing Process directly
+    // to IOKit would make its requires checks silently select "unsupported".
+    template<class Guest>
+    class IOMemory {
+        Guest& task;
+        Ports& owner;
+    public:
+        uint32_t pendingSurfacePort = 0;
+        IOMemory(Guest& guest, Ports& ports) : task(guest), owner(ports) {}
+        std::shared_ptr<void> sharedSurface(uint64_t& address, uint32_t length) {
+            if (!owner.systemTransport() || !owner.publishedImage || owner.sessionDisconnected) return {};
+            return owner.session.mapping(address, length);
+        }
+        uint32_t createSurfacePort(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
+            return pendingSurfacePort = owner.queueSurface(surface);
+        }
+        std::shared_ptr<IOSurfaceStore::Shared> surfacePort(uint32_t name) const {
+            auto it = owner.memoryEntries.find(name);
+            if (it == owner.memoryEntries.end() || !owner.kernelSends.contains(name)) return {};
+            return it->second.surface;
+        }
+        bool copyIn(uint64_t p, void* data, size_t n) { return task.copyIn(p, data, n); }
+        uint32_t mapSessionView(uint64_t& base, uint32_t length, const std::shared_ptr<void>& view) {
+            return task.mapSessionView(base, length, view);
+        }
+        void unmapSessionView(uint64_t base, uint32_t length, const std::shared_ptr<void>& view) {
+            task.unmapSessionView(base, length, view);
+        }
+        bool copyOut(uint64_t p, const void* data, size_t n) { return task.copyOut(p, data, n); }
+    };
+
+    bool isSurfaceClient(const KernelMessages::IOObject& obj) const {
+        return obj.kind == KernelMessages::IOObject::connection && !obj.consumed &&
+               kernel.surfaceRoot && obj.service == kernel.surfaceRoot;
+    }
+    static void traceSurfaceMethod(const IOMethodRequest& q) {
+        std::fprintf(stderr, " surface-method=%u scalars=%u in=%zu out=%u/%u", q.selector,
+                     q.scalarCount, q.input.size(), q.scalarCapacity, q.inlineCapacity);
+        if (q.selector == 35 && q.scalarCount == 2 && q.scalars[1] <= UINT32_MAX)
+            std::fprintf(stderr, " options=%x", uint32_t(q.scalars[1]));
+        if (q.selector != 0 || q.scalarCount != 1) return;
+        std::fprintf(stderr, " child=%d", int(q.scalars[0] != 0));
+        IOPropertyInfo fields[16]{};
+        if (!ioServiceMatch(q.input, fields)) {
+            std::fprintf(stderr, " dictionary=unparsed");
+            return;
+        }
+        for (auto& f : fields) {
+            if (!f.kind) break;
+            // Never dump string values, memory addresses, or opaque buffers.
+            auto key = f.key;
+            if (!key.starts_with("IOSurface") || key.size() > 64 ||
+                key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+                    != std::string_view::npos) key = "other";
+            std::fprintf(stderr, " %.*s[%u]", int(key.size()), key.data(), f.kind);
+            if (f.kind == 4 && f.scalar <= UINT32_MAX &&
+                (key == "IOSurfaceWidth" || key == "IOSurfaceHeight" || key == "IOSurfacePixelFormat" ||
+                 key == "IOSurfaceBytesPerElement" || key == "IOSurfaceBytesPerRow" || key == "IOSurfaceAllocSize" ||
+                 key == "IOSurfaceElementWidth" || key == "IOSurfaceElementHeight" || key == "IOSurfaceOffset" ||
+                 key == "IOSurfaceCacheMode" || key == "IOSurfaceMapCacheAttribute"))
+                std::fprintf(stderr, "=%u", uint32_t(f.scalar));
+        }
+    }
+    void retireSurfacesIfClosed() {
+        if (std::ranges::none_of(ioObjects, [&](auto& entry) { return isSurfaceClient(entry.second); }))
+            surfaces.retireAll();
+    }
+    void releaseIOWake(uint32_t name) {
+        auto wake = ports.find(name);
+        if (wake != ports.end()) {
+            --wake->second.inFlight;
+            checkSenders(wake->second);
+        }
+    }
+    void releaseIOObject(uint32_t name) {
+        auto node = ioObjects.extract(name);
+        if (node.empty()) return;
+        if (isSurfaceClient(node.mapped())) retireSurfacesIfClosed();
+        digitizer.release(name, [this](uint32_t wake) { releaseIOWake(wake); });
+        releaseIOWake(node.mapped().wake);
+    }
+
+    KernelMessages::IOObject* swapOwner(KernelMessages::SwapReply offer) {
+        auto it = ioObjects.find(offer.client);
+        if (it == ioObjects.end() || it->second.consumed || it->second.offered != offer.token) return nullptr;
+        return &it->second;
+    }
     void discard(const Envelope& envelope) {
         auto& bytes = envelope.bytes;
         if (envelope.memoryReply) releaseEntry(envelope.memoryReply, false);
-        // Drop a never-delivered semaphore when its reply port is destroyed.
-        if (!envelope.local && bytes.size() == 40 && (field<uint32_t>(bytes.data()) & complexMessage)
+        if (envelope.surfaceReply) surfaces.finishReply(envelope.surfaceReply, false);
+        if (envelope.swapReply.token)
+            if (auto client = swapOwner(envelope.swapReply)) client->offered = 0;
+        // Drop a never-delivered object when its reply port is destroyed.
+        if (!envelope.local && (bytes.size() == 40 || bytes.size() == 52) &&
+            (field<uint32_t>(bytes.data()) & complexMessage) && field<uint32_t>(bytes.data() + 24) == 1
             && field<uint32_t>(bytes.data() + 36) == (moveSend << 16)) {
             auto name = field<uint32_t>(bytes.data() + 28);
-            if (!kernelSends.contains(name)) semaphores.erase(name);
+            if (!kernelSends.contains(name)) {
+                semaphores.erase(name);
+                releaseIOObject(name);
+            }
         }
-        queued -= bytes.size() + envelope.aux.size() + envelope.outOfLine.size();
+        queued -= bytes.size() + envelope.aux.size() + envelope.outOfLine.size() + envelope.portNames.size() * 4;
         pendingSessionBytes -= envelope.sectionBytes;
     }
 
@@ -381,7 +577,7 @@ class Ports {
     // A pending reply and an armed notification also own send-once rights,
     // even before the receiving task acquires a name for the right.
     uint32_t sendOnceCount(uint32_t name) const {
-        uint32_t count = ports.at(name).reservedReplies;
+        uint32_t count = ports.at(name).reservedReplies + ports.at(name).queuedOnce;
         for (auto& [_, target] : sendOnce) count += target == name;
         for (auto& [_, request] : deathNotices) count += request.target == name;
         for (auto& [_, port] : ports) {
@@ -400,6 +596,34 @@ class Ports {
         if (it == ports.end()) return sets.contains(name) || kernelSends.contains(name) ||
             sendOnce.contains(name) || deadNames.contains(name) ? invalidRight : invalidName;
         if (it->second.transit) return it->second.sends ? invalidRight : invalidName;
+        return success;
+    }
+    // XNU mach_port_get_refs reports this task's user references. A live
+    // name lacking the requested right succeeds with zero, even for a
+    // shared port. Neither queued transfers nor remote holders add urefs.
+    uint32_t portReferences(uint32_t name, uint32_t right, uint32_t& count) {
+        constexpr uint32_t sendRight = 0, receive = 1, once = 2, set = 3, dead = 4;
+        if (right >= 6) return invalidValue; // slot 5 is obsolete MACH_PORT_RIGHT_LABELH
+        if (!name || name == UINT32_MAX) {
+            // MACH_PORT_NULL and MACH_PORT_DEAD are special send values.
+            if (right != sendRight && right != once) return invalidName;
+            count = 1;
+            return success;
+        }
+        refreshSharedName(name);
+        if (auto it = ports.find(name); it != ports.end()) {
+            const auto& p = it->second;
+            if (p.transit && !p.sends) return invalidName;
+            count = right == sendRight ? p.sends : uint32_t(right == receive && !p.transit);
+        } else if (auto it = kernelSends.find(name); it != kernelSends.end()) {
+            count = right == sendRight ? it->second : 0;
+        } else if (auto it = deadNames.find(name); it != deadNames.end()) {
+            count = right == dead ? it->second : 0;
+        } else if (sendOnce.contains(name) || sessionOnce.contains(name)) {
+            count = right == once;
+        } else if (sets.contains(name)) {
+            count = right == set;
+        } else return invalidName;
         return success;
     }
     uint32_t portContext(uint32_t name, uint64_t& value, bool set) {
@@ -530,6 +754,14 @@ class Ports {
         return desc;
     }
 
+    // A null or dead port carries no rights, but MIG still checks the
+    // receive disposition in the descriptor (including firehose replies).
+    static bool emptyPortDisposition(uint8_t& disposition) {
+        if (disposition == copySend || disposition == makeSend) disposition = moveSend;
+        if (disposition == 21) disposition = 18; // MAKE_SEND_ONCE -> MOVE_SEND_ONCE
+        return disposition == moveReceive || disposition == moveSend || disposition == 18;
+    }
+
     template<class Guest>
     uint32_t snapshot(Guest& guest, const std::vector<uint8_t*>& ranges, size_t inlineBytes,
                       std::vector<uint8_t>& payload) {
@@ -592,7 +824,7 @@ class Ports {
     // The receive right follows the containing message until copyout. Validate
     // every descriptor and aggregate move counts before modifying any name.
     template<class Capture>
-    uint32_t transfer(std::vector<uint8_t>& bytes, uint32_t remote, bool movingDestination,
+    uint32_t transfer(std::vector<uint8_t>& bytes, uint32_t remote, bool movingDestination, uint32_t onceDestination,
                       std::optional<uint32_t> packedCount, Capture capture) {
         using namespace idroid::ipc;
         if (bytes.size() < 28) return sendTooSmall;
@@ -602,6 +834,7 @@ class Ports {
         std::vector<uint8_t*> ranges;
         struct Change { unsigned sends = 0, held = 0, made = 0; bool receive = false; };
         std::map<uint32_t, Change> changes;
+        std::map<uint32_t, uint32_t> onceTargets;
         if (movingDestination) changes[remote].sends = 1;
         for (size_t i = 0; i < count; ++i) {
             auto desc = takeDescriptor(rest);
@@ -613,12 +846,18 @@ class Ports {
             }
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) {
-                if (desc[10] == makeSend || desc[10] == copySend) desc[10] = moveSend;
-                if (desc[10] != moveSend && desc[10] != moveReceive) return MACH_SEND_INVALID_RIGHT;
+                if (!emptyPortDisposition(desc[10])) return MACH_SEND_INVALID_RIGHT;
+                continue;
+            }
+            if (desc[10] == 18) {
+                auto once = sendOnce.find(name);
+                if (once == sendOnce.end() || name == onceDestination || !canReceive(once->second) ||
+                    !onceTargets.emplace(name, once->second).second) return MACH_SEND_INVALID_RIGHT;
+                std::memcpy(desc, &once->second, 4);
                 continue;
             }
             auto& delta = changes[name];
-            if (memoryEntries.contains(name)) {
+            if (name == restrictedName || memoryEntries.contains(name)) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= delta.sends ||
                     (desc[10] != copySend && desc[10] != moveSend)) return MACH_SEND_INVALID_RIGHT;
@@ -655,9 +894,15 @@ class Ports {
         }
         if (!ranges.empty())
             if (auto error = capture(ranges)) return error;
+        for (auto [name, target] : onceTargets) {
+            sendOnce.erase(name);
+            ++ports.at(target).queuedOnce;
+            nameGone(name, false);
+        }
         for (auto& [name, delta] : changes) {
-            if (auto entry = memoryEntries.find(name); entry != memoryEntries.end()) {
-                entry->second.inFlight += delta.held;
+            if (auto entry = memoryEntries.find(name); name == restrictedName || entry != memoryEntries.end()) {
+                if (name == restrictedName) queuedTaskNames += delta.held;
+                else entry->second.inFlight += delta.held;
                 auto& refs = kernelSends.at(name);
                 refs -= delta.sends;
                 if (!refs) {
@@ -686,6 +931,36 @@ class Ports {
         return (e.local || e.localDescriptor || field<uint32_t>(e.bytes.data() + 20) == 69) &&
                (field<uint32_t>(e.bytes.data()) & complexMessage)
             ? field<uint32_t>(e.bytes.data() + 24) : 0;
+    }
+    // Keep the receive name private until the descriptor leaves its queue.
+    // A discarded send-once right generates MACH_NOTIFY_SEND_ONCE.
+    uint32_t finishOnce(uint32_t target, bool deliver, bool shared) {
+        if (!target || target == UINT32_MAX) return target;
+        if (shared) {
+            if (sessionDisconnected || session.lost()) return UINT32_MAX;
+            auto name = deliver ? newName() : 0;
+            if (name) sessionOnce.emplace(name, target);
+            else session.call(SessionIpc::release, target);
+            return name;
+        }
+        auto it = ports.find(target);
+        if (it == ports.end()) return UINT32_MAX;
+        --it->second.queuedOnce;
+        auto name = deliver ? newName() : 0;
+        if (name) sendOnce.emplace(name, target);
+        else notify(target, 71, 0);
+        return name;
+    }
+    void finishPortArray(std::span<const uint32_t> names, bool deliver) {
+        for (auto name : names) {
+            if (!name || name == UINT32_MAX) continue;
+            auto it = ports.find(name);
+            if (it == ports.end()) continue;
+            auto& port = it->second;
+            --port.inFlight;
+            if (deliver && port.sends < 65535) ++port.sends;
+            checkSenders(port);
+        }
     }
     void destroy(uint32_t name) {
         // Drain iteratively, including undelivered receive rights. Guest input
@@ -717,18 +992,27 @@ class Ports {
             // can itself enqueue a notification addressed to this port.
             auto detached = ports.extract(it);
             auto dying = detached.key();
+            if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});
             if (kernel.bootstrapPort == dying) kernel.bootstrapPort = 0;
             std::replace(kernel.hostPorts.begin(), kernel.hostPorts.end(), dying, 0u);
             std::replace(kernel.registered.begin(), kernel.registered.end(), dying, 0u);
             if (!services.empty()) std::erase_if(services, [&](const auto& e) { return e.second == dying; });
             timers.erase(dying);
             auto& old = detached.mapped();
+            for (auto once = sendOnce.begin(); once != sendOnce.end();) {
+                if (once->second != dying) { ++once; continue; }
+                auto alias = once->first;
+                once = sendOnce.erase(once);
+                deadNames[alias] = 1;
+                nameGone(alias, true);
+            }
             if (old.shared) session.call(SessionIpc::destroy, old.shared);
             if (old.sends) deadNames[dying] = old.sends;
             nameGone(dying, old.sends != 0);
             notify(old.noSenders, 71, 0);
             for (auto& e : old.queue) {
                 dropReply(e);
+                finishPortArray(e.portNames, false);
                 auto rest = std::span(e.bytes).subspan(sizeof(Header));
                 auto count = descriptors(e);
                 if (count) rest = rest.subspan(4);
@@ -736,11 +1020,12 @@ class Ports {
                     auto desc = takeDescriptor(rest);
                     if (desc[11]) continue;
                     auto right = field<uint32_t>(desc);
-                    if (desc[10] == moveReceive) pending.push_back(right);
+                    if (desc[10] == 18) finishOnce(right, false, e.sender == Sender::session);
+                    else if (desc[10] == moveReceive) pending.push_back(right);
                     else if (auto found = ports.find(right); found != ports.end()) {
                         --found->second.inFlight;
                         checkSenders(found->second);
-                    } else releaseEntry(right, false);
+                    } else releaseLocalDescriptor(right, false);
                 }
                 discard(e);
             }
@@ -754,10 +1039,41 @@ class Ports {
         auto rest = std::span(envelope.bytes).subspan(28);
         Bytes data = envelope.outOfLine;
         size_t section = 0;
+        auto names = std::span(envelope.senderNames);
+        auto arrays = std::span(envelope.portNames);
+        uint32_t senderName = 0;
         for (size_t i = 0; i < count; ++i) {
             auto desc = takeDescriptor(rest);
+            if (!names.empty() && names.front() == i) {
+                names = names.subspan(1);
+                if (drop) continue;
+                auto audit = envelope.bootAudit;
+                if (!senderName && publishedImage && audit.pid > 1 && audit.pid != selfPid &&
+                    !session.peerImage(audit.pid, audit.version).empty())
+                    senderName = nameForPeer(audit, true);
+                if (!senderName) senderName = UINT32_MAX;
+                if (senderName != UINT32_MAX) copySendRight(senderName);
+                std::memcpy(desc, &senderName, 4);
+                continue;
+            }
             if (desc[11]) {
                 auto size = field<uint32_t>(desc + 12);
+                if (desc[11] == 2 && envelope.sender == Sender::session) {
+                    auto items = arrays.first(size);
+                    arrays = arrays.subspan(size);
+                    bool deliver = !drop;
+                    if (deliver) {
+                        for (auto& name : items)
+                            if (name && !ports.contains(name)) name = UINT32_MAX;
+                        Bytes payload{reinterpret_cast<const uint8_t*>(items.data()), items.size_bytes()};
+                        auto error = mapPayload(guest, desc, payload);
+                        desc[10] = moveSend;
+                        result |= error;
+                        deliver = !error;
+                    }
+                    finishPortArray(items, deliver);
+                    continue;
+                }
                 if (envelope.sender == Sender::session) {
                     if (!drop && size) {
                         uint64_t address = 0;
@@ -781,7 +1097,13 @@ class Ports {
             }
             auto name = field<uint32_t>(desc);
             if (!name || name == UINT32_MAX) continue;
-            if (releaseEntry(name, !drop)) continue;
+            if (desc[10] == 18) {
+                auto alias = finishOnce(name, !drop, envelope.sender == Sender::session);
+                if (!drop && !alias) result |= receiveVmError;
+                std::memcpy(desc, &alias, 4);
+                continue;
+            }
+            if (releaseLocalDescriptor(name, !drop)) continue;
             auto it = ports.find(name);
             if (it == ports.end()) {
                 // ioswine drops stale bootstrap references as MACH_PORT_NULL.
@@ -843,7 +1165,7 @@ class Ports {
         auto callback = field<uint32_t>(request.data() + 40);
         if (name == callback || !canReceive(name) || !canReceive(callback) ||
             !ports.at(name).sends || !ports.at(name).queue.empty()) return MACH_SEND_INVALID_RIGHT;
-        if (auto error = transfer(request, m.remote, false, count,
+        if (auto error = transfer(request, m.remote, false, 0, count,
                                   [](auto&) { return MACH_SEND_INVALID_DATA; })) return error;
         bool hid = m.remote == kernel.hidPort;
         bool trustd = m.remote == kernel.trustPort;
@@ -1150,8 +1472,8 @@ class Ports {
     }
 
     template<class Guest>
-    uint32_t send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
-                  std::optional<uint32_t> count) {
+    std::optional<uint32_t> send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
+                                 std::optional<uint32_t> count, const ReceivePlan& plan) {
         using namespace idroid::ipc;
         if (m.send_size < sizeof(Header) || m.send_size % 4 || m.send_size > 65536)
             return MACH_SEND_INVALID_DATA;
@@ -1161,21 +1483,24 @@ class Ports {
             m.bits &= ~0xff0000u;
         }
         bool localDisplay = false;
-        if (kernel.display.available() && m.remote == kernel.bootstrapPort &&
+        if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
             ports.contains(m.remote) && ports.at(m.remote).shared && ports.at(m.remote).sends) {
             std::vector<uint8_t> body(m.send_size - sizeof(Header));
             if (!guest.copyIn(m.buf + sizeof(Header), body.data(), body.size())) return MACH_SEND_INVALID_DATA;
             auto name = ioswine::xpc::lookupName(body);
             if (trace && name) std::fprintf(stderr, " boot-lookup=%.*s pid=%u ", int(name->size()), name->data(), selfPid);
-            if (name && kernel.displayService(*name)) {
+            // In a system boot the display and render services belong to
+            // backboardd. A configured screen size cannot replace its listener.
+            if (!systemTransport() && kernel.display.available() && name && kernel.displayService(*name)) {
                 localDisplay = true;
                 m.remote = kernel.bootstrap;
             }
         }
         if (sharedSendTarget(m.remote)) {
-            auto kr = sendShared(guest, m, count, aux);
-            if (trace) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x", m.remote, m.id, m.send_size, kr);
+            auto kr = sendShared(guest, m, count, aux, plan);
+            if (trace && kr) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x", m.remote, m.id, m.send_size, *kr);
+            if (trace && !kr) std::fprintf(stderr, " ipc=send-wait port=%x id=%x size=%u", m.remote, m.id, m.send_size);
             return kr;
         }
         if (kernel.serviceEndpoint(m.remote) && kernelSends.contains(m.remote)) {
@@ -1193,7 +1518,22 @@ class Ports {
         if (localDisplay || kernelSends.contains(m.remote)) {
             constexpr uint32_t makeSendOnce = 21;
             uint32_t expected = copySend | (makeSendOnce << 8);
+            const auto io = ioObjects.find(m.remote);
+            const bool touch = kernel.digitizer && io != ioObjects.end() &&
+                io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.digitizer;
+            const bool panel = trace && kernel.framebuffer && io != ioObjects.end() &&
+                io->second.kind == KernelMessages::IOObject::connection && io->second.service == kernel.framebuffer;
+            if (panel && m.id == IODigitizerClient::notify64 && m.send_size == 60 &&
+                m.bits == (expected | 0x80000000u)) {
+                // Trace the request kind even if the RPC is not implemented.
+                // Never print the guest's callback address or reference value.
+                uint32_t words[15];
+                if (guest.copyIn(m.buf, words, sizeof words) && words[6] == 1 && words[9] == (20u << 16))
+                    std::fprintf(stderr, " panel-notify=%u install=%d", words[12], int(words[7] != 0));
+            }
             if (m.id == idroid::gen::MIG_mach_ports_register ||
+                (touch && digitizer.complex(m.id)) ||
+                kernel.ioNotification(m) || kernel.registryInterest(m) ||
                 m.id == idroid::gen::MIG_io_service_open_extended ||
                 m.id == idroid::gen::MIG_task_set_special_port_from_user ||
                 m.id == idroid::gen::MIG_host_set_special_port_from_user ||
@@ -1207,19 +1547,100 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (panel && m.id == idroid::gen::MIG_io_connect_method) {
+                if (auto q = ioMethodRequest(request)) {
+                    std::fprintf(stderr, " panel-method=%u in=%zu out=%u/%u", q->selector,
+                                 q->input.size(), q->scalarCapacity, q->inlineCapacity);
+                    if (q->selector == 5 && q->input.size() == 0x830) {
+                        auto word = [&](size_t n) { return field<uint32_t>(q->input.data() + n); };
+                        std::fprintf(stderr, " token=%u pending=%u surface=%u masks=%x/%x background=%x size=%ux%u",
+                                     word(0xd8), io->second.pending, word(0xdc), word(0x18c), word(0x190),
+                                     word(0x194), word(0xf4), word(0xf8));
+                        if (word(0xdc)) {
+                            std::fprintf(stderr, " dst=%ux%u origin=%d extra=%d events=%d",
+                                word(0x154), word(0x158), int(bool(word(0xec) | word(0xf0) | word(0x14c) | word(0x150))),
+                                int(bool(word(0xe0) | word(0xe4) | word(0xe8))),
+                                int(std::ranges::any_of(q->input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; })));
+                        }
+                    }
+                    if (q->selector == 6 && q->scalarCount == 3)
+                        std::fprintf(stderr, " fence=%u mode=%x", uint32_t(q->scalars[0]), uint32_t(q->scalars[1]));
+                    if (q->selector == 12 && q->scalarCount == 1)
+                        std::fprintf(stderr, " panel-power=%u", uint32_t(q->scalars[0]));
+                }
+            }
             if (!localDisplay && m.remote == kernel.bootstrap) {
                 auto body = Bytes(request).subspan(sizeof(Header));
                 if (trustServer) {
                     if (m.id == 0x40000325 || m.id == 0x40000388) return checkInService(m, body);
                 } else if (auto code = namedService(m, body)) return *code;
             }
-            const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) : 108;
+            const bool surface = ioObjects.contains(m.remote) && isSurfaceClient(ioObjects.at(m.remote));
+            if (trace && surface && m.id == idroid::gen::MIG_io_connect_method)
+                if (auto q = ioMethodRequest(request)) traceSurfaceMethod(*q);
+            const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) :
+                                  surface ? 52 + sizeof(IOSurfaceStore::Output) : 108;
             if (queued + maxReply > (4u << 20)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> outOfLine;
-            uint32_t memoryReply = 0;
+            uint32_t memoryReply = 0, surfaceReply = 0;
+            KernelMessages::SwapReply swapReply{};
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
-            auto bytes = m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
+            auto makeIOObject = [&](KernelMessages::IOObject it) -> std::pair<uint32_t, uint32_t> {
+                if (it.wake && !canReceive(it.wake)) return {invalidRight, 0};
+                auto name = ioObjects.size() < 1024 ? newName() : 0;
+                if (!name) return {shortage, 0};
+                if (it.wake) {
+                    auto& wake = ports.at(it.wake);
+                    ++wake.makeCount;
+                    ++wake.inFlight;
+                }
+                ioObjects.emplace(name, it);
+                if (trace) std::fprintf(stderr, " io-%s=%x wake=%x service=%x",
+                    it.kind == KernelMessages::IOObject::iterator ? "iterator" :
+                    it.kind == KernelMessages::IOObject::interest ? "interest" : "connection",
+                    name, it.wake, it.service);
+                return {success, name};
+            };
+            bool matching = kernel.ioNotification(m) || (kernel.ioMain && m.remote == kernel.ioMain &&
+                (m.id == idroid::gen::MIG_io_service_get_matching_services_bin ||
+                 m.id == idroid::gen::MIG_io_service_get_matching_service_bin));
+            auto retainWake = [this](uint32_t name) {
+                if (!canReceive(name)) return false;
+                auto& port = ports.at(name);
+                if (port.shared || port.specialReply || port.makeCount == UINT32_MAX || port.inFlight == UINT32_MAX)
+                    return false;
+                ++port.makeCount;
+                ++port.inFlight;
+                return true;
+            };
+            IOMemory memory(guest, *this);
+            uint32_t extractTarget = 0;
+            auto extractOnce = [&]() {
+                if (m.bits != expected || request.size() != 40 || field<uint32_t>(request.data() + 24) ||
+                    field<uint32_t>(request.data() + 28) != 1) return KernelMessages::response(m, -304);
+                auto name = field<uint32_t>(request.data() + 32);
+                if (field<uint32_t>(request.data() + 36) != makeSendOnce)
+                    return KernelMessages::response(m, invalidValue);
+                if (auto error = receiveRight(name)) return KernelMessages::response(m, error);
+                extractTarget = name;
+                auto response = KernelMessages::portReply(m, name);
+                response[38] = 18;
+                return response;
+            };
+            auto bytes = m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
+                extractOnce() :
+                bankViews.contains(m.remote) ? bankViewReply(m, request) :
+                touch && m.id != idroid::gen::MIG_io_object_get_retain_count ?
+                digitizer.request(m, request, memory, io->second, retainWake,
+                                  [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
+                kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
+                matching ? kernel.matchingReply(m, request, makeIOObject) :
+                ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
+                                                                    kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
+                (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
+                kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
+                m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
                 auto name = semaphores.size() < 4096 ? newName() : 0;
@@ -1241,10 +1662,15 @@ class Ports {
                 return attributes(args...);
             }, [&](auto&&... args) {
                 return portContext(args...);
+            }, [&](auto&&... args) {
+                return portReferences(args...);
             }, [&](uint32_t connection, uint32_t service) {
                 if (!canReceive(connection) || !canReceive(service)) return false;
                 bool match = trustServer ? connection == peer && service == listener :
                              ports.at(connection).connectionFor == service && ports.at(service).published;
+                if (systemTransport() && (ports.at(connection).shared || ports.at(service).shared))
+                    match = session.servicePort(SessionIpc::ServicePort::matches,
+                                                ports.at(connection).shared, ports.at(service).shared);
                 if (trace) std::fprintf(stderr, " connection=%x service=%x match=%d", connection, service, match);
                 return match;
             }, [&](uint32_t& slot, uint32_t name, bool validateOnly = false) {
@@ -1267,6 +1693,12 @@ class Ports {
                              field<uint32_t>(request.data() + request.size() - sizeof(uint32_t)),
                              returnedPort ? field<uint32_t>(bytes.data() + 28) : 0,
                              returnedPort ? 0 : field<int32_t>(bytes.data() + 32));
+            } else if (trace && touch && m.id == MIG_io_connect_set_properties) {
+                // Offsets 28..39 contain an OOL pointer and copy flags, not
+                // the NDR and scalar arguments of an ordinary inline request.
+                std::fprintf(stderr, " mig=%u kr=%d", m.id, field<int32_t>(bytes.data() + 32));
+                if (bytes.size() == 40)
+                    std::fprintf(stderr, " driver-kr=%x", field<uint32_t>(bytes.data() + 36));
             } else if (trace && request.size() >= 40 && m.remote != KernelMessages::bootstrap) {
                 std::fprintf(stderr, " mig=%u ndr=%u arg0=%u arg1=%u kr=%d", m.id,
                     unsigned(request[28]), field<uint32_t>(request.data() + 32),
@@ -1275,15 +1707,26 @@ class Ports {
             if (trace && m.remote == kernel.renderPort)
                 std::fprintf(stderr, " render_mig=%u ool=%zu", m.id, outOfLine.size());
             auto cost = bytes.size() + outOfLine.size();
-            if (queued + cost > (4u << 20)) return MACH_SEND_TIMED_OUT;
+            if (queued + cost > maxQueuedBytes) {
+                if (memory.pendingSurfacePort) releaseEntry(memory.pendingSurfacePort, false);
+                if (surfaceReply) surfaces.finishReply(surfaceReply, false);
+                if (swapReply.token) ioObjects.at(swapReply.client).offered = 0;
+                return MACH_SEND_TIMED_OUT;
+            }
+            if (surface && m.id == MIG_io_service_close) retireSurfacesIfClosed();
             queued += cost;
             reply->second.queue.push_back({std::move(bytes), {}, 0, false,
                                            m.remote == KernelMessages::bootstrap, std::move(outOfLine)});
-            reply->second.queue.back().memoryReply = memoryReply;
+            reply->second.queue.back().memoryReply = memory.pendingSurfacePort ? memory.pendingSurfacePort : memoryReply;
+            reply->second.queue.back().surfaceReply = surfaceReply;
+            reply->second.queue.back().swapReply = swapReply;
             // A special-port reply carries a guest right with a kernel
             // sender. Retain it until copyout or destruction of the queue.
             auto& envelope = reply->second.queue.back();
-            if (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_ports_lookup &&
+            if (extractTarget) {
+                ++ports.at(extractTarget).queuedOnce;
+                envelope.localDescriptor = true;
+            } else if (m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_ports_lookup &&
                 envelope.bytes.size() == 64) {
                 for (auto name : kernel.registered) {
                     if (!name) continue;
@@ -1345,10 +1788,13 @@ class Ports {
         if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
         std::vector<uint8_t> payload;
         if (m.bits & complexMessage) {
+            auto anonymous = anonymousHandoff(m, bytes);
             auto capture = [&](const auto& ranges) {
                 return snapshot(guest, ranges, bytes.size() + aux.size(), payload);
             };
-            if (auto error = transfer(bytes, remote, destination == moveSend, count, capture)) return error;
+            if (auto error = transfer(bytes, remote, destination == moveSend,
+                                      destination == moveOnce ? m.remote : 0, count, capture)) return error;
+            if (anonymous) bindLocalHandoff(anonymous, remote);
         } else if (destination == moveSend) --port.sends;
         // Keep the reply target private until the receiver acquires its send-once name.
         auto bits = ((destination == moveOnce ? moveOnce : moveSend) << 8) | (reply ? moveOnce : 0);
@@ -1380,6 +1826,18 @@ class Ports {
         if (q.empty()) return MACH_RCV_TIMED_OUT;
         auto& envelope = q.front();
         auto& bytes = envelope.bytes;
+        auto swap = envelope.swapReply.token ? swapOwner(envelope.swapReply) : nullptr;
+        if ((envelope.surfaceReply && !surfaces.hasPending(envelope.surfaceReply)) ||
+            (envelope.swapReply.token && !swap)) {
+            // Never deliver a retired mapping or a closed client's swap token.
+            queued -= bytes.size() - 36;
+            bytes.resize(36);
+            uint32_t size = 36, kr = IOSurfaceStore::missing;
+            std::memcpy(bytes.data() + 4, &size, 4);
+            std::memcpy(bytes.data() + 32, &kr, 4);
+            envelope.surfaceReply = 0;
+            envelope.swapReply = {};
+        }
         auto auxSize = uint32_t(envelope.aux.size());
         auto trailerBytes = trailerSize(uint32_t(m.options));
         auto size = uint32_t(bytes.size());
@@ -1446,7 +1904,7 @@ class Ports {
                                   uint32_t(context), uint32_t(context >> 32), 0, 0};
             // Install transferred rights only when the message leaves the queue.
             bodyError = copyout(guest, envelope, false);
-            // The kernel display service returns a single OOL plist.
+            // Kernel display and IOKit replies carry a single OOL payload.
             if (!local && !envelope.outOfLine.empty())
                 bodyError = mapPayload(guest, bytes.data() + 28, envelope.outOfLine);
             if (!local && !envelope.localDescriptor && size >= 40 && (field<uint32_t>(bytes.data()) & 0x80000000u) &&
@@ -1458,13 +1916,30 @@ class Ports {
                 std::memcpy(bytes.data(), &bits, 4);
                 std::memcpy(bytes.data() + 16, &voucher, 4);
             }
-            guest.copyOut(m.buf, bytes.data(), size);
-            guest.copyOut(m.buf + size, trailer, trailerBytes);
+            auto bank = bodyError ? 0u : prepareBankView(envelope);
+            bool written = guest.copyOut(m.buf, bytes.data(), size);
+            written &= guest.copyOut(m.buf + size, trailer, trailerBytes);
             if (auxBuffer) {
                 uint64_t empty = 0;
-                if (auxSize) guest.copyOut(auxBuffer, envelope.aux.data(), auxSize);
-                else guest.copyOut(auxBuffer, &empty, sizeof empty);
+                if (auxSize) written &= guest.copyOut(auxBuffer, envelope.aux.data(), auxSize);
+                else written &= guest.copyOut(auxBuffer, &empty, sizeof empty);
             }
+            if (bank) {
+                if (written) {
+                    bankViews.emplace(bank, BankView{envelope.bootAudit, envelope.senderTask, kernel.auditVersion});
+                    kernelSends[bank] += uint32_t(envelope.bankOffsets.size());
+                } else bodyError |= receiveVmError;
+            }
+            // A surface port is returned in a scalar. It becomes valid
+            // only after full delivery of the reply to the guest.
+            if (!written) bodyError |= receiveVmError;
+            if (envelope.memoryReply && !bodyError && memoryEntries.at(envelope.memoryReply).surface)
+                releaseEntry(std::exchange(envelope.memoryReply, 0), true);
+            if (envelope.surfaceReply && !bodyError)
+                surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
+            if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
+            if (!bodyError && envelope.sender == Sender::session && systemTransport())
+                observePeer(envelope.bootAudit);
         }
         if (small) {
             dropReply(envelope);
@@ -1486,6 +1961,24 @@ class Ports {
         }
         if (bodyError) return bodyError;
         return small ? MACH_RCV_TOO_LARGE : MACH_MSG_SUCCESS;
+    }
+
+    // A combined trap enters this phase exactly once, after its send commits.
+    // The saved thread may differ from the one polling the transport.
+    template<class Guest>
+    std::optional<uint32_t> finishMessage(Guest& guest, ReceivePlan plan) {
+        using namespace idroid::ipc;
+        auto& w = plan.wait;
+        if (!(w.message.options & 2)) return success;
+        if (plan.badVector) return 0x10004013;
+        auto result = receive(guest, w.message, w.auxBuffer, w.auxCapacity);
+        if (result != MACH_RCV_TIMED_OUT || !guest.memory.hasThreadPointer()) return result;
+        if (w.message.options & 0x100) { // MACH_RCV_TIMEOUT starts at receive.
+            if (!plan.timeout) return result;
+            w.deadline = Clock::now() + std::chrono::milliseconds(plan.timeout);
+        }
+        receivers.push_back(w);
+        return std::nullopt;
     }
 
     template<class Guest>
@@ -1557,27 +2050,21 @@ class Ports {
         constexpr uint32_t makeSendOnce = 21;
         const bool sharedReply = (m.options & 3) == 3 && m.local && m.local == m.rcv_name &&
                                  ((m.bits >> 8) & 255) == makeSendOnce && sharedSendTarget(m.remote);
-        if (m.options & 1)
-            if (auto code = send(guest, m, std::move(aux), packed ? std::optional(uint32_t(a[5])) : std::nullopt))
-                return code;
-        if (receiveBuffer) m.buf = receiveBuffer;
-        if ((m.options & 2) && (m.options & vectorOption) &&
-            (!uint32_t(a[6]) || (uint32_t(a[6]) == 2 && (!auxBuffer || auxCapacity < 8))))
-            return 0x10004013;
-        if (m.options & 2) {
-            auto result = receive(guest, m, auxBuffer, auxCapacity);
-            if (result != MACH_RCV_TIMED_OUT || !guest.memory.hasThreadPointer()) return result;
-            auto deadline = Clock::time_point::max();
-            if (m.options & 0x100) { // MACH_RCV_TIMEOUT
-                auto ms = uint32_t(a[packed ? 7 : 5]);
-                if (!ms) return result;
-                deadline = Clock::now() + std::chrono::milliseconds(ms);
+        ReceivePlan plan{{guest.current, m, auxBuffer, auxCapacity, Clock::time_point::max(), sharedReply},
+                         uint32_t(a[packed ? 7 : 5]), (m.options & vectorOption) &&
+                         (!uint32_t(a[6]) || (uint32_t(a[6]) == 2 && (!auxBuffer || auxCapacity < 8)))};
+        if (receiveBuffer) plan.wait.message.buf = receiveBuffer;
+        if (m.options & 1) {
+            auto count = packed ? std::optional(uint32_t(a[5])) : std::nullopt;
+            auto code = send(guest, m, std::move(aux), count, plan);
+            if (!code) {
+                blocking = true;
+                return success;
             }
-            // The send phase has completed, including any moved rights. Only
-            // retry receive when a reply arrives, the transport dies or the timeout fires.
-            receivers.push_back({guest.current, m, auxBuffer, auxCapacity, deadline, sharedReply});
-            blocking = true;
+            if (*code) return *code;
         }
+        if (auto result = finishMessage(guest, plan)) return *result;
+        blocking = true;
         return success;
     }
 
@@ -1590,11 +2077,15 @@ public:
     std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length) {
         return length <= maxSessionPayload ? session.mapping(address, length) : nullptr;
     }
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+        return session.readerAddress(first, length);
+    }
     bool blocking = false;
     bool awaitingService() const { return !pendingTrust.empty(); }
     void waitForService(Clock::time_point when) { trustClient->waitUntil(when); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
+        next = std::min(next, sendPoll);
         for (auto& [_, deadline] : timers)
             if (deadline) next = std::min(next, machDeadline(*deadline));
         return next;
@@ -1620,6 +2111,7 @@ public:
         }
     }
     bool receiverReady() const {
+        if (!senders.empty() && (sessionDisconnected || sendPoll <= Clock::now())) return true;
         for (auto& w : semaphoreWaiters)
             if (w.signalled || !semaphores.contains(w.name) || w.deadline <= Clock::now()) return true;
         for (auto& w : receivers) {
@@ -1632,7 +2124,8 @@ public:
     template<class Guest, class Notify>
     Clock::time_point pollReceivers(Guest& guest, Notify notify) {
         using namespace idroid::ipc;
-        auto next = Clock::time_point::max();
+        pollSenders(guest, notify);
+        auto next = sendPoll;
         for (auto it = semaphoreWaiters.begin(); it != semaphoreWaiters.end();) {
             uint32_t result;
             if (it->signalled) result = success;
@@ -1734,10 +2227,58 @@ public:
     uint32_t selfPid;
     bool trace = false;
     bool localPasteboard = false;
+    void enableServiceLauncher() { serviceLauncher = true; }
+    bool canQueryTaskNames() const {
+        return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
+    }
+    void publishServiceImage(const std::vector<uint8_t>& bytes) {
+        publishedImage = systemTransport() && session.publishImage(kernel.auditVersion, bytes);
+        if (trace) std::fprintf(stderr, "ipc=boot-image pid=%u version=%u published=%d\n",
+                                selfPid, kernel.auditVersion, publishedImage);
+    }
+    std::vector<uint8_t> peerImage(const std::array<uint32_t, 8>& token) {
+        if (!publishedImage) return {};
+        auto it = std::ranges::find(observedPeers, token[5], &BootAudit::pid);
+        if (it == observedPeers.end() || it->token() != token) return {};
+        return session.peerImage(it->pid, it->version);
+    }
+    std::optional<BootAudit> observedIdentity(uint32_t pid) const {
+        auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
+        return it == observedPeers.end() ? std::nullopt : std::optional{*it};
+    }
     void enableIOKit() {
         kernel.ioMain = newName();
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
+        kernel.powerRoot = newName();
+        kernel.armIO = newName();
+        kernel.displayNode = newName();
+        kernel.framebuffer = newName();
+        kernel.surfaceRoot = newName();
+    }
+    bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
+        if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;
+        kernel.digitizer = newName();
+        if (!kernel.digitizer) return false;
+        digitizer.bind(std::move(control), std::move(source));
+        return true;
+    }
+    bool pollDigitizer() {
+        const auto name = digitizer.wake;
+        if (!name || !canReceive(name)) return false;
+        auto& port = ports.at(name);
+        if (port.shared) return false;
+        if (!port.full() && queued + sizeof(Header) <= maxQueuedBytes) {
+            digitizer.drain([&] {
+                Header h{moveSend << 8, sizeof(Header), 0, name, 0, 0};
+                std::vector<uint8_t> data(sizeof h);
+                std::memcpy(data.data(), &h, sizeof h);
+                port.queue.push_back({std::move(data), {}});
+                queued += sizeof h;
+                if (trace) std::fprintf(stderr, "\nwindow-hid queue-wake port=%x\n", name);
+            });
+        }
+        return true;
     }
     std::shared_ptr<SharedEntry> registeredEntry(uint32_t name) const {
         auto it = memoryEntries.find(name);
@@ -1787,8 +2328,11 @@ public:
         return it != ports.end() && it->second.sends && !it->second.specialReply &&
                !timers.contains(name) && !it->second.published && !it->second.connectionFor;
     }
+    bool dropProxyIds(uint32_t uid, uint32_t gid) {
+        return session.dropProxyIds(uid, gid);
+    }
     BootstrapEndpoint copyChildBootstrap(bool registered, uint32_t special, bool explicitSpecial,
-                                         BootAudit childAudit) {
+                                         BootAudit childAudit, bool serviceProxy) {
         auto it = ports.find(registered ? kernel.registered[0] : special);
         // Registered slot zero and TASK_BOOTSTRAP_PORT are independent rights.
         auto second = registered ? special : 0;
@@ -1834,7 +2378,7 @@ public:
         Shadow primary{session, port};
         Shadow secondary{session, second ? ports.at(second) : port};
         if (!primary.prepare() || (second && !secondary.prepare())) return {};
-        auto child = session.copyBootstrap(primary.raw, childAudit, secondary.raw);
+        auto child = session.copyBootstrap(primary.raw, childAudit, secondary.raw, serviceProxy);
         if (!child.name) return {};
         primary.commit();
         if (second) secondary.commit();
@@ -1845,8 +2389,12 @@ public:
 
     void adoptChildBootstrap(BootstrapEndpoint& endpoint, bool registered) {
         auto raw = endpoint.name;
+        // A service setexec can select registered[0] itself as TASK_BOOTSTRAP_PORT.
+        // This is one existing task right with two slot references. A fresh
+        // cross-worker paired grant must still carry distinct names.
+        const bool alias = endpoint.attached && registered && raw == endpoint.second;
         if (!raw || !session.bootChild(endpoint) ||
-            (endpoint.second && (!registered || raw == endpoint.second ||
+            (endpoint.second && (!registered || (raw == endpoint.second && !alias) ||
              session.call(SessionIpc::type, endpoint.second) != idroid::ipc::TYPE_SEND)))
             throw std::runtime_error("cannot attach inherited bootstrap right");
         auto name = create();
@@ -1858,7 +2406,10 @@ public:
         port.bootstrapShadow = true;
         inheritedBootstrap = name;
         (registered ? kernel.registered[0] : kernel.bootstrapPort) = name;
-        if (endpoint.second) {
+        if (alias) {
+            ++port.inFlight;
+            kernel.bootstrapPort = name;
+        } else if (endpoint.second) {
             auto second = create();
             if (!second) throw std::runtime_error("cannot allocate secondary launch bootstrap port");
             auto& port2 = ports.at(second);
@@ -2000,7 +2551,17 @@ public:
     uint32_t trap(Guest& guest, int64_t number, const Args& a) {
         using namespace idroid::gen;
         using namespace idroid::ipc;
+        IOMemory memory(guest, *this);
+        surfaces.collect(memory);
         switch (number) {
+        case M_iokit_user_client_trap: {
+            if (a[0] > UINT32_MAX || a[1] > UINT32_MAX || a[2] > UINT32_MAX ||
+                a[5] || a[6] || a[7]) return IOSurfaceStore::bad;
+            auto it = ioObjects.find(uint32_t(a[0]));
+            if (it == ioObjects.end() || !kernelSends.contains(it->first) || !isSurfaceClient(it->second))
+                return IOSurfaceStore::unsupported;
+            return surfaces.trap(memory, uint32_t(a[1]), uint32_t(a[2]), a[3], a[4]);
+        }
         case M_task_self_trap: return copySendRight(kTaskName);
         case M_mk_timer_create_trap: {
             auto name = create();
@@ -2078,6 +2639,7 @@ public:
                 if (!guest.copyIn(a[1] + off, recipe, sizeof recipe)) return invalidAddress;
                 auto [key, command, previous, size] = recipe;
                 if (size > a[2] - off - sizeof recipe) return invalidArgument;
+                if (bankViews.contains(previous)) return invalidArgument;
                 if (size || (key != 3 && key != UINT32_MAX)) return unsupported;
                 if (key == 3 && command == 610) have = true;
                 else if (command == 2) have = false;
@@ -2133,21 +2695,37 @@ public:
         case M_thread_self_trap: return threadSelf();
         case M_task_name_for_pid: {
             if (!guest.accessible(a[2], sizeof(uint32_t), 2)) return invalidAddress;
-            if (a[0] != kTaskName || !kernelSends.contains(kTaskName) || uint32_t(a[1]) != selfPid) {
+            auto pid = uint32_t(a[1]);
+            bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
+            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<BootAudit>{};
+            if (!caller || (pid != selfPid && !peer)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);
                 return 5; // KERN_FAILURE
             }
-            if (!restrictedName) restrictedName = newName();
-            auto name = copySendRight(restrictedName);
-            if (!name) return shortage;
+            uint32_t name = 0;
+            if (peer) {
+                name = nameForPeer(*peer, false);
+                if (!name) return shortage;
+                if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->version);
+            } else {
+                if (!restrictedName) restrictedName = newName();
+                name = restrictedName;
+            }
+            if (!copySendRight(name)) return shortage;
             guest.copyOut(a[2], &name, sizeof name);
             return success;
         }
-        case M_pid_for_task:
-            if ((a[0] != kTaskName && a[0] != restrictedName) || !kernelSends.contains(uint32_t(a[0])))
-                return invalidArgument;
-            return guest.copyOut(a[1], &selfPid, sizeof selfPid) ? success : invalidAddress;
+        case M_pid_for_task: {
+            if (a[0] > UINT32_MAX || !kernelSends.contains(uint32_t(a[0]))) return invalidArgument;
+            auto pid = selfPid;
+            if (a[0] != kTaskName) {
+                auto identity = taskNameIdentity(uint32_t(a[0]));
+                if (!identity) return invalidArgument;
+                pid = identity->pid;
+            }
+            return guest.copyOut(a[1], &pid, sizeof pid) ? success : invalidAddress;
+        }
         case M_task_dyld_process_info_notify_get_trap: {
             // This task has no external process observers.
             uint32_t count = 0;
@@ -2180,13 +2758,34 @@ public:
             port.tempOwner = opts.flags & 0x04; // MPO_TEMPOWNER also enables donation.
             port.importance = port.tempOwner || (opts.flags & (0x08 | 0x40));
             port.movable = !(opts.flags & 0x80); // MPO_IMMOVABLE_RECEIVE
+            if (opts.flags & queueLimit) port.limit = opts.limit;
+            if (opts.flags & insertSend) port.sends = 1;
             if (opts.flags & 0x800) { // MPO_CONNECTION_PORT
+                // Anonymous connection ports have no service right at construct.
+                // The first XPC handoff can bind one to its actual destination.
+                port.anonymousConnection = (opts.flags & 0x1dc00) == 0x800 &&
+                                           uint32_t(opts.reserved) == UINT32_MAX - 1;
                 auto service = ports.find(uint32_t(opts.reserved));
                 if (service != ports.end() && service->second.published && service->second.sends)
                     port.connectionFor = service->first;
+                if (systemTransport() && service != ports.end() && service->second.shared && service->second.sends) {
+                    // The sender can discard its service send right immediately
+                    // after construct. Resolve the binding while it still owns it.
+                    auto raw = session.call(SessionIpc::allocate);
+                    if (raw && session.servicePort(SessionIpc::ServicePort::bindConnection,
+                                                   raw, service->second.shared)) {
+                        if ((port.sends && session.call(SessionIpc::insert, raw)) ||
+                            (port.limit && session.call(SessionIpc::limit, raw, port.limit))) {
+                            session.call(SessionIpc::destroy, raw);
+                            destroy(name);
+                            return shortage;
+                        }
+                        port.shared = raw;
+                    } else if (raw) session.call(SessionIpc::destroy, raw);
+                    if (trace) std::fprintf(stderr, " ipc=connection-port name=%x listener=%x bound=%d",
+                                            name, service->first, bool(port.shared));
+                }
             }
-            if (opts.flags & queueLimit) port.limit = opts.limit;
-            if (opts.flags & insertSend) port.sends = 1;
             port.makeCount = port.sends;
             guest.copyOut(a[3], &name, sizeof name);
             return success;
@@ -2240,12 +2839,14 @@ public:
             else deadNames.erase(dead);
             return success;
         }
+        const bool dropOnce = number == M__kernelrpc_mach_port_deallocate_trap ||
+            (number == M__kernelrpc_mach_port_mod_refs_trap && a[2] == 2 && int32_t(a[3]) == -1);
         if (auto once = sessionOnce.find(uint32_t(a[1])); once != sessionOnce.end()) {
             if (number == M__kernelrpc_mach_port_type_trap) {
                 uint32_t type = TYPE_SEND_ONCE;
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
-            if (number != M__kernelrpc_mach_port_deallocate_trap) return invalidRight;
+            if (!dropOnce) return invalidRight;
             session.call(SessionIpc::release, once->second);
             sessionOnce.erase(once);
             nameGone(uint32_t(a[1]), false);
@@ -2256,7 +2857,7 @@ public:
                 uint32_t type = TYPE_SEND_ONCE;
                 return guest.copyOut(a[2], &type, sizeof type) ? success : invalidAddress;
             }
-            if (number != M__kernelrpc_mach_port_deallocate_trap) return invalidRight;
+            if (!dropOnce) return invalidRight;
             notify(once->second, 71, 0);
             sendOnce.erase(once);
             return success;
@@ -2276,8 +2877,12 @@ public:
             if (!refs) {
                 nameGone(send->first, false);
                 semaphores.erase(send->first);
+                digitizer.unmapOwner(send->first, memory);
+                releaseIOObject(send->first);
                 if (send->first == threadName) threadName = 0;
-                if (send->first == restrictedName) restrictedName = 0;
+                if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
+                peerTaskNames.erase(send->first);
+                bankViews.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));
             }

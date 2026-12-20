@@ -59,6 +59,13 @@ int main(void) {
     restricted[0] = call(-44, task, pid, (word)&name, 0, 0, 0);
     if (restricted[0] || name == task || !name) return 13;
     if (call(-46, name, (word)&reported, 0, 0, 0, 0) || reported != pid) return 14;
+    message[8] = 15; // TASK_AUDIT_TOKEN needs all eight words.
+    message[9] = 7;
+    if (query(message, 0, name, port, 3405, 40, 0) || message[8] != 4) return 23;
+    message[8] = 15;
+    message[9] = 8;
+    if (query(message, 0, name, port, 3405, 40, 0) || message[8] ||
+        message[9] != 8 || message[15] != pid) return 24;
     message[8] = 17;
     message[9] = 5;
     if (query(message, 0, name, port, 3405, 40, 0)) return 15;

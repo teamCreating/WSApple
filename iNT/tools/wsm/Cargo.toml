@@ -10,4 +10,8 @@ crate-type = ["cdylib"]
 path = "bridge.rs"
 
 [dependencies]
+wsapple-abi = { path = "../../../core/abi" }
+getrandom = "=0.4.4"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Memory", "Win32_System_Performance"] }
+
+[workspace]

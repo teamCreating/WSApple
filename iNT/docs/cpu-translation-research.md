@@ -10,12 +10,12 @@
 
 | 任务 | 从哪里开始 | 最小实验与决策依据 |
 |---|---|---|
-| A · 解释 12 秒 | [基准](../tests/aidoku_benchmark.py)、[Unicorn 宿主](../src/execution/unicorn.cpp) | 分开记录首帧、输入处理、抬手到成功合成、合成到提交。用宿主采样区分新代码翻译、已翻译代码执行、宿主回调和等待。输出各阶段最大成本和误差。 |
+| A · 解释 12 秒 | [基准](../tests/aidoku_benchmark.py)、[Unicorn 宿主](../../engines/ios/unicorn.cpp) | 分开记录首帧、输入处理、抬手到成功合成、合成到提交。用宿主采样区分新代码翻译、已翻译代码执行、宿主回调和等待。输出各阶段最大成本和误差。 |
 | B · 调用与返回 | [Unicorn 补丁](../tools/unicorn/arm64-hotpaths.patch)、下文 Dynarmic 源码 | 分开统计 RET、间接调用和普通跳转的查询次数、未命中及耗时。若返回占比高，在独立构建中试每线程返回目标缓存，比较真实切页耗时。 |
 | C · Dynarmic 复测 | [WSM 说明](../tools/wsm/README.md)、[Rust 桥](../tools/wsm/bridge.rs)、[宿主](../tools/wsm/probe.cpp) | 先核对实际启用的页表、Fastmem、快速派发及返回预测。记录 PAC、CASP、浮点、SIMD 处理次数和累计时间。只调整成本最高的一项，用同版 Unicorn 对照。 |
-| D · 预翻译与持久化 | [共享缓存访问入口](../src/execution/unicorn.cpp)、[版本锁](../tools/wsm/sources.lock) | 先保存模块标识和热点偏移，在新进程定向预热一个高频库。分别报告准备成本、首次执行、二次启动及缓存体积。若翻译耗时占比低，暂停机器码持久化。 |
+| D · 预翻译与持久化 | [共享缓存访问入口](../../engines/ios/unicorn.cpp)、[版本锁](../../tools/wsm/sources.lock) | 先保存模块标识和热点偏移，在新进程定向预热一个高频库。分别报告准备成本、首次执行、二次启动及缓存体积。若翻译耗时占比低，暂停机器码持久化。 |
 | E · 宿主原生函数 | A 的热点及调用次数 | 从经采样确认的纯内存操作中选一个，用现有客体内存接口比较原路径与批量处理。算入边界检查和跨架构调用。确认重叠、跨页、只读页、缺页及错误行为一致。 |
-| F · 其他 x64 后端 | [现有 CPU 执行路径](../src/execution/unicorn.cpp)、[双后端对照](../tools/wsm/compare.py) | 核查 ARMeilleure 可取得的源码版本、许可证、.NET 嵌入成本、ARM64e 和异常接口。先跑现成 ARM64 小程序，再考虑 TapLamp。LLVM 分层翻译仅在重复热点足以摊销编译时立项。 |
+| F · 其他 x64 后端 | [现有 CPU 执行路径](../../engines/ios/unicorn.cpp)、[双后端对照](../tools/wsm/compare.py) | 核查 ARMeilleure 可取得的源码版本、许可证、.NET 嵌入成本、ARM64e 和异常接口。先跑现成 ARM64 小程序，再考虑 TapLamp。LLVM 分层翻译仅在重复热点足以摊销编译时立项。 |
 | G · Windows ARM64 原生 | [主说明](../README.md) 中的 `iuwp-native-arm64.exe` | 真机先核对现有基础用例，再分别验证线程寄存器、系统调用、PAC、dyld 和共享缓存。交叉编译成功只说明能产出目标文件。 |
 
 ## 已有证据与容易误判的地方

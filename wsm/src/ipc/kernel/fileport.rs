@@ -67,8 +67,8 @@ fn duplicate(src: HANDLE, file: HANDLE, dst: HANDLE) -> Kr<HANDLE> {
 }
 
 impl Kernel {
-    pub(crate) fn attach_worker(&self, stream: &TcpStream) -> Id {
-        self.attach_process(worker(stream))
+    pub(crate) fn attach_worker(&self, stream: &TcpStream, access: Access) -> Id {
+        self.attach_process(worker(stream), access)
     }
 }
 

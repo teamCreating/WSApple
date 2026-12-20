@@ -36,7 +36,7 @@ impl SharedMapping {
         Self::create_backed(INVALID_HANDLE_VALUE, size)
     }
 
-    pub(crate) fn from_file(file: &std::fs::File) -> Result<Self, String> {
+    pub fn from_file(file: &std::fs::File) -> Result<Self, String> {
         let size = file.metadata().map_err(|e| e.to_string())?.len() as usize;
         Self::create_backed(file.as_raw_handle(), size)
     }
@@ -118,7 +118,7 @@ impl SharedMapping {
     }
 
     /// Every page, including a partially filled last page, has 16 KiB of storage.
-    pub(crate) fn page_ptr(&self, offset: usize) -> *mut u8 {
+    pub fn page_ptr(&self, offset: usize) -> *mut u8 {
         assert!(offset < self.len && offset & GUEST_PAGE_MASK as usize == 0);
         unsafe { self.view.Value.cast::<u8>().add(offset) }
     }

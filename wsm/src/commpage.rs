@@ -2,14 +2,11 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const COMMPAGE_RO_BASE: u64 = 0x0000_000F_FFFF_4000;
-pub const COMMPAGE_RW_BASE: u64 = 0x0000_000F_FFFF_C000;
-pub const COMMPAGE_PAGE_SIZE: usize = 0x4000; // 16 KiB
-
-/// Apple Silicon standard 24 MHz CNTFRQ_EL0 (mach_timebase_info = { numer: 125, denom: 3 }).
-pub const APPLE_TIMEBASE_HZ: u64 = 24_000_000;
-pub const MACH_TIMEBASE_NUMER: u32 = 125;
-pub const MACH_TIMEBASE_DENOM: u32 = 3;
+use wsapple_abi as abi;
+pub use wsapple_abi::{
+    APPLE_TIMEBASE_HZ, COMMPAGE_RO_BASE, COMMPAGE_RW_BASE, MACH_TIMEBASE_DENOM, MACH_TIMEBASE_NUMER,
+};
+pub const COMMPAGE_PAGE_SIZE: usize = abi::GUEST_PAGE_SIZE as usize;
 
 /// Offset of `_COMM_PAGE_CPU_QUIESCENT_COUNTER` inside the RW commpage.
 pub const COMM_PAGE_CPU_QUIESCENT_COUNTER_OFF: usize = 0x180;
@@ -122,21 +119,22 @@ pub fn build_commpage_image(clock: &HostClock) -> [u8; COMMPAGE_PAGE_SIZE] {
     page[0x010..0x018].copy_from_slice(&caps64.to_le_bytes());
 
     // +0x01E: _COMM_PAGE_VERSION (ARM64 commpage version = 3)
-    page[0x01E..0x020].copy_from_slice(&3u16.to_le_bytes());
+    page[abi::COMMPAGE_VERSION_OFFSET..][..2].copy_from_slice(&abi::COMMPAGE_VERSION.to_le_bytes());
 
     // +0x020: _COMM_PAGE_CPU_CAPABILITIES (low 32 bits)
     page[0x020..0x024].copy_from_slice(&(caps64 as u32).to_le_bytes());
 
     // +0x022 / +0x02F / +0x034..+0x036: CPU counts & page shifts
-    page[0x024] = 14; // USER_PAGE_SHIFT_32 (16 KiB)
-    page[0x025] = 14; // USER_PAGE_SHIFT_64 (16 KiB)
-    page[0x026..0x028].copy_from_slice(&64u16.to_le_bytes()); // CACHE_LINESIZE = 64
+    page[abi::COMMPAGE_USER_SHIFT_32_OFFSET] = abi::GUEST_PAGE_SHIFT as u8;
+    page[abi::COMMPAGE_USER_SHIFT_64_OFFSET] = abi::GUEST_PAGE_SHIFT as u8;
+    page[abi::COMMPAGE_CACHE_LINE_OFFSET..][..2]
+        .copy_from_slice(&abi::COMMPAGE_CACHE_LINE_SIZE.to_le_bytes());
     page[0x02F] = 1; // CPU_CLUSTERS (macOS 14+ / xzone malloc requires >= 1 cluster!)
 
     page[0x034] = 1; // ACTIVE_CPUS
     page[0x035] = 1; // PHYSICAL_CPUS
     page[0x036] = 1; // LOGICAL_CPUS
-    page[0x037] = 14; // KERNEL_PAGE_SHIFT
+    page[abi::COMMPAGE_KERNEL_SHIFT_OFFSET] = abi::GUEST_PAGE_SHIFT as u8;
 
     // +0x038: _COMM_PAGE_MEMORY_SIZE (8 GiB)
     let mem_size: u64 = 8u64 * 1024 * 1024 * 1024;
@@ -152,7 +150,8 @@ pub fn build_commpage_image(clock: &HostClock) -> [u8; COMMPAGE_PAGE_SIZE] {
     // +0x091: _COMM_PAGE_CONT_HWCLOCK = 1
     page[0x091] = 1;
     // CONT_TIMEBASE (+0x098) and CONT_HW_TIMEBASE (+0x0A8) stay zero.
-    page[0x0A0..0x0A8].copy_from_slice(&clock.boot_time_usec().to_le_bytes());
+    page[abi::COMMPAGE_BOOT_TIME_OFFSET..][..8]
+        .copy_from_slice(&clock.boot_time_usec().to_le_bytes());
 
     // +0x0C0: _COMM_PAGE_APPROX_TIME
     let now_ticks = clock.now_ticks_24mhz();

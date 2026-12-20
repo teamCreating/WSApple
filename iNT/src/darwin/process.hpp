@@ -9,6 +9,7 @@
 #include "../vfs/files.hpp"
 #include "../network/network.hpp"
 #include "../security/codesign.hpp"
+#include "../security/lwcr.hpp"
 #include "system_process.hpp"
 #include "proc_info.hpp"
 #include "../security/detached_signing.hpp"
@@ -24,29 +25,18 @@
 
 namespace iuwp {
 // XNU kern_exec.c hashes a per-boot salt, the NUL-terminated session UUID
-// and the executable's 20-byte CodeDirectory hash. One host owns one boot.
-inline std::string executableBootHash(Bytes file) {
+// and the executable's 20-byte CodeDirectory hash. Workers inherit the
+// same session as PID 1, even when running in different host processes.
+inline std::string executableBootHash(Bytes file, const system_process::Table* boot) {
     auto signature = codesign::signature(file);
     if (!signature) return {};
     auto cd = codesign::directory(file.subspan(signature->dataoff, signature->datasize));
     if (cd.empty()) return {};
-    static const auto session = [] {
-        std::array<uint8_t, 4 + 37 + 20> input{};
-        uint8_t uuid[16];
-        if (!randomBytes(input.data(), 4) || !randomBytes(uuid, sizeof uuid))
-            throw std::runtime_error("cannot initialize boot session");
-        uuid[6] = (uuid[6] & 15) | 0x40;
-        uuid[8] = (uuid[8] & 63) | 0x80;
-        size_t pos = 4;
-        constexpr char hex[] = "0123456789ABCDEF";
-        for (size_t i = 0; i < sizeof uuid; ++i) {
-            if (i == 4 || i == 6 || i == 8 || i == 10) input[pos++] = '-';
-            input[pos++] = hex[uuid[i] >> 4];
-            input[pos++] = hex[uuid[i] & 15];
-        }
-        return input;
-    }();
-    auto input = session;
+    static const auto standalone = system_process::BootSession::create();
+    const auto& session = boot ? boot->session() : standalone;
+    std::array<uint8_t, 4 + 37 + 20> input{};
+    auto next = std::ranges::copy(session.salt, input.begin()).out;
+    std::ranges::copy(session.uuid, next);
     uint8_t digest[32];
     auto sha256 = [&](Bytes bytes) {
         if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(bytes.data()),
@@ -84,7 +74,7 @@ class Process {
         unsigned prot, maximum;
         bool releasable, media = false;
         std::shared_ptr<Files::Media> source{};
-        std::shared_ptr<uint32_t> purgeState{};
+        std::shared_ptr<PurgeState> purgeState{};
         std::shared_ptr<void> view{};
         bool permanent = false;
         bool charged = false;
@@ -103,6 +93,8 @@ class Process {
     std::map<uint64_t, Coalition> coalitions;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
+    uint32_t launchPersona = 0;
+    system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
     bool foregroundApplication = false;
@@ -302,10 +294,22 @@ class Process {
     size_t mediaPages = 0;
     size_t loadedMediaPages = 0;
     size_t chargedPages = 0;
+    uint64_t privateLimitBytes() const {
+        auto limit = membership.memoryLimitMB;
+        if (membership.inactiveMemoryLimitMB) {
+            // Select the same state reported by memorystatus_control. Keep
+            // existing charges across transitions and check each new charge.
+            const auto activity = dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0u;
+            const auto priority = membership.jetsamPriority < 0 ?
+                MemoryStatusPriority::defaultPriority : membership.jetsamPriority;
+            if (!MemoryStatusPriority::active(priority, activity)) limit = membership.inactiveMemoryLimitMB;
+        }
+        return uint64_t(limit) << 20;
+    }
     void chargePrivate(uint64_t address, Page& page) {
         if (!membership.memoryLimitMB || page.charged || page.media || page.view ||
             (cache && cache->overlaps(address, kPage))) return;
-        if (chargedPages >= (uint64_t(membership.memoryLimitMB) << 20) / kPage)
+        if (chargedPages >= privateLimitBytes() / kPage)
             throw std::runtime_error("guest exceeded private memory footprint limit");
         page.charged = true;
         ++chargedPages;
@@ -318,7 +322,7 @@ class Process {
         // With CPU page tracking, charge private writes separately from
         // virtual reservations. Keep the host mapping cap in both modes.
         if (membership.memoryLimitMB && !memory.canPageIn())
-            budget = std::min(budget, uint64_t(membership.memoryLimitMB) << 20);
+            budget = std::min(budget, privateLimitBytes());
         auto used = (pages.size() - cachePages - mediaPages - replaced) * kPage;
         return used >= budget ? 0 : budget - used;
     }
@@ -442,8 +446,61 @@ class Process {
         reserve(cache->dynamicAddress, round_up(cache->dynamicSize), 1, data, false);
     }
 
+    // AMFI 0x66 is used both while constructing an XPC peer requirement
+    // and when testing a delivered audit token. Apply the same rules to both.
+    Result queryConstraint(uint64_t address) {
+        using namespace idroid::darwin;
+        using codesign::ConstraintResult;
+        using system_process::SigningQuery;
+        struct Request {
+            std::array<uint32_t, 8> token;
+            uint64_t constraint;
+            uint32_t length, pad;
+            uint64_t output;
+            uint32_t capacity, pad2;
+        } q{};
+        struct Match {
+            ConstraintResult code = ConstraintResult::invalid;
+            char reason[1024]{};
+        } result;
+        static_assert(sizeof q == 64 && sizeof result == 0x404);
+        if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+        if (q.capacity != sizeof result || !q.length || q.length > 0x4000) return {EINVAL_, true};
+        std::vector<uint8_t> input(q.length);
+        if (!copyIn(q.constraint, input.data(), input.size())) return {EFAULT_, true};
+        auto key = codesign::lwcrEntitlementExistsKey(input);
+        const auto& k = ports.kernel;
+        const auto self = BootAudit{ports.selfPid, k.uid, k.gid, k.auditVersion};
+        if (key && k.auditVersion && processSigning && (processSigning->flags & codesign::bootStatusPlatform)) {
+            system_process::QueryIdentity identity;
+            bool verified = false;
+            if (q.token == self.token()) {
+                identity = system_process::QueryIdentity::from(*processSigning, SigningQuery::derEntitlements,
+                                                                k.auditVersion);
+                verified = true;
+            } else if (q.token[5] != ports.selfPid && k.parentPid == 1) {
+                // peerImage also checks the full observed token and live image version.
+                verified = system_process::PeerImage::decode(ports.peerImage(q.token), q.token[5], q.token[7],
+                                                             SigningQuery::derEntitlements, identity);
+            }
+            if (verified && !identity.derEntitlementsError)
+                result.code = codesign::matchEntitlementExists(identity.derEntitlements, *key);
+        }
+        if (result.code == ConstraintResult::invalid)
+            std::strcpy(result.reason, "Unverified identity or unsupported requirement");
+        if (ports.trace) std::fprintf(stderr, " constraint-pid=%u version=%u supported=%d result=%u",
+            q.token[5], q.token[7], int(key.has_value()), uint32_t(result.code));
+        return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
+        if (a[1] == 0x66 && files.systemMode()) {
+            char policy[sizeof "AMFI"];
+            if (!copyIn(a[0], policy, sizeof policy)) return {EFAULT_, true};
+            if (std::memcmp(policy, "AMFI", sizeof policy)) return {ENOSYS_, true};
+            return queryConstraint(a[2]);
+        }
         if (a[1] == 90 && (files.hasRuntime() || files.hasHome())) {
             // amfi_check_dyld_policy_self layout from iDroid bsd.cpp. dyld
             // resolves bundle-relative install names in the guest namespace.
@@ -472,6 +529,15 @@ class Process {
             // is still checked separately on each descriptor.
             struct { uint64_t result, pid, operation, type, argument; } check{};
             if (!copyIn(a[2], &check, sizeof check)) return {EFAULT_, true};
+            if (!check.type && !check.argument && files.systemMode()) {
+                if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
+                std::string op;
+                auto result = copyPath(check.operation, op);
+                if (result.error) return result;
+                if (op != "mach-task-name") return {ENOSYS_, true};
+                uint64_t denied = !ports.canQueryTaskNames();
+                return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
+            }
             if (check.type == 6 && files.systemMode()) { // Mach service name filter
                 std::string op, service;
                 auto result = copyPath(check.operation, op);
@@ -594,7 +660,157 @@ class Process {
                processSigning->verifiedInitParent && processTrust;
     }
 
-    Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession,
+    Result setServiceCredentials(int number, const Args& a) {
+        using namespace idroid::darwin;
+        using namespace idroid::gen;
+        if (credentials && ports.kernel.uid) return {EPERM_, true};
+        if (!credentials || !systemIdentity || !processSigning || !processSigning->serviceProxy ||
+            ports.kernel.parentPid != 1 || executablePath != "/usr/libexec/xpcproxy")
+            return {ENOSYS_, true};
+        // The signed proxy uses setgid -> initgroups -> setuid. Keep the
+        // intermediate state local to this image and never retain group zero.
+        constexpr uint32_t mobile = 501, logd = 272;
+        const auto id = uint32_t(a[0]);
+        auto next = *credentials;
+        if (number == B_initgroups) {
+            if (!next.gid || uint32_t(a[2]) != spawn_abi::noMembershipUid) return {EPERM_, true};
+            if (!id || id > next.groups.size()) return {EINVAL_, true};
+            next.groups.fill(0);
+            if (!copyIn(a[1], next.groups.data(), id * sizeof(uint32_t))) return {EFAULT_, true};
+            next.groupCount = id;
+            if (next.groups[0] != next.gid) return {EPERM_, true};
+            if (const auto* role = codesign::proxyRole(next.gid)) {
+                if (!role->allowsGroups(next)) return {EPERM_, true};
+                *credentials = next;
+                return {0};
+            }
+            // Supplementary memberships of mobile in the supported system
+            // launch profile: analyticsusers, accessory_mobile_share, systemusers.
+            for (auto group : std::span(next.groups).first(id).subspan(1)) {
+                if (next.gid != mobile || (group != 250 && group != 286 && group != 299))
+                    return {EPERM_, true};
+            }
+            *credentials = next;
+            return {0};
+        }
+        if (id != mobile && id != logd) {
+            const auto* role = codesign::proxyRole(id);
+            if (!role || !role->enabled || processSigning->identifier != "com.apple.xpc.proxy")
+                return {EPERM_, true};
+        }
+        if (number == B_setuid) {
+            if (next.gid != id) return {EPERM_, true};
+            next.uid = id;
+        } else {
+            if (next.gid) return {EPERM_, true};
+            next.gid = id;
+            next.groups = {id};
+            next.groupCount = 1;
+        }
+        if (!ports.dropProxyIds(next.uid, next.gid)) return {ENOTSUP_, true};
+        *credentials = next;
+        if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), next);
+        auto& kernel = ports.kernel;
+        kernel.uid = next.uid;
+        kernel.gid = next.gid;
+        systemIdentity->publish(*processSigning, kernel.auditVersion,
+            system_process::shortInfo(ports.selfPid, kernel.parentPid, groupId, sessionId, executablePath, next));
+        return {0};
+    }
+
+    Result personaCall(const Args& a) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !processSigning || !files.systemMode()) return {ENOSYS_, true};
+        const auto op = a[0];
+        if (op != 1 && op != 4 && op != 5 && op != 6 && op != 9 && op != 10) return {ENOSYS_, true};
+        if (a[1] || a[5]) return {EINVAL_, true};
+        bool manager = processSigning->personaManager && !credentials->uid;
+        if ((op == 1 || op == 9) && !manager) return {EPERM_, true};
+        uint64_t count = 0;
+        if (!copyIn(a[4], &count, sizeof count)) return {EFAULT_, true};
+        if (op != 9 && count != (op == 10 ? 8u : 1u)) return {EINVAL_, true};
+        if (op == 4) {
+            if (!launchPersona) return {ESRCH_, true};
+            return copyOut(a[3], &launchPersona, 4) ? Result{0} : Result{EFAULT_, true};
+        }
+        uint32_t version = 0;
+        if (!copyIn(a[2], &version, 4)) return {EFAULT_, true};
+        if (version != 1 && version != 2) return {EINVAL_, true};
+        auto bytes = version == 2 ? sizeof(persona::Info) : offsetof(persona::Info, uid);
+        auto& table = children->personas();
+        auto pool = children->sharedMemory();
+        if (op == 1 || op == 9) {
+            persona::Info info{};
+            if (!copyIn(a[2], &info, bytes)) return {EFAULT_, true};
+            if (ports.trace) std::fprintf(stderr, " persona-id=%u type=%u uid=%u", info.id, info.type, info.uid);
+            if (op == 1) {
+                if (!accessible(a[2], bytes, 2) || !accessible(a[3], 4, 2)) return {EFAULT_, true};
+                BootMemory::Lock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                if (auto error = table.insert(info)) return {error, true};
+                copyOut(a[2], &info, bytes);
+                copyOut(a[3], &info.id, 4);
+                return {0};
+            }
+            // launchd filters these IDs by UID using a subsequent v2 info call.
+            if (info.id != UINT32_MAX || info.name[0] || !info.type || info.type > 8)
+                return {EINVAL_, true};
+            std::array<uint32_t, persona::Table::capacity> ids{};
+            uint64_t found = 0;
+            {
+                BootMemory::Lock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                for (size_t i = 0; i < table.count; ++i)
+                    if (table.records[i].type == info.type) ids[found++] = table.records[i].id;
+            }
+            if (!copyOut(a[4], &found, sizeof found)) return {EFAULT_, true};
+            if (!found) return {ESRCH_, true};
+            if (count && !copyOut(a[3], ids.data(), std::min(count, found) * 4)) return {EFAULT_, true};
+            return {0};
+        }
+        auto id = launchPersona;
+        if (op == 5) {
+            uint32_t requested = 0;
+            if (!copyIn(a[3], &requested, 4)) return {EFAULT_, true};
+            if (requested) id = requested;
+            if (id != launchPersona && !manager && !processSigning->personaReadAll) return {EPERM_, true};
+        } else {
+            // The audit variant accepts only the complete live identity delivered
+            // by WSM. A PID, a stale token or an unassigned task has no fallback.
+            auto self = BootAudit{ports.selfPid, credentials->uid, credentials->gid, ports.kernel.auditVersion};
+            auto token = self.token();
+            if (op == 10) {
+                if (!copyIn(a[3], token.data(), sizeof token)) return {EFAULT_, true};
+            } else {
+                uint32_t pid;
+                if (!copyIn(a[3], &pid, 4)) return {EFAULT_, true};
+                if (pid != self.pid) {
+                    auto observed = ports.observedIdentity(pid);
+                    if (!observed) return {ESRCH_, true};
+                    token = observed->token();
+                }
+            }
+            if (token != self.token()) {
+                if (!manager && !processSigning->personaProcInfo) return {EPERM_, true};
+                system_process::QueryIdentity identity;
+                if (!token[5] || token[5] == self.pid || !system_process::PeerImage::decode(
+                        ports.peerImage(token), token[5], token[7], system_process::SigningQuery::status, identity))
+                    return {ESRCH_, true};
+                id = identity.launchPersona;
+            }
+            if (ports.trace) std::fprintf(stderr, " persona-pid=%u version=%u", token[5], token[7]);
+        }
+        if (ports.trace) std::fprintf(stderr, " persona-id=%u", id);
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto found = table.find(id);
+        if (!found) return {ESRCH_, true};
+        auto info = *found;
+        info.version = version;
+        return copyOut(a[2], &info, bytes) ? Result{0} : Result{EFAULT_, true};
+    }
+
+    Result spawnCredentials(spawn_abi::Block block, std::span<uint8_t> attrs, bool newSession, bool servicePersona,
                             system_process::Startup& state) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
@@ -612,9 +828,11 @@ class Process {
         constexpr uint32_t supported = userGroup | abi::credentialGroups | abi::credentialLogin;
         if ((request.flags & ~supported) || (request.flags & userGroup) != userGroup)
             return {ENOTSUP_, true};
-        if (!request.uid || !request.gid) return {EPERM_, true};
+        bool inherit = servicePersona && newSession && !credentials->uid && credentials->valid() &&
+                       abi::inheritedServiceIdentity(request);
+        if ((!request.uid || !request.gid) && !inherit) return {EPERM_, true};
         Mounts::Credentials child{request.uid, request.gid, 1, {request.gid}};
-        if (request.flags & abi::credentialGroups) {
+        if (!inherit && (request.flags & abi::credentialGroups)) {
             if (request.membershipUid != abi::noMembershipUid) return {ENOTSUP_, true};
             child.groupCount = request.groupCount;
             child.groups = request.groups;
@@ -633,7 +851,44 @@ class Process {
         return {0};
     }
 
+    Result spawnPersona(spawn_abi::Block block, std::span<uint8_t> attrs, system_process::Startup& state) {
+        using namespace idroid::darwin;
+        namespace abi = spawn_abi;
+        if (!canSetSystemSpawnPolicy() || !processSigning->personaManager) return {EPERM_, true};
+        constexpr auto offset = (abi::Descriptor::extensionCount - abi::Descriptor::personaIndex) * sizeof(uint64_t);
+        auto pointer = attrs.subspan(attrs.size() - offset, sizeof(uint64_t));
+        if (field<uint64_t>(pointer.data()) != block.pointer) return {EINVAL_, true};
+        abi::Persona p{};
+        if (block.size != sizeof p) return {ERANGE_, true};
+        if (!copyIn(block.pointer, &p, sizeof p)) return {EFAULT_, true};
+        if (ports.trace) std::fprintf(stderr, " spawn-persona=%u flags=%x ids=%u/%u groups=%u/%u",
+            p.id, p.flags, p.uid, p.gid, p.groupCount, p.membershipUid);
+        constexpr auto ids = abi::credentialUid | abi::credentialGid;
+        if (p.flags != ids && p.flags != (ids | abi::credentialGroups)) return {ENOTSUP_, true};
+        Mounts::Credentials child{p.uid, p.gid, 1, {p.gid}};
+        // A matching explicit empty list represents no supplementary
+        // groups. Preserve the primary gid already checked for launchd.
+        bool inherit = state.posixCredentials && !state.credentials.uid && abi::inheritedServicePersona(p);
+        if (!inherit && (p.flags & abi::credentialGroups)) {
+            if (p.membershipUid != abi::noMembershipUid) return {ENOTSUP_, true};
+            child.groupCount = p.groupCount;
+            child.groups = p.groups;
+        }
+        if (!child.valid()) return {EINVAL_, true};
+        if (state.posixCredentials &&
+            (child.uid != state.credentials.uid || child.gid != state.credentials.gid)) return {EPERM_, true};
+        auto pool = children->sharedMemory();
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        if (!children->personas().find(p.id)) return {ESRCH_, true};
+        state.launchPersona = p.id;
+        state.credentials = child;
+        std::ranges::fill(pointer, 0);
+        return {0};
+    }
+
     Result spawnAttributes(spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
+                           spawn_abi::Block personaBlock,
                            spawn_abi::Block posixCred, spawn_abi::Block conclave,
                            system_process::Startup& state,
                            bool& closeUnlisted, bool& suspended, spawn_abi::Policy& policy) {
@@ -732,17 +987,16 @@ class Process {
                 return value;
             };
             auto flags = field<uint16_t>(input.data() + 0x40);
-            constexpr uint16_t inactiveFatal = 8;
-            if (flags == abi::jetsamSet || flags == (abi::jetsamSet | abi::useEffectivePriority) ||
-                (policy.replace && flags == (abi::jetsamSet | inactiveFatal))) {
+            if (abi::serviceJetsam(flags, policy.replace, field<int32_t>(input.data() + 0x48),
+                                   field<int32_t>(input.data() + 0x4c))) {
                 std::ranges::fill(input.subspan(0x40, 2), 0);
                 limits.jetsamPriority = int32_t(take(0x44));
                 auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
-                // Equal foreground and background limits need no state transition.
-                if (active != inactive || active < -1) return {ENOTSUP_, true};
-                if (active > 0) limits.memoryLimitMB = uint32_t(active);
-                if (ports.trace) std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d",
-                                              limits.jetsamPriority, active);
+                if (ports.trace) {
+                    std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
+                    if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
+                }
+                if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
             }
             if (policy.replace && field<uint64_t>(input.data() + 0x28) == 0xfe &&
                 !field<uint64_t>(input.data() + 0x30)) {
@@ -784,8 +1038,22 @@ class Process {
             state.credentials.groups = {state.credentials.gid};
         }
         if (!unsupported && posixCred.size) {
-            auto result = spawnCredentials(posixCred, input, (attr.flags & abi::setSession) != 0, state);
+            auto result = spawnCredentials(posixCred, input, (attr.flags & abi::setSession) != 0,
+                                           policy.systemService() && personaBlock.size && !policy.replace, state);
             if (result.error) return result;
+        }
+        // launchd supplies both extensions for SpringBoard. Apply POSIX
+        // credentials first, then the matching persona and its group list.
+        if (!unsupported && personaBlock.size) {
+            if (policy.replace) return {ENOTSUP_, true};
+            if (auto result = spawnPersona(personaBlock, input, state); result.error) return result;
+            // spawnPersona already checked the IDs, group list and live persona.
+            // Keep the original root identity as inheritance on the worker wire.
+            if (state.posixCredentials && !state.credentials.uid) {
+                if (!state.launchPersona) return {EPERM_, true};
+                state.posixCredentials = 0;
+                if (ports.trace) std::fprintf(stderr, " inherited-service-ids");
+            }
         }
         if (!unsupported && !abi::defaultExtensions(input, policy)) {
             unsupported = "additional-attributes";
@@ -909,6 +1177,7 @@ class Process {
     Result spawn(const Args& a) {
         using namespace idroid::darwin;
         if (!children) return {ENOSYS_, true};
+        if (credentials && !credentials->valid()) return {EPERM_, true};
         std::string path;
         if (auto result = copyPath(a[1], path); result.error) return result;
         system_process::Startup state{};
@@ -938,9 +1207,10 @@ class Process {
             auto actions = desc.extensions[0];
             if (!actions.valid() || (actions.size && !desc.attributes.size)) return {EINVAL_, true};
             auto groups = desc.extensions[2];
+            auto personaBlock = desc.extensions[spawn_abi::Descriptor::personaIndex];
             auto posixCred = desc.extensions[spawn_abi::Descriptor::credentialsIndex];
-            if (!groups.valid() || !posixCred.valid() ||
-                ((groups.size || posixCred.size) && !desc.attributes.size)) return {EINVAL_, true};
+            if (!groups.valid() || !posixCred.valid() || !personaBlock.valid() ||
+                ((groups.size || posixCred.size || personaBlock.size) && !desc.attributes.size)) return {EINVAL_, true};
             if (ports.trace) std::fprintf(stderr, " spawn-ports=%llu spawn-groups=%llu",
                 (unsigned long long)actions.size, (unsigned long long)groups.size);
             if (ports.trace) for (size_t i = 1; i < desc.extensions.size(); ++i)
@@ -948,7 +1218,7 @@ class Process {
                     std::fprintf(stderr, " spawn-extension[%zu]=%llu", i, (unsigned long long)desc.extensions[i].size);
             auto conclave = desc.extensions[6];
             if (!conclave.valid() || (conclave.size && !desc.attributes.size)) return {EINVAL_, true};
-            if (auto result = spawnAttributes(desc.attributes, actions, groups, posixCred, conclave, state,
+            if (auto result = spawnAttributes(desc.attributes, actions, groups, personaBlock, posixCred, conclave, state,
                                               closeUnlisted, suspended, policy); result.error) {
                 if (ports.trace && policy.replace && actions.size) {
                     std::vector<spawn_abi::PortAction> requests;
@@ -982,7 +1252,8 @@ class Process {
                 }
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
-                if (i == 2 || i == 6 || i == spawn_abi::Descriptor::credentialsIndex) continue;
+                if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
+                    i == spawn_abi::Descriptor::credentialsIndex) continue;
                 auto extension = desc.extensions[i];
                 if (!extension.valid()) return {EINVAL_, true};
                 if (extension.size) {
@@ -1045,8 +1316,9 @@ class Process {
             state.registeredBootstrap = ports.kernel.registered[0] != 0;
         }
         auto child = children->create(processRoot, systemData, path, state, args, env, descriptors,
-                                      [&](BootAudit audit) {
-                                          return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap, special.has_value(), audit);
+                                      [&](BootAudit audit, bool proxy) {
+                                          return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,
+                                              special.has_value(), audit, proxy && canSetSystemSpawnPolicy());
                                       },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
@@ -1103,21 +1375,33 @@ class Process {
     Result procDirtyControl(uint32_t pid, uint32_t operation, uint32_t control) {
         using namespace idroid::darwin;
         using namespace proc_dirty;
-        // XNU bsd/sys/proc_info.h. Other commands have idle-exit or
-        // shutdown effects and require the corresponding Jetsam policy.
-        constexpr uint32_t track = 1, set = 2, get = 3;
+        // XNU bsd/sys/proc_info.h and memorystatus_validate_track_flags.
+        constexpr uint32_t track = 1, set = 2, get = 3, clear = 4;
         if (!credentials) return {ENOTSUP_, true};
         if (pid != ports.selfPid) {
             if (!children || !children->has(pid)) return {ESRCH_, true};
             return operation == get ? children->dirtyStatus(pid) : Result{ENOTSUP_, true};
         }
         if (operation == get)
-            return {dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0u};
+            return {dirtyStatus ? std::atomic_ref(*dirtyStatus).load() & visible : 0u};
         if (!dirtyStatus) return {EPERM_, true};
         auto flags = std::atomic_ref(*dirtyStatus);
+        constexpr uint32_t deferrals = defer | deferAlways;
         if (operation == track) {
-            if (control & ~tracked) return {ENOTSUP_, true};
-            flags.fetch_or(control);
+            if (control & ~(tracked | allowsIdleExit | deferrals)) return {ENOTSUP_, true};
+            const auto policy = control & deferrals;
+            if (((control & allowsIdleExit) && !(control & tracked)) ||
+                (policy && !(control & allowsIdleExit)) || policy == deferrals) return {EINVAL_, true};
+            // Record the requested policy for this task across exec. This
+            // session does not force idle exits under host memory pressure.
+            auto next = flags.load() | (control & (tracked | allowsIdleExit));
+            if (policy) next = (next & ~(deferrals << policyShift)) | (policy << policyShift);
+            flags.store(next);
+            return {0};
+        }
+        if (operation == clear) {
+            if (!control || (control & ~deferrals)) return {EINVAL_, true};
+            flags.fetch_and(~(deferrals << policyShift));
             return {0};
         }
         if (operation != set) return {ENOTSUP_, true};
@@ -1257,15 +1541,132 @@ class Process {
         return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
     }
 
+    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data) {
+        BootMemory::FileOwner key{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
+        data.uid = ports.kernel.uid;
+        data.gid = ports.kernel.gid;
+        if (children && credentials && files.systemDataFile(fd)) {
+            auto pool = children->sharedMemory();
+            BootMemory::Lock lock(*pool);
+            if (!lock.owner) return {idroid::darwin::EAGAIN_, true};
+            if (auto owner = pool->findOwner(key)) {
+                data.uid = owner->uid;
+                data.gid = owner->gid;
+                if (owner->privateMode) data.mode &= uint16_t(~0777u | owner->privateMode);
+            }
+        }
+        return result;
+    }
+
+    Result changeOwner(uint64_t fd, uint32_t uid, uint32_t gid) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        BootMemory::FileOwner key{};
+        stat64_ data{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error) return result;
+        if (files.readOnlyMount(fd)) return {EROFS_, true};
+        if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
+        if (uid == UINT32_MAX && gid == UINT32_MAX) return {0};
+        auto pool = children->sharedMemory();
+        BootMemory::Lock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = pool->findOwner(key);
+        // The caller-relative fallback for unregistered files is not proof
+        // of ownership. Only root may create the first record.
+        if (credentials->uid) {
+            auto groups = std::span(credentials->groups).first(credentials->groupCount);
+            if (!owner || owner->uid != credentials->uid || (uid != UINT32_MAX && uid != owner->uid) ||
+                (gid != UINT32_MAX && gid != owner->gid && std::ranges::find(groups, gid) == groups.end()))
+                return {EPERM_, true};
+        }
+        if (!owner) {
+            if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
+            owner = &pool->owners[pool->ownerCount++];
+            *owner = key;
+            owner->uid = credentials->uid;
+            owner->gid = credentials->gid;
+        }
+        if (uid != UINT32_MAX) owner->uid = uid;
+        if (gid != UINT32_MAX) owner->gid = gid;
+        return {0};
+    }
+
+    Result backupAttribute(uint64_t fd, unsigned index, const Args& a, bool set, bool remove) {
+        using namespace idroid::darwin;
+        if (files.readOnlyMount(fd)) return {uint32_t(set || remove ? EROFS_ : ENOTSUP_), true};
+        if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
+        BootMemory::FileOwner key{};
+        stat64_ data{};
+        auto result = files.stat(fd, data, &key);
+        if (result.error) return result;
+        BootMemory::FileOwner::Attribute value{};
+        if (set) {
+            if (a[3] > sizeof value.bytes) return {ENOTSUP_, true};
+            if (a[3] && !copyIn(a[2], value.bytes, a[3])) return {EFAULT_, true};
+            value.present = true;
+            value.length = uint8_t(a[3]);
+        }
+        {
+            auto pool = children->sharedMemory();
+            BootMemory::Lock lock(*pool);
+            if (!lock.owner) return {EAGAIN_, true};
+            auto owner = pool->findOwner(key);
+            // The default uid reported by stat is caller-relative. Do not
+            // infer ownership from it or publish metadata on behalf of it.
+            if (credentials->uid && (!owner || owner->uid != credentials->uid)) return {EACCES_, true};
+            bool present = owner && owner->backup[index].present;
+            if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
+            if (present && set && (a[5] & 2)) return {EEXIST_, true};
+            if (!owner) {
+                if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
+                owner = &pool->owners[pool->ownerCount++];
+                *owner = key;
+                owner->uid = credentials->uid;
+                owner->gid = credentials->gid;
+            }
+            if (set || remove) owner->backup[index] = value;
+            else value = owner->backup[index];
+        }
+        if (set || remove) {
+            vnodes.fileChanged(files, fd, VnodeWatch::attributed);
+            return {0};
+        }
+        if (a[2] && a[3]) {
+            if (a[3] < value.length) return {ERANGE_, true};
+            if (value.length && !copyOut(a[2], value.bytes, value.length)) return {EFAULT_, true};
+        }
+        return {value.length};
+    }
+
+    Result pathExtendedAttribute(const Args& a, bool set, bool remove) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        constexpr uint32_t noFollow = 1, create = 2, replace = 4;
+        auto flags = uint32_t(remove ? a[2] : a[5]);
+        if ((!remove && uint32_t(a[4])) || (flags & ~(noFollow | (set ? create | replace : 0))) ||
+            ((flags & create) && (flags & replace))) return {EINVAL_, true};
+        std::string name;
+        auto read = copyPath(a[1], name, 128, false);
+        if (read.error) return read;
+        unsigned index;
+        if (name == "com.apple.metadata:com_apple_backup_excludeItem") index = 0;
+        else if (name == "com.apple.MobileBackup") index = 1;
+        else return {ENOTSUP_, true};
+        auto fd = openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true);
+        if (fd.error) return fd;
+        auto result = backupAttribute(fd.value, index, a, set, remove);
+        files.close(fd.value);
+        return result;
+    }
+
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
         auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
-        auto result = files.stat(file.value, data);
-        if (!result.error && !files.readOnlyMount(file.value) && !files.device(file.value)) {
-            data.uid = ports.kernel.uid;
-            data.gid = ports.kernel.gid;
-        }
+        auto result = fileStatus(file.value, data);
         if (byPath) files.close(file.value);
         if (result.error) return result;
         if (!copyOut(buffer, &data, sizeof data)) return {idroid::darwin::EFAULT_, true};
@@ -1280,10 +1681,12 @@ class Process {
         using namespace idroid::darwin;
         constexpr uint32_t name = 1, device = 2, fsid = 4, type = 8, object = 0x20;
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
-        constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, fileID = 0x02000000;
+        constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, flags = 0x40000;
+        constexpr uint32_t fileID = 0x02000000;
         constexpr uint32_t fullPath = 0x08000000, returned = 0x80000000;
+        constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
-                                   accessed | owner | group | mode | fileID | fullPath | returned;
+                                   accessed | owner | group | mode | flags | fileID | fullPath | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
         struct Attributes {
             uint16_t count, reserved;
@@ -1296,31 +1699,100 @@ class Process {
             std::fprintf(stderr, " attrs=%x/%x/%x/%x/%x", attrs.common, attrs.volume,
                          attrs.directory, attrs.file, attrs.fork);
         if (bulk && (attrs.common & (name | returned)) != (name | returned)) return {EINVAL_, true};
-        if (attrs.volume || (options & ~(noFollow | reportFullSize | packInvalid | extended)))
-            return {ENOTSUP_, true};
+        if (options & ~(noFollow | reportFullSize | packInvalid | extended)) return {ENOTSUP_, true};
+        auto copyRecord = [&](uint32_t* words, size_t count) -> Result {
+            auto length = std::min<uint64_t>(size, count * 4);
+            if (length < sizeof(uint32_t)) return {0};
+            words[0] = uint32_t(options & reportFullSize ? count * 4 : length);
+            return copyOut(dest, words, length) ? Result{0} : Result{EFAULT_, true};
+        };
+        if (attrs.volume) {
+            constexpr uint32_t volName = 0x2000, capabilities = 0x20000, uuid = 0x40000;
+            constexpr uint32_t attributes = 0x40000000, volume = 0x80000000;
+            constexpr uint32_t supported = capabilities | attributes;
+            if (bulk || !files.hasSystemData() || attrs.directory || attrs.file || attrs.fork ||
+                !(attrs.volume & volume) || (attrs.volume & ~(volume | supported | volName | uuid)) ||
+                (attrs.common & ~(returned | created))) return {ENOTSUP_, true};
+            if (!(attrs.common & returned) &&
+                ((options & packInvalid) || (attrs.common & created) || (attrs.volume & (volName | uuid))))
+                return {EINVAL_, true};
+
+            // Use the same opened object and mount checks as statfs64, including
+            // for a path below the volume root. Never export host identifiers.
+            auto fd = openFile(path, 0, true);
+            if (fd.error) return fd;
+            VolumeInfo info{};
+            auto status = files.volume(fd.value, ports.kernel.uid, info);
+            files.close(fd.value);
+            if (status.error) return status;
+            std::string_view mount(info.f_mntonname);
+            if (mount != "/" && mount != Mounts::systemDataRoot) return {ENOTSUP_, true};
+
+            // XNU getvolattrlist. The projection has no volume creation time,
+            // name or UUID. PACK_INVAL reserves those slots with validity clear.
+            std::array<uint32_t, 1 + 5 + 4 + 2 + 8 + 4 + 10 + 1> words{};
+            size_t next = 1;
+            if (attrs.common & returned) {
+                words[next] = returned;
+                words[next + 1] = attrs.volume & supported; // ATTR_VOL_INFO only selects the volume
+                next += 5;
+            }
+            bool fixed = options & packInvalid;
+            if (fixed && (attrs.common & created)) next += 4;
+            size_t nameRef = next;
+            if (fixed && (attrs.volume & volName)) next += 2;
+            if (attrs.volume & capabilities) {
+                // capabilities[4], valid[4]. Only claim VOL_CAP_INT_ATTRLIST.
+                words[next + 1] = words[next + 5] = 2;
+                next += 8;
+            }
+            if (fixed && (attrs.volume & uuid)) next += 4;
+            if (attrs.volume & attributes) {
+                // validattr and nativeattr. These attributes are VFS projections.
+                words[next] = known;
+                words[next + 1] = supported;
+                words[next + 2] = links | mountStatus;
+                words[next + 3] = links;
+                next += 10;
+            }
+            if (fixed && (attrs.volume & volName)) {
+                words[nameRef] = uint32_t((next - nameRef) * 4);
+                words[nameRef + 1] = 1; // empty NUL-terminated string, padded to four bytes
+                ++next;
+            }
+            return copyRecord(words.data(), next);
+        }
         // With RETURNED_ATTRS, omit unsupported fields unless their fixed
         // slots were explicitly requested. No unsupported bit is reported.
         if ((attrs.common & returned) && !(options & packInvalid)) {
             attrs.common &= known;
-            attrs.directory = attrs.file = attrs.fork = 0;
+            attrs.directory &= links | mountStatus;
+            attrs.file &= links;
+            attrs.fork = 0;
         }
-        if ((attrs.common & ~known) || attrs.directory || attrs.file || attrs.fork) return {ENOTSUP_, true};
+        if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
+            (attrs.file & ~links) || attrs.fork) return {ENOTSUP_, true};
 
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = files.stat(fd.value, info);
+            auto result = fileStatus(fd.value, info);
             if (result.error) {
                 files.close(fd.value);
                 return result;
             }
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 3 + 2 + 2;
+            const bool directory = (info.mode & 0170000) == 0040000;
+            const uint32_t dirBits = directory ? attrs.directory : 0;
+            const uint32_t fileBits = directory ? 0 : attrs.file;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
                 words[next] = attrs.common;
+                words[next + 2] = dirBits;
+                words[next + 3] = fileBits;
                 next += 5;
             }
             size_t nameRef = next;
@@ -1332,7 +1804,7 @@ class Process {
             }
             if (attrs.common & type) {
                 // VREG, VDIR and VCHR are the vnode types exposed by Files.
-                words[next++] = files.device(fd.value) ? 4 : (info.mode & 0170000) == 0040000 ? 2 : 1;
+                words[next++] = files.device(fd.value) ? 4 : directory ? 2 : 1;
             }
             if (attrs.common & object) {
                 words[next++] = uint32_t(info.ino);
@@ -1346,16 +1818,23 @@ class Process {
             if (attrs.common & modified) time(info.mtime);
             if (attrs.common & changed) time(info.ctime);
             if (attrs.common & accessed) time(info.atime);
-            bool owned = !files.readOnlyMount(fd.value) && !files.device(fd.value);
-            if (attrs.common & owner) words[next++] = owned ? ports.kernel.uid : info.uid;
-            if (attrs.common & group) words[next++] = owned ? ports.kernel.gid : info.gid;
+            if (attrs.common & owner) words[next++] = info.uid;
+            if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
+            if (attrs.common & flags) words[next++] = info.flags;
             if (attrs.common & fileID) {
                 words[next++] = uint32_t(info.ino);
                 words[next++] = uint32_t(info.ino >> 32);
             }
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
+            // Mixed requests are common during URL traversal. Only mark the
+            // applicable group as returned, even when reserving invalid slots.
+            auto dirs = options & packInvalid ? attrs.directory : dirBits;
+            auto regular = options & packInvalid ? attrs.file : fileBits;
+            if (dirs & links) words[next++] = directory ? info.nlink : 0;
+            if (dirs & mountStatus) words[next++] = directory && files.mountPoint(fd.value) ? 1 : 0;
+            if (regular & links) words[next++] = directory ? 0 : info.nlink;
             auto reference = [&](size_t index, std::string_view value) {
                 words[index] = uint32_t((next - index) * 4);
                 words[index + 1] = uint32_t(value.size() + 1);
@@ -1374,10 +1853,7 @@ class Process {
                 memory.write(dest + used, words.data(), length);
                 return {length};
             }
-            auto length = std::min<uint64_t>(size, next * 4);
-            if (length < sizeof(uint32_t)) return {0};
-            words[0] = uint32_t(options & reportFullSize ? next * 4 : length);
-            return copyOut(dest, words.data(), length) ? Result{0} : Result{EFAULT_, true};
+            return copyRecord(words.data(), next);
         };
         if (!bulk) {
             std::string requested;
@@ -1431,18 +1907,20 @@ class Process {
         return files.setTimes(path, times[0], times[1]);
     }
 
-    Result changeMode(uint64_t target, uint32_t mode, bool byPath) {
+    Result changeMode(uint64_t target, uint32_t mode, bool byPath,
+                      int32_t dir = idroid::darwin::AT_FDCWD_) {
         using namespace idroid::darwin;
-        auto fd = byPath ? openFile(target, 0, true) : Result{target};
+        auto fd = byPath ? openFile(target, 0, true, dir) : Result{target};
         if (fd.error) return fd;
         stat64_ info{};
-        auto result = files.stat(fd.value, info);
+        auto result = fileStatus(fd.value, info);
         // Archive extractors reapply the archived mode after creating an
         // entry. Accept only an exact match on a guest-owned data file.
         // Changing mode bits would require persistent guest metadata.
         if (!result.error) {
             if (files.readOnlyMount(fd.value)) result = {EROFS_, true};
-            else if (files.device(fd.value)) result = {EPERM_, true};
+            else if (files.device(fd.value) || (ports.kernel.uid && info.uid != ports.kernel.uid))
+                result = {EPERM_, true};
             else if ((info.mode & 07777) != (mode & 07777)) result = {ENOTSUP_, true};
         }
         if (byPath) files.close(fd.value);
@@ -1455,15 +1933,15 @@ class Process {
         auto file = openFile(address, 0, true, dir);
         if (file.error) return file;
         stat64_ info{};
-        auto result = files.stat(file.value, info);
+        auto result = fileStatus(file.value, info);
         bool sealed = files.readOnlyMount(file.value);
-        bool owner = !sealed && !files.device(file.value);
+        bool owner = !sealed && !files.device(file.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
         files.close(file.value);
         if (result.error) return result;
         if ((mode & 2) && sealed) return {EROFS_, true};
         // Match statFile's virtual ownership. The guest does not change
         // credentials, so real and effective IDs select the same bits.
-        auto permission = uint32_t(info.mode) >> (owner ? 6 : 0);
+        auto permission = uint32_t(info.mode) >> (owner ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0);
         return (mode & ~permission) ? Result{EACCES_, true} : Result{0};
     }
 
@@ -1580,7 +2058,7 @@ class Process {
     static constexpr uint32_t purgeable = 2; // XNU VM_FLAGS_PURGABLE
 
     void makePurgeable(uint64_t address, uint64_t size) {
-        auto state = std::make_shared<uint32_t>(0);
+        auto state = std::make_shared<PurgeState>();
         for (auto p = address; p < address + size; p += kPage) pages.at(p).purgeState = state;
     }
 
@@ -1594,6 +2072,26 @@ class Process {
         reserve(base, size, 3, {}, true, 3, {}, std::move(view));
         address = base;
         return krSuccess;
+    }
+
+    // Clients can unmap and replace any part of a surface before releasing
+    // it. Remove only runs still backed by the original lease at that offset.
+    void unmapSessionView(uint64_t address, uint32_t length, const std::shared_ptr<void>& owner) {
+        if (!owner || !length || address % kPage || !range_in_guest(address, round_up(length))) return;
+        const uint64_t end = address + round_up(length);
+        auto belongs = [&](uint64_t p) {
+            auto it = pages.find(p);
+            if (it == pages.end()) return false;
+            const auto& view = it->second.view;
+            return view.get() == static_cast<uint8_t*>(owner.get()) + (p - address) &&
+                   !view.owner_before(owner) && !owner.owner_before(view);
+        };
+        for (uint64_t p = address; p < end;) {
+            if (!belongs(p)) { p += kPage; continue; }
+            auto start = p;
+            do p += kPage; while (p < end && belongs(p));
+            machChange({idroid::ipc::kTaskName, start, p - start}, true);
+        }
     }
 
     uint32_t mapAnonymous(uint64_t& address, uint64_t length, uint64_t mask,
@@ -1662,7 +2160,7 @@ class Process {
         if (it == pages.end()) return krAddress;
         auto state = it->second.purgeState;
         if (!state) return krArgument;
-        auto previous = *state;
+        auto previous = uint32_t(InterlockedCompareExchange(state->control(), 0, 0));
         if (!accessible(a[3], sizeof previous, 2)) return krAddress;
         if (!a[2]) {
             // XNU vm_purgable.h. A volatile object may retain its contents
@@ -1672,14 +2170,24 @@ class Process {
             constexpr uint32_t mode = 3, empty = 2, options = 0x13770;
             if ((requested & ~(mode | options)) || (requested & mode) == mode) return krArgument;
             requested &= mode;
-            if (requested == empty) {
+            if (state->named) {
+                if (!(it->second.prot & 2)) return krProtection;
+                if (requested == empty) std::memset(state->named->view.get(), 0, state->named->length);
+            } else if (requested == empty) {
                 for (const auto& [addr, page] : pages)
                     if (page.purgeState == state && !(page.prot & 2)) return krProtection;
                 std::array<uint8_t, kPage> zero{};
                 for (const auto& [addr, page] : pages)
                     if (page.purgeState == state) memory.write(addr, zero.data(), zero.size());
             }
-            if (!requested || previous != empty) *state = requested;
+            // Preserve EMPTY across aliases until a nonvolatile request
+            // observes it, and return the mode replaced by this caller.
+            for (;;) {
+                auto next = requested && previous == empty ? empty : requested;
+                auto actual = uint32_t(InterlockedCompareExchange(state->control(), LONG(next), LONG(previous)));
+                if (actual == previous) break;
+                previous = actual;
+            }
         }
         memory.write(a[3], &previous, sizeof previous);
         return krSuccess;
@@ -1723,7 +2231,7 @@ class Process {
     using SharedPages = std::vector<std::shared_ptr<void>>;
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
-                          uint64_t* sessionAddress = nullptr) {
+                          uint64_t* sessionAddress = nullptr, bool dataReader = false) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
@@ -1740,7 +2248,8 @@ class Process {
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
-        if (fresh && sessionAddress && pages.at(source).purgeState) {
+        const bool sessionReader = sessionAddress && access == 1 && (pages.at(source).purgeState || dataReader);
+        if (fresh && sessionReader) {
             transport = ports.readerMapping(*sessionAddress, uint32_t(size));
             if (!transport) return krSpace;
         } else if (section && fresh) {
@@ -1748,6 +2257,18 @@ class Process {
             *section = SharedEntry::map(std::move(handle), uint32_t(size), 3);
             if (!*section) return krSpace;
             (*section)->protection = access;
+        } else if (sessionReader) {
+            // Re-register only the same complete reader mapping. A partial
+            // or replaced range may still form a local entry, but cannot export it.
+            const auto& first = pages.at(source);
+            *sessionAddress = ports.readerAddress(first.view, size);
+            for (auto p = source + kPage; *sessionAddress && p < source + size; p += kPage) {
+                const auto& page = pages.at(p);
+                if (page.purgeState != first.purgeState || page.view.owner_before(first.view) ||
+                    first.view.owner_before(page.view) ||
+                    page.view.get() != static_cast<uint8_t*>(first.view.get()) + (p - source))
+                    *sessionAddress = 0;
+            }
         }
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);
@@ -1790,11 +2311,14 @@ class Process {
     }
     uint32_t mapPages(uint64_t& address, uint64_t size, uint64_t mask, uint32_t flags,
                       uint32_t prot, uint32_t maximum, std::span<const std::shared_ptr<void>> backing,
-                      uint64_t source = 0) {
+                      uint64_t source = 0, const std::shared_ptr<PurgeState>& purge = {}) {
         if (auto error = prepareMapping(address, size, mask, flags)) return error;
         if (source) promotePages(source, size, backing);
-        for (size_t i = 0; i < backing.size(); ++i)
-            reserve(address + i * kPage, kPage, prot, {}, true, maximum, {}, backing[i]);
+        for (size_t i = 0; i < backing.size(); ++i) {
+            auto p = address + i * kPage;
+            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i]);
+            if (purge) pages.at(p).purgeState = purge;
+        }
         return krSuccess;
     }
 
@@ -1971,13 +2495,18 @@ class Process {
 
     Result allocate(const Args& a) {
         using namespace idroid::darwin;
-        constexpr unsigned mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
+        constexpr unsigned mapResilientCodesign = 0x2000, mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
         bool shared = a[3] & MAP_SHARED_;
         if (!a[1] || a[1] > maxMapped || a[2] > 7 || shared == bool(a[3] & MAP_PRIVATE_) ||
             (a[3] & ~uint64_t(MAP_SHARED_ | MAP_PRIVATE_ | MAP_FIXED_ | MAP_ANON_ |
-                              MAP_NORESERVE_ | mapResilientMedia | mapUnix03)))
+                              MAP_NORESERVE_ | mapResilientCodesign | mapResilientMedia | mapUnix03)))
             return {EINVAL_, true};
         bool fixed = a[3] & MAP_FIXED_, file = !(a[3] & MAP_ANON_);
+        // Support logd's private, read-only timesync snapshots. Keep the
+        // ordinary file and EOF checks, and never grant write or execute.
+        bool readOnlySnapshot = a[3] & mapResilientCodesign;
+        if (readOnlySnapshot && (!file || shared)) return {EINVAL_, true};
+        if (readOnlySnapshot && (a[2] & 6)) return {EPERM_, true};
         // XNU kern_mman.c ignores MAP_RESILIENT_MEDIA for shared mappings.
         // A private resource can instead supply zeroes for unavailable pages.
         bool resilient = !shared && (a[3] & mapResilientMedia);
@@ -2049,7 +2578,7 @@ class Process {
         }
         if (replaced && machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
             return {EACCES_, true};
-        auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient) ? 1 : 3;
+        auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient || readOnlySnapshot) ? 1 : 3;
         reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view));
         if (vmFlags & purgeable) makePurgeable(base, size);
         return {base};
@@ -2159,6 +2688,7 @@ public:
         ports.blocking = locks.blocking = false;
         auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
         ports.fireTimers();
+        auto watchPointer = ports.pollDigitizer();
         auto next = ports.pollReceivers(*this, [&](size_t thread, uint32_t value) {
             notify(thread, std::exchange(threads[thread].bsdSemaphore, false)
                 ? semaphoreResult(value) : Result{value});
@@ -2167,6 +2697,8 @@ public:
         });
         checkPortHardLimit(previousEntries);
         next = std::min({next, locks.expire(), ports.nextTimer(), network.pollWaits(notify)});
+        if (watchPointer)
+            next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(8));
         while (!locks.completed.empty()) {
             auto [index, result] = locks.completed.front();
             locks.completed.pop_front();
@@ -2367,15 +2899,20 @@ public:
             };
         }
         if (paths.init || paths.systemParent) {
+            if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher)
+                ports.enableServiceLauncher();
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
+                if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials);
+                launchPersona = paths.launchPersona;
                 foregroundApplication = paths.foregroundApplication;
                 ports.kernel.uid = credentials->uid;
                 ports.kernel.gid = credentials->gid;
                 ports.kernel.auditVersion = paths.systemAuditVersion;
                 uniqueInfo.version = int32_t(paths.systemAuditVersion);
                 portHardLimit = paths.systemPortHardLimit;
-                dirtyStatus = paths.systemDirtyStatus;
+                systemIdentity = paths.systemIdentity;
+                dirtyStatus = systemIdentity ? &systemIdentity->dirtyStatus : nullptr;
             }
             processSigning = paths.signing;
             ports.kernel.parentPid = paths.systemParent;
@@ -2386,6 +2923,34 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
+                if (paths.systemService && paths.systemParent == 1 && paths.systemBootstrap &&
+                    !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
+                    ports.publishServiceImage(system_process::PeerImage::encode(
+                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                    if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
+                        paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
+                        credentials->gid == 501) {
+                        ports.kernel.initiallyBlank = [panel = children->panel] { return panel->initiallyBlank(); };
+                        ports.kernel.clearScanout = [panel = children->panel, pid = ports.selfPid,
+                            version = paths.systemAuditVersion](uint32_t previous, uint32_t token) {
+                            return panel->clear(pid, version, previous, token);
+                        };
+                        ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
+                            version = paths.systemAuditVersion, log = ports.trace]
+                            (Frame frame, uint32_t token, uint32_t surface) {
+                            system_process::BootPanel::Stamp stamp{pid, version, token, surface, 0};
+                            if (!panel->publish(frame, stamp)) return false;
+                            if (log) std::fprintf(stderr, "\nsystem-scanout pid=%u version=%u token=%u surface=%u "
+                                "size=%ux%u sequence=%u\n", pid, version, token, surface,
+                                frame.width, frame.height, stamp.sequence);
+                            return true;
+                        };
+                    }
+                }
+                if (ports.trace && paths.systemPid)
+                    std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
+                        ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,
+                        unsigned(bool(paths.signing.flags & codesign::bootStatusPlatform)), executablePath.c_str());
             }
         }
         // A system application holds framework resources while allocating
@@ -2400,6 +2965,18 @@ public:
         }
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
+        // Only the verified compositor acquired scanout above. Device
+        // registration also needs the logical display installed by setDisplay.
+        if (ports.kernel.scanout && children && children->panel && children->panel->windowEnabled()) {
+            auto panel = children->panel;
+            auto pid = ports.selfPid;
+            auto version = paths.systemAuditVersion;
+            auto enabled = ports.enableDigitizer(
+                [panel, pid, version](bool enable) { return panel->setPointerSubscription(pid, version, enable); },
+                [panel, pid, version] { return panel->popPointer(pid, version); });
+            if (ports.trace) std::fprintf(stderr, "window-hid pid=%u version=%u device=%x enabled=%d\n",
+                                          pid, version, ports.kernel.digitizer, int(enabled));
+        }
         for (auto address : {kCommpage, kCommpageRo}) {
             if (cache && cache->overlaps(address, kPage))
                 throw std::runtime_error("shared cache overlaps commpage");
@@ -2501,7 +3078,7 @@ public:
             add("th_port", {ports.threadSelf()});
             addFile("executable_file", paths.executable, args.front());
             addFile("dyld_file", paths.interpreter, image.interpreter);
-            if (auto hash = executableBootHash(file); !hash.empty())
+            if (auto hash = executableBootHash(file, paths.systemMode() ? children.get() : nullptr); !hash.empty())
                 pointers.push_back(push(hash.c_str(), hash.size() + 1));
         }
         pointers.push_back(0);
@@ -2541,7 +3118,8 @@ public:
         using namespace idroid::commpage;
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         ports.fireTimers();
-        if (number == -3 || number == -4) return {absolute_time()};
+        const auto trap = wsapple::abi::trap_class(uint32_t(number));
+        if (trap == wsapple::abi::TRAP_TIME) return {absolute_time()};
         if (number == -M__kernelrpc_mach_vm_allocate_trap) return {machAllocate(a, false)};
         if (number == -M__kernelrpc_mach_vm_purgable_control_trap) return {purgeControl(a)};
         if (number == -M__kernelrpc_mach_vm_map_trap) return {machAllocate(a, true)};
@@ -2551,7 +3129,7 @@ public:
             uint32_t ratio[] = {kTimebaseNumer, kTimebaseDenom};
             return {copyOut(a[0], ratio, sizeof ratio) ? 0u : 1u};
         }
-        if (number == INT32_MIN) {
+        if (trap == wsapple::abi::TRAP_MACHINE) {
             if (!memory.hasThreadPointer()) return {ENOSYS_, true};
             switch (uint32_t(a[3])) {
             case 2:
@@ -2562,7 +3140,7 @@ public:
             default: return {ENOSYS_, true};
             }
         }
-        if (number < 0) return {ports.trap(*this, -int64_t(number), a)};
+        if (trap == wsapple::abi::TRAP_MACH) return {ports.trap(*this, -int64_t(number), a)};
         if (!number) {
             number = int32_t(a.front());
             std::shift_left(a.begin(), a.end(), 1);
@@ -2634,12 +3212,23 @@ public:
                 if (!(processSigning->flags & codesign::bootStatusPlatform))
                     return auditFailure({EPERM_, true}, "untrusted-caller");
                 if (!a[4]) return auditFailure({EINVAL_, true}, "null-token");
-                if (query != SigningQuery::status && query != SigningQuery::identifier &&
+                if (query != SigningQuery::status && query != SigningQuery::identifier && query != SigningQuery::cdHash &&
                     query != SigningQuery::derEntitlements) return auditFailure({ENOTSUP_, true}, "operation");
             }
             if (query == SigningQuery::derEntitlements && !credentials) return {ENOTSUP_, true};
             system_process::QueryIdentity signing;
-            if (pid != ports.selfPid) {
+            std::array<uint32_t, 8> token{};
+            if (audited && !copyIn(a[4], token.data(), sizeof token))
+                return auditFailure({EFAULT_, true}, "unreadable-token");
+            if (audited && pid > 1 && pid != ports.selfPid && ports.kernel.parentPid == 1 &&
+                children && !children->has(pid)) {
+                // The bridge validates the live task and version. The local
+                // observation must also match the entire delivered audit token.
+                if (token[5] != pid || !system_process::PeerImage::decode(
+                        ports.peerImage(token), pid, token[7], query, signing))
+                    return auditFailure({ESRCH_, true}, "target-outside-scope");
+                if (traceAudit) std::fprintf(stderr, " audit-source=boot-peer");
+            } else if (pid != ports.selfPid) {
                 if (!children) return auditFailure({ESRCH_, true}, "no-child-table");
                 auto result = children->signing(pid, signing, query, audited);
                 if (result.error) {
@@ -2651,8 +3240,6 @@ public:
                 signing = system_process::QueryIdentity::from(*processSigning, query, ports.kernel.auditVersion);
             }
             if (audited) {
-                std::array<uint32_t, 8> token;
-                if (!copyIn(a[4], token.data(), sizeof token)) return auditFailure({EFAULT_, true}, "unreadable-token");
                 if (traceAudit) std::fprintf(stderr, " token-pid=%u token-version=%u target-version=%u",
                     token[5], token[7], signing.auditVersion);
                 // As in XNU, these two fields are a lookup key. The supplied
@@ -2667,6 +3254,12 @@ public:
                 if (a[3] < sizeof signing.flags) return {EINVAL_, true};
                 if (ports.trace) std::fprintf(stderr, " flags=%x", signing.flags);
                 return copyOut(a[2], &signing.flags, sizeof signing.flags) ? Result{0} : Result{EFAULT_, true};
+            }
+            if (query == SigningQuery::cdHash) {
+                // CS_OPS_CDHASH is fixed-size and refers to this verified image generation.
+                if (!audited) return {ENOTSUP_, true};
+                if (a[3] != signing.cdHash.size()) return {EINVAL_, true};
+                return copyOut(a[2], signing.cdHash.data(), signing.cdHash.size()) ? Result{0} : Result{EFAULT_, true};
             }
             if (query == SigningQuery::derEntitlements) {
                 if (signing.derEntitlementsError) return {signing.derEntitlementsError, true};
@@ -2712,7 +3305,50 @@ public:
         case B_recvfrom: case B_recvfrom_nocancel: case B_sendto: case B_sendto_nocancel:
         case B_recvmsg: case B_recvmsg_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
             return network.syscall(*this, number, a);
+        case B_readlink: case B_readlinkat: {
+            const unsigned base = number == B_readlinkat;
+            if (a[base + 2] > INT32_MAX) return {EINVAL_, true};
+            std::string path;
+            if (auto result = copyPath(a[base], path); result.error) return result;
+            std::string_view target;
+            auto result = files.readLink(path, base ? int32_t(a[0]) : AT_FDCWD_, target);
+            if (result.error) return result;
+            auto size = std::min<uint64_t>(target.size(), a[base + 2]);
+            if (size && !copyOut(a[base + 1], target.data(), size)) return {EFAULT_, true};
+            return {size};
+        }
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]));
+        case B_open_dprotected_np: case B_openat_dprotected_np: {
+            // The isolated, host-backed system volume can model Class D
+            // (available regardless of lock state) for new guest data. It
+            // has no device encryption, raw access or authentication API.
+            constexpr uint32_t classD = 4;
+            const unsigned base = number == B_openat_dprotected_np;
+            // The observed atomic-save path supplies -1 in the last slot.
+            // Do not silently ignore an additional descriptor or option.
+            if (base && a[6] != UINT32_MAX && a[6] != UINT64_MAX) return {ENOTSUP_, true};
+            const int32_t dir = base ? int32_t(a[0]) : AT_FDCWD_;
+            auto flags = uint32_t(a[base + 1]);
+            // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
+            // only class. Reject explicit requests for unavailable classes.
+            auto protection = a[base + 2];
+            bool useDefault = protection == UINT32_MAX || protection == UINT64_MAX;
+            // XNU retains only ACCESSPERMS after the creation mask.
+            // The initial descriptor follows the requested access mode.
+            // Reopening an existing object never reapplies this argument.
+            auto access = flags & O_ACCMODE_;
+            constexpr uint32_t creationMask = 0022;
+            auto mode = uint32_t(a[base + 4]) & 0777u & ~creationMask;
+            if ((!useDefault && protection != classD) || a[base + 3] || !(flags & O_CREAT_) ||
+                (access != O_WRONLY_ && access != O_RDWR_) ||
+                (mode != 0644 && mode != 0640 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
+            std::string path;
+            auto result = copyPath(a[base], path);
+            if (result.error) return result;
+            auto fd = files.createClassD(path, flags, mode == 0644 ? 0 : uint16_t(mode), dir);
+            if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
+            return fd;
+        }
         case B_chdir: {
             auto fd = openFile(a[0], O_DIRECTORY_, true);
             if (fd.error) return fd;
@@ -2781,9 +3417,14 @@ public:
             }
             return {0};
         }
+        case B_persona: return personaCall(a);
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
+        case B_fchown: return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]));
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
+        case B_fchmodat:
+            if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
+            return changeMode(a[1], uint32_t(a[2]), true, int32_t(a[0]));
         case B_utimes: return changeTimes(a[0], a[1]);
         case B_faccessat:
             if (a[3] & ~uint64_t(AT_EACCESS_ | AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
@@ -2897,6 +3538,8 @@ public:
         case B_getattrlist: return pathAttributes(a[0], a[1], a[2], a[3], a[4]);
         case B_getattrlistbulk: return pathAttributes(a[0], a[1], a[2], a[3], a[4], true);
         case B_fstat64: return statFile(a[0], a[1], false);
+        case B_getxattr: case B_setxattr: case B_removexattr:
+            return pathExtendedAttribute(a, number == B_setxattr, number == B_removexattr);
         case B_flistxattr: {
             // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
             constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;
@@ -3009,8 +3652,9 @@ public:
             return copyOut(a[1], credentials->groups.data(), credentials->groupCount * sizeof(uint32_t))
                 ? Result{credentials->groupCount} : Result{EFAULT_, true};
         }
-        case B_setuid: case B_seteuid: case B_setreuid: case B_setgid: case B_setegid:
-        case B_setregid: case B_setgroups: case B_initgroups:
+        case B_setuid: case B_setgid: case B_initgroups: return setServiceCredentials(number, a);
+        case B_seteuid: case B_setreuid: case B_setegid:
+        case B_setregid: case B_setgroups:
             return credentials && ports.kernel.uid ? Result{EPERM_, true} : Result{ENOSYS_, true};
         case B_proc_rlimit_control:
             if (int32_t(a[0]) != -1 && uint32_t(a[0]) != ports.selfPid) return {ESRCH_, true};

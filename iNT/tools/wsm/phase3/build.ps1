@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #requires -Version 7.3
-param([switch]$RuntimeOnly, [switch]$UpstreamTests, [string]$OutputDirectory,
+param([switch]$RuntimeOnly, [switch]$Interop, [switch]$UpstreamTests, [string]$OutputDirectory,
       [string]$ExportSource, [string]$RustBin, [string]$CargoHome)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -13,85 +13,78 @@ if ($ExportSource) {
 $root = (Resolve-Path "$source/../../..").Path
 $dir = "$root/.cache/wsm-phase3"
 $probe = "$root/.cache/wsm-probe"
-$rev = '875f7815d13b744dede55eb4701d214bb811a7cf'
-$hash = '2DA8EBDFBF737482AA7AC5A6167C9FEEA0B6CB00617E430ED62B7C934592FD54'
-if (($UpstreamTests -or !$RuntimeOnly) -and !(Test-Path "$probe/target/release/iuwp_wsm.dll.lib")) { throw 'Build tools/wsm/build.ps1 first.' }
-New-Item -Force -ItemType Directory "$dir/upstream","$dir/client" | Out-Null
-$archive = "$dir/wsm-$rev.tar.gz"
-if (!(Test-Path $archive)) {
-    if (Test-Path "$probe/wsm-$rev.tar.gz") {
-        Copy-Item "$probe/wsm-$rev.tar.gz" $archive
-    } else {
-        Invoke-WebRequest "https://codeload.github.com/teamCreating/wsm/tar.gz/$rev" -OutFile $archive
-    }
+$workspace = Split-Path -Parent $root
+if (!$RuntimeOnly -and !$Interop -and !(Test-Path "$probe/target/release/iuwp_wsm.dll.lib")) { throw 'Build tools/wsm/build.ps1 first.' }
+New-Item -Force -ItemType Directory $dir | Out-Null
+if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or !(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 }
-if ((Get-FileHash $archive).Hash -ne $hash) { throw "Unexpected WSM archive: $archive" }
-tar.exe -xf $archive -C "$dir/upstream" --strip-components 1
-
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-& "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
-$env:CARGO_HOME = $CargoHome ? [IO.Path]::GetFullPath($CargoHome, $PWD.Path) : "$dir/cargo-home"
+$env:CARGO_HOME = $CargoHome ? [IO.Path]::GetFullPath($CargoHome, $PWD.Path) : ($env:CARGO_HOME ?? "$dir/cargo-home")
 if (!$RustBin -and (Test-Path "$probe/toolchain/bin/rustc.exe")) { $RustBin = "$probe/toolchain/bin" }
 if ($RustBin) { $env:PATH = "$(Resolve-Path -LiteralPath $RustBin);$env:PATH" }
 
 if ($UpstreamTests) {
-    Set-Location "$dir/upstream"
-    # Use existing native libraries only for upstream tests which link the full runtime.
-    $env:PHASE3_LIBS = "$probe/out/lib"
-    $env:CARGO_TARGET_DIR = "$dir/target"
-    (Get-Content "$source/../build.rs" -Raw).Replace('std::env::current_dir().unwrap().join("out/lib")',
-        'std::path::PathBuf::from(std::env::var_os("PHASE3_LIBS").unwrap())') |
-        Set-Content crates/wsm-dynarmic-sys/build.rs
-    cargo test --locked --release --test phase3_ipc --test phase3_abi --test macho_loader_and_mig
+    & pwsh -NoProfile -File "$workspace/wsm/scripts/build.ps1" -Phase3
 }
 
-Set-Location "$dir/client"
-Copy-Item "$source/*.rs","$source/Cargo.toml","$source/Cargo.lock" .
-foreach ($mod in 'ipc','ipc.rs','vm.rs','shared.rs','session.rs') {
-    Copy-Item -Recurse -Force "../upstream/src/$mod" .
-}
-$patches = @('sender', 'restart', 'managed', 'vectors', 'generation', 'private', 'catalog', 'boot',
-             'boot-audit', 'boot-audit-version', 'catalog-grant')
-# Run at the workspace root. In a subdirectory Git silently skips patches
-# with a diff --git header if --directory omits the repository prefix.
-$workspace = Split-Path -Parent $root
-$client = [IO.Path]::GetRelativePath($workspace, "$dir/client").Replace('\', '/')
-foreach ($patch in $patches) {
-    git -C $workspace apply --whitespace=error "--directory=$client" "$source/$patch.patch"
-}
 if ($ExportSource) {
+    # Keep local path dependencies in the same relative layout as the workspace.
+    # Only the FFI crate moves, from iNT/tools/wsm/phase3 to phase3.
     New-Item -ItemType Directory -Path $ExportSource, "$ExportSource/phase3", "$ExportSource/origins",
-        "$ExportSource/upstream/src/bin" | Out-Null
-    Copy-Item -Path '*.rs', 'Cargo.toml', 'Cargo.lock', 'ipc' -Recurse -Destination "$ExportSource/phase3"
-    Copy-Item -LiteralPath "$dir/upstream/src/bin/wsm-sessiond.rs" -Destination "$ExportSource/upstream/src/bin"
-    Copy-Item -LiteralPath $archive, "$dir/upstream/LICENSE" -Destination "$ExportSource/origins"
-    foreach ($patch in $patches) {
-        Copy-Item -LiteralPath "$source/$patch.patch" -Destination "$ExportSource/origins"
+        "$ExportSource/core/ipc", "$ExportSource/core/abi", "$ExportSource/wsm/src" | Out-Null
+    Copy-Item -Path "$source/*.rs", "$source/Cargo.lock" -Destination "$ExportSource/phase3"
+    (Get-Content "$source/Cargo.toml" -Raw).Replace('../../../../core/ipc', '../core/ipc') |
+        Set-Content "$ExportSource/phase3/Cargo.toml" -NoNewline -Encoding utf8
+    Copy-Item -LiteralPath "$workspace/core/ipc/Cargo.toml" -Destination "$ExportSource/core/ipc"
+    # The IPC VM and commpage use the same Darwin constants and C++ ABI as WSM.
+    foreach ($item in 'Cargo.toml','build.rs','arm64.def','arm64.hpp','darwin.hpp','src') {
+        Copy-Item -LiteralPath "$workspace/core/abi/$item" -Destination "$ExportSource/core/abi" -Recurse
     }
-    Copy-Item -LiteralPath "$source/README.md", "$source/build.ps1" -Destination "$ExportSource/origins"
-    [ordered]@{ revision = $rev; sha256 = $hash.ToLowerInvariant(); patches = $patches } |
+    foreach ($item in 'transport.rs','ipc.rs','ipc','session.rs','session','private.rs','commpage.rs','vm.rs','shared.rs','surface.rs') {
+        Copy-Item -LiteralPath "$workspace/wsm/src/$item" -Destination "$ExportSource/wsm/src" -Recurse
+    }
+    foreach ($name in 'wsm-vgpu','wsm-display') {
+        $crate = "$workspace/wsm/crates/$name"
+        $dest = New-Item -ItemType Directory -Path "$ExportSource/wsm/crates/$name"
+        Copy-Item -LiteralPath "$crate/Cargo.toml", "$crate/src" -Recurse -Destination $dest
+    }
+    Copy-Item -LiteralPath "$workspace/wsm/LICENSE", "$source/README.md", "$source/build.ps1" -Destination "$ExportSource/origins"
+    $files = [ordered]@{}
+    Get-ChildItem "$ExportSource/core", "$ExportSource/wsm", "$ExportSource/phase3" -Recurse -File |
+        Sort-Object FullName | ForEach-Object {
+            $name = [IO.Path]::GetRelativePath($ExportSource, $_.FullName).Replace('\', '/')
+            $files[$name] = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+        }
+    [ordered]@{ package = 'wsapple-ipc'; files = $files } |
         ConvertTo-Json -Depth 3 | Set-Content -LiteralPath "$ExportSource/origins/wsm.json" -Encoding utf8
     return
 }
-$env:CARGO_TARGET_DIR = "$dir/bin"
-cargo test --locked --lib --release -- maximum_protection restart_tests managed_endpoints managed_catalog invalid_token boot_bootstrap
+$env:CARGO_TARGET_DIR = "$workspace/core/ipc/target"
+Set-Location -LiteralPath $source
+cargo test --locked --release --lib --manifest-path "$workspace/core/ipc/Cargo.toml" -p wsapple-ipc
+# Run the entire bridge library, including the private boot and send-once tests.
+cargo test --locked --release --lib
 cargo build --locked --release
 
-$out = "$dir/bin/release"
+# Preserve the standalone verifier directory used by named_session.py.
+$out = (New-Item -ItemType Directory -Force "$dir/bin/release").FullName
+foreach ($file in 'phase3-sessiond.exe','iuwp_phase3.dll','verify.exe') {
+    Copy-Item -LiteralPath "$env:CARGO_TARGET_DIR/release/$file" -Destination $out -Force
+}
 if ($OutputDirectory) {
     New-Item -Force -ItemType Directory $OutputDirectory | Out-Null
     Copy-Item "$out/iuwp_phase3.dll","$out/phase3-sessiond.exe" $OutputDirectory
 }
-if ($RuntimeOnly) { return }
+if ($RuntimeOnly -and !$Interop) { return }
 $zig = "$root/.venv/Lib/site-packages/ziglang/zig.exe"
 Set-Location $out
-Copy-Item "$probe/target/release/iuwp_wsm.dll" .
 & $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector "-I$root/tests/guest" "$source/echo.c" -o echo.o
 & $zig build-exe echo.o -target aarch64-ios "-L$root/.venv/Lib/site-packages/ziglang/lib/libc/darwin" -fentry=_main -fno-compiler-rt '-femit-bin=echo-arm64'
-$common = @('c++','-std=c++20','-municode','-target','x86_64-windows-gnu','-O2',"-I$root/third_party/idroid",
-    "-I$root/src", "-I$root/build/x64/include", "$root/src/main.cpp", "$root/src/windows/desktop.cpp",
-    "$root/build/x64/unicorn.a", '-luser32','-lgdi32','-lole32','-luuid','-lwinmm',
-    '-lbcrypt','-lntdll','-lws2_32','-liphlpapi','-lcrypt32','-limm32')
-& $zig @common "$root/src/execution/unicorn.cpp" -o uc.exe
-& $zig @common "$source/../probe.cpp" "$probe/target/release/iuwp_wsm.dll.lib" -o probe.exe
+Copy-Item "$root/build/iuwp.exe" ./uc.exe -Force
+if ($Interop) {
+    & ./verify.exe "$workspace/wsm/target/release/wsm-sessiond.exe" --interop
+    return
+}
+Copy-Item "$probe/target/release/iuwp_wsm.dll", "$probe/probe.exe" . -Force
 & ./verify.exe

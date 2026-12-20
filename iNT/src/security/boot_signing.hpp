@@ -5,6 +5,9 @@
 #include "../runtime/mounts.hpp"
 #include "../loader/link.hpp"
 #include "boot_policy.hpp"
+#include <algorithm>
+#include <array>
+#include <string_view>
 
 namespace iuwp::codesign {
 class BootTrust {
@@ -93,6 +96,58 @@ struct BootSigning {
     }
 };
 
+// Non-transferable System Mode proxy profiles. The active account is
+// selected by the verified proxy, never synthesized from a requested path.
+struct ProxyRole {
+    uint32_t id;
+    bool enabled;
+    std::string_view executable, identifier;
+    std::array<uint32_t, 3> supplementary;
+
+    bool allowsGroups(const Mounts::Credentials& c) const {
+        if (!enabled || !id || c.gid != id || c.groups[0] != id ||
+            !c.groupCount || c.groupCount > 1 + supplementary.size()) return false;
+        for (uint32_t i = 1; i < c.groupCount; ++i) {
+            auto group = c.groups[i];
+            if (!group || std::ranges::find(supplementary, group) == supplementary.end()) return false;
+            for (uint32_t j = 0; j < i; ++j)
+                if (c.groups[j] == group) return false;
+        }
+        return true;
+    }
+};
+
+// 24C69 launchd jobs, CodeDirectory identifiers and public group membership.
+// Only validate groups actually requested by initgroups. Never add a group.
+inline constexpr ProxyRole proxyRoles[] = {
+    {33,  true,  "/usr/libexec/installd",  "com.apple.installd",  {299}},
+    {266, true,  "/usr/libexec/timed",     "com.apple.timed",     {250, 281, 299}},
+    {64,  true,  "/usr/libexec/securityd", "com.apple.securityd", {250, 299}},
+    {276, true,  "/System/Library/CoreServices/iconservicesagent",
+                 "com.apple.iconservicesagent", {299}},
+    {263, true,  "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
+                 "com.apple.analyticsd", {250, 299}},
+    {282, false, "/usr/libexec/trustd",    "com.apple.trustd",    {299}},
+};
+
+inline constexpr const ProxyRole* proxyRole(uint32_t id) {
+    for (const auto& role : proxyRoles) if (role.id == id) return &role;
+    return nullptr;
+}
+
+// Apply the extra restriction only to the original proxy's first exec.
+// Check the pinned binary's identifier, not the launchd job label or argv.
+inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
+    if (!source.signing.serviceProxy) return true;
+    const auto& c = request.credentials;
+    const auto* role = proxyRole(c.uid);
+    if (!role && !proxyRole(c.gid)) return true;
+    return role && role->allowsGroups(c) && source.systemService && source.systemParent == 1 &&
+        source.executableName == "/usr/libexec/xpcproxy" && source.signing.identifier == "com.apple.xpc.proxy" &&
+        request.systemService && request.path == role->executable && target.identity.identifier == role->identifier &&
+        target.allowsSystemService(source.systemParent);
+}
+
 inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* cache = nullptr) {
     auto code = verifiedCodeDirectory(file);
     if (!code) return {};
@@ -108,6 +163,10 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
         verifiedBooleanEntitlement(*code, "com.apple.private.xpc.is.xpcproxy");
     identity.lowSpaceWritesEntitled = entry &&
         verifiedBooleanEntitlement(*code, "com.apple.private.vfs.allow-low-space-writes");
+    identity.personaManager = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-mgmt");
+    identity.personaProcInfo = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-proc-info");
+    identity.personaReadAll = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-read-all");
+    identity.cdHash = code->hash;
     if (entry) {
         auto der = verifiedSpecialBlob(*code, SpecialSlot::derEntitlements);
         if (!der) {

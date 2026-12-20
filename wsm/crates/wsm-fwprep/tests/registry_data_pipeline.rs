@@ -1,3 +1,6 @@
+#[path = "support/apfs.rs"]
+mod apfs;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -8,10 +11,6 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use wsm_fwprep::aea::{AEA_COMP_LZFSE, encrypt_aea_profile1};
-use wsm_fwprep::apfs::{
-    APFS_MAGIC, APFS_TYPE_DIR_REC, APFS_TYPE_FILE_EXTENT, APFS_TYPE_INODE, BTNODE_FIXED_KV_SIZE,
-    BTNODE_LEAF, BTNODE_ROOT, NX_MAGIC, ROOT_DIR_INO_NUM, S_IFDIR, S_IFREG, stamp_fletcher64,
-};
 use wsm_fwprep::codec::lzfse::encode_lzfse_lzvn;
 use wsm_fwprep::data::init_data_volume;
 use wsm_fwprep::dmg::build_synthetic_dmg;
@@ -85,13 +84,13 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
     let ipsw_path = tmp.path().join("SyntheticMac.ipsw");
     let out_dir = tmp.path().join("runtime-out");
 
-    // 1. Minimal raw APFS System DMG with /bin/echo
-    let sys_apfs = make_single_file_apfs("bin_echo", b"\xCF\xFA\xED\xFEhello-wsm");
+    // 1. Minimal raw APFS System DMG with a top-level /bin_echo file
+    let sys_apfs = apfs::image(&[("bin_echo", b"\xCF\xFA\xED\xFEhello-wsm")]);
     let sys_dmg = build_synthetic_dmg(&sys_apfs).unwrap();
 
     // 2. Minimal Cryptex AEA-encrypted DMG
     let sym_key = [0x77u8; 32];
-    let cry_apfs = make_single_file_apfs("cryptex_marker", b"cryptex-ok");
+    let cry_apfs = apfs::image(&[("cryptex_marker", b"cryptex-ok")]);
     let cry_dmg = build_synthetic_dmg(&cry_apfs).unwrap();
     let cry_aea = encrypt_aea_profile1(
         &cry_dmg,
@@ -140,7 +139,7 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
     }
 
     // 6. Run full install pipeline
-    let manifest = run_install(&InstallOptions {
+    let mut options = InstallOptions {
         ipsw_path,
         out_dir: out_dir.clone(),
         board: "j313ap".to_string(),
@@ -149,8 +148,9 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
         cryptex_dmg_override: None,
         rewrite_code: false,
         skip_system_os: false,
-    })
-    .expect("run_install on synthetic IPSW");
+        phase2_cli: false,
+    };
+    let manifest = run_install(&options).expect("run_install on synthetic IPSW");
 
     assert_eq!(manifest.product_version, "15.3");
     assert_eq!(manifest.product_build_version, "24D60");
@@ -163,12 +163,47 @@ fn end_to_end_synthetic_ipsw_install_and_verify() {
 
     // 7. Run offline verify
     let vrep = verify_prepared_dir(&out_dir).expect("verify_prepared_dir");
+    assert!(!vrep.phase2_cli);
+    assert!(
+        serde_json::to_value(&manifest)
+            .unwrap()
+            .get("phase2_cli")
+            .is_none()
+    );
     assert!(vrep.verified_fsmeta_entries >= 3);
+    assert!(out_dir.join("rootfs/bin_echo").is_file());
+    assert!(
+        out_dir
+            .join("rootfs/System/Cryptexes/OS/cryptex_marker")
+            .is_file()
+    );
     assert!(vrep.verified_registry_nodes >= 4);
     assert_eq!(vrep.verified_trust_cache_entries, 1);
     payload[24] ^= 1;
     fs::write(trust_path, payload).unwrap();
     assert!(verify_prepared_dir(&out_dir).is_err());
+
+    // The fixture has two unrelated top-level files. The similar prefix
+    // /bin_echo must not pass the /bin subtree check. Neither is a CLI.
+    options.phase2_cli = true;
+    assert!(run_install(&options).is_err(), "refuse a nonempty output");
+    options.out_dir = tmp.path().join("runtime-cli");
+    let subset = run_install(&options).unwrap();
+    assert!(subset.phase2_cli);
+    assert!(verify_prepared_dir(&options.out_dir).unwrap().phase2_cli);
+    assert!(!options.out_dir.join("rootfs/bin_echo").exists());
+    assert!(
+        !options
+            .out_dir
+            .join("rootfs/System/Cryptexes/OS/cryptex_marker")
+            .exists()
+    );
+    options.phase2_cli = false;
+    options.skip_system_os = true;
+    assert!(
+        run_install(&options).is_err(),
+        "cannot promote a CLI subset"
+    );
 }
 
 fn build_synthetic_manifest_plist(cache: &[u8]) -> Vec<u8> {
@@ -211,109 +246,4 @@ fn build_synthetic_manifest_plist(cache: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     plist::to_writer_xml(&mut out, &Value::Dictionary(root)).unwrap();
     out
-}
-
-fn make_single_file_apfs(filename: &str, data: &[u8]) -> Vec<u8> {
-    const BLK: usize = 4096;
-    let mut img = vec![0u8; BLK * 8];
-    // Block 0: NXSB
-    img[32..36].copy_from_slice(NX_MAGIC);
-    img[36..40].copy_from_slice(&(BLK as u32).to_le_bytes());
-    img[160..168].copy_from_slice(&1u64.to_le_bytes());
-    img[180..184].copy_from_slice(&1u32.to_le_bytes());
-    img[184..192].copy_from_slice(&100u64.to_le_bytes());
-    stamp_fletcher64(&mut img[0..BLK]);
-    // Block 1: Container OMAP
-    img[BLK + 48..BLK + 56].copy_from_slice(&2u64.to_le_bytes());
-    stamp_fletcher64(&mut img[BLK..BLK * 2]);
-    // Block 2: Container OMAP leaf (100 -> 3)
-    write_single_omap(&mut img[BLK * 2..BLK * 3], 100, 3);
-    // Block 3: APSB
-    img[BLK * 3 + 32..BLK * 3 + 36].copy_from_slice(APFS_MAGIC);
-    img[BLK * 3 + 128..BLK * 3 + 136].copy_from_slice(&4u64.to_le_bytes());
-    img[BLK * 3 + 136..BLK * 3 + 144].copy_from_slice(&6u64.to_le_bytes());
-    stamp_fletcher64(&mut img[BLK * 3..BLK * 4]);
-    // Block 4: Vol OMAP
-    img[BLK * 4 + 48..BLK * 4 + 56].copy_from_slice(&5u64.to_le_bytes());
-    stamp_fletcher64(&mut img[BLK * 4..BLK * 5]);
-    // Block 5: Vol OMAP leaf (6 -> 6)
-    write_single_omap(&mut img[BLK * 5..BLK * 6], 6, 6);
-    // Block 7: file data
-    img[BLK * 7..BLK * 7 + data.len()].copy_from_slice(data);
-
-    // Block 6: FS B-Tree
-    let mut recs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-    let mut root_in = vec![0u8; 92];
-    root_in[8..16].copy_from_slice(&ROOT_DIR_INO_NUM.to_le_bytes());
-    root_in[72..74].copy_from_slice(&(S_IFDIR | 0o755).to_le_bytes());
-    recs.push((
-        (((APFS_TYPE_INODE as u64) << 60) | ROOT_DIR_INO_NUM)
-            .to_le_bytes()
-            .to_vec(),
-        root_in,
-    ));
-
-    let mut f_in = vec![0u8; 92];
-    f_in[8..16].copy_from_slice(&10u64.to_le_bytes());
-    f_in[72..74].copy_from_slice(&(S_IFREG | 0o755).to_le_bytes());
-    f_in[84..92].copy_from_slice(&(data.len() as u64).to_le_bytes());
-    recs.push((
-        (((APFS_TYPE_INODE as u64) << 60) | 10)
-            .to_le_bytes()
-            .to_vec(),
-        f_in,
-    ));
-
-    let mut drec_k = Vec::new();
-    drec_k
-        .extend_from_slice(&(((APFS_TYPE_DIR_REC as u64) << 60) | ROOT_DIR_INO_NUM).to_le_bytes());
-    drec_k.extend_from_slice(&((filename.len() + 1) as u32).to_le_bytes());
-    drec_k.extend_from_slice(filename.as_bytes());
-    drec_k.push(0);
-    recs.push((drec_k, 10u64.to_le_bytes().to_vec()));
-
-    let mut ext_k = Vec::new();
-    ext_k.extend_from_slice(&(((APFS_TYPE_FILE_EXTENT as u64) << 60) | 10).to_le_bytes());
-    ext_k.extend_from_slice(&0u64.to_le_bytes());
-    let mut ext_v = Vec::new();
-    ext_v.extend_from_slice(&(BLK as u64).to_le_bytes());
-    ext_v.extend_from_slice(&7u64.to_le_bytes());
-    recs.push((ext_k, ext_v));
-
-    let blk = &mut img[BLK * 6..BLK * 7];
-    let flags: u16 = BTNODE_ROOT | BTNODE_LEAF;
-    blk[32..34].copy_from_slice(&flags.to_le_bytes());
-    blk[36..40].copy_from_slice(&(recs.len() as u32).to_le_bytes());
-    let toc_len = (recs.len() * 8) as u16;
-    blk[42..44].copy_from_slice(&toc_len.to_le_bytes());
-    let key_area = 56 + toc_len as usize;
-    let val_end = BLK - 40;
-    let mut kc = 0usize;
-    let mut vc = 0usize;
-    for (i, (k, v)) in recs.iter().enumerate() {
-        vc += v.len();
-        let tp = 56 + i * 8;
-        blk[tp..tp + 2].copy_from_slice(&(kc as u16).to_le_bytes());
-        blk[tp + 2..tp + 4].copy_from_slice(&(k.len() as u16).to_le_bytes());
-        blk[tp + 4..tp + 6].copy_from_slice(&(vc as u16).to_le_bytes());
-        blk[tp + 6..tp + 8].copy_from_slice(&(v.len() as u16).to_le_bytes());
-        blk[key_area + kc..key_area + kc + k.len()].copy_from_slice(k);
-        blk[val_end - vc..val_end - vc + v.len()].copy_from_slice(v);
-        kc += k.len();
-    }
-    stamp_fletcher64(blk);
-    img
-}
-
-fn write_single_omap(blk: &mut [u8], oid: u64, paddr: u64) {
-    let flags: u16 = BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE;
-    blk[32..34].copy_from_slice(&flags.to_le_bytes());
-    blk[36..40].copy_from_slice(&1u32.to_le_bytes());
-    blk[42..44].copy_from_slice(&4u16.to_le_bytes());
-    blk[56..58].copy_from_slice(&0u16.to_le_bytes());
-    blk[58..60].copy_from_slice(&16u16.to_le_bytes());
-    blk[60..68].copy_from_slice(&oid.to_le_bytes());
-    let vp = 4096 - 40 - 16;
-    blk[vp + 8..vp + 16].copy_from_slice(&paddr.to_le_bytes());
-    stamp_fletcher64(blk);
 }

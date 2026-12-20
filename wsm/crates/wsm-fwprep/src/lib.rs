@@ -33,6 +33,9 @@ use crate::manifest::{
 };
 use crate::registry::build_registry_from_im4p;
 
+/// Default Apple Silicon board shared by the CLI and firmware preparation clients.
+pub const DEFAULT_BOARD: &str = "j313ap";
+
 /// Configuration for the end-to-end `wsm-fwprep install` pipeline.
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -44,6 +47,29 @@ pub struct InstallOptions {
     pub cryptex_dmg_override: Option<PathBuf>,
     pub rewrite_code: bool,
     pub skip_system_os: bool,
+    pub phase2_cli: bool,
+}
+
+/// Retain real metadata for every parent of the requested files. /bin is
+/// complete so the host and guest can independently enumerate its contents.
+fn phase2_cli_path(path: &str) -> bool {
+    const PATHS: &[&str] = &[
+        "/bin",
+        "/usr/lib/dyld",
+        "/usr/lib/libSystem.B.dylib",
+        "/private/etc",
+        "/etc",
+        "/System/Library/CoreServices/SystemVersion.plist",
+        "/System/Library/dyld",
+        "/System/Cryptexes/OS/System/Library/dyld",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+    ];
+    path == "/"
+        || PATHS.iter().any(|&root| {
+            path == root
+                || root.strip_prefix(path).is_some_and(|s| s.starts_with('/'))
+                || path.strip_prefix(root).is_some_and(|s| s.starts_with('/'))
+        })
 }
 
 /// Extract all APFS nodes from a UDIF DMG (auto-detecting GPT APFS partition or raw APFS).
@@ -71,8 +97,9 @@ fn stream_container_to_rootfs<B: BlockReader>(
     container: &mut ApfsContainer<'_, B>,
     materializer: &mut StreamingRootfsMaterializer,
     is_cryptex: bool,
+    visit: fn(&str) -> bool,
 ) -> Result<()> {
-    container.stream_volume_to_rootfs(0, |meta, write_cb| {
+    container.stream_selected(0, visit, |meta, write_cb| {
         let norm = crate::fsmeta::normalize_guest_path(&meta.path);
         if is_cryptex {
             if norm == "/" {
@@ -97,13 +124,27 @@ pub fn stream_block_reader_to_rootfs<B: BlockReader>(
     materializer: &mut StreamingRootfsMaterializer,
     is_cryptex: bool,
 ) -> Result<()> {
+    stream_rootfs(reader, materializer, is_cryptex, false)
+}
+
+fn stream_rootfs<B: BlockReader>(
+    reader: &mut B,
+    materializer: &mut StreamingRootfsMaterializer,
+    is_cryptex: bool,
+    phase2_cli: bool,
+) -> Result<()> {
+    let visit: fn(&str) -> bool = if phase2_cli {
+        phase2_cli_path
+    } else {
+        |_| true
+    };
     if let Some(part) = find_apfs_partition(reader)? {
         let mut sub = SubBlockReader::new(reader, part.byte_offset(), part.byte_length());
         let mut container = ApfsContainer::open(&mut sub)?;
-        stream_container_to_rootfs(&mut container, materializer, is_cryptex)
+        stream_container_to_rootfs(&mut container, materializer, is_cryptex, visit)
     } else {
         let mut container = ApfsContainer::open(reader)?;
-        stream_container_to_rootfs(&mut container, materializer, is_cryptex)
+        stream_container_to_rootfs(&mut container, materializer, is_cryptex, visit)
     }
 }
 
@@ -244,13 +285,13 @@ fn stream_ipsw_image_to_rootfs(
             let mut aea_reader = AeaRandomReader::open_range(f, start, len, &key_src)?;
             let mut dmg = DmgReader::open(&mut aea_reader);
             match dmg {
-                Ok(ref mut d) => stream_block_reader_to_rootfs(d, materializer, is_cryptex),
-                Err(_) => stream_block_reader_to_rootfs(&mut aea_reader, materializer, is_cryptex),
+                Ok(ref mut d) => stream_rootfs(d, materializer, is_cryptex, opts.phase2_cli),
+                Err(_) => stream_rootfs(&mut aea_reader, materializer, is_cryptex, opts.phase2_cli),
             }
         } else {
             let range = FileRangeReader::open(&opts.ipsw_path, start, len)?;
             let mut dmg = DmgReader::open(range)?;
-            stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
+            stream_rootfs(&mut dmg, materializer, is_cryptex, opts.phase2_cli)
         }
     } else {
         // Deflate-compressed entry (e.g. small synthetic test IPSWs)
@@ -267,21 +308,21 @@ fn stream_ipsw_image_to_rootfs(
                 decrypt_aea_to_writer(&aea_bytes, &key_src, &mut out_f)?;
                 let dec_file = File::open(&dec_dmg_path)?;
                 let mut dmg = DmgReader::open(dec_file)?;
-                stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
+                stream_rootfs(&mut dmg, materializer, is_cryptex, opts.phase2_cli)
             } else {
                 let mut aea_reader = AeaRandomReader::open(f, &key_src)?;
                 let mut dmg = DmgReader::open(&mut aea_reader);
                 match dmg {
-                    Ok(ref mut d) => stream_block_reader_to_rootfs(d, materializer, is_cryptex),
+                    Ok(ref mut d) => stream_rootfs(d, materializer, is_cryptex, opts.phase2_cli),
                     Err(_) => {
-                        stream_block_reader_to_rootfs(&mut aea_reader, materializer, is_cryptex)
+                        stream_rootfs(&mut aea_reader, materializer, is_cryptex, opts.phase2_cli)
                     }
                 }
             }
         } else {
             let f = File::open(&extracted_path)?;
             let mut dmg = DmgReader::open(f)?;
-            stream_block_reader_to_rootfs(&mut dmg, materializer, is_cryptex)
+            stream_rootfs(&mut dmg, materializer, is_cryptex, opts.phase2_cli)
         }
     }
 }
@@ -289,6 +330,12 @@ fn stream_ipsw_image_to_rootfs(
 /// Run the full Phase 1/2 offline preparation pipeline from an Apple Silicon macOS IPSW.
 pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     fs::create_dir_all(&opts.out_dir)?;
+    if opts.phase2_cli && (opts.skip_system_os || fs::read_dir(&opts.out_dir)?.next().is_some()) {
+        return Err(FwprepError::invalid(
+            "install",
+            "--phase2-cli requires an empty output directory and a fresh system extraction",
+        ));
+    }
     let work_dir = opts.out_dir.join(".work");
     fs::create_dir_all(&work_dir)?;
 
@@ -296,6 +343,12 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     let ipsw_manifest = archive.parse_manifest(&opts.board)?;
     if opts.skip_system_os && opts.out_dir.join("manifest.json").exists() {
         let prepared = PrepManifest::read_from_file(opts.out_dir.join("manifest.json"))?;
+        if prepared.phase2_cli {
+            return Err(FwprepError::invalid(
+                "install",
+                "--skip-system-os cannot reuse a Phase 2 CLI subset",
+            ));
+        }
         trust_cache::check_identity(&prepared, &ipsw_manifest)?;
     }
     let trust_payload = ipsw_manifest
@@ -335,7 +388,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     if let Some(override_dmg) = &opts.cryptex_dmg_override {
         let f = File::open(override_dmg)?;
         let mut dmg = DmgReader::open(f)?;
-        stream_block_reader_to_rootfs(&mut dmg, &mut materializer, true)?;
+        stream_rootfs(&mut dmg, &mut materializer, true, opts.phase2_cli)?;
     } else if let Some(cryptex_entry) = &ipsw_manifest.cryptex_system_os_path {
         stream_ipsw_image_to_rootfs(
             &mut archive,
@@ -414,6 +467,7 @@ pub fn run_install(opts: &InstallOptions) -> Result<PrepManifest> {
     // 7. Write manifest.json
     let manifest = PrepManifest {
         schema_version: 1,
+        phase2_cli: opts.phase2_cli,
         product_version: ipsw_manifest.product_version,
         product_build_version: ipsw_manifest.product_build_version,
         device_class: ipsw_manifest.device_class,
@@ -443,4 +497,43 @@ fn find_shared_cache_in_rootfs(rootfs_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::phase2_cli_path;
+
+    #[test]
+    fn phase2_keeps_cli_files_and_their_ancestors() {
+        for mut path in [
+            "/bin/echo",
+            "/bin/other-utility",
+            "/usr/lib/dyld",
+            "/System/Library/CoreServices/SystemVersion.plist",
+            "/System/Library/dyld/dyld_shared_cache_arm64e.01",
+            "/System/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+            "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/dyld_shared_cache_arm64e",
+        ] {
+            while !path.is_empty() {
+                assert!(phase2_cli_path(path), "pruned {path}");
+                path = path.rsplit_once('/').unwrap().0;
+            }
+        }
+        assert!(phase2_cli_path("/"));
+    }
+
+    #[test]
+    fn phase2_prunes_unrelated_trees_and_partial_component_matches() {
+        for path in [
+            "/Applications",
+            "/System/Library/Frameworks",
+            "/System/Library/dyld-other",
+            "/usr/lib/dyld_debug",
+            "/usr/bin",
+            "/binextra",
+            "/bi",
+        ] {
+            assert!(!phase2_cli_path(path), "included {path}");
+        }
+    }
 }

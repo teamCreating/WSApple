@@ -35,6 +35,7 @@ fn prepare(dir: &Path, entries: Vec<FsMetaEntry>) {
     fs::write(dir.join("fsmeta.bin"), &data).unwrap();
     PrepManifest {
         schema_version: 1,
+        phase2_cli: false,
         product_version: "test".into(),
         product_build_version: "test".into(),
         device_class: "test".into(),

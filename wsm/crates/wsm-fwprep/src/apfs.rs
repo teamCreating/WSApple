@@ -371,7 +371,21 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
     /// `guest_prefix` is prepended to each path (e.g. `""` for SystemOS or `"/System/Cryptexes/OS"`
     /// for Cryptex1,SystemOS). Returns the `FsMetaEntry` metadata list (contents already written to disk).
     #[allow(clippy::too_many_arguments)]
-    pub fn stream_volume_to_rootfs<F>(&mut self, index: usize, mut on_node: F) -> Result<String>
+    pub fn stream_volume_to_rootfs<F>(&mut self, index: usize, on_node: F) -> Result<String>
+    where
+        F: FnMut(ApfsNodeMeta, Option<&mut dyn FnMut(&mut dyn Write) -> Result<u64>>) -> Result<()>,
+    {
+        self.stream_selected(index, |_| true, on_node)
+    }
+
+    /// Rejecting a directory prunes its entire subtree before loading resource
+    /// forks, decompressing files, or handing payloads to the materializer.
+    pub(crate) fn stream_selected<F>(
+        &mut self,
+        index: usize,
+        visit: fn(&str) -> bool,
+        mut on_node: F,
+    ) -> Result<String>
     where
         F: FnMut(ApfsNodeMeta, Option<&mut dyn FnMut(&mut dyn Write) -> Result<u64>>) -> Result<()>,
     {
@@ -464,6 +478,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
             &children_by_parent,
             &extents,
             &xattrs,
+            visit,
             &mut on_node,
         )?;
 
@@ -479,6 +494,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         children_by_parent: &HashMap<u64, Vec<(String, u64)>>,
         extents: &BTreeMap<u64, Vec<RawExtent>>,
         xattrs_map: &BTreeMap<u64, Vec<RawXattr>>,
+        visit: fn(&str) -> bool,
         on_node: &mut F,
     ) -> Result<()>
     where
@@ -575,6 +591,9 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                 } else {
                     format!("{path}/{name}")
                 };
+                if !visit(&child_path) {
+                    continue;
+                }
                 self.stream_tree(
                     *child_ino,
                     &child_path,
@@ -582,6 +601,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                     children_by_parent,
                     extents,
                     xattrs_map,
+                    visit,
                     on_node,
                 )?;
             }

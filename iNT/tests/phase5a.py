@@ -1,0 +1,959 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
+import argparse
+from hashlib import file_digest, sha256
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import plistlib
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+from userspace import default_host, executable_uuids, spawn_diagnostics
+
+
+TARGETS = {
+    "com.apple.SpringBoard": "/System/Library/CoreServices/SpringBoard.app/SpringBoard",
+    "com.apple.backboardd": "/usr/libexec/backboardd",
+}
+SERVICES = {
+    **TARGETS,
+    "com.apple.wirelessperceptiond": "/usr/libexec/wirelessperceptiond",
+    "com.apple.notifyd": "/usr/sbin/notifyd",
+    "com.apple.runningboardd": "/usr/libexec/runningboardd",
+    "com.apple.logd": "/usr/libexec/logd",
+    "com.apple.logd_helper": "/usr/libexec/logd_helper",
+    "com.apple.cfprefsd.xpc.daemon": "/usr/sbin/cfprefsd",
+    "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
+    "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
+    "com.apple.lsd": "/usr/libexec/lsd",
+    "com.apple.iconservices.iconservicesagent": "/System/Library/CoreServices/iconservicesagent",
+    "com.apple.analyticsd": "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
+    "com.apple.systemstatusd": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
+    "com.apple.mobile.installd": "/usr/libexec/installd",
+    "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
+    "com.apple.securityd": "/usr/libexec/securityd",
+    "com.apple.timed": "/usr/libexec/timed",
+    "com.apple.trustd": "/usr/libexec/trustd",
+    "com.apple.containermanagerd": "/usr/libexec/containermanagerd",
+    "com.apple.containermanagerd.system": "/usr/libexec/containermanagerd_system",
+}
+PROXY = "/usr/libexec/xpcproxy"
+SPAWN = re.compile(r"^pc=[0-9a-f]+ posix_spawn\[244\] .*?\bpath=(\S+) .*? pid=(\d+) host-pid=\d+ suspended=[01] -> 0$")
+SERVICE = re.compile(r"com\.apple\.xpc\.launchd\|.*?\((?:user/\d+|system)/([\w.-]+)(?: \[(\d+)\])?\) "
+                     r"<(\w+)>: (.*)")
+IMAGE = re.compile(r"system-image pid=(\d+) parent=(\d+) uid=(\d+) gid=(\d+) version=(\d+) platform=([01]) path=(/.+)")
+DYLD = re.compile(r"^pc=[0-9a-f]+ proc_info\[336\] f ([0-9a-f]+) .* dyld-images-registered -> 0$")
+APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                      r"path=/Applications/(Preferences|Spotlight)\.app/(Info\.plist|\1) -> [0-9a-f]{1,8}")
+
+
+MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
+                  r" -> (0|waiting thread=[1-9][0-9]*)")
+ITERATOR = re.compile(r" io-iterator=[1-9a-f][0-9a-f]{0,7} wake=[1-9a-f][0-9a-f]{0,7} service=[0-9a-f]{1,8}"
+                      r" mig=2884 ndr=[0-9]+ arg0=[0-9]+ arg1=[0-9]+ kr=0")
+DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=60 kr=0 sender=[1-9a-f][0-9a-f]{0,7} "
+                          r" audit-pid=([1-9][0-9]{0,9}) audit-uid=[0-9]+ audit-gid=[0-9]+ audit-version=([1-9][0-9]{0,9})"
+                          r" resumed thread=[1-9][0-9]* -> 0")
+STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
+FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
+WINDOW_WAKE = re.compile(r"window-hid queue-wake port=(?!ffffffff$)[1-9a-f][0-9a-f]{0,7}")
+WINDOW_DEVICE = re.compile(r"window-hid pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
+                           r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
+WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
+                         r"mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0")
+
+
+# 24C69 QuartzCore. Right names are local to each worker. Check each packed
+# header against its own send trace, and the client reply against its wait.
+CA_PORT = r"[1-9a-f][0-9a-f]{0,5}03"
+CA_TRAP = r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\] [1-9a-f][0-9a-f]{0,15} "
+CA_REQUEST = re.compile(CA_TRAP + r"(?:(?P<vector>500000003 280131513)|400000003 6c80131513) "
+                        rf"(?P<reply>{CA_PORT})(?P<packed>[0-9a-f]{{6}}03) 9d0a[0-9a-f]{{6}}03 "
+                        r"(?P=reply)00000005 (?(vector)2 0 vector=108\+40/152\+128|98 0)"
+                        r"(?P<error> ipc=unsupported-descriptor kind=kernel disposition=19)?"
+                        rf" ipc=send port=(?P<port>{CA_PORT}) id=9d0a size=108 kr=(?:1000000a -> 1000000a|0 -> "
+                        r"(?P<wait>0|waiting thread=[1-9][0-9]{0,9}))")
+CA_REPLY = re.compile(CA_TRAP + rf"400000001 7880000012 (?P<port>{CA_PORT}) 9d6e00000000 2 0 0 "
+                      r"ipc=send port=(?P=port) id=9d6e size=120 kr=0 -> 0")
+CA_RX = rf" ipc=recv port=(?P<rx>{CA_PORT}) id="
+CA_AUDIT = (r" kr=0 sender=[1-9][0-9]{0,9}  audit-pid=(?P<pid>[1-9][0-9]{0,9}) audit-uid=501 audit-gid=501"
+            r" audit-version=(?P<version>[1-9][0-9]{0,9}) ")
+# The host may append an unrelated syscall to the dequeue trace. Its
+# return code says nothing about the thread waiting for the reply.
+CA_TAIL = (r"(?:resumed thread=([1-9][0-9]{0,9}) -> 0|"
+           r"pc=[0-9a-f]{1,16} [a-z0-9_]{1,64}\[-?[0-9]{1,4}\][^\r\n]{0,1024})")
+# The private task-name descriptor expands the request by four bytes.
+CA_IN = re.compile(CA_RX + "9d0a size=112" + CA_AUDIT +
+                   r"(?P<aux> ipc=aux size=40 )? ipc=ool size=(?(aux)(?:75|87)|(?:75|87|124)) "
+                   r"(?:worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1|" + CA_TAIL + ")")
+# Two observed 24C69 deliveries of the auxiliary request. The second
+# dequeue must be a different port and message with the exact same peer.
+CA_WORKER = r"worker=[1-9][0-9]{0,9} flags=6e4004 events=1"
+CA_AUX_IN = (CA_RX + "9d0a size=112(?P<peer>" + CA_AUDIT + ")" +
+             r"(?P<aux> ipc=aux size=40 ) ipc=ool size=87 ")
+CA_VECTOR_IN = re.compile(CA_TRAP + rf"50300080e 200000000 0 0 {CA_PORT}00000000 2 0 "
+                          r"vector=0\+0/16384\+128" + CA_AUX_IN + " -> 0")
+CA_JOINED_IN = re.compile(CA_AUX_IN + rf" ipc=recv port=(?!(?P=rx) ){CA_PORT} "
+                          r"id=10000000 size=320(?P=peer) ipc=aux size=40 " + CA_WORKER)
+# A worker notification still requires a later successful resume of the waiting thread.
+CA_RETURN = re.compile(CA_RX + "9d6e size=120" + CA_AUDIT + "(?:" + CA_TAIL + "|" + CA_WORKER + ")")
+CA_OTHER_WAIT = re.compile(CA_TRAP + rf"507000806 200000000 (?P<other>{CA_PORT})00000000 0 (?P=other)00000000 2 ffffffff "
+                           r"vector=0\+0/3072\+128 -> waiting thread=([1-9][0-9]{0,9})")
+
+
+# 24C69 IOHID queue. The shared entry expands one port descriptor by four
+# bytes on the private wire. The reply right is local to each task.
+HID_REQUEST = re.compile(CA_TRAP + rf"400304003 3480131513 (?P<reply>{CA_PORT})([0-9a-f]{{6}}03) "
+                         rf"1117f00000603 (?P=reply)00000001 30 0 ipc=send port=({CA_PORT}) "
+                         r"id=1117f size=52 kr=0 -> waiting thread=([1-9][0-9]{0,9})")
+# The scheduler may dequeue a bootstrap reply for another port before
+# resuming this thread. Require that exact record and a distinct port.
+HID_BOOTSTRAP = (rf"(?: ipc=recv port=(?!\1 ){CA_PORT} id=20000000 size=116 kr=0 sender=[1-9][0-9]{{0,9}}  "
+                 r"audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 )?")
+HID_RETURN = re.compile(CA_RX + "111e3 size=44" + CA_AUDIT + r" ipc=entry size=32768 " + HID_BOOTSTRAP + CA_TAIL)
+HID_CONTROL = re.compile(CA_TRAP + rf"400000001 1800130013 (?P<port>{CA_PORT}) (?P<msg>1118[01])00000603 "
+                         r"0 0 0 ipc=send port=(?P=port) id=(?P=msg) size=24 kr=0 -> 0")
+HID_IN = re.compile(CA_RX + r"(1117f size=52|1118[01] size=24) kr=0 sender=([1-9][0-9]{0,9})  "
+                    r"audit-pid=([1-9][0-9]{0,9}) audit-uid=501 audit-gid=501 audit-version=([1-9][0-9]{0,9}) "
+                    r"worker=[1-9][0-9]{0,9} flags=[0-9a-f]{1,8} events=1")
+HID_ENTRY = re.compile(CA_TRAP + rf"200000003 4480001513 (?P<reply>{CA_PORT})00000103 12d100000000 "
+                       r"(?P=reply)00000001 40 0 memory-entry=0\+8000 permission=60003 "
+                       r"mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0")
+HID_REPLY = re.compile(CA_TRAP + rf"400000001 2880000012 (?P<port>{CA_PORT}) 111e300000000 "
+                       r"1 0 0 ipc=send port=(?P=port) id=111e3 size=40 kr=0 -> 0")
+
+
+PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
+                   r"token=([1-9][0-9]{0,9}) surface=([1-9][0-9]{0,9}) "
+                   r"size=([1-9][0-9]{0,4})x([1-9][0-9]{0,4}) sequence=([1-9][0-9]{0,9})")
+BMP = struct.Struct("<2sIHHIIiiHHIIiiII")
+
+
+def panel_dimensions(display):
+    # BootPanel stores the three command-line arguments as floats and
+    # rounds positive double-precision products to the nearest pixel.
+    width, _, tail = display.partition("x")
+    height, sep, scale = tail.partition("@")
+    w, h, s = struct.unpack("<fff", struct.pack("<fff", float(width), float(height), float(scale) if sep else 1))
+    if not all(math.isfinite(v) and v > 0 for v in (w, h, s)):
+        raise ValueError("Invalid display geometry")
+    return math.floor(w * s + 0.5), math.floor(h * s + 0.5)
+
+
+def panel_bitmap(path, width, height):
+    """Verify the exact single-layer, top-down BGRA layout emitted by saveFrame."""
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Missing regular panel.bmp")
+    size = width * height * 4
+    header = BMP.pack(b"BM", BMP.size + size, 0, 0, BMP.size, 40, width, -height, 1, 32, 0, size, 0, 0, 0, 0)
+    with path.open("rb") as source:
+        if source.read(BMP.size) != header:
+            raise ValueError("Invalid panel.bmp header")
+        digest = sha256(header)
+        first = None
+        varied = False
+        while size:
+            length = min(size, 256 * 1024)
+            data = source.read(length)
+            if len(data) != length:
+                raise ValueError("Truncated panel.bmp pixels")
+            digest.update(data)
+            size -= length
+            # The reserved alpha byte alone cannot establish visible content.
+            if first is None:
+                first = data[:3]
+            if not varied:
+                varied = any(data[i::4].count(first[i]) != length // 4 for i in range(3))
+        if source.read(1):
+            raise ValueError("Trailing panel.bmp data")
+    return digest.hexdigest(), varied
+
+
+def inspect_panel(folder, display, panels, attempts, *, window=False):
+    """Correlate a single capture or the first nonuniform desktop paint."""
+    result = {"verified": False}
+    if not window:
+        result["path"] = "panel.bmp"
+    event = "system-paint" if window else "system-panel"
+    try:
+        if not panels:
+            raise ValueError(f"No {event} record")
+        if len(panels) != 1 or not panels[0][1]:
+            raise ValueError(f"Ambiguous or malformed {event} record")
+        number, match = panels[0]
+        pid, version, token, surface, w, h, sequence = map(int, match.groups())
+        if (pid <= 1 or version <= 1 or max(pid, version, token, surface, sequence) > 0xffffffff or
+                max(w, h) > 16384 or w * h > (16 << 20) or (w, h) != panel_dimensions(display)):
+            raise ValueError("Invalid panel stamp or display size")
+        candidates = [a for a in attempts if a["pid"] == pid and a["imageVerified"]]
+        if len(candidates) != 1:
+            raise ValueError("No unique verified backboardd worker")
+        attempt = candidates[0]
+        image = attempt["images"][int(attempt["viaProxy"])]
+        if (image["version"] != version or number <= max(attempt["spawnLine"], attempt["launchdLine"]) or
+                not attempt.get("scanoutLine") or (window and (image["uid"], image["gid"]) != (501, 501))):
+            raise ValueError("Missing unique scanout for this backboardd image")
+        result.update(pid=pid, version=version, token=token, surface=surface, width=w, height=h,
+                      sequence=sequence, startupLine=number, worker=attempt["worker"], workerLine=attempt["scanoutLine"])
+        if window:
+            # The desktop logs only its first completed paint with varied RGB.
+            # No screenshot or interaction is implied by this observation.
+            result["verified"] = True
+            return result
+        digest, varied = panel_bitmap(folder / "panel.bmp", w, h)
+        result.update(sha256=digest, nonUniformRGB=varied, verified=varied)
+        if not varied:
+            result["error"] = "Uniform RGB panel"
+    except (OSError, ValueError, OverflowError) as error:
+        result["error"] = str(error)
+    return result
+
+
+ICON_DIR = "var/mobile/Library/SpringBoard"
+ICON_TMP = re.escape(f"/{ICON_DIR}/(A Document Being Saved By SpringBoard)")
+ICON_PC = r"pc=[0-9a-f]{1,16} "
+ICON_PTR = r"[0-9a-f]{1,16}"
+ICON_FD = r"[1-9a-f][0-9a-f]{0,7}"
+ICON_OPEN = re.compile(ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=/{ICON_DIR}/? -> ({ICON_FD})")
+# 24C69 writes a sibling temporary file and commits it with renameat.
+# Require the same directory descriptors, a complete write and a synced file.
+ICON_SAVE = re.compile(
+    ICON_PC + rf"mkdir\[136\] {ICON_PTR} 1c0 path={ICON_TMP} -> 0\n" +
+    ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path={ICON_TMP}/ -> (?P<src>{ICON_FD})\n" +
+    ICON_PC + rf"openat_dprotected_np\[218\] (?P=src) {ICON_PTR} a02 4 0 1b6 ffffffff "
+              rf"path=(?P<file>(?:Desired)?IconState\.plist) -> (?P<fd>{ICON_FD})\n" +
+    ICON_PC + rf"write\[4\] (?P=fd) {ICON_PTR} (?P<size>[1-9a-f][0-9a-f]{{0,7}}) -> (?P=size)\n" +
+    ICON_PC + r"fsync\[95\] (?P=fd) -> 0\n" +
+    ICON_PC + rf"renameat\[465\] (?P=src) {ICON_PTR} (?P<dst>{ICON_FD}) {ICON_PTR} "
+              r"path=(?P=file) path=(?P=file) -> 0")
+
+
+class IconStateTrace:
+    def __init__(self):
+        self.directory = None
+        self.steps = []
+        self.saves = {}
+
+    def observe(self, number, line):
+        if match := ICON_OPEN.fullmatch(line):
+            self.directory = number, match[1]
+            self.steps.clear()
+        elif self.directory:
+            start, fd = self.directory
+            if (number - start > 64 or len(line) > 512 or f" close[6] {fd} " in line or
+                    " dup2[" in line or (" open" in line and line.endswith(f" -> {fd}"))):
+                self.directory = None
+                return
+            if " mkdir[136] " in line:
+                self.mkdir = number
+                self.steps.clear()
+            elif not self.steps or number != self.mkdir + len(self.steps):
+                return
+            self.steps.append(line)
+            if len(self.steps) == 6:
+                match = ICON_SAVE.fullmatch("\n".join(self.steps))
+                self.steps.clear()
+                if match and match["dst"] == fd and len({fd, match["src"], match["fd"]}) == 3:
+                    row = self.saves.setdefault(match["file"], {"first": {
+                        "directoryLine": start, "mkdirLine": number - 5, "tempDirectoryLine": number - 4,
+                        "openLine": number - 3, "writeLine": number - 2, "fsyncLine": number - 1,
+                        "renameLine": number}})
+                    row["last"] = {"renameLine": number, "bytes": int(match["size"], 16)}
+
+
+def preferences_location(folder, name, size):
+    """Read only the final, bounded binary plist. Its contents can differ from the first save."""
+    if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
+        return
+    path = folder
+    try:
+        for part in ("", *ICON_DIR.split("/"), name):
+            path /= part
+            info = path.lstat()
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                return
+            if part != name and not stat.S_ISDIR(info.st_mode):
+                return
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != size:
+            return
+        with path.open("rb") as stream:
+            if not os.path.samestat(info, os.fstat(stream.fileno())):
+                return
+            data = stream.read(size + 1)
+        if len(data) != size or not data.startswith(b"bplist00"):
+            return
+        offset, ref, count, root, table = struct.unpack_from(">6xBBQQQ", data, -32)
+        if (offset not in (1, 2, 4, 8) or ref not in (1, 2, 4, 8) or not root < count <= 16384 or
+                table < 8 or table + count * offset != size - 32):
+            return
+        state = plistlib.loads(data, fmt=plistlib.FMT_BINARY)
+        pages = state.get("iconLists") if isinstance(state, dict) else None
+        if not isinstance(pages, list) or len(pages) > 64:
+            return
+        found = None
+        for page, items in enumerate(pages):
+            if not isinstance(items, list) or len(items) > 1024:
+                return
+            for index, item in enumerate(items):
+                if not isinstance(item, (str, dict)):
+                    return
+                if item == "com.apple.Preferences":
+                    if found:
+                        return
+                    found = {"pageIndex0": page, "iconIndex0": index}
+        return found
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError, plistlib.InvalidFileException):
+        return
+
+
+class ContextTrace:
+    """Keep send results independent of any cross-worker correlation."""
+    def __init__(self, client):
+        self.client = client
+        self.rows = []
+        self.pending = None
+        self.pairs = []
+        self.ambiguous = False
+        self.reply_ports = set()
+
+    def observe(self, number, line, waits):
+        if line.count(" id=9d0a") + line.count(" id=9d6e") > 1:
+            self.ambiguous = True
+            self.pending = None
+            return
+        if " id=9d0a " in line:
+            if self.pending or len(self.pairs) >= 64 or len(self.rows) >= 64:
+                self.ambiguous = True
+            self.pending = None
+            if len(self.rows) >= 64 or (self.ambiguous and not self.client):
+                return
+            if self.client:
+                call = CA_REQUEST.fullmatch(line)
+                if (not call or call["packed"].lstrip("0") != call["port"] or
+                        call["reply"] == call["port"] or (call["error"] and call["wait"])):
+                    return
+                row = {"sendLine" if call["wait"] else "invalidRightLine": number}
+                if call["vector"]:
+                    row["auxBytes"] = 40
+                self.rows.append(row)
+                if call["wait"] and call["wait"].startswith("waiting"):
+                    self.pending = (row, call["reply"], call["wait"].split("=")[1])
+                    self.delivery = None
+                    self.other = None
+            elif request := (CA_IN.fullmatch(line) or CA_VECTOR_IN.fullmatch(line) or CA_JOINED_IN.fullmatch(line)):
+                self.pending = (number, request)
+            else:
+                self.ambiguous = True
+        elif " id=9d6e " in line and not self.pending:
+            self.ambiguous = True
+        elif self.pending and self.client:
+            row, port, thread = self.pending
+            reply = None
+            if " id=9d6e " in line or line.startswith(f" ipc=recv port={port} "):
+                reply = CA_RETURN.fullmatch(line)
+                if not reply or self.delivery or reply[1] != port:
+                    self.pending = None
+                    return
+                if reply[4] not in (None, thread):
+                    # The scheduler can resume a different receive-only waiter.
+                    # Require it to repeat exactly that wait before our thread resumes.
+                    prior = waits.get(reply[4])
+                    other = prior and CA_OTHER_WAIT.fullmatch(prior["text"])
+                    if (not other or other[1] == port or other[2] != reply[4] or
+                            prior["line"] >= row["sendLine"] or "auxBytes" not in row):
+                        self.pending = None
+                        return
+                    self.other = (reply[4], prior["text"])
+                self.delivery = ((int(reply[2]), int(reply[3])), number)
+            if f"resumed thread={thread} " in line:
+                self.pending = None
+                if self.other and waits.get(self.other[0], {}).get("text") != self.other[1]:
+                    return
+                if self.delivery and (line == f"resumed thread={thread} -> 0" or
+                                      (reply and reply[4] == thread)):
+                    peer, received = self.delivery
+                    self.pairs.append((peer, row, (received, number)))
+        elif self.pending and " id=9d6e " in line:
+            received, request = self.pending
+            self.pending = None
+            reply = CA_REPLY.fullmatch(line)
+            if not reply or reply[1] == request["rx"] or reply[1] in self.reply_ports:
+                self.ambiguous = True
+                return
+            self.reply_ports.add(reply[1])
+            peer = int(request["pid"]), int(request["version"])
+            self.pairs.append((peer, received, (number, bool(request["aux"]))))
+
+
+def correlate_contexts(traces):
+    # No cross-process transaction ID is logged. Only join complete,
+    # non-overlapping exchanges in order within each verified image pair.
+    pairs = {}
+    for identity, trace in traces.items():
+        if trace is None or trace.ambiguous or trace.pending:
+            continue
+        if trace.client and sum("sendLine" in row for row in trace.rows) != len(trace.pairs):
+            continue
+        for peer, first, last in trace.pairs:
+            key = (identity, peer) if trace.client else (peer, identity)
+            sends, replies = pairs.setdefault(key, ([], []))
+            (sends if trace.client else replies).append((first, last))
+    for (client, server), (sends, replies) in pairs.items():
+        if client[0] == server[0] or len(sends) != len(replies):
+            continue
+        if any(("auxBytes" in row) != aux for (row, _), (_, (_, aux)) in zip(sends, replies)):
+            continue
+        for (row, (reply, resumed)), (received, (sent, _)) in zip(sends, replies):
+            row.update(receive9d6eLine=reply, resumeLine=resumed, backboardd={
+                "pid": server[0], "version": server[1], "receive9d0aLine": received, "send9d6eLine": sent})
+
+
+class HidQueueClient:
+    """Retain one complete exchange per SpringBoard image."""
+    def __init__(self, milestones):
+        self.milestones, self.lines = milestones, {}
+        self.request = self.peer = None
+        self.ambiguous = False
+        self.controls = []
+
+    def observe(self, number, line):
+        if self.ambiguous:
+            return
+        if " id=1117f " in line:
+            call = HID_REQUEST.fullmatch(line)
+            if self.request or not call or call[2].lstrip("0") != call[3] or call[1] == call[3]:
+                self.ambiguous = True
+                return
+            self.request = call
+            self.lines["send1117fLine"] = number
+        elif self.request and "resumeLine" not in self.lines:
+            port, thread = self.request[1], self.request[4]
+            reply = None
+            if " id=111e3 " in line or line.startswith(f" ipc=recv port={port} "):
+                reply = HID_RETURN.fullmatch(line)
+                if self.peer or not reply or reply[1] != port or reply[4] not in (None, thread):
+                    self.ambiguous = True
+                    return
+                self.peer = int(reply[2]), int(reply[3])
+                self.lines["receive111e3Line"] = number
+            if f"resumed thread={thread} " in line:
+                if not self.peer or not (line == f"resumed thread={thread} -> 0" or (reply and reply[4] == thread)):
+                    self.ambiguous = True
+                self.lines["resumeLine"] = number
+        elif " id=111e3 " in line:
+            self.ambiguous = True
+        elif self.request and (ctrl := HID_CONTROL.fullmatch(line)) and ctrl[1] == self.request[3]:
+            if len(self.controls) < 2:
+                self.controls.append((ctrl[2], number))
+
+
+class HidQueueServer:
+    """One backboardd can serve multiple SpringBoard launches."""
+    def __init__(self):
+        self.exchanges = {}
+        self.pending = self.overlap = False
+        self.request = None
+        self.lines = {}
+
+    def observe(self, number, line):
+        if self.overlap:
+            return
+        if " id=1117f " in line:
+            # Include other clients in overlap detection. The reply trace has
+            # no audit fields, so an overlapping request cannot be paired.
+            if self.pending:
+                self.overlap = True
+                return
+            self.pending = True
+            self.request = HID_IN.fullmatch(line)
+            self.lines = {"receive1117fLine": number}
+        elif self.pending and self.request and " memory-entry=" in line:
+            if "makeEntry4817Line" in self.lines or not HID_ENTRY.fullmatch(line):
+                self.lines["invalid"] = True
+            self.lines["makeEntry4817Line"] = number
+        elif " id=111e3 " in line:
+            if not self.pending:
+                self.overlap = True
+                return
+            self.pending = False
+            if not self.request:
+                return
+            peer = int(self.request[4]), int(self.request[5])
+            reply = HID_REPLY.fullmatch(line)
+            if len(self.exchanges) >= 64:
+                self.overlap = True
+                return
+            if (peer in self.exchanges or not reply or reply[1] == self.request[1] or
+                    "makeEntry4817Line" not in self.lines or "invalid" in self.lines):
+                self.exchanges[peer] = None
+                return
+            self.lines["send111e3Line"] = number
+            self.exchanges[peer] = (self.request[1], self.request[3], self.lines, [])
+        elif " id=11180 " in line or " id=11181 " in line:
+            if ctrl := HID_IN.fullmatch(line):
+                entry = self.exchanges.get((int(ctrl[4]), int(ctrl[5])))
+                if entry and entry[:2] == (ctrl[1], ctrl[3]) and len(entry[3]) < 2:
+                    entry[3].append((ctrl[2].split()[0], number))
+
+
+def correlate_queues(queues):
+    # Control messages prove neither activity nor input delivery.
+    for identity, client in queues.items():
+        if not isinstance(client, HidQueueClient) or client.ambiguous or "resumeLine" not in client.lines:
+            continue
+        server = queues.get(client.peer)
+        if (not isinstance(server, HidQueueServer) or server.overlap or server.pending or
+                not server.exchanges.get(identity) or identity[0] == client.peer[0]):
+            continue
+        _, _, lines, controls = server.exchanges[identity]
+        back = dict(lines, pid=client.peer[0], version=client.peer[1])
+        row = dict(client.lines, entryBytes=32768, backboardd=back)
+        for msg, sent, received in zip(("11180", "11181"), client.controls, controls):
+            if msg != sent[0] or msg != received[0]:
+                break
+            row[f"send{msg}Line"] = sent[1]
+            back[f"receive{msg}Line"] = received[1]
+        client.milestones["ioHidQueue"] = row
+
+
+class WindowHidSetup:
+    """Report the longest ordered prefix from one connection, never event delivery."""
+    def __init__(self, device, number):
+        self.device = device
+        self.lines = {"deviceLine": number}
+        self.connections = {}
+
+    def observe(self, number, msg_id, remote, shape, detail):
+        if "queueRegistered2867Line" in self.lines:
+            return
+        if msg_id == 2884 and shape == (204, 0x80001513, 1) and ITERATOR.fullmatch(detail):
+            if f" service={self.device} mig=2884 ndr=3 arg0=0 arg1=1310720 " in detail:
+                self.lines.setdefault("match2884Line", number)
+            return
+        if (msg_id == 2862 and shape == (80, 0x80001513, 2) and "match2884Line" in self.lines and
+                (opened := WINDOW_OPEN.fullmatch(detail)) and opened[2] == f"{remote:x}" == self.device and
+                opened[1] != self.device and len(self.connections) < 16):
+            row = {"deviceLine": self.lines["deviceLine"], "match2884Line": self.lines["match2884Line"],
+                   "open2862Line": number}
+            self.connections[int(opened[1], 16)] = row
+        elif row := self.connections.get(remote):
+            if (msg_id == 2863 and shape == (72, 0x80001513, 1) and
+                    detail == " mig=2863 ndr=3 arg0=0 arg1=1245184 kr=0"):
+                row.setdefault("map2863Line", number)
+            elif msg_id == 2867 and shape == (60, 0x80001513, 1):
+                # The trace prints request[28] as ndr. It is the low byte of
+                # the port descriptor here: 03 for local names, 00 to clear.
+                if detail == " mig=2867 ndr=3 arg0=0 arg1=1310720 kr=0" and "map2863Line" in row:
+                    row["queueRegistered2867Line"] = number
+                elif detail == " mig=2867 ndr=0 arg0=0 arg1=1310720 kr=0":
+                    del self.connections[remote]
+            elif msg_id in (2816, 2864) or (msg_id == 2865 and detail == " mig=2865 ndr=1 arg0=1 arg1=1 kr=0"):
+                del self.connections[remote]
+        else:
+            return
+        if len(row) > len(self.lines):
+            self.lines = row.copy()
+
+
+def record_milestone(events, number, line, *, window_hid=False, setup=None):
+    """Only retain line numbers, trap outcomes and guest code addresses."""
+    if stop := events.get("stop"):
+        frames = stop["frames"]
+        if (len(frames) < 32 and number == stop["line"] + len(frames) + 1 and
+                (frame := FRAME.fullmatch(line)) and frame[1] == str(len(frames)) and
+                int(frame[2], 16) < (1 << 47)):
+            frames.append({"line": number, "pc": "0x" + frame[2]})
+        return
+    if stop := STOP.fullmatch(line):
+        events["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
+        return
+    if window_hid and WINDOW_WAKE.fullmatch(line):
+        # A queued wake does not establish that the guest consumed an event.
+        samples = events.setdefault("windowHidQueueWake", [])
+        if len(samples) < 16:
+            samples.append({"line": number})
+        return
+    if received := DISPLAY_RECV.fullmatch(line):
+        samples = events.setdefault("displayReceive5b91d9", [])
+        if len(samples) < 16:
+            samples.append({"line": number, "senderPid": int(received[1]), "senderVersion": int(received[2])})
+        return
+    if not (trap := MSG2.fullmatch(line)):
+        return
+
+    # mach_msg2 packs the message ID into the high half of x4. Match the
+    # actual send layout, never a coincidental substring of a port or PC.
+    _, flags, header, ports, message, counts, _, _ = (int(x, 16) for x in trap[1].split())
+    remote, msg_id = ports & 0xffffffff, message >> 32
+    size, bits, descriptors = header >> 32, header & 0xffffffff, counts & 0xffffffff
+    detail, outcome = trap[2], trap[3]
+    if not remote or not (flags & 1):
+        return
+    if (window_hid and setup and outcome == "0" and flags & 2 and
+            ports >> 32 == counts >> 32 != 0 and not (message & 0xffffffff)):
+        setup.observe(number, msg_id, remote, (size, bits, descriptors), detail)
+    if (msg_id == 2884 and size >= 56 and bits == 0x80001513 and descriptors == 1 and
+            outcome == "0" and ITERATOR.fullmatch(detail)):
+        event = "ioIterator2884"
+    elif msg_id == 70000 and (size, bits, descriptors) == (104, 0x80131513, 4) and not detail:
+        event = "hidRequest70000"
+    elif msg_id == 70100 and (size, bits, descriptors) == (40, 0x80000012, 1) and not detail and outcome == "0":
+        event = "hidReply70100"
+    elif (msg_id == 0x5b9175 and size == 24 and not descriptors and
+          detail == f" ipc=send port={remote:x} id=5b9175 size=24 kr=0"):
+        event = "displaySend5b9175"
+    elif (msg_id == 0x5b91d9 and (size, bits, descriptors) == (60, 0x12, 0) and outcome == "0" and
+          detail == f" ipc=send port={remote:x} id=5b91d9 size=60 kr=0"):
+        event = "displayReply5b91d9"
+    else:
+        return
+    # A send followed by a wait is distinct from a completed trap. Neither
+    # implies a paired reply, a displayed frame, or delivered input.
+    samples = events.setdefault(event, [])
+    if len(samples) < 16:
+        samples.append({"line": number, "trap": "0" if outcome == "0" else "waiting"})
+
+
+def disable_missing_jobs(sysroot, data):
+    """Only seed the new /var. Leave launchd's signed job database untouched."""
+    with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
+        config = plistlib.load(source)
+    if not isinstance(config, dict) or not isinstance(config.get("LaunchDaemons"), dict):
+        raise ValueError("Missing LaunchDaemons dictionary in launchd.plist")
+    # Some firmware versions contain several entries for the same Label.
+    # A label-wide override is safe only when all entries agree on a path.
+    programs = {}
+    for job in config["LaunchDaemons"].values():
+        if not isinstance(job, dict):
+            continue
+        label, args = job.get("Label"), job.get("ProgramArguments")
+        program = job.get("Program", args[0] if isinstance(args, list) and args else None)
+        if not isinstance(label, str) or not label:
+            continue
+        if not isinstance(program, str) or programs.setdefault(label, program) != program:
+            programs[label] = None
+    missing = {}
+    for label, program in programs.items():
+        if not program:
+            continue
+        path = PurePosixPath(program)
+        if path.root != "/" or ".." in path.parts or any(c in program for c in "\\:\0"):
+            continue
+        candidate = sysroot.joinpath(*path.parts[1:])
+        if candidate.resolve().is_relative_to(sysroot) and not candidate.exists():
+            missing[label] = program
+    output = data / "db/com.apple.xpc.launchd/disabled.plist"
+    output.parent.mkdir(parents=True)
+    with output.open("xb") as stream:
+        plistlib.dump(dict.fromkeys(missing, True), stream, fmt=plistlib.FMT_BINARY)
+    return dict(sorted(missing.items()))
+
+
+def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None):
+    """Join each dyld registration only to the current image in this PID's file."""
+    images, errors, waits = [], [], {}
+    result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
+              "imageVerified": False, "pendingWaits": waits, "recentLookups": [], "recentErrors": errors}
+    if not path.is_file():
+        result["error"] = "Missing worker log"
+        return result
+    current = None
+    milestones = {}
+    target_index = 1 if via_proxy else 0
+    track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
+    lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
+    opened = {}
+    backboard = track and window and expected == TARGETS["com.apple.backboardd"]
+    setup = None
+    context = ContextTrace(expected == TARGETS["com.apple.SpringBoard"])
+    icons = IconStateTrace() if context.client else None
+    queue = HidQueueClient(milestones) if context.client else HidQueueServer()
+    for number, line in trace_lines(path):
+        if not line:
+            continue
+        clue = {"line": number, "text": "window-hid" if "window-hid " in line else line[-360:]}
+        if line == scanout:
+            # Other sequences can be present, but only one exact handoff
+            # between this image's dyld registration and its end is valid.
+            valid = (track and current and current["dyldLine"] and len(images) == target_index + 1 and
+                     "exit" not in result and "stop" not in milestones and "scanoutLine" not in result)
+            result["scanoutLine"] = number if valid else None
+        if line.startswith("system-image"):
+            current = None
+            waits.clear()
+            result["recentLookups"].clear()
+            marker = IMAGE.fullmatch(line)
+            if not marker:
+                result["error"] = "Malformed system-image marker"
+                continue
+            current = dict(zip(("pid", "parent", "uid", "gid", "version", "platform"),
+                               map(int, marker.groups()[:6])))
+            current.update(line=number, path=marker[7], dyldLine=None)
+            images.append(current)
+        elif backboard and current and len(images) == target_index + 1 and line.startswith("window-hid pid="):
+            # The host binds the device after the image marker and before dyld.
+            device = WINDOW_DEVICE.fullmatch(line)
+            if (setup is None and device and not current["dyldLine"] and
+                    device[1] == str(pid) and device[2] == str(current["version"])):
+                setup = WindowHidSetup(device[3], number)
+            else:
+                setup = False  # Ambiguous or misplaced identity.
+        elif current and not current["dyldLine"] and (match := DYLD.match(line)):
+            if int(match[1], 16) == pid:
+                current["dyldLine"] = number
+        elif lsd and current and current["dyldLine"] and len(images) == target_index + 1:
+            if STOP.fullmatch(line) or " exit[1] " in line:
+                lsd = False
+            elif match := APP_OPEN.fullmatch(line):
+                field = "infoLine" if match[2] == "Info.plist" else "executableLine"
+                opened.setdefault(match[1], {}).setdefault(field, number)
+        elif track and current and current["dyldLine"] and len(images) == target_index + 1:
+            if "exit" not in result and "stop" not in milestones:
+                context.observe(number, line, waits)
+                queue.observe(number, line)
+                if icons:
+                    icons.observe(number, line)
+            record_milestone(milestones, number, line, setup=setup, window_hid=(
+                backboard and "exit" not in result and
+                current["uid"] == current["gid"] == 501 and current["version"] > 1))
+        if "boot-lookup=" in line:
+            result["recentLookups"].append(clue)
+            del result["recentLookups"][:-5]
+        if " exit[1] " in line:
+            result["exit"] = clue
+        if match := re.search(r"-> waiting thread=(\d+)", line):
+            waits[match[1]] = clue
+        if match := re.search(r"resumed thread=(\d+)", line):
+            waits.pop(match[1], None)
+        if "-> errno " in line or line.startswith(("iuwp:", "system child:")):
+            errors.append(clue)
+            del errors[:-5]
+        result["lastLine"] = clue
+
+    # A successful proxy, an execve request and a marker without guest dyld
+    # activity are separate checkpoints. None implies the next one.
+    if not images or "error" in result:
+        return result
+    for image in images:
+        if image["pid"] != pid or image["parent"] != 1 or image["version"] == 0:
+            result["error"] = "Worker identity mismatch"
+            return result
+    if via_proxy:
+        first = images[0]
+        result["proxyVerified"] = first["path"] == PROXY and first["platform"] == 1 and bool(first["dyldLine"])
+        if not result["proxyVerified"] or len(images) < 2 or images[1]["version"] <= first["version"]:
+            return result
+    target = images[target_index]
+    result["imageVerified"] = target["path"] == expected and target["platform"] == 1 and bool(target["dyldLine"])
+    if opened and result["imageVerified"] and target["uid"] == target["gid"] == 501:
+        # Open calls establish file access only. Registration and activation
+        # require separate evidence from the store and the running app.
+        result["applicationOpens"] = opened
+    if result["imageVerified"] and track:
+        if setup and "match2884Line" in setup.lines:
+            milestones["windowHidSetup"] = setup.lines
+        if target["uid"] == target["gid"] == 501 and 1 < pid <= 0xffffffff and 1 < target["version"] <= 0xffffffff:
+            if icons and icons.saves:
+                milestones["iconStateSaves"] = icons.saves
+            if context.rows:
+                milestones["quartzCore9d0a"] = context.rows
+            identity = (pid, target["version"])
+            if queues is not None:
+                queues[identity] = None if identity in queues else queue
+            if contexts is not None:
+                contexts[identity] = None if identity in contexts else context
+        result["milestones"] = milestones
+    return result
+
+
+def trace_lines(path):
+    # Guest writes can contain form feeds and bare CRs. Count physical log
+    # lines just as a search for the evidence in the raw file would.
+    with path.open(encoding="utf-8", errors="replace", newline="\n") as stream:
+        for number, raw in enumerate(stream, 1):
+            yield number, raw.rstrip("\r\n")
+
+
+def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
+    services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
+                for name, path in SERVICES.items()}
+    result = {"services": services}
+    diagnostics = []
+    spawns = {}
+    panels = []
+    captures = []
+    panel_prefix = "system-paint " if window else "system-panel "
+    for number, line in trace_lines(folder / "startup.stderr.log"):
+        if capture_window and line.startswith("system-panel ") and len(captures) < 2:
+            captures.append((number, PANEL.fullmatch(line)))
+        if display and line.startswith(panel_prefix) and len(panels) < 2:
+            panels.append((number, PANEL.fullmatch("system-panel " + line[len(panel_prefix):])))
+        if "child-table-full=" in line or "unsupported-spawn-" in line:
+            diagnostics.append(line)
+        if line.endswith(" getpid[20] -> 1") and line.startswith("pc="):
+            result.setdefault("launchdPidLine", number)
+        if "hello, launchd UUID: " in line and "com.apple.xpc.launchd|" in line:
+            if line.split("hello, launchd UUID: ")[-1].strip().lower() in identifiers:
+                result.setdefault("launchdUUIDLine", number)
+        if line.startswith("iuwp:"):
+            result["runtimeDiagnostic"] = {"line": number, "text": line[-360:]}
+        if "posix_spawn[244]" in line and (spawn := SPAWN.match(line)):
+            spawns[int(spawn[2])] = (spawn[1], number)
+        if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
+            continue
+        label, pid, level, message = event.groups()
+        if label not in services:
+            continue
+        service = services[label]
+        if level in ("Error", "Emergency") or "spawn failed" in message:
+            service["launchdErrors"].append({"line": number, "text": message[:360]})
+            del service["launchdErrors"][:-5]
+        if pid and message in (f"xpcproxy spawned with pid {pid}", f"service spawned with pid {pid}"):
+            service["attempts"].append({"pid": int(pid), "launchdLine": number,
+                                        "viaProxy": message.startswith("xpcproxy")})
+
+    result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
+    result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
+    backboard = services["com.apple.backboardd"]
+    scanout = None
+    contexts, queues = {}, {}
+    if len(panels) == 1 and panels[0][1]:
+        scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
+    for service in services.values():
+        for attempt in service["attempts"]:
+            pid, proxy = attempt["pid"], attempt["viaProxy"]
+            program, attempt["spawnLine"] = spawns.get(pid, (None, None))
+            if not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
+                attempt.update(imageVerified=False, proxyVerified=False,
+                               error="Missing matching launchd identity or successful spawn")
+                continue
+            attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
+                                          scanout if service is backboard else None, window=window,
+                                          contexts=contexts, queues=queues))
+            service["imageVerified"] |= attempt["imageVerified"]
+    correlate_contexts(contexts)
+    correlate_queues(queues)
+    for attempt in services["com.apple.SpringBoard"]["attempts"]:
+        for name, save in attempt.get("milestones", {}).get("iconStateSaves", {}).items():
+            if position := preferences_location(folder, name, save["last"]["bytes"]):
+                result.setdefault("preferencesInFinalIconState", {})[name] = position
+    result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
+    if display:
+        result["windowPaint" if window else "panelOutput"] = inspect_panel(
+            folder, display, panels, backboard["attempts"], window=window)
+        if window and capture_window:
+            # Scanout was matched against the paint above. Do not borrow
+            # that identity for an earlier frame skipped by the desktop.
+            if (result["windowPaint"]["verified"] and len(captures) == 1 and captures[0][1] and
+                    captures[0][0] < panels[0][0] and captures[0][1].groups() == panels[0][1].groups()):
+                result["panelOutput"] = inspect_panel(folder, display, captures, backboard["attempts"])
+            else:
+                result["panelOutput"] = {"verified": False, "error": "No unique capture matching first paint"}
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("sysroot", type=Path)
+    parser.add_argument("--host", type=Path, default=default_host())
+    parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
+    parser.add_argument("--timeout-ms", type=int, default=120000)
+    parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
+    parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--window", action="store_true",
+                        help="show the boot display in a window (requires --display)")
+    parser.add_argument("--capture-window-frame", action="store_true",
+                        help="also save the first nonuniform compositor frame and compare its stamp to the first paint")
+    parser.add_argument("--prepare-log-dirs", action="store_true",
+                        help="create empty diagnostics and launchd log directories on the new data volume")
+    parser.add_argument("--prepare-user-dirs", action="store_true",
+                        help="create empty home and session directories for guest-generated test data")
+    parser.add_argument("--disable-missing-jobs", action="store_true",
+                        help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
+    args = parser.parse_args(argv)
+    if args.window and not args.display:
+        parser.error("--window requires --display")
+    if args.capture_window_frame and not args.window:
+        parser.error("--capture-window-frame requires --window")
+    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
+        parser.error("execution limits must be positive and --boot-process-limit must be 2..64")
+    root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
+    if folder.is_relative_to(root):
+        parser.error("--evidence-dir must be outside the firmware")
+    data, workers = folder / "var", folder / "workers"
+    try:
+        folder.mkdir(parents=True)
+        data.mkdir()
+        workers.mkdir()
+    except OSError as error:
+        parser.error(str(error))
+    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", "off", "--trace",
+               "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
+               "--boot-process-limit", str(args.boot_process_limit)]
+    if args.display:
+        command.extend(["--display", args.display])
+        if args.window:
+            command.append("--window")
+        if not args.window or args.capture_window_frame:
+            command.extend(["--frame", folder / "panel.bmp"])
+    report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
+              "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
+              "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
+              "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
+              "preparedLogDirs": [], "preparedUserDirs": [],
+              "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
+              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
+    try:
+        report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
+        with host.open("rb") as executable:
+            report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
+        for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
+            binary = host.with_name(name)
+            if binary.is_file():
+                with binary.open("rb") as stream:
+                    report[field] = file_digest(stream, "sha256").hexdigest()
+        if args.prepare_log_dirs:
+            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
+                (data / directory).mkdir(parents=True)
+                report["preparedLogDirs"].append(directory)
+        if args.prepare_user_dirs:
+            for directory in ("root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"):
+                (data / directory).mkdir(parents=True)
+                report["preparedUserDirs"].append(directory)
+        if args.disable_missing_jobs:
+            report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            report["disabledJobs"] = disable_missing_jobs(root, data)
+        with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+            try:
+                run = subprocess.run(command, env={**os.environ, "IUWP_BOOT_TRACE_DIR": str(workers)},
+                                     stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                report["runtimeExitCode"] = run.returncode
+            except subprocess.TimeoutExpired as error:
+                report.update(timedOut=True, error=str(error))
+        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window,
+                                   capture_window=args.capture_window_frame))
+        if args.capture_window_frame and report["panelOutput"]["verified"]:
+            report["firstFrame"] = "verified"
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        report["error"] = str(error)
+    output = folder / "phase5a.json"
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
+    if args.display and (not args.window or args.capture_window_frame):
+        print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
+    print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
+    if "error" in report:
+        print(report["error"], file=sys.stderr)
+    return int(not report["targetImagesVerified"] or report["runtimeExitCode"] != 0 or "error" in report)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

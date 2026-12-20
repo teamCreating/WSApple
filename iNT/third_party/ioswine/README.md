@@ -1,6 +1,6 @@
 Adapted from [dipa-studio/ioswine](https://github.com/dipa-studio/ioswine/tree/6abc931e37d9c687ef03eb7d73f2ecf081ef236a/loader), revision 6abc931e37d9c687ef03eb7d73f2ecf081ef236a. See [LICENSE](LICENSE).
 
-- slice.hpp extracts the thin/fat slice selector and required declarations from macho.c and macho.h into a C++ namespace.
+- [slice.hpp](slice.hpp) selects the iOS preference for the [shared Mach-O slice reader](../../../core/macho/slice.hpp). The reader retains the upstream [MIT license](../../../core/macho/LICENSE) and validates both FAT and FAT64 tables. iNT prefers plain arm64 and WSM prefers arm64e.
 - [pasted](pasted/README.md) and src/guest/pasteboard.m implement an optional in-process plain text pasteboard. tests/pasted.py reads the original tests/apps/PasteboardProbe client, its private listener fixture and their dependencies from the pinned local Git objects. tests/system/local_pasteboard.m reuses the client's SDK-free declarations.
 - tests/system/stream.m adapts the CFStream and Foundation JSON checks in tests/apps/NetProbe/main.m and FixtureAPI.h to a preconnected TCP socket. It uses the original Foundation symbol declarations from EditProbe.
 - src/network/network.hpp follows the LP64 message layout, endpoint lengths, connectx arguments and Darwin socket option values in libsystem_kernel/src/bsd_sock.c and bsd_io.c. tests/system/network.c also follows the numeric-address check from tests/apps/NetProbe/main.m.

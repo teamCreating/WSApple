@@ -2,6 +2,12 @@
 // Simple inline MIG replies adapted from iDroid kernel/mig.cpp, 2026-12-16.
 #pragma once
 #include "session_ipc.hpp"
+#include "io_matching.hpp"
+#include "io_registry.hpp"
+#include "io_digitizer.hpp"
+#include "io_data_queue.hpp"
+#include "io_method.hpp"
+#include "io_surface_store.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
 #include "../guest/present.h"
@@ -72,6 +78,7 @@ class KernelMessages {
         return 0;
     }
 
+public:
     static std::vector<uint8_t> response(const idroid::ipc::MsgArgs& m, int32_t kr,
                                          std::span<const uint32_t> payload = {}) {
         // Delivered send-once reply, NDR for little-endian ARM64, return code.
@@ -83,6 +90,7 @@ class KernelMessages {
         return bytes;
     }
 
+private:
     template<class Read>
     uint32_t windowScene(Frame& frame, uint64_t pixels, uint64_t commands, Read& read) {
         IuwpRetainedScene input{};
@@ -151,7 +159,431 @@ public:
     static constexpr uint32_t systemClock = 0x403, calendarClock = 0x303;
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
-    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0;
+    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
+    uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
+    uint32_t digitizer = 0;
+    static constexpr uint64_t digitizerID = 0x100002001ull;
+    bool panelPowered = true;
+    // Separate from the application's IUWP_PRESENT_* service. Success means
+    // that the host has committed this exact frame, not just queued a repaint.
+    std::function<bool(Frame, uint32_t token, uint32_t surface)> scanout;
+    std::function<bool()> initiallyBlank;
+    std::function<bool(uint32_t previous, uint32_t token)> clearScanout;
+    // A primary-only update retains the backdrop of the same connection.
+    uint32_t blackSwap = 0, clearedSwap = 0;
+    bool primaryVisible = false;
+    uint32_t nextSwap = 0;
+    // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
+    static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
+    bool ioNotification(const idroid::ipc::MsgArgs& m) const {
+        return ioMain && m.remote == ioMain &&
+               (m.id == ioNotify64 || m.id == idroid::gen::MIG_io_service_add_notification_bin);
+    }
+    struct IOObject {
+        uint32_t wake, service;
+        bool consumed = false;
+        enum Kind { iterator, interest, connection } kind = iterator;
+        // The projected device tree has just one branch, arm-io -> disp0.
+        // Ordinary matching and child iterators have no second entry.
+        uint32_t descendant = 0;
+        uint8_t cursor = 0;
+        // Only live framebuffer connections use these. Tokens are unique
+        // across the task, and become usable when SwapBegin is copied out.
+        uint32_t offered = 0, pending = 0, slot = 0;
+        std::array<uint32_t, 32> completed{};
+    };
+    struct SwapReply { uint32_t client = 0, token = 0; };
+    static std::vector<uint8_t> surfaceMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q,
+                                              auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) {
+        if (q.selector == 13) {
+            if (q.scalarCount || !q.input.empty() || q.inputLength || q.scalarCapacity ||
+                q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
+            return response(m, 0, surfaceLimits);
+        }
+        if (q.selector == 35) { // IOSurfaceClientCreateMachPortWithOptions
+            if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
+                q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
+                return response(m, int32_t(IOSurfaceStore::bad));
+            if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
+            auto surface = surfaces.share(uint32_t(q.scalars[0]));
+            if (!surface) return response(m, int32_t(IOSurfaceStore::missing));
+            auto name = guest.createSurfacePort(surface);
+            if (!name) return response(m, int32_t(IOSurfaceStore::noMemory));
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{name}));
+        }
+        if (q.selector != 0 && q.selector != 4 && q.selector != 34)
+            return response(m, int32_t(IOSurfaceStore::unsupported));
+        IOSurfaceStore::Output descriptor{};
+        if (q.scalarCount != 1 || q.scalarCapacity || q.inputLength || q.outputLength ||
+            q.inlineCapacity < descriptor.size() || q.scalars[0] > UINT32_MAX ||
+            (q.selector == 0 ? q.scalars[0] != 0 : !q.input.empty())) return response(m, int32_t(IOSurfaceStore::bad));
+        auto value = uint32_t(q.scalars[0]);
+        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor) :
+                  q.selector == 34 ? surfaces.fromPort(guest, guest.surfacePort(value), descriptor) :
+                                     surfaces.lookup(value, descriptor);
+        if (kr) return response(m, int32_t(kr));
+        pending = IOSurfaceStore::id(descriptor);
+        if (!surfaces.holdReply(pending)) throw std::logic_error("missing IOSurface reply reference");
+        std::array<uint32_t, 4 + sizeof descriptor / 4> words{sizeof descriptor};
+        std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
+        return response(m, 0, words);
+    }
+    uint32_t swapEnd(IOObject& client, const IOMethodRequest& q, const IOSurfaceStore& surfaces) {
+        using Store = IOSurfaceStore;
+        // 24C69 IOMobileFramebufferSwapEnd sends the 0x830 bytes at client+0x18.
+        if (q.scalarCount || q.scalarCapacity || q.input.size() != 0x830 ||
+            q.inlineCapacity || q.inputLength || q.outputLength) return Store::bad;
+        auto word = [&](size_t offset) { return field<uint32_t>(q.input.data() + offset); };
+        const uint32_t token = word(0xd8), id = word(0xdc);
+        if (!token || token != client.pending) return Store::bad;
+        const bool black = blackSwap &&
+            std::ranges::find(client.completed, blackSwap) != client.completed.end();
+        if (!id) {
+            if (!panelPowered || !scanout || token != nextSwap) return Store::bad;
+            // A NULL SwapSetLayer sets both bits. With bit 31 absent the
+            // background is unchanged. Do not infer one from black pixels.
+            const bool primary = word(0x18c) == 1 && word(0x190) == 1;
+            if (primary) {
+                auto nonzero = [](uint8_t b) { return b != 0; };
+                if (!primaryVisible || !black || word(0x194) ||
+                    std::ranges::any_of(q.input.subspan(0xdc, 0x18c - 0xdc), nonzero) ||
+                    std::ranges::any_of(q.input.subspan(0x2e8, 0x28), nonzero)) return Store::bad;
+            } else {
+                // The power-off transaction clears all three layers and sets black.
+                std::array<uint32_t, 0x830 / 4> clear{};
+                clear[0xd8 / 4] = token;
+                clear[0x18c / 4] = clear[0x190 / 4] = 0x80000007;
+                clear[0x194 / 4] = 0xff000000;
+                if (std::memcmp(clear.data(), q.input.data(), sizeof clear)) return Store::bad;
+            }
+            if (black) {
+                if (!clearScanout || !clearScanout(blackSwap, token)) return Store::bad;
+                blackSwap = token;
+            } else if (blackSwap || !initiallyBlank || !initiallyBlank()) return Store::bad;
+            primaryVisible = false;
+            clearedSwap = std::exchange(client.pending, 0);
+            client.completed[client.slot++ % client.completed.size()] = token;
+            return 0;
+        }
+        // A primary plane may be accompanied by explicit clears of the
+        // two unused layers and an opaque black background.
+        const bool primary = word(0x18c) == 1 && !word(0x190);
+        const bool replace = word(0x18c) == 0x80000007 && word(0x190) == 0x80000006 &&
+                             word(0x194) == 0xff000000;
+        if (!scanout || (!primary && !replace) || word(0xe0) || word(0xe4) || word(0xe8) ||
+            std::ranges::any_of(q.input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; }))
+            return Store::unsupported; // No overlays, cursor or Metal events.
+        if (!panelPowered) return Store::busy;
+        uint32_t width = word(0xf4), height = word(0xf8);
+        if (!width || !height || width != std::round(double(display.width) * display.scale) ||
+            height != std::round(double(display.height) * display.scale) ||
+            word(0xec) || word(0xf0) || word(0x14c) || word(0x150) ||
+            word(0x154) != width || word(0x158) != height) return Store::unsupported;
+        Frame frame{};
+        frame.width = width;
+        frame.height = height;
+        if (auto error = surfaces.snapshot(id, width, height, frame.bgra)) return error;
+        if (!scanout(std::move(frame), token, id)) return 0xe00002bc; // kIOReturnError
+        blackSwap = replace || black ? token : 0;
+        primaryVisible = true;
+        clearedSwap = 0;
+        client.pending = 0;
+        client.completed[client.slot++ % client.completed.size()] = token;
+        return 0;
+    }
+    std::vector<uint8_t> framebufferMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q,
+                                           IOObject& client, const IOSurfaceStore& surfaces, SwapReply& offer) {
+        constexpr auto bad = int32_t(0xe00002c2), unsupported = int32_t(0xe00002c7);
+        auto scalarOnly = [&](unsigned in, unsigned out) {
+            return q.scalarCount == in && q.scalarCapacity == out && q.input.empty() &&
+                   !q.inputLength && !q.inlineCapacity && !q.outputLength;
+        };
+        switch (q.selector) {
+        case 4: // SwapBegin
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            if (!scanout) return response(m, unsupported);
+            if (client.pending || client.offered) return response(m, int32_t(IOSurfaceStore::busy));
+            if (nextSwap == UINT32_MAX) return response(m, int32_t(IOSurfaceStore::noMemory));
+            clearedSwap = 0;
+            client.offered = ++nextSwap;
+            offer = {m.remote, client.offered};
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{client.offered}));
+        case 5:
+            if (auto kr = swapEnd(client, q, surfaces)) return response(m, int32_t(kr));
+            break;
+        case 0x34: // SwapCancel
+            if (!scalarOnly(1, 0) || !client.pending || q.scalars[0] != client.pending) return response(m, bad);
+            client.pending = 0;
+            break;
+        case 8: {
+            auto words = ioDisplaySize(q, display.width, display.height, display.scale);
+            return words ? response(m, 0, *words) : response(m, bad);
+        }
+        case 18: // IsMainDisplay
+        case 25: // GetDigitalOutState: the internal panel stays attached when powered down.
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{1}));
+        case 12: // RequestPowerChange on the guest's virtual panel
+            if (!scalarOnly(1, 0) || q.scalars[0] > 1) return response(m, bad);
+            clearedSwap = 0;
+            if (!q.scalars[0]) {
+                blackSwap = 0;
+                primaryVisible = false;
+            }
+            panelPowered = q.scalars[0] != 0;
+            break;
+        case 6: {
+            // QuartzCore uses a zero token for power events. A swap fence
+            // cannot be completed by a power transition.
+            if (!scalarOnly(3, 0)) return response(m, bad);
+            if (q.scalars[0]) {
+                if (std::ranges::find(client.completed, q.scalars[0]) == client.completed.end())
+                    return response(m, unsupported);
+                break;
+            }
+            if (q.scalars[1] == 2 && !q.scalars[2] && clearedSwap && !client.pending && !client.offered &&
+                std::ranges::find(client.completed, clearedSwap) != client.completed.end() &&
+                (blackSwap == clearedSwap || (initiallyBlank && initiallyBlank()))) break;
+            auto mode = q.scalars[1] & ~uint64_t(0x80000000);
+            if (q.scalars[2] || (mode != 3 && mode != 4)) return response(m, unsupported);
+            if (panelPowered != (mode == 3)) return response(m, int32_t(0xe00002d5)); // kIOReturnBusy
+            break;
+        }
+        default: return response(m, unsupported);
+        }
+        return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
+    }
+    std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
+                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending,
+                                       SwapReply& offer) {
+        using namespace idroid::gen;
+        if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
+            !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
+            display.available()) {
+            auto q = ioMethodRequest(request);
+            if (!q) return response(m, badArguments);
+            if (it.service == surfaceRoot) return surfaceMethod(m, *q, guest, surfaces, pending);
+            return framebufferMethod(m, *q, it, surfaces, offer);
+        }
+        if (request.size() != 24) return response(m, badArguments);
+        if (m.id == MIG_io_object_get_retain_count)
+            return response(m, 0, std::span(&refs, 1));
+        if (it.kind == IOObject::connection && m.id == MIG_io_service_close)
+            return response(m, std::exchange(it.consumed, true) ? invalidArgument : 0);
+        if (it.kind != IOObject::iterator) return response(m, badId);
+        switch (m.id) {
+        case MIG_io_iterator_next:
+            if (it.cursor >= 2) return portReply(m, 0);
+            return portReply(m, it.cursor++ == 0 ? it.service : it.descendant);
+        case MIG_io_iterator_reset: it.cursor = 0; return response(m, 0);
+        case MIG_io_iterator_is_valid: {
+            uint32_t valid[] = {1};
+            return response(m, 0, valid);
+        }
+        default: return response(m, badId);
+        }
+    }
+    bool registryInterest(const idroid::ipc::MsgArgs& m) const {
+        return m.remote && (m.remote == powerRoot || m.remote == digitizer) && m.id == ioInterest64;
+    }
+    bool registryRequest(const idroid::ipc::MsgArgs& m) const {
+        using namespace idroid::gen;
+        if (!ioMain || !m.remote) return false;
+        if (m.remote == ioMain)
+            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
+        if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
+        if (!display.available()) return false;
+        if (m.remote == digitizer) {
+            switch (m.id) {
+            case MIG_io_object_conforms_to:
+            case MIG_io_registry_entry_get_name:
+            case MIG_io_registry_entry_get_registry_entry_id:
+            case MIG_io_service_match_property_table_bin:
+            case MIG_io_registry_entry_get_property_bin:
+            case MIG_io_registry_entry_get_property_bin_buf:
+            case MIG_io_service_open_extended:
+            case ioInterest64: return true;
+            default: return false;
+            }
+        }
+        if ((m.remote == armIO || m.remote == displayNode) &&
+            (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class)) return true;
+        if (m.remote == armIO) return m.id == MIG_io_registry_entry_get_child_iterator;
+        if ((m.remote == framebuffer || m.remote == surfaceRoot) && m.id == MIG_io_service_open_extended)
+            return true;
+        return (m.remote == displayNode || m.remote == framebuffer) &&
+               (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf);
+    }
+    template<class Create, class Write>
+    std::vector<uint8_t> registryReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create,
+                                       std::vector<uint8_t>& outOfLine, Write write) const {
+        using namespace idroid::gen;
+        constexpr auto notFound = int32_t(0xe00002f0);
+        const bool touch = digitizer && m.remote == digitizer;
+        if (touch && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+            if (request.size() != 24) return response(m, badArguments);
+            return response(m, 0, std::array<uint32_t, 2>{uint32_t(digitizerID), uint32_t(digitizerID >> 32)});
+        }
+        if (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class) {
+            if (request.size() != 24) return response(m, badArguments);
+            auto label = [&]<size_t N>(const char (&text)[N]) {
+                std::array<uint32_t, 2 + (N + 3) / 4> words{0, N};
+                std::memcpy(words.data() + 2, text, N);
+                return response(m, 0, words);
+            };
+            if (touch) return label("WSAppleTouchScreen");
+            if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            return m.remote == armIO ? label("arm-io") : label("disp0");
+        }
+        if (touch && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
+            if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            uint32_t matches = 0;
+            if (m.id == MIG_io_object_conforms_to) {
+                size_t pos = 32;
+                auto name = ioString(request, pos, 128);
+                if (!name || pos != request.size()) return response(m, badArguments);
+                matches = *name == "IOHIDEventService" || *name == "IOService" ||
+                          *name == "IORegistryEntry" || *name == "OSObject";
+            } else {
+                auto size = field<uint32_t>(request.data() + 32);
+                if (size > 4096 || size != request.size() - 36) return response(m, badArguments);
+                auto match = ioServiceMatch(request.subspan(36));
+                if (!match) return response(m, badArguments);
+                matches = match->hidPropertyTable;
+            }
+            return response(m, 0, std::span(&matches, 1));
+        }
+        if (m.id == MIG_io_registry_create_iterator) {
+            // XNU device.defs: io_name_t followed by a four-byte options word.
+            size_t pos = 32;
+            auto plane = ioString(request, pos, 128);
+            if (!plane || request.size() - pos != 4 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            if (*plane != "IODeviceTree") return response(m, notFound);
+            constexpr uint32_t recursive = 1; // kIORegistryIterateRecursively
+            auto options = field<uint32_t>(request.data() + pos);
+            if (options & ~recursive) return response(m, int32_t(0xe00002c7));
+            IOObject it{0, display.available() ? armIO : 0};
+            if (it.service && (options & recursive)) it.descendant = displayNode;
+            auto [kr, name] = create(it);
+            return kr ? response(m, kr) : portReply(m, name);
+        }
+        if (m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_entry_get_child_iterator) {
+            size_t pos = 32;
+            bool children = m.id == MIG_io_registry_entry_get_child_iterator;
+            auto path = ioString(request, pos, children ? 128 : 512);
+            if (!path || pos != request.size() || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            if (children) {
+                if (*path != "IODeviceTree") return response(m, notFound);
+                auto [kr, name] = create(IOObject{0, displayNode});
+                return kr ? response(m, kr) : portReply(m, name);
+            }
+            if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            if (display.available() && *path == "IODeviceTree:/arm-io") return portReply(m, armIO);
+            if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
+            return response(m, notFound);
+        }
+        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf) {
+            auto q = ioPropertyRequest(request, m.id);
+            if (!q) return response(m, badArguments);
+            std::vector<uint8_t> property;
+            std::span<const uint8_t> data;
+            if (touch) {
+                if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
+                property = ioDigitizerProperty(q->key, IODataQueue::capacity);
+                data = property;
+            } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
+            if (data.empty()) return response(m, notFound);
+            uint32_t written = 0;
+            if (q->fits(data.size())) {
+                if (!write(q->address, data.data(), data.size())) return response(m, 1);
+                written = uint32_t(data.size());
+            } else outOfLine.assign(data.begin(), data.end());
+            // Both variants carry one OOL descriptor, even after a direct copy.
+            auto n = uint32_t(outOfLine.size()), size = q->buffered ? 64u : 56u;
+            uint32_t words[]{0x80001200, size, 0, m.local, 0, m.id + 100, 1, 0, 0, 0x01000101, n,
+                             0, 1, q->buffered ? written : n, 0, n};
+            std::vector<uint8_t> bytes(size);
+            std::memcpy(bytes.data(), words, size);
+            return bytes;
+        }
+        if (registryInterest(m)) {
+            if (request.size() < 60 || field<uint32_t>(request.data() + 24) != 1 ||
+                field<uint32_t>(request.data() + 36) != 20u << 16 || request[44] != 1)
+                return response(m, badArguments);
+            auto wake = field<uint32_t>(request.data() + 28);
+            size_t pos = 48;
+            auto kind = ioString(request, pos, 128);
+            if (!wake || !kind || *kind != (touch ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+                pos + 4 > request.size())
+                return response(m, badArguments);
+            auto count = field<uint32_t>(request.data() + pos);
+            if (count > 8 || request.size() != pos + 4 + count * 8) return response(m, badArguments);
+            // The guest stays awake for this boot. Hold the notification
+            // right until release without generating sleep transitions.
+            auto [kr, name] = create(IOObject{wake, m.remote, false, IOObject::interest});
+            return kr ? response(m, kr) : portReply(m, name);
+        }
+        const uint32_t open[] = {2, idroid::ipc::kTaskName, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1,
+                                 touch ? 0x65737563u : 0u, 0, 1, 0}; // 'esuc'
+        if (request.size() != 24 + sizeof open || std::memcmp(request.data() + 24, open, sizeof open))
+            return response(m, badArguments);
+        auto [kr, name] = create(IOObject{0, m.remote, false, IOObject::connection});
+        if (kr) return response(m, kr);
+        auto bytes = portReply(m, name);
+        bytes.resize(52);
+        bytes[4] = 52;
+        bytes[44] = 1;
+        return bytes;
+    }
+    template<class Create>
+    std::vector<uint8_t> matchingReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
+        auto word = [&](size_t pos) { return field<uint32_t>(request.data() + pos); };
+        uint32_t wake = 0;
+        std::string_view event;
+        size_t pos = 32;
+        if (ioNotification(m)) {
+            // One MAKE_SEND wake descriptor, NDR, then a variable MIG string.
+            if (request.size() < 64 || word(24) != 1 || !word(28) || word(36) != (20u << 16) ||
+                request[44] != 1 || word(48)) return response(m, badArguments);
+            wake = word(28);
+            auto n = word(52);
+            if (!n || n > 128 || 64 + ((n + 3) & ~3u) > request.size() || request[55 + n])
+                return response(m, badArguments);
+            event = {reinterpret_cast<const char*>(request.data() + 56), n - 1};
+            if (event != "IOServiceFirstPublish" && event != "IOServicePublish" &&
+                event != "IOServiceFirstMatch" && event != "IOServiceMatched" &&
+                event != "IOServiceTerminate") return response(m, badArguments);
+            pos = 56 + ((n + 3) & ~3u);
+        } else if (request.size() < 36 || request[28] != 1) return response(m, badArguments);
+        auto length = word(pos);
+        pos += 4;
+        if (length > 4096 || length % 4 || length > request.size() - pos) return response(m, badArguments);
+        auto query = request.subspan(pos, length);
+        pos += length;
+        if (wake) {
+            if (request.size() - pos < 4 || word(pos) > 8) return response(m, badArguments);
+            pos += 4 + word(pos) * (m.id == ioNotify64 ? 8 : 4);
+        }
+        if (pos != request.size()) return response(m, badArguments);
+        auto match = ioServiceMatch(query);
+        if (!match) return response(m, badArguments);
+        // Never skip extra predicates. Termination notifications never
+        // enumerate live devices. Registry names and classes are distinct.
+        uint32_t service = 0;
+        if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
+            if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
+            if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            if (match->name == "IOCoreSurfaceRoot" && display.available()) service = surfaceRoot;
+        }
+        if (match->hidServiceSupport && event != "IOServiceTerminate" && display.available())
+            service = digitizer;
+        if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
+        auto [kr, name] = create(IOObject{wake, service});
+        return kr ? response(m, kr) : portReply(m, name);
+    }
     std::function<bool(Bytes)> trustedCodeHash;
     uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
@@ -375,6 +807,32 @@ public:
     KernelMessages(Image::Code images, bool pac, uint32_t process)
         : allImages(images), arm64e(pac), pid(process) {}
 
+    static std::vector<uint8_t> bankVoucherQuery(const idroid::ipc::MsgArgs& m, Bytes request) {
+        if (m.id != idroid::gen::MIG_mach_voucher_attr_command) return response(m, badId);
+        if (request.size() != 48 || request[28] != 1) return response(m, badArguments);
+        auto key = field<uint32_t>(request.data() + 32);
+        auto command = field<uint32_t>(request.data() + 36);
+        if (key != 3 || (command != 3 && command != 4) ||
+            field<uint32_t>(request.data() + 40) || field<uint32_t>(request.data() + 44) < 4)
+            return response(m, invalidArgument);
+        // No assigned persona and no permission to adopt one.
+        uint32_t payload[] = {4, command == 3 ? UINT32_MAX : 0};
+        return response(m, 0, payload);
+    }
+    // A task name is not a task control right. Only expose the audit
+    // identity, and never route other flavors through the caller's task.
+    static std::vector<uint8_t> taskNameReply(const idroid::ipc::MsgArgs& m, Bytes request,
+                                               std::optional<BootAudit> identity) {
+        if (m.id != idroid::gen::MIG_task_info_from_user) return response(m, badId);
+        if (request.size() != 40 || request[28] != 1) return response(m, badArguments);
+        if (!identity || field<uint32_t>(request.data() + 32) != 15 ||
+            field<uint32_t>(request.data() + 36) < 8) return response(m, invalidArgument);
+        auto [target, user, group, version] = *identity;
+        std::array<uint32_t, 9> info{8, user, user, group, user, group, target, target, 1};
+        if (version) std::ranges::copy(identity->token(), info.begin() + 1);
+        return response(m, 0, info);
+    }
+
     bool setDyldInfo(uint64_t address, uint32_t size) {
         // XNU task_set_dyld_info: dyld may move the loader's initial
         // image info once. The kernel only stores the guest range.
@@ -392,10 +850,11 @@ public:
                id == idroid::gen::MIG_mach_make_memory_entry_64;
     }
     template<class Create, class Destroy, class Entry, class Map, class Remap,
-             class Attributes, class Context, class Connection, class Replace>
+             class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Attributes attributes, Context context, Connection connection, Replace replace) {
+                               Attributes attributes, Context context, References references,
+                               Connection connection, Replace replace) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
         if (ioMain && m.remote == kHostName && m.id == MIG_host_get_io_main && request.size() == 24)
@@ -404,22 +863,6 @@ public:
             // IOKit compatibility version from iDroid kernel/iokit.cpp.
             uint32_t version[] = {0x13480000, 0};
             return response(m, 0, version);
-        }
-        if (ioMain && m.remote == ioMain && m.id == MIG_io_service_get_matching_service_bin) {
-            // OSSerializeBinary dictionary with one symbol key and a string value.
-            if (request.size() < 68 || request[28] != 1 ||
-                field<uint32_t>(request.data() + 32) != request.size() - 36 ||
-                field<uint32_t>(request.data() + 36) != 0xd3 ||
-                field<uint32_t>(request.data() + 40) != 0x81000001 ||
-                field<uint32_t>(request.data() + 44) != 0x08000010 ||
-                std::memcmp(request.data() + 48, "IOProviderClass", 16))
-                return response(m, badArguments);
-            auto value = field<uint32_t>(request.data() + 64);
-            size_t count = value & 0xffffff;
-            if ((value >> 24) != 0x89 || ((count + 3) & ~size_t(3)) != request.size() - 68)
-                return response(m, badArguments);
-            auto type = std::string_view(reinterpret_cast<const char*>(request.data() + 68), count);
-            return portReply(m, type == "AppleMobileFileIntegrity" ? amfiService : 0);
         }
         if (amfiClient && m.remote == amfiClient && m.id == MIG_io_connect_method) {
             // AMFI selector 6, static trust lookup. One scalar, one SHA-256
@@ -447,6 +890,14 @@ public:
             bytes[4] = 52;
             bytes[44] = 1;
             return bytes;
+        }
+        if (m.remote == kTaskName && m.id == MIG_mach_port_get_refs) {
+            if (request.size() != 40 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            uint32_t count = 0;
+            auto kr = references(field<uint32_t>(request.data() + 32),
+                                 field<uint32_t>(request.data() + 36), count);
+            return kr ? response(m, kr) : response(m, 0, std::span(&count, 1));
         }
         if (m.remote == kTaskName && m.id == MIG_mach_port_is_connection_for_service) {
             if (request.size() != 40 || request[28] != 1) return response(m, badArguments);
@@ -492,17 +943,8 @@ public:
             std::copy_n(info.begin(), count, result.begin() + 1);
             return response(m, 0, std::span(result).first(1 + count));
         }
-        if (m.remote == taskVoucher && m.id == MIG_mach_voucher_attr_command) {
-            if (request.size() != 48 || request[28] != 1) return response(m, badArguments);
-            auto key = field<uint32_t>(request.data() + 32);
-            auto command = field<uint32_t>(request.data() + 36);
-            if (key != 3 || (command != 3 && command != 4) ||
-                field<uint32_t>(request.data() + 40) || field<uint32_t>(request.data() + 44) < 4)
-                return response(m, invalidArgument);
-            // No assigned persona and no permission to adopt one.
-            uint32_t payload[] = {4, command == 3 ? UINT32_MAX : 0};
-            return response(m, 0, payload);
-        }
+        if (m.remote == taskVoucher && m.id == MIG_mach_voucher_attr_command)
+            return bankVoucherQuery(m, request);
         if (renderPort && m.remote == renderPort) {
             if (m.id == 40233) {
                 using namespace ioswine::scene;
@@ -740,14 +1182,7 @@ public:
         auto flavor = field<uint32_t>(request.data() + 32);
         auto capacity = field<uint32_t>(request.data() + 36);
         if (m.id == MIG_task_info_from_user && m.remote == kTaskName && flavor == 15) {
-            if (capacity < 8) return response(m, invalidArgument);
-            // TASK_AUDIT_TOKEN. Boot credentials and version come from the host process table.
-            std::array<uint32_t, 9> info{8, uid, uid, gid, uid, gid, pid, pid, 1};
-            if (auditVersion) {
-                auto token = BootAudit{pid, uid, gid, auditVersion}.token();
-                std::ranges::copy(token, info.begin() + 1);
-            }
-            return response(m, 0, info);
+            return taskNameReply(m, request, BootAudit{pid, uid, gid, auditVersion});
         }
         if (m.id == MIG_task_info_from_user && m.remote == kTaskName && flavor == 13) {
             if (capacity < 2) return response(m, invalidArgument);

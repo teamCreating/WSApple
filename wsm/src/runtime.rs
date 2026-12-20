@@ -33,7 +33,7 @@ pub const GUEST_PID: u32 = 100;
 pub const GUEST_PPID: u32 = 1;
 
 pub const MACH_PORT_NULL: u32 = 0;
-pub const MACH_PORT_TASK_SELF: u32 = 0x103;
+pub use crate::ipc::MACH_PORT_TASK_SELF;
 pub const MACH_PORT_THREAD_SELF: u32 = 0x203;
 pub const MACH_PORT_HOST_SELF: u32 = 0x303;
 pub const MACH_PORT_CLOCK_REALTIME: u32 = 0x403;
@@ -351,7 +351,8 @@ impl DarwinProcess {
                         continue;
                     }
                     let mut regs = String::new();
-                    for r in 0..8 {
+                    // Include the two scratch registers used by dynamic linker stubs.
+                    for r in (0..8).chain([16, 17]) {
                         regs.push_str(&format!(" x{r}={:#x}", self.ctx.x[r]));
                     }
                     regs.push_str(&format!(
@@ -467,21 +468,21 @@ impl DarwinProcess {
             return Ok(None);
         }
 
-        if imm != 0x80 {
+        if imm != wsapple_abi::DARWIN_SVC {
             return Err(format!(
                 "unsupported SVC immediate {imm:#x} at pc={:#x}",
                 self.ctx.pc
             ));
         }
 
-        let x16 = self.ctx.x[16];
-        let w16 = x16 as i32;
+        let w16 = self.ctx.x[16] as i32;
+        let trap = wsapple_abi::trap_class(w16 as u32);
 
         // Machine-dependent fast trap (`x16 == 0x8000_0000`):
         //   x3 == 0: sys_icache_invalidate(addr, len)
         //   x3 == 1: sys_dcache_flush(addr, len)
         //   x3 == 2 / 3: thread_fast_set_cthread_self / thread_set_tsd_base(x0) -> TPIDRRO_EL0 = x0
-        if x16 == 0x8000_0000 {
+        if trap == wsapple_abi::TRAP_MACHINE {
             let op = self.ctx.x[3];
             if self.trace_syscalls {
                 eprintln!(
@@ -518,12 +519,12 @@ impl DarwinProcess {
         }
 
         // Fast timebase traps: w16 == -3 (mach_absolute_time), w16 == -4 (mach_continuous_time)
-        if w16 == -3 || w16 == -4 {
+        if trap == wsapple_abi::TRAP_TIME {
             self.ctx.x[0] = self.clock.now_ticks_24mhz();
             return Ok(None);
         }
 
-        if w16 < 0 {
+        if trap == wsapple_abi::TRAP_MACH {
             self.handle_mach_trap(w16)?;
             return Ok(None);
         }
@@ -690,9 +691,14 @@ impl DarwinProcess {
             // mach_timebase_info_trap(info_ptr)
             -89 => {
                 let info_ptr = self.ctx.x[0];
-                self.vm.write_u32(info_ptr, MACH_TIMEBASE_NUMER);
-                self.vm.write_u32(info_ptr + 4, MACH_TIMEBASE_DENOM);
-                self.ctx.x[0] = 0;
+                let mut ratio = [0; 8];
+                ratio[..4].copy_from_slice(&MACH_TIMEBASE_NUMER.to_le_bytes());
+                ratio[4..].copy_from_slice(&MACH_TIMEBASE_DENOM.to_le_bytes());
+                self.ctx.x[0] = if self.vm.copyout(info_ptr, &ratio) {
+                    0
+                } else {
+                    KERN_INVALID_ADDRESS as u64
+                };
             }
             -95..=-91 => self.ctx.x[0] = self.mk_timer(trap) as u64,
             // mach_wait_until_trap

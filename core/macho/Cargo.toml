@@ -1,0 +1,10 @@
+[package]
+name = "wsapple-macho"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Shared ARM64 Mach-O slice and load command parser for WSApple"
+
+[build-dependencies]
+cc = "1"

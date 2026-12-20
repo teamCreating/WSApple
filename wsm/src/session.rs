@@ -1,19 +1,21 @@
 //! Session transport. An authenticated connection owns exactly one Mach
 //! namespace. No request carries a caller-selected task ID.
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
 
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::ipc::{Kernel, Reply, Request};
+use crate::ipc::{Access, Kernel, Reply, Request};
 
 mod job;
+mod managed;
 
 const SESSION_ENV: &str = "WSM_SESSION";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -21,7 +23,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 // descriptors refer to file mappings, independent of this frame limit.
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
-fn write_frame(stream: &mut TcpStream, value: &impl Serialize) -> io::Result<()> {
+pub(crate) fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     let mut frame = vec![0u8; 4];
     serde_json::to_writer(&mut frame, value)?;
     let size = frame.len() - 4;
@@ -32,7 +34,7 @@ fn write_frame(stream: &mut TcpStream, value: &impl Serialize) -> io::Result<()>
     stream.write_all(&frame)
 }
 
-fn read_frame<T: DeserializeOwned>(stream: &mut TcpStream) -> io::Result<T> {
+pub(crate) fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
     let mut size = [0u8; 4];
     stream.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
@@ -86,7 +88,56 @@ impl Connection {
     }
 }
 
-fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> io::Result<()> {
+// The catalog owns this grant independently of the shared service listener.
+// Registration and retirement use the same lock so there is no gap between
+// accepting an endpoint and tracking the Mach task that received its rights.
+#[derive(Default)]
+struct ClientGrant {
+    connections: Mutex<GrantConnections>,
+}
+
+#[derive(Default)]
+struct GrantConnections {
+    revoked: bool,
+    active: BTreeMap<u64, TcpStream>,
+}
+
+impl ClientGrant {
+    fn attach(&self, kernel: &Kernel, access: Access, socket: TcpStream) -> io::Result<u64> {
+        let mut connections = self.connections.lock().unwrap();
+        if connections.revoked {
+            return Err(io::Error::other("catalog client revoked"));
+        }
+        let task = kernel.attach_worker(&socket, access);
+        connections.active.insert(task, socket);
+        Ok(task)
+    }
+
+    fn detach(&self, kernel: &Kernel, task: u64) {
+        let mut connections = self.connections.lock().unwrap();
+        // A catalog request belongs to this connection. Once it leaves the
+        // active set a later revoke can no longer find its queued messages.
+        kernel.revoke_task(task);
+        connections.active.remove(&task);
+    }
+
+    fn revoke(&self, kernel: &Kernel) {
+        let mut connections = self.connections.lock().unwrap();
+        connections.revoked = true;
+        for (task, socket) in std::mem::take(&mut connections.active) {
+            kernel.revoke_task(task);
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn serve_worker(
+    mut reader: TcpStream,
+    token: [u8; 16],
+    kernel: Arc<Kernel>,
+    access: Access,
+    grant: Option<Arc<ClientGrant>>,
+) -> io::Result<()> {
     reader.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut supplied = [0u8; 16];
     reader.read_exact(&mut supplied)?;
@@ -97,7 +148,11 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
     reader.set_nodelay(true)?;
     let mut writer = reader.try_clone()?;
     let (tx, rx) = mpsc::sync_channel::<Request>(1);
-    let task = kernel.attach_worker(&reader);
+    let task = if let Some(grant) = &grant {
+        grant.attach(&kernel, access, reader.try_clone()?)?
+    } else {
+        kernel.attach_worker(&reader, access)
+    };
     // Always keep a read in progress, even during an unbounded semaphore wait
     // or Mach receive. Killing a worker then closes the socket, detaches the
     // task and wakes the blocked dispatch. Each worker issues one RPC at a time.
@@ -119,15 +174,29 @@ fn serve_worker(mut reader: TcpStream, token: [u8; 16], kernel: Arc<Kernel>) -> 
             }
         }
         drop(tx);
-        kernel.detach(task);
+        if let Some(grant) = &grant {
+            grant.detach(&kernel, task);
+        } else {
+            kernel.detach(task);
+        }
     });
     Ok(())
 }
 
-/// Keep the listener available to descendants after their parent exits.
-/// The accept loop itself must not keep a local session alive.
+fn listen_for(kernel: Arc<Kernel>, access: Access) -> io::Result<String> {
+    listen_with_grant(kernel, access, None)
+}
+
 pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
-    let kernel = Arc::downgrade(kernel);
+    listen_for(kernel.clone(), Access::Unrestricted)
+}
+
+fn listen_with_grant(
+    kernel: Arc<Kernel>,
+    access: Access,
+    grant: Option<Arc<ClientGrant>>,
+) -> io::Result<String> {
+    let kernel = Arc::downgrade(&kernel);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let port = listener.local_addr()?.port();
     let mut token = [0u8; 16];
@@ -141,8 +210,10 @@ pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
                         break;
                     };
                     if stream.set_nonblocking(false).is_ok() {
+                        let access = access.clone();
+                        let grant = grant.clone();
                         let _ = thread::Builder::new()
-                            .spawn(move || serve_worker(stream, token, kernel));
+                            .spawn(move || serve_worker(stream, token, kernel, access, grant));
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -156,10 +227,28 @@ pub(crate) fn listen_with(kernel: &Arc<Kernel>) -> io::Result<String> {
     Ok(format!("{port}:{:032x}", u128::from_be_bytes(token)))
 }
 
+/// Only the iOS coordinator opts into managed services and queue takeover.
+pub fn serve_ios() -> io::Result<()> {
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("--catalog")) {
+        return managed::serve_catalog();
+    }
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("--service")) {
+        return managed::serve();
+    }
+    let kernel = Arc::new(Kernel::default());
+    if let Ok(name) = env::var("IUWP_KEEP_SERVICE") {
+        kernel.keep_service(name);
+    }
+    serve_kernel(kernel)
+}
+
 /// Standalone daemon. The private startup pipe supplies the endpoint and its
 /// token. The parent keeps stdin open until all workers have finished.
 pub fn serve() -> io::Result<()> {
-    let kernel = Arc::new(Kernel::default());
+    serve_kernel(Arc::new(Kernel::default()))
+}
+
+fn serve_kernel(kernel: Arc<Kernel>) -> io::Result<()> {
     writeln!(io::stdout(), "{}", listen_with(&kernel)?)?;
     io::stdout().flush()?;
     let _ = io::stdin().read(&mut [0])?;
@@ -273,7 +362,14 @@ mod tests {
             let stream = listener.try_clone().unwrap();
             let worker = thread::spawn(move || {
                 let (stream, _) = stream.accept().unwrap();
-                serve_worker(stream, 1u128.to_be_bytes(), worker_kernel).unwrap();
+                serve_worker(
+                    stream,
+                    1u128.to_be_bytes(),
+                    worker_kernel,
+                    Access::Unrestricted,
+                    None,
+                )
+                .unwrap();
             });
             if authenticated {
                 let mut client = Connection::connect(&endpoint).unwrap();

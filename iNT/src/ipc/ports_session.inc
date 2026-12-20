@@ -9,10 +9,117 @@ static constexpr size_t maxSessionSections = 64;
 // snapshots and live readers. Regular guest OOL padding is cleared on send.
 static constexpr uint8_t entrySnapshot = 0x80;
 static constexpr uint8_t entryReader = 0x41;
+// Private zero-length descriptor. Its only identity is the audit record
+// supplied by the transport. Guest OOL pad bytes are always cleared.
+static constexpr uint8_t senderTaskName = 0x42;
+static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
+static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
 size_t pendingSessionBytes = 0;
 std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
+bool serviceLauncher = false;
+bool publishedImage = false;
+std::deque<BootAudit> observedPeers;
+struct PeerTaskName {
+    BootAudit identity;
+    bool delivered;
+};
+std::map<uint32_t, PeerTaskName> peerTaskNames;
+
+// The private transport binds read-only bank queries to the sending image.
+// A receiver cannot adopt or forward this name as its own voucher.
+static constexpr uint8_t senderBankQuery = 0x44;
+// A zero-byte private marker followed by ordinary port descriptors. WSM
+// translates every right individually. No guest pointer crosses tasks.
+static constexpr uint8_t portArray = 0xc0; // low six bits hold the count
+struct BankView {
+    BootAudit audit;
+    uint32_t senderTask, receiverVersion;
+};
+std::map<uint32_t, BankView> bankViews;
+std::map<uint32_t, uint32_t> newestSenderTask;
+uint64_t bankGeneration = 0;
+
+bool liveBankView(const BankView& v) {
+    auto it = newestSenderTask.find(v.audit.pid);
+    return systemTransport() && publishedImage && !sessionDisconnected &&
+           v.receiverVersion == kernel.auditVersion && v.senderTask &&
+           it != newestSenderTask.end() && it->second == v.senderTask &&
+           !session.peerImage(v.audit.pid, v.audit.version).empty();
+}
+
+// Reserve only a name. Do not grant any reference until copyout succeeds.
+uint32_t prepareBankView(Envelope& e) {
+    if (e.bankOffsets.empty() || e.sender != Sender::session || !kernel.auditVersion ||
+        selfPid <= 1 || e.bootAudit.pid <= 1 || e.bootAudit.pid == selfPid ||
+        !liveBankView({e.bootAudit, e.senderTask, kernel.auditVersion})) return 0;
+    uint32_t name = 0;
+    for (const auto& [port, v] : bankViews) {
+        if (v.senderTask != e.senderTask || v.receiverVersion != kernel.auditVersion ||
+            v.audit.token() != e.bootAudit.token()) continue;
+        if (e.bankOffsets.size() > 65535u - kernelSends.at(port)) return 0;
+        name = port;
+        break;
+    }
+    if (!name && (bankViews.size() >= 64 || !(name = newName()))) return 0;
+    for (auto offset : e.bankOffsets) std::memcpy(e.bytes.data() + offset, &name, 4);
+    return name;
+}
+
+std::vector<uint8_t> bankViewReply(const idroid::ipc::MsgArgs& m, Bytes request) {
+    if (!liveBankView(bankViews.at(m.remote))) return KernelMessages::response(m, invalidArgument);
+    if (m.id == idroid::gen::MIG_mach_voucher_attr_command &&
+        (request.size() != 48 || field<uint32_t>(request.data() + 24) ||
+         field<uint32_t>(request.data() + 28) != 1)) return KernelMessages::response(m, -304);
+    return KernelMessages::bankVoucherQuery(m, request);
+}
+
+uint32_t nameForPeer(BootAudit peer, bool delivered) {
+    for (auto& [port, entry] : peerTaskNames) {
+        if (entry.identity.token() != peer.token()) continue;
+        entry.delivered |= delivered;
+        return port;
+    }
+    if (peerTaskNames.size() >= 64) return 0;
+    auto name = newName();
+    if (name) peerTaskNames.emplace(name, PeerTaskName{peer, delivered});
+    return name;
+}
+
+std::optional<BootAudit> livePeer(uint32_t pid) {
+    if (!canQueryTaskNames()) return {};
+    auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
+    // The private bridge checks the sender is a live signed sibling at
+    // the delivered audit version. Guest-supplied PIDs alone never suffice.
+    if (it == observedPeers.end() || session.peerImage(pid, it->version).empty()) return {};
+    return *it;
+}
+
+std::optional<BootAudit> taskNameIdentity(uint32_t name) {
+    if (name && name == restrictedName) return BootAudit{selfPid, kernel.uid, kernel.gid, kernel.auditVersion};
+    auto it = peerTaskNames.find(name);
+    if (it == peerTaskNames.end()) return {};
+    const auto& entry = it->second;
+    // An explicit send right grants this one audit query even to a mobile
+    // receiver. It never grants a general task_name_for_pid lookup.
+    if (!entry.delivered && !canQueryTaskNames()) return {};
+    if (peerImage(entry.identity.token()).empty()) return {};
+    return entry.identity;
+}
+
+void observePeer(BootAudit audit) {
+    if (!publishedImage || audit.pid <= 1 || audit.pid == selfPid || !audit.version) return;
+    // Bounded by the largest boot session. A stale queued message must
+    // never replace an observation of the sender's newer image.
+    auto it = std::ranges::find(observedPeers, audit.pid, &BootAudit::pid);
+    if (it != observedPeers.end()) {
+        if (it->version > audit.version) return;
+        observedPeers.erase(it);
+    }
+    if (observedPeers.size() == 64) observedPeers.pop_front();
+    observedPeers.push_back(audit);
+}
 
 bool systemTransport() const {
     // Hybrid notification grants use the same audit protocol, but do not
@@ -82,9 +189,100 @@ uint32_t sharedService(const idroid::ipc::MsgArgs& m, bool checkIn, std::string_
     return kr;
 }
 
+// All names and mappings prepared for a send stay private until WSM accepts
+// the packet. This object is destroyed before SessionIpc, including on exit
+// while the guest is blocked. No guest pointers are read by a retry.
+struct SendWait {
+    SessionIpc& ipc;
+    ReceivePlan plan;
+    std::vector<uint8_t> bytes, aux;
+    std::vector<std::shared_ptr<void>> snapshots;
+    std::map<uint32_t, uint32_t> exports, used;
+    std::map<uint32_t, uint32_t> localOnce; // name -> local receiver until enqueue
+    std::vector<uint32_t> moved;
+    size_t total = 0;
+    Clock::time_point deadline = Clock::time_point::max();
+    uint64_t bankGeneration = 0;
+    uint32_t bankVersion = 0;
+    struct Source { uint32_t shared, transit, sends; };
+    std::map<uint32_t, Source> sources;
+
+    SendWait(SessionIpc& session, const ReceivePlan& receive) : ipc(session), plan(receive) {}
+    ~SendWait() {
+        for (auto [_, raw] : exports) ipc.call(SessionIpc::destroy, raw);
+    }
+};
+std::deque<std::unique_ptr<SendWait>> senders;
+Clock::time_point sendPoll = Clock::time_point::max();
+
+bool canHoldSend(const SendWait& packet) const {
+    // Bound every retained resource independently of guest thread count.
+    if (senders.size() >= 64) return false;
+    size_t payload = packet.total, sections = packet.snapshots.size(), aliases = packet.exports.size();
+    for (auto& pending : senders) {
+        payload += pending->total;
+        sections += pending->snapshots.size();
+        aliases += pending->exports.size();
+    }
+    return payload <= maxSessionPayload && sections <= maxSessionSections && aliases <= 256;
+}
+
+uint32_t anonymousHandoff(const idroid::ipc::MsgArgs& m, Bytes bytes) const {
+    using namespace idroid::ipc;
+    // libxpc can construct both ends with MPO_ANONYMOUS_SERVICE. Only
+    // bind the freshly exported receive right, never a claimed listener
+    // from the message body. WSM verifies the destination send right and
+    // the service object declared by PID 1. A failed send drops the export.
+    uint32_t anonymousPeer = 0;
+    if (systemTransport() && (m.bits & 0xffff) == copySend && (m.bits & complexMessage) &&
+        m.id == 0x77494e74 && bytes.size() == 104 && field<uint32_t>(bytes.data() + 24) == 2 &&
+        bytes[38] == moveReceive && !bytes[39] &&
+        (bytes[50] == makeSend || bytes[50] == copySend) && !bytes[51]) {
+        auto peerName = field<uint32_t>(bytes.data() + 28);
+        auto callback = field<uint32_t>(bytes.data() + 40);
+        if (peerName != callback && peerName != m.remote && callback != m.remote &&
+            canReceive(peerName) && canReceive(callback)) {
+            const auto& server = ports.at(peerName);
+            const auto& client = ports.at(callback);
+            if (server.anonymousConnection && client.anonymousConnection && !server.shared && !client.shared &&
+                server.movable && !client.movable && server.guarded && client.guarded &&
+                server.strict && client.strict && server.context == client.context) anonymousPeer = peerName;
+        }
+    }
+
+    return anonymousPeer;
+}
+
+// A process can call its own launchd listener. Keep local queue delivery
+// while checking the same WSM service object as a cross-task connection.
+void bindLocalHandoff(uint32_t name, uint32_t destination) {
+    using namespace idroid::ipc;
+    auto& listener = ports.at(destination);
+    auto& peer = ports.at(name);
+    if (!listener.shared || !listener.sends || listener.transit || peer.shared) return;
+    const auto service = listener.shared;
+    auto type = session.call(SessionIpc::type, service);
+    if (!(type & TYPE_RECEIVE)) return;
+    // Local MAKE_SEND rights need not have left the process yet. Publish
+    // one temporarily for the kernel's send-right check.
+    bool temporary = !(type & TYPE_SEND);
+    if (temporary && session.call(SessionIpc::insert, service)) return;
+    auto raw = session.call(SessionIpc::allocate);
+    if (raw) {
+        if (session.servicePort(SessionIpc::ServicePort::bindConnection, raw, service) &&
+            (!peer.sends || !session.call(SessionIpc::insert, raw)) &&
+            !session.call(SessionIpc::limit, raw, peer.limit))
+            peer.shared = raw;
+        else session.call(SessionIpc::destroy, raw);
+    }
+    if (temporary) session.call(SessionIpc::release, service);
+    if (trace) std::fprintf(stderr, " ipc=local-connection name=%x listener=%x bound=%d",
+                            name, destination, bool(peer.shared));
+}
+
 template<class Guest>
-uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
-                    std::vector<uint8_t>& aux) {
+std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
+                                   std::vector<uint8_t>& aux, const ReceivePlan& plan) {
     using namespace idroid::ipc;
     auto dest = m.bits & 255;
     auto local = (m.bits >> 8) & 255;
@@ -99,26 +297,37 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
         target = p.shared;
     }
     if ((local != 21 && local != 0) || bool(local) != bool(m.local)) return MACH_SEND_INVALID_HEADER;
-    std::vector<uint8_t> bytes(m.send_size);
+    auto packet = std::make_unique<SendWait>(session, plan);
+    auto& bytes = packet->bytes;
+    bytes.resize(m.send_size);
     if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
 
+    auto anonymousPeer = anonymousHandoff(m, bytes);
     // Allocate counterparts only for explicitly transferred receive rights
     // and callbacks. Keep changes private until WSM accepts the message.
-    struct Pending {
-        SessionIpc& ipc;
-        std::map<uint32_t, uint32_t> ports{};
-        ~Pending() { for (auto [_, raw] : ports) ipc.call(SessionIpc::destroy, raw); }
-    } pending{session};
+    auto& exports = packet->exports;
     auto exportPort = [&](uint32_t name) -> uint32_t {
         if (!canReceive(name) || name == m.remote) return 0;
         auto& port = ports.at(name);
+        packet->sources[name] = {port.shared, port.transit, port.sends};
         if (port.shared) return port.shared;
         if (timers.contains(name) || port.published || port.connectionFor ||
             connections.contains(name) || (trustServer && (name == peer || name == answer))) return 0;
-        if (pending.ports.contains(name)) return pending.ports.at(name);
+        if (exports.contains(name)) return exports.at(name);
         auto raw = session.call(SessionIpc::allocate);
         if (!raw) return 0;
-        pending.ports[name] = raw;
+        exports[name] = raw;
+        if (name == anonymousPeer) {
+            bool bound = session.servicePort(SessionIpc::ServicePort::bindConnection, raw, target);
+            if (trace) std::fprintf(stderr, " ipc=anonymous-connection name=%x listener=%x bound=%d",
+                                    name, m.remote, bound);
+        }
+        // Only the authenticated launchd can create a service. Record this on
+        // the underlying right before *either* kind of right leaves PID 1.
+        if (serviceLauncher && selfPid == 1 && port.launchGuard && systemTransport()) {
+            bool declared = session.servicePort(SessionIpc::ServicePort::declare, raw);
+            if (trace) std::fprintf(stderr, " ipc=service-port name=%x declared=%d", name, declared);
+        }
         if (port.sends && session.call(SessionIpc::insert, raw)) return 0;
         if (port.limit) session.call(SessionIpc::limit, raw, port.limit);
         return raw;
@@ -128,11 +337,11 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
     Header h{(m.bits & complexMessage) | (local << 8) | (dest == moveSend ? copySend : dest),
              m.send_size, target, reply, 0, m.id};
     std::memcpy(bytes.data(), &h, sizeof h);
-    std::vector<uint32_t> moved;
-    std::map<uint32_t, uint32_t> used;
-    std::vector<std::shared_ptr<void>> snapshots;
+    auto& moved = packet->moved;
+    auto& used = packet->used;
+    auto& snapshots = packet->snapshots;
     std::vector<std::pair<uint64_t, uint32_t>> deallocate;
-    size_t total = 0;
+    auto& total = packet->total;
     if (dest == moveSend) ++used[m.remote];
     if (m.bits & complexMessage) {
         if (bytes.size() < 28) return sendTooSmall;
@@ -143,6 +352,35 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
             auto d = takeDescriptor(rest);
             if (!d) return sendTooSmall;
             if (d[11]) {
+                if (trace && d[11] == 2)
+                    std::fprintf(stderr, " ipc=ool-ports count=%u disposition=%u copy=%u deallocate=%u",
+                                 field<uint32_t>(d + 12), unsigned(d[10]), unsigned(d[9]), unsigned(d[8]));
+                if (d[11] == 2 && systemTransport() && !d[8] && !d[9] && d[10] == copySend) {
+                    auto items = field<uint32_t>(d + 12);
+                    if (items > 63 || bytes.size() + items * 12 > 65536) return sendTooLarge;
+                    uint32_t array[63];
+                    if (items && !guest.copyIn(field<uint64_t>(d), array, items * 4)) return sendInvalidMemory;
+                    auto offset = size_t(d - bytes.data());
+                    std::memset(d, 0, 16);
+                    d[9] = 1;
+                    d[10] = uint8_t(portArray | items);
+                    d[11] = 1;
+                    bytes.insert(bytes.begin() + offset + 16, items * 12, 0);
+                    rest = std::span(bytes).subspan(offset + 16);
+                    for (uint32_t j = 0; j < items; ++j) {
+                        auto name = array[j];
+                        // Arrays carry only ordinary send rights, not special
+                        // kernel descriptors with their own translation.
+                        if (name && name != UINT32_MAX && !ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+                        std::memcpy(rest.data() + j * 12, &name, 4);
+                        rest[j * 12 + 10] = copySend;
+                    }
+                    n += items;
+                    auto size = uint32_t(bytes.size());
+                    std::memcpy(bytes.data() + 24, &n, 4);
+                    std::memcpy(bytes.data() + 4, &size, 4);
+                    continue;
+                }
                 if ((d[11] != 1 && d[11] != 3) || d[8] > 1 || d[9] > 1) return sendInvalidType;
                 auto length = field<uint32_t>(d + 12);
                 if (length > maxSessionPayload - total || snapshots.size() >= maxSessionSections)
@@ -166,21 +404,61 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
                 continue;
             }
             auto name = field<uint32_t>(d);
-            if (!name || name == UINT32_MAX) continue;
-            if (auto it = memoryEntries.find(name); it != memoryEntries.end()) {
+            if (!name || name == UINT32_MAX) {
+                if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
+                continue;
+            }
+            if (d[10] == 18 && systemTransport()) {
+                // A local send-once name is not a WSM name. Export the
+                // receiver and let WSM make exactly one right on enqueue.
+                auto alias = sendOnce.find(name);
+                if (alias == sendOnce.end() || !packet->localOnce.emplace(name, alias->second).second)
+                    return MACH_SEND_INVALID_RIGHT;
+                auto raw = exportPort(alias->second);
+                if (!raw) return MACH_SEND_INVALID_RIGHT;
+                std::memcpy(d, &raw, 4);
+                d[10] = 21;
+                continue;
+            }
+            const bool bank = name == KernelMessages::taskVoucher;
+            if (auto it = memoryEntries.find(name); bank || name == restrictedName || it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= used[name] ||
                     (d[10] != moveSend && d[10] != copySend)) return MACH_SEND_INVALID_RIGHT;
                 if (d[10] == moveSend) ++used[name];
+                if (bytes.size() > 65536 - 4) return sendTooLarge;
+                auto offset = size_t(d - bytes.data());
+                bytes.insert(bytes.begin() + offset + 12, 4, 0);
+                d = bytes.data() + offset;
+                rest = std::span(bytes).subspan(offset + 16);
+                if (name == restrictedName || bank) {
+                    if (!systemTransport() || !publishedImage) return MACH_SEND_INVALID_RIGHT;
+                    if (bank) {
+                        if (selfPid <= 1 || !kernel.auditVersion) return MACH_SEND_INVALID_RIGHT;
+                        packet->bankGeneration = bankGeneration;
+                        packet->bankVersion = kernel.auditVersion;
+                    }
+                    std::memset(d, 0, 12);
+                    d[9] = 1;
+                    d[10] = bank ? senderBankQuery : senderTaskName;
+                    d[11] = 1;
+                    continue;
+                }
                 const auto& entry = it->second;
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
-                auto length = uint32_t(entry.size());
-                if (bytes.size() > 65536 - 4 || length > maxSessionPayload - total ||
+                if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
+                    return MACH_SEND_INVALID_RIGHT;
+                const bool named = entry.purge && entry.purge->prefix;
+                auto length = uint32_t(entry.size() + (named ? kPage : 0));
+                if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
-                if (temporary) {
+                if (entry.surface) {
+                    temporary = entry.surface->address;
+                    snapshots.push_back(entry.surface->view);
+                } else if (temporary) {
                     snapshots.push_back(entry.shared.front());
                 } else {
                     auto view = session.mapping(temporary, length);
@@ -189,19 +467,23 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
                     snapshots.push_back(std::move(view));
                 }
                 total += length;
-                auto offset = size_t(d - bytes.data());
-                bytes.insert(bytes.begin() + offset + 12, 4, 0);
-                d = bytes.data() + offset;
-                rest = std::span(bytes).subspan(offset + 16);
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
-                d[10] = entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
+                d[10] = entry.surface ? entrySurface : named ? entryNamed :
+                        entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
                 continue;
             }
-            if (!ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+            if (!ports.contains(name)) {
+                if (trace) {
+                    auto kind = !kernelSends.contains(name) ? "unknown" :
+                        bankViews.contains(name) ? "bank-view" : "kernel";
+                    std::fprintf(stderr, " ipc=unsupported-descriptor kind=%s disposition=%u", kind, unsigned(d[10]));
+                }
+                return MACH_SEND_INVALID_RIGHT;
+            }
             auto& port = ports.at(name);
             uint32_t raw = port.shared;
             if (d[10] == moveReceive || d[10] == makeSend) {
@@ -226,15 +508,47 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
             std::memcpy(d, &raw, 4);
         }
     }
+    for (auto [_, targetName] : packet->localOnce)
+        if (std::ranges::find(moved, targetName) != moved.end()) return MACH_SEND_INVALID_RIGHT;
     // The private WSM kernel snapshots the authenticated task at enqueue.
     // Do not put identity data in the guest-controlled auxiliary vector.
-    auto kr = session.send(bytes, aux, uint32_t(m.timeout_ms));
+    // A full queue can belong to a service on another thread of this
+    // same task. A blocking host call would prevent that thread running.
+    // Never park a range that the guest could unmap and reuse meanwhile.
+    const bool timed = m.options & 0x10;
+    const bool park = (!timed || m.timeout_ms) && systemTransport() &&
+                      once == sessionOnce.end() && deallocate.empty() &&
+                      guest.memory.hasThreadPointer() && canHoldSend(*packet);
+    if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
+    auto kr = session.send(bytes, aux, park ? 0u : uint32_t(m.timeout_ms));
+    if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
+        for (auto [name, _] : used) {
+            if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))
+                continue;
+            const auto& port = ports.at(name);
+            packet->sources[name] = {port.shared, port.transit, port.sends};
+        }
+        packet->aux = std::move(aux);
+        sendPoll = std::min(sendPoll, packet->deadline);
+        senders.push_back(std::move(packet));
+        sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
+        return std::nullopt;
+    }
     if (kr) return kr;
     for (auto [source, length] : deallocate)
         guest.machChange({kTaskName, source, length}, true);
-    for (auto [name, raw] : pending.ports) ports.at(name).shared = raw;
-    pending.ports.clear();
-    for (auto name : moved) {
+    commitShared(*packet);
+    return success;
+}
+
+void commitShared(SendWait& packet) {
+    for (auto [name, _] : packet.localOnce) {
+        sendOnce.erase(name);
+        nameGone(name, false);
+    }
+    for (auto [name, raw] : packet.exports) ports.at(name).shared = raw;
+    packet.exports.clear();
+    for (auto name : packet.moved) {
         leaveSets(name);
         auto& p = ports.at(name);
         if (p.watchPid) {
@@ -252,14 +566,15 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
             destroy(name);
         }
     }
-    for (auto [name, n] : used) {
-        if (memoryEntries.contains(name)) {
+    for (auto [name, n] : packet.used) {
+        if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name)) {
             auto& refs = kernelSends.at(name);
             refs -= n;
             if (!refs) {
                 nameGone(name, false);
                 kernelSends.erase(name);
-                collectEntry(name);
+                if (name == restrictedName && !queuedTaskNames) restrictedName = 0;
+                else if (memoryEntries.contains(name)) collectEntry(name);
             }
             continue;
         }
@@ -267,12 +582,71 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
         port.sends -= n;
         if (!port.sends && !port.inFlight && port.transit == UINT32_MAX) destroy(name);
     }
-    if (once != sessionOnce.end()) {
-        sessionOnce.erase(once);
-        nameGone(m.remote, false);
-    }
+    auto remote = packet.plan.wait.message.remote;
+    if (sessionOnce.erase(remote)) nameGone(remote, false);
     sessionPoll = Clock::now();
-    return 0;
+}
+
+uint32_t retryShared(SendWait& packet) {
+    using namespace idroid::ipc;
+    auto remote = packet.plan.wait.message.remote;
+    if (sessionDisconnected || !sharedSendTarget(remote) || !ports.contains(remote) ||
+        !ports.at(remote).sends || ports.at(remote).shared != field<uint32_t>(packet.bytes.data() + 8))
+        return MACH_SEND_INVALID_DEST;
+    if (packet.bankVersion && (!publishedImage || !systemTransport() ||
+        kernel.auditVersion != packet.bankVersion || bankGeneration != packet.bankGeneration))
+        return MACH_SEND_INVALID_RIGHT;
+    // Another guest thread may have destroyed, transferred or exported a
+    // right while this thread slept. Never apply stale changes after enqueue.
+    for (auto [name, target] : packet.localOnce) {
+        auto once = sendOnce.find(name);
+        if (once == sendOnce.end() || once->second != target) return MACH_SEND_INVALID_RIGHT;
+    }
+    for (auto [name, source] : packet.sources) {
+        auto it = ports.find(name);
+        if (it == ports.end() || it->second.shared != source.shared ||
+            it->second.transit != source.transit || it->second.sends != source.sends)
+            return MACH_SEND_INVALID_RIGHT;
+    }
+    for (auto [name, n] : packet.used) {
+        if (packet.sources.contains(name)) continue;
+        auto send = kernelSends.find(name);
+        if ((name != restrictedName && name != KernelMessages::taskVoucher &&
+             !memoryEntries.contains(name)) || send == kernelSends.end() ||
+            !send->second || send->second < n) return MACH_SEND_INVALID_RIGHT;
+    }
+    for (auto name : packet.moved) {
+        auto& port = ports.at(name);
+        if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0))
+            return MACH_SEND_INVALID_RIGHT;
+    }
+    return session.send(packet.bytes, packet.aux, 0);
+}
+
+template<class Guest, class Notify>
+void pollSenders(Guest& guest, Notify& notify) {
+    if (senders.empty() || (!sessionDisconnected && Clock::now() < sendPoll)) return;
+    sendPoll = Clock::time_point::max();
+    for (auto it = senders.begin(); it != senders.end();) {
+        auto& packet = **it;
+        // Never enqueue an expired packet, even if space became available
+        // while this task was descheduled. Receive time starts at enqueue.
+        bool expired = Clock::now() >= packet.deadline;
+        auto kr = expired ? idroid::ipc::MACH_SEND_TIMED_OUT : retryShared(packet);
+        if (!expired && kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
+            sendPoll = std::min(sendPoll, packet.deadline);
+            ++it;
+            continue;
+        }
+        auto plan = packet.plan;
+        if (trace) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x",
+                               plan.wait.message.remote, plan.wait.message.id, plan.wait.message.send_size, kr);
+        if (!kr) commitShared(packet);
+        it = senders.erase(it);
+        if (kr) notify(plan.wait.thread, kr);
+        else if (auto result = finishMessage(guest, plan)) notify(plan.wait.thread, *result);
+    }
+    if (!senders.empty()) sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
 }
 
 // A subscription controls notification delivery, not whether a port dies.
@@ -293,6 +667,26 @@ void refreshSharedName(uint32_t name) {
         destroy(name);
 }
 
+bool canPollQueue(const Port& port) const {
+    return !port.transit && port.queue.empty() && queued + 65536 + 1024 <= maxQueuedBytes &&
+           pendingSessionBytes <= maxSessionPayload;
+}
+
+void checkBootQueues(std::span<Port*> batch) {
+    uint32_t names[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
+    for (size_t i = 0; i < batch.size(); ++i) names[i] = batch[i]->shared;
+    const bool snapshot = batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size()));
+    for (size_t i = 0; i < batch.size(); ++i) {
+        auto& port = *batch[i];
+        // An earlier NO_SENDERS in this batch can have filled a local queue.
+        if (!canPollQueue(port)) continue;
+        port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
+        if (!port.pendingMessages && !port.sends && !port.inFlight && port.noSenders &&
+            !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared)))
+            notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
+    }
+}
+
 void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
     if (!requested && now < sessionPoll) return;
@@ -307,6 +701,9 @@ void pollShared(uint32_t requested = 0) {
             refreshSharedName(name);
         }
     }
+    std::array<Port*, SessionIpc::maxStatuses> batch;
+    size_t count = 0;
+    const bool readiness = !requested && systemTransport() && session.queuedReceives();
     for (auto& [name, port] : ports) {
         if (requested && name != requested) continue;
         if (!port.shared) continue;
@@ -329,15 +726,15 @@ void pollShared(uint32_t requested = 0) {
                 dead.push_back(name);
             continue;
         }
-        if (port.transit || !port.queue.empty() || queued + 65536 + 1024 > maxQueuedBytes ||
-            pendingSessionBytes > maxSessionPayload) continue;
+        if (!canPollQueue(port)) continue;
         // Readiness must not consume a boot service's first message.
         // The dispatcher transfers its queue together with the receive right.
-        if (!requested && systemTransport() && session.queuedReceives()) {
-            port.pendingMessages = session.call(SessionIpc::queuedMessages, port.shared);
-            if (!port.pendingMessages && !port.sends && !port.inFlight && port.noSenders &&
-                !session.call(SessionIpc::senders, port.shared))
-                notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
+        if (readiness) {
+            batch[count++] = &port;
+            if (count == batch.size()) {
+                checkBootQueues(batch);
+                count = 0;
+            }
             continue;
         }
         port.pendingMessages = 0;
@@ -375,18 +772,94 @@ void pollShared(uint32_t requested = 0) {
         e.sender = Sender::session;
         e.senderTask = sender;
         e.bootAudit = audit;
+        // WSM assigns monotonically increasing task IDs. A reused PID (even
+        // with the same audit version) cannot revive a queued or old name.
+        if (systemTransport() && sender && audit.pid > 1 &&
+            (newestSenderTask.contains(audit.pid) || newestSenderTask.size() < 1024)) {
+            auto& newest = newestSenderTask[audit.pid];
+            newest = std::max(newest, sender);
+        }
         if (e.bytes[0] && e.bytes[0] != 18)
             throw std::runtime_error("unsupported session reply disposition");
         auto n = descriptors(e);
         if (n) {
             size_t total = 0, sections = 0;
             auto rest = std::span(e.bytes).subspan(28);
+            auto importPort = [&](uint32_t raw, uint8_t disposition) {
+                if (!raw || raw == UINT32_MAX) return raw;
+                uint32_t alias = 0;
+                for (auto& [a,p] : ports) if (p.shared == raw) { alias = a; break; }
+                bool fresh = !alias;
+                if (fresh) alias = create();
+                if (!alias) throw std::runtime_error("shared Mach port quota exceeded");
+                auto& p = ports.at(alias);
+                p.shared = raw;
+                if (disposition == moveReceive) {
+                    p.transit = name;
+                    if (!systemTransport() && port.published && (id == 0x77303074 || id == 0x77494e74))
+                        p.connectionFor = name;
+                } else {
+                    if (fresh) p.transit = UINT32_MAX;
+                    else if (p.sends || p.inFlight) session.call(SessionIpc::release, raw);
+                    ++p.inFlight;
+                }
+                return alias;
+            };
             for (uint32_t i = 0; i < n; ++i) {
                 auto d = takeDescriptor(rest);
                 if (d && (d[11] == 1 || d[11] == 3)) {
                     auto addr = field<uint64_t>(d);
                     auto length = field<uint32_t>(d + 12);
-                    if (d[10] && (d[11] != 1 || (d[10] != (entrySnapshot | 1) &&
+                    auto restorePort = [&](uint32_t alias) {
+                        auto offset = size_t(d - e.bytes.data());
+                        std::memset(d, 0, 12);
+                        std::memcpy(d, &alias, 4);
+                        d[10] = moveSend;
+                        e.bytes.erase(e.bytes.begin() + offset + 12, e.bytes.begin() + offset + 16);
+                        rest = std::span(e.bytes).subspan(offset + 12);
+                        size -= 4;
+                        std::memcpy(e.bytes.data() + 4, &size, 4);
+                    };
+                    if (d[10] >= portArray && d[11] == 1 && !d[8] && d[9] == 1 && !addr && !length && systemTransport()) {
+                        uint32_t items = d[10] - portArray;
+                        if (items >= n - i || rest.size() < items * 12)
+                            throw std::runtime_error("invalid shared port array length");
+                        for (uint32_t j = 0; j < items; ++j) {
+                            auto item = rest.data() + j * 12;
+                            if (item[11] || item[10] != moveSend)
+                                throw std::runtime_error("invalid shared port array disposition");
+                            e.portNames.push_back(importPort(field<uint32_t>(item), moveSend));
+                        }
+                        d[10] = moveSend;
+                        d[11] = 2;
+                        std::memcpy(d + 12, &items, 4);
+                        auto end = size_t(d - e.bytes.data()) + 16;
+                        e.bytes.erase(e.bytes.begin() + end, e.bytes.begin() + end + items * 12);
+                        rest = std::span(e.bytes).subspan(end);
+                        size -= items * 12;
+                        n -= items;
+                        std::memcpy(e.bytes.data() + 4, &size, 4);
+                        std::memcpy(e.bytes.data() + 24, &n, 4);
+                        if (trace) std::fprintf(stderr, " ipc=ool-ports received=%u ", items);
+                        continue;
+                    }
+                    if (d[10] == senderBankQuery && d[11] == 1 && !d[8] && d[9] == 1 && !addr && !length) {
+                        // Keep the descriptor dead until a signed sibling receives it.
+                        if (systemTransport()) e.bankOffsets.push_back(uint32_t(d - e.bytes.data()));
+                        restorePort(UINT32_MAX);
+                        continue;
+                    }
+                    if (d[10] == senderTaskName && d[11] == 1 && !addr && !length && systemTransport()) {
+                        // Leave a null placeholder while queued. Short receives
+                        // and disposal must not allocate rights in this task.
+                        e.senderNames.push_back(i);
+                        restorePort(0);
+                        continue;
+                    }
+                    const bool named = d[10] == entryNamed && length > kPage && systemTransport();
+                    // WSM copy_out marks every nonempty mapping for deallocation.
+                    const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
+                    if (d[10] && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
@@ -395,13 +868,24 @@ void pollShared(uint32_t requested = 0) {
                         auto view = session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
+                        if (surface) {
+                            auto shared = IOSurfaceStore::imported(std::move(view), length);
+                            auto alias = publishedImage && sender && audit.pid > 1 ? queueSurface(shared) : 0;
+                            restorePort(alias ? alias : UINT32_MAX);
+                            if (trace) std::fprintf(stderr, " ipc=surface size=%u accepted=%d ", length, int(bool(alias)));
+                            continue;
+                        }
                         if (d[10]) {
+                            if (named) length -= kPage;
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
                                 throw std::runtime_error("shared memory entry quota exceeded");
                             auto alias = newName();
                             if (!alias) throw std::runtime_error("shared memory entry name quota exceeded");
                             MemoryEntry imported{{}, d[10] & 3u, 1};
-                            if (d[10] == entryReader) {
+                            if (named) {
+                                if (makeNamed(imported, length, std::move(view)))
+                                    throw std::runtime_error("shared named entry quota exceeded");
+                            } else if (d[10] == entryReader) {
                                 for (size_t p = 0; p < length; p += kPage)
                                     imported.shared.emplace_back(view, static_cast<uint8_t*>(view.get()) + p);
                             } else {
@@ -410,15 +894,7 @@ void pollShared(uint32_t requested = 0) {
                             }
                             memoryEntries.emplace(alias, std::move(imported));
                             entryBytes += length;
-                            // Restore the original port descriptor before Mach copyout.
-                            auto offset = size_t(d - e.bytes.data());
-                            std::memset(d, 0, 12);
-                            std::memcpy(d, &alias, 4);
-                            d[10] = moveSend;
-                            e.bytes.erase(e.bytes.begin() + offset + 12, e.bytes.begin() + offset + 16);
-                            rest = std::span(e.bytes).subspan(offset + 12);
-                            size -= 4;
-                            std::memcpy(e.bytes.data() + 4, &size, 4);
+                            restorePort(alias);
                             if (trace) std::fprintf(stderr, " ipc=entry size=%u ", length);
                             continue;
                         }
@@ -428,33 +904,28 @@ void pollShared(uint32_t requested = 0) {
                     std::memset(d, 0, 8);
                     continue;
                 }
-                if (!d || d[11] || (d[10] != moveReceive && d[10] != moveSend))
+                if (!d || d[11])
                     throw std::runtime_error("unsupported shared Mach descriptor");
                 auto raw = field<uint32_t>(d);
-                if (!raw || raw == UINT32_MAX) continue;
-                uint32_t alias = 0;
-                for (auto& [a,p] : ports) if (p.shared == raw) { alias = a; break; }
-                bool fresh = !alias;
-                if (fresh) alias = create();
-                if (!alias) throw std::runtime_error("shared Mach port quota exceeded");
-                auto& p = ports.at(alias);
-                p.shared = raw;
-                if (d[10] == moveReceive) {
-                    p.transit = name;
-                    if (port.published && (id == 0x77303074 || id == 0x77494e74)) p.connectionFor = name;
-                } else {
-                    if (fresh) p.transit = UINT32_MAX;
-                    else if (p.sends || p.inFlight) session.call(SessionIpc::release, raw);
-                    ++p.inFlight;
+                if (!raw || raw == UINT32_MAX) {
+                    if (!emptyPortDisposition(d[10])) throw std::runtime_error("invalid empty port disposition");
+                    continue;
                 }
+                // Keep a WSM send-once right private until actual copyout.
+                // Unlike ordinary sends these must not merge by destination.
+                if (d[10] == 18 && systemTransport()) continue;
+                if (d[10] != moveReceive && d[10] != moveSend)
+                    throw std::runtime_error("unsupported shared Mach right");
+                auto alias = importPort(raw, d[10]);
                 std::memcpy(d, &alias, 4);
             }
         }
         if (trace && e.sectionBytes) std::fprintf(stderr, " ipc=ool size=%zu ", e.sectionBytes);
         pendingSessionBytes += e.sectionBytes;
-        queued += size + e.aux.size();
+        queued += size + e.aux.size() + e.portNames.size() * 4;
         port.queue.push_back(std::move(e));
     }
+    if (count) checkBootQueues(std::span(batch).first(count));
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
         // rights and queued data, but retire remote aliases exactly once.

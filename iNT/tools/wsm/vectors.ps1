@@ -22,7 +22,7 @@ void iuwp_set_vectors(WsmDynarmicJit* jit, const uint64_t (*values)[32][2]) {
 "@
     }
 
-    # cpu.rs is a fresh copy of the pinned WSM module on each build.
+    # cpu.rs is a fresh copy of the in-tree WSM module on each build.
     $cpuNewline = [regex]::Match((Get-Content -LiteralPath $Cpu -Raw), '\r?\n').Value
     $setOne = @'
 for (i, v) in ctx.v.iter().enumerate() {

@@ -90,7 +90,7 @@ impl Client {
         self.lock_surface_seed(id, timeout_ms).map(drop)
     }
 
-    pub(crate) fn lock_surface_seed(&mut self, id: u32, timeout_ms: u32) -> Kr<u32> {
+    pub fn lock_surface_seed(&mut self, id: u32, timeout_ms: u32) -> Kr<u32> {
         self.value(Request::Display(Display::Lock(id, timeout_ms)))
     }
 
@@ -98,11 +98,11 @@ impl Client {
         self.unlock_surface_seed(id, true).map(drop)
     }
 
-    pub(crate) fn unlock_surface_seed(&mut self, id: u32, modified: bool) -> Kr<u32> {
+    pub fn unlock_surface_seed(&mut self, id: u32, modified: bool) -> Kr<u32> {
         self.value(Request::Display(Display::Unlock(id, modified)))
     }
 
-    pub(crate) fn surface_use_count(&mut self, id: u32, increment: bool) -> Kr<()> {
+    pub fn surface_use_count(&mut self, id: u32, increment: bool) -> Kr<()> {
         self.value(Request::Display(Display::UseCount(id, increment)))
             .map(drop)
     }

@@ -147,12 +147,12 @@ impl Hid {
 }
 
 impl Client {
-    pub(crate) fn hid_set_mouse_location(&mut self, connection: u32, x: i32, y: i32) -> Kr<()> {
+    pub fn hid_set_mouse_location(&mut self, connection: u32, x: i32, y: i32) -> Kr<()> {
         self.value(Request::HidSetMouseLocation(connection, x, y))
             .map(drop)
     }
 
-    pub(crate) fn hid_globals(
+    pub fn hid_globals(
         &mut self,
         connection: u32,
         enabled: Option<bool>,
@@ -166,12 +166,12 @@ impl Client {
         }
     }
 
-    pub(crate) fn hid_open(&mut self, connection: u32, keyboard: bool, open: bool) -> Kr<()> {
+    pub fn hid_open(&mut self, connection: u32, keyboard: bool, open: bool) -> Kr<()> {
         self.value(Request::HidOpen(connection, keyboard, open))
             .map(drop)
     }
 
-    pub(crate) fn hid_map(&mut self, connection: u32, keyboard: bool) -> Kr<Arc<SharedMapping>> {
+    pub fn hid_map(&mut self, connection: u32, keyboard: bool) -> Kr<Arc<SharedMapping>> {
         match self.call(Request::HidMap(connection, keyboard)) {
             Reply::MemoryEntry(name, MAPPING, _, _) => SharedMapping::open(&name, MAPPING)
                 .map(Arc::new)
@@ -181,7 +181,7 @@ impl Client {
         }
     }
 
-    pub(crate) fn hid_notify(&mut self, connection: u32, port: u32, keyboard: bool) -> Kr<()> {
+    pub fn hid_notify(&mut self, connection: u32, port: u32, keyboard: bool) -> Kr<()> {
         self.value(Request::HidNotify(connection, port, keyboard))
             .map(drop)
     }
@@ -348,7 +348,12 @@ impl State {
                 globals.pending = None;
             }
         }
-        Ok(Reply::MemoryEntry(globals.page.name().into(), MAPPING, 3, 0))
+        Ok(Reply::MemoryEntry(
+            globals.page.name().into(),
+            MAPPING,
+            3,
+            0,
+        ))
     }
 
     fn subscription(&mut self, t: Id, connection: u32, keyboard: bool) -> Kr<&mut Subscription> {
@@ -444,7 +449,7 @@ impl State {
         let sequence = self.serial();
         if let Some(port) = self.ports.get_mut(&id)
             && !port.queue.iter().any(|m| {
-                m.sender_pid == 0
+                m.sender.task == 0
                     && m.packet.bytes.len() == 24
                     && message::word(&m.packet.bytes, 20) == 0
             })
@@ -454,8 +459,7 @@ impl State {
             message::put(&mut bytes, 0, 17 << 8);
             message::put(&mut bytes, 4, 24);
             port.queue.push_back(Message {
-                sender_pid: 0,
-                credentials: Credentials::default(),
+                sender: Sender::default(),
                 packet: Packet {
                     bytes,
                     ..Default::default()
@@ -1035,7 +1039,7 @@ mod tests {
         assert_eq!(get(&a, 80 + 48), 0);
         assert_eq!(get(&b, 8), 0);
         assert_eq!(client.stats().unwrap().messages, 1);
-        let Reply::Message(packet, _) = client.call(Request::Receive(target, 64, Some(0), 0))
+        let Reply::Message(packet, ..) = client.call(Request::Receive(target, 64, Some(0), 0))
         else {
             panic!()
         };

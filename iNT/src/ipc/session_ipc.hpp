@@ -74,6 +74,16 @@ class SessionIpc {
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
+    struct SectionRelease {
+        decltype(releaseSection) release;
+        std::shared_ptr<void> module;
+        void* client;
+        void* start;
+        uint64_t address;
+        uint32_t length;
+        const void* lease;
+        void operator()(void*) const noexcept { release(client, address, length, lease); }
+    };
     uint32_t (*named)(void*, const char*, size_t, uint32_t) = nullptr;
     std::vector<std::string> extraServices;
     static bool applicationService(std::string_view name) {
@@ -195,10 +205,17 @@ public:
         task = attached.get();
         return task != nullptr;
     }
-    BootstrapEndpoint copyBootstrap(uint32_t name, BootAudit identity, uint32_t second = 0) {
+    BootstrapEndpoint copyBootstrap(uint32_t name, BootAudit identity, uint32_t second = 0,
+                                    bool serviceProxy = false) {
         if (!bootCopy || !task || (second && !bootCopyPair)) return {};
+        // Older bridges still carry ordinary rights, but cannot change credentials.
+        auto grantProxy = serviceProxy ? std::bit_cast<decltype(bootCopyPair)>(
+            GetProcAddress(bootBridge(), "phase3_boot_copy_proxy_v1")) : nullptr;
         uint32_t alias = 0;
         auto child = copyInherited([&](HANDLE input, HANDLE output) {
+            if (grantProxy)
+                return grantProxy(task, name, input, output, identity.pid, identity.uid, identity.gid,
+                                  identity.version, second, &alias);
             if (second)
                 return bootCopyPair(task, name, input, output, identity.pid, identity.uid, identity.gid,
                                     identity.version, second, &alias);
@@ -207,6 +224,12 @@ public:
         if (second && !alias) return {};
         child.second = alias;
         return child;
+    }
+    bool dropProxyIds(uint32_t uid, uint32_t gid) {
+        if (!bootSession() || !attached) return false;
+        auto drop = std::bit_cast<uint32_t(*)(void*, uint32_t, uint32_t)>(
+            GetProcAddress(bootBridge(), "phase3_boot_drop_ids_v1"));
+        return drop && !drop(task, uid, gid);
     }
     NotificationGrant copyNotificationService(uint32_t sendRight, BootAudit identity) {
         if (!bootCopy || !task || !NotificationEndpoint::validIdentity(identity)) return {};
@@ -222,9 +245,43 @@ public:
         return {{std::move(endpoint), identity}, {lease, revoke}};
     }
     bool bootSession() const { return task && bootAudit; }
+    static constexpr uint32_t maxPeerImage = 100 * 1024;
+    bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
+        if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;
+        using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
+        auto publishImage = std::bit_cast<Publish>(GetProcAddress(bootBridge(), "phase3_boot_publish_image_v1"));
+        return publishImage && !publishImage(task, version, data.data(), uint32_t(data.size()));
+    }
+    std::vector<uint8_t> peerImage(uint32_t pid, uint32_t version) {
+        if (!bootSession() || !attached || pid <= 1 || !version) return {};
+        using Read = uint32_t(*)(void*, uint32_t, uint32_t, uint8_t*, uint32_t, uint32_t*);
+        auto read = std::bit_cast<Read>(GetProcAddress(bootBridge(), "phase3_boot_peer_image_v1"));
+        if (!read) return {};
+        std::vector<uint8_t> data(maxPeerImage);
+        uint32_t length = 0;
+        if (read(task, pid, version, data.data(), maxPeerImage, &length) || length > maxPeerImage) return {};
+        data.resize(length);
+        return data;
+    }
+    enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
+    bool servicePort(ServicePort operation, uint32_t port, uint32_t listener = 0) {
+        if (!bootSession() || !port) return false;
+        using Access = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t);
+        static auto access = std::bit_cast<Access>(GetProcAddress(bootBridge(), "phase3_boot_service_port_v1"));
+        return access && !access(task, uint32_t(operation), port, listener);
+    }
     // Only the bridge with the paired grant ABI exports the queue-depth
     // operation. Older v3 bridges can continue to poll a single right.
     bool queuedReceives() const { return bootSession() && bootCopyPair; }
+    // Optional, task-local readiness snapshot. Each pair holds the queued
+    // message count and the presence of send rights. Never receives data.
+    static constexpr uint32_t maxStatuses = 256;
+    bool bootStatuses(const uint32_t* names, uint32_t* counts, uint32_t count) {
+        if (!queuedReceives() || !count || count > maxStatuses) return false;
+        using Statuses = uint32_t(*)(void*, const uint32_t*, uint32_t*, uint32_t);
+        static auto read = std::bit_cast<Statuses>(GetProcAddress(bootBridge(), "phase3_boot_statuses"));
+        return read && !read(task, names, counts, count);
+    }
     static bool bootExec(BootstrapEndpoint& endpoint, uint32_t version) {
         auto dll = bootBridge();
         if (!dll || !endpoint.attached) return false;
@@ -262,10 +319,15 @@ public:
         const void* lease = nullptr;
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
-        return {view, [release = releaseSection, owner = module, client = lease ? nullptr : task,
-                       addr, length, lease](void*) {
-            release(client, addr, length, lease);
-        }};
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease}};
+    }
+    // Aliasing page views retain the original section even after the last
+    // memory-entry right is released. Imported leases have no sender address.
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+        auto release = std::get_deleter<SectionRelease>(first);
+        if (!task || !release || release->lease || release->client != task ||
+            release->length != length || release->start != first.get()) return 0;
+        return release->address;
     }
 };
 } // namespace iuwp

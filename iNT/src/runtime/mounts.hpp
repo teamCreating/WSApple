@@ -23,7 +23,7 @@ struct BootstrapEndpoint;
 struct NotificationEndpoint;
 struct SharedEntry;
 namespace codesign { class BootTrust; }
-namespace system_process { class Table; }
+namespace system_process { class Table; struct IdentityUpdates; }
 
 // Boot children pass only synthetic descriptors. This table never grants a host handle.
 struct BootDescriptor {
@@ -38,9 +38,20 @@ struct Mounts {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};
         int32_t jetsamPriority = -1;
-        uint32_t memoryLimitMB = 0, threadLimit = 0, role = 0;
+        uint32_t memoryLimitMB = 0, inactiveMemoryLimitMB = 0;
+        uint32_t threadLimit = 0, role = 0;
         uint32_t crashCount = 0, throttleSeconds = 0;
         uint32_t portSoftLimit = 0, portHardLimit = 0;
+
+        bool setMemoryLimits(int32_t active, int32_t inactive) {
+            // Equal defaults keep the existing uncapped behavior. Mixed
+            // default and explicit limits need a platform-specific default.
+            if (active < -1 || inactive < -1 || (active != inactive && (active <= 0 || inactive <= 0)))
+                return false;
+            memoryLimitMB = active > 0 ? uint32_t(active) : 0;
+            inactiveMemoryLimitMB = active == inactive ? 0 : uint32_t(inactive);
+            return true;
+        }
     };
     Membership membership{};
     struct Credentials {
@@ -57,14 +68,16 @@ struct Mounts {
         }
     } credentials{};
     bool registeredBootstrap = false, nanoAllocator = false, foregroundApplication = false;
+    bool systemService = false;
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
+    uint32_t launchPersona = 0;
     uint32_t parentVersion = 0;
     uint64_t processUniqueId = 0, parentUniqueId = 0;
     uint32_t systemGroup = 0, systemSession = 0, systemSignalMask = 0;
     uint32_t systemPortHardLimit = 0;
     // Private worker state. Only the host maps it into the process.
-    uint32_t* systemDirtyStatus = nullptr;
+    system_process::IdentityUpdates* systemIdentity = nullptr;
     using Login = std::array<char, 256>;
     Login systemLogin{};
     std::vector<BootDescriptor> systemFiles;
@@ -104,6 +117,8 @@ struct Mounts {
         bool serviceProxy = false;
         bool lowSpaceWritesEntitled = false;
         std::vector<uint8_t> derEntitlements{};
+        bool personaManager = false, personaProcInfo = false, personaReadAll = false;
+        std::array<uint8_t, 20> cdHash{};
     };
     Signing signing;
     std::shared_ptr<const codesign::BootTrust> bootTrust;

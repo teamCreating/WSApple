@@ -9,6 +9,7 @@
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <fstream>
 #include <memory>
@@ -30,8 +31,7 @@
 namespace iuwp {
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
-                            const inbox::Entry* pinned = nullptr,
-                            system_process::IdentityUpdates* identities = nullptr) {
+                            const inbox::Entry* pinned = nullptr) {
     auto resolved = system_process::executable(paths.sysroot, paths.executableName, paths.executable);
     if (resolved.error) throw std::runtime_error("invalid system executable " + paths.executableName);
     inbox::Entry program;
@@ -80,6 +80,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     paths.execBudget = std::make_shared<Mounts::ExecutionBudget>();
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
+        if (!request.credentials.valid()) return {EPERM_, true};
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
@@ -98,6 +99,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             next.image = parse(next.bytes, LoadMode::dynamic);
             next.image.trace = trace;
             auto checked = codesign::bootSigning(next.image, next.bytes, paths.bootTrust.get());
+            if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
             if (request.systemService) {
                 if (trace) std::fprintf(stderr, " setexec-category=%u embedded=%u",
                     checked.member ? unsigned(checked.member->constraintCategory) : 0, unsigned(checked.embedded));
@@ -105,6 +107,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                     !checked.allowsSystemService(paths.systemParent)) return {ENOTSUP_, true};
             }
             target.signing = std::move(checked.identity);
+            target.systemService = paths.systemService && request.systemService;
             if (next.image.hasCodeSignature && !(target.signing.flags & codesign::bootStatusSigned))
                 return {8, true};
             if (!request.systemService && checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
@@ -138,6 +141,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             target.registeredBootstrap = request.registered != 0;
             endpoint->name = target.registeredBootstrap ? request.registered : request.bootstrap;
             endpoint->second = target.registeredBootstrap ? request.bootstrap : 0;
+            if (trace) std::fprintf(stderr, " setexec-ports=%x/%x", request.registered, request.bootstrap);
             if (!endpoint->name) return {ENOTSUP_, true};
             target.systemBootstrap = std::move(endpoint);
         }
@@ -161,7 +165,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
-        if (identities) identities->publish(paths.signing, paths.systemAuditVersion,
+        if (paths.systemIdentity) paths.systemIdentity->publish(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
                                       paths.systemSession, paths.executableName, paths.credentials));
     }
@@ -220,8 +224,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
+            state.systemService > 1 ||
             (state.posixCredentials && !state.credentials.uid) ||
-            ((state.posixCredentials || state.foregroundApplication || state.portHardLimit) &&
+            ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
@@ -255,6 +260,11 @@ static int runSystemChild(int argc, wchar_t** argv) {
             BOOL inJob = FALSE;
             if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 125;
             paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)));
+            if (state.panelMapping) {
+                if (!state.systemService || state.parent != 1) return 125;
+                Handle mapping(reinterpret_cast<HANDLE>(state.panelMapping));
+                paths.systemChildren->panel = std::make_shared<BootPanel>(state.display, mapping.get());
+            }
             Handle identity(reinterpret_cast<HANDLE>(state.identityMapping));
             identityView.reset(MapViewOfFile(identity.get(), FILE_MAP_WRITE, 0, 0, sizeof(IdentityUpdates)));
             if (!identityView) return 125;
@@ -280,6 +290,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         } else if (paths.sysroot.empty()) return 125;
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
+        paths.systemService = state.systemService != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
         paths.systemAuditVersion = state.auditVersion;
@@ -289,6 +300,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!state.applicationChild) paths.display = state.display;
         paths.membership = state.membership;
         paths.credentials = state.credentials;
+        paths.launchPersona = state.launchPersona;
         paths.systemLogin = state.login;
         paths.registeredBootstrap = state.registeredBootstrap;
         paths.nanoAllocator = state.nanoAllocator;
@@ -320,10 +332,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
         view.reset();
         data.reset();
         bool trace = std::wstring_view(argv[5]) == L"1";
-        auto identity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
-        if (identity) paths.systemDirtyStatus = &identity->dirtyStatus;
+        paths.systemIdentity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
         int status = paths.applicationChild ? runApplicationChild(paths, trace, arguments, program) :
-            runSystemProcess(paths, trace, arguments, &program, identity);
+            runSystemProcess(paths, trace, arguments, &program);
         return status >= 0 && status <= 255 ? int(guestExitTag) | status : 0x100;
     } catch (const SignaledExit& error) {
         if (identityView && error.reason)
@@ -394,7 +405,7 @@ static std::string utf8(std::wstring_view arg) {
     return out;
 }
 
-static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& frame) {
+static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& frame, bool createNew = false) {
     BITMAPFILEHEADER file{};
     BITMAPINFOHEADER info{};
     file.bfType = 0x4d42;
@@ -406,12 +417,86 @@ static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& fram
     info.biPlanes = 1;
     info.biBitCount = 32;
     info.biSizeImage = DWORD(frame.bgra.size());
+    if (createNew) {
+        HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (output == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot create boot frame");
+        iuwp::system_process::Handle close(output);
+        auto write = [&](const void* data, DWORD length) {
+            DWORD done = 0;
+            if (!WriteFile(output, data, length, &done, nullptr) || done != length)
+                throw std::runtime_error("cannot save boot frame");
+        };
+        write(&file, sizeof file);
+        write(&info, sizeof info);
+        write(frame.bgra.data(), info.biSizeImage);
+        return;
+    }
     std::ofstream out(path, std::ios::binary);
     out.write(reinterpret_cast<const char*>(&file), sizeof file);
     out.write(reinterpret_cast<const char*>(&info), sizeof info);
     out.write(reinterpret_cast<const char*>(frame.bgra.data()), frame.bgra.size());
     out.close();
     if (!out) throw std::runtime_error("cannot save display frame");
+}
+
+static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window) {
+    using namespace iuwp::system_process;
+    if (capture && (!*capture || std::filesystem::exists(capture)))
+        throw std::runtime_error("boot frame requires a new output file");
+    auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
+    iuwp::BootPointerGate pointers;
+    auto run = [&](const iuwp::Mounts& desktop) {
+        // Keep the desktop's application presentation and input RPCs out of
+        // launchd. Only the verified system compositor can publish a swap.
+        auto guest = paths;
+        auto limit = guest.bootProcessLimit ? guest.bootProcessLimit : Table::defaultProcessLimit;
+        guest.systemChildren = std::make_shared<Table>(Handle{}, limit);
+        guest.systemChildren->panel = panel;
+        guest.cancelled = desktop.cancelled;
+        bool captured = false;
+        std::exception_ptr failure;
+        std::atomic<bool> stop = false;
+        std::thread reader([&] {
+            try {
+                BootPanel::Stamp stamp{};
+                for (;;) {
+                    bool last = stop.load();
+                    iuwp::Frame frame{};
+                    if (panel->take(frame, stamp)) {
+                        if (capture && !captured && (!window || frame.variedBootRGB())) {
+                            saveFrame(capture, frame, true);
+                            if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
+                                "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
+                                frame.width, frame.height, stamp.sequence);
+                            captured = true;
+                            if (!window) return;
+                        }
+                        desktop.present(std::move(frame));
+                    }
+                    if (last || (window && desktop.cancelled())) break;
+                    if (window && stamp.sequence) {
+                        auto generation = panel->pointerGeneration(stamp);
+                        if (pointers.offer(stamp.epoch, generation, GetTickCount64()))
+                            panel->pumpPointers(generation, desktop.pollPointer);
+                    }
+                    Sleep(8);
+                }
+            } catch (...) { failure = std::current_exception(); }
+            if (window) panel->closePointers();
+        });
+        int result = 125;
+        std::exception_ptr bootFailure;
+        try { result = iuwp::runSystemProcess(guest, trace); }
+        catch (...) { bootFailure = std::current_exception(); }
+        stop = true;
+        reader.join();
+        if (failure) std::rethrow_exception(failure);
+        if (bootFailure) std::rethrow_exception(bootFailure);
+        if (capture && !captured && !result) throw std::runtime_error("no system display frame submitted");
+        return result;
+    };
+    return window ? iuwp::runDesktop(L"iNT · iOS", paths, run, trace, iuwp::DesktopLaunch::direct, &pointers)
+                  : run(paths);
 }
 
 static uint32_t editingKey(std::wstring_view name) {
@@ -727,16 +812,16 @@ int wmain(int argc, wchar_t** argv) {
         return 125;
     }
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
-                 !bundleIdentifier.empty() || window || desktopLaunch != iuwp::DesktopLaunch::direct ||
-                 framePath || localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+                 !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
+                 localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
         std::fprintf(stderr, "--reuse-window and --exclusive-window require --window, --home and --bundle-id\n");
         return 125;
     }
-    if (window && (framePath || !steps.empty())) {
+    if (window && ((!boot && framePath) || !steps.empty())) {
         std::fprintf(stderr, "--window cannot be used with --frame, --tap, --swipe, --wait-frames, --wait-picker, --key or --type-text\n");
         return 125;
     }
@@ -788,6 +873,7 @@ int wmain(int argc, wchar_t** argv) {
             paths.executableName = "/sbin/launchd";
             paths.instructionLimit = instructions;
             paths.timeoutMs = timeout;
+            if (framePath || window) return runBootPanel(std::move(paths), trace, framePath, window);
             return iuwp::runSystemProcess(paths, trace);
         }
         for (auto& pickedFile : pickedFiles) {

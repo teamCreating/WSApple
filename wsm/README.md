@@ -16,7 +16,7 @@ pwsh -NoProfile -File ./wsm/scripts/build.ps1 -Test
 
 产物 `wsm.exe`、`wsm-sessiond.exe` 和 `wsm-fwprep.exe` 位于 `wsm/target/release`。省略 `-Test` 只构建，传入 `-Test` 会运行三后端对照及无需固件的工作区测试。可以用 `-Jobs` 控制编译并行度，用 `-RustBin` 和 `-CargoHome` 指定工具链目录与 Cargo 缓存。
 
-**当前工作区的验证边界。** WSApple 导入的 WSM 没有随附 `vendor/dynarmic`。共用版本 `fa4b9619` 通过三后端对照，仍缺少部分 arm64e 指令。原始 [vm_and_dynarmic 测试](tests/vm_and_dynarmic.rs)中的 `dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct` 在执行 `XPACI` 时报告 `UndefinedInsn`。因此 `-Test` 会运行其余测试并返回失败。下文的 macOS 固件和图形验收记录来自上游，本工作区尚未复现。
+**当前工作区的验证边界。** WSApple 使用固定的 Dynarmic `fa4b9619` 和[取指适配器](../engines/dynarmic/arm64e.rs)。[指令回归](tests/vm_and_dynarmic.rs)保留 Phase 0 的 `XPACI` 断言。Rust 工作区和 Cargo.lock 位于仓库根目录。融合后的两端验收见 [Phase 2](../docs/phase2.md)，下文的系统会话与图形记录来自上游。
 
 以下命令均以 `wsm/` 为工作目录。完成首次准备后，也可以在 Visual Studio x64 开发者 PowerShell 直接使用 Cargo。
 
@@ -29,6 +29,8 @@ cargo run --release --example loop
 第一条运行[三后端对照示例](src/main.rs)（`Interpreter` / `Baseline Jit` / `x86sim/dynarmic`），第二条运行工作区常规测试，覆盖固件预处理、转译、装载、Mach IPC 和 Darwin 运行时，第三条测量倒计时循环。依赖本地 Apple 固件的测试需单独启用。
 
 ## Phase 5 系统服务与图形登录（开发中）
+
+在合并后的 WSApple 工作区复测时，先看[Phase 5 预研](docs/phase5-research.md)。下文的固件结果来自上游。预研记录了本机逐条指令实验、图形桥构建和从键鼠输入到注销返回的验收方法。
 
 **系统服务、网络配置、目录认证和 `launchctl print` 已通过固件测试。** 在 macOS 27.3（26C62，j313ap）上，`launchd` 注册了 383 个系统作业和 686 个 Mach 端点。`cfprefsd` 按需启动后，第二个 `defaults` 客户端成功读回随机值，测试也核对了磁盘上的 plist。部分后台进程仍出现客体内存故障或断点。详见[服务与网络实测](docs/phase5-services.md)。
 

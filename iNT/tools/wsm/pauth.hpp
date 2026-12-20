@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "unicorn_auth.hpp"
+#include "execution/unicorn_auth.hpp"
 
 namespace iuwp {
 // x86sim/dynarmic fa4b9619 lists these encodings in frontend/A64/decoder/a64.inc

@@ -15,7 +15,7 @@ struct Block {
 };
 struct Descriptor {
     Block attributes, actions;
-    static constexpr size_t extensionCount = 7, credentialsIndex = 4;
+    static constexpr size_t extensionCount = 7, personaIndex = 3, credentialsIndex = 4;
     std::array<Block, extensionCount> extensions;
 };
 static_assert(sizeof(Descriptor) == 144);
@@ -33,13 +33,36 @@ struct PosixCredentials {
     std::array<char, 256> login;
 };
 static_assert(sizeof(PosixCredentials) == 340);
+struct Persona {
+    uint32_t id, flags, uid, gid, groupCount;
+    std::array<uint32_t, 16> groups;
+    uint32_t membershipUid;
+};
+static_assert(sizeof(Persona) == 88);
 // KAUTH_UID_NONE from XNU bsd/sys/kauth.h disables external group lookup.
 constexpr uint32_t noMembershipUid = UINT32_MAX - 100u;
 enum CredentialFlag : uint32_t {
     credentialUid = 0x10000, credentialGid = 0x20000,
     credentialGroups = 0x40000, credentialLogin = 0x80000,
 };
-constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1;
+// A service in the system persona may spell out launchd's existing root
+// identity with no supplementary groups. This shape never grants new IDs.
+inline bool inheritedServiceIdentity(const PosixCredentials& c) {
+    constexpr auto all = credentialUid | credentialGid | credentialGroups | credentialLogin;
+    return c.flags == all && !c.uid && !c.gid && !c.groupCount && c.membershipUid == noMembershipUid &&
+           (!c.login[0] || !std::memcmp(c.login.data(), "root", 5));
+}
+inline bool inheritedServicePersona(const Persona& p) {
+    return p.id && p.flags == (credentialUid | credentialGid | credentialGroups) &&
+           !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
+}
+constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, inactiveFatal = 8;
+inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_t inactive) {
+    if (flags == jetsamSet || flags == (jetsamSet | useEffectivePriority)) return true;
+    // The same footprint limit applies from the first private page. Keep
+    // mixed limits on initial launches unsupported for this flag combination.
+    return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
+}
 
 enum Flag : uint16_t {
     resetIds = 0x1, setGroup = 0x2, setSignalDefault = 0x4, setSignalMask = 0x8,

@@ -30,28 +30,25 @@ function Get-WsmSourceArchive([string]$Row, [string]$CacheDirectory) {
 function Initialize-WsmDynarmic {
     param(
         [Parameter(Mandatory)][string]$SourceDirectory,
-        [Parameter(Mandatory)][string]$CacheDirectory,
-        [switch]$Probe
+        [Parameter(Mandatory)][string]$CacheDirectory
     )
     $lock = Join-Path $PSScriptRoot 'sources.lock'
     $revision = (Get-FileHash $lock).Hash
     $vendor = "$SourceDirectory/vendor/dynarmic"
-    $stamp = if ($Probe) { "$CacheDirectory/.prepared" } else { "$vendor/.prepared" }
+    $stamp = "$vendor/.prepared"
     if (Test-Path -LiteralPath $stamp) {
         if ((Get-Content -LiteralPath $stamp) -ne $revision) {
             throw "Dependency lock changed. Move the prepared tree containing $stamp and rebuild."
         }
         return
     }
-    $tree = if ($Probe) { $SourceDirectory } else { $vendor }
-    if (Test-Path -LiteralPath $tree) { throw "Existing unverified source tree at $tree. Move it before retrying." }
+    if (Test-Path -LiteralPath $vendor) { throw "Existing unverified source tree at $vendor. Move it before retrying." }
     New-Item -ItemType Directory -Force -Path $CacheDirectory | Out-Null
-    $rows = Get-Content -LiteralPath $lock | Where-Object { $Probe -or !$_.StartsWith('wsm ') }
+    $rows = Get-Content -LiteralPath $lock
     foreach ($row in $rows) { Get-WsmSourceArchive $row $CacheDirectory | Out-Null }
     foreach ($row in $rows) {
         $name, $repo, $commit, $digest = $row.Split(' ')
         $dest = switch ($name) {
-            wsm { $SourceDirectory }
             dynarmic { $vendor }
             default { "$vendor/externals/$name" }
         }
@@ -61,11 +58,6 @@ function Initialize-WsmDynarmic {
     # The WSM parent project already provides the required Boost header targets.
     Update-Dependency "$vendor/CMakeLists.txt" 'find_package(Boost 1.57 REQUIRED)' `
         "if(NOT TARGET Boost::headers)`n    find_package(Boost 1.57 REQUIRED)`nendif()"
-    if ($Probe) {
-        # This revision has no cold-block interpreter. Only accept the pure JIT mode.
-        Update-Dependency "$SourceDirectory/crates/wsm-dynarmic-sys/cpp/wsm_dynarmic.cpp" `
-            'uc.interpret_threshold = config->interpret_threshold;' 'if (config->interpret_threshold != 0) return nullptr;'
-    }
     # This build enables only A64. One entry indexes a WSM 16 KiB guest page.
     Update-Dependency "$vendor/src/dynarmic/backend/x64/emit_x64_memory.h" `
         'constexpr size_t page_bits = 12;' 'constexpr size_t page_bits = 14;'

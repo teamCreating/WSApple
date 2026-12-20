@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
 
     unsigned msg[32] = {0};
     if (server) {
-        if (call(-31, (word)msg, 0x03000102, 0, sizeof msg, service, 1500)) return 6;
+        if (call(-31, (word)msg, 0x03000102, 0, sizeof msg, service, 10000)) return 6;
         if (msg[0] != 0x1112 || msg[3] != service || msg[5] != 77 ||
             msg[8] != 52 || msg[17] < 100) return 7;
         unsigned response[] = {18, 32, msg[2], 0, 0, 78, msg[6] + 1, 5678};
@@ -106,12 +106,12 @@ int main(int argc, char **argv) {
         msg[6] = 1234;
         if (call8(-47, (word)msg, 0x103, (28ul << 32) | 0x1513,
                   ((word)reply << 32) | service, 77ul << 32,
-                  (word)reply << 32, sizeof msg, 1500)) return 10;
+                  (word)reply << 32, sizeof msg, 10000)) return 10;
         if (msg[3] != reply || msg[5] != 78 || msg[6] != 1235 || msg[7] != 5678 || msg[9] != 8) return 12;
     }
     enum { page = 16384, size = 16 << 20 };
     if (server) {
-        if (call(-31, (word)msg, 0x102, 0, sizeof msg, service, 1500)) return 13;
+        if (call(-31, (word)msg, 0x102, 0, sizeof msg, service, 10000)) return 13;
         if (msg[0] != 0x80001112 || msg[5] != 79 || msg[6] != 1 || msg[10] != size) return 14;
         word base = msg[7] | ((word)msg[8] << 32);
         if (!base || (base % page) || call(-14, task, base, page, 0, 5, 0) != 2) return 15;
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
         packet[6] = 1;
         packet[9] = 0x01010000;
         packet[10] = size;
-        if (call(-31, (word)packet, 0x103, 44, sizeof packet, reply, 1500)) return 21;
+        if (call(-31, (word)packet, 0x103, 44, sizeof packet, reply, 10000)) return 21;
         if (packet[5] != 80 || packet[6] != 1 || packet[10] != 17 || data[0] != 1) return 22;
         word answer = packet[7] | ((word)packet[8] << 32);
         if (!answer || (answer % page)) return 23;

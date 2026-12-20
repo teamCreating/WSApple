@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "core/abi",
+    "core/ipc",
+    "core/macho",
+    "wsm",
+    "wsm/crates/wsm-fwprep",
+    "wsm/crates/wsm-dynarmic-sys",
+    "wsm/crates/wsm-vgpu",
+    "wsm/crates/wsm-display",
+]
+default-members = ["wsm"]
+exclude = ["iNT", ".cache", "wsm/target", "wsm/crates/wsm-vgpu/bridge"]
+
+[package]
+name = "wsapple"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "wsapple"
+path = "tools/wsapple.rs"
+
+[[test]]
+name = "phase1"
+path = "integration/phase1.rs"
+harness = false
+
+[[test]]
+name = "mac_data"
+path = "integration/mac_data.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.5", features = ["derive"] }
+plist = "1.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.14"
+wsm-fwprep = { path = "wsm/crates/wsm-fwprep" }
+
+[dev-dependencies]
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+wsapple-ipc = { path = "core/ipc" }

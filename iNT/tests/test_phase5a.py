@@ -1,0 +1,832 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Offline tests for the Phase 5A evidence collector. No firmware or runtime needed."""
+from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+import plistlib
+import struct
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import phase5a
+
+
+UUID = "ed03d231-c47d-3f71-bec8-d9a7d8a6e2bc"
+SPRING = phase5a.TARGETS["com.apple.SpringBoard"]
+BACK = phase5a.TARGETS["com.apple.backboardd"]
+STARTUP = f"""pc=100abc getpid[20] -> 1
+com.apple.xpc.launchd| <Notice>: hello, launchd UUID: {UUID.upper()}
+pc=23a posix_spawn[244] 0 path={SPRING} spawn-attr=256 task=100 pid=15 host-pid=1000 suspended=0 -> 0
+pc=23a posix_spawn[244] 0 path={phase5a.PROXY} spawn-attr=256 task=100 pid=45 host-pid=1001 suspended=0 -> 0
+com.apple.xpc.launchd| (user/501/com.apple.backboardd [45]) <Notice>: xpcproxy spawned with pid 45
+com.apple.xpc.launchd| (user/501/com.apple.SpringBoard [15]) <Notice>: service spawned with pid 15
+com.apple.xpc.launchd| (user/501/com.apple.SpringBoard [15]) <Notice>: service state: running
+pc=23a posix_spawn[244] 0 path=/usr/libexec/xpcproxy child-table-full=39/39 -> errno 23
+com.apple.xpc.launchd| (system/com.apple.notifyd) <Error>: Could not spawn process: 35
+"""
+
+
+def image(pid, path, version):
+    return (f"system-image pid={pid} parent=1 uid=501 gid=501 version={version} platform=1 path={path}\n"
+            f"pc=1000474f0 proc_info[336] f {pid:x} 0 0 1ede0e600 170 dyld-images-registered -> 0\n")
+
+
+PROXY_IMAGE = image(45, phase5a.PROXY, 46)
+BACK_IMAGE = image(45, BACK, 57)
+SPRING_IMAGE = image(15, SPRING, 16)
+
+
+def icon_save(name, size):
+    folder = "/var/mobile/Library/SpringBoard"
+    tmp = f"{folder}/(A Document Being Saved By SpringBoard)"
+    return (f"pc=a open[5] 11 40100000 0 path={folder} -> 5\n"
+            f"pc=a mkdir[136] 12 1c0 path={tmp} -> 0\n"
+            f"pc=a open[5] 13 40100000 0 path={tmp}/ -> 6\n"
+            f"pc=a openat_dprotected_np[218] 6 14 a02 4 0 1b6 ffffffff path={name} -> 9\n"
+            f"pc=a write[4] 9 15 {size:x} -> {size:x}\n"
+            "pc=a fsync[95] 9 -> 0\n"
+            f"pc=a renameat[465] 6 16 5 17 path={name} path={name} -> 0\n")
+
+
+MSG = "pc=23fd83cd0 mach_msg2_trap[-47] 17ffffdc40 "
+ITERATOR = (MSG + "200000003 f480001513 140300000703 b4400000000 140300000001 30 0 "
+            "io-iterator=3403 wake=3303 service=0 mig=2884 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
+REQUEST = MSG + "403304003 6880131513 160300003b03 1117000000603 160300000004 6c 0 -> waiting thread=1\n"
+REPLY = MSG + "400000001 2880000012 4503 111d400000000 1 0 0 -> 0\n"
+DISPLAY = (MSG + "400304003 1800131513 160300003803 5b917500000603 160300000000 44 0 "
+           "ipc=send port=3803 id=5b9175 size=24 kr=0 -> waiting thread=1\n")
+STOP = "stop pc=18959fa54 lr=18959fa54 thread=1 sp=17ffffe0e0 fp=17ffffe120\n"
+DISPLAY_REPLY = (MSG + "400000001 3c00000012 48103 5b91d900000000 0 0 0 "
+                 "ipc=send port=48103 id=5b91d9 size=60 kr=0 -> 0\n")
+DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                   "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+
+
+CA_SEND = (MSG + "400000003 6c80131513 190300004303 9d0a00000603 190300000005 98 0 "
+           "ipc=send port=4303 id=9d0a size=108 kr=0 -> waiting thread=1\n")
+CA_FAILED = CA_SEND.replace("0 -> waiting thread=1", "1000000a -> 1000000a")
+CA_REQUEST = (" ipc=recv port=20303 id=9d0a size=112 kr=0 sender=113  audit-pid=15 audit-uid=501 "
+              "audit-gid=501 audit-version=16  ipc=ool size=87 resumed thread=35 -> 0\n")
+CA_REPLY = (MSG + "400000001 7880000012 24c03 9d6e00000000 2 0 0 "
+            "ipc=send port=24c03 id=9d6e size=120 kr=0 -> 0\n")
+CA_RECEIVE = (" ipc=recv port=1903 id=9d6e size=120 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+              "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+
+
+PANEL = "system-panel pid=45 version=57 token=1 surface=42 size=2x2 sequence=1\n"
+SCANOUT = PANEL.replace("system-panel", "system-scanout")
+WAKE = "window-hid queue-wake port=7a03\n"
+DEVICE = "window-hid pid=45 version=57 device=1403 enabled=1\n"
+WINDOW_IMAGE = PROXY_IMAGE + BACK_IMAGE.replace("pc=", DEVICE + "pc=")
+HID_MATCH = (MSG + "200000003 cc80001513 1a0300000703 b4400000000 1a0300000001 30 0 "
+             "io-iterator=3c03 wake=3b03 service=1403 mig=2884 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
+HID_OPEN = (MSG + "200000003 5080001513 1a0300001403 b2e00000000 1a0300000002 3c 0 "
+            "io-connection=4603 wake=0 service=1403 mig=2862 ndr=3 arg0=0 arg1=1245184 kr=0 -> 0\n")
+HID_MAP = (MSG + "200000003 4880001513 1a0300004603 b2f00000000 1a0300000001 3c 0 "
+           "mig=2863 ndr=3 arg0=0 arg1=1245184 kr=0 -> 0\n")
+HID_NOTIFY = (MSG + "200000003 3c80001513 4e0300004603 b3300000000 4e0300000001 2c 0 "
+              "mig=2867 ndr=3 arg0=0 arg1=1310720 kr=0 -> 0\n")
+PIXELS = b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x57\xff"
+BITMAP = (struct.pack("<2sIHHI", b"BM", 70, 0, 0, 54) +
+          struct.pack("<IiiHHIIiiII", 40, 2, -2, 1, 32, 0, 16, 0, 0, 0, 0) + PIXELS)
+
+
+class BootEvidence(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.evidence = self.folder / "evidence"
+        self.root = self.folder / "firmware"
+        self.host = self.folder / "iuwp.exe"
+        self.host.write_bytes(b"offline host")
+        self.root.mkdir()
+        self.args = [str(self.root), "--host", str(self.host), "--evidence-dir", str(self.evidence)]
+        self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(redirect_stderr(StringIO()))
+
+    def test_proxies_and_pending_waits(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_bytes(b"guest\x0c\xff\rdata\n" + STARTUP.encode())
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + f"pc=ab execve[59] path={BACK} -> 0\n",
+                                              encoding="utf-8")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE +
+            "pc=cd boot-lookup=com.apple.system.notification_center pid=15 -> waiting thread=1\n"
+            " ipc=recv resumed thread=1 -> 0\n"
+            "pc=cd ipc=send port=1f03 id=3ff size=24 kr=0 -> waiting thread=1\n"
+            "pc=cd setgid[181] 1f5 -> errno 4e\n", encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertFalse(report["targetImagesVerified"])
+        services = report["services"]
+        back = services["com.apple.backboardd"]["attempts"][0]
+        self.assertTrue(back["proxyVerified"])
+        self.assertFalse(back["imageVerified"])
+        spring = services["com.apple.SpringBoard"]["attempts"][0]
+        self.assertTrue(spring["imageVerified"])
+        self.assertEqual(spring["spawnLine"], 4)
+        self.assertEqual(spring["images"][0]["dyldLine"], 2)
+        self.assertIn("notification_center", spring["recentLookups"][-1]["text"])
+        self.assertIn("id=3ff", spring["pendingWaits"]["1"]["text"])
+        self.assertEqual(spring["recentErrors"][0]["line"], 6)
+        self.assertEqual(report["spawnDiagnostics"]["childTableFull"], {"39/39": 1})
+        self.assertIn("35", services["com.apple.notifyd"]["launchdErrors"][0]["text"])
+
+    def test_rejects_unrelated_worker_or_dyld_event(self):
+        worker = self.folder / "45.stderr.log"
+        for trace in (BACK_IMAGE, PROXY_IMAGE.replace("platform=1", "platform=0") + BACK_IMAGE):
+            with self.subTest(trace=trace):
+                worker.write_text(trace, encoding="utf-8")
+                self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
+        for trace in (
+            BACK_IMAGE.replace("pid=45", "pid=46"),
+            BACK_IMAGE.replace("parent=1", "parent=2"),
+            BACK_IMAGE.replace("platform=1", "platform=0"),
+            BACK_IMAGE.replace("version=57", "version=46"),
+            BACK_IMAGE.replace("f 2d ", "f 45 "),
+            BACK_IMAGE.replace(" -> 0", " -> errno 4e"),
+            BACK_IMAGE.replace(BACK, BACK + ".other"),
+            BACK_IMAGE.splitlines(keepends=True)[0] + image(45, "/other", 58),
+            BACK_IMAGE.splitlines(keepends=True)[0] + "system-image malformed\n" + BACK_IMAGE.splitlines()[1],
+        ):
+            with self.subTest(trace=trace):
+                worker.write_text(PROXY_IMAGE + trace, encoding="utf-8")
+                self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
+
+    def test_application_support_images(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        startup = STARTUP
+        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent")
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = paths.read_text(encoding="utf-8").splitlines()
+        for pid, label in enumerate(labels, 31):
+            executable = phase5a.SERVICES[label]
+            self.assertIn(executable.lstrip("/"), extra)
+            proxy = pid != 31
+            program = phase5a.PROXY if proxy else executable
+            kind = "xpcproxy" if proxy else "service"
+            startup += (f"pc=23a posix_spawn[244] 0 path={program} task=100 pid={pid} host-pid={pid+1000} suspended=0 -> 0\n"
+                        f"com.apple.xpc.launchd| (user/501/{label} [{pid}]) <Notice>: {kind} spawned with pid {pid}\n")
+            trace = image(pid, phase5a.PROXY, pid+1) if proxy else ""
+            (workers / f"{pid}.stderr.log").write_text(trace + image(pid, executable, pid+2), encoding="utf-8")
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertFalse(report["targetImagesVerified"])
+        for label in labels:
+            self.assertTrue(report["services"][label]["imageVerified"])
+
+    def test_verified_image_milestones(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        wireless = "com.apple.wirelessperceptiond"
+        startup = STARTUP + (
+            f"pc=23a posix_spawn[244] 0 path={phase5a.PROXY} task=100 pid=25 host-pid=1010 suspended=0 -> 0\n"
+            f"com.apple.xpc.launchd| (user/501/{wireless} [25]) <Notice>: xpcproxy spawned with pid 25\n")
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+        (workers / "25.stderr.log").write_text(image(25, phase5a.PROXY, 28) +
+            image(25, "/usr/libexec/wirelessperceptiond", 39) + REQUEST, encoding="utf-8")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + DISPLAY + image(15, "/other", 71) + DISPLAY,
+                                              encoding="utf-8")
+        marker, dyld = BACK_IMAGE.splitlines(keepends=True)
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + REQUEST + marker + REPLY + dyld +
+            ITERATOR + REQUEST + REPLY + "frame[0]=123\n" + STOP + "frame[0]=18959f99c\nframe[1]=2cf406d9c\n"
+            "frame[3]=123\nframe[2]=456\n", encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertTrue(report["targetImagesVerified"])
+        services = report["services"]
+        self.assertTrue(services[wireless]["imageVerified"])
+        self.assertNotIn("milestones", services[wireless]["attempts"][0])
+        self.assertEqual(services["com.apple.SpringBoard"]["attempts"][0]["milestones"],
+                         {"displaySend5b9175": [{"line": 3, "trap": "waiting"}]})
+        self.assertEqual(services["com.apple.backboardd"]["attempts"][0]["milestones"], {
+            "ioIterator2884": [{"line": 7, "trap": "0"}],
+            "hidRequest70000": [{"line": 8, "trap": "waiting"}],
+            "hidReply70100": [{"line": 9, "trap": "0"}],
+            "stop": {"line": 11, "pc": "0x18959fa54", "frames": [
+                {"line": 12, "pc": "0x18959f99c"}, {"line": 13, "pc": "0x2cf406d9c"}]},
+        })
+
+    def test_display_reply_and_delivery_are_separate(self):
+        events = {}
+        phase5a.record_milestone(events, 1, DISPLAY_REPLY.rstrip())
+        self.assertEqual(events, {"displayReply5b91d9": [{"line": 1, "trap": "0"}]})
+        phase5a.record_milestone(events, 2, DISPLAY_RECEIVE.rstrip())
+        self.assertEqual(events["displayReceive5b91d9"], [{"line": 2, "senderPid": 45, "senderVersion": 57}])
+
+    def test_rejects_failed_and_misplaced_milestones(self):
+        worker = self.folder / "45.stderr.log"
+        for invalid in (BACK_IMAGE.replace("pid=45", "pid=46"), BACK_IMAGE.replace("f 2d ", "f 2e "),
+                        BACK_IMAGE.replace("platform=1", "platform=0"), BACK_IMAGE.replace(BACK, "/other")):
+            worker.write_text(PROXY_IMAGE + invalid + REQUEST + STOP, encoding="utf-8")
+            self.assertNotIn("milestones", phase5a.inspect_worker(worker, 45, BACK, True))
+        bad = [
+            ITERATOR.replace("kr=0", "kr=5"), ITERATOR.replace(" -> 0", " -> errno 4e"),
+            ITERATOR.replace("io-iterator=3403", "io-iterator=0"), ITERATOR.replace("b44", "b43"),
+            ITERATOR.replace("f480001513", "f400001513"), ITERATOR.replace("140300000001", "140300000000"),
+            REQUEST.replace("waiting thread=1", "1000000a"), REQUEST.replace("403304003", "403304002"),
+            REQUEST.replace("160300003b03 1117000000603", "1117000000603 160300003b03"),
+            REQUEST.replace(" ->", " ipc=send port=3b03 id=11170 size=104 kr=1000000a ->"),
+            REPLY.replace(" -> 0", " -> 10004004"), "guest output " + REPLY,
+            DISPLAY.replace("kr=0", "kr=5"), DISPLAY.replace("port=3803", "port=4703"),
+            DISPLAY_REPLY.replace("3c00000012", "4000000012"), DISPLAY_REPLY.replace(" -> 0", " -> waiting thread=1"),
+            DISPLAY_RECEIVE.replace(" -> 0", " -> 10004004"), DISPLAY_RECEIVE.replace("audit-pid=45", "audit-pid=0"),
+            DISPLAY_RECEIVE.replace("id=5b91d9", "id=47"), "guest output " + DISPLAY_RECEIVE,
+            DISPLAY.replace("5b917500000603", "5b917600000603"), "frame[0]=123\n",
+            "guest output " + STOP, STOP.replace("pc=", "bogus="),
+        ]
+        worker.write_text(PROXY_IMAGE + BACK_IMAGE + "".join(bad), encoding="utf-8")
+        self.assertEqual(phase5a.inspect_worker(worker, 45, BACK, True)["milestones"], {})
+
+    def test_quartzcore_send_requires_the_verified_client_and_matching_trap(self):
+        worker = self.folder / "15.stderr.log"
+        debug = CA_FAILED.replace("ipc=send", "ipc=unsupported-descriptor kind=kernel disposition=19 ipc=send")
+        bad = [CA_FAILED.replace("1000000a ->", "0 ->"), CA_FAILED.replace("-> 1000000a", "-> 0"),
+               CA_SEND.replace("4303 id", "4403 id"), CA_SEND.replace("190300000005", "170300000005"),
+               CA_SEND.replace("190300000005", "190300000004"), CA_SEND.replace("6c80131513", "7080131513"),
+               CA_SEND.replace("size=108", "size=112"), CA_SEND.replace("9d0a00000603", "9d2900000603"),
+               CA_SEND.replace("400000003", "400000001"), "guest " + CA_SEND]
+        marker, dyld = SPRING_IMAGE.splitlines(keepends=True)
+        worker.write_text(marker + CA_SEND + dyld + CA_FAILED + debug + "".join(bad) +
+                          "pc=11 exit[1] 0 -> 0\n" + CA_SEND, encoding="utf-8")
+        result = phase5a.inspect_worker(worker, 15, SPRING, False)
+        self.assertEqual(result["milestones"], {"quartzCore9d0a": [{"invalidRightLine": 4}, {"invalidRightLine": 5}]})
+        worker.write_text(SPRING_IMAGE.replace("uid=501", "uid=0") + CA_SEND, encoding="utf-8")
+        self.assertEqual(phase5a.inspect_worker(worker, 15, SPRING, False)["milestones"], {})
+
+    def test_quartzcore_reply_requires_both_verified_workers(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]
+
+        client, server = CA_SEND + CA_RECEIVE, CA_REQUEST + CA_REPLY
+        sent = {"quartzCore9d0a": [{"sendLine": 3}]}
+        correlated = {"quartzCore9d0a": [{"sendLine": 3, "receive9d6eLine": 4, "resumeLine": 4, "backboardd": {
+            "pid": 45, "version": 57, "receive9d0aLine": 5, "send9d6eLine": 6}}]}
+        self.assertEqual(inspect(client, server), correlated)
+        vector = client.replace("400000003 6c80131513", "500000003 280131513").replace(
+            "98 0 ipc=send", "2 0 vector=108+40/152+128 ipc=send")
+        with_aux = server.replace(" ipc=ool", " ipc=aux size=40  ipc=ool")
+        self.assertEqual(inspect(vector, with_aux)["quartzCore9d0a"][0],
+                         dict(correlated["quartzCore9d0a"][0], auxBytes=40))
+        self.assertEqual(inspect(vector, with_aux.replace("size=87", "size=75")),
+                         inspect(vector, with_aux))
+        self.assertEqual(inspect(client, with_aux), sent)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=124")), correlated)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=75")), correlated)
+        self.assertEqual(inspect(client, server.replace("size=87", "size=88")), sent)
+        self.assertEqual(inspect(client, server.replace("resumed thread=35 -> 0",
+                                                       "worker=1 flags=3e0000 events=1")), correlated)
+        self.assertEqual(inspect(vector, with_aux.replace("size=87", "size=124")),
+                         {"quartzCore9d0a": [{"sendLine": 3, "auxBytes": 40}]})
+        self.assertEqual(inspect(vector, server), {"quartzCore9d0a": [{"sendLine": 3, "auxBytes": 40}]})
+        self.assertEqual(inspect(vector.replace("108+40", "108+48"), with_aux), {})
+        self.assertEqual(inspect(vector.replace("500000003", "400000003"), with_aux), {})
+        serial = inspect(client * 2, server + server.replace("24c03", "24d03"))["quartzCore9d0a"]
+        self.assertEqual([event["backboardd"]["send9d6eLine"] for event in serial], [6, 8])
+        self.assertEqual(inspect(client * 2, server * 2), {"quartzCore9d0a": [{"sendLine": 3}, {"sendLine": 5}]})
+        # The 24C69 trace can resume the waiting thread several lines after dequeue.
+        detached = client.replace("resumed thread=1 -> 0", "pc=27 workq_kernreturn[368] 100 2 -> 0")
+        event = server.replace("resumed thread=35 -> 0", "pc=28 kevent_qos[374] 0 0 -> 0")
+        correlated["quartzCore9d0a"][0]["resumeLine"] = 6
+        self.assertEqual(inspect(detached + "resumed thread=9 -> 0\nresumed thread=1 -> 0\n", event), correlated)
+        self.assertEqual(inspect(CA_RECEIVE + CA_SEND, server), {"quartzCore9d0a": [{"sendLine": 4}]})
+        for bad in (CA_SEND, detached, detached + "resumed thread=1 -> 10004004\n",
+                    client.replace("port=1903", "port=1803"),
+                    client.replace("resumed thread=1", "resumed thread=2"), client.replace("audit-pid=45", "audit-pid=46"),
+                    client.replace("version=57", "version=46"), client.replace("-> 0", "-> 10004004"),
+                    CA_SEND + " resumed thread=1 -> 10004004\n" + CA_RECEIVE):
+            with self.subTest(client=bad):
+                self.assertEqual(inspect(bad, server), sent)
+        for bad in (CA_REQUEST, CA_REPLY + CA_REQUEST, server * 2, CA_REQUEST + server,
+                    server.replace("audit-pid=15", "audit-pid=16"), server.replace("version=16", "version=17"),
+                    server.replace("size=112", "size=108"), server.replace("port=24c03", "port=24b03"),
+                    server.replace("7880000012", "7880000013"), server.replace("size=120", "size=116"),
+                    server.replace("kr=0", "kr=5"), server.replace("ipc=send port=24c03 id=9d6e size=120 kr=0 ", "")):
+            with self.subTest(server=bad):
+                self.assertEqual(inspect(client, bad), sent)
+        self.assertEqual(inspect(client, server, PROXY_IMAGE + BACK_IMAGE.replace("platform=1", "platform=0")), sent)
+        self.assertEqual(inspect(CA_FAILED + CA_RECEIVE, server), {"quartzCore9d0a": [{"invalidRightLine": 3}]})
+
+    def test_quartzcore_vector_and_scheduler_dequeue_replay(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def paired(client, request):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE + request + CA_REPLY, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            events = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]["quartzCore9d0a"]
+            return [row for row in events if "backboardd" in row]
+
+        vector = CA_SEND.replace("400000003 6c80131513", "500000003 280131513").replace(
+            "98 0 ipc=send", "2 0 vector=108+40/152+128 ipc=send")
+        aux = CA_REQUEST.partition("resumed")[0].replace(" ipc=ool", " ipc=aux size=40  ipc=ool")
+        trap = MSG + "50300080e 200000000 0 0 9c0300000000 2 0 vector=0+0/16384+128" + aux + " -> 0\n"
+        worker = "worker=2 flags=6e4004 events=1\n"
+        sibling = (" ipc=recv port=2b603 id=10000000 size=320 kr=0 sender=113  audit-pid=15 audit-uid=501 "
+                   "audit-gid=501 audit-version=16  ipc=aux size=40 " + worker)
+        client = vector + CA_RECEIVE
+        for request in (trap, aux + sibling):
+            self.assertEqual(paired(client, request)[0]["backboardd"]["receive9d0aLine"], 5)
+        for bad in (trap.replace("50300080e", "50300080f"), trap.replace("16384", "3072"),
+                    trap.replace(" -> 0", " -> 10004004"), trap.replace("size=40", "size=41"),
+                    aux + sibling.replace("2b603", "20303"), aux + sibling.replace("sender=113", "sender=112"),
+                    aux + sibling.replace("version=16", "version=17"), aux + sibling.replace("kr=0", "kr=1"),
+                    aux + sibling.replace("10000000", "9d0a"), aux + sibling.replace("10000000", "9d6e"),
+                    aux + "pc=21 trap[-3] -> 0" + CA_REQUEST, aux + sibling.rstrip() + sibling):
+            with self.subTest(request=bad):
+                self.assertFalse(paired(client, bad))
+
+        detached = CA_SEND + CA_RECEIVE.replace("resumed thread=1 -> 0\n", worker)
+        resumed = "resumed thread=1 -> 0\n"
+        self.assertEqual(paired(detached + resumed, CA_REQUEST)[0]["resumeLine"], 5)
+        for suffix in ("", "resumed thread=2 -> 0\n", "resumed thread=1 -> 10004004\n"):
+            self.assertFalse(paired(detached + suffix, CA_REQUEST))
+
+        other = (MSG + "507000806 200000000 fa0300000000 0 fa0300000000 2 ffffffff "
+                 "vector=0+0/3072+128 -> waiting thread=35\n")
+        mixed = client.replace("resumed thread=1", "resumed thread=35")
+        row = paired(other + mixed + other + resumed, trap)[0]
+        self.assertEqual((row["receive9d6eLine"], row["resumeLine"]), (5, 7))
+        for bad in (mixed + other + resumed, other + mixed + resumed, other + mixed + other,
+                    (other + mixed + other + resumed).replace("fa03", "1903"),
+                    other + mixed + other.replace("fa03", "ab03") + resumed):
+            self.assertFalse(paired(bad, trap))
+
+    def test_icon_saves_and_final_preferences_location_are_separate(self):
+        (self.folder / "startup.stderr.log").write_text(STARTUP)
+        workers = self.folder / "workers"
+        workers.mkdir()
+        directory = self.folder / "var/mobile/Library/SpringBoard"
+        directory.mkdir(parents=True)
+        names = ("DesiredIconState.plist", "IconState.plist")
+        data = plistlib.dumps({"iconLists": [[], ["private.bundle", {}, "com.apple.Preferences"]]},
+                              fmt=plistlib.FMT_BINARY)
+        (directory / names[0]).write_bytes(data)
+        trace = (SPRING_IMAGE + icon_save("Other.plist", 100) + icon_save(names[0], 100) +
+                 icon_save(names[1], 100) + icon_save(names[0], len(data)))
+        (workers / "15.stderr.log").write_text(trace)
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        saves = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]["iconStateSaves"]
+        self.assertEqual(set(saves), set(names))
+        self.assertEqual(saves[names[0]]["first"], {"directoryLine": 10, "mkdirLine": 11,
+                         "tempDirectoryLine": 12, "openLine": 13, "writeLine": 14,
+                         "fsyncLine": 15, "renameLine": 16})
+        self.assertEqual(saves[names[0]]["last"], {"renameLine": 30, "bytes": len(data)})
+        self.assertEqual(report["preferencesInFinalIconState"], {names[0]: {"pageIndex0": 1, "iconIndex0": 2}})
+        self.assertNotIn("private.bundle", json.dumps(report))
+        self.assertNotIn("homeScreen", report)
+
+    def test_icon_saves_require_verified_directory_write_sync_and_rename(self):
+        worker = self.folder / "15.stderr.log"
+        save = icon_save("IconState.plist", 100)
+        for trace in (save + SPRING_IMAGE, SPRING_IMAGE + STOP + save,
+                      SPRING_IMAGE + "pc=a exit[1] 0 -> 0\n" + save,
+                      SPRING_IMAGE.replace("uid=501", "uid=0") + save,
+                      SPRING_IMAGE.replace("platform=1", "platform=0") + save,
+                      SPRING_IMAGE + save.replace("pc=a mkdir", "pc=a close[6] 5 -> 0\npc=a mkdir"),
+                      *(SPRING_IMAGE + save.replace(old, new) for old, new in (
+                          ("Library/SpringBoard", "Library/Other"), ("218] 6", "218] 5"),
+                          ("4] 9", "4] 8"), ("64 -> 64", "64 -> 63"), ("95] 9", "95] 7"),
+                          ("465] 6", "465] 7"), ("16 5", "16 6"), ("plist -> 0", "plist -> errno 2"),
+                          ("IconState.plist -> 0", "DesiredIconState.plist -> 0")))):
+            worker.write_text(trace)
+            attempt = phase5a.inspect_worker(worker, 15, SPRING, False)
+            self.assertNotIn("iconStateSaves", attempt.get("milestones", {}))
+
+    def test_icon_plist_only_accepts_one_direct_preferences_entry(self):
+        path = self.folder / "var/mobile/Library/SpringBoard/IconState.plist"
+        path.parent.mkdir(parents=True)
+        prefs = "com.apple.Preferences"
+        def locate():
+            return phase5a.preferences_location(self.folder, path.name, path.stat().st_size)
+
+        for pages in (None, [prefs], [[{"iconLists": [[prefs]]}]], [[prefs, prefs]], [[prefs], None]):
+            path.write_bytes(plistlib.dumps({"iconLists": pages}, fmt=plistlib.FMT_BINARY))
+            self.assertIsNone(locate())
+        for raw in (b"bad", b"bplist00" + b"\xff" * 64, b"bplist00" + bytes(1 << 20)):
+            path.write_bytes(raw)
+            self.assertIsNone(locate())
+        path.write_bytes(plistlib.dumps({"iconLists": [[prefs]]}, fmt=plistlib.FMT_BINARY))
+        self.assertEqual(locate(), {"pageIndex0": 0, "iconIndex0": 0})
+        self.assertIsNone(phase5a.preferences_location(self.folder, path.name, path.stat().st_size - 1))
+        (self.folder / "alias").hardlink_to(path)
+        self.assertIsNone(locate())
+
+    def test_launch_services_reports_only_observed_app_files(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        extra = (Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths").read_text().splitlines()
+        for app in ("Preferences", "Spotlight"):
+            self.assertIn(f"Applications/{app}.app", extra)
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Spotlight.app/Info.plist -> 4\n"
+        program = info.replace("Info.plist", "Spotlight")
+        prefs = program.replace("Spotlight", "Preferences")
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            return phase5a.inspect_worker(path, 24, lsd, True).get("applicationOpens")
+
+        self.assertEqual(inspect(proxy + service + info + info + program + prefs),
+                         {"Spotlight": {"infoLine": 5, "executableLine": 7}, "Preferences": {"executableLine": 8}})
+        for trace in (proxy + info + service, proxy + service + STOP + info,
+                      proxy + service.replace("platform=1", "platform=0") + info,
+                      proxy + service + info.replace("-> 4", "-> errno 2"),
+                      proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
+            self.assertIsNone(inspect(trace))
+
+    def test_hid_queue_requires_one_authenticated_exchange(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID])
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+
+        call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
+                "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
+        reply = (" ipc=recv port=2603 id=111e3 size=44 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57  ipc=entry size=32768 pc=27 trap[-3] -> abc\n")
+        resumed = "resumed thread=2 -> 0\n"
+        start = (MSG + "400000001 1800130013 9403 1118000000603 0 0 0 "
+                 "ipc=send port=9403 id=11180 size=24 kr=0 -> 0\n")
+        incoming = (" ipc=recv port=2a403 id=1117f size=52 kr=0 sender=114  audit-pid=15 audit-uid=501 "
+                    "audit-gid=501 audit-version=16 worker=6 flags=6e4005 events=1\n")
+        entry = (MSG + "200000003 4480001513 2550300000103 12d100000000 2550300000001 40 0 "
+                 "memory-entry=0+8000 permission=60003 mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0\n")
+        sent = (MSG + "400000001 2880000012 2b303 111e300000000 1 0 0 "
+                "ipc=send port=2b303 id=111e3 size=40 kr=0 -> 0\n")
+        received = incoming.replace("1117f size=52", "11180 size=24")
+        other = (incoming + entry + sent + received).replace("=501", "=272").replace("pid=15", "pid=17")
+        other = other.replace("2a403", "5703").replace("2b303", "7003").replace("+8000", "+c000")
+        client, server = call + reply + resumed, incoming + entry + sent
+        # Match the two local conversations, never logd's earlier 48 KiB reply.
+        result = inspect(client + start, other + server + received)
+        self.assertEqual(result, {"send1117fLine": 3, "receive111e3Line": 4, "resumeLine": 5,
+                                  "entryBytes": 32768, "send11180Line": 6, "backboardd": {
+                                      "pid": 45, "version": 57, "receive1117fLine": 9, "makeEntry4817Line": 10,
+                                      "send111e3Line": 11, "receive11180Line": 12}})
+        # A new image after a relaunch must not invalidate the old evidence.
+        restarted = (server + received).replace("pid=15", "pid=37").replace("version=16", "version=61")
+        restarted = restarted.replace("2a403", "3b703").replace("2b303", "3ce03").replace("sender=114", "sender=135")
+        self.assertEqual(inspect(client + start, other + server + received + restarted), result)
+        self.assertEqual(inspect(client + start, restarted + server + received), result)
+        interleaved = (" ipc=recv port=9c03 id=20000000 size=116 kr=0 sender=100  "
+                       "audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 ")
+        together = call + reply.split("pc=27")[0] + interleaved + resumed
+        joined = inspect(together + start, server + received)
+        self.assertEqual(joined["receive111e3Line"], joined["resumeLine"])
+        self.assertIsNone(inspect(together.replace("9c03", "2603"), server))
+        self.assertIsNone(inspect(together.replace("thread=2 -> 0", "thread=1 -> 0"), server))
+        # A stop is evidence only when present at both ends, in order.
+        cancel = start.replace("11180", "11181")
+        cancelled = received.replace("11180", "11181")
+        stopped = inspect(client + start + cancel, server + received + cancelled)
+        self.assertEqual(stopped["send11181Line"], 7)
+        self.assertEqual(stopped["backboardd"]["receive11181Line"], 9)
+        self.assertNotIn("send11181Line", inspect(client + start + cancel, server + received))
+        self.assertNotIn("send11181Line", inspect(client + cancel, server + cancelled))
+        for bad in (received.replace("2a403", "2c403"), received.replace("sender=114", "sender=115"),
+                    received.replace("version=16", "version=17"), received.replace("kr=0", "kr=4")):
+            self.assertNotIn("send11180Line", inspect(client + start, server + bad))
+        for bad in (start.replace("9403", "9603"), start.replace("kr=0", "kr=4"), start.replace("11180", "11181", 1)):
+            self.assertNotIn("send11180Line", inspect(client + bad, server + received))
+        self.assertIsNone(inspect(client, server, PROXY_IMAGE))
+        for bad in (call, call + reply, call + STOP + reply + resumed, client * 2, call + reply * 2 + resumed,
+                    client.replace("00009403", "00009503"), client.replace("port=2603", "port=2703"),
+                    client.replace("version=57", "version=46"), client.replace("pid=45", "pid=46"),
+                    client.replace("thread=2 -> 0", "thread=3 -> 0"), client.replace("size=44", "size=40"),
+                    client.replace("entry size=32768", "entry size=49152"), client.replace("kr=0", "kr=4"),
+                    client.replace("thread=2 -> 0", "thread=2 -> 10004004")):
+            with self.subTest(client=bad):
+                self.assertIsNone(inspect(bad, server))
+        for bad in (other, incoming + other + entry + sent, incoming + sent, server * 2, incoming + entry * 2 + sent,
+                    server.replace("pid=15", "pid=17"), server.replace("version=16", "version=17"),
+                    server.replace("0+8000", "0+c000"), server.replace("60003", "60001"),
+                    server.replace("kr=0", "kr=4"), server.replace("2b303", "2a403"), server.replace("size=40", "size=44")):
+            with self.subTest(server=bad):
+                self.assertIsNone(inspect(client, bad))
+
+    def test_launchd_correlation(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+        for startup in (
+            STARTUP.replace(UUID.upper(), "unknown"),
+            STARTUP.replace("getpid[20] -> 1", "getpid[20] -> 10"),
+            STARTUP.replace("pid=15 host-pid", "pid=16 host-pid"),
+            STARTUP.replace("spawned with pid 45", "spawned with pid 44"),
+            STARTUP.replace("suspended=0 -> 0", "suspended=0 -> errno 23"),
+            STARTUP.replace(phase5a.PROXY, "/other"),
+        ):
+            with self.subTest(startup=startup):
+                (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+                self.assertFalse(phase5a.inspect_boot(self.folder, [UUID])["targetImagesVerified"])
+
+    def run_collector(self, *extra, status=0, timeout=False, panel=False):
+        def run(command, *, env, stdout, stderr, **kwargs):
+            workers = Path(env["IUWP_BOOT_TRACE_DIR"])
+            self.assertEqual(workers, self.evidence / "workers")
+            self.assertEqual(command[command.index("--network") + 1], "off")
+            self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
+            self.assertIn("--boot", command)
+            self.assertIn("--trace", command)
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+            trace = PROXY_IMAGE + BACK_IMAGE
+            self.assertEqual("--window" in command, "--window" in extra)
+            if "--capture-window-frame" in extra:
+                self.assertEqual(command[-3:], ["--window", "--frame", self.evidence / "panel.bmp"])
+            elif "--window" in extra:
+                self.assertEqual(command[-3:], ["--display", extra[extra.index("--display") + 1], "--window"])
+                self.assertNotIn("--frame", command)
+                trace += SCANOUT + WAKE
+            elif "--display" in extra:
+                self.assertEqual(command[command.index("--frame") + 1], self.evidence / "panel.bmp")
+            else:
+                self.assertNotIn("--frame", command)
+            if panel:
+                (self.evidence / "panel.bmp").write_bytes(BITMAP)
+                trace += SCANOUT + SCANOUT.replace("sequence=1", "sequence=2")
+            (workers / "45.stderr.log").write_text(trace, encoding="utf-8")
+            stdout.write(b"raw\xff")
+            stderr.write((STARTUP + (PANEL if panel else "")).encode())
+            if "--capture-window-frame" in extra:
+                stderr.write(PANEL.replace("system-panel", "system-paint").encode())
+            if timeout:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            if status:
+                stderr.write(b"iuwp: guest exceeded execution budget\n")
+            return subprocess.CompletedProcess(command, status)
+
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", run):
+            code = phase5a.main([*self.args, *extra])
+        return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
+
+    def test_window_requires_display(self):
+        with patch.object(subprocess, "run") as run, self.assertRaises(SystemExit):
+            phase5a.main([*self.args, "--window"])
+        run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+
+    def test_window_wake_does_not_prove_display_or_delivery(self):
+        code, report = self.run_collector("--window", "--display", "393x852@3")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["window"])
+        self.assertNotIn("panelOutput", report)
+        self.assertFalse(report["windowPaint"]["verified"])
+        self.assertFalse((self.evidence / "panel.bmp").exists())
+        attempt = report["services"]["com.apple.backboardd"]["attempts"][0]
+        self.assertEqual(attempt["milestones"], {"windowHidQueueWake": [{"line": 6}]})
+        self.assertNotIn("scanoutLine", attempt)
+        self.assertNotIn("port=7a03", json.dumps(attempt))
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A", "serviceReadiness"):
+            self.assertEqual(report[key], "unverified")
+        # Even a matching bitmap and trace cannot turn a window run into a capture.
+        (self.evidence / "panel.bmp").write_bytes(BITMAP)
+        (self.evidence / "startup.stderr.log").write_text(STARTUP + PANEL, encoding="utf-8")
+        self.assertNotIn("panelOutput", phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True))
+
+    def test_window_capture_matches_only_the_exact_first_paint(self):
+        with self.assertRaises(SystemExit):
+            phase5a.main([*self.args, "--display", "2x2", "--capture-window-frame"])
+        code, report = self.run_collector("--window", "--display", "2x2", "--capture-window-frame", panel=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["panelOutput"]["verified"] and report["windowPaint"]["verified"])
+        self.assertEqual(report["firstFrame"], "verified")
+        for key in ("homeScreen", "interaction", "phase5A"):
+            self.assertEqual(report[key], "unverified")
+        paint = PANEL.replace("system-panel", "system-paint")
+        for trace in (paint, paint + PANEL, PANEL + PANEL + paint, PANEL + paint.replace("sequence=1", "sequence=2")):
+            (self.evidence / "startup.stderr.log").write_text(STARTUP + trace)
+            bad = phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True, capture_window=True)
+            self.assertFalse(bad["panelOutput"]["verified"])
+
+    def test_window_paint_needs_a_matching_compositor_submission(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + SCANOUT, encoding="utf-8")
+        paint = PANEL.replace("system-panel", "system-paint")
+        recorded = PROXY_IMAGE + BACK_IMAGE + SCANOUT
+
+        def inspect(marker=paint, worker=recorded, display="2x2"):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + marker, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], display, window=True)
+            self.assertNotIn("panelOutput", report)
+            return report["windowPaint"]
+
+        self.assertEqual(inspect(), {"verified": True, "pid": 45, "version": 57, "token": 1, "surface": 42,
+                                     "width": 2, "height": 2, "sequence": 1, "startupLine": len(STARTUP.splitlines()) + 1,
+                                     "worker": "workers/45.stderr.log", "workerLine": 5})
+        for bad in (paint + paint, PANEL, paint.replace("surface=42", "surface=7"),
+                    paint.replace("sequence=1", "sequence=2"), paint.replace("pid=45", "pid=15")):
+            self.assertFalse(inspect(bad)["verified"])
+        for bad in (recorded + SCANOUT, recorded.replace("uid=501", "uid=0"), PROXY_IMAGE + BACK_IMAGE,
+                    PROXY_IMAGE + BACK_IMAGE + STOP + SCANOUT):
+            self.assertFalse(inspect(worker=bad)["verified"])
+        self.assertFalse(inspect(display="3x3")["verified"])
+
+    def test_window_wake_requires_the_verified_backboard_image(self):
+        def wakes(trace, *, proxy=True, expected=BACK, window=True):
+            path = self.folder / "45.stderr.log"
+            path.write_text(trace, encoding="utf-8")
+            attempt = phase5a.inspect_worker(path, 45, expected, proxy, window=window)
+            self.assertNotIn("x=123", json.dumps(attempt))
+            return attempt.get("milestones", {}).get("windowHidQueueWake", [])
+
+        self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + WAKE, window=False))
+        self.assertFalse(wakes(PROXY_IMAGE + image(45, SPRING, 57) + WAKE, expected=SPRING))
+        for marker in (BACK_IMAGE.replace("uid=501", "uid=0"), BACK_IMAGE.replace("platform=1", "platform=0"),
+                       BACK_IMAGE.replace("pid=45", "pid=46"), BACK_IMAGE.replace("f 2d ", "f 2e ")):
+            self.assertFalse(wakes(PROXY_IMAGE + marker + WAKE))
+        invalid = ("guest " + WAKE + WAKE.replace("7a03", "0") + WAKE.replace("7a03", "ffffffff") +
+                   WAKE.replace("7a03", "123456789") + WAKE.rstrip() + " x=123\n")
+        self.assertFalse(wakes(PROXY_IMAGE + WAKE + BACK_IMAGE.replace("pc=", WAKE + "pc=") + invalid))
+        for end in (STOP, "pc=ab exit[1] 0 -> 0\n", image(45, "/other", 58)):
+            self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + end + WAKE))
+        self.assertEqual(wakes(BACK_IMAGE + WAKE * 20, proxy=False), [{"line": n} for n in range(3, 19)])
+
+    def test_window_hid_setup_keeps_one_authenticated_connection(self):
+        def setup(suffix, image=WINDOW_IMAGE, window=True):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(image + suffix, encoding="utf-8")
+            result = phase5a.inspect_worker(worker, 45, BACK, True, window=window)
+            return result.get("milestones", {}).get("windowHidSetup", {})
+
+        opened = HID_MATCH + HID_OPEN
+        mapped = opened + HID_MAP
+        full = mapped + HID_NOTIFY
+        lines = {"deviceLine": 4, "match2884Line": 6, "open2862Line": 7}
+        self.assertEqual(setup(full), {**lines, "map2863Line": 8, "queueRegistered2867Line": 9})
+        self.assertFalse(setup(full, window=False))
+        for image in (WINDOW_IMAGE.replace("hid pid=45", "hid pid=46"),
+                      WINDOW_IMAGE.replace("57 device", "58 device"), WINDOW_IMAGE.replace("enabled=1", "enabled=0"),
+                      WINDOW_IMAGE.replace(DEVICE, DEVICE * 2), WINDOW_IMAGE.replace("device=1403", "device=1503"),
+                      WINDOW_IMAGE.replace("uid=501", "uid=0"), WINDOW_IMAGE.replace("f 2d ", "f 2e "),
+                      PROXY_IMAGE + DEVICE + BACK_IMAGE, PROXY_IMAGE + BACK_IMAGE + DEVICE):
+            self.assertFalse(setup(full, image))
+        clear = HID_NOTIFY.replace("ndr=3", "ndr=0")
+        # The original failing plugin clears its notify port even after a failed map.
+        self.assertEqual(setup(opened + HID_MAP.replace("kr=0", "kr=-536870201") + clear), lines)
+        for tail in (clear, clear + HID_NOTIFY, STOP + HID_NOTIFY, "pc=ab exit[1] 0 -> 0\n" + HID_NOTIFY,
+                     HID_NOTIFY.replace("4603", "4703"), HID_NOTIFY.replace("kr=0", "kr=17"),
+                     HID_NOTIFY.replace("b33", "b32"), HID_NOTIFY.replace("3c80", "4080"),
+                     HID_NOTIFY.replace("-> 0", "-> waiting thread=1")):
+            self.assertEqual(setup(mapped + tail), {**lines, "map2863Line": 8})
+        for bad in (HID_OPEN + HID_MATCH + HID_MAP + HID_NOTIFY, full.replace("00001403", "00001503"),
+                    mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY.replace("4603", "4703")):
+            self.assertNotIn("queueRegistered2867Line", setup(bad))
+        self.assertEqual(setup(mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY),
+                         {**lines, "map2863Line": 8, "queueRegistered2867Line": 10})
+
+    def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
+        code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)
+        self.assertFalse(report["window"])
+        self.assertEqual(code, 1)
+        self.assertTrue(report["timedOut"] and report["targetImagesVerified"])
+        self.assertEqual(report["panelOutput"], {
+            "path": "panel.bmp", "verified": True, "pid": 45, "version": 57, "token": 1, "surface": 42,
+            "width": 2, "height": 2, "sequence": 1, "startupLine": len(STARTUP.splitlines()) + 1,
+            "worker": "workers/45.stderr.log", "workerLine": 5, "sha256": sha256(BITMAP).hexdigest(),
+            "nonUniformRGB": True,
+        })
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A", "serviceReadiness"):
+            self.assertEqual(report[key], "unverified")
+        self.assertEqual(phase5a.panel_dimensions("393x852@3"), (1179, 2556))
+        self.assertEqual(phase5a.panel_dimensions("1.5x2.5"), (2, 3))
+
+    def test_panel_rejects_unverified_provenance_and_bad_bitmaps(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + SCANOUT, encoding="utf-8")
+        panel = self.folder / "panel.bmp"
+        recorded = PROXY_IMAGE + BACK_IMAGE + SCANOUT
+
+        def inspect(marker=PANEL, worker=recorded, display="2x2"):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + marker, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            return phase5a.inspect_boot(self.folder, [UUID], display)["panelOutput"]
+
+        panel.write_bytes(BITMAP)
+        self.assertTrue(inspect()["verified"])
+        self.assertFalse(inspect(display="1x2")["verified"])
+        for marker in ("", "guest " + PANEL, PANEL * 2, PANEL.replace("45", "15"), PANEL.replace("57", "58"),
+                       PANEL.replace("token=1", "token=0"), PANEL.replace("surface=42", "surface=4294967296"),
+                       PANEL.replace("size=2x2", "size=3x2"), PANEL.replace("sequence=1", "sequence=0x1")):
+            with self.subTest(marker=marker):
+                self.assertFalse(inspect(marker, recorded.replace(SCANOUT, marker.replace("system-panel", "system-scanout")))["verified"])
+        for worker in (PROXY_IMAGE + BACK_IMAGE, recorded + SCANOUT, PROXY_IMAGE + SCANOUT + BACK_IMAGE,
+                       recorded.replace("version=57 platform=1", "version=57 platform=0"),
+                       recorded.replace(SCANOUT, STOP + SCANOUT), recorded.replace(SCANOUT, "guest " + SCANOUT),
+                       recorded.replace(SCANOUT, image(45, "/other", 58) + SCANOUT),
+                       recorded.replace("sequence=1", "sequence=2"), recorded.replace("surface=42", "surface=43")):
+            with self.subTest(worker=worker):
+                self.assertFalse(inspect(worker=worker)["verified"])
+        panel.unlink()
+        self.assertFalse(inspect()["verified"])
+        for offset in (0, 2, 6, 10, 14, 18, 22, 26, 28, 30, 34):
+            with self.subTest(offset=offset):
+                bad = bytearray(BITMAP)
+                bad[offset] ^= 1
+                panel.write_bytes(bad)
+                self.assertFalse(inspect()["verified"])
+        for pixels in (BITMAP[:-1], BITMAP + b"x", BITMAP[:54] + bytes(16),
+                       BITMAP[:54] + b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x56\x00"):
+            panel.write_bytes(pixels)
+            self.assertFalse(inspect()["verified"])
+
+    def test_diagnostic_subset_only_changes_new_volume(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        (self.root / "present").touch()
+        original = plistlib.dumps({"LaunchDaemons": {
+            "a": {"Label": "svc.a", "Program": "/missing"},
+            "b": {"Label": "svc.b", "ProgramArguments": ["/usr/libexec/absent", "extra"]},
+            "c": {"Label": "present", "Program": "/present", "ProgramArguments": ["/missing"]},
+            "d": {"Label": "relative", "Program": "relative"},
+            "e": {"Label": "empty", "ProgramArguments": []},
+            "f": {"Label": "outside", "Program": "/../outside"},
+            "g": {"Label": "bad", "ProgramArguments": "/not-an-array"},
+            "h": {"Program": "/no-label"},
+            "i": {"Label": "ambiguous", "Program": "/present"},
+            "j": {"Label": "ambiguous", "Program": "/absent"},
+            "k": {"Label": "svc.a", "ProgramArguments": ["/missing"]},
+        }})
+        config.write_bytes(original)
+        self.host.with_name("phase3-sessiond.exe").write_bytes(b"offline session server")
+        self.host.with_name("iuwp_phase3.dll").write_bytes(b"offline bridge")
+        code, report = self.run_collector("--disable-missing-jobs", "--prepare-log-dirs", "--prepare-user-dirs",
+                                          "--display", "390x844@3",
+                                          "--timeout-ms", "15000", "--boot-process-limit", "40")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["targetImagesVerified"])
+        self.assertEqual(report["disabledJobs"], {"svc.a": "/missing", "svc.b": "/usr/libexec/absent"})
+        self.assertEqual(report["hostSha256"], sha256(b"offline host").hexdigest())
+        self.assertEqual(report["bridgeSha256"], sha256(b"offline bridge").hexdigest())
+        self.assertEqual(report["sessiondSha256"], sha256(b"offline session server").hexdigest())
+        self.assertIn("limitation", report)
+        disabled = self.evidence / "var/db/com.apple.xpc.launchd/disabled.plist"
+        self.assertEqual(plistlib.loads(disabled.read_bytes()), {"svc.a": True, "svc.b": True})
+        self.assertEqual(config.read_bytes(), original)
+        self.assertEqual(report["preparedLogDirs"], ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"])
+        for directory in report["preparedLogDirs"]:
+            self.assertTrue((self.evidence / "var" / directory).is_dir())
+        self.assertEqual(report["preparedUserDirs"], ["root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"])
+        for directory in report["preparedUserDirs"]:
+            self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
+        self.assertFalse((self.root / "var").exists())
+        self.assertIn("390x844@3", report["command"])
+        self.assertFalse(report["panelOutput"]["verified"])
+        self.assertIn("error", report["panelOutput"])
+        self.assertEqual((self.evidence / "startup.stdout.log").read_bytes(), b"raw\xff")
+        for key in ("serviceReadiness", "firstFrame", "interaction", "phase5A"):
+            self.assertEqual(report[key], "unverified")
+
+    def test_budget_preserves_checkpoints(self):
+        code, report = self.run_collector(status=125)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["runtimeExitCode"], 125)
+        self.assertTrue(report["targetImagesVerified"])
+        self.assertIn("execution budget", report["runtimeDiagnostic"]["text"])
+        self.assertFalse(report["disableMissingJobs"])
+        self.assertNotIn("sessiondSha256", report)
+        self.assertFalse((self.evidence / "var/tmp").exists())
+        self.assertEqual(report["preparedLogDirs"], [])
+        self.assertEqual(report["preparedUserDirs"], [])
+        self.assertFalse((self.evidence / "var/keybags").exists())
+        self.assertFalse((self.evidence / "var/db").exists())
+
+    def test_timeout_preserves_checkpoints(self):
+        code, report = self.run_collector(timeout=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(report["timedOut"])
+        self.assertIsNone(report["runtimeExitCode"])
+        self.assertTrue(report["targetImagesVerified"])
+
+    def test_requires_new_directory_outside_firmware(self):
+        self.evidence.mkdir()
+        with patch.object(subprocess, "run") as run:
+            for folder in (self.evidence, self.root / "evidence"):
+                with self.assertRaises(SystemExit):
+                    phase5a.main([*self.args[:-1], str(folder)])
+            run.assert_not_called()
+        self.assertFalse((self.root / "evidence").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

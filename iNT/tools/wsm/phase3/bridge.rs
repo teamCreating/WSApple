@@ -1,10 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-pub mod ipc;
-pub mod session;
-pub mod shared;
-pub mod vm;
+pub use wsapple_ipc::{ipc, private, session, shared, vm};
 mod boot;
-mod private;
 mod trust;
 
 use ipc::Client;
@@ -15,6 +11,12 @@ use vm::{GUEST_PAGE_SIZE, PROT_READ, PROT_WRITE, VmSpace};
 const BUF: u64 = 0x2_0010_0000;
 const STAGING: u64 = 5 * GUEST_PAGE_SIZE;
 const INVALID: u32 = 4;
+// ports_session.inc clears this byte on ordinary guest OOL descriptors.
+// Only the host's live memory entries and IOSurfaces can preserve a mapping.
+const ENTRY_READER: u8 = 0x41;
+const ENTRY_NAMED: u8 = 0x43;
+const ENTRY_SURFACE: u8 = 0x45;
+const LIVE_ENTRIES: &[u8] = &[ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE];
 const RW: u32 = PROT_READ | PROT_WRITE;
 
 pub struct Task(Client, VmSpace);
@@ -113,7 +115,10 @@ pub unsafe extern "C" fn phase3_v3_message(
         if *aux_len != 0 {
             aux.extend_from_slice(unsafe { std::slice::from_raw_parts(extra, *aux_len as usize) });
         }
-        return client.mach_msg_aux(vm, BUF, len, 0, 0, 0, 0x11, timeout, &mut aux);
+        return match client.send_staged_mappings(vm, BUF, len, timeout, aux, LIVE_ENTRIES) {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
     }
     // WSM adds a minimal trailer. The host constructs the requested trailer
     // at delivery, after resolving guest names and the local context.
@@ -195,5 +200,46 @@ fn maximum_protection() {
         vm.map_bytes_fixed(page, GUEST_PAGE_SIZE, &[], PROT_READ, max, false).unwrap();
         assert_eq!(vm.protect(page, GUEST_PAGE_SIZE, RW).is_ok(), max == RW);
         vm.unmap(page, GUEST_PAGE_SIZE);
+    }
+}
+
+#[test]
+fn only_staged_live_entries_follow_writes_after_send() {
+    let mut task = Task(Client::default(), staging().unwrap());
+    let port = task.0.allocate(1).unwrap();
+    assert_eq!(task.0.insert(port, port, 20), 0);
+    let section = Arc::new(SharedMapping::create(GUEST_PAGE_SIZE as usize).unwrap());
+    let base = task.1.import_shared(section).unwrap();
+    for (tag, staged, expected) in [
+        (0, true, 17),
+        (0x44, true, 17),
+        (ENTRY_READER, false, 17),
+        (ENTRY_NAMED, false, 17),
+        (ENTRY_SURFACE, false, 17),
+        (ENTRY_READER, true, 42),
+        (ENTRY_NAMED, true, 42),
+        (ENTRY_SURFACE, true, 42),
+    ] {
+        let mut bytes = [0u8; 128];
+        let words = [0x80000013, 44, port, 0, 0, 1, 1, base as u32, (base >> 32) as u32,
+                     0x01000100 | (tag as u32) << 16, GUEST_PAGE_SIZE as u32];
+        for (dst, word) in bytes.chunks_exact_mut(4).zip(words) {
+            dst.copy_from_slice(&word.to_le_bytes());
+        }
+        assert!(task.1.guest_write_bytes(base, &[17]));
+        if staged {
+            let result = unsafe {
+                phase3_v3_message(&mut task, 0, bytes.as_mut_ptr(), 44, 0, std::ptr::null_mut(), &mut 0)
+            };
+            assert_eq!(result, 0);
+        } else {
+            assert!(task.1.guest_write_bytes(BUF, &bytes[..44]));
+            assert_eq!(task.0.mach_msg(&mut task.1, BUF, 44, 0, 0, 0, 0x11, 0), 0);
+        }
+        assert_eq!(task.0.mach_msg(&mut task.1, 0, 0, BUF, 128, port, 0x102, 0), 0);
+        let alias = task.1.read_u64(BUF + 28).unwrap();
+        assert!(task.1.guest_write_bytes(base, &[42]));
+        assert_eq!(task.1.read_u32(alias), Some(expected));
+        retire(&mut task.1, alias, GUEST_PAGE_SIZE as u32);
     }
 }

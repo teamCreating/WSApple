@@ -4,6 +4,9 @@
 
 ```mermaid
 flowchart TD
+    prep["wsapple prepare / verify / run"] --> data["只读系统根与可写数据卷"]
+    data --> ios
+    data --> mac
     cli["wsapple.ps1"] -->|ipa| pkg["iNT 应用库与 IPA 管理"]
     cli -->|ios| ios["iNT / Windows 宿主"]
     pkg --> ios
@@ -13,10 +16,14 @@ flowchart TD
     cli -->|macos| mac["WSM / Rust CLI"]
     mac --> worker["WSM 会话、工作进程与 Darwin 运行时"]
     worker --> vm["16 KiB VM 与 Dynarmic"]
+    service --> ipc["wsapple-ipc · 各会话独立"]
+    worker --> ipc
+    ios --> abi["wsapple-abi / wsapple-macho"]
+    mac --> abi
     worker --> display["IOKit、共享表面与可选 vGPU"]
 ```
 
-[根入口](wsapple.ps1)选择已构建的宿主，保留调用目录、参数、标准流和退出码。它只在新进程的环境副本中清除私有会话标识、服务授权和阶段开关。各宿主自行建立工作进程和授权。两个协议都使用 `WSM_SESSION`，凭据、Mach 端口名和共享映射仅对创建它们的会话有效。
+[根入口](wsapple.ps1)选择已构建的宿主，保留调用目录、参数、标准流和退出码。它只在新进程的环境副本中清除私有会话标识、服务授权和阶段开关。各宿主自行建立工作进程和授权。两个宿主都使用 `WSM_SESSION`，凭据、Mach 端口名和共享映射仅对创建它们的会话有效。
 
 | 范围 | 责任与稳定接口 |
 | --- | --- |
@@ -25,11 +32,17 @@ flowchart TD
 | [原生依赖](tools/wsm/dynarmic.ps1) | 依据同一份 [版本锁](tools/wsm/sources.lock) 校验源码，应用 Windows x64 与 16 KiB 页适配。iNT 实验执行器和 WSM 分别编译各自的桥及执行预算。 |
 | [共享测试](integration/darwin.py) | 在临时目录中构造无固件 Mach-O，检查两个 CLI 直接执行和经根启动器执行的结果。 |
 
-## 两种 WSM 用法
+## 共享的 Darwin 核心
 
-工作区的 `wsm/` 在 `429c994` 基础上合入了 [WSM 697e412](https://github.com/teamCreating/wsm/commit/697e412f620551f779b6ca6be27ccbb10743f21b)。Mach IPC 请求和应答已扩展，使用同一次构建的 `wsm.exe` 与 `wsm-sessiond.exe`。iNT 的 [x64 会话桥](iNT/tools/wsm/phase3/README.md)仍基于 `875f781`，在隔离的缓存中应用补丁，提供有版本的 C 接口、按客户端授权的服务、审计身份及撤销。切换宿主时无需复制另一方的 DLL 或服务程序。更新桥时需一起构建 iNT 宿主、DLL 和会话服务。
+[固件与数据工具](docs/phase1.md)管理两端的系统根、缓存和独立可写卷。平台适配器在启动前校验输入，用户数据由会话环境选择。
 
-iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)使用 `96c22ae` 的接口。它与 WSM 共用 Dynarmic 的依赖准备过程，但使用独立的代码缓存、寄存器传输和时钟适配。Rust 工作区的原生桥按时间片返回调度器。两个构建目录不能交叉复用原生桥的静态库。
+两个宿主共用 [Mach-O 命令解析与选片](core/macho/load.hpp) 和 [Darwin ABI](core/abi/darwin.hpp)。Rust 经版本化 C 接口接收段信息，C++ 用同一解析器的访问器读取 iOS 专有装载命令。两端共用 16 KiB 页范围、权限、缓存映射与系统调用分类检查。各自的 VM 保留分配器、分页、地址上限和缓存重定位策略。执行器的线程上下文留在 [engines](engines/) 对应的进程中。调用路径与验证方法见 [Phase 2](docs/phase2.md)。
+
+[wsapple-ipc](core/ipc/Cargo.toml) 将会话、端口、消息、共享映射及工作进程 VM 编成一个 Rust 库。[WSM](wsm/src/lib.rs) 直接引用，iNT x64 通过 [C ABI](iNT/tools/wsm/phase3/bridge.rs) 调用。两端的会话服务共用连接和内核实现，各会话独立持有任务、端口和队列。只有 iOS 协调器显式启用服务目录或重启接管。桥与会话服务应配套更新，详细测试见 [Phase 3](docs/phase3.md)。
+
+[WSM 697e412](https://github.com/teamCreating/wsm/commit/697e412f620551f779b6ca6be27ccbb10743f21b) 的任务终止、端口提取和接收端属性与 iOS 的启动任务、一次性发送权及服务端口共用该实现。Windows 进程和会话服务必须成套构建。iOS 的私有请求只通过会话桥处理。
+
+iNT 的[实验 CPU 探针](iNT/tools/wsm/README.md)从本仓的原生桥和 VM 构建，与 WSM 共用 Dynarmic 的依赖准备过程。两者独立构建执行预算、寄存器传输和时钟适配，静态库不可互换。
 
 ## macOS 图形登录与阶段归属
 

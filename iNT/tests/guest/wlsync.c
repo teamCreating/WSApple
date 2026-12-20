@@ -71,9 +71,26 @@ int main(void) {
         update(note(self, remove | enable, wake | end_owner))) return 5;
     if (update(note(self, remove, wake)) != -2) return 6;
 
+    // A libdispatch IPC handoff can become stale before the syscall.
+    // Without a linked priority chain it cannot register a new waiter.
+    const unsigned sync_ipc = 0x80000000u;
+    Event ipc = note(self, add | disable, sync_ipc);
+    ipc.ext[1] = (word)&state;
+    ipc.ext[2] = ~(word)0;
+    ipc.ext[3] = (word)&state;
+    if (update(ipc) != -70) return 16;
+    ipc.fflags |= ignore_stale;
+    if (update(ipc)) return 17;
+    ipc.ext[3] = state;
+    if (update(ipc) != -2 || update(note(self, add | remove | enable, sync_ipc)) != -2) return 18;
+    ipc.ext[1] = 1;
+    if (update(ipc) != -14 || update(note(self, add, sync_ipc)) != -22 ||
+        update(note(self, add | disable, sync_ipc | discover)) != -22) return 19;
+
     if (call(368, 0x20, 0, 2, 0x8ff, 0, 0) || entered != 2 ||
         !ports[0] || ports[0] == ports[1] || finished[0] || finished[1]) return 7;
     if (update(note(ports[0], add | disable, wait)) != -18) return 8;
+    if (update(note(ports[0], remove | enable, sync_ipc)) != -22 || finished[0]) return 20;
     Event stale = note(ports[0], add | disable, wake | discover);
     stale.ext[1] = (word)&state;
     stale.ext[2] = stale.ext[3] = 1;

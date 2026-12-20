@@ -1,8 +1,434 @@
 #include "../src/security/boot_signing.hpp"
+#include "../src/security/lwcr.hpp"
+#include "../src/darwin/system_process.hpp"
+#include "../src/darwin/spawn_abi.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+#include <limits>
+
+static bool checkServiceJetsam() {
+    using namespace iuwp::spawn_abi;
+    iuwp::Mounts::Membership limits{};
+    return serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
+           limits.memoryLimitMB == 5 && !limits.inactiveMemoryLimitMB && // one limit for both states
+           !serviceJetsam(0x8008, false, 5, 4) && !serviceJetsam(0x8008, false, -1, -1) &&
+           !serviceJetsam(0x8009, false, 5, 5) && !serviceJetsam(8, false, 5, 5) &&
+           serviceJetsam(0x8008, true, 32, 3) && serviceJetsam(0x8001, false, -1, -1);
+}
+
+static bool checkInheritedServiceIdentity() {
+    using namespace iuwp::spawn_abi;
+    PosixCredentials c{0xf0000, 0, 0, 0, {}, noMembershipUid, {}};
+    if (!inheritedServiceIdentity(c)) return false;
+    std::memcpy(c.login.data(), "root", 5);
+    if (!inheritedServiceIdentity(c)) return false;
+    for (auto field : {&c.flags, &c.uid, &c.gid, &c.groupCount, &c.membershipUid}) {
+        auto saved = *field;
+        *field ^= 1;
+        if (inheritedServiceIdentity(c)) return false;
+        *field = saved;
+    }
+    c.login[4] = 'x';
+    if (inheritedServiceIdentity(c)) return false;
+    Persona p{200, 0x70000, 0, 0, 0, {}, noMembershipUid};
+    if (!inheritedServicePersona(p)) return false;
+    for (auto field : {&p.id, &p.flags, &p.uid, &p.gid, &p.groupCount, &p.membershipUid}) {
+        auto saved = *field;
+        *field = saved ? 0 : 1;
+        if (inheritedServicePersona(p)) return false;
+        *field = saved;
+    }
+    return true;
+}
+
+static bool checkBootPanel() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel supervisor(display);
+    auto mapping = duplicate(supervisor.handle());
+    if (!mapping) return false;
+    BootPanel worker(display, mapping.get());
+    mapping.reset();
+    if (supervisor.windowEnabled() || worker.windowEnabled() || worker.setPointerSubscription(13, 23, true))
+        return false;
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, received{};
+    Frame source{}, copy{};
+    source.width = 4;
+    source.height = 2;
+    source.bgra.resize(32, 0x23);
+    if (supervisor.take(copy, received) || worker.take(copy, received) || supervisor.publish(source, stamp))
+        return false;
+    source.layers = 2;
+    if (worker.publish(source, stamp)) return false;
+    source.layers = 1;
+    source.bgra.pop_back();
+    if (worker.publish(source, stamp)) return false;
+    source.bgra.push_back(0xff);
+    if (!worker.publish(source, stamp) || stamp.sequence != 1) return false;
+    source.bgra[0] = 0x42;
+    if (!supervisor.take(copy, received) || copy.width != 4 || copy.height != 2 || copy.bgra.size() != 32 ||
+        copy.bgra.front() != 0x23 || copy.bgra.back() != 0xff || received.pid != 13 || received.version != 23 ||
+        received.token != 1 || received.surface != 42 || received.sequence != 1 || supervisor.take(copy, received) ||
+        copy.boot.version != 23 || copy.boot.sequence != 1 || copy.variedBootRGB() || source.variedBootRGB())
+        return false;
+    ++stamp.token;
+    return worker.publish(source, stamp) && supervisor.take(copy, received) &&
+           copy.bgra == source.bgra && received.sequence == 2 && received.token == 2 &&
+           copy.boot.pid == 13 && copy.boot.token == 2 && copy.boot.surface == 42 &&
+           copy.boot.sequence == 2 && copy.variedBootRGB();
+}
+
+static bool checkPanelPointers() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel panel(display, nullptr, true);
+    auto mapping = duplicate(panel.handle());
+    if (!mapping) return false;
+    BootPanel worker(display, mapping.get()), other(display, mapping.get());
+    BootPanel::Stamp owner{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 4;
+    frame.height = 2;
+    frame.bgra.resize(32);
+    if (!panel.windowEnabled() || !worker.windowEnabled() || panel.initiallyBlank() ||
+        !worker.initiallyBlank() || !other.initiallyBlank() ||
+        panel.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(1, 23, true) ||
+        !worker.setPointerSubscription(13, 23, true) || panel.pointerGeneration(owner) ||
+        !worker.publish(frame, owner) || worker.initiallyBlank() || other.initiallyBlank() ||
+        panel.pointerGeneration(owner) ||
+        !panel.take(copy, shown) || worker.pointerGeneration(shown)) return false;
+    const auto id = panel.pointerGeneration(shown);
+    if (!id || !worker.setPointerSubscription(13, 23, true) || id != panel.pointerGeneration(shown) ||
+        other.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(14, 23, false))
+        return false;
+
+    // Fill all slots and leave UP at the source until space is available.
+    unsigned tick = 0;
+    PollPointer trail = [&]() -> std::optional<IuwpPointer> {
+        if (tick == 65) return {};
+        ++tick;
+        auto phase = tick == 1 ? IUWP_POINTER_DOWN : tick == 65 ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
+        return IuwpPointer{phase, 1, 0.25f, 1, tick};
+    };
+    if (worker.pumpPointers(id, trail) || panel.pumpPointers(id + 1, trail) || tick) return false;
+    for (unsigned i = 0; i < 4; ++i) if (panel.pumpPointers(id, trail) != 16) return false;
+    if (panel.pumpPointers(id, trail) || tick != 64 || other.popPointer(13, 23) ||
+        panel.popPointer(13, 23) || worker.popPointer(13, 24) || worker.popPointer(14, 23))
+        return false;
+    ++owner.token;
+    if (!worker.publish(frame, owner) || panel.pointerGeneration(shown) != id) return false;
+    for (unsigned i = 1; i <= 65; ++i) {
+        auto p = worker.popPointer(13, 23);
+        if (!p || p->time_ns != i || p->id != 1 || p->x != 0.25f || p->y != 1 ||
+            p->phase != (i == 1 ? IUWP_POINTER_DOWN : i == 65 ? IUWP_POINTER_UP : IUWP_POINTER_MOVE))
+            return false;
+        if (i == 1 && panel.pumpPointers(id, trail) != 1) return false;
+    }
+    if (worker.popPointer(13, 23)) return false;
+    constexpr uint32_t touch = 0x10007;
+    auto send = [&](uint32_t route, IuwpPointer p) {
+        return panel.pumpPointers(route, [&, sent = false]() mutable -> std::optional<IuwpPointer> {
+            if (sent) return {};
+            sent = true;
+            return p;
+        });
+    };
+    if (send(id, {IUWP_POINTER_MOVE, touch, 0, 0, 66}) ||
+        send(id, {IUWP_POINTER_DOWN, touch, std::numeric_limits<float>::quiet_NaN(), 0, 66}) ||
+        send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 65}) ||
+        !send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 66}) ||
+        send(id, {IUWP_POINTER_UP, 1, 0, 0, 67}) ||
+        !send(id, {IUWP_POINTER_CANCEL, touch, 0, 0, 67})) return false;
+    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerGeneration(shown) ||
+        !worker.setPointerSubscription(13, 23, true) || worker.popPointer(13, 23)) return false;
+    auto second = panel.pointerGeneration(shown);
+    if (!second || second == id || send(id, {IUWP_POINTER_DOWN, 1, 0, 0, 68}) ||
+        !send(second, {IUWP_POINTER_DOWN, 1, 0, 0, 68})) return false;
+    BootPanel::Stamp replacement{13, 24, 1, 42, 0};
+    if (!other.setPointerSubscription(13, 24, true) || !other.publish(frame, replacement) ||
+        worker.popPointer(13, 23) || other.popPointer(13, 24) || panel.pointerGeneration(shown) ||
+        worker.publish(frame, owner) || !panel.take(copy, shown)) return false;
+    auto third = panel.pointerGeneration(shown);
+    if (!third || third == second || send(second, {IUWP_POINTER_UP, 1, 0, 0, 69}) ||
+        !send(third, {IUWP_POINTER_DOWN, touch, 0, 0, 70}) ||
+        !worker.setPointerSubscription(13, 23, false) || !other.popPointer(13, 24)) return false;
+    {
+        BootPanel fresh(display, mapping.get());
+        BootPanel::Stamp next{14, 25, 1, 42, 0};
+        if (!fresh.publish(frame, next) || !panel.take(copy, shown) || panel.pointerGeneration(shown) ||
+            !fresh.setPointerSubscription(14, 25, true) ||
+            !send(panel.pointerGeneration(shown), {IUWP_POINTER_DOWN, 1, 0, 0, 71})) return false;
+    }
+    if (panel.pointerGeneration(shown) || !worker.setPointerSubscription(14, 25, true) ||
+        worker.popPointer(14, 25) || !send(panel.pointerGeneration(shown), {IUWP_POINTER_DOWN, 1, 0, 0, 72}))
+        return false;
+    panel.closePointers();
+    return !worker.windowEnabled() && !worker.popPointer(14, 25) && !panel.pointerGeneration(shown) &&
+           !worker.setPointerSubscription(14, 25, true);
+}
+
+static bool checkRestrictMarker() {
+    using namespace a64;
+    constexpr uint64_t base = 0x100000000, next = base + 0x4000;
+    using Seg = segment_command_64;
+    struct Commands {
+        Seg text, marker;
+        section_64 section;
+        Seg linkedit;
+        entry_point_command entry;
+    } commands{
+        {LC_SEGMENT_64, sizeof(Seg), "__TEXT", base, 0x4000, 0, 0x4000, 5, 5, 0, 0},
+        {LC_SEGMENT_64, sizeof(Seg) + sizeof(section_64), "__RESTRICT", next, 0, 0x4000, 0, 3, 3, 1, 4},
+        {"__restrict", "__RESTRICT", next, 0, 0x4000, 0, 0, 0, 0, 0, 0, 0},
+        {LC_SEGMENT_64, sizeof(Seg), "__LINKEDIT", next, 0x4000, 0x4000, 4, 1, 1, 0, 0},
+        {LC_MAIN, sizeof(entry_point_command), 0x1000, 0}
+    };
+    mach_header_64 header{MH_MAGIC_64, CPU_TYPE_ARM64, 0, MH_EXECUTE, 4, sizeof commands, MH_DYLDLINK, 0};
+    std::vector<uint8_t> bytes(0x4004);
+    std::memcpy(bytes.data(), &header, sizeof header);
+    auto accepts = [&](Commands input, iuwp::LoadMode mode = iuwp::LoadMode::dynamic) {
+        auto p = bytes.data() + sizeof header;
+        std::memcpy(p, &input, sizeof input);
+        try {
+            auto image = iuwp::parse(bytes, mode);
+            return image.segments.size() == 2 && image.byOrdinal.size() == 3 &&
+                !image.byOrdinal[1].size && image.byOrdinal[2].base == next &&
+                !std::memcmp(p, &input, sizeof input);
+        } catch (const std::runtime_error&) { return false; }
+    };
+    if (!accepts(commands) || accepts(commands, iuwp::LoadMode::direct)) return false;
+    auto bad = commands;
+    bad.section.size = 1;
+    if (accepts(bad)) return false;
+    bad = commands;
+    bad.marker.filesize = 1;
+    if (accepts(bad)) return false;
+    bad = commands;
+    bad.section.sectname[2] = 'X';
+    return !accepts(bad);
+}
+
+static bool checkFixedProxyRoles() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    Mounts source{};
+    source.systemService = true;
+    source.systemParent = 1;
+    source.executableName = "/usr/libexec/xpcproxy";
+    source.signing.serviceProxy = true;
+    source.signing.identifier = "com.apple.xpc.proxy";
+    Mounts::Exec request{};
+    request.systemService = true;
+    auto& c = request.credentials;
+    BootSigning target{};
+    target.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+    target.member = StaticTrustEntry{2, 0, 1};
+    auto ok = [&] { return allowsProxyTarget(source, request, target); };
+    auto role = [&](uint32_t id, std::string_view path, std::string_view identifier) {
+        request.path = path;
+        target.identity.identifier = identifier;
+        c = {id, id, 1, {id}};
+    };
+    role(266, "/usr/libexec/timed", "com.apple.timed");
+    c = {266, 266, 4, {266, 250, 281, 299}};
+    if (!ok()) return false;
+    c.groups[2] = 299;
+    if (ok()) return false;
+    c.groups[2] = 286;
+    if (ok()) return false;
+    c.groups[2] = 0;
+    if (ok()) return false;
+    c.groups[2] = 281;
+    request.path = "/usr/libexec/securityd";
+    if (ok()) return false;
+    role(64, "/usr/libexec/securityd", "com.apple.securityd");
+    c = {64, 64, 3, {64, 250, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 281;
+    if (ok()) return false;
+    c.groups[1] = 250;
+    c.uid = 266;
+    if (ok()) return false;
+    c.uid = 64;
+    target.identity.identifier = "com.apple.timed";
+    if (ok()) return false;
+    constexpr auto iconAgent = "/System/Library/CoreServices/iconservicesagent";
+    constexpr auto analytics = "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd";
+    role(276, iconAgent, "com.apple.iconservicesagent");
+    c = {276, 276, 2, {276, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 250;
+    if (ok()) return false;
+    c.groups[1] = 299;
+    target.identity.identifier = "com.apple.iconservices.iconservicesagent"; // job label
+    if (ok()) return false;
+    role(263, analytics, "com.apple.analyticsd");
+    c = {263, 263, 3, {263, 250, 299}};
+    if (!ok()) return false;
+    request.path = iconAgent;
+    if (ok()) return false;
+    request.path = analytics;
+    c.gid = 276;
+    if (ok()) return false;
+    c.gid = 263;
+    c.groups[2] = 281;
+    if (ok()) return false;
+    role(282, "/usr/libexec/trustd", "com.apple.trustd");
+    c = {282, 282, 2, {282, 299}};
+    if (ok()) return false;
+    role(33, "/usr/libexec/installd", "com.apple.installd");
+    c = {33, 33, 2, {33, 299}};
+    if (!ok()) return false;
+    c.groupCount = 1;
+    if (!ok()) return false;
+    c.groupCount = 2;
+    for (auto group : {0u, 33u, 250u, 286u, 501u}) {
+        c.groups[1] = group;
+        if (ok()) return false;
+    }
+    c = {33, 33, 3, {33, 299, 299}};
+    if (ok()) return false;
+    c = {33, 33, 1, {501}};
+    if (ok()) return false;
+    for (auto uid : {0u, 263u, 272u, 501u}) {
+        c = {uid, 33, 1, {33}};
+        if (ok()) return false;
+        c = {33, uid, 1, {uid}};
+        if (ok()) return false;
+    }
+    c = {33, 33, 2, {33, 299}};
+    request.systemService = false;
+    if (ok()) return false;
+    request.systemService = true;
+    request.path = "/usr/libexec/logd";
+    if (ok()) return false;
+    request.path = "/usr/libexec/installd";
+    target.identity.identifier = "com.apple.mobile.installd";
+    if (ok()) return false;
+    target.identity.identifier = "com.apple.installd";
+    target.identity.flags &= ~bootStatusPlatform;
+    if (ok()) return false;
+    target.identity.flags |= bootStatusPlatform;
+    target.member->constraintCategory = 2;
+    if (ok()) return false;
+    target.member->constraintCategory = 1;
+    source.systemParent = 2;
+    if (ok()) return false;
+    source.systemParent = 1;
+    source.signing.identifier = "org.example.proxy";
+    return !ok();
+}
+
+static bool checkPeerImage() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Mounts::Signing image{};
+    image.identifier = "org.example.test";
+    image.derEntitlementsError = 0;
+    image.derEntitlements = {9, 0, 7};
+    if (!PeerImage::encode(image, 2, 3).empty()) return false;
+    image.flags = codesign::bootStatusPlatform | codesign::bootStatusSigned | codesign::bootStatusValid;
+    image.serviceProxy = true;
+    if (!PeerImage::encode(image, 2, 3).empty()) return false;
+    image.serviceProxy = false;
+    image.cdHash.front() = 0x41;
+    image.cdHash.back() = 0x12;
+    auto bytes = PeerImage::encode(image, 2, 3, 200);
+    QueryIdentity result{};
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
+        result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
+    auto updates = std::make_unique<IdentityUpdates>();
+    updates->publish(image, 3, {});
+    image.cdHash.back() = 0x34;
+    if (updates->read(result, SigningQuery::cdHash).value != 1 ||
+        result.cdHash.back() != 0x12 || result.auditVersion != 3) return false;
+    updates->publish(image, 4, {});
+    if (updates->read(result, SigningQuery::cdHash).value != 1 ||
+        result.cdHash != image.cdHash || result.auditVersion != 4) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::derEntitlements, result) ||
+        result.derEntitlements != image.derEntitlements || result.derEntitlementsError ||
+        !result.identifier.empty() || result.auditVersion != 3 || result.flags != image.flags) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::identifier, result) ||
+        result.identifier != image.identifier || !result.derEntitlements.empty()) return false;
+    if (PeerImage::decode(bytes, 3, 3, SigningQuery::status, result) ||
+        PeerImage::decode(bytes, 2, 4, SigningQuery::status, result)) return false;
+    bytes.pop_back();
+    return !PeerImage::decode(bytes, 2, 3, SigningQuery::status, result);
+}
+
+static bool checkPersonas() {
+    using namespace iuwp::persona;
+    Table table{};
+    Info first{};
+    first.version = 2;
+    first.type = 6;
+    first.id = 511;
+    first.uid = 501;
+    first.name[0] = 'a';
+    first.gid = 42;
+    if (table.insert(first) || first.gid || !table.find(511) || table.find(511)->uid != 501) return false;
+    auto second = first;
+    second.id = UINT32_MAX;
+    if (table.insert(second) != 17) return false;
+    second.name[0] = 'b';
+    if (table.insert(second) || second.id != 501) return false;
+    second.name[0] = 'c';
+    if (table.insert(second) != 17) return false;
+    second.id = 0;
+    if (table.insert(second) || second.id != 521) return false;
+    second.name.fill('d');
+    if (table.insert(second) != 22 || table.count != 3) return false;
+    for (uint32_t i = 3; i < Table::capacity; ++i) {
+        second.name = {char(i)};
+        second.id = 0;
+        if (table.insert(second) || second.id != 501 + 10 * i) return false;
+    }
+    return table.insert(second) == 28 && !table.find(1141);
+}
+
+static bool checkPeerRequirement() {
+    using namespace iuwp::codesign;
+    using enum ConstraintResult;
+    std::array<uint8_t, 90> query{
+        0x70,88, 2,1,1, 0xb0,83,
+        0x30,9, 12,4,'c','c','a','t', 2,1,0,
+        0x30,9, 12,4,'c','o','m','p', 2,1,1,
+        0x30,48, 12,4,'r','e','q','s', 0xb0,40,
+        0x30,38, 12,12,'e','n','t','i','t','l','e','m','e','n','t','s', 0xb0,22,
+        0x30,20, 12,6,'$','q','u','e','r','y', 0x30,10, 0x30,8, 2,1,1, 12,3,'a','b','c',
+        0x30,9, 12,4,'v','e','r','s', 2,1,1
+    };
+    auto key = lwcrEntitlementExistsKey(query);
+    if (!key || !derKeyIs(*key, "abc")) return false;
+    for (size_t i = 0; i < query.size(); ++i)
+        if (lwcrEntitlementExistsKey(iuwp::Bytes(query).first(i))) return false;
+    for (auto i : {17, 28, 73, 76, 89}) {
+        auto bad = query;
+        bad[i] = 0xff;
+        if (lwcrEntitlementExistsKey(bad)) return false;
+    }
+    std::vector<uint8_t> blob{
+        0xfa,0xde,0x71,0x72, 0,0,0,25, 0x70,15, 2,1,1, 0xb0,10,
+        0x30,8, 12,3,'a','b','c', 1,1,0xff
+    };
+    if (matchEntitlementExists(blob, *key) != match || matchEntitlementExists({}, *key) != noMatch) return false;
+    blob[19] = 'x';
+    if (matchEntitlementExists(blob, *key) != noMatch) return false;
+    blob[19] = 'a';
+    blob.back() = 0;
+    if (matchEntitlementExists(blob, *key) != invalid) return false;
+    blob.back() = 0xff;
+    auto duplicate = blob;
+    duplicate.insert(duplicate.end(), blob.begin() + 15, blob.end());
+    for (auto i : {7, 9, 14}) duplicate[i] += 10;
+    if (matchEntitlementExists(duplicate, *key) != invalid) return false;
+    blob.pop_back();
+    return matchEntitlementExists(blob, *key) == invalid;
+}
 
 static bool checkSelfConstraint() {
     using namespace iuwp::codesign;
@@ -87,6 +513,17 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 
 int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
+    if (!checkPeerImage()) return 12;
+    if (!checkPersonas()) return 13;
+    if (!checkPeerRequirement()) return 14;
+    if (!checkFixedProxyRoles()) return 15;
+    if (!checkRestrictMarker()) return 16;
+    if (!checkBootPanel()) return 17;
+    if (!checkPanelPointers()) return 18;
+    if (!checkInheritedServiceIdentity()) return 19;
+    if (!checkServiceJetsam()) return 20;
+    if (iuwp::system_process::BootSession::create().uuid ==
+        iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {

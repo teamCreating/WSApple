@@ -43,10 +43,10 @@ static u32 rights(u32 name) {
     return call(-76, task, name, (word)&type, 0, 0, 0) ? 0 : type;
 }
 
-static u32 map_entry_mode(u32 name, word length, word offset, u32 prot, u32 copy, word *address) {
+static u32 map_masked(u32 name, word length, word offset, u32 prot, u32 copy, word mask, word *address) {
     message.map = (Map){
         .port = {.descriptors = 1, .name = name, .disposition = copy_send << 16},
-        .ndr = {0, 1}, .length = length, .flags = 1, .copy = copy,
+        .ndr = {0, 1}, .length = length, .mask = mask, .flags = 1, .copy = copy,
         .offset = offset, .current = prot, .maximum = prot, .inherit = 2
     };
     u32 error = rpc(vm_map, sizeof(Map), 0);
@@ -58,6 +58,10 @@ static u32 map_entry_mode(u32 name, word length, word offset, u32 prot, u32 copy
     if (!r->address || r->address % page) return ~0u;
     *address = r->address;
     return 0;
+}
+
+static u32 map_entry_mode(u32 name, word length, word offset, u32 prot, u32 copy, word *address) {
+    return map_masked(name, length, offset, prot, copy, 0, address);
 }
 
 static u32 map_entry(u32 name, word length, word offset, u32 prot, word *address) {
@@ -106,6 +110,52 @@ static int make_entry_mode(word source, word length, u32 permission, u32 discard
 
 static int make(word source, word length, u32 prot, u32 discard_port) {
     return make_entry_mode(source, length, vm_copy | prot, discard_port);
+}
+
+static int named_queue(void) {
+    enum { named = 0x60000, rw = named | 3, length = 3 * page, limit = 64u << 20 };
+    word first, last, reader;
+    if (make_entry_mode(page, length, rw, 0) || message.reply.code != invalid_argument ||
+        make_entry_mode(0, 0, rw, 0) || message.reply.code != invalid_argument ||
+        make_entry_mode(0, length, rw | 4, 0) || message.reply.code != 46 ||
+        make_entry_mode(0, ~(word)0, rw, 0) || message.reply.code != shortage) return 140;
+
+    // IOHIDEventQueueCreate: a server and a local consumer map the same
+    // zeroed memory object, transferred as a Mach port descriptor.
+    if (make_entry_mode(0, length, rw, 0) || message.entry.port.h.size != sizeof(Entry) ||
+        message.entry.length != length) return 141;
+    u32 name = message.entry.port.name;
+    if (map_masked(name, length, 0, 3, 0, page - 1, &first) || transfer(&name, move_send, length) ||
+        map_entry_mode(name, page, 2 * page, 3, 0, &last) ||
+        map_entry_mode(name, page, 0, 1, 0, &reader)) return 142;
+    volatile unsigned char *bytes = (volatile unsigned char*)first;
+    for (word i = 0; i < length; ++i) if (bytes[i]) return 143;
+    bytes[0] = 42;
+    *(volatile u32*)(last + page - 4) = 77;
+    if (*(volatile unsigned char*)reader != 42 || *(volatile u32*)(first + length - 4) != 77)
+        return 144;
+    u32 state = 2;
+    if (call(-11, task, reader, 0, (word)&state, 0, 0) != 2 || bytes[0] != 42 ||
+        call(-12, task, first, length, 0, 0, 0) || call(-12, task, reader, page, 0, 0, 0)) return 145;
+    // EMPTY must discard the currently unmapped prefix too.
+    if (call(-11, task, last, 0, (word)&state, 0, 0) || state ||
+        map_entry_mode(name, length, 0, 3, 0, &first) ||
+        call(-11, task, first, 1, (word)&state, 0, 0) || state != 2 ||
+        *(volatile unsigned char*)first || *(volatile u32*)(last + page - 4)) return 146;
+    if (call(-18, task, name, 0, 0, 0, 0) || !rejected(name, length)) return 147;
+    *(volatile u32*)last = 99;
+    if (*(volatile u32*)(first + 2 * page) != 99 || call(-12, task, first, length, 0, 0, 0))
+        return 148;
+    if (make_entry_mode(0, limit, rw, 0) || message.reply.code != shortage ||
+        call(-12, task, last, page, 0, 0, 0)) return 149;
+    if (make_entry_mode(0, limit - 1, named | 1, 0) ||
+        message.entry.port.h.size != sizeof(Entry) || message.entry.length != limit) return 150;
+    name = message.entry.port.name;
+    if (map_entry_mode(name, page, 0, 3, 0, &first) != 17 ||
+        map_entry_mode(name, page, 0, 1, 0, &reader) ||
+        call(74, reader, page, 3, 0, 0, 0) != -13 ||
+        call(-12, task, reader, page, 0, 0, 0) || call(-18, task, name, 0, 0, 0, 0)) return 151;
+    return 0;
 }
 
 static int purgeable_reader(void) {
@@ -281,5 +331,6 @@ int main(void) {
     if (result) return 64 + result;
     result = boundaries();
     if (!result) result = purgeable_reader();
+    if (!result) result = named_queue();
     return result ? result : shared_entry();
 }

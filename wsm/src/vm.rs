@@ -13,8 +13,10 @@ use std::sync::Arc;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::shared::SharedMapping;
 
-pub const GUEST_PAGE_SHIFT: usize = 14;
-pub const GUEST_PAGE_SIZE: u64 = 1 << GUEST_PAGE_SHIFT; // 16 KiB (0x4000)
+pub use wsapple_abi::{
+    COMMPAGE_WINDOW_END, COMMPAGE_WINDOW_START, GUEST_PAGE_SHIFT, GUEST_PAGE_SIZE, GUEST_VA_MIN,
+    SHARED_REGION_BASE_ARM64,
+};
 pub const GUEST_PAGE_MASK: u64 = GUEST_PAGE_SIZE - 1;
 
 // Keep the hot executable, dyld, stack and heap ranges in the inline lookup.
@@ -24,7 +26,6 @@ pub const PAGE_TABLE_ADDR_BITS: usize = 35; // 32 GiB fast path
 pub const PAGE_TABLE_ENTRIES: usize = 1 << (PAGE_TABLE_ADDR_BITS - GUEST_PAGE_SHIFT); // 2M entries
 pub const PAGE_TABLE_BYTES: usize = PAGE_TABLE_ENTRIES * std::mem::size_of::<*mut c_void>(); // 16 MiB
 
-pub const GUEST_VA_MIN: u64 = 0x1_0000_0000; // Above __PAGEZERO (4 GiB)
 pub const GUEST_VA_MAX: u64 = 1 << 39; // arm64 macOS user VA, including XZM reservations
 const HIGH_ALLOC_END: u64 = 0x30_0000_0000;
 
@@ -32,22 +33,15 @@ pub const DEFAULT_ALLOC_START: u64 = 0x3_1000_0000;
 pub const DEFAULT_ALLOC_END: u64 = 0x4_0000_0000;
 pub const HEAP_ALLOC_START: u64 = 0x5_0000_0000;
 pub const HEAP_ALLOC_END: u64 = 0x7_8000_0000;
-pub const COMMPAGE_WINDOW_START: u64 = 0xF_C000_0000;
-pub const COMMPAGE_WINDOW_END: u64 = 0x10_0000_0000;
-pub const HIGH_ALLOC_START: u64 = 0x10_0000_0000;
+pub const HIGH_ALLOC_START: u64 = COMMPAGE_WINDOW_END;
 
 pub const MAIN_STACK_TOP: u64 = 0x1_7000_0000;
 pub const MAIN_STACK_SIZE: u64 = 8 * 1024 * 1024; // 8 MiB
 pub const MAIN_STACK_BASE: u64 = MAIN_STACK_TOP - MAIN_STACK_SIZE;
 pub const MAIN_STACK_GUARD: u64 = MAIN_STACK_BASE - GUEST_PAGE_SIZE;
 
-pub const SHARED_REGION_BASE_ARM64: u64 = 0x1_8000_0000;
-
-pub const PROT_NONE: u32 = 0x0;
-pub const PROT_READ: u32 = 0x1;
-pub const PROT_WRITE: u32 = 0x2;
-pub const PROT_EXEC: u32 = 0x4;
-const PROT_ALL: u32 = PROT_READ | PROT_WRITE | PROT_EXEC;
+use wsapple_abi::PROT_ALL;
+pub use wsapple_abi::{PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE};
 const KERN_INVALID_ADDRESS: i32 = 1;
 const KERN_PROTECTION_FAILURE: i32 = 2;
 
@@ -115,7 +109,7 @@ impl MappedFile {
     }
 
     #[cfg(windows)]
-    pub(crate) fn from_file(file: File, path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
+    pub fn from_file(file: File, path: impl AsRef<Path>) -> Result<Arc<Self>, String> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
@@ -674,7 +668,7 @@ impl VmSpace {
         check_protection(prot, max_prot)?;
         let base = align_down_16k(base);
         let size = mapping_size(size).ok_or("mapping exceeds guest address space")?;
-        if base < GUEST_VA_MIN || base.checked_add(size).is_none_or(|e| e > GUEST_VA_MAX) {
+        if !wsapple_abi::valid_pages(base, size, GUEST_VA_MAX, prot, max_prot) {
             return Err(format!(
                 "map_anon_fixed out of guest range: {base:#x} +{size:#x}"
             ));
@@ -822,7 +816,7 @@ impl VmSpace {
         check_protection(prot, max_prot)?;
         let base = align_down_16k(base);
         let size = mapping_size(size).ok_or("mapping exceeds guest address space")?;
-        if base < GUEST_VA_MIN || base.checked_add(size).is_none_or(|e| e > GUEST_VA_MAX) {
+        if !wsapple_abi::valid_pages(base, size, GUEST_VA_MAX, prot, max_prot) {
             return Err(format!(
                 "map_file_fixed out of guest range: {base:#x} +{size:#x}"
             ));
@@ -879,7 +873,7 @@ impl VmSpace {
         check_protection(prot, max_prot)?;
         let base = align_down_16k(base);
         let size = mapping_size(size).ok_or("mapping exceeds guest address space")?;
-        if base < GUEST_VA_MIN || base.checked_add(size).is_none_or(|e| e > GUEST_VA_MAX) {
+        if !wsapple_abi::valid_pages(base, size, GUEST_VA_MAX, prot, max_prot) {
             return Err(format!(
                 "map_bytes_fixed out of guest range: {base:#x} +{size:#x}"
             ));
@@ -1179,6 +1173,25 @@ impl VmSpace {
         true
     }
 
+    /// Preflight a kernel result before writing its first byte. A bad user
+    /// pointer must not partially update a structure or raise a CPU fault.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn copyout(&mut self, addr: u64, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let Some(end) = addr
+            .checked_add(bytes.len() as u64)
+            .filter(|&v| v <= GUEST_VA_MAX)
+        else {
+            return false;
+        };
+        let start = align_down_16k(addr);
+        self.entry_protection(start, align_up_16k(end) - start)
+            .is_some_and(|prot| prot & PROT_WRITE != 0)
+            && self.guest_write_bytes(addr, bytes)
+    }
+
     /// Guest-permission-checked write (handles COW splitting; faults on RO or unmapped pages).
     pub fn guest_write_bytes(&mut self, vaddr: u64, src: &[u8]) -> bool {
         let mut cur = vaddr;
@@ -1371,7 +1384,7 @@ impl VmSpace {
 impl VmSpace {
     /// Intersect current permissions across a page-aligned memory entry.
     /// Unlike a region query, a hole must not advance to the next mapping.
-    pub(crate) fn entry_protection(&self, addr: u64, size: u64) -> Option<u32> {
+    pub fn entry_protection(&self, addr: u64, size: u64) -> Option<u32> {
         let end = addr.checked_add(size)?;
         if size == 0 || end > GUEST_VA_MAX || (addr | size) & GUEST_PAGE_MASK != 0 {
             return None;
@@ -1521,7 +1534,7 @@ impl VmSpace {
         )
     }
 
-    pub(crate) fn map_shared_fixed(
+    pub fn map_shared_fixed(
         &mut self,
         mapping: Arc<SharedMapping>,
         base: u64,

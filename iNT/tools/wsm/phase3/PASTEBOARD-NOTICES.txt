@@ -1,10 +1,9 @@
 iNT independent clipboard components for Windows x64
 
-phase3-sessiond.exe and iuwp_phase3.dll reuse WSM at
-875f7815d13b744dede55eb4701d214bb811a7cf. WSM and the local Rust bridge
-are distributed under GPL-3.0-only. The pinned upstream archive,
-application order and copies of the patches, and the complete patched
-Cargo workspace are included in pasteboard-source.zip. The full GPL
+phase3-sessiond.exe and iuwp_phase3.dll use the WSApple IPC library,
+derived from WSM and iNT under GPL-3.0-only. The local Rust crates
+and their build manifests are included in pasteboard-source.zip.
+origins/wsm.json records the SHA-256 of each local source file. The full GPL
 text is origins/LICENSE. The Cargo registry sources and their original
 licenses and notices are in phase3/vendor, with Cargo.lock and a local
 Cargo source replacement. origins/windows-crates.json identifies the
@@ -32,6 +31,6 @@ binaries with a static CRT. The Mach-O links against declarations only;
 Apple system libraries and application packages are supplied by the user.
 
 Source references:
-https://github.com/teamCreating/wsm/tree/875f7815d13b744dede55eb4701d214bb811a7cf
+https://github.com/teamCreating/wsm/tree/429c99477066133dc453f884d4fed467cc7fdd5f
 https://github.com/dipa-studio/ioswine/tree/6abc931e37d9c687ef03eb7d73f2ecf081ef236a
 https://github.com/rust-lang/rust/tree/1159e78c4747b02ef996e55082b704c09b970588/library

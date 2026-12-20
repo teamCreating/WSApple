@@ -10,6 +10,16 @@
 
 namespace {
 
+// Older Dynarmic revisions support only the pure JIT configuration.
+template<typename Config>
+bool set_interpret_threshold(Config& config, size_t threshold) {
+    if constexpr (requires { config.interpret_threshold = threshold; }) {
+        config.interpret_threshold = threshold;
+        return true;
+    }
+    return threshold == 0;
+}
+
 class BridgeCallbacks final : public Dynarmic::A64::UserCallbacks {
 public:
     explicit BridgeCallbacks(WsmDynarmicCallbacks cb) : cb_(cb) {}
@@ -170,8 +180,7 @@ WsmDynarmicJit* wsm_dynarmic_create(const WsmDynarmicConfig* config) {
     uc.check_halt_on_memory_access = config->check_halt_on_memory_access != 0;
     uc.define_unpredictable_behaviour = true;
     uc.hook_hint_instructions = false;
-    // The pinned x86sim revision supports pure JIT only.
-    if (config->interpret_threshold != 0) return nullptr;
+    if (!set_interpret_threshold(uc, config->interpret_threshold)) return nullptr;
     uc.code_cache_size = config->code_cache_size ? config->code_cache_size : (64 * 1024 * 1024);
 
     if (config->page_table != nullptr) {

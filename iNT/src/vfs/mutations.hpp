@@ -3,8 +3,10 @@
 #include "inbox.hpp"
 #include "kernel/darwin.h"
 #include "kernel/path.h"
+#include <bcrypt.h>
 #include <cstring>
 #include <map>
+#include <winioctl.h>
 
 namespace iuwp {
 namespace mutations {
@@ -57,7 +59,8 @@ inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info) {
 // Only non-destructive opens are allowed before inspecting the chosen
 // object. Callers can truncate or rename the validated handle afterwards.
 inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG disposition,
-                ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info) {
+                ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info,
+                bool* created = nullptr) {
     if (!parent || !inbox::component(name) || device(name)) return EACCES_;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE) return EINVAL_;
     if (options && options != FILE_DIRECTORY_FILE && options != FILE_NON_DIRECTORY_FILE) return EINVAL_;
@@ -78,6 +81,7 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
         CloseHandle(handle);
         return e;
     }
+    if (created) *created = status.Information == FILE_CREATED;
     result = handle;
     return 0;
 }
@@ -191,6 +195,8 @@ inline int remove(const std::filesystem::path& home, std::string_view path, bool
 }
 } // namespace mutations
 
+#include "transaction_swap.hpp"
+
 inline int dataMkdir(const std::filesystem::path& home, std::string_view path) {
     mutations::Path p;
     if (int e = p.resolve(home, path)) return e;
@@ -208,7 +214,7 @@ inline int dataRmdir(const std::filesystem::path& home, std::string_view path) {
 }
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
-                      std::string_view to, bool exclusive = false) {
+                      std::string_view to, bool exclusive = false, bool swap = false) {
     using namespace idroid::darwin;
     mutations::Path oldPath, newPath;
     if (int e = oldPath.resolve(home, from)) return e;
@@ -220,6 +226,10 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     if (int e = newPath.resolve(home, to)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
+    // Darwin checks for a missing swap target before exchanging names.
+    // Callers can then create the first version with RENAME_EXCL. Never
+    // approximate an atomic exchange with two independent host renames.
+    if (swap) return probe ? probe : ENOTSUP_;
     if (!probe) {
         bool same = source.info.dwVolumeSerialNumber == target.info.dwVolumeSerialNumber &&
                     source.info.nFileIndexHigh == target.info.nFileIndexHigh &&

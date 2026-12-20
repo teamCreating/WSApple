@@ -89,7 +89,142 @@ static int session(long pid) {
     return 0;
 }
 
-static int boot_volumes(void) {
+static int boot_owners(void) {
+    word name = (word)"/var/owner", moved = (word)"/private/var/renamed";
+    unsigned info[36], attr[] = {5, 0x18000, 0, 0, 0, 0}, ids[3];
+    if (call(136, name, 0755, 0, 0, 0, 0)) return 99;
+    long fd = call(5, name, 0x1100100, 0, 0, 0, 0);
+    if (fd < 0 || call(123, fd, 501, 501, 0, 0, 0) ||
+        call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
+        call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
+        info[4] != 502 || info[5] != 20 || call(6, fd, 0, 0, 0, 0, 0) ||
+        call(123, fd, 0, 0, 0, 0, 0) != -9) return 100;
+    if (call(128, name, moved, 0, 0, 0, 0) || call(136, name, 0755, 0, 0, 0, 0) ||
+        call(338, name, (word)info, 0, 0, 0, 0) || info[4] || info[5] ||
+        call(338, moved, (word)info, 0, 0, 0, 0) || info[4] != 502 || info[5] != 20 ||
+        call(220, moved, (word)attr, (word)ids, sizeof ids, 0, 0) ||
+        ids[0] != sizeof ids || ids[1] != 502 || ids[2] != 20) return 101;
+    return 0;
+}
+
+static int boot_swap(long writer) {
+    const char *a = "/private/var/probe", *b = "/private/var/class-d";
+    long reader = call(5, (word)b, 0, 0, 0, 0, 0);
+    long duplicate = call(41, writer, 0, 0, 0, 0, 0);
+    word before[18], after[18];
+    if (reader < 0 || duplicate < 0 || call(95, writer, 0, 0, 0, 0, 0) ||
+        call(339, writer, (word)before, 0, 0, 0, 0)) return 107;
+    long result = call(488, -2, (word)a, -2, (word)b, 2, 0);
+    if ((result != -16 && result != -45) || call(6, duplicate, 0, 0, 0, 0, 0) ||
+        call(199, writer, 3, 0, 0, 0, 0) != 3) return 108;
+    result = call(488, -2, (word)a, -2, (word)b, 2, 0);
+    if (result && result != -45) return 109;
+    // Without TxF both names must remain intact. With TxF both follow their IDs.
+    char path[1024], bytes[3] = {0};
+    if (call(92, writer, 50, (word)path, 0, 0, 0) || !equal(path, result ? a : b) ||
+        call(92, reader, 50, (word)path, 0, 0, 0) || !equal(path, result ? b : a) ||
+        call(338, (word)(result ? a : b), (word)after, 0, 0, 0, 0) || before[1] != after[1] ||
+        before[10] != after[10] || before[11] != after[11] ||
+        call(3, reader, (word)bytes, 2, 0, 0, 0) != 2 || !equal(bytes, "ok") ||
+        call(199, writer, 0, 1, 0, 0, 0) != 3 || output(writer, "a", 1) != 1 ||
+        call(6, writer, 0, 0, 0, 0, 0) || call(6, reader, 0, 0, 0, 0, 0)) return 110;
+    if (!result && call(488, -2, (word)b, -2, (word)a, 2, 0)) return 111;
+    return 0;
+}
+
+static int relative_class_d(void) {
+    const word name = (word)"layout.writing", path = (word)"/private/var/owner/layout.writing";
+    long dir = call(5, (word)"/var/owner/", 0x40100000, 0, 0, 0, 0);
+    if (dir < 0 || call8(218, -1, name, 0xa02, 4, 0, 0666, ~0u, 0) != -9 ||
+        call8(218, dir, name, 0xa02, 1, 0, 0666, ~0u, 0) != -45 ||
+        call8(218, dir, name, 0xa02, 4, 1, 0666, ~0u, 0) != -45 ||
+        call8(218, dir, name, 0xa02, 4, 0, 0666, 0, 0) != -45 ||
+        call8(218, dir, (word)"../layout.writing", 0xa02, 4, 0, 0666, ~0u, 0) != -13 ||
+        call8(218, dir, (word)"/sbin/layout", 0xa02, 4, 0, 0666, ~0u, 0) != -30) return 124;
+    // Foundation creates a temporary file relative to a directory opened
+    // with O_DIRECTORY, writes its data, then renames the finished file.
+    long file = call8(218, dir, name, 0xa02, 4, 0, 0666, ~0u, 0);
+    unsigned info[36];
+    if (file < 0 || call(92, file, 63, 0, 0, 0, 0) != 4 ||
+        call8(218, dir, name, 0xa02, 4, 0, 0600, -1, 0) != -17 ||
+        call8(218, file, name, 0xa02, 4, 0, 0600, ~0u, 0) != -20 ||
+        output(file, "saved", 5) != 5 || call(6, file, 0, 0, 0, 0, 0) ||
+        call(338, path, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0644 ||
+        call(128, path, (word)"/var/layout", 0, 0, 0, 0)) return 125;
+    file = call8(218, dir, name, 0xa02, 4, 0, 0600, ~0u, 0);
+    if (file < 0 || call(339, file, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0600 ||
+        call(6, file, 0, 0, 0, 0, 0) || call(10, path, 0, 0, 0, 0, 0) ||
+        call(6, dir, 0, 0, 0, 0, 0)) return 126;
+    return 0;
+}
+
+static int boot_volume_attributes(void) {
+    unsigned attrs[] = {5, 0x80000200, 0xc0062000, 0, 0, 0};
+    unsigned out[36];
+    // RETURNED_ATTRS, volume creation time, name reference, capabilities,
+    // UUID, valid/native attributes and one padded NUL for the missing name.
+    const unsigned expected[35] = {
+        [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
+        [13] = 2, [17] = 2, [24] = 0x8a079e2f, [25] = 0x40020000, [26] = 5, [27] = 1
+    };
+    const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
+    for (unsigned i = 0; i < 3; ++i) {
+        for (unsigned j = 0; j < 36; ++j) out[j] = ~0u;
+        if (call(220, (word)paths[i], (word)attrs, (word)out, sizeof out, 9, 0) ||
+            out[35] != ~0u) return 81;
+        for (unsigned j = 0; j < 35; ++j) if (out[j] != expected[j]) return 81;
+    }
+    word path = (word)"/var";
+    // Without PACK_INVAL, unsupported attributes consume no bytes.
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 96 || out[1] != 0x80000000 || out[2] != 0x40020000 ||
+        out[7] != 2 || out[11] != 2 || out[14] != expected[24] || out[15] != expected[25])
+        return 82;
+    attrs[1] = 0x80000000;
+    attrs[2] = 0x80020000;
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 56 || out[1] != attrs[1] || out[2] != 0x20000 || out[7] != 2 || out[11] != 2)
+        return 83;
+    attrs[1] = 0;
+    if (call(220, path, (word)attrs, (word)out, 36, 0, 0) || out[0] != 36 ||
+        out[1] || out[2] != 2 || out[3] || out[4] || out[5] || out[6] != 2 || out[7] || out[8] ||
+        call(220, path, (word)attrs, (word)out, 4, 0, 0) || out[0] != 4 ||
+        call(220, path, (word)attrs, (word)out, 4, 4, 0) || out[0] != 36 ||
+        call(220, path, (word)attrs, (word)out, sizeof out, 8, 0) != -22 ||
+        call(220, path, (word)attrs, 1, sizeof out, 0, 0) != -14 ||
+        call(220, (word)"/var/nonexistent", (word)attrs, (word)out, sizeof out, 0, 0) != -2)
+        return 84;
+    attrs[2] = 0xc0000000;
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0x20, 0) ||
+        out[0] != 44 || out[1] != expected[24] || out[2] != expected[25]) return 85;
+    attrs[2] = 0x80040000; // no UUID to return without a validity mask
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) != -22) return 85;
+    attrs[1] = 0x80040000; // Flags match stat64 even when the host has NT-specific attributes.
+    attrs[2] = 0;
+    unsigned status[36];
+    if (call(338, path, (word)status, 0, 0, 0, 0) ||
+        call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
+        out[0] != 28 || out[1] != attrs[1] || out[6] != status[29]) return 85;
+    return 0;
+}
+
+static int mount_status(const char *path, unsigned type, unsigned mounted) {
+    // URL resource lookup requests directory and file attributes together.
+    const unsigned mask[] = {5, 0x80000008u, 0, 5, 1, 0};
+    unsigned out[10];
+    for (unsigned options = 0; options <= 8; options += 8) {
+        if (call(220, (word)path, (word)mask, (word)out, sizeof out, options, 0) ||
+            out[0] != (options ? 40 : type == 2 ? 36 : 32) ||
+            out[1] != mask[1] || out[2] || out[3] != (type == 2 ? 5 : 0) ||
+            out[4] != (type == 1) || out[5] || out[6] != type) return 0;
+        if (type == 2) {
+            if (!out[7] || out[8] != mounted || (options && out[9])) return 0;
+        } else if (options ? (out[7] || out[8] || !out[9]) : !out[7]) return 0;
+    }
+    return 1;
+}
+
+static int boot_volumes(long executable) {
     // Darwin statfs64 fields from the two returned mount records.
     char volume[2][2168];
     long count = call(347, 0, 0, 2, 0, 0, 0);
@@ -106,23 +241,145 @@ static int boot_volumes(void) {
     unsigned identity[3];
     if (call(220, (word)"/", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[2] != 0x1a) return 72;
-    if (count == 1) return 0;
+    if (!mount_status("/", 2, 1) || !mount_status("/sbin", 2, 0) ||
+        !mount_status("/sbin/launchd", 1, 0)) return 122;
+    enum { get_class = 63, set_class = 64, class_d = 4 };
+    if (count == 1) {
+        if (call(92, executable, get_class, 0, 0, 0, 0) != -22 ||
+            call(92, executable, set_class, class_d, 0, 0, 0) != -22) return 103;
+        return 0;
+    }
+    if (call(92, executable, get_class, 0, 0, 0, 0) != -45 ||
+        call(92, executable, set_class, class_d, 0, 0, 0) != -30 ||
+        call(92, 1, set_class, class_d, 0, 0, 0) != -45 ||
+        call(92, -1, get_class, 0, 0, 0, 0) != -9) return 104;
+    int attributes = boot_volume_attributes();
+    if (attributes) return attributes;
+    int ownership = boot_owners();
+    if (ownership) return ownership;
+    int save = relative_class_d();
+    if (save) return save;
+    // 24C69 system symlinks select the data volume without following
+    // Windows links or making the rest of /Library writable.
+    {
+        const char* aliases[] = {"/Library/Keychains", "/Library/Preferences", "/tmp"};
+        const char* targets[] = {"/private/var/Keychains", "/var/preferences", "/var/tmp"};
+        unsigned status[36];
+        for (unsigned i = 0; i < 3; ++i) {
+            if (call(136, (word)aliases[i], 0700, 0, 0, 0, 0) ||
+                call(338, (word)targets[i], (word)status, 0, 0, 0, 0) ||
+                call(137, (word)targets[i], 0, 0, 0, 0, 0) ||
+                call(338, (word)aliases[i], (word)status, 0, 0, 0, 0) != -2) return 118;
+        }
+        if (call(136, (word)"/Library/KeychainsOther", 0700, 0, 0, 0, 0) != -30) return 119;
+        char target[40] = {0};
+        const char link[] = "../private/var/Keychains";
+        if (call(58, (word)aliases[0], (word)target, sizeof target, 0, 0, 0) != sizeof link - 1 ||
+            !equal(target, link) || call(58, (word)"/sbin/launchd", (word)target, 40, 0, 0, 0) != -22 ||
+            call(58, (word)"/var/nonexistent", (word)target, 40, 0, 0, 0) != -2 ||
+            call(58, (word)"/var", 0, 3, 0, 0, 0) != -14) return 120;
+        long root = call(5, (word)"/", 0, 0, 0, 0, 0);
+        target[3] = 'X';
+        if (root < 0 || call(473, root, (word)"var", (word)target, 3, 0, 0) != 3 ||
+            target[0] != 'p' || target[1] != 'r' || target[2] != 'i' || target[3] != 'X' ||
+            call(473, -1, (word)"var", (word)target, 40, 0, 0) != -9 ||
+            call(6, root, 0, 0, 0, 0, 0)) return 121;
+    }
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;
+    if (!mount_status("/var", 2, 1) || !mount_status("/private/var/owner", 2, 0)) return 123;
     if (!equal(volume[1] + 72, "apfs") || !equal(volume[1] + 88, "/private/var") ||
         (volume[1][64] & 1)) return 65;
+    word temp = (word)"/var/class-d.writing";
+    if (call(216, temp, 0xe01, 1, 0, 0644, 0) != -45 ||
+        call(216, temp, 0xe01, 4, 1, 0644, 0) != -45 ||
+        call(216, (word)"/sbin/launchd", 0xe01, 4, 0, 0644, 0) != -30) return 96;
+    long created = call(216, temp, 0xe01, 4, 0, 0644, 0);
+    if (created < 0 || call(92, created, get_class, 0, 0, 0, 0) != class_d ||
+        call(406, created, set_class, class_d, 0, 0, 0)) return 105;
+    if (output(created, "ok", 2) != 2 ||
+        call(6, created, 0, 0, 0, 0, 0) || call(216, temp, 0xe01, 4, 0, 0644, 0) != -17 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 2, 0) != -2 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 6, 0) != -22 ||
+        call(488, -2, temp, -2, (word)"/var/class-d", 4, 0)) return 97;
+    // The MobileBackup exclusion is a 22-byte value without a trailing NUL.
+    // boot_owners created /var/owner. Exercise both data-volume aliases and
+    // verify that the attribute follows the object through a rename.
+    {
+        const word key = (word)"com.apple.metadata:com_apple_backup_excludeItem";
+        static const char marker[] = "com.apple.MobileBackup";
+        enum { len = sizeof marker - 1, nofollow = 1, create = 2, replace = 4 };
+        const word value = (word)marker, directory = (word)"/var/owner", alias = (word)"/private/var/owner";
+        const word moved = (word)"/private/var/backup-moved", file = (word)"/var/class-d";
+        const word sealed = (word)"/sbin/launchd";
+        char result[len + 1];
+        result[len] = 0x5a;
+        if (call(234, directory, key, 0, 0, 0, nofollow) != -93 ||
+            call(236, directory, key, value, len, 0, replace) != -93 ||
+            call(236, directory, key, value, len, 1, 0) != -22 ||
+            call(236, directory, key, value, len, 0, create | replace) != -22 ||
+            call(236, directory, key, value, len, 0, nofollow | create)) return 112;
+        if (call(236, alias, key, value, len, 0, create) != -17 ||
+            call(236, alias, key, value, len, 0, nofollow | replace) ||
+            call(234, alias, key, 0, 0, 0, 0) != len ||
+            call(234, directory, key, (word)result, len, 1, 0) != -22 ||
+            call(234, directory, key, (word)result, len - 1, 0, nofollow) != -34) return 113;
+        if (call(128, directory, moved, 0, 0, 0, 0) ||
+            call(234, alias, key, 0, 0, 0, 0) != -2 ||
+            call(234, moved, key, (word)result, sizeof result, 0, nofollow) != len ||
+            result[len] != 0x5a) return 114;
+        for (unsigned i = 0; i < len; ++i) if (result[i] != marker[i]) return 115;
+        if (call(234, file, key, 0, 0, 0, 0) != -93 || call(236, file, key, value, len, 0, 0) ||
+            call(238, moved, key, nofollow, 0, 0, 0) || call(238, moved, key, 0, 0, 0, 0) != -93 ||
+            call(128, moved, directory, 0, 0, 0, 0) || call(234, directory, key, 0, 0, 0, 0) != -93 ||
+            call(234, file, key, (word)result, len, 0, 0) != len || call(238, file, key, 0, 0, 0, 0) ||
+            call(234, file, key, 0, 0, 0, 0) != -93) return 116;
+        if (call(236, sealed, key, value, len, 0, 0) != -30 ||
+            call(238, sealed, key, nofollow, 0, 0, 0) != -30) return 117;
+    }
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
-    if (fd < 0 || output(fd, "data", 4) != 4 || call(6, fd, 0, 0, 0, 0, 0)) return 66;
+    if (fd < 0 || output(fd, "data", 4) != 4) return 66;
+    int exchange = boot_swap(fd);
+    if (exchange) return exchange;
+    if (call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;
     char bytes[5] = {0};
     fd = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
+    long dir = call(5, (word)"/var", 0, 0, 0, 0, 0);
+    // A directory opened read-only can confirm Class D. No class changes.
+    if (dir < 0 || call(92, dir, set_class, class_d, 0, 0, 0) ||
+        call(92, dir, set_class, 1, 0, 0, 0) != -45 ||
+        call(92, dir, set_class, 0x100000004UL, 0, 0, 0) != -45 ||
+        call(406, dir, get_class, 0, 0, 0, 0) != class_d) return 106;
+    if (call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
+        call(467, dir, (word)"probe", 0600, 0, 0, 0) != -45 ||
+        call(467, dir, (word)"probe", 0644, 1, 0, 0) != -22 ||
+        call(6, dir, 0, 0, 0, 0, 0)) return 93;
+    // A private read-only MAP_RESILIENT_CODESIGN data mapping like logd's
+    // timesync reader. It cannot be promoted to writable or executable.
+    long view = call(197, 0, 4, 1, 0x42002, fd, 0);
+    if (view < 0 || !equal((const char *)view, "data") ||
+        call(74, view, 4, 3, 0, 0, 0) != -13 || call(74, view, 4, 5, 0, 0, 0) != -13 ||
+        call(73, view, 4, 0, 0, 0, 0) || call(197, 0, 4, 5, 0x2002, fd, 0) != -1 ||
+        call(197, 0, 4, 1, 0x3002, -1, 0) != -22 ||
+        call(197, 0, 4, 1, 0x2002, fd, 0x4000) != -22) return 94;
     if (fd < 0 || call(3, fd, (word)bytes, 4, 0, 0, 0) != 4 || !equal(bytes, "data") ||
         call(6, fd, 0, 0, 0, 0, 0) || output(1, bytes, 4) != 4) return 67;
     return 0;
 }
 
 static int boot_files(long executable) {
+    if (call(398, (word)"/dev/oslog", 2, 0, 0, 0, 0) != -2 ||
+        call(5, (word)"/dev/missing", 0x202, 0600, 0, 0, 0) != -30) return 95;
     long root = call(5, (word)"/", 0, 0, 0, 0, 0);
+    if (call(123, root, 501, 501, 0, 0, 0) != -30 || call(123, 1, 501, 501, 0, 0, 0) != -45)
+        return 102;
+    long directory = call(463, -2, (word)"/sbin", 0, 0, 0, 0);
+    char byte;
+    if (directory < 0 || call(3, directory, (word)&byte, 1, 0, 0, 0) != -21) return 91;
+    long relative = call(463, directory, (word)"launchd", 0, 0, 0, 0);
+    if (relative < 0 || call(6, relative, 0, 0, 0, 0, 0) ||
+        call(6, directory, 0, 0, 0, 0, 0)) return 92;
     word flags = ~0UL;
     if (root < 0 || call(242, (word)"/", 0x40084a6a, (word)&flags, 0, 0, 0) || flags ||
         call(245, root, ~0u, (word)&flags, 0, 0, 0) != -45) return 31;
@@ -224,7 +481,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     if (init && (error = memory_profile())) return error;
     if (init && (error = coalition_lifecycle())) return error;
     if (init && call(33, (word)path, 1, 0, 0, 0, 0)) return 75;
-    if (init && (error = boot_volumes())) return error;
+    if (init && (error = boot_volumes(fd))) return error;
     if (init && (error = boot_files(fd))) return error;
     return output(1, &pid, sizeof pid) == sizeof pid ? 0 : 13;
 }

@@ -173,10 +173,12 @@ def prepare_data(home):
     # Matches ioswine tools/qrun. Preserve the existing home across updates.
     data = home / "data"
     directory(data, create=True)
-    for name in ("Documents", "Library", "tmp"):
-        directory(data / name, create=True)
-    for name in ("Application Support", "Caches", "Preferences", "SharedResources"):
-        directory(data / "Library" / name, create=True)
+    layout = Path(__file__).with_name("container.paths").read_text(encoding="utf-8")
+    for relative in layout.splitlines():
+        path = data
+        for part in relative.split("/"):
+            path /= component(part)
+            directory(path, create=True)
     return data
 
 

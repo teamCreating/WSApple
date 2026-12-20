@@ -256,22 +256,29 @@ def fixture_code_directory(image):
     return signature, start, image[cd_at:cd_at + cd_size]
 
 
-def signed_fixture_slot(image, slot, magic, payload):
-    """Add one synthetic policy slot to an LLD-signed test executable."""
-    special_blob = struct.pack(">II", magic, len(payload) + 8) + payload
+def signed_fixture_slot(image, slot, magic, payload, *additional):
+    """Commit each synthetic policy blob to its own CodeDirectory special slot."""
+    entries = sorted(((slot, magic, payload), *additional))
+    blobs = {kind: struct.pack(">II", tag, len(data) + 8) + data for kind, tag, data in entries}
+    assert len(blobs) == len(entries) and min(blobs) > 0
+    slot = max(blobs)
     signature, start, cd_bytes = fixture_code_directory(image)
     linkedit = next(at for kind, at in macho_commands(image)
                     if kind == 0x19 and image[at + 8:at + 18] == b"__LINKEDIT")
     cd = bytearray(cd_bytes)
     hashes, _, special, pages, limit = struct.unpack_from(">5I", cd, 16)
     assert special == 0 and limit == start and cd[36:38] == b"\x20\x02"
-    cd[hashes:hashes] = sha256(special_blob).digest() + bytes((slot - 1) * 32)
+    cd[hashes:hashes] = bytes(slot * 32)
     hashes += slot * 32
+    for kind, blob in blobs.items():
+        offset = hashes - kind * 32
+        cd[offset:offset + 32] = sha256(blob).digest()
     struct.pack_into(">I", cd, 4, len(cd))
     struct.pack_into(">I", cd, 16, hashes)
     struct.pack_into(">I", cd, 24, slot)
 
-    blob_size = 28 + len(cd) + len(special_blob)
+    header_size = 20 + 8 * len(blobs)
+    blob_size = header_size + len(cd) + sum(map(len, blobs.values()))
     prefix = bytearray(image[:start])
     struct.pack_into("<I", prefix, signature + 12, blob_size)
     linkedit_start, = struct.unpack_from("<Q", prefix, linkedit + 40)
@@ -282,8 +289,12 @@ def signed_fixture_slot(image, slot, magic, payload):
     for index in range(pages):
         digest = hashes + index * 32
         cd[digest:digest + 32] = sha256(prefix[index * page:(index + 1) * page]).digest()
-    blob = struct.pack(">7I", 0xfade0cc0, blob_size, 2, 0, 28, slot, 28 + len(cd))
-    return prefix + blob + cd + special_blob, sha256(cd).digest()[:20]
+    header = struct.pack(">5I", 0xfade0cc0, blob_size, 1 + len(blobs), 0, header_size)
+    offset = header_size + len(cd)
+    for kind, blob in blobs.items():
+        header += struct.pack(">II", kind, offset)
+        offset += len(blob)
+    return prefix + header + cd + b"".join(blobs.values()), sha256(cd).digest()[:20]
 
 
 def critical_spawn_fixture(image, entitled, category=0):
@@ -295,7 +306,7 @@ def critical_spawn_fixture(image, entitled, category=0):
     return signed, fixture_trust((digest, category))
 
 
-def fixture_init_parent(image):
+def fixture_init_parent(image, *, persona=False):
     der = fixture_der
 
     def pair(key, tag, value):
@@ -304,7 +315,11 @@ def fixture_init_parent(image):
     entries = (pair(b"ccat", 2, b"\0") + pair(b"comp", 2, b"\x01") +
                pair(b"reqs", 0xb0, pair(b"is-kernel-proc", 1, b"\xff")) + pair(b"vers", 2, b"\x01"))
     payload = der(0x70, der(2, b"\x01") + der(0xb0, entries))
-    return signed_fixture_slot(image, 9, 0xfade8181, payload)
+    extra = []
+    if persona:
+        permission = pair(b"com.apple.private.persona-mgmt", 1, b"\xff")
+        extra.append((7, 0xfade7172, der(0x70, der(2, b"\x01") + der(0xb0, permission))))
+    return signed_fixture_slot(image, 9, 0xfade8181, payload, *extra)
 
 
 class SystemRoot(unittest.TestCase):
@@ -363,6 +378,20 @@ class SystemRoot(unittest.TestCase):
             p = subprocess.run([HOST, "--boot", "--sysroot", self.root], capture_output=True, timeout=10)
             self.assertEqual((p.returncode, p.stdout), (0, expected + struct.pack("<q", 1)), p.stderr)
 
+    def test_boot_panel_requires_real_submission(self):
+        self.install_init()
+        frame = self.root.parent / "panel.bmp"
+        command = [HOST, "--boot", "--sysroot", self.root, "--display", "393x852@3", "--frame", frame]
+        p = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"no system display frame submitted", p.stderr)
+        self.assertFalse(frame.exists())
+        frame.write_bytes(b"existing capture")
+        p = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"requires a new output file", p.stderr)
+        self.assertEqual(frame.read_bytes(), b"existing capture")
+
     def test_boot_system_data(self):
         self.install_init()
         data = self.root.parent / "可写数据"
@@ -374,6 +403,8 @@ class SystemRoot(unittest.TestCase):
                            capture_output=True, timeout=10)
         self.assertEqual((p.returncode, p.stdout), (0, b"data" + struct.pack("<q", 1)), p.stderr)
         self.assertEqual((data / "probe").read_bytes(), b"data")
+        self.assertEqual((data / "layout").read_bytes(), b"saved")
+        self.assertFalse((data / "owner/layout.writing").exists())
         self.assertEqual(original.read_bytes(), b"firmware")
 
     def test_system_data_requires_separate_boot_directory(self):
@@ -637,7 +668,13 @@ class SystemRoot(unittest.TestCase):
     def test_boot_drops_spawn_credentials(self):
         if not HOST.resolve().with_name("iuwp_phase3.dll").is_file():
             self.skipTest("build the matching x64 WSM IPC bridge to test boot audit credentials")
-        self.check_boot_spawn_policy("BOOT_CREDENTIALS", b"registered IPC OK\n", b"credential-image")
+        data = self.root.parent / "credential-data"
+        data.mkdir()
+        self.check_boot_spawn_policy("BOOT_CREDENTIALS", b"registered IPC OK\n", b"credential-image",
+                                     "--system-data", data)
+
+    def test_boot_spawn_persona(self):
+        self.check_boot_spawn_policy("BOOT_PERSONA", b"persona OK\n", b"credential-image")
 
     def test_boot_sets_foreground_policy(self):
         self.check_boot_spawn_policy("BOOT_FOREGROUND", b"foreground policy OK\n", b"app-default-image")
@@ -645,7 +682,7 @@ class SystemRoot(unittest.TestCase):
     def test_boot_applies_port_hard_limit(self):
         self.check_boot_spawn_policy("BOOT_PORT_LIMIT", b"port hard limit OK\n", b"port-limit-image")
 
-    def check_boot_spawn_policy(self, key, expected, image_failure):
+    def check_boot_spawn_policy(self, key, expected, image_failure, *options):
         folder = self.root / "sbin"
         folder.mkdir()
         object_file = BUILD / "bootipc.o"
@@ -655,19 +692,26 @@ class SystemRoot(unittest.TestCase):
             subprocess.run([*linker(), "-arch", "arm64", "-platform_version", "ios", "17.0", "17.0",
                             "-adhoc_codesign", "-e", "_main", "-o", path, object_file],
                            check=True, capture_output=True, timeout=15)
-        signed_init, init_hash = fixture_init_parent(init_plain.read_bytes())
+        plain = init_plain.read_bytes()
+        modes = ["unverified", "untrusted-child", "accepted"]
+        if key == "BOOT_PERSONA":
+            modes.append("no-entitlement")
         child_hash = sha256(fixture_code_directory(child_path.read_bytes())[2]).digest()[:20]
+        if key == "BOOT_PERSONA":
+            expected = child_hash * 2 + expected  # Both signed children report CS_OPS_CDHASH.
         launchd = folder / "launchd"
         trust = self.root / "StaticTrustCache"
-        for mode in ("unverified", "untrusted-child", "accepted"):
+        for mode in modes:
             with self.subTest(mode=mode):
-                launchd.write_bytes(init_plain.read_bytes() if mode == "unverified" else signed_init)
+                signed_init, init_hash = fixture_init_parent(plain, persona=key == "BOOT_PERSONA" and
+                                                            mode != "no-entitlement")
+                launchd.write_bytes(plain if mode == "unverified" else signed_init)
                 entries = [(init_hash, 0)]
                 if mode != "untrusted-child":
                     entries.append((child_hash, 0))
                 trust.write_bytes(fixture_trust(*entries))
                 p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "10000",
-                                    "--guest-env", f"{key}={mode}"],
+                                    "--guest-env", f"{key}={mode}", *options],
                                    capture_output=True, timeout=15)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 if mode == "accepted":
@@ -682,6 +726,8 @@ class SystemRoot(unittest.TestCase):
                                          rb"system child: guest IPC port hard limit 6 exceeded by PID 2 \(8 entries\)")
                 else:
                     self.assertNotIn(b" host-pid=", p.stderr)
+                    if mode == "no-entitlement":
+                        self.assertIn(b"system-init=verified kernel-parent", p.stderr)
                     if mode == "untrusted-child":
                         self.assertIn(b"unsupported-spawn-policy=" + image_failure, p.stderr)
 

@@ -19,6 +19,26 @@ static bool matches(const std::optional<IuwpInput>& event, uint32_t key, std::u1
 int main() {
     using namespace iuwp;
     {
+        BootPointerGate gate;
+        PointerQueue contacts;
+        CHECK(!gate.offer(23, 0, 1) && !gate.accept(contacts, 23, 1, 2));
+        CHECK(!gate.offer(23, 1, 3));
+        CHECK(!gate.accept(contacts, 0, 0, 4)); // The frame is still pending.
+        CHECK(!gate.accept(contacts, 23, 5, 4)); // Message predates the paint.
+        CHECK(gate.accept(contacts, 23, 5, 6) && contacts.push(IUWP_POINTER_DOWN, 1));
+        CHECK(gate.offer(23, 1, 7) && contacts.contact() == 1);
+        CHECK(!gate.offer(23, 0, 8) && !gate.accept(contacts, 23, 5, 9));
+        CHECK(gate.offer(23, 1, 10) && contacts.contact() == 1);
+        // A subscription can reopen while the same image remains visible.
+        CHECK(!gate.offer(23, 2, 11) && !gate.accept(contacts, 23, 5, 10));
+        CHECK(gate.accept(contacts, 23, 5, 12) && !contacts.contact() && contacts.empty());
+        CHECK(!contacts.push(IUWP_POINTER_UP, 1));
+        CHECK(contacts.push(IUWP_POINTER_DOWN, 1) && contacts.push(IUWP_POINTER_UP, 1));
+        CHECK(!gate.offer(24, 3, 13) && !gate.accept(contacts, 23, 5, 14));
+        CHECK(!gate.offer(24, 3, 15) && gate.accept(contacts, 24, 15, 16));
+        CHECK(contacts.empty() && gate.offer(24, 3, 17));
+    }
+    {
         // Four rows above the list, eight below. Composite the translucent
         // subtree over the gutter before accepting the independent visual.
         Frame frame{1, 120, std::vector<uint8_t>(480, 255), 1, {12, 108, 10, 4}};

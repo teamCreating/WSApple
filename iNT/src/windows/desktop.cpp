@@ -82,6 +82,10 @@ struct Desktop {
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     PointerQueue pointers;
+    BootPointerGate* boot = nullptr;
+    bool reportedBootPaint = false;
+    uint32_t paintedEpoch = 0;
+    uint64_t paintedAt = 0;
     std::atomic<uint64_t> focusSession{0};
     uint64_t pendingFocus = 0;
     struct ImePlacement {
@@ -397,7 +401,7 @@ struct Desktop {
         }
     }
 
-    void drawClient(HDC dc, const RECT& area) {
+    bool drawClient(HDC dc, const RECT& area) {
         Frame flattened;
         if (composition.enabled && image.layers > 1) {
             // The paint/print fallback cannot consume the retained visual tree.
@@ -421,9 +425,10 @@ struct Desktop {
             track.left += MulDiv(width * 3 / 4, std::min(phase, 2000 - phase), 1000);
             track.right = track.left + width / 4;
             FillRect(dc, &track, GetSysColorBrush(COLOR_HIGHLIGHT));
-            return;
+            return false;
         }
         auto r = viewport();
+        bool drawn = false;
         if (!IsRectEmpty(&r)) {
             BITMAPINFO info{};
             info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -455,12 +460,14 @@ struct Desktop {
                 pixels = previewPixels.data();
             }
             // Premultiplied RGB is already composited over black.
-            StretchDIBits(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
-                          0, 0, int(frame.width), int(frame.height), pixels,
-                          &info, DIB_RGB_COLORS, SRCCOPY);
+            auto lines = StretchDIBits(dc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                                       0, 0, int(frame.width), int(frame.height), pixels,
+                                       &info, DIB_RGB_COLORS, SRCCOPY);
+            drawn = lines > 0;
             ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
         }
         FillRect(dc, &area, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return drawn;
     }
 
     void paint() {
@@ -484,9 +491,24 @@ struct Desktop {
             std::fprintf(stderr, "desktop retained frame=%u base=%u changed=%llx\n",
                          image.retainedFrame, image.retainedBase,
                          static_cast<unsigned long long>(image.changedLayers));
+        bool drawn = composed || hardware;
         if (composed) FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        else if (dc && !hardware) drawClient(dc, ps.rcPaint);
-        EndPaint(window, &ps);
+        else if (dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
+        RECT painted{};
+        if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
+            !IsIconic(window) && IsWindowVisible(window)) {
+            const auto& stamp = image.boot;
+            if (paintedEpoch != stamp.epoch) {
+                paintedEpoch = stamp.epoch;
+                paintedAt = GetTickCount64();
+            }
+            if (trace && !reportedBootPaint && image.variedBootRGB()) {
+                std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
+                             "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
+                             image.width, image.height, stamp.sequence);
+                reportedBootPaint = true;
+            }
+        }
         if (frameTiming && wheelMotion) {
             auto elapsed = std::chrono::steady_clock::now() - wheelMotion->start;
             std::fprintf(stderr, "iUWPWheel %lld %d\n",
@@ -557,7 +579,21 @@ struct Desktop {
         } else setShift(destination);
     }
 
+    bool acceptsPointer() {
+        if (!boot) return true;
+        if (closing || finished || GetFocus() != window || GetForegroundWindow() != window ||
+            !IsWindowVisible(window) || IsIconic(window)) return false;
+        // A queued DOWN may predate the paint or subscription. Reconstruct
+        // its timestamp across the 32-bit message clock's wrap.
+        auto now = GetTickCount64();
+        auto age = DWORD(now) - DWORD(GetMessageTime());
+        if (age > now || !boot->accept(pointers, paintedEpoch, paintedAt, now - age)) return false;
+        if (GetCapture() == window && !pointers.contact()) ReleaseCapture();
+        return true;
+    }
+
     void pointer(UINT message, WPARAM flags, LPARAM location) {
+        if (!acceptsPointer()) return cancelContact();
         if (finished || closing || image.bgra.empty()) return;
         auto r = viewport();
         POINT origin{};
@@ -571,6 +607,7 @@ struct Desktop {
     }
 
     void mouse(UINT message, WPARAM buttons, LPARAM location) {
+        if (!acceptsPointer()) return cancelContact();
         if (finished || image.bgra.empty()) return;
         bool press = message == WM_LBUTTONDOWN;
         auto active = pointers.contact();
@@ -704,13 +741,13 @@ struct Desktop {
                 if (w == IMN_OPENCANDIDATE) self->placeIme();
                 break;
             case WM_KEYDOWN:
-                if (self->shortcut(w, l)) return 0;
+                if (!self->boot && self->shortcut(w, l)) return 0;
                 break;
             // Let the default IME window manage composition. WM_IME_CHAR
             // delivers committed UTF-16 to this Unicode window exactly once.
             case WM_CHAR: case WM_IME_CHAR: case WM_UNICHAR:
                 if (message == WM_UNICHAR && w == UNICODE_NOCHAR) return TRUE;
-                self->character(message, w, l);
+                if (!self->boot) self->character(message, w, l);
                 return 0;
             case WM_MOUSEWHEEL:
                 self->wheel(w, l);
@@ -746,7 +783,11 @@ struct Desktop {
             case WM_CAPTURECHANGED:
                 if (self->pointers.contact() == 1) self->cancelContact();
                 break;
+            case WM_SETFOCUS:
+                if (self->boot) self->paintedAt = GetTickCount64();
+                break;
             case WM_SIZE:
+                self->paintedEpoch = 0;
                 self->endPreview();
                 self->cancelContact();
                 self->scene.show(w != SIZE_MINIMIZED);
@@ -895,8 +936,9 @@ struct Desktop {
     int run(Mounts paths, std::function<int(const Mounts&)> guest) {
         paths.present = [this](Frame frame) { submit(std::move(frame)); };
         paths.pollPointer = [this] {
+            if (boot && closing) return std::optional<IuwpPointer>{};
             auto point = pointers.poll();
-            if (point) polledDrag.consume(*point);
+            if (point && !boot) polledDrag.consume(*point);
             return point;
         };
         paths.inputWaiting = [this](bool wheelOnly) {
@@ -976,7 +1018,10 @@ struct Desktop {
                     // UIKit can send smaller animation frames. Pointer positions
                     // are normalized to the viewport, which only changes shape
                     // when the aspect ratio changes.
-                    if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)
+                    if (boot && image.boot.epoch != next.boot.epoch) {
+                        paintedEpoch = 0;
+                        cancelContact();
+                    } else if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)
                         cancelContact();
                     bool held = continueDrag(next, drag);
                     if (held || (wheelMotion && wheels != shownWheels)) next.recoverListRows(image);
@@ -1013,7 +1058,7 @@ struct Desktop {
             MSG msg;
             while (!closing && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 if (msg.message == WM_QUIT) { closing = true; break; }
-                TranslateMessage(&msg);
+                if (!boot) TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
@@ -1053,8 +1098,9 @@ bool activateDesktop(const wchar_t* home) {
 }
 
 int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mounts&)> runGuest,
-               bool trace, DesktopLaunch launch) {
+               bool trace, DesktopLaunch launch, BootPointerGate* boot) {
     Desktop desktop;
+    desktop.boot = boot;
     if (launch != DesktopLaunch::direct) {
         desktop.key = windowKey(paths.home.c_str());
         // Serialize concurrent first opens and wait for a closing process

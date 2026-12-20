@@ -12,7 +12,7 @@ Application Mode 默认运行单个 IPA，按需启动依赖服务，由 Windows
 | Apple 用户态 | 原版 Mach-O、dyld、运行时及框架 | `src/loader/link.hpp`、`src/loader/cache.hpp`、`src/loader/sysroot.hpp`。可信固件目录按需挂载。 |
 | 服务 | bootstrap、按需启动、权限、失败回收 | `tools/wsm/phase3`、`src/ipc/session_ipc.hpp`、`src/services/trust_process.hpp`。目前独立 pasted 和 trustd；扩展共享服务时依据应用及角色授权。 |
 | Darwin 兼容 | Mach IPC/VM、BSD/VFS、调度、pthread 和系统调用 | `src/ipc/ports.hpp`、`src/ipc/ports_session.inc`、`src/darwin/process.hpp`、`src/vfs/files.hpp`。应用和系统进程通过相同的装载入口建立各自的进程状态。 |
-| 执行与合成 | Unicorn、ARM64 原生、后续可换后端、共享表面和 Windows 合成 | `src/execution/unicorn.cpp`、`src/execution/native.cpp`、`src/guest`、`third_party/ioswine`。先保留 CPU 渲染对照，再逐步接入远程图层和 GPU。 |
+| 执行与合成 | Unicorn、ARM64 原生、后续可换后端、共享表面和 Windows 合成 | `../engines/ios/unicorn.cpp`、`../engines/ios/native.cpp`、`src/guest`、`third_party/ioswine`。先保留 CPU 渲染对照，再逐步接入远程图层和 GPU。 |
 
 ## 源码依赖
 
@@ -25,7 +25,7 @@ Application Mode 默认运行单个 IPA，按需启动依赖服务，由 Windows
 | [vfs](../src/vfs) 和 [network](../src/network) | 虚拟卷、文件描述符、目录监听和启动树内共享内存，另由网络模块处理 socket、DNS 与 NECP。 |
 | [services](../src/services) 和 [ipc](../src/ipc) | 服务协议、Mach 权利、MIG 消息及会话传输。注册槽与 bootstrap 端口可以独立继承，使用同一份宿主审计身份。 |
 | [darwin](../src/darwin) | 系统调用、子进程、资源限制、线程与工作队列。`system_process.hpp` 持有启动树共享状态，进程替换保留 PID 并更新审计版本。 |
-| [execution](../src/execution) | Unicorn 和 Windows ARM64 原生后端。每个宿主链接一种 `run` 实现，实验 WSM 探针遵守同一声明。 |
+| [execution](../src/execution) 与 [engines/ios](../../engines/ios) | 执行入口和内存接口保留在 iNT，Unicorn 和 Windows ARM64 原生后端位于 engines/ios。每个宿主链接一种 `run` 实现，实验 WSM 探针遵守同一声明。 |
 | [windows](../src/windows)、[guest](../src/guest) 和 [library](../src/library) | Win32 输入与合成、客体 UIKit 桥和桌面应用库。客体与宿主通过 `guest/present.h` 交换显示及输入消息。 |
 
 `src/main.cpp` 负责组合宿主。运行 `./test.ps1 -Suite Quick` 会检查本地头文件路径、跨模块循环和反向依赖。新增执行器应实现 `runtime/memory.hpp` 并接入 `runtime/backend.hpp`，无需让窗口或 Darwin 层包含执行器私有头文件。
@@ -38,7 +38,7 @@ Application Mode 默认运行单个 IPA，按需启动依赖服务，由 Windows
 | --- | --- |
 | [iDroid](https://github.com/tiann/iDroid) | Darwin ABI、Mach-O、系统启动和进程模型。 |
 | [ioswine](https://github.com/dipa-studio/ioswine) | UIKit 客体桥、XPC、服务和图层协议。当前 Foundation 与剪贴板参照 `6abc931e`。 |
-| [WSM](https://github.com/teamCreating/wsm) | Mach 权利、内存与会话，生产实验 IPC 桥使用 `875f781`，具体补丁见[构建目录](../tools/wsm/phase3/README.md)。 |
+| [WSM](https://github.com/teamCreating/wsm) | Mach 权利、内存与会话，两端共享仓内 [wsapple-ipc](../../core/ipc/Cargo.toml)，iNT 通过 [C ABI](../tools/wsm/phase3/README.md) 调用。 |
 | [Megler](https://github.com/Computershik73/megler-w10m) | Windows 应用集成与 ARM 原生执行参考。 |
 | [XNU](https://github.com/apple-oss-distributions/xnu)、[dyld](https://github.com/apple-oss-distributions/dyld)、[libpthread](https://github.com/apple-oss-distributions/libpthread) | 系统调用、启动协议与 ABI 行为参考。 |
 | [Unicorn](https://github.com/unicorn-engine/unicorn) 与 Dynarmic | Unicorn 默认翻译和正确性参考。Dynarmic 实验参照 [WSM 构建说明](../tools/wsm/README.md)。 |
