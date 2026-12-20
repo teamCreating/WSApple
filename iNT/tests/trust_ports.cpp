@@ -611,6 +611,29 @@ static int mobileFramebuffer() {
     guest.sessionLimit = 1; // A failed state mapping must unwind the pixel mapping.
     CHECK(!rpc(client, MIG_io_connect_method, create) && msg[1] == 36 && msg[8] == 0xe00002bd && views.empty());
     guest.sessionLimit = 4;
+    // IOSurfaceCreate supplies a descriptive name even if the caller does not.
+    uint32_t named[54]{};
+    std::memcpy(named, create, sizeof create);
+    named[6] += 36; ++named[8]; named[32] &= 0x7fffffff;
+    named[35] = 0x0800000e;
+    std::memcpy(named + 36, "IOSurfaceName", 14);
+    named[40] = 0x8900000b;
+    std::memcpy(named + 41, "RenderProbe", 12);
+    named[48] = 0xc68;
+    app.trace = true;
+    CHECK(!rpc(client, MIG_io_connect_method, named) && created() && views.size() == 2);
+    app.trace = false;
+    CHECK(!surfaceTrap(5, msg[16]) && views.empty());
+    named[40] = 0x8800000c;
+    CHECK(!rpc(client, MIG_io_connect_method, named) && created());
+    CHECK(!surfaceTrap(5, msg[16]) && views.empty());
+    for (auto invalid : {0x8800000bu, 0x8900000du, 0x89000101u, 0x8a00000cu, 0x8c000002u}) {
+        named[40] = invalid;
+        CHECK(!rpc(client, MIG_io_connect_method, named) && msg[1] == 36 && msg[8] == 0xe00002c2 && views.empty());
+    }
+    named[40] = 0x8900000c;
+    named[42] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, named) && msg[1] == 36 && msg[8] == 0xe00002c2 && views.empty());
     for (auto index : {4, 5, 33, 39}) {
         auto saved = create[index];
         create[index] = index == 39 ? 0x11f : 1; // Parent, non-BGRA or insufficient capacity.

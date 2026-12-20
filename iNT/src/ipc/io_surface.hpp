@@ -15,11 +15,11 @@ struct IOSurfaceLayout {
 // Private, linear BGRA only. Unknown keys could request a different layout,
 // backing store or visibility. Validate the entire dictionary before allocating.
 inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
-    enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Count };
+    enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name, Count };
     constexpr std::array<std::string_view, Count> keys{
         "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
         "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
-        "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal"};
+        "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal", "IOSurfaceName"};
     std::array<std::optional<uint32_t>, Count> fields{};
     auto word = [&] {
         uint32_t v;
@@ -50,7 +50,20 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         tag = word();
         if (bool(tag >> 31) != (i + 1 == pairs)) return std::nullopt;
         uint32_t kind = (tag >> 24) & 127, n = tag & 0xffffff;
-        if (field == Global) {
+        if (field == Name) {
+            // IOSurfaceCreate adds the caller's image name on 24C69. It is a
+            // label only, never a lookup key or a transferable surface right.
+            if ((kind != 8 && kind != 9) || !n || n > 256) return std::nullopt;
+            auto bytes = (n + 3) & ~3u;
+            if (bytes > data.size()) return std::nullopt;
+            auto name = std::string_view(reinterpret_cast<const char*>(data.data()), n);
+            if (kind == 8 && !name.ends_with('\0')) return std::nullopt;
+            if (name.ends_with('\0')) name.remove_suffix(1);
+            if (name.empty() || name.find('\0') != name.npos) return std::nullopt;
+            data = data.subspan(bytes);
+            fields[field] = 0;
+            ++next;
+        } else if (field == Global) {
             if (kind != 11 || n) return std::nullopt;
             fields[field] = 0;
             ++next;
