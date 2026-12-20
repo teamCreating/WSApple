@@ -1,6 +1,7 @@
 // Exercise the actual Mach and XPC entry points without a system directory.
 #include "trust_fixture.hpp"
 #include "../src/ipc/ports.hpp"
+#include <algorithm>
 #include <cstdlib>
 #include <thread>
 
@@ -95,6 +96,44 @@ static int ioNotifications() {
         data[38] = 3;
         std::memcpy(msg + 6, data, sizeof data);
     };
+    {
+        build();
+        std::vector<uint32_t> q(msg + 20, msg + 44);
+        auto decode = [&] {
+            return iuwp::ioServiceMatch({reinterpret_cast<const uint8_t*>(q.data()), q.size() * 4});
+        };
+        auto matches = [&](bool expected) {
+            auto result = decode();
+            return result && result->hidServiceSupport == expected && !result->hidPropertyTable;
+        };
+        CHECK(matches(true));
+        q[8] ^= 1; CHECK(matches(false)); q[8] ^= 1;
+        q[18] ^= 1; CHECK(matches(false)); q[18] ^= 1;
+        q[23] = 0x8b000000; CHECK(matches(false));
+        q[23] = 0x89000000; CHECK(matches(false)); // Empty string, not a boolean.
+        q[23] = 0x8b000002; CHECK(!decode());
+        q[23] = 0x0b000001; CHECK(!decode());
+        q[16] = 0x81000002;
+        q.insert(q.end(), {0x0c000001, 0x8c000002}); // Extra nested predicate by reference.
+        CHECK(matches(false));
+        q[1] = 0x81000003; q[16] = 0x01000001; q[23] = 0x8b000001;
+        q[24] = 0x0c000005; q[25] = 0x8c000006; // Extra top-level predicate.
+        CHECK(matches(false));
+        q.assign(msg + 20, msg + 44);
+        std::rotate(q.begin() + 2, q.begin() + 11, q.end());
+        q[7] = 0x01000001; q[20] = 0x89000009;
+        CHECK(matches(true)); // IOPropertyMatch first.
+        q.assign(msg + 36, msg + 44);
+        q.insert(q.begin(), 0xd3);
+        auto table = decode();
+        CHECK(table && table->hidPropertyTable && !table->hidServiceSupport);
+        q.back() = 0x8b000000;
+        CHECK(matches(false));
+        q[1] = 0x81000002;
+        q.back() = 0x0b000001;
+        q.insert(q.end(), {0x0c000001, 0x8c000002});
+        CHECK(matches(false)); // Repeated key via a shared symbol.
+    }
     for (auto index : {6, 9, 13, 19, 20, 36, 43, 44}) {
         build();
         msg[index] = UINT32_MAX;

@@ -313,3 +313,9 @@ C++ codesign 回归通过，重建的 WSM 库 30 项测试全部通过。仅在�
 24C69 的 analyticsd 尝试在 /var/tmp 下创建自己的子目录，父目录缺失时会直接退出。在显式 --prepare-user-dirs 下只创建空的 tmp 并记录，默认运行不改变目录。为排查此前宿主与旧会话服务混用的问题，报告同时记录同目录的 phase3-sessiond.exe 与桥接 DLL 摘要，不将文件存在作为服务就绪证据。
 
 更新 TESTING.md 和选项开关、目录为空、独立摘要及缺文件的回归。test_phase5a.py 的 12 项测试全部通过。
+
+## 2026-12-20 18:34:04 UTC+08:00 · 识别 24C69 HID 服务的两种精确属性查询
+
+从真实 backboardd 的 2884 请求和原版插件的 2882 查询确认两种不同字典。只在 IOProviderClass 为 IOService 且唯一属性 HIDServiceSupport 为布尔真时识别嵌套匹配，直接属性表另外标记。保留额外谓词、错误类型的明确不匹配和受损数据拒绝，尚未对外发布设备。
+
+覆盖键顺序、布尔假、空字符串、损坏结尾、重复符号引用及额外条件。trust_ports 的默认、service-bootstrap、hybrid-notify 三组通过。另用 3950011 宿主跑过 SystemRoot 和 Cache 共 46 项，全部通过。

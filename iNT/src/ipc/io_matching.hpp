@@ -9,7 +9,11 @@
 namespace iuwp {
 // Decode one little-endian OSSerializeBinary matching dictionary. All text
 // views borrow the request. An unsupported valid predicate has no match.
-struct IOServiceMatch { std::string_view provider, name; };
+struct IOServiceMatch {
+    std::string_view provider, name;
+    bool hidServiceSupport = false; // Exact IOService + IOPropertyMatch query.
+    bool hidPropertyTable = false;  // Direct io_service_match_property_table_bin.
+};
 inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> data) {
     auto word = [&] {
         uint32_t value;
@@ -20,11 +24,13 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     if (data.size() < 8 || data.size() % 4 || word() != 0xd3) return std::nullopt;
     struct Value {
         uint32_t kind = 0;
+        bool isTrue = false, hidProperty = false;
         std::string_view text{};
         bool string() const { return kind == 8 || kind == 9; }
     };
     std::vector<Value> objects;
     std::optional<std::string_view> provider, name;
+    bool hid = false;
     unsigned count = 0;
     auto parse = [&](auto& self, unsigned depth, bool last, Value& out) -> bool {
         if (depth > 16 || ++count > 2048 || data.size() < 4) return false;
@@ -39,7 +45,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
         // reference cannot point into its own ancestor or trigger expansion.
         auto index = objects.size();
         objects.emplace_back();
-        out = {kind, {}};
+        out = {kind, kind == 11 && n == 1};
         if (kind >= 1 && kind <= 3) {
             // The end bit belongs to the last child in its parent, including
             // when that child is itself an empty dictionary, array or set.
@@ -47,6 +53,12 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
                 Value key, value;
                 if (kind == 1 && (!self(self, depth + 1, false, key) || !key.string())) return false;
                 if (!self(self, depth + 1, i + 1 == n, value)) return false;
+                // Both dictionaries must be exact. Never discard additional
+                // constraints such as device usage pairs or an IONameMatch.
+                if (kind == 1 && n == 1 && key.text == "HIDServiceSupport")
+                    out.hidProperty = value.isTrue;
+                if (!depth && n == 2 && key.text == "IOPropertyMatch")
+                    hid = value.hidProperty;
                 if (!depth && key.text == "IOProviderClass") {
                     if (provider || !value.string()) return false;
                     provider = value.text;
@@ -76,6 +88,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     };
     Value root;
     if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
-    return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{})};
+    return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{}),
+                          hid && provider == "IOService", root.hidProperty};
 }
 } // namespace iuwp
