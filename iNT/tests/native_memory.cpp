@@ -9,6 +9,53 @@ static void require(bool value) {
     if (!value) throw std::runtime_error("native mapping test failed");
 }
 
+// Exercise the same guest addresses for sysctlbyname, CTL_NAME2OID and
+// numeric sysctl, without requiring the original firmware in offline tests.
+static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64_t base) {
+    std::array<uint8_t, kPage> page{};
+    memory.read(kCommpage, page.data(), page.size());
+    Sysctls sys;
+    Files files;
+    const uint32_t lookup[]{0, 3};
+    memory.write(base, lookup, sizeof lookup);
+    auto name = base + 16, length = base + 48, oid = base + 64, output = base + 80;
+    auto check = [&](std::string_view key, uint32_t leaf, std::string_view value) {
+        memory.write(name, key.data(), key.size());
+        uint64_t n = 8;
+        memory.write(length, &n, sizeof n);
+        auto result = sys.query(process, {base, 2, oid, length, name, key.size()}, false);
+        if (value.empty()) {
+            require(result.error && result.value == idroid::darwin::ENOENT_);
+            return;
+        }
+        require(!result.error);
+        uint32_t pair[2]{};
+        memory.read(oid, pair, sizeof pair);
+        require(pair[0] == 6 && pair[1] == leaf);
+        for (bool named : {false, true}) {
+            char text[16];
+            n = sizeof text;
+            memory.write(length, &n, sizeof n);
+            require(!sys.query(process, {named ? name : oid, named ? key.size() : 2, output, length}, named).error);
+            memory.read(length, &n, sizeof n);
+            memory.read(output, text, sizeof text);
+            require(n == value.size() + 1 && text[n - 1] == 0 && std::string_view(text, n - 1) == value);
+        }
+        result = sys.query(process, {oid, 2, 0, 0, name, key.size()}, false);
+        require(result.error && result.value == idroid::darwin::EPERM_);
+    };
+    for (bool system : {true, false}) {
+        for (auto hardware : {Sysctls::Hardware::d27ap, Sysctls::Hardware::generic}) {
+            sys.configure(page, true, 1, system ? &files : nullptr, nullptr, hardware);
+            bool identified = system && hardware == Sysctls::Hardware::d27ap;
+            check("hw.machine", 1, identified ? "iPhone14,7" : "arm64");
+            check("hw.model", 2, identified ? "D27AP" : "");
+            check("hw.target", 26, identified ? "D27AP" : "");
+            check("hw.product", 27, identified ? "iPhone14,7" : "");
+        }
+    }
+}
+
 // Exercise both the reservation budget and the page-in backend's private
 // write accounting without running a privileged launchd or a service proxy.
 static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual) {
@@ -89,6 +136,7 @@ int main() {
         auto allocation = process.syscall(197, {0, size, 3, 0x1002, UINT64_MAX});
         require(!allocation.error);
         auto base = allocation.value;
+        if (!pass) checkHardwareSysctls(process, memory, base);
         // This backend handles traps synchronously. An empty queue can
         // be queried, but a request to sleep must not report success.
         auto queue = process.syscall(idroid::gen::B_kqueue, {});

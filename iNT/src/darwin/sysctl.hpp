@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Based on iDroid kernel/bsd_sysctl.cpp. Return data from the guest model,
-// not the Windows host CPU or a fixed iPhone firmware identity.
+// Based on iDroid kernel/bsd_sysctl.cpp. Report the guest hardware profile.
 #pragma once
 #include "kernel/sysctl_reply.h"
 #include "kernel/commpage.h"
@@ -59,8 +58,10 @@ class Sysctls {
     }
 
 public:
+    enum class Hardware { generic, d27ap };
+
     void configure(Bytes page, bool auth, int32_t processLimit = 1, Files* system = nullptr,
-                   system_process::Table* boot = nullptr) {
+                   system_process::Table* boot = nullptr, Hardware hardware = Hardware::generic) {
         entries.clear();
         bootSession = boot;
         auto ncpu = uint32_t(page[0x034]);
@@ -77,8 +78,16 @@ public:
         add("kern.maxfilesperproc", int32_t(Files::descriptorLimit), 1, 29);
         add("kern.boottime", std::array<uint64_t, 2>{bootTime / 1000000, bootTime % 1000000}, 1, 21);
         add("kern.usrstack64", guest_hi(), 1, 59);
-        // The virtual machine exposes an ARM64 guest without an Apple device model.
-        add("hw.machine", "arm64", 6, 1);
+        // XNU kern_mib.c exposes both the target/product pair used by
+        // MobileGestalt and the older model/machine names on iOS.
+        if (system && hardware == Hardware::d27ap) {
+            add("hw.machine", "iPhone14,7", 6, 1);
+            add("hw.model", "D27AP", 6, 2);
+            add("hw.target", "D27AP", 6, 26);
+            add("hw.product", "iPhone14,7", 6, 27);
+        } else {
+            add("hw.machine", "arm64", 6, 1);
+        }
         add("hw.ncpu", ncpu, 6, 3);
         add("hw.byteorder", uint32_t(1234), 6, 4);
         add("hw.pagesize", kPage, 6, 7);

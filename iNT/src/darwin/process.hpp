@@ -2982,9 +2982,18 @@ public:
                 throw std::runtime_error("shared cache overlaps commpage");
             auto data = idroid::commpage::page(address == kCommpage, ports.kernel.memorySize,
                                                 bool(image.auth), memory.hasThreadPointer());
-            if (address == kCommpage)
+            if (address == kCommpage) {
+                // Only verified platform images under the pinned 24C69 boot
+                // profile inherit its device identity. A Jetsam plist alone
+                // does not identify the hardware.
+                auto hardware = Sysctls::Hardware::generic;
+                if (paths.systemMode() && (paths.signing.flags & codesign::bootStatusPlatform) &&
+                    paths.bootTrust && paths.bootTrust->matchesSystemLaunchProfile())
+                    hardware = Sysctls::Hardware::d27ap;
                 sysctls.configure(data, bool(image.auth), children ? int32_t(children->limit()) : 1,
-                                  paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr);
+                                  paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
+                                  hardware);
+            }
             reserve(address, kPage, 1, data, false);
         }
         for (auto s : image.segments) {
