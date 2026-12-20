@@ -18,6 +18,7 @@ static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapsh
 static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
 static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page then read-only data
 static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
+static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -648,7 +649,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     temporary = entry.surface->address;
                     snapshots.push_back(entry.surface->view);
                 } else if (temporary) {
-                    snapshots.push_back(entry.shared.front());
+                    snapshots.push_back(entry.fileTransport ? entry.fileTransport : entry.shared.front());
                 } else {
                     auto view = session.mapping(temporary, length);
                     if (!view) return sendInvalidMemory;
@@ -661,7 +662,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 d[9] = 1;
                 d[10] = entry.surface ? entrySurface : named ? entryNamed :
                         !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
-                        entry.dataOffset ? entryDisplacedReader :
+                        entry.fileTransport ? entryFileReader : entry.dataOffset ? entryDisplacedReader :
                         entry.protection == 3 ? entryReadWrite : entryReader;
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
@@ -1073,7 +1074,8 @@ void pollShared(uint32_t requested = 0) {
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
                     // WSM copy_out marks every nonempty mapping for deallocation.
                     const bool displaced = d[10] == entryDisplacedReader && length > kPage;
-                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite || displaced) &&
+                    const bool fileReader = d[10] == entryFileReader;
+                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite || displaced || fileReader) &&
                                       d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
@@ -1085,7 +1087,7 @@ void pollShared(uint32_t requested = 0) {
                     if (length) {
                         if (!addr || length > maxSessionPayload - total || ++sections > maxSessionSections)
                             throw std::runtime_error("invalid shared Mach payload");
-                        auto view = session.mapping(addr, length);
+                        auto view = fileReader ? session.fileMapping(addr, length, nullptr) : session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
                         if (broker) {

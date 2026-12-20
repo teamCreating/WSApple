@@ -911,6 +911,15 @@ public:
         return files.contains(fd) && files.at(fd).readOnlyMount;
     }
 
+    // A read-only view can outlive close, rename and descriptor reuse. The
+    // file object never leaves this worker or gets reopened by guest path.
+    struct FileReader {
+        std::shared_ptr<void> handle;
+        void* base;
+        uint64_t length;
+        void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
+    };
+
     // Views are shared by file identity in the Windows cache manager. Map
     // from a host allocation boundary and expose just the guest subrange.
     Result sharedView(uint64_t fd, uint64_t offset, uint64_t size, bool writable,
@@ -945,6 +954,15 @@ public:
                                   DWORD(aligned >> 32), DWORD(aligned), size_t(skip + size));
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
+        if (view && !offset && !writable && file.readable && !file.readOnlyMount &&
+            hasSystemData() && within(file.name, Mounts::systemDataRoot)) {
+            HANDLE reader = nullptr;
+            if (DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &reader,
+                                FILE_GENERIC_READ, FALSE, 0)) {
+                out = {view, FileReader{{reader, CloseHandle}, view, size}};
+                return status;
+            }
+        }
         if (view) out = std::shared_ptr<void>(std::shared_ptr<void>(view, UnmapViewOfFile),
                                              static_cast<uint8_t*>(view) + skip);
         return status;

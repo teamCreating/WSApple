@@ -189,6 +189,7 @@ class Ports {
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
         uint32_t dataOffset = 0;
+        std::shared_ptr<void> fileTransport{};
         std::shared_ptr<PurgeState> purge{};
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
@@ -350,7 +351,7 @@ class Ports {
             if (length > (64u << 20) - entryBytes) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
-                                                dataShare, entry.dataOffset))
+                                                dataShare, entry.dataOffset, &entry.fileTransport))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));
@@ -2168,6 +2169,9 @@ public:
         // Keep the host resource ceiling even for a larger guest allowance.
         if (hard) nameLimit = std::min(nameLimit, hard);
         nameWarning = soft;
+    }
+    std::shared_ptr<void> fileReader(uint64_t& address, uint32_t length, HANDLE file) {
+        return length <= maxSessionPayload ? session.fileMapping(address, length, file) : nullptr;
     }
     std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length, uint32_t dataOffset) {
         // A private prefix travels with displaced data, never into the guest.

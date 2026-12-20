@@ -73,6 +73,7 @@ class SessionIpc {
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
+    void* (*fileSection)(void*, uint64_t*, uint32_t, const void**, HANDLE) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
     struct SectionRelease {
         decltype(releaseSection) release;
@@ -128,6 +129,7 @@ class SessionIpc {
         control = std::bit_cast<decltype(control)>(GetProcAddress(dll, "phase3_v2_control"));
         message = std::bit_cast<decltype(message)>(GetProcAddress(dll, "phase3_v3_message"));
         section = std::bit_cast<decltype(section)>(GetProcAddress(dll, "phase3_section"));
+        fileSection = std::bit_cast<decltype(fileSection)>(GetProcAddress(dll, "phase3_file_section"));
         releaseSection = std::bit_cast<decltype(releaseSection)>(GetProcAddress(dll, "phase3_release_section"));
         bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(GetProcAddress(dll, "phase3_boot_copy_send_v4"));
         return close && control && message && section && releaseSection;
@@ -359,6 +361,17 @@ public:
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
         return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
+    }
+    // Older bridges cannot transfer file sections. In that case the entry
+    // remains local and the normal live-alias check rejects remote sends.
+    std::shared_ptr<void> fileMapping(uint64_t& addr, uint32_t length, HANDLE file) {
+        if (!fileSection || !task || bool(addr) == bool(file)) return {};
+        const void* lease = nullptr;
+        auto base = addr;
+        void* view = fileSection(task, &base, length, &lease, file);
+        if (!view) return {};
+        addr = base;
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, 0}};
     }
     // Aliasing page views retain the original section even after the last
     // memory-entry right is released. Imported leases have no sender address.

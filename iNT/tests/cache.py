@@ -671,6 +671,11 @@ class SystemRoot(unittest.TestCase):
     def test_boot_inherits_bootstrap_send_right(self):
         self.check_boot_ipc(b"boot IPC OK\n")
 
+    def test_boot_inherits_bootstrap_file_reader(self):
+        data = self.root.parent / "file-reader-data"
+        data.mkdir()
+        self.check_boot_ipc(b"file IPC OK\n", "--system-data", data, "--guest-env", "BOOT_FILE_READER=1")
+
     def test_boot_inherits_registered_send_right(self):
         self.check_boot_ipc(b"registered IPC OK\n", "--guest-env", "BOOT_REGISTERED=1")
 

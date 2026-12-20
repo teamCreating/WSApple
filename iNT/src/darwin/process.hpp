@@ -2401,7 +2401,8 @@ class Process {
     using SharedPages = std::vector<std::shared_ptr<void>>;
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
-                          uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0) {
+                          uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
+                          std::shared_ptr<void>* fileTransport = nullptr) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
@@ -2431,16 +2432,25 @@ class Process {
             if (!*section) return krSpace;
             (*section)->protection = access;
         } else if (sessionShare) {
-            // Re-register only the same complete live mapping. A partial
-            // or replaced range may still form a local entry, but cannot export it.
+            // A section must cover the same contiguous backing at every
+            // address. Only a complete, unchanged session view can be reused.
             const auto& first = pages.at(source);
-            *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
-            for (auto p = source + kPage; *sessionAddress && p < source + size; p += kPage) {
+            bool contiguous = bool(first.view);
+            for (auto p = source + kPage; contiguous && p < source + size; p += kPage) {
                 const auto& page = pages.at(p);
-                if (page.purgeState != first.purgeState || page.view.owner_before(first.view) ||
-                    first.view.owner_before(page.view) ||
-                    page.view.get() != static_cast<uint8_t*>(first.view.get()) + (p - source))
-                    *sessionAddress = 0;
+                contiguous = page.purgeState == first.purgeState && !page.view.owner_before(first.view) &&
+                    !first.view.owner_before(page.view) &&
+                    page.view.get() == static_cast<uint8_t*>(first.view.get()) + (p - source);
+            }
+            if (contiguous) {
+                *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
+                // A regular file can provide an independent, read-only section
+                // bounded to the requested prefix. Never copy it into RAM.
+                if (!*sessionAddress && fileTransport && dataShare && !dataOffset && access == 1) {
+                    auto file = std::get_deleter<Files::FileReader>(first.view);
+                    if (file && file->base == first.view.get() && size <= file->length)
+                        *fileTransport = ports.fileReader(*sessionAddress, uint32_t(size), file->handle.get());
+                }
             }
         }
         struct alignas(64) Storage { uint8_t bytes[kPage]; };

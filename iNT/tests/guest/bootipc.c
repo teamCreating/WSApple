@@ -63,6 +63,72 @@ static int queue_receive(unsigned m[32], unsigned port, unsigned id, unsigned si
            queue_message(m, port, id, size, pid, version);
 }
 
+// Export two pages from the start of a larger read-only file mapping.
+// Keep only an independently opened writable view for the later update.
+static int send_file_reader(unsigned task, unsigned reply, unsigned target, unsigned pid) {
+    const word path = (word)(pid == 2 ? "/var/layer-a" : "/var/layer-b");
+    const unsigned size = 3 * 16384;
+    long writer = call(5, path, 0xa02, 0600, 0, 0, 0);
+    if (writer < 0 || call(201, writer, size, 0, 0, 0, 0)) return 172;
+    long reader = call(5, path, 0, 0, 0, 0, 0);
+    if (reader < 0) return 173;
+    long source = call(197, 0, size, 1, 0x40001, reader, 0);
+    long edit = call(197, 0, size, 3, 0x40001, writer, 0);
+    if (source <= 0 || source % 16384 || edit <= 0 || call(6, reader, 0, 0, 0, 0, 0) ||
+        call(6, writer, 0, 0, 0, 0, 0)) return 174;
+    volatile unsigned *pixels = (volatile unsigned*)edit;
+    pixels[0] = pid;
+    pixels[last_word] = ~pid;
+    unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                         reader_bytes - 1,0,(unsigned)source,(unsigned)(source >> 32),0x500001};
+    if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 || !make[7] ||
+        make[12] != reader_bytes || make[13] || call(73, source, size, 0, 0, 0, 0)) return 175;
+    unsigned offer[32] = {0x80001513,40,target,reply,0,794,1,make[7],0,19u<<16};
+    if (call(-31, (word)offer, 0x103, 40, sizeof offer, reply, 3000) || offer[5] != 795 ||
+        call(-18, task, make[7], 0, 0, 0, 0)) return 176;
+    pixels[0] = pid + 1;
+    pixels[last_word] = ~(pid + 1);
+    unsigned written[32] = {0x1513,24,target,reply,0,796};
+    if (call(-31, (word)written, 0x103, 24, sizeof written, reply, 3000) || written[5] != 797)
+        return 177;
+    return 0;
+}
+
+static int receive_file_reader(unsigned task, unsigned reply, unsigned port, unsigned child,
+                               unsigned version, const volatile unsigned **result) {
+    unsigned request[32];
+    if (!queue_receive(request, port, 794, 40, child, version) || !request[2] ||
+        request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 178;
+    // The imported right cannot export a second file lease. Failure must
+    // leave the send-once reply right available for the acknowledgement.
+    unsigned forward[] = {0x80000012,40,request[2],0,0,798,1,request[7],0,19u<<16};
+    if (call(-31, (word)forward, 1, sizeof forward, 0, 0, 0) != 0x1000000c) return 179;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
+                            0,0,reader_bytes,0,0,0,0x33100001,0,0,0,1,1,2};
+        if (pass == 0) map[23] = 3;
+        if (pass == 1) map[14]++; // The third file page is outside the entry.
+        if (call(-31, (word)map, 3, 100, sizeof map, reply, 0)) return 180;
+        if (pass < 2) {
+            if (map[1] != 36 || map[8] != (pass ? 4 : 17)) return 181;
+            continue;
+        }
+        if (map[1] != 44 || map[8]) return 182;
+        word address = map[9] | ((word)map[10] << 32);
+        if (!address || address % 16384 || call(74, address, reader_bytes, 3, 0, 0, 0) != -13)
+            return 183;
+        *result = (const volatile unsigned*)address;
+    }
+    const volatile unsigned *pixels = *result;
+    unsigned ready[] = {18,24,request[2],0,0,795};
+    if (call(-18, task, request[7], 0, 0, 0, 0) || pixels[0] != child || pixels[last_word] != ~child ||
+        call(-31, (word)ready, 1, sizeof ready, 0, 0, 0)) return 184;
+    if (!queue_receive(request, port, 796, 24, child, version) || !request[2] ||
+        pixels[0] != child + 1 || pixels[last_word] != ~(child + 1)) return 185;
+    unsigned done[] = {18,24,request[2],0,0,797};
+    return call(-31, (word)done, 1, sizeof done, 0, 0, 0) ? 186 : 0;
+}
+
 static int audited_status(unsigned pid, const unsigned token[8], int expected) {
     unsigned status = 0;
     return call(170, pid, 0, (word)&status, sizeof status, (word)token, 0) == expected &&
@@ -522,7 +588,10 @@ int main(int argc, char **args, char **env) {
             replace_boot_child("bootstrap-detached", 0);
             return 87;
         }
-        if (!use_credentials) {
+        if (same(child_mode, "file-reader")) {
+            int error = send_file_reader(task, reply, current, pid);
+            if (error) return error;
+        } else if (!use_credentials) {
             word base = 0;
             if (call(-10, task, (word)&base, reader_bytes, 3, 0, 0)) return 21;
             long data = call(197, 0, 3 * 16384, 3, 0x41002, -1, 0);
@@ -690,6 +759,7 @@ int main(int argc, char **args, char **env) {
 
     int use_credentials = same(mode, "BOOT_CREDENTIALS=accepted");
     int use_bootstrap_exec = same(mode, "BOOT_BOOTSTRAP_EXEC=1");
+    int use_file = same(mode, "BOOT_FILE_READER=1");
     int deny_parent = same(mode, "BOOT_CREDENTIALS=unverified");
     int deny_child = same(mode, "BOOT_CREDENTIALS=untrusted-child");
     int use_registered = use_credentials || same(mode, "BOOT_REGISTERED=1");
@@ -698,7 +768,7 @@ int main(int argc, char **args, char **env) {
                                      {child_gid, advisory_group}, ~0u - 100u, "boot-audit"};
     prepare_credentials(desc, attr, &cred, sizeof attr);
     char *argv[] = {"boot-ipc-child", use_credentials ? "credentials" : use_registered ? "registered" :
-                                    use_bootstrap_exec ? "bootstrap-exec" : 0, 0};
+                                    use_bootstrap_exec ? "bootstrap-exec" : use_file ? "file-reader" : 0, 0};
     if (deny_parent || deny_child) {
         unsigned child = 0;
         long expected = deny_parent ? -1 : -13;
@@ -832,7 +902,11 @@ int main(int argc, char **args, char **env) {
         volatile unsigned *pixels[2] = {0};
         const volatile unsigned char *displaced[2] = {0};
         volatile unsigned *consumer = 0;
-        if (!use_credentials && !use_bootstrap_exec) {
+        const volatile unsigned *file_view = 0;
+        if (use_file) {
+            int error = receive_file_reader(task, reply, receive, child, old_version, &file_view);
+            if (error) return error;
+        } else if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
             for (unsigned pass = 0; pass < reader_passes; ++pass) {
                 if (call(-31, (word)request, audit_trailer | 0x102, 0, sizeof request, target, 3000) ||
@@ -938,6 +1012,8 @@ int main(int argc, char **args, char **env) {
         }
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child ||
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
+        if (file_view && (file_view[0] != child + 1 || file_view[last_word] != ~(child + 1) ||
+            call(73, (word)file_view, reader_bytes, 0, 0, 0, 0))) return 187;
         if (consumer) {
             unsigned mode = 2;
             if (consumer[1] != 16 || consumer[2] != 24 || consumer[8] != child + 2 ||
@@ -971,5 +1047,6 @@ int main(int argc, char **args, char **env) {
         return output(1, "registered IPC OK\n", 18) == 18 ? 0 : 17;
     }
     if (!set_bootstrap(task, reply, 0) || bootstrap(task, reply)) return 10;
+    if (use_file) return output(1, "file IPC OK\n", 12) == 12 ? 0 : 11;
     return output(1, "boot IPC OK\n", 12) == 12 ? 0 : 11;
 }
