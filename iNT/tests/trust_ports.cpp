@@ -293,6 +293,108 @@ static int serviceBootstrapAlias() {
     return 0;
 }
 
+// Exercise backpressure with the real private kernel and one queue slot.
+static int bootSendWait() {
+    using iuwp::SessionIpc;
+    using namespace idroid::ipc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    CHECK(service && !supervisor.call(SessionIpc::insert, service));
+    CHECK(!supervisor.call(SessionIpc::limit, service, 1));
+    auto grant = supervisor.copyBootstrap(service, {12, 501, 501, 2});
+    CHECK(grant.name);
+    iuwp::Ports app(12);
+    app.adoptChildBootstrap(grant, false);
+    Guest guest;
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap);
+    auto reply = trap(M_mach_reply_port);
+    const uint32_t getBootstrap[]{0x1513, 36, task, reply, 0, MIG_task_get_special_port_from_user, 0, 1, 4};
+    std::memcpy(guest.words, getBootstrap, sizeof getBootstrap);
+    CHECK(!trap(M_mach_msg_trap, {0, 3, sizeof getBootstrap, sizeof guest.words, reply}));
+    const uint32_t port = guest.words[7];
+    CHECK(port == app.kernel.bootstrapPort);
+    auto fill = [&] {
+        const uint32_t msg[]{19, 24, port, 0, 0, 0x1111};
+        std::memcpy(guest.words, msg, sizeof msg);
+        return !trap(M_mach_msg_trap, {0, 1, sizeof msg}) && !app.blocking;
+    };
+    std::vector<uint8_t> wire(512), aux;
+    auto word = [&](size_t i) {
+        uint32_t value;
+        std::memcpy(&value, wire.data() + 4 * i, 4);
+        return value;
+    };
+    auto take = [&](uint32_t id) {
+        wire.resize(512);
+        return !supervisor.poll(service, wire, aux) && word(5) == id;
+    };
+    std::vector<std::pair<size_t, uint32_t>> completed;
+    auto poll = [&] {
+        app.blocking = false;
+        guest.current = 9;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        app.fireTimers();
+        app.pollReceivers(guest, [&](size_t thread, uint32_t kr) { completed.emplace_back(thread, kr); });
+    };
+    CHECK(fill());
+    const auto moved = trap(M_mach_reply_port);
+    const uint32_t msg[]{0x80000013, 60, port, 0, 0, 0x2d50, 2, moved, 0, 16 << 16,
+                         2048, 0, 1 << 24, 12, 0xaabbccdd};
+    const uint32_t data[]{0x1234, 0xabcd, 0x4567};
+    std::memcpy(guest.words, msg, sizeof msg);
+    std::memcpy(guest.words + 512, data, sizeof data);
+    CHECK(trap(M_mach_msg_trap, {0, 0x11, sizeof msg}) == MACH_SEND_TIMED_OUT);
+    CHECK(!app.blocking && app.canReceive(moved));
+    guest.current = 6;
+    CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof msg}) && app.blocking);
+    std::memset(guest.words, 0, sizeof guest.words);
+    poll();
+    CHECK(completed.empty() && app.canReceive(moved));
+    CHECK(take(0x1111));
+    poll();
+    CHECK(completed.size() == 1 && completed[0].first == 6 && !completed[0].second);
+    CHECK(!app.canReceive(moved) && take(0x2d50) && word(14) == 0xaabbccdd);
+    CHECK(supervisor.call(SessionIpc::type, word(7)) == TYPE_RECEIVE);
+    uint64_t address = word(10) | uint64_t(word(11)) << 32;
+    CHECK(address && word(13) == sizeof data);
+    auto snapshot = supervisor.mapping(address, word(13));
+    CHECK(snapshot && !std::memcmp(snapshot.get(), data, sizeof data));
+    CHECK(supervisor.poll(service, wire, aux) == MACH_RCV_TIMED_OUT);
+
+    // Once a combined request is enqueued, polling waits only for its reply.
+    CHECK(fill());
+    const uint32_t request[]{0x1513, 24, port, reply, 0, 0x2d53};
+    std::memcpy(guest.words, request, sizeof request);
+    guest.current = 7;
+    CHECK(!trap(M_mach_msg_trap, {0, 3, sizeof request, sizeof guest.words, reply}) && app.blocking);
+    CHECK(take(0x1111));
+    poll();
+    CHECK(completed.size() == 1 && take(0x2d53) && word(2));
+    const uint32_t response[]{18, 24, word(2), 0, 0, 0x2222};
+    poll();
+    CHECK(completed.size() == 1 && supervisor.poll(service, wire, aux) == MACH_RCV_TIMED_OUT);
+    wire.resize(sizeof response);
+    std::memcpy(wire.data(), response, sizeof response);
+    aux.clear();
+    CHECK(!supervisor.send(wire, aux, 0));
+    poll();
+    CHECK(completed.size() == 2 && completed[1].first == 7 && !completed[1].second && guest.words[5] == 0x2222);
+
+    // Destination death must cancel the pending transfer without consuming it.
+    CHECK(fill());
+    auto kept = trap(M_mach_reply_port);
+    const uint32_t transfer[]{0x80000013, 40, port, 0, 0, 0x3333, 1, kept, 0, 16 << 16};
+    std::memcpy(guest.words, transfer, sizeof transfer);
+    CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof transfer}) && app.blocking);
+    CHECK(!supervisor.call(SessionIpc::destroy, service));
+    poll();
+    CHECK(completed.size() == 3 && completed[2].second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
+    std::puts("Boot queue backpressure, OOL snapshots, reply and cancellation passed");
+    return 0;
+}
+
 static int hybridNotificationRight() {
     using iuwp::SessionIpc;
     using idroid::ipc::TYPE_SEND;
@@ -429,7 +531,7 @@ static int hybridNotificationRight() {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap") return serviceBootstrapAlias();
+    if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap") return serviceBootstrapAlias() || bootSendWait();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!sameNameCopySend());
     CHECK(!partialDelivery());

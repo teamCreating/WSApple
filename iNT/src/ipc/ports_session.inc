@@ -82,9 +82,43 @@ uint32_t sharedService(const idroid::ipc::MsgArgs& m, bool checkIn, std::string_
     return kr;
 }
 
+// All names and mappings prepared for a send stay private until WSM accepts
+// the packet. This object is destroyed before SessionIpc, including on exit
+// while the guest is blocked. No guest pointers are read by a retry.
+struct SendWait {
+    SessionIpc& ipc;
+    ReceivePlan plan;
+    std::vector<uint8_t> bytes, aux;
+    std::vector<std::shared_ptr<void>> snapshots;
+    std::map<uint32_t, uint32_t> exports, used;
+    std::vector<uint32_t> moved;
+    size_t total = 0;
+    struct Source { uint32_t shared, transit, sends; };
+    std::map<uint32_t, Source> sources;
+
+    SendWait(SessionIpc& session, const ReceivePlan& receive) : ipc(session), plan(receive) {}
+    ~SendWait() {
+        for (auto [_, raw] : exports) ipc.call(SessionIpc::destroy, raw);
+    }
+};
+std::deque<std::unique_ptr<SendWait>> senders;
+Clock::time_point sendPoll = Clock::time_point::max();
+
+bool canHoldSend(const SendWait& packet) const {
+    // Bound every retained resource independently of guest thread count.
+    if (senders.size() >= 64) return false;
+    size_t payload = packet.total, sections = packet.snapshots.size(), aliases = packet.exports.size();
+    for (auto& pending : senders) {
+        payload += pending->total;
+        sections += pending->snapshots.size();
+        aliases += pending->exports.size();
+    }
+    return payload <= maxSessionPayload && sections <= maxSessionSections && aliases <= 256;
+}
+
 template<class Guest>
-uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
-                    std::vector<uint8_t>& aux) {
+std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
+                                   std::vector<uint8_t>& aux, const ReceivePlan& plan) {
     using namespace idroid::ipc;
     auto dest = m.bits & 255;
     auto local = (m.bits >> 8) & 255;
@@ -99,26 +133,25 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
         target = p.shared;
     }
     if ((local != 21 && local != 0) || bool(local) != bool(m.local)) return MACH_SEND_INVALID_HEADER;
-    std::vector<uint8_t> bytes(m.send_size);
+    auto packet = std::make_unique<SendWait>(session, plan);
+    auto& bytes = packet->bytes;
+    bytes.resize(m.send_size);
     if (!guest.copyIn(m.buf, bytes.data(), bytes.size())) return MACH_SEND_INVALID_DATA;
 
     // Allocate counterparts only for explicitly transferred receive rights
     // and callbacks. Keep changes private until WSM accepts the message.
-    struct Pending {
-        SessionIpc& ipc;
-        std::map<uint32_t, uint32_t> ports{};
-        ~Pending() { for (auto [_, raw] : ports) ipc.call(SessionIpc::destroy, raw); }
-    } pending{session};
+    auto& exports = packet->exports;
     auto exportPort = [&](uint32_t name) -> uint32_t {
         if (!canReceive(name) || name == m.remote) return 0;
         auto& port = ports.at(name);
+        packet->sources[name] = {port.shared, port.transit, port.sends};
         if (port.shared) return port.shared;
         if (timers.contains(name) || port.published || port.connectionFor ||
             connections.contains(name) || (trustServer && (name == peer || name == answer))) return 0;
-        if (pending.ports.contains(name)) return pending.ports.at(name);
+        if (exports.contains(name)) return exports.at(name);
         auto raw = session.call(SessionIpc::allocate);
         if (!raw) return 0;
-        pending.ports[name] = raw;
+        exports[name] = raw;
         if (port.sends && session.call(SessionIpc::insert, raw)) return 0;
         if (port.limit) session.call(SessionIpc::limit, raw, port.limit);
         return raw;
@@ -128,11 +161,11 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
     Header h{(m.bits & complexMessage) | (local << 8) | (dest == moveSend ? copySend : dest),
              m.send_size, target, reply, 0, m.id};
     std::memcpy(bytes.data(), &h, sizeof h);
-    std::vector<uint32_t> moved;
-    std::map<uint32_t, uint32_t> used;
-    std::vector<std::shared_ptr<void>> snapshots;
+    auto& moved = packet->moved;
+    auto& used = packet->used;
+    auto& snapshots = packet->snapshots;
     std::vector<std::pair<uint64_t, uint32_t>> deallocate;
-    size_t total = 0;
+    auto& total = packet->total;
     if (dest == moveSend) ++used[m.remote];
     if (m.bits & complexMessage) {
         if (bytes.size() < 28) return sendTooSmall;
@@ -229,12 +262,33 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
     // The private WSM kernel snapshots the authenticated task at enqueue.
     // Do not put identity data in the guest-controlled auxiliary vector.
     auto kr = session.send(bytes, aux, uint32_t(m.timeout_ms));
+    // The bridge probes with MACH_SEND_TIMEOUT even when the guest did not
+    // request it. Park only that guest thread. An OOL deallocate range could
+    // be unmapped and reused while parked, so retain its immediate result.
+    if (kr == MACH_SEND_TIMED_OUT && !(m.options & 0x10) && systemTransport() &&
+        once == sessionOnce.end() && deallocate.empty() && guest.memory.hasThreadPointer() &&
+        canHoldSend(*packet)) {
+        for (auto [name, _] : used) {
+            if (memoryEntries.contains(name)) continue;
+            const auto& port = ports.at(name);
+            packet->sources[name] = {port.shared, port.transit, port.sends};
+        }
+        packet->aux = std::move(aux);
+        senders.push_back(std::move(packet));
+        sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
+        return std::nullopt;
+    }
     if (kr) return kr;
     for (auto [source, length] : deallocate)
         guest.machChange({kTaskName, source, length}, true);
-    for (auto [name, raw] : pending.ports) ports.at(name).shared = raw;
-    pending.ports.clear();
-    for (auto name : moved) {
+    commitShared(*packet);
+    return success;
+}
+
+void commitShared(SendWait& packet) {
+    for (auto [name, raw] : packet.exports) ports.at(name).shared = raw;
+    packet.exports.clear();
+    for (auto name : packet.moved) {
         leaveSets(name);
         auto& p = ports.at(name);
         if (p.watchPid) {
@@ -252,7 +306,7 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
             destroy(name);
         }
     }
-    for (auto [name, n] : used) {
+    for (auto [name, n] : packet.used) {
         if (memoryEntries.contains(name)) {
             auto& refs = kernelSends.at(name);
             refs -= n;
@@ -267,12 +321,58 @@ uint32_t sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t
         port.sends -= n;
         if (!port.sends && !port.inFlight && port.transit == UINT32_MAX) destroy(name);
     }
-    if (once != sessionOnce.end()) {
-        sessionOnce.erase(once);
-        nameGone(m.remote, false);
-    }
+    auto remote = packet.plan.wait.message.remote;
+    if (sessionOnce.erase(remote)) nameGone(remote, false);
     sessionPoll = Clock::now();
-    return 0;
+}
+
+uint32_t retryShared(SendWait& packet) {
+    using namespace idroid::ipc;
+    auto remote = packet.plan.wait.message.remote;
+    if (sessionDisconnected || !sharedSendTarget(remote) || !ports.contains(remote) ||
+        !ports.at(remote).sends || ports.at(remote).shared != field<uint32_t>(packet.bytes.data() + 8))
+        return MACH_SEND_INVALID_DEST;
+    // Another guest thread may have destroyed, transferred or exported a
+    // right while this thread slept. Never apply stale changes after enqueue.
+    for (auto [name, source] : packet.sources) {
+        auto it = ports.find(name);
+        if (it == ports.end() || it->second.shared != source.shared ||
+            it->second.transit != source.transit || it->second.sends != source.sends)
+            return MACH_SEND_INVALID_RIGHT;
+    }
+    for (auto [name, n] : packet.used) {
+        if (packet.sources.contains(name)) continue;
+        auto send = kernelSends.find(name);
+        if (!memoryEntries.contains(name) || send == kernelSends.end() ||
+            !send->second || send->second < n) return MACH_SEND_INVALID_RIGHT;
+    }
+    for (auto name : packet.moved) {
+        auto& port = ports.at(name);
+        if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0))
+            return MACH_SEND_INVALID_RIGHT;
+    }
+    return session.send(packet.bytes, packet.aux, 0);
+}
+
+template<class Guest, class Notify>
+void pollSenders(Guest& guest, Notify& notify) {
+    if (senders.empty() || (!sessionDisconnected && Clock::now() < sendPoll)) return;
+    for (auto it = senders.begin(); it != senders.end();) {
+        auto& packet = **it;
+        auto kr = retryShared(packet);
+        if (kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
+            ++it;
+            continue;
+        }
+        auto plan = packet.plan;
+        if (trace) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x",
+                               plan.wait.message.remote, plan.wait.message.id, plan.wait.message.send_size, kr);
+        if (!kr) commitShared(packet);
+        it = senders.erase(it);
+        if (kr) notify(plan.wait.thread, kr);
+        else if (auto result = finishMessage(guest, plan)) notify(plan.wait.thread, *result);
+    }
+    sendPoll = senders.empty() ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(3);
 }
 
 // A subscription controls notification delivery, not whether a port dies.

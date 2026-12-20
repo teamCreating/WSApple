@@ -63,3 +63,11 @@ Windows x64 上执行 ./test.ps1 -Suite WSM，按顶层程序汇总，排除重�
 对照 [XNU 活动跟踪校验](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_memorystatus.c) 分开处理请求位和公开状态位，保留延迟策略，拒绝缺少前置位及同时选中两种延迟的组合。GET 读到 3，置脏后读到 7，父进程查询和 Jetsam 列表都可见空闲退出资格。保留原有不启用空闲退出的子进程对照。仅模拟标志和查询，未实现内存压力下的实际回收。
 
 单独编译本次活动跟踪修复及 bootipc 后，SystemBoot 6 组均通过。build/phase5a-dirty-151219/workers/16.stderr.log 中真实 logd_helper 已接受请求并处理 IPC。logd 的下一处故障是 /private/var/db/diagnostics/logd.0.log 打开失败和 0x10001ee38 断点。仍未验证图形会话。
+
+## 2026-12-20 15:17:05 UTC+08:00 · iOS 5A 共享 Mach 发送等待
+
+真实 backboardd 通过 0x2d50 注册 logd 时没有要求发送超时。原桥用零时限探测队列，队满返回 0x10000004，导致 libdispatch 断言。现在仅在 System Mode 的普通共享发送中挂起当前客体线程，保留消息快照与待转移权利，在调度器中轮询重试。接收阶段只在发送成功后启动。保留显式超时和本地发送语义，带来源释放的 OOL 和 send-once 暂不挂起，防止重试误释放已重映射的页。待发上限按进程为 64 条、16 MiB 外置数据、64 个映射和 256 个临时端口。
+
+SystemBoot、Quick、Shared 及端口、Hybrid 测试通过。单槽队列回归验证改写原缓冲区后的 OOL 快照、组合收发、接收权一次转移和目标消失，另重复 8 次通过。build/phase5a-shared-151345/workers/12.stderr.log 已将原断言位置转为发送等待，宿主仍在预算结束时退出 125。
+
+更正上一条的故障因果。新建日志目录后 logd.0.log 成功写入，仍在同一位置中断。日志给出 Connection interrupted，worker 16 第 814 行显示真实 logd_helper 对 3240 号 MIG 请求返回 match=0，跨任务传递中还需保留服务端口与连接的身份关联。

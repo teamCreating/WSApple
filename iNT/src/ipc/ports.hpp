@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <deque>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -85,6 +86,11 @@ class Ports {
         uint32_t auxCapacity;
         Clock::time_point deadline;
         bool sharedReply;
+    };
+    struct ReceivePlan {
+        ReceiveWait wait;
+        uint32_t timeout;
+        bool badVector;
     };
     std::deque<ReceiveWait> receivers;
     static_assert(sizeof(Header) == 24);
@@ -1150,8 +1156,8 @@ class Ports {
     }
 
     template<class Guest>
-    uint32_t send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
-                  std::optional<uint32_t> count) {
+    std::optional<uint32_t> send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
+                                 std::optional<uint32_t> count, const ReceivePlan& plan) {
         using namespace idroid::ipc;
         if (m.send_size < sizeof(Header) || m.send_size % 4 || m.send_size > 65536)
             return MACH_SEND_INVALID_DATA;
@@ -1174,8 +1180,9 @@ class Ports {
             }
         }
         if (sharedSendTarget(m.remote)) {
-            auto kr = sendShared(guest, m, count, aux);
-            if (trace) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x", m.remote, m.id, m.send_size, kr);
+            auto kr = sendShared(guest, m, count, aux, plan);
+            if (trace && kr) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x", m.remote, m.id, m.send_size, *kr);
+            if (trace && !kr) std::fprintf(stderr, " ipc=send-wait port=%x id=%x size=%u", m.remote, m.id, m.send_size);
             return kr;
         }
         if (kernel.serviceEndpoint(m.remote) && kernelSends.contains(m.remote)) {
@@ -1488,6 +1495,24 @@ class Ports {
         return small ? MACH_RCV_TOO_LARGE : MACH_MSG_SUCCESS;
     }
 
+    // A combined trap enters this phase exactly once, after its send commits.
+    // The saved thread may differ from the one polling the transport.
+    template<class Guest>
+    std::optional<uint32_t> finishMessage(Guest& guest, ReceivePlan plan) {
+        using namespace idroid::ipc;
+        auto& w = plan.wait;
+        if (!(w.message.options & 2)) return success;
+        if (plan.badVector) return 0x10004013;
+        auto result = receive(guest, w.message, w.auxBuffer, w.auxCapacity);
+        if (result != MACH_RCV_TIMED_OUT || !guest.memory.hasThreadPointer()) return result;
+        if (w.message.options & 0x100) { // MACH_RCV_TIMEOUT starts at receive.
+            if (!plan.timeout) return result;
+            w.deadline = Clock::now() + std::chrono::milliseconds(plan.timeout);
+        }
+        receivers.push_back(w);
+        return std::nullopt;
+    }
+
     template<class Guest>
     uint32_t message(Guest& guest, const Args& a, bool packed) {
         using namespace idroid::ipc;
@@ -1557,27 +1582,21 @@ class Ports {
         constexpr uint32_t makeSendOnce = 21;
         const bool sharedReply = (m.options & 3) == 3 && m.local && m.local == m.rcv_name &&
                                  ((m.bits >> 8) & 255) == makeSendOnce && sharedSendTarget(m.remote);
-        if (m.options & 1)
-            if (auto code = send(guest, m, std::move(aux), packed ? std::optional(uint32_t(a[5])) : std::nullopt))
-                return code;
-        if (receiveBuffer) m.buf = receiveBuffer;
-        if ((m.options & 2) && (m.options & vectorOption) &&
-            (!uint32_t(a[6]) || (uint32_t(a[6]) == 2 && (!auxBuffer || auxCapacity < 8))))
-            return 0x10004013;
-        if (m.options & 2) {
-            auto result = receive(guest, m, auxBuffer, auxCapacity);
-            if (result != MACH_RCV_TIMED_OUT || !guest.memory.hasThreadPointer()) return result;
-            auto deadline = Clock::time_point::max();
-            if (m.options & 0x100) { // MACH_RCV_TIMEOUT
-                auto ms = uint32_t(a[packed ? 7 : 5]);
-                if (!ms) return result;
-                deadline = Clock::now() + std::chrono::milliseconds(ms);
+        ReceivePlan plan{{guest.current, m, auxBuffer, auxCapacity, Clock::time_point::max(), sharedReply},
+                         uint32_t(a[packed ? 7 : 5]), (m.options & vectorOption) &&
+                         (!uint32_t(a[6]) || (uint32_t(a[6]) == 2 && (!auxBuffer || auxCapacity < 8)))};
+        if (receiveBuffer) plan.wait.message.buf = receiveBuffer;
+        if (m.options & 1) {
+            auto count = packed ? std::optional(uint32_t(a[5])) : std::nullopt;
+            auto code = send(guest, m, std::move(aux), count, plan);
+            if (!code) {
+                blocking = true;
+                return success;
             }
-            // The send phase has completed, including any moved rights. Only
-            // retry receive when a reply arrives, the transport dies or the timeout fires.
-            receivers.push_back({guest.current, m, auxBuffer, auxCapacity, deadline, sharedReply});
-            blocking = true;
+            if (*code) return *code;
         }
+        if (auto result = finishMessage(guest, plan)) return *result;
+        blocking = true;
         return success;
     }
 
@@ -1595,6 +1614,7 @@ public:
     void waitForService(Clock::time_point when) { trustClient->waitUntil(when); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
+        next = std::min(next, sendPoll);
         for (auto& [_, deadline] : timers)
             if (deadline) next = std::min(next, machDeadline(*deadline));
         return next;
@@ -1620,6 +1640,7 @@ public:
         }
     }
     bool receiverReady() const {
+        if (!senders.empty() && (sessionDisconnected || sendPoll <= Clock::now())) return true;
         for (auto& w : semaphoreWaiters)
             if (w.signalled || !semaphores.contains(w.name) || w.deadline <= Clock::now()) return true;
         for (auto& w : receivers) {
@@ -1632,7 +1653,8 @@ public:
     template<class Guest, class Notify>
     Clock::time_point pollReceivers(Guest& guest, Notify notify) {
         using namespace idroid::ipc;
-        auto next = Clock::time_point::max();
+        pollSenders(guest, notify);
+        auto next = sendPoll;
         for (auto it = semaphoreWaiters.begin(); it != semaphoreWaiters.end();) {
             uint32_t result;
             if (it->signalled) result = success;
