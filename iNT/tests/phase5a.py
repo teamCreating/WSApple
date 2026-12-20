@@ -55,6 +55,7 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
                           r" resumed thread=[1-9][0-9]* -> 0")
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
+WINDOW_WAKE = re.compile(r"window-hid queue-wake port=(?!ffffffff$)[1-9a-f][0-9a-f]{0,7}")
 
 
 PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
@@ -135,7 +136,7 @@ def inspect_panel(folder, display, panels, attempts):
     return result
 
 
-def record_milestone(events, number, line):
+def record_milestone(events, number, line, *, window_hid=False):
     """Only retain line numbers, trap outcomes and guest code addresses."""
     if stop := events.get("stop"):
         frames = stop["frames"]
@@ -146,6 +147,12 @@ def record_milestone(events, number, line):
         return
     if stop := STOP.fullmatch(line):
         events["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
+        return
+    if window_hid and WINDOW_WAKE.fullmatch(line):
+        # A queued wake does not establish that the guest consumed an event.
+        samples = events.setdefault("windowHidQueueWake", [])
+        if len(samples) < 16:
+            samples.append({"line": number})
         return
     if received := DISPLAY_RECV.fullmatch(line):
         samples = events.setdefault("displayReceive5b91d9", [])
@@ -220,7 +227,7 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def inspect_worker(path, pid, expected, via_proxy, scanout=None):
+def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -235,7 +242,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None):
     for number, line in trace_lines(path):
         if not line:
             continue
-        clue = {"line": number, "text": line[-360:]}
+        clue = {"line": number, "text": "window-hid" if "window-hid " in line else line[-360:]}
         if line == scanout:
             # Other sequences can be present, but only one exact handoff
             # between this image's dyld registration and its end is valid.
@@ -258,7 +265,9 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None):
             if int(match[1], 16) == pid:
                 current["dyldLine"] = number
         elif track and current and current["dyldLine"] and len(images) == target_index + 1:
-            record_milestone(milestones, number, line)
+            record_milestone(milestones, number, line, window_hid=(
+                window and expected == TARGETS["com.apple.backboardd"] and "exit" not in result and
+                current["uid"] == current["gid"] == 501 and current["version"] > 1))
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
             del result["recentLookups"][:-5]
@@ -301,7 +310,7 @@ def trace_lines(path):
             yield number, raw.rstrip("\r\n")
 
 
-def inspect_boot(folder, identifiers, display=None):
+def inspect_boot(folder, identifiers, display=None, *, window=False):
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in SERVICES.items()}
     result = {"services": services}
@@ -309,7 +318,7 @@ def inspect_boot(folder, identifiers, display=None):
     spawns = {}
     panels = []
     for number, line in trace_lines(folder / "startup.stderr.log"):
-        if display and line.startswith("system-panel ") and len(panels) < 2:
+        if display and not window and line.startswith("system-panel ") and len(panels) < 2:
             panels.append((number, PANEL.fullmatch(line)))
         if "child-table-full=" in line or "unsupported-spawn-" in line:
             diagnostics.append(line)
@@ -350,10 +359,10 @@ def inspect_boot(folder, identifiers, display=None):
                                error="Missing matching launchd identity or successful spawn")
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
-                                          scanout if service is backboard else None))
+                                          scanout if service is backboard else None, window=window))
             service["imageVerified"] |= attempt["imageVerified"]
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
-    if display:
+    if display and not window:
         result["panelOutput"] = inspect_panel(folder, display, panels, backboard["attempts"])
     return result
 
@@ -367,6 +376,8 @@ def main(argv=None):
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
     parser.add_argument("--boot-process-limit", type=int, default=24)
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--window", action="store_true",
+                        help="show the boot display in a window instead of capturing panel.bmp (requires --display)")
     parser.add_argument("--prepare-log-dirs", action="store_true",
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
@@ -374,6 +385,8 @@ def main(argv=None):
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
+    if args.window and not args.display:
+        parser.error("--window requires --display")
     if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
         parser.error("execution limits must be positive and --boot-process-limit must be 2..64")
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
@@ -390,10 +403,11 @@ def main(argv=None):
                "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.display:
-        command.extend(["--display", args.display, "--frame", folder / "panel.bmp"])
+        command.extend(["--display", args.display])
+        command.extend(["--window"] if args.window else ["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
-              "display": args.display, "bootProcessLimit": args.boot_process_limit,
+              "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [],
@@ -427,13 +441,13 @@ def main(argv=None):
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
-        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display))
+        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window))
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         report["error"] = str(error)
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
-    if args.display:
+    if args.display and not args.window:
         print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
     print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
     if "error" in report:

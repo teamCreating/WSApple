@@ -54,6 +54,7 @@ DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit
 
 PANEL = "system-panel pid=45 version=57 token=1 surface=42 size=2x2 sequence=1\n"
 SCANOUT = PANEL.replace("system-panel", "system-scanout")
+WAKE = "window-hid queue-wake port=7a03\n"
 PIXELS = b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x57\xff"
 BITMAP = (struct.pack("<2sIHHI", b"BM", 70, 0, 0, 54) +
           struct.pack("<IiiHHIIiiII", 40, 2, -2, 1, 32, 0, 16, 0, 0, 0, 0) + PIXELS)
@@ -208,7 +209,12 @@ class BootEvidence(unittest.TestCase):
             self.assertIn("--trace", command)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
-            if "--display" in extra:
+            self.assertEqual("--window" in command, "--window" in extra)
+            if "--window" in extra:
+                self.assertEqual(command[-3:], ["--display", extra[extra.index("--display") + 1], "--window"])
+                self.assertNotIn("--frame", command)
+                trace += SCANOUT + WAKE
+            elif "--display" in extra:
                 self.assertEqual(command[command.index("--frame") + 1], self.evidence / "panel.bmp")
             else:
                 self.assertNotIn("--frame", command)
@@ -228,8 +234,52 @@ class BootEvidence(unittest.TestCase):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
 
+    def test_window_requires_display(self):
+        with patch.object(subprocess, "run") as run, self.assertRaises(SystemExit):
+            phase5a.main([*self.args, "--window"])
+        run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+
+    def test_window_wake_does_not_prove_display_or_delivery(self):
+        code, report = self.run_collector("--window", "--display", "393x852@3")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["window"])
+        self.assertNotIn("panelOutput", report)
+        self.assertFalse((self.evidence / "panel.bmp").exists())
+        attempt = report["services"]["com.apple.backboardd"]["attempts"][0]
+        self.assertEqual(attempt["milestones"], {"windowHidQueueWake": [{"line": 6}]})
+        self.assertNotIn("scanoutLine", attempt)
+        self.assertNotIn("port=7a03", json.dumps(attempt))
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A", "serviceReadiness"):
+            self.assertEqual(report[key], "unverified")
+        # Even a matching bitmap and trace cannot turn a window run into a capture.
+        (self.evidence / "panel.bmp").write_bytes(BITMAP)
+        (self.evidence / "startup.stderr.log").write_text(STARTUP + PANEL, encoding="utf-8")
+        self.assertNotIn("panelOutput", phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True))
+
+    def test_window_wake_requires_the_verified_backboard_image(self):
+        def wakes(trace, *, proxy=True, expected=BACK, window=True):
+            path = self.folder / "45.stderr.log"
+            path.write_text(trace, encoding="utf-8")
+            attempt = phase5a.inspect_worker(path, 45, expected, proxy, window=window)
+            self.assertNotIn("x=123", json.dumps(attempt))
+            return attempt.get("milestones", {}).get("windowHidQueueWake", [])
+
+        self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + WAKE, window=False))
+        self.assertFalse(wakes(PROXY_IMAGE + image(45, SPRING, 57) + WAKE, expected=SPRING))
+        for marker in (BACK_IMAGE.replace("uid=501", "uid=0"), BACK_IMAGE.replace("platform=1", "platform=0"),
+                       BACK_IMAGE.replace("pid=45", "pid=46"), BACK_IMAGE.replace("f 2d ", "f 2e ")):
+            self.assertFalse(wakes(PROXY_IMAGE + marker + WAKE))
+        invalid = ("guest " + WAKE + WAKE.replace("7a03", "0") + WAKE.replace("7a03", "ffffffff") +
+                   WAKE.replace("7a03", "123456789") + WAKE.rstrip() + " x=123\n")
+        self.assertFalse(wakes(PROXY_IMAGE + WAKE + BACK_IMAGE.replace("pc=", WAKE + "pc=") + invalid))
+        for end in (STOP, "pc=ab exit[1] 0 -> 0\n", image(45, "/other", 58)):
+            self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + end + WAKE))
+        self.assertEqual(wakes(BACK_IMAGE + WAKE * 20, proxy=False), [{"line": n} for n in range(3, 19)])
+
     def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
         code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)
+        self.assertFalse(report["window"])
         self.assertEqual(code, 1)
         self.assertTrue(report["timedOut"] and report["targetImagesVerified"])
         self.assertEqual(report["panelOutput"], {
