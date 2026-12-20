@@ -44,6 +44,7 @@ class Ports {
         bool holdsDestinationSend = false;
         uint32_t memoryReply = 0;
         uint32_t surfaceReply = 0;
+        KernelMessages::SwapReply swapReply{};
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -341,10 +342,17 @@ class Ports {
         }
     }
 
+    KernelMessages::IOObject* swapOwner(KernelMessages::SwapReply offer) {
+        auto it = ioObjects.find(offer.client);
+        if (it == ioObjects.end() || it->second.consumed || it->second.offered != offer.token) return nullptr;
+        return &it->second;
+    }
     void discard(const Envelope& envelope) {
         auto& bytes = envelope.bytes;
         if (envelope.memoryReply) releaseEntry(envelope.memoryReply, false);
         if (envelope.surfaceReply) surfaces.finishReply(envelope.surfaceReply, false);
+        if (envelope.swapReply.token)
+            if (auto client = swapOwner(envelope.swapReply)) client->offered = 0;
         // Drop a never-delivered object when its reply port is destroyed.
         if (!envelope.local && (bytes.size() == 40 || bytes.size() == 52) &&
             (field<uint32_t>(bytes.data()) & complexMessage) && field<uint32_t>(bytes.data() + 24) == 1
@@ -1303,6 +1311,7 @@ class Ports {
             if (queued + maxReply > (4u << 20)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> outOfLine;
             uint32_t memoryReply = 0, surfaceReply = 0;
+            KernelMessages::SwapReply swapReply{};
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
             auto makeIOObject = [&](KernelMessages::IOObject it) -> std::pair<uint32_t, uint32_t> {
@@ -1327,7 +1336,7 @@ class Ports {
             auto bytes = kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
                 matching ? kernel.matchingReply(m, request, makeIOObject) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
-                                                                    kernelSends.at(m.remote), guest, surfaces, surfaceReply) :
+                                                                    kernelSends.at(m.remote), guest, surfaces, surfaceReply, swapReply) :
                 (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
@@ -1393,6 +1402,7 @@ class Ports {
             auto cost = bytes.size() + outOfLine.size();
             if (queued + cost > maxQueuedBytes) {
                 if (surfaceReply) surfaces.finishReply(surfaceReply, false);
+                if (swapReply.token) ioObjects.at(swapReply.client).offered = 0;
                 return MACH_SEND_TIMED_OUT;
             }
             if (surface && m.id == MIG_io_service_close) retireSurfacesIfClosed();
@@ -1401,6 +1411,7 @@ class Ports {
                                            m.remote == KernelMessages::bootstrap, std::move(outOfLine)});
             reply->second.queue.back().memoryReply = memoryReply;
             reply->second.queue.back().surfaceReply = surfaceReply;
+            reply->second.queue.back().swapReply = swapReply;
             // A special-port reply carries a guest right with a kernel
             // sender. Retain it until copyout or destruction of the queue.
             auto& envelope = reply->second.queue.back();
@@ -1503,15 +1514,17 @@ class Ports {
         if (q.empty()) return MACH_RCV_TIMED_OUT;
         auto& envelope = q.front();
         auto& bytes = envelope.bytes;
-        if (envelope.surfaceReply && !surfaces.hasPending(envelope.surfaceReply)) {
-            // The last user client closed before this reply was delivered.
-            // Never expose addresses from an already retired mapping.
+        auto swap = envelope.swapReply.token ? swapOwner(envelope.swapReply) : nullptr;
+        if ((envelope.surfaceReply && !surfaces.hasPending(envelope.surfaceReply)) ||
+            (envelope.swapReply.token && !swap)) {
+            // Never deliver a retired mapping or a closed client's swap token.
             queued -= bytes.size() - 36;
             bytes.resize(36);
             uint32_t size = 36, kr = IOSurfaceStore::missing;
             std::memcpy(bytes.data() + 4, &size, 4);
             std::memcpy(bytes.data() + 32, &kr, 4);
             envelope.surfaceReply = 0;
+            envelope.swapReply = {};
         }
         auto auxSize = uint32_t(envelope.aux.size());
         auto trailerBytes = trailerSize(uint32_t(m.options));
@@ -1595,6 +1608,7 @@ class Ports {
             guest.copyOut(m.buf + size, trailer, trailerBytes);
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
+            if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
             if (!bodyError && envelope.sender == Sender::session && systemTransport())
                 observePeer(envelope.bootAudit);
             if (auxBuffer) {

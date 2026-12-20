@@ -298,9 +298,9 @@ static int mobileFramebuffer() {
         return msg[1] == 340 && msg[5] == 2965 && !msg[8] && msg[9] == 0x120 && msg[16] &&
                !msg[82] && !msg[83] && !msg[84];
     };
-    auto sendOnly = [&](uint32_t port, std::span<const uint32_t> body) {
+    auto sendOnly = [&](uint32_t port, std::span<const uint32_t> body, uint32_t dest = 0) {
         uint32_t bytes = uint32_t(24 + body.size_bytes());
-        uint32_t head[]{0x1513, bytes, client, port, 0, MIG_io_connect_method};
+        uint32_t head[]{0x1513, bytes, dest ? dest : client, port, 0, MIG_io_connect_method};
         std::memcpy(msg, head, sizeof head);
         std::ranges::copy(body, msg + 6);
         return trap(M_mach_msg_trap, {0, 1, bytes});
@@ -356,6 +356,84 @@ static int mobileFramebuffer() {
     CHECK(!surfaceTrap(5, id) && views.size() == 2 && surfaceTrap(2, id) && surfaceTrap(5, id));
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, pending, 1, UINT32_MAX}));
     CHECK(!rpc(client, MIG_io_connect_method, lookup) && msg[1] == 36 && msg[8] && views.empty());
+
+    // A second surface includes both a nonzero starting offset and row padding.
+    // Exercise the real 2865 path with an independent, synchronous host sink.
+    uint32_t padded[53]{};
+    std::memcpy(padded, create, sizeof create);
+    padded[6] += 32; ++padded[8]; padded[32] &= 0x7fffffff;
+    padded[35] = 0x08000010;
+    std::memcpy(padded + 36, "IOSurfaceOffset", 16);
+    padded[40] = 0x84000020; padded[41] = 64; padded[47] = 0xc68;
+    CHECK(!rpc(client, MIG_io_connect_method, padded) && created() && views.size() == 2);
+    auto source = msg[16];
+    auto base = msg[10] | (uint64_t(msg[11]) << 32);
+    CHECK(views.contains(base) && views.at(base).length == 448);
+    auto pixelsIn = static_cast<uint8_t*>(views.at(base).owner.get());
+    CHECK(!surfaceTrap(2, source));
+    std::memset(pixelsIn, 0xab, 448);
+    std::vector<uint8_t> expected(17 * 3 * 4);
+    for (size_t i = 0; i < expected.size(); ++i)
+        pixelsIn[64 + i / 68 * 128 + i % 68] = expected[i] = uint8_t(i);
+    CHECK(!rpc(service, MIG_io_service_open_extended, open, true) && msg[7] && !msg[12]);
+    auto fb = msg[7];
+    CHECK(!rpc(service, MIG_io_service_open_extended, open, true) && msg[7] && !msg[12]);
+    auto other = msg[7];
+    uint32_t begin[15]{0, 1, 4}, end[15 + 0x830 / 4]{0, 1, 5, 0, 0x830};
+    uint32_t wait[21]{0, 1, 6, 3}, cancel[17]{0, 1, 0x34, 1};
+    auto swap = end + 5;
+    begin[10] = 1;
+    swap[0xdc / 4] = source;
+    swap[0x18c / 4] = 1;
+    swap[0xf4 / 4] = swap[0x154 / 4] = 17;
+    swap[0xf8 / 4] = swap[0x158 / 4] = 3;
+    auto method = [&](uint32_t dest, std::span<const uint32_t> body) {
+        return !rpc(dest, MIG_io_connect_method, body) && msg[5] == 2965 && !msg[8] &&
+               msg[1] == (body[2] == 4 ? 60u : 52u);
+    };
+    unsigned attempts = 0, presented = 0;
+    iuwp::Frame captured{};
+    app.kernel.present = [&](iuwp::Frame) { ++presented; };
+    CHECK(!method(fb, begin)); // An application presenter cannot satisfy SwapBegin.
+    app.kernel.scanout = [&](iuwp::Frame frame, uint32_t token, uint32_t surface) {
+        if (++attempts == 1 || surface != source || token != wait[4]) return false;
+        captured = std::move(frame);
+        return true;
+    };
+    pending = trap(M_mach_reply_port);
+    CHECK(!sendOnly(pending, begin, fb) && app.messageSize(pending) == 60 && !method(fb, begin));
+    CHECK(trap(M_mach_msg_trap, {0, 2, 0, 24, pending}) == idroid::ipc::MACH_RCV_TOO_LARGE);
+    CHECK(method(fb, begin) && msg[10] == 1 && msg[11] && !msg[12]);
+    wait[4] = cancel[4] = swap[0xd8 / 4] = msg[11];
+    CHECK(!method(fb, begin) && !method(other, end) && !method(other, cancel) && !method(fb, wait));
+    CHECK(!method(fb, end)); // The configured panel is larger than this surface.
+    app.kernel.display = {17, 3, 1};
+    CHECK(!method(fb, end) && msg[8] == 0xe00002d5 && !surfaceTrap(3, source));
+    for (auto offset : {0xd8, 0xdc, 0xe0, 0xec, 0xf4, 0x14c, 0x158, 0x18c, 0x190, 0x2e8, 0x30c}) {
+        swap[offset / 4] ^= 0x80000000;
+        CHECK(!method(fb, end));
+        swap[offset / 4] ^= 0x80000000;
+    }
+    power[4] = 0;
+    CHECK(method(fb, power) && !method(fb, end) && !attempts);
+    power[4] = 1;
+    CHECK(method(fb, power) && !method(fb, end) && attempts == 1 && !method(fb, wait));
+    CHECK(method(fb, end) && attempts == 2 && !presented);
+    std::memset(pixelsIn, 0, 448);
+    CHECK(captured.width == 17 && captured.height == 3 && captured.layers == 1 && captured.bgra == expected);
+    CHECK(!method(fb, end) && !method(fb, cancel) && method(fb, wait) && !method(other, wait));
+    CHECK(method(fb, begin) && msg[11] != wait[4]);
+    cancel[4] = swap[0xd8 / 4] = msg[11];
+    CHECK(method(fb, cancel) && !method(fb, end) && !method(fb, cancel));
+    CHECK(method(fb, begin));
+    wait[4] = swap[0xd8 / 4] = msg[11];
+    CHECK(!surfaceTrap(5, source) && views.empty() && !method(fb, end) && !method(fb, wait));
+    CHECK(!rpc(fb, MIG_io_service_close) && !msg[8] && !method(fb, end) && attempts == 2);
+    CHECK(!sendOnly(pending, begin, other) && !rpc(other, MIG_io_service_close) && !msg[8]);
+    CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof msg, pending}) && msg[1] == 36 && msg[8]);
+    app.kernel.scanout = {};
+    app.kernel.present = {};
+
     CHECK(!rpc(client, MIG_io_connect_method, create) && created() && msg[16] != id);
     id = msg[16];
     CHECK(!surfaceTrap(5, id) && views.empty() && surfaceTrap(5, id));

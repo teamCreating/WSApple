@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <vector>
 
 namespace iuwp {
 // One store per guest task. A private ID is never a transferable Mach right.
@@ -185,6 +186,28 @@ public:
         if (it == entries.end() || !it->second.held()) return {};
         auto& e = it->second;
         return View{e.layout, {e.pixels, static_cast<const uint8_t*>(e.pixels.get())}, !e.locked};
+    }
+
+    // Only the current task's delivered, unlocked mappings can be scanned out.
+    // Neither guest pointers nor writable aliases escape the scheduler turn.
+    uint32_t snapshot(uint32_t id, uint32_t width, uint32_t height, std::vector<uint8_t>& pixels) const {
+        auto source = view(id);
+        if (!source) return missing;
+        if (!source->displayable) return busy;
+        const auto& p = source->layout;
+        if (p.format != 0x42475241 || p.bytesPerElement != 4 || p.width != width || p.height != height)
+            return unsupported;
+        const uint64_t pitch = uint64_t(width) * 4;
+        if (!pitch || !height || pitch > p.stride || uint64_t(p.stride) * height + p.offset > p.allocSize)
+            return bad;
+        if (pitch * height > (64u << 20)) return noMemory;
+        try {
+            pixels.resize(size_t(pitch * height));
+        } catch (const std::bad_alloc&) { return noMemory; }
+        auto src = source->backing.get() + p.offset;
+        for (size_t y = 0; y < height; ++y)
+            std::memcpy(pixels.data() + y * pitch, src + y * p.stride, size_t(pitch));
+        return 0;
     }
 
     // iokit_user_client_trap on an open IOCoreSurfaceRoot connection.

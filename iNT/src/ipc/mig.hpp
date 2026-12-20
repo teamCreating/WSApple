@@ -158,6 +158,10 @@ public:
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     bool panelPowered = true;
+    // Separate from the application's IUWP_PRESENT_* service. Success means
+    // that the host has committed this exact frame, not just queued a repaint.
+    std::function<bool(Frame, uint32_t token, uint32_t surface)> scanout;
+    uint32_t nextSwap = 0;
     // 2884 is FUNC_NAME in the generated table. Its references are 64-bit.
     static constexpr uint32_t ioNotify64 = 2884, ioInterest64 = 2869;
     bool ioNotification(const idroid::ipc::MsgArgs& m) const {
@@ -168,7 +172,12 @@ public:
         uint32_t wake, service;
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
+        // Only live framebuffer connections use these. Tokens are unique
+        // across the task, and become usable when SwapBegin is copied out.
+        uint32_t offered = 0, pending = 0, slot = 0;
+        std::array<uint32_t, 32> completed{};
     };
+    struct SwapReply { uint32_t client = 0, token = 0; };
     static std::vector<uint8_t> surfaceMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q,
                                               auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) {
         if (q.selector == 13) {
@@ -190,13 +199,55 @@ public:
         std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
         return response(m, 0, words);
     }
-    std::vector<uint8_t> framebufferMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q) {
+    uint32_t swapEnd(IOObject& client, const IOMethodRequest& q, const IOSurfaceStore& surfaces) {
+        using Store = IOSurfaceStore;
+        // 24C69 IOMobileFramebufferSwapEnd sends the 0x830 bytes at client+0x18.
+        if (q.scalarCount || q.scalarCapacity || q.input.size() != 0x830 ||
+            q.inlineCapacity || q.inputLength || q.outputLength) return Store::bad;
+        auto word = [&](size_t offset) { return field<uint32_t>(q.input.data() + offset); };
+        const uint32_t token = word(0xd8), id = word(0xdc);
+        if (!token || token != client.pending || !id) return Store::bad;
+        if (!scanout || word(0x18c) != 1 || word(0x190) || word(0xe0) || word(0xe4) || word(0xe8) ||
+            std::ranges::any_of(q.input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; }))
+            return Store::unsupported; // No overlays, cursor or Metal events.
+        if (!panelPowered) return Store::busy;
+        uint32_t width = word(0xf4), height = word(0xf8);
+        if (!width || !height || width != std::round(double(display.width) * display.scale) ||
+            height != std::round(double(display.height) * display.scale) ||
+            word(0xec) || word(0xf0) || word(0x14c) || word(0x150) ||
+            word(0x154) != width || word(0x158) != height) return Store::unsupported;
+        Frame frame{};
+        frame.width = width;
+        frame.height = height;
+        if (auto error = surfaces.snapshot(id, width, height, frame.bgra)) return error;
+        if (!scanout(std::move(frame), token, id)) return 0xe00002bc; // kIOReturnError
+        client.pending = 0;
+        client.completed[client.slot++ % client.completed.size()] = token;
+        return 0;
+    }
+    std::vector<uint8_t> framebufferMethod(const idroid::ipc::MsgArgs& m, const IOMethodRequest& q,
+                                           IOObject& client, const IOSurfaceStore& surfaces, SwapReply& offer) {
         constexpr auto bad = int32_t(0xe00002c2), unsupported = int32_t(0xe00002c7);
         auto scalarOnly = [&](unsigned in, unsigned out) {
             return q.scalarCount == in && q.scalarCapacity == out && q.input.empty() &&
                    !q.inputLength && !q.inlineCapacity && !q.outputLength;
         };
         switch (q.selector) {
+        case 4: // SwapBegin
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            if (!scanout) return response(m, unsupported);
+            if (client.pending || client.offered) return response(m, int32_t(IOSurfaceStore::busy));
+            if (nextSwap == UINT32_MAX) return response(m, int32_t(IOSurfaceStore::noMemory));
+            client.offered = ++nextSwap;
+            offer = {m.remote, client.offered};
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{client.offered}));
+        case 5:
+            if (auto kr = swapEnd(client, q, surfaces)) return response(m, int32_t(kr));
+            break;
+        case 0x34: // SwapCancel
+            if (!scalarOnly(1, 0) || !client.pending || q.scalars[0] != client.pending) return response(m, bad);
+            client.pending = 0;
+            break;
         case 8: {
             auto words = ioDisplaySize(q, display.width, display.height, display.scale);
             return words ? response(m, 0, *words) : response(m, bad);
@@ -213,8 +264,13 @@ public:
             // QuartzCore uses a zero token for power events. A swap fence
             // cannot be completed by a power transition.
             if (!scalarOnly(3, 0)) return response(m, bad);
+            if (q.scalars[0]) {
+                if (std::ranges::find(client.completed, q.scalars[0]) == client.completed.end())
+                    return response(m, unsupported);
+                break;
+            }
             auto mode = q.scalars[1] & ~uint64_t(0x80000000);
-            if (q.scalars[0] || q.scalars[2] || (mode != 3 && mode != 4)) return response(m, unsupported);
+            if (q.scalars[2] || (mode != 3 && mode != 4)) return response(m, unsupported);
             if (panelPowered != (mode == 3)) return response(m, int32_t(0xe00002d5)); // kIOReturnBusy
             break;
         }
@@ -223,7 +279,8 @@ public:
         return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
     }
     std::vector<uint8_t> ioObjectReply(const idroid::ipc::MsgArgs& m, Bytes request, IOObject& it,
-                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending) {
+                                       uint32_t refs, auto& guest, IOSurfaceStore& surfaces, uint32_t& pending,
+                                       SwapReply& offer) {
         using namespace idroid::gen;
         if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
             !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
@@ -231,7 +288,7 @@ public:
             auto q = ioMethodRequest(request);
             if (!q) return response(m, badArguments);
             if (it.service == surfaceRoot) return surfaceMethod(m, *q, guest, surfaces, pending);
-            return framebufferMethod(m, *q);
+            return framebufferMethod(m, *q, it, surfaces, offer);
         }
         if (request.size() != 24) return response(m, badArguments);
         if (m.id == MIG_io_object_get_retain_count)
