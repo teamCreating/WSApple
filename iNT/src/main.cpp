@@ -476,7 +476,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     if (last || (window && desktop.cancelled())) break;
                     if (window && stamp.sequence) {
                         auto generation = panel->pointerGeneration(stamp);
-                        if (pointers.offer(stamp.version, generation, GetTickCount64()))
+                        if (pointers.offer(stamp.epoch, generation, GetTickCount64()))
                             panel->pumpPointers(generation, desktop.pollPointer);
                     }
                     Sleep(8);

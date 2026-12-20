@@ -15,6 +15,7 @@ namespace iuwp {
 // Only the host panel reader sets this stamp on a desktop frame.
 struct BootFrameStamp {
     uint32_t pid, version, token, surface, sequence;
+    uint32_t epoch = 0; // First visible sequence after a clear or a change of compositor.
 };
 struct Frame {
     uint32_t width, height;
@@ -34,7 +35,7 @@ struct Frame {
     BootFrameStamp boot{};
 
     bool variedBootRGB() const {
-        if (!boot.sequence || !width || !height || width > 16384 || height > 16384 ||
+        if (!boot.sequence || !boot.surface || !width || !height || width > 16384 || height > 16384 ||
             bgra.size() != uint64_t(width) * height * 4) return false;
         // A change in alpha alone does not distinguish visible content.
         for (size_t n = 4; n < bgra.size(); n += 4)

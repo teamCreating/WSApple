@@ -1,6 +1,7 @@
 // Exercise the actual Mach and XPC entry points without a system directory.
 #include "trust_fixture.hpp"
 #include "../src/ipc/ports.hpp"
+#include "../src/darwin/boot_panel.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
@@ -755,12 +756,19 @@ static int mobileFramebuffer() {
         return !rpc(dest, MIG_io_connect_method, body) && msg[5] == 2965 && !msg[8] &&
                msg[1] == (body[2] == 4 ? 60u : 52u);
     };
+    using BootPanel = iuwp::system_process::BootPanel;
+    BootPanel screen({17, 3, 1}, nullptr, true), producer({17, 3, 1}, screen.handle());
+    BootPanel::Stamp shown{};
+    iuwp::Frame panelCopy{};
+    CHECK(producer.setPointerSubscription(13, 23, true));
     unsigned attempts = 0, presented = 0;
     iuwp::Frame captured{};
     app.kernel.present = [&](iuwp::Frame) { ++presented; };
     CHECK(!method(fb, begin)); // An application presenter cannot satisfy SwapBegin.
     app.kernel.scanout = [&](iuwp::Frame frame, uint32_t token, uint32_t surface) {
         if (++attempts == 1 || surface != source || token != wait[4]) return false;
+        BootPanel::Stamp stamp{13, 23, token, surface, 0};
+        if (!producer.publish(frame, stamp)) return false;
         captured = std::move(frame);
         return true;
     };
@@ -818,13 +826,71 @@ static int mobileFramebuffer() {
     std::memset(pixelsIn, 0, 448);
     CHECK(captured.width == 17 && captured.height == 3 && captured.layers == 1 && captured.bgra == expected);
     CHECK(!method(fb, end) && !method(fb, cancel) && method(fb, wait) && !method(other, wait));
+    // A primary-only update keeps the explicitly set black backdrop. Clearing
+    // it must retire the previous scanout, never post a fake surface.
+    swap[0x18c / 4] = 1;
+    swap[0x190 / 4] = swap[0x194 / 4] = 0;
+    CHECK(method(fb, begin));
+    wait[4] = swap[0xd8 / 4] = msg[11];
+    CHECK(method(fb, end) && attempts == 3);
+    CHECK(screen.take(panelCopy, shown) && shown.surface == source && shown.epoch);
+    auto routed = screen.pointerGeneration(shown);
+    auto preClear = shown;
+    CHECK(routed && !producer.clear(13, 22, shown.token, shown.token + 1) &&
+          !producer.clear(13, 23, shown.token + 1, shown.token + 2));
+    CHECK(screen.pumpPointers(routed, [] { return IuwpPointer{IUWP_POINTER_DOWN, 1, 0, 0, 1}; }) == 1);
+    uint32_t previous = wait[4], removed = 0;
+    bool allowClear = false;
+    app.kernel.clearScanout = [&](uint32_t prior, uint32_t token) {
+        if (prior != previous || token != clearBody[0xd8 / 4] || !allowClear) return false;
+        if (!producer.clear(13, 23, previous, token)) return false;
+        removed = token;
+        return true;
+    };
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 1;
+    clearBody[0x194 / 4] = 0;
+    CHECK(method(other, begin));
+    cancel[4] = clearBody[0xd8 / 4] = msg[11];
+    allowClear = true;
+    CHECK(!method(other, clear) && !removed && method(other, cancel));
+    CHECK(method(fb, begin));
+    wait[4] = clearBody[0xd8 / 4] = msg[11];
+    for (auto offset : {0xd8, 0xe0, 0xec, 0x158, 0x18c, 0x190, 0x194, 0x2e8, 0x30c}) {
+        clearBody[offset / 4] ^= 1;
+        CHECK(!method(fb, clear) && !removed);
+        clearBody[offset / 4] ^= 1;
+    }
+    allowClear = false;
+    CHECK(!method(fb, clear) && !method(fb, wait) && !method(fb, drain) && !removed);
+    allowClear = true;
+    CHECK(method(fb, clear) && removed == wait[4] && method(fb, wait) && method(fb, drain) &&
+          !method(other, drain) && !method(fb, clear) && attempts == 3 && !presented);
+    CHECK(!screen.pointerGeneration(shown) && !producer.popPointer(13, 23) &&
+          screen.take(panelCopy, shown) && !shown.surface && !shown.epoch && shown.token == removed &&
+          !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB() && panelCopy.bgra.size() == expected.size());
+    for (size_t i = 0; i < panelCopy.bgra.size(); ++i) CHECK(panelCopy.bgra[i] == (i % 4 == 3 ? 255 : 0));
+    previous = removed;
+    CHECK(method(fb, begin));
+    wait[4] = clearBody[0xd8 / 4] = msg[11];
+    CHECK(!method(fb, clear));
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
+    clearBody[0x194 / 4] = 0xff000000;
+    CHECK(method(fb, clear) && removed == wait[4] && method(fb, drain) && method(fb, wait));
+    app.kernel.clearScanout = {};
+    // The window may coalesce a clear and a subsequent frame from the same PID.
+    CHECK(method(fb, begin));
+    wait[4] = swap[0xd8 / 4] = msg[11];
+    CHECK(method(fb, end) && !screen.pointerGeneration(preClear) && screen.take(panelCopy, shown));
+    CHECK(shown.surface == source && shown.epoch && shown.epoch != preClear.epoch &&
+          !screen.pointerGeneration(preClear) && screen.pointerGeneration(shown) &&
+          screen.pointerGeneration(shown) != routed);
     CHECK(method(fb, begin) && msg[11] != wait[4]);
     cancel[4] = swap[0xd8 / 4] = msg[11];
     CHECK(method(fb, cancel) && !method(fb, end) && !method(fb, cancel));
     CHECK(method(fb, begin));
     wait[4] = swap[0xd8 / 4] = msg[11];
     CHECK(!surfaceTrap(5, source) && views.empty() && !method(fb, end) && !method(fb, wait));
-    CHECK(!rpc(fb, MIG_io_service_close) && !msg[8] && !method(fb, end) && attempts == 2);
+    CHECK(!rpc(fb, MIG_io_service_close) && !msg[8] && !method(fb, end) && attempts == 4);
     CHECK(!sendOnly(pending, begin, other) && !rpc(other, MIG_io_service_close) && !msg[8]);
     CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof msg, pending}) && msg[1] == 36 && msg[8]);
     app.kernel.scanout = {};

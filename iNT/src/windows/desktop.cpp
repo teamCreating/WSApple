@@ -84,7 +84,7 @@ struct Desktop {
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
     bool reportedBootPaint = false;
-    uint32_t paintedVersion = 0;
+    uint32_t paintedEpoch = 0;
     uint64_t paintedAt = 0;
     std::atomic<uint64_t> focusSession{0};
     uint64_t pendingFocus = 0;
@@ -498,8 +498,8 @@ struct Desktop {
         if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
             !IsIconic(window) && IsWindowVisible(window)) {
             const auto& stamp = image.boot;
-            if (paintedVersion != stamp.version) {
-                paintedVersion = stamp.version;
+            if (paintedEpoch != stamp.epoch) {
+                paintedEpoch = stamp.epoch;
                 paintedAt = GetTickCount64();
             }
             if (trace && !reportedBootPaint && image.variedBootRGB()) {
@@ -587,7 +587,7 @@ struct Desktop {
         // its timestamp across the 32-bit message clock's wrap.
         auto now = GetTickCount64();
         auto age = DWORD(now) - DWORD(GetMessageTime());
-        if (age > now || !boot->accept(pointers, paintedVersion, paintedAt, now - age)) return false;
+        if (age > now || !boot->accept(pointers, paintedEpoch, paintedAt, now - age)) return false;
         if (GetCapture() == window && !pointers.contact()) ReleaseCapture();
         return true;
     }
@@ -787,7 +787,7 @@ struct Desktop {
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
             case WM_SIZE:
-                self->paintedVersion = 0;
+                self->paintedEpoch = 0;
                 self->endPreview();
                 self->cancelContact();
                 self->scene.show(w != SIZE_MINIMIZED);
@@ -1018,8 +1018,8 @@ struct Desktop {
                     // UIKit can send smaller animation frames. Pointer positions
                     // are normalized to the viewport, which only changes shape
                     // when the aspect ratio changes.
-                    if (boot && image.boot.version != next.boot.version) {
-                        paintedVersion = 0;
+                    if (boot && image.boot.epoch != next.boot.epoch) {
+                        paintedEpoch = 0;
                         cancelContact();
                     } else if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)
                         cancelContact();

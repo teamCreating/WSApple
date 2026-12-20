@@ -116,7 +116,7 @@ public:
         }
         if (!owns(pid, audit) && audit <= shared->stamp.version) return false;
         if (shared->serial == UINT32_MAX && !generation) return false;
-        if (owns(pid, audit)) {
+        if (owns(pid, audit) && shared->stamp.surface) {
             if (contacts.generation != generation) return false;
             if (generation) return true;
             arm();
@@ -128,9 +128,11 @@ public:
 
     uint32_t pointerGeneration(const Stamp& shown) const {
         if (!section || !windowEnabled() || !shown.sequence || shown.sequence > consumed.sequence ||
+            !shown.epoch || shown.epoch != consumed.epoch ||
             shown.pid != consumed.pid || shown.version != consumed.version) return 0;
         Lock lock(shared);
-        return lock.owner && owns(shown.pid, shown.version) ? shared->contacts.generation : 0;
+        return lock.owner && owns(shown.pid, shown.version) && shared->stamp.epoch == shown.epoch
+            ? shared->contacts.generation : 0;
     }
 
     // Only pull from the desktop when space exists. Its own bounded queue
@@ -140,7 +142,7 @@ public:
         Lock lock(shared, 1);
         if (!lock.owner || !windowEnabled() || !owns(consumed.pid, consumed.version)) return 0;
         auto& q = shared->contacts;
-        if (q.generation != shownGeneration) return 0;
+        if (q.generation != shownGeneration || shared->stamp.epoch != consumed.epoch) return 0;
         uint32_t copied = 0;
         for (unsigned i = 0; i < 16 && q.count < capacity; ++i) {
             auto p = poll();
@@ -171,20 +173,37 @@ public:
         return lock.owner && !shared->stamp.sequence;
     }
 
+    // Remove the primary plane over its previously committed black backdrop.
+    // Surface zero identifies a withdrawal, never a guest-provided image.
+    bool clear(uint32_t pid, uint32_t audit, uint32_t previous, uint32_t token) {
+        if (section || !previous || !token || token == previous) return false;
+        Lock lock(shared);
+        if (!lock.owner || !owns(pid, audit) || shared->stamp.token != previous ||
+            shared->stamp.sequence == UINT32_MAX) return false;
+        shared->contacts = {};
+        generation = 0;
+        std::fill_n(reinterpret_cast<uint32_t*>(shared + 1), bytes / 4, 0xff000000u);
+        shared->stamp = {pid, audit, token, 0, shared->stamp.sequence + 1};
+        return true;
+    }
+
     bool publish(const Frame& frame, Stamp& next) {
         if (section || next.pid <= 1 || next.version <= 1 || !next.token || !next.surface ||
             frame.width != width || frame.height != height || frame.layers != 1 ||
             frame.bgra.size() != bytes) return false;
         Lock lock(shared);
         if (!lock.owner || shared->stamp.sequence == UINT32_MAX) return false;
-        if (windowEnabled() && !owns(next.pid, next.version)) {
+        const bool takeover = !owns(next.pid, next.version);
+        const bool start = takeover || !shared->stamp.surface;
+        if (windowEnabled() && start) {
             // Boot audit versions increase across both spawn and exec. Never
             // let a retired worker reclaim a newer window's input route.
-            if (next.version <= shared->stamp.version) return false;
+            if (takeover && next.version <= shared->stamp.version) return false;
             shared->contacts = {};
             if (next.pid == subscriber && next.version == version) arm();
         }
         next.sequence = shared->stamp.sequence + 1;
+        next.epoch = start ? next.sequence : shared->stamp.epoch;
         std::memcpy(shared + 1, frame.bgra.data(), bytes);
         shared->stamp = next;
         return true;
@@ -193,7 +212,8 @@ public:
     bool take(Frame& frame, Stamp& stamp) {
         if (!section) return false;
         Lock lock(shared);
-        if (!lock.owner || shared->stamp.sequence == consumed.sequence) return false;
+        if (!lock.owner || shared->stamp.sequence == consumed.sequence ||
+            (!shared->stamp.surface && !windowEnabled())) return false;
         frame = {};
         frame.width = width;
         frame.height = height;
