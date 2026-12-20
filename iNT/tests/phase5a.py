@@ -779,15 +779,18 @@ def trace_lines(path):
             yield number, raw.rstrip("\r\n")
 
 
-def inspect_boot(folder, identifiers, display=None, *, window=False):
+def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in SERVICES.items()}
     result = {"services": services}
     diagnostics = []
     spawns = {}
     panels = []
+    captures = []
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if capture_window and line.startswith("system-panel ") and len(captures) < 2:
+            captures.append((number, PANEL.fullmatch(line)))
         if display and line.startswith(panel_prefix) and len(panels) < 2:
             panels.append((number, PANEL.fullmatch("system-panel " + line[len(panel_prefix):])))
         if "child-table-full=" in line or "unsupported-spawn-" in line:
@@ -843,6 +846,14 @@ def inspect_boot(folder, identifiers, display=None, *, window=False):
     if display:
         result["windowPaint" if window else "panelOutput"] = inspect_panel(
             folder, display, panels, backboard["attempts"], window=window)
+        if window and capture_window:
+            # Scanout was matched against the paint above. Do not borrow
+            # that identity for an earlier frame skipped by the desktop.
+            if (result["windowPaint"]["verified"] and len(captures) == 1 and captures[0][1] and
+                    captures[0][0] < panels[0][0] and captures[0][1].groups() == panels[0][1].groups()):
+                result["panelOutput"] = inspect_panel(folder, display, captures, backboard["attempts"])
+            else:
+                result["panelOutput"] = {"verified": False, "error": "No unique capture matching first paint"}
     return result
 
 
@@ -856,7 +867,9 @@ def main(argv=None):
     parser.add_argument("--boot-process-limit", type=int, default=24)
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
     parser.add_argument("--window", action="store_true",
-                        help="show the boot display in a window instead of capturing panel.bmp (requires --display)")
+                        help="show the boot display in a window (requires --display)")
+    parser.add_argument("--capture-window-frame", action="store_true",
+                        help="also save the first nonuniform compositor frame and compare its stamp to the first paint")
     parser.add_argument("--prepare-log-dirs", action="store_true",
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
@@ -866,6 +879,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.window and not args.display:
         parser.error("--window requires --display")
+    if args.capture_window_frame and not args.window:
+        parser.error("--capture-window-frame requires --window")
     if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
         parser.error("execution limits must be positive and --boot-process-limit must be 2..64")
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
@@ -883,7 +898,10 @@ def main(argv=None):
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.display:
         command.extend(["--display", args.display])
-        command.extend(["--window"] if args.window else ["--frame", folder / "panel.bmp"])
+        if args.window:
+            command.append("--window")
+        if not args.window or args.capture_window_frame:
+            command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
@@ -920,13 +938,16 @@ def main(argv=None):
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
-        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window))
+        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window,
+                                   capture_window=args.capture_window_frame))
+        if args.capture_window_frame and report["panelOutput"]["verified"]:
+            report["firstFrame"] = "verified"
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         report["error"] = str(error)
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
-    if args.display and not args.window:
+    if args.display and (not args.window or args.capture_window_frame):
         print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
     print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
     if "error" in report:

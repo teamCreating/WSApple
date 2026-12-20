@@ -549,7 +549,9 @@ class BootEvidence(unittest.TestCase):
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
-            if "--window" in extra:
+            if "--capture-window-frame" in extra:
+                self.assertEqual(command[-3:], ["--window", "--frame", self.evidence / "panel.bmp"])
+            elif "--window" in extra:
                 self.assertEqual(command[-3:], ["--display", extra[extra.index("--display") + 1], "--window"])
                 self.assertNotIn("--frame", command)
                 trace += SCANOUT + WAKE
@@ -563,6 +565,8 @@ class BootEvidence(unittest.TestCase):
             (workers / "45.stderr.log").write_text(trace, encoding="utf-8")
             stdout.write(b"raw\xff")
             stderr.write((STARTUP + (PANEL if panel else "")).encode())
+            if "--capture-window-frame" in extra:
+                stderr.write(PANEL.replace("system-panel", "system-paint").encode())
             if timeout:
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             if status:
@@ -596,6 +600,21 @@ class BootEvidence(unittest.TestCase):
         (self.evidence / "panel.bmp").write_bytes(BITMAP)
         (self.evidence / "startup.stderr.log").write_text(STARTUP + PANEL, encoding="utf-8")
         self.assertNotIn("panelOutput", phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True))
+
+    def test_window_capture_matches_only_the_exact_first_paint(self):
+        with self.assertRaises(SystemExit):
+            phase5a.main([*self.args, "--display", "2x2", "--capture-window-frame"])
+        code, report = self.run_collector("--window", "--display", "2x2", "--capture-window-frame", panel=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["panelOutput"]["verified"] and report["windowPaint"]["verified"])
+        self.assertEqual(report["firstFrame"], "verified")
+        for key in ("homeScreen", "interaction", "phase5A"):
+            self.assertEqual(report[key], "unverified")
+        paint = PANEL.replace("system-panel", "system-paint")
+        for trace in (paint, paint + PANEL, PANEL + PANEL + paint, PANEL + paint.replace("sequence=1", "sequence=2")):
+            (self.evidence / "startup.stderr.log").write_text(STARTUP + trace)
+            bad = phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True, capture_window=True)
+            self.assertFalse(bad["panelOutput"]["verified"])
 
     def test_window_paint_needs_a_matching_compositor_submission(self):
         workers = self.folder / "workers"

@@ -463,13 +463,13 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     bool last = stop.load();
                     iuwp::Frame frame{};
                     if (panel->take(frame, stamp)) {
-                        if (capture) {
+                        if (capture && !captured && (!window || frame.variedBootRGB())) {
                             saveFrame(capture, frame, true);
                             if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                                 frame.width, frame.height, stamp.sequence);
                             captured = true;
-                            return;
+                            if (!window) return;
                         }
                         desktop.present(std::move(frame));
                     }
@@ -814,14 +814,14 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp | --window]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
         std::fprintf(stderr, "--reuse-window and --exclusive-window require --window, --home and --bundle-id\n");
         return 125;
     }
-    if (window && (framePath || !steps.empty())) {
+    if (window && ((!boot && framePath) || !steps.empty())) {
         std::fprintf(stderr, "--window cannot be used with --frame, --tap, --swipe, --wait-frames, --wait-picker, --key or --type-text\n");
         return 125;
     }
