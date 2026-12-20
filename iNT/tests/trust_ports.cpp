@@ -1912,6 +1912,50 @@ static int bootExplicitTaskNames() {
         CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, b}) && completed(71));
         first = extract();
         CHECK(first && !tx.sendName(first, 18) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
+        // The render server may retire a fence after returning its send
+        // right, but before the client commits the layers using that fence.
+        auto retired = rx.trap(M_mach_reply_port);
+        CHECK(retired && !rx.sendName(retired, 20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        tx.ports.fireTimers();
+        CHECK(!tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, callback}) && tx.guest.words[5] == 101);
+        auto expired = tx.guest.words[7];
+        CHECK(expired && expired != UINT32_MAX && portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 0, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_mod_refs_trap, {rx.task, retired, 1, UINT32_MAX}));
+        CHECK(!tx.trap(M__kernelrpc_mach_port_allocate_trap, {tx.task, 1, 512}));
+        completion = tx.guest.words[128];
+        // Exercise both the remote death race and the already observed dead name.
+        for (int i = 0; i < 2; ++i) {
+            auto ack = extract();
+            uint32_t layers[]{0x80000013, 56, tx.dest, 0, 0, 0x9c44, 2, expired, 0, 19 << 16,
+                              ack, 0, 18 << 16, 0xdeadbeef};
+            CHECK(ack && !tx.send(layers) && !receive(inbox));
+            CHECK(msg[1] == sizeof layers && msg[5] == 0x9c44 && msg[6] == 2 && msg[7] == UINT32_MAX &&
+                  msg[9] == (17u << 16) && msg[10] && msg[10] != UINT32_MAX && msg[12] == (18u << 16) &&
+                  msg[13] == 0xdeadbeef);
+            const uint32_t finish[]{18, 24, msg[10], 0, 0, 56};
+            CHECK(!rx.send(finish) && completed(56) && rx.send(finish) != 0);
+            CHECK(!tx.trap(M__kernelrpc_mach_port_type_trap, {tx.task, expired, 512}) &&
+                  tx.guest.words[128] == TYPE_DEAD_NAME);
+            CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 4, 1));
+        }
+        // A dead element must not invalidate other entries in an OOL fence array.
+        transaction[10] = 2;
+        array[0] = expired;
+        array[1] = fence;
+        rx.guest.nextMapping = 4096;
+        CHECK(!tx.send(transaction) && !receive(inbox));
+        CHECK(msg[5] == 0x9d11 && msg[7] == 4096 && msg[9] == 0x02110101 && msg[10] == 2 &&
+              msg[1024] == UINT32_MAX && msg[1025] && msg[1025] != UINT32_MAX);
+        const auto live = msg[1025];
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, live, 0, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, live}));
+        rx.guest.nextMapping = sizeof msg;
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 4, 1));
+        CHECK(tx.sendName(expired, 20) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, expired}));
+        CHECK(tx.sendName(expired, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(tx.send(transaction) == MACH_SEND_INVALID_RIGHT);
         constexpr auto own = iuwp::KernelMessages::taskVoucher;
         CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
         CHECK(!tx.createBank() && tx.guest.words[197] == own);

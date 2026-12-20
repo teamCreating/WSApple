@@ -351,6 +351,14 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         for (uint32_t i = 0; i < n; ++i) {
             auto d = takeDescriptor(rest);
             if (!d) return sendTooSmall;
+            // Only describe the failed transfer. Neither OOL contents nor
+            // private transport names belong in the guest trace.
+            const auto disposition = unsigned(d[10]);
+            auto rejected = [&](const char* reason) {
+                if (trace) std::fprintf(stderr, " ipc=right-rejected index=%u disposition=%u reason=%s",
+                                        i, disposition, reason);
+                return MACH_SEND_INVALID_RIGHT;
+            };
             if (d[11]) {
                 if (trace && d[11] == 2)
                     std::fprintf(stderr, " ipc=ool-ports count=%u disposition=%u copy=%u deallocate=%u",
@@ -371,7 +379,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                         auto name = array[j];
                         // Arrays carry only ordinary send rights, not special
                         // kernel descriptors with their own translation.
-                        if (name && name != UINT32_MAX && !ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+                        if (name && name != UINT32_MAX && !ports.contains(name) && !deadNames.contains(name))
+                            return rejected("array-name");
                         std::memcpy(rest.data() + j * 12, &name, 4);
                         rest[j * 12 + 10] = copySend;
                     }
@@ -405,17 +414,25 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             }
             auto name = field<uint32_t>(d);
             if (!name || name == UINT32_MAX) {
-                if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
+                if (!emptyPortDisposition(d[10])) return rejected("empty-disposition");
+                continue;
+            }
+            // If the guest has already observed the death, there is no
+            // longer a WSM alias. COPY_SEND preserves the dead-name urefs.
+            // Death of a still-exported alias is handled at WSM enqueue.
+            if (systemTransport() && d[10] == copySend && deadNames.contains(name)) {
+                std::memset(d, 0xff, 4);
+                d[10] = moveSend;
                 continue;
             }
             if (d[10] == 18 && systemTransport()) {
                 // A local send-once name is not a WSM name. Export the
                 // receiver and let WSM make exactly one right on enqueue.
                 auto alias = sendOnce.find(name);
-                if (alias == sendOnce.end() || !packet->localOnce.emplace(name, alias->second).second)
-                    return MACH_SEND_INVALID_RIGHT;
+                if (alias == sendOnce.end()) return rejected("missing-once");
+                if (!packet->localOnce.emplace(name, alias->second).second) return rejected("duplicate-once");
                 auto raw = exportPort(alias->second);
-                if (!raw) return MACH_SEND_INVALID_RIGHT;
+                if (!raw) return rejected("once-receiver");
                 std::memcpy(d, &raw, 4);
                 d[10] = 21;
                 continue;
@@ -424,7 +441,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             if (auto it = memoryEntries.find(name); bank || name == restrictedName || it != memoryEntries.end()) {
                 auto send = kernelSends.find(name);
                 if (send == kernelSends.end() || send->second <= used[name] ||
-                    (d[10] != moveSend && d[10] != copySend)) return MACH_SEND_INVALID_RIGHT;
+                    (d[10] != moveSend && d[10] != copySend)) return rejected("kernel-right");
                 if (d[10] == moveSend) ++used[name];
                 if (bytes.size() > 65536 - 4) return sendTooLarge;
                 auto offset = size_t(d - bytes.data());
@@ -432,9 +449,9 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 d = bytes.data() + offset;
                 rest = std::span(bytes).subspan(offset + 16);
                 if (name == restrictedName || bank) {
-                    if (!systemTransport() || !publishedImage) return MACH_SEND_INVALID_RIGHT;
+                    if (!systemTransport() || !publishedImage) return rejected("unpublished");
                     if (bank) {
-                        if (selfPid <= 1 || !kernel.auditVersion) return MACH_SEND_INVALID_RIGHT;
+                        if (selfPid <= 1 || !kernel.auditVersion) return rejected("bank-identity");
                         packet->bankGeneration = bankGeneration;
                         packet->bankVersion = kernel.auditVersion;
                     }
@@ -449,7 +466,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
                 if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
-                    return MACH_SEND_INVALID_RIGHT;
+                    return rejected("surface");
                 const bool named = entry.purge && entry.purge->prefix;
                 auto length = uint32_t(entry.size() + (named ? kPage : 0));
                 if (length > maxSessionPayload - total ||
@@ -499,12 +516,12 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 }
                 raw = exportPort(name);
             } else if (d[10] == copySend || d[10] == moveSend) {
-                if (port.sends <= used[name]) return MACH_SEND_INVALID_RIGHT;
+                if (port.sends <= used[name]) return rejected("send-refs");
                 if (d[10] == moveSend) ++used[name];
                 d[10] = copySend;
                 if (!raw) raw = exportPort(name);
-            } else return MACH_SEND_INVALID_RIGHT;
-            if (!raw) return MACH_SEND_INVALID_RIGHT;
+            } else return rejected("disposition");
+            if (!raw) return rejected("export");
             std::memcpy(d, &raw, 4);
         }
     }
@@ -521,6 +538,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                       guest.memory.hasThreadPointer() && canHoldSend(*packet);
     if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
     auto kr = session.send(bytes, aux, park ? 0u : uint32_t(m.timeout_ms));
+    if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
             if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))

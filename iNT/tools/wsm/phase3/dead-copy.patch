@@ -1,0 +1,20 @@
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -162,6 +162,16 @@
+                 if source == 0 || source == u32::MAX {
+                     continue;
+                 }
++                // A boot worker can copy a fence after the receiver has
++                // died. Keep the dead-name urefs and grant no right. Check
++                // under the enqueue lock, after any wait for queue space.
++                if disposition == 19 && state.tasks[&t].boot_system
++                    && matches!(space.get(source), Ok(Right::Dead(_)))
++                {
++                    put(b, off, u32::MAX);
++                    b[off + 10] = 17;
++                    continue;
++                }
+                 let right = space
+                     .take(source, disposition)
+                     .map_err(|_| SEND_INVALID_RIGHT)?;

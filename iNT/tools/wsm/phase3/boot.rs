@@ -330,6 +330,7 @@ mod tests {
     include!("boot_image_tests.rs");
     include!("send_once_tests.rs");
     include!("boot_status_tests.rs");
+    include!("dead_copy_tests.rs");
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {

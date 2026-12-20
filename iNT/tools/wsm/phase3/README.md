@@ -42,6 +42,8 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 `phase3_boot_statuses` 供 launchd 和独立系统工作进程一次查询同一任务的 1 至 256 个接收端口。按传入顺序返回每个端口的消息数和是否仍有发送权，重复名称保留各自的位置。查询不取走消息，也不改动上一次接收的审计信息。宿主每次轮询重新取样，在实际接收时仍单独读取指定端口。旧库缺少此接口或批量查询失败时，宿主逐项查询。用配套库运行 `build/trust_ports.exe --boot-statuses` 可核对本地与私有管道两种路径。
 
+在 System Mode 的消息体中，若复制的发送权在入队前已成为死名，接收方得到 `MACH_PORT_DEAD`，发送方保留原死名引用。宿主处理已观察到的死亡，配套私有桥在队列锁内检查并发发生的死亡。此规则也适用于已经展开的端口数组。未知名称仍会导致整条消息失败，死名不能用作发送目标。使用配套 DLL 运行 `build/trust_ports.exe --service-bootstrap` 可检查带有一次性完成通知的图层提交。
+
 宿主创建任务时绑定客体 PID、UID、GID 和审计代数。成功 exec 时，`phase3_boot_exec` 只更新该 worker 已绑定任务的代数。调用通过宿主继承的私有管道传递，TCP 接口拒绝此请求。Mach 审计尾部保留入队时的身份。`phase3_boot_received_audit_v2` 将快照传给宿主，System Mode 需配套更新宿主和 DLL。WSM 传输任务号继续用于连接与端口权利。审计登录会话待实现。
 
 x64 的 `tests/cache.py SystemRoot` 在独立 Windows 子进程验证标准 Mach 请求、一次性回复和退出。凭据夹具通过消息的审计尾部查询子进程签名，核对成功 exec 后旧令牌失效、新令牌可用。
