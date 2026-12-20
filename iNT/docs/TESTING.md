@@ -86,7 +86,7 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 已核验的目标进程在 `services.*.attempts[].milestones` 中记录二进制设备通知注册、HID 请求与回复、显示请求的物理日志行，以及异常停止时可见的客体调用栈。常规请求每类最多保留 16 项，QuartzCore 远程上下文最多保留 64 项。应按同一 PID 和端口对照原始日志。HID 连接成功并不能验证触摸事件，显示请求的 `waiting` 也不能验证首帧。
 
-应用的 `applications.*.attempts[].backboardd` 在单个客户端端口和服务端端口可配对时记录 `quartzCore9c42` 的发送、接收行号及字节数。若两端还记录了后续注销，会附上 `quartzCore9d0b`。多端口、混杂消息或超过 64 次提交时可能省略该字段。收发成功只反映进程间通讯。
+应用的 `applications.*.attempts[].backboardd` 在单个客户端端口和服务端端口可配对时记录 `quartzCore9c42` 的发送、接收行号及字节数。队列满时，以实际重发成功的行为准，另核对等待线程的恢复。若两端还记录了后续注销，会附上 `quartzCore9d0b`。多端口、无法解析的混杂消息或超过 128 次提交时可能省略该字段。收发成功只反映进程间通讯。
 
 在 24C69 上，`iconStateSaves` 标出 SpringBoard 首次通过临时文件完整写入、同步并原子替换图标布局的日志行。每种文件另记最后一次匹配的替换行和长度。采集器仅识别实测的连续保存序列及 1 MiB 以内的二进制 plist。若本轮最终文件大小吻合，且“设置”标识在页面列表中直接出现一次，`preferencesInFinalIconState` 会记录从零开始的页号和列表索引。小组件也占列表项。预期布局 `DesiredIconState.plist` 和实际保存的 `IconState.plist` 分开记录，均不能据此推算触摸位置或证明画面已显示。
 

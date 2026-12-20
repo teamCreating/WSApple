@@ -252,6 +252,41 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(evidence(rx=one + two + missing), commits)
         self.assertEqual(evidence(tx=first + second + last.replace("ca03", "cb03")), commits)
 
+        # Two 24C69 queue retries. Only the successful enqueue has a send line.
+        wait = second.replace("ipc=send", "ipc=send-wait").replace(" kr=0 -> 0", " -> waiting thread=34")
+        retry = " ipc=send port=ca03 id=9c42 size=72 kr=0"
+        resume = "resumed thread=34 -> 0\n"
+        work = ("pc=23fd83a7c workq_kernreturn[368] 100 31ee82b80 2 0 "
+                "change(id=12803 filter=-8 flags=196 fflags=700020e qos=800020ff err=0) "
+                "change(id=500125800 filter=-17 flags=7 fflags=1 qos=0 err=0) -> 0\n")
+        queued = packet.replace("2276", "72")
+        worker = queued + "worker=10 flags=3e0000 events=1\n"
+        mutex = "pc=23fd8a0d8 psynch_mutexwait[301] 5004e2fb0 30000000402 300 3 20a0 -> waiting thread=8\n"
+        grant = queued + "resumed thread=8 -> 403\n"
+        tx = wait + retry + work + resume + wait + retry + resume
+        rx = worker + mutex + grant
+        self.assertEqual(evidence(tx, rx)["quartzCore9c42"], [
+            {"bytes": 72, "sendLine": 5, "receiveLine": 7}, {"bytes": 72, "sendLine": 8, "receiveLine": 9}])
+        for invalid in (retry + resume, wait, wait + wait + retry + resume, wait + retry + work,
+                        wait + retry + resume.replace("34", "35"), wait + retry.replace("kr=0", "kr=1") + resume,
+                        wait + retry.replace("ca03", "cb03") + resume, wait + retry + work + "resumed thread=34 -> 1\n"):
+            self.assertIsNone(evidence(invalid, worker))
+        for invalid in (grant, mutex + grant.replace("403", "503"), mutex.replace("thread=8", "thread=9") + grant):
+            self.assertIsNone(evidence(second, invalid))
+
+        short = second.replace("4800", "3c00").replace("72", "60")
+        delivered = one.replace("2276", "60")
+        self.assertEqual(len(evidence(short * 128, delivered * 128)["quartzCore9c42"]), 128)
+        self.assertIsNone(evidence(short * 129, delivered * 129))
+        large = first.replace("8e48", "29108").replace("2276", "10512")
+        other = packet.replace("47903", "42003").replace("9c42", "10000000").replace("2276", "1136")
+        joined = packet.replace("2276", "10512") + other + "worker=8 flags=6e4004 events=1\n"
+        self.assertEqual(evidence(large + last, joined)["quartzCore9c42"], [
+            {"bytes": 10512, "sendLine": 4, "receiveLine": 7}])
+        for invalid in (other.replace("42003", "47903"), other.replace("1136", "1132"),
+                        other.replace("sender=136", "sender=137"), other.replace("version=61", "version=62")):
+            self.assertIsNone(evidence(large, joined.replace(other, invalid)))
+
     def test_proxies_and_pending_waits(self):
         workers = self.folder / "workers"
         workers.mkdir()

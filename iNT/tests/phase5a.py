@@ -798,34 +798,88 @@ TASK_DIRECT = re.compile(CA_RX + "77494e74 size=104" + TASK_AUDIT % (501, 501) +
 APP_SEND = re.compile(CA_TRAP + r"400000001 (?P<bytes>[1-9a-f][0-9a-f]{1,3})(?:(?P<complex>8)|0)0130013 "
                       rf"(?P<rx>{CA_PORT}) (?P<id>9c42|9d0b)00000603 (?(complex)1|0) 0 0 "
                       r"ipc=send port=(?P=rx) id=(?P=id) size=(?P<size>[1-9][0-9]{1,4}) kr=0 -> 0")
+APP_WAIT = re.compile(CA_TRAP + rf"400000001 4800130013 (?P<port>{CA_PORT}) 9c4200000603 0 0 0 "
+                      r"ipc=send-wait port=(?P=port) id=9c42 size=72 -> waiting thread=([1-9][0-9]{0,9})")
+APP_RETRY = re.compile(rf" ipc=send port=({CA_PORT}) id=9c42 size=72 kr=0(?:resumed thread=([1-9][0-9]{{0,9}})|"
+                       r"pc=[0-9a-f]{1,16} workq_kernreturn\[368\] 100 [1-9a-f][0-9a-f]{0,15} 2 0 "
+                       rf"change\(id={CA_PORT} filter=-8 flags=196 fflags=700020e qos=800020ff err=0\) "
+                       r"change\(id=[1-9a-f][0-9a-f]{0,15} filter=-17 flags=7 fflags=1 qos=0 err=0\)) -> 0")
 APP_RECEIVE = re.compile(rf"(?P<vector>{CA_TRAP}50300080e 200000000 0 0 {CA_PORT}00000000 2 0 "
                          r"vector=0\+0/16384\+128)?" + CA_RX + r"(?P<id>9c42|9d0b) size=(?P<size>[1-9][0-9]{1,4})" +
                          TASK_AUDIT % (501, 501) + "(?(vector) -> 0|" + CA_TAIL + ")")
+APP_QUEUED = re.compile(CA_RX + r"9c42 size=(?P<size>72|80|1888)" + TASK_AUDIT % (501, 501) +
+                        r"(?:worker=[1-9][0-9]* flags=3e0000 events=1|"
+                        r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> (?P<grant>[1-9a-f][0-9a-f]{0,5}03))")
+APP_MUTEX = re.compile(r"pc=[0-9a-f]{1,16} psynch_mutexwait\[301\] [1-9a-f][0-9a-f]{0,15} "
+                       r"([1-9a-f][0-9a-f]{0,5}00)([0-9a-f]{6}02) \1 [35] 20a0 -> waiting thread=([1-9][0-9]{0,9})")
+# A second dequeue may share a line only on a different port with the same full audit.
+APP_JOINED = re.compile(CA_RX + r"9c42 size=(?P<size>10512)(?P<peer>" + TASK_AUDIT % (501, 501) +
+                        rf") ipc=recv port=(?!(?P=rx) ){CA_PORT} id=10000000 size=1136(?P=peer)" + CA_WORKER)
 
 
 class AppTransactions:
     """One local port per side. Never infer presentation from a delivery."""
+    limit = 128
+
     def __init__(self, peer=None):
         self.peer, self.port, self.last = peer, None, None
         self.commits = []
+        self.wait = self.queued = None
 
-    def observe(self, number, line):
+    def observe_send(self, number, line):
         if self.commits is None:
             return
-        if line.count(" ipc=") != 1 or line.count(" id=") != 1:
-            self.commits = None
+        sending = "ipc=send" in line and (" id=9c42 " in line or " id=9d0b " in line)
+        if self.wait:
+            # A parked send commits only at a successful retry. Its thread
+            # may resume separately, after unrelated work on another thread.
+            if not sending and not re.search(rf"(?:waiting|resumed) thread={self.wait}\b", line):
+                return
+            retry = APP_RETRY.fullmatch(line)
+            if retry and not self.queued and retry[1] == self.port and retry[2] in (None, self.wait):
+                self.queued = number
+                if not retry[2]:
+                    return
+            elif not self.queued or line != f"resumed thread={self.wait} -> 0":
+                self.commits = None
+                return
+            self.commits.append((72, self.queued))
+            self.wait = self.queued = None
+        elif sending:
+            wait = APP_WAIT.fullmatch(line)
+            if wait and self.port in (None, wait[1]) and self.last is None and len(self.commits) < self.limit:
+                self.port, self.wait = wait.groups()
+            else:
+                self.observe(number, line)
+
+    def observe(self, number, line, waits=None):
+        if self.commits is None:
             return
-        packet = (APP_RECEIVE if self.peer else APP_SEND).fullmatch(line)
+        if line.count(" ipc=") != 1 or line.count(" id=") != 1 or (self.peer and line.count(" audit-pid=") != 1):
+            packet = self.peer and APP_JOINED.fullmatch(line)
+            if not packet:
+                self.commits = None
+                return
+        elif self.peer:
+            packet = APP_RECEIVE.fullmatch(line) or APP_QUEUED.fullmatch(line)
+            if packet and packet.re is APP_QUEUED and packet["thread"]:
+                # pollShared can dequeue a message just before another thread
+                # resumes. Only accept a known mutex wait and its ticket | 3.
+                wait = waits and APP_MUTEX.fullmatch(waits.get(packet["thread"], {}).get("text", ""))
+                if not wait or wait[3] != packet["thread"] or (int(wait[2], 16) | 3) != int(packet["grant"], 16):
+                    packet = None
+        else:
+            packet = APP_SEND.fullmatch(line)
         size = int(packet["size"]) if packet else 0
         valid = packet and self.port in (None, packet["rx"]) and self.last is None
         if valid:
             if self.peer:
                 valid = (packet["task"], packet["pid"], packet["version"]) == self.peer
             else:
-                valid = int(packet["bytes"], 16) == size
+                valid = int(packet["bytes"], 16) == size and (size != 60 or not packet["complex"])
         if " id=9d0b " in line:
             self.last = number if valid and size == 24 and (self.peer or not packet["complex"]) else False
-        elif valid and 72 <= size <= 16384 and size % 4 == 0 and len(self.commits) < 64:
+        elif valid and (size == 60 or 72 <= size <= 16384) and size % 4 == 0 and len(self.commits) < self.limit:
             self.port = packet["rx"]
             self.commits.append((size, number))
         else:
@@ -842,7 +896,7 @@ class ApplicationTrace:
             # Verified application workers are collected before the services.
             self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
 
-    def observe(self, number, line, active):
+    def observe(self, number, line, active, waits):
         if line.startswith("ipc=boot-adopt"):
             self.adopts.append((number, TASK_BOOT.fullmatch(line)))
         if " exit[1] " in line or STOP.fullmatch(line) or line.startswith("system child:"):
@@ -853,13 +907,12 @@ class ApplicationTrace:
         if not active or self.closed:
             return
         if self.program not in (RBS, BOARD):
-            if " id=9c42 " in line or " id=9d0b " in line:
-                if self.sent and "ipc=send " in line:
-                    self.sent.observe(number, line)
-                elif self.received and "ipc=recv " in line:
-                    for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
-                        if pid in self.received:
-                            self.received[pid].observe(number, line)
+            if self.sent:
+                self.sent.observe_send(number, line)
+            elif self.received and "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
+                for pid in set(re.findall(r" audit-pid=([0-9]{1,10}) ", line)):
+                    if pid in self.received:
+                        self.received[pid].observe(number, line, waits)
             return
         if "ipc=broker-task-" in line:
             # Never replace an ambiguous first copy or receipt with a later retry.
@@ -901,7 +954,7 @@ def correlate_transactions(applications, traces, ambiguous):
                 continue
             sent, received = client.sent, server.received.get(client.identity[1])
             if (not received or not distinct_identities(client.identity, server.identity) or
-                    not sent.commits or not received.commits or
+                    sent.wait or not sent.commits or not received.commits or
                     [s for s, _ in sent.commits] != [s for s, _ in received.commits]):
                 continue
             # Only join complete, ordered sequences. The two port namespaces are independent.
@@ -966,7 +1019,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         if not line:
             continue
         if names:
-            names.observe(number, line, current and current["dyldLine"] and len(images) == target_index + 1)
+            names.observe(number, line, current and current["dyldLine"] and len(images) == target_index + 1, waits)
         preview = line
         if ".csstore" in line:
             preview = re.sub(r"/InternalDaemon/[^/\s]+/", "/InternalDaemon/<container>/", line)
