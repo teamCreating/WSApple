@@ -55,6 +55,43 @@ int main() {
         CHECK(!gate.buttonKey(false, painted, 1, 8) && taps == 1);
     }
     {
+        BootPointerGate gate;
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        auto swipe = [&](bool down, uint64_t when) {
+            return gate.swipeKey(contacts, down, frame, 100, when);
+        };
+        CHECK(!swipe(true, 500) && !swipe(false, 520));
+        CHECK(!gate.offer(1, 3, 101));
+        CHECK(!swipe(true, 99) && !swipe(false, 520));
+        CHECK(!swipe(true, 200) && !swipe(false, 250)); // Too soon after first paint.
+        CHECK(!swipe(true, 500));
+        gate.cancelButton();
+        CHECK(!swipe(false, 510));
+        CHECK(!swipe(true, 600) && !gate.offer(1, 4, 620) && !swipe(false, 1010));
+        CHECK(!swipe(true, 1030) && !swipe(false, 2031));
+        frame.surface = 0;
+        CHECK(!swipe(true, 2100) && !swipe(false, 2130));
+        frame.surface = 42;
+        CHECK(!swipe(true, 2200) && swipe(false, 2250));
+        CHECK(!swipe(false, 2260) && !contacts.contact());
+        auto start = contacts.poll();
+        CHECK(start && start->phase == IUWP_POINTER_DOWN && start->x == 0.5f && start->y > 0.99f);
+        auto previous = *start;
+        unsigned moves = 0;
+        while (auto event = contacts.poll()) {
+            CHECK(event->id == start->id && event->x == start->x && event->y < previous.y);
+            CHECK(event->time_ns > previous.time_ns && previous.phase != IUWP_POINTER_UP);
+            if (event->phase == IUWP_POINTER_MOVE) ++moves;
+            previous = *event;
+        }
+        CHECK(moves >= 2 && previous.phase == IUWP_POINTER_UP && previous.y < 0.5f);
+        CHECK(previous.time_ns - start->time_ns == 350'000'000);
+        CHECK(contacts.push(IUWP_POINTER_DOWN, 1));
+        CHECK(!swipe(true, 3000) && !swipe(false, 3010) && contacts.contact() == 1);
+        CHECK(contacts.push(IUWP_POINTER_UP, 1));
+    }
+    {
         // Four rows above the list, eight below. Composite the translucent
         // subtree over the gutter before accepting the independent visual.
         Frame frame{1, 120, std::vector<uint8_t>(480, 255), 1, {12, 108, 10, 4}};

@@ -748,15 +748,19 @@ struct Desktop {
                 break;
             case WM_KEYDOWN:
                 if (!self->boot && self->shortcut(w, l)) return 0;
-                if (self->boot && w == VK_F9 && (l & (1u << 30))) return 0;
+                if (self->boot && (w == VK_F8 || w == VK_F9) && (l & (1u << 30))) return 0;
                 [[fallthrough]];
             case WM_KEYUP:
-                if (self->boot && w == VK_F9) {
+                if (self->boot && (w == VK_F8 || w == VK_F9)) {
                     auto time = self->bootMessageTime();
                     if (!time || GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_SHIFT) < 0 ||
                         GetKeyState(VK_MENU) < 0 || GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)
                         self->boot->cancelButton();
-                    else if (self->boot->buttonKey(message == WM_KEYDOWN, self->paintedBoot,
+                    else if (w == VK_F8) {
+                        if (self->boot->swipeKey(self->pointers, message == WM_KEYDOWN, self->paintedBoot,
+                                                self->paintedAt, *time) && self->trace)
+                            std::fprintf(stderr, "\nwindow-hid swipe-up sequence=%u\n", self->paintedBoot.sequence);
+                    } else if (self->boot->buttonKey(message == WM_KEYDOWN, self->paintedBoot,
                                                    self->paintedAt, *time) && self->trace)
                         std::fprintf(stderr, "\nwindow-power short-press sequence=%u\n", self->paintedBoot.sequence);
                     return 0;

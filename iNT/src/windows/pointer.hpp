@@ -180,13 +180,14 @@ public:
         return true;
     }
 
-    // Replay a complete, already sampled 350 ms gesture. Capture scripts
-    // start it only on an empty queue. A slow render cannot stretch it.
-    bool swipe(PointerPosition from, PointerPosition to) {
-        std::lock_guard lock(mutex);
+private:
+    // Publish all samples under one lock. A shortcut must fit in the
+    // elapsed interval, including after a previous physical contact.
+    bool swipeLocked(PointerPosition from, PointerPosition to, bool elapsedOnly) {
         if (active || count) return false;
         constexpr uint64_t ms = 1'000'000, duration = 350 * ms;
         auto now = timestamp();
+        if (elapsedOnly && (now <= duration || now - duration <= lastPointerTime)) return false;
         auto start = std::max(lastPointerTime + 1, now > duration ? now - duration : uint64_t{1});
         pushAt(IUWP_POINTER_DOWN, 1, from, start);
         for (unsigned i = 1; i < 10; ++i) {
@@ -195,6 +196,12 @@ public:
                    from.y + (to.y - from.y) * f}, start + i * duration / 10);
         }
         return pushAt(IUWP_POINTER_UP, 1, to, start + duration);
+    }
+
+public:
+    bool swipe(PointerPosition from, PointerPosition to) {
+        std::lock_guard lock(mutex);
+        return swipeLocked(from, to, false);
     }
 
     bool pushKey(uint32_t key, std::u16string_view text = {}, ClipboardAction clipboard = {}) {
@@ -282,11 +289,41 @@ class BootPointerGate {
     // only, so focus loss can never leave a guest key held down.
     uint32_t heldRoute = 0;
     uint64_t heldAt = 0;
+    uint32_t swipeGeneration = 0;
+    uint64_t swipePressed = 0;
+
+    bool acceptLocked(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
+        if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
+            return false;
+        if (!active) {
+            queue.active.reset();
+            while (queue.count) queue.pop();
+            active = true;
+        }
+        return true;
+    }
 public:
     std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
     std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
-    void cancelButton() { heldRoute = 0; }
+    void cancelButton() { heldRoute = 0; swipeGeneration = 0; }
+    bool swipeKey(PointerQueue& queue, bool down, const BootFrameStamp& painted,
+                  uint64_t paintedAt, uint64_t eventTime) {
+        std::lock_guard lock(mutex);
+        std::lock_guard input(queue.mutex);
+        auto previous = std::exchange(swipeGeneration, 0);
+        if (heldRoute || !painted.surface || !painted.sequence ||
+            !acceptLocked(queue, painted.epoch, paintedAt, eventTime) || queue.active || queue.count) return false;
+        if (down) {
+            swipePressed = eventTime;
+            swipeGeneration = generation;
+            return false;
+        }
+        if (generation != previous || eventTime < swipePressed || eventTime - swipePressed > 1000 ||
+            eventTime - since < 350 || eventTime - paintedAt < 350) return false;
+        return queue.swipeLocked({0.5f, 0.995f}, {0.5f, 0.46f}, true);
+    }
     bool buttonKey(bool down, const BootFrameStamp& painted, uint64_t paintedAt, uint64_t eventTime) {
+        swipeGeneration = 0;
         auto previous = std::exchange(heldRoute, 0);
         if (!painted.sequence || eventTime < paintedAt || !buttonRoute || !pressButton) return false;
         auto route = buttonRoute(painted, eventTime);
@@ -315,15 +352,8 @@ public:
     }
     bool accept(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
         std::lock_guard lock(mutex);
-        if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
-            return false;
-        if (!active) {
-            std::lock_guard clear(queue.mutex);
-            queue.active.reset();
-            while (queue.count) queue.pop();
-            active = true;
-        }
-        return true;
+        std::lock_guard input(queue.mutex);
+        return acceptLocked(queue, painted, paintedAt, eventTime);
     }
 };
 } // namespace iuwp
