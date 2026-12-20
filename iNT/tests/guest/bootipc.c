@@ -528,10 +528,10 @@ int main(int argc, char **args, char **env) {
             long data = call(197, 0, 3 * 16384, 3, 0x41002, -1, 0);
             long icon = call(197, 0, 16384, 3, 0x41001, 0x49000000, 0);
             if (data <= 0 || icon <= 0) return 127;
-            // Both reader forms require aligned sources. Plain and writable
-            // shares still require a whole number of pages.
+            // Live entries require aligned sources. Plain and masked
+            // writable shares still require a whole number of pages.
             static const struct { unsigned offset, permission; } invalid[] = {
-                {0, 0x400001}, {1, 0x500001}, {1, 0x400041}, {0, 0x400043}
+                {0, 0x400001}, {1, 0x500001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003}
             };
             for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
                 word start = data + invalid[i].offset;
@@ -575,6 +575,26 @@ int main(int argc, char **args, char **env) {
                 unsigned send[] = {0x80000013,40,paired ? secondary : current,0,0,785,1,part[7],0,19u<<16};
                 if (call(-31, (word)send, 1, sizeof send, 0, 0, 0) != 0x1000000c ||
                     call(-18, task, part[7], 0, 0, 0, 0)) return 96;
+            }
+            // QuartzCore shares an aligned, non-page-sized data range. The
+            // rounded tail must also be writable before any page is promoted.
+            word pixels = data + 16384;
+            if (call(-14, task, pixels + 16384, 16384, 0, 1, 0)) return 148;
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                     16388,0,(unsigned)pixels,(unsigned)(pixels >> 32),0x500003};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0)) return 149;
+                if (!pass) {
+                    if (make[1] != 36 || make[8] != 2 ||
+                        call(-14, task, pixels + 16384, 16384, 0, 3, 0)) return 150;
+                    continue;
+                }
+                if (make[1] != 56 || make[12] != reader_bytes || make[13]) return 151;
+                unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,789,1,make[7],0,19u<<16};
+                if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 790 ||
+                    call(-18, task, make[7], 0, 0, 0, 0) ||
+                    ((volatile unsigned*)pixels)[4096] != pid + pass) return 152;
+                ((volatile unsigned*)pixels)[0] = pid + pass;
             }
             // IOHIDEventQueue's producer and consumer both update cursors.
             unsigned queue[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
@@ -770,6 +790,7 @@ int main(int argc, char **args, char **env) {
             if (call(-31, (word)response, 1, 28, 0, 0, 0)) return 64;
         }
         const volatile unsigned *alias[reader_passes] = {0};
+        volatile unsigned *pixels[2] = {0};
         volatile unsigned *consumer = 0;
         if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
@@ -802,6 +823,17 @@ int main(int argc, char **args, char **env) {
                 if (!alias[pass] || alias[pass][0] != (pass & 1 ? child + pass - 1 : 0) ||
                     (pass < 2 && alias[pass][last_word] != (pass ? ~child : 0)) ||
                     call(-31, (word)ready, 1, 24, 0, 0, 0)) return 26;
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!queue_receive(request, target, 789, 40, child, old_version) ||
+                    request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 153;
+                pixels[i] = map_queue(task, reply, request[7]);
+                if (!pixels[i] || pixels[i][0] != (i ? child + 1 : 0) ||
+                    pixels[i][4096] != (i ? child + 1 : 0) ||
+                    call(-18, task, request[7], 0, 0, 0, 0)) return 154;
+                pixels[i][4096] = child + i + 1;
+                unsigned ready[] = {18,24,request[2],0,0,790};
+                if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 155;
             }
             if (!queue_receive(request, target, 786, 40, child, old_version) ||
                 request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 134;
@@ -844,6 +876,8 @@ int main(int argc, char **args, char **env) {
         for (unsigned i = 2; i < 4; ++i)
             if (alias[i] && (alias[i][0] != child + 3 || ((const volatile unsigned char*)alias[i])[6] != child + 3))
                 return 130;
+        for (unsigned i = 0; i < 2; ++i)
+            if (pixels[i] && (pixels[i][0] != child + 2 || pixels[i][4096] != child + 2)) return 156;
         const volatile unsigned char *icon = (const volatile unsigned char*)alias[icon_pass];
         if (icon && (alias[icon_pass][0] != child + icon_pass || icon[icon_bytes - 1] != child ||
                      icon[16383] != child + 1)) return 147;

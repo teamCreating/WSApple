@@ -322,12 +322,13 @@ class Ports {
         constexpr uint32_t vmCopy = 0x200000, vmShare = 0x400000, isMask = 0x40;
         constexpr uint32_t useDataAddress = 0x100000;
         constexpr uint32_t namedPurgable = 0x20000 | 0x40000; // MAP_MEM_NAMED_CREATE | MAP_MEM_PURGABLE
-        // CADisplayStateControl uses a data address and IconServices masks
-        // read access with the source protection. Both share the containing
-        // pages live, including the tail of the last page.
-        const bool dataReader = permission == (vmShare | useDataAddress | 1u) ||
-                                permission == (vmShare | isMask | 1u);
-        auto mode = dataReader ? vmShare : permission & ~(isMask | 3u);
+        // CADisplayStateControl and QuartzCore use aligned data addresses.
+        // IconServices masks read access with the source protection. All
+        // share the containing pages live, including the final page's tail.
+        const bool dataShare = permission == (vmShare | useDataAddress | 1u) ||
+                               permission == (vmShare | useDataAddress | 3u) ||
+                               permission == (vmShare | isMask | 1u);
+        auto mode = dataShare ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
         if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
@@ -337,11 +338,11 @@ class Ports {
             if (!guest.memory.supportsSharedFiles()) return unsupported;
             if (auto error = makeNamed(entry, uint32_t(round_up(length)))) return error;
         } else if (mode == vmShare) {
-            if (source % kPage || (!dataReader && length % kPage)) return invalidArgument;
+            if (source % kPage || (!dataShare && length % kPage)) return invalidArgument;
             length = round_up(length);
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
-                                                dataReader))
+                                                dataShare))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));

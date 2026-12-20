@@ -6,7 +6,7 @@ Clock::time_point inheritedNotificationPoll = Clock::time_point::min();
 static constexpr size_t maxSessionPayload = 16u << 20;
 static constexpr size_t maxSessionSections = 64;
 // In the private WSM transport only, the OOL pad byte distinguishes
-// snapshots and live readers. Regular guest OOL padding is cleared on send.
+// snapshots and live entries. Regular guest OOL padding is cleared on send.
 static constexpr uint8_t entrySnapshot = 0x80;
 static constexpr uint8_t entryReader = 0x41;
 // Private zero-length descriptor. Its only identity is the audit record
@@ -16,6 +16,7 @@ static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge s
 static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear pixels
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
 static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
+static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -658,7 +659,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 d[8] = 0;
                 d[9] = 1;
                 d[10] = entry.surface ? entrySurface : named ? entryNamed :
-                        entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
+                        !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
+                        entry.protection == 3 ? entryReadWrite : entryReader;
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
                 continue;
@@ -1068,12 +1070,14 @@ void pollShared(uint32_t requested = 0) {
                     }
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
                     // WSM copy_out marks every nonempty mapping for deallocation.
+                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite) &&
+                                      d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
                                         d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
                     if (d[10] && !broker && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
-                        d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
+                        d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
                         if (!addr || length > maxSessionPayload - total || ++sections > maxSessionSections)
@@ -1105,7 +1109,7 @@ void pollShared(uint32_t requested = 0) {
                             if (named) {
                                 if (makeNamed(imported, length, std::move(view)))
                                     throw std::runtime_error("shared named entry quota exceeded");
-                            } else if (d[10] == entryReader) {
+                            } else if (live) {
                                 for (size_t p = 0; p < length; p += kPage)
                                     imported.shared.emplace_back(view, static_cast<uint8_t*>(view.get()) + p);
                             } else {
