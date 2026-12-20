@@ -174,6 +174,18 @@ static int boot_volumes(long executable) {
                 call(338, (word)aliases[i], (word)status, 0, 0, 0, 0) != -2) return 118;
         }
         if (call(136, (word)"/Library/KeychainsOther", 0700, 0, 0, 0, 0) != -30) return 119;
+        char target[40] = {0};
+        const char link[] = "../private/var/Keychains";
+        if (call(58, (word)aliases[0], (word)target, sizeof target, 0, 0, 0) != sizeof link - 1 ||
+            !equal(target, link) || call(58, (word)"/sbin/launchd", (word)target, 40, 0, 0, 0) != -22 ||
+            call(58, (word)"/var/nonexistent", (word)target, 40, 0, 0, 0) != -2 ||
+            call(58, (word)"/var", 0, 3, 0, 0, 0) != -14) return 120;
+        long root = call(5, (word)"/", 0, 0, 0, 0, 0);
+        target[3] = 'X';
+        if (root < 0 || call(473, root, (word)"var", (word)target, 3, 0, 0) != 3 ||
+            target[0] != 'p' || target[1] != 'r' || target[2] != 'i' || target[3] != 'X' ||
+            call(473, -1, (word)"var", (word)target, 40, 0, 0) != -9 ||
+            call(6, root, 0, 0, 0, 0, 0)) return 121;
     }
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[1] != 2 || identity[2] != 0x1a) return 73;

@@ -247,7 +247,8 @@ private:
         return mounts.systemMode() && (root == "/" || root == Mounts::systemDataRoot) ? apfsVolumeType : 1;
     }
 
-    Result normalize(std::string_view path, int32_t dir, std::string& name) const {
+    Result normalize(std::string_view path, int32_t dir, std::string& name,
+                     std::string_view* link = nullptr) const {
         using namespace idroid::darwin;
         if (path.empty()) return {ENOENT_, true};
         if (!path.starts_with('/')) {
@@ -270,14 +271,22 @@ private:
             if (ch != '/' || !used || name[used - 1] != '/') name[used++] = ch;
         name.resize(used);
         // Preserve Darwin's root aliases without following host symlinks.
-        if (hasSystemData() && within(name, "/Library/Keychains")) {
-            name.replace(0, sizeof("/Library") - 1, Mounts::systemDataRoot);
-        } else if (hasSystemData() && within(name, "/Library/Preferences")) {
-            name.replace(0, sizeof("/Library/Preferences") - 1, "/private/var/preferences");
-        } else if (hasSystemData() && within(name, "/tmp")) {
-            name.insert(0, Mounts::systemDataRoot);
-        } else if (mounts.systemMode() && (within(name, "/etc") || within(name, "/var") || within(name, "/tmp"))) {
-            name.insert(0, "/private");
+        if (mounts.systemMode()) {
+            struct Alias { std::string_view path, target; bool data; };
+            const Alias aliases[] = {
+                {"/var", "private/var", false}, {"/etc", "private/etc", false},
+                {"/tmp", hasSystemData() ? "private/var/tmp" : "private/tmp", false},
+                {"/Library/Keychains", "../private/var/Keychains", true},
+                {"/Library/Preferences", "../private/var/preferences", true}
+            };
+            for (const auto& alias : aliases) {
+                if ((alias.data && !hasSystemData()) || !within(name, alias.path)) continue;
+                if (link && name == alias.path) *link = alias.target;
+                auto dest = alias.target;
+                if (dest.starts_with("../")) dest.remove_prefix(3);
+                name.replace(1, alias.path.size() - 1, dest);
+                break;
+            }
         }
         if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
         if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&
@@ -315,6 +324,19 @@ private:
     }
 
 public:
+    Result readLink(std::string_view path, int32_t dir, std::string_view& target) {
+        using namespace idroid::darwin;
+        target = {};
+        std::string name;
+        auto result = normalize(path, dir, name, &target);
+        if (result.error || !target.empty()) return result;
+        // Resolve through the normal VFS, including all mount and reparse
+        // point checks. A missing leaf and a non-link have distinct errors.
+        auto fd = open(name, 0, true);
+        if (fd.error) return fd;
+        close(fd.value);
+        return {EINVAL_, true};
+    }
     static constexpr uint64_t descriptorLimit = 256;
 private:
     std::array<uint64_t, descriptorLimit> generations{};

@@ -3182,6 +3182,18 @@ public:
         case B_recvfrom: case B_recvfrom_nocancel: case B_sendto: case B_sendto_nocancel:
         case B_recvmsg: case B_recvmsg_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
             return network.syscall(*this, number, a);
+        case B_readlink: case B_readlinkat: {
+            const unsigned base = number == B_readlinkat;
+            if (a[base + 2] > INT32_MAX) return {EINVAL_, true};
+            std::string path;
+            if (auto result = copyPath(a[base], path); result.error) return result;
+            std::string_view target;
+            auto result = files.readLink(path, base ? int32_t(a[0]) : AT_FDCWD_, target);
+            if (result.error) return result;
+            auto size = std::min<uint64_t>(target.size(), a[base + 2]);
+            if (size && !copyOut(a[base + 1], target.data(), size)) return {EFAULT_, true};
+            return {size};
+        }
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]));
         case B_open_dprotected_np: {
             // The isolated, host-backed system volume can model Class D
