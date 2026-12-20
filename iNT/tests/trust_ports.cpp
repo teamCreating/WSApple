@@ -587,6 +587,12 @@ static int mobileFramebuffer() {
     dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
     dict[25] = 0x84000020; dict[26] = 0x42475241;
     create[39] = 0xc68;
+    iuwp::IOPropertyInfo fields[3]{};
+    auto properties = std::span(reinterpret_cast<const uint8_t*>(dict), 112);
+    CHECK(iuwp::ioServiceMatch(properties, fields) && fields[0].key == "IOSurfaceWidth" &&
+          fields[0].kind == 4 && fields[0].scalar == 17 && fields[1].scalar == 3 &&
+          fields[2].key == "IOSurfacePixelFormat" && fields[2].scalar == 0x42475241);
+    CHECK(iuwp::ioServiceMatch(properties, std::span(fields).first(1)) && !fields[0].kind);
     auto& views = guest.sessionViews;
     auto surfaceTrap = [&](uint32_t index, uint32_t id, uint64_t options = 0, uint64_t seed = 0) {
         return trap(M_iokit_user_client_trap, {client, index, id, options, seed});

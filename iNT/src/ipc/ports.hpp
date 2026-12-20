@@ -407,6 +407,31 @@ class Ports {
         return obj.kind == KernelMessages::IOObject::connection && !obj.consumed &&
                kernel.surfaceRoot && obj.service == kernel.surfaceRoot;
     }
+    static void traceSurfaceMethod(const IOMethodRequest& q) {
+        std::fprintf(stderr, " surface-method=%u scalars=%u in=%zu out=%u/%u", q.selector,
+                     q.scalarCount, q.input.size(), q.scalarCapacity, q.inlineCapacity);
+        if (q.selector != 0 || q.scalarCount != 1) return;
+        std::fprintf(stderr, " child=%d", int(q.scalars[0] != 0));
+        IOPropertyInfo fields[16]{};
+        if (!ioServiceMatch(q.input, fields)) {
+            std::fprintf(stderr, " dictionary=unparsed");
+            return;
+        }
+        for (auto& f : fields) {
+            if (!f.kind) break;
+            // Never dump string values, memory addresses, or opaque buffers.
+            auto key = f.key;
+            if (!key.starts_with("IOSurface") || key.size() > 64 ||
+                key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+                    != std::string_view::npos) key = "other";
+            std::fprintf(stderr, " %.*s[%u]", int(key.size()), key.data(), f.kind);
+            if (f.kind == 4 && f.scalar <= UINT32_MAX &&
+                (key == "IOSurfaceWidth" || key == "IOSurfaceHeight" || key == "IOSurfacePixelFormat" ||
+                 key == "IOSurfaceBytesPerElement" || key == "IOSurfaceBytesPerRow" || key == "IOSurfaceAllocSize" ||
+                 key == "IOSurfaceElementWidth" || key == "IOSurfaceElementHeight" || key == "IOSurfaceOffset"))
+                std::fprintf(stderr, "=%u", uint32_t(f.scalar));
+        }
+    }
     void retireSurfacesIfClosed() {
         if (std::ranges::none_of(ioObjects, [&](auto& entry) { return isSurfaceClient(entry.second); }))
             surfaces.retireAll();
@@ -1435,6 +1460,8 @@ class Ports {
                 } else if (auto code = namedService(m, body)) return *code;
             }
             const bool surface = ioObjects.contains(m.remote) && isSurfaceClient(ioObjects.at(m.remote));
+            if (trace && surface && m.id == idroid::gen::MIG_io_connect_method)
+                if (auto q = ioMethodRequest(request)) traceSurfaceMethod(*q);
             const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) :
                                   surface ? 52 + sizeof(IOSurfaceStore::Output) : 108;
             if (queued + maxReply > (4u << 20)) return MACH_SEND_TIMED_OUT;

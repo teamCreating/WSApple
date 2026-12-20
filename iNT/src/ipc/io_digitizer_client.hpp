@@ -124,14 +124,14 @@ public:
             std::vector<uint8_t> data(word(40));
             if (!guest.copyIn(wide(28), data.data(), data.size())) return reply(1);
             IOPropertyInfo info{};
-            auto parsed = ioServiceMatch(data, &info);
-            if (trace) {
+            auto parsed = ioServiceMatch(data, std::span(&info, 1));
+            if (trace && parsed) {
                 // Only identify property names seen on the stock event service.
                 std::fprintf(stderr, " hid-properties bytes=%zu", data.size());
                 if (info.key == "DeviceOpenedByEventSystem" || info.key == "LogLevel" ||
                     info.key == "QuantizationDPI" || info.key == "TouchDetectionMode")
                     std::fprintf(stderr, " key=%.*s kind=%u", int(info.key.size()), info.key.data(), info.kind);
-                else if (parsed) std::fprintf(stderr, " key=other kind=%u", info.kind);
+                else std::fprintf(stderr, " key=other kind=%u", info.kind);
             }
             return KernelMessages::response(m, 0, std::array<uint32_t, 1>{parsed ? unsupported : 0xe00002c2u});
         }

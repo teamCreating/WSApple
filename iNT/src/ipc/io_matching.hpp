@@ -17,10 +17,13 @@ struct IOServiceMatch {
 struct IOPropertyInfo {
     std::string_view key;
     uint32_t kind = 0;
+    uint64_t scalar = 0;
 };
+// Metadata is borrowed and valid only on a successful return. If the caller's
+// span cannot hold all the root properties, no partial list is returned.
 inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> data,
-                                                    IOPropertyInfo* single = nullptr) {
-    IOPropertyInfo property{};
+                                                    std::span<IOPropertyInfo> properties = {}) {
+    for (auto& item : properties) item = {};
     auto word = [&] {
         uint32_t value;
         std::memcpy(&value, data.data(), sizeof value);
@@ -32,6 +35,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
         uint32_t kind = 0;
         bool isTrue = false, hidProperty = false;
         std::string_view text{};
+        uint64_t scalar = 0;
         bool string() const { return kind == 8 || kind == 9; }
     };
     std::vector<Value> objects;
@@ -59,7 +63,8 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
                 Value key, value;
                 if (kind == 1 && (!self(self, depth + 1, false, key) || !key.string())) return false;
                 if (!self(self, depth + 1, i + 1 == n, value)) return false;
-                if (!depth && n == 1) property = {key.text, value.kind};
+                if (!depth && n <= properties.size())
+                    properties[i] = {key.text, value.kind, value.kind == 11 ? uint64_t(value.isTrue) : value.scalar};
                 // Both dictionaries must be exact. Never discard additional
                 // constraints such as device usage pairs or an IONameMatch.
                 if (kind == 1 && n == 1 && key.text == "HIDServiceSupport")
@@ -77,6 +82,7 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
             }
         } else if (kind == 4) {
             if (!n || n > 64 || data.size() < 8) return false;
+            std::memcpy(&out.scalar, data.data(), sizeof out.scalar);
             data = data.subspan(8);
         } else if (kind >= 8 && kind <= 10) {
             auto padded = (n + 3) & ~3u;
@@ -95,7 +101,6 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     };
     Value root;
     if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
-    if (single) *single = property;
     return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{}),
                           hid && provider == "IOService", root.hidProperty};
 }
