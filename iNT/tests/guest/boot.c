@@ -132,6 +132,32 @@ static int boot_swap(long writer) {
     return 0;
 }
 
+static int relative_class_d(void) {
+    const word name = (word)"layout.writing", path = (word)"/private/var/owner/layout.writing";
+    long dir = call(5, (word)"/var/owner/", 0x40100000, 0, 0, 0, 0);
+    if (dir < 0 || call8(218, -1, name, 0xa02, 4, 0, 0666, ~0u, 0) != -9 ||
+        call8(218, dir, name, 0xa02, 1, 0, 0666, ~0u, 0) != -45 ||
+        call8(218, dir, name, 0xa02, 4, 1, 0666, ~0u, 0) != -45 ||
+        call8(218, dir, name, 0xa02, 4, 0, 0666, 0, 0) != -45 ||
+        call8(218, dir, (word)"../layout.writing", 0xa02, 4, 0, 0666, ~0u, 0) != -13 ||
+        call8(218, dir, (word)"/sbin/layout", 0xa02, 4, 0, 0666, ~0u, 0) != -30) return 124;
+    // Foundation creates a temporary file relative to a directory opened
+    // with O_DIRECTORY, writes its data, then renames the finished file.
+    long file = call8(218, dir, name, 0xa02, 4, 0, 0666, ~0u, 0);
+    unsigned info[36];
+    if (file < 0 || call(92, file, 63, 0, 0, 0, 0) != 4 ||
+        call8(218, dir, name, 0xa02, 4, 0, 0600, -1, 0) != -17 ||
+        call8(218, file, name, 0xa02, 4, 0, 0600, ~0u, 0) != -20 ||
+        output(file, "saved", 5) != 5 || call(6, file, 0, 0, 0, 0, 0) ||
+        call(338, path, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0644 ||
+        call(128, path, (word)"/var/layout", 0, 0, 0, 0)) return 125;
+    file = call8(218, dir, name, 0xa02, 4, 0, 0600, ~0u, 0);
+    if (file < 0 || call(339, file, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0600 ||
+        call(6, file, 0, 0, 0, 0, 0) || call(10, path, 0, 0, 0, 0, 0) ||
+        call(6, dir, 0, 0, 0, 0, 0)) return 126;
+    return 0;
+}
+
 static int boot_volume_attributes(void) {
     unsigned attrs[] = {5, 0x80000200, 0xc0062000, 0, 0, 0};
     unsigned out[36];
@@ -231,6 +257,8 @@ static int boot_volumes(long executable) {
     if (attributes) return attributes;
     int ownership = boot_owners();
     if (ownership) return ownership;
+    int save = relative_class_d();
+    if (save) return save;
     // 24C69 system symlinks select the data volume without following
     // Windows links or making the rest of /Library writable.
     {

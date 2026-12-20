@@ -403,6 +403,8 @@ class SystemRoot(unittest.TestCase):
                            capture_output=True, timeout=10)
         self.assertEqual((p.returncode, p.stdout), (0, b"data" + struct.pack("<q", 1)), p.stderr)
         self.assertEqual((data / "probe").read_bytes(), b"data")
+        self.assertEqual((data / "layout").read_bytes(), b"saved")
+        self.assertFalse((data / "owner/layout.writing").exists())
         self.assertEqual(original.read_bytes(), b"firmware")
 
     def test_system_data_requires_separate_boot_directory(self):

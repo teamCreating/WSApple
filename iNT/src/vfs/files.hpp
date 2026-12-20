@@ -504,11 +504,11 @@ public:
         bootData = std::move(pool);
         mounts.credentials = credentials;
     }
-    Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode) {
+    Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir) {
         using namespace idroid::darwin;
         if (!hasSystemData()) return {ENOTSUP_, true};
         std::string name;
-        auto result = dataPath(path, AT_FDCWD_, name, false);
+        auto result = dataPath(path, dir, name, false);
         if (result.error) return result;
         if (privateMode && !bootData) return {ENOTSUP_, true};
         return open(name, flags, false, AT_FDCWD_, privateMode);

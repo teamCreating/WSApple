@@ -3313,28 +3313,34 @@ public:
             return {size};
         }
         case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]));
-        case B_open_dprotected_np: {
+        case B_open_dprotected_np: case B_openat_dprotected_np: {
             // The isolated, host-backed system volume can model Class D
             // (available regardless of lock state) for new guest data. It
             // has no device encryption, raw access or authentication API.
             constexpr uint32_t classD = 4;
-            auto flags = uint32_t(a[1]);
+            const unsigned base = number == B_openat_dprotected_np;
+            // The observed atomic-save path supplies -1 in the last slot.
+            // Do not silently ignore an additional descriptor or option.
+            if (base && a[6] != UINT32_MAX && a[6] != UINT64_MAX) return {ENOTSUP_, true};
+            const int32_t dir = base ? int32_t(a[0]) : AT_FDCWD_;
+            auto flags = uint32_t(a[base + 1]);
             // PROTECTION_CLASS_DEFAULT (-1) inherits this isolated volume's
             // only class. Reject explicit requests for unavailable classes.
-            bool useDefault = a[2] == UINT32_MAX || a[2] == UINT64_MAX;
+            auto protection = a[base + 2];
+            bool useDefault = protection == UINT32_MAX || protection == UINT64_MAX;
             // XNU retains only ACCESSPERMS after the creation mask.
             // The initial descriptor follows the requested access mode.
             // Reopening an existing object never reapplies this argument.
             auto access = flags & O_ACCMODE_;
             constexpr uint32_t creationMask = 0022;
-            auto mode = uint32_t(a[4]) & 0777u & ~creationMask;
-            if ((!useDefault && a[2] != classD) || a[3] || !(flags & O_CREAT_) ||
+            auto mode = uint32_t(a[base + 4]) & 0777u & ~creationMask;
+            if ((!useDefault && protection != classD) || a[base + 3] || !(flags & O_CREAT_) ||
                 (access != O_WRONLY_ && access != O_RDWR_) ||
                 (mode != 0644 && mode != 0640 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
             std::string path;
-            auto result = copyPath(a[0], path);
+            auto result = copyPath(a[base], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags, mode == 0644 ? 0 : uint16_t(mode));
+            auto fd = files.createClassD(path, flags, mode == 0644 ? 0 : uint16_t(mode), dir);
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }

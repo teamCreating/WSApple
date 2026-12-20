@@ -487,3 +487,9 @@ collate-194820 已成功读取 UIKit 英文索引，随后第 49179 行在 Front
 移除 README 和实施状态中已过时的启动限制，标明九进程默认值、显式预算、backboardd 代理和 SpringBoard 直接启动实测，区分筛选后的冷启动、空屏清层、共享队列与真正的主屏操作。
 
 新根 spotlight-200646 的 lsd 在第 6114、6718 行打开原版 Spotlight 清单和程序。系统与用户两份 LaunchServices 缓存均包含 Spotlight 和 Preferences 的程序包路径。核对文档链接、标题和 git diff --check。尚待验证原版场景是否继续建立。
+
+## 2026-12-20 20:22:23 UTC+08:00 · 支持隔离数据卷内目录描述符相对的 Class D 临时文件
+
+spotlight-200646 中 SpringBoard 已越过原 Spotlight 场景断言，第 49684 行创建 DesiredIconState.plist，但第 49695 行尝试在临时目录 fd 8 内保存时遇到未实现的 openat_dprotected_np。沿用现有 Class D 和默认类建档逻辑，将目录描述符交给原有路径和数据卷检查，保留创建掩码、访问模式和只读挂载限制，拒绝其它保护类别、附加选项和未支持的末参。没有实现设备加密或访问受保护的系统数据。
+
+ARM64 回归在旧构建复现失败。新构建覆盖 0666 经掩码得到 0644、0600、独占创建、错误目录、越界路径、只读卷、实际写入及更名，宿主复查文件内容。定向五项及 SystemRoot、Cache 共 46 项通过。尚待原版冷启动确认布局文件持久化。
