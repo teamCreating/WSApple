@@ -259,7 +259,21 @@ public:
                 std::array<uint32_t, 0x830 / 4> clear{};
                 clear[0xd8 / 4] = token;
                 clear[0x18c / 4] = clear[0x190 / 4] = primary ? 1 : 0x80000007;
-                if (!primary) clear[0x194 / 4] = 0xff000000;
+                if (primary) {
+                    // SwapSetTimestamps can fill seven independent uint64_t
+                    // slots. They are informational, never pointers or fences.
+                    std::memcpy(clear.data(), q.input.data(), 7 * sizeof(uint64_t));
+                    // Even with a NULL surface, 24C69 SwapSetLayer maps
+                    // the low nibble through an eight-value mode table
+                    // and expands flag bits 5, 31, 6..10 into bytes.
+                    if (word(0x19c) > 7) return Store::bad;
+                    clear[0x19c / 4] = word(0x19c);
+                    auto bytes = reinterpret_cast<uint8_t*>(clear.data());
+                    for (size_t offset : {0x396, 0x398, 0x3af, 0x3b1, 0x3b3, 0x58e, 0x808}) {
+                        if (q.input[offset] > 1) return Store::bad;
+                        bytes[offset] = q.input[offset];
+                    }
+                } else clear[0x194 / 4] = 0xff000000;
                 if (std::memcmp(clear.data(), q.input.data(), sizeof clear)) return Store::bad;
             }
             if (black) {

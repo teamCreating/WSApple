@@ -1601,6 +1601,20 @@ class Ports {
                                 word(0x154), word(0x158), int(bool(word(0xec) | word(0xf0) | word(0x14c) | word(0x150))),
                                 int(bool(word(0xe0) | word(0xe4) | word(0xe8))),
                                 int(std::ranges::any_of(q->input.subspan(0x2e8, 0x28), [](uint8_t b) { return b != 0; })));
+                        } else if (word(0x18c) == 1 && word(0x190) == 1) {
+                            // Record layout only. Do not log timestamps or
+                            // any guest data in unrecognized fields.
+                            std::fprintf(stderr, " withdraw=%s timestamps=%d offsets=",
+                                kernel.primaryVisible ? "first" : "repeat",
+                                int(std::ranges::any_of(q->input.first(0x38), [](uint8_t b) { return b != 0; })));
+                            unsigned count = 0;
+                            for (unsigned offset = 0x38; offset < q->input.size(); ++offset) {
+                                if ((offset >= 0xd8 && offset < 0xdc) ||
+                                    (offset >= 0x18c && offset < 0x194) || !q->input[offset]) continue;
+                                if (count == 12) { std::fprintf(stderr, ",..."); break; }
+                                std::fprintf(stderr, "%s%x", count++ ? "," : "", offset);
+                            }
+                            if (!count) std::fprintf(stderr, "-");
                         }
                     }
                     if (q->selector == 6 && q->scalarCount == 3)
