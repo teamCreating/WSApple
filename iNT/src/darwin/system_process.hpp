@@ -9,6 +9,7 @@
 #include "../ipc/session_ipc.hpp"
 #include "exit_reason.hpp"
 #include "proc_info.hpp"
+#include "boot_panel.hpp"
 #include <atomic>
 #include <chrono>
 #include <type_traits>
@@ -80,7 +81,7 @@ struct Startup {
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0;
-    uint64_t pidMapping = 0, identityMapping = 0;
+    uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
@@ -416,6 +417,7 @@ class Table {
     }
 
 public:
+    std::shared_ptr<BootPanel> panel;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
     static constexpr uint32_t maximumProcessLimit = 64;
@@ -696,6 +698,12 @@ public:
         state.systemService = !application && state.parent == 1 && policy.systemService();
         const bool proxy = state.systemService &&
                            !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
+        Handle panelWriter;
+        if (panel && panel->handle() && (proxy || (state.systemService && guest == "/usr/libexec/backboardd"))) {
+            panelWriter = duplicate(panel->handle());
+            if (!panelWriter) return {EAGAIN_, true};
+            state.panelMapping = uintptr_t(panelWriter.get());
+        }
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
         if (needsBootstrap && !suspended) return {ENOTSUP_, true};
@@ -770,6 +778,7 @@ public:
         std::vector<HANDLE> inherited{shared.get(), executableHandle.get()};
         if (counter) inherited.push_back(counter.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
+        if (panelWriter) inherited.push_back(panelWriter.get());
         if (section) inherited.push_back(section.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());

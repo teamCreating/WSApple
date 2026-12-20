@@ -6,6 +6,39 @@
 #include <iostream>
 #include <iomanip>
 
+static bool checkBootPanel() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel supervisor(display);
+    auto mapping = duplicate(supervisor.handle());
+    if (!mapping) return false;
+    BootPanel worker(display, mapping.get());
+    mapping.reset();
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, received{};
+    Frame source{}, copy{};
+    source.width = 4;
+    source.height = 2;
+    source.bgra.resize(32, 0x23);
+    if (supervisor.take(copy, received) || worker.take(copy, received) || supervisor.publish(source, stamp))
+        return false;
+    source.layers = 2;
+    if (worker.publish(source, stamp)) return false;
+    source.layers = 1;
+    source.bgra.pop_back();
+    if (worker.publish(source, stamp)) return false;
+    source.bgra.push_back(0xff);
+    if (!worker.publish(source, stamp) || stamp.sequence != 1) return false;
+    source.bgra[0] = 0x42;
+    if (!supervisor.take(copy, received) || copy.width != 4 || copy.height != 2 || copy.bgra.size() != 32 ||
+        copy.bgra.front() != 0x23 || copy.bgra.back() != 0xff || received.pid != 13 || received.version != 23 ||
+        received.token != 1 || received.surface != 42 || received.sequence != 1 || supervisor.take(copy, received))
+        return false;
+    ++stamp.token;
+    return worker.publish(source, stamp) && supervisor.take(copy, received) &&
+           copy.bgra == source.bgra && received.sequence == 2 && received.token == 2;
+}
+
 static bool checkRestrictMarker() {
     using namespace a64;
     constexpr uint64_t base = 0x100000000, next = base + 0x4000;
@@ -332,6 +365,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;
     if (!checkRestrictMarker()) return 16;
+    if (!checkBootPanel()) return 17;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {

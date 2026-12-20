@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline tests for the Phase 5A evidence collector. No firmware or runtime needed."""
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -48,6 +50,13 @@ DISPLAY_REPLY = (MSG + "400000001 3c00000012 48103 5b91d900000000 0 0 0 "
                  "ipc=send port=48103 id=5b91d9 size=60 kr=0 -> 0\n")
 DISPLAY_RECEIVE = (" ipc=recv port=1603 id=5b91d9 size=60 kr=0 sender=111  audit-pid=45 audit-uid=501 "
                    "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+
+
+PANEL = "system-panel pid=45 version=57 token=1 surface=42 size=2x2 sequence=1\n"
+SCANOUT = PANEL.replace("system-panel", "system-scanout")
+PIXELS = b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x57\xff"
+BITMAP = (struct.pack("<2sIHHI", b"BM", 70, 0, 0, 54) +
+          struct.pack("<IiiHHIIiiII", 40, 2, -2, 1, 32, 0, 16, 0, 0, 0, 0) + PIXELS)
 
 
 class BootEvidence(unittest.TestCase):
@@ -189,7 +198,7 @@ class BootEvidence(unittest.TestCase):
                 (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_boot(self.folder, [UUID])["targetImagesVerified"])
 
-    def run_collector(self, *extra, status=0, timeout=False):
+    def run_collector(self, *extra, status=0, timeout=False, panel=False):
         def run(command, *, env, stdout, stderr, **kwargs):
             workers = Path(env["IUWP_BOOT_TRACE_DIR"])
             self.assertEqual(workers, self.evidence / "workers")
@@ -198,9 +207,17 @@ class BootEvidence(unittest.TestCase):
             self.assertIn("--boot", command)
             self.assertIn("--trace", command)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
-            (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+            trace = PROXY_IMAGE + BACK_IMAGE
+            if "--display" in extra:
+                self.assertEqual(command[command.index("--frame") + 1], self.evidence / "panel.bmp")
+            else:
+                self.assertNotIn("--frame", command)
+            if panel:
+                (self.evidence / "panel.bmp").write_bytes(BITMAP)
+                trace += SCANOUT + SCANOUT.replace("sequence=1", "sequence=2")
+            (workers / "45.stderr.log").write_text(trace, encoding="utf-8")
             stdout.write(b"raw\xff")
-            stderr.write(STARTUP.encode())
+            stderr.write((STARTUP + (PANEL if panel else "")).encode())
             if timeout:
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             if status:
@@ -210,6 +227,61 @@ class BootEvidence(unittest.TestCase):
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", run):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
+
+    def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
+        code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)
+        self.assertEqual(code, 1)
+        self.assertTrue(report["timedOut"] and report["targetImagesVerified"])
+        self.assertEqual(report["panelOutput"], {
+            "path": "panel.bmp", "verified": True, "pid": 45, "version": 57, "token": 1, "surface": 42,
+            "width": 2, "height": 2, "sequence": 1, "startupLine": len(STARTUP.splitlines()) + 1,
+            "worker": "workers/45.stderr.log", "workerLine": 5, "sha256": sha256(BITMAP).hexdigest(),
+            "nonUniformRGB": True,
+        })
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A", "serviceReadiness"):
+            self.assertEqual(report[key], "unverified")
+        self.assertEqual(phase5a.panel_dimensions("393x852@3"), (1179, 2556))
+        self.assertEqual(phase5a.panel_dimensions("1.5x2.5"), (2, 3))
+
+    def test_panel_rejects_unverified_provenance_and_bad_bitmaps(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + SCANOUT, encoding="utf-8")
+        panel = self.folder / "panel.bmp"
+        recorded = PROXY_IMAGE + BACK_IMAGE + SCANOUT
+
+        def inspect(marker=PANEL, worker=recorded, display="2x2"):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + marker, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            return phase5a.inspect_boot(self.folder, [UUID], display)["panelOutput"]
+
+        panel.write_bytes(BITMAP)
+        self.assertTrue(inspect()["verified"])
+        self.assertFalse(inspect(display="1x2")["verified"])
+        for marker in ("", "guest " + PANEL, PANEL * 2, PANEL.replace("45", "15"), PANEL.replace("57", "58"),
+                       PANEL.replace("token=1", "token=0"), PANEL.replace("surface=42", "surface=4294967296"),
+                       PANEL.replace("size=2x2", "size=3x2"), PANEL.replace("sequence=1", "sequence=0x1")):
+            with self.subTest(marker=marker):
+                self.assertFalse(inspect(marker, recorded.replace(SCANOUT, marker.replace("system-panel", "system-scanout")))["verified"])
+        for worker in (PROXY_IMAGE + BACK_IMAGE, recorded + SCANOUT, PROXY_IMAGE + SCANOUT + BACK_IMAGE,
+                       recorded.replace("version=57 platform=1", "version=57 platform=0"),
+                       recorded.replace(SCANOUT, STOP + SCANOUT), recorded.replace(SCANOUT, "guest " + SCANOUT),
+                       recorded.replace(SCANOUT, image(45, "/other", 58) + SCANOUT),
+                       recorded.replace("sequence=1", "sequence=2"), recorded.replace("surface=42", "surface=43")):
+            with self.subTest(worker=worker):
+                self.assertFalse(inspect(worker=worker)["verified"])
+        panel.unlink()
+        self.assertFalse(inspect()["verified"])
+        for offset in (0, 2, 6, 10, 14, 18, 22, 26, 28, 30, 34):
+            with self.subTest(offset=offset):
+                bad = bytearray(BITMAP)
+                bad[offset] ^= 1
+                panel.write_bytes(bad)
+                self.assertFalse(inspect()["verified"])
+        for pixels in (BITMAP[:-1], BITMAP + b"x", BITMAP[:54] + bytes(16),
+                       BITMAP[:54] + b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x56\x00"):
+            panel.write_bytes(pixels)
+            self.assertFalse(inspect()["verified"])
 
     def test_diagnostic_subset_only_changes_new_volume(self):
         config = self.root / "System/Library/xpc/launchd.plist"
@@ -247,6 +319,8 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
         self.assertFalse((self.root / "var").exists())
         self.assertIn("390x844@3", report["command"])
+        self.assertFalse(report["panelOutput"]["verified"])
+        self.assertIn("error", report["panelOutput"])
         self.assertEqual((self.evidence / "startup.stdout.log").read_bytes(), b"raw\xff")
         for key in ("serviceReadiness", "firstFrame", "interaction", "phase5A"):
             self.assertEqual(report[key], "unverified")

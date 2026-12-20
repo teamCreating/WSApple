@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
 import argparse
-from hashlib import file_digest
+from hashlib import file_digest, sha256
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import struct
 import subprocess
 import sys
 
@@ -53,6 +55,84 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
                           r" resumed thread=[1-9][0-9]* -> 0")
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
+
+
+PANEL = re.compile(r"system-panel pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
+                   r"token=([1-9][0-9]{0,9}) surface=([1-9][0-9]{0,9}) "
+                   r"size=([1-9][0-9]{0,4})x([1-9][0-9]{0,4}) sequence=([1-9][0-9]{0,9})")
+BMP = struct.Struct("<2sIHHIIiiHHIIiiII")
+
+
+def panel_dimensions(display):
+    # BootPanel stores the three command-line arguments as floats and
+    # rounds positive double-precision products to the nearest pixel.
+    width, _, tail = display.partition("x")
+    height, sep, scale = tail.partition("@")
+    w, h, s = struct.unpack("<fff", struct.pack("<fff", float(width), float(height), float(scale) if sep else 1))
+    if not all(math.isfinite(v) and v > 0 for v in (w, h, s)):
+        raise ValueError("Invalid display geometry")
+    return math.floor(w * s + 0.5), math.floor(h * s + 0.5)
+
+
+def panel_bitmap(path, width, height):
+    """Verify the exact single-layer, top-down BGRA layout emitted by saveFrame."""
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("Missing regular panel.bmp")
+    size = width * height * 4
+    header = BMP.pack(b"BM", BMP.size + size, 0, 0, BMP.size, 40, width, -height, 1, 32, 0, size, 0, 0, 0, 0)
+    with path.open("rb") as source:
+        if source.read(BMP.size) != header:
+            raise ValueError("Invalid panel.bmp header")
+        digest = sha256(header)
+        first = None
+        varied = False
+        while size:
+            length = min(size, 256 * 1024)
+            data = source.read(length)
+            if len(data) != length:
+                raise ValueError("Truncated panel.bmp pixels")
+            digest.update(data)
+            size -= length
+            # The reserved alpha byte alone cannot establish visible content.
+            if first is None:
+                first = data[:3]
+            if not varied:
+                varied = any(data[i::4].count(first[i]) != length // 4 for i in range(3))
+        if source.read(1):
+            raise ValueError("Trailing panel.bmp data")
+    return digest.hexdigest(), varied
+
+
+def inspect_panel(folder, display, panels, attempts):
+    """A correlated scanout can establish panel output only."""
+    result = {"path": "panel.bmp", "verified": False}
+    try:
+        if not panels:
+            raise ValueError("No system-panel record")
+        if len(panels) != 1 or not panels[0][1]:
+            raise ValueError("Ambiguous or malformed system-panel record")
+        number, match = panels[0]
+        pid, version, token, surface, w, h, sequence = map(int, match.groups())
+        if (pid <= 1 or version <= 1 or max(pid, version, token, surface, sequence) > 0xffffffff or
+                max(w, h) > 16384 or w * h > (16 << 20) or (w, h) != panel_dimensions(display)):
+            raise ValueError("Invalid panel stamp or display size")
+        candidates = [a for a in attempts if a["pid"] == pid and a["imageVerified"]]
+        if len(candidates) != 1:
+            raise ValueError("No unique verified backboardd worker")
+        attempt = candidates[0]
+        image = attempt["images"][int(attempt["viaProxy"])]
+        if (image["version"] != version or number <= max(attempt["spawnLine"], attempt["launchdLine"]) or
+                not attempt.get("scanoutLine")):
+            raise ValueError("Missing unique scanout for this backboardd image")
+        result.update(pid=pid, version=version, token=token, surface=surface, width=w, height=h,
+                      sequence=sequence, startupLine=number, worker=attempt["worker"], workerLine=attempt["scanoutLine"])
+        digest, varied = panel_bitmap(folder / "panel.bmp", w, h)
+        result.update(sha256=digest, nonUniformRGB=varied, verified=varied)
+        if not varied:
+            result["error"] = "Uniform RGB panel"
+    except (OSError, ValueError, OverflowError) as error:
+        result["error"] = str(error)
+    return result
 
 
 def record_milestone(events, number, line):
@@ -140,7 +220,7 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def inspect_worker(path, pid, expected, via_proxy):
+def inspect_worker(path, pid, expected, via_proxy, scanout=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -156,6 +236,12 @@ def inspect_worker(path, pid, expected, via_proxy):
         if not line:
             continue
         clue = {"line": number, "text": line[-360:]}
+        if line == scanout:
+            # Other sequences can be present, but only one exact handoff
+            # between this image's dyld registration and its end is valid.
+            valid = (track and current and current["dyldLine"] and len(images) == target_index + 1 and
+                     "exit" not in result and "stop" not in milestones and "scanoutLine" not in result)
+            result["scanoutLine"] = number if valid else None
         if line.startswith("system-image"):
             current = None
             waits.clear()
@@ -215,13 +301,16 @@ def trace_lines(path):
             yield number, raw.rstrip("\r\n")
 
 
-def inspect_boot(folder, identifiers):
+def inspect_boot(folder, identifiers, display=None):
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in SERVICES.items()}
     result = {"services": services}
     diagnostics = []
     spawns = {}
+    panels = []
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if display and line.startswith("system-panel ") and len(panels) < 2:
+            panels.append((number, PANEL.fullmatch(line)))
         if "child-table-full=" in line or "unsupported-spawn-" in line:
             diagnostics.append(line)
         if line.endswith(" getpid[20] -> 1") and line.startswith("pc="):
@@ -248,6 +337,10 @@ def inspect_boot(folder, identifiers):
 
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
+    backboard = services["com.apple.backboardd"]
+    scanout = None
+    if len(panels) == 1 and panels[0][1]:
+        scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
     for service in services.values():
         for attempt in service["attempts"]:
             pid, proxy = attempt["pid"], attempt["viaProxy"]
@@ -256,9 +349,12 @@ def inspect_boot(folder, identifiers):
                 attempt.update(imageVerified=False, proxyVerified=False,
                                error="Missing matching launchd identity or successful spawn")
                 continue
-            attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy))
+            attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
+                                          scanout if service is backboard else None))
             service["imageVerified"] |= attempt["imageVerified"]
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
+    if display:
+        result["panelOutput"] = inspect_panel(folder, display, panels, backboard["attempts"])
     return result
 
 
@@ -294,7 +390,7 @@ def main(argv=None):
                "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.display:
-        command.extend(["--display", args.display])
+        command.extend(["--display", args.display, "--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "bootProcessLimit": args.boot_process_limit,
@@ -302,7 +398,7 @@ def main(argv=None):
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
-              "interaction": "unverified", "phase5A": "unverified"}
+              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
     try:
         report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
         with host.open("rb") as executable:
@@ -330,12 +426,14 @@ def main(argv=None):
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
-        report.update(inspect_boot(folder, report["launchdUUIDs"]))
+        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display))
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
         report["error"] = str(error)
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Target images verified: {report['targetImagesVerified']}. First frame and interaction unverified.")
+    print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
+    if args.display:
+        print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
     print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
     if "error" in report:
         print(report["error"], file=sys.stderr)

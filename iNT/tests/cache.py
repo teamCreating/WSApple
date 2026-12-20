@@ -378,6 +378,20 @@ class SystemRoot(unittest.TestCase):
             p = subprocess.run([HOST, "--boot", "--sysroot", self.root], capture_output=True, timeout=10)
             self.assertEqual((p.returncode, p.stdout), (0, expected + struct.pack("<q", 1)), p.stderr)
 
+    def test_boot_panel_requires_real_submission(self):
+        self.install_init()
+        frame = self.root.parent / "panel.bmp"
+        command = [HOST, "--boot", "--sysroot", self.root, "--display", "393x852@3", "--frame", frame]
+        p = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"no system display frame submitted", p.stderr)
+        self.assertFalse(frame.exists())
+        frame.write_bytes(b"existing capture")
+        p = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"requires a new output file", p.stderr)
+        self.assertEqual(frame.read_bytes(), b"existing capture")
+
     def test_boot_system_data(self):
         self.install_init()
         data = self.root.parent / "可写数据"

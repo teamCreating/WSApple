@@ -2819,9 +2819,24 @@ public:
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
                 if (paths.systemService && paths.systemParent == 1 && paths.systemBootstrap &&
-                    !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+                    !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                    if (children && children->panel && executablePath == "/usr/libexec/backboardd" &&
+                        paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
+                        credentials->gid == 501) {
+                        ports.kernel.scanout = [panel = children->panel, pid = ports.selfPid,
+                            version = paths.systemAuditVersion, log = ports.trace]
+                            (Frame frame, uint32_t token, uint32_t surface) {
+                            system_process::BootPanel::Stamp stamp{pid, version, token, surface, 0};
+                            if (!panel->publish(frame, stamp)) return false;
+                            if (log) std::fprintf(stderr, "\nsystem-scanout pid=%u version=%u token=%u surface=%u "
+                                "size=%ux%u sequence=%u\n", pid, version, token, surface,
+                                frame.width, frame.height, stamp.sequence);
+                            return true;
+                        };
+                    }
+                }
                 if (ports.trace && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
                         ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,
