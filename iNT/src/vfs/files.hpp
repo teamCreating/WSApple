@@ -723,6 +723,17 @@ public:
             f.description->nonblocking = (arg & O_NONBLOCK_) != 0;
             return {0};
         case 51: case 85: return sync(fd); // F_FULLFSYNC, F_BARRIERFSYNC
+        case 63: case 64: { // F_GETPROTECTIONCLASS, F_SETPROTECTIONCLASS
+            if (!hasSystemData()) return {EINVAL_, true};
+            if (cmd == 64 && f.readOnlyMount) return {EROFS_, true};
+            if (!systemDataFile(fd)) return {ENOTSUP_, true};
+            // The isolated data volume has one synthetic class, as in
+            // open_dprotected_np. Only confirmation of that class is supported.
+            constexpr uint32_t classD = 4;
+            if (cmd == 63) return {classD};
+            if (arg != classD) return {ENOTSUP_, true};
+            return {0};
+        }
         case 50: case 102: // F_GETPATH / F_GETPATH_NOFIRMLINK
             if (f.description->socket || f.description->necp || f.description->queue) return {EBADF_, true};
             if (f.name.size() >= 1024) return {ENAMETOOLONG_, true};

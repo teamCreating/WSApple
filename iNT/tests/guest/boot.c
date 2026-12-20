@@ -107,7 +107,7 @@ static int boot_owners(void) {
     return 0;
 }
 
-static int boot_volumes(void) {
+static int boot_volumes(long executable) {
     // Darwin statfs64 fields from the two returned mount records.
     char volume[2][2168];
     long count = call(347, 0, 0, 2, 0, 0, 0);
@@ -124,7 +124,16 @@ static int boot_volumes(void) {
     unsigned identity[3];
     if (call(220, (word)"/", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
         identity[0] != sizeof identity || identity[2] != 0x1a) return 72;
-    if (count == 1) return 0;
+    enum { get_class = 63, set_class = 64, class_d = 4 };
+    if (count == 1) {
+        if (call(92, executable, get_class, 0, 0, 0, 0) != -22 ||
+            call(92, executable, set_class, class_d, 0, 0, 0) != -22) return 103;
+        return 0;
+    }
+    if (call(92, executable, get_class, 0, 0, 0, 0) != -45 ||
+        call(92, executable, set_class, class_d, 0, 0, 0) != -30 ||
+        call(92, 1, set_class, class_d, 0, 0, 0) != -45 ||
+        call(92, -1, get_class, 0, 0, 0, 0) != -9) return 104;
     int ownership = boot_owners();
     if (ownership) return ownership;
     if (call(220, (word)"/var", (word)&attr, (word)identity, sizeof identity, 0, 0) ||
@@ -136,7 +145,9 @@ static int boot_volumes(void) {
         call(216, temp, 0xe01, 4, 1, 0644, 0) != -45 ||
         call(216, (word)"/sbin/launchd", 0xe01, 4, 0, 0644, 0) != -30) return 96;
     long created = call(216, temp, 0xe01, 4, 0, 0644, 0);
-    if (created < 0 || output(created, "ok", 2) != 2 ||
+    if (created < 0 || call(92, created, get_class, 0, 0, 0, 0) != class_d ||
+        call(406, created, set_class, class_d, 0, 0, 0)) return 105;
+    if (output(created, "ok", 2) != 2 ||
         call(6, created, 0, 0, 0, 0, 0) || call(216, temp, 0xe01, 4, 0, 0644, 0) != -17 ||
         call(488, -2, temp, -2, (word)"/var/class-d", 2, 0) != -2 ||
         call(488, -2, temp, -2, (word)"/var/class-d", 6, 0) != -22 ||
@@ -149,7 +160,12 @@ static int boot_volumes(void) {
     char bytes[5] = {0};
     fd = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
     long dir = call(5, (word)"/var", 0, 0, 0, 0, 0);
-    if (dir < 0 || call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
+    // A directory opened read-only can confirm Class D. No class changes.
+    if (dir < 0 || call(92, dir, set_class, class_d, 0, 0, 0) ||
+        call(92, dir, set_class, 1, 0, 0, 0) != -45 ||
+        call(92, dir, set_class, 0x100000004UL, 0, 0, 0) != -45 ||
+        call(406, dir, get_class, 0, 0, 0, 0) != class_d) return 106;
+    if (call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
         call(467, dir, (word)"probe", 0600, 0, 0, 0) != -45 ||
         call(467, dir, (word)"probe", 0644, 1, 0, 0) != -22 ||
         call(6, dir, 0, 0, 0, 0, 0)) return 93;
@@ -279,7 +295,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
     if (init && (error = memory_profile())) return error;
     if (init && (error = coalition_lifecycle())) return error;
     if (init && call(33, (word)path, 1, 0, 0, 0, 0)) return 75;
-    if (init && (error = boot_volumes())) return error;
+    if (init && (error = boot_volumes(fd))) return error;
     if (init && (error = boot_files(fd))) return error;
     return output(1, &pid, sizeof pid) == sizeof pid ? 0 : 13;
 }

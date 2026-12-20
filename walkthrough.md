@@ -147,3 +147,9 @@ test_boot_system_data、test_boot_identity、test_boot_drops_spawn_credentials�
 为 io_main 增加 2881、2883、2884 的字典、引用数组和唤醒端口校验。解析小端 0xd3 嵌套属性和已完成对象的引用，限制深度和总量。仅返回注册表中能实际匹配的服务，空 HID 集合返回有效的空迭代器。注册持有 MAKE_SEND，最后一次释放或丢弃排队回复都归还引用。覆盖畸形长度、错误类型、非接收权、迭代和 no-senders。
 
 trust_ports 三组通过。build/phase5a-iter-161954 中 PID 13 的 244 与 204 字节注册均成功（3198、3354 行），未再触发 Cancel failed。后续向同进程 IOHID 服务发送 MIG 70000 的描述符被拒，主线程等待 ulock。SpringBoard 等待真实显示回复，探针预算到期，退出 125。
+
+## 2026-12-20 16:23:54 UTC+08:00 · Phase 5A iOS · 支持隔离数据卷查询和确认已有的 Class D
+
+容器管理服务在 fchown 成功后对刚打开的目录发起 fcntl(64, 4)，此前会收到 EINVAL。将 F_GETPROTECTIONCLASS 与 F_SETPROTECTIONCLASS 限定为与既有 open_dprotected_np 一致的隔离卷 Class D 模型。只支持查询和重复确认，拒绝更改类别、越界参数、系统卷和非文件对象，不提供硬件文件加密。
+
+已重建 AArch64 boot 客体与 Windows x64 宿主，test_boot_system_data、test_boot_identity、test_boot_drops_spawn_credentials 通过。
