@@ -1470,6 +1470,8 @@ class Ports {
             }
             guest.copyOut(m.buf, bytes.data(), size);
             guest.copyOut(m.buf + size, trailer, trailerBytes);
+            if (!bodyError && envelope.sender == Sender::session && systemTransport())
+                observePeer(envelope.bootAudit);
             if (auxBuffer) {
                 uint64_t empty = 0;
                 if (auxSize) guest.copyOut(auxBuffer, envelope.aux.data(), auxSize);
@@ -1760,6 +1762,17 @@ public:
     bool trace = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
+    void publishServiceImage(const std::vector<uint8_t>& bytes) {
+        publishedImage = systemTransport() && session.publishImage(kernel.auditVersion, bytes);
+        if (trace) std::fprintf(stderr, "ipc=boot-image pid=%u version=%u published=%d\n",
+                                selfPid, kernel.auditVersion, publishedImage);
+    }
+    std::vector<uint8_t> peerImage(const std::array<uint32_t, 8>& token) {
+        if (!publishedImage) return {};
+        auto it = std::ranges::find(observedPeers, token[5], &BootAudit::pid);
+        if (it == observedPeers.end() || it->token() != token) return {};
+        return session.peerImage(it->pid, it->version);
+    }
     void enableIOKit() {
         kernel.ioMain = newName();
         kernel.amfiService = newName();

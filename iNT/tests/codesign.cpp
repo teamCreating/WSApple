@@ -1,8 +1,34 @@
 #include "../src/security/boot_signing.hpp"
+#include "../src/darwin/system_process.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iomanip>
+
+static bool checkPeerImage() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Mounts::Signing image{};
+    image.identifier = "org.example.test";
+    image.derEntitlementsError = 0;
+    image.derEntitlements = {9, 0, 7};
+    if (!PeerImage::encode(image, 2, 3).empty()) return false;
+    image.flags = codesign::bootStatusPlatform | codesign::bootStatusSigned | codesign::bootStatusValid;
+    image.serviceProxy = true;
+    if (!PeerImage::encode(image, 2, 3).empty()) return false;
+    image.serviceProxy = false;
+    auto bytes = PeerImage::encode(image, 2, 3);
+    QueryIdentity result{};
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::derEntitlements, result) ||
+        result.derEntitlements != image.derEntitlements || result.derEntitlementsError ||
+        !result.identifier.empty() || result.auditVersion != 3 || result.flags != image.flags) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::identifier, result) ||
+        result.identifier != image.identifier || !result.derEntitlements.empty()) return false;
+    if (PeerImage::decode(bytes, 3, 3, SigningQuery::status, result) ||
+        PeerImage::decode(bytes, 2, 4, SigningQuery::status, result)) return false;
+    bytes.pop_back();
+    return !PeerImage::decode(bytes, 2, 3, SigningQuery::status, result);
+}
 
 static bool checkSelfConstraint() {
     using namespace iuwp::codesign;
@@ -87,6 +113,7 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 
 int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
+    if (!checkPeerImage()) return 12;
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {

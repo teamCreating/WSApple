@@ -57,6 +57,7 @@ struct Mounts {
         }
     } credentials{};
     bool registeredBootstrap = false, nanoAllocator = false, foregroundApplication = false;
+    bool systemService = false;
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
     uint32_t parentVersion = 0;

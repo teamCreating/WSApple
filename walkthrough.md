@@ -79,3 +79,9 @@ SystemBoot、Quick、Shared 及端口、Hybrid 测试通过。单槽队列回归
 将已提取的 870 个文件加入独立系统根，在新数据卷禁用 714 个缺失任务。build/phase5a-bind-151912/workers/19.stderr.log 第 1041 行首次得到 match=1，1047 行收到来自 logd PID 16 的实际请求。1048 行 csops_audittoken 因两者同为 PID 1 子进程而返回 ESRCH。仍不能判定 logd、主屏或输入就绪。usermanagerd 另报缺少 persona 数据。
 
 私有桥 19 项单测、C++ 端口和 Hybrid 测试、SystemBoot 6 组、Quick 3 组与 Shared 通过。新增负例验证普通端口和不匹配的服务不能通过相同握手。
+
+## 2026-12-20 15:27:13 UTC+08:00 · iOS 5A 系统服务间签名查询
+
+真实 logd_helper 要核对 logd 发来的审计令牌。将受信启动来源沿 worker 和受限 setexec 传递，只为签名通过的系统服务发布私有快照。WSM 在接收成功后记录同一父任务下的对端身份，宿主仅在消息交付给客体后接受完全相符的令牌。双方 exec、退出、过期版本和未交付的消息均不能取得旧数据。继续由原 csops_audittoken 路径检查平台签名并复制真实权限数据。
+
+私有桥 21 项测试通过，C++ 代码签名测试通过，涵盖不可信镜像、代理、错版本和截断快照。build/phase5a-peer-152431/workers/19.stderr.log 第 1051 行验证 logd PID 16 版本 23 并取得 1013 字节 DER，连接阶段已通过。worker 16 第 1963 行只读打开 timesync 目录收到 EISDIR，logd 显式退出 1。预研结果仍不代表主屏可用。

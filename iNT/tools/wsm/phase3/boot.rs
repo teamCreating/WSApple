@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Capability handoff for a freshly created System Mode child.
 use super::{Client, Task, staging};
-use crate::ipc::{BootAudit, Kernel};
+use crate::ipc::{BOOT_IMAGE_LIMIT, BootAudit, Kernel};
 use crate::private::Pipe;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
@@ -227,6 +227,46 @@ pub extern "C" fn phase3_boot_service_port_v1(
     task.0.boot_service_port(action, port, listener)
 }
 
+/// Publish an opaque snapshot for the current verified platform image.
+///
+/// # Safety
+/// The host verifies the image before publication. Bytes must point to
+/// length readable host bytes, never to guest memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_publish_image_v1(
+    task: &mut Task, version: u32, bytes: *const u8, length: u32,
+) -> u32 {
+    if bytes.is_null() || !(1..=BOOT_IMAGE_LIMIT).contains(&(length as usize)) {
+        return super::INVALID;
+    }
+    let image = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+    task.0.publish_boot_image(version, image)
+}
+
+/// Copy a complete snapshot of a live sibling whose message was received.
+///
+/// # Safety
+/// Length and the capacity bytes at out must be distinct writable host
+/// storage. The host independently verifies delivery of the audit token.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_peer_image_v1(
+    task: &mut Task, pid: u32, version: u32, out: *mut u8, capacity: u32, length: *mut u32,
+) -> u32 {
+    if length.is_null() { return super::INVALID; }
+    unsafe { length.write(0) };
+    if out.is_null() || capacity == 0 { return super::INVALID; }
+    let image = match task.0.peer_boot_image(pid, version) {
+        Ok(image) if (1..=BOOT_IMAGE_LIMIT).contains(&image.len()) && image.len() <= capacity as usize => image,
+        Ok(_) => return super::INVALID,
+        Err(e) => return e,
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(image.as_ptr(), out, image.len());
+        length.write(image.len() as u32);
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,6 +303,8 @@ mod tests {
         assert_eq!(task.0.mach_msg(&mut task.1, 0, 0, BUF, 64, port, 0x102, 0), 0);
         task.1.read_u32(BUF + 28).unwrap()
     }
+
+    include!("boot_image_tests.rs");
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {
@@ -517,6 +559,7 @@ mod tests {
             let bound = phase3_boot_service_port_v1(&mut child, 2, conn, alias);
             assert_eq!(bound == 0, lease.is_null(), "Hybrid has no service-port authority");
             if !lease.is_null() {
+                assert_ne!(publish_image(&mut child, pid, b"leased"), 0);
                 unsafe { phase3_boot_revoke_service_v1(lease) };
             }
         }

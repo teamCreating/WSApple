@@ -14,6 +14,21 @@ std::map<uint32_t, uint32_t> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
+bool publishedImage = false;
+std::deque<BootAudit> observedPeers;
+
+void observePeer(BootAudit audit) {
+    if (!publishedImage || audit.pid <= 1 || audit.pid == selfPid || !audit.version) return;
+    // Bounded by the largest boot session. A stale queued message must
+    // never replace an observation of the sender's newer image.
+    auto it = std::ranges::find(observedPeers, audit.pid, &BootAudit::pid);
+    if (it != observedPeers.end()) {
+        if (it->version > audit.version) return;
+        observedPeers.erase(it);
+    }
+    if (observedPeers.size() == 64) observedPeers.pop_front();
+    observedPeers.push_back(audit);
+}
 
 bool systemTransport() const {
     // Hybrid notification grants use the same audit protocol, but do not

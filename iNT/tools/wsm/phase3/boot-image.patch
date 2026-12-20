@@ -1,0 +1,141 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -15,6 +15,7 @@
+ const SEND_INVALID_MEMORY: u32 = 0x1000000c;
+ const RCV_INVALID_DATA: u32 = 0x10004008;
+ const LIMIT: usize = 64 * 1024;
++pub(crate) const BOOT_IMAGE_LIMIT: usize = 100 * 1024;
+
+ #[derive(Serialize, Deserialize)]
+ pub(crate) enum Request {
+@@ -46,6 +47,8 @@
+     BootExec(u32),
+     BootDropIds(u32, u32),
+     BootServicePort(u32, u32, u32),
++    BootPublishImage(u32, Vec<u8>),
++    BootPeerImage(u32, u32),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+ pub(crate) struct Packet {
+@@ -82,6 +85,7 @@
+     TooLarge(u32),
+     // Used only by the private System Mode kernel and its inherited pipes.
+     BootMessage(Packet, u32, BootAudit),
++    BootImage(Vec<u8>),
+ }
+
+ enum Service {
+@@ -172,6 +176,22 @@
+             Service::Private(_) if matches!(action, 2 | 3) =>
+                 self.code(Request::BootServicePort(action, port, listener)),
+             _ => INVALID_RIGHT,
++        }
++    }
++    pub(crate) fn publish_boot_image(&mut self, version: u32, bytes: &[u8]) -> u32 {
++        if !matches!(self.service, Service::Private(_)) || !(1..=BOOT_IMAGE_LIMIT).contains(&bytes.len()) {
++            return INVALID_RIGHT;
++        }
++        self.code(Request::BootPublishImage(version, bytes.to_vec()))
++    }
++    pub(crate) fn peer_boot_image(&mut self, pid: u32, version: u32) -> Kr<Vec<u8>> {
++        if !matches!(self.service, Service::Private(_)) {
++            return Err(INVALID_RIGHT);
++        }
++        match self.call(Request::BootPeerImage(pid, version)) {
++            Reply::BootImage(bytes) => Ok(bytes),
++            Reply::Value(Err(e)) => Err(e),
++            _ => Err(INVALID_RIGHT),
+         }
+     }
+     pub fn pid(&self) -> u32 {
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -8,6 +8,8 @@
+ #[path = "../boot_port.rs"]
+ mod boot_port;
+ use boot_port::BootPort;
++#[path = "../boot_image.rs"]
++mod boot_image;
+
+ #[derive(Default)]
+ pub(crate) struct Kernel {
+@@ -62,6 +64,7 @@
+     boot_audit: Option<BootAudit>,
+     boot_proxy: bool,
+     boot_system: bool,
++    image: boot_image::BootImage,
+     space: Space,
+     // Keep the section alive until the receiver has opened its own view.
+     pending: Vec<SharedMapping>,
+@@ -633,6 +636,7 @@
+                 Ok(0)
+             }
+             Request::FinishReceive(success) => {
++                self.finish_peer_receive(t, success);
+                 let task = self.tasks.get_mut(&t).unwrap();
+                 task.pending.clear();
+                 let grants = std::mem::take(&mut task.grants);
+@@ -739,6 +743,7 @@
+     fn detach_task(&self, t: Id, keep: Option<&str>, revoked: bool) {
+         let mut state = self.state.lock().unwrap();
+         if let Some(task) = state.tasks.remove(&t) {
++            if task.image.parent.is_some() { state.end_boot_image(t); }
+             let mut dead: Vec<_> = task
+                 .space
+                 .names
+@@ -817,7 +822,8 @@
+         {
+             return Err(INVALID_RIGHT);
+         }
+-        let task = state.tasks.get_mut(&task).ok_or(INVALID_RIGHT)?;
++        let task_id = task;
++        let task = state.tasks.get_mut(&task_id).ok_or(INVALID_RIGHT)?;
+         let audit = task.boot_audit.as_mut().ok_or(INVALID_RIGHT)?;
+         // A partially dropped proxy must finish setuid before replacing its image.
+         if version <= audit.version || (task.boot_proxy && audit.uid == 0 && audit.gid != 0) {
+@@ -825,6 +831,7 @@
+         }
+         audit.version = version;
+         task.boot_proxy = false;
++        state.end_boot_image(task_id);
+         Ok(0)
+     }
+
+@@ -879,6 +886,9 @@
+         task.boot_audit = Some(audit);
+         task.boot_proxy = proxy;
+         task.boot_system = system;
++        if system && (creator.pid, creator.uid, creator.gid) == (1, 0, 0) {
++            task.image.parent = Some(parent);
++        }
+         let space = state.space(child);
+         let name = space.grant(transfer);
+         let alias = extra.map_or(0, |right| space.grant(right));
+@@ -891,7 +901,8 @@
+             return Reply::Value(Err(INVALID_NAME));
+         }
+         let result = match req {
+-            Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..) =>
++            Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..)
++            | Request::BootPublishImage(..) | Request::BootPeerImage(..) =>
+                 return Reply::Value(Err(INVALID_RIGHT)),
+             Request::Stats => return Reply::Stats(state.stats()),
+             Request::Status(n) => {
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -238,7 +238,11 @@
+             };
+             put(&mut packet.bytes, offset, name);
+         }
+-        state.tasks.get_mut(&t).unwrap().pending = mappings;
++        let task = state.tasks.get_mut(&t).unwrap();
++        task.pending = mappings;
++        if task.image.parent.is_some() {
++            task.image.pending = boot_audit.map(|audit| (Id::from(sender), audit.version));
++        }
+         Ok(match boot_audit {
+             Some(audit) if state.tasks[&t].boot_audit.is_some() => Reply::BootMessage(packet, sender, audit),
+             _ => Reply::Message(packet, sender),

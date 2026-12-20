@@ -34,6 +34,10 @@ impl Pipe {
                 Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
                 Request::BootServicePort(action @ (2 | 3), port, listener) =>
                     Reply::Value(kernel.boot_service_port(task, action, port, listener)),
+                Request::BootPublishImage(version, bytes) =>
+                    Reply::Value(kernel.publish_boot_image(task, version, bytes)),
+                Request::BootPeerImage(pid, version) => kernel.peer_boot_image(task, pid, version)
+                    .map(Reply::BootImage).unwrap_or_else(|e| Reply::Value(Err(e))),
                 request => kernel.dispatch(task, request),
             };
             if revoked() || write_frame(&mut self.1, &reply).is_err() {

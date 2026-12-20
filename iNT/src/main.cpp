@@ -105,6 +105,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                     !checked.allowsSystemService(paths.systemParent)) return {ENOTSUP_, true};
             }
             target.signing = std::move(checked.identity);
+            target.systemService = paths.systemService && request.systemService;
             if (next.image.hasCodeSignature && !(target.signing.flags & codesign::bootStatusSigned))
                 return {8, true};
             if (!request.systemService && checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
@@ -221,8 +222,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
+            state.systemService > 1 ||
             (state.posixCredentials && !state.credentials.uid) ||
-            ((state.posixCredentials || state.foregroundApplication || state.portHardLimit) &&
+            ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
@@ -281,6 +283,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         } else if (paths.sysroot.empty()) return 125;
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
+        paths.systemService = state.systemService != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
         paths.systemAuditVersion = state.auditVersion;

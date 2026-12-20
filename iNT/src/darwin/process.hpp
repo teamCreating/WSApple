@@ -2452,6 +2452,10 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
+                if (paths.systemService && paths.systemParent == 1 && paths.systemBootstrap &&
+                    !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+                    ports.publishServiceImage(system_process::PeerImage::encode(
+                        paths.signing, ports.selfPid, paths.systemAuditVersion));
                 if (ports.trace && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
                         ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,
@@ -2709,7 +2713,18 @@ public:
             }
             if (query == SigningQuery::derEntitlements && !credentials) return {ENOTSUP_, true};
             system_process::QueryIdentity signing;
-            if (pid != ports.selfPid) {
+            std::array<uint32_t, 8> token{};
+            if (audited && !copyIn(a[4], token.data(), sizeof token))
+                return auditFailure({EFAULT_, true}, "unreadable-token");
+            if (audited && pid > 1 && pid != ports.selfPid && ports.kernel.parentPid == 1 &&
+                children && !children->has(pid)) {
+                // The bridge validates the live task and version. The local
+                // observation must also match the entire delivered audit token.
+                if (token[5] != pid || !system_process::PeerImage::decode(
+                        ports.peerImage(token), pid, token[7], query, signing))
+                    return auditFailure({ESRCH_, true}, "target-outside-scope");
+                if (traceAudit) std::fprintf(stderr, " audit-source=boot-peer");
+            } else if (pid != ports.selfPid) {
                 if (!children) return auditFailure({ESRCH_, true}, "no-child-table");
                 auto result = children->signing(pid, signing, query, audited);
                 if (result.error) {
@@ -2721,8 +2736,6 @@ public:
                 signing = system_process::QueryIdentity::from(*processSigning, query, ports.kernel.auditVersion);
             }
             if (audited) {
-                std::array<uint32_t, 8> token;
-                if (!copyIn(a[4], token.data(), sizeof token)) return auditFailure({EFAULT_, true}, "unreadable-token");
                 if (traceAudit) std::fprintf(stderr, " token-pid=%u token-version=%u target-version=%u",
                     token[5], token[7], signing.auditVersion);
                 // As in XNU, these two fields are a lookup key. The supplied

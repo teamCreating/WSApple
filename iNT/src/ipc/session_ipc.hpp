@@ -235,6 +235,24 @@ public:
         return {{std::move(endpoint), identity}, {lease, revoke}};
     }
     bool bootSession() const { return task && bootAudit; }
+    static constexpr uint32_t maxPeerImage = 100 * 1024;
+    bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
+        if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;
+        using Publish = uint32_t(*)(void*, uint32_t, const uint8_t*, uint32_t);
+        auto publishImage = std::bit_cast<Publish>(GetProcAddress(bootBridge(), "phase3_boot_publish_image_v1"));
+        return publishImage && !publishImage(task, version, data.data(), uint32_t(data.size()));
+    }
+    std::vector<uint8_t> peerImage(uint32_t pid, uint32_t version) {
+        if (!bootSession() || !attached || pid <= 1 || !version) return {};
+        using Read = uint32_t(*)(void*, uint32_t, uint32_t, uint8_t*, uint32_t, uint32_t*);
+        auto read = std::bit_cast<Read>(GetProcAddress(bootBridge(), "phase3_boot_peer_image_v1"));
+        if (!read) return {};
+        std::vector<uint8_t> data(maxPeerImage);
+        uint32_t length = 0;
+        if (read(task, pid, version, data.data(), maxPeerImage, &length) || length > maxPeerImage) return {};
+        data.resize(length);
+        return data;
+    }
     enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
     bool servicePort(ServicePort operation, uint32_t port, uint32_t listener = 0) {
         if (!bootSession() || !port) return false;

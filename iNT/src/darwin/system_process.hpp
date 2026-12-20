@@ -48,7 +48,7 @@ struct Startup {
     Mounts::Credentials credentials{};
     Mounts::Login login{};
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
-    uint32_t registeredBootstrap = 0, nanoAllocator = 0;
+    uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
     uint64_t parentUniqueId = 0;
@@ -137,11 +137,47 @@ struct QueryIdentity {
     }
 };
 
+// Private host-to-host projection of the verified image. Neither a path
+// reopened on demand nor a guest-provided blob is a signing authority.
+struct PeerImage {
+    static constexpr size_t maxIdentifier = 32 * 1024;
+    struct Header {
+        uint32_t pid, version, flags, identifierSize, derError, derSize;
+    };
+    static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version) {
+        if (pid <= 1 || !version || !(signing.flags & codesign::bootStatusPlatform) ||
+            signing.serviceProxy || signing.identifier.size() > maxIdentifier ||
+            signing.derEntitlements.size() > Mounts::Signing::maxDerEntitlements) return {};
+        Header header{pid, version, signing.flags, uint32_t(signing.identifier.size()),
+                      signing.derEntitlementsError, uint32_t(signing.derEntitlements.size())};
+        std::vector<uint8_t> data(sizeof header + header.identifierSize + header.derSize);
+        std::memcpy(data.data(), &header, sizeof header);
+        auto next = std::ranges::copy(signing.identifier, data.begin() + sizeof header).out;
+        std::ranges::copy(signing.derEntitlements, next);
+        return data;
+    }
+    static bool decode(Bytes data, uint32_t pid, uint32_t version, SigningQuery query, QueryIdentity& identity) {
+        Header h{};
+        if (data.size() < sizeof h) return false;
+        std::memcpy(&h, data.data(), sizeof h);
+        if (pid <= 1 || !version || h.pid != pid || h.version != version ||
+            !(h.flags & codesign::bootStatusPlatform) || h.identifierSize > maxIdentifier ||
+            h.derSize > Mounts::Signing::maxDerEntitlements ||
+            data.size() != sizeof h + h.identifierSize + h.derSize) return false;
+        identity = {h.flags, h.identifierSize, {}, h.derError, {}, h.version};
+        if (query == SigningQuery::identifier)
+            identity.identifier.assign(reinterpret_cast<const char*>(data.data() + sizeof h), h.identifierSize);
+        if (query == SigningQuery::derEntitlements)
+            identity.derEntitlements.assign(data.end() - h.derSize, data.end());
+        return true;
+    }
+};
+
 // Private host metadata for csops. The parent maps this section read-only.
 // The worker builds the next slot before publishing its generation. If the
 // worker exits mid-update, the last committed slot remains readable.
 struct IdentityUpdates {
-    static constexpr size_t maxIdentifier = 32 * 1024;
+    static constexpr size_t maxIdentifier = PeerImage::maxIdentifier;
 
     struct Slot {
         uint32_t flags, length, derError, derLength, auditVersion;
@@ -614,7 +650,8 @@ public:
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
-        const bool proxy = !application && state.parent == 1 && policy.systemService() &&
+        state.systemService = !application && state.parent == 1 && policy.systemService();
+        const bool proxy = state.systemService &&
                            !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
