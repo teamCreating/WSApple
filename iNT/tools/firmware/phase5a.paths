@@ -9,6 +9,8 @@ usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
 usr/libexec/installd
+usr/libexec/mobileactivationd
+System/Library/PrivateFrameworks/MobileActivation.framework
 System/Library/CoreServices/iconservicesagent
 System/Library/PrivateFrameworks/FontServices.framework/Support/fontservicesd
 usr/libexec/splashboardd

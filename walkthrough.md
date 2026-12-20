@@ -233,3 +233,7 @@ build/phase5a-persona-163540 中原版 usermanagerd 创建 99、199、1000、100
 ## 2026-12-20 17:33:03 UTC+08:00 · 补全同一进程内匿名服务连接的交接
 
 复用跨任务交接的严格消息检查，确认监听端及两个匿名权利属于本任务后才将本地接收端绑定到新建的 WSM 连接。失败时撤销临时引用。加入同时持有两端的自连接与无效消息用例。trust_ports 三组均通过。24C69 隔离启动 phase5a-local-172912 中 SpringBoard 的两次 3240 都成功，本地 listener=3603 的连接记录 bound=1，后续仍在等待 mobileactivationd。
+
+## 2026-12-20 17:36:20 UTC+08:00 · 提取并跟踪 SpringBoard 所依赖的服务映像
+
+把 mobileactivationd 和 MobileActivation.framework 加入 Phase 5A 固件路径。采集器按 launchd 真实标签单独核对 com.apple.mobileactivationd 与 com.apple.mobile.installd 的代理、目标路径、平台位和 dyld 登记。10 项离线测试通过。重读 phase5a-local-172912，9 次 mobileactivationd 启动都切换到目标映像，15 次 installd 启动都停在代理阶段。映像通过并不证明服务已响应。

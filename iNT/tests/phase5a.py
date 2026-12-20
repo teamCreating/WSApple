@@ -28,6 +28,8 @@ SERVICES = {
     "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
     "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
     "com.apple.lsd": "/usr/libexec/lsd",
+    "com.apple.mobile.installd": "/usr/libexec/installd",
+    "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
     "com.apple.containermanagerd": "/usr/libexec/containermanagerd",
     "com.apple.containermanagerd.system": "/usr/libexec/containermanagerd_system",
 }
