@@ -257,6 +257,21 @@ public:
         static auto enable = std::bit_cast<Enable>(GetProcAddress(bootBridge(), "phase3_boot_enable_task_name_broker_v1"));
         return enable && !enable(task);
     }
+    bool enableForegroundReceiver() {
+        if (!bootSession() || !attached) return false;
+        using Enable = uint32_t(*)(void*);
+        static auto enable = std::bit_cast<Enable>(GetProcAddress(bootBridge(), "phase3_boot_enable_foreground_receiver_v1"));
+        return enable && !enable(task);
+    }
+    bool validForegroundReply(uint32_t brokerTask, BootAudit broker, uint32_t targetTask, BootAudit target) {
+        if (!bootSession() || !attached || !brokerTask || !targetTask || brokerTask == targetTask ||
+            broker.pid <= 1 || broker.pid > INT32_MAX || broker.uid || broker.gid ||
+            !broker.version || broker.version > INT32_MAX || broker.pid == target.pid ||
+            !NotificationEndpoint::validIdentity(target)) return false;
+        using Check = uint32_t(*)(void*, uint32_t, const BootAudit*, uint32_t, const BootAudit*);
+        static auto check = std::bit_cast<Check>(GetProcAddress(bootBridge(), "phase3_boot_valid_foreground_reply_v1"));
+        return check && !check(task, brokerTask, &broker, targetTask, &target);
+    }
     uint32_t foregroundTask(uint32_t pid, BootAudit& out) {
         out = {};
         if (!bootSession() || !attached || pid <= 1 || pid > INT32_MAX) return 0;

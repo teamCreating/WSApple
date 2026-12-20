@@ -1,0 +1,46 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -53,6 +53,8 @@
+     BootStatuses(Vec<u32>),
+     BootEnableTaskNameBroker,
+     BootForegroundTask(u32),
++    BootEnableForegroundReceiver,
++    BootValidForegroundReply(u32, BootAudit, u32, BootAudit),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+ pub(crate) struct Packet {
+@@ -205,6 +207,20 @@
+             return INVALID_RIGHT;
+         }
+         self.code(Request::BootEnableTaskNameBroker)
++    }
++    pub(crate) fn enable_foreground_receiver(&mut self) -> u32 {
++        if !matches!(self.service, Service::Private(_)) {
++            return INVALID_RIGHT;
++        }
++        self.code(Request::BootEnableForegroundReceiver)
++    }
++    pub(crate) fn valid_foreground_reply(
++        &mut self, issuer: u32, broker: BootAudit, app: u32, target: BootAudit,
++    ) -> u32 {
++        if !matches!(self.service, Service::Private(_)) {
++            return INVALID_RIGHT;
++        }
++        self.code(Request::BootValidForegroundReply(issuer, broker, app, target))
+     }
+     pub(crate) fn foreground_task(&mut self, pid: u32) -> Kr<(u32, BootAudit)> {
+         if !matches!(self.service, Service::Private(_)) {
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -961,7 +961,8 @@
+         let result = match req {
+             Request::BootExec(_) | Request::BootDropIds(..) | Request::BootServicePort(..)
+             | Request::BootPublishImage(..) | Request::BootPeerImage(..) | Request::BootStatuses(_)
+-            | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_) =>
++            | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
++            | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) =>
+                 return Reply::Value(Err(INVALID_RIGHT)),
+             Request::Stats => return Reply::Stats(state.stats()),
+             Request::Status(n) => {

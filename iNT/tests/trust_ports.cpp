@@ -2333,13 +2333,50 @@ static int bootForegroundTaskReplies() {
         const uint32_t lookup[]{0x1513, 24, rx.dest, rx.reply, 0, 0x40000000};
         return !rx.send(lookup) && !receive(broker, brokerInbox) && request[2] && request[5] == 0x40000000;
     };
-    auto answer = [&](uint32_t once, uint32_t disposition = 19) {
-        const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1, name, 0, disposition << 16, 0xfeedbeef};
+    auto sendAnswer = [&](uint32_t once, uint32_t targetName, uint32_t disposition) {
+        const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1,
+                                  targetName, 0, disposition << 16, 0xfeedbeef};
         return broker.send(response);
     };
-    // A complete request permits a reply, but cannot introduce the target.
+    auto answer = [&](uint32_t once, uint32_t disposition = 19) { return sendAnswer(once, name, disposition); };
+    // An ordinary requester gets a dead name without its own observation.
     CHECK(ask() && !answer(request[2]) && !receive(rx, rx.reply) && reply[7] == UINT32_MAX);
     CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+
+    // The designated receiver may inspect a broker's reply before the
+    // app sends anything. This does not authorize another lookup or send.
+    rx.ports.enableForegroundReceiver();
+    auto query = [&](uint32_t local, uint32_t flavor, uint32_t error) {
+        const uint32_t info[]{0x1513, 40, local, rx.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
+        return !rx.send(info) && !receive(rx, rx.reply) && reply[8] == error;
+    };
+    auto earlyReply = [&](uint32_t remote, iuwp::BootAudit app, uint32_t& local) {
+        CHECK(ask() && !sendAnswer(request[2], remote, 19) && !receive(rx, rx.reply));
+        local = reply[7];
+        CHECK(local && local != UINT32_MAX && reply[9] == (17u << 16) &&
+              !std::memcmp(reply + 16, root.token().data(), sizeof root.token()));
+        CHECK(!rx.trap(M_pid_for_task, {local, 516}) && reply[129] == app.pid);
+        CHECK(query(local, 15, 0) && reply[9] == 8 && !std::memcmp(reply + 10, app.token().data(), sizeof app.token()));
+        CHECK(query(local, 17, 4));
+        CHECK(!rx.ports.observedIdentity(app.pid) && rx.ports.peerImage(app.token()).empty());
+        CHECK(!rx.ports.canQueryTaskNames() && rx.trap(M_task_name_for_pid, {rx.task, app.pid, 512}) == 5 &&
+              !reply[128]);
+        CHECK(rx.sendName(local, 19) == MACH_SEND_INVALID_RIGHT && rx.sendName(local, 17) == MACH_SEND_INVALID_RIGHT);
+        return 0;
+    };
+    uint32_t early, stale;
+    CHECK(!earlyReply(name, subject, early));
+    const iuwp::BootAudit other{40, 501, 501, 64};
+    auto otherGrant = supervisor.copyBootstrap(service, other);
+    SessionIpc otherApp;
+    CHECK(otherGrant.name && otherApp.bootChild(otherGrant) && supervisor.markForeground(other));
+    CHECK(otherApp.publishImage(other.version, {7, 8, 9}));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, other.pid, 512}));
+    CHECK(!earlyReply(request[128], other, stale) && stale != early);
+    CHECK(SessionIpc::bootExec(otherGrant, other.version + 1) && otherApp.publishImage(other.version + 1, {7, 8, 9}));
+    CHECK(rx.trap(M_pid_for_task, {stale, 516}) == 4 && query(stale, 15, 4));
+    CHECK(!rx.trap(M_pid_for_task, {early, 516}) && reply[129] == subject.pid);
+
     const uint32_t hello[]{19, 24, grant.name, 0, 0, 44};
     std::vector<uint8_t> wire(sizeof hello), aux;
     std::memcpy(wire.data(), hello, sizeof hello);

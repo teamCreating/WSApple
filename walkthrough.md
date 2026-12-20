@@ -707,3 +707,9 @@ foreground-013145 中 Setup 与 SpringBoard 分别持续查询 com.apple.dmd 和
 ## 2026-12-21 02:01:24 UTC+08:00 · iOS 5A · 补全原版 dmd 的 CoreData 模型资源清单
 
 once-014326 已证实初始 runningboardd 发往 SpringBoard 的 332 字节回信在首次应用消息前成功，接收方此时尚无直接应用观察，首次拿到失效名称。sleepd 17/27 正常回送消息。dmd 41/67 等重复在 CoreData 初始化模型时收到空 URL；对应原版代码从 DeviceManagement.framework 取 DMDEffectivePolicies.momd，另一个静态引用为 DMDConfigurationDatabaseModel.momd。补全三个目录清单，从本地 D27AP IPSW 分别提取并比对 10 个文件。两份 VersionInfo 均按 VersionHashes 和 VersionChecksums 的唯一模型名匹配原版 .mom，核实为可解析的 NSKeyedArchiver。未写管理配置或模拟返回值。33 项离线测试通过。关窗前仍在等待首帧，宿主返回 125。
+
+## 2026-12-21 02:05:14 UTC+08:00 · iOS 5A · 核验 SpringBoard 收到的首次前台应用任务名
+
+once-014326 的 SpringBoard L77584 接到原版 RunningBoard 的一次性回信时，首条应用消息要到 L78171 才送达。新增 24C69 SpringBoard 只读接收角色，限定签名 CDHash、标识、路径、移动账户、当前镜像和已发布的直接系统服务。由 WSM 在实际投递时验证请求方、服务与前台应用三者的任务号、审计版本、同父关系、双向通信和现行授权，完整写回后才授予局部只读名称。使用前重新核验。普通进程仍需独立收件。未获应用自身消息时不能查询签名、枚举 PID 或继续转交。更换镜像或进程退出后对应的初始授权失效。
+
+36 项 Rust 完整测试、四组 C++ 端口回归、sysctl 和工作队列、46 项 SystemRoot 与 Cache 均通过。已在 receiver-020341 核实 PID 16 与 PID 10 两端启用，首次应用回信和实际可见画面待核对。本轮过往诊断构建的 34 个 PDB 已移至 D:/WSApple-iUWP-5A/symbols-20261221-0202 并逐项核对哈希，保留原始工作进程日志。

@@ -39,6 +39,9 @@ impl Pipe {
                 Request::BootPeerImage(pid, version) => kernel.peer_boot_image(task, pid, version)
                     .map(Reply::BootImage).unwrap_or_else(|e| Reply::Value(Err(e))),
                 Request::BootEnableTaskNameBroker => Reply::Value(kernel.enable_task_name_broker(task)),
+                Request::BootEnableForegroundReceiver => Reply::Value(kernel.enable_foreground_receiver(task)),
+                Request::BootValidForegroundReply(issuer, broker, app, target) =>
+                    Reply::Value(kernel.valid_foreground_reply(task, issuer.into(), broker, app.into(), target)),
                 Request::BootForegroundTask(pid) => kernel.foreground_task(task, pid)
                     .map(|(id, audit)| Reply::BootForegroundTask(id, audit))
                     .unwrap_or_else(|e| Reply::Value(Err(e))),

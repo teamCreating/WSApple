@@ -3047,6 +3047,14 @@ public:
                         !credentials->uid && !credentials->gid && paths.signing.cdHash == runningBoardHash &&
                         paths.bootTrust->matchesSystemLaunchProfile())
                         ports.enableTaskNameBroker();
+                    constexpr codesign::CdHash springBoardHash{
+                        0x2b,0x97,0x36,0xf1,0x92,0x8c,0x1b,0x0b,0x37,0x3a,0xde,0x84,0x28,0x79,0x34,0x99,0xa3,0x67,0x3d,0xce};
+                    if (paths.systemService && paths.bootTrust && paths.systemMode() &&
+                        executablePath == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
+                        paths.signing.identifier == "com.apple.springboard" && credentials->uid == 501 &&
+                        credentials->gid == 501 && paths.signing.cdHash == springBoardHash &&
+                        paths.bootTrust->matchesSystemLaunchProfile())
+                        ports.enableForegroundReceiver();
                     if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {

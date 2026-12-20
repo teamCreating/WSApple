@@ -19,12 +19,16 @@ fn send_header(task: &mut Task, words: [u32; 6]) {
 
 impl Rpc {
     fn queued() -> Self {
+        Self::queued_with_server(|root, bootstrap| worker(root, bootstrap, 2))
+    }
+
+    fn queued_with_server(start: impl FnOnce(&mut Task, u32) -> (Box<Task>, u32)) -> Self {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let bootstrap = root.0.allocate(1).unwrap();
         let service = root.0.allocate(1).unwrap();
         assert_eq!(root.0.insert(bootstrap, bootstrap, 20), 0);
         assert_eq!(root.0.insert(service, service, 20), 0);
-        let (mut server, parent) = worker(&mut root, bootstrap, 2);
+        let (mut server, parent) = start(&mut root, bootstrap);
         let inbox = server.0.allocate(1).unwrap();
         assert_eq!(send_right(&mut server, parent, inbox, 20, 0x100), 0);
         let forward = received_right(&mut root, bootstrap);

@@ -146,6 +146,105 @@ fn boot_bootstrap_foreground_expires_on_exit_pid_reuse_and_broker_exec() {
 }
 
 #[test]
+fn boot_bootstrap_foreground_reply_checks_all_three_live_images_without_granting_peers() {
+    use crate::ipc::{Reply, Request};
+    for replaced in ["receiver", "issuer", "app", "reused"] {
+        let mut rpc = Rpc::queued_with_server(|root, bootstrap| {
+            let (mut service, port) = proxy(root, bootstrap, 0, 0, 0).unwrap();
+            assert_eq!(phase3_boot_exec(&mut service, 4), 0);
+            assert_eq!(publish_image(&mut service, 4, b"broker"), 0);
+            (service, port)
+        });
+        let baseline = rpc.root.0.stats().unwrap().tasks;
+        let (mut app, _) = worker(&mut rpc.root, rpc.service, 5);
+        let issuer = rpc.server.0.pid();
+        let id = app.0.pid();
+        let broker = [2, 0, 0, 4];
+        let target = [5, 501, 501, 5];
+        let valid = |task: &mut Task| {
+            phase3_boot_valid_foreground_reply_v1(task, issuer, &broker, id, &target) == 0
+        };
+        let (kernel, _) = rpc.root.0.local_task().unwrap();
+        let caller = rpc.caller.0.pid();
+        let audit = |[pid, uid, gid, version]: [u32; 4]| BootAudit { pid, uid, gid, version };
+        for request in [
+            Request::BootEnableForegroundReceiver,
+            Request::BootValidForegroundReply(issuer, audit(broker), id, audit(target)),
+        ] {
+            assert!(matches!(kernel.dispatch(caller.into(), request), Reply::Value(Err(_))));
+        }
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.root), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.server), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.caller), 0);
+        assert_eq!(publish_image(&mut rpc.caller, 3, b"receiver"), 0);
+        assert_eq!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.caller), 0);
+        assert_ne!(phase3_boot_mark_foreground_v1(&rpc.root, 3, 501, 501, 3), 0);
+        if replaced != "app" {
+            assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+        }
+        if replaced != "issuer" {
+            assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut rpc.server), 0);
+        }
+        assert!(!valid(&mut rpc.caller));
+        let once = rpc.claim();
+        send_header(&mut rpc.server, [18, 24, once, 0, 0, 0x201]);
+        assert!(!valid(&mut rpc.caller));
+        let receiver = &mut *rpc.caller;
+        assert_eq!(receiver.0.mach_msg(&mut receiver.1, 0, 0, BUF, 64, rpc.reply, 0x102, 0), 0);
+        if replaced == "app" {
+            assert!(!valid(receiver));
+            assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+        } else if replaced == "issuer" {
+            assert!(!valid(receiver));
+            assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut rpc.server), 0);
+        }
+        assert!(valid(receiver));
+        assert!(foreground(receiver, 5).is_none());
+        assert_eq!(publish_image(&mut app, 5, b"app"), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut app), 0);
+        assert!(valid(receiver));
+        assert!(peer_image(receiver, 5, 5, 16).is_none());
+        assert!(peer_image(&mut rpc.server, 5, 5, 16).is_none());
+        assert_eq!(receiver.0.last_sender(), issuer);
+        assert_eq!(receiver.0.last_boot_audit(), Some(audit(broker)));
+        assert!(!valid(&mut app) && !valid(&mut rpc.server) && !valid(&mut rpc.root));
+        for index in 0..4 {
+            let (mut bad_broker, mut bad_target) = (broker, target);
+            bad_broker[index] ^= 1;
+            bad_target[index] ^= 1;
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, issuer, &bad_broker, id, &target), 0);
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, issuer, &broker, id, &bad_target), 0);
+        }
+        for (source, subject) in [(caller, id), (id, issuer), (issuer, caller), (issuer, issuer), (0, id), (issuer, 0)] {
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, source, &broker, subject, &target), 0);
+        }
+        match replaced {
+            "receiver" => {
+                assert_eq!(phase3_boot_exec(receiver, 6), 0);
+                assert_eq!(publish_image(receiver, 6, b"receiver"), 0);
+                assert_ne!(phase3_boot_enable_foreground_receiver_v1(receiver), 0);
+            }
+            "issuer" => assert_eq!(phase3_boot_exec(&mut rpc.server, 6), 0),
+            "app" => assert_eq!(phase3_boot_exec(&mut app, 6), 0),
+            _ => {
+                drop(app);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rpc.root.0.stats().unwrap().tasks != baseline {
+                    assert!(Instant::now() < deadline, "foreground worker did not detach");
+                    std::thread::yield_now();
+                }
+                assert!(!valid(receiver));
+                let (replacement, _) = worker(&mut rpc.root, rpc.service, 5);
+                assert_ne!(replacement.0.pid(), id);
+                assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+                assert!(!valid(receiver));
+            }
+        }
+        assert!(!valid(receiver));
+    }
+}
+
+#[test]
 fn boot_bootstrap_peer_image_requires_delivered_audit_and_expires_on_exec_and_exit() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
     let bootstrap = root.0.allocate(1).unwrap();

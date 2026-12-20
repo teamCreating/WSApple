@@ -12,6 +12,7 @@ pub(super) enum LaunchRole {
     ProxyService,
     Foreground,
     TaskNameBroker,
+    ForegroundReceiver,
 }
 
 #[derive(Default)]
@@ -92,6 +93,46 @@ impl Kernel {
             return Err(INVALID_RIGHT);
         }
         image.role = LaunchRole::TaskNameBroker;
+        Ok(0)
+    }
+
+    // The host verifies SpringBoard before enabling its private connection.
+    // Direct mobile services and foreground apps have disjoint roles.
+    pub(crate) fn enable_foreground_receiver(&self, t: Id) -> Kr<u32> {
+        let mut state = self.state.lock().unwrap();
+        let (_, audit) = state.image_worker(t)?;
+        let image = &mut state.tasks.get_mut(&t).unwrap().image;
+        if (audit.uid, audit.gid) != (501, 501) || image.bytes.is_none()
+            || image.role != LaunchRole::DirectMobile {
+            return Err(INVALID_RIGHT);
+        }
+        image.role = LaunchRole::ForegroundReceiver;
+        Ok(0)
+    }
+
+    // Validate a host-held snapshot, never a PID lookup. The caller has
+    // received the issuer's reply and the issuer has received its request.
+    // The application need not have sent anything. Do not add a peer.
+    pub(crate) fn valid_foreground_reply(
+        &self, t: Id, issuer: Id, broker: BootAudit, app: Id, target: BootAudit,
+    ) -> Kr<u32> {
+        let state = self.state.lock().unwrap();
+        let (parent, caller) = state.image_worker(t)?;
+        let receiver = &state.tasks[&t].image;
+        if receiver.role != LaunchRole::ForegroundReceiver || receiver.bytes.is_none()
+            || (caller.uid, caller.gid) != (501, 501) || t == issuer || t == app || issuer == app
+            || (broker.uid, broker.gid) != (0, 0) || (target.uid, target.gid) != (501, 501)
+            || receiver.peers.get(&issuer) != Some(&broker.version)
+            || state.image_worker(issuer)? != (parent, broker)
+            || state.image_worker(app)? != (parent, target) {
+            return Err(INVALID_RIGHT);
+        }
+        let source = &state.tasks[&issuer].image;
+        if source.role != LaunchRole::TaskNameBroker || source.bytes.is_none()
+            || source.peers.get(&t) != Some(&caller.version)
+            || state.tasks[&app].image.role != LaunchRole::Foreground {
+            return Err(INVALID_RIGHT);
+        }
         Ok(0)
     }
 

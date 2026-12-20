@@ -232,6 +232,22 @@ pub extern "C" fn phase3_boot_enable_task_name_broker_v1(child: &mut Task) -> u3
     child.0.enable_task_name_broker()
 }
 
+/// The host must verify SpringBoard and publish its initial service image first.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_enable_foreground_receiver_v1(child: &mut Task) -> u32 {
+    child.0.enable_foreground_receiver()
+}
+
+/// The audit records are private host snapshots from the authenticated
+/// send-once reply. Return only a status, never image or identity data.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_valid_foreground_reply_v1(
+    child: &mut Task, issuer: u32, broker: &[u32; 4], app: u32, target: &[u32; 4],
+) -> u32 {
+    let audit = |&[pid, uid, gid, version]: &[u32; 4]| BootAudit { pid, uid, gid, version };
+    child.0.valid_foreground_reply(issuer, audit(broker), app, audit(target))
+}
+
 /// Return the live WSM task ID and its audit snapshot, or zero on denial.
 ///
 /// # Safety

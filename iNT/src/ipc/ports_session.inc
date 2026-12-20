@@ -15,6 +15,7 @@ static constexpr uint8_t senderTaskName = 0x42;
 static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
 static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
+static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -25,11 +26,13 @@ Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool taskNameBroker = false;
+bool foregroundReceiver = false;
 bool publishedImage = false;
 std::deque<PeerIdentity> observedPeers;
 struct PeerTaskName {
     PeerIdentity target;
     bool delivered;
+    PeerIdentity issuer{};
 };
 std::map<uint32_t, PeerTaskName> peerTaskNames;
 
@@ -109,36 +112,52 @@ bool knownTarget(const PeerIdentity& target) {
     return observedPeer(target.identity.pid) == target && liveSender(target.identity, target.senderTask);
 }
 
-bool canCopyTaskName(uint32_t name, const PeerIdentity& target, const SessionReply* reply = nullptr) {
+uint8_t taskNameMarker(uint32_t name, const PeerIdentity& target, const SessionReply* reply = nullptr) {
     auto peer = peerTaskNames.find(name);
     if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || !kernelSends.contains(name) ||
-        peer == peerTaskNames.end() || peer->second.target != target) return false;
-    if (knownTarget(target)) return true;
+        peer == peerTaskNames.end() || peer->second.target != target) return 0;
     // A launch grant can answer a live sibling's own one-shot request.
     // It never authorizes ordinary sends, a descriptor or a parked retry.
-    // The receiver must still know the target independently at copyout.
-    return reply && reply->requester.senderTask && knownTarget(reply->requester) &&
-           foregroundPeer(target.identity.pid) == target;
+    if (reply && reply->requester.senderTask && knownTarget(reply->requester) &&
+        foregroundPeer(target.identity.pid) == target) return foregroundTaskReply;
+    return knownTarget(target) ? brokerTaskName : 0;
+}
+
+bool liveForegroundReply(const PeerIdentity& issuer, const PeerIdentity& target) {
+    // Validate the two exact task generations and the request/reply relationship
+    // in WSM. This is never an observation of a message from the application.
+    return foregroundReceiver && kernel.uid == 501 && kernel.gid == 501 && issuer.senderTask &&
+           liveSender(issuer.identity, issuer.senderTask) &&
+           session.validForegroundReply(issuer.senderTask, issuer.identity, target.senderTask, target.identity);
 }
 
 // Leave dead placeholders on incomplete delivery. As with bank queries,
 // reserve names now and grant urefs only once the trailer and body are out.
-std::map<uint32_t, uint32_t> prepareBrokerNames(Envelope& e, uint32_t error, uint32_t bank) {
-    std::map<uint32_t, uint32_t> grants;
+struct BrokerGrant {
+    uint32_t count = 0;
+    PeerIdentity issuer{};
+};
+std::map<uint32_t, BrokerGrant> prepareBrokerNames(Envelope& e, uint32_t error, uint32_t bank) {
+    std::map<uint32_t, BrokerGrant> grants;
     if (e.brokerNames.empty() || error || e.sender != Sender::session || selfPid <= 1 ||
         e.bootAudit.uid || e.bootAudit.pid <= 1 || e.bootAudit.pid == selfPid ||
         !liveSender(e.bootAudit, e.senderTask)) return grants;
     size_t pending = bank && !kernelSends.contains(bank);
-    for (const auto& [offset, target] : e.brokerNames) {
-        auto name = knownTarget(target) ? nameForPeer(target, false, pending) : 0u;
+    const PeerIdentity issuer{e.bootAudit, e.senderTask};
+    for (const auto& [offset, target, reply] : e.brokerNames) {
+        const bool direct = knownTarget(target);
+        const bool granted = !direct && reply && liveForegroundReply(issuer, target);
+        auto name = direct || granted ? nameForPeer(target, false, pending) : 0u;
         if (trace) std::fprintf(stderr, " ipc=broker-task-received pid=%u version=%u live=%d",
                                 target.identity.pid, target.identity.version, int(bool(name)));
         if (!name) continue;
         auto refs = kernelSends.find(name);
         auto count = refs == kernelSends.end() ? 0u : refs->second;
-        if (count == 65535 || grants[name] >= 65535 - count) continue;
-        if (!grants[name] && !count) ++pending;
-        ++grants[name];
+        if (count == 65535 || grants[name].count >= 65535 - count) continue;
+        auto& grant = grants[name];
+        if (!grant.count && !count) ++pending;
+        if (granted) grant.issuer = issuer;
+        ++grant.count;
         std::memcpy(e.bytes.data() + offset, &name, 4);
     }
     return grants;
@@ -179,7 +198,8 @@ std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     if (!entry.delivered && !canQueryTaskNames()) return {};
     // A sender-name descriptor can precede a failed OOL mapping. Its
     // delivery must neither create nor cancel the independent launch grant.
-    if (!knownTarget(entry.target) && foregroundPeer(entry.target.identity.pid) != entry.target) return {};
+    if (!knownTarget(entry.target) && foregroundPeer(entry.target.identity.pid) != entry.target &&
+        !liveForegroundReply(entry.issuer, entry.target)) return {};
     return entry.target.identity;
 }
 
@@ -553,12 +573,14 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             }
             const bool bank = name == KernelMessages::taskVoucher;
             auto peer = peerTaskNames.find(name);
+            uint8_t marker = 0;
             if (auto it = memoryEntries.find(name); bank || name == restrictedName ||
                 it != memoryEntries.end() || peer != peerTaskNames.end()) {
                 if (peer != peerTaskNames.end()) {
                     if (d[10] != copySend) return rejected("task-name-disposition");
                     auto reply = once == sessionOnce.end() ? nullptr : &once->second;
-                    if (!canCopyTaskName(name, peer->second.target, reply)) return rejected("task-name-broker");
+                    marker = taskNameMarker(name, peer->second.target, reply);
+                    if (!marker) return rejected("task-name-broker");
                 } else {
                     auto send = kernelSends.find(name);
                     if (send == kernelSends.end() || send->second <= used[name] ||
@@ -585,7 +607,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     std::memcpy(d, &temporary, 8);
                     d[8] = 0;
                     d[9] = 1;
-                    d[10] = brokerTaskName;
+                    d[10] = marker;
                     d[11] = 1;
                     std::memcpy(d + 12, &length, 4);
                     if (trace) std::fprintf(stderr, " ipc=broker-task-copy pid=%u version=%u",
@@ -767,7 +789,7 @@ uint32_t retryShared(SendWait& packet) {
         kernel.auditVersion != packet.bankVersion || bankGeneration != packet.bankGeneration))
         return MACH_SEND_INVALID_RIGHT;
     for (auto& [name, target] : packet.brokerCopies)
-        if (!canCopyTaskName(name, target)) return MACH_SEND_INVALID_RIGHT;
+        if (!taskNameMarker(name, target)) return MACH_SEND_INVALID_RIGHT;
     // Another guest thread may have destroyed, transferred or exported a
     // right while this thread slept. Never apply stale changes after enqueue.
     for (auto [name, target] : packet.localOnce) {
@@ -1031,7 +1053,8 @@ void pollShared(uint32_t requested = 0) {
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
                     // WSM copy_out marks every nonempty mapping for deallocation.
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
-                    const bool broker = d[10] == brokerTaskName && d[11] == 1 && d[8] == 1 && d[9] == 1 &&
+                    const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
+                                        d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
                     if (d[10] && !broker && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
@@ -1045,7 +1068,7 @@ void pollShared(uint32_t requested = 0) {
                         if (broker) {
                             PeerIdentity target;
                             std::memcpy(&target, view.get(), sizeof target);
-                            e.brokerNames.emplace_back(uint32_t(d - e.bytes.data()), target);
+                            e.brokerNames.push_back({uint32_t(d - e.bytes.data()), target, d[10] == foregroundTaskReply});
                             restorePort(UINT32_MAX);
                             continue;
                         }

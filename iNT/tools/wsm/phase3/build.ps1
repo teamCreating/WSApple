@@ -52,7 +52,7 @@ foreach ($mod in 'ipc','ipc.rs','vm.rs','shared.rs','session.rs') {
 }
 $patches = @('sender', 'restart', 'managed', 'vectors', 'generation', 'private', 'catalog', 'boot',
              'boot-audit', 'boot-audit-version', 'catalog-grant', 'boot-credentials', 'boot-service-port',
-             'boot-image', 'send-once', 'boot-status', 'dead-copy', 'boot-foreground')
+             'boot-image', 'send-once', 'boot-status', 'dead-copy', 'boot-foreground', 'boot-foreground-reply')
 # Run at the workspace root. In a subdirectory Git silently skips patches
 # with a diff --git header if --directory omits the repository prefix.
 $workspace = Split-Path -Parent $root

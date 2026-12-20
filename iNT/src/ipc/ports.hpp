@@ -47,6 +47,11 @@ class Ports {
         }
     };
     static_assert(sizeof(PeerIdentity) == 20);
+    struct BrokerName {
+        uint32_t offset;
+        PeerIdentity target;
+        bool foregroundReply;
+    };
     struct Envelope {
         std::vector<uint8_t> bytes, aux;
         uint32_t voucher = 0;
@@ -66,7 +71,7 @@ class Ports {
         uint32_t surfaceReply = 0;
         KernelMessages::SwapReply swapReply{};
         std::vector<uint32_t> senderNames{};
-        std::vector<std::pair<uint32_t, PeerIdentity>> brokerNames{}; // byte offset, authenticated subject
+        std::vector<BrokerName> brokerNames{};
         std::vector<uint32_t> bankOffsets{};
         std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
     };
@@ -1966,10 +1971,12 @@ class Ports {
             // A surface port is returned in a scalar. It becomes valid
             // only after full delivery of the reply to the guest.
             if (!written) bodyError |= receiveVmError;
-            for (auto [name, count] : brokerNames) {
+            for (const auto& [name, grant] : brokerNames) {
                 if (!bodyError) {
-                    peerTaskNames.at(name).delivered = true;
-                    kernelSends[name] += count;
+                    auto& peer = peerTaskNames.at(name);
+                    peer.delivered = true;
+                    if (grant.issuer.senderTask) peer.issuer = grant.issuer;
+                    kernelSends[name] += grant.count;
                 } else if (!kernelSends.contains(name)) peerTaskNames.erase(name);
             }
             if (envelope.memoryReply && !bodyError && memoryEntries.at(envelope.memoryReply).surface)
@@ -2279,6 +2286,12 @@ public:
             const bool enabled = session.enableTaskNameBroker();
             if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, enabled);
         }
+    }
+    void enableForegroundReceiver() {
+        foregroundReceiver = systemTransport() && publishedImage && !sessionDisconnected &&
+                             selfPid > 1 && kernel.parentPid == 1 && kernel.uid == 501 && kernel.gid == 501 &&
+                             session.enableForegroundReceiver();
+        if (trace) std::fprintf(stderr, "ipc=foreground-receiver pid=%u enabled=%d\n", selfPid, foregroundReceiver);
     }
     bool canQueryTaskNames() const {
         return publishedImage && !kernel.uid && kernel.parentPid == 1 && kernel.auditVersion;
