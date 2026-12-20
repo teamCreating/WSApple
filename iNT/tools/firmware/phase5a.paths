@@ -48,6 +48,10 @@ System/Library/PrivateFrameworks/SpotlightUIShared.framework
 System/Library/PrivateFrameworks/SearchUI.framework
 System/Library/PrivateFrameworks/CoreMaterial.framework
 System/Library/PrivateFrameworks/CoverSheet.framework
+System/Library/PrivateFrameworks/CoverSheetKit.framework
+System/Library/PrivateFrameworks/BacklightServicesHost.framework
+System/Library/PrivateFrameworks/SystemStatus.framework
+System/Library/PrivateFrameworks/SceneHosting.framework
 System/Library/PrivateFrameworks/MaterialKit.framework
 System/Library/PrivateFrameworks/ShellSceneKit.framework
 System/Library/PrivateFrameworks/ControlCenterUI.framework
