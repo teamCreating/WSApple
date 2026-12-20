@@ -1,4 +1,6 @@
 System/Library/RunningBoard
+System/Library/LifecyclePolicy
+System/Library/LifecyclePolicy/DomainAttributes
 System/Library/BackBoard
 System/Library/FeatureFlags
 System/Library/UserManagement
@@ -45,6 +47,12 @@ System/Library/PrivateFrameworks/BaseBoardUI.framework
 System/Library/PrivateFrameworks/ScreenshotServices.framework
 System/Library/HIDPlugins
 System/Library/PrivateFrameworks/SpringBoard.framework
+System/Library/PrivateFrameworks/SpringBoard.framework/en.lproj
+System/Library/PrivateFrameworks/SpringBoardUIServices.framework
+System/Library/PrivateFrameworks/SpringBoardUIServices.framework/lock@3x-812h.ca
+System/Library/PrivateFrameworks/SpringBoardUIServices.framework/lock@3x-896h.ca
+System/Library/PrivateFrameworks/PassKitUIFoundation.framework
+System/Library/PrivateFrameworks/LocalAuthenticationPrivateUI.framework
 System/Library/PrivateFrameworks/SpringBoardHome.framework
 System/Library/PrivateFrameworks/SpringBoardFoundation.framework
 System/Library/PrivateFrameworks/SpringBoardDisplay.framework
@@ -67,6 +75,12 @@ System/Library/FeatureFlags/Domain
 Applications/Preferences.app/en.lproj
 System/Library/PrivateFrameworks/SpringBoardHome.framework/en.lproj
 System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj
+System/Library/PrivateFrameworks/TextInputUI.framework
+System/Library/PrivateFrameworks/TextInput.framework
+System/Library/PrivateFrameworks/UIKitCore.framework/Keyboard-default.plist
+System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable
+System/Library/TextInput/TextInput_en.bundle
+System/Library/TextInput/TextInput_mul.bundle
 System/Library/HIDPlugins/SessionFilters/MultitouchSessionFilter.plugin
 System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin
 System/Library/HIDPlugins/SessionFilters/IOHIDDisplaySessionFilter.plugin

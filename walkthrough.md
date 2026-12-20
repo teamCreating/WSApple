@@ -627,3 +627,9 @@ x64 主机构建通过。codesign、pointer、io_digitizer、io_digitizer_event�
 原版 SpringBoard 会依次申请 32 KiB 与 144 KiB 共享事件队列。原先将第二次请求当作冲突，导致首次成功也被丢弃。现在按两个进程身份、队列大小序列、独立控制端口与等待线程分别对照。重叠或无法区分的同尺寸交换仍拒绝关联。虚拟侧边键的设备、打开、映射、通知和队列消费单独记录，面板开关只记录实际返回成功的请求。
 
 30 项离线验证通过。重放 24C69 button-234736，PID 15 和 36 均建立两条队列，backboardd PID 13 的启动通知分别在 24186、85135、259449、294629 行。触屏和侧键分别在 4144、4225 行完成通知注册。旧的 fencecopy 样本只有 32 KiB，不补不存在的事件。进程间队列的创建和启动不能证明触摸被 SpringBoard 处理。
+
+## 2026-12-21 00:08:13 UTC+08:00 · iOS 5A 补齐锁屏图形、原版键盘和应用生命周期资源路径
+
+button-234736 中 PKGlyphView 缺少设备图形，设置图层位置时坐标无效。补入 24C69 的 PassKitUIFoundation、LocalAuthenticationPrivateUI、SpringBoardUIServices 及锁屏资源后，glyph-235317 的 PID 16 在 65405、65442 行已打开 Payment_glyph 和 Payment_glyph_phone 两个归档，继续到密码提示界面。此轮在键盘预热的回车键标题字典初始化时异常，未提交新画面。原版 runningboardd 另报缺少 com.apple.frontboard 域的生命周期属性。
+
+按同版固件补充 TextInput、TextInputUI、UIKitCore 键盘文件、英语和多语种包以及 LifecyclePolicy 顶层和 DomainAttributes。两组新增文件分别有 230 和 440 个，与新测试根逐字节核对一致，两份默认键盘字典包含 UI-Cancel。31 项离线回归通过。版本库只记录资源路径、说明和测试，不含固件资产、身份数据或启动日志。

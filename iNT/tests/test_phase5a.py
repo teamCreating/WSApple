@@ -155,6 +155,22 @@ class BootEvidence(unittest.TestCase):
                 worker.write_text(PROXY_IMAGE + trace, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
 
+    def test_first_run_resource_directories(self):
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = paths.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(extra), len(set(extra)))
+        # The extractor does not recurse into these resource directories.
+        for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
+            self.assertIn("System/Library/" + directory, extra)
+        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle"):
+            self.assertIn("System/Library/TextInput/" + directory, extra)
+        for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
+                       "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",
+                       "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
+                       "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
+                       "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome"):
+            self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
+
     def test_application_support_images(self):
         workers = self.folder / "workers"
         workers.mkdir()
