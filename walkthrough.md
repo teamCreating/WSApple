@@ -123,3 +123,9 @@ build/phase5a-swap-155100 中，PID 6 在第 929、1547 行自行把新会话和
 SystemBoot 含原版早期检查点共 7 组通过，详见 iNT/build/test-results/8bb5f923-ba00-4850-8926-4e63ac7ea8d4/results.json。原版早期检查点仍在预算内停止，仅判定早期事件。Quick、Shared、三项显示回归通过。build/phase5a-all-reader-155323 未设置 --disable-missing-jobs，只准备空日志和用户目录。225 秒、64 进程、网络关闭，宿主 SHA-256 c42f5961b37a37732589f0154777b3a394a35272cd4acf61785aeef302254137，桥 1ae0058fac7571043751fb700a9a0246e65d40a62ac9d7f889752527a52960a8。PID 15 的 SpringBoard 和 PID 47 的 backboardd 均通过镜像校验，分别查询 RunningBoard 62 次。启动早期出现 19 次进程表已满，lsd 尝试 16 次。最后等待超过预算，退出 125，尚未取得主屏帧或触摸结果。
 
 只在忽略的构建目录中额外编译了诊断副本，限定解析容器管理回复的错误字段。build/phase5a-xcode-155732/workers/23.stderr.log 第 1918 行的 ReplyErrorExtended 给出 ErrorType 149，ErrorCategory 和 ErrorPOSIXErrno 均为 0。签名查询针对已构造的错误回复，空审计令牌是后续诊断，不作为放宽检查的理由。
+
+## 2026-12-20 16:07:22 UTC+08:00 · iOS 5A 容器配置与 ARM64 认证加载指令
+
+将四个容器框架目录加入补充清单。从 24C69 原 IPSW 提取 31 个文件，与原 1750 个文件组成 build/phase5a-mcm-24C69。修改 TESTING.md，列出空数据目录、未筛选启动命令和容器故障判读。build/phase5a-mcm-160030 的容器服务读到 User.plist 后在 ICU 的 C++ 类型检查中中断，PC 0x2cf405ad8。对照 [A64 LDRAA/LDRAB](https://www.scs.stanford.edu/~zyedidia/arm64/ldra.html) 和 [QEMU 的 trans_LDRA](https://github.com/qemu/qemu/blob/master/target/arm/tcg/translate-a64.c)，为固定版本 Unicorn 修正指令的寄存器操作数，保持两把数据密钥各自的既有认证路径和异常行为。补丁随构建签名更新，仅施加在临时构建索引。
+
+同一份 cache.c 探针经 ld64 链接，旧宿主复现 UC_ERR_READ_UNMAPPED，新宿主通过正负偏移和基址回写检查。Cache 14 项、SystemBoot、Quick、Shared 和三个固件显示回归通过。build/phase5a-isa-160406 使用 3ec88b1a40cc0496d8f5a4154dac0316456825dde01a4c1629ea6b9147077c46，PID 14 已到 /private/var/mobile/Containers 初始化并退出 0，主屏仍未就绪，结束码 125。另用构建目录内的诊断副本定位到 build/phase5a-cmcode-160602/workers/23.stderr.log 第 5613 行，容器服务的错误从 149 变成 91。

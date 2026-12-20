@@ -24,6 +24,10 @@ System/Library/PrivateFrameworks/FrontBoard.framework
 System/Library/PrivateFrameworks/FrontBoardServices.framework
 System/Library/PrivateFrameworks/RunningBoard.framework
 System/Library/PrivateFrameworks/RunningBoardServices.framework
+System/Library/PrivateFrameworks/ContainerManagerCommon.framework
+System/Library/PrivateFrameworks/ContainerManagerUser.framework
+System/Library/PrivateFrameworks/ContainerManagerSystem.framework
+System/Library/PrivateFrameworks/MobileContainerManager.framework
 System/Library/PrivateFrameworks/GraphicsServices.framework
 System/Library/Frameworks/QuartzCore.framework
 System/Library/FeatureFlags/Domain

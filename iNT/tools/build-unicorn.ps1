@@ -27,6 +27,8 @@ $tbMatch = "$PSScriptRoot/unicorn/tb-match.patch"
 $key += " $((Get-FileHash -LiteralPath $tbMatch).Hash)"
 $pacVaLayout = "$PSScriptRoot/unicorn/pac-va-layout.patch"
 $key += " $((Get-FileHash -LiteralPath $pacVaLayout).Hash)"
+$authenticatedLoad = "$PSScriptRoot/unicorn/authenticated-load.patch"
+$key += " $((Get-FileHash -LiteralPath $authenticatedLoad).Hash)"
 $localStoreExit = "$PSScriptRoot/unicorn/local-store-exit.patch"
 $key += " $((Get-FileHash -LiteralPath $localStoreExit).Hash)"
 if ($Architecture -eq 'x64') {
@@ -101,6 +103,9 @@ try {
     (Get-Content -LiteralPath $pacVaLayout -Raw).Replace("`r`n", "`n") |
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot reuse Unicorn A64 layout for pointer authentication' }
+    (Get-Content -LiteralPath $authenticatedLoad -Raw).Replace("`r`n", "`n") |
+        git -C $repo apply --cached --whitespace=error -
+    if ($LASTEXITCODE) { throw 'Cannot apply the LDRAA/LDRAB operand fix' }
     (Get-Content -LiteralPath $localStoreExit -Raw).Replace("`r`n", "`n") |
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local store exit check' }

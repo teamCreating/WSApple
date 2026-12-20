@@ -80,6 +80,19 @@ int main(int argc, char **argv) {
         __asm__ volatile(".arch_extension pauth\n autia %0, %1" : "+r"(wrong2) : "r"(modifier + 16));
         if (code != base + 128 || value != base + 64) return 7;
         if (wrong == code && wrong2 == code) return 8;
+
+        // C++ RTTI uses an authenticated load with pre-indexed writeback.
+        // Verify both data keys, signed offsets and the updated base register.
+        volatile word table[6];
+        table[0] = 17;
+        table[5] = 42;
+        word ptr = (word)table, loaded;
+        __asm__ volatile(".arch_extension pauth\n pacdza %0\n ldraa %1, [%0, #40]!"
+                         : "+&r"(ptr), "=&r"(loaded) : : "memory");
+        if (ptr != (word)&table[5] || loaded != 42) return 34;
+        __asm__ volatile(".arch_extension pauth\n pacdzb %0\n ldrab %1, [%0, #-40]"
+                         : "+&r"(ptr), "=&r"(loaded) : : "memory");
+        if (loaded != 17) return 35;
     }
     data[1] = 73;
     if (data[1] != 73) return 6;
