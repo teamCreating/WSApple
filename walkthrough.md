@@ -954,3 +954,9 @@ pointer 回归覆盖多种时钟倍率、焦点、超时、输入互斥和订阅
 在 scheduled-103725 中，backboardd、SpringBoard 与 Setup 查询 com.apple.distributed_notifications@1v3 时均失败。按 24C69 的 launchd.plist 把 com.apple.distnoted.xpc.daemon 对应的 /usr/sbin/distnoted 计入服务清单和报告，并固定提取路径的测试。由 launchd 按原作业配置启动，服务是否实际运行以新卷日志为准。
 
 从同版 IPSW 单独提取并经 codesign.exe --static-trust 核对特殊槽 7 和固件信任缓存（类别 1），确认 SHA-256 一致后补入本地测试系统根，未提交固件。test_phase5a.py 全部 39 项通过。补入之前 fresh-115625 在第 182 帧上滑后回到上滑提示，关闭窗口退出码 0，仅确认面板和目标镜像。
+
+## 2026-12-21 12:28:09 UTC+08:00 · iOS 5A · 让 SpringBoard 能读取系统卷与数据卷的快速属性
+
+全新卷 fresh-115625 中，SpringBoard 发出的 getattrlist 80000004/8078d001、选项 0x201 多次返回 ENOTSUP。按照 XNU getvolattrlist 的字段顺序，从已验证句柄的 statfs64 数据打包文件系统 ID、类型、挂载点、挂载设备、标志、子类型和属主。FSOPT_RETURN_REALDEV 只在卷分支接受，末级虚拟链接按 NOFOLLOW 区分链接所在卷和目标卷，返回的名称限于客体挂载点。保留缺失名称、UUID 和创建时间的有效位语义。
+
+新增 arm64 测试覆盖原始组合、别名、尾斜杠、短缓冲区、相对字符串偏移和 PACK_INVAL。旧宿主复现退出码 134，phase5a-fresh2 构建完成后 Cache 与 SystemRoot 49 项通过。加严短缓冲区写入哨兵后复测 test_boot_system_data 通过。尚待全新卷复验界面。

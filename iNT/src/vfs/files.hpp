@@ -1049,6 +1049,16 @@ public:
         return path == volumeRoot(path);
     }
 
+    Result openVolumePath(std::string_view path, bool noFollow) {
+        if (!noFollow) return open(path, 0, true);
+        std::string name;
+        std::string_view link;
+        auto result = normalize(path, idroid::darwin::AT_FDCWD_, name, &link);
+        if (result.error) return result;
+        // All virtual links live on the system volume. A link in a parent
+        // component (or before a trailing slash) still selects its target.
+        return open(link.empty() ? std::string_view{name} : "/", 0, true);
+    }
     Result volume(uint64_t fd, uint32_t uid, VolumeInfo& out) const {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};

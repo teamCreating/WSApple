@@ -1822,7 +1822,11 @@ class Process {
             std::fprintf(stderr, " attrs=%x/%x/%x/%x/%x", attrs.common, attrs.volume,
                          attrs.directory, attrs.file, attrs.fork);
         if (bulk && (attrs.common & (name | returned)) != (name | returned)) return {EINVAL_, true};
-        if (options & ~(noFollow | reportFullSize | packInvalid | extended)) return {ENOTSUP_, true};
+        // System mounts have no firmlinks. The opened file already identifies
+        // the underlying guest volume requested by FSOPT_RETURN_REALDEV.
+        constexpr uint64_t realDevice = 0x200;
+        if (options & ~(noFollow | reportFullSize | packInvalid | extended |
+                        (attrs.volume ? realDevice : 0))) return {ENOTSUP_, true};
         auto copyRecord = [&](uint32_t* words, size_t count) -> Result {
             auto length = std::min<uint64_t>(size, count * 4);
             if (length < sizeof(uint32_t)) return {0};
@@ -1830,19 +1834,26 @@ class Process {
             return copyOut(dest, words, length) ? Result{0} : Result{EFAULT_, true};
         };
         if (attrs.volume) {
-            constexpr uint32_t volName = 0x2000, capabilities = 0x20000, uuid = 0x40000;
+            constexpr uint32_t fsType = 1, mountPoint = 0x1000, volName = 0x2000;
+            constexpr uint32_t mountFlags = 0x4000, mountedDevice = 0x8000;
+            constexpr uint32_t capabilities = 0x20000, uuid = 0x40000, mountExtFlags = 0x80000;
+            constexpr uint32_t fsTypeName = 0x100000, fsSubtype = 0x200000, volOwner = 0x400000;
             constexpr uint32_t attributes = 0x40000000, volume = 0x80000000;
-            constexpr uint32_t supported = capabilities | attributes;
+            constexpr uint32_t supported = fsType | mountPoint | mountFlags | mountedDevice | capabilities |
+                                           mountExtFlags | fsTypeName | fsSubtype | volOwner | attributes;
             if (bulk || !files.hasSystemData() || attrs.directory || attrs.file || attrs.fork ||
                 !(attrs.volume & volume) || (attrs.volume & ~(volume | supported | volName | uuid)) ||
-                (attrs.common & ~(returned | created))) return {ENOTSUP_, true};
+                (attrs.common & ~(returned | created | fsid))) return {ENOTSUP_, true};
             if (!(attrs.common & returned) &&
                 ((options & packInvalid) || (attrs.common & created) || (attrs.volume & (volName | uuid))))
                 return {EINVAL_, true};
 
             // Use the same opened object and mount checks as statfs64, including
             // for a path below the volume root. Never export host identifiers.
-            auto fd = openFile(path, 0, true);
+            std::string requested;
+            auto read = copyPath(path, requested);
+            if (read.error) return read;
+            auto fd = files.openVolumePath(requested, options & noFollow);
             if (fd.error) return fd;
             VolumeInfo info{};
             auto status = files.volume(fd.value, ports.kernel.uid, info);
@@ -1853,23 +1864,37 @@ class Process {
 
             // XNU getvolattrlist. The projection has no volume creation time,
             // name or UUID. PACK_INVAL reserves those slots with validity clear.
-            std::array<uint32_t, 1 + 5 + 4 + 2 + 8 + 4 + 10 + 1> words{};
+            constexpr size_t fixedWords = 1 + 5 + 2 + 4 + 1 + 2 + 2 + 1 + 2 + 8 + 4 + 1 + 10 + 2 + 1 + 1;
+            constexpr size_t stringWords = 2 * ((Mounts::systemDataRoot.size() + 4) / 4) + 1 +
+                                           sizeof(info.f_fstypename) / 4;
+            std::array<uint32_t, fixedWords + stringWords> words{};
             size_t next = 1;
             if (attrs.common & returned) {
-                words[next] = returned;
+                words[next] = attrs.common & (returned | fsid);
                 words[next + 1] = attrs.volume & supported; // ATTR_VOL_INFO only selects the volume
                 next += 5;
             }
             bool fixed = options & packInvalid;
+            if (attrs.common & fsid) {
+                words[next++] = info.f_fsid[0];
+                words[next++] = info.f_fsid[1];
+            }
             if (fixed && (attrs.common & created)) next += 4;
+            if (attrs.volume & fsType) words[next++] = info.f_type;
+            size_t mountRef = next;
+            if (attrs.volume & mountPoint) next += 2;
             size_t nameRef = next;
             if (fixed && (attrs.volume & volName)) next += 2;
+            if (attrs.volume & mountFlags) words[next++] = info.f_flags;
+            size_t deviceRef = next;
+            if (attrs.volume & mountedDevice) next += 2;
             if (attrs.volume & capabilities) {
                 // capabilities[4], valid[4]. Only claim VOL_CAP_INT_ATTRLIST.
                 words[next + 1] = words[next + 5] = 2;
                 next += 8;
             }
             if (fixed && (attrs.volume & uuid)) next += 4;
+            if (attrs.volume & mountExtFlags) words[next++] = info.f_flags_ext;
             if (attrs.volume & attributes) {
                 // validattr and nativeattr. These attributes are VFS projections.
                 words[next] = known;
@@ -1878,11 +1903,23 @@ class Process {
                 words[next + 3] = links;
                 next += 10;
             }
-            if (fixed && (attrs.volume & volName)) {
-                words[nameRef] = uint32_t((next - nameRef) * 4);
-                words[nameRef + 1] = 1; // empty NUL-terminated string, padded to four bytes
-                ++next;
-            }
+            size_t typeRef = next;
+            if (attrs.volume & fsTypeName) next += 2;
+            if (attrs.volume & fsSubtype) words[next++] = info.f_fssubtype;
+            if (attrs.volume & volOwner) words[next++] = info.f_owner;
+
+            // attrreference_t offsets are relative to their own slots. Both
+            // guest mount strings in statfs64 use the canonical guest path.
+            auto putString = [&](size_t ref, std::string_view value) {
+                words[ref] = uint32_t((next - ref) * 4);
+                words[ref + 1] = uint32_t(value.size() + 1);
+                if (!value.empty()) std::memcpy(words.data() + next, value.data(), value.size());
+                next += (value.size() + 4) / 4;
+            };
+            if (attrs.volume & mountPoint) putString(mountRef, mount);
+            if (fixed && (attrs.volume & volName)) putString(nameRef, {});
+            if (attrs.volume & mountedDevice) putString(deviceRef, mount);
+            if (attrs.volume & fsTypeName) putString(typeRef, info.f_fstypename);
             return copyRecord(words.data(), next);
         }
         // With RETURNED_ATTRS, omit unsupported fields unless their fixed
