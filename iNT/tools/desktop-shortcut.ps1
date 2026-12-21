@@ -43,23 +43,15 @@ $arguments = @(
 # Publish without overwriting a file created concurrently.
 $temporary = Join-Path ([IO.Path]::GetDirectoryName($destination)) "$([guid]::NewGuid()).lnk"
 try {
-    $shell = New-Object -ComObject WScript.Shell
-    $link = $shell.CreateShortcut($temporary)
-    $link.TargetPath = $python
-    $link.WorkingDirectory = $root
-    $link.Arguments = $arguments
+    if (!('Iuwp.Library.ShortcutIdentity' -as [type])) {
+        Add-Type -Path (Join-Path $root 'src\library\ShortcutIdentity.cs')
+    }
     $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
         [Text.Encoding]::UTF8.GetBytes($Identifier))).ToLowerInvariant()
     $data = Join-Path $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Library) "$hash\data"
     $installed = [IO.Directory]::Exists($data)
-    if ($installed) {
-        if (!('Iuwp.Library.ShortcutIdentity' -as [type])) {
-            Add-Type -Path (Join-Path $root 'src\library\ShortcutIdentity.cs')
-        }
-        $icon = [Iuwp.Library.ShortcutIdentity]::IconPath($data)
-        if ($icon) { $link.IconLocation = "$icon,0" }
-    }
-    $link.Save()
+    $icon = if ($installed) { [Iuwp.Library.ShortcutIdentity]::IconPath($data) } else { '' }
+    [Iuwp.Library.ShortcutIdentity]::Create($temporary, $python, $root, $arguments, $icon)
     if ($installed) {
         [Iuwp.Library.ShortcutIdentity]::Stamp($temporary, $data)
     }

@@ -446,6 +446,30 @@
         ".cache/roadmap-opennotes/verify-content/restored-content.png"
       ]
     },
+    "routing": {
+      "bundle_id": "moe.railway.ios",
+      "release": "2.5.3",
+      "build": "130",
+      "ipa_sha256": "e5dc293057355374421d3781c144c4b574aa2611221dc399631df5e125a89bc5",
+      "source": "Local unencrypted IPA supplied for testing",
+      "grade": "C",
+      "runtime": "iOS 27.3 24C69",
+      "host": "Windows 11 x64",
+      "cpu": "Unicorn",
+      "graphics": "SwiftUI / UIKit",
+      "services": ["system dyld", "UIKit"],
+      "permissions": ["network off", "isolated test app container"],
+      "verified": [
+        "EMURoutingTrackerFramework page verification and executable mapping by system dyld",
+        "Query to Favorites using Win32 mouse input, then shortcut reactivation with the same tab, PID and HWND",
+        "Clean exit with the original application, framework and Info.plist bytes intact"
+      ],
+      "known_issues": [
+        "Online queries, the widget and Windows ARM64 remain unverified",
+        "A separate headless capture exceeded the default instruction budget"
+      ],
+      "evidence": ["../../docs/phase5b-ios.md#embedded-framework-regression"]
+    },
     "downloader": {
       "bundle_id": "com.c12n.downloadmanager",
       "release": "1.1.0",

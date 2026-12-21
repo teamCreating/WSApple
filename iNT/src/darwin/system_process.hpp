@@ -80,7 +80,7 @@ struct Startup {
     uint32_t arguments, environment, textBytes, timeout, descriptorCount, signalMask;
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
-    uint32_t applicationChild = 0, networkMode = 0;
+    uint32_t applicationChild = 0, networkMode = 0, supervised = 0, traceBootIpc = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;

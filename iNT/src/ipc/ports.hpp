@@ -1114,6 +1114,8 @@ class Ports {
                 if (drop) destroy(name);
                 else {
                     it->second.transit = 0;
+                    if (traceBootIpc && envelope.sender == Sender::session && systemTransport())
+                        std::fprintf(stderr, " ipc=receive-right port=%x ", name);
                     // Only a port-destroyed notification to its creator
                     // reestablishes the service port's original strict guard.
                     if (envelope.backupNotification && it->second.launchGuard && selfPid == 1) {
@@ -1124,7 +1126,11 @@ class Ports {
                 }
             } else {
                 --it->second.inFlight;
-                if (!drop && it->second.sends < 65535) ++it->second.sends;
+                if (!drop && it->second.sends < 65535) {
+                    ++it->second.sends;
+                    if (traceBootIpc && envelope.sender == Sender::session && systemTransport())
+                        std::fprintf(stderr, " ipc=send-right port=%x ", name);
+                }
                 checkSenders(it->second);
             }
         }
@@ -1501,6 +1507,7 @@ class Ports {
             auto kr = sendShared(guest, m, count, aux, plan);
             if (trace && kr) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x", m.remote, m.id, m.send_size, *kr);
             if (trace && !kr) std::fprintf(stderr, " ipc=send-wait port=%x id=%x size=%u", m.remote, m.id, m.send_size);
+            if (traceBootIpc && kr && systemTransport()) std::fprintf(stderr, " reply=%x", m.local);
             return kr;
         }
         if (kernel.serviceEndpoint(m.remote) && kernelSends.contains(m.remote)) {
@@ -1903,6 +1910,9 @@ class Ports {
                                   auditUid, uid, gid, uid, gid, pid, asid, version,
                                   uint32_t(context), uint32_t(context >> 32), 0, 0};
             // Install transferred rights only when the message leaves the queue.
+            if (traceBootIpc && envelope.sender == Sender::session && systemTransport())
+                std::fprintf(stderr, " guest-sender=%u/%u/%u ", envelope.bootAudit.pid,
+                             envelope.bootAudit.uid, envelope.bootAudit.gid);
             bodyError = copyout(guest, envelope, false);
             // Kernel display and IOKit replies carry a single OOL payload.
             if (!local && !envelope.outOfLine.empty())
@@ -1940,6 +1950,12 @@ class Ports {
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
             if (!bodyError && envelope.sender == Sender::session && systemTransport())
                 observePeer(envelope.bootAudit);
+            // pollShared only stages a message. Trace actual guest delivery
+            // separately, including the translated send-once reply name.
+            if (traceBootIpc && !bodyError && envelope.sender == Sender::session && systemTransport())
+                std::fprintf(stderr, " ipc=deliver port=%x id=%x size=%u sender=%u reply=%x ",
+                             member, field<uint32_t>(bytes.data() + 20), size, envelope.senderTask,
+                             field<uint32_t>(bytes.data() + 8));
         }
         if (small) {
             dropReply(envelope);
@@ -2226,6 +2242,7 @@ public:
     }
     uint32_t selfPid;
     bool trace = false;
+    bool traceBootIpc = false;
     bool localPasteboard = false;
     void enableServiceLauncher() { serviceLauncher = true; }
     bool canQueryTaskNames() const {
@@ -2492,6 +2509,10 @@ public:
         return upperBound - size_t(hidden);
     }
     explicit Ports(uint32_t pid) : selfPid(pid) {}
+    void joinApplicationSession() {
+        if (!session.connect(true)) throw std::runtime_error("cannot join the application session");
+        if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
+    }
     KernelMessages kernel;
     void enableKeychain() { kernel.keychainPort = newName(); }
     void enableTrust(const trust::Client& client, trust::Channel* server) {

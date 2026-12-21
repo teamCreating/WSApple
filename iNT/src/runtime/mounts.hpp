@@ -127,6 +127,7 @@ struct Mounts {
     std::filesystem::path home;
     std::filesystem::path systemData;
     std::filesystem::path bundle;
+    std::filesystem::path installation; // The installer lease is independent of the writable home.
     std::filesystem::path sysroot;
     std::filesystem::path runtime;
     std::vector<std::string_view> runtimeLibraries;
@@ -147,6 +148,8 @@ struct Mounts {
     std::vector<std::string> environment;
     std::function<bool()> cancelled;
     bool interactive = false;
+    bool supervised = false;
+    bool traceBootIpc = false;
     NetworkMode network = NetworkMode::off;
     uint64_t instructionLimit = 0;
     uint32_t timeoutMs = 0;

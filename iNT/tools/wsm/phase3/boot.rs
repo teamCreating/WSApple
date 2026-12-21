@@ -54,6 +54,14 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
     if kernel.bind_boot_audit(client.pid().into(), BootAudit { pid, uid, gid, version }).is_err() {
         return std::ptr::null_mut();
     }
+    if pid == 1 && std::env::var_os("IUWP_BOOT_SESSION").is_some() {
+        // PID 1 owns the first task. Only the coordinator receives the
+        // per-role application endpoints. System children keep private pipes.
+        if let Err(err) = crate::session::admit_boot(&kernel, client.pid()) {
+            eprintln!("boot session admission: {err}");
+            return std::ptr::null_mut();
+        }
+    }
     Box::into_raw(Box::new(Task(client, vm)))
 }
 

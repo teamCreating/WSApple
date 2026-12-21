@@ -36,6 +36,10 @@ impl Access {
 }
 
 impl State {
+    pub(super) fn restrict_services(&self, task: Id) -> bool {
+        !self.managed.is_empty() || !matches!(self.tasks[&task].access, Access::Unrestricted)
+    }
+
     pub(super) fn managed_port(&self, id: Id) -> bool {
         self.managed
             .keys()
@@ -74,7 +78,7 @@ impl State {
     }
 
     pub(super) fn lookup(&mut self, t: Id, key: String) -> Kr<u32> {
-        if !self.managed.is_empty() {
+        if self.restrict_services(t) {
             if !self.tasks[&t].access.may_lookup(&key) {
                 return Err(INVALID_NAME);
             }
@@ -92,7 +96,7 @@ impl State {
     }
 
     pub(super) fn check_in(&mut self, t: Id, key: String) -> Kr<u32> {
-        if !self.managed.is_empty() {
+        if self.restrict_services(t) {
             if self.tasks[&t].access.listener() != Some(key.as_str()) {
                 return Err(INVALID_RIGHT);
             }

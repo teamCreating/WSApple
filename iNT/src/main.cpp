@@ -186,6 +186,24 @@ static bool overlap(const fs::path& first, const fs::path& second) {
     return contains(first, second) || contains(second, first);
 }
 
+// Apply the same binding to the launcher and every approved app helper.
+// iNT keeps data beside the bundle. A separate volume must identify the
+// same installed app and cannot give the guest write access to the library.
+static bool installedApp(const fs::path& bundle, const fs::path& home, std::string_view identifier) {
+    if (identifier.empty() || !home.is_absolute() || !bundle.is_absolute() || home.filename() != L"data")
+        return false;
+    const auto install = bundle.parent_path();
+    if (home.parent_path() == install) return true;
+    const auto key = install.filename();
+    const auto version = bundle.filename().native();
+    if (home.parent_path().filename() != key || key.native().size() != 64 ||
+        version.size() != 32 || version.find_first_not_of(L"0123456789abcdef") != version.npos) return false;
+    const Bytes id{reinterpret_cast<const uint8_t*>(identifier.data()), identifier.size()};
+    std::deque<inbox::Entry> chain;
+    return system_process::matchesInstalledImage(id, key.string()) &&
+           inbox::directory(chain, home) && !overlap(home, install.parent_path());
+}
+
 static void mountSystemData(Mounts& paths, const wchar_t* directory) {
     paths.systemData = fs::canonical(directory);
     if (!fs::is_directory(paths.systemData) || overlap(paths.systemData, paths.sysroot))
@@ -224,7 +242,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
-            state.systemService > 1 ||
+            state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
             (state.posixCredentials && !state.credentials.uid) ||
             ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
@@ -284,8 +302,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             paths.home = path();
             paths.bundle = path();
             paths.bundleIdentifier = next();
-            if (!paths.home.is_absolute() || !paths.bundle.is_absolute() || paths.home.filename() != L"data" ||
-                paths.home.parent_path() != paths.bundle.parent_path() || paths.bundleIdentifier.empty()) return 125;
+            if (!installedApp(paths.bundle, paths.home, paths.bundleIdentifier)) return 125;
             paths.network = NetworkMode(state.networkMode);
         } else if (paths.sysroot.empty()) return 125;
         paths.systemPid = state.pid;
@@ -324,6 +341,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
             return 125;
         }
         paths.timeoutMs = state.timeout;
+        paths.supervised = state.supervised;
+        paths.traceBootIpc = state.traceBootIpc;
         paths.instructionLimit = state.instructions;
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
@@ -543,6 +562,9 @@ static int inspectSystem(const wchar_t* directory) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // A guest write(2) to a pipe must be visible before its next blocking
+    // read, including when the host is running as a background service.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--check-system") return inspectSystem(argv[2]);
 #ifndef IUWP_NATIVE_BACKEND
     if (argc > 1 && std::wstring_view(argv[1]) == L"--trust-worker") return iuwp::runTrust(argc, argv);
@@ -861,6 +883,7 @@ int wmain(int argc, wchar_t** argv) {
         _setmode(_fileno(stderr), _O_BINARY);
 #endif
         iuwp::Mounts paths;
+        paths.supervised = GetEnvironmentVariableW(L"IUWP_SUPERVISED", nullptr, 0) != 0;
         paths.localPasteboard = localPasteboard;
         paths.network = network;
         paths.display = display;
@@ -868,6 +891,7 @@ int wmain(int argc, wchar_t** argv) {
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {
             paths.init = true;
+            paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
             if (systemData) iuwp::mountSystemData(paths, systemData);
             paths.executableName = "/sbin/launchd";
@@ -885,15 +909,15 @@ int wmain(int argc, wchar_t** argv) {
             if (std::filesystem::exists(framePath) && std::filesystem::equivalent(pickedFile, framePath))
                 throw std::runtime_error("--frame and --pick-file must refer to different files");
         }
-        if (desktopLaunch == iuwp::DesktopLaunch::reuse && iuwp::activateDesktop(home)) return 0;
         std::filesystem::path executable;
         iuwp::system_process::Handle installation;
         if (home) executable = std::filesystem::absolute(argv[first]).lexically_normal();
         if (home && !bundleIdentifier.empty()) {
             auto data = std::filesystem::absolute(home).lexically_normal();
-            if (data.filename() == L"data" && executable.parent_path().parent_path() == data.parent_path()) {
+            if (iuwp::installedApp(executable.parent_path(), data, bundleIdentifier)) {
                 // Keep the installed tree in place even if its Python launcher exits early.
-                auto dir = CreateFileW(data.parent_path().c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                paths.installation = executable.parent_path().parent_path();
+                auto dir = CreateFileW(paths.installation.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
                     FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
                 if (dir == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open the installed app directory");
@@ -910,6 +934,7 @@ int wmain(int argc, wchar_t** argv) {
                 throw std::runtime_error("app helper approvals require an installed bundle and its standard loader");
             paths.spawnHelpers = std::move(spawnHelpers);
         }
+        if (desktopLaunch == iuwp::DesktopLaunch::reuse && iuwp::activateDesktop(home)) return 0;
         auto bytes = home ? iuwp::readMountedImage(executable) : iuwp::readImage(argv[first]);
         auto mode = (dyld || sysroot) ? iuwp::LoadMode::dynamic :
                     (home || cache) ? iuwp::LoadMode::embedded : iuwp::LoadMode::direct;

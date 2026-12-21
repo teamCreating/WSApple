@@ -18,7 +18,7 @@ An existing system is registered in place. An IPSW is identified by `BuildManife
 
 `wsapple prepare` extracts a full macOS runtime from an IPSW. You can also register a [Phase 2 command-line subset](phase2.md) created with `wsm-fwprep install --phase2-cli`. Its inventory contains `firmware.phase2_cli = true`. Reopening a workspace checks this flag to catch a change in scope. Existing inventories without the flag still describe full installations. Use a full macOS runtime for system boot.
 
-- For iOS IPSWs, build the [iNT extractor](../iNT/tools/build-firmware.ps1) or supply `--extractor <path-to-iuwp-firmware.exe>`. The default path is `iNT/build/iuwp-firmware.exe` in the build checkout.
+- For iOS IPSWs, build the [iNT extractor](../iNT/tools/build-firmware.ps1) or supply `--extractor <path-to-iuwp-firmware.exe>`. The default path is `iNT/build/iuwp-firmware.exe` in the build checkout. The current extractor includes the UIKit, [boot](../iNT/tools/firmware/boot.paths) and [Home screen](../iNT/tools/firmware/home.paths) resources and the device's static trust cache. For a [Phase 4 boot](phase4.md), prepare a fresh workspace if your existing sysroot contains only the original app-mode resources.
 - For macOS IPSWs, WSApple calls [wsm-fwprep](../wsm/crates/wsm-fwprep/src/lib.rs) directly. Its default board is `j313ap`. Pass `--board <device-class>` to select an IPSW identity. Encrypted images may require network access to Apple's public firmware metadata. WSM can cache a sidecar next to the IPSW.
 
 Both commands emit the inventory as JSON. The saved `workspace.json` records the runtime, system root, version, build, cache paths, UUIDs, sizes, SHA-256 digests and writable locations. Keep the workspace and registered source at their recorded locations. Windows junctions and symbolic links are rejected on checked paths. The guest hosts enforce read-only system mounts. Windows file permissions stay unchanged.
@@ -127,6 +127,6 @@ Both synthetic sets used main UUID `11111111-1111-1111-1111-111111111111` and me
 
 ### Scope and remaining checks
 
-- The macOS probe uses a static entry point and exercises the mapped cache and guest file syscalls. The original [Dynarmic regression](../wsm/tests/vm_and_dynarmic.rs) stopped at `XPACI` with `UndefinedInsn` at `0x100040008`. Seven of eight VM tests and all three loader tests passed in that run. See [Phase 2](phase2.md) for subsequent dynamic macOS command and CPU execution results.
+- The macOS probe uses a static entry point and exercises the mapped cache and guest file syscalls. The original [Dynarmic regression](../wsm/tests/vm_and_dynarmic.rs) stopped at `XPACI` with `UndefinedInsn` at `0x100040008`. Seven of eight VM tests and all three loader tests passed in that run. See [Phase 2](phase2.md) for subsequent dynamic macOS command and CPU execution results. The [Phase 4 rerun](phase4.md) passed the instruction regression and ran `echo`, `pwd` and `ls` through the original macOS dyld.
 - The ignored upstream `inspect_cryptex_fext` diagnostic assumes a developer-specific path and block layout and was skipped.
 - This Phase 1 report covers Windows 11 x64. The [Phase 0 execution baseline](phase0/README.md) documents separate checks on Windows 10 22H2 and Windows ARM64 cross-linking.

@@ -27,6 +27,11 @@ const INHERITED: &[&str] = &[
     "WSM_SESSION_JOB",
     "WSM_PHASE5",
     "WSM_GRAPHICS_PROBE",
+    "WSM_LAUNCHSERVICES_PROBE",
+    "IUWP_BOOT_SESSION",
+    "IUWP_BOOT_TRACE_DIR",
+    "IUWP_BOOT_IPC_TRACE",
+    "IUWP_SUPERVISED",
     "IUWP_IPC_SERVICE",
     "IUWP_IPC_SERVICES",
     "IUWP_PRIVATE_APP_GROUP",
@@ -42,8 +47,23 @@ fn extractor(args: &[String]) -> Result<()> {
     let ipsw = Path::new(&args[index + 2]);
     assert!(out.is_absolute() && ipsw.is_absolute() && ipsw.is_file());
     if args[2] == "-paths" {
-        assert!(args.contains(&"System/Library/CoreServices/SystemVersion.plist".into()));
+        let paths = &args[index + 3..];
+        for required in [
+            "System/Library/CoreServices/SystemVersion.plist",
+            "System/Library/CoreServices/SpringBoard.app",
+            "System/Library/Frameworks/Foundation.framework",
+            "System/Library/xpc/launchd.plist.sig",
+            "sbin/launchd",
+            "usr/libexec/xpcproxy",
+            "usr/sbin/notifyd",
+        ] {
+            assert_eq!(paths.iter().filter(|p| *p == required).count(), 1);
+        }
         fixtures::ios_system(out)?;
+    } else if args[2] == "-static-trust-cache" {
+        assert!(out.ends_with("StaticTrustCache"));
+        assert_eq!(args.len(), index + 3);
+        fs::write(out, "static trust cache fixture")?;
     } else {
         assert_eq!(args[2..4], ["-volume", "Cryptex1,SystemOS"]);
         if args[4] == "-cache-set" {
@@ -92,6 +112,7 @@ fn ios_archive(root: &Path) -> Result<()> {
             ensure!(result.status.success(), "{error}");
             let ws = wsapple::Workspace::open(&output)?;
             assert_eq!(ws.firmware.system, output.join("firmware"));
+            assert!(ws.runtime.join("StaticTrustCache").is_file());
             assert!(
                 ws.runtime
                     .join("usr/lib/libobjc-trampolines.dylib")

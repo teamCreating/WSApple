@@ -208,6 +208,7 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     ctx.tpidr_el0 = 0x1_6000_0000;
 
     let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let before = clock.now_ticks_24mhz();
     let exit = cpu.run_until_event(&mut vm, &clock, &mut ctx);
     assert_eq!(exit, StepExit::Svc(0x80));
 
@@ -223,8 +224,8 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
     assert_eq!(ctx.x[8], 0x1_6000_0000, "inline MRS TPIDR_EL0");
     assert_eq!(ctx.tpidr_el0, 0xCAFE_0000_0000_1234, "inline MSR TPIDR_EL0");
     assert!(
-        ctx.x[14] > 0,
-        "CNTVCT_EL0 returns non-zero 24 MHz QPC ticks"
+        (before..=clock.now_ticks_24mhz()).contains(&ctx.x[14]),
+        "CNTVCT_EL0 returns guest 24 MHz QPC ticks"
     );
     assert_eq!(ctx.x[15], 42, "FJCVTZS converts 42.0 -> 42");
     assert_eq!(
@@ -363,6 +364,70 @@ fn fjcvtzs_single_step_wraps_and_sets_exactness_and_sticky_flags() {
         assert_eq!(ctx.nzcv, nzcv);
         assert_eq!(ctx.fpsr, fpsr | (1 << 27));
     }
+}
+
+#[test]
+fn arm64e_scaled_load_commits_writeback_only_on_success() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let data = 0x5_0000_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    vm.map_anon_fixed(data, GUEST_PAGE_SIZE, rw, rw).unwrap();
+    assert!(vm.write_u64(data, 27));
+    let load = 0xf860_0c01; // ldraa x1, [x0, #-4096]!
+    map_code(&mut vm, code, &[load, load, SVC_80]);
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: code,
+        ..Default::default()
+    };
+    let tagged = data | 0xab00_0000_0000_0000;
+    ctx.x[0] = tagged + 4096;
+    assert!(matches!(
+        cpu.step_one(&mut vm, &clock, &mut ctx),
+        StepExit::Halted { .. }
+    ));
+    assert_eq!((ctx.pc, ctx.x[0], ctx.x[1]), (code + 4, tagged, 27));
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code + 4 && !fault.is_write && fault.addr == data - 4096
+    ));
+    assert_eq!((ctx.pc, ctx.x[0], ctx.x[1]), (code + 4, tagged, 27));
+}
+
+#[test]
+fn casp_checks_both_halves_and_write_access() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let data = 0x5_0000_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    vm.map_anon_fixed(data, GUEST_PAGE_SIZE, rw, rw).unwrap();
+    map_code(&mut vm, code, &[0x4860_7c82, SVC_80]); // caspa x0, x1, x2, x3, [x4]
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext::default();
+    ctx.x[..5].copy_from_slice(&[0, 0, 11, 22, data]);
+    for (expected, desired) in [([0, 0], [11, 22]), ([11, 0], [33, 44])] {
+        ctx.pc = code;
+        ctx.x[..2].copy_from_slice(&expected);
+        ctx.x[2..4].copy_from_slice(&desired);
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(vm.read_u64(data), Some(11));
+        assert_eq!(vm.read_u64(data + 8), Some(22));
+    }
+    assert_eq!(ctx.x[..2], [11, 22]);
+    vm.protect(data, GUEST_PAGE_SIZE, PROT_READ).unwrap();
+    ctx.pc = code;
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code && fault.is_write && fault.addr == data
+    ));
+    assert_eq!(vm.read_u64(data), Some(11));
+    assert_eq!(vm.read_u64(data + 8), Some(22));
 }
 
 #[test]

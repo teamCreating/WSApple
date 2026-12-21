@@ -1,0 +1,93 @@
+# Phase 5B · iOS applications on Windows
+
+Open a Windows shortcut to launch an installed iOS app. Open it again to restore the same window, including an open edit sheet. The [iOS acceptance checks](phases.md) passed on Windows 11 x64 with iOS 27.3 (24C69).
+
+## Build and install
+
+Use x64 Developer PowerShell 7 with the MSVC build tools, Rust, Git, uv and Python 3.13 or newer with Pillow. The iNT test build prepares its own Python environment. Keep the checkout in place because the WSApple binaries use its [IPA launcher](../iNT/tools/ipa.py) and guest runtime. From the repository root, build both the native host and the matching UIKit bridge.
+
+```powershell
+./iNT/build.ps1 -Test
+cargo build --locked --release -p wsapple
+```
+
+Follow [Phase 1](phase1.md#build-the-hosts-and-extract-the-two-restore-images) to prepare an iOS workspace with the UIKit resources. The commands below use the extracted workspace directly. Use a trusted, unencrypted ARM64 IPA. The two example downloads are [Calculator 1.1.1 (3)](https://github.com/c12n/swiftui-calculator/releases/download/v1.1.1/Calculator.ipa) and [FileManager 1.3.3 (27)](https://github.com/xsxs18-dev/FileManager/releases/download/build-27/FileManager-unsigned.ipa). Point the variables at the downloaded files.
+
+```powershell
+$workspace = (Resolve-Path .local/ios-24C69).Path
+$calculator = '.local/phase5b/calculator.ipa'
+$editor = '.local/phase5b/filemanager.ipa'
+python -B iNT/tools/ipa.py --library "$workspace/Apps" install --expected-id com.c12n.calculator $calculator
+python -B iNT/tools/ipa.py --library "$workspace/Apps" install --expected-id com.xsxs18.FileManager $editor
+```
+
+## Create shortcuts
+
+Choose an existing output directory. Each command creates a new link and refuses to overwrite an existing file. The returned `home` is the writable container for a persistent app.
+
+```powershell
+$links = (New-Item -ItemType Directory -Force .local/shortcuts).FullName
+$app = @{ Workspace = $workspace; App = 'com.c12n.calculator' }
+./tools/ios-shortcut.ps1 @app -Output "$links/Calculator.lnk"
+./tools/ios-shortcut.ps1 @app -Isolated Work -Output "$links/Calculator (Work).lnk"
+./tools/ios-shortcut.ps1 @app -Temporary -Output "$links/Calculator (Temporary).lnk"
+./tools/ios-shortcut.ps1 -Workspace $workspace -App com.xsxs18.FileManager -Output "$links/FileManager.lnk"
+```
+
+The links target `wsapple-window.exe`, which starts the app without a console. For console diagnostics, use the same selection with `wsapple.exe window`. Pass `--describe` to get the installation and home paths as JSON. A temporary selection returns a null home until launch.
+
+```powershell
+./wsm/target/release/wsapple.exe window --workspace $workspace --app com.c12n.calculator --isolated Work
+```
+
+| Shortcut option | CLI option | Window and data lifetime |
+| --- | --- | --- |
+| None | None | One window for the bundle in the default environment. Data persists. |
+| `-Isolated Work` | `--isolated Work` | A separate window and persistent data for that exact environment name. |
+| `-Temporary` | `--temporary` | Each open gets a new window and volume. The launcher removes that volume when the host exits. |
+
+The launcher rechecks the firmware inventory on every open, which can take several seconds. All environments share the versioned installation in `Apps`. Each uses its own [Phase 1 data directory](phase1.md#run-with-a-data-environment). The native host and approved helpers use the selected home. The host derives window ownership and the taskbar AppUserModelID from that directory's Windows file identity. A persistent shortcut carries the same ID. A temporary link has no fixed ID.
+
+The launcher selects the embedded presenter or stages a private UIKit runtime as needed. Networking stays off. Use `-Display 390x844` to specify the canvas, `-Python` to choose an interpreter, or `-HostPath` to select another native executable. The bridge still comes from `iNT/build/Runtime`. For diagnostics, `-TraceDirectory` or `--trace-dir` writes a separate log per open to an existing directory. Traces may include private app data. Forced termination of the launcher itself can leave a temporary volume behind.
+
+## Reproduce the acceptance run
+
+Run the suite in an interactive Windows session. It verifies the IPA hashes against the [iNT compatibility catalog](../iNT/docs/compatibility.json), registers the extracted system in a disposable workspace and opens real shell links on a private Win32 desktop. It leaves personal app data and the interactive desktop alone. Omit `-Evidence` to skip the five PNG captures.
+
+```powershell
+./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -CalculatorIpa $calculator -FileManagerIpa $editor -Evidence .local/phase5b/evidence
+```
+
+For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. The suite uses the x64 `iuwp.exe`. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
+
+### Results on 2026-12-20
+
+Windows 11 Pro x64 build 26300, PowerShell 7.7, Rust 1.100.1 MSVC, Python 3.14.5, Pillow 12.3 and the iNT Unicorn x64 host ran both unmodified ARM64 apps. The iPhone14,7 system used board d27ap and the [87 verified cache files](phase1.md#recorded-phase-1-results-on-2026-12-20). The table records native process IDs and decimal window handles from one run. Values change between runs.
+
+| Application and environment | First PID / HWND | After opening the shortcut again | Result |
+| --- | --- | --- | --- |
+| Calculator, default | 25648 / 7673312 | 25648 / 7673312 | Display kept 5. History contained exactly `2 + 3 = 5`. |
+| Calculator, named | 9288 / 96868076 | 9288 / 96868076 | History stayed empty. Each shortcut left the other window minimized. |
+| Calculator, temporary | 50440 / 7738848 | 59116 / 2887108 | Two simultaneous windows had separate IDs. Closing each reclaimed only its own volume. |
+| FileManager, default | 41032 / 7804384 | 41032 / 7804384 | The edit sheet and unsaved Chinese text survived reactivation. |
+
+[Window checks](../integration/ios_windows.py) compared the shell link property with the host's taskbar ID and window property. No additional host window, console or error dialog appeared. Win32 mouse messages entered the calculation. Both Calculator PNGs had SHA-256 `258a4ecb725da10c189bfa8599bd03304f77dd4f1d5f6c46d682b85e365ccdf4`. The operator buttons remain pale with the CPU renderer.
+
+[Editor checks](../integration/ios_editor.py) opened `Documents/Vault/Example.txt` containing `Start`. The test sent Win32 IME composition start, committed UTF-16 characters and composition end. It verified the displayed `取消保存` region survived reactivation. Cancel left the original bytes unchanged. Reopening the document, entering `中文测试` and choosing Save produced exactly `Start中文测试` in UTF-8, including after closing the app.
+
+Windows 10 22H2, Windows on ARM64, manual IME candidate selection and clicking the taskbar remain unverified. This run uses iNT's standalone app runtime. The shared system service session, SpringBoard and transfer between the home screen and Windows have separate [phase checks](phases.md).
+
+### Embedded framework regression
+
+Rebuild the native iNT host first. Use a local, unencrypted copy of 交路查询 (EMURoutingTracker) 2.5.3 build 130 with the SHA-256 recorded under `routing` in the [compatibility catalog](../iNT/docs/compatibility.json). The IPA stays outside Git. Supply `-RoutingIpa` alone for this case or add it to the Calculator and FileManager command above to run all three.
+
+```powershell
+$routing = '.local/phase5b/routing.ipa'
+./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -RoutingIpa $routing -Evidence .local/phase5b/evidence
+```
+
+On 2026-12-21, the Windows 11 x64 host ran all three apps against iOS 27.3 (24C69). The guest's dyld found `EMURoutingTrackerFramework.framework` under `/App/Frameworks`. The earlier host returned `EACCES` from `F_ADDFILESIGS_RETURN` because 53 ordinary SHA-256 slots differed from the unencrypted file. All 85 hashes in the CodeDirectory's pre-encryption table matched, covering 346,576 bytes. The loader now checks one complete table for eligible read-only app libraries. This checks file integrity and grants no signing identity or entitlements. A separate test changed the final covered byte of a disposable copy and dyld rejected it.
+
+The [window regression](../integration/ios_windows.py) checks that the signed range ends at the signature and that dyld maps executable code from the verified file descriptor. It clicks Favorites, minimizes the window and opens the shortcut again. The same PID and HWND retained the selected tab. The two Favorites captures matched byte for byte. After a clean exit, the installed main image, framework and app plist matched the IPA. The optional evidence files are `routing-launch.png`, `routing-favorites.png` and `routing-restored.png`.
+
+Networking stayed off. Online train queries and the widget remain untested. The separate iNT `--frame` path exhausted its default instruction budget on this app and succeeded with `--instruction-limit 3000000000`. The Windows shortcut tests used the normal window settings.

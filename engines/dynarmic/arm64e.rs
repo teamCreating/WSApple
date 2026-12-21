@@ -3,13 +3,23 @@
 //! icache invalidation mechanism continue to see the original guest bytes.
 
 use super::{ThreadContext, VmSpace, data_addr};
-use std::hash::{DefaultHasher, Hasher};
-use wsm_fwprep::cache::arm64e_rewrite::{A64_NOP, PatchKind, rewrite_arm64e_instruction};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+use wsm_fwprep::cache::arm64e_rewrite::{PatchKind, rewrite_arm64e_instruction};
+
+fn casp(word: u32) -> bool {
+    word & 0xffa0_7c00 == 0x4820_7c00
+}
 
 pub(super) fn translate(word: u32) -> u32 {
     if word & 0xffff_ffe0 == 0xd53b_e040 {
         // CNTVCT_EL0 and CNTPCT_EL0 share the guest's 24 MHz clock.
         return 0xd53b_e020 | (word & 31);
+    }
+    // This Dynarmic revision emits a direct 128-bit CASP only with fastmem.
+    // Route it to the checked VM operation below on the page-table backend.
+    if casp(word) {
+        return 0xd420_0000;
     }
     let Some((lowered, kind)) = rewrite_arm64e_instruction(word) else {
         return word;
@@ -23,20 +33,6 @@ pub(super) fn translate(word: u32) -> u32 {
         | PatchKind::MsrTpidrToSvc
         | PatchKind::PacgaToMovzZero
         | PatchKind::LdraaLdrabToSvcFallback => word,
-        // Zero-modifier forms require Rn=31. Preserve invalid encodings.
-        PatchKind::PacSignOrAuthToNop
-            if word & 0xffff_e000 == 0xdac1_2000 && (word >> 5) & 31 != 31 =>
-        {
-            word
-        }
-        // AND-immediate Rd=31 writes SP, whereas XPAC XZR discards its result.
-        PatchKind::XpaciXpacdToAnd if word != 0xd503_20ff && word & 31 == 31 => A64_NOP,
-        // The data address space uses Top Byte Ignore. Preserve the software
-        // tag, including the flags in Objective-C class data pointers.
-        PatchKind::XpaciXpacdToAnd if word & !31 == 0xdac1_47e0 => {
-            let rd = word & 31;
-            0x9248_dc00 | (rd << 5) | rd // AND Xd, Xd, #0xff00_ffff_ffff_ffff
-        }
         _ => lowered,
     }
 }
@@ -49,16 +45,15 @@ pub(super) fn emulate(vm: &mut VmSpace, ctx: &mut ThreadContext, pc: u64) -> boo
     };
     let rd = (word & 31) as usize;
     let rn = ((word >> 5) & 31) as usize;
+    let rm = ((word >> 16) & 31) as usize;
     let result = if word & 0xffff_fc00 == 0x1e7e_0000 {
         fjcvtzs(ctx, rn)
     } else if word & 0xffe0_fc00 == 0x9ac0_3000 {
-        // PACGA is a general-purpose tag. This guest model has no hardware
-        // keys, so provide a deterministic, operand-dependent 32-bit tag.
-        let rm = ((word >> 16) & 31) as usize;
-        let mut hash = DefaultHasher::new();
-        hash.write_u64(ctx.x.get(rn).copied().unwrap_or(0));
-        hash.write_u64(ctx.x.get(rm).copied().unwrap_or(ctx.sp));
-        hash.finish() & 0xffff_ffff_0000_0000
+        // All threads of the Darwin worker use one key for the PACGA tag.
+        static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let data = ctx.x.get(rn).copied().unwrap_or(0);
+        let modifier = ctx.x.get(rm).copied().unwrap_or(ctx.sp);
+        KEY.hash_one((data, modifier)) & 0xffff_ffff_0000_0000
     } else if word & 0xff20_0400 == 0xf820_0400 {
         // LDRAA/LDRAB have a signed ten-bit offset scaled by eight. Only
         // the positive non-indexed and small displacements fit ordinary LDR.
@@ -78,6 +73,25 @@ pub(super) fn emulate(vm: &mut VmSpace, ctx: &mut ThreadContext, pc: u64) -> boo
             *base = addr;
         }
         u64::from_le_bytes(bytes)
+    } else if casp(word) && (rd | rm) & 1 == 0 {
+        let pair = |r: usize| {
+            u128::from(ctx.x[r]) | (u128::from(ctx.x.get(r + 1).copied().unwrap_or(0)) << 64)
+        };
+        let addr = data_addr(ctx.x.get(rn).copied().unwrap_or(ctx.sp));
+        match vm.compare_pair(addr, pair(rm), pair(rd)) {
+            Ok(old) => {
+                ctx.x[rm] = old as u64;
+                if rm != 30 {
+                    ctx.x[rm + 1] = (old >> 64) as u64;
+                }
+                ctx.pc = pc.wrapping_add(4);
+            }
+            Err(fault) => {
+                vm.last_fault = Some(fault);
+                ctx.pc = pc;
+            }
+        }
+        return true;
     } else {
         return false;
     };

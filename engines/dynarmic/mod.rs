@@ -302,7 +302,7 @@ impl DynarmicCpu {
             // Execute only recognized encodings, after Dynarmic has saved all registers.
             if let StepExit::UndefinedInsn {
                 pc,
-                code: ffi::EXC_UNALLOCATED_ENCODING,
+                code: ffi::EXC_UNALLOCATED_ENCODING | ffi::EXC_BREAKPOINT,
             } = exit
                 && arm64e::emulate(vm, ctx, pc)
             {

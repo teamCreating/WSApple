@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Shared by the WPF library and tools/desktop-shortcut.ps1.
+// Shared by the WPF library and both PowerShell shortcut writers.
 using System;
 using System.Globalization;
 using System.IO;
@@ -50,6 +50,50 @@ namespace Iuwp.Library
             void Commit();
         }
 
+        // IShellLinkW vtable order. The WScript shortcut writer can convert
+        // both the link path and its arguments through the ANSI code page.
+        [ComImport, Guid("000214F9-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellLinkW
+        {
+            void GetPath(IntPtr path, int size, IntPtr findData, uint flags);
+            void GetIDList(out IntPtr list);
+            void SetIDList(IntPtr list);
+            void GetDescription(IntPtr text, int size);
+            void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetWorkingDirectory(IntPtr path, int size);
+            void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+            void GetArguments(IntPtr text, int size);
+            void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string text);
+            void GetHotkey(out ushort hotkey);
+            void SetHotkey(ushort hotkey);
+            void GetShowCmd(out int command);
+            void SetShowCmd(int command);
+            void GetIconLocation(IntPtr path, int size, out int index);
+            void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+            void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+            void Resolve(IntPtr window, uint flags);
+            void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+        }
+
+        static object NewLink() => Activator.CreateInstance(Type.GetTypeFromCLSID(
+            new Guid("00021401-0000-0000-C000-000000000046"), true)!)!;
+
+        public static void Create(string temporaryLink, string target, string workingDirectory,
+                                  string arguments, string icon, string description = "")
+        {
+            var link = (IShellLinkW)NewLink();
+            try
+            {
+                link.SetPath(target);
+                link.SetWorkingDirectory(workingDirectory);
+                link.SetArguments(arguments);
+                if (description.Length != 0) link.SetDescription(description);
+                if (icon.Length != 0) link.SetIconLocation(icon, 0);
+                ((IPersistFile)link).Save(temporaryLink, true);
+            }
+            finally { Marshal.ReleaseComObject(link); }
+        }
+
         public static string IconPath(string data)
         {
             var icon = new FileInfo(Path.Combine(Path.GetDirectoryName(data)!, "shell.ico"));
@@ -62,8 +106,7 @@ namespace Iuwp.Library
             string id = AppId(data);
             if (id.Length == 0) return;
             // Open the unpublished shell link itself, never the target executable.
-            object link = Activator.CreateInstance(Type.GetTypeFromCLSID(
-                new Guid("00021401-0000-0000-C000-000000000046"), true)!)!;
+            object link = NewLink();
             var value = new PropVariant { Type = 31, Text = Marshal.StringToCoTaskMemUni(id) };
             try
             {

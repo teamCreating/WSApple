@@ -1,0 +1,116 @@
+use std::io::{Read, Seek};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use clap::{Args, Parser};
+use wsapple::{Workspace, session::Environment};
+
+#[derive(Args)]
+pub struct Selection {
+    /// Reopen or create a separate persistent user environment.
+    #[arg(long, conflicts_with = "temporary")]
+    isolated: Option<String>,
+    /// Discard a fresh volume when this host exits.
+    #[arg(long)]
+    temporary: bool,
+}
+
+impl Selection {
+    pub fn environment(self) -> Environment {
+        match self.isolated {
+            Some(name) => Environment::Isolated(name),
+            None if self.temporary => Environment::Temporary,
+            None => Environment::Default,
+        }
+    }
+}
+
+#[derive(Parser)]
+pub struct Window {
+    #[arg(long)]
+    workspace: PathBuf,
+    /// Bundle identifier installed in the workspace's Apps directory.
+    #[arg(long)]
+    app: String,
+    #[command(flatten)]
+    selection: Selection,
+    /// Python interpreter for the iNT launcher.
+    #[arg(long, default_value = "python")]
+    python: PathBuf,
+    /// Override the native iNT host.
+    #[arg(long)]
+    host: Option<PathBuf>,
+    /// Guest canvas in points, optionally followed by @scale.
+    #[arg(long)]
+    display: Option<String>,
+    /// Write a separate host trace for each launch in this directory.
+    #[arg(long)]
+    trace_dir: Option<PathBuf>,
+}
+
+impl Window {
+    pub fn execute(self, describe: bool, graphical: bool) -> Result<i32> {
+        let ws = Workspace::open(&self.workspace)?;
+        let installation = ws.ios_installation(&self.app)?;
+        let environment = self.selection.environment();
+        if describe {
+            let home = match environment {
+                Environment::Temporary => None,
+                _ => ws.select(environment, Some(self.app))?.home,
+            };
+            println!(
+                "{}",
+                serde_json::json!({"installation": installation, "home": home})
+            );
+            return Ok(0);
+        }
+        let session = ws.select(environment, Some(self.app.clone()))?;
+        let mut cmd = session.window_command(
+            &self.python,
+            self.host.as_deref(),
+            self.display.as_deref(),
+            self.trace_dir.is_some(),
+        )?;
+        let mut errors = if let Some(path) = self.trace_dir {
+            let trace = tempfile::Builder::new()
+                .prefix("window-")
+                .suffix(".log")
+                .tempfile_in(&path)
+                .with_context(|| path.display().to_string())?;
+            let (file, name) = trace.keep()?;
+            if !graphical {
+                eprintln!("Host trace at {}", name.display());
+            }
+            Some(file)
+        } else if graphical {
+            Some(tempfile::tempfile()?)
+        } else {
+            None
+        };
+        if let Some(file) = &errors {
+            cmd.stderr(file.try_clone()?);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let code = session.wait(cmd)?.code().unwrap_or(1);
+        if graphical
+            && code != 0
+            && let Some(file) = &mut errors
+        {
+            let mut details = Vec::new();
+            let start = file.metadata()?.len().saturating_sub(4096);
+            file.seek(std::io::SeekFrom::Start(start))?;
+            file.read_to_end(&mut details)?;
+            anyhow::bail!(
+                "{} exited with code {code}.\n{}",
+                self.app,
+                String::from_utf8_lossy(&details)
+            );
+        }
+        Ok(code)
+    }
+}

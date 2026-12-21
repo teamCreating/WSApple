@@ -1,6 +1,7 @@
 //! macOS Darwin worker. CPU and private mappings stay local, Mach objects live in the session.
 
 mod boot;
+pub use boot::CORE;
 mod fp16;
 mod mach;
 mod mktimer;
@@ -125,6 +126,9 @@ pub struct DarwinProcess {
     pub capture_stdio: bool,
     pub trace_syscalls: bool,
     pub trace_exec: bool,
+    /// Host binary implementing the WSM child-worker protocol. Embedders
+    /// can supply their WSM executable independently of the host layout.
+    pub worker_program: std::path::PathBuf,
     fds: BTreeMap<i32, FdEntry>,
     events: events::Queues,
     threads: threads::Threads,
@@ -259,6 +263,7 @@ impl DarwinProcess {
             capture_stdio,
             trace_syscalls,
             trace_exec: trace_syscalls,
+            worker_program: std::env::current_exe().map_err(|err| err.to_string())?,
             fds,
             events: Default::default(),
             threads: Default::default(),

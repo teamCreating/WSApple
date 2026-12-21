@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use wsapple::{Workspace, prepare, session::Environment};
+use wsapple::{Workspace, prepare};
+
+mod window;
+use window::{Selection, Window};
 
 #[derive(Parser)]
 #[command(version, about = "Prepare and run iOS and macOS user environments")]
@@ -33,6 +36,24 @@ enum Action {
         #[arg(long)]
         workspace: PathBuf,
     },
+    /// Boot one system and accept application requests over standard input.
+    #[cfg(windows)]
+    Session {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[command(flatten)]
+        selection: Selection,
+        #[command(flatten)]
+        options: wsapple::session::system::Options,
+    },
+    /// Open or restore an installed iOS app in a Windows window.
+    Window {
+        #[command(flatten)]
+        options: Window,
+        /// Resolve installed paths and prepare a persistent home without launching.
+        #[arg(long)]
+        describe: bool,
+    },
     /// Verify caches, select a data volume and run a guest through its native host.
     Run {
         #[arg(long)]
@@ -43,12 +64,8 @@ enum Action {
         /// iOS bundle ID. macOS applications share a user volume.
         #[arg(long)]
         app: Option<String>,
-        /// Reopen or create a separate persistent user environment.
-        #[arg(long, conflicts_with = "temporary")]
-        isolated: Option<String>,
-        /// Use a fresh volume and discard it when this host exits.
-        #[arg(long)]
-        temporary: bool,
+        #[command(flatten)]
+        selection: Selection,
         /// Print selected paths to stderr before starting the host.
         #[arg(long)]
         show_paths: bool,
@@ -67,22 +84,26 @@ fn execute() -> Result<i32> {
             extractor,
         } => prepare(&source, &out, board.as_deref(), extractor.as_deref())?,
         Action::Verify { workspace } => Workspace::open(&workspace)?,
+        #[cfg(windows)]
+        Action::Session {
+            workspace,
+            selection,
+            options,
+        } => {
+            options.serve(&Workspace::open(&workspace)?, selection.environment())?;
+            return Ok(0);
+        }
+        Action::Window { options, describe } => return options.execute(describe, false),
         Action::Run {
             workspace,
             host,
             app,
-            isolated,
-            temporary,
+            selection,
             show_paths,
             guest,
         } => {
             let workspace = Workspace::open(&workspace)?;
-            let environment = match isolated {
-                Some(name) => Environment::Isolated(name),
-                None if temporary => Environment::Temporary,
-                None => Environment::Default,
-            };
-            let session = workspace.select(environment, app)?;
+            let session = workspace.select(selection.environment(), app)?;
             if show_paths {
                 eprintln!("{}", serde_json::to_string(&session)?);
             }

@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase1', 'Phase2Offline', 'Phase2', 'Phase3')]
+    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase1', 'Phase2Offline', 'Phase2', 'Phase3', 'Phase4', 'Phase5B', 'Phase5B-iOS')]
     [string]$Suite = 'Quick',
     [string[]]$Case,
     [string]$Sysroot,
@@ -21,10 +21,17 @@ param(
     [string]$IosSysroot,
     [string]$IosBuild,
     [string]$MacHost,
-    [string]$ZigPath
+    [string]$ZigPath,
+    [string]$Evidence,
+    [string]$FileManagerIpa,
+    [string]$RoutingIpa
 )
 $ErrorActionPreference = 'Stop'
 $phase1Args = 'RustBin', 'IosSysroot', 'IosBuild', 'MacHost', 'ZigPath'
+if ($Suite -in 'Phase4', 'Phase5B', 'Phase5B-iOS') {
+    & "$PSScriptRoot/integration/guest-apps.ps1" @PSBoundParameters
+    exit 0
+}
 if ($Suite -eq 'Phase1') {
     $options = @{}
     foreach ($key in $PSBoundParameters.Keys) {
@@ -35,8 +42,8 @@ if ($Suite -eq 'Phase1') {
     & "$PSScriptRoot/integration/phase1.ps1" @options
     exit 0
 }
-if ($PSBoundParameters.Keys | Where-Object { $_ -in $phase1Args }) {
-    throw 'The selected Phase1 arguments require -Suite Phase1.'
+if ($PSBoundParameters.Keys | Where-Object { $_ -in $phase1Args -or $_ -in 'Evidence', 'FileManagerIpa', 'RoutingIpa' }) {
+    throw 'The selected arguments require a matching Phase1, Phase4 or Phase5B suite.'
 }
 if ($Suite -in 'Phase2Offline','Phase2') {
     $allowed = if ($Suite -eq 'Phase2') { 'Suite','Sysroot','MacRuntime' } else { 'Suite' }
@@ -60,7 +67,7 @@ if ($Suite -in 'Phase2Offline','Phase2') {
     }
     exit 0
 }
-if ($MacRuntime) { throw '-MacRuntime requires -Suite Phase1 or Phase2' }
+if ($MacRuntime) { throw '-MacRuntime requires -Suite Phase1, Phase2 or Phase4' }
 if ($Suite -in 'Shared', 'Phase0') {
     if ($PSBoundParameters.Keys | Where-Object { $_ -notin 'Suite', 'RuntimeRoot' }) {
         throw "$Suite only accepts -RuntimeRoot."

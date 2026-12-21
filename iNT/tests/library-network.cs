@@ -116,10 +116,13 @@ static class LibraryNetwork
             var programs = Directory.CreateDirectory(Path.Combine(root, locale)).FullName;
             var shortcut = client.AddToStartMenu(programs, item with { Name = "小/阅读器" }, "360x480");
             Check(shortcut == Path.Combine(programs, "iNT", "小阅读器.lnk"), "Start menu path");
-            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell", true)!)!;
-            dynamic link = shell.CreateShortcut(shortcut);
-            Check(((string)link.IconLocation).Split(',')[0] == icon, "Start menu icon path");
             dynamic explorer = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true)!)!;
+            dynamic entry = explorer.NameSpace(Path.GetDirectoryName(shortcut)).ParseName(Path.GetFileName(shortcut));
+            dynamic link = entry.GetLink;
+            string iconPath = "";
+            link.GetIconLocation(ref iconPath);
+            Check(iconPath == icon, "Start menu icon path");
+            Check(link.Description == "小/阅读器" && link.WorkingDirectory == root, "Start menu metadata");
             string Identity(string path) => explorer.NameSpace(Path.GetDirectoryName(path))
                 .ParseName(Path.GetFileName(path)).ExtendedProperty("System.AppUserModel.ID");
             string appId = Identity(shortcut);
@@ -132,7 +135,7 @@ static class LibraryNetwork
             var second = client.AddToStartMenu(programs, other, null);
             Check(Identity(second).StartsWith("iUWP.App.", StringComparison.Ordinal) && Identity(second) != appId,
                   "separate app groups");
-            string args = link.Arguments;
+            string args = entry.ExtendedProperty("System.Link.Arguments");
             Check(args.EndsWith("\"--open\" \"org.first\" \"--display\" \"360x480\"") &&
                   !args.Contains("--network") && !args.Contains("--local-pasteboard"), "Start menu arguments");
             Check(LibraryClient.ShortcutStem(item with { Name = "CON.txt" }) == "_CON.txt", "device name");

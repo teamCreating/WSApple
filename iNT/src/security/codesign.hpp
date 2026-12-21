@@ -19,7 +19,12 @@ inline uint32_t be32(const uint8_t* p) {
     return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
 }
 
-inline std::optional<a64::linkedit_data_command> signature(Bytes image) {
+struct EmbeddedSignature {
+    uint32_t dataoff, datasize;
+    bool plaintextLibrary;
+};
+
+inline std::optional<EmbeddedSignature> signature(Bytes image) {
     using namespace idroid::macho;
     if (image.size() < kHeaderSize) return {};
     auto h = parse_header(image.data());
@@ -28,6 +33,8 @@ inline std::optional<a64::linkedit_data_command> signature(Bytes image) {
         !commands_in_file(h.sizeofcmds, image.size())) return {};
     const auto* cmds = image.data() + kHeaderSize;
     std::optional<a64::linkedit_data_command> sig;
+    bool encryptionInfo = false;
+    uint32_t cryptOffset = 0, cryptSize = 0;
     uint32_t pos = 0;
     for (uint32_t i = 0; i < h.ncmds; ++i) {
         uint32_t type;
@@ -39,11 +46,18 @@ inline std::optional<a64::linkedit_data_command> signature(Bytes image) {
             if (!commands_in_file(h.sizeofcmds, sig->dataoff) || sig->dataoff > image.size() ||
                 sig->datasize < 12 || sig->datasize > (64u << 20) ||
                 sig->datasize > image.size() - sig->dataoff) return {};
+        } else if (type == 0x2c || type == 0x21) { // LC_ENCRYPTION_INFO_64 / LC_ENCRYPTION_INFO
+            if (encryptionInfo || size != 24 || field<uint32_t>(cmds + pos + 16)) return {};
+            encryptionInfo = true;
+            cryptOffset = field<uint32_t>(cmds + pos + 8);
+            cryptSize = field<uint32_t>(cmds + pos + 12);
         }
         pos += size;
     }
-    if (pos != h.sizeofcmds) return {};
-    return sig;
+    if (!sig || pos != h.sizeofcmds) return {};
+    if (cryptSize && (!commands_in_file(h.sizeofcmds, cryptOffset) ||
+                      cryptOffset > sig->dataoff || cryptSize > sig->dataoff - cryptOffset)) return {};
+    return EmbeddedSignature{sig->dataoff, sig->datasize, h.filetype == a64::MH_DYLIB && cryptSize != 0};
 }
 
 // Child offsets are relative to the SuperBlob and cannot include padding
@@ -79,7 +93,7 @@ inline Bytes directory(Bytes blob) {
 
 // Embedded and detached signatures share the same page table. The caller
 // supplies exactly the bytes that must be covered, including the last page.
-inline std::optional<uint64_t> verifiedPages(Bytes image, Bytes cd) {
+inline std::optional<uint64_t> verifiedPages(Bytes image, Bytes cd, bool plaintextLibrary = false) {
     if (cd.size() < 44 || be32(cd.data()) != 0xfade0c02 || be32(cd.data() + 4) != cd.size()) return {};
     const auto* p = cd.data();
     auto version = be32(p + 8), hashes = be32(p + 16), special = be32(p + 24);
@@ -95,6 +109,15 @@ inline std::optional<uint64_t> verifiedPages(Bytes image, Bytes cd) {
         hashes < header || hashes > cd.size() || special > (hashes - header) / digestSize ||
         slots > (cd.size() - hashes) / digestSize) return {};
     auto firstHash = hashes - special * digestSize;
+    // A v0x20500 CodeDirectory can also seal the original plaintext pages.
+    // Use one complete table. Never combine matching slots from both tables.
+    if (plaintextLibrary && version >= 0x20500) {
+        if (auto preEncrypt = be32(p + 92)) {
+            if (preEncrypt < header || preEncrypt > firstHash ||
+                slots > (firstHash - preEncrypt) / digestSize) return {};
+            firstHash = hashes = preEncrypt;
+        }
+    }
     auto stringInDirectory = [&](uint32_t offset) {
         return offset >= header && offset < firstHash && std::memchr(p + offset, 0, firstHash - offset);
     };
@@ -115,10 +138,11 @@ inline std::optional<uint64_t> verifiedPages(Bytes image, Bytes cd) {
 
 // Checks integrity of the covered file bytes only. A CodeDirectory does not
 // establish who signed an image or grant any entitlement to the process.
-inline std::optional<uint64_t> signedRange(Bytes image, uint64_t blobOffset, uint64_t blobSize) {
+inline std::optional<uint64_t> signedRange(Bytes image, uint64_t blobOffset, uint64_t blobSize,
+                                           bool appBundle = false) {
     auto sig = codesign::signature(image);
     if (!sig || sig->dataoff != blobOffset || sig->datasize != blobSize) return {};
     auto cd = codesign::directory(image.subspan(sig->dataoff, sig->datasize));
-    return codesign::verifiedPages(image.first(sig->dataoff), cd);
+    return codesign::verifiedPages(image.first(sig->dataoff), cd, appBundle && sig->plaintextLibrary);
 }
 } // namespace iuwp

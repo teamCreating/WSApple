@@ -430,6 +430,84 @@ static bool checkPeerRequirement() {
     return matchEntitlementExists(blob, *key) == invalid;
 }
 
+static bool checkPlaintextLibrary() {
+    // Three pages, one special slot and a partial last page. The signed
+    // plaintext table precedes the special and ordinary code hashes.
+    constexpr uint32_t page = 4096, limit = page * 2 + 17, slots = 3, digest = 32;
+    constexpr uint32_t pre = 100, hashes = pre + (slots + 1) * digest;
+    constexpr uint32_t cdSize = hashes + slots * digest, blobSize = 20 + cdSize;
+    std::vector<uint8_t> image(limit + blobSize);
+    uint32_t commands[] = {
+        idroid::macho::kMagic64, idroid::macho::kCpuTypeArm64, 0, a64::MH_DYLIB, 2, 40, 0, 0,
+        0x2c, 24, page, page, 0, 0, // LC_ENCRYPTION_INFO_64, cryptid == 0
+        0x1d, 16, limit, blobSize
+    };
+    auto put = [](uint8_t* p, uint32_t n) {
+        for (unsigned i = 0; i < 4; ++i) p[i] = uint8_t(n >> (24 - 8 * i));
+    };
+    auto blob = image.data() + limit;
+    put(blob, 0xfade0cc0);
+    put(blob + 4, blobSize);
+    put(blob + 8, 1);
+    put(blob + 16, 20);
+    auto cd = blob + 20;
+    put(cd, 0xfade0c02);
+    put(cd + 4, cdSize);
+    put(cd + 8, 0x20500);
+    put(cd + 16, hashes);
+    put(cd + 20, 96);
+    put(cd + 24, 1);
+    put(cd + 28, slots);
+    put(cd + 32, limit);
+    cd[36] = digest;
+    cd[37] = 2;
+    cd[39] = 12;
+    put(cd + 48, 98);
+    put(cd + 92, pre);
+    cd[96] = 'i';
+    cd[98] = 't';
+    auto seal = [&] {
+        std::memcpy(image.data(), commands, sizeof commands);
+        for (uint32_t i = 0; i < slots; ++i)
+            if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, image.data() + i * page,
+                           std::min(page, limit - i * page), cd + pre + i * digest, digest) < 0) return false;
+        std::memcpy(cd + hashes, cd + pre, slots * digest);
+        cd[hashes + digest] ^= 1; // The ordinary table differs on the middle page.
+        return true;
+    };
+    auto valid = [&] { return iuwp::signedRange(image, limit, blobSize, true) == limit; };
+    if (!seal() || !valid() || iuwp::signedRange(image, limit, blobSize) ||
+        iuwp::codesign::verifiedCodeDirectory(image)) return false;
+    for (auto index : {0u, 1u, 2u}) {
+        auto& byte = image[std::min(limit, (index + 1) * page) - 1];
+        byte ^= 1;
+        if (valid()) return false;
+        byte ^= 1;
+        // Even where the ordinary digest still matches, mixing is invalid.
+        cd[pre + index * digest] ^= 1;
+        if (valid()) return false;
+        cd[pre + index * digest] ^= 1;
+    }
+    for (auto offset : {0u, 95u, pre + 1, hashes, UINT32_MAX}) {
+        put(cd + 92, offset);
+        if (valid()) return false;
+    }
+    put(cd + 92, pre);
+    cd[99] = 'x'; // No team string terminator before the page hashes.
+    if (valid()) return false;
+    cd[99] = 0;
+    // Recompute the digests so a malformed or encrypted command cannot
+    // pass this test merely because its bytes have changed.
+    for (auto [index, value] : {std::pair{3u, a64::MH_EXECUTE}, {10u, 1u}, {11u, 0u},
+                               {11u, UINT32_MAX}, {12u, 1u}}) {
+        auto saved = commands[index];
+        commands[index] = value;
+        if (!seal() || valid()) return false;
+        commands[index] = saved;
+    }
+    return seal() && valid();
+}
+
 static bool checkSelfConstraint() {
     using namespace iuwp::codesign;
     // LWCR v1, category 1, with no additional requirements.
@@ -524,6 +602,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkServiceJetsam()) return 20;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
+    if (!checkPlaintextLibrary()) {
+        std::cerr << "Plaintext framework signature checks failed\n";
+        return 21;
+    }
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {

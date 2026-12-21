@@ -63,6 +63,24 @@ class Launcher(unittest.TestCase):
                 self.start.assert_called_once_with([BUILD / executable, "--bundle-id", self.identifier,
                                                     *options, *self.paths, "--guest", "two words"])
 
+    def test_external_home_belongs_to_selected_bundle(self):
+        library = Path(self.cli[1])
+        data = launcher.location(library.parent / "Work 工作", self.identifier) / "data"
+        data.mkdir(parents=True)
+        options = ["--window", "--reuse-window", "--data-home", str(data)]
+        code = launcher.main([*self.cli, *options, "--", self.identifier])
+        self.assertEqual(code, 42)
+        self.start.assert_called_once_with([HOST, "--bundle-id", self.identifier, *options[:2],
+                                            "--home", data, self.executable])
+        self.assertFalse(self.paths[1].exists())
+
+        self.start.reset_mock()
+        self.paths[1].mkdir()
+        for invalid in (data.parent.parent / "other/data", self.paths[1], data / data.parent.name / "data"):
+            with self.subTest(invalid=invalid), mock.patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(launcher.main([*self.cli, "--data-home", str(invalid), self.identifier]), 125)
+        self.start.assert_not_called()
+
     def test_reuse_requires_window(self):
         with mock.patch.object(sys, "stderr", io.StringIO()) as errors:
             self.assertEqual(launcher.main([*self.cli, "--reuse-window", self.identifier]), 125)
@@ -446,9 +464,10 @@ class Installation(unittest.TestCase):
         other_record, other_bundle = launcher.installation(launcher.location(self.library, other_id), other_id)
         other_executable = other_bundle / other_record["executable"]
 
-        def launch(mode):
+        def launch(mode, *options):
             return subprocess.run([sys.executable, ROOT / "tools/ipa.py", "--library", self.library,
-                                   "run", "--trace", "--network", "off", identifier, mode, other_executable],
+                                   "run", "--host", HOST, "--trace", "--network", "off", *options,
+                                   identifier, mode, other_executable],
                                   capture_output=True, timeout=15)
 
         good = launch("--app-parent")
@@ -456,13 +475,39 @@ class Installation(unittest.TestCase):
         pids = re.findall(rb" pid=(\d+) host-pid=(\d+) suspended=0 app-parent-host-pid=(\d+)", good.stderr)
         self.assertEqual(len(pids), 1, good.stderr)
         self.assertNotEqual(pids[0][1], pids[0][2])
-        self.assertEqual((home / "data/tmp/spawn-reply").read_bytes(), b"b")
+        reply = home / "data/tmp/spawn-reply"
+        self.assertEqual(reply.read_bytes(), b"b")
+        reply.unlink()
+
+        # A separate session leases the same version, but both guest processes
+        # must use its writable volume, including the helper's reply.
+        external = self.library.parent / "Data" / home.name / "data"
+        (external / "tmp").mkdir(parents=True)
+        shared = launch("--app-parent", "--data-home", external)
+        self.assertEqual(shared.returncode, 0, shared.stderr)
+        self.assertEqual((external / "tmp/spawn-reply").read_bytes(), b"b")
+        self.assertFalse(reply.exists())
+
+        # Call the host directly to exercise its own checks, independently of
+        # matching performed by the Python launcher.
+        other = launcher.location(external.parent.parent, other_id) / "data"
+        other.mkdir(parents=True)
+        digest = record["spawn_helpers"]["Helpers/app-child"]
+        for app, data in ((identifier, other), (other_id, external), (other_id, other)):
+            with self.subTest(app=app, data=data):
+                wrong = subprocess.run([HOST, "--bundle-id", app, "--home", data, "--spawn-helper",
+                                        "/App/Helpers/app-child", digest, bundle / record["executable"],
+                                        "--app-parent", other_executable], capture_output=True, timeout=15)
+                self.assertEqual(wrong.returncode, 125, wrong.stderr)
+                self.assertIn(b"app helper approvals require an installed bundle", wrong.stderr)
+
         helper = bundle / "Helpers/app-child"
         helper.write_bytes(helper.read_bytes() + b"x")
-        denied = launch("--app-tamper")
-        self.assertEqual(denied.returncode, 0, denied.stderr)
-        self.assertIn(b"invalid-installed-helper", denied.stderr)
-        self.assertNotIn(b" host-pid=", denied.stderr)
+        for options in ((), ("--data-home", external)):
+            denied = launch("--app-tamper", *options)
+            self.assertEqual(denied.returncode, 0, denied.stderr)
+            self.assertIn(b"invalid-installed-helper", denied.stderr)
+            self.assertNotIn(b" host-pid=", denied.stderr)
 
     def test_data_directories(self):
         identifier = "org.iuwp.upgrade"

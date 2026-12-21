@@ -8,8 +8,10 @@ WSApple 从两个已有实现起步。Phase 0–6 是验收顺序，允许并行
 | 固件准备与数据隔离 | `./test.ps1 -Suite Phase1` | [固件与数据](phase1.md) |
 | 装载、执行与内存 | `./test.ps1 -Suite Phase2Offline` | [含固件的完整验收](phase2.md) |
 | 会话与 IPC 互通 | `./test.ps1 -Suite Phase3` | [共享库与桥接](phase3.md) |
+| 系统引导与按需服务 | `./test.ps1 -Suite Phase4`，提供 `-IosSysroot` 或 `-MacRuntime` 加测对应固件 | [会话、服务与故障隔离](phase4.md) |
 | iOS 引导与图形观测 | `./test.ps1 -Suite SystemBoot` 和 `./iNT/.venv/Scripts/python.exe -B iNT/tests/test_phase5a.py` | [iOS 宿主](../iNT/README.md) |
 | macOS 引导与图形 | `./test.ps1 -Suite WSM` | [固件与窗口实测条件](../wsm/README.md) |
+| iOS 独立窗口 | `./test.ps1 -Suite Phase5B-iOS -IosSysroot $ios -CalculatorIpa $calculator -FileManagerIpa $editor` | [快捷方式与窗口验收](phase5b-ios.md) |
 
 先按[构建说明](../readme.md)准备宿主。无固件回归不覆盖系统登录、桌面交互或同一应用实例的跨窗口切换。
 
@@ -41,7 +43,7 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 
 **模块与依赖**　固定源版本、编译器、CPU 后端和测试输入。以本地提交 `7b3585b` 为对照，将未提交的 `core/` 与工作区实验单列。记录 Windows x64 实测与 ARM64 编译、真机运行的区别。
 
-**通过条件**　`test.ps1 -Suite Shared` 的两端都通过 `task_self`、输出、退出码 37 和错误架构拒绝检查。单独复现并记录当前 Dynarmic 在 `XPACI` 上的失败。此阶段可以接受已定位的已知失败作为基线，相关执行后端在修复并复测前不能标为通过。
+**通过条件**　`test.ps1 -Suite Shared` 的两端都通过 `task_self`、输出、退出码 37 和错误架构拒绝检查。单独复现并记录基线版 Dynarmic 在 `XPACI` 上的失败。此阶段可以接受已定位的已知失败作为基线，相关执行后端在修复并复测前不能标为通过。
 
 **交付证据**　提交号、输入样本、标准输出、退出码、已知失败和跳过原因。对照 [WSM 执行器差分](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/tests/execution.rs)与本地 `integration/darwin.py`。
 
@@ -81,6 +83,10 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 
 ## Phase 4　系统引导与按需服务
 
+**验收记录**　[两端会话实测与复测步骤](phase4.md)记录了 Windows 11 x64 上的 macOS 27.3（26C62）和 iOS 27.3（24C69）结果。macOS 验证了核心作业、跨进程通知和按需启动的 cfprefsd。iOS 验证了 SpringBoard 经 PID 1 查找通知服务、notifyd 应答和只读共享页映射。两端都用动态链接的 ARM64 编辑器核对新增服务成功、超时或崩溃后的原进程、连接、未保存文字及撤销记录。
+
+用 `./test.ps1 -Suite Phase4 -IosSysroot $ios -MacRuntime $mac -Evidence .local/phase4` 保存两端的运行证据。`$ios` 指向带启动文件和静态信任缓存的系统根，`$mac` 指向完整的预处理目录。省略两个固件参数时只运行无固件回归。
+
 **可运行成果**　两个平台分别建立自己的系统会话。轻量应用先打开，另一个应用需要额外服务时可以补齐依赖，原应用继续工作。
 
 **模块与依赖**　先安排 `launchd` 的 PID 1 引导，再接入应用进程。分开管理可用服务和已启动服务。完善 BSD、VFS、线程、事件以及服务查找。验证现有启动配置能否在会话内扩展，不能扩展时应先调整引导和服务注册。
@@ -91,6 +97,8 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 
 ## Phase 5A　完整用户态与真实交互
 
+**验收进度**　[iOS 进程证据](../iNT/docs/TESTING.md#ios-5a-进程证据)覆盖原版 SpringBoard 和 backboardd 的映像登记、事件队列及远程渲染上下文。主屏画面、输入和应用切换仍需验证。[macOS 上游记录](../wsm/README.md#phase-5-系统服务与图形登录开发中)覆盖登录画面、认证和 Aqua 会话创建。WSApple 仍需验证可操作的桌面和注销流程。
+
 **可运行成果**　用户能进入 macOS 桌面和 iOS 主屏，并完成基本操作。每个平台单独记录服务就绪、首帧、输入响应、会话进入及退出。
 
 **macOS 验收**　复测系统作业、服务按需启动、网络配置、目录服务与 `launchctl`。用键鼠完成真实登录，进入桌面并注销至登录画面。只看到登录壁纸或密码框时仍标局部通过。
@@ -100,6 +108,8 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 **交付证据**　每一步对应的系统日志、界面记录和输入结果。参考 [WSM 图形测试](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/tests/phase5_graphics.rs)和 [图形交接记录](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/docs/phase5-handoff.md#L31-L50)。
 
 ## Phase 5B　独立应用集成到 Windows
+
+**iOS 验收记录**　[快捷方式与复现步骤](phase5b-ios.md)。Windows 11 x64 与 iOS 27.3（24C69）上已通过 Calculator 原窗口唤回、三类环境隔离、FileManager 中文上屏、取消与保存测试。自动化用例发送 Win32 输入法消息，实体键盘选词和任务栏手动切换仍待验证。`Phase5B` 与 `Phase5B-iOS` 目前调用同一套 iOS 窗口测试。
 
 **可运行成果**　从 Windows 快捷方式启动应用，后台按需准备服务。用户只看到应用窗口，可使用输入法、任务栏和窗口切换。建立应用、环境、窗口与附属对话框的对应关系。
 

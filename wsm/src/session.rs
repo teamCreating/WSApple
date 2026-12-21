@@ -16,6 +16,7 @@ use crate::ipc::{Access, Kernel, Reply, Request};
 
 mod job;
 mod managed;
+pub use managed::admit_boot;
 
 const SESSION_ENV: &str = "WSM_SESSION";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -239,18 +240,30 @@ pub fn serve_ios() -> io::Result<()> {
     if let Ok(name) = env::var("IUWP_KEEP_SERVICE") {
         kernel.keep_service(name);
     }
-    serve_kernel(kernel)
+    serve_kernel(kernel, &[])
 }
 
 /// Standalone daemon. The private startup pipe supplies the endpoint and its
 /// token. The parent keeps stdin open until all workers have finished.
 pub fn serve() -> io::Result<()> {
-    serve_kernel(Arc::new(Kernel::default()))
+    serve_kernel(Arc::new(Kernel::default()), &[])
 }
 
-fn serve_kernel(kernel: Arc<Kernel>) -> io::Result<()> {
+/// Signal readiness only after the caller's core job images are running.
+pub fn serve_with_boot_jobs(jobs: &'static [(&str, &str)]) -> io::Result<()> {
+    serve_kernel(Arc::new(Kernel::default()), jobs)
+}
+
+fn serve_kernel(kernel: Arc<Kernel>, jobs: &'static [(&str, &str)]) -> io::Result<()> {
     writeln!(io::stdout(), "{}", listen_with(&kernel)?)?;
     io::stdout().flush()?;
+    if !jobs.is_empty() {
+        let barrier = kernel.clone();
+        thread::Builder::new().spawn(move || {
+            barrier.wait_for_boot(jobs);
+            let _ = writeln!(io::stdout(), "READY");
+        })?;
+    }
     let _ = io::stdin().read(&mut [0])?;
     Ok(())
 }

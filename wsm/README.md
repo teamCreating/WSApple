@@ -64,7 +64,7 @@ cargo test --locked --release -p wsm-display --lib initial_window_ -- --test-thr
 cargo test --locked --release --test phase4_events --test phase4_threads --test phase4_files --test phase4_spawn --test phase4_session --test phase4_notifications --test phase4_mktimer
 ```
 
-按下方 Phase 1 步骤准备 `runtime-out/`，再运行[固件集成测试](tests/phase4_firmware.rs)。如果预处理结果位于其他目录，先将 `WSM_RUNTIME_DIR` 设为该目录。启动会写入 `Data/`，请避免多个会话同时使用同一目录。
+按下方 Phase 1 步骤准备 `runtime-out/`，再运行[固件集成测试](tests/phase4_firmware.rs)。如果预处理结果位于其他目录，先将 `WSM_RUNTIME_DIR` 设为该目录。测试按固件清单中的机型初始化独立的临时数据卷，保留原 `Data/` 和外部 `WSM_DATA_DIR` 的内容。
 
 ```powershell
 cargo test --locked --release --test phase4_firmware -- --ignored --nocapture

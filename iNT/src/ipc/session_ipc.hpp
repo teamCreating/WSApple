@@ -166,8 +166,8 @@ public:
         return !name.empty() && (name == service ||
                std::find(extraServices.begin(), extraServices.end(), name) != extraServices.end());
     }
-    bool connect() {
-        if (task || module || !hasServices()) return task && !lost();
+    bool connect(bool join = false) {
+        if (task || module || (!join && !hasServices())) return task && !lost();
         auto dll = loadBridge();
         if (!dll) return false;
         module = std::shared_ptr<void>(dll, FreeLibrary);

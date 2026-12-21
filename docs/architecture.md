@@ -13,7 +13,11 @@
 | macOS 应用集成 | 已在无桌面环境查询应用注册信息 | 从 Windows 直接打开文本编辑器，输入、保存并唤回 |
 | iOS 应用集成 | Calculator 已能在 Windows 打开并唤回 | 在主屏和 Windows 间移交同一实例，保留计算状态 |
 
-**主线进度**　[Phase 0](phase0/README.md) 保留 `7b3585b` 的执行基线与原始 `XPACI` 失败。[Phase 1](phase1.md) 记录在 Windows 11 x64 上验证的 iOS 27.3 和 macOS 27.3 固件、数据隔离与写保护。[Phase 2](phase2.md) 统一了装载与 ABI，并加入 arm64e 取指适配。[Phase 3](phase3.md) 统一两端的 Mach IPC。系统引导、桌面和独立应用需要各自的运行证据，最近一次整合检查见[开发记录](../walkthrough.md)。
+**主线进度**　[Phase 0](phase0/README.md) 保留 `7b3585b` 的执行基线与原始 `XPACI` 失败。[Phase 1](phase1.md) 记录在 Windows 11 x64 上验证的 iOS 27.3 和 macOS 27.3 固件、数据隔离与写保护。[Phase 2](phase2.md) 统一了装载与 ABI，并加入 arm64e 取指适配。[Phase 3](phase3.md) 统一两端的 Mach IPC。最近一次整合检查见[开发记录](../walkthrough.md)。
+
+[Phase 4 系统会话](phase4.md)在 Windows 11 x64 上复测了两端的引导和按需服务。macOS 在核心作业启动后按需加载偏好设置服务，iOS 的 SpringBoard 经 launchd 查询 notifyd 并完成跨进程请求与应答。新增依赖超时或崩溃后，两端的 ARM64 测试编辑器都能沿用原连接继续编辑和撤销。
+
+[Phase 5A 的 iOS 引导](../iNT/docs/TESTING.md#ios-5a-进程证据)已记录 SpringBoard 与 backboardd 之间的事件队列和远程渲染上下文。[macOS 图形登录](../wsm/README.md#phase-5-系统服务与图形登录开发中)仍需验证可交互的桌面与注销。[Phase 5B iOS 独立窗口](phase5b-ios.md)另用 iNT 应用模式验证快捷方式唤回、环境隔离、中文输入及保存和取消。SpringBoard 与独立窗口间的同实例交接留待 Phase 6 验证。
 
 ## Phase 0–6 开发路线图
 
@@ -75,7 +79,7 @@ flowchart TD
 
 ### Rust 与 C++ 如何共用 Mach IPC
 
-建议以 WSM 的 [Rust 通信实现](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/ipc/kernel.rs) 为基础，合入 iNT 的按客户端授权、授权撤销和服务重启接管能力。iOS 和 macOS 通过相同的客户端访问各自的会话服务。
+两端共用的 [wsapple-ipc](../core/ipc/Cargo.toml) 以 WSM 的 [Rust 通信实现](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/ipc/kernel.rs) 为基础，合入 iNT 的按客户端授权、授权撤销和服务重启接管能力。iOS 和 macOS 通过相同的客户端访问各自的会话服务。
 
 ```mermaid
 flowchart TD
@@ -98,7 +102,7 @@ flowchart TD
 
 ## 从 Windows 打开应用
 
-**启动顺序决定了能否继续补齐服务。** WSM 的 [Darwin 进程初始化](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/runtime.rs#L239-L242) 和 [会话任务分配](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/ipc/kernel.rs#L863-L868) 只允许第一个任务将 `launchd` 注册为系统的首个进程。当前[启动配置](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/session.rs#L175-L192)也限制了后续进程能够使用的功能。iNT 的[系统启动与应用启动](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/src/main.cpp#L706-L710)目前使用互斥入口。
+**启动顺序**　[会话管理器](../session/system/mod.rs)让 `launchd` 以客体 PID 1 先启动。macOS 等待引导端口和三个核心作业，再接入应用。iOS 在 PID 1 创建首个 Mach 任务后发放各应用和服务的独立端点，系统子进程通过私有管道继承引导端口。两端通过 [Phase 3 的公共 IPC 库](phase3.md)访问各自的会话，任务、端口和授权保持隔离。
 
 **建议的启动路径**　同一环境首次启动时先建立最小的系统引导环境，保证系统管理进程能按正确顺序启动。分别记录会话支持哪些服务、哪些服务已经就绪。后续请求只启动缺少的依赖，完整桌面由用户单独打开。
 
@@ -108,7 +112,7 @@ flowchart TD
 | 再打开依赖更多服务的 B | 复用会话，等待新增服务就绪，必要时补齐图形会话 | A 保持原状，B 出现独立窗口 |
 | B 的依赖超时或崩溃 | 保留 A 的进程和原连接，给 B 返回具体失败原因 | 仍可编辑 A，只提示 B 启动失败 |
 
-**验收建议**　在 A 中输入一段文字并暂不保存，再启动 B。分别测试 B 正常启动、服务超时和服务崩溃，检查 A 的进程、原窗口、文字、撤销记录及已有通信连接。现有两个源头均未证明能在运行中完成整套转换。
+**验收范围**　[会话测试](../integration/phase4.py)覆盖 A 的进程、未保存文字、撤销记录和已有通信连接。原窗口和显示位置交接由图形阶段单独验证。
 
 ## 同一应用实例如何切换显示位置
 
@@ -136,14 +140,14 @@ flowchart TD
 
 ## 已有基础和验证方法
 
-以下是两个源头已有的记录，本轮未重新运行固件。
+以下记录描述两个源项目导入时的起点。WSApple 的后续固件复测见[各阶段验收记录](phases.md)。
 
 - **iOS**　[iNT 的桌面验证](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/docs/IMPLEMENTATION_STATUS.md#L39)记录了 Calculator 从 Windows 打开和唤回原窗口。[系统启动验证](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/walkthrough.md#L2840)尚未启动 SpringBoard 和 backboardd。
 - **macOS**　[WSM 的图形验证](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/README.md#L32)已显示登录画面，进入桌面和注销仍待验证。[无窗口会话](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/docs/phase5-services.md#L32-L40)已查询 LaunchServices 注册库。
 
-本地提交 `7b3585b` 中，`integration/darwin.py` 分别用两个入口运行同一个 ARM64 程序，核对任务端口、输出、退出码 37 和错误架构拒绝行为。这能比较两端的结果。还需要核对两端构建和运行时调用的代码，才能证明实现已经共用。
+本地提交 `7b3585b` 中，`integration/darwin.py` 分别用两个入口运行同一个 ARM64 程序，核对任务端口、输出、退出码 37 和错误架构拒绝行为。后续的 [Phase 2 调用路径](phase2.md#调用路径)与 [Phase 3 调用路径](phase3.md#调用路径)分别记录装载和 IPC 的代码来源。
 
-**验收建议**　用含有 arm64、arm64e 两个版本的同一份 Mach-O 文件，检查两个入口都经过同一个选片函数，同时允许平台传入不同的优先顺序。`core/macho` 仍是未提交的试验代码。
+**装载验证**　含有 arm64、arm64e 两个版本的同一份 Mach-O 文件经过[共用选片函数](../core/macho/slice.hpp)。iOS 优先 arm64，macOS 优先 arm64e。
 
 **故障场景**　`iNT/tools/wsm/phase3/verify.rs` 和 `wsm/tests/phase3_ipc.rs` 已分别覆盖接收进程异常退出时仍有未读消息的情况。建议在此基础上让两个独立会话注册同名普通服务，验证一侧退出后另一侧原有连接仍能收发。
 
@@ -200,11 +204,11 @@ flowchart TD
 
 WSApple 已保存 [iNT 的导入历史](https://github.com/teamCreating/WSApple/commit/32c28ac45a40c84d02f4e9d2154d6e185d573d46)和 [WSM 的导入历史](https://github.com/teamCreating/WSApple/commit/ab4bb7d424633ce2716c22c08048eedf0d506222)。本地提交 `7b3585b` 还合入了 iNT 的 `3ac86eb`。
 
-**共用核心面临的第一个版本差异**　WSApple 中的 [WSM](https://github.com/teamCreating/wsm/commit/429c99477066133dc453f884d4fed467cc7fdd5f) 来自 `429c994`。iNT 的 x64 会话桥使用[较早的 WSM 版本](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/tools/wsm/phase3/build.ps1#L16) `875f781`，构建时还会应用 [11 个补丁](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/tools/wsm/phase3/build.ps1#L49-L60)。直接替换版本可能改变服务授权和重启行为。
+**导入时的版本差异**　`7b3585b` 中的 [WSM](https://github.com/teamCreating/wsm/commit/429c99477066133dc453f884d4fed467cc7fdd5f) 来自 `429c994`。iNT 的 x64 会话桥使用[较早的 WSM 版本](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/tools/wsm/phase3/build.ps1#L16) `875f781`，构建时还会应用 [11 个补丁](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/tools/wsm/phase3/build.ps1#L49-L60)。直接替换版本可能改变服务授权和重启行为。
 
-**独立构建的范围**　建议把两个源头仍需使用的实现纳入 WSApple 构建图，去掉编译时重新下载原项目、再打补丁的步骤。Dynarmic 等第三方依赖继续独立锁定版本。原项目目录名不再决定新模块的归属。
+**独立构建的范围**　[Phase 3](phase3.md) 将会话桥和原补丁纳入仓内公共实现。iNT x64 与 WSM 共用仓内通信模块，构建时无需下载原项目或应用旧桥补丁。Dynarmic 等第三方依赖继续独立锁定版本。原项目目录名不再决定新模块的归属。
 
-| 本地提交 `7b3585b` 中的路径 | 当前情况 | 独立构建目标 |
+| 构建路径 | 本地提交 `7b3585b` 的情况 | 独立构建目标 |
 | --- | --- | --- |
 | 单独构建 iNT、WSM | 使用仓内主体源码，WSM 的原生依赖准备跳过原仓归档 | 两个平台都从 WSApple 编译 |
 | 完整构建、会话桥与剪贴板打包 | 会话桥下载 `875f781` 并应用补丁 | 使用同一份仓内通信模块及对应源码包 |

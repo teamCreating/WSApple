@@ -542,6 +542,8 @@ class BootEvidence(unittest.TestCase):
         def run(command, *, env, stdout, stderr, **kwargs):
             workers = Path(env["IUWP_BOOT_TRACE_DIR"])
             self.assertEqual(workers, self.evidence / "workers")
+            self.assertNotIn("IUWP_BOOT_IPC_TRACE", env)
+            self.assertNotIn("IUWP_SUPERVISED", env)
             self.assertEqual(command[command.index("--network") + 1], "off")
             self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
             self.assertIn("--boot", command)
@@ -576,6 +578,14 @@ class BootEvidence(unittest.TestCase):
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", run):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
+
+    def test_standalone_capture_ignores_inherited_session_trace_options(self):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_TRACE="1", IUWP_SUPERVISED="1"):
+            code, report = self.run_collector()
+            self.assertEqual(code, 0)
+            self.assertTrue(report["targetImagesVerified"])
+            self.assertEqual(phase5a.os.environ["IUWP_BOOT_IPC_TRACE"], "1")
+            self.assertEqual(phase5a.os.environ["IUWP_SUPERVISED"], "1")
 
     def test_window_requires_display(self):
         with patch.object(subprocess, "run") as run, self.assertRaises(SystemExit):

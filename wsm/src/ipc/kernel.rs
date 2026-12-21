@@ -88,6 +88,15 @@ struct TaskPorts {
 }
 
 impl TaskPorts {
+    fn bootstrap(&self) -> Id {
+        // launchd publishes through its first registered port and clears
+        // its own bootstrap slot. Readiness and attachment must agree.
+        match self.special[4] {
+            0 => self.registered[0],
+            port => port,
+        }
+    }
+
     fn set(&mut self, slot: u32, id: Id) -> Kr<()> {
         match slot {
             9 if self.special[9] != 0 => return Err(8),
@@ -815,6 +824,16 @@ impl State {
         }))
     }
 
+    fn boot_ready(&self, jobs: &[(&str, &str)]) -> bool {
+        self.task_for_pid(1)
+            .is_some_and(|init| self.ports.contains_key(&init.ports.bootstrap()))
+            && jobs.iter().all(|&(_, path)| {
+                self.tasks
+                    .values()
+                    .any(|task| matches!(&task.image, Some((image, 1, _)) if image == path))
+            })
+    }
+
     fn task_id_for_pid(&self, pid: u32) -> Option<Id> {
         if pid == 1 {
             self.init
@@ -874,7 +893,7 @@ impl State {
         // In managed sessions only catalog endpoints confer bootstrap rights.
         // Do not allow staging a spawn or claiming the first-task slot to
         // bypass per-client service grants.
-        if !self.managed.is_empty()
+        if self.restrict_services(t)
             && matches!(
                 req,
                 Request::Publish(..)
@@ -1393,6 +1412,15 @@ impl State {
     }
 }
 impl Kernel {
+    // Observe the state without allocating an observer task. Even a brief
+    // connection before launchd claims init would consume task 100.
+    pub(crate) fn wait_for_boot(&self, jobs: &[(&str, &str)]) {
+        let mut state = self.state.lock().unwrap();
+        while !state.boot_ready(jobs) {
+            state = self.changed.wait(state).unwrap();
+        }
+    }
+
     pub(crate) fn attach(&self) -> Id {
         self.attach_process(fileport::process(std::process::id()), Access::Unrestricted)
     }
@@ -1446,13 +1474,7 @@ impl Kernel {
         // bootstrap namespace. spawn subsequently installs the parent's snapshot.
         if let Some(init) = state.init {
             task.credentials.audit = state.tasks[&init].credentials.audit;
-            let ports = &state.tasks[&init].ports;
-            task.ports.special[4] = ports.special[4];
-            if ports.special[4] == 0 {
-                // launchd publishes the system bootstrap server through the
-                // first registered port and clears its own bootstrap slot.
-                task.ports.special[4] = ports.registered[0];
-            }
+            task.ports.special[4] = state.tasks[&init].ports.bootstrap();
         }
         task.space.next = 0x1003;
         state.tasks.insert(t, task);
@@ -1712,6 +1734,7 @@ impl Kernel {
             }
             Request::SetImage(path, parent, group) => {
                 state.tasks.get_mut(&t).unwrap().image = Some((path, parent, group));
+                self.changed.notify_all();
                 return Reply::Value(Ok(0));
             }
             Request::Image(pid) => {
@@ -1946,3 +1969,35 @@ impl Kernel {
 }
 
 mod queue;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boot_requires_live_init_port_and_init_children() {
+        let kernel = Arc::new(Kernel::default());
+        let jobs = [("first", "/one"), ("second", "/two")];
+        let ready = || kernel.state.lock().unwrap().boot_ready(&jobs);
+        assert!(!ready());
+        let mut init = Client::local(kernel.clone());
+        init.claim_init().unwrap();
+        let mut first = Client::local(kernel.clone());
+        let mut second = Client::local(kernel.clone());
+        first.set_image("/one", 1, 0);
+        second.set_image("/two", 1, 0);
+        assert!(!ready());
+        second.set_image("/two", first.pid(), 0);
+        let port = init.allocate(1).unwrap();
+        assert_eq!(init.insert(port, port, 20), 0);
+        assert_eq!(init.register_ports([port, 0, 0]), 0);
+        assert!(!ready());
+        second.set_image("/usr/libexec/xpcproxy", 1, 0);
+        assert!(!ready());
+        second.set_image("/two", 1, 0);
+        assert!(ready());
+        assert_ne!(Client::local(kernel.clone()).bootstrap().unwrap(), 0);
+        assert_eq!(init.destroy(port), 0);
+        assert!(!ready());
+    }
+}

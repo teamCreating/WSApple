@@ -933,8 +933,13 @@ def main(argv=None):
             report["disabledJobs"] = disable_missing_jobs(root, data)
         with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
             try:
-                run = subprocess.run(command, env={**os.environ, "IUWP_BOOT_TRACE_DIR": str(workers)},
-                                     stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                # Standalone capture parses the normal Mach trap and audit records.
+                # Detailed service delivery records change the trap line format.
+                env = os.environ.copy()
+                env.pop("IUWP_SUPERVISED", None)
+                env.pop("IUWP_BOOT_IPC_TRACE", None)
+                env["IUWP_BOOT_TRACE_DIR"] = str(workers)
+                run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))

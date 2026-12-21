@@ -12,8 +12,10 @@ WSApple 面向两个目标。完整的 macOS 与 iOS 用户态由各自的系统
 | [Phase 1](docs/phase1.md) | 固件准备、缓存校验、默认和隔离数据目录 |
 | [Phase 2](docs/phase2.md) | 共用 Mach-O 解析、Darwin ABI、页语义与 arm64e 执行 |
 | [Phase 3](docs/phase3.md) | 共用 Mach IPC、服务授权、跨进程消息与资源回收 |
-| Phase 4、5A | [iOS 系统引导与渲染](iNT/README.md)和 [macOS 登录与 Aqua](wsm/README.md)的阶段性实现。完整桌面、主屏与注销仍需真实交互验证 |
-| Phase 5B、6 | 独立窗口、同一实例切换和发布验收按路线单独跟踪 |
+| [Phase 4](docs/phase4.md) | 系统引导、按需服务、跨进程通知与新增依赖故障隔离。两端均有真实固件记录 |
+| Phase 5A | [iOS 系统引导与渲染](iNT/README.md)和 [macOS 登录与 Aqua](wsm/README.md)的阶段性实现。完整桌面、主屏与注销仍需真实交互验证 |
+| [Phase 5B iOS](docs/phase5b-ios.md) | Windows 快捷方式唤回同一窗口、数据环境隔离、中文输入及取消与保存。macOS 独立窗口仍待验证 |
+| Phase 6 | 同一实例在系统界面与 Windows 独立窗口间切换、持久性与发布验收 |
 
 ## 在 Windows x64 上开始
 
@@ -36,6 +38,7 @@ WSApple 面向两个目标。完整的 macOS 与 iOS 用户态由各自的系统
 | 检查 iNT 模块依赖和启动器 | `./test.ps1 -Suite Quick` |
 | 检查 iNT 进程、IPC 与系统启动 | `./test.ps1 -Suite SystemBoot` |
 | 验证两端共用的 [Mach IPC 和会话](docs/phase3.md) | `./test.ps1 -Suite Phase3` |
+| 检查 [Phase 4 会话与按需服务](docs/phase4.md)的无固件用例 | `./test.ps1 -Suite Phase4` |
 | 检查 WSM 工作区 | `./test.ps1 -Suite WSM` |
 | 检查固件工具、数据隔离和启动参数 | `./test.ps1 -Suite Phase1` |
 | 检查双端选片、VM、ABI 与指令 | `./test.ps1 -Suite Phase2Offline` |
@@ -55,4 +58,27 @@ Phase 2 沿用固定版本的 Dynarmic，在[取指适配器](engines/dynarmic/a
 ./wsapple.ps1 macos run --runtime ./wsm/runtime-out -- /bin/echo hello
 ```
 
-根启动器将参数逐项传递给所选宿主，并返回它的退出码。运行各模块文档中的原生命令前，请先进入对应的 `iNT/` 或 `wsm/`。项目不分发 Apple 固件、应用或用户数据。运行范围见 [iNT 权限边界](iNT/docs/SECURITY_MODEL.md) 和 [WSM 设计](wsm/docs/02-design.md)。
+根启动器将参数逐项传递给所选宿主，并返回它的退出码。运行各模块文档中的原生命令前，请先进入对应的 `iNT/` 或 `wsm/`。
+
+### 系统会话和独立窗口
+
+工作区默认构建 WSM。在根目录执行以下命令构建 WSApple 工具，并查看系统会话及独立窗口的参数。
+
+```powershell
+cargo build --locked --release -p wsapple
+./wsm/target/release/wsapple.exe session --help
+./wsm/target/release/wsapple.exe window --help
+```
+
+先按 [Phase 1](docs/phase1.md) 准备工作区。`wsapple session` 先启动客体 PID 1，再按应用需求启动服务。[Phase 4 实测](docs/phase4.md)记录了 Windows 11 x64 上 macOS 27.3（26C62）的偏好设置服务与跨进程通知，以及 iOS 27.3（24C69）的 SpringBoard、launchd 和 notifyd 请求应答。两端的测试编辑器在新增依赖超时或崩溃后均保留原连接、未保存文字和撤销记录。
+
+复测时，`-IosSysroot` 需要包含启动文件和静态信任缓存的系统根，`-MacRuntime` 需要完整的 macOS 运行目录。两个参数可独立使用。iOS 还需构建配套的 x64 会话桥。
+
+```powershell
+./build.ps1 -Target iNT -Test -Bridge
+./test.ps1 -Suite Phase4 -IosSysroot .local/ios-24C69/firmware -MacRuntime .local/mac-26C62/firmware -Evidence .local/phase4
+```
+
+从 Windows 快捷方式启动和唤回已安装的 iOS 应用，请按 [Phase 5B iOS](docs/phase5b-ios.md) 准备 IPA 并运行 `Phase5B-iOS` 套件。此路径使用 iNT 应用模式，跨系统界面的同实例切换另行验证。
+
+项目不分发 Apple 固件、应用或用户数据。运行范围见 [iNT 权限边界](iNT/docs/SECURITY_MODEL.md) 和 [WSM 设计](wsm/docs/02-design.md)。

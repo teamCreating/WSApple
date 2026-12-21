@@ -132,21 +132,29 @@ pub fn rewrite_arm64e_instruction(insn: u32) -> Option<(u32, PatchKind)> {
     }
 
     // 3. Data-processing (1 source) PAuth instructions: 1 1 0 1 1 0 1 0 1 1 0 0 0 0 0 1 0 0 Z op[2:0] Rn Rd
-    // Top 18 bits: 0xDAC1_0000 .. 0xDAC1_4FFF (bits [31:14] == 0b110110101100000100 == 0x36B04)
     if (insn & 0xFFFF_C000) == 0xDAC1_0000 {
-        let z = (insn >> 13) & 1;
-        let op = (insn >> 10) & 0x7;
+        // The zero-modifier form reserves all Rn values except 31.
+        let zero_modifier = insn & (1 << 13) != 0;
         let rn = (insn >> 5) & 0x1F;
-        let rd = insn & 0x1F;
-        // XPACI (0xDAC1_43E0 | rd): Z=0, op=0 (with bit 14=1? Wait: XPACI is 1101101011000001 010000 11111 Rd = 0xDAC1_43E0)
-        // Here bits [31:14] == 0xDAC1_0000 covers Z=0/1, op=0..7: PACIA/B, PACDA/B, AUTIA/B, AUTDA/B, PACIZA/B, PACDZA/B, AUTIZA/B, AUTDZA/B
-        let _ = (z, op, rn, rd);
+        if zero_modifier && rn != 31 {
+            return None;
+        }
         return Some((A64_NOP, PatchKind::PacSignOrAuthToNop));
     }
     // XPACI Xd (0xDAC1_43E0 | rd) and XPACD Xd (0xDAC1_47E0 | rd)
     if (insn & 0xFFFF_FBE0) == 0xDAC1_43E0 {
         let rd = insn & 0x1F;
-        return Some((encode_and_strip_top16(rd), PatchKind::XpaciXpacdToAnd));
+        // AND (immediate) targets SP for Rd=31, while XPAC writes to XZR.
+        if rd == 31 {
+            return Some((A64_NOP, PatchKind::PacSignOrAuthToNop));
+        }
+        let op = if insn & (1 << 10) != 0 {
+            // Darwin enables TBI for data. Preserve the tag byte on XPACD.
+            0x9248_DC00 | (rd << 5) | rd // AND Xd, Xd, #0xff00ffffffffffff
+        } else {
+            encode_and_strip_top16(rd)
+        };
+        return Some((op, PatchKind::XpaciXpacdToAnd));
     }
 
     // 4. PACGA Xd, Xn, Xm: 1001_1010_110_Rm_001100_Rn_Rd (mask 0xFFE0_FC00 == 0x9AC0_3000)
