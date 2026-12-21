@@ -220,11 +220,17 @@ class Media(unittest.TestCase):
                 self.assertIn(error, p.stderr)
 
     def test_budget(self):
-        p = subprocess.run([HOST, "--trace", *self.command[1:], "budget"], capture_output=True, timeout=10)
+        self.check_budget([], "budget", 16384)
+
+    def test_dyld_budget(self):
+        self.check_budget(["--dyld", BUILD / "linker-probe"], "dyld", 20480)
+
+    def check_budget(self, options, mode, pages):
+        p = subprocess.run([HOST, "--trace", *options, *self.command[1:], mode], capture_output=True, timeout=10)
         self.assertEqual((p.returncode, p.stdout), (0, b""), p.stderr)
         # Only the last page is read, released and read again after refill.
         marks = [line.strip() for line in p.stderr.splitlines() if b"media_resident=" in line]
-        self.assertEqual(marks, [b"media_resident=1 media_reserved=16384"] * 2)
+        self.assertEqual(marks, [f"media_resident=1 media_reserved={pages}".encode()] * 2)
 
 
 def macho_commands(image):

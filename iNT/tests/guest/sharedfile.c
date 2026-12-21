@@ -8,7 +8,55 @@ static long map_second(long fd, word length, int prot) {
     return call(197, 0, length, prot, map_shared, fd, page);
 }
 
+static int partial_views(void) {
+    const word path = (word)"/Data/partial.bin";
+    enum { small = 0x2c8e, large = 0x19b3e, prefix = large / page * page, tail = large - prefix };
+    long fd = call(5, path, 0xa02, 0600, 0, 0, 0);
+    CHECK(fd >= 3 && call(201, fd, small, 0, 0, 0, 0) == 0);
+    CHECK(call(154, fd, (word)"S", 1, small - 1, 0, 0) == 1);
+    long reader = call(5, path, 0, 0, 0, 0, 0);
+    CHECK(reader >= 3 && call(199, reader, 0, 2, 0, 0, 0) == small);
+    long one = call(197, 0, small, read_only, 0x40001, reader, 0);
+    CHECK(one > 0 && one % page == 0);
+    const volatile char *s = (const volatile char *)one;
+    CHECK(s[small - 1] == 'S' && !s[small] && !s[page - 1]);
+    CHECK(call(199, reader, 0, 1, 0, 0, 0) == small);
+    CHECK(call(197, one, small + 1, read_only, 0x11, reader, 0) == -22);
+    CHECK(s[small - 1] == 'S');
+    CHECK(call(197, 0, small, read_write, map_shared, fd, 0) == -22);
+    CHECK(call(74, one, page, read_write, 0, 0, 0) == -13);
+    CHECK(call(75, one, page, 11, 0, 0, 0) == -1); // MADV_ZERO
+    CHECK(call(199, reader, 0, 2, 0, 0, 0) == small);
+    CHECK(call(73, one, small, 0, 0, 0, 0) == 0);
+
+    CHECK(call(201, fd, large, 0, 0, 0, 0) == 0);
+    CHECK(call(154, fd, (word)"L", 1, large - 1, 0, 0) == 1);
+    long whole = call(197, 0, large, read_only, 0x40001, reader, 0);
+    long last = call(197, 0, 1, read_only, map_shared, reader, prefix);
+    long writer = map_second(fd, page, read_write);
+    CHECK(whole > 0 && last > 0 && writer > 0);
+    const volatile char *all = (const volatile char *)whole, *end = (const volatile char *)last;
+    // The entire final page reflects the file up to EOF, even for a shorter request.
+    CHECK(all[large - 1] == 'L' && end[tail - 1] == 'L');
+    CHECK(!all[large] && !all[prefix + page - 1] && !end[tail] && !end[page - 1]);
+    CHECK(call(74, whole, prefix + page, read_write, 0, 0, 0) == -13);
+    CHECK(call(6, reader, 0, 0, 0, 0, 0) == 0);
+    *(volatile char *)writer = 'W';
+    CHECK(all[page] == 'W');
+    CHECK(call(73, whole, prefix, 0, 0, 0, 0) == 0);
+    CHECK(call(154, fd, (word)"T", 1, large - 1, 0, 0) == 1);
+    CHECK(all[large - 1] == 'T' && end[tail - 1] == 'T' && !end[tail]);
+    CHECK(call(199, fd, 0, 2, 0, 0, 0) == large);
+    CHECK(call(6, fd, 0, 0, 0, 0, 0) == 0);
+    CHECK(call(73, whole + prefix, page, 0, 0, 0, 0) == 0);
+    CHECK(end[tail - 1] == 'T' && call(73, last, page, 0, 0, 0, 0) == 0);
+    CHECK(call(73, writer, page, 0, 0, 0, 0) == 0);
+    return 0;
+}
+
 int main(void) {
+    int error = partial_views();
+    if (error) return error;
     const word path = (word)"/Data/shared.bin";
     long fd = call(5, path, 0xa02, 0600, 0, 0, 0); // O_RDWR | O_CREAT | O_EXCL
     CHECK(fd >= 3 && call(201, fd, 3 * page, 0, 0, 0, 0) == 0);

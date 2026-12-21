@@ -7,11 +7,12 @@ static long media(long fd, word size, word offset) {
     return call(197, 0, size, 1, 0x4002, fd, offset);
 }
 
-static int budget(long fd) {
+static int budget(long fd, int dyld) {
     // The image and stack already occupy private memory. A full media
     // reservation must fit, even after touching the last file page.
     long base = media(fd, limit, page);
     if (base <= 0) return 20;
+    if (dyld && media(fd, 64 << 20, 0) <= 0) return 27;
     word last = base + limit - page;
     if (*(volatile char *)last != 'E' || media(fd, page, 0) != -12) return 21;
 
@@ -32,7 +33,7 @@ int main(int argc, char **argv) {
     long fd = call(5, (word)"/App/resource", 0, 0, 0, 0, 0);
     if (fd < 3) return 1;
     char mode = argc > 1 ? argv[1][0] : 0;
-    if (mode == 'b') return budget(fd);
+    if (mode == 'b' || mode == 'd') return budget(fd, mode == 'd');
 
     if (call(199, fd, 37, 0, 0, 0, 0) != 37) return 2;
     long base = media(fd, 8 * page, limit - 7 * page);

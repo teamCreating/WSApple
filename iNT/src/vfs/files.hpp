@@ -83,6 +83,32 @@ class Files {
     FileLocks fileLocks;
     using FileId = std::pair<uint32_t, uint64_t>;
     std::map<FileId, std::string> known;
+    // Windows may back less than a full 16 KiB guest page at EOF. Keep
+    // the real view pinned, but expose only a padded, read-only last page.
+    struct ReadTail {
+        FILE_ID_INFO id{};
+        std::shared_ptr<void> source;
+        size_t valid = 0;
+        alignas(64) std::array<uint8_t, idroid::vm::kPage> bytes{};
+        void refresh() { std::memcpy(bytes.data(), source.get(), valid); }
+    };
+    std::vector<std::weak_ptr<ReadTail>> readTails;
+
+    // VFS writes through another descriptor must also reach the padded
+    // bytes backed by the file, even after close, rename or descriptor reuse.
+    void refreshTails(HANDLE handle) {
+        if (readTails.empty()) return;
+        FILE_ID_INFO id{};
+        if (!GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof id)) return;
+        std::erase_if(readTails, [&](const auto& weak) {
+            auto page = weak.lock();
+            if (!page) return true;
+            if (page->id.VolumeSerialNumber == id.VolumeSerialNumber &&
+                !std::memcmp(&page->id.FileId, &id.FileId, sizeof id.FileId)) page->refresh();
+            return false;
+        });
+    }
+
     static constexpr FileId appDirectory{0, 3}; // device 0 also holds null and console
     static constexpr FileId passwdId{0, 4};
     static constexpr FileId hostsId{0, 5};
@@ -925,9 +951,10 @@ public:
 
     // Views are shared by file identity in the Windows cache manager. Map
     // from a host allocation boundary and expose just the guest subrange.
-    Result sharedView(uint64_t fd, uint64_t offset, uint64_t size, bool writable,
-                      std::shared_ptr<void>& out) const {
+    Result sharedView(uint64_t fd, uint64_t offset, uint64_t requested, bool writable,
+                      std::shared_ptr<void>& out, std::shared_ptr<void>& tail) {
         using namespace idroid::darwin;
+        auto size = idroid::vm::round_up(requested);
         const auto& file = files.at(fd);
         if (auto object = file.description->object) {
             auto pool = file.description->pool;
@@ -943,9 +970,12 @@ public:
             return {EACCES_, true};
         LARGE_INTEGER length{};
         if (!GetFileSizeEx(file.handle, &length)) return failure();
-        // Don't extend a file on mmap or expose inaccessible host pages at EOF.
-        if (offset > uint64_t(length.QuadPart) || size > uint64_t(length.QuadPart) - offset)
+        // Only rounding a read-only request may run past EOF. Never grow
+        // the file on mmap or give a writable mapping a detached tail.
+        if (offset > uint64_t(length.QuadPart) || (writable ? size : requested) > uint64_t(length.QuadPart) - offset)
             return {EINVAL_, true};
+        auto mapped = std::min(size, uint64_t(length.QuadPart) - offset);
+        auto prefix = idroid::vm::round_down(mapped);
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
         uint64_t skip = offset % system.dwAllocationGranularity;
@@ -954,20 +984,30 @@ public:
                                           0, 0, nullptr);
         if (!section) return failure();
         auto view = MapViewOfFile(section, writable ? FILE_MAP_WRITE : FILE_MAP_READ,
-                                  DWORD(aligned >> 32), DWORD(aligned), size_t(skip + size));
+                                  DWORD(aligned >> 32), DWORD(aligned), size_t(skip + mapped));
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
-        if (view && !offset && !writable && file.readable && !file.readOnlyMount &&
+        if (!view) return status;
+        // Only complete host-backed guest pages qualify for file transport.
+        if (prefix && !offset && !writable && file.readable && !file.readOnlyMount &&
             hasSystemData() && within(file.name, Mounts::systemDataRoot)) {
             HANDLE reader = nullptr;
             if (DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &reader,
-                                FILE_GENERIC_READ, FALSE, 0)) {
-                out = {view, FileReader{{reader, CloseHandle}, view, size}};
-                return status;
-            }
+                                FILE_GENERIC_READ, FALSE, 0))
+                out = {view, FileReader{{reader, CloseHandle}, view, prefix}};
         }
-        if (view) out = std::shared_ptr<void>(std::shared_ptr<void>(view, UnmapViewOfFile),
+        if (!out) out = std::shared_ptr<void>(std::shared_ptr<void>(view, UnmapViewOfFile),
                                              static_cast<uint8_t*>(view) + skip);
+        if (mapped != prefix) {
+            auto page = std::make_shared<ReadTail>();
+            if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &page->id, sizeof page->id)) return failure();
+            page->source = {out, static_cast<uint8_t*>(out.get()) + prefix};
+            page->valid = size_t(mapped - prefix);
+            page->refresh();
+            std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
+            readTails.push_back(page);
+            tail = {page, page->bytes.data()};
+        }
         return status;
     }
 
@@ -1210,6 +1250,7 @@ public:
         DWORD count = 0;
         bool ok = writing ? WriteFile(h, data, length, &count, nullptr) :
                             ReadFile(h, data, length, &count, nullptr);
+        if (ok && writing && count) refreshTails(h);
         return ok ? Result{count} : failure();
     }
 

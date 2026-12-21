@@ -299,7 +299,7 @@ class Process {
     size_t cachePages = 0, cachePageLimit = maxMapped / kPage;
     // Charge every page in a resilient file mapping, including cold pages.
     // Replacing a resource with writable memory must still fit the heap.
-    size_t mediaPages = 0;
+    size_t mediaPages = 0, mediaPageLimit = maxMapped / kPage;
     size_t loadedMediaPages = 0;
     size_t chargedPages = 0;
     uint64_t privateLimitBytes() const {
@@ -323,7 +323,7 @@ class Process {
         ++chargedPages;
     }
     uint64_t mediaAvailable(size_t replaced = 0) const {
-        return maxMapped - (mediaPages - replaced) * kPage;
+        return (mediaPageLimit - (mediaPages - replaced)) * kPage;
     }
     uint64_t privateAvailable(size_t replaced = 0) const {
         uint64_t budget = ports.kernel.memorySize;
@@ -371,10 +371,13 @@ class Process {
     // Both CPU loads and syscall copyin must see the same bytes. Leave cold
     // pages unmapped so partial unmaps never copy a whole file in Unicorn.
     void loadMedia(uint64_t address, Page& page) {
-        auto source = std::move(page.source);
+        if (loadedMediaPages >= maxMapped / kPage)
+            throw std::runtime_error("media exceeds resident memory budget (" +
+                                     std::to_string(maxMapped >> 20) + " MiB)");
         std::array<uint8_t, kPage> data;
-        auto count = source->readPage(address, data.data());
+        auto count = page.source->readPage(address, data.data());
         memory.map(address, kPage, page.prot, Bytes(data.data(), count));
+        page.source.reset();
         ++loadedMediaPages;
         if (ports.trace && (loadedMediaPages == 1 || loadedMediaPages % 64 == 0))
             std::fprintf(stderr, " media_resident=%zu media_reserved=%zu\n", loadedMediaPages, mediaPages);
@@ -2786,9 +2789,9 @@ class Process {
         // the final page to be padded.
         std::vector<uint8_t> bytes;
         std::shared_ptr<Files::Media> media;
-        std::shared_ptr<void> view;
+        std::shared_ptr<void> view, tail;
         if (live) {
-            auto mapped = files.sharedView(a[4], a[5], size, a[2] & 2, view);
+            auto mapped = files.sharedView(a[4], a[5], a[1], a[2] & 2, view, tail);
             if (mapped.error) return mapped;
         } else if (lazy) {
             auto opened = files.openMedia(a[4], base, a[5], size, media);
@@ -2814,7 +2817,15 @@ class Process {
         if (replaced && machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
             return {EACCES_, true};
         auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient || readOnlySnapshot) ? 1 : 3;
-        reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view));
+        if (tail) {
+            auto prefix = size - kPage;
+            if (prefix) reserve(base, prefix, unsigned(a[2]), {}, true, maximum, {}, std::move(view));
+            reserve(base + prefix, kPage, unsigned(a[2]), {}, true, maximum, {}, std::move(tail));
+            // Both backings belong to the same guest mmap region.
+            for (auto p = base; p < base + size; p += kPage) pages.at(p).setRegion(base, size);
+        } else {
+            reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view));
+        }
         if (vmFlags & purgeable) makePurgeable(base, size);
         return {base};
     }
@@ -3216,6 +3227,9 @@ public:
         if (image.viaDyld && cache) {
             ports.kernel.memorySize = 1ull << 30;
             cachePageLimit = dyldCachePages;
+            // Setup reserves ~283 MiB of read-only resources on 24C69.
+            // Bound cold mappings separately from the 256 MiB resident cap.
+            mediaPageLimit = (320ull << 20) / kPage;
             if (!paths.init) ports.enableTrust(paths.systemTrust, paths.trustServer);
             if (!paths.init && !paths.systemPid && !paths.home.empty() && !paths.trustServer)
                 ports.enableKeychain();
