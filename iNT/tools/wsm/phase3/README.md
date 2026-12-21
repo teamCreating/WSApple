@@ -99,6 +99,7 @@ WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。Windows 
 | 账户 | UID 和主组 | 可选附属组 | 执行路径 | 签名标识 |
 | --- | --- | --- | --- | --- |
 | _installd | 33 | 299 | `/usr/libexec/installd` | `com.apple.installd` |
+| _distnote | 241 | 无 | `/usr/sbin/distnoted` | `com.apple.distnoted` |
 | _timed | 266 | 250、281、299 | `/usr/libexec/timed` | `com.apple.timed` |
 | _securityd | 64 | 250、299 | `/usr/libexec/securityd` | `com.apple.securityd` |
 | _iconservices | 276 | 299 | `/System/Library/CoreServices/iconservicesagent` | `com.apple.iconservicesagent` |

@@ -532,7 +532,7 @@ mod tests {
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 0), (0, 501), (501, 20), (502, 501), (u32::MAX, 501),
                            (272, 501), (501, 272), (272, 272), (33, 501), (33, 33), (266, 501), (266, 266),
-                           (276, 501), (276, 276), (263, 501), (263, 263)] {
+                           (276, 501), (276, 276), (263, 501), (263, 263), (241, 501), (241, 241)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
@@ -573,6 +573,11 @@ mod tests {
         check_fixed_proxy_role(263);
     }
 
+    #[test]
+    fn boot_bootstrap_proxy_distnoted_preserves_audit_and_rejects_mixed_ids() {
+        check_fixed_proxy_role(241);
+    }
+
     fn check_fixed_proxy_role(role: u32) {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
@@ -595,7 +600,7 @@ mod tests {
                            (role, 501), (role, 272), (501, 501), (272, 272), (0, 0)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
-        for other in [33, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
+        for other in [33, 241, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
             for (uid, gid) in [(0, other), (other, role), (role, other), (other, other)] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
             }
@@ -623,7 +628,7 @@ mod tests {
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501), (33, 272), (33, 33), (266, 272), (266, 266),
-                           (276, 272), (276, 276), (263, 272), (263, 263)] {
+                           (276, 272), (276, 276), (263, 272), (263, 263), (241, 272), (241, 241)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
@@ -694,6 +699,7 @@ mod tests {
             let mut child = unsafe { Box::from_raw(child) };
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 241), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 266), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 64), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 276), 0);

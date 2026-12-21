@@ -1000,3 +1000,9 @@ x64 trust_ports 回归退出 0，观察到阶段 1、2、3、4 和间隔 0、10�
 fresh3-123218 中 SpringBoard 的普通只读共享映射在非整页 EOF 返回 EINVAL。按请求原长核对边界，完整页仍使用 Windows 共享视图，最后不足 16 KiB 的页保留原视图并在 EOF 后补零。两段保留同一 guest 区域，WSM 文件传输只导出完整前缀。用文件 ID 跟踪同一工作进程的 VFS 写入并刷新存活的尾页。跨进程写入与文件增长尚不能同步至补零尾页。越界和需要补零的可写请求仍拒绝，测试覆盖短文件、非零偏移、前缀释放、尾页更新及宿主文件长度。
 
 Setup 第 18289 行请求映射 AppleSDGothicNeo.ttc 时总计需预留约 282 MiB，已读入量约 5 MiB。仅有 dyld 与缓存的进程把延迟加载的只读媒体预留上限调至 320 MiB，实际读入仍限制为 256 MiB，单次限制不变。原宿主新增测试在第二次映射返回 ENOMEM，重建 x64 宿主和 arm64 测例后 Media、Cache、SystemRoot 共 53 项及 Runtime.test_shared_file_views 通过，含越限拒绝、部分撤销和重新占用、跨进程文件传输。上述修复是否影响原版首屏仍需新卷复测。
+
+## 2026-12-21 14:19:27 UTC+08:00 · iOS 5A · 让 WSM 接受 distnoted 的固定身份
+
+fresh4 中 xpcproxy 为原版 distnoted 调用 setgid(241) 时收到 ENOTSUP，作业以 78 退出。宿主已有路径和签名限制，WSM 的固定服务表仍缺少 _distnote。补入 241 并同步角色文档，沿用降权顺序和审计检查。新增混合身份、普通子任务与租用子任务拒绝测试。
+
+旧桥测试复现 35 通过、1 失败。重建 WSM release 后 36 通过、0 失败、3 筛除。test_phase5a.py 40 项通过。24C69 新卷 fresh5-134617 的 workers/21.stderr.log 第 628、657 行确认原版 /usr/sbin/distnoted 以 uid=gid=241、父进程 1 启动并完成 dyld 登记，尚未验证完整服务功能。窗口出现原版上滑提示，第 910 帧发送一次 F8，backboardd 收到完整的六个触摸阶段，SpringBoard 收到对应通知，仍未观察到语言选择或主屏。
