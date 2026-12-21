@@ -450,6 +450,18 @@ static bool checkFixedProxyRoles() {
         target.identity.identifier = identifier;
         c = {id, id, 1, {id}};
     };
+    role(241, "/usr/sbin/distnoted", "com.apple.distnoted");
+    if (!ok()) return false;
+    c.gid = 501;
+    if (ok()) return false;
+    c = {241, 241, 2, {241, 299}};
+    if (ok()) return false;
+    c.groupCount = 1;
+    request.path = "/usr/sbin/other";
+    if (ok()) return false;
+    request.path = "/usr/sbin/distnoted";
+    target.identity.identifier = "com.apple.distnoted.xpc.daemon"; // job label
+    if (ok()) return false;
     role(266, "/usr/libexec/timed", "com.apple.timed");
     c = {266, 266, 4, {266, 250, 281, 299}};
     if (!ok()) return false;

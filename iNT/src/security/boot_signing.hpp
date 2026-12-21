@@ -145,6 +145,7 @@ struct ProxyRole {
 // Only validate groups actually requested by initgroups. Never add a group.
 inline constexpr ProxyRole proxyRoles[] = {
     {33,  true,  "/usr/libexec/installd",  "com.apple.installd",  {299}},
+    {241, true,  "/usr/sbin/distnoted",    "com.apple.distnoted", {}},
     {266, true,  "/usr/libexec/timed",     "com.apple.timed",     {250, 281, 299}},
     {64,  true,  "/usr/libexec/securityd", "com.apple.securityd", {250, 299}},
     {276, true,  "/System/Library/CoreServices/iconservicesagent",

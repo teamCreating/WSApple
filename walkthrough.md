@@ -972,3 +972,9 @@ fresh-115625 的启动日志第 6319–6345 行显示，创建 /private/var/mobi
 fresh-115625 中 budd 和 Setup 共五次查询 com.apple.corefollowup.agent 失败，Setup 的目录查询也报告缺少 CoreFollowUp.framework。按已有 launchd 作业在导出清单中加入框架顶层，并将 com.apple.followupd 作为辅助服务独立核对，保持主验收条件不变。
 
 从同一 24C69 IPSW 单独取出的 followupd 经签名和静态信任缓存检查通过（类别 3）。复制至本地测试根后对 followupd 和 Info.plist 分别比对 SHA-256 一致。test_phase5a.py 共 39 项通过。是否已经响应查询还需要新卷启动验证。
+
+## 2026-12-21 12:37:28 UTC+08:00 · iOS 5A · 限定分布式通知服务身份
+
+全新诊断卷 fresh3-123218 的启动日志第 24535、27088 行显示 distnoted 作业经 xpcproxy 启动后退出 78。工作进程 21 第 470 行切换组 241 返回 EPERM。24C69 的作业、passwd 及 group 指向 _distnote 241/241，CodeDirectory 标识为 com.apple.distnoted。将该角色加入现有受限表，仅允许原版系统代理按既有父进程、服务及信任检查启动 /usr/sbin/distnoted，不允许附加组。拒绝不一致的组、路径和用作业标签代替签名标识。
+
+新用例先返回 15，补齐角色后同一 codesign 测试及原版 distnoted 静态验证退出 0，签名特殊槽 7 通过，命中 3854 项缓存中类别 1、标志 0 的记录。原版服务在新宿主上的启动仍待核对。
