@@ -1012,3 +1012,8 @@ fresh4 中 xpcproxy 为原版 distnoted 调用 setgid(241) 时收到 ENOTSUP，�
 fresh5 的一次 F8 已抵达 backboardd，SpringBoard 未能逐次处理手势中段。把系统窗口快捷上滑的六个样本改为按实际发送时间间隔至少 240 毫秒客体时间，完整手势至少 1.2 秒。稳定、冷却和中断阈值仍为 350 毫秒，普通指针与 F9 行为不变。
 
 旧实现未通过新增的提前发样检查。Zig 0.14.1 的 pointer、io_digitizer 和 io_digitizer_event 测试通过，覆盖倍率 1、4、12、64，边界、迟到顺延、取消与订阅变化。pointer 仍有四处既有 imeCaret 初始化警告。带临时观测的 24C69 新卷 watch6-150731 第 1796 帧发出一次 F8，SpringBoard 记录四次移动与 dismiss-ended，欢迎层退场，客体显示重启后输入密码。未录入密码。观测代码未纳入提交。该轮退出 125，主屏与设置往返仍未验收。
+## 2026-12-21 17:33:02 UTC+08:00 · iOS 5A · 补入原版 configd 并单独记录启动证据
+
+在 24C69 的导出清单和进程证据中补入 /usr/libexec/configd，便于跟踪 Setup 依赖的系统配置服务。保留两项核心启动目标和原始 launchd.plist。诊断卷只有在程序缺失时才停用该作业。
+
+test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机系统根已核对原版文件的 SHA-256 为 13993D0A15FA76AA03F8F2BB8A141363F73665817B49F16BAE09208EB88DC612，启动和服务可用性待新卷实测。

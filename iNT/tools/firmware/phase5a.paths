@@ -8,6 +8,7 @@ System/Library/UserManagement
 System/Library/Fonts/Core
 usr/libexec/usermanagerd
 usr/libexec/wirelessperceptiond
+usr/libexec/configd
 usr/libexec/containermanagerd
 usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper

@@ -465,7 +465,7 @@ class BootEvidence(unittest.TestCase):
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
                   budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
                   "com.apple.mobile.keybagd", "com.apple.applekeystored",
-                  "com.apple.distnoted.xpc.daemon", "com.apple.followupd")
+                  "com.apple.distnoted.xpc.daemon", "com.apple.followupd", "com.apple.configd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
@@ -1319,6 +1319,34 @@ class BootEvidence(unittest.TestCase):
                        BITMAP[:54] + b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x56\x00"):
             panel.write_bytes(pixels)
             self.assertFalse(inspect()["verified"])
+
+    def test_configd_override_tracks_extracted_program(self):
+        label, program = "com.apple.configd", "/usr/libexec/configd"
+        self.assertEqual(phase5a.SERVICES[label], program)
+        self.assertNotIn(label, phase5a.TARGETS)
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        original = plistlib.dumps({"LaunchDaemons": {
+            "/System/Library/LaunchDaemons/com.apple.configd.plist": {
+                "Label": label, "ProgramArguments": [program],
+                "MachServices": {"com.apple.SystemConfiguration.configd": True}},
+        }})
+        config.write_bytes(original)
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    executable = self.root / program.lstrip("/")
+                    executable.parent.mkdir(parents=True)
+                    executable.touch()
+                self.evidence = self.folder / ("present" if present else "missing")
+                self.args[-1] = str(self.evidence)
+                code, report = self.run_collector("--disable-missing-jobs")
+                self.assertEqual(code, 0)
+                self.assertEqual(report["disabledJobs"], {} if present else {label: program})
+                overrides = self.evidence / "var/db/com.apple.xpc.launchd/disabled.plist"
+                self.assertEqual(plistlib.loads(overrides.read_bytes()), {} if present else {label: True})
+                self.assertFalse(report["services"][label]["imageVerified"])
+                self.assertEqual(config.read_bytes(), original)
 
     def test_diagnostic_subset_only_changes_new_volume(self):
         config = self.root / "System/Library/xpc/launchd.plist"

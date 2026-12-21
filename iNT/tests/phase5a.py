@@ -23,6 +23,7 @@ TARGETS = {
 SERVICES = {
     **TARGETS,
     "com.apple.wirelessperceptiond": "/usr/libexec/wirelessperceptiond",
+    "com.apple.configd": "/usr/libexec/configd",
     "com.apple.notifyd": "/usr/sbin/notifyd",
     "com.apple.runningboardd": "/usr/libexec/runningboardd",
     "com.apple.logd": "/usr/libexec/logd",
