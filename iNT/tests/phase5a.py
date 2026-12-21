@@ -42,6 +42,7 @@ SERVICES = {
     "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
     "com.apple.mobile.keybagd": "/usr/libexec/keybagd",
     "com.apple.applekeystored": "/usr/libexec/applekeystored",
+    "com.apple.distnoted.xpc.daemon": "/usr/sbin/distnoted",
     "com.apple.securityd": "/usr/libexec/securityd",
     "com.apple.timed": "/usr/libexec/timed",
     "com.apple.trustd": "/usr/libexec/trustd",

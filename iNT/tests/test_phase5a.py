@@ -464,10 +464,12 @@ class BootEvidence(unittest.TestCase):
         budd = "com.apple.purplebuddy.budd"
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
                   budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
-                  "com.apple.mobile.keybagd", "com.apple.applekeystored")
+                  "com.apple.mobile.keybagd", "com.apple.applekeystored",
+                  "com.apple.distnoted.xpc.daemon")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
+        self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
         self.assertNotIn(budd, phase5a.TARGETS)
         for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
             self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)

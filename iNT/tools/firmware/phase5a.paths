@@ -23,6 +23,7 @@ System/Library/PrivateFrameworks/SleepDaemon.framework
 usr/libexec/mobileactivationd
 usr/libexec/keybagd
 usr/libexec/applekeystored
+usr/sbin/distnoted
 System/Library/PrivateFrameworks/MobileKeyBag.framework
 System/Library/PrivateFrameworks/AppleKeyStore.framework
 usr/libexec/securityd

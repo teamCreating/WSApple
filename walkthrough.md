@@ -948,3 +948,9 @@ pointer 回归覆盖多种时钟倍率、焦点、超时、输入互斥和订阅
 全新卷上 runningboardd 打开临时目录和 MobileGestalt 查询缓存时，所带的 O_UNIQUE 触发了不支持标志的错误。现在只在打开阶段消费这个标志，按最终句柄校验链接数，在截断前对多硬链接文件返回 ENOTCAPABLE。原有拒绝符号链接和非唯一文件的限制保留，标志不随描述符继承。
 
 新增目录用例在修改前复现失败，修改后 inbox 与 mutations 编译运行通过。覆盖不存在及新建缓存、目录、读回、模式、继承和链接保护。该改动修正打开语义，是否影响原版首次设置还需要用新的数据卷验证。
+
+## 2026-12-21 12:18:08 UTC+08:00 · iOS 5A · 补齐原版分布式通知服务
+
+在 scheduled-103725 中，backboardd、SpringBoard 与 Setup 查询 com.apple.distributed_notifications@1v3 时均失败。按 24C69 的 launchd.plist 把 com.apple.distnoted.xpc.daemon 对应的 /usr/sbin/distnoted 计入服务清单和报告，并固定提取路径的测试。由 launchd 按原作业配置启动，服务是否实际运行以新卷日志为准。
+
+从同版 IPSW 单独提取并经 codesign.exe --static-trust 核对特殊槽 7 和固件信任缓存（类别 1），确认 SHA-256 一致后补入本地测试系统根，未提交固件。test_phase5a.py 全部 39 项通过。补入之前 fresh-115625 在第 182 帧上滑后回到上滑提示，关闭窗口退出码 0，仅确认面板和目标镜像。
