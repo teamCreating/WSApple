@@ -11,7 +11,8 @@ param(
     [string]$Evidence,
     [string]$MacRuntime,
     [string]$MacHost = "$PSScriptRoot/../wsm/target/release/wsm.exe",
-    [string]$ZigPath = "$PSScriptRoot/../iNT/.venv/Lib/site-packages/ziglang/zig.exe"
+    [string]$ZigPath = "$PSScriptRoot/../iNT/.venv/Lib/site-packages/ziglang/zig.exe",
+    [string]$RoutingTrain
 )
 
 $ErrorActionPreference = 'Stop'
@@ -44,6 +45,12 @@ function Invoke-SystemSessionChecks {
 $python = "$PSScriptRoot/../iNT/.venv/Scripts/python.exe"
 if (!(Test-Path -LiteralPath $python)) { $python = 'python' }
 $options = @()
+if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
+    if ($Suite -eq 'Phase4' -or !$RoutingIpa -or !$RoutingTrain) {
+        throw 'An online train query requires a Phase5B suite, -RoutingIpa and a train number.'
+    }
+    $options += '--routing-train', $RoutingTrain
+}
 if ($Evidence) {
     $options += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
 }

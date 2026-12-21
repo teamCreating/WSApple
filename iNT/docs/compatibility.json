@@ -457,15 +457,16 @@
       "host": "Windows 11 x64",
       "cpu": "Unicorn",
       "graphics": "SwiftUI / UIKit",
-      "services": ["system dyld", "UIKit"],
-      "permissions": ["network off", "isolated test app container"],
+      "services": ["system dyld", "UIKit", "DNS", "HTTPS with iOS trustd"],
+      "permissions": ["network off for window tests", "client for an opt-in online train query", "isolated test app container"],
       "verified": [
         "EMURoutingTrackerFramework page verification and executable mapping by system dyld",
         "Query to Favorites using Win32 mouse input, then shortcut reactivation with the same tab, PID and HWND",
-        "Clean exit with the original application, framework and Info.plist bytes intact"
+        "Clean exit with the original application, framework and Info.plist bytes intact",
+        "Online G2 trainset history returned multiple dated records in a fresh temporary container"
       ],
       "known_issues": [
-        "Online queries, the widget and Windows ARM64 remain unverified",
+        "Station-pair searches, the widget and Windows ARM64 remain unverified",
         "A separate headless capture exceeded the default instruction budget"
       ],
       "evidence": ["../../docs/phase5b-ios.md#embedded-framework-regression"]

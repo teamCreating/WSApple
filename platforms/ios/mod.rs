@@ -12,8 +12,9 @@ const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const DYLD: &str = "usr/lib/dyld";
 const TRAMPOLINES: &str = "usr/lib/libobjc-trampolines.dylib";
 const CACHE_DIR: &str = "System/Library/Caches/com.apple.dyld";
-const RESOURCE_LISTS: [&str; 3] = [
+const RESOURCE_LISTS: &[&str] = &[
     include_str!("../../iNT/tools/firmware/uikit.paths"),
+    include_str!("../../iNT/tools/firmware/trust.paths"),
     include_str!("../../iNT/tools/firmware/boot.paths"),
     include_str!("../../iNT/tools/firmware/home.paths"),
 ];

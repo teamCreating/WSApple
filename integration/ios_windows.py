@@ -297,6 +297,36 @@ def exercise_routing(workspace, shortcut, ipa, record):
                 raise AssertionError(f"installed file differs from the original IPA: {relative}")
 
 
+def query_train(shortcut, train, record):
+    # The online case starts with an empty container. The offline test above
+    # must never supply saved results or an existing process for this launch.
+    with shortcut.open() as app:
+        app.click(.33, .072)
+        app.marker(b"pointer up")
+        for char in train:
+            app.post(0x102, ord(char), 1)  # WM_CHAR
+        app.click(.5, .124)
+        app.marker(b"pointer up")
+
+        def results():
+            # Look for multiple populated train/date rows. A title, spinner
+            # or error dialog alone cannot satisfy these checks.
+            image = frame(app)
+            for y in (44, 88, 132):
+                for left, right in ((44, 215), (230, 382)):
+                    field = image.crop((left, y, right, y + 44)).convert("L")
+                    if sum(field.histogram()[:175]) < 80:
+                        return False
+            return True
+
+        app.wait(results, f"live routing results for {train}", timeout=75, poll_ms=250)
+        record("routing-online", frame(app))
+        with open(app.trace.name, "rb") as trace:
+            if not any(re.search(rb"trustd reply .* verdict=4\b", line) for line in trace):
+                raise AssertionError("no successful system TLS trust evaluation")
+        print(f"Online routing query {train} displayed train and date rows.", flush=True)
+
+
 def exercise(options):
     def record(name, image):
         if options.evidence:
@@ -326,6 +356,10 @@ def exercise(options):
                                                       "temporary", identifier, "-Temporary"))
             elif label == "routing":
                 exercise_routing(workspace, primary, ipa, record)
+                if options.routing_train:
+                    online = Shortcut(options, workspace, desktop, "routing-online", identifier,
+                                      "-Temporary", "-Network", "client")
+                    query_train(online, options.routing_train, record)
             else:
                 document = primary.home / "Documents/Vault/Example.txt"
                 document.parent.mkdir()
@@ -343,7 +377,11 @@ if __name__ == "__main__":
         parser.add_argument("--" + argument, type=Path, required=True)
     for argument in ("calculator", "filemanager", "routing", "evidence"):
         parser.add_argument("--" + argument, type=Path)
+    parser.add_argument("--routing-train", help="also query this train number online in a fresh container")
     options = parser.parse_args()
+    if options.routing_train is not None:
+        if not options.routing or not re.fullmatch(r"[A-Za-z]*[0-9]+", options.routing_train):
+            parser.error("--routing-train requires --routing and a train number such as G2")
     if bool(options.calculator) != bool(options.filemanager) or not (options.calculator or options.routing):
         parser.error("supply --calculator and --filemanager together, --routing, or both")
     exercise(options)

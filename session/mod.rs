@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf, absolute};
 use std::process::{Command, ExitStatus};
 
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
@@ -20,6 +21,18 @@ pub enum Environment {
     Default,
     Isolated(String),
     Temporary,
+}
+
+/// Network policy for a newly launched standalone iOS window.
+#[derive(Debug, Clone, Copy, Default, ValueEnum)]
+pub enum WindowNetwork {
+    /// Disable guest networking.
+    #[default]
+    Off,
+    /// Allow connections to local loopback services only.
+    Loopback,
+    /// Allow outbound LAN and internet connections and host DNS resolution.
+    Client,
 }
 
 #[derive(Debug, Serialize)]
@@ -219,10 +232,14 @@ impl Session<'_> {
         python: &Path,
         host: Option<&Path>,
         display: Option<&str>,
+        network: WindowNetwork,
         trace: bool,
     ) -> Result<Command> {
         let launcher = Path::new(env!("CARGO_MANIFEST_DIR")).join("iNT/tools/ipa.py");
         normal_file(&launcher)?;
+        let mode = network
+            .to_possible_value()
+            .context("invalid window network mode")?;
         let mut cmd = self.child(python);
         cmd.args(["-B", "-E", "-s", "-X", "utf8"])
             .arg(launcher)
@@ -234,7 +251,7 @@ impl Session<'_> {
                 "--reuse-window",
                 "--auto-uikit",
                 "--network",
-                "off",
+                mode.get_name(),
             ])
             .arg("--sysroot")
             .arg(&self.workspace.firmware.system)

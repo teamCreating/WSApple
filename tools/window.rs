@@ -3,7 +3,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser};
-use wsapple::{Workspace, session::Environment};
+use wsapple::{
+    Workspace,
+    session::{Environment, WindowNetwork},
+};
 
 #[derive(Args)]
 pub struct Selection {
@@ -43,6 +46,9 @@ pub struct Window {
     /// Guest canvas in points, optionally followed by @scale.
     #[arg(long)]
     display: Option<String>,
+    /// Network access for a new process. Reopening a window keeps its original access.
+    #[arg(long, value_enum, default_value = "off")]
+    network: WindowNetwork,
     /// Write a separate host trace for each launch in this directory.
     #[arg(long)]
     trace_dir: Option<PathBuf>,
@@ -69,6 +75,7 @@ impl Window {
             &self.python,
             self.host.as_deref(),
             self.display.as_deref(),
+            self.network,
             self.trace_dir.is_some(),
         )?;
         let mut errors = if let Some(path) = self.trace_dir {

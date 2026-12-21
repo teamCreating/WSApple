@@ -24,7 +24,8 @@ param(
     [string]$ZigPath,
     [string]$Evidence,
     [string]$FileManagerIpa,
-    [string]$RoutingIpa
+    [string]$RoutingIpa,
+    [string]$RoutingTrain
 )
 $ErrorActionPreference = 'Stop'
 $phase1Args = 'RustBin', 'IosSysroot', 'IosBuild', 'MacHost', 'ZigPath'
@@ -42,7 +43,7 @@ if ($Suite -eq 'Phase1') {
     & "$PSScriptRoot/integration/phase1.ps1" @options
     exit 0
 }
-if ($PSBoundParameters.Keys | Where-Object { $_ -in $phase1Args -or $_ -in 'Evidence', 'FileManagerIpa', 'RoutingIpa' }) {
+if ($PSBoundParameters.Keys | Where-Object { $_ -in $phase1Args -or $_ -in 'Evidence', 'FileManagerIpa', 'RoutingIpa', 'RoutingTrain' }) {
     throw 'The selected arguments require a matching Phase1, Phase4 or Phase5B suite.'
 }
 if ($Suite -in 'Phase2Offline','Phase2') {

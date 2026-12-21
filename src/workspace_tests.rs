@@ -171,7 +171,8 @@ fn windows_share_the_installed_program_but_use_the_selected_home() -> Result<()>
     let second = ws.select(Environment::Isolated("private".into()), Some(app.into()))?;
     let fresh = ws.select(Environment::Temporary, Some(app.into()))?;
     for session in [&first, &second, &fresh] {
-        let command = session.window_command(Path::new("python"), None, None, false)?;
+        let command =
+            session.window_command(Path::new("python"), None, None, Default::default(), false)?;
         let args: Vec<_> = command.get_args().collect();
         let option = |name: &str| args[args.iter().position(|&arg| arg == name).unwrap() + 1];
         assert_eq!(option("--library"), apps);
@@ -183,6 +184,19 @@ fn windows_share_the_installed_program_but_use_the_selected_home() -> Result<()>
         for flag in ["--window", "--reuse-window", "--auto-uikit"] {
             assert!(args.iter().any(|&arg| arg == flag));
         }
+    }
+    for (network, name) in [
+        (session::WindowNetwork::Loopback, "loopback"),
+        (session::WindowNetwork::Client, "client"),
+    ] {
+        let command = first.window_command(Path::new("python"), None, None, network, false)?;
+        let args: Vec<_> = command.get_args().collect();
+        let modes: Vec<_> = args
+            .windows(2)
+            .filter(|pair| pair[0] == "--network")
+            .map(|pair| pair[1])
+            .collect();
+        assert_eq!(modes, [name]);
     }
     assert_ne!(first.home, second.home);
     assert_ne!(second.home, fresh.home);

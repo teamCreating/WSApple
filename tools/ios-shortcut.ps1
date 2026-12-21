@@ -10,7 +10,8 @@ param(
     [string]$Python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source,
     [string]$HostPath,
     [ValidatePattern('^\d+(\.\d+)?x\d+(\.\d+)?(@\d+(\.\d+)?)?$')][string]$Display,
-    [string]$TraceDirectory
+    [string]$TraceDirectory,
+    [ValidateSet('off', 'loopback', 'client')][string]$Network
 )
 
 $ErrorActionPreference = 'Stop'
@@ -29,6 +30,7 @@ $workspace = Convert-Path -LiteralPath $Workspace
 $arguments = @("--workspace=$workspace", "--app=$App")
 if ($PSBoundParameters.ContainsKey('Isolated')) { $arguments += "--isolated=$Isolated" }
 if ($Temporary) { $arguments += '--temporary' }
+if ($PSBoundParameters.ContainsKey('Network')) { $arguments += "--network=$($Network.ToLowerInvariant())" }
 
 # Use the same verified selector as a launch. A temporary link has no
 # persistent identity, so it must not create or stamp a default container.

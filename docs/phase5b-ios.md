@@ -48,7 +48,28 @@ The links target `wsapple-window.exe`, which starts the app without a console. F
 
 The launcher rechecks the firmware inventory on every open, which can take several seconds. All environments share the versioned installation in `Apps`. Each uses its own [Phase 1 data directory](phase1.md#run-with-a-data-environment). The native host and approved helpers use the selected home. The host derives window ownership and the taskbar AppUserModelID from that directory's Windows file identity. A persistent shortcut carries the same ID. A temporary link has no fixed ID.
 
-The launcher selects the embedded presenter or stages a private UIKit runtime as needed. Networking stays off. Use `-Display 390x844` to specify the canvas, `-Python` to choose an interpreter, or `-HostPath` to select another native executable. The bridge still comes from `iNT/build/Runtime`. For diagnostics, `-TraceDirectory` or `--trace-dir` writes a separate log per open to an existing directory. Traces may include private app data. Forced termination of the launcher itself can leave a temporary volume behind.
+The launcher selects the embedded presenter or stages a private UIKit runtime as needed. Use `-Display 390x844` to specify the canvas, `-Python` to choose an interpreter, or `-HostPath` to select another native executable. The bridge still comes from `iNT/build/Runtime`. For diagnostics, `-TraceDirectory` or `--trace-dir` writes a separate log per open to an existing directory. Traces may include private app data. Forced termination of the launcher itself can leave a temporary volume behind.
+
+## Window networking
+
+Networking defaults to `off`. Use `-Network loopback` for services on this computer. Use `-Network client` for a trusted app that needs Windows DNS resolution and outbound access to the LAN and internet. The shortcut remembers this choice. The CLI accepts the same values with `--network`. Reopening a running window keeps the access it had at startup. Close it before switching modes in either direction.
+
+For example, after installing 交路查询 in this workspace, create a shortcut or launch it from PowerShell.
+
+```powershell
+./tools/ios-shortcut.ps1 -Workspace $workspace -App moe.railway.ios -Output "$links/交路查询.lnk" -Network client
+./wsm/target/release/wsapple.exe window --workspace $workspace --app moe.railway.ios --network client
+```
+
+New iOS IPSW workspaces include the original `trustd` and certificate bundle used for public HTTPS. For an older sysroot, close its apps and add the [trust resources](../iNT/tools/firmware/trust.paths) from the same IPSW and board. This example uses iPhone14,7 build 24C69. The final offline digest check is specific to that build. Windows certificate stores stay unchanged.
+
+```powershell
+$system = (Get-Content -Raw -LiteralPath "$workspace/workspace.json" | ConvertFrom-Json).firmware.system
+$ipsw = '.local/firmware/iPhone14,7_27.3_24C69_Restore.ipsw'
+$assets = Get-Content iNT/tools/firmware/trust.paths
+./iNT/build/iuwp-firmware.exe -device d27ap -paths -out $system $ipsw @assets
+python -B iNT/tests/trust_assets.py $system
+```
 
 ## Reproduce the acceptance run
 
@@ -90,4 +111,15 @@ On 2026-12-21, the Windows 11 x64 host ran all three apps against iOS 27.3 (24C6
 
 The [window regression](../integration/ios_windows.py) checks that the signed range ends at the signature and that dyld maps executable code from the verified file descriptor. It clicks Favorites, minimizes the window and opens the shortcut again. The same PID and HWND retained the selected tab. The two Favorites captures matched byte for byte. After a clean exit, the installed main image, framework and app plist matched the IPA. The optional evidence files are `routing-launch.png`, `routing-favorites.png` and `routing-restored.png`.
 
-Networking stayed off. Online train queries and the widget remain untested. The separate iNT `--frame` path exhausted its default instruction budget on this app and succeeded with `--instruction-limit 3000000000`. The Windows shortcut tests used the normal window settings.
+The framework test runs offline. The separate iNT `--frame` path exhausted its default instruction budget on this app and succeeded with `--instruction-limit 3000000000`. The Windows shortcut tests used the normal window settings.
+
+### Network checks
+
+The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
+
+```powershell
+python -X utf8 -B integration/ios_window_network.py --sysroot $system
+./test.ps1 -Suite Phase5B-iOS -IosSysroot $system -RoutingIpa $routing -RoutingTrain G2 -Evidence .local/phase5b/evidence
+```
+
+On 2026-12-21, the x64 host resolved names through Windows and the iOS 27.3 `trustd` evaluated the server certificates. A live G2 query returned multiple trainsets and dates for Shanghai Hongqiao to Beijing South. The test checks for populated rows and a successful TLS trust evaluation. It saves `routing-online.png` when requested. Results depend on the live service. The widget and station-pair searches remain untested.
