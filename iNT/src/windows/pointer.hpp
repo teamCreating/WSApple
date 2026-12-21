@@ -291,7 +291,10 @@ class BootPointerGate {
     uint64_t heldAt = 0;
     uint32_t swipeGeneration = 0;
     uint64_t swipePressed = 0;
-    const uint64_t swipeHostMs;
+    // Give the guest UI loop time to process each F8 move independently.
+    // The route, cooldown and stale sample guards stay at 350 guest ms.
+    static constexpr uint64_t swipeDurationMs = 1'200, swipeGuardMs = 350;
+    const uint64_t guardHostMs, swipeIntervalNs;
     struct Swipe {
         unsigned sent = 0;
         bool cancel = false;
@@ -313,7 +316,8 @@ public:
     // Require a stable painted input route before scheduling a swipe.
     // Only the digitizer converts the resulting host timestamps to guest ticks.
     explicit BootPointerGate(uint32_t clockDivisor = 1)
-        : swipeHostMs(PointerQueue::swipeMs * clockDivisor) {}
+        : guardHostMs(swipeGuardMs * clockDivisor),
+          swipeIntervalNs(swipeDurationMs * 1'000'000 * clockDivisor / PointerQueue::steps) {}
     std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
     std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
     void cancelButton() {
@@ -336,15 +340,14 @@ public:
         auto& plan = *swipe;
         if (now <= queue.lastPointerTime || now < plan.last.time_ns) return {};
         const auto elapsed = now - plan.last.time_ns;
-        const auto duration = swipeHostMs * 1'000'000;
-        if (elapsed > duration) {
+        if (elapsed > guardHostMs * 1'000'000) {
             if (!plan.sent) {
                 swipe.reset();
                 return {};
             }
             plan.cancel = true;
         }
-        if (plan.sent && !plan.cancel && elapsed < duration / steps) return {};
+        if (plan.sent && !plan.cancel && elapsed < swipeIntervalNs) return {};
         IuwpPointer point = plan.last;
         if (plan.cancel) point.phase = IUWP_POINTER_CANCEL;
         else {
@@ -374,8 +377,8 @@ public:
             return false;
         }
         if (generation != previous || eventTime < swipePressed || eventTime - swipePressed > 1000 ||
-            eventTime - since < swipeHostMs || eventTime - paintedAt < swipeHostMs) return false;
-        if (now <= queue.lastPointerTime || now - queue.lastPointerTime <= swipeHostMs * 1'000'000) return false;
+            eventTime - since < guardHostMs || eventTime - paintedAt < guardHostMs) return false;
+        if (now <= queue.lastPointerTime || now - queue.lastPointerTime <= guardHostMs * 1'000'000) return false;
         swipe.emplace().last.time_ns = now;
         return true;
     }

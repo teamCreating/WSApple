@@ -1006,3 +1006,9 @@ Setup 第 18289 行请求映射 AppleSDGothicNeo.ttc 时总计需预留约 282 M
 fresh4 中 xpcproxy 为原版 distnoted 调用 setgid(241) 时收到 ENOTSUP，作业以 78 退出。宿主已有路径和签名限制，WSM 的固定服务表仍缺少 _distnote。补入 241 并同步角色文档，沿用降权顺序和审计检查。新增混合身份、普通子任务与租用子任务拒绝测试。
 
 旧桥测试复现 35 通过、1 失败。重建 WSM release 后 36 通过、0 失败、3 筛除。test_phase5a.py 40 项通过。24C69 新卷 fresh5-134617 的 workers/21.stderr.log 第 628、657 行确认原版 /usr/sbin/distnoted 以 uid=gid=241、父进程 1 启动并完成 dyld 登记，尚未验证完整服务功能。窗口出现原版上滑提示，第 910 帧发送一次 F8，backboardd 收到完整的六个触摸阶段，SpringBoard 收到对应通知，仍未观察到语言选择或主屏。
+
+## 2026-12-21 16:17:27 UTC+08:00 · iOS 5A · 调整系统窗口上滑的触点间隔
+
+fresh5 的一次 F8 已抵达 backboardd，SpringBoard 未能逐次处理手势中段。把系统窗口快捷上滑的六个样本改为按实际发送时间间隔至少 240 毫秒客体时间，完整手势至少 1.2 秒。稳定、冷却和中断阈值仍为 350 毫秒，普通指针与 F9 行为不变。
+
+旧实现未通过新增的提前发样检查。Zig 0.14.1 的 pointer、io_digitizer 和 io_digitizer_event 测试通过，覆盖倍率 1、4、12、64，边界、迟到顺延、取消与订阅变化。pointer 仍有四处既有 imeCaret 初始化警告。带临时观测的 24C69 新卷 watch6-150731 第 1796 帧发出一次 F8，SpringBoard 记录四次移动与 dismiss-ended，欢迎层退场，客体显示重启后输入密码。未录入密码。观测代码未纳入提交。该轮退出 125，主屏与设置往返仍未验收。
