@@ -222,6 +222,7 @@ public:
     }
 
 private:
+    static constexpr uint32_t uniqueOpen = 0x2000; // XNU O_UNIQUE
     static constexpr uint32_t executeOnly = 0x40000000; // XNU O_EXEC, part of O_SEARCH
 
     static bool within(std::string_view path, std::string_view root) {
@@ -526,6 +527,8 @@ public:
         }
         path = name;
         if (files.size() >= descriptorLimit) return {EMFILE_, true};
+        const bool requireUnique = flags & uniqueOpen;
+        flags &= ~uniqueOpen; // O_UNIQUE applies only to the initial lookup.
         auto mode = flags & O_ACCMODE_;
         if (mode == O_ACCMODE_ || (flags & ~(O_ACCMODE_ | O_CREAT_ | O_EXCL_ | O_TRUNC_ |
             O_APPEND_ | O_NONBLOCK_ | O_CLOEXEC_ | O_NOCTTY_ | O_NOFOLLOW_ | O_NOFOLLOW_ANY_ |
@@ -672,7 +675,7 @@ public:
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
-                                       sharing, h, info, &created))
+                                       sharing, h, info, &created, requireUnique))
                 return {uint32_t(e), true};
             if (lock && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 BootMemory::FileOwner key{};
@@ -714,7 +717,7 @@ public:
                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) return failure();
         BY_HANDLE_FILE_INFORMATION info{};
-        if (int e = mutations::inspect(h, info); e || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (int e = mutations::inspect(h, info, requireUnique); e || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
             CloseHandle(h);
             return {e ? uint32_t(e) : uint32_t(ENOTDIR_), true};
         }

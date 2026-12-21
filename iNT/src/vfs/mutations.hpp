@@ -48,11 +48,16 @@ inline bool device(std::wstring_view name) {
         std::wstring_view(L"0123456789¹²³").find(stem[3]) != name.npos;
 }
 
-inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info) {
+inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info, bool requireUnique = false) {
     if (GetFileType(handle) != FILE_TYPE_DISK) return EACCES_;
     if (!GetFileInformationByHandle(handle, &info)) return error();
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) return ELOOP_;
-    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && info.nNumberOfLinks != 1) return EACCES_;
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && info.nNumberOfLinks != 1) {
+        // The sandbox always rejects aliased files. O_UNIQUE gives this
+        // specific failure its own Darwin error before any truncation.
+        constexpr int notCapable = 107; // ENOTCAPABLE
+        return requireUnique && info.nNumberOfLinks > 1 ? notCapable : EACCES_;
+    }
     return 0;
 }
 
@@ -60,7 +65,7 @@ inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info) {
 // object. Callers can truncate or rename the validated handle afterwards.
 inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG disposition,
                 ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info,
-                bool* created = nullptr) {
+                bool* created = nullptr, bool requireUnique = false) {
     if (!parent || !inbox::component(name) || device(name)) return EACCES_;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE) return EINVAL_;
     if (options && options != FILE_DIRECTORY_FILE && options != FILE_NON_DIRECTORY_FILE) return EINVAL_;
@@ -77,7 +82,7 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
     // ERROR_ACCESS_DENIED, losing Darwin's distinction between the two.
     if (rc == NTSTATUS(0xC00000BA)) return EISDIR_;
     if (!NT_SUCCESS(rc)) return error(RtlNtStatusToDosError(rc));
-    if (int e = inspect(handle, info)) {
+    if (int e = inspect(handle, info, requireUnique)) {
         CloseHandle(handle);
         return e;
     }
