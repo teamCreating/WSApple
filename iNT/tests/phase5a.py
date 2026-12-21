@@ -610,6 +610,60 @@ def correlate_queues(queues):
             client.milestones["ioHidQueue" if size == 32768 else "ioHidQueue144KiB"] = row
 
 
+class WindowInputTrace:
+    """Keep the desktop shortcut and worker queue observations independent."""
+    def __init__(self, paint, shortcuts):
+        self.pid, self.version, _, _, self.width, self.height, self.sequence = map(int, paint.groups())
+        self.shortcuts = shortcuts
+        self.submissions = dict.fromkeys(seq for _, seq in shortcuts)
+        self.latest = 0
+        self.pending = None
+        self.after = []
+        self.wake = None
+
+    def observe(self, number, line):
+        if " withdraw=" in line or " panel-power=" in line or " mig=2867 " in line:
+            self.pending = None
+            self.wake = None
+        if self.latest is None or not line.startswith("system-scanout "):
+            return
+        pending, self.pending = self.pending, None
+        marker = PANEL.fullmatch("system-panel " + line[len("system-scanout "):])
+        if not marker:
+            self.latest = None
+            return
+        pid, version, token, surface, width, height, sequence = map(int, marker.groups())
+        if ((pid, version, width, height) != (self.pid, self.version, self.width, self.height) or
+                max(token, surface, sequence) > 0xffffffff or sequence <= self.latest):
+            # A reset, duplicate or switch makes the frame sequence ambiguous.
+            self.latest = None
+            return
+        self.latest = sequence
+        if sequence in self.submissions:
+            self.submissions[sequence] = number
+        if pending and sequence > self.sequence:
+            self.after.append((pending, {"line": number, "sequence": sequence}))
+
+    def queue(self, power, previous, current):
+        self.pending = None
+        if not power and previous and previous is self.wake and "drainedLine" in previous[1]:
+            self.pending = previous[1]
+        self.wake = None if power else current
+
+    def report(self, result):
+        paint = result["windowPaint"]
+        if not paint["verified"] or self.latest is None:
+            return
+        for number, sequence in self.shortcuts:
+            worker_line = self.submissions[sequence]
+            if (number > paint["startupLine"] and worker_line and worker_line >= paint["workerLine"]):
+                result.setdefault("windowSwipes", []).append(
+                    {"startupLine": number, "sequence": sequence, "workerLine": worker_line})
+        for wake, frame in self.after:
+            if wake["line"] > paint["workerLine"]:
+                wake["firstScanoutAfterDrain"] = frame
+
+
 class WindowHidSetup:
     """Report the longest ordered prefix from one connection, never event delivery."""
     def __init__(self, device, number, *, button=False):
@@ -1090,7 +1144,7 @@ def correlate_task_names(applications, traces, ambiguous):
 
 
 def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None,
-                   task_names=None):
+                   task_names=None, window_input=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -1176,6 +1230,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                     icons.observe(number, line)
             window_hid = (backboard and "exit" not in result and "stop" not in milestones and
                           current["uid"] == current["gid"] == 501 and current["version"] > 1)
+            if window_hid and window_input:
+                window_input.observe(number, line)
             if window_hid and line.startswith(("window-hid queue-", "window-power queue-")):
                 # The plugin owns a single queue. A malformed, superseded or
                 # unmatched marker cannot acknowledge a previous wake.
@@ -1190,6 +1246,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                             pending_wake[power] = marker[2], samples[-1]
                     elif previous and previous[0] == marker[2]:
                         previous[1]["drainedLine"] = number
+                if window_input and setup and "queueRegistered2867Line" in setup.lines:
+                    window_input.queue(power, previous, pending_wake.get(power))
             record_milestone(milestones, number, line, setup=setup, button=button, window_hid=window_hid,
                              backlight=backlight if "exit" not in result else None)
         if "boot-lookup=" in line:
@@ -1347,8 +1405,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     app_jobs, ambiguous = {}, set()
     panels = []
     captures = []
+    shortcuts = []
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if window and len(shortcuts) < 16 and line.startswith("window-hid swipe-up "):
+            if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})", line):
+                shortcuts.append((number, int(match[1])))
         if capture_window and line.startswith("system-panel ") and len(captures) < 2:
             captures.append((number, PANEL.fullmatch(line)))
         if display and line.startswith(panel_prefix) and len(panels) < 2:
@@ -1388,10 +1450,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         verify_applications(folder, result["applications"], app_jobs, ambiguous, task_names)
         direct_keybag_launches(folder, services["com.apple.mobile.keybagd"], spawns, ambiguous)
     backboard = services["com.apple.backboardd"]
-    scanout = None
+    scanout = window_input = None
     contexts, queues = {}, {}
     if len(panels) == 1 and panels[0][1]:
         scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
+        if window:
+            window_input = WindowInputTrace(panels[0][1], shortcuts)
     for service in services.values():
         for attempt in service["attempts"]:
             pid, proxy = attempt["pid"], attempt["viaProxy"]
@@ -1402,7 +1466,9 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
                                           scanout if service is backboard else None, window=window,
-                                          contexts=contexts, queues=queues, task_names=task_names))
+                                          contexts=contexts, queues=queues, task_names=task_names,
+                                          window_input=window_input if window_input and pid == window_input.pid
+                                          else None))
             service["imageVerified"] |= attempt["imageVerified"]
     correlate_task_names(result["applications"], task_names, ambiguous)
     correlate_transactions(result["applications"], task_names, ambiguous)
@@ -1416,6 +1482,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     if display:
         result["windowPaint" if window else "panelOutput"] = inspect_panel(
             folder, display, panels, backboard["attempts"], window=window)
+        if window_input:
+            window_input.report(result)
         if window and capture_window:
             # Scanout was matched against the paint above. Do not borrow
             # that identity for an earlier frame skipped by the desktop.

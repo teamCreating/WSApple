@@ -1052,6 +1052,53 @@ class BootEvidence(unittest.TestCase):
             bad = phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True, capture_window=True)
             self.assertFalse(bad["panelOutput"]["verified"])
 
+    def test_window_swipe_and_touch_drain_use_separate_frame_sequences(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+        paint = PANEL.replace("system-panel", "system-paint")
+        swipe = "window-hid swipe-up sequence=2\n"
+        header = WINDOW_IMAGE + HID_MATCH + HID_OPEN + HID_MAP + HID_NOTIFY
+        second = SCANOUT.replace("sequence=1", "sequence=2")
+        third = SCANOUT.replace("sequence=1", "sequence=3")
+        fourth = SCANOUT.replace("sequence=1", "sequence=4")
+        drain = WAKE.replace("wake", "drained")
+        submitted = header + SCANOUT + second + WAKE + third
+        before = len(submitted.splitlines())
+
+        def inspect(worker, markers=paint + swipe):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + markers, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True)
+            attempt = report["services"]["com.apple.backboardd"]["attempts"][0]
+            return report.get("windowSwipes", []), attempt["milestones"].get("windowHidQueueWake", [])
+
+        data = submitted + drain + fourth
+        swipes, wakes = inspect(data)
+        self.assertEqual(swipes, [{"sequence": 2, "startupLine": len(STARTUP.splitlines()) + 2,
+                                   "workerLine": before - 2}])
+        self.assertEqual(wakes, [{"line": before - 1, "drainedLine": before + 1,
+                                  "firstScanoutAfterDrain": {"sequence": 4, "line": before + 2}}])
+        # Touches also come from the mouse. No shared gesture ID exists.
+        self.assertEqual(inspect(data, paint), ([], wakes))
+        self.assertEqual(len(inspect(data, paint + swipe * 22)[0]), 16)
+        last = fourth.replace("sequence=4", "sequence=4294967295")
+        self.assertEqual(inspect(submitted + drain + last)[1][0]["firstScanoutAfterDrain"]["sequence"], 0xffffffff)
+        self.assertEqual(inspect(header + SCANOUT + second), (swipes, []))
+        for marker in (swipe + paint, paint + "guest " + swipe, paint + swipe.replace("=2", "=5"),
+                       paint + swipe.rstrip() + " x=123\n"):
+            self.assertEqual(inspect(data, marker), ([], wakes))
+        for gap in (WAKE, WAKE.replace("hid", "power"), STOP, "pc=ab exit[1] 0 -> 0\n", HID_NOTIFY,
+                    "pc=a panel-power=0 end\n", "pc=a withdraw=first end\n", image(45, "/other", 58)):
+            for worker in (submitted + gap + drain + fourth, submitted + drain + gap + fourth):
+                self.assertNotIn("firstScanoutAfterDrain", inspect(worker)[1][0])
+        for tail in (fourth.replace("version=57", "version=58"), fourth.replace("pid=45", "pid=46"),
+                     fourth.replace("2x2", "3x2"), fourth + fourth, fourth + second, "system-scanout ?\n"):
+            swipes, wakes = inspect(submitted + drain + tail)
+            self.assertFalse(swipes)
+            self.assertNotIn("firstScanoutAfterDrain", wakes[0])
+        self.assertNotIn("firstScanoutAfterDrain", inspect(data.replace(HID_NOTIFY, ""))[1][0])
+
     def test_window_paint_needs_a_matching_compositor_submission(self):
         workers = self.folder / "workers"
         workers.mkdir()
