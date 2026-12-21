@@ -1579,8 +1579,10 @@ def main(argv=None):
         if args.prepare_user_dirs:
             # containermanagerd can start before SpringBoard creates the
             # mobile cache parent. Let each service create its own children.
-            for directory in ("root/Library", "mobile/Library/MobileContainerManager",
-                              "mobile/Library/Caches", "keybags", "tmp"):
+            # cfprefsd opens root's preferences directory directly and
+            # launchd creates utmpx under run. Neither creates its parent.
+            for directory in ("root/Library/Preferences", "mobile/Library/MobileContainerManager",
+                              "mobile/Library/Caches", "keybags", "run", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
         if args.disable_missing_jobs:

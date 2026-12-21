@@ -978,3 +978,9 @@ fresh-115625 中 budd 和 Setup 共五次查询 com.apple.corefollowup.agent 失
 全新诊断卷 fresh3-123218 的启动日志第 24535、27088 行显示 distnoted 作业经 xpcproxy 启动后退出 78。工作进程 21 第 470 行切换组 241 返回 EPERM。24C69 的作业、passwd 及 group 指向 _distnote 241/241，CodeDirectory 标识为 com.apple.distnoted。将该角色加入现有受限表，仅允许原版系统代理按既有父进程、服务及信任检查启动 /usr/sbin/distnoted，不允许附加组。拒绝不一致的组、路径和用作业标签代替签名标识。
 
 新用例先返回 15，补齐角色后同一 codesign 测试及原版 distnoted 静态验证退出 0，签名特殊槽 7 通过，命中 3854 项缓存中类别 1、标志 0 的记录。原版服务在新宿主上的启动仍待核对。
+
+## 2026-12-21 12:38:30 UTC+08:00 · iOS 5A · 补齐首次启动的空目录
+
+fresh-115625 和 fresh3-123218 上，launchd 创建 /var/run/utmpx 时因父目录缺失收到 ENOENT（后者启动日志第 8441 行），原版 cfprefsd 对 /var/root/Library/Preferences 的直接打开也失败（工作进程 27 第 1914、1943 行）。只扩充 --prepare-user-dirs 的空目录清单，保留 mobile 的 Preferences 和 utmpx 由客体生成，不写用户偏好、引导状态或认证材料。默认启动不创建这些目录。
+
+更新测试说明及预建、默认两种路径的隔离性断言。test_phase5a.py 共 39 项通过。另外，fresh3-123218 已记录原版 followupd 在工作进程 43 第 542 行以 501/501 装入，仍需区分服务装入和向导实际显示。

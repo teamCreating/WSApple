@@ -1338,9 +1338,11 @@ class BootEvidence(unittest.TestCase):
         for directory in report["preparedLogDirs"]:
             self.assertTrue((self.evidence / "var" / directory).is_dir())
         self.assertEqual(report["preparedUserDirs"], [
-            "root/Library", "mobile/Library/MobileContainerManager", "mobile/Library/Caches", "keybags", "tmp"])
+            "root/Library/Preferences", "mobile/Library/MobileContainerManager",
+            "mobile/Library/Caches", "keybags", "run", "tmp"])
         for directory in report["preparedUserDirs"]:
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
+        self.assertFalse((self.evidence / "var/mobile/Library/Preferences").exists())
         self.assertFalse((self.root / "var").exists())
         self.assertIn("390x844@3", report["command"])
         self.assertFalse(report["panelOutput"]["verified"])
@@ -1358,6 +1360,8 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["disableMissingJobs"])
         self.assertNotIn("sessiondSha256", report)
         self.assertFalse((self.evidence / "var/tmp").exists())
+        self.assertFalse((self.evidence / "var/run").exists())
+        self.assertFalse((self.evidence / "var/root").exists())
         self.assertEqual(report["preparedLogDirs"], [])
         self.assertEqual(report["preparedUserDirs"], [])
         self.assertFalse((self.evidence / "var/mobile/Library/Caches").exists())
