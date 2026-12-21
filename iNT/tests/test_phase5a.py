@@ -465,17 +465,20 @@ class BootEvidence(unittest.TestCase):
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
                   budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
                   "com.apple.mobile.keybagd", "com.apple.applekeystored",
-                  "com.apple.distnoted.xpc.daemon")
+                  "com.apple.distnoted.xpc.daemon", "com.apple.followupd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
         self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
+        self.assertEqual(phase5a.SERVICES["com.apple.followupd"],
+                         "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd")
         self.assertNotIn(budd, phase5a.TARGETS)
         for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
             self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
-            resource = executable.rsplit("/", 1)[0] if label in (budd, "com.apple.sleepd") else executable
+            frameworks = (budd, "com.apple.sleepd", "com.apple.followupd")
+            resource = executable.rsplit("/", 1)[0] if label in frameworks else executable
             self.assertIn(resource.lstrip("/"), extra)
             proxy = pid != 31
             program = phase5a.PROXY if proxy else executable

@@ -966,3 +966,9 @@ pointer 回归覆盖多种时钟倍率、焦点、超时、输入互斥和订阅
 fresh-115625 的启动日志第 6319–6345 行显示，创建 /private/var/mobile/tmp 后 chown(501,501) 返回 ENOSYS。将 chown 与 fchown 接到同一份卷内归属表和权限检查，按路径查找时在成功、失败后都释放临时描述符。保留只读卷、非所有者和非成员组限制，未支持的 sticky 位和特殊保护打开选项仍报错。
 
 旧主机上两个 arm64 用例分别以 137、97 失败。重新构建 phase5a-fresh3 后 Cache、SystemRoot 共 49 项回归通过，覆盖路径别名、已有描述符、缺失路径、只读系统文件、普通用户权限与跨 exec 组归属。
+
+## 2026-12-21 12:32:08 UTC+08:00 · iOS 5A · 补齐首次设置查询的原版 CoreFollowUp 服务
+
+fresh-115625 中 budd 和 Setup 共五次查询 com.apple.corefollowup.agent 失败，Setup 的目录查询也报告缺少 CoreFollowUp.framework。按已有 launchd 作业在导出清单中加入框架顶层，并将 com.apple.followupd 作为辅助服务独立核对，保持主验收条件不变。
+
+从同一 24C69 IPSW 单独取出的 followupd 经签名和静态信任缓存检查通过（类别 3）。复制至本地测试根后对 followupd 和 Info.plist 分别比对 SHA-256 一致。test_phase5a.py 共 39 项通过。是否已经响应查询还需要新卷启动验证。

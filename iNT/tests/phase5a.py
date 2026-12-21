@@ -32,6 +32,7 @@ SERVICES = {
     "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
     "com.apple.lsd": "/usr/libexec/lsd",
     "com.apple.purplebuddy.budd": "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd",
+    "com.apple.followupd": "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd",
     "com.apple.iconservices.iconservicesagent": "/System/Library/CoreServices/iconservicesagent",
     "com.apple.analyticsd": "/System/Library/PrivateFrameworks/CoreAnalytics.framework/Support/analyticsd",
     "com.apple.systemstatusd": "/System/Library/PrivateFrameworks/SystemStatusServer.framework/Support/systemstatusd",
