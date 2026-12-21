@@ -500,15 +500,17 @@ public:
     // so child logs, data volume handles and IPC pipes are reclaimed before exit.
     void shutdown() noexcept {
         if (!job) return;
-        std::vector<Handle> members;
+        std::array<Handle, maximumProcessLimit + 1> members{};
+        size_t memberCount = 0;
         alignas(JOBOBJECT_BASIC_PROCESS_ID_LIST) uint8_t buffer[
             sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + maximumProcessLimit * sizeof(ULONG_PTR)]{};
         auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer);
         if (QueryInformationJobObject(job.get(), JobObjectBasicProcessIdList,
                                       list, sizeof buffer, nullptr)) {
-            for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+            const auto listed = std::min<size_t>(list->NumberOfProcessIdsInList, members.size());
+            for (size_t i = 0; i < listed; ++i) {
                 if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, DWORD(list->ProcessIdList[i])))
-                    members.emplace_back(h);
+                    members[memberCount++].reset(h);
             }
         }
         TerminateJobObject(job.get(), 1);
@@ -521,8 +523,8 @@ public:
                 handles[count++] = record.process.get();
         }
         if (count) WaitForMultipleObjects(count, handles.data(), TRUE, 5000);
-        for (const auto& member : members)
-            WaitForSingleObject(member.get(), 5000);
+        for (size_t i = 0; i < memberCount; ++i)
+            WaitForSingleObject(members[i].get(), 5000);
         JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
         for (int attempt = 0; attempt < 50; ++attempt) {
             if (!QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,

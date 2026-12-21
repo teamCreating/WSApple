@@ -7,7 +7,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Command;
 use std::ptr;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
@@ -81,18 +81,25 @@ impl WorkerJob {
             // Snapshot member PIDs before TerminateJobObject so we can wait on
             // the actual Windows process handles (ActiveProcesses can hit 0
             // slightly before kernel process object rundown signals handles).
+            const MAX_IDS: usize = 64;
             let mut pids = Vec::new();
-            let mut buf = [0u8; size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() + 64 * size_of::<usize>()];
+            let mut buf = [0usize; 2 + MAX_IDS];
+            const _: () = assert!(
+                align_of::<usize>() >= align_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                    && size_of::<[usize; 2 + MAX_IDS]>()
+                        >= size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                            + (MAX_IDS - 1) * size_of::<usize>()
+            );
             let list = buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
             if QueryInformationJobObject(
                 self._owner.as_raw_handle(),
                 JobObjectBasicProcessIdList,
                 list.cast(),
-                buf.len() as u32,
+                size_of_val(&buf) as u32,
                 ptr::null_mut(),
             ) != 0
             {
-                let count = (*list).NumberOfProcessIdsInList as usize;
+                let count = ((*list).NumberOfProcessIdsInList as usize).min(MAX_IDS);
                 let slice = std::slice::from_raw_parts((*list).ProcessIdList.as_ptr(), count);
                 for &pid in slice {
                     let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
@@ -120,7 +127,6 @@ impl WorkerJob {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let _ = WAIT_OBJECT_0;
         }
     }
 }
