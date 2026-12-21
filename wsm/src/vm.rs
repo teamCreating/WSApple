@@ -1130,6 +1130,46 @@ impl VmSpace {
         }
     }
 
+    /// Atomic 128-bit CASP, including pages shared with another worker.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) fn compare_pair(
+        &mut self,
+        addr: u64,
+        expected: u128,
+        desired: u128,
+    ) -> Result<u128, VmFault> {
+        use std::sync::atomic::Ordering;
+        let fault = VmFault {
+            addr,
+            is_write: true,
+            is_exec: false,
+        };
+        let vpn = addr >> GUEST_PAGE_SHIFT;
+        let entry = self.pages.get(&vpn).ok_or(fault)?;
+        let rw = PROT_READ | PROT_WRITE;
+        if addr & 15 != 0 || entry.prot & rw != rw {
+            return Err(fault);
+        }
+        self.materialize_page(vpn);
+        let ptr = self.pages[&vpn]
+            .writable_ptr()
+            .wrapping_add((addr & GUEST_PAGE_MASK) as usize);
+        if !ptr.cast::<u128>().is_aligned() || !is_x86_feature_detected!("cmpxchg16b") {
+            return Err(fault);
+        }
+        // SAFETY: the live, writable 16 KiB page contains the full aligned
+        // operand. A single host instruction arbitrates even shared mappings.
+        Ok(unsafe {
+            std::arch::x86_64::cmpxchg16b(
+                ptr.cast(),
+                expected,
+                desired,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+        })
+    }
+
     /// Guest-permission-checked read (used by Dynarmic slow-path callbacks).
     pub fn guest_read_bytes(&mut self, vaddr: u64, dst: &mut [u8]) -> bool {
         let mut cur = vaddr;

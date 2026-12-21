@@ -127,5 +127,6 @@ Both synthetic sets used main UUID `11111111-1111-1111-1111-111111111111` and me
 ### Scope and remaining checks
 
 - The macOS probe uses a static entry point and exercises the mapped cache and guest file syscalls. Dynamic macOS command startup belongs to Phase 2. The separate [Dynarmic regression](../wsm/tests/vm_and_dynarmic.rs) stopped at `XPACI` with `UndefinedInsn` at `0x100040008`. Seven of eight VM tests and all three loader tests passed.
+  The [Phase 4 rerun](phase4.md) subsequently passed the instruction regression and the real dynamic macOS command checks.
 - The ignored upstream `inspect_cryptex_fext` diagnostic assumes a developer-specific path and block layout and was skipped.
 - Windows 10 22H2 and Windows on ARM64 remain untested. The separate Phase 0 execution baseline is outside these results.

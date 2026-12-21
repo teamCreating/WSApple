@@ -80,6 +80,59 @@ struct ConfiguredClient {
     services: Vec<String>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootGrants {
+    services: Vec<String>,
+    clients: BTreeMap<String, Vec<String>>,
+}
+
+impl BootGrants {
+    fn validate(&self) -> io::Result<()> {
+        let names: BTreeSet<_> = self.services.iter().collect();
+        if names.len() != self.services.len() || names.len() > MAX_SERVICES
+            || names.iter().any(|s| !valid_name(s))
+            || self.clients.len() > MAX_CLIENTS
+            || self.clients.iter().any(|(id, selected)| {
+                let grants: BTreeSet<_> = selected.iter().collect();
+                id.is_empty() || grants.len() != selected.len() || !grants.is_subset(&names)
+            })
+        {
+            return Err(io::Error::other("invalid boot service grants"));
+        }
+        Ok(())
+    }
+}
+
+// Called by the PID 1 worker after creating its local Mach task. The private
+// startup pipe carries no guest arguments or executable paths. The parent's
+// supervisor starts each listener only when an admitted app needs it.
+pub(crate) fn admit_boot(kernel: &Arc<Kernel>, task: u32) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    io::stdin().take(MAX_CATALOG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CATALOG_BYTES {
+        return Err(io::Error::other("oversized boot service grants"));
+    }
+    let grants: BootGrants = serde_json::from_slice(&bytes)?;
+    grants.validate()?;
+    let mut services = BTreeMap::new();
+    let mut clients = BTreeMap::new();
+    for name in grants.services {
+        kernel.manage(name.clone());
+        let endpoint = listen_for(kernel.clone(), Access::Listener(name.clone()))?;
+        services.insert(name, endpoint);
+    }
+    for (id, names) in grants.clients {
+        clients.insert(id, listen_for(kernel.clone(), Access::Client(names.into()))?);
+    }
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &serde_json::json!({
+        "task": task, "services": services, "clients": clients
+    }))?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
 impl Catalog {
     fn read(path: &OsStr) -> io::Result<Self> {
         let mut bytes = Vec::new();
@@ -228,6 +281,33 @@ fn supervise(kernel: &Kernel, name: &str, mut command: Command, legacy: bool) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn managed_catalog_rejects_invalid_boot_grants() {
+    let mut grants = BootGrants {
+        services: vec!["org.example.echo".into()],
+        clients: BTreeMap::from([("app".into(), vec!["org.example.echo".into()])]),
+    };
+    grants.validate().unwrap();
+    grants.clients.get_mut("app").unwrap().push("org.example.hidden".into());
+    assert!(grants.validate().is_err());
+    grants.clients.clear();
+    grants.services.push("com.apple.notifyd".into());
+    assert!(grants.validate().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn managed_endpoints_with_empty_grants_are_restricted() {
+    let kernel = Arc::new(Kernel::default());
+    let endpoint = listen_for(kernel, Access::Client(Vec::new().into())).unwrap();
+    let mut app = crate::ipc::Client::connect(Connection::connect(&endpoint).unwrap()).unwrap();
+    let port = app.allocate(1).unwrap();
+    assert!(app.check_in("org.example.private").is_err());
+    assert_ne!(app.publish("org.example.private", port), 0);
+    assert!(app.lookup("org.example.private").is_err());
 }
 
 #[cfg(test)]

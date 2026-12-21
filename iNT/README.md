@@ -450,24 +450,47 @@ $dir = 'System/Library/Caches/com.apple.dyld'
 
 #### Experimental iOS userspace boot
 
-Use the same trusted IPSW for the OS files and the Cryptex cache set above. To start the system's own PID 1 without installing an app, run
+On Windows x64, build the host and the matching [IPC bridge](tools/wsm/phase3/README.md). The WSApple `prepare` command now extracts the boot files from a trusted iOS IPSW. Set `$system` to that workspace's `firmware` directory. For direct iNT extraction, use the same IPSW and Cryptex commands above with the combined resource list and a new destination, then extract its static trust cache.
 
 ```powershell
-./build/iuwp-firmware.exe -paths -out .cache/sysroot $ipsw sbin/launchd sbin/fsck sbin/mount usr/libexec/cc_fips_test usr/libexec/dirs_cleaner usr/libexec/launchd_cache_loader usr/libexec/xpcproxy private/etc/master.passwd private/etc/passwd private/etc/group System/Library/CoreServices/SpringBoard.app/SpringBoard System/Library/CoreServices/SpringBoard.app/Info.plist System/Library/LaunchDaemons System/Library/Filesystems/apfs.fs/apfs_boot_util usr/lib/dyld System/Library/CoreServices/SystemVersion.plist System/Library/xpc/launchd.plist System/Library/xpc/launchd.plist.sig
-./build/iuwp-firmware.exe -static-trust-cache -device d27ap -out .cache/sysroot/StaticTrustCache $ipsw
-New-Item -ItemType Directory -Path .cache/boot-var -Force
-./build/iuwp.exe --boot --sysroot .cache/sysroot --system-data .cache/boot-var --trace --timeout-ms 30000 --instruction-limit 2000000000
+$resources = Get-Content tools/firmware/uikit.paths,tools/firmware/boot.paths,tools/firmware/home.paths | Sort-Object -Unique
+$system = '.cache/boot-system'
+./build/iuwp-firmware.exe -paths -device d27ap -out $system $ipsw @resources
+./build/iuwp-firmware.exe -static-trust-cache -device d27ap -out "$system/StaticTrustCache" $ipsw
+$lib = 'usr/lib/libobjc-trampolines.dylib'
+./build/iuwp-firmware.exe -volume 'Cryptex1,SystemOS' -out "$system/$lib" $ipsw $lib
+$dir = 'System/Library/Caches/com.apple.dyld'
+./build/iuwp-firmware.exe -volume 'Cryptex1,SystemOS' -cache-set -out "$system/System/Cryptexes/OS/$dir" $ipsw $dir
+```
+
+Use a fresh trace directory and data volume to keep the PID 1 and worker logs from a single boot together. The last command can replay these logs without starting any guests.
+
+```powershell
+pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory build
+$run = (New-Item -ItemType Directory ".cache/boot-$([guid]::NewGuid())").FullName
+New-Item -ItemType Directory "$run/Data" | Out-Null
+$previous = $env:IUWP_BOOT_TRACE_DIR
+try {
+    $env:IUWP_BOOT_TRACE_DIR = $run
+    ./build/iuwp.exe --boot --sysroot $system --system-data "$run/Data" --display 390x844@2 --process-limit 42 --network off --trace --timeout-ms 60000 --instruction-limit 2000000000 2> "$run/root.log"
+    Write-Host "Host exit $LASTEXITCODE"
+} finally {
+    $env:IUWP_BOOT_TRACE_DIR = $previous
+}
+python -B tests/userspace.py $system --service-trace $run
 ```
 
 The host loads `/sbin/launchd` through the firmware's dyld with guest PID 1, parent PID 0, root credentials and no inherited bootstrap port. The system tree stays read-only. Guest credentials do not change Windows permissions. The usual app launcher keeps its own bootstrap services. This entry point exercises early startup through the mobile user domain and the first service proxy launches.
 
-The x64 Unicorn host creates translated system children with guest PIDs separate from the Windows process IDs. The host reads executables under the configured system directory. Supported spawn attributes include start suspended, process groups, sessions, signal masks and close-on-exec by default. The host accepts the published XNU 248-byte layout and the verified iOS 27.3 256-byte layout. A caller with a verified signed entitlement can request that a child’s normal nonzero exit stop the guest boot and clean up its children. Launch constraints, special process types, other crash policies, task security options and unsupported fields are checked before creating the Windows process. File actions can open synthetic console and null descriptors and close, duplicate or retain existing synthetic descriptors. A parent can resume a stopped child with SIGCONT and collect the exit via `wait4`. An EVFILT_PROC exit note retains the wait status even if disabled until after reaping. Run `tests/cache.py SystemRoot` to check these flows with a controlled ARM64 child. With the matching x64 WSM bridge, a parent can delegate the send right held by its task bootstrap slot to the Windows child through dedicated inherited pipes. The child retrieves the right through the standard Mach interface. The SystemRoot test verifies two child processes and two Mach request and reply rounds. Boot tasks still need the translation from WSM sender identity to Darwin audit credentials and real firmware service validation. Opening arbitrary files through spawn actions and inheriting real handles remain unsupported.
+The x64 Unicorn host creates translated system children with guest PIDs separate from the Windows process IDs. The host reads executables under the configured system directory. Supported spawn attributes include start suspended, process groups, sessions, signal masks and close-on-exec by default. The host accepts the published XNU 248-byte layout and the verified iOS 27.3 256-byte layout. A caller with a verified signed entitlement can request that a child’s normal nonzero exit stop the guest boot and clean up its children. Launch constraints, special process types, other crash policies, task security options and unsupported fields are checked before creating the Windows process. File actions can open synthetic console and null descriptors and close, duplicate or retain existing synthetic descriptors. A parent can resume a stopped child with SIGCONT and collect the exit via `wait4`. An EVFILT_PROC exit note retains the wait status even if disabled until after reaping. Run `tests/cache.py SystemRoot` to check these flows with a controlled ARM64 child. With the matching x64 WSM bridge, a parent can delegate the send right held by its task bootstrap slot to the Windows child through dedicated inherited pipes. The child retrieves the right through the standard Mach interface. The SystemRoot test verifies two child processes and two Mach request and reply rounds. The dispatcher associates trusted child task IDs with guest PIDs and their credentials for bootstrap requests. Opening arbitrary files through spawn actions and inheriting real handles remain unsupported.
 
 Use the device class from your IPSW in place of `d27ap` for other hardware. The tool checks the static trust cache against the BuildManifest digest. The runtime verifies executable pages and checks their CodeDirectory hashes against the supplied cache. Use a trusted local sysroot. This does not authenticate the firmware signing chain.
 
-On Windows x64, run `.venv/Scripts/python.exe -B tests/userspace.py .cache/sysroot --system-data .cache/boot-var --timeout-ms 60000` to check early startup. The script reports the runtime exit separately. With iOS 27.3 (24C69), launchd creates its system domain and runs `/sbin/fsck`, which skips the OS container check. The first mount task exits successfully. The second executes apfs_boot_util in the same worker. With one target-specific Jetsam profile under LaunchDaemons, launchd reads that profile and the original cc_fips_test completes its self-tests. The directory cleaner exits zero. PID 1 then creates a shared Mach memory entry for its configuration and requests launchd_cache_loader. The worker inherits a live Windows section in its first Mach registered port slot and reads the detached configuration signature. The runtime checks the requested CodeDirectory hash against the mounted trust cache and verifies the signed pages. On 24C69 the loader exits zero, launchd completes early boot and creates the mobile user domain. The system starts original xpcproxy workers, which stop inside libxpc. The direct SpringBoard request stops at spawn flag validation.
+On Windows x64 with iOS 27.3 (24C69), the original launchd completed the early boot tasks and created the mobile user domain. The replay test checks the launchd UUID against the firmware, confirms the signed configuration and checks the SpringBoard lookup with PID 1. It follows the send right granted to SpringBoard, the receive right transferred to notifyd after xpcproxy replaced its image, the MIG request and reply and the client's read-only notification mapping. A queued message alone does not establish delivery.
 
-Pass `--system-data` with a separate empty directory dedicated to the guest. The host mounts it at `/private/var` and `/var`. The translated host supports up to eight live descendants across the boot session. Workers share a PID allocator and inherit Job membership. Each parent waits on its own children. Orphan adoption, general descriptor inheritance and shared bootstrap services remain incomplete.
+The bounded host run ended with exit 125 at the execution budget. The replay verifies the service exchange only. Home screen rendering, interaction and clean system shutdown remain unverified. The original `tests/userspace.py <sysroot> --system-data <path>` check still works with a combined log and tests only early startup.
+
+Pass `--system-data` with a separate directory dedicated to the guest. The host mounts it at `/private/var` and `/var`. The default process limit is nine including init. Workers share a PID allocator and inherit Job membership. Each parent waits on its own children. Orphan adoption and general descriptor inheritance remain incomplete.
 
 #### 系统信任根
 

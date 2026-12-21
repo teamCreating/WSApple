@@ -399,15 +399,7 @@ impl DarwinProcess {
         if self.children.len() >= 2048 {
             return Err(35);
         }
-        let mut exe = std::env::current_exe().map_err(|_| ENOENT)?;
-        if exe
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == "deps")
-        {
-            exe = exe.parent().unwrap().parent().unwrap().join("wsm.exe");
-        }
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&self.worker_program);
         self.ipc.configure_child(&mut cmd).map_err(|_| 35)?;
         let mut child = cmd
             .arg("--spawn-worker")

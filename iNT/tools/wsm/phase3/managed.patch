@@ -100,7 +100,7 @@
 @@ -150,2 +155,4 @@
 
 +#[path = "managed.rs"]
-+mod managed;
++pub(crate) mod managed;
  /// Keep `cargo run -- run ...` self-contained when only wsm.exe was built.
 @@ -222,3 +229,3 @@
                  let (stream, _) = stream.accept().unwrap();

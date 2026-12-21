@@ -11,6 +11,9 @@ use tempfile::{Builder, TempDir};
 
 use crate::{Firmware, Platform, Workspace, normal_dir, normal_file, workspace::create_dir};
 
+#[cfg(windows)]
+pub mod system;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Environment {
@@ -101,14 +104,20 @@ impl Workspace {
     }
 
     pub fn select(&self, environment: Environment, app: Option<String>) -> Result<Session<'_>> {
-        let ios_identifier = if self.firmware.platform == Platform::Ios {
-            let identifier = app.as_deref().context("iOS requires --app <bundle-id>")?;
-            validate_bundle_id(identifier)?;
-            Some(identifier)
+        let id = if self.firmware.platform == Platform::Ios {
+            let id = app.as_deref().context("iOS requires --app <bundle-id>")?;
+            validate_bundle_id(id)?;
+            Some(id)
         } else {
             None
         };
+        let mut session = self.select_volume(environment)?;
+        session.home = id.map(|id| ios_home(&session.data, id)).transpose()?;
+        session.app = app;
+        Ok(session)
+    }
 
+    fn select_volume(&self, environment: Environment) -> Result<Session<'_>> {
         let mut temporary = None;
         let root = match &environment {
             Environment::Default => self.environments.join("default"),
@@ -126,12 +135,11 @@ impl Workspace {
             }
         };
         let data = volume(&self.firmware, &root)?;
-        let home = ios_identifier.map(|id| ios_home(&data, id)).transpose()?;
         Ok(Session {
             environment,
             data,
-            home,
-            app,
+            home: None,
+            app: None,
             temporary,
             workspace: self,
         })
@@ -147,6 +155,12 @@ impl Session<'_> {
             "WSM_SESSION",
             "WSM_SESSION_JOB",
             "WSM_DATA_DIR",
+            "WSM_PHASE5",
+            "WSM_GRAPHICS_PROBE",
+            "WSM_LAUNCHSERVICES_PROBE",
+            "IUWP_BOOT_SESSION",
+            "IUWP_BOOT_TRACE_DIR",
+            "IUWP_SUPERVISED",
             "IUWP_IPC_SERVICE",
             "IUWP_IPC_SERVICES",
             "IUWP_KEEP_SERVICE",

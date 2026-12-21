@@ -44,14 +44,13 @@ Copy-Item "$source/*.rs","$source/Cargo.toml","$source/Cargo.lock" .
 foreach ($mod in 'ipc','ipc.rs','vm.rs','shared.rs','session.rs') {
     Copy-Item -Recurse -Force "../upstream/src/$mod" .
 }
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/sender.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/restart.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/managed.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/vectors.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/generation.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/private.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/catalog.patch"
-git -C $root apply --whitespace=error --directory=.cache/wsm-phase3/client "$source/boot.patch"
+# Apply from the repository root. Git skips some diff headers when the
+# checkout is a subtree. Keep LF context intact between successive patches.
+$repository = git -C $root rev-parse --show-toplevel
+$client = [IO.Path]::GetRelativePath($repository, "$dir/client").Replace('\', '/')
+foreach ($patch in 'sender', 'restart', 'managed', 'vectors', 'generation', 'private', 'catalog', 'boot') {
+    git -C $repository -c core.autocrlf=false apply --whitespace=error "--directory=$client" "$source/$patch.patch"
+}
 $env:CARGO_TARGET_DIR = "$dir/bin"
 cargo test --locked --lib --release -- maximum_protection restart_tests managed_endpoints managed_catalog invalid_token boot_bootstrap
 cargo build --locked --release

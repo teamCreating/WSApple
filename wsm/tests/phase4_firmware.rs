@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use wsm::ipc::Client;
 use wsm::session::Session;
+use wsm_fwprep::{data::init_data_volume, manifest::PrepManifest};
 
 const SERVICES: [&str; 3] = ["notifyd", "configd", "opendirectoryd"];
 
@@ -23,6 +24,14 @@ fn launchd_boot_and_xpc_lookup() {
         "missing prepared runtime at {runtime:?}"
     );
 
+    let manifest = PrepManifest::read_from_file(runtime.join("manifest.json")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    init_data_volume(data.path(), &manifest.device_class).unwrap();
+    eprintln!(
+        "Booting macOS {} ({}) on {} with a fresh Data volume",
+        manifest.product_version, manifest.product_build_version, manifest.device_class
+    );
+
     // The session's Windows job owns PID 1 and all descendants, including
     // when a timeout or assertion unwinds this test.
     let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
@@ -31,6 +40,8 @@ fn launchd_boot_and_xpc_lookup() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_wsm"));
         session
             .configure(&mut cmd)
+            .env("WSM_DATA_DIR", data.path())
+            .env_remove("WSM_PHASE5")
             .args(["run", "--runtime"])
             .arg(runtime)
             .args(args)
@@ -78,6 +89,7 @@ fn launchd_boot_and_xpc_lookup() {
         );
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok((name, pid)) if name == "xpcproxy" => {
+                eprintln!("{name} spawned as guest PID {pid}");
                 proxies.insert(pid);
             }
             Ok((name, pid)) => {
@@ -90,6 +102,10 @@ fn launchd_boot_and_xpc_lookup() {
             }
         }
     }
+
+    let mut observer = Client::connect(session.connect().unwrap()).unwrap();
+    assert!(observer.process_alive(1));
+    eprintln!("launchd PID 1 and all three core images started");
 
     // A fresh guest performs the bootstrap lookup and changes notifyd state.
     let key = "org.wsm.phase4";
@@ -135,9 +151,9 @@ fn launchd_boot_and_xpc_lookup() {
             && reply.lines().any(|line| line == key)
     );
     thread::sleep(Duration::from_secs(25));
-    let mut observer = Client::connect(session.connect().unwrap()).unwrap();
     assert!(init.try_wait().unwrap().is_none() && observer.process_alive(1));
     for (name, pid) in services {
         assert!(observer.process_alive(pid), "{name} PID {pid} exited");
     }
+    eprintln!("PID 1 and the original core PIDs are alive 25 seconds after the notification");
 }

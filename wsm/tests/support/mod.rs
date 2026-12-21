@@ -119,7 +119,7 @@ impl Fixture {
     }
 
     pub fn spawn(&self, cwd: &str) -> Result<DarwinProcess, String> {
-        DarwinProcess::spawn(
+        let mut process = DarwinProcess::spawn(
             &self.0,
             cwd,
             "/bin/testprog",
@@ -127,7 +127,9 @@ impl Fixture {
             &["PATH=/bin".into()],
             true,
             false,
-        )
+        )?;
+        process.worker_program = env!("CARGO_BIN_EXE_wsm").into();
+        Ok(process)
     }
 }
 

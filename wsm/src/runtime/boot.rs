@@ -11,7 +11,17 @@ use std::io::{self, Seek};
 const REGISTRY: &str = "/System/Library/xpc/launchd.plist";
 const NOTIFYD: &str = "com.apple.notifyd";
 const NOTIFYD_PLIST: &str = "/System/Library/LaunchDaemons/com.apple.notifyd.plist";
-const CORE: &[&str] = &[NOTIFYD, "com.apple.configd", "com.apple.opendirectoryd"];
+// The registry filter and the session's admission barrier describe the
+// same jobs. Waiting for xpcproxy alone would admit clients before exec.
+pub(crate) const CORE: &[(&str, &str)] = &[
+    (NOTIFYD, "/usr/sbin/notifyd"),
+    ("com.apple.configd", "/usr/libexec/configd"),
+    ("com.apple.opendirectoryd", "/usr/libexec/opendirectoryd"),
+];
+
+fn core_labels() -> impl Iterator<Item = &'static str> {
+    CORE.iter().map(|&(label, _)| label)
+}
 const LAUNCH_SERVICES: &[&str] = &[
     "com.apple.coreservices.launchservicesd",
     "com.apple.coreservicesd",
@@ -36,11 +46,12 @@ const GRAPHICS: &[&str] = &[
 
 pub(super) fn prepare_data(vfs: &GuestVfs) -> io::Result<()> {
     seed_directory(vfs)?;
+    // Even the core session may later bootstrap cfprefsd. It replaces
+    // preference files atomically through root's T/TemporaryItems.
+    prepare_user(vfs, 0)?;
     if std::env::var_os("WSM_PHASE5").as_deref() == Some("1".as_ref()) {
         make_dir(vfs, "/Users/wsm")?;
         make_dir(vfs, "/private/var/tmp")?;
-        // cfprefsd atomically replaces plists through root's T/TemporaryItems.
-        prepare_user(vfs, 0)?;
     }
     Ok(())
 }
@@ -186,7 +197,7 @@ impl Profile {
     }
 
     fn include(self, label: &str) -> bool {
-        CORE.contains(&label)
+        core_labels().any(|name| name == label)
             || (matches!(self, Self::LaunchServicesProbe | Self::GraphicsProbe)
                 && LAUNCH_SERVICES.contains(&label))
             || (self == Self::GraphicsProbe && GRAPHICS.contains(&label))
@@ -232,7 +243,7 @@ fn core_job(job: &mut plist::Dictionary) -> bool {
             job.insert("RunAtLoad".into(), true.into());
             true
         }
-        Some(label) => CORE.contains(&label),
+        Some(label) => core_labels().any(|name| name == label),
         None => false,
     }
 }
@@ -328,7 +339,7 @@ mod tests {
             "EDE86E60-533F-42D7-BFBC-568B89038A9B",
         );
         let folders = vfs.data_dir.join("private/var/folders");
-        prepare_user(&vfs, 0).unwrap();
+        prepare_data(&vfs).unwrap();
         assert!(
             vfs.data_dir
                 .join("private/var/root/Library/Preferences")
@@ -473,7 +484,7 @@ mod tests {
     fn core_registry_matches_directory_and_preserves_other_settings() {
         let mut jobs = Dictionary::new();
         let mut entries = Vec::new();
-        for label in CORE.iter().copied().chain(["com.apple.extra"]) {
+        for label in core_labels().chain(["com.apple.extra"]) {
             let name = format!("{label}.plist");
             let mut job = Dictionary::new();
             job.insert("Label".into(), label.into());
@@ -532,11 +543,8 @@ mod tests {
     fn full_boot_preserves_registry_bytes_and_probes_preserve_policy() {
         use std::io::Read;
         let mut jobs = Dictionary::new();
-        for label in CORE
-            .iter()
-            .chain(LAUNCH_SERVICES)
-            .chain(GRAPHICS)
-            .copied()
+        for label in core_labels()
+            .chain(LAUNCH_SERVICES.iter().chain(GRAPHICS).copied())
             .chain(["other"])
         {
             let mut job = Dictionary::new();
@@ -588,7 +596,9 @@ mod tests {
                         CORE.len() + LAUNCH_SERVICES.len() + graphics.len()
                     );
                     assert_eq!(entries.len(), kept.len());
-                    for label in CORE.iter().chain(LAUNCH_SERVICES).chain(graphics) {
+                    for label in
+                        core_labels().chain(LAUNCH_SERVICES.iter().chain(graphics).copied())
+                    {
                         let filename = format!("{label}.plist");
                         assert!(kept.contains_key(&filename));
                         assert!(entries.iter().any(|e| e.name == filename));

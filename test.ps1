@@ -1,7 +1,7 @@
 #requires -Version 7.0
 [CmdletBinding()]
 param(
-    [ValidateSet('Phase1', 'Phase5B', 'Phase5B-iOS')][string]$Suite = 'Phase1',
+    [ValidateSet('Phase1', 'Phase4', 'Phase5B', 'Phase5B-iOS')][string]$Suite = 'Phase1',
     [string]$RustBin,
     [string]$IosSysroot,
     [string]$IosBuild = "$PSScriptRoot/iNT/build",
@@ -22,6 +22,45 @@ function Invoke-PhaseCheck {
     if ($LASTEXITCODE -ne 0) { throw "$program exited with code $LASTEXITCODE" }
 }
 
+function Invoke-SystemSessionChecks {
+    $wsmArgs = @('--locked', '--release', '--manifest-path', 'wsm/Cargo.toml', '-p', 'wsm')
+    Invoke-PhaseCheck python -B -m unittest discover -s iNT/tests -p test_userspace.py
+    $saved = $env:WSM_RUNTIME_DIR, $env:WSM_DATA_DIR, $env:WSM_SESSION, $env:WSM_PHASE5
+    try {
+        $env:WSM_RUNTIME_DIR = $runtime
+        $env:WSM_DATA_DIR = $env:WSM_SESSION = $env:WSM_PHASE5 = $null
+        Invoke-PhaseCheck cargo test @wsmArgs --lib --test phase4_events --test phase4_threads --test phase4_files --test phase4_spawn --test phase4_session --test phase4_notifications --test phase4_mktimer --test vm_and_dynarmic
+        if ($MacRuntime) {
+            Invoke-PhaseCheck cargo build @wsmArgs --bins
+            Invoke-PhaseCheck cargo test @wsmArgs --test phase2_firmware --test phase4_firmware '--' --ignored --nocapture
+        } else {
+            Write-Host 'Real macOS boot and service checks pending. Supply -MacRuntime.'
+        }
+    } finally {
+        $env:WSM_RUNTIME_DIR, $env:WSM_DATA_DIR, $env:WSM_SESSION, $env:WSM_PHASE5 = $saved
+    }
+    if (!$IosSysroot) {
+        Write-Host 'Real iOS boot and service checks pending. Supply -IosSysroot and a matching -IosBuild.'
+    }
+    if (!$IosSysroot -and !$MacRuntime) { return }
+    Invoke-PhaseCheck cargo build --locked --release
+    $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot locate the Cargo target directory' }
+    $tool = Join-Path $metadata.target_directory 'release/wsapple.exe'
+    $targets = @()
+    if ($IosSysroot) { $targets += @{ Platform = 'ios'; Source = $system; Runner = "$build/iuwp.exe" } }
+    if ($MacRuntime) { $targets += @{ Platform = 'macos'; Source = $runtime; Runner = $wsm } }
+    foreach ($target in $targets) {
+        $guest = [IO.Path]::GetTempFileName()
+        try {
+            & ./integration/build-session-guest.ps1 -Platform $target.Platform -Output $guest -ZigPath $zig
+            Invoke-PhaseCheck python -X utf8 -B -u integration/phase4.py --tool $tool --host $target.Runner --guest $guest --source $target.Source @evidenceArgs
+        } finally {
+            Remove-Item -LiteralPath $guest -Force
+        }
+    }
+}
+
 $oldPath = $env:PATH
 try {
     if ($RustBin) {
@@ -29,7 +68,13 @@ try {
     }
     $build = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($IosBuild)
     if ($IosSysroot) { $system = Convert-Path -LiteralPath $IosSysroot }
-    if ($Suite -ne 'Phase1') {
+    if ($Suite -eq 'Phase4') {
+        $evidenceArgs = @()
+        if ($Evidence) {
+            $evidenceArgs += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
+        }
+        if ($IosSysroot -or $MacRuntime) { $zig = Convert-Path -LiteralPath $ZigPath }
+    } elseif ($Suite -ne 'Phase1') {
         if (!$IosSysroot -or (!$CalculatorIpa -and !$RoutingIpa) -or
             ([bool]$CalculatorIpa -ne [bool]$FileManagerIpa)) {
             throw 'Supply -IosSysroot and either the -CalculatorIpa / -FileManagerIpa pair, -RoutingIpa, or both.'
@@ -48,12 +93,16 @@ try {
     }
     if ($MacRuntime) {
         $runtime = Convert-Path -LiteralPath $MacRuntime
-        $wsm = Convert-Path -LiteralPath $MacHost
+        $wsm = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($MacHost)
         $zig = Convert-Path -LiteralPath $ZigPath
     }
     Push-Location -LiteralPath $PSScriptRoot
     try {
         Invoke-PhaseCheck cargo test --locked --release
+        if ($Suite -eq 'Phase4') {
+            Invoke-SystemSessionChecks
+            return
+        }
         if ($Suite -eq 'Phase1') {
             Invoke-PhaseCheck cargo test --locked --manifest-path wsm/Cargo.toml -p wsm-fwprep --all-targets
         }

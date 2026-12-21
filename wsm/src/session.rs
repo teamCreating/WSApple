@@ -162,6 +162,13 @@ pub fn serve() -> io::Result<()> {
     let kernel = Arc::new(Kernel::default());
     writeln!(io::stdout(), "{}", listen_with(&kernel)?)?;
     io::stdout().flush()?;
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("--core")) {
+        let barrier = kernel.clone();
+        thread::Builder::new().spawn(move || {
+            barrier.wait_for_boot(crate::runtime::boot::CORE);
+            let _ = writeln!(io::stdout(), "READY");
+        })?;
+    }
     let _ = io::stdin().read(&mut [0])?;
     Ok(())
 }

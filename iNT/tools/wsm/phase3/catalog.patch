@@ -81,7 +81,7 @@
      fn simple(&mut self, t: Id, req: Request) -> Kr<u32> {
 -        if let Some(key) = &self.managed {
 +        let access = &self.tasks[&t].access;
-+        if !self.managed.is_empty() {
++        if !self.managed.is_empty() || !matches!(access, Access::Unrestricted) {
              match &req {
 -                Request::CheckIn(name) if name != key || !self.tasks[&t].listener => return Err(INVALID_RIGHT),
 +                Request::CheckIn(name) if !access.check_in(name) => return Err(INVALID_RIGHT),

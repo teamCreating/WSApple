@@ -116,7 +116,7 @@ pub(crate) fn create_dir(path: &Path) -> Result<()> {
     normal_dir(path)
 }
 
-fn below(path: &Path, root: &Path) -> Result<bool> {
+pub(crate) fn below(path: &Path, root: &Path) -> Result<bool> {
     // Compare existing directory identities, including case and DOS short names.
     let root = root
         .canonicalize()

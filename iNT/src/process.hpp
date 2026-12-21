@@ -166,6 +166,7 @@ class Process {
     bool allowLowSpaceWrites = false;
     uint64_t childInstructions = 0;
     uint32_t childTimeout = 0;
+    bool supervised = false;
     std::function<Result(Mounts::Exec)> replaceImage;
     std::filesystem::path systemData;
     struct ThreadState {
@@ -934,6 +935,7 @@ class Process {
         state.group = groupId;
         state.session = sessionId;
         state.timeout = childTimeout;
+        state.supervised = supervised;
         state.instructions = childInstructions;
         state.signalMask = threads[current].signalMask;
         spawn_abi::Descriptor desc{};
@@ -2195,6 +2197,8 @@ public:
             throw std::runtime_error("cannot initialize process identifier");
         executablePath = paths.executableName;
         ports.trace = image.trace;
+        if (paths.supervised && !paths.home.empty() && !paths.systemPid && !paths.init)
+            ports.joinApplicationSession();
         ports.configurePasteboard(paths.localPasteboard, paths.isolatedPasteboard);
         cache = image.cache;
         loadDynamicRegion(paths);
@@ -2207,6 +2211,7 @@ public:
             processTrust = paths.bootTrust;
             childInstructions = paths.instructionLimit;
             childTimeout = paths.timeoutMs;
+            supervised = paths.supervised;
         }
         if (paths.systemPid) ports.selfPid = paths.systemPid;
         sessionId = paths.init ? 0 : paths.systemParent ? paths.systemSession : 1;

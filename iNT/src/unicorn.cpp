@@ -534,11 +534,12 @@ public:
         check(uc_hook_add(uc, &budget, UC_HOOK_BLOCK, reinterpret_cast<void*>(callback), this, 1, 0));
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);
-        // Interactive sessions follow the lifetime of the window. Explicit
+        // A window or a supervising Job owns the worker lifetime. Explicit
         // limits stay absolute even across waits, input and thread switches.
-        deadline = paths.interactive ? steady_clock::time_point::max() : steady_clock::now() + seconds(system ? 15 : 5);
+        const bool managed = paths.interactive || paths.supervised;
+        deadline = managed ? steady_clock::time_point::max() : steady_clock::now() + seconds(system ? 15 : 5);
         if (paths.timeoutMs) deadline = steady_clock::now() + milliseconds(paths.timeoutMs);
-        if (paths.interactive) remainingInstructions = UINT64_MAX;
+        if (managed) remainingInstructions = UINT64_MAX;
         if (paths.instructionLimit) remainingInstructions = paths.instructionLimit;
         if (paths.execBudget && paths.execBudget->deadline != steady_clock::time_point{}) {
             deadline = paths.execBudget->deadline;
@@ -555,7 +556,7 @@ public:
                 set(UC_ARM64_REG_X3, process.apple);
             }
             auto pc = i == image.initializers.size() ? image.entry : image.initializers[i];
-            if (!paths.interactive && !system && !paths.instructionLimit) remainingInstructions = 10'000'000;
+            if (!managed && !system && !paths.instructionLimit) remainingInstructions = 10'000'000;
             while (true) {
                 if (closing()) return 0;
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");

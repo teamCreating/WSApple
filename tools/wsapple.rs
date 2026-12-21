@@ -36,6 +36,16 @@ enum Action {
         #[arg(long)]
         workspace: PathBuf,
     },
+    /// Boot one system and accept application requests over standard input.
+    #[cfg(windows)]
+    Session {
+        #[arg(long)]
+        workspace: PathBuf,
+        #[command(flatten)]
+        selection: Selection,
+        #[command(flatten)]
+        options: wsapple::session::system::Options,
+    },
     /// Open or restore an installed iOS app in a Windows window.
     Window {
         #[command(flatten)]
@@ -74,6 +84,15 @@ fn execute() -> Result<i32> {
             extractor,
         } => prepare(&source, &out, board.as_deref(), extractor.as_deref())?,
         Action::Verify { workspace } => Workspace::open(&workspace)?,
+        #[cfg(windows)]
+        Action::Session {
+            workspace,
+            selection,
+            options,
+        } => {
+            options.serve(&Workspace::open(&workspace)?, selection.environment())?;
+            return Ok(0);
+        }
         Action::Window { options, describe } => return options.execute(describe, false),
         Action::Run {
             workspace,

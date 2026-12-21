@@ -315,6 +315,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             return 125;
         }
         paths.timeoutMs = state.timeout;
+        paths.supervised = state.supervised;
         paths.instructionLimit = state.instructions;
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
@@ -456,6 +457,9 @@ static int inspectSystem(const wchar_t* directory) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // A guest write(2) to a pipe must be visible before its next blocking
+    // read, including when the host is running as a background service.
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--check-system") return inspectSystem(argv[2]);
 #ifndef IUWP_NATIVE_BACKEND
     if (argc > 1 && std::wstring_view(argv[1]) == L"--trust-worker") return iuwp::runTrust(argc, argv);
@@ -752,6 +756,7 @@ int wmain(int argc, wchar_t** argv) {
         _setmode(_fileno(stderr), _O_BINARY);
 #endif
         iuwp::Mounts paths;
+        paths.supervised = GetEnvironmentVariableW(L"IUWP_SUPERVISED", nullptr, 0) != 0;
         paths.localPasteboard = localPasteboard;
         paths.network = network;
         paths.display = display;

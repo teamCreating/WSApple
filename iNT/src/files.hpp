@@ -161,6 +161,7 @@ struct Mounts {
     std::vector<std::string> environment;
     std::function<bool()> cancelled;
     bool interactive = false;
+    bool supervised = false;
     NetworkMode network = NetworkMode::off;
     uint64_t instructionLimit = 0;
     uint32_t timeoutMs = 0;

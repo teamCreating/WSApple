@@ -1,0 +1,14 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios, arm64-macos ]
+install-name: '/usr/lib/libSystem.B.dylib'
+exports:
+  - targets: [ arm64-ios, arm64-macos ]
+    symbols: [ _getpid, _snprintf, _strcmp, _strncmp, _strlen, _memcpy, _memset, _bzero,
+               _usleep, _mach_absolute_time ]
+  - targets: [ arm64-ios ]
+    symbols: [ _bootstrap_port, _bootstrap_look_up, _mach_msg,
+               _mach_reply_port ]
+  - targets: [ arm64-macos ]
+    symbols: [ _notify_register_check, _notify_get_state, _notify_set_state ]
+...

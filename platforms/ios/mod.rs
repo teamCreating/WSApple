@@ -12,10 +12,11 @@ const SYSTEM_VERSION: &str = "System/Library/CoreServices/SystemVersion.plist";
 const DYLD: &str = "usr/lib/dyld";
 const TRAMPOLINES: &str = "usr/lib/libobjc-trampolines.dylib";
 const CACHE_DIR: &str = "System/Library/Caches/com.apple.dyld";
-const RESOURCES: &str = include_str!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/iNT/tools/firmware/uikit.paths"
-));
+const RESOURCE_LISTS: [&str; 3] = [
+    include_str!("../../iNT/tools/firmware/uikit.paths"),
+    include_str!("../../iNT/tools/firmware/boot.paths"),
+    include_str!("../../iNT/tools/firmware/home.paths"),
+];
 
 // Match the search precedence in iNT/src/sysroot.hpp, including the ARM64 fallback.
 const CACHE_DIRS: &[&str] = &[
@@ -118,7 +119,7 @@ pub fn inspect(dir: &Path) -> Result<Firmware> {
     })
 }
 
-/// Run the app-mode extraction sequence from iNT/src/library/SystemPreparation.cs.
+/// Prepare one system tree for UIKit apps and for launchd and its workers.
 /// The caller owns the staging directory and publishes it after inspection.
 pub fn install(ipsw: &Path, dir: &Path, extractor: &Path, board: Option<&str>) -> Result<()> {
     normal_file(extractor).context("build the iOS extractor with iNT/tools/build-firmware.ps1")?;
@@ -145,12 +146,17 @@ pub fn install(ipsw: &Path, dir: &Path, extractor: &Path, board: Option<&str>) -
         );
         Ok(())
     };
-    let resources: Vec<_> = RESOURCES
-        .lines()
+    let mut resources: Vec<_> = RESOURCE_LISTS
+        .iter()
+        .flat_map(|list| list.lines())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    // The extractor rejects duplicate destinations shared by UIKit and Home.
+    resources.sort_unstable();
+    resources.dedup();
     extract(&["-paths"], dir, &resources)?;
+    extract(&["-static-trust-cache"], &dir.join("StaticTrustCache"), &[])?;
     let cryptex = "Cryptex1,SystemOS";
     extract(
         &["-volume", cryptex],

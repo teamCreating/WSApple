@@ -11,7 +11,16 @@ pub extern "C" fn phase3_boot_root() -> *mut Task {
     let Ok(vm) = staging() else {
         return std::ptr::null_mut();
     };
-    let client = Client::local(Arc::new(Kernel::default()));
+    let kernel = Arc::new(Kernel::default());
+    let client = Client::local(kernel.clone());
+    if std::env::var_os("IUWP_BOOT_SESSION").is_some() {
+        // PID 1 owns the first task. Only the coordinator receives the
+        // per-role application endpoints. System children keep private pipes.
+        if let Err(err) = crate::session::managed::admit_boot(&kernel, client.pid()) {
+            eprintln!("boot session admission: {err}");
+            return std::ptr::null_mut();
+        }
+    }
     Box::into_raw(Box::new(Task(client, vm)))
 }
 

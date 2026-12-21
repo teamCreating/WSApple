@@ -7,6 +7,8 @@ use wsm_dynarmic_sys as ffi;
 use crate::commpage::{APPLE_TIMEBASE_HZ, COMM_PAGE_APPROX_TIME_OFF, COMMPAGE_RW_BASE, HostClock};
 use crate::vm::{PAGE_TABLE_ADDR_BITS, VmFault, VmSpace};
 
+mod arm64e;
+
 /// Complete EL0 AArch64/arm64e thread register state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadContext {
@@ -255,13 +257,7 @@ impl DynarmicCpu {
         };
         self.store_context(ctx);
 
-        if let Some(exit) = self.bridge.pending_exit.take() {
-            return exit;
-        }
-        if let Some(fault) = vm.last_fault.take() {
-            return StepExit::MemFault { pc: ctx.pc, fault };
-        }
-        StepExit::Halted { reason }
+        self.finish_slice(vm, ctx, reason)
     }
 
     /// Execute a single guest instruction via Dynarmic's Step() API.
@@ -293,7 +289,25 @@ impl DynarmicCpu {
         };
         self.store_context(ctx);
 
+        self.finish_slice(vm, ctx, reason)
+    }
+
+    fn finish_slice(&mut self, vm: &mut VmSpace, ctx: &mut ThreadContext, reason: u32) -> StepExit {
         if let Some(exit) = self.bridge.pending_exit.take() {
+            if let StepExit::UndefinedInsn { pc, code } = exit
+                && matches!(code, ffi::EXC_UNALLOCATED_ENCODING | ffi::EXC_BREAKPOINT)
+                && let Some(word) = vm.fetch_code_u32(pc)
+                && let Some(result) = arm64e::execute(word, ctx, vm)
+            {
+                ctx.pc = pc;
+                if let Err(fault) = result {
+                    return StepExit::MemFault { pc, fault };
+                }
+                ctx.pc += 4;
+                return StepExit::Halted {
+                    reason: reason & ffi::HALT_STEP,
+                };
+            }
             return exit;
         }
         if let Some(fault) = vm.last_fault.take() {
@@ -336,7 +350,7 @@ unsafe extern "C" fn cb_memory_read_code(
     let b = unsafe { bridge_mut(user_data) };
     let vm = unsafe { &*b.vm };
     if let Some(word) = vm.fetch_code_u32(vaddr) {
-        unsafe { *out_insn = word };
+        unsafe { *out_insn = arm64e::translate(word) };
         1
     } else {
         0

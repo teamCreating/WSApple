@@ -13,7 +13,9 @@
 | macOS 应用集成 | 已在无桌面环境查询应用注册信息 | 从 Windows 直接打开文本编辑器，输入、保存并唤回 |
 | iOS 应用集成 | Calculator 已能在 Windows 打开并唤回 | 在主屏和 Windows 间移交同一实例，保留计算状态 |
 
-**进度**　[Phase 1 固件与数据准备](phase1.md)已在 Windows 11 x64 上通过 iOS 27.3 和 macOS 27.3 完整 IPSW 提取、缓存校验、数据隔离和客体写保护测试。macOS 使用静态 ARM64 探针。独立执行器测试已复现 Dynarmic 的 `XPACI` 失败。Phase 0 的本地对照版本 `7b3585b` 未包含在当前分支，完整执行基线仍待复测。
+**进度**　[Phase 1 固件与数据准备](phase1.md)已在 Windows 11 x64 上通过 iOS 27.3 和 macOS 27.3 完整 IPSW 提取、缓存校验、数据隔离和客体写保护测试。Phase 0 的本地对照版本 `7b3585b` 未包含在当前分支，完整执行基线仍待复测。
+
+[Phase 4 系统会话](phase4.md)已修复并复测 Dynarmic 的 `XPACI` 执行问题。macOS 已从核心作业扩展至按需启动的偏好设置服务，iOS 已通过 SpringBoard、launchd 和 notifyd 的跨进程请求与应答。两个平台的应用均能在新增服务超时或崩溃后继续编辑。
 
 [Phase 5B iOS 独立窗口](phase5b-ios.md)已在同一宿主通过 Windows 快捷方式唤回、环境隔离、中文输入和取消保存测试。此路径使用 iNT 应用运行时。SpringBoard 与独立窗口间的实例交接由 Phase 6 验证。
 
@@ -100,7 +102,7 @@ flowchart TD
 
 ## 从 Windows 打开应用
 
-**启动顺序决定了能否继续补齐服务。** WSM 的 [Darwin 进程初始化](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/runtime.rs#L239-L242) 和 [会话任务分配](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/ipc/kernel.rs#L863-L868) 只允许第一个任务将 `launchd` 注册为系统的首个进程。当前[启动配置](https://github.com/teamCreating/WSApple/blob/ab4bb7d424633ce2716c22c08048eedf0d506222/wsm/src/session.rs#L175-L192)也限制了后续进程能够使用的功能。iNT 的[系统启动与应用启动](https://github.com/A-BenLi06/iNT/blob/3ac86ebe4804bc9d1e4887d0b0be3816868b08f4/src/main.cpp#L706-L710)目前使用互斥入口。
+**启动顺序**　[会话管理器](../session/system/mod.rs)让 `launchd` 以客体 PID 1 先启动。macOS 等待引导端口和三个核心作业，再接入应用。iOS 在 PID 1 创建首个 Mach 任务后发放各应用和服务的独立端点，系统子进程通过私有管道继承引导端口。两端仍使用各自版本的 Rust IPC 实现。
 
 **建议的启动路径**　同一环境首次启动时先建立最小的系统引导环境，保证系统管理进程能按正确顺序启动。分别记录会话支持哪些服务、哪些服务已经就绪。后续请求只启动缺少的依赖，完整桌面由用户单独打开。
 
@@ -110,7 +112,7 @@ flowchart TD
 | 再打开依赖更多服务的 B | 复用会话，等待新增服务就绪，必要时补齐图形会话 | A 保持原状，B 出现独立窗口 |
 | B 的依赖超时或崩溃 | 保留 A 的进程和原连接，给 B 返回具体失败原因 | 仍可编辑 A，只提示 B 启动失败 |
 
-**验收建议**　在 A 中输入一段文字并暂不保存，再启动 B。分别测试 B 正常启动、服务超时和服务崩溃，检查 A 的进程、原窗口、文字、撤销记录及已有通信连接。现有两个源头均未证明能在运行中完成整套转换。
+**验收范围**　[会话测试](../integration/phase4.py)覆盖 A 的进程、未保存文字、撤销记录和已有通信连接。原窗口和显示位置交接由图形阶段单独验证。
 
 ## 同一应用实例如何切换显示位置
 

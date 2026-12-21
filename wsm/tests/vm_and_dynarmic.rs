@@ -228,6 +228,131 @@ fn dynarmic_lse_atomics_ldapr_pauth_fjcvtzs_tls_and_cntvct() {
 }
 
 #[test]
+fn arm64e_keeps_data_tags_and_original_code_and_rejects_reserved_encodings() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let words = [
+        0xdac1_47e1, // xpacd x1
+        0xdac1_43ff, // xpaci xzr
+        0xd53b_e042, // mrs x2, cntvct_el0
+        0xdac1_2001, // reserved zero modifier with Rn != 31
+    ];
+    map_code(&mut vm, code, &words);
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: code,
+        sp: code + 0x4000,
+        ..Default::default()
+    };
+    ctx.x[1] = 0x0fca_0001_2345_6789;
+    let before = clock.now_ticks_24mhz();
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::UndefinedInsn { pc, .. } if pc == code + 12
+    ));
+    assert_eq!(ctx.x[1], 0x0f00_0001_2345_6789);
+    assert_eq!(ctx.sp, code + 0x4000);
+    assert!((before..=clock.now_ticks_24mhz()).contains(&ctx.x[2]));
+    for (i, word) in words.into_iter().enumerate() {
+        assert_eq!(vm.read_u32(code + 4 * i as u64), Some(word));
+    }
+}
+
+#[test]
+fn arm64e_scaled_load_commits_writeback_only_on_success() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let data = 0x5_0000_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    vm.map_anon_fixed(data, GUEST_PAGE_SIZE, rw, rw).unwrap();
+    assert!(vm.write_u64(data, 27));
+    let load = 0xf860_0c01; // ldraa x1, [x0, #-4096]!
+    map_code(&mut vm, code, &[load, load, SVC_80]);
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext {
+        pc: code,
+        ..Default::default()
+    };
+    let tagged = data | 0xab00_0000_0000_0000;
+    ctx.x[0] = tagged + 4096;
+    assert!(matches!(
+        cpu.step_one(&mut vm, &clock, &mut ctx),
+        StepExit::Halted { .. }
+    ));
+    assert_eq!((ctx.pc, ctx.x[0], ctx.x[1]), (code + 4, tagged, 27));
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code + 4 && !fault.is_write && fault.addr == data - 4096
+    ));
+    assert_eq!((ctx.pc, ctx.x[0], ctx.x[1]), (code + 4, tagged, 27));
+}
+
+#[test]
+fn casp_checks_both_halves_and_write_access() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    let data = 0x5_0000_0000;
+    let rw = PROT_READ | PROT_WRITE;
+    vm.map_anon_fixed(data, GUEST_PAGE_SIZE, rw, rw).unwrap();
+    map_code(&mut vm, code, &[0x4860_7c82, SVC_80]); // caspa x0, x1, x2, x3, [x4]
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    let mut ctx = ThreadContext::default();
+    ctx.x[..5].copy_from_slice(&[0, 0, 11, 22, data]);
+    for (expected, desired) in [([0, 0], [11, 22]), ([11, 0], [33, 44])] {
+        ctx.pc = code;
+        ctx.x[..2].copy_from_slice(&expected);
+        ctx.x[2..4].copy_from_slice(&desired);
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(vm.read_u64(data), Some(11));
+        assert_eq!(vm.read_u64(data + 8), Some(22));
+    }
+    assert_eq!(ctx.x[..2], [11, 22]);
+    vm.protect(data, GUEST_PAGE_SIZE, PROT_READ).unwrap();
+    ctx.pc = code;
+    assert!(matches!(
+        cpu.run_until_event(&mut vm, &clock, &mut ctx),
+        StepExit::MemFault { pc, fault } if pc == code && fault.is_write && fault.addr == data
+    ));
+    assert_eq!(vm.read_u64(data), Some(11));
+    assert_eq!(vm.read_u64(data + 8), Some(22));
+}
+
+#[test]
+fn fjcvtzs_wraps_finite_inputs_and_distinguishes_negative_zero() {
+    let mut vm = VmSpace::new();
+    let clock = HostClock::new();
+    let code = 0x1_0000_0000;
+    map_code(&mut vm, code, &[0x1e7e_0000, SVC_80]); // fjcvtzs w0, d0
+    let mut cpu = DynarmicCpu::new(&mut vm, &clock, 0).unwrap();
+    for (d, result, exact, flags) in [
+        (0.0, 0, true, 0),
+        (-0.0, 0, false, 0),
+        (-1.5, 0xffff_ffff, false, 16),
+        (4294967305.0, 9, false, 1),
+        (f64::NAN, 0, false, 1),
+    ] {
+        let mut ctx = ThreadContext {
+            pc: code,
+            ..Default::default()
+        };
+        ctx.v[0][0] = d.to_bits();
+        assert_eq!(
+            cpu.run_until_event(&mut vm, &clock, &mut ctx),
+            StepExit::Svc(0x80)
+        );
+        assert_eq!(ctx.x[0], result, "input {d}");
+        assert_eq!(ctx.nzcv, (exact as u32) << 30, "input {d}");
+        assert_eq!(ctx.fpsr, flags, "input {d}");
+    }
+}
+
+#[test]
 fn darwin_tagged_data_pointers_ignore_only_the_top_byte() {
     let mut vm = VmSpace::new();
     let clock = HostClock::new();
