@@ -2365,6 +2365,13 @@ public:
         if (!audit || audit->token() != token) return {};
         return session.peerImage(audit->pid, audit->version);
     }
+    // An exit-only subscription grants no task name or exit status. Check
+    // the delivered image once, then follow the OS process across exec.
+    bool canWatchPeerExit(uint32_t pid) {
+        auto peer = observedPeer(pid);
+        return peer && peer->identity.uid == kernel.uid && peer->identity.gid == kernel.gid &&
+               liveSender(peer->identity, peer->senderTask);
+    }
     std::optional<BootAudit> observedIdentity(uint32_t pid) const {
         auto peer = observedPeer(pid);
         return peer ? std::optional{peer->identity} : std::nullopt;

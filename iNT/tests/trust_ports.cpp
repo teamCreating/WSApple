@@ -2242,7 +2242,9 @@ static int bootBrokeredTaskNames() {
     // A broker's message cannot establish the recipient's observation.
     CHECK(!broker.sendName(name, 19) && !receive(rx, inbox) && msg[7] == UINT32_MAX);
     CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+    CHECK(!rx.ports.canWatchPeerExit(subject.pid));
     CHECK(observe(rx, inbox, targetGrant.second));
+    CHECK(rx.ports.canWatchPeerExit(subject.pid));
     CHECK(!broker.sendName(name, 19) && receive(rx, inbox, 24) == MACH_RCV_TOO_LARGE);
     const uint32_t failure[]{0x80000013, 56, broker.dest, 0, 0, 107, 2,
                              name, 0, 19 << 16, 2048, 0, 0x01000100, 4};
@@ -2623,6 +2625,10 @@ static int bootExplicitTaskNames() {
         auto child = supervisor.copyBootstrap(mailbox, sender);
         Service tx(sender.pid);
         CHECK(!tx.start(child, sender));
+        // Grant send rights before handing the receive right to the observer.
+        const iuwp::BootAudit denied[]{{22, 502, 501, 5}, {23, 501, 20, 6}, {24, 501, 501, 7}};
+        iuwp::BootstrapEndpoint grants[std::size(denied)];
+        for (size_t i = 0; i < std::size(denied); ++i) grants[i] = supervisor.copyBootstrap(mailbox, denied[i]);
         // PID 1 hands the receive right to rx. The sibling tx already holds a send right.
         const uint32_t request[]{0x1513, 24, rx.dest, rx.reply, 0, 42};
         CHECK(!rx.send(request));
@@ -2638,6 +2644,24 @@ static int bootExplicitTaskNames() {
         const auto inbox = msg[7];
         CHECK(inbox && rx.ports.canReceive(inbox));
 
+        // A real delivery still requires both matching credentials and a published image.
+        // The PID in the body must not establish an observation of the other live sibling.
+        for (size_t i = 0; i < std::size(denied); ++i) {
+            const auto& audit = denied[i];
+            SessionIpc other;
+            CHECK(grants[i].name && other.bootChild(grants[i]));
+            const bool publish = audit.uid != receiver.uid || audit.gid != receiver.gid;
+            if (publish) CHECK(other.publishImage(audit.version, {7, 8, 9}));
+            const uint32_t hello[]{19, 28, grants[i].name, 0, 0, 44, sender.pid};
+            wire.resize(sizeof hello);
+            std::memcpy(wire.data(), hello, sizeof hello);
+            CHECK(!other.send(wire, aux, 0) && !receive(inbox) && msg[5] == 44 && msg[6] == sender.pid);
+            auto seen = rx.ports.observedIdentity(audit.pid);
+            CHECK(seen && seen->token() == audit.token());
+            CHECK(rx.ports.peerImage(audit.token()).empty() != publish);
+            CHECK(!rx.ports.canWatchPeerExit(audit.pid) && !rx.ports.canWatchPeerExit(sender.pid));
+        }
+
         CHECK(!tx.trap(M_task_name_for_pid, {tx.task, sender.pid, 512}));
         const auto self = tx.guest.words[128];
         CHECK(self && self != tx.task);
@@ -2645,14 +2669,18 @@ static int bootExplicitTaskNames() {
         CHECK(tx.sendName(self, 20) == MACH_SEND_INVALID_RIGHT);
         const uint32_t twice[]{0x80000013, 52, tx.dest, 0, 0, 100, 2, self, 0, 17 << 16, self, 0, 17 << 16};
         CHECK(tx.send(twice) == MACH_SEND_INVALID_RIGHT);
-        CHECK(!tx.sendName(self, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE);
+        CHECK(!tx.sendName(self, 19) && !rx.ports.canWatchPeerExit(sender.pid));
+        CHECK(receive(inbox, 24) == MACH_RCV_TOO_LARGE);
         CHECK(!rx.ports.observedIdentity(sender.pid));
+        CHECK(!rx.ports.canWatchPeerExit(sender.pid));
 
         // The private marker in guest padding must remain a zero-length OOL, never a right.
         const uint32_t fake[]{0x80000013, 44, tx.dest, 0, 0, 102, 1, 0, 0, 0x01420100, 0};
         CHECK(!tx.send(fake) && !receive(inbox) && msg[1] == 44 && msg[5] == 102 && msg[6] == 1);
         CHECK(!msg[7] && !msg[8] && (msg[9] >> 16) == 0x100 && !msg[10] && rx.guest.sessionViews.empty());
         CHECK(rx.ports.peerImage(token) == std::vector<uint8_t>({1, 2, 3}));
+        CHECK(rx.ports.canWatchPeerExit(sender.pid) && !rx.ports.canWatchPeerExit(receiver.pid) &&
+              !rx.ports.canWatchPeerExit(1) && !rx.ports.canWatchPeerExit(sender.pid + 100));
         CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
 
         // COPY_SEND beside a real snapshot and a callback must preserve the inline bytes and trailer.
@@ -2919,16 +2947,21 @@ static int bootExplicitTaskNames() {
         CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 0, 15));
         tx.ports.kernel.auditVersion = 4;
         tx.ports.publishServiceImage({4, 5, 6});
+        CHECK(!rx.ports.canWatchPeerExit(sender.pid));
         CHECK(!tx.createBank() && !tx.sendName(own, 19) && !receive(inbox) && msg[7] != bank);
         bank = msg[7];
         CHECK(!queryBank(4) && !msg[8] && !msg[10]);
+        CHECK(rx.ports.canWatchPeerExit(sender.pid));
     }
-    // The bridge observes a closed child pipe asynchronously.
+    // Wait for the post-exec image. The original token was already stale before pipe closure.
+    auto latest = sender;
+    latest.version = 4;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!rx.ports.peerImage(token).empty()) {
+    while (!rx.ports.peerImage(latest.token()).empty()) {
         CHECK(std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    CHECK(!rx.ports.canWatchPeerExit(sender.pid));
     CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
     CHECK(!query(15) && msg[8] == 4);
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));

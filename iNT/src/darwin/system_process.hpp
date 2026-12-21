@@ -383,6 +383,49 @@ struct Child {
     }
 };
 
+// Only launchd publishes direct workers. Guest PIDs are monotonic within
+// a boot. Keep each binding until wait reaps the process, so its Windows
+// process object stays pinned while another worker opens a wait handle.
+struct BootWorkers {
+    static constexpr uint32_t capacity = 64;
+    alignas(8) uint64_t bindings[capacity]{};
+    static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+
+    bool publish(uint32_t pid, DWORD worker) {
+        if (pid <= 1 || !worker) return false;
+        for (auto& slot : bindings) {
+            uint64_t empty = 0;
+            if (std::atomic_ref(slot).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker))
+                return true;
+        }
+        return false;
+    }
+    void retire(uint32_t pid) {
+        for (auto& slot : bindings) {
+            auto value = std::atomic_ref(slot);
+            if (value.load() >> 32 == pid) {
+                value.store(0);
+                return;
+            }
+        }
+    }
+    std::shared_ptr<void> open(uint32_t pid) {
+        if (pid <= 1) return {};
+        for (auto& slot : bindings) {
+            auto value = std::atomic_ref(slot);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            // A concurrent reap can recycle the Windows PID. Discard a
+            // handle opened across a slot change, even if it is signalled.
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {};
+            return std::shared_ptr<void>(std::move(worker));
+        }
+        return {};
+    }
+};
+
 class Table {
     struct IdentityCounters {
         LONG pid, auditVersion;
@@ -396,6 +439,7 @@ class Table {
         BootSession session;
         persona::Table personas;
         BootMemory memory;
+        BootWorkers workers;
     };
     Handle job;
     Handle pidMapping;
@@ -423,7 +467,7 @@ public:
     std::shared_ptr<BootPanel> panel;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
-    static constexpr uint32_t maximumProcessLimit = 64;
+    static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
     explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit)
         : pidMapping(std::move(inherited)), processLimit(limit) {
         const bool nested = bool(pidMapping);
@@ -462,6 +506,9 @@ public:
         return it != children.end() && !it->exitCode();
     }
     bool has(uint32_t pid) { return child(pid) != nullptr; }
+    std::shared_ptr<void> peerExitHandle(uint32_t pid) {
+        return job ? nullptr : boot->workers.open(pid);
+    }
     Result exitReason(uint32_t pid, ExitReasonInfo& info, Bytes& data) {
         using namespace idroid::darwin;
         auto record = child(pid);
@@ -588,6 +635,7 @@ public:
             if (!status) continue;
             auto pid = it->pid;
             if (!write(pid, *status)) return Result{EFAULT_, true};
+            if (job) boot->workers.retire(pid);
             children.erase(it);
             return Result{pid};
         }
@@ -847,17 +895,20 @@ public:
         if (policy.processType == spawn_abi::daemonAdaptive) flags |= NORMAL_PRIORITY_CLASS;
         // Bind the initial audit generation only after successful creation,
         // before either the child or the caller can act on this launch.
-        if (suspended || state.systemApplication) flags |= CREATE_SUSPENDED;
+        const bool publishWorker = job && !application && state.parent == 1 &&
+                                   (state.systemService || state.systemApplication);
+        if (suspended || state.systemApplication || publishWorker) flags |= CREATE_SUSPENDED;
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
         Handle worker(process.hProcess);
-        if (state.systemApplication) {
-            if (!grantForeground(audit) || (!suspended && ResumeThread(thread.get()) == DWORD(-1))) {
-                TerminateProcess(worker.get(), 1);
-                if (trace) std::fprintf(stderr, " foreground-task-unavailable");
-                return {EAGAIN_, true};
-            }
+        if ((publishWorker && !boot->workers.publish(state.pid, process.dwProcessId)) ||
+            (state.systemApplication && !grantForeground(audit)) ||
+            (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
+            if (publishWorker) boot->workers.retire(state.pid);
+            TerminateProcess(worker.get(), 1);
+            if (trace && state.systemApplication) std::fprintf(stderr, " foreground-task-unavailable");
+            return {EAGAIN_, true};
         }
         children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, std::move(worker),
                             suspended ? std::move(thread) : Handle{}, needsBootstrap, policy.crashBehavior,

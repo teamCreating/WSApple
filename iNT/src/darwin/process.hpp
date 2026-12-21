@@ -1480,6 +1480,10 @@ class Process {
     }
 
     bool hasChild(uint32_t pid) { return children && children->has(pid); }
+    std::shared_ptr<void> peerExitHandle(uint32_t pid) {
+        if (!children || !ports.canWatchPeerExit(pid)) return {};
+        return children->peerExitHandle(pid);
+    }
     std::optional<int> childStatus(uint32_t pid) {
         auto status = children ? children->status(pid) : std::nullopt;
         if (status) ports.unwatch(pid);

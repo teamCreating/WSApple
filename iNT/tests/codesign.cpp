@@ -721,7 +721,46 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+// Two lookups for one guest process must remain bound to the same
+// Windows process object even when launchd reaps and reuses the slot.
+static bool checkBootWorkers() {
+    using namespace iuwp::system_process;
+    BootWorkers workers;
+    if (workers.open(1) || workers.open(16) || workers.publish(1, GetCurrentProcessId())) return false;
+
+    std::wstring path(32768, L'\0');
+    auto size = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    if (!size || size >= path.size()) return false;
+    path.resize(size);
+    std::wstring command = L"\"" + path + L"\" --exit-watch-worker";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info))
+        return false;
+    Handle child(info.hProcess), thread(info.hThread);
+    const bool registered = workers.publish(16, info.dwProcessId);
+    auto first = workers.open(16), second = workers.open(16);
+    DWORD code = 0;
+    if (!registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
+        WaitForSingleObject(second.get(), 0) != WAIT_TIMEOUT || ResumeThread(thread.get()) == DWORD(-1)) {
+        TerminateProcess(child.get(), 1);
+        return false;
+    }
+    if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
+        !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    workers.retire(16);
+    child.reset();
+    if (!workers.publish(17, GetCurrentProcessId()) || workers.open(16)) return false;
+    auto replacement = workers.open(17);
+    return replacement && WaitForSingleObject(replacement.get(), 0) == WAIT_TIMEOUT &&
+           WaitForSingleObject(second.get(), 0) == WAIT_OBJECT_0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
+    if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPersonas()) return 13;
