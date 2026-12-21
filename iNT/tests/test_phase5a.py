@@ -1182,6 +1182,25 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("uid=501", "uid=0")))
         self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("f 2d ", "f 2e ")))
 
+    def test_window_contacts_require_registration_and_are_independent_of_wakes(self):
+        worker = self.folder / "45.stderr.log"
+
+        def read(events, window=True):
+            worker.write_text(WINDOW_IMAGE + HID_MATCH + HID_OPEN + HID_MAP + events, encoding="utf-8")
+            return phase5a.inspect_worker(worker, 45, BACK, True, window=window).get("milestones", {})
+
+        sample = "window-hid contact phase=2 interval-ms=10 lag-ms=23\n"
+        trace = HID_NOTIFY + WAKE + sample * 2 + WAKE.replace("wake", "drained")
+        report = read(trace)
+        self.assertEqual(report["windowHidContacts"],
+                         [{"line": n, "phase": 2, "intervalMs": 10, "lagMs": 23} for n in (11, 12)])
+        self.assertEqual(report["windowHidQueueWake"], [{"line": 10, "drainedLine": 13}])
+        self.assertNotIn("windowHidContacts", read(trace, window=False))
+        for invalid in (sample + HID_NOTIFY, HID_NOTIFY + STOP + sample, HID_NOTIFY + sample.rstrip() + " x=1\n",
+                        HID_NOTIFY + sample.replace("phase=2", "phase=0"), HID_NOTIFY + sample.replace("23", "3"*16)):
+            self.assertNotIn("windowHidContacts", read(invalid))
+        self.assertEqual(len(read(HID_NOTIFY + sample * 70)["windowHidContacts"]), 64)
+
     def test_window_hid_setup_keeps_one_authenticated_connection(self):
         def setup(suffix, image=WINDOW_IMAGE, window=True):
             worker = self.folder / "45.stderr.log"

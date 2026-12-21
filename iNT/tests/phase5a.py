@@ -91,6 +91,7 @@ DISPLAY_RECV = re.compile(r" ipc=recv port=[1-9a-f][0-9a-f]{0,7} id=5b91d9 size=
 STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]* sp=[0-9a-f]{1,16} fp=[0-9a-f]{1,16}")
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
 WINDOW_QUEUE = re.compile(r"window-(?:hid|power) queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
+WINDOW_CONTACT = re.compile(r"window-hid contact phase=([1-4]) interval-ms=([0-9]{1,15}) lag-ms=([0-9]{1,15})")
 WINDOW_DEVICE = re.compile(r"window-(?:hid|power) pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                            r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
 WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
@@ -1234,6 +1235,12 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                           current["uid"] == current["gid"] == 501 and current["version"] > 1)
             if window_hid and window_input:
                 window_input.observe(number, line)
+            if (window_hid and setup and "queueRegistered2867Line" in setup.lines and
+                    line.startswith("window-hid contact ") and (contact := WINDOW_CONTACT.fullmatch(line))):
+                contacts = milestones.setdefault("windowHidContacts", [])
+                if len(contacts) < 64:
+                    contacts.append({"line": number, "phase": int(contact[1]),
+                                     "intervalMs": int(contact[2]), "lagMs": int(contact[3])})
             if window_hid and line.startswith(("window-hid queue-", "window-power queue-")):
                 # The plugin owns a single queue. A malformed, superseded or
                 # unmatched marker cannot acknowledge a previous wake.

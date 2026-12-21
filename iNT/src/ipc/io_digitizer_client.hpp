@@ -2,6 +2,7 @@
 #pragma once
 #include "io_digitizer_event.hpp"
 #include "mig.hpp"
+#include <cstdio>
 
 namespace iuwp {
 using PollPowerButton = std::function<std::optional<std::pair<uint64_t, uint64_t>>()>;
@@ -17,6 +18,8 @@ class IODigitizerClient {
     IODataQueue queue;
     uint32_t owner = 0;
     bool closing = false, revokePending = false, retired = false, unread = false;
+    unsigned tracedContacts = 0;
+    uint64_t previousTicks = 0;
     std::function<bool(bool)> subscribe;
     PollPointer poll;
     PollPowerButton press;
@@ -72,6 +75,8 @@ public:
             // map a fresh page to get a clean empty-to-nonempty transition.
             retired = true;
             unread = false;
+            tracedContacts = 0;
+            previousTicks = 0;
             revokePending = !subscribe(false);
             drop(std::exchange(wake, 0));
         }
@@ -193,7 +198,7 @@ public:
     }
     // Space is checked before taking input, including room for a wakeup.
     // The guest can't run between reserve and put on this worker.
-    void drain(auto notify) {
+    void drain(auto notify, bool trace) {
         if (!wake || !view) return;
         for (int i = 0; i < 16; ++i) {
             bool signal = false;
@@ -209,9 +214,22 @@ public:
                 if (!queue.reserve(view.get(), 376)) break;
                 auto p = poll();
                 if (!p) break;
-                auto data = ioDigitizerEvent(*p, machTicks(p->time_ns), KernelMessages::digitizerID);
+                const auto ticks = machTicks(p->time_ns);
+                auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
                 if (!data) continue;
                 if (!queue.put(view.get(), *data, signal)) break;
+                // A wake can cover several samples. Log only accepted phases
+                // and relative guest time, never contact IDs or positions.
+                if (trace && tracedContacts < 64) {
+                    constexpr auto perMs = idroid::commpage::kFrequency / 1000;
+                    const auto now = idroid::commpage::absolute_time();
+                    const auto interval = previousTicks && ticks >= previousTicks ? ticks - previousTicks : 0;
+                    std::fprintf(stderr, "\nwindow-hid contact phase=%u interval-ms=%llu lag-ms=%llu\n",
+                                 unsigned(p->phase), static_cast<unsigned long long>(interval / perMs),
+                                 static_cast<unsigned long long>(now >= ticks ? (now - ticks) / perMs : 0));
+                    ++tracedContacts;
+                    previousTicks = ticks;
+                }
             }
             unread = true;
             if (signal) notify();

@@ -112,6 +112,8 @@ $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHm
 
 窗口报告的 `windowSwipes` 最多记录 16 次 F8。每项给出宿主受理时已经绘制的帧序号、按键所在行和同一 backboardd 的送显行。已注册触摸队列的 `windowHidQueueWake[].firstScanoutAfterDrain` 单独记录读空后的首个面板提交。读空前的新帧不计，遇到另一条队列通知、撤层、面板电源变化或重新注册会中断等待。两项都要求首帧绘制已经核实，且送显进程、版本、尺寸及递增的序号一致。
 
+在已核实的 backboardd 注册触摸队列后，报告的 `milestones.windowHidContacts` 最多保存前 64 个入队样本。阶段 1、2、3、4 分别表示按下、移动、抬起、取消。按客体时钟计算，`intervalMs` 为距上次样本的间隔（首次为 0），`lagMs` 为采样至入队的延迟，均向下取整。记录不含坐标、触点编号或输入内容。一次唤醒可包含多个样本，入队不能证明系统识别了手势。
+
 stockflow-084347 的 F8 在第 4、18、67 帧受理，三次触摸队列读空后分别提交第 6、20、68 帧。第 5 和第 19 帧在读空前已经提交。宿主和设备日志没有共同的手势编号，鼠标输入也能唤醒队列，动画同样会导致送显。这两组记录不能逐项认定为同一次操作，也无法证明系统接受了手势或切换了页面。
 
 首次触摸时，SpringBoard 应能查询 `hw.targettype` 并打开 `/System/Library/EventTimingProfiles/D27.Touch.plist`。这个属性的值为 `D27`，与返回 `D27AP` 的 `hw.target` 分开。检查同一 PID 后续是否出现 `stop pc=` 或 `system child:`，并观察点亮后的触摸。进程仍在运行和读取触摸配置都不足以确认页面切换。

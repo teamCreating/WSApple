@@ -2420,7 +2420,7 @@ private:
                 port.queue.push_back({std::move(data), {}});
                 queued += sizeof h;
                 if (trace) std::fprintf(stderr, "\n%s queue-wake port=%x\n", label, name);
-            });
+            }, trace);
         }
         return true;
     }

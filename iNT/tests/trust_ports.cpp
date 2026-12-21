@@ -439,6 +439,11 @@ static int digitizerRPC() {
     unmap[8] = msg[10];
     notify[1] = wake;
     CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 2);
+    app.trace = true;
+    point = IuwpPointer{IUWP_POINTER_CANCEL, 1, 0.5f, 0.5f, 1030000000};
+    CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24);
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && !msg[5]);
+    app.trace = false;
     method[2] = 1;
     CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
     notify[1] = 0;
