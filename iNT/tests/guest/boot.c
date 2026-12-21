@@ -94,7 +94,13 @@ static int boot_owners(void) {
     unsigned info[36], attr[] = {5, 0x18000, 0, 0, 0, 0}, ids[3];
     if (call(136, name, 0755, 0, 0, 0, 0)) return 99;
     long fd = call(5, name, 0x1100100, 0, 0, 0, 0);
-    if (fd < 0 || call(123, fd, 501, 501, 0, 0, 0) ||
+    if (fd < 0 || call(16, (word)"/private/var/owner", 501, 501, 0, 0, 0) ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 501 || info[5] != 501 ||
+        call(16, moved, 501, 501, 0, 0, 0) != -2 ||
+        call(16, (word)"/sbin/launchd", 501, 501, 0, 0, 0) != -30 ||
+        call(15, name, 01777, 0, 0, 0, 0) != -45 ||
+        call(216, name, 0, 0, 1, 0, 0) != -45) return 137;
+    if (call(123, fd, 501, 501, 0, 0, 0) ||
         call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
         call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
         info[4] != 502 || info[5] != 20 || call(6, fd, 0, 0, 0, 0, 0) ||

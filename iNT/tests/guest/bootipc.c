@@ -535,9 +535,14 @@ int main(int argc, char **args, char **env) {
                 call(6, writer, 0, 0, 0, 0, 0) || call(5, private_file, 0, 0, 0, 0, 0) != -13 ||
                 call(216, private_file, 0x702, 4, 0, 0600, 0) != -13 ||
                 (after_exec && call(10, private_file, 0, 0, 0, 0, 0))) return 124;
-            if (dir < 0 || call(123, dir, 0, -1, 0, 0, 0) != -1 ||
+            if (dir < 0 || call(16, (word)"/var/owner", 0, -1, 0, 0, 0) != -1 ||
+                call(16, (word)"/var/owner", -1, 0, 0, 0, 0) != -1 ||
+                call(123, dir, 0, -1, 0, 0, 0) != -1 ||
                 call(123, dir, -1, 0, 0, 0, 0) != -1 || call(339, dir, (word)info, 0, 0, 0, 0) ||
                 info[4] != child_uid || info[5] != (after_exec ? advisory_group : 501) ||
+                call(16, (word)"/var/owner", -1, advisory_group, 0, 0, 0) ||
+                call(339, dir, (word)info, 0, 0, 0, 0) ||
+                info[4] != child_uid || info[5] != advisory_group ||
                 call(123, dir, -1, advisory_group, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 97;
         }
         if (via_slot) {

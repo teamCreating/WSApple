@@ -960,3 +960,9 @@ pointer 回归覆盖多种时钟倍率、焦点、超时、输入互斥和订阅
 全新卷 fresh-115625 中，SpringBoard 发出的 getattrlist 80000004/8078d001、选项 0x201 多次返回 ENOTSUP。按照 XNU getvolattrlist 的字段顺序，从已验证句柄的 statfs64 数据打包文件系统 ID、类型、挂载点、挂载设备、标志、子类型和属主。FSOPT_RETURN_REALDEV 只在卷分支接受，末级虚拟链接按 NOFOLLOW 区分链接所在卷和目标卷，返回的名称限于客体挂载点。保留缺失名称、UUID 和创建时间的有效位语义。
 
 新增 arm64 测试覆盖原始组合、别名、尾斜杠、短缓冲区、相对字符串偏移和 PACK_INVAL。旧宿主复现退出码 134，phase5a-fresh2 构建完成后 Cache 与 SystemRoot 49 项通过。加严短缓冲区写入哨兵后复测 test_boot_system_data 通过。尚待全新卷复验界面。
+
+## 2026-12-21 12:31:35 UTC+08:00 · iOS 5A · 在全新数据卷上按路径设置文件归属
+
+fresh-115625 的启动日志第 6319–6345 行显示，创建 /private/var/mobile/tmp 后 chown(501,501) 返回 ENOSYS。将 chown 与 fchown 接到同一份卷内归属表和权限检查，按路径查找时在成功、失败后都释放临时描述符。保留只读卷、非所有者和非成员组限制，未支持的 sticky 位和特殊保护打开选项仍报错。
+
+旧主机上两个 arm64 用例分别以 137、97 失败。重新构建 phase5a-fresh3 后 Cache、SystemRoot 共 49 项回归通过，覆盖路径别名、已有描述符、缺失路径、只读系统文件、普通用户权限与跨 exec 组归属。

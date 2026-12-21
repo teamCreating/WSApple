@@ -1683,9 +1683,18 @@ class Process {
         return result;
     }
 
-    Result changeOwner(uint64_t fd, uint32_t uid, uint32_t gid) {
+    Result changeOwner(uint64_t source, uint32_t uid, uint32_t gid, bool byPath) {
         using namespace idroid::darwin;
         if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        auto file = byPath ? openFile(source, 0, true) : Result{source};
+        if (file.error) return file;
+        auto result = changeFileOwner(file.value, uid, gid);
+        if (byPath) files.close(file.value);
+        return result;
+    }
+
+    Result changeFileOwner(uint64_t fd, uint32_t uid, uint32_t gid) {
+        using namespace idroid::darwin;
         BootMemory::FileOwner key{};
         stat64_ data{};
         auto result = files.stat(fd, data, &key);
@@ -3679,7 +3688,8 @@ public:
         case B_persona: return personaCall(a);
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
-        case B_fchown: return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]));
+        case B_chown: case B_fchown:
+            return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]), number == B_chown);
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
         case B_fchmodat:
             if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
