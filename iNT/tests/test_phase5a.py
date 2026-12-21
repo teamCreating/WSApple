@@ -1431,6 +1431,423 @@ class BootEvidence(unittest.TestCase):
             run.assert_not_called()
         self.assertFalse((self.root / "evidence").exists())
 
+    def _build_full_session(self, *, extra_startup="", sb_extra="", rbs_extra="", bb_extra="",
+                            apps=(), keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0):
+        """Construct a multi-service authentic 24C69 session for acceptance tests."""
+        workers = self.folder / "workers"
+        workers.mkdir(exist_ok=True)
+        rbs_path = phase5a.RBS
+        kb_path = phase5a.SERVICES["com.apple.mobile.keybagd"]
+        paint = PANEL.replace("system-panel", "system-paint")
+        startup = STARTUP
+        if aks_missing:
+            startup += ("pc=23fd8802c write[4] 3 31e768250 60com.apple.xpc.launchd|"
+                        "2026-12-21 07:07:34.241871 <Notice>: failed to find AppleKeyStore service\n")
+        startup += (
+            f"pc=23a posix_spawn[244] 0 path={rbs_path} task=100 pid=10 host-pid=1010 suspended=0 -> 0\n"
+            "com.apple.xpc.launchd| (system/com.apple.runningboardd [10]) <Notice>: service spawned with pid 10\n"
+        )
+        if keybag_direct_exit is not None:
+            startup += f"pc=23a posix_spawn[244] 0 path={kb_path} spawn-attr=256 pid=6 host-pid=1006 suspended=1 -> 0\n"
+            (workers / "6.stderr.log").write_text(
+                image(6, kb_path, 7).replace("=501", "=0") + f"pc=123 exit[1] {keybag_direct_exit:x} -> 0\n",
+                encoding="utf-8",
+            )
+        for app_pid, app_ver, app_task, app_name, app_trace in apps:
+            path = f"/Applications/{app_name}.app/{app_name}"
+            bundle = phase5a.APP_IDS[app_name]
+            startup += (
+                f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                f"app-container=matched home=1 system-application-image-category=14 "
+                f"ipc=boot-copy port=1c03 task=100 pid={app_pid} host-pid={50000 + app_pid} suspended=0 -> 0\n"
+                f"pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
+                f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [{app_pid}]) <Notice>: service spawned with pid {app_pid}\n"
+            )
+            (workers / f"{app_pid}.stderr.log").write_text(
+                f"ipc=boot-adopt port=1103 task={app_task}\n" + image(app_pid, path, app_ver) + app_trace,
+                encoding="utf-8",
+            )
+        startup += paint + extra_startup
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+
+        aks_line = (MSG + f"200000003 5000001513 510300000703 af900000000 510300000000 30 0 "
+                    f"mig=2809 ndr=1 arg0=0 arg1=37 kr={sb_aks_kr} -> 0\n")
+        sb_trace = "ipc=boot-adopt port=1103 task=114\n" + SPRING_IMAGE + aks_line + sb_extra
+        (workers / "15.stderr.log").write_text(sb_trace, encoding="utf-8")
+
+        rbs_trace = "ipc=boot-adopt port=1103 task=108\n" + image(10, rbs_path, 23).replace("=501", "=0") + rbs_extra
+        (workers / "10.stderr.log").write_text(rbs_trace, encoding="utf-8")
+
+        bb_adopt = "ipc=boot-adopt port=1103 task=111\n"
+        bb_header = bb_adopt + PROXY_IMAGE + bb_adopt + BACK_IMAGE.replace("pc=", DEVICE + "pc=")
+        bb_trace = bb_header + HID_MATCH + HID_OPEN + HID_MAP + HID_NOTIFY + SCANOUT + bb_extra
+        (workers / "45.stderr.log").write_text(bb_trace, encoding="utf-8")
+        return phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True)
+
+    @staticmethod
+    def _broker_pair(app_pid, app_ver, app_task, *, live=True, rx_port="b703", rbs_port="15103"):
+        rbs = (
+            " ipc=recv port=5103 id=40000000 size=192 kr=0 sender=114  audit-pid=15 audit-uid=501 audit-gid=501 "
+            "audit-version=16  ipc=aux size=40 worker=3 flags=6e4002 events=1\n" +
+            MSG + f"500040001 280000012 {rbs_port} 2000000000000000 1 0 0 vector=332+0/0+0 "
+            f"ipc=broker-task-copy pid={app_pid} version={app_ver} ipc=send port={rbs_port} id=20000000 size=332 kr=0 -> 0\n"
+        )
+        sb = (
+            MSG + f"500100231 200131513 {rx_port}00003703 4000000000000603 0 56ff0000000000 0 "
+            "vector=192+40/0+0 ipc=send port=3703 id=40000000 size=192 kr=0 -> 0\n"
+            f" ipc=recv port={rx_port} id=20000000 size=336 kr=0 sender=108  audit-pid=10 audit-uid=0 audit-gid=0 "
+            f"audit-version=23  ipc=broker-task-received pid={app_pid} version={app_ver} live={int(live)}resumed thread=2 -> 0\n"
+            f" ipc=recv port=3903 id=77494e74 size=104 kr=0 sender={app_task}  audit-pid={app_pid} audit-uid=501 "
+            f"audit-gid=501 audit-version={app_ver} worker=7 flags=6e4006 events=1\n"
+        )
+        return rbs, sb
+
+    @staticmethod
+    def _qc_commit_and_sync(app_pid, app_ver, app_task, *, app_port="ca03", bb_port="47903",
+                            reply_port="12c03", bb_reply="4c103", resumed_sync=False):
+        c_tx = MSG + f"400000001 4800130013 {app_port} 9c4200000603 0 0 0 ipc=send port={app_port} id=9c42 size=72 kr=0 -> 0\n"
+        s_tx = (
+            MSG + f"400000001 4480130013 {app_port} 9d0900000603 1 0 0 ipc=send port={app_port} id=9d09 size=68 kr=0 -> 0\n" +
+            MSG + f"400000102 0 0 0 {reply_port}00000000 68 3e8 -> waiting thread=1\n" +
+            f" ipc=recv port={reply_port} id=73796e63 size=36 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+            f"audit-gid=501 audit-version=57 resumed thread=1 -> 0\n"
+        )
+        c_rx = (
+            f" ipc=recv port={bb_port} id=9c42 size=72 kr=0 sender={app_task}  audit-pid={app_pid} audit-uid=501 "
+            f"audit-gid=501 audit-version={app_ver} worker=5 flags=6e4004 events=1\n"
+        )
+        if resumed_sync:
+            s_in = (f" ipc=recv port={bb_port} id=9d09 size=68 kr=0 sender={app_task}  audit-pid={app_pid} "
+                    f"audit-uid=501 audit-gid=501 audit-version={app_ver} resumed thread=35 -> 0\n")
+        else:
+            s_in = (MSG + f"50300080e 200000000 0 0 a20300000000 2 0 vector=0+0/16384+128 "
+                    f"ipc=recv port={bb_port} id=9d09 size=68 kr=0 sender={app_task}  audit-pid={app_pid} "
+                    f"audit-uid=501 audit-gid=501 audit-version={app_ver}  -> 0\n")
+        s_ans = MSG + f"400000001 2400000012 {bb_reply} 73796e6300000000 0 0 0 ipc=send port={bb_reply} id=73796e63 size=36 kr=0 -> 0\n"
+        return c_tx + s_tx, c_rx + s_in + s_ans
+
+    def test_nsird_icon_save_and_real_24c69_ipc_variants(self):
+        # 1. NSIRD_SpringBoard_* temp dir under /var/mobile/tmp/ must verify atomic IconState save.
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+        workers = self.folder / "workers"
+        workers.mkdir()
+        directory = self.folder / "var/mobile/Library/SpringBoard"
+        directory.mkdir(parents=True)
+        data = plistlib.dumps({"iconLists": [["com.apple.Preferences"]]}, fmt=plistlib.FMT_BINARY)
+        (directory / "DesiredIconState.plist").write_bytes(data)
+        tmp = "/var/mobile/tmp/NSIRD_SpringBoard_XLgO59"
+        nsird_save = (
+            "pc=a open[5] 11 40100000 0 path=/var/mobile/Library/SpringBoard -> 7\n"
+            f"pc=a mkdir[136] 12 1c0 path={tmp} -> 0\n"
+            f"pc=a open[5] 13 40100000 0 path={tmp}/ -> 8\n"
+            "pc=a openat_dprotected_np[218] 8 14 a02 4 0 1b6 ffffffff path=DesiredIconState.plist -> 9\n"
+            f"pc=a write[4] 9 15 {len(data):x} -> {len(data):x}\n"
+            "pc=a fsync[95] 9 -> 0\n"
+            "pc=a renameat[465] 8 16 7 17 path=DesiredIconState.plist path=DesiredIconState.plist -> 0\n"
+        )
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + nsird_save, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["preferencesInFinalIconState"],
+                         {"DesiredIconState.plist": {"pageIndex0": 0, "iconIndex0": 0}})
+        # Negative: mismatched NSIRD temp dir between mkdir and open must be rejected.
+        bad_save = nsird_save.replace(f"path={tmp}/", "path=/var/mobile/tmp/NSIRD_SpringBoard_OTHER1/")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + bad_save, encoding="utf-8")
+        self.assertNotIn("preferencesInFinalIconState", phase5a.inspect_boot(self.folder, [UUID]))
+
+        # 2. HID queue interleaved display reply (id=5b91df) on distinct port from same backboardd peer.
+        call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
+                "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
+        disp_interleaved = (" ipc=recv port=1f03 id=5b91df size=36 kr=0 sender=111  "
+                            "audit-pid=45 audit-uid=501 audit-gid=501 audit-version=57 ")
+        reply = (" ipc=recv port=2603 id=111e3 size=44 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57  ipc=entry size=32768 " + disp_interleaved + "resumed thread=2 -> 0\n")
+        incoming = (" ipc=recv port=2a403 id=1117f size=52 kr=0 sender=114  audit-pid=15 audit-uid=501 "
+                    "audit-gid=501 audit-version=16 worker=6 flags=6e4005 events=1\n")
+        entry = (MSG + "200000003 4480001513 2550300000103 12d100000000 2550300000001 40 0 "
+                 "memory-entry=0+8000 permission=60003 mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0\n")
+        sent = (MSG + "400000001 2880000012 2b303 111e300000000 1 0 0 "
+                "ipc=send port=2b303 id=111e3 size=40 kr=0 -> 0\n")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + call + reply, encoding="utf-8")
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE + incoming + entry + sent, encoding="utf-8")
+        hid_q = phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+        self.assertIsNotNone(hid_q)
+        # Negative: wrong sender/pid/port on interleaved 5b91df must reject ioHidQueue.
+        for bad_disp in (disp_interleaved.replace("port=1f03", "port=2603"),
+                         disp_interleaved.replace("audit-pid=45", "audit-pid=46"),
+                         disp_interleaved.replace("sender=111", "sender=112")):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + call + reply.replace(disp_interleaved, bad_disp), encoding="utf-8")
+            self.assertNotIn("ioHidQueue", phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"])
+
+        # 3. 24C69 QuartzCore sync resumed delivery, worker flags=6e4004/5/6, joined 7584, and gettid retry.
+        tx_resumed, rx_resumed = self._qc_commit_and_sync(38, 61, 136, resumed_sync=True)
+        retry_wait = MSG + "400000001 4800130013 ca03 9c4200000603 0 0 0 ipc=send-wait port=ca03 id=9c42 size=72 -> waiting thread=34\n"
+        retry_gettid = " ipc=send port=ca03 id=9c42 size=72 kr=0pc=23fd897e8 gettid[286] 17ffffd960 17ffffd964 -> errno 3\nresumed thread=34 -> 0\n"
+        send_7584 = MSG + "400000001 1da080130013 ca03 9c4200000603 1 0 0 ipc=send port=ca03 id=9c42 size=7584 kr=0 -> 0\n"
+        rx_7584_joined = (
+            " ipc=recv port=47903 id=9c42 size=7584 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 "
+            " ipc=recv port=44403 id=10000000 size=1136 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 "
+            "worker=5 flags=6e4004 events=1\n"
+        )
+        rx_72_w6 = " ipc=recv port=47903 id=9c42 size=72 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 worker=9 flags=6e4005 events=1\n"
+        ev = self.quartzcore_evidence(tx_resumed + retry_wait + retry_gettid + send_7584, rx_resumed + rx_72_w6 + rx_7584_joined)
+        self.assertEqual(len(ev["quartzCoreSync"]), 1)
+        self.assertEqual([c["bytes"] for c in ev["quartzCore9c42"]], [72, 72, 7584])
+        # Negative: wrong audit on joined 7584 or unresumed gettid retry must reject 9c42.
+        bad_ev = self.quartzcore_evidence(tx_resumed + retry_wait + retry_gettid.replace("resumed thread=34 -> 0\n", ""),
+                                          rx_resumed + rx_72_w6)
+        self.assertNotIn("quartzCore9c42", bad_ev or {})
+
+    def test_first_boot_readiness_distinguishes_welcome_passcode_and_setup_onboarding(self):
+        # Case A: Welcome CoverSheet only (no swipe, AKS missing, keybagd init exited 71).
+        cs_open = "pc=a open[5] 17ffffd7a0 4 0 path=/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet.loctable -> 7\n"
+        rbs_p, sb_p = self._broker_pair(38, 61, 136)
+        tx1, rx1 = self._qc_commit_and_sync(38, 61, 136)
+        detach_tx = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        detach_rx = " ipc=recv port=47903 id=9d0b size=24 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 resumed thread=35 -> 0\n"
+        rbs_susp = "pc=a pid_suspend[433] 26 -> errno 4e\n"
+        rep_welcome = self._build_full_session(
+            sb_extra=cs_open + sb_p,
+            rbs_extra=rbs_p + rbs_susp,
+            bb_extra=rx1 + detach_rx,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx)],
+            keybag_direct_exit=71, aks_missing=True, sb_aks_kr=-536870160,
+        )
+        fbr = rep_welcome["firstBootReadiness"]
+        self.assertEqual(fbr["screenState"], "welcome-coversheet")
+        self.assertFalse(fbr["appleKeyStoreReady"])
+        self.assertEqual(fbr["keybagDirectInitExitCode"], 71)
+        self.assertIsNotNone(fbr["launchdAppleKeyStoreMissingLine"])
+        self.assertFalse(fbr["passcodeGateDetected"])
+        self.assertTrue(fbr["setupLifecycle"]["warmupReady"])
+        self.assertTrue(fbr["setupLifecycle"]["backgroundedUnderLock"])
+        self.assertTrue(fbr["setupLifecycle"]["detached9d0b"])
+        self.assertTrue(fbr["setupLifecycle"]["suspendRequested"])
+        self.assertFalse(fbr["setupLifecycle"]["suspendSucceeded"])
+        self.assertFalse(fbr["setupLifecycle"]["postSwipeReactivated"])
+
+        # Case B: Swipe-up lands on Passcode Gate (LocalAuthenticationPrivateUI + TelephonyUI-10).
+        touch_open = "pc=a open[5] 17ffffcff0 4 0 path=/System/Library/EventTimingProfiles/D27.Touch.plist -> b\n"
+        la_open = "pc=a open[5] 17ffffc200 4 0 path=/System/Library/PrivateFrameworks/LocalAuthenticationPrivateUI.framework/checkmark.caml -> b\n"
+        keypad = "pc=a open[5] 5001e4800 0 0 path=/var/mobile/Library/Caches/TelephonyUI-10/en-1---white.png -> b\n"
+        seq2 = SCANOUT.replace("sequence=1", "sequence=2")
+        seq3 = SCANOUT.replace("sequence=1", "sequence=3")
+        rep_passcode = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + la_open + keypad,
+            rbs_extra=rbs_p + rbs_susp,
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx)],
+            keybag_direct_exit=71, aks_missing=True, sb_aks_kr=-536870160,
+        )
+        fbr_p = rep_passcode["firstBootReadiness"]
+        self.assertEqual(fbr_p["screenState"], "passcode-gate")
+        self.assertTrue(fbr_p["passcodeGateDetected"])
+        self.assertFalse(fbr_p["setupLifecycle"]["postSwipeReactivated"])
+
+        # Case C: Authentic Setup onboarding reached after swipe-up (AKS ready, keybagd init exit 0,
+        # NO passcode UI, post-swipe SB<-Setup IPC + post-swipe Setup QC sync + new scanout).
+        tx2, rx2 = self._qc_commit_and_sync(38, 61, 136, reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        sb_post_ipc = (" ipc=recv port=3d703 id=20000000 size=44 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                       "audit-gid=501 audit-version=61 worker=18 flags=6e4006 events=1\n")
+        rep_setup = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + tx2)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        fbr_s = rep_setup["firstBootReadiness"]
+        self.assertTrue(fbr_s["appleKeyStoreReady"])
+        self.assertEqual(fbr_s["keybagDirectInitExitCode"], 0)
+        self.assertFalse(fbr_s["passcodeGateDetected"])
+        self.assertEqual(fbr_s["screenState"], "setup-onboarding")
+        self.assertTrue(fbr_s["setupLifecycle"]["postSwipeReactivated"])
+        self.assertTrue(fbr_s["setupLifecycle"]["suspendSucceeded"])
+        self.assertTrue(fbr_s["setupLifecycle"]["resumeSucceeded"])
+
+        # Strict negative: passcode UI present even with post-swipe IPC must NOT classify as setup-onboarding.
+        rep_neg = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + la_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + tx2)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        self.assertEqual(rep_neg["firstBootReadiness"]["screenState"], "passcode-gate")
+        self.assertFalse(rep_neg["firstBootReadiness"]["setupLifecycle"]["postSwipeReactivated"])
+
+    def test_setup_watchdog_0x8badf00d_detection_and_negative_rejection(self):
+        rbs_p, sb_p = self._broker_pair(40, 66, 138)
+        tx1, rx1 = self._qc_commit_and_sync(40, 66, 138)
+        wd = "pc=23fd9711c terminate_with_payload[520] 28 a 8badf00d 0 0 5004c8f18 0 -> errno 4e\n"
+        rep = self._build_full_session(
+            sb_extra=sb_p, rbs_extra=rbs_p + wd, bb_extra=rx1,
+            apps=[(40, 66, 138, "Setup", tx1)],
+        )
+        sl = rep["firstBootReadiness"]["setupLifecycle"]
+        self.assertTrue(sl["watchdogDetected"])
+        self.assertTrue(sl["terminatedUnexpectedly"])
+        self.assertFalse(sl["warmupReady"])
+        att = rep["applications"]["com.apple.purplebuddy"]["attempts"][0]
+        self.assertEqual(att["watchdogViolations"], [{"line": 6, "namespace": 10, "code": "0x8badf00d", "ok": False, "errno": 78}])
+        # Negative: watchdog targeting a different PID (0x29 = 41) must not taint Setup (PID 40).
+        rep_other = self._build_full_session(
+            sb_extra=sb_p, rbs_extra=rbs_p + wd.replace(" 28 ", " 29 "), bb_extra=rx1,
+            apps=[(40, 66, 138, "Setup", tx1)],
+        )
+        self.assertFalse(rep_other["firstBootReadiness"]["setupLifecycle"]["watchdogDetected"])
+        self.assertTrue(rep_other["firstBootReadiness"]["setupLifecycle"]["warmupReady"])
+
+    def test_settings_round_trip_warm_vs_cold_and_strict_negatives(self):
+        # Stage 1: Preferences (PID 50, v80, task 150) launches -> QC sync -> scanout seq=2
+        # Stage 2: Swipe-up at seq=2 -> RBS suspend (0x32=50) + SplashBoard snapshot -> scanout seq=3 (Home)
+        # Stage 3A (Warm): Same PID 50 -> RBS resume -> post-Home QC commit+sync -> scanout seq=4
+        rbs_p, sb_p = self._broker_pair(50, 80, 150)
+        tx1, rx1 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="12c03", bb_reply="4c103")
+        tx2, rx2 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        seq2 = SCANOUT.replace("sequence=1", "sequence=2")
+        seq3 = SCANOUT.replace("sequence=1", "sequence=3")
+        seq4 = SCANOUT.replace("sequence=1", "sequence=4")
+        snap_dir = ("pc=a mkdirat[475] fffffffe 3283020e0 1ff path=/private/var/mobile/Containers/Data/Application/"
+                    "091090E5-55FC-475B-9A42-9D540EF0D76A/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default -> 0\n")
+        rbs_warm = "pc=a pid_suspend[433] 32 -> 0\npc=a setpriority[96] 6 32 6 -> 0\npc=a pid_resume[434] 32 -> 0\npc=a setpriority[96] 6 32 1 -> 0\n"
+        drain = WAKE.replace("wake", "drained")
+        rep_warm = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        srt = rep_warm["settingsRoundTrip"]
+        self.assertTrue(srt["launched"])
+        self.assertTrue(srt["firstFrameSynced"])
+        self.assertTrue(srt["returnedToHome"])
+        self.assertTrue(srt["reactivated"])
+        self.assertEqual(srt["reactivationKind"], "warm")
+        self.assertTrue(srt["roundTripVerified"])
+        self.assertEqual(srt["verifiedAttemptCount"], 1)
+
+        # Stage 3B (Cold relaunch): Second spawn PID 51 (v85, task 155) after Home scanout seq=3 -> must classify "cold-relaunch".
+        rbs_p2, sb_p2 = self._broker_pair(51, 85, 155, rx_port="b903", rbs_port="15203")
+        tx_cold, rx_cold = self._qc_commit_and_sync(51, 85, 155, app_port="cb03", bb_port="48903", reply_port="14103", bb_reply="4d103")
+        rep_cold = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir + sb_p2,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 32 -> 0\n" + rbs_p2,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx_cold + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + "pc=a exit[1] 0 -> 0\n"),
+                  (51, 85, 155, "Preferences", tx_cold)],
+        )
+        srt_cold = rep_cold["settingsRoundTrip"]
+        self.assertTrue(srt_cold["roundTripVerified"])
+        self.assertEqual(srt_cold["reactivationKind"], "cold-relaunch")
+        self.assertEqual(srt_cold["verifiedAttemptCount"], 2)
+
+        # Strict negatives for Settings round-trip:
+        # 1) Missing RBS resume / focal role elevation (pid_resume returns ESRCH) -> warm reactivation MUST fail.
+        rep_no_resume = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 32 -> errno 4e\npc=a pid_resume[434] 32 -> errno 3\n",
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_no_resume["settingsRoundTrip"]["reactivated"])
+        self.assertEqual(rep_no_resume["settingsRoundTrip"]["reactivationKind"], "none")
+        self.assertFalse(rep_no_resume["settingsRoundTrip"]["roundTripVerified"])
+
+        # 2) Missing post-reactivation scanout (no seq4 after rx2) -> MUST fail.
+        rep_no_scanout = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_no_scanout["settingsRoundTrip"]["reactivated"])
+        self.assertFalse(rep_no_scanout["settingsRoundTrip"]["roundTripVerified"])
+
+        # 3) Crash (stop pc=) on Preferences before/after reactivation -> MUST fail.
+        rep_crash = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2 + STOP)],
+        )
+        self.assertTrue(rep_crash["settingsRoundTrip"]["terminatedUnexpectedly"])
+        self.assertFalse(rep_crash["settingsRoundTrip"]["roundTripVerified"])
+
+        # 4) Watchdog 0x8badf00d on Preferences -> MUST fail.
+        wd_p = "pc=23fd9711c terminate_with_payload[520] 32 a 8badf00d 0 0 5004c8f18 0 -> 0\n"
+        rep_wd = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm + wd_p,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertTrue(rep_wd["settingsRoundTrip"]["watchdogDetected"])
+        self.assertFalse(rep_wd["settingsRoundTrip"]["roundTripVerified"])
+
+        # 5) Swipe happened BEFORE Preferences first frame -> returnToHome MUST fail.
+        rep_early_swipe = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=1\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=WAKE + drain + rx1 + seq2 + rx2 + seq3,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_early_swipe["settingsRoundTrip"]["returnedToHome"])
+        self.assertFalse(rep_early_swipe["settingsRoundTrip"]["roundTripVerified"])
+
+    def test_runtime_exit_classification_covers_boot_shutdown_and_legacy_125(self):
+        # Structured boot-shutdown trace line takes precedence when valid.
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP + "boot-shutdown reason=window-close exit=0\n", encoding="utf-8"
+        )
+        rep = phase5a.inspect_boot(self.folder, [UUID])
+        rep["runtimeExitCode"] = 0
+        self.assertEqual(phase5a.classify_runtime_exit(rep), {
+            "category": "window-close", "clean": True, "exitCode": 0,
+            "source": "boot-shutdown", "line": len(STARTUP.splitlines()) + 1,
+        })
+        # Mismatched non-zero exit code with window-close is NOT clean.
+        rep["runtimeExitCode"] = 125
+        self.assertFalse(phase5a.classify_runtime_exit(rep)["clean"])
+        # Unknown boot-shutdown reason is ignored (fail-closed) and falls back to diagnostic.
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP + "boot-shutdown reason=forged-reason exit=0\niuwp: guest wait exceeds execution budget\n",
+            encoding="utf-8",
+        )
+        rep_fb = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertNotIn("bootShutdown", rep_fb)
+        rep_fb["runtimeExitCode"] = 125
+        self.assertEqual(phase5a.classify_runtime_exit(rep_fb), {
+            "category": "budget-timeout", "clean": False, "exitCode": 125, "source": "diagnostic",
+        })
+        # Legacy diagnostic categories (no-frame, instruction-budget, guest-abort, collector-timeout, clean-exit).
+        cases = [
+            ({"runtimeExitCode": 0, "timedOut": False}, "clean-exit", True),
+            ({"runtimeExitCode": None, "timedOut": True}, "collector-timeout", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: no system display frame submitted"}}, "no-frame", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest exceeded execution budget"}}, "instruction-budget", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest abort (namespace 7, code 1)"}}, "guest-abort", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: unexpected error"}}, "runtime-error-125", False),
+        ]
+        for sample, expected_cat, expected_clean in cases:
+            with self.subTest(expected=expected_cat):
+                got = phase5a.classify_runtime_exit(sample)
+                self.assertEqual((got["category"], got["clean"]), (expected_cat, expected_clean))
+        # Also verify main() populates exitClassification and keeps strict non-zero exit on 125.
+        code, report = self.run_collector(status=125)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["exitClassification"]["category"], "instruction-budget")
+        self.assertFalse(report["exitClassification"]["clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

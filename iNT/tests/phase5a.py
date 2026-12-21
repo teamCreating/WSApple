@@ -142,10 +142,13 @@ CA_OTHER_WAIT = re.compile(CA_TRAP + rf"507000806 200000000 (?P<other>{CA_PORT})
 HID_REQUEST = re.compile(CA_TRAP + rf"400304003 3480131513 (?P<reply>{CA_PORT})([0-9a-f]{{6}}03) "
                          rf"1117f00000603 (?P=reply)00000001 30 0 ipc=send port=({CA_PORT}) "
                          r"id=1117f size=52 kr=0 -> waiting thread=([1-9][0-9]{0,9})")
-# The scheduler may dequeue a bootstrap reply for another port before
-# resuming this thread. Require that exact record and a distinct port.
-HID_BOOTSTRAP = (rf"(?: ipc=recv port=(?!\1 ){CA_PORT} id=20000000 size=116 kr=0 sender=[1-9][0-9]{{0,9}}  "
-                 r"audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 )?")
+# The scheduler may dequeue a bootstrap reply or a display reply on another
+# port before resuming this thread. Require that exact record and a distinct port.
+HID_BOOTSTRAP = (rf"(?: ipc=recv port=(?!\1 ){CA_PORT} (?:"
+                 r"id=20000000 size=116 kr=0 sender=[1-9][0-9]{0,9}  "
+                 r"audit-pid=1 audit-uid=0 audit-gid=0 audit-version=1 |"
+                 r"id=5b91df size=36 kr=0 sender=(?P=sender)  "
+                 r"audit-pid=(?P=pid) audit-uid=501 audit-gid=501 audit-version=(?P=version) ))?")
 HID_RETURN = re.compile(CA_RX + r"111e3 size=44 kr=0 sender=(?P<sender>[1-9][0-9]{0,9})  "
                         r"audit-pid=(?P<pid>[1-9][0-9]{0,9}) audit-uid=501 audit-gid=501 "
                         r"audit-version=(?P<version>[1-9][0-9]{0,9})  ipc=entry size=(?P<size>32768|147456) "
@@ -249,16 +252,17 @@ def inspect_panel(folder, display, panels, attempts, *, window=False):
 
 
 ICON_DIR = "var/mobile/Library/SpringBoard"
-ICON_TMP = re.escape(f"/{ICON_DIR}/(A Document Being Saved By SpringBoard)")
+ICON_TMP = (rf"(?P<tmp>{re.escape(f'/{ICON_DIR}/(A Document Being Saved By SpringBoard)')}|"
+            r"/var/mobile/tmp/NSIRD_SpringBoard_[A-Za-z0-9]{6})")
 ICON_PC = r"pc=[0-9a-f]{1,16} "
 ICON_PTR = r"[0-9a-f]{1,16}"
 ICON_FD = r"[1-9a-f][0-9a-f]{0,7}"
 ICON_OPEN = re.compile(ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=/{ICON_DIR}/? -> ({ICON_FD})")
-# 24C69 writes a sibling temporary file and commits it with renameat.
-# Require the same directory descriptors, a complete write and a synced file.
+# 24C69 writes a temporary file (in a sibling or NSIRD_SpringBoard_* dir) and commits it with renameat.
+# Require the same directory descriptors, matching temp dir path, a complete write and a synced file.
 ICON_SAVE = re.compile(
     ICON_PC + rf"mkdir\[136\] {ICON_PTR} 1c0 path={ICON_TMP} -> 0\n" +
-    ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path={ICON_TMP}/ -> (?P<src>{ICON_FD})\n" +
+    ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=(?P=tmp)/ -> (?P<src>{ICON_FD})\n" +
     ICON_PC + rf"openat_dprotected_np\[218\] (?P=src) {ICON_PTR} a02 4 0 1b6 ffffffff "
               rf"path=(?P<file>(?:Desired)?IconState\.plist) -> (?P<fd>{ICON_FD})\n" +
     ICON_PC + rf"write\[4\] (?P=fd) {ICON_PTR} (?P<size>[1-9a-f][0-9a-f]{{0,7}}) -> (?P=size)\n" +
@@ -861,15 +865,17 @@ APP_SEND = re.compile(CA_TRAP + r"400000001 (?P<bytes>[1-9a-f][0-9a-f]{1,3})(?:(
                       r"ipc=send port=(?P=rx) id=(?P=id) size=(?P<size>[1-9][0-9]{1,4}) kr=0 -> 0")
 APP_WAIT = re.compile(CA_TRAP + rf"400000001 4800130013 (?P<port>{CA_PORT}) 9c4200000603 0 0 0 "
                       r"ipc=send-wait port=(?P=port) id=9c42 size=72 -> waiting thread=([1-9][0-9]{0,9})")
-APP_RETRY = re.compile(rf" ipc=send port=({CA_PORT}) id=9c42 size=72 kr=0(?:resumed thread=([1-9][0-9]{{0,9}})|"
+APP_RETRY = re.compile(rf" ipc=send port=({CA_PORT}) id=9c42 size=72 kr=0(?:"
+                       r"resumed thread=([1-9][0-9]{0,9}) -> 0|"
                        r"pc=[0-9a-f]{1,16} workq_kernreturn\[368\] 100 [1-9a-f][0-9a-f]{0,15} 2 0 "
                        rf"change\(id={CA_PORT} filter=-8 flags=196 fflags=700020e qos=800020ff err=0\) "
-                       r"change\(id=[1-9a-f][0-9a-f]{0,15} filter=-17 flags=7 fflags=1 qos=0 err=0\)) -> 0")
+                       r"change\(id=[1-9a-f][0-9a-f]{0,15} filter=-17 flags=7 fflags=1 qos=0 err=0\) -> 0|"
+                       r"pc=[0-9a-f]{1,16} gettid\[286\] [1-9a-f][0-9a-f]{0,15} [1-9a-f][0-9a-f]{0,15} -> errno 3)")
 APP_RECEIVE = re.compile(rf"(?P<vector>{CA_TRAP}50300080e 200000000 0 0 {CA_PORT}00000000 2 0 "
                          r"vector=0\+0/16384\+128)?" + CA_RX + r"(?P<id>9c42|9d0b) size=(?P<size>[1-9][0-9]{1,4})" +
                          TASK_AUDIT % (501, 501) + "(?(vector) -> 0|" + CA_TAIL + ")")
-APP_QUEUED = re.compile(CA_RX + r"9c42 size=(?P<size>72|80|1888)" + TASK_AUDIT % (501, 501) +
-                        r"(?:worker=[1-9][0-9]* flags=3e0000 events=1|"
+APP_QUEUED = re.compile(CA_RX + r"9c42 size=(?P<size>[1-9][0-9]{1,4})" + TASK_AUDIT % (501, 501) +
+                        r"(?:worker=[1-9][0-9]* flags=(?:3e0000|6e400[456]) events=1|"
                         r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> (?P<grant>[1-9a-f][0-9a-f]{0,5}03))")
 # The current owner is a thread ID, independent of the waiting thread and ticket.
 APP_MUTEX = re.compile(r"pc=[0-9a-f]{1,16} psynch_mutexwait\[301\] [1-9a-f][0-9a-f]{0,15} "
@@ -880,7 +886,7 @@ APP_ULOCK_RX = re.compile(CA_RX + r"9c42 size=(?P<size>92)" + TASK_AUDIT % (501,
 APP_ULOCK_WAIT = re.compile(r"pc=[0-9a-f]{1,16} ulock_wait2\[544\] 1050002 [1-9a-f][0-9a-f]{0,15} "
                             r"[1-9a-f][0-9a-f]{0,5}02 0 0 -> waiting thread=([1-9][0-9]{0,9})")
 # A second dequeue may share a line only on a different port with the same full audit.
-APP_JOINED = re.compile(CA_RX + r"9c42 size=(?P<size>10512)(?P<peer>" + TASK_AUDIT % (501, 501) +
+APP_JOINED = re.compile(CA_RX + r"9c42 size=(?P<size>7584|10512)(?P<peer>" + TASK_AUDIT % (501, 501) +
                         rf") ipc=recv port=(?!(?P=rx) ){CA_PORT} id=10000000 size=1136(?P=peer)" + CA_WORKER)
 
 # 24C69 synchronizes via a one-shot descriptor, then a separate timed receive.
@@ -893,8 +899,9 @@ SYNC_CLIENT = (
                r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> 0"),
 )
 SYNC_SERVER = (
-    re.compile(CA_TRAP + rf"50300080e 200000000 0 0 (?P<set>{CA_PORT})00000000 2 0 "
-               r"vector=0\+0/16384\+128" + CA_RX + "9d09 size=68" + TASK_AUDIT % (501, 501) + " -> 0"),
+    re.compile(rf"(?P<vector>{CA_TRAP}50300080e 200000000 0 0 (?P<set>{CA_PORT})00000000 2 0 "
+               r"vector=0\+0/16384\+128)?" + CA_RX + "9d09 size=68" + TASK_AUDIT % (501, 501) +
+               "(?(vector) -> 0|" + CA_TAIL + ")"),
     re.compile(CA_TRAP + rf"400000001 2400000012 (?P<port>{CA_PORT}) 73796e6300000000 0 0 0 "
                r"ipc=send port=(?P=port) id=73796e63 size=36 kr=0 -> 0"),
 )
@@ -945,6 +952,9 @@ class AppTransactions:
                 return
         elif self.peer:
             packet = APP_RECEIVE.fullmatch(line) or APP_QUEUED.fullmatch(line) or APP_ULOCK_RX.fullmatch(line)
+            if packet and packet.re is APP_QUEUED and not packet["thread"] and int(packet["size"]) not in (
+                    60, 72, 80, 92, 1888) and not (72 <= int(packet["size"]) <= 16384 and int(packet["size"]) % 4 == 0):
+                packet = None
             if packet and packet.re is not APP_RECEIVE and packet["thread"]:
                 # pollShared can dequeue before an unrelated lock wait resumes.
                 # The trailing value belongs to that wait, never the Mach result.
@@ -954,9 +964,12 @@ class AppTransactions:
                     if not wait or wait[1] != packet["thread"]:
                         packet = None
                 else:
-                    wait = APP_MUTEX.fullmatch(prior)
-                    if not wait or wait[3] != packet["thread"] or (int(wait[2], 16) | 3) != int(packet["grant"], 16):
+                    if int(packet["size"]) not in (72, 80, 1888):
                         packet = None
+                    else:
+                        wait = APP_MUTEX.fullmatch(prior)
+                        if not wait or wait[3] != packet["thread"] or (int(wait[2], 16) | 3) != int(packet["grant"], 16):
+                            packet = None
         else:
             packet = APP_SEND.fullmatch(line)
         size = int(packet["size"]) if packet else 0
@@ -975,13 +988,72 @@ class AppTransactions:
             self.commits = None
 
 
+# 24C69 first-boot readiness, scene lifecycle, watchdog, and app-switching markers.
+BOOT_SHUTDOWN_REASONS = frozenset((
+    "window-close", "guest-exit", "budget-timeout", "instruction-budget",
+    "no-frame", "guest-abort", "critical-child", "error",
+))
+BOOT_SHUTDOWN = re.compile(r"boot-shutdown reason=([a-z0-9-]+) exit=(-?[0-9]{1,10})")
+LAUNCHD_NO_AKS = re.compile(r"com\.apple\.xpc\.launchd\|.*<Notice>: failed to find AppleKeyStore service$")
+SB_AKS_LOOKUP = re.compile(CA_TRAP + r"200000003 5000001513 [1-9a-f][0-9a-f]{0,5}03[0-9a-f]{6}03 af900000000 "
+                           r"[1-9a-f][0-9a-f]{0,5}0300000000 30 0 mig=2809 ndr=1 arg0=0 arg1=37 "
+                           r"kr=(?P<kr>-?[0-9]+) -> 0")
+SB_COVERSHEET = re.compile(ICON_PC + r"open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                           r"path=/System/Library/PrivateFrameworks/CoverSheet\.framework/CoverSheet\.loctable -> " + ICON_FD)
+SB_TOUCH_PROFILE = re.compile(ICON_PC + r"open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                              r"path=/System/Library/EventTimingProfiles/D27\.Touch\.plist -> " + ICON_FD)
+SB_PASSCODE_LA = re.compile(ICON_PC + r"open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                            r"path=/System/Library/PrivateFrameworks/LocalAuthenticationPrivateUI\.framework/checkmark\.caml -> " + ICON_FD)
+SB_PASSCODE_KEY = re.compile(ICON_PC + r"(?:open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0|"
+                             r"getattrlist\[220\] (?:[0-9a-f]{1,16} ){5}attrs=[0-9a-f/]+) "
+                             r"path=/var/mobile/Library/Caches/TelephonyUI-10/en-[0-9]-[A-Z ]*--white\.png -> (?:[1-9a-f][0-9a-f]{0,7}|0|errno 2)")
+SB_SNAPSHOT = re.compile(ICON_PC + r"(?P<op>mkdirat\[475\] [0-9a-f]{1,16} [0-9a-f]{1,16} [0-9a-f]{1,4}|"
+                         r"open\[5\] [0-9a-f]{1,16} [0-9a-f]{1,8} [0-9a-f]{1,4}|"
+                         r"unlink\[10\] [0-9a-f]{1,16}) "
+                         r"path=/private/var/mobile/Containers/Data/Application/[A-F0-9-]{36}/Library/SplashBoard/Snapshots/"
+                         r"sceneID:(?P<bundle>com\.apple\.(?:purplebuddy|Preferences))-default(?:/[^/\s]+)? -> (?P<res>0|[1-9a-f][0-9a-f]{0,7})")
+SB_APP_IPC = re.compile(r" ipc=recv port=" + CA_PORT + r" id=[0-9a-f]{1,8} size=[1-9][0-9]{0,5}" +
+                        TASK_AUDIT % (501, 501))
+RBS_SUSPEND = re.compile(ICON_PC + r"(?P<op>pid_suspend\[433\]|pid_resume\[434\]) (?P<pid>[1-9a-f][0-9a-f]{0,7}) -> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
+RBS_ROLE = re.compile(ICON_PC + r"setpriority\[96\] 6 (?P<pid>[1-9a-f][0-9a-f]{0,7}) (?P<role>[0-9a-f]{1,4}) -> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
+RBS_WATCHDOG = re.compile(ICON_PC + r"terminate_with_payload\[520\] (?P<pid>[1-9a-f][0-9a-f]{0,7}) "
+                          r"(?P<ns>[0-9a-f]{1,8}) (?P<code>[0-9a-f]{1,16}) (?:[0-9a-f]{1,16} ){4}-> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
+WINDOW_POWER_PRESS = re.compile(r"window-power short-press sequence=([1-9][0-9]{0,9})")
+FIRST_BOOT_KEY_SERVICES = (
+    "com.apple.SpringBoard",
+    "com.apple.backboardd",
+    "com.apple.runningboardd",
+    "com.apple.lsd",
+    "com.apple.containermanagerd",
+    "com.apple.containermanagerd.system",
+    "com.apple.mobile.usermanagerd",
+    "com.apple.mobile.keybagd",
+    "com.apple.applekeystored",
+    "com.apple.configd",
+    "com.apple.distnoted.xpc.daemon",
+    "com.apple.managedconfiguration.profiled",
+    "com.apple.purplebuddy.budd",
+)
+
+
+def _record_rbs_result(res):
+    return {"ok": res == "0", **({} if res == "0" else {"errno": int(res.split()[1], 16)})}
+
+
 class ApplicationTrace:
     def __init__(self, program, traces):
         self.program, self.adopts, self.closed, self.invalid = program, [], False, False
         self.pending, self.replies, self.direct = None, {}, {}
         self.sent = AppTransactions() if APP_PATHS.get(program) in (APP_IDS["Setup"], APP_IDS["Preferences"]) else None
         self.received = {}
-        self.sync = []
+        self.sync = {} if program == BACK else []
+        self.pending_sync = None
+        self.direct_all = {}
+        self.rbs_lifecycle = {}
+        self.watchdogs = {}
+        self.snapshots = {}
+        self.ui_state = {}
+        self.scanout_lines = []
         if program == BACK:
             # Verified application workers are collected before the services.
             self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
@@ -989,27 +1061,55 @@ class ApplicationTrace:
     def observe_sync(self, number, line, waits):
         # A server reply carries no requester identity. A second request
         # before the reply makes the whole sequence ambiguous.
-        if self.sync is None:
-            return
-        sequence = SYNC_CLIENT if self.sent else SYNC_SERVER
-        step = len(self.sync) % len(sequence)
         packet = " id=9d09 " in line or " id=73796e63 " in line
-        if self.sent and step == 2:
-            # Another thread may commit layers while the main thread is
-            # parked. Require the same pending receive and no port reuse.
-            start, blocked = self.sync[-1]
-            port = blocked["port"]
-            if (waits.get(blocked["thread"], {}).get("line") != start or
-                    (not packet and (f"port={port} " in line or f" {port}00000000 " in line))):
+        if self.sent:
+            if self.sync is None:
+                return
+            step = len(self.sync) % len(SYNC_CLIENT)
+            if step == 2:
+                # Another thread may commit layers while the main thread is
+                # parked. Require the same pending receive and no port reuse.
+                start, blocked = self.sync[-1]
+                port = blocked["port"]
+                if (waits.get(blocked["thread"], {}).get("line") != start or
+                        (not packet and (f"port={port} " in line or f" {port}00000000 " in line))):
+                    self.sync = None
+                    return
+            if not packet and step != 1:
+                return
+            match = SYNC_CLIENT[step].fullmatch(line)
+            if not match or len(self.sync) >= len(SYNC_CLIENT) * AppTransactions.limit:
+                self.sync = None
+            else:
+                self.sync.append((number, match))
+            return
+        if self.sync is None or not packet:
+            return
+        if " id=9d09 " in line:
+            if self.pending_sync is not None:
                 self.sync = None
                 return
-        if not packet and not (self.sent and step == 1):
-            return
-        match = sequence[step].fullmatch(line)
-        if not match or len(self.sync) >= len(sequence) * AppTransactions.limit:
-            self.sync = None
-        else:
-            self.sync.append((number, match))
+            match = SYNC_SERVER[0].fullmatch(line)
+            if not match:
+                self.sync = None
+                return
+            pid = match["pid"]
+            rows = self.sync.setdefault(pid, [])
+            if rows is None or len(rows) >= len(SYNC_SERVER) * AppTransactions.limit:
+                self.sync = None
+                return
+            self.pending_sync = (pid, (number, match))
+        elif " id=73796e63 " in line:
+            if self.pending_sync is None:
+                self.sync = None
+                return
+            pid, req = self.pending_sync
+            self.pending_sync = None
+            match = SYNC_SERVER[1].fullmatch(line)
+            if not match:
+                self.sync = None
+                return
+            self.sync[pid].extend((req, (number, match)))
 
     def observe(self, number, line, active, waits):
         if line.startswith("ipc=boot-adopt"):
@@ -1026,11 +1126,61 @@ class ApplicationTrace:
                 self.observe_sync(number, line, waits)
             if self.sent:
                 self.sent.observe_send(number, line)
-            elif self.received and "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
-                for pid in set(re.findall(r" audit-pid=([0-9]{1,10}) ", line)):
-                    if pid in self.received:
-                        self.received[pid].observe(number, line, waits)
+            elif self.received:
+                if line.startswith("system-scanout "):
+                    marker = PANEL.fullmatch("system-panel " + line[len("system-scanout "):])
+                    if marker:
+                        self.scanout_lines.append((number, int(marker[7])))
+                if "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
+                    for pid in set(re.findall(r" audit-pid=([0-9]{1,10}) ", line)):
+                        if pid in self.received:
+                            self.received[pid].observe(number, line, waits)
             return
+        if self.program == RBS:
+            if m := RBS_WATCHDOG.fullmatch(line):
+                target_pid = str(int(m["pid"], 16))
+                rows = self.watchdogs.setdefault(target_pid, [])
+                if len(rows) < 16:
+                    rows.append({"line": number, "namespace": int(m["ns"], 16),
+                                 "code": "0x" + m["code"].lower(), **_record_rbs_result(m["res"])})
+            elif m := RBS_SUSPEND.fullmatch(line):
+                target_pid = str(int(m["pid"], 16))
+                kind = "suspend" if m["op"].startswith("pid_suspend") else "resume"
+                rows = self.rbs_lifecycle.setdefault(target_pid, [])
+                if len(rows) < 32:
+                    rows.append({"line": number, "op": kind, **_record_rbs_result(m["res"])})
+            elif m := RBS_ROLE.fullmatch(line):
+                target_pid = str(int(m["pid"], 16))
+                rows = self.rbs_lifecycle.setdefault(target_pid, [])
+                if len(rows) < 32:
+                    rows.append({"line": number, "op": "role", "role": int(m["role"], 16),
+                                 **_record_rbs_result(m["res"])})
+        if self.program == BOARD:
+            if "mig=2809 " in line and "arg1=37 " in line and (m := SB_AKS_LOOKUP.fullmatch(line)):
+                aks = self.ui_state.setdefault("appleKeyStoreLookups", {"ok": 0, "notFound": 0})
+                if m["kr"] == "0":
+                    aks["ok"] += 1
+                    aks.setdefault("firstOkLine", number)
+                else:
+                    aks["notFound"] += 1
+                    aks.setdefault("firstErrorLine", number)
+            elif "CoverSheet.loctable" in line and SB_COVERSHEET.fullmatch(line):
+                self.ui_state.setdefault("coverSheetLoctableLine", number)
+            elif "D27.Touch.plist" in line and SB_TOUCH_PROFILE.fullmatch(line):
+                self.ui_state.setdefault("touchProfileLine", number)
+            elif "checkmark.caml" in line and SB_PASSCODE_LA.fullmatch(line):
+                self.ui_state.setdefault("passcodeCheckmarkLine", number)
+            elif "TelephonyUI-10/" in line and SB_PASSCODE_KEY.fullmatch(line):
+                self.ui_state.setdefault("passcodeKeypadFirstLine", number)
+                self.ui_state["passcodeKeypadHits"] = self.ui_state.get("passcodeKeypadHits", 0) + 1
+            elif "SplashBoard/Snapshots/sceneID:" in line and (m := SB_SNAPSHOT.fullmatch(line)):
+                snap = self.snapshots.setdefault(m["bundle"], {})
+                if m["op"].startswith("mkdirat"):
+                    snap.setdefault("dirLine", number)
+                elif m["op"].startswith("open"):
+                    snap.setdefault("createLine", number)
+                elif m["op"].startswith("unlink"):
+                    snap.setdefault("unlinkLine", number)
         if "ipc=broker-task-" in line:
             # Never replace an ambiguous first copy or receipt with a later retry.
             if target := re.search(r"ipc=broker-task-(?:copy|received) pid=([0-9]{1,10}) ", line):
@@ -1042,6 +1192,11 @@ class ApplicationTrace:
         if self.program == BOARD and "ipc=recv " in line:
             for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
                 self.direct.setdefault(pid, (number, TASK_DIRECT.fullmatch(line)))
+            for m in SB_APP_IPC.finditer(line):
+                key = (m["task"], m["pid"], m["version"])
+                rec = self.direct_all.setdefault(key, {"firstLine": number, "lastLine": number, "count": 0})
+                rec["lastLine"] = number
+                rec["count"] += 1
 
     def register(self, traces, images, target):
         uid = 0 if self.program == RBS else 501
@@ -1061,7 +1216,9 @@ def distinct_identities(*identities):
 
 
 def correlate_sync(client, server, received):
-    tx, rx = client.sync, server.sync
+    if server.sync is None or server.pending_sync is not None:
+        return
+    tx, rx = client.sync, server.sync.get(client.identity[1])
     if not tx or not rx or len(tx) % 3 or len(rx) != len(tx) // 3 * 2:
         return
     # Bind each side to its own QuartzCore channel. A complete 9c42 history
@@ -1145,6 +1302,282 @@ def correlate_task_names(applications, traces, ambiguous):
                         for m, identity in zip((incoming, reply, direct), identities))):
                 attempt["firstTaskNameReply"] = {"springBoardLine": number, "live": reply["live"] == "1",
                                                  "firstAppAuditLine": first}
+
+
+def _attempt_terminated_unexpectedly(attempt):
+    return bool(attempt.get("exit") or attempt.get("stop") or attempt.get("watchdogViolations"))
+
+
+def correlate_lifecycle(result, traces, ambiguous):
+    """Correlate RunningBoard lifecycle/watchdog events, Setup scene transitions, and Settings round-trip."""
+    board, broker, server = traces.get(BOARD), traces.get(RBS), traces.get(BACK)
+    board_ok = bool(board and int(board.identity[1]) not in ambiguous)
+    broker_ok = bool(broker and int(broker.identity[1]) not in ambiguous)
+    server_ok = bool(server and int(server.identity[1]) not in ambiguous)
+
+    # Attach RunningBoard lifecycle & watchdog evidence to verified application attempts.
+    for bundle, app in result["applications"].items():
+        for attempt in app["attempts"]:
+            if not attempt.get("imageVerified"):
+                continue
+            pid_int = attempt.get("pid")
+            target = traces.get(pid_int)
+            if not target or pid_int in ambiguous:
+                continue
+            pid_str = target.identity[1]
+            if broker_ok and distinct_identities(broker.identity, target.identity):
+                if watchdogs := broker.watchdogs.get(pid_str):
+                    attempt["watchdogViolations"] = watchdogs
+                if rbs_ops := broker.rbs_lifecycle.get(pid_str):
+                    attempt["runningBoardLifecycle"] = rbs_ops
+            if board_ok and distinct_identities(board.identity, target.identity):
+                if ipc := board.direct_all.get(target.identity):
+                    attempt["springBoardDirectIpc"] = dict(ipc)
+                if snap := board.snapshots.get(bundle):
+                    attempt["splashBoardSnapshot"] = dict(snap)
+
+    # First-boot readiness and screen-state summary (strictly factual, never claims homeScreen/interaction).
+    services = result["services"]
+    verified_key = [svc for svc in FIRST_BOOT_KEY_SERVICES if services.get(svc, {}).get("imageVerified")]
+    missing_key = [svc for svc in FIRST_BOOT_KEY_SERVICES if not services.get(svc, {}).get("imageVerified")]
+    keybag_direct = services["com.apple.mobile.keybagd"].get("directLaunches", [])
+    keybag_init_exit = keybag_direct[0].get("exitCode") if len(keybag_direct) == 1 else None
+    lsd_apps = {}
+    for att in services["com.apple.lsd"]["attempts"]:
+        if att.get("imageVerified") and att.get("applicationCacheMarkers"):
+            for scope, info in att["applicationCacheMarkers"].items():
+                lsd_apps[scope] = list(info["apps"])
+    sb_ui = dict(board.ui_state) if board_ok else {}
+    aks_missing_line = result.get("launchdAppleKeyStoreMissingLine")
+    aks_sb = sb_ui.get("appleKeyStoreLookups", {})
+    aks_ready = bool(result["launchdVerified"] and aks_missing_line is None and
+                     keybag_init_exit == 0 and aks_sb.get("ok", 0) > 0 and aks_sb.get("notFound", 0) == 0)
+
+    # Swipe-up & passcode gate vs Setup reactivation discrimination.
+    swipes = result.get("windowSwipes", [])
+    passcode_detected = bool(sb_ui.get("passcodeCheckmarkLine") or sb_ui.get("passcodeKeypadFirstLine"))
+    bb_scanouts = server.scanout_lines if server_ok else []
+    swipe_worker_lines = [s["workerLine"] for s in swipes]
+    first_swipe_bb_line = swipe_worker_lines[0] if swipe_worker_lines else None
+    touch_line = sb_ui.get("touchProfileLine")
+
+    setup_attempts = [a for a in result["applications"].get("com.apple.purplebuddy", {}).get("attempts", [])
+                      if a.get("imageVerified")]
+    setup_lifecycle = {"launched": bool(setup_attempts), "watchdogDetected": False}
+    if setup_attempts:
+        first_setup = setup_attempts[0]
+        bb_info = first_setup.get("backboardd", {})
+        rbs_ops = first_setup.get("runningBoardLifecycle", [])
+        suspends = [op for op in rbs_ops if op["op"] == "suspend"]
+        resumes = [op for op in rbs_ops if op["op"] == "resume"]
+        watchdogs = [w for a in setup_attempts for w in a.get("watchdogViolations", [])
+                     if w["code"] == "0x8badf00d"]
+        sync_rows = bb_info.get("quartzCoreSync", [])
+        c9c42_rows = bb_info.get("quartzCore9c42", [])
+        c9d0b = bb_info.get("quartzCore9d0b")
+        warmup_ok = bool(first_setup.get("firstTaskNameReply", {}).get("live") and sync_rows and not watchdogs)
+        backgrounded = bool(c9d0b or suspends or first_setup.get("splashBoardSnapshot"))
+        post_swipe_reactivated = False
+        if first_swipe_bb_line is not None and not passcode_detected and not _attempt_terminated_unexpectedly(first_setup):
+            post_sync = any(row["receive9d09Line"] > first_swipe_bb_line for row in sync_rows)
+            post_commit = any(row["receiveLine"] > first_swipe_bb_line for row in c9c42_rows)
+            post_scanout = any(line > first_swipe_bb_line for line, _ in bb_scanouts)
+            post_sb_ipc = (touch_line is not None and
+                           first_setup.get("springBoardDirectIpc", {}).get("lastLine", 0) > touch_line)
+            post_swipe_reactivated = bool((post_sync or post_commit) and post_scanout and post_sb_ipc)
+        setup_lifecycle.update(
+            pid=first_setup["pid"],
+            version=first_setup["version"],
+            warmupReady=warmup_ok,
+            backgroundedUnderLock=backgrounded,
+            detached9d0b=bool(c9d0b),
+            suspendRequested=bool(suspends),
+            suspendSucceeded=any(op["ok"] for op in suspends),
+            resumeRequested=bool(resumes),
+            resumeSucceeded=any(op["ok"] for op in resumes),
+            watchdogDetected=bool(watchdogs),
+            terminatedUnexpectedly=_attempt_terminated_unexpectedly(first_setup),
+            postSwipeReactivated=post_swipe_reactivated,
+        )
+    elif result["applications"].get("com.apple.purplebuddy", {}).get("attempts"):
+        setup_lifecycle["watchdogDetected"] = False
+
+    # Screen-state classification (observed evidence only).
+    paint_ok = bool(result.get("windowPaint", {}).get("verified") or result.get("panelOutput", {}).get("verified"))
+    prefs_attempts = [a for a in result["applications"].get("com.apple.Preferences", {}).get("attempts", [])
+                      if a.get("imageVerified")]
+    if not paint_ok:
+        screen_state = "no-frame"
+    elif passcode_detected:
+        screen_state = "passcode-gate"
+    elif setup_lifecycle.get("postSwipeReactivated"):
+        screen_state = "setup-onboarding"
+    elif prefs_attempts:
+        screen_state = "app-active-or-home"
+    elif sb_ui.get("coverSheetLoctableLine"):
+        screen_state = "welcome-coversheet"
+    else:
+        screen_state = "unknown"
+
+    result["firstBootReadiness"] = {
+        "launchdVerified": result["launchdVerified"],
+        "targetImagesVerified": result["targetImagesVerified"],
+        "keyServicesVerified": verified_key,
+        "keyServicesMissing": missing_key,
+        "allKeyServicesVerified": not missing_key,
+        "appleKeyStoreReady": aks_ready,
+        "keybagDirectInitExitCode": keybag_init_exit,
+        "launchdAppleKeyStoreMissingLine": aks_missing_line,
+        "lsdIndexedApps": lsd_apps,
+        "screenState": screen_state,
+        "passcodeGateDetected": passcode_detected,
+        "springBoardUiEvidence": sb_ui,
+        "setupLifecycle": setup_lifecycle,
+    }
+
+    # Settings (com.apple.Preferences) app-switching round-trip evaluation.
+    prefs_app = result["applications"].get("com.apple.Preferences", {})
+    prefs_all = prefs_app.get("attempts", [])
+    settings_rt = {
+        "preconditions": {
+            "lsdIndexed": any("Preferences" in apps for apps in lsd_apps.values()),
+            "iconStateLocated": bool(result.get("preferencesInFinalIconState")),
+        },
+        "launched": False,
+        "firstFrameSynced": False,
+        "returnedToHome": False,
+        "reactivated": False,
+        "reactivationKind": "none",
+        "roundTripVerified": False,
+        "verifiedAttemptCount": len(prefs_attempts),
+        "watchdogDetected": False,
+    }
+    if prefs_attempts:
+        first_p = prefs_attempts[0]
+        bb_p = first_p.get("backboardd", {})
+        sync_p = bb_p.get("quartzCoreSync", [])
+        c9c42_p = bb_p.get("quartzCore9c42", [])
+        rbs_p = first_p.get("runningBoardLifecycle", [])
+        watchdogs_p = [w for a in prefs_attempts for w in a.get("watchdogViolations", [])
+                       if w["code"] == "0x8badf00d"]
+        first_sync_bb_line = sync_p[0]["sendSyncLine"] if sync_p else None
+        first_scanout_after_launch = next(
+            ((line, seq) for line, seq in bb_scanouts if first_sync_bb_line and line > first_sync_bb_line),
+            None,
+        )
+        launched_ok = bool(first_p.get("firstTaskNameReply", {}).get("live") and not watchdogs_p)
+        first_frame_ok = bool(launched_ok and bool(sync_p) and bool(c9c42_p) and first_scanout_after_launch is not None)
+
+        # Return to Home: must occur strictly AFTER Preferences first frame scanout.
+        home_swipe = None
+        if first_scanout_after_launch is not None:
+            launch_line, launch_seq = first_scanout_after_launch
+            home_swipe = next((s for s in swipes if s["workerLine"] >= launch_line), None)
+        suspends_p = [op for op in rbs_p if op["op"] == "suspend"]
+        resumes_p = [op for op in rbs_p if op["op"] == "resume"]
+        bg_roles_p = [op for op in rbs_p if op["op"] == "role" and op.get("role") == 6]
+        fg_roles_p = [op for op in rbs_p if op["op"] == "role" and op.get("role") == 1]
+        bg_evidence = bool(
+            suspends_p or bg_roles_p or bb_p.get("quartzCore9d0b") or first_p.get("splashBoardSnapshot")
+        )
+        home_scanout = None
+        if home_swipe is not None:
+            home_scanout = next(
+                ((line, seq) for line, seq in bb_scanouts if line > home_swipe["workerLine"] and seq > home_swipe["sequence"]),
+                None,
+            )
+        returned_home = bool(first_frame_ok and home_swipe is not None and bg_evidence and home_scanout is not None)
+
+        # Reactivation: strictly distinguish warm (same PID/version, single verified attempt)
+        # vs cold relaunch (distinct second PID/version).
+        reactivated = False
+        reactivation_kind = "none"
+        if returned_home and not watchdogs_p:
+            home_line, home_seq = home_scanout
+            if len(prefs_attempts) == 1 and not _attempt_terminated_unexpectedly(first_p):
+                # Warm reactivation on same PID & version: requires post-home RunningBoard resume
+                # (or focal role elevation) AND post-home QuartzCore sync/commit AND post-home scanout.
+                first_suspend_line = suspends_p[0]["line"] if suspends_p else 0
+                warm_rbs = any(op["line"] > first_suspend_line and op["ok"] for op in resumes_p) or any(
+                    op["line"] > first_suspend_line and op["ok"] for op in fg_roles_p
+                )
+                post_home_sync = [row for row in sync_p if row["receive9d09Line"] > home_line]
+                post_home_commit = [row for row in c9c42_p if row["receiveLine"] > home_line]
+                react_bb_line = (
+                    post_home_sync[0]["sendSyncLine"] if post_home_sync else
+                    (post_home_commit[0]["receiveLine"] if post_home_commit else None)
+                )
+                react_scanout = next(
+                    ((line, seq) for line, seq in bb_scanouts if react_bb_line and line > react_bb_line and seq > home_seq),
+                    None,
+                )
+                if warm_rbs and (post_home_sync or post_home_commit) and react_scanout is not None:
+                    reactivated = True
+                    reactivation_kind = "warm"
+            elif len(prefs_attempts) >= 2:
+                second_p = prefs_attempts[1]
+                if (second_p["pid"] != first_p["pid"] or second_p["version"] != first_p["version"]):
+                    bb_p2 = second_p.get("backboardd", {})
+                    sync_p2 = bb_p2.get("quartzCoreSync", [])
+                    c9c42_p2 = bb_p2.get("quartzCore9c42", [])
+                    if (second_p.get("firstTaskNameReply", {}).get("live") and sync_p2 and c9c42_p2 and
+                            not _attempt_terminated_unexpectedly(second_p) and
+                            sync_p2[0]["receive9d09Line"] > home_line and c9c42_p2[0]["receiveLine"] > home_line):
+                        react_bb_line = sync_p2[0]["sendSyncLine"]
+                        react_scanout = next(
+                            ((line, seq) for line, seq in bb_scanouts if line > max(home_line, react_bb_line) and seq > home_seq),
+                            None,
+                        )
+                        if react_scanout is not None:
+                            reactivated = True
+                            reactivation_kind = "cold-relaunch"
+
+        settings_rt.update(
+            pid=first_p["pid"],
+            version=first_p["version"],
+            launched=launched_ok,
+            firstFrameSynced=first_frame_ok,
+            returnedToHome=returned_home,
+            reactivated=reactivated,
+            reactivationKind=reactivation_kind,
+            roundTripVerified=bool(launched_ok and first_frame_ok and returned_home and reactivated and not watchdogs_p),
+            watchdogDetected=bool(watchdogs_p),
+            terminatedUnexpectedly=_attempt_terminated_unexpectedly(first_p),
+        )
+    elif prefs_all:
+        settings_rt["failedAttempts"] = len(prefs_all)
+    result["settingsRoundTrip"] = settings_rt
+
+
+def classify_runtime_exit(report):
+    """Classify runtime exit deterministically from boot-shutdown trace or exit code/diagnostic."""
+    shutdown = report.get("bootShutdown")
+    exit_code = report.get("runtimeExitCode")
+    timed_out = bool(report.get("timedOut"))
+    diag = (report.get("runtimeDiagnostic") or {}).get("text", "")
+    if shutdown:
+        return {"category": shutdown["reason"],
+                "clean": shutdown["exitCode"] == 0 and exit_code == 0 and shutdown["reason"] in ("window-close", "guest-exit"),
+                "exitCode": exit_code, "source": "boot-shutdown", "line": shutdown["line"]}
+    if timed_out:
+        return {"category": "collector-timeout", "clean": False, "exitCode": exit_code, "source": "collector"}
+    if exit_code == 0:
+        return {"category": "clean-exit", "clean": True, "exitCode": 0, "source": "exit-code"}
+    if exit_code is None:
+        return {"category": "not-run", "clean": False, "exitCode": None, "source": "exit-code"}
+    if "guest wait exceeds execution budget" in diag:
+        category = "budget-timeout"
+    elif "guest exceeded execution budget" in diag:
+        category = "instruction-budget"
+    elif "no system display frame submitted" in diag:
+        category = "no-frame"
+    elif "guest abort" in diag or "unexpected ARM64 exception" in diag:
+        category = "guest-abort"
+    elif exit_code == 125:
+        category = "runtime-error-125"
+    else:
+        category = "unexpected-exit"
+    return {"category": category, "clean": False, "exitCode": exit_code, "source": "diagnostic"}
 
 
 def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None,
@@ -1260,6 +1693,9 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                     window_input.queue(power, previous, pending_wake.get(power))
             record_milestone(milestones, number, line, setup=setup, button=button, window_hid=window_hid,
                              backlight=backlight if "exit" not in result else None)
+        elif expected in APP_PATHS and current and current["dyldLine"] and len(images) == target_index + 1:
+            if "stop" not in milestones and (stop := STOP.fullmatch(line)):
+                milestones["stop"] = {"line": number, "pc": "0x" + stop[1], "frames": []}
         if "boot-lookup=" in line:
             result["recentLookups"].append(clue)
             del result["recentLookups"][:-5]
@@ -1299,6 +1735,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
             for scope, (number, store) in stores.items():
                 if apps := application_cache_markers(path.parent.parent, store):
                     result.setdefault("applicationCacheMarkers", {})[scope] = {"renameLine": number, "apps": apps}
+    if result["imageVerified"] and expected in APP_PATHS and "stop" in milestones:
+        result["milestones"] = milestones
     if result["imageVerified"] and track:
         if setup and "match2884Line" in setup.lines:
             milestones["windowHidSetup"] = setup.lines
@@ -1381,6 +1819,10 @@ def verify_applications(folder, applications, jobs, ambiguous, task_names=None):
                     ("exit" not in worker or worker["exit"]["line"] > image["dyldLine"])):
                 attempt.update(imageVerified=True, worker=worker["worker"], version=image["version"],
                                imageLine=image["line"], dyldLine=image["dyldLine"])
+                if "exit" in worker:
+                    attempt["exit"] = worker["exit"]
+                if "stop" in worker.get("milestones", {}):
+                    attempt["stop"] = worker["milestones"]["stop"]
 
 
 def direct_keybag_launches(folder, service, spawns, ambiguous):
@@ -1421,6 +1863,16 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if window and len(shortcuts) < 16 and line.startswith("window-hid swipe-up "):
             if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})", line):
                 shortcuts.append((number, int(match[1])))
+        if window and line.startswith("window-power short-press "):
+            if match := WINDOW_POWER_PRESS.fullmatch(line):
+                presses = result.setdefault("windowPowerPresses", [])
+                if len(presses) < 16:
+                    presses.append({"startupLine": number, "sequence": int(match[1])})
+        if line.startswith("boot-shutdown "):
+            if (match := BOOT_SHUTDOWN.fullmatch(line)) and match[1] in BOOT_SHUTDOWN_REASONS:
+                result["bootShutdown"] = {"line": number, "reason": match[1], "exitCode": int(match[2])}
+        if "failed to find AppleKeyStore service" in line and LAUNCHD_NO_AKS.search(line):
+            result.setdefault("launchdAppleKeyStoreMissingLine", number)
         if capture_window and line.startswith("system-panel ") and len(captures) < 2:
             captures.append((number, PANEL.fullmatch(line)))
         if display and line.startswith(panel_prefix) and len(panels) < 2:
@@ -1502,6 +1954,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                 result["panelOutput"] = inspect_panel(folder, display, captures, backboard["attempts"])
             else:
                 result["panelOutput"] = {"verified": False, "error": "No unique capture matching first paint"}
+    correlate_lifecycle(result, task_names, ambiguous)
     return result
 
 
@@ -1606,6 +2059,7 @@ def main(argv=None):
                 report.update(timedOut=True, error=str(error))
         report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window,
                                    capture_window=args.capture_window_frame))
+        report["exitClassification"] = classify_runtime_exit(report)
         if args.capture_window_frame and report["panelOutput"]["verified"]:
             report["firstFrame"] = "verified"
     except (OSError, ValueError, plistlib.InvalidFileException) as error:
