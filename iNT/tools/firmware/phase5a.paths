@@ -21,6 +21,10 @@ System/Library/PrivateFrameworks/DeviceManagement.framework/DMDEffectivePolicies
 System/Library/PrivateFrameworks/DeviceManagement.framework/DMDConfigurationDatabaseModel.momd
 System/Library/PrivateFrameworks/SleepDaemon.framework
 usr/libexec/mobileactivationd
+usr/libexec/keybagd
+usr/libexec/applekeystored
+System/Library/PrivateFrameworks/MobileKeyBag.framework
+System/Library/PrivateFrameworks/AppleKeyStore.framework
 usr/libexec/securityd
 usr/libexec/timed
 usr/libexec/trustd

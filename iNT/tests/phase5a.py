@@ -40,6 +40,8 @@ SERVICES = {
     "com.apple.managedconfiguration.profiled": "/usr/libexec/profiled",
     "com.apple.sleepd": "/System/Library/PrivateFrameworks/SleepDaemon.framework/sleepd",
     "com.apple.mobileactivationd": "/usr/libexec/mobileactivationd",
+    "com.apple.mobile.keybagd": "/usr/libexec/keybagd",
+    "com.apple.applekeystored": "/usr/libexec/applekeystored",
     "com.apple.securityd": "/usr/libexec/securityd",
     "com.apple.timed": "/usr/libexec/timed",
     "com.apple.trustd": "/usr/libexec/trustd",
@@ -1313,6 +1315,29 @@ def verify_applications(folder, applications, jobs, ambiguous, task_names=None):
                                imageLine=image["line"], dyldLine=image["dyldLine"])
 
 
+def direct_keybag_launches(folder, service, spawns, ambiguous):
+    """24C69 runs keybagd directly before launching its separate user-domain job."""
+    labelled = {attempt["pid"] for attempt in service["attempts"]}
+    for pid, (program, number) in spawns.items():
+        if program != service["path"] or pid <= 1 or pid in ambiguous or pid in labelled:
+            continue
+        worker = inspect_worker(folder / f"workers/{pid}.stderr.log", pid, program, False)
+        if not worker["imageVerified"] or len(worker["images"]) != 1:
+            continue
+        image = worker["images"][0]
+        if image["uid"] or image["gid"]:
+            continue
+        # Do not copy diagnostic output, file names or IPC payloads from this worker.
+        record = dict(pid=pid, version=image["version"], spawnLine=number,
+                      imageLine=image["line"], dyldLine=image["dyldLine"])
+        exit_call = worker.get("exit")
+        if exit_call and exit_call["line"] > image["dyldLine"]:
+            status = re.fullmatch(r"pc=[0-9a-f]{1,16} exit\[1\] ([0-9a-f]{1,2}) -> 0", exit_call["text"])
+            if status:
+                record.update(exitLine=exit_call["line"], exitCode=int(status[1], 16))
+        service.setdefault("directLaunches", []).append(record)
+
+
 def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in SERVICES.items()}
@@ -1361,6 +1386,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     task_names = {}
     if result["launchdVerified"]:
         verify_applications(folder, result["applications"], app_jobs, ambiguous, task_names)
+        direct_keybag_launches(folder, services["com.apple.mobile.keybagd"], spawns, ambiguous)
     backboard = services["com.apple.backboardd"]
     scanout = None
     contexts, queues = {}, {}

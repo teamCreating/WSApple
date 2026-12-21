@@ -432,17 +432,45 @@ class BootEvidence(unittest.TestCase):
                        "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
 
+    def test_direct_keybag_worker_does_not_verify_the_user_service(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        label = "com.apple.mobile.keybagd"
+        path = phase5a.SERVICES[label]
+        spawn = f"pc=123 posix_spawn[244] 0 path={path} spawn-attr=256 pid=6 host-pid=1500 suspended=1 -> 0\n"
+        root = image(6, path, 7).replace("uid=501 gid=501", "uid=0 gid=0")
+        log = self.folder / "startup.stderr.log"
+        worker = workers / "6.stderr.log"
+        log.write_text(STARTUP + spawn, encoding="utf-8")
+        worker.write_text(root + "private diagnostic\npc=123 exit[1] 47 -> 0\n", encoding="utf-8")
+        service = phase5a.inspect_boot(self.folder, [UUID])["services"][label]
+        self.assertFalse(service["imageVerified"])
+        self.assertEqual(service["attempts"], [])
+        self.assertEqual(service["directLaunches"], [{
+            "pid": 6, "version": 7, "spawnLine": len(STARTUP.splitlines()) + 1,
+            "imageLine": 1, "dyldLine": 2, "exitLine": 4, "exitCode": 71}])
+        for bad in (image(6, path, 7), root.replace("pid=6", "pid=9"), root + root,
+                    root.replace("platform=1", "platform=0"), root.replace(path, SPRING)):
+            worker.write_text(bad, encoding="utf-8")
+            self.assertNotIn("directLaunches", phase5a.inspect_boot(self.folder, [UUID])["services"][label])
+        worker.write_text(root, encoding="utf-8")
+        log.write_text(STARTUP + spawn + spawn, encoding="utf-8")
+        self.assertNotIn("directLaunches", phase5a.inspect_boot(self.folder, [UUID])["services"][label])
+
     def test_application_support_images(self):
         workers = self.folder / "workers"
         workers.mkdir()
         startup = STARTUP
         budd = "com.apple.purplebuddy.budd"
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
-                  budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled")
+                  budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
+                  "com.apple.mobile.keybagd", "com.apple.applekeystored")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
         self.assertNotIn(budd, phase5a.TARGETS)
+        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
+            self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
             resource = executable.rsplit("/", 1)[0] if label in (budd, "com.apple.sleepd") else executable

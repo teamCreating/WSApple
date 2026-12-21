@@ -156,6 +156,12 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 该轮背板进程第 124676 行与宿主第 59249、59252 行对应同一次 1170 × 2532 的第 3 帧提交、截帧和窗口绘制。原版窗口可见 “Swipe up to open”、手势条和信息按钮。两次上滑的触摸队列已读空，尚未观察到语言选择页、主屏和“设置”切换。将欢迎页和通过首次设置后的主屏分开记录。
 
+在 24C69 上，backboardd 接收 SpringBoard 消息后会注册 `EVFILT_PROC` 的 `NOTE_EXIT`。例如 watchflow-081915 的 SpringBoard 为 PID 16，backboardd 日志中对应 `id=10 filter=-5`（十六进制 PID）。若此时收到 `err=3`，原版服务可能按进程已退出清除系统手势流。只读监听需要已发布镜像、匹配的 UID/GID 和实际收到的对端消息。不能由正文中的 PID 或转交的任务名称建立。观察者只能等待真正的退出，无权读取同级进程的退出码。
+
+该轮正常上滑后，欢迎层消失并出现要求重启后输入密码的原版界面。自动熄屏后测试 F9，第 233378 行面板开启，第 253871 行提交第 86 帧，随后再次清层熄屏。未核实唤醒画面，也未进入首次设置语言页、主屏或“设置”。检查此类启动时保留原版认证流程，不在聊天、跟踪或报告里记录输入内容。
+
+`services["com.apple.mobile.keybagd"].directLaunches` 记录 launchd 直接启动、未匹配作业标签的 root 镜像。只列出 PID、版本、启动与 dyld 行号，以及有明确记录时的退出码和行号。它和 `attempts` 下的用户域作业分开。stockflow-084347 中，前者的 PID 6 以 71 退出，用户域的 PID 12 仍可完成镜像登记。分别检查原版 `keybagd`、`applekeystored` 和 MobileKeyBag、AppleKeyStore 的框架资源。仅有作业和镜像登记不足以证明数据保护服务已初始化。
+
 在没有 IOAcceleratorES 的虚拟设备上，24C69 的 QuartzCore 曾在 backboardd 中重试 300 次，每次等待 100 毫秒。可核对重复的服务查询及 `__semwait_signal`。这段等待约占 30 秒客体时间，在 8 倍时钟下就需要约 4 分钟宿主时间。设置启动预算时需另计后续初始化和窗口操作耗时。
 
 在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
