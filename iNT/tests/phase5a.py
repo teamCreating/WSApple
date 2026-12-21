@@ -1582,7 +1582,7 @@ def main(argv=None):
             # cfprefsd opens root's preferences directory directly and
             # launchd creates utmpx under run. Neither creates its parent.
             for directory in ("root/Library/Preferences", "mobile/Library/MobileContainerManager",
-                              "mobile/Library/Caches", "keybags", "run", "tmp"):
+                              "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
         if args.disable_missing_jobs:

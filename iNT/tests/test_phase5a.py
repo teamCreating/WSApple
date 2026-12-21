@@ -1339,7 +1339,7 @@ class BootEvidence(unittest.TestCase):
             self.assertTrue((self.evidence / "var" / directory).is_dir())
         self.assertEqual(report["preparedUserDirs"], [
             "root/Library/Preferences", "mobile/Library/MobileContainerManager",
-            "mobile/Library/Caches", "keybags", "run", "tmp"])
+            "mobile/Library/Caches", "boot", "keybags", "run", "tmp"])
         for directory in report["preparedUserDirs"]:
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
         self.assertFalse((self.evidence / "var/mobile/Library/Preferences").exists())

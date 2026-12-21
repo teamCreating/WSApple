@@ -984,3 +984,7 @@ fresh-115625 中 budd 和 Setup 共五次查询 com.apple.corefollowup.agent 失
 fresh-115625 和 fresh3-123218 上，launchd 创建 /var/run/utmpx 时因父目录缺失收到 ENOENT（后者启动日志第 8441 行），原版 cfprefsd 对 /var/root/Library/Preferences 的直接打开也失败（工作进程 27 第 1914、1943 行）。只扩充 --prepare-user-dirs 的空目录清单，保留 mobile 的 Preferences 和 utmpx 由客体生成，不写用户偏好、引导状态或认证材料。默认启动不创建这些目录。
 
 更新测试说明及预建、默认两种路径的隔离性断言。test_phase5a.py 共 39 项通过。另外，fresh3-123218 已记录原版 followupd 在工作进程 43 第 542 行以 501/501 装入，仍需区分服务装入和向导实际显示。
+
+## 2026-12-21 12:42:08 UTC+08:00 · iOS 5A · 补齐诊断卷的 boot 目录
+
+在 fresh-115625 和 fresh3-123218 两个新卷上，原版 dirs_cleaner 都在 realpath 查找 /var/boot 时两次得到 ENOENT。仅在 --prepare-user-dirs 预建空目录，并在报告列出。保留原版进程对目录属性和清理的处理，不预填启动状态。对其他目录查询 0x40038008 仍可能返回 ENOTSUP，不能仅凭进程退出 0 断言重置成功。更新文档和目录列表断言，test_phase5a.py 39 项通过。
