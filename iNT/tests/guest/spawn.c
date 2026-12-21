@@ -740,8 +740,28 @@ static int clock_tree(void) {
     return clock_sample(2);
 }
 
+static int wait_forever(void) {
+    // Sleep on a local Mach receive with a 60s timeout so the host
+    // exercises waitForEvent() cancellation and budget/window shutdown paths.
+    unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+    unsigned buf[16] = {0};
+    for (;;) call(-31, (word)buf, 0x102, 0, sizeof buf, port, 60000);
+}
+
+static int shutdown_parent(int wait_mode) {
+    unsigned pid = 0;
+    char *args[] = {"spawn-child", "--sleep-forever", 0};
+    if (spawn(&pid, "/sbin/spawn-child", 0, args, 0) || pid != 2) return 1;
+    // Wait until the child is running (waitpid WNOHANG returns 0).
+    unsigned status = 0;
+    if (call(7, pid, (word)&status, 1, 0, 0, 0) != 0) return 2;
+    if (!wait_mode) return 0; // Exit cleanly while child is still alive.
+    return wait_forever();
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
     if (argc == 2 && same(argv[1], "--clock-sample")) return clock_sample(1);
+    if (argc == 2 && same(argv[1], "--sleep-forever")) return wait_forever();
     if (argc == 2 && same(argv[1], "--app-child")) return app_helper();
     if (argc == 3 && same(argv[1], "--app-parent")) return app_parent(0, argv[2]);
     if (argc == 3 && same(argv[1], "--app-tamper")) return app_parent(1, argv[2]);
@@ -750,6 +770,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
         unsigned policy = 2;
         for (char **entry = envp; *entry; ++entry) {
             if (same(*entry, "SPAWN_CLOCK=1")) return clock_tree();
+            if (same(*entry, "SPAWN_SHUTDOWN=exit")) return shutdown_parent(0);
+            if (same(*entry, "SPAWN_SHUTDOWN=wait")) return shutdown_parent(1);
             if (same(*entry, "SPAWN_POLICY=1")) policy = 1;
             if (same(*entry, "SPAWN_POLICY=3")) policy = 3;
             if (same(*entry, "SPAWN_POLICY=4")) policy = 4;

@@ -114,6 +114,7 @@ class Process {
     bool allowLowSpaceWrites = false;
     uint64_t childInstructions = 0;
     uint32_t childTimeout = 0;
+    bool childInteractive = false;
     std::function<Result(Mounts::Exec)> replaceImage;
     std::filesystem::path systemData;
     struct ThreadState {
@@ -1307,6 +1308,7 @@ class Process {
         state.timeout = childTimeout;
         state.clock = idroid::commpage::bootClock;
         state.instructions = childInstructions;
+        state.interactive = childInteractive ? 1u : 0u;
         state.signalMask = threads[current].signalMask;
         spawn_abi::Descriptor desc{};
         bool closeUnlisted = false, suspended = false;
@@ -2920,7 +2922,7 @@ public:
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         if (!awaitingCritical && next == steady_clock::time_point::max())
             throw std::runtime_error("no runnable guest threads");
-        if (now >= deadline || (!awaitingCritical && !awaitingService() && next >= deadline))
+        if (now >= deadline || (!cancellable && !awaitingCritical && !awaitingService() && next >= deadline))
             throw std::runtime_error("guest wait exceeds execution budget");
         auto wake = std::min(next, deadline);
         if (cancellable) wake = std::min(wake, now + milliseconds(25));
@@ -3119,6 +3121,7 @@ public:
             processTrust = paths.bootTrust;
             childInstructions = paths.instructionLimit;
             childTimeout = paths.timeoutMs;
+            childInteractive = paths.interactive;
         }
         if (paths.systemPid) ports.selfPid = paths.systemPid;
         if (paths.notificationService) {

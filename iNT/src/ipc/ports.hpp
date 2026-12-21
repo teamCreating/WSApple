@@ -131,6 +131,9 @@ class Ports {
     };
     std::deque<ReceiveWait> receivers;
     static_assert(sizeof(Header) == 24);
+    // SessionIpc must outlive ports, memoryEntries and surfaces so any
+    // outgoing SectionRelease cleans up before phase3_close destroys the task.
+    SessionIpc session;
     std::map<uint32_t, Port> ports;
     std::map<std::string, uint32_t, std::less<>> services;
     static constexpr std::string_view pasteboardName = "com.apple.pasteboard.pasted";
@@ -181,7 +184,6 @@ class Ports {
     std::map<uint32_t, uint32_t> kernelSends;
     // kernelSends counts visible names only. Queued messages (including the
     // creation reply) hold separate references to the backing pages.
-    SessionIpc session; // Outlives the outgoing mappings in memoryEntries.
     struct MemoryEntry {
         std::vector<uint8_t> bytes;
         uint32_t protection, inFlight;

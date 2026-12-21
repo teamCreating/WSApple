@@ -433,11 +433,112 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 125, p.stderr)
         self.assertIn(b"no system display frame submitted", p.stderr)
         self.assertFalse(frame.exists())
+        traced = subprocess.run([*command, "--trace"], capture_output=True, timeout=10)
+        self.assertEqual(traced.returncode, 125, traced.stderr)
+        self.assertIn(b"\nboot-shutdown reason=no-frame exit=125\n", traced.stderr)
         frame.write_bytes(b"existing capture")
         p = subprocess.run(command, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, 125, p.stderr)
         self.assertIn(b"requires a new output file", p.stderr)
         self.assertEqual(frame.read_bytes(), b"existing capture")
+
+    def test_boot_shutdown_reclaims_children_and_reports_reason(self):
+        import ctypes
+        import ctypes.wintypes as wt
+        import re
+        import time
+
+        folder = self.root / "sbin"
+        folder.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        for name in ("launchd", "spawn-child"):
+            (folder / name).write_bytes(probe)
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        SYNCHRONIZE = 0x00100000
+        WM_CLOSE = 0x0010
+
+        def process_alive(pid):
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return False
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) != 0
+            finally:
+                kernel32.CloseHandle(handle)
+
+        # 1) Clean guest exit while a sleeping worker is alive must reap the worker before returning 0.
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "10000",
+                            "--guest-env", "SPAWN_SHUTDOWN=exit"], capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"\nboot-shutdown reason=guest-exit exit=0\n", p.stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", p.stderr)
+        self.assertIsNotNone(match, p.stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived clean boot exit")
+
+        # 2) Budget timeout while parent + worker wait must return 125, report budget-timeout, and reap worker.
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "600",
+                            "--guest-env", "SPAWN_SHUTDOWN=wait"], capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"iuwp: guest wait exceeds execution budget", p.stderr)
+        self.assertIn(b"\nboot-shutdown reason=budget-timeout exit=125\n", p.stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", p.stderr)
+        self.assertIsNotNone(match, p.stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived budget-timeout exit")
+
+        # 3) Clean window close on --boot --window with explicit timeout must exit 0 with reason=window-close
+        #    and reap the sleeping child worker before the host exits (even while guest waits > timeout-ms).
+        start = subprocess.STARTUPINFO()
+        start.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        start.wShowWindow = subprocess.SW_HIDE
+        proc = subprocess.Popen(
+            [HOST, "--boot", "--sysroot", self.root, "--display", "320x480@1", "--window",
+             "--trace", "--timeout-ms", "10000", "--guest-env", "SPAWN_SHUTDOWN=wait"],
+            startupinfo=start, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            hwnd = None
+            EnumProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+            def find_window():
+                found = []
+
+                def callback(handle, _):
+                    pid = wt.DWORD()
+                    user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+                    if pid.value == proc.pid:
+                        cls = ctypes.create_unicode_buffer(64)
+                        user32.GetClassNameW(handle, cls, 64)
+                        if cls.value == "iUWP.Desktop":
+                            found.append(handle)
+                            return False
+                    return True
+
+                user32.EnumWindows(EnumProc(callback), 0)
+                return found[0] if found else None
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and hwnd is None:
+                self.assertIsNone(proc.poll(), "boot window exited before WM_CLOSE")
+                hwnd = find_window()
+                if hwnd is None:
+                    time.sleep(0.05)
+            self.assertIsNotNone(hwnd, "boot window was never created")
+            # Let the guest spawn its child and enter its 60s Mach wait.
+            time.sleep(0.4)
+            self.assertIsNone(proc.poll(), "boot window prematurely timed out before WM_CLOSE")
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"\nboot-shutdown reason=window-close exit=0\n", stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", stderr)
+        self.assertIsNotNone(match, stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived window-close shutdown")
 
     def test_boot_system_data(self):
         self.install_init()

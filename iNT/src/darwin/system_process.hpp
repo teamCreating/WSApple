@@ -83,7 +83,7 @@ struct Startup {
     uint32_t arguments, environment, textBytes, timeout, descriptorCount, signalMask;
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
-    uint32_t applicationChild = 0, networkMode = 0;
+    uint32_t applicationChild = 0, networkMode = 0, interactive = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
@@ -490,6 +490,49 @@ public:
         if (!job || !SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation,
                                              &config, sizeof config))
             throw std::runtime_error("cannot create system process job");
+    }
+
+    ~Table() {
+        shutdown();
+    }
+
+    // Explicitly terminate the session job and wait for all member processes
+    // so child logs, data volume handles and IPC pipes are reclaimed before exit.
+    void shutdown() noexcept {
+        if (!job) return;
+        std::vector<Handle> members;
+        alignas(JOBOBJECT_BASIC_PROCESS_ID_LIST) uint8_t buffer[
+            sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + maximumProcessLimit * sizeof(ULONG_PTR)]{};
+        auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer);
+        if (QueryInformationJobObject(job.get(), JobObjectBasicProcessIdList,
+                                      list, sizeof buffer, nullptr)) {
+            for (DWORD i = 0; i < list->NumberOfProcessIdsInList; ++i) {
+                if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, DWORD(list->ProcessIdList[i])))
+                    members.emplace_back(h);
+            }
+        }
+        TerminateJobObject(job.get(), 1);
+        std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles{};
+        DWORD count = 0;
+        for (const auto& record : children) {
+            boot->workers.retire(record.pid);
+            if (record.process && count < handles.size() &&
+                WaitForSingleObject(record.process.get(), 0) == WAIT_TIMEOUT)
+                handles[count++] = record.process.get();
+        }
+        if (count) WaitForMultipleObjects(count, handles.data(), TRUE, 5000);
+        for (const auto& member : members)
+            WaitForSingleObject(member.get(), 5000);
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (!QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                           &accounting, sizeof accounting, nullptr) ||
+                accounting.ActiveProcesses == 0)
+                break;
+            Sleep(10);
+        }
+        children.clear();
+        job.reset();
     }
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
