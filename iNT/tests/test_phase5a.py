@@ -1644,17 +1644,18 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(fbr_p["passcodeGateDetected"])
         self.assertFalse(fbr_p["setupLifecycle"]["postSwipeReactivated"])
 
-        # Case C: Authentic Setup onboarding reached after swipe-up (AKS ready, keybagd init exit 0,
-        # NO passcode UI, post-swipe SB<-Setup IPC + post-swipe Setup QC sync + new scanout).
-        tx2, rx2 = self._qc_commit_and_sync(38, 61, 136, reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        # Case C: Authentic Setup onboarding reached after swipe-up WITH realistic 0x9d0b
+        # under-lock detach -> post-swipe reactivation on a new distinct QuartzCore port pair.
+        tx2, rx2 = self._qc_commit_and_sync(38, 61, 136, app_port="ce03", bb_port="4a903",
+                                            reply_port="13103", bb_reply="4c203", resumed_sync=True)
         sb_post_ipc = (" ipc=recv port=3d703 id=20000000 size=44 kr=0 sender=136  audit-pid=38 audit-uid=501 "
                        "audit-gid=501 audit-version=61 worker=18 flags=6e4006 events=1\n")
         rep_setup = self._build_full_session(
             extra_startup="window-hid swipe-up sequence=2\n",
             sb_extra=cs_open + sb_p + touch_open + sb_post_ipc,
             rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
-            bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
-            apps=[(38, 61, 136, "Setup", tx1 + tx2)],
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2)],
             keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
         )
         fbr_s = rep_setup["firstBootReadiness"]
@@ -1662,17 +1663,35 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(fbr_s["keybagDirectInitExitCode"], 0)
         self.assertFalse(fbr_s["passcodeGateDetected"])
         self.assertEqual(fbr_s["screenState"], "setup-onboarding")
+        self.assertTrue(fbr_s["setupLifecycle"]["detached9d0b"])
         self.assertTrue(fbr_s["setupLifecycle"]["postSwipeReactivated"])
         self.assertTrue(fbr_s["setupLifecycle"]["suspendSucceeded"])
         self.assertTrue(fbr_s["setupLifecycle"]["resumeSucceeded"])
+        setup_bb = rep_setup["applications"]["com.apple.purplebuddy"]["attempts"][0]["backboardd"]
+        self.assertEqual(len(setup_bb["quartzCoreSync"]), 2)
+        self.assertTrue(setup_bb["quartzCoreSync"][1]["postDetach"])
+        self.assertEqual(len(setup_bb["quartzCoreResumed9c42"]), 1)
+
+        # Negative: reusing the retired (detached) QuartzCore port after 0x9d0b must be rejected.
+        tx2_same, rx2_same = self._qc_commit_and_sync(38, 61, 136, app_port="ca03", bb_port="47903",
+                                                      reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        rep_reused_port = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2_same + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2_same)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        self.assertFalse(rep_reused_port["firstBootReadiness"]["setupLifecycle"]["postSwipeReactivated"])
 
         # Strict negative: passcode UI present even with post-swipe IPC must NOT classify as setup-onboarding.
         rep_neg = self._build_full_session(
             extra_startup="window-hid swipe-up sequence=2\n",
             sb_extra=cs_open + sb_p + touch_open + la_open + sb_post_ipc,
             rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
-            bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
-            apps=[(38, 61, 136, "Setup", tx1 + tx2)],
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2)],
             keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
         )
         self.assertEqual(rep_neg["firstBootReadiness"]["screenState"], "passcode-gate")
@@ -1704,9 +1723,13 @@ class BootEvidence(unittest.TestCase):
         # Stage 1: Preferences (PID 50, v80, task 150) launches -> QC sync -> scanout seq=2
         # Stage 2: Swipe-up at seq=2 -> RBS suspend (0x32=50) + SplashBoard snapshot -> scanout seq=3 (Home)
         # Stage 3A (Warm): Same PID 50 -> RBS resume -> post-Home QC commit+sync -> scanout seq=4
+        # Includes both continuous context AND post-0x9d0b detach context recreation on new distinct ports.
         rbs_p, sb_p = self._broker_pair(50, 80, 150)
         tx1, rx1 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="12c03", bb_reply="4c103")
         tx2, rx2 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        detach_tx = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        detach_rx = " ipc=recv port=47903 id=9d0b size=24 kr=0 sender=150  audit-pid=50 audit-uid=501 audit-gid=501 audit-version=80 resumed thread=35 -> 0\n"
+        tx2_new, rx2_new = self._qc_commit_and_sync(50, 80, 150, app_port="cf03", bb_port="49903", reply_port="13103", bb_reply="4c203", resumed_sync=True)
         seq2 = SCANOUT.replace("sequence=1", "sequence=2")
         seq3 = SCANOUT.replace("sequence=1", "sequence=3")
         seq4 = SCANOUT.replace("sequence=1", "sequence=4")
@@ -1714,21 +1737,24 @@ class BootEvidence(unittest.TestCase):
                     "091090E5-55FC-475B-9A42-9D540EF0D76A/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default -> 0\n")
         rbs_warm = "pc=a pid_suspend[433] 32 -> 0\npc=a setpriority[96] 6 32 6 -> 0\npc=a pid_resume[434] 32 -> 0\npc=a setpriority[96] 6 32 1 -> 0\n"
         drain = WAKE.replace("wake", "drained")
-        rep_warm = self._build_full_session(
-            extra_startup="window-hid swipe-up sequence=2\n",
-            sb_extra=sb_p + snap_dir,
-            rbs_extra=rbs_p + rbs_warm,
-            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
-            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
-        )
-        srt = rep_warm["settingsRoundTrip"]
-        self.assertTrue(srt["launched"])
-        self.assertTrue(srt["firstFrameSynced"])
-        self.assertTrue(srt["returnedToHome"])
-        self.assertTrue(srt["reactivated"])
-        self.assertEqual(srt["reactivationKind"], "warm")
-        self.assertTrue(srt["roundTripVerified"])
-        self.assertEqual(srt["verifiedAttemptCount"], 1)
+        for app_tx, bb_rx in ((tx1 + tx2, rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4),
+                              (tx1 + detach_tx + tx2_new, rx1 + seq2 + WAKE + drain + detach_rx + seq3 + rx2_new + seq4)):
+            rep_warm = self._build_full_session(
+                extra_startup="window-hid swipe-up sequence=2\n",
+                sb_extra=sb_p + snap_dir,
+                rbs_extra=rbs_p + rbs_warm,
+                bb_extra=bb_rx,
+                apps=[(50, 80, 150, "Preferences", app_tx)],
+            )
+            srt = rep_warm["settingsRoundTrip"]
+            self.assertTrue(srt["launched"])
+            self.assertTrue(srt["firstFrameSynced"])
+            self.assertTrue(srt["returnedToHome"])
+            self.assertTrue(srt["reactivated"])
+            self.assertEqual(srt["reactivationKind"], "warm")
+            self.assertTrue(srt["roundTripVerified"])
+            self.assertFalse(srt["terminatedUnexpectedly"])
+            self.assertEqual(srt["verifiedAttemptCount"], 1)
 
         # Stage 3B (Cold relaunch): Second spawn PID 51 (v85, task 155) after Home scanout seq=3 -> must classify "cold-relaunch".
         rbs_p2, sb_p2 = self._broker_pair(51, 85, 155, rx_port="b903", rbs_port="15203")
@@ -1743,10 +1769,36 @@ class BootEvidence(unittest.TestCase):
         )
         srt_cold = rep_cold["settingsRoundTrip"]
         self.assertTrue(srt_cold["roundTripVerified"])
+        self.assertFalse(srt_cold["terminatedUnexpectedly"])
         self.assertEqual(srt_cold["reactivationKind"], "cold-relaunch")
         self.assertEqual(srt_cold["verifiedAttemptCount"], 2)
 
         # Strict negatives for Settings round-trip:
+        # 0) Launch-time pid_resume/role=1 with ONLY splashBoardSnapshot (no suspend or role=6 drop) MUST fail warm reactivation.
+        rbs_launch_only = "pc=a pid_resume[434] 32 -> 0\npc=a setpriority[96] 6 32 1 -> 0\n"
+        rep_launch_resume = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_launch_only,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertTrue(rep_launch_resume["settingsRoundTrip"]["returnedToHome"])
+        self.assertFalse(rep_launch_resume["settingsRoundTrip"]["reactivated"])
+        self.assertEqual(rep_launch_resume["settingsRoundTrip"]["reactivationKind"], "none")
+        self.assertFalse(rep_launch_resume["settingsRoundTrip"]["roundTripVerified"])
+
+        # 0b) Mismatched or non-monotonic backboardd system-scanout MUST fail closed (reject scanout progression).
+        for bad_scanout in (seq4.replace("pid=45", "pid=46"), seq4.replace("version=57", "version=58"),
+                            seq4.replace("sequence=4", "sequence=3"), seq4.replace("sequence=4", "sequence=4294967296")):
+            rep_bad_so = self._build_full_session(
+                extra_startup="window-hid swipe-up sequence=2\n",
+                sb_extra=sb_p + snap_dir,
+                rbs_extra=rbs_p + rbs_warm,
+                bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + bad_scanout,
+                apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+            )
+            self.assertFalse(rep_bad_so["settingsRoundTrip"]["roundTripVerified"])
         # 1) Missing RBS resume / focal role elevation (pid_resume returns ESRCH) -> warm reactivation MUST fail.
         rep_no_resume = self._build_full_session(
             extra_startup="window-hid swipe-up sequence=2\n",

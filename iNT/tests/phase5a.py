@@ -908,13 +908,17 @@ SYNC_SERVER = (
 
 
 class AppTransactions:
-    """One local port per side. Never infer presentation from a delivery."""
+    """One local port per side per context generation. Never infer presentation from a delivery."""
     limit = 128
 
     def __init__(self, peer=None):
         self.peer, self.port, self.last = peer, None, None
         self.commits = []
         self.wait = self.queued = None
+        self.retired_ports = set()
+        self.resumed_commits = []
+        self.resumed_port = None
+        self.resumed_last = None
 
     def observe_send(self, number, line):
         if self.commits is None:
@@ -926,19 +930,23 @@ class AppTransactions:
             if not sending and not re.search(rf"(?:waiting|resumed) thread={self.wait}\b", line):
                 return
             retry = APP_RETRY.fullmatch(line)
-            if retry and not self.queued and retry[1] == self.port and retry[2] in (None, self.wait):
+            active_port = self.resumed_port if self.last else self.port
+            if retry and not self.queued and retry[1] == active_port and retry[2] in (None, self.wait):
                 self.queued = number
                 if not retry[2]:
                     return
             elif not self.queued or line != f"resumed thread={self.wait} -> 0":
                 self.commits = None
                 return
-            self.commits.append((72, self.queued))
+            (self.resumed_commits if self.last else self.commits).append((72, self.queued))
             self.wait = self.queued = None
         elif sending:
             wait = APP_WAIT.fullmatch(line)
-            if wait and self.port in (None, wait[1]) and self.last is None and len(self.commits) < self.limit:
+            if (wait and self.port in (None, wait[1]) and self.last is None and len(self.commits) < self.limit):
                 self.port, self.wait = wait.groups()
+            elif (wait and self.last and self.resumed_last is None and wait[1] not in self.retired_ports and
+                  self.resumed_port in (None, wait[1]) and len(self.resumed_commits) < self.limit):
+                self.resumed_port, self.wait = wait.groups()
             else:
                 self.observe(number, line)
 
@@ -973,6 +981,29 @@ class AppTransactions:
         else:
             packet = APP_SEND.fullmatch(line)
         size = int(packet["size"]) if packet else 0
+        # After a clean 0x9d0b detach on the first context port, allow one reactivated
+        # generation ONLY on a strictly distinct port (never on a retired port).
+        if self.last:
+            if not self.port or self.resumed_last is not None or not packet or packet["rx"] in self.retired_ports:
+                if " id=9d0b " in line:
+                    self.last = False
+                else:
+                    self.commits = None
+                return
+            valid = self.resumed_port in (None, packet["rx"])
+            if valid:
+                if self.peer:
+                    valid = (packet["task"], packet["pid"], packet["version"]) == self.peer
+                else:
+                    valid = int(packet["bytes"], 16) == size and (size != 60 or not packet["complex"])
+            if " id=9d0b " in line:
+                self.resumed_last = number if valid and size == 24 and (self.peer or not packet["complex"]) else False
+            elif valid and (size == 60 or 72 <= size <= 16384) and size % 4 == 0 and len(self.resumed_commits) < self.limit:
+                self.resumed_port = packet["rx"]
+                self.resumed_commits.append((size, number))
+            else:
+                self.resumed_commits = None
+            return
         valid = packet and self.port in (None, packet["rx"]) and self.last is None
         if valid:
             if self.peer:
@@ -980,7 +1011,14 @@ class AppTransactions:
             else:
                 valid = int(packet["bytes"], 16) == size and (size != 60 or not packet["complex"])
         if " id=9d0b " in line:
-            self.last = number if valid and size == 24 and (self.peer or not packet["complex"]) else False
+            if valid and size == 24 and (self.peer or not packet["complex"]):
+                self.last = number
+                if self.port:
+                    self.retired_ports.add(self.port)
+                else:
+                    self.retired_ports.add(packet["rx"])
+            else:
+                self.last = False
         elif valid and (size == 60 or 72 <= size <= 16384) and size % 4 == 0 and len(self.commits) < self.limit:
             self.port = packet["rx"]
             self.commits.append((size, number))
@@ -1053,7 +1091,7 @@ class ApplicationTrace:
         self.watchdogs = {}
         self.snapshots = {}
         self.ui_state = {}
-        self.scanout_lines = []
+        self.scanout_records = []
         if program == BACK:
             # Verified application workers are collected before the services.
             self.received = {t.identity[1]: AppTransactions(t.identity) for t in traces.values() if t and t.sent}
@@ -1128,9 +1166,17 @@ class ApplicationTrace:
                 self.sent.observe_send(number, line)
             elif self.received:
                 if line.startswith("system-scanout "):
-                    marker = PANEL.fullmatch("system-panel " + line[len("system-scanout "):])
-                    if marker:
-                        self.scanout_lines.append((number, int(marker[7])))
+                    if self.scanout_records is not None:
+                        marker = PANEL.fullmatch("system-panel " + line[len("system-scanout "):])
+                        if not marker:
+                            self.scanout_records = None
+                        else:
+                            spid, sver, token, surface, w, h, seq = map(int, marker.groups())
+                            if (spid <= 1 or sver <= 1 or max(spid, sver, token, surface, seq) > 0xffffffff or
+                                    max(w, h) > 16384 or w * h > (16 << 20)):
+                                self.scanout_records = None
+                            else:
+                                self.scanout_records.append((number, spid, sver, seq))
                 if "ipc=recv " in line and (" id=9c42 " in line or " id=9d0b " in line):
                     for pid in set(re.findall(r" audit-pid=([0-9]{1,10}) ", line)):
                         if pid in self.received:
@@ -1206,6 +1252,19 @@ class ApplicationTrace:
                 len({m[1] for _, m in self.adopts}) != 1):
             return
         self.identity = self.adopts[-1][1][1], str(target["pid"]), str(target["version"])
+        if self.program == BACK:
+            validated = []
+            prev_seq = 0
+            if self.scanout_records is None:
+                validated = None
+            else:
+                for line_no, spid, sver, seq in self.scanout_records:
+                    if spid != target["pid"] or sver != target["version"] or seq <= prev_seq:
+                        validated = None
+                        break
+                    prev_seq = seq
+                    validated.append((line_no, seq))
+            self.scanout_lines = validated
         key = target["pid"] if self.program in APP_PATHS else self.program
         traces[key] = self if key not in traces else None
 
@@ -1221,33 +1280,57 @@ def correlate_sync(client, server, received):
     tx, rx = client.sync, server.sync.get(client.identity[1])
     if not tx or not rx or len(tx) % 3 or len(rx) != len(tx) // 3 * 2:
         return
-    # Bind each side to its own QuartzCore channel. A complete 9c42 history
+    # Bind each generation to its own QuartzCore channel. A complete 9c42 history
     # is optional because a sync can succeed after an unrecognized commit.
+    # If both sides detached via 0x9d0b, allow post-detach syncs ONLY on a new distinct port pair.
+    both_detached = bool(client.sent.last and received.last)
     app_port = client.sent.port or tx[0][1]["port"]
     back_port = received.port or rx[0][1]["rx"]
+    resumed_app_port = client.sent.resumed_port
+    resumed_back_port = received.resumed_port
     app_replies, back_replies = set(), set()
     rows = []
     for i in range(len(tx) // 3):
         (send, request), (wait, blocked), (resume, reply) = tx[3 * i:3 * i + 3]
         (receive, incoming), (answer, response) = rx[2 * i:2 * i + 2]
-        if (request["port"] != app_port or incoming["rx"] != back_port or
+        post_detach = bool(both_detached and send > client.sent.last and receive > received.last)
+        if post_detach:
+            if resumed_app_port is None:
+                resumed_app_port = request["port"]
+            if resumed_back_port is None:
+                resumed_back_port = incoming["rx"]
+            if (resumed_app_port == app_port or resumed_back_port == back_port or
+                    (client.sent.resumed_last and resume >= client.sent.resumed_last) or
+                    (received.resumed_last and answer >= received.resumed_last)):
+                return
+            cur_app_port, cur_back_port = resumed_app_port, resumed_back_port
+            c_commits, r_commits = client.sent.resumed_commits, received.resumed_commits
+        else:
+            if ((client.sent.last and resume >= client.sent.last) or
+                    (received.last and answer >= received.last)):
+                return
+            cur_app_port, cur_back_port = app_port, back_port
+            c_commits, r_commits = client.sent.commits, received.commits
+        if (request["port"] != cur_app_port or incoming["rx"] != cur_back_port or
                 (incoming["task"], incoming["pid"], incoming["version"]) != client.identity or
                 (reply["task"], reply["pid"], reply["version"]) != server.identity or
                 wait != send + 1 or blocked["thread"] != reply["thread"] or
-                blocked["port"] != reply["rx"] or reply["rx"] == app_port or reply["rx"] in app_replies or
-                incoming["set"] == back_port or response["port"] in (incoming["set"], back_port) or
-                response["port"] in back_replies or (client.sent.last and resume >= client.sent.last) or
-                (received.last and answer >= received.last)):
+                blocked["port"] != reply["rx"] or reply["rx"] == cur_app_port or reply["rx"] in app_replies or
+                incoming["set"] == cur_back_port or response["port"] in (incoming["set"], cur_back_port) or
+                response["port"] in back_replies):
             return
         # On the same channel the request cannot overtake an earlier commit.
-        if (client.sent.commits is not None and received.commits is not None and
-                [size for size, line in client.sent.commits if line < send] !=
-                [size for size, line in received.commits if line < receive]):
+        if (c_commits is not None and r_commits is not None and
+                [size for size, line in c_commits if line < send] !=
+                [size for size, line in r_commits if line < receive]):
             return
         app_replies.add(reply["rx"])
         back_replies.add(response["port"])
-        rows.append(dict(send9d09Line=send, waitLine=wait, receive9d09Line=receive,
-                         sendSyncLine=answer, receiveSyncLine=resume))
+        row = dict(send9d09Line=send, waitLine=wait, receive9d09Line=receive,
+                   sendSyncLine=answer, receiveSyncLine=resume)
+        if post_detach:
+            row["postDetach"] = True
+        rows.append(row)
     return rows
 
 
@@ -1277,6 +1360,12 @@ def correlate_transactions(applications, traces, ambiguous):
             back["quartzCore9c42"] = rows
             if sent.last and received.last:
                 back["quartzCore9d0b"] = {"sendLine": sent.last, "receiveLine": received.last}
+                if (sent.resumed_commits and received.resumed_commits and
+                        [s for s, _ in sent.resumed_commits] == [s for s, _ in received.resumed_commits]):
+                    back["quartzCoreResumed9c42"] = [
+                        {"bytes": size, "sendLine": tx, "receiveLine": rx}
+                        for (size, tx), (_, rx) in zip(sent.resumed_commits, received.resumed_commits)
+                    ]
 
 
 def correlate_task_names(applications, traces, ambiguous):
@@ -1302,6 +1391,16 @@ def correlate_task_names(applications, traces, ambiguous):
                         for m, identity in zip((incoming, reply, direct), identities))):
                 attempt["firstTaskNameReply"] = {"springBoardLine": number, "live": reply["live"] == "1",
                                                  "firstAppAuditLine": first}
+
+
+def _attempt_crashed_or_watchdog(attempt):
+    if attempt.get("stop") or attempt.get("watchdogViolations"):
+        return True
+    exit_rec = attempt.get("exit")
+    if not exit_rec:
+        return False
+    status = re.fullmatch(r"pc=[0-9a-f]{1,16} exit\[1\] ([0-9a-f]{1,2}) -> 0", exit_rec["text"])
+    return not status or int(status[1], 16) != 0
 
 
 def _attempt_terminated_unexpectedly(attempt):
@@ -1356,7 +1455,7 @@ def correlate_lifecycle(result, traces, ambiguous):
     # Swipe-up & passcode gate vs Setup reactivation discrimination.
     swipes = result.get("windowSwipes", [])
     passcode_detected = bool(sb_ui.get("passcodeCheckmarkLine") or sb_ui.get("passcodeKeypadFirstLine"))
-    bb_scanouts = server.scanout_lines if server_ok else []
+    bb_scanouts = (server.scanout_lines or []) if (server_ok and server.scanout_lines is not None) else []
     swipe_worker_lines = [s["workerLine"] for s in swipes]
     first_swipe_bb_line = swipe_worker_lines[0] if swipe_worker_lines else None
     touch_line = sb_ui.get("touchProfileLine")
@@ -1373,7 +1472,7 @@ def correlate_lifecycle(result, traces, ambiguous):
         watchdogs = [w for a in setup_attempts for w in a.get("watchdogViolations", [])
                      if w["code"] == "0x8badf00d"]
         sync_rows = bb_info.get("quartzCoreSync", [])
-        c9c42_rows = bb_info.get("quartzCore9c42", [])
+        c9c42_rows = bb_info.get("quartzCore9c42", []) + bb_info.get("quartzCoreResumed9c42", [])
         c9d0b = bb_info.get("quartzCore9d0b")
         warmup_ok = bool(first_setup.get("firstTaskNameReply", {}).get("live") and sync_rows and not watchdogs)
         backgrounded = bool(c9d0b or suspends or first_setup.get("splashBoardSnapshot"))
@@ -1457,6 +1556,7 @@ def correlate_lifecycle(result, traces, ambiguous):
         bb_p = first_p.get("backboardd", {})
         sync_p = bb_p.get("quartzCoreSync", [])
         c9c42_p = bb_p.get("quartzCore9c42", [])
+        c9c42_all_p = c9c42_p + bb_p.get("quartzCoreResumed9c42", [])
         rbs_p = first_p.get("runningBoardLifecycle", [])
         watchdogs_p = [w for a in prefs_attempts for w in a.get("watchdogViolations", [])
                        if w["code"] == "0x8badf00d"]
@@ -1470,6 +1570,7 @@ def correlate_lifecycle(result, traces, ambiguous):
 
         # Return to Home: must occur strictly AFTER Preferences first frame scanout.
         home_swipe = None
+        launch_line = 0
         if first_scanout_after_launch is not None:
             launch_line, launch_seq = first_scanout_after_launch
             home_swipe = next((s for s in swipes if s["workerLine"] >= launch_line), None)
@@ -1477,8 +1578,10 @@ def correlate_lifecycle(result, traces, ambiguous):
         resumes_p = [op for op in rbs_p if op["op"] == "resume"]
         bg_roles_p = [op for op in rbs_p if op["op"] == "role" and op.get("role") == 6]
         fg_roles_p = [op for op in rbs_p if op["op"] == "role" and op.get("role") == 1]
+        c9d0b_p = bb_p.get("quartzCore9d0b")
+        post_launch_detach = bool(c9d0b_p and launch_line and c9d0b_p["receiveLine"] > launch_line)
         bg_evidence = bool(
-            suspends_p or bg_roles_p or bb_p.get("quartzCore9d0b") or first_p.get("splashBoardSnapshot")
+            suspends_p or bg_roles_p or post_launch_detach or first_p.get("splashBoardSnapshot")
         )
         home_scanout = None
         if home_swipe is not None:
@@ -1492,17 +1595,21 @@ def correlate_lifecycle(result, traces, ambiguous):
         # vs cold relaunch (distinct second PID/version).
         reactivated = False
         reactivation_kind = "none"
+        unexpected_term = _attempt_terminated_unexpectedly(first_p)
         if returned_home and not watchdogs_p:
             home_line, home_seq = home_scanout
             if len(prefs_attempts) == 1 and not _attempt_terminated_unexpectedly(first_p):
-                # Warm reactivation on same PID & version: requires post-home RunningBoard resume
-                # (or focal role elevation) AND post-home QuartzCore sync/commit AND post-home scanout.
-                first_suspend_line = suspends_p[0]["line"] if suspends_p else 0
-                warm_rbs = any(op["line"] > first_suspend_line and op["ok"] for op in resumes_p) or any(
-                    op["line"] > first_suspend_line and op["ok"] for op in fg_roles_p
-                )
+                # Warm reactivation on same PID & version: requires an observed RunningBoard
+                # suspend or background role=6 drop, followed strictly later by a successful
+                # RunningBoard resume or focal role=1 elevation, plus post-home QC sync/commit and scanout.
+                bg_rbs_lines = [op["line"] for op in suspends_p + bg_roles_p]
+                min_bg_rbs = min(bg_rbs_lines) if bg_rbs_lines else None
+                warm_rbs = bool(min_bg_rbs is not None and (
+                    any(op["line"] > min_bg_rbs and op["ok"] for op in resumes_p) or
+                    any(op["line"] > min_bg_rbs and op["ok"] for op in fg_roles_p)
+                ))
                 post_home_sync = [row for row in sync_p if row["receive9d09Line"] > home_line]
-                post_home_commit = [row for row in c9c42_p if row["receiveLine"] > home_line]
+                post_home_commit = [row for row in c9c42_all_p if row["receiveLine"] > home_line]
                 react_bb_line = (
                     post_home_sync[0]["sendSyncLine"] if post_home_sync else
                     (post_home_commit[0]["receiveLine"] if post_home_commit else None)
@@ -1516,12 +1623,13 @@ def correlate_lifecycle(result, traces, ambiguous):
                     reactivation_kind = "warm"
             elif len(prefs_attempts) >= 2:
                 second_p = prefs_attempts[1]
+                unexpected_term = _attempt_crashed_or_watchdog(first_p) or _attempt_terminated_unexpectedly(second_p)
                 if (second_p["pid"] != first_p["pid"] or second_p["version"] != first_p["version"]):
                     bb_p2 = second_p.get("backboardd", {})
                     sync_p2 = bb_p2.get("quartzCoreSync", [])
                     c9c42_p2 = bb_p2.get("quartzCore9c42", [])
                     if (second_p.get("firstTaskNameReply", {}).get("live") and sync_p2 and c9c42_p2 and
-                            not _attempt_terminated_unexpectedly(second_p) and
+                            not unexpected_term and
                             sync_p2[0]["receive9d09Line"] > home_line and c9c42_p2[0]["receiveLine"] > home_line):
                         react_bb_line = sync_p2[0]["sendSyncLine"]
                         react_scanout = next(
@@ -1542,7 +1650,7 @@ def correlate_lifecycle(result, traces, ambiguous):
             reactivationKind=reactivation_kind,
             roundTripVerified=bool(launched_ok and first_frame_ok and returned_home and reactivated and not watchdogs_p),
             watchdogDetected=bool(watchdogs_p),
-            terminatedUnexpectedly=_attempt_terminated_unexpectedly(first_p),
+            terminatedUnexpectedly=unexpected_term,
         )
     elif prefs_all:
         settings_rt["failedAttempts"] = len(prefs_all)
