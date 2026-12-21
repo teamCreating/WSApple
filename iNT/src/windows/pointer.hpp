@@ -181,19 +181,20 @@ public:
     }
 
 private:
-    // Publish all samples under one lock. A shortcut must fit in the
-    // elapsed interval, including after a previous physical contact.
     static constexpr uint64_t swipeMs = 350;
-    bool swipeLocked(PointerPosition from, PointerPosition to, bool elapsedOnly, uint64_t durationMs) {
+    static constexpr unsigned steps = IUWP_MOVE_HISTORY + 1;
+
+public:
+    // Application-mode replay still publishes the complete swipe at once.
+    bool swipe(PointerPosition from, PointerPosition to) {
+        std::lock_guard lock(mutex);
         if (active || count) return false;
-        const auto duration = durationMs * 1'000'000;
+        const auto duration = swipeMs * 1'000'000;
         auto now = timestamp();
-        if (elapsedOnly && (now <= duration || now - duration <= lastPointerTime)) return false;
         auto start = std::max(lastPointerTime + 1, now > duration ? now - duration : uint64_t{1});
         pushAt(IUWP_POINTER_DOWN, 1, from, start);
         // The whole shortcut enters an empty queue at once. Sample at the
         // retained resolution so move coalescing cannot skip its midpoint.
-        constexpr unsigned steps = IUWP_MOVE_HISTORY + 1;
         static_assert(steps + 1 <= capacity);
         for (unsigned i = 1; i < steps; ++i) {
             auto f = float(i) / steps;
@@ -201,12 +202,6 @@ private:
                    from.y + (to.y - from.y) * f}, start + i * duration / steps);
         }
         return pushAt(IUWP_POINTER_UP, 1, to, start + duration);
-    }
-
-public:
-    bool swipe(PointerPosition from, PointerPosition to) {
-        std::lock_guard lock(mutex);
-        return swipeLocked(from, to, false, swipeMs);
     }
 
     bool pushKey(uint32_t key, std::u16string_view text = {}, ClipboardAction clipboard = {}) {
@@ -297,6 +292,12 @@ class BootPointerGate {
     uint32_t swipeGeneration = 0;
     uint64_t swipePressed = 0;
     const uint64_t swipeHostMs;
+    struct Swipe {
+        unsigned sent = 0;
+        bool cancel = false;
+        IuwpPointer last{};
+    };
+    std::optional<Swipe> swipe;
 
     bool acceptLocked(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
         if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
@@ -309,19 +310,63 @@ class BootPointerGate {
         return true;
     }
 public:
-    // The digitizer converts host timestamps to guest ticks. Reserve the
-    // entire 350 ms guest gesture on the same painted input route.
+    // Require a stable painted input route before scheduling a swipe.
+    // Only the digitizer converts the resulting host timestamps to guest ticks.
     explicit BootPointerGate(uint32_t clockDivisor = 1)
         : swipeHostMs(PointerQueue::swipeMs * clockDivisor) {}
     std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
     std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
-    void cancelButton() { heldRoute = 0; swipeGeneration = 0; }
+    void cancelButton() {
+        std::lock_guard lock(mutex);
+        heldRoute = 0;
+        swipeGeneration = 0;
+        if (swipe) {
+            if (swipe->sent) swipe->cancel = true;
+            else swipe.reset();
+        }
+    }
+    // Called under the panel lock. Never call the display back from here.
+    // Late polls shift the remaining samples, rather than posting a burst.
+    std::optional<IuwpPointer> poll(PointerQueue& queue, uint64_t now = PointerQueue::timestamp()) {
+        std::lock_guard lock(mutex);
+        if (!enabled || !active) return {};
+        if (!swipe) return queue.poll();
+        std::lock_guard input(queue.mutex);
+        constexpr auto steps = PointerQueue::steps;
+        auto& plan = *swipe;
+        if (now <= queue.lastPointerTime || now < plan.last.time_ns) return {};
+        const auto elapsed = now - plan.last.time_ns;
+        const auto duration = swipeHostMs * 1'000'000;
+        if (elapsed > duration) {
+            if (!plan.sent) {
+                swipe.reset();
+                return {};
+            }
+            plan.cancel = true;
+        }
+        if (plan.sent && !plan.cancel && elapsed < duration / steps) return {};
+        IuwpPointer point = plan.last;
+        if (plan.cancel) point.phase = IUWP_POINTER_CANCEL;
+        else {
+            point.phase = !plan.sent ? IUWP_POINTER_DOWN : plan.sent == steps ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
+            point.id = 1;
+            point.x = 0.5f;
+            point.y = 0.995f + (0.46f - 0.995f) * (float(plan.sent) / steps);
+        }
+        point.time_ns = queue.lastPointerTime = now;
+        if (plan.cancel || plan.sent == steps) swipe.reset();
+        else {
+            ++plan.sent;
+            plan.last = point;
+        }
+        return point;
+    }
     bool swipeKey(PointerQueue& queue, bool down, const BootFrameStamp& painted,
-                  uint64_t paintedAt, uint64_t eventTime) {
+                  uint64_t paintedAt, uint64_t eventTime, uint64_t now = PointerQueue::timestamp()) {
         std::lock_guard lock(mutex);
         std::lock_guard input(queue.mutex);
         auto previous = std::exchange(swipeGeneration, 0);
-        if (heldRoute || !painted.surface || !painted.sequence ||
+        if (heldRoute || swipe || !painted.surface || !painted.sequence ||
             !acceptLocked(queue, painted.epoch, paintedAt, eventTime) || queue.active || queue.count) return false;
         if (down) {
             swipePressed = eventTime;
@@ -330,9 +375,15 @@ public:
         }
         if (generation != previous || eventTime < swipePressed || eventTime - swipePressed > 1000 ||
             eventTime - since < swipeHostMs || eventTime - paintedAt < swipeHostMs) return false;
-        return queue.swipeLocked({0.5f, 0.995f}, {0.5f, 0.46f}, true, swipeHostMs);
+        if (now <= queue.lastPointerTime || now - queue.lastPointerTime <= swipeHostMs * 1'000'000) return false;
+        swipe.emplace().last.time_ns = now;
+        return true;
     }
     bool buttonKey(bool down, const BootFrameStamp& painted, uint64_t paintedAt, uint64_t eventTime) {
+        {
+            std::lock_guard lock(mutex);
+            if (swipe) return false;
+        }
         swipeGeneration = 0;
         auto previous = std::exchange(heldRoute, 0);
         if (!painted.sequence || eventTime < paintedAt || !buttonRoute || !pressButton) return false;
@@ -346,24 +397,25 @@ public:
         }
         return route == previous && pressButton(route, heldAt, time);
     }
-    bool offer(uint32_t audit, uint32_t subscription, uint64_t now) {
+    bool offer(uint32_t audit, std::optional<uint32_t> subscription, uint64_t now) {
         std::lock_guard lock(mutex);
-        // A busy panel can temporarily return zero. Do not reset an active
-        // contact unless the subscription actually changed.
-        enabled = audit && subscription;
-        if (!enabled) return false;
-        if (version != audit || generation != subscription) {
+        // A lock miss suspends polling. A confirmed withdrawal drops
+        // contacts in BootPanel and must release the side button here.
+        enabled = audit && subscription.value_or(0);
+        if (!subscription && audit == version) return false;
+        if (!enabled || version != audit || generation != *subscription) {
             version = audit;
-            generation = subscription;
+            generation = subscription.value_or(0);
             since = now;
             active = false;
+            swipe.reset();
         }
         return active;
     }
     bool accept(PointerQueue& queue, uint32_t painted, uint64_t paintedAt, uint64_t eventTime) {
         std::lock_guard lock(mutex);
         std::lock_guard input(queue.mutex);
-        return acceptLocked(queue, painted, paintedAt, eventTime);
+        return !swipe && acceptLocked(queue, painted, paintedAt, eventTime);
     }
 };
 } // namespace iuwp

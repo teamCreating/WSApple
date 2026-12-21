@@ -962,7 +962,7 @@ struct Desktop {
         paths.present = [this](Frame frame) { submit(std::move(frame)); };
         paths.pollPointer = [this] {
             if (boot && closing) return std::optional<IuwpPointer>{};
-            auto point = pointers.poll();
+            auto point = boot ? boot->poll(pointers) : pointers.poll();
             if (point && !boot) polledDrag.consume(*point);
             return point;
         };

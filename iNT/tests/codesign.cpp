@@ -267,6 +267,13 @@ static bool checkPanelPointers() {
         other.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(14, 23, false))
         return false;
 
+    // A concurrent publisher can own the lock without retiring the route.
+    bool busy = false;
+    if (panel.pumpPointers(id, [&]() -> std::optional<IuwpPointer> {
+            busy = !panel.pointerSubscription(shown).has_value();
+            return {};
+        }) || !busy || panel.pointerSubscription(shown) != id) return false;
+
     // Fill all slots and leave UP at the source until space is available.
     unsigned tick = 0;
     PollPointer trail = [&]() -> std::optional<IuwpPointer> {
@@ -304,7 +311,7 @@ static bool checkPanelPointers() {
         !send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 66}) ||
         send(id, {IUWP_POINTER_UP, 1, 0, 0, 67}) ||
         !send(id, {IUWP_POINTER_CANCEL, touch, 0, 0, 67})) return false;
-    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerGeneration(shown) ||
+    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerSubscription(shown) != 0 ||
         !worker.setPointerSubscription(13, 23, true) || worker.popPointer(13, 23)) return false;
     auto second = panel.pointerGeneration(shown);
     if (!second || second == id || send(id, {IUWP_POINTER_DOWN, 1, 0, 0, 68}) ||

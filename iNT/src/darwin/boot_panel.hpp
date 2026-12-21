@@ -211,13 +211,20 @@ public:
         return true;
     }
 
-    uint32_t pointerGeneration(const Stamp& shown) const {
+    // An unreadable panel can still own an in-flight contact. Zero means
+    // that the displayed route has actually gone away.
+    std::optional<uint32_t> pointerSubscription(const Stamp& shown) const {
         if (!section || !windowEnabled() || !shown.sequence || shown.sequence > consumed.sequence ||
             !shown.epoch || shown.epoch != consumed.epoch ||
             shown.pid != consumed.pid || shown.version != consumed.version) return 0;
         Lock lock(shared);
-        return lock.owner && owns(shown.pid, shown.version) && shared->stamp.epoch == shown.epoch
+        if (!lock.owner) return {};
+        return owns(shown.pid, shown.version) && shared->stamp.epoch == shown.epoch
             ? shared->contacts.generation : 0;
+    }
+
+    uint32_t pointerGeneration(const Stamp& shown) const {
+        return pointerSubscription(shown).value_or(0);
     }
 
     // Only pull from the desktop when space exists. Its own bounded queue
