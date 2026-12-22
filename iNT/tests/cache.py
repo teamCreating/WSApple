@@ -220,11 +220,17 @@ class Media(unittest.TestCase):
                 self.assertIn(error, p.stderr)
 
     def test_budget(self):
-        p = subprocess.run([HOST, "--trace", *self.command[1:], "budget"], capture_output=True, timeout=10)
+        self.check_budget([], "budget", 16384)
+
+    def test_dyld_budget(self):
+        self.check_budget(["--dyld", BUILD / "linker-probe"], "dyld", 20480)
+
+    def check_budget(self, options, mode, pages):
+        p = subprocess.run([HOST, "--trace", *options, *self.command[1:], mode], capture_output=True, timeout=10)
         self.assertEqual((p.returncode, p.stdout), (0, b""), p.stderr)
         # Only the last page is read, released and read again after refill.
         marks = [line.strip() for line in p.stderr.splitlines() if b"media_resident=" in line]
-        self.assertEqual(marks, [b"media_resident=1 media_reserved=16384"] * 2)
+        self.assertEqual(marks, [f"media_resident=1 media_reserved={pages}".encode()] * 2)
 
 
 def macho_commands(image):
@@ -369,6 +375,59 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertGreater(struct.unpack("<q", p.stdout)[0], 1)
 
+    def test_boot_clock(self):
+        image = self.install_init()
+        cmd = [HOST, "--boot", "--sysroot", self.root]
+        flag = "--boot-clock-divisor"
+        for args in (["0"], ["65"], ["-1"], ["+2"], ["2x"], ["4", flag, "4"], ["2", "--network", "loopback"]):
+            with self.subTest(args=args):
+                p = subprocess.run([*cmd, flag, *args], capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 125)
+                self.assertIn(flag.encode(), p.stderr)
+        p = subprocess.run([HOST, flag, "2", image], capture_output=True, timeout=10)
+        self.assertEqual(p.returncode, 125)
+        self.assertIn(flag.encode(), p.stderr)
+        # The real guest checks the clock on both relative and absolute
+        # timer delivery and sleeps via a timed Mach receive in between.
+        image.write_bytes((BUILD / "timer").read_bytes())
+        for divisor in (1, 4, 64):
+            with self.subTest(divisor=divisor):
+                p = subprocess.run([*cmd, flag, str(divisor)], capture_output=True, timeout=10)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+
+    def test_boot_clock_shared_epoch(self):
+        image = self.install_init()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        (image.parent / "spawn-child").write_bytes(probe)
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--boot-clock-divisor", "4",
+                            "--guest-env", "SPAWN_CLOCK=1"], capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        # Child and parent stdout buffers can flush in either order.
+        samples = sorted(struct.iter_unpack("<7Q", p.stdout), key=lambda row: row[-1])
+        self.assertEqual([row[-1] for row in samples], [0, 1, 2])
+        self.assertEqual(len({row[:2] for row in samples}), 1)
+        previous = 0
+        for sec, us, before, wall_sec, wall_us, after, _ in samples:
+            self.assertLessEqual(previous, before)
+            elapsed = (wall_sec - sec) * 1_000_000 + wall_us - us
+            # The epoch and the wall clock are both truncated to microseconds.
+            self.assertLessEqual(before // 24, elapsed)
+            self.assertLessEqual(elapsed, after // 24 + 1)
+            previous = after
+
+    def test_boot_lifecycle_terminate_with_payload(self):
+        image = self.install_init()
+        data = self.root.parent / "lifecycle-data"
+        data.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        (image.parent / "spawn-child").write_bytes(probe)
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
+                            "--guest-env", "SPAWN_LIFECYCLE=1"],
+                           capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+
     def test_boot_jetsam_profile(self):
         self.install_init()
         folder = self.root / "System/Library/LaunchDaemons"
@@ -386,11 +445,112 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 125, p.stderr)
         self.assertIn(b"no system display frame submitted", p.stderr)
         self.assertFalse(frame.exists())
+        traced = subprocess.run([*command, "--trace"], capture_output=True, timeout=10)
+        self.assertEqual(traced.returncode, 125, traced.stderr)
+        self.assertIn(b"\nboot-shutdown reason=no-frame exit=125\n", traced.stderr)
         frame.write_bytes(b"existing capture")
         p = subprocess.run(command, capture_output=True, timeout=10)
         self.assertEqual(p.returncode, 125, p.stderr)
         self.assertIn(b"requires a new output file", p.stderr)
         self.assertEqual(frame.read_bytes(), b"existing capture")
+
+    def test_boot_shutdown_reclaims_children_and_reports_reason(self):
+        import ctypes
+        import ctypes.wintypes as wt
+        import re
+        import time
+
+        folder = self.root / "sbin"
+        folder.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        for name in ("launchd", "spawn-child"):
+            (folder / name).write_bytes(probe)
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        SYNCHRONIZE = 0x00100000
+        WM_CLOSE = 0x0010
+
+        def process_alive(pid):
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return False
+            try:
+                return kernel32.WaitForSingleObject(handle, 0) != 0
+            finally:
+                kernel32.CloseHandle(handle)
+
+        # 1) Clean guest exit while a sleeping worker is alive must reap the worker before returning 0.
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "10000",
+                            "--guest-env", "SPAWN_SHUTDOWN=exit"], capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"\nboot-shutdown reason=guest-exit exit=0\n", p.stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", p.stderr)
+        self.assertIsNotNone(match, p.stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived clean boot exit")
+
+        # 2) Budget timeout while parent + worker wait must return 125, report budget-timeout, and reap worker.
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", "600",
+                            "--guest-env", "SPAWN_SHUTDOWN=wait"], capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 125, p.stderr)
+        self.assertIn(b"iuwp: guest wait exceeds execution budget", p.stderr)
+        self.assertIn(b"\nboot-shutdown reason=budget-timeout exit=125\n", p.stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", p.stderr)
+        self.assertIsNotNone(match, p.stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived budget-timeout exit")
+
+        # 3) Clean window close on --boot --window with explicit timeout must exit 0 with reason=window-close
+        #    and reap the sleeping child worker before the host exits (even while guest waits > timeout-ms).
+        start = subprocess.STARTUPINFO()
+        start.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        start.wShowWindow = subprocess.SW_HIDE
+        proc = subprocess.Popen(
+            [HOST, "--boot", "--sysroot", self.root, "--display", "320x480@1", "--window",
+             "--trace", "--timeout-ms", "10000", "--guest-env", "SPAWN_SHUTDOWN=wait"],
+            startupinfo=start, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            hwnd = None
+            EnumProc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+            def find_window():
+                found = []
+
+                def callback(handle, _):
+                    pid = wt.DWORD()
+                    user32.GetWindowThreadProcessId(handle, ctypes.byref(pid))
+                    if pid.value == proc.pid:
+                        cls = ctypes.create_unicode_buffer(64)
+                        user32.GetClassNameW(handle, cls, 64)
+                        if cls.value == "iUWP.Desktop":
+                            found.append(handle)
+                            return False
+                    return True
+
+                user32.EnumWindows(EnumProc(callback), 0)
+                return found[0] if found else None
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and hwnd is None:
+                self.assertIsNone(proc.poll(), "boot window exited before WM_CLOSE")
+                hwnd = find_window()
+                if hwnd is None:
+                    time.sleep(0.05)
+            self.assertIsNotNone(hwnd, "boot window was never created")
+            # Let the guest spawn its child and enter its 60s Mach wait.
+            time.sleep(0.4)
+            self.assertIsNone(proc.poll(), "boot window prematurely timed out before WM_CLOSE")
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            stdout, stderr = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, stderr)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"\nboot-shutdown reason=window-close exit=0\n", stderr)
+        match = re.search(rb"pid=2 host-pid=(\d+)", stderr)
+        self.assertIsNotNone(match, stderr)
+        self.assertFalse(process_alive(int(match.group(1))), "worker survived window-close shutdown")
 
     def test_boot_system_data(self):
         self.install_init()
@@ -405,6 +565,10 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual((data / "probe").read_bytes(), b"data")
         self.assertEqual((data / "layout").read_bytes(), b"saved")
         self.assertFalse((data / "owner/layout.writing").exists())
+        scene = data / "moved" / "sceneID\uf03acom.apple.purplebuddy-default"
+        self.assertFalse((data / "Snapshots").exists())
+        self.assertEqual(list(scene.parent.iterdir()), [scene])
+        self.assertEqual((scene / "snapshot").read_bytes(), b"scene")
         self.assertEqual(original.read_bytes(), b"firmware")
 
     def test_system_data_requires_separate_boot_directory(self):
@@ -424,6 +588,21 @@ class SystemRoot(unittest.TestCase):
                            capture_output=True, timeout=10)
         self.assertEqual((p.returncode, p.stdout), (125, b""), p.stderr)
         self.assertIn(b"--boot", p.stderr)
+
+    def test_boot_spawns_system_image_link(self):
+        image = self.root / "sbin/launchd"
+        image.parent.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        target = self.root / "usr/libexec/seputil"
+        target.parent.mkdir()
+        for mode in ("missing", "1"):
+            with self.subTest(mode=mode):
+                if mode == "1":
+                    target.write_bytes(probe)
+                p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--guest-env", f"SPAWN_LINK={mode}",
+                                    "--timeout-ms", "10000"], capture_output=True, timeout=15)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
 
     def test_boot_spawns_and_waits_for_child(self):
         image = self.root / "sbin/launchd"
@@ -625,6 +804,11 @@ class SystemRoot(unittest.TestCase):
 
     def test_boot_inherits_bootstrap_send_right(self):
         self.check_boot_ipc(b"boot IPC OK\n")
+
+    def test_boot_inherits_bootstrap_file_reader(self):
+        data = self.root.parent / "file-reader-data"
+        data.mkdir()
+        self.check_boot_ipc(b"file IPC OK\n", "--system-data", data, "--guest-env", "BOOT_FILE_READER=1")
 
     def test_boot_inherits_registered_send_right(self):
         self.check_boot_ipc(b"registered IPC OK\n", "--guest-env", "BOOT_REGISTERED=1")

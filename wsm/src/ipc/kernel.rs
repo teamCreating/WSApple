@@ -1544,7 +1544,9 @@ impl Kernel {
             | Request::BootServicePort(..)
             | Request::BootPublishImage(..)
             | Request::BootPeerImage(..)
-            | Request::BootStatuses(_) => return Reply::Value(Err(INVALID_RIGHT)),
+            | Request::BootStatuses(_)
+            | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
+            | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) => return Reply::Value(Err(INVALID_RIGHT)),
             Request::MapInto(task, entry, range) => {
                 return Reply::Mapped(self.remote_map(state, t, task, entry, range));
             }

@@ -68,7 +68,7 @@ struct Mounts {
         }
     } credentials{};
     bool registeredBootstrap = false, nanoAllocator = false, foregroundApplication = false;
-    bool systemService = false;
+    bool systemService = false, systemApplication = false;
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
     uint32_t launchPersona = 0;
@@ -178,6 +178,11 @@ struct Mounts {
             path.remove_prefix(sep + 1);
         }
         return 0;
+    }
+    // The extracted system image contains regular files only. Resolve the
+    // verified same-directory APFS link without following host links.
+    static constexpr std::string_view systemImagePath(std::string_view path) {
+        return path == "/usr/libexec/init_data_protection" ? "/usr/libexec/seputil" : path;
     }
     static constexpr std::string_view app = "/App/";
     static constexpr std::string_view data = "/Data/";

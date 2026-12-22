@@ -225,6 +225,52 @@ pub extern "C" fn phase3_boot_drop_ids_v1(child: &mut Task, uid: u32, gid: u32) 
     child.0.drop_boot_ids(uid, gid)
 }
 
+/// Only launchd's local handle can mark an application after creation.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_mark_foreground_v1(
+    root: &Task, pid: u32, uid: u32, gid: u32, version: u32,
+) -> u32 {
+    let Some((kernel, parent)) = root.0.local_task() else { return super::INVALID; };
+    kernel.mark_foreground(parent, BootAudit { pid, uid, gid, version }).err().unwrap_or(0)
+}
+
+/// The host must verify runningboardd and publish the current image first.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_enable_task_name_broker_v1(child: &mut Task) -> u32 {
+    child.0.enable_task_name_broker()
+}
+
+/// The host must verify SpringBoard and publish its initial service image first.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_enable_foreground_receiver_v1(child: &mut Task) -> u32 {
+    child.0.enable_foreground_receiver()
+}
+
+/// The audit records are private host snapshots from the authenticated
+/// send-once reply. Return only a status, never image or identity data.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_valid_foreground_reply_v1(
+    child: &mut Task, issuer: u32, broker: &[u32; 4], app: u32, target: &[u32; 4],
+) -> u32 {
+    let audit = |&[pid, uid, gid, version]: &[u32; 4]| BootAudit { pid, uid, gid, version };
+    child.0.valid_foreground_reply(issuer, audit(broker), app, audit(target))
+}
+
+/// Return the live WSM task ID and its audit snapshot, or zero on denial.
+///
+/// # Safety
+/// Audit points to four writable host words distinct from the task.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_foreground_task_v1(
+    child: &mut Task, pid: u32, audit: *mut [u32; 4],
+) -> u32 {
+    if audit.is_null() { return 0; }
+    unsafe { audit.write([0; 4]) };
+    let Ok((id, BootAudit { pid, uid, gid, version })) = child.0.foreground_task(pid) else { return 0; };
+    unsafe { audit.write([pid, uid, gid, version]) };
+    id
+}
+
 /// Operate on task-local WSM names. Action 1 marks a launchd service,
 /// action 2 binds a fresh connection to a service send right, and action 3
 /// checks both receive rights. No action consumes a right.
@@ -338,6 +384,7 @@ mod tests {
     include!("boot_image_tests.rs");
     include!("send_once_tests.rs");
     include!("boot_status_tests.rs");
+    include!("dead_copy_tests.rs");
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {
@@ -482,7 +529,7 @@ mod tests {
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 0), (0, 501), (501, 20), (502, 501), (u32::MAX, 501),
                            (272, 501), (501, 272), (272, 272), (33, 501), (33, 33), (266, 501), (266, 266),
-                           (276, 501), (276, 276), (263, 501), (263, 263)] {
+                           (276, 501), (276, 276), (263, 501), (263, 263), (241, 501), (241, 241)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
@@ -523,6 +570,11 @@ mod tests {
         check_fixed_proxy_role(263);
     }
 
+    #[test]
+    fn boot_bootstrap_proxy_distnoted_preserves_audit_and_rejects_mixed_ids() {
+        check_fixed_proxy_role(241);
+    }
+
     fn check_fixed_proxy_role(role: u32) {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let service = root.0.allocate(1).unwrap();
@@ -545,7 +597,7 @@ mod tests {
                            (role, 501), (role, 272), (501, 501), (272, 272), (0, 0)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
-        for other in [33, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
+        for other in [33, 241, 266, 64, 276, 263, 282].into_iter().filter(|&id| id != role) {
             for (uid, gid) in [(0, other), (other, role), (role, other), (other, other)] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
             }
@@ -573,7 +625,7 @@ mod tests {
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 272), 0);
         assert_ne!(phase3_boot_exec(&mut child, 3), 0);
         for (uid, gid) in [(0, 501), (501, 272), (272, 501), (501, 501), (33, 272), (33, 33), (266, 272), (266, 266),
-                           (276, 272), (276, 276), (263, 272), (263, 263)] {
+                           (276, 272), (276, 276), (263, 272), (263, 263), (241, 272), (241, 241)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
         assert_eq!(phase3_boot_drop_ids_v1(&mut child, 272, 272), 0);
@@ -644,6 +696,7 @@ mod tests {
             let mut child = unsafe { Box::from_raw(child) };
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 33), 0);
+            assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 241), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 266), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 64), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 276), 0);
@@ -656,6 +709,12 @@ mod tests {
                 assert!(child.0.boot_statuses(&[conn]).is_err());
                 unsafe { phase3_boot_revoke_service_v1(lease) };
                 assert!(child.0.boot_statuses(&[conn]).is_err());
+            } else {
+                assert_eq!(publish_image(&mut child, pid, b"service"), 0);
+                assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut child), 0);
+                assert_eq!(phase3_boot_exec(&mut child, pid + 10), 0);
+                assert_eq!(publish_image(&mut child, pid + 10, b"service"), 0);
+                assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut child), 0);
             }
         }
     }

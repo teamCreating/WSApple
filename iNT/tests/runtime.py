@@ -84,6 +84,11 @@ class Runtime(unittest.TestCase):
             expected[32767:32769] = b"ZE"
             expected[-1:] = b"F"
             self.assertEqual((Path(home) / "shared.bin").read_bytes(), expected)
+            partial = bytearray(0x19b3e)
+            partial[0x2c8e - 1] = ord("S")
+            partial[16384] = ord("W")
+            partial[-1] = ord("T")
+            self.assertEqual((Path(home) / "partial.bin").read_bytes(), partial)
 
     def test_data_operations(self):
         for guest, expected in (("dataops", b"data operations ok\n"), ("guarded", b"guarded file ok\n"),

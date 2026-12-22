@@ -2,8 +2,11 @@
 #pragma once
 #include "io_digitizer_event.hpp"
 #include "mig.hpp"
+#include <cstdio>
 
 namespace iuwp {
+using PollPowerButton = std::function<std::optional<std::pair<uint64_t, uint64_t>>()>;
+
 // The event service plugin is the sole consumer. Neither a client nor a
 // notification port can outlive its subscription and acquire a new stream.
 class IODigitizerClient {
@@ -14,9 +17,18 @@ class IODigitizerClient {
     uint64_t base = 0;
     IODataQueue queue;
     uint32_t owner = 0;
-    bool closing = false, revokePending = false, retired = false;
+    bool closing = false, revokePending = false, retired = false, unread = false;
+    unsigned tracedContacts = 0;
+    uint64_t previousTicks = 0;
     std::function<bool(bool)> subscribe;
     PollPointer poll;
+    PollPowerButton press;
+
+    static uint64_t machTicks(uint64_t ns) {
+        if (ns > INT64_MAX) return 0;
+        return idroid::commpage::guestTicks(ns);
+    }
+    static constexpr size_t keyBytes = IOPowerPress::value_type{}.size();
 
     void detach(auto& guest) {
         if constexpr (requires { guest.unmapSessionView(base, queue.page, view); }) {
@@ -53,11 +65,18 @@ public:
         subscribe = std::move(control);
         poll = std::move(source);
     }
+    void bindPowerButton(std::function<bool(bool)> control, PollPowerButton source) {
+        subscribe = std::move(control);
+        press = std::move(source);
+    }
     void unsubscribe(auto drop) {
         if (wake) {
             // The old queue can contain unread input. A new subscriber must
             // map a fresh page to get a clean empty-to-nonempty transition.
             retired = true;
+            unread = false;
+            tracedContacts = 0;
+            previousTicks = 0;
             revokePending = !subscribe(false);
             drop(std::exchange(wake, 0));
         }
@@ -168,20 +187,51 @@ public:
         return KernelMessages::response(m, 0, std::array<uint32_t, 4>{
             uint32_t(base), uint32_t(base >> 32), queue.page, 0});
     }
-    // Space is checked before taking a point, including room for a wakeup.
+    // Only the plugin advances head. Reuse reserve's header and tail
+    // checks, including its wrap handling. No event payload is inspected.
+    bool takeDrained() {
+        if (!unread || !view || !wake || retired) return false;
+        auto slot = queue.reserve(view.get(), press ? keyBytes : 376);
+        if (!slot || !slot->empty) return false;
+        unread = false;
+        return true;
+    }
+    // Space is checked before taking input, including room for a wakeup.
     // The guest can't run between reserve and put on this worker.
-    void drain(auto notify) {
+    void drain(auto notify, bool trace) {
         if (!wake || !view) return;
-        for (int i = 0; i < 16 && queue.reserve(view.get(), 376); ++i) {
-            auto p = poll();
-            if (!p) break;
-            using namespace idroid::commpage;
-            auto ticks = p->time_ns / kTimebaseNumer * kTimebaseDenom +
-                         p->time_ns % kTimebaseNumer * kTimebaseDenom / kTimebaseNumer;
-            auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
-            if (!data) continue;
+        for (int i = 0; i < 16; ++i) {
             bool signal = false;
-            if (!queue.put(view.get(), *data, signal)) break;
+            if (press) {
+                if (!queue.canPutPair(view.get(), keyBytes)) break;
+                auto times = press();
+                if (!times) break;
+                auto data = ioPowerButtonEvents(machTicks(times->first), machTicks(times->second),
+                                                KernelMessages::powerButtonID);
+                if (!data) continue;
+                if (!queue.putPair(view.get(), *data, signal)) break;
+            } else {
+                if (!queue.reserve(view.get(), 376)) break;
+                auto p = poll();
+                if (!p) break;
+                const auto ticks = machTicks(p->time_ns);
+                auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
+                if (!data) continue;
+                if (!queue.put(view.get(), *data, signal)) break;
+                // A wake can cover several samples. Log only accepted phases
+                // and relative guest time, never contact IDs or positions.
+                if (trace && tracedContacts < 64) {
+                    constexpr auto perMs = idroid::commpage::kFrequency / 1000;
+                    const auto now = idroid::commpage::absolute_time();
+                    const auto interval = previousTicks && ticks >= previousTicks ? ticks - previousTicks : 0;
+                    std::fprintf(stderr, "\nwindow-hid contact phase=%u interval-ms=%llu lag-ms=%llu\n",
+                                 unsigned(p->phase), static_cast<unsigned long long>(interval / perMs),
+                                 static_cast<unsigned long long>(now >= ticks ? (now - ticks) / perMs : 0));
+                    ++tracedContacts;
+                    previousTicks = ticks;
+                }
+            }
+            unread = true;
             if (signal) notify();
         }
     }

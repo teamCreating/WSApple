@@ -43,6 +43,49 @@ int main() {
     paths.home = home;
     Files guest;
     guest.mount(paths);
+    {
+        // Stock daemons open their temporary directory and cache with
+        // O_UNIQUE in combination with different no-follow flags.
+        using namespace idroid::darwin;
+        constexpr uint32_t unique = 0x2000;
+        constexpr int notCapable = 107; // Darwin ENOTCAPABLE
+        Mounts boot;
+        boot.systemPid = 1;
+        boot.systemData = root / "var";
+        Files systemFiles;
+        systemFiles.mount(boot);
+        auto dir = boot.systemData / "tmp" / "service";
+        CHECK(fs::create_directories(dir));
+        auto folder = systemFiles.open("/var/tmp/service/", O_DIRECTORY_ | O_NOFOLLOW_ | unique);
+        CHECK(!folder.error && !systemFiles.close(folder.value).error);
+        constexpr auto cache = "/private/var/tmp/service/cache.plist";
+        auto missing = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
+        CHECK(missing.error && missing.value == ENOENT_);
+        auto created = systemFiles.open(cache, O_CREAT_ | O_EXCL_ | O_WRONLY_ | unique);
+        CHECK(!created.error && !systemFiles.close(created.value).error);
+        auto file = dir / "cache.plist";
+        CHECK(std::ofstream(file) << "original");
+        auto single = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
+        CHECK(!single.error);
+        CHECK(!(systemFiles.spawnFiles(Files::Transfer::exec).at(uint32_t(single.value)).flags & unique));
+        CHECK(!systemFiles.close(single.value).error);
+        auto invalid = systemFiles.open(cache, O_ACCMODE_ | unique);
+        CHECK(invalid.error && invalid.value == EINVAL_);
+        fs::create_hard_link(file, root / "alias");
+        auto linked = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
+        CHECK(linked.error && linked.value == notCapable);
+        auto truncate = systemFiles.open(cache, O_CREAT_ | O_WRONLY_ | O_TRUNC_ | unique);
+        CHECK(truncate.error && truncate.value == notCapable && bytes(file) == "original");
+        auto denied = systemFiles.open(cache, O_RDONLY_);
+        CHECK(denied.error && denied.value == EACCES_);
+        CHECK(fs::remove(file));
+        std::error_code ec;
+        fs::create_symlink(source, file, ec);
+        if (!ec) {
+            auto link = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
+            CHECK(link.error && link.value == ELOOP_);
+        }
+    }
     // A read-only root is pinned across opens, but neither guest path
     // components nor their metadata may be cached across replacement.
     auto bundle = root / "Bundle", moved = root / "Moved";

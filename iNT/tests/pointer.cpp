@@ -18,6 +18,7 @@ static bool matches(const std::optional<IuwpInput>& event, uint32_t key, std::u1
 
 int main() {
     using namespace iuwp;
+    constexpr uint64_t bootIntervalNs = 240'000'000;
     {
         BootPointerGate gate;
         PointerQueue contacts;
@@ -27,7 +28,7 @@ int main() {
         CHECK(!gate.accept(contacts, 23, 5, 4)); // Message predates the paint.
         CHECK(gate.accept(contacts, 23, 5, 6) && contacts.push(IUWP_POINTER_DOWN, 1));
         CHECK(gate.offer(23, 1, 7) && contacts.contact() == 1);
-        CHECK(!gate.offer(23, 0, 8) && !gate.accept(contacts, 23, 5, 9));
+        CHECK(!gate.offer(23, std::nullopt, 8) && !gate.accept(contacts, 23, 5, 9));
         CHECK(gate.offer(23, 1, 10) && contacts.contact() == 1);
         // A subscription can reopen while the same image remains visible.
         CHECK(!gate.offer(23, 2, 11) && !gate.accept(contacts, 23, 5, 10));
@@ -37,6 +38,191 @@ int main() {
         CHECK(!gate.offer(24, 3, 13) && !gate.accept(contacts, 23, 5, 14));
         CHECK(!gate.offer(24, 3, 15) && gate.accept(contacts, 24, 15, 16));
         CHECK(contacts.empty() && gate.offer(24, 3, 17));
+        BootFrameStamp painted{13, 23, 1, 42, 1, 1};
+        uint32_t route = 1, taps = 0;
+        gate.buttonRoute = [&](const BootFrameStamp&, uint64_t) { return route; };
+        gate.pressButton = [&](uint32_t id, uint64_t down, uint64_t up) {
+            ++taps;
+            return id == route && down && up >= down;
+        };
+        CHECK(!gate.buttonKey(true, {}, 0, 0) && !gate.buttonKey(false, painted, 1, 2));
+        CHECK(!gate.buttonKey(true, painted, 2, 1) && !gate.buttonKey(false, painted, 2, 3));
+        CHECK(!gate.buttonKey(true, painted, 1, 2));
+        gate.cancelButton();
+        CHECK(!gate.buttonKey(false, painted, 1, 3) && !gate.buttonKey(true, painted, 1, 4));
+        ++route;
+        CHECK(!gate.buttonKey(false, painted, 1, 5) && !taps);
+        CHECK(!gate.buttonKey(true, painted, 1, 6) && gate.buttonKey(false, painted, 1, 7));
+        CHECK(!gate.buttonKey(false, painted, 1, 8) && taps == 1);
+    }
+    {
+        BootPointerGate gate;
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        uint64_t clock = 1'000'000'000;
+        auto swipe = [&](bool down, uint64_t when) {
+            return gate.swipeKey(contacts, down, frame, 100, when, clock);
+        };
+        CHECK(!swipe(true, 500) && !swipe(false, 520));
+        CHECK(!gate.offer(1, 3, 101));
+        CHECK(!swipe(true, 99) && !swipe(false, 520));
+        CHECK(!swipe(true, 200) && !swipe(false, 250)); // Too soon after first paint.
+        CHECK(!swipe(true, 500));
+        gate.cancelButton();
+        CHECK(!swipe(false, 510));
+        CHECK(!swipe(true, 600) && !gate.offer(1, 4, 620) && !swipe(false, 1010));
+        CHECK(!swipe(true, 1030) && !swipe(false, 2031));
+        frame.surface = 0;
+        CHECK(!swipe(true, 2100) && !swipe(false, 2130));
+        frame.surface = 42;
+        CHECK(!swipe(true, 2200) && swipe(false, 2250));
+        CHECK(!swipe(false, 2260) && !contacts.contact());
+        auto start = gate.poll(contacts, clock);
+        CHECK(start && start->phase == IUWP_POINTER_DOWN && start->x == 0.5f && start->y > 0.99f);
+        auto previous = *start;
+        unsigned moves = 0;
+        CHECK(!gate.accept(contacts, frame.epoch, 100, 2260));
+        CHECK(!swipe(true, 2300) && !swipe(false, 2310));
+        CHECK(!gate.buttonKey(true, frame, 100, 2300) && !gate.buttonKey(false, frame, 100, 2310));
+        while (auto event = gate.poll(contacts, clock += bootIntervalNs)) {
+            CHECK(event->id == start->id && event->x == start->x && event->y < previous.y);
+            CHECK(event->time_ns - previous.time_ns == bootIntervalNs && previous.phase != IUWP_POINTER_UP);
+            CHECK(std::abs((previous.y - event->y) - 0.107f) < 0.00001f);
+            if (event->phase == IUWP_POINTER_MOVE) ++moves;
+            previous = *event;
+        }
+        CHECK(moves == IUWP_MOVE_HISTORY && previous.phase == IUWP_POINTER_UP && previous.y < 0.5f);
+        CHECK(previous.time_ns - start->time_ns == 1'200'000'000);
+        CHECK(contacts.push(IUWP_POINTER_DOWN, 1));
+        CHECK(!swipe(true, 3000) && !swipe(false, 3010) && contacts.contact() == 1);
+        CHECK(contacts.push(IUWP_POINTER_UP, 1));
+    }
+    for (uint32_t divisor : {1u, 4u, 12u, 64u}) {
+        BootPointerGate gate(divisor);
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        const uint64_t guardMs = 350 * divisor;
+        const auto guardNs = guardMs * 1'000'000;
+        const auto intervalNs = bootIntervalNs * divisor;
+        uint64_t clock = 30'000'000'000;
+        CHECK(!gate.offer(1, 3, 200));
+        auto swipe = [&](uint64_t released, uint64_t paint) {
+            return !gate.swipeKey(contacts, true, frame, paint, released - 10, clock) &&
+                   gate.swipeKey(contacts, false, frame, paint, released, clock);
+        };
+        CHECK(!swipe(199 + guardMs, 100) && contacts.empty());
+        CHECK(!swipe(299 + guardMs, 300) && contacts.empty());
+        CHECK(swipe(300 + guardMs, 300));
+        auto first = gate.poll(contacts, clock);
+        CHECK(first && first->phase == IUWP_POINTER_DOWN);
+        for (unsigned i = 0; i <= IUWP_MOVE_HISTORY; ++i) {
+            CHECK(!gate.poll(contacts, clock + intervalNs - 1));
+            auto sample = gate.poll(contacts, clock += intervalNs);
+            CHECK(sample && sample->time_ns == clock && sample->id == first->id);
+            CHECK(sample->phase == (i == IUWP_MOVE_HISTORY ? IUWP_POINTER_UP : IUWP_POINTER_MOVE));
+        }
+        CHECK((clock - first->time_ns) / divisor == 1'200'000'000);
+
+        // Cooldown and stale input still use the shorter guard. A late
+        // move starts a full new interval, even at the timeout boundary.
+        clock += guardNs;
+        CHECK(!swipe(500 + guardMs, 300));
+        ++clock;
+        CHECK(swipe(520 + guardMs, 300));
+        auto down = gate.poll(contacts, clock);
+        CHECK(down && down->phase == IUWP_POINTER_DOWN);
+        auto late = gate.poll(contacts, clock += guardNs);
+        CHECK(late && late->phase == IUWP_POINTER_MOVE && late->time_ns == clock);
+        CHECK(!gate.poll(contacts, clock + intervalNs - 1));
+        auto next = gate.poll(contacts, clock += intervalNs);
+        CHECK(next && next->phase == IUWP_POINTER_MOVE && next->time_ns == clock && next->y < late->y);
+        auto cancel = gate.poll(contacts, clock += guardNs + 1);
+        CHECK(cancel && cancel->phase == IUWP_POINTER_CANCEL && cancel->time_ns == clock);
+        CHECK(cancel->id == next->id && cancel->x == next->x && cancel->y == next->y);
+        CHECK(!gate.poll(contacts, clock + intervalNs));
+    }
+    {
+        // Interrupting a paced shortcut cannot leave a held contact or
+        // send the old subscriber's remainder to a new presentation.
+        for (auto sent : {0u, 1u, 3u}) {
+            BootPointerGate gate;
+            PointerQueue contacts;
+            BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+            uint64_t clock = 1'000'000'000;
+            CHECK(!gate.offer(1, 3, 100) && !gate.swipeKey(contacts, true, frame, 100, 500, clock));
+            CHECK(gate.swipeKey(contacts, false, frame, 100, 510, clock));
+            std::optional<IuwpPointer> last;
+            for (unsigned i = 0; i < sent; ++i) {
+                last = gate.poll(contacts, clock += bootIntervalNs);
+                CHECK(last && !gate.poll(contacts, clock));
+            }
+            CHECK(!gate.offer(1, std::nullopt, 820));
+            gate.cancelButton();
+            CHECK(!gate.poll(contacts, ++clock) && gate.offer(1, 3, 830));
+            auto cancel = gate.poll(contacts, ++clock);
+            if (sent) CHECK(cancel && cancel->phase == IUWP_POINTER_CANCEL && cancel->y == last->y);
+            else CHECK(!cancel);
+            CHECK(!gate.poll(contacts, clock + 1));
+            if (sent) {
+                CHECK(!gate.swipeKey(contacts, true, frame, 100, 900, clock + 1));
+                CHECK(!gate.swipeKey(contacts, false, frame, 100, 910, clock + 350'000'000));
+            }
+            clock += 350'000'001;
+            CHECK(gate.accept(contacts, 1, 100, 1200) && !gate.swipeKey(contacts, true, frame, 100, 1200, clock));
+            CHECK(gate.swipeKey(contacts, false, frame, 100, 1220, clock));
+            auto down = gate.poll(contacts, ++clock);
+            CHECK(down && down->phase == IUWP_POINTER_DOWN);
+            CHECK(!gate.offer(1, std::nullopt, 1250) && !gate.poll(contacts, clock + bootIntervalNs));
+            CHECK(gate.offer(1, 3, 1300));
+            auto move = gate.poll(contacts, clock += 250'000'000);
+            CHECK(move && move->phase == IUWP_POINTER_MOVE);
+            CHECK(!gate.offer(1, 4, 1310) && gate.accept(contacts, 1, 100, 1310));
+            CHECK(!gate.poll(contacts, clock + bootIntervalNs));
+        }
+    }
+    for (bool started : {false, true}) {
+        BootPointerGate gate;
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1};
+        uint64_t clock = 1'000'000'000;
+        CHECK(!gate.offer(1, 3, 100) && !gate.swipeKey(contacts, true, frame, 100, 500, clock));
+        CHECK(gate.swipeKey(contacts, false, frame, 100, 510, clock));
+        if (started) {
+            CHECK(gate.poll(contacts, clock));
+            CHECK(gate.poll(contacts, clock += bootIntervalNs));
+        }
+        auto expired = gate.poll(contacts, clock += 350'000'001);
+        if (started) CHECK(expired && expired->phase == IUWP_POINTER_CANCEL && expired->y < 0.9f);
+        else CHECK(!expired);
+        CHECK(!gate.poll(contacts, ++clock) && gate.accept(contacts, 1, 100, 1000));
+        clock += 360'000'000;
+        CHECK(!gate.swipeKey(contacts, true, frame, 100, 1400, clock));
+        CHECK(gate.swipeKey(contacts, false, frame, 100, 1410, clock));
+        CHECK(gate.poll(contacts, clock));
+        CHECK(!gate.offer(1, 0, 1420));
+        gate.buttonRoute = [](const auto&, uint64_t) { return 1u; };
+        gate.pressButton = [](uint32_t id, uint64_t, uint64_t) { return id == 1; };
+        CHECK(!gate.buttonKey(true, frame, 100, 1430) && gate.buttonKey(false, frame, 100, 1440));
+        CHECK(!gate.offer(1, 4, 1450) && gate.accept(contacts, 1, 100, 1450));
+        CHECK(!gate.poll(contacts, clock + bootIntervalNs));
+    }
+    {
+        // Clearing the plane resets the contact route. The old plan
+        // cannot keep the power button busy until the next visible frame.
+        BootPointerGate gate;
+        PointerQueue contacts;
+        BootFrameStamp frame{13, 23, 1, 42, 1, 1}, clear{13, 23, 2, 0, 2, 0};
+        gate.buttonRoute = [](const auto& stamp, uint64_t) { return stamp.surface ? 0u : 3u; };
+        gate.pressButton = [](uint32_t route, uint64_t, uint64_t) { return route == 3; };
+        CHECK(!gate.offer(1, 3, 100) && !gate.swipeKey(contacts, true, frame, 100, 500));
+        CHECK(gate.swipeKey(contacts, false, frame, 100, 510));
+        CHECK(gate.poll(contacts));
+        CHECK(!gate.buttonKey(true, clear, 520, 530) && !gate.buttonKey(false, clear, 520, 550));
+        CHECK(!gate.offer(0, 0, 560));
+        gate.cancelButton();
+        CHECK(!gate.buttonKey(true, clear, 520, 570) && gate.buttonKey(false, clear, 520, 590));
+        CHECK(!gate.offer(3, 4, 600) && gate.accept(contacts, 3, 600, 620));
+        CHECK(!gate.poll(contacts));
     }
     {
         // Four rows above the list, eight below. Composite the translucent

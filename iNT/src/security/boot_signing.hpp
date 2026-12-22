@@ -71,6 +71,20 @@ inline constexpr uint32_t bootStatusValid = 0x1, bootStatusAdHoc = 0x2,
 
 enum class EmbeddedLaunchPolicy { none, kernelParent, systemServiceFromInit, unsupported };
 
+// These two original 24C69 applications have a signed application-identifier
+// matching the CodeDirectory and declare system-container and no-sandbox.
+// Do not infer the same policy for other category-14 images (e.g. Spotlight).
+struct SystemApplication {
+    std::string_view executable, identifier;
+    CdHash hash;
+};
+inline constexpr SystemApplication systemApplications[] = {
+    {"/Applications/Setup.app/Setup", "com.apple.purplebuddy",
+     {0x02,0xfc,0xcc,0xa0,0x7c,0x14,0x2a,0x27,0x58,0x4d,0xf3,0x21,0x12,0x55,0x8b,0x05,0x29,0x0b,0x25,0x51}},
+    {"/Applications/Preferences.app/Preferences", "com.apple.Preferences",
+     {0xe5,0xb6,0xdf,0x2b,0x04,0xac,0x25,0xec,0xcf,0x87,0x40,0xbf,0x0f,0xea,0xe6,0x16,0x37,0x7d,0x3e,0xb8}},
+};
+
 struct BootSigning {
     Mounts::Signing identity;
     EmbeddedLaunchPolicy embedded = EmbeddedLaunchPolicy::none;
@@ -79,6 +93,16 @@ struct BootSigning {
     bool hasImplicitConstraint() const { return member && member->constraintCategory; }
     bool matchesSystemCategory(uint8_t category) const {
         return member && !member->flags && member->constraintCategory == category;
+    }
+    bool allowsSystemApplication(std::string_view path, uint32_t parent) const {
+        constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+        if (parent != 1 || embedded != EmbeddedLaunchPolicy::none || !matchesSystemCategory(14) ||
+            member->hashType != 2 || (identity.flags & required) != required || identity.serviceProxy ||
+            identity.derEntitlementsError || identity.derEntitlements.empty()) return false;
+        for (const auto& app : systemApplications)
+            if (path == app.executable && identity.identifier == app.identifier && identity.cdHash == app.hash)
+                return true;
+        return false;
     }
     bool allowsSystemService(uint32_t parent) const {
         // Code verification and the on-system-volume predicate use the
@@ -121,6 +145,7 @@ struct ProxyRole {
 // Only validate groups actually requested by initgroups. Never add a group.
 inline constexpr ProxyRole proxyRoles[] = {
     {33,  true,  "/usr/libexec/installd",  "com.apple.installd",  {299}},
+    {241, true,  "/usr/sbin/distnoted",    "com.apple.distnoted", {}},
     {266, true,  "/usr/libexec/timed",     "com.apple.timed",     {250, 281, 299}},
     {64,  true,  "/usr/libexec/securityd", "com.apple.securityd", {250, 299}},
     {276, true,  "/System/Library/CoreServices/iconservicesagent",

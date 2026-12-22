@@ -106,6 +106,7 @@ class Engine final : public Memory {
     uint64_t quantumLeft = 0;
     enum class Switch { none, start, park, rotate, wait, retire };
     Switch action = Switch::none;
+    bool stoppedForSuspend = false;
 
     void setResult(Result result) {
         set(UC_ARM64_REG_X0, result.value);
@@ -242,6 +243,12 @@ class Engine final : public Memory {
         if (!engine.blocksUntilClockCheck) {
             auto now = std::chrono::steady_clock::now();
             if (engine.closing() || now >= engine.deadline || engine.process.criticalChildExit()) {
+                uc_emu_stop(uc);
+                return;
+            }
+            if (engine.process.isSuspended()) {
+                // A peer can resume us before uc_emu_start returns.
+                engine.stoppedForSuspend = true;
                 uc_emu_stop(uc);
                 return;
             }
@@ -553,6 +560,7 @@ public:
             remainingInstructions = paths.execBudget->remaining;
             if (!remainingInstructions) throw std::runtime_error("guest exceeded execution budget");
         }
+        process.limitSynchronousWaits(deadline);
         for (size_t i = 0; i <= image.initializers.size(); ++i) {
             set(UC_ARM64_REG_SP, process.sp);
             if (!image.viaDyld) {
@@ -566,6 +574,11 @@ public:
             if (!managed && !system && !paths.instructionLimit) remainingInstructions = 10'000'000;
             while (true) {
                 if (closing()) return 0;
+                while (process.isSuspended()) {
+                    if (closing()) return 0;
+                    if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                    std::this_thread::sleep_for(milliseconds(10));
+                }
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
                 if (timed) cpuTiming.emuStart = ns();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);
@@ -580,6 +593,10 @@ public:
                 if (auto fatal = process.criticalChildExit()) throw fatal->failure();
                 check(result);
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                if (std::exchange(stoppedForSuspend, false) && !process.exited && action == Switch::none) {
+                    pc = reg(UC_ARM64_REG_PC);
+                    continue;
+                }
                 if (process.exited || action == Switch::none) break;
                 const auto begin = timed ? ns() : 0;
                 pc = schedule();

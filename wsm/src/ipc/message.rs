@@ -27,6 +27,12 @@ pub(super) fn descriptors(bytes: &[u8]) -> Kr<Vec<usize>> {
         if d.len() < 12 {
             return Err(BAD_TYPE);
         }
+        if d[10] == FILE_READER
+            && (d.len() < 16 || d[11] != 1 || d[8] != 0 || d[9] != 1
+                || !SharedMapping::file_size_valid(word(d, 12) as usize))
+        {
+            return Err(SEND_INVALID_MEMORY);
+        }
         result.push(off);
         off += match d[11] {
             0 => 12,
@@ -58,7 +64,8 @@ pub(super) fn open(packet: &Packet) -> Kr<Vec<SharedMapping>> {
             ports += len;
         } else if len != 0 {
             let name = names.next().ok_or(SEND_INVALID_MEMORY)?;
-            views.push(SharedMapping::open(name, len).map_err(|_| SEND_INVALID_MEMORY)?);
+            let file = packet.bytes[off + 10] == FILE_READER;
+            views.push(SharedMapping::open_ool(name, len, file).map_err(|_| SEND_INVALID_MEMORY)?);
         }
     }
     if ports != packet.ports.len() || names.next().is_some() {

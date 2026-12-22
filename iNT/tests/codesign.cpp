@@ -8,6 +8,167 @@
 #include <iomanip>
 #include <limits>
 
+static bool checkApplicationContainer() {
+    using iuwp::system_process::matchesApplicationContainer;
+    constexpr std::string_view identifier = "org.example.fixture";
+    // A synthetic bplist with two-byte offsets, one-byte references, a
+    // nested identifier and the same integer used in two top-level fields.
+    std::vector<uint8_t> data{'b','p','l','i','s','t','0','0'};
+    std::vector<uint8_t> offsets;
+    auto object = [&](std::initializer_list<uint8_t> bytes) {
+        const auto pos = data.size();
+        offsets.push_back(uint8_t(pos >> 8));
+        offsets.push_back(uint8_t(pos));
+        data.insert(data.end(), bytes);
+        return pos;
+    };
+    auto string = [&](std::string_view value) {
+        const auto pos = object({0x5f, 0x10, uint8_t(value.size())});
+        data.insert(data.end(), value.begin(), value.end());
+        return pos;
+    };
+    const auto root = object({0xd4, 1, 2, 3, 4, 5, 6, 7, 6});
+    const auto key = string("MCMMetadataIdentifier");
+    string("MCMMetadataContentClass");
+    string("MCMMetadataInfo");
+    const auto extra = string("MCMMetadataInfX");
+    string(identifier);
+    const auto content = object({0x10, 2});
+    const auto nested = object({0xd1, 1, 8});
+    string("org.example.nested");
+    const auto table = data.size();
+    data.insert(data.end(), offsets.begin(), offsets.end());
+    const auto trailer = data.size();
+    data.resize(trailer + 32);
+    data[trailer + 6] = 2;
+    data[trailer + 7] = 1;
+    data[trailer + 15] = 9;
+    data[trailer + 31] = uint8_t(table);
+    if (!matchesApplicationContainer(data, identifier) ||
+        matchesApplicationContainer(data, "org.example.nested") ||
+        matchesApplicationContainer(data, "")) return false;
+    for (size_t n = 0; n < data.size(); ++n)
+        if (matchesApplicationContainer(std::span<const uint8_t>(data).first(n), identifier)) return false;
+    auto rejects = [&](size_t pos, uint8_t replacement) {
+        auto altered = data;
+        altered[pos] = replacement;
+        return !matchesApplicationContainer(altered, identifier);
+    };
+    return rejects(7, '1') && rejects(content + 1, 12) && rejects(content, 0x51) &&
+           rejects(extra + 3 + 14, 'o') && rejects(root + 1, 8) && rejects(root + 8, 9) &&
+           rejects(nested + 2, 0) && rejects(key + 1, 0x13) && rejects(key + 2, 255) &&
+           rejects(table + 3, 8) && rejects(table + 4, 255) && rejects(trailer + 6, 3) &&
+           rejects(trailer + 7, 0) && rejects(trailer + 8, 255) && rejects(trailer + 23, 9) &&
+           rejects(trailer + 24, 255) && rejects(trailer + 31, uint8_t(table - 1));
+}
+
+static bool checkApplicationConstraint() {
+    using namespace iuwp::codesign;
+    std::array<uint8_t, 77> request{
+        0x70,75, 2,1,1, 0xb0,70,
+        0x30,9, 12,4,'c','c','a','t', 2,1,0,
+        0x30,9, 12,4,'c','o','m','p', 2,1,1,
+        0x30,35, 12,4,'r','e','q','s', 0xb0,27,
+        0x30,25, 12,18,'s','i','g','n','i','n','g','-','i','d','e','n','t','i','f','i','e','r', 12,3,'a','b','c',
+        0x30,9, 12,4,'v','e','r','s', 2,1,1
+    };
+    auto id = spawnSigningIdentifier(request);
+    if (!id || !derKeyIs(*id, "abc")) return false;
+    for (size_t i = 0; i < request.size(); ++i) {
+        if (spawnSigningIdentifier(iuwp::Bytes(request).first(i))) return false;
+        auto bad = request;
+        bad[i] ^= 0xff;
+        if (spawnSigningIdentifier(bad)) return false;
+    }
+    using namespace iuwp::spawn_abi;
+    auto path = std::string(mobileContainers) + "A0123456-1234-ABCD-9876-123456789ABC";
+    if (!applicationContainer(path) || applicationContainer(path + "/..") ||
+        applicationContainer(path.substr(1))) return false;
+    path.back() = '/';
+    if (applicationContainer(path)) return false;
+    iuwp::Mounts::Credentials user{501, 501, 4, {501, 250, 299, 286}};
+    if (!mobileGroups(user)) return false;
+    user.groups[2] = 250;
+    if (mobileGroups(user)) return false;
+    user.groups[2] = 99;
+    return !mobileGroups(user);
+}
+
+static bool checkSystemApplications() {
+    using namespace iuwp::codesign;
+    for (const auto& app : systemApplications) {
+        BootSigning signedApp{};
+        signedApp.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        signedApp.identity.identifier = app.identifier;
+        signedApp.identity.cdHash = app.hash;
+        signedApp.identity.derEntitlementsError = 0;
+        signedApp.identity.derEntitlements = {1};
+        signedApp.member = StaticTrustEntry{2, 0, 14};
+        auto allowed = [&] { return signedApp.allowsSystemApplication(app.executable, 1); };
+        if (!allowed() || signedApp.allowsSystemService(1) ||
+            signedApp.allowsSystemApplication(app.executable, 2) ||
+            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1)) return false;
+        auto reject = [&](auto change) {
+            auto other = signedApp;
+            change(other);
+            return !other.allowsSystemApplication(app.executable, 1);
+        };
+        if (!reject([](auto& a) { a.identity.cdHash[0] ^= 1; }) ||
+            !reject([](auto& a) { a.identity.identifier += ".other"; }) ||
+            !reject([](auto& a) { a.identity.flags &= ~bootStatusPlatform; }) ||
+            !reject([](auto& a) { a.identity.derEntitlements.clear(); }) ||
+            !reject([](auto& a) { a.identity.derEntitlementsError = 1; }) ||
+            !reject([](auto& a) { a.identity.serviceProxy = true; }) ||
+            !reject([](auto& a) { a.member.reset(); }) ||
+            !reject([](auto& a) { a.member->constraintCategory = 1; }) ||
+            !reject([](auto& a) { a.member->flags = 1; }) ||
+            !reject([](auto& a) { a.embedded = EmbeddedLaunchPolicy::unsupported; })) return false;
+    }
+    return true;
+}
+
+static bool checkSpawnPolicyLayout() {
+    using namespace iuwp::spawn_abi;
+    constexpr size_t page = 16384;
+    if (!MacHeader{2, 1}.valid(296, page) || !MacHeader{2, 2}.valid(296, page) ||
+        MacHeader{2, 0}.valid(296, page) || MacHeader{2, 3}.valid(296, page) ||
+        MacHeader{-1, -1}.valid(296, page) || MacHeader{2, 1}.valid(295, page) ||
+        MacHeader{128, 1}.valid(8 + 128 * 144, page)) return false;
+    MacExtension ext{{"Sandbox"}, 0x4000, 1104};
+    if (!ext.valid(page)) return false;
+    for (auto invalid : std::array<uint64_t, 3>{0, 16385, UINT64_MAX}) {
+        ext.length = invalid;
+        if (ext.valid(page)) return false;
+    }
+    ext.length = 1104;
+    ext.data = UINT64_MAX - 1000;
+    if (ext.valid(page)) return false;
+    ext.data = 0x4000;
+    ext.policy.fill('a');
+    if (ext.valid(page)) return false;
+    SandboxAttributes sb{0, 0x450, 3, 0, {"app"}, {}};
+    sb.profile.back() = 'x';
+    if (!sb.valid()) return false;
+    sb.profileLength = 4;
+    if (sb.valid()) return false;
+    sb.profileLength = 3;
+    sb.containerLength = 1024;
+    if (sb.valid()) return false;
+    std::array<uint8_t, ios27AttributeBytes> bytes{};
+    bytes[0xa8] = 3;
+    bytes[0x25] = 1;
+    auto policy = readPolicy(bytes);
+    if (policy.systemService() || !policy.systemApplication() || !defaultExtensions(bytes, policy)) return false;
+    policy.replace = true;
+    if (policy.systemApplication()) return false;
+    policy.replace = false;
+    policy.taskSecurity = 1;
+    if (policy.systemApplication()) return false;
+    policy.taskSecurity = 0;
+    policy.processType = daemonAdaptive;
+    return !policy.systemApplication();
+}
+
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
     iuwp::Mounts::Membership limits{};
@@ -106,6 +267,13 @@ static bool checkPanelPointers() {
         other.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(14, 23, false))
         return false;
 
+    // A concurrent publisher can own the lock without retiring the route.
+    bool busy = false;
+    if (panel.pumpPointers(id, [&]() -> std::optional<IuwpPointer> {
+            busy = !panel.pointerSubscription(shown).has_value();
+            return {};
+        }) || !busy || panel.pointerSubscription(shown) != id) return false;
+
     // Fill all slots and leave UP at the source until space is available.
     unsigned tick = 0;
     PollPointer trail = [&]() -> std::optional<IuwpPointer> {
@@ -143,7 +311,7 @@ static bool checkPanelPointers() {
         !send(id, {IUWP_POINTER_DOWN, touch, 0, 0, 66}) ||
         send(id, {IUWP_POINTER_UP, 1, 0, 0, 67}) ||
         !send(id, {IUWP_POINTER_CANCEL, touch, 0, 0, 67})) return false;
-    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerGeneration(shown) ||
+    if (!worker.setPointerSubscription(13, 23, false) || panel.pointerSubscription(shown) != 0 ||
         !worker.setPointerSubscription(13, 23, true) || worker.popPointer(13, 23)) return false;
     auto second = panel.pointerGeneration(shown);
     if (!second || second == id || send(id, {IUWP_POINTER_DOWN, 1, 0, 0, 68}) ||
@@ -169,6 +337,55 @@ static bool checkPanelPointers() {
     panel.closePointers();
     return !worker.windowEnabled() && !worker.popPointer(14, 25) && !panel.pointerGeneration(shown) &&
            !worker.setPointerSubscription(14, 25, true);
+}
+
+static bool checkPanelButton() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 1};
+    BootPanel panel(display, nullptr, true);
+    BootPanel worker(display, panel.handle()), other(display, panel.handle());
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 2;
+    frame.height = 1;
+    frame.bgra.resize(8);
+    auto route = [&] { return panel.buttonRoute(shown, GetTickCount64()); };
+    if (panel.setButtonSubscription(13, 23, true) || worker.setButtonSubscription(1, 23, true) ||
+        !worker.setButtonSubscription(13, 23, true) || route() ||
+        !worker.publish(frame, stamp) || !panel.take(copy, shown) ||
+        other.setButtonSubscription(13, 23, true) || panel.pointerGeneration(shown)) return false;
+    auto first = route();
+    if (!first || panel.pressButton(first, 0, 1) || panel.pressButton(first, 2, 1) ||
+        panel.pressButton(first, 1, 1000000002) || !panel.pressButton(first, 1, 2) ||
+        panel.pressButton(first, 3, 4) || other.popButton(13, 23) || worker.popButton(13, 24) ||
+        worker.popButton(13, 23) != std::pair<uint64_t, uint64_t>{1, 2} ||
+        worker.popButton(13, 23) || panel.pressButton(first, 2, 3) ||
+        !panel.pressButton(first, 3, 4)) return false;
+    // Neither a withdrawal nor a different client's stale power transition
+    // can arm a blank screen. The last contact stream remains revoked.
+    if (!worker.clear(13, 23, 1, 2) || route() || worker.popButton(13, 23) ||
+        !panel.take(copy, shown) || route() || !worker.clear(13, 23, 2, 3)) return false;
+    worker.panelPower(13, 23, 2);
+    worker.panelPower(13, 24, 3);
+    if (!panel.take(copy, shown) || route()) return false;
+    worker.panelPower(13, 23, 3);
+    auto wake = route();
+    if (!wake || wake == first || panel.pointerGeneration(shown) || panel.pressButton(first, 5, 6) ||
+        !panel.pressButton(wake, 5, 6) || !worker.popButton(13, 23) ||
+        !panel.pressButton(wake, 7, 8) || !worker.setButtonSubscription(13, 23, false) ||
+        !worker.setButtonSubscription(13, 23, true) || worker.popButton(13, 23) ||
+        !route() || route() == wake) return false;
+    worker.panelPower(13, 23, 0);
+    if (route() || panel.pressButton(wake, 9, 10)) return false;
+    stamp.token = 4;
+    if (!worker.publish(frame, stamp) || !panel.take(copy, shown) ||
+        !panel.pressButton(route(), 11, 12) || !other.setButtonSubscription(14, 24, true)) return false;
+    stamp = {14, 24, 1, 43, 0};
+    if (!other.publish(frame, stamp) || route() || worker.popButton(13, 23) ||
+        !panel.take(copy, shown) || other.popButton(14, 24) || !panel.pressButton(route(), 13, 14)) return false;
+    panel.closePointers();
+    return !route() && !other.popButton(14, 24);
 }
 
 static bool checkRestrictMarker() {
@@ -233,6 +450,18 @@ static bool checkFixedProxyRoles() {
         target.identity.identifier = identifier;
         c = {id, id, 1, {id}};
     };
+    role(241, "/usr/sbin/distnoted", "com.apple.distnoted");
+    if (!ok()) return false;
+    c.gid = 501;
+    if (ok()) return false;
+    c = {241, 241, 2, {241, 299}};
+    if (ok()) return false;
+    c.groupCount = 1;
+    request.path = "/usr/sbin/other";
+    if (ok()) return false;
+    request.path = "/usr/sbin/distnoted";
+    target.identity.identifier = "com.apple.distnoted.xpc.daemon"; // job label
+    if (ok()) return false;
     role(266, "/usr/libexec/timed", "com.apple.timed");
     c = {266, 266, 4, {266, 250, 281, 299}};
     if (!ok()) return false;
@@ -589,7 +818,46 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+// Two lookups for one guest process must remain bound to the same
+// Windows process object even when launchd reaps and reuses the slot.
+static bool checkBootWorkers() {
+    using namespace iuwp::system_process;
+    BootWorkers workers;
+    if (workers.open(1) || workers.open(16) || workers.publish(1, GetCurrentProcessId())) return false;
+
+    std::wstring path(32768, L'\0');
+    auto size = GetModuleFileNameW(nullptr, path.data(), DWORD(path.size()));
+    if (!size || size >= path.size()) return false;
+    path.resize(size);
+    std::wstring command = L"\"" + path + L"\" --exit-watch-worker";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info))
+        return false;
+    Handle child(info.hProcess), thread(info.hThread);
+    const bool registered = workers.publish(16, info.dwProcessId);
+    auto first = workers.open(16), second = workers.open(16);
+    DWORD code = 0;
+    if (!registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
+        WaitForSingleObject(second.get(), 0) != WAIT_TIMEOUT || ResumeThread(thread.get()) == DWORD(-1)) {
+        TerminateProcess(child.get(), 1);
+        return false;
+    }
+    if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
+        !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    workers.retire(16);
+    child.reset();
+    if (!workers.publish(17, GetCurrentProcessId()) || workers.open(16)) return false;
+    auto replacement = workers.open(17);
+    return replacement && WaitForSingleObject(replacement.get(), 0) == WAIT_TIMEOUT &&
+           WaitForSingleObject(second.get(), 0) == WAIT_OBJECT_0;
+}
+
 int wmain(int argc, wchar_t** argv) {
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
+    if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPersonas()) return 13;
@@ -600,6 +868,11 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPanelPointers()) return 18;
     if (!checkInheritedServiceIdentity()) return 19;
     if (!checkServiceJetsam()) return 20;
+    if (!checkPanelButton()) return 21;
+    if (!checkSpawnPolicyLayout()) return 22;
+    if (!checkSystemApplications()) return 23;
+    if (!checkApplicationContainer()) return 24;
+    if (!checkApplicationConstraint()) return 25;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (!checkPlaintextLibrary()) {

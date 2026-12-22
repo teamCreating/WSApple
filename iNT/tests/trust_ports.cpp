@@ -2,6 +2,7 @@
 #include "trust_fixture.hpp"
 #include "../src/ipc/ports.hpp"
 #include "../src/darwin/boot_panel.hpp"
+#include "../src/darwin/system_process.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
@@ -171,6 +172,8 @@ static int digitizerRPC() {
     Guest guest;
     guest.nextMapping = 8192;
     std::optional<IuwpPointer> point;
+    std::optional<std::pair<uint64_t, uint64_t>> press;
+    bool buttonSubscribed = false;
     bool foreground = false, subscribed = false;
     unsigned starts = 0, stops = 0;
     auto control = [&](bool enable) {
@@ -216,12 +219,43 @@ static int digitizerRPC() {
     CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.digitizer);
     auto device = msg[7];
     CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    // Enabling the side button must not change the touch-only snapshot
+    // already handed out. New notification and lookup cursors see both.
+    auto buttonControl = [&](bool enable) { buttonSubscribed = enable; return true; };
+    auto buttonSource = [&] { return std::exchange(press, std::nullopt); };
+    CHECK(!app.enablePowerButton({}, buttonSource) && !app.enablePowerButton(buttonControl, {}));
+    CHECK(app.enablePowerButton(buttonControl, buttonSource) && !app.enablePowerButton(buttonControl, buttonSource));
+    auto button = app.kernel.powerButton;
+    CHECK(button && button != device);
+    CHECK(!rpc(iterator, MIG_io_iterator_reset) && status(0));
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[7] == device);
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && !msg[7]);
+    uint32_t query[27]{0, 1, 96};
+    std::copy_n(match.data() + 14, 24, query + 3);
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && msg[7] == device);
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, query) && msg[1] == 40 && msg[7]);
+    auto services = msg[7];
+    CHECK(!rpc(main, 2884, match, true) && msg[1] == 40 && msg[7] && msg[7] != services);
+    auto published = msg[7];
+    for (auto expected : {device, button, 0u}) {
+        for (auto cursor : {services, published})
+            CHECK(!rpc(cursor, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == expected);
+    }
+    CHECK(!rpc(main, 2884, terminate, true) && msg[1] == 40 && msg[7]);
+    CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
     uint32_t conforms[9]{0, 1, 0, 18};
     std::memcpy(conforms + 4, "IOHIDEventService", 18);
+    CHECK(!rpc(button, MIG_io_object_get_class) && msg[10] == 18 && !std::memcmp(msg + 11, conforms + 4, 18));
+    CHECK(!rpc(button, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+    CHECK(!rpc(button, MIG_io_registry_entry_get_name) && msg[10] == 19 &&
+          !std::memcmp(msg + 11, "WSApplePowerButton", 19));
     CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
     conforms[4] ^= 1;
     CHECK(!rpc(device, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && !msg[9]);
     constexpr auto sender = iuwp::KernelMessages::digitizerID;
+    constexpr auto buttonID = iuwp::KernelMessages::powerButtonID;
+    CHECK(buttonID != sender && !rpc(button, MIG_io_registry_entry_get_registry_entry_id) && msg[1] == 44 &&
+          !msg[8] && (msg[9] | (uint64_t(msg[10]) << 32)) == buttonID);
     CHECK(!rpc(device, MIG_io_registry_entry_get_registry_entry_id) && msg[1] == 44 && !msg[8] &&
           (msg[9] | (uint64_t(msg[10]) << 32)) == sender);
     uint32_t table[12]{0, 1, 36, 0xd3};
@@ -235,21 +269,32 @@ static int digitizerRPC() {
           msg[10] == 19 && !std::memcmp(msg + 11, "WSAppleTouchScreen", 19));
 
     constexpr uint32_t buffer = 4096;
-    auto property = [&]<size_t N>(const char (&key)[N], bool buffered) {
+    auto property = [&]<size_t N>(uint32_t service, const char (&key)[N], bool buffered) {
         constexpr size_t n = 7 + (N + 3) / 4;
         uint32_t body[n + 5]{0, 1, 0, 1, 0, 0, N};
         std::memcpy(body + 7, key, N);
         body[n + 1] = buffer;
-        body[n + 3] = 64;
-        return rpc(device, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
+        body[n + 3] = 1024;
+        return rpc(service, buffered ? MIG_io_registry_entry_get_property_bin_buf : MIG_io_registry_entry_get_property_bin,
                    std::span<const uint32_t>(body, n + (buffered ? 5 : 1)));
     };
     auto value = msg + buffer / 4;
-    CHECK(!property("QueueSize", true) && msg[1] == 64 && !msg[10] && msg[13] == 16 &&
+    CHECK(!property(device, "QueueSize", true) && msg[1] == 64 && !msg[10] && msg[13] == 16 &&
           value[0] == 0xd3 && value[1] == 0x84000020 && value[2] == 16372 && !value[3]);
-    CHECK(!property("HIDEventServiceProperties", false) && msg[1] == 56 && msg[7] == 8192 && !msg[8] &&
+    CHECK(!property(device, "HIDEventServiceProperties", false) && msg[1] == 56 && msg[7] == 8192 && !msg[8] &&
           msg[10] == msg[13] && msg[10] > 8 && msg[2048] == 0xd3 && msg[2049] == 0x8100000a);
-    CHECK(!property("VendorID", true) && status(0xe00002f0));
+    CHECK(!property(device, "VendorID", true) && status(0xe00002f0));
+    CHECK(!property(button, "HIDEventServiceProperties", true) && msg[1] == 64 && !msg[10] && msg[13] <= 1024);
+    std::array<iuwp::IOPropertyInfo, 10> info{};
+    CHECK(iuwp::ioServiceMatch({reinterpret_cast<const uint8_t*>(value), msg[13]}, info));
+    CHECK(info[1].key == "Built-In" && info[1].kind == 11 && info[1].scalar == 1 &&
+          info[2].key == "DisplayIntegrated" && info[2].kind == 11 && !info[2].scalar &&
+          info[5].key == "PrimaryUsagePage" && info[5].scalar == 0x0c &&
+          info[6].key == "PrimaryUsage" && info[6].scalar == 0x30 &&
+          info[9].key == "QueueSize" && info[9].scalar == 16372);
+    CHECK(!property(button, "DeviceUsagePairs", true) && msg[13] == 72 && value[1] == 0x82000001 &&
+          value[2] == 0x81000002 && !std::memcmp(value + 4, "DeviceUsagePage", 16) && value[9] == 0x0c &&
+          !std::memcmp(value + 12, "DeviceUsage", 12) && value[16] == 0x30);
 
     uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
     CHECK(!rpc(device, MIG_io_service_open_extended, open, true) && status(uint32_t(-304)));
@@ -313,24 +358,66 @@ static int digitizerRPC() {
     CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 1);
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
     CHECK(!rpc(client, 2864, unmap, true) && status(4) && views.contains(address));
-    CHECK(app.pollDigitizer() && !app.messageSize(wake));
+
+    // The two plugins own separate mappings, notification rights and
+    // subscription lifetimes, even when both sources become ready together.
+    auto buttonWake = trap(M_mach_reply_port);
+    CHECK(!rpc(button, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && msg[7] != client);
+    auto buttonClient = msg[7];
+    CHECK(!rpc(buttonClient, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
+    CHECK(!rpc(buttonClient, 2863, map, true) && status(3) && views.size() == 1 && subscribed);
+    guest.sessionLimit = 2;
+    CHECK(!rpc(buttonClient, 2863, map, true) && msg[1] == 52 && !msg[8] && msg[11] == 16384 && !msg[12]);
+    auto buttonAddress = msg[9] | (uint64_t(msg[10]) << 32);
+    CHECK(buttonAddress != address && views.size() == 2 && views.contains(buttonAddress));
+    auto* buttonPage = static_cast<uint8_t*>(views.at(buttonAddress).owner.get());
+    CHECK(buttonPage != page && !buttonSubscribed);
+    notify[1] = buttonWake;
+    CHECK(!rpc(buttonClient, 2867, notify, true) && status(0) && buttonSubscribed && subscribed);
+    app.trace = true;
+    CHECK(app.pollDigitizer() && !app.messageSize(wake) && !app.messageSize(buttonWake));
+    press.emplace(900000000, 980000000);
     point = IuwpPointer{IUWP_POINTER_DOWN, 1, 0.25f, 0.75f, 1000000000};
-    CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24 && !app.messageSize(discovery));
+    CHECK(app.pollDigitizer() && !point && !press && app.messageSize(wake) == 24 &&
+          app.messageSize(buttonWake) == 24 && !app.messageSize(discovery));
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, buttonWake}) && msg[1] == 24 &&
+          msg[3] == buttonWake && !msg[5] && !app.messageSize(buttonWake) && app.messageSize(wake) == 24);
+    const uint32_t header[]{16372, 0, 128};
+    CHECK(!std::memcmp(buttonPage, header, sizeof header));
+    auto keyboard = [&](size_t offset, uint32_t ticks, uint32_t down) {
+        const uint32_t record[]{60, ticks, 0, uint32_t(buttonID), uint32_t(buttonID >> 32), 1, 0, 1,
+                                32, 3, 1, 0, 0x0030000c, down, 0, 1};
+        return !std::memcmp(buttonPage + sizeof header + offset, record, sizeof record);
+    };
+    CHECK(keyboard(0, 21600000, 1) && keyboard(64, 23520000, 0));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && msg[3] == wake && !msg[5]);
     CHECK(word(0) == 16372 && !word(4) && word(8) == 380 && word(12) == 376);
     CHECK(word(16) == 24000000 && !word(20)); // One second at the guest 125/3 timebase.
     CHECK((word(24) | (uint64_t(word(28)) << 32)) == sender && word(40) == 2 &&
           word(44) == 160 && word(48) == 11 && word(96) == 7 && word(228) == 1 && word(236) == 11);
+    std::memcpy(buttonPage + 4, buttonPage + 8, 4);
+    CHECK(app.pollDigitizer() && !word(4) && word(8) == 380 && !app.messageSize(buttonWake));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, buttonClient}) &&
+          !buttonSubscribed && subscribed && views.size() == 1 && views.contains(address));
+    guest.sessionLimit = 1;
     // Wake only on the empty-to-nonempty transition. Advance the consumer's
     // head in the actual mapped page before the final lift.
     point = IuwpPointer{IUWP_POINTER_MOVE, 1, 0.5f, 0.5f, 1010000000};
     CHECK(app.pollDigitizer() && !point && word(8) == 760 && !app.messageSize(wake));
+    uint32_t malformed = 4;
+    std::memcpy(page + 4, &malformed, 4);
+    std::memcpy(page + 8, &malformed, 4);
+    CHECK(app.pollDigitizer() && !app.messageSize(wake)); // Forged tail cannot acknowledge an event.
+    uint32_t tail = 760;
+    std::memcpy(page + 8, &tail, 4);
     std::memcpy(page + 4, page + 8, 4);
+    CHECK(app.pollDigitizer() && app.pollDigitizer() && !app.messageSize(wake));
     point = IuwpPointer{IUWP_POINTER_UP, 1, 0.5f, 0.5f, 1020000000};
     CHECK(app.pollDigitizer() && !point && word(8) == 1140 && word(760 + 96) == 3);
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && !msg[5]);
     notify[1] = 0;
     CHECK(!rpc(client, 2867, notify, true) && status(0) && !subscribed && stops == 1 && !app.pollDigitizer());
+    app.trace = false;
     notify[1] = wake;
     CHECK(!rpc(client, 2867, notify, true) && status(0xe00002d5) && starts == 1);
     unmap[8] ^= 1;
@@ -353,6 +440,11 @@ static int digitizerRPC() {
     unmap[8] = msg[10];
     notify[1] = wake;
     CHECK(!rpc(client, 2867, notify, true) && status(0) && subscribed && starts == 2);
+    app.trace = true;
+    point = IuwpPointer{IUWP_POINTER_CANCEL, 1, 0.5f, 0.5f, 1030000000};
+    CHECK(app.pollDigitizer() && !point && app.messageSize(wake) == 24);
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, wake}) && msg[1] == 24 && !msg[5]);
+    app.trace = false;
     method[2] = 1;
     CHECK(!rpc(client, MIG_io_connect_method, method) && msg[1] == 52 && !msg[8]);
     notify[1] = 0;
@@ -418,8 +510,8 @@ static int systemPower() {
     return 0;
 }
 
-static std::array<uint32_t, 45> linearBGRA() {
-    // IOSurfaceCreate, parent 0, private 17 x 3 BGRA with implicit row padding.
+static std::array<uint32_t, 45> linearSurface(uint32_t format) {
+    // IOSurfaceCreate, parent 0, private 17 x 3 with implicit row padding.
     std::array<uint32_t, 45> create{0, 1, 0, 1, 0, 0, 112};
     auto dict = create.data() + 7;
     dict[0] = 0xd3; dict[1] = 0x81000003;
@@ -428,9 +520,147 @@ static std::array<uint32_t, 45> linearBGRA() {
     dict[10] = 0x08000010; std::memcpy(dict + 11, "IOSurfaceHeight", 16);
     dict[15] = 0x04000020; dict[16] = 3;
     dict[18] = 0x08000015; std::memcpy(dict + 19, "IOSurfacePixelFormat", 21);
-    dict[25] = 0x84000020; dict[26] = 0x42475241;
+    dict[25] = 0x84000020; dict[26] = format;
     create[39] = 0xc68;
     return create;
+}
+
+static int deviceTreeButtons(bool d27ap) {
+    Guest guest;
+    guest.nextMapping = 8192;
+    iuwp::Ports app(123);
+    if (d27ap) app.enableIOKit(true);
+    else app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{0x1513, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    uint32_t tree[9]{0, 1, 0, 13};
+    std::memcpy(tree + 4, "IODeviceTree", 13);
+    // Profile nodes exist even without an attached display.
+    auto buttons = app.kernel.buttons, product = app.kernel.product, chosen = app.kernel.chosen;
+    CHECK(bool(chosen) == d27ap && (!d27ap || (chosen != product && chosen != buttons)));
+    CHECK(bool(buttons) == d27ap && bool(product) == d27ap && (!d27ap || buttons != product));
+    auto profileNodes = [&](uint32_t it) {
+        if (d27ap) {
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == buttons);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == product);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == chosen);
+        }
+        CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+        return 0;
+    };
+    CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7]);
+    CHECK(!profileNodes(msg[7]));
+    app.setDisplay({390, 844, 3});
+    for (auto [node, fullName] : {std::pair{buttons, "IODeviceTree:/buttons"},
+                                  std::pair{product, "IODeviceTree:/product"},
+                                  std::pair{chosen, "IODeviceTree:/chosen"}}) {
+        const auto length = uint32_t(std::strlen(fullName) + 1);
+        uint32_t path[10]{0, 1, 0, length};
+        std::memcpy(path + 4, fullName, length);
+        CHECK(!rpc(main, MIG_io_registry_entry_from_path, path));
+        if (!d27ap) {
+            CHECK(msg[1] == 36 && msg[8] == 0xe00002f0);
+            continue;
+        }
+        CHECK(msg[1] == 40 && msg[7] == node && node != app.kernel.armIO && node != app.kernel.displayNode);
+        CHECK(!rpc(node, MIG_io_registry_entry_get_name) && msg[1] == 52 && !msg[8] && !msg[9] &&
+              msg[10] == length - 14 && !std::memcmp(msg + 11, fullName + 14, length - 14));
+        CHECK(!rpc(node, MIG_io_object_get_class) && msg[1] == 60 && !msg[8] && !msg[9] &&
+              msg[10] == 16 && !std::memcmp(msg + 11, "IORegistryEntry", 16));
+    }
+    for (auto options : {0u, 1u}) {
+        tree[8] = options;
+        CHECK(!rpc(main, MIG_io_registry_create_iterator, tree) && msg[1] == 40 && msg[7]);
+        auto it = msg[7];
+        for (int pass = 0; pass < 2; ++pass) {
+            if (pass) CHECK(!rpc(it, MIG_io_iterator_reset) && msg[1] == 36 && !msg[8]);
+            CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.armIO);
+            if (options) CHECK(!rpc(it, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.displayNode);
+            CHECK(!profileNodes(it));
+        }
+    }
+    // D27AP stores little-endian words and NUL-terminated strings as OSData.
+    auto property = [&](uint32_t node, std::string_view key, const auto& value) {
+        uint32_t expected[]{0xd3, 0x8a000000u | uint32_t(sizeof value), 0, 0};
+        static_assert(sizeof value <= 8);
+        std::memcpy(expected + 2, &value, sizeof value);
+        constexpr auto size = 8 + (sizeof value + 3) / 4 * 4;
+        uint32_t query[20]{0, 1, 0, 1, 0, 0, uint32_t(key.size() + 1)};
+        auto end = 7 + (key.size() + 4) / 4;
+        CHECK(end + 5 <= std::size(query));
+        std::memcpy(query + 7, key.data(), key.size());
+        query[end + 1] = 4096;
+        query[end + 3] = size;
+        auto body = std::span(query, end + 5);
+        constexpr auto buffered = MIG_io_registry_entry_get_property_bin_buf;
+        CHECK(!rpc(app.kernel.displayNode, buffered, body) && msg[1] == 36 && msg[8] == 0xe00002f0);
+        if (!d27ap) return 0;
+        CHECK(!rpc(node == buttons ? product : buttons, buffered, body) && msg[1] == 36 && msg[8] == 0xe00002f0);
+        CHECK(!rpc(node, buffered, body) && msg[1] == 64 && !msg[7] && !msg[10] && msg[13] == size && !msg[15] &&
+              !std::memcmp(msg + 1024, expected, size));
+        auto mapping = guest.nextMapping;
+        CHECK(!rpc(node, MIG_io_registry_entry_get_property_bin, body.first(end + 1)) && msg[1] == 56 &&
+              msg[7] == mapping && msg[10] == size && msg[13] == size &&
+              !std::memcmp(msg + mapping / 4, expected, size));
+        uint32_t scoped[23]{};
+        std::memcpy(scoped, tree, 8 * sizeof(uint32_t));
+        std::ranges::copy(body.subspan(5), scoped + 8);
+        auto plane = std::span(scoped, body.size() + 3);
+        CHECK(!rpc(node, buffered, plane) && msg[1] == 64 &&
+              msg[13] == size && !std::memcmp(msg + 1024, expected, size));
+        scoped[4] ^= 1;
+        CHECK(!rpc(node, buffered, plane) && msg[1] == 36 && msg[8] == 0xe00002f0);
+        query[7] ^= 1;
+        CHECK(!rpc(node, buffered, body) && msg[1] == 36 && msg[8] == 0xe00002f0);
+        return 0;
+    };
+    CHECK(!property(buttons, "home-button-type", 2u));
+    CHECK(!property(product, "artwork-scale-factor", 3u));
+    CHECK(!property(product, "artwork-device-subtype", 2532u));
+    CHECK(!property(product, "artwork-device-idiom", "phone"));
+    CHECK(!property(product, "artwork-dynamic-displaymode", "0"));
+    CHECK(!property(product, "artwork-display-gamut", "P3"));
+    CHECK(!property(product, "graphics-featureset-class", "APPLE8"));
+    CHECK(!property(chosen, "display-scale", 3u));
+    iuwp::KernelMessages::IOObject client{0, app.kernel.framebuffer};
+    iuwp::KernelMessages::SwapReply offer{};
+    iuwp::IOSurfaceStore surfaces;
+    iuwp::IOMethodRequest pitch{};
+    pitch.selector = 28;
+    pitch.scalarCapacity = 1;
+    auto dotPitch = [&](uint32_t status) {
+        auto reply = app.kernel.framebufferMethod({}, pitch, client, surfaces, offer);
+        return reply.size() == (status ? 36 : 60) && iuwp::field<uint32_t>(reply.data() + 32) == status &&
+               (status || (iuwp::field<uint32_t>(reply.data() + 40) == 1 &&
+                           iuwp::field<uint64_t>(reply.data() + 44) == 460));
+    };
+    CHECK(dotPitch(d27ap ? 0 : 0xe00002c7));
+    app.setDisplay({393, 852, 3});
+    CHECK(dotPitch(d27ap ? 0 : 0xe00002c7));
+    pitch.scalarCapacity = 2;
+    CHECK(dotPitch(0xe00002c2));
+    pitch.scalarCapacity = 1;
+    app.setDisplay({393, 852, 2});
+    CHECK(dotPitch(0xe00002c7));
+    app.setDisplay({392, 852, 3});
+    CHECK(dotPitch(0xe00002c7));
+    if (chosen) {
+        uint32_t query[16]{0, 1, 0, 1, 0, 0, 14};
+        std::memcpy(query + 7, "display-scale", 14);
+        CHECK(!rpc(chosen, MIG_io_registry_entry_get_property_bin_buf, query) &&
+              msg[1] == 36 && msg[8] == 0xe00002f0);
+    }
+    return 0;
 }
 
 static int mobileFramebuffer() {
@@ -464,6 +694,76 @@ static int mobileFramebuffer() {
     CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
 
     app.setDisplay({393, 852, 3});
+    {
+        // CoreBrightness looks up one property, then checks the service class.
+        uint32_t query[18]{0, 1, 60, 0xd3, 0x81000001, 0x08000010};
+        std::memcpy(query + 6, "IOPropertyMatch", 16);
+        query[10] = 0x81000001;
+        query[11] = 0x08000012;
+        std::memcpy(query + 12, "backlight-control", 18);
+        query[17] = 0x8b000001;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && !msg[7]);
+        app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
+        CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, query) && msg[1] == 40 && msg[7]);
+        auto iterator = msg[7];
+        CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7]);
+        auto light = msg[7];
+        CHECK(light == app.kernel.backlight && light != app.kernel.framebuffer);
+        CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+        query[17] = 0x8b000000;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && msg[1] == 40 && !msg[7]);
+        query[17] = 0x8b000001;
+        query[11] ^= 1;
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, query) && int32_t(msg[8]) == -304);
+        uint32_t conforms[9]{0, 1, 0, 18};
+        std::memcpy(conforms + 4, "AppleARMBacklight", 18);
+        CHECK(!rpc(light, MIG_io_object_conforms_to, conforms) && msg[1] == 40 && !msg[8] && msg[9] == 1);
+        conforms[4] ^= 1;
+        CHECK(!rpc(light, MIG_io_object_conforms_to, conforms) && !msg[8] && !msg[9]);
+        uint32_t params[17]{0, 1, 0, 1, 0, 0, 20};
+        std::memcpy(params + 7, "IODisplayParameters", 20);
+        params[13] = 4096;
+        params[15] = 128;
+        CHECK(!rpc(light, MIG_io_registry_entry_get_property_bin_buf, params) && msg[1] == 64 &&
+              !msg[7] && !msg[10] && msg[13] == 92 && !msg[15]);
+        const auto data = msg + 1024;
+        CHECK(data[0] == 0xd3 && data[1] == 0x81000001 && data[2] == 0x0800000b &&
+              !std::memcmp(data + 3, "brightness", 11) && data[6] == 0x81000003);
+        CHECK(!std::memcmp(data + 8, "min", 4) && data[9] == 0x04000020 && !data[10] && !data[11]);
+        CHECK(!std::memcmp(data + 13, "max", 4) && data[14] == 0x04000020 && data[15] == 65535 && !data[16]);
+        CHECK(!std::memcmp(data + 18, "value", 6) && data[20] == 0x84000020 && data[21] == 65535 && !data[22]);
+        params[7] ^= 1;
+        CHECK(!rpc(light, MIG_io_registry_entry_get_property_bin_buf, params) && msg[8] == 0xe00002f0);
+        // Read the two calibration properties on the IOService plane
+        // with kIORegistryIterateRecursively | kIORegistryIterateParents.
+        auto readLight = [&](std::string_view key) {
+            uint32_t body[24]{0, 1, 0, 10};
+            std::memcpy(body + 4, "IOService", 10);
+            body[8] = uint32_t(key.size() + 1);
+            auto end = 9 + (key.size() + 4) / 4;
+            if (end + 5 > std::size(body)) return 0u;
+            std::memcpy(body + 9, key.data(), key.size());
+            body[end] = 3;
+            body[end + 1] = 4096;
+            body[end + 3] = 512;
+            if (rpc(light, MIG_io_registry_entry_get_property_bin_buf, std::span(body, end + 5)) ||
+                msg[1] != 64 || msg[7] || msg[10] || msg[15]) return 0u;
+            return msg[13];
+        };
+        CHECK(readLight("backlight-control") == 8 && data[0] == 0xd3 && data[1] == 0x8b000001);
+        auto bytes = readLight("backlight-calibration-parameters");
+        iuwp::IOPropertyInfo fields[6]{};
+        CHECK(bytes && bytes <= 512 && iuwp::ioServiceMatch({reinterpret_cast<const uint8_t*>(data), bytes}, fields));
+        const char* names[]{"lMaxProduct", "lMidProduct", "lMinProduct", "lMaxPanel", "lMidPanel", "lMinPanel"};
+        for (size_t i = 0; i < 6; ++i)
+            CHECK(fields[i].key == names[i] && fields[i].kind == 4 && fields[i].scalar == fields[i % 3].scalar);
+        CHECK(readLight("backlight-marketing-table") == 28 && data[0] == 0xd3 && data[1] == 0x8a000014);
+        CHECK(data[2] == fields[2].scalar && data[4] == fields[1].scalar && data[6] == fields[0].scalar);
+        for (size_t i = 2; i < 6; ++i) CHECK(data[i] && data[i] < data[i + 1]);
+        CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, light}));
+        CHECK(rpc(light, MIG_io_object_conforms_to, conforms) == idroid::ipc::MACH_SEND_INVALID_DEST);
+        app.kernel.scanout = {};
+    }
     uint32_t path[10]{0, 1, 0, 21}, plane[8]{0, 1, 0, 13};
     std::memcpy(path + 4, "IODeviceTree:/arm-io", 21);
     std::memcpy(plane + 4, "IODeviceTree", 13);
@@ -592,7 +892,7 @@ static int mobileFramebuffer() {
     CHECK(!rpc(client, MIG_io_connect_method, limits) && msg[1] == 92 && !msg[8] && msg[9] == 40 &&
           msg[10] == 63 && msg[11] == 63 && msg[12] == 262144 && !msg[13] && msg[14] == 16384 && !msg[15] &&
           msg[16] == 16384 && !msg[17] && msg[18] == 0x10000 && !msg[19] && !msg[20] && !msg[21] && !msg[22]);
-    auto create = linearBGRA();
+    auto create = linearSurface(0x42475241);
     auto dict = create.data() + 7;
     iuwp::IOPropertyInfo fields[3]{};
     auto properties = std::span(reinterpret_cast<const uint8_t*>(dict), 112);
@@ -673,9 +973,53 @@ static int mobileFramebuffer() {
     panel[pool] ^= 1;
     panel[flag] = 0x0b000002;
     CHECK(!layout());
+    // IconServices requests ordinary, unprotected BGRA icon storage.
+    panel = {0xd3, 0x81000009};
+    intField("IOSurfaceCacheMode", 0); intField("IOSurfaceWidth", 192);
+    intField("IOSurfacePixelFormat", 0x42475241); intField("IOSurfaceBytesPerRow", 768);
+    intField("IOSurfaceHeight", 192);
+    intField("IOSurfaceAllocateFromSuperbuffer", 0);
+    auto superbuffer = panel.size() - 2;
+    intField("IOSurfaceProtectionOptions", 0);
+    auto protection = panel.size() - 2;
+    intField("IOSurfaceBytesPerElement", 4);
+    keyField("IOSurfaceName");
+    textField(0x89000000, "iconservicesagent");
+    const iuwp::IOSurfaceLayout icon{192, 192, 768, 0, 0x42475241, 147456, 4};
+    CHECK(layout() == icon);
+    for (auto index : {superbuffer, protection}) {
+        panel[index] = 1;
+        CHECK(!layout());
+        panel[index] = 0;
+    }
+    // An integer reference to width must not bypass the zero-only rule.
+    panel[protection - 1] = 0x0c000004;
+    panel.erase(panel.begin() + protection, panel.begin() + protection + 2);
+    CHECK(!layout());
+    panel[protection - 1] = 0x0c000002;
+    CHECK(layout() == icon);
+    // SpringBoard 24C69 on D27. The full-screen intermediate has padding
+    // and a different format from the final BGRA framebuffer.
+    panel = {0xd3, 0x8100000a};
+    intField("IOSurfaceWidth", 1170); intField("IOSurfaceBytesPerElement", 4);
+    intField("IOSurfacePixelFormat", 0x77333072); intField("IOSurfaceBytesPerRow", 4864);
+    intField("IOSurfaceHeight", 2532); intField("IOSurfaceCacheMode", 1024);
+    intField("IOSurfaceAllocSize", 12320768); intField("IOSurfaceMapCacheAttribute", 2);
+    keyField("IOSurfacePixelSizeCastingAllowed");
+    panel.push_back(0x0b000001);
+    keyField("IOSurfaceName");
+    textField(0x89000000, "SpringBoard");
+    const iuwp::IOSurfaceLayout wide{1170, 2532, 4864, 0, 0x77333072, 12320768, 4};
+    CHECK(panel.size() * 4 == 392 && layout() == wide);
+    auto invalidWide = wide;
+    invalidWide.allocSize = wide.stride * wide.height - 1;
+    CHECK(!iuwp::validSurfaceLayout(invalidWide));
+    invalidWide = wide;
+    invalidWide.bytesPerElement = 3;
+    CHECK(!iuwp::validSurfaceLayout(invalidWide));
     for (auto index : {4, 5, 33, 39}) {
         auto saved = create[index];
-        create[index] = index == 39 ? 0x11f : 1; // Parent, non-BGRA or insufficient capacity.
+        create[index] = index == 39 ? 0x11f : 1; // Parent, unknown format or insufficient capacity.
         CHECK(!rpc(client, MIG_io_connect_method, create) && msg[1] == 36 && msg[8] && views.empty());
         create[index] = saved;
     }
@@ -785,7 +1129,12 @@ static int mobileFramebuffer() {
     app.kernel.initiallyBlank = [&] { return blank; };
     CHECK(!method(fb, clear));
     blank = true;
-    for (auto offset : {0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x2e8, 0x82c}) {
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 1;
+    clearBody[0x194 / 4] = 0;
+    CHECK(!method(fb, clear) && !method(fb, drain));
+    clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
+    clearBody[0x194 / 4] = 0xff000000;
+    for (auto offset : {0x48, 0xd8, 0xe0, 0x18c, 0x190, 0x194, 0x19c, 0x2e8, 0x808, 0x82c}) {
         clearBody[offset / 4] ^= 1;
         CHECK(!method(fb, clear) && !method(fb, drain));
         clearBody[offset / 4] ^= 1;
@@ -808,6 +1157,13 @@ static int mobileFramebuffer() {
     CHECK(!method(fb, end)); // The configured panel is larger than this surface.
     app.kernel.display = {17, 3, 1};
     CHECK(!method(fb, end) && msg[8] == 0xe00002d5 && !surfaceTrap(3, source));
+    // Same dimensions and bytes per element, but never a BGRA scanout.
+    CHECK(!rpc(client, MIG_io_connect_method, linearSurface(0x77333072)) &&
+          created() && msg[28] == 0x77333072);
+    swap[0xdc / 4] = msg[16];
+    CHECK(!method(fb, end) && msg[8] == iuwp::IOSurfaceStore::unsupported && !attempts);
+    CHECK(!surfaceTrap(5, swap[0xdc / 4]) && views.size() == 2);
+    swap[0xdc / 4] = source;
     for (auto offset : {0xd8, 0xdc, 0xe0, 0xec, 0xf4, 0x14c, 0x158, 0x18c, 0x190, 0x2e8, 0x30c}) {
         swap[offset / 4] ^= 0x80000000;
         CHECK(!method(fb, end));
@@ -869,10 +1225,46 @@ static int mobileFramebuffer() {
           screen.take(panelCopy, shown) && !shown.surface && !shown.epoch && shown.token == removed &&
           !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB() && panelCopy.bgra.size() == expected.size());
     for (size_t i = 0; i < panelCopy.bgra.size(); ++i) CHECK(panelCopy.bgra[i] == (i % 4 == 3 ? 255 : 0));
+    // A second primary withdrawal retains the same backdrop and ownership.
+    previous = removed;
+    CHECK(method(other, begin));
+    cancel[4] = clearBody[0xd8 / 4] = msg[11];
+    CHECK(!method(other, clear) && removed == previous && method(other, cancel));
+    CHECK(method(fb, begin));
+    wait[4] = clearBody[0xd8 / 4] = msg[11];
+    for (auto offset : {0x38, 0x40, 0x48, 0x4c, 0x50, 0xd8, 0xe0, 0x194, 0x1a0, 0x2e8, 0x394, 0x58c, 0x82c}) {
+        clearBody[offset / 4] ^= 1;
+        CHECK(!method(fb, clear) && !method(fb, wait) && !method(fb, drain) && removed == previous);
+        clearBody[offset / 4] ^= 1;
+    }
+    // The NULL primary still carries mode and single-byte flags. Check
+    // each range without consuming the token on malformed requests.
+    for (unsigned i = 0; i < 14; ++i) clearBody[i] = i + 1;
+    for (auto flag : {0x10, 0x100}) {
+        clearBody[0x48 / 4] = flag;
+        CHECK(!method(fb, clear) && !method(fb, wait) && removed == previous);
+    }
+    clearBody[0x48 / 4] = 0x2e;
+    clearBody[0x19c / 4] = 8;
+    CHECK(!method(fb, clear) && removed == previous);
+    clearBody[0x19c / 4] = 7;
+    auto clearBytes = reinterpret_cast<uint8_t*>(clearBody);
+    for (auto offset : {0x396, 0x398, 0x3af, 0x3b1, 0x3b3, 0x58e, 0x808}) {
+        clearBytes[offset] = 2;
+        CHECK(!method(fb, clear) && !method(fb, wait) && removed == previous);
+        clearBytes[offset] = 1;
+    }
+    CHECK(method(fb, clear) && removed == wait[4] && method(fb, wait) && method(fb, drain) &&
+          !method(fb, clear) && attempts == 3 && !presented);
+    clearBody[0x19c / 4] = 0;
+    std::fill_n(clearBody, 14, 0u);
+    clearBody[0x48 / 4] = 0;
+    for (auto offset : {0x396, 0x398, 0x3af, 0x3b1, 0x3b3, 0x58e, 0x808}) clearBytes[offset] = 0;
+    CHECK(screen.take(panelCopy, shown) && !shown.surface && !shown.epoch &&
+          shown.token == removed && !screen.pointerGeneration(shown) && !panelCopy.variedBootRGB());
     previous = removed;
     CHECK(method(fb, begin));
     wait[4] = clearBody[0xd8 / 4] = msg[11];
-    CHECK(!method(fb, clear));
     clearBody[0x18c / 4] = clearBody[0x190 / 4] = 0x80000007;
     clearBody[0x194 / 4] = 0xff000000;
     CHECK(method(fb, clear) && removed == wait[4] && method(fb, drain) && method(fb, wait));
@@ -1034,6 +1426,10 @@ static int localSendOnceDescriptors() {
     once = w[7];
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, target, 1, UINT32_MAX}));
     CHECK(portRefs(app, guest, task, reply, once, 4, 1));
+    const uint32_t late[]{18, 24, once, 0, 0, 42};
+    CHECK(send(late) == MACH_SEND_INVALID_DEST && portRefs(app, guest, task, reply, once, 4, 1));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, once}));
+    CHECK(send(late) == MACH_SEND_INVALID_RIGHT);
     return 0;
 }
 
@@ -1361,6 +1757,60 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    // The first export makes a send right only for the peer. A later local
+    // MAKE_SEND must be transferable through that same WSM endpoint.
+    for (bool localMessage : {false, true}) {
+        const auto callback = trap(M_mach_reply_port);
+        auto forward = [&](uint32_t disposition) {
+            const uint32_t packet[]{0x80000013, 40, port, 0, 0, 0x40000000, 1, callback, 0, disposition << 16};
+            std::memcpy(guest.words, packet, sizeof packet);
+            return trap(M_mach_msg_trap, {0, 0x11, sizeof packet});
+        };
+        CHECK(callback && !forward(20) && take(0x40000000) && word(9) == (17u << 16));
+        const auto remote = word(7);
+        CHECK(remote && supervisor.call(SessionIpc::type, remote) == TYPE_SEND);
+        CHECK(forward(19) == MACH_SEND_INVALID_RIGHT && forward(17) == MACH_SEND_INVALID_RIGHT);
+        if (localMessage) {
+            const auto carrier = trap(M_mach_reply_port);
+            const uint32_t local[]{0x80000014, 40, carrier, 0, 0, 42, 1, callback, 0, 20 << 16};
+            std::memcpy(guest.words, local, sizeof local);
+            CHECK(carrier && !trap(M_mach_msg_trap, {0, 0x103, sizeof local, sizeof guest.words, carrier}));
+            CHECK(guest.words[5] == 42 && guest.words[7] == callback && guest.words[9] == (17u << 16));
+        } else {
+            CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, callback, callback, 20}));
+        }
+        CHECK(fill() && forward(17) == MACH_SEND_TIMED_OUT && take(0x1111));
+        CHECK(app.canReceive(callback) && portRefs(app, guest, task, reply, callback, 0, 1));
+        // The local queue holds the receive right, but this task still has
+        // its own send reference. Forwarding must not dequeue the receiver.
+        const auto waiting = trap(M_mach_reply_port);
+        const uint32_t pending[]{0x80000014, 40, waiting, 0, 0, 44, 1, callback, 0, 16 << 16};
+        std::memcpy(guest.words, pending, sizeof pending);
+        CHECK(waiting && !trap(M_mach_msg_trap, {0, 1, sizeof pending}) && !app.canReceive(callback));
+        CHECK(!forward(19) && take(0x40000000) && word(7) == remote && !app.canReceive(callback));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, waiting}));
+        CHECK(guest.words[5] == 44 && guest.words[7] == callback && app.canReceive(callback));
+        CHECK(!forward(19) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
+        CHECK(portRefs(app, guest, task, reply, callback, 0, 1));
+        CHECK(!forward(17) && take(0x40000000) && word(7) == remote && word(9) == (17u << 16));
+        CHECK(app.canReceive(callback) && portRefs(app, guest, task, reply, callback, 0, 0));
+        CHECK(forward(19) == MACH_SEND_INVALID_RIGHT && forward(17) == MACH_SEND_INVALID_RIGHT);
+        // Transfer the receiver after acquiring another local reference.
+        // One branch keeps an alias, the other moves both rights at once.
+        CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, callback, callback, 20}));
+        if (localMessage) {
+            const uint32_t both[]{0x80000013, 52, port, 0, 0, 43, 2, callback, 0, 16 << 16,
+                                  callback, 0, 17 << 16};
+            std::memcpy(guest.words, both, sizeof both);
+            CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof both}) && take(43) &&
+                  word(7) == remote && word(10) == remote && word(12) == (17u << 16));
+        } else {
+            CHECK(!forward(16) && take(0x40000000) && word(7) == remote);
+            CHECK(!forward(17) && take(0x40000000) && word(7) == remote);
+        }
+        CHECK(!app.canReceive(callback));
+        CHECK(!supervisor.call(SessionIpc::destroy, remote));
+    }
     for (uint32_t name : {0u, UINT32_MAX}) {
         for (uint32_t disposition : {19u, 20u, 21u, 22u}) {
             const uint32_t msg[]{0x80000013, 56, port, 0, 0, 0x2db7, 1, name, 0, disposition << 16, 0, 1, 0, 0};
@@ -1568,7 +2018,7 @@ static int bootTaskNames() {
 
 // Exercise the stock IOSurfaceCreateMachPort / IOSurfaceLookupFromMachPort ABI
 // through the two published boot services below, including the private WSM hop.
-static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
+static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, uint32_t format) {
     using namespace idroid::ipc;
     auto rpc = [](auto& endpoint, uint32_t dest, std::span<const uint32_t> body,
                   uint32_t method = MIG_io_connect_method, uint32_t capacity = sizeof(Guest::words)) {
@@ -1596,10 +2046,10 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
         client = msg[7];
         return 0;
     };
-    auto descriptor = [](const auto& msg) {
+    auto descriptor = [format](const auto& msg) {
         return msg[1] == 340 && msg[5] == 2965 && !msg[8] && msg[9] == 0x120 && msg[16] &&
                msg[18] == 384 && msg[20] == 17 && msg[22] == 3 && msg[24] == 128 && !msg[26] &&
-               msg[28] == 0x42475241 && msg[34] == 0x01010004 && !msg[82] && !msg[83] && !msg[84];
+               msg[28] == format && msg[34] == 0x01010004 && !msg[82] && !msg[83] && !msg[84];
     };
     auto pixels = [](auto& endpoint) -> uint32_t* {
         auto& msg = endpoint.guest.words;
@@ -1613,7 +2063,7 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
     auto& sent = tx.guest.words;
     auto& msg = rx.guest.words;
     auto& views = rx.guest.sessionViews;
-    CHECK(!rpc(tx, source, linearBGRA()) && descriptor(sent));
+    CHECK(!rpc(tx, source, linearSurface(format)) && descriptor(sent));
     const auto id = sent[16];
     auto* from = pixels(tx);
     CHECK(from);
@@ -1682,6 +2132,437 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive) {
     return 0;
 }
 
+static int bootReusedTaskNames(iuwp::SessionIpc& supervisor, uint32_t first, uint32_t second,
+                               auto& broker, uint32_t brokerInbox, auto& rx, uint32_t inbox, auto receive) {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    // Recreate a sibling with identical audit fields and image bytes. Only
+    // its WSM task ID distinguishes the two lifetimes.
+    const iuwp::BootAudit same{32, 501, 501, 55};
+    auto hello = [](SessionIpc& task, uint32_t dest) {
+        const uint32_t message[]{19, 24, dest, 0, 0, 45};
+        std::vector<uint8_t> wire(sizeof message), aux;
+        std::memcpy(wire.data(), message, sizeof message);
+        return task.send(wire, aux, 0);
+    };
+    uint32_t oldTask, oldName, oldPeer;
+    {
+        auto grant = supervisor.copyBootstrap(first, same, second);
+        SessionIpc target;
+        CHECK(grant.name && grant.second && target.bootChild(grant) && target.publishImage(same.version, {9}));
+        oldTask = target.call(SessionIpc::pid);
+        CHECK(oldTask && !hello(target, grant.name) && !receive(broker, brokerInbox));
+        CHECK(!hello(target, grant.second) && !receive(rx, inbox));
+        CHECK(!broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}));
+        oldName = broker.guest.words[128];
+        CHECK(!broker.sendName(oldName, 19) && !receive(rx, inbox));
+        oldPeer = rx.guest.words[7];
+        CHECK(!rx.trap(M_pid_for_task, {oldPeer, 516}) && rx.guest.words[129] == same.pid);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!broker.ports.peerImage(same.token()).empty()) {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(broker.trap(M_pid_for_task, {oldName, 516}) == 4 && rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    auto grant = supervisor.copyBootstrap(first, same, second);
+    SessionIpc replacement;
+    CHECK(grant.name && grant.second && replacement.bootChild(grant) && replacement.publishImage(same.version, {9}));
+    CHECK(replacement.call(SessionIpc::pid) != oldTask);
+    // WSM has dequeued both messages, but neither guest accepted the audit.
+    CHECK(!hello(replacement, grant.name) && receive(broker, brokerInbox, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(!hello(replacement, grant.second) && receive(rx, inbox, 24) == MACH_RCV_TOO_LARGE);
+    CHECK(broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}) == 5 && !broker.guest.words[128]);
+    CHECK(broker.sendName(oldName, 19) == MACH_SEND_INVALID_RIGHT && rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    CHECK(!hello(replacement, grant.name) && !receive(broker, brokerInbox));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, same.pid, 512}));
+    const auto name = broker.guest.words[128];
+    CHECK(name && name != oldName && !broker.sendName(name, 19) && !receive(rx, inbox));
+    CHECK(rx.guest.words[7] == UINT32_MAX);
+    CHECK(!hello(replacement, grant.second) && !receive(rx, inbox));
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox));
+    const auto peer = rx.guest.words[7];
+    CHECK(peer != oldPeer && !rx.trap(M_pid_for_task, {peer, 516}) && rx.guest.words[129] == same.pid);
+    CHECK(broker.trap(M_pid_for_task, {oldName, 516}) == 4 && broker.sendName(oldName, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(rx.trap(M_pid_for_task, {oldPeer, 516}) == 4);
+    return 0;
+}
+
+template<class Service>
+static int bootBrokeredTaskNames() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto first = supervisor.call(SessionIpc::allocate), second = supervisor.call(SessionIpc::allocate);
+    for (auto name : {service, first, second}) CHECK(name && !supervisor.call(SessionIpc::insert, name));
+    const iuwp::BootAudit root{10, 0, 0, 22}, mobile{16, 501, 501, 17}, subject{31, 501, 501, 51};
+    auto targetGrant = supervisor.copyBootstrap(first, subject, second);
+    SessionIpc target;
+    CHECK(targetGrant.name && targetGrant.second && target.bootChild(targetGrant));
+    CHECK(target.publishImage(subject.version, {7, 8, 9}));
+    auto receive = [](Service& s, uint32_t name, uint32_t capacity = sizeof(Guest::words)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s.ports.fireTimers();
+        return s.trap(M_mach_msg_trap, {0, 0x03000102, 0, capacity, name});
+    };
+    // Each service gets its own receive right and a send right to the other.
+    // The subject independently holds a send right to both services.
+    auto start = [&](Service& s, iuwp::BootAudit audit, uint32_t incoming, uint32_t outgoing, uint32_t& inbox) {
+        auto grant = supervisor.copyBootstrap(service, audit);
+        CHECK(!s.start(grant, audit));
+        const uint32_t request[]{0x1513, 24, s.dest, s.reply, 0, 42};
+        std::vector<uint8_t> wire(512), aux;
+        CHECK(!s.send(request) && !supervisor.poll(service, wire, aux));
+        uint32_t once;
+        std::memcpy(&once, wire.data() + 8, 4);
+        const uint32_t reply[]{0x80000012, 52, once, 0, 0, 43, 2, incoming, 0, 16 << 16, outgoing, 0, 19 << 16};
+        wire.resize(sizeof reply);
+        std::memcpy(wire.data(), reply, sizeof reply);
+        aux.clear();
+        CHECK(once && !supervisor.send(wire, aux, 0) && !receive(s, s.reply));
+        inbox = s.guest.words[7];
+        s.dest = s.guest.words[10];
+        CHECK(s.ports.canReceive(inbox) && s.dest && !s.ports.canReceive(s.dest));
+        return 0;
+    };
+    auto observe = [&](Service& s, uint32_t inbox, uint32_t dest) {
+        const uint32_t hello[]{19, 24, dest, 0, 0, 44};
+        std::vector<uint8_t> wire(sizeof hello), aux;
+        std::memcpy(wire.data(), hello, sizeof hello);
+        return !target.send(wire, aux, 0) && !receive(s, inbox) && s.guest.words[5] == 44 &&
+               !s.ports.peerImage(subject.token()).empty();
+    };
+    Service broker(root.pid), rx(mobile.pid);
+    uint32_t brokerInbox, inbox;
+    CHECK(!start(broker, root, first, second, brokerInbox) && !start(rx, mobile, second, first, inbox));
+    CHECK(observe(broker, brokerInbox, targetGrant.name));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, subject.pid, 512}));
+    auto name = broker.guest.words[128];
+    CHECK(name && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    broker.ports.enableTaskNameBroker();
+    CHECK(broker.sendName(name, 17) == MACH_SEND_INVALID_RIGHT);
+    CHECK(portRefs(broker.ports, broker.guest, broker.task, broker.reply, name, 0, 1));
+    auto& msg = rx.guest.words;
+    // A broker's message cannot establish the recipient's observation.
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox) && msg[7] == UINT32_MAX);
+    CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+    CHECK(!rx.ports.canWatchPeerExit(subject.pid));
+    CHECK(observe(rx, inbox, targetGrant.second));
+    CHECK(rx.ports.canWatchPeerExit(subject.pid));
+    CHECK(!broker.sendName(name, 19) && receive(rx, inbox, 24) == MACH_RCV_TOO_LARGE);
+    const uint32_t failure[]{0x80000013, 56, broker.dest, 0, 0, 107, 2,
+                             name, 0, 19 << 16, 2048, 0, 0x01000100, 4};
+    CHECK(!broker.send(failure) && receive(rx, inbox) && msg[5] == 107 && msg[7] == UINT32_MAX);
+    // The XPC reply carries the broker's audit trailer and the subject's
+    // read-only task name. The right is installed only after full copyout.
+    const uint32_t lookup[]{0x1513, 24, rx.dest, rx.reply, 0, 0x40000000};
+    CHECK(!rx.send(lookup) && !receive(broker, brokerInbox));
+    const auto once = broker.guest.words[2];
+    const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1, name, 0, 19 << 16, 0xfeedbeef};
+    CHECK(once && !broker.send(response) && !receive(rx, rx.reply));
+    const auto peer = msg[7];
+    CHECK(peer && peer != UINT32_MAX && msg[1] == sizeof response && msg[5] == 0x20000000 &&
+          msg[9] == (17u << 16) && msg[10] == 0xfeedbeef && msg[12] == 52 &&
+          !std::memcmp(msg + 16, root.token().data(), sizeof root.token()));
+    CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, peer, 0, 1));
+    CHECK(!rx.trap(M_pid_for_task, {peer, 516}) && msg[129] == subject.pid);
+    const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, 15, 8};
+    std::memcpy(msg, info, sizeof info);
+    CHECK(!rx.trap(M_mach_msg_trap, {0, 3, sizeof info, sizeof msg, rx.reply}) && !msg[8] && msg[9] == 8 &&
+          !std::memcmp(msg + 10, subject.token().data(), sizeof subject.token()));
+    CHECK(portRefs(rx.ports, rx.guest, peer, rx.reply, inbox, 1, 0, -303));
+    rx.ports.enableTaskNameBroker();
+    CHECK(!rx.ports.canQueryTaskNames());
+    CHECK(rx.trap(M_task_name_for_pid, {rx.task, subject.pid, 512}) == 5 && !msg[128]);
+    CHECK(rx.sendName(peer, 19) == MACH_SEND_INVALID_RIGHT && rx.sendName(peer, 17) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
+    CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
+    CHECK(!broker.sendName(name, 19) && !receive(rx, inbox));
+    const auto current = msg[7];
+    CHECK(!rx.trap(M_pid_for_task, {current, 516}) && msg[129] == subject.pid);
+    CHECK(!broker.sendName(name, 19) && SessionIpc::bootExec(targetGrant, subject.version + 1));
+    CHECK(!receive(rx, inbox) && msg[7] == UINT32_MAX);
+    CHECK(rx.trap(M_pid_for_task, {current, 516}) == 4 && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!bootReusedTaskNames(supervisor, first, second, broker, brokerInbox, rx, inbox, receive));
+    std::puts("Brokered task names require independent live peer audits");
+    return 0;
+}
+
+template<class Service>
+static int bootForegroundTaskNames() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto mailbox = supervisor.call(SessionIpc::allocate);
+    for (auto name : {service, mailbox}) CHECK(name && !supervisor.call(SessionIpc::insert, name));
+
+    // Only the first service image after launchd's root proxy can be a
+    // foreground broker. An ordinary root sibling can still observe senders.
+    const iuwp::BootAudit proxy{10, 0, 0, 21}, root{10, 0, 0, 22}, sibling{12, 0, 0, 23};
+    auto brokerGrant = supervisor.copyBootstrap(service, proxy, 0, true);
+    {
+        SessionIpc initial;
+        CHECK(brokerGrant.name && initial.bootChild(brokerGrant));
+        CHECK(!initial.enableTaskNameBroker());
+    }
+    CHECK(SessionIpc::bootExec(brokerGrant, root.version));
+    auto ordinaryGrant = supervisor.copyBootstrap(service, sibling);
+    Service broker(root.pid), ordinary(sibling.pid);
+    CHECK(!broker.start(brokerGrant, root) && !ordinary.start(ordinaryGrant, sibling));
+    broker.ports.enableTaskNameBroker();
+    ordinary.ports.enableTaskNameBroker();
+    auto lookup = [](Service& caller, uint32_t pid) {
+        return caller.trap(M_task_name_for_pid, {caller.task, pid, 512});
+    };
+    auto& msg = broker.guest.words;
+    auto info = [&](uint32_t name, uint32_t flavor, uint32_t error) {
+        const uint32_t request[]{0x1513, 40, name, broker.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
+        std::memcpy(msg, request, sizeof request);
+        return !broker.trap(M_mach_msg_trap, {0, 3, sizeof request, sizeof msg, broker.reply}) && msg[8] == error;
+    };
+    const iuwp::BootAudit subject{38, 501, 501, 61};
+    const auto token = subject.token();
+    auto targetGrant = supervisor.copyBootstrap(mailbox, subject);
+    SessionIpc target;
+    CHECK(targetGrant.name && target.bootChild(targetGrant));
+    CHECK(lookup(broker, subject.pid) == 5 && !msg[128]);
+    CHECK(supervisor.markForeground(subject));
+    CHECK(lookup(ordinary, subject.pid) == 5 && !ordinary.guest.words[128]);
+    CHECK(!lookup(broker, subject.pid));
+    const auto name = msg[128];
+    CHECK(name && name != broker.task && !broker.trap(M_pid_for_task, {name, 516}) && msg[129] == subject.pid);
+    CHECK(info(name, 15, 0) && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
+    CHECK(info(name, 17, 4));
+
+    const std::vector<uint8_t> image{1, 2, 3};
+    // Before image publication, the task audit alone cannot supply peerImage.
+    // Once published, the verified TaskNameBroker may read peerImage for a live
+    // foreground sibling pre-IPC (for csops_audittoken), while ordinary siblings
+    // still cannot and direct observation / task-name forwarding still require IPC.
+    auto unobserved = [&](bool published) {
+        auto wrongVersion = subject;
+        wrongVersion.version += 1;
+        bool brokerImageOk = published ? (broker.ports.peerImage(token) == image) : broker.ports.peerImage(token).empty();
+        return !broker.ports.observedIdentity(subject.pid) && brokerImageOk &&
+               broker.ports.peerImage(wrongVersion.token()).empty() && ordinary.ports.peerImage(token).empty() &&
+               broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT;
+    };
+    Service app(subject.pid);
+    CHECK(unobserved(false) && !app.start(targetGrant, subject) && unobserved(true));
+    CHECK(lookup(ordinary, subject.pid) == 5 && !ordinary.guest.words[128]);
+
+    // Give the broker the receive right to the application's mailbox.
+    const uint32_t request[]{0x1513, 24, broker.dest, broker.reply, 0, 42};
+    std::vector<uint8_t> wire(512), aux;
+    CHECK(!broker.send(request) && !supervisor.poll(service, wire, aux));
+    uint32_t once;
+    std::memcpy(&once, wire.data() + 8, 4);
+    auto send = [&](SessionIpc& from, const auto& packet) {
+        wire.resize(sizeof packet);
+        std::memcpy(wire.data(), packet, sizeof packet);
+        aux.clear();
+        return from.send(wire, aux, 0);
+    };
+    auto receive = [&](uint32_t port) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        broker.ports.fireTimers();
+        return broker.trap(M_mach_msg_trap, {0, 0x03000102, 0, sizeof msg, port});
+    };
+    const uint32_t transfer[]{0x80000012, 40, once, 0, 0, 43, 1, mailbox, 0, 16 << 16};
+    CHECK(once && !send(supervisor, transfer) && !receive(broker.reply));
+    const auto inbox = msg[7];
+    CHECK(inbox && broker.ports.canReceive(inbox));
+
+    // The explicit sender name is copied out before the following OOL
+    // mapping fails. The separate launch grant must still answer queries.
+    CHECK(!app.trap(M_task_name_for_pid, {app.task, subject.pid, 512}));
+    const auto self = app.guest.words[128];
+    const uint32_t partial[]{0x80000013, 56, app.dest, 0, 0, 107, 2,
+                             self, 0, 19 << 16, 2048, 0, 0x01000100, 4};
+    constexpr uint32_t vmError = 0x1000400c | 0x1000; // MACH_RCV_BODY_ERROR | MACH_MSG_VM_SPACE
+    CHECK(self && !broker.guest.sessionLimit && !app.send(partial) && receive(inbox) == vmError);
+    CHECK(msg[5] == 107 && msg[7] == name && msg[9] == (17u << 16) && !msg[10] && !msg[11] && !msg[13]);
+    CHECK(!broker.trap(M_pid_for_task, {name, 516}) && msg[129] == subject.pid);
+    CHECK(info(name, 15, 0) && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
+    CHECK(unobserved(true));
+
+    const uint32_t hello[]{19, 24, targetGrant.name, 0, 0, 44};
+    CHECK(!send(target, hello) && unobserved(true));
+    CHECK(!receive(inbox) && msg[5] == 44);
+    auto observed = broker.ports.observedIdentity(subject.pid);
+    CHECK(observed && observed->token() == token && broker.ports.peerImage(token) == image);
+    CHECK(!lookup(broker, subject.pid) && msg[128] == name && !broker.sendName(name, 19));
+    CHECK(SessionIpc::bootExec(targetGrant, subject.version + 1));
+    CHECK(target.publishImage(subject.version + 1, image));
+    CHECK(lookup(broker, subject.pid) == 5 && !msg[128] && broker.ports.peerImage(token).empty());
+    CHECK(info(name, 15, 4) && broker.trap(M_pid_for_task, {name, 516}) == 4);
+    CHECK(broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+
+    // A separate app exits without ever sending a direct message.
+    const iuwp::BootAudit exiting{40, 501, 501, 64};
+    uint32_t old;
+    {
+        auto grant = supervisor.copyBootstrap(service, exiting);
+        SessionIpc child;
+        CHECK(grant.name && child.bootChild(grant) && supervisor.markForeground(exiting));
+        CHECK(child.publishImage(exiting.version, image) && !lookup(broker, exiting.pid));
+        old = msg[128];
+        CHECK(old && !broker.trap(M_pid_for_task, {old, 516}) && msg[129] == exiting.pid);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!broker.trap(M_pid_for_task, {old, 516})) {
+        CHECK(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    CHECK(info(old, 15, 4) && broker.trap(M_pid_for_task, {old, 516}) == 4);
+    CHECK(lookup(broker, exiting.pid) == 5 && !msg[128]);
+    std::puts("Foreground task names allow audit queries before the first direct message");
+    return 0;
+}
+
+template<class Service>
+static int bootForegroundTaskReplies() {
+    using namespace idroid::ipc;
+    using iuwp::SessionIpc;
+    SessionIpc supervisor;
+    CHECK(supervisor.bootRoot({1, 0, 0, 1}));
+    const auto service = supervisor.call(SessionIpc::allocate);
+    const auto first = supervisor.call(SessionIpc::allocate), second = supervisor.call(SessionIpc::allocate);
+    for (auto name : {service, first, second}) CHECK(name && !supervisor.call(SessionIpc::insert, name));
+    const iuwp::BootAudit proxy{10, 0, 0, 21}, root{10, 0, 0, 22};
+    const iuwp::BootAudit requester{16, 501, 501, 17}, subject{38, 501, 501, 61};
+    auto brokerGrant = supervisor.copyBootstrap(service, proxy, 0, true);
+    {
+        SessionIpc initial;
+        CHECK(brokerGrant.name && initial.bootChild(brokerGrant) && SessionIpc::bootExec(brokerGrant, root.version));
+    }
+    auto rxGrant = supervisor.copyBootstrap(service, requester);
+    auto grant = supervisor.copyBootstrap(second, subject);
+    SessionIpc target;
+    CHECK(grant.name && target.bootChild(grant) && supervisor.markForeground(subject));
+    CHECK(target.publishImage(subject.version, {7, 8, 9}));
+    Service broker(root.pid), rx(requester.pid);
+    CHECK(!broker.start(brokerGrant, root) && !rx.start(rxGrant, requester));
+    broker.ports.enableTaskNameBroker();
+    auto receive = [](Service& s, uint32_t port) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        s.ports.fireTimers();
+        return s.trap(M_mach_msg_trap, {0, 0x03000102, 0, sizeof(Guest::words), port});
+    };
+    // The target has a direct route to the requester only. The broker's
+    // authority for this task comes solely from launchd's foreground grant.
+    auto connect = [&](Service& s, uint32_t incoming, uint32_t outgoing, uint32_t& inbox) {
+        const uint32_t request[]{0x1513, 24, s.dest, s.reply, 0, 42};
+        std::vector<uint8_t> wire(512), aux;
+        CHECK(!s.send(request) && !supervisor.poll(service, wire, aux));
+        uint32_t once;
+        std::memcpy(&once, wire.data() + 8, 4);
+        const uint32_t reply[]{0x80000012, 52, once, 0, 0, 43, 2, incoming, 0, 16 << 16, outgoing, 0, 19 << 16};
+        wire.resize(sizeof reply);
+        std::memcpy(wire.data(), reply, sizeof reply);
+        aux.clear();
+        CHECK(once && !supervisor.send(wire, aux, 0) && !receive(s, s.reply));
+        inbox = s.guest.words[7];
+        s.dest = s.guest.words[10];
+        CHECK(s.ports.canReceive(inbox) && s.dest && !s.ports.canReceive(s.dest));
+        return 0;
+    };
+    uint32_t brokerInbox, inbox;
+    CHECK(!connect(broker, first, second, brokerInbox) && !connect(rx, second, first, inbox));
+    auto& request = broker.guest.words;
+    auto& reply = rx.guest.words;
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, subject.pid, 512}));
+    const auto name = request[128];
+    CHECK(name && broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+    auto ask = [&] {
+        const uint32_t lookup[]{0x1513, 24, rx.dest, rx.reply, 0, 0x40000000};
+        return !rx.send(lookup) && !receive(broker, brokerInbox) && request[2] && request[5] == 0x40000000;
+    };
+    auto sendAnswer = [&](uint32_t once, uint32_t targetName, uint32_t disposition) {
+        const uint32_t response[]{0x80000012, 44, once, 0, 0, 0x20000000, 1,
+                                  targetName, 0, disposition << 16, 0xfeedbeef};
+        return broker.send(response);
+    };
+    auto answer = [&](uint32_t once, uint32_t disposition = 19) { return sendAnswer(once, name, disposition); };
+    // An ordinary requester gets a dead name without its own observation.
+    CHECK(ask() && !answer(request[2]) && !receive(rx, rx.reply) && reply[7] == UINT32_MAX);
+    CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
+
+    // The designated receiver may inspect a broker's reply before the
+    // app sends anything. This does not authorize another lookup or send.
+    rx.ports.enableForegroundReceiver();
+    auto query = [&](uint32_t local, uint32_t flavor, uint32_t error) {
+        const uint32_t info[]{0x1513, 40, local, rx.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
+        return !rx.send(info) && !receive(rx, rx.reply) && reply[8] == error;
+    };
+    auto earlyReply = [&](uint32_t remote, iuwp::BootAudit app, uint32_t& local) {
+        CHECK(ask() && !sendAnswer(request[2], remote, 19) && !receive(rx, rx.reply));
+        local = reply[7];
+        CHECK(local && local != UINT32_MAX && reply[9] == (17u << 16) &&
+              !std::memcmp(reply + 16, root.token().data(), sizeof root.token()));
+        CHECK(!rx.trap(M_pid_for_task, {local, 516}) && reply[129] == app.pid);
+        CHECK(query(local, 15, 0) && reply[9] == 8 && !std::memcmp(reply + 10, app.token().data(), sizeof app.token()));
+        CHECK(query(local, 17, 4));
+        CHECK(!rx.ports.observedIdentity(app.pid) && rx.ports.peerImage(app.token()).empty());
+        CHECK(!rx.ports.canQueryTaskNames() && rx.trap(M_task_name_for_pid, {rx.task, app.pid, 512}) == 5 &&
+              !reply[128]);
+        CHECK(rx.sendName(local, 19) == MACH_SEND_INVALID_RIGHT && rx.sendName(local, 17) == MACH_SEND_INVALID_RIGHT);
+        return 0;
+    };
+    uint32_t early, stale;
+    CHECK(!earlyReply(name, subject, early));
+    const iuwp::BootAudit other{40, 501, 501, 64};
+    auto otherGrant = supervisor.copyBootstrap(service, other);
+    SessionIpc otherApp;
+    CHECK(otherGrant.name && otherApp.bootChild(otherGrant) && supervisor.markForeground(other));
+    CHECK(otherApp.publishImage(other.version, {7, 8, 9}));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, other.pid, 512}));
+    CHECK(!earlyReply(request[128], other, stale) && stale != early);
+    CHECK(SessionIpc::bootExec(otherGrant, other.version + 1) && otherApp.publishImage(other.version + 1, {7, 8, 9}));
+    CHECK(rx.trap(M_pid_for_task, {stale, 516}) == 4 && query(stale, 15, 4));
+    CHECK(!rx.trap(M_pid_for_task, {early, 516}) && reply[129] == subject.pid);
+
+    const uint32_t hello[]{19, 24, grant.name, 0, 0, 44};
+    std::vector<uint8_t> wire(sizeof hello), aux;
+    std::memcpy(wire.data(), hello, sizeof hello);
+    CHECK(!target.send(wire, aux, 0) && !receive(rx, inbox) && reply[5] == 44);
+    CHECK(!rx.ports.peerImage(subject.token()).empty() && ask());
+    const auto once = request[2];
+    CHECK(answer(once, 17) == MACH_SEND_INVALID_RIGHT && !answer(once) && !receive(rx, rx.reply));
+    const auto peer = reply[7];
+    CHECK(peer && peer != UINT32_MAX && reply[5] == 0x20000000 && reply[9] == (17u << 16) &&
+          reply[10] == 0xfeedbeef && !std::memcmp(reply + 16, root.token().data(), sizeof root.token()));
+    CHECK(answer(once) && !rx.trap(M_pid_for_task, {peer, 516}) && reply[129] == subject.pid);
+    const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, 15, 8};
+    CHECK(!rx.send(info) && !receive(rx, rx.reply) && !reply[8] && reply[9] == 8 &&
+          !std::memcmp(reply + 10, subject.token().data(), sizeof subject.token()));
+    const std::vector<uint8_t> targetImage{7, 8, 9};
+    CHECK(!broker.ports.observedIdentity(subject.pid) && broker.ports.peerImage(subject.token()) == targetImage);
+    CHECK(broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
+
+    // A SEND_ONCE descriptor is not the request header's own reply right.
+    const auto callback = rx.trap(M_mach_reply_port);
+    const uint32_t extract[]{0x1513, 40, rx.task, rx.reply, 0, MIG_mach_port_extract_right, 0, 1, callback, 21};
+    CHECK(callback && !rx.send(extract) && !receive(rx, rx.reply) && reply[7] && reply[9] == (18u << 16));
+    const uint32_t descriptor[]{0x80000013, 40, rx.dest, 0, 0, 101, 1, reply[7], 0, 18u << 16};
+    CHECK(!rx.send(descriptor) && !receive(broker, brokerInbox) && request[7] && request[9] == (18u << 16));
+    CHECK(answer(request[7]) == MACH_SEND_INVALID_RIGHT);
+
+    // Even a known requester cannot authorize a reply via a partial copyout.
+    const uint32_t partial[]{0x80001513, 44, rx.dest, rx.reply, 0, 102, 1, 2048, 0, 0x01000100, 4};
+    constexpr uint32_t vmError = 0x1000400c | 0x1000;
+    CHECK(!rx.send(partial) && receive(broker, brokerInbox) == vmError && request[2]);
+    CHECK(answer(request[2]) == MACH_SEND_INVALID_RIGHT);
+    CHECK(ask() && SessionIpc::bootExec(rxGrant, requester.version + 1));
+    CHECK(answer(request[2]) == MACH_SEND_INVALID_RIGHT);
+    std::puts("Foreground names travel only on live requesters' one-shot replies");
+    return 0;
+}
+
 static int bootExplicitTaskNames() {
     using namespace idroid::ipc;
     using iuwp::SessionIpc;
@@ -1699,7 +2580,7 @@ static int bootExplicitTaskNames() {
             ports.kernel.gid = audit.gid;
             ports.kernel.auditVersion = audit.version;
             ports.publishServiceImage({1, 2, 3});
-            CHECK(!ports.canQueryTaskNames());
+            CHECK(ports.canQueryTaskNames() == (audit.uid == 0));
             task = trap(M_task_self_trap);
             reply = trap(M_mach_reply_port);
             const uint32_t get[]{0x1513, 36, task, reply, 0, MIG_task_get_special_port_from_user, 0, 1, 4};
@@ -1723,6 +2604,9 @@ static int bootExplicitTaskNames() {
             return send(packet);
         }
     };
+    CHECK(!bootBrokeredTaskNames<Service>());
+    CHECK(!bootForegroundTaskNames<Service>());
+    CHECK(!bootForegroundTaskReplies<Service>());
     SessionIpc supervisor;
     CHECK(supervisor.bootRoot({1, 0, 0, 1}));
     const auto service = supervisor.call(SessionIpc::allocate);
@@ -1755,6 +2639,10 @@ static int bootExplicitTaskNames() {
         auto child = supervisor.copyBootstrap(mailbox, sender);
         Service tx(sender.pid);
         CHECK(!tx.start(child, sender));
+        // Grant send rights before handing the receive right to the observer.
+        const iuwp::BootAudit denied[]{{22, 502, 501, 5}, {23, 501, 20, 6}, {24, 501, 501, 7}};
+        iuwp::BootstrapEndpoint grants[std::size(denied)];
+        for (size_t i = 0; i < std::size(denied); ++i) grants[i] = supervisor.copyBootstrap(mailbox, denied[i]);
         // PID 1 hands the receive right to rx. The sibling tx already holds a send right.
         const uint32_t request[]{0x1513, 24, rx.dest, rx.reply, 0, 42};
         CHECK(!rx.send(request));
@@ -1770,6 +2658,24 @@ static int bootExplicitTaskNames() {
         const auto inbox = msg[7];
         CHECK(inbox && rx.ports.canReceive(inbox));
 
+        // A real delivery still requires both matching credentials and a published image.
+        // The PID in the body must not establish an observation of the other live sibling.
+        for (size_t i = 0; i < std::size(denied); ++i) {
+            const auto& audit = denied[i];
+            SessionIpc other;
+            CHECK(grants[i].name && other.bootChild(grants[i]));
+            const bool publish = audit.uid != receiver.uid || audit.gid != receiver.gid;
+            if (publish) CHECK(other.publishImage(audit.version, {7, 8, 9}));
+            const uint32_t hello[]{19, 28, grants[i].name, 0, 0, 44, sender.pid};
+            wire.resize(sizeof hello);
+            std::memcpy(wire.data(), hello, sizeof hello);
+            CHECK(!other.send(wire, aux, 0) && !receive(inbox) && msg[5] == 44 && msg[6] == sender.pid);
+            auto seen = rx.ports.observedIdentity(audit.pid);
+            CHECK(seen && seen->token() == audit.token());
+            CHECK(rx.ports.peerImage(audit.token()).empty() != publish);
+            CHECK(!rx.ports.canWatchPeerExit(audit.pid) && !rx.ports.canWatchPeerExit(sender.pid));
+        }
+
         CHECK(!tx.trap(M_task_name_for_pid, {tx.task, sender.pid, 512}));
         const auto self = tx.guest.words[128];
         CHECK(self && self != tx.task);
@@ -1777,14 +2683,18 @@ static int bootExplicitTaskNames() {
         CHECK(tx.sendName(self, 20) == MACH_SEND_INVALID_RIGHT);
         const uint32_t twice[]{0x80000013, 52, tx.dest, 0, 0, 100, 2, self, 0, 17 << 16, self, 0, 17 << 16};
         CHECK(tx.send(twice) == MACH_SEND_INVALID_RIGHT);
-        CHECK(!tx.sendName(self, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE);
+        CHECK(!tx.sendName(self, 19) && !rx.ports.canWatchPeerExit(sender.pid));
+        CHECK(receive(inbox, 24) == MACH_RCV_TOO_LARGE);
         CHECK(!rx.ports.observedIdentity(sender.pid));
+        CHECK(!rx.ports.canWatchPeerExit(sender.pid));
 
         // The private marker in guest padding must remain a zero-length OOL, never a right.
         const uint32_t fake[]{0x80000013, 44, tx.dest, 0, 0, 102, 1, 0, 0, 0x01420100, 0};
         CHECK(!tx.send(fake) && !receive(inbox) && msg[1] == 44 && msg[5] == 102 && msg[6] == 1);
         CHECK(!msg[7] && !msg[8] && (msg[9] >> 16) == 0x100 && !msg[10] && rx.guest.sessionViews.empty());
         CHECK(rx.ports.peerImage(token) == std::vector<uint8_t>({1, 2, 3}));
+        CHECK(rx.ports.canWatchPeerExit(sender.pid) && !rx.ports.canWatchPeerExit(receiver.pid) &&
+              !rx.ports.canWatchPeerExit(1) && !rx.ports.canWatchPeerExit(sender.pid + 100));
         CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
 
         // COPY_SEND beside a real snapshot and a callback must preserve the inline bytes and trailer.
@@ -1829,7 +2739,8 @@ static int bootExplicitTaskNames() {
         // Private wire markers cannot be injected by a regular OOL descriptor.
         const uint32_t forged[]{0x80000013, 44, tx.dest, 0, 0, 105, 1, 0, 0, 0x01440100, 0};
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
-        CHECK(!bootSurfacePorts(tx, rx, inbox, receive));
+        for (auto format : {0x42475241u, 0x77333072u})
+            CHECK(!bootSurfacePorts(tx, rx, inbox, receive, format));
         // A 24C69 fence transaction carries a physical COPY_SEND array, then
         // a separate virtual-copy buffer. Both offsets are sender addresses.
         auto fence = tx.trap(M_mach_reply_port);
@@ -1887,6 +2798,52 @@ static int bootExplicitTaskNames() {
             tx.ports.fireTimers();
             return !tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, completion}) && tx.guest.words[5] == id;
         };
+        // SpringBoard's synchronous commit passes MAKE_SEND_ONCE in the
+        // header. The 28-byte reply has a typed null, not another right.
+        uint32_t requestCommit[23]{0x1513, 92, tx.dest, completion, 0, 0x9c42};
+        CHECK(!tx.send(requestCommit) && !receive(inbox) && msg[0] == 0x1112 &&
+              msg[1] == 92 && msg[2] && msg[3] == inbox && msg[5] == 0x9c42);
+        const auto commitReply = msg[2];
+        uint32_t ack[]{0x1112, 28, commitReply, rx.reply, 0, 0x9c42, 0x12345678};
+        CHECK(rx.send(ack) == MACH_SEND_INVALID_HEADER);
+        ack[3] = 0;
+        ack[0] = 0x1012;
+        CHECK(rx.send(ack) == MACH_SEND_INVALID_HEADER);
+        ack[0] = 0x1112;
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, commitReply, 2, 1));
+        CHECK(!rx.send(ack) && rx.send(ack) != 0 && completed(0x9c42));
+        CHECK(tx.guest.words[0] == 0x1211 && tx.guest.words[1] == 28 && !tx.guest.words[2] &&
+              tx.guest.words[3] == completion && tx.guest.words[6] == ack[6]);
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, completion, 1, 1));
+        // Setup's 24C69 QuartzCore request makes a completion right directly
+        // from a receive name, without extracting an intermediate alias.
+        uint32_t synchronize[17]{0x80000013, 68, tx.dest, 0, 0, 0x9d09, 1, tx.dest, 0, 21u << 16};
+        CHECK(tx.send(synchronize) == MACH_SEND_INVALID_RIGHT);
+        // A later invalid descriptor must leave no outstanding notification.
+        // Unlike moving a single alias twice, making two rights is valid.
+        uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 54, 2,
+                        completion, 0, 21u << 16, tx.dest, 0, 21u << 16};
+        CHECK(tx.send(pair) == MACH_SEND_INVALID_RIGHT);
+        pair[10] = completion;
+        CHECK(!tx.send(pair) && !receive(inbox) && msg[5] == 54 && msg[6] == 2 &&
+              msg[7] != msg[10] && msg[9] == (18u << 16) && msg[12] == (18u << 16));
+        for (auto right : {msg[7], msg[10]}) {
+            const uint32_t answer[]{18, 24, right, 0, 0, 54};
+            CHECK(right && right != UINT32_MAX && !rx.send(answer) && completed(54));
+        }
+        synchronize[7] = completion;
+        CHECK(!tx.send(synchronize) && !receive(inbox) && msg[1] == 68 && msg[5] == 0x9d09 &&
+              msg[6] == 1 && msg[7] && msg[7] != UINT32_MAX && msg[9] == (18u << 16));
+        const auto direct = msg[7];
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, direct, 2, 1));
+        CHECK(!tx.send(synchronize) && !receive(inbox) && msg[7] && msg[7] != direct &&
+              msg[7] != UINT32_MAX && msg[9] == (18u << 16));
+        const auto nextDirect = msg[7];
+        const uint32_t synced[]{18, 24, direct, 0, 0, 53};
+        CHECK(!rx.send(synced) && rx.send(synced) != 0 && completed(53));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, nextDirect}) && completed(71));
+        CHECK(!tx.send(synchronize) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, completion, 1, 1));
         auto first = extract(), second = extract();
         CHECK(first && second && first != second);
         uint32_t commit[]{0x80000013, 52, tx.dest, 0, 0, 0x9c42, 2,
@@ -1903,6 +2860,62 @@ static int bootExplicitTaskNames() {
         CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, b}) && completed(71));
         first = extract();
         CHECK(first && !tx.sendName(first, 18) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && completed(71));
+        // A reply descriptor can outlive its receiver. Observing the death
+        // before sending must preserve the invalid-destination result.
+        first = extract();
+        CHECK(first && !tx.sendName(first, 18) && !receive(inbox) && msg[9] == (18u << 16));
+        const auto lateName = msg[7];
+        CHECK(lateName && lateName != UINT32_MAX && portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 2, 1));
+        CHECK(!tx.trap(M__kernelrpc_mach_port_mod_refs_trap, {tx.task, completion, 1, UINT32_MAX}));
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 4, 1));
+        const uint32_t late[]{18, 24, lateName, 0, 0, 0x20000000};
+        CHECK(rx.send(late) == MACH_SEND_INVALID_DEST);
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, lateName, 4, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, lateName}));
+        // The render server may retire a fence after returning its send
+        // right, but before the client commits the layers using that fence.
+        auto retired = rx.trap(M_mach_reply_port);
+        CHECK(retired && !rx.sendName(retired, 20));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        tx.ports.fireTimers();
+        CHECK(!tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, callback}) && tx.guest.words[5] == 101);
+        auto expired = tx.guest.words[7];
+        CHECK(expired && expired != UINT32_MAX && portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 0, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_mod_refs_trap, {rx.task, retired, 1, UINT32_MAX}));
+        CHECK(!tx.trap(M__kernelrpc_mach_port_allocate_trap, {tx.task, 1, 512}));
+        completion = tx.guest.words[128];
+        // Exercise both the remote death race and the already observed dead name.
+        for (int i = 0; i < 2; ++i) {
+            auto ack = extract();
+            uint32_t layers[]{0x80000013, 56, tx.dest, 0, 0, 0x9c44, 2, expired, 0, 19 << 16,
+                              ack, 0, 18 << 16, 0xdeadbeef};
+            CHECK(ack && !tx.send(layers) && !receive(inbox));
+            CHECK(msg[1] == sizeof layers && msg[5] == 0x9c44 && msg[6] == 2 && msg[7] == UINT32_MAX &&
+                  msg[9] == (17u << 16) && msg[10] && msg[10] != UINT32_MAX && msg[12] == (18u << 16) &&
+                  msg[13] == 0xdeadbeef);
+            const uint32_t finish[]{18, 24, msg[10], 0, 0, 56};
+            CHECK(!rx.send(finish) && completed(56) && rx.send(finish) != 0);
+            CHECK(!tx.trap(M__kernelrpc_mach_port_type_trap, {tx.task, expired, 512}) &&
+                  tx.guest.words[128] == TYPE_DEAD_NAME);
+            CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 4, 1));
+        }
+        // A dead element must not invalidate other entries in an OOL fence array.
+        transaction[10] = 2;
+        array[0] = expired;
+        array[1] = fence;
+        rx.guest.nextMapping = 4096;
+        CHECK(!tx.send(transaction) && !receive(inbox));
+        CHECK(msg[5] == 0x9d11 && msg[7] == 4096 && msg[9] == 0x02110101 && msg[10] == 2 &&
+              msg[1024] == UINT32_MAX && msg[1025] && msg[1025] != UINT32_MAX);
+        const auto live = msg[1025];
+        CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, live, 0, 1));
+        CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, live}));
+        rx.guest.nextMapping = sizeof msg;
+        CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, expired, 4, 1));
+        CHECK(tx.sendName(expired, 20) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, expired}));
+        CHECK(tx.sendName(expired, 19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(tx.send(transaction) == MACH_SEND_INVALID_RIGHT);
         constexpr auto own = iuwp::KernelMessages::taskVoucher;
         CHECK(tx.sendName(own, 19) == MACH_SEND_INVALID_RIGHT);
         CHECK(!tx.createBank() && tx.guest.words[197] == own);
@@ -1948,16 +2961,21 @@ static int bootExplicitTaskNames() {
         CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, bank, 0, 0, 15));
         tx.ports.kernel.auditVersion = 4;
         tx.ports.publishServiceImage({4, 5, 6});
+        CHECK(!rx.ports.canWatchPeerExit(sender.pid));
         CHECK(!tx.createBank() && !tx.sendName(own, 19) && !receive(inbox) && msg[7] != bank);
         bank = msg[7];
         CHECK(!queryBank(4) && !msg[8] && !msg[10]);
+        CHECK(rx.ports.canWatchPeerExit(sender.pid));
     }
-    // The bridge observes a closed child pipe asynchronously.
+    // Wait for the post-exec image. The original token was already stale before pipe closure.
+    auto latest = sender;
+    latest.version = 4;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-    while (!rx.ports.peerImage(token).empty()) {
+    while (!rx.ports.peerImage(latest.token()).empty()) {
         CHECK(std::chrono::steady_clock::now() < deadline);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    CHECK(!rx.ports.canWatchPeerExit(sender.pid));
     CHECK(rx.trap(M_pid_for_task, {peer, 516}) == 4);
     CHECK(!query(15) && msg[8] == 4);
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, peer}));
@@ -2281,18 +3299,83 @@ static int hybridNotificationRight() {
     return 0;
 }
 
+static int bootClockTests() {
+    using namespace std::chrono;
+    using namespace idroid::commpage;
+    using Time = steady_clock::time_point;
+    CHECK(bootClock.valid() && clockDivisor() == 1);
+    CHECK(!startBootClock(0) && !startBootClock(65));
+    CHECK(!BootClock{1}.valid());
+    CHECK(guestTicks(125) == 3 && iuwp::machDeadline(1) == Time(nanoseconds(42)));
+    for (auto divisor : {2u, 4u, 7u, 64u}) {
+        CHECK(startBootClock(divisor));
+        auto anchor = bootClock.anchorNs / 1000;
+        CHECK(bootClock.processStartMicros(anchor + 13 * divisor) == anchor + 13);
+        CHECK(bootClock.processStartMicros(anchor - 7 * divisor) == anchor - 7);
+        CHECK(wallMicros() >= anchor);
+        auto pageData = page(true, 0, false, false);
+        uint64_t epoch;
+        std::memcpy(&epoch, pageData.data() + 0xa0, sizeof epoch);
+        CHECK(epoch == bootClock.wallEpochNs / 1000);
+        for (uint64_t tick : {1ull, 2ull, 3ull, 24'000'000ull, 9'000'000'000'001ull}) {
+            auto hostNs = duration_cast<nanoseconds>(iuwp::machDeadline(tick).time_since_epoch()).count();
+            CHECK(guestTicks(hostNs) == tick && guestTicks(hostNs - 1) < tick);
+        }
+        CHECK(iuwp::guestDelay(Time{}, 1'000'000) == milliseconds(divisor));
+        CHECK(iuwp::boundedSendWait(1000, Time{}, Time::max()) == 1000 * divisor);
+        CHECK(iuwp::boundedSendWait(1000, Time{}, Time(microseconds(12'999))) == 12);
+        CHECK(iuwp::boundedSendWait(UINT32_MAX, Time{}, Time::max()) == UINT32_MAX);
+        CHECK(iuwp::boundedSendWait(1, Time(seconds(1)), Time{}) == 0);
+        CHECK(iuwp::guestDelay(Time::max() - nanoseconds(3), 2) == nanoseconds(3));
+        CHECK(iuwp::machDeadline(UINT64_MAX) == Time::max());
+        CHECK(iuwp::guestDelay(Time{}, UINT64_MAX) == Time::max().time_since_epoch());
+    }
+    CHECK(startBootClock(1) && !bootClock.anchorNs && !bootClock.wallEpochNs);
+    return 0;
+}
+
+static int bootWorkerLifecycle() {
+    iuwp::system_process::BootWorkers workers{};
+    const DWORD selfWinPid = GetCurrentProcessId();
+    // Publishing a worker resets its suspend count and binds it to the guest PID.
+    workers.publish(7, selfWinPid);
+    auto* counter = workers.suspendCounter(7);
+    CHECK(counter && *counter == 0);
+    auto isErr = [](iuwp::Result r, uint64_t code) { return r.error && r.value == code; };
+    // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
+    CHECK(!workers.suspend(7).error && *counter == 1);
+    CHECK(!workers.suspend(7).error && *counter == 2);
+    CHECK(!workers.resume(7).error && *counter == 1);
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Resuming an already-running worker is idempotent and does not underflow.
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Unknown or invalid PIDs fail with ESRCH (3).
+    CHECK(isErr(workers.suspend(0), 3) && isErr(workers.suspend(1), 3) && isErr(workers.suspend(99), 3));
+    CHECK(isErr(workers.resume(0), 3) && isErr(workers.resume(1), 3) && isErr(workers.resume(99), 3));
+    CHECK(isErr(workers.terminate(0), 3) && isErr(workers.terminate(1), 3) && isErr(workers.terminate(99), 3));
+    // Retiring clears the slot so subsequent suspend/resume/terminate return ESRCH (3).
+    workers.retire(7);
+    CHECK(!workers.suspendCounter(7));
+    CHECK(isErr(workers.suspend(7), 3) && isErr(workers.resume(7), 3) && isErr(workers.terminate(7), 3));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
         return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
+    CHECK(!bootClockTests());
+    CHECK(!bootWorkerLifecycle());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
     CHECK(!digitizerRPC());
     CHECK(!systemPower());
+    CHECK(!deviceTreeButtons(false));
+    CHECK(!deviceTreeButtons(true));
     CHECK(!mobileFramebuffer());
     CHECK(!localTaskName());
     CHECK(!partialDelivery());

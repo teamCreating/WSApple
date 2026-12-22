@@ -721,14 +721,126 @@ static int app_parent(int expect_tamper, const char *otherApp) {
     return 0;
 }
 
+// Compare the init and child clock epochs independently of host speed.
+static int clock_sample(word sequence) {
+    int mib[] = {1, 21};
+    word sample[7], bytes = 2 * sizeof(word);
+    sample[6] = sequence;
+    if (call(202, (word)mib, 2, (word)sample, (word)&bytes, 0, 0) || bytes != 2 * sizeof(word)) return 1;
+    sample[2] = call(-3, 0, 0, 0, 0, 0, 0);
+    if (call(116, (word)&sample[3], 0, (word)&sample[5], 0, 0, 0)) return 2;
+    return output(1, sample, sizeof sample) != sizeof sample;
+}
+
+static int system_image_link(long pid, int argc, char **argv, char **apple, int missing) {
+    char *path = "/usr/libexec/init_data_protection";
+    if (pid != 1) {
+        if (argc != 1 || !same(argv[0], path) ||
+            !same(*apple, "executable_path=/usr/libexec/init_data_protection")) return 1;
+        return 0;
+    }
+    char target[8] = {0}, resolved[1024];
+    if (call(58, (word)path, (word)target, sizeof target, 0, 0, 0) != 7 || !same(target, "seputil") ||
+        call(58, (word)"/usr/libexec/init_data_protection-other", (word)target, sizeof target, 0, 0, 0) != -2) return 2;
+    unsigned child, status;
+    char *args[] = {path, 0}, *env[] = {"SPAWN_LINK=1", 0};
+    long fd = call(5, (word)path, 0, 0, 0, 0, 0);
+    if (missing) return fd != -2 || spawn(&child, path, 0, args, env) != -2;
+    if (fd < 0 || call(92, fd, 50, (word)resolved, 0, 0, 0) ||
+        !same(resolved, "/usr/libexec/seputil") || call(6, fd, 0, 0, 0, 0, 0)) return 3;
+    if (spawn(&child, path, 0, args, env)) return 4;
+    if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status) return 5;
+    return 0;
+}
+
+static int clock_tree(void) {
+    unsigned pid, status;
+    char *args[] = {"spawn-child", "--clock-sample", 0};
+    if (clock_sample(0) || spawn(&pid, "/sbin/spawn-child", 0, args, 0)) return 1;
+    if (call(7, pid, (word)&status, 0, 0, 0, 0) != pid || status) return 2;
+    return clock_sample(2);
+}
+
+static int wait_forever(void) {
+    // Sleep on a local Mach receive with a 60s timeout so the host
+    // exercises waitForEvent() cancellation and budget/window shutdown paths.
+    unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+    unsigned buf[16] = {0};
+    for (;;) call(-31, (word)buf, 0x102, 0, sizeof buf, port, 60000);
+}
+
+static int lifecycle_child(long pid) {
+    // An unprivileged child must not be able to suspend, resume, or terminate PID 1 or itself.
+    if (call(433, 1, 0, 0, 0, 0, 0) != -1 || call(434, 1, 0, 0, 0, 0, 0) != -3 ||
+        call(433, pid, 0, 0, 0, 0, 0) != -1 || call(434, pid, 0, 0, 0, 0, 0) != -3 ||
+        call(520, 1, 1, 42, 0, 0, 0) != -1 || call(520, pid, 1, 42, 0, 0, 0) != -1) {
+        return 91;
+    }
+    long fd = call(5, (word)"/var/lifecycle-ready", 0x601, 0600, 0, 0, 0);
+    if (fd < 0 || output(fd, "ok", 2) != 2 || call(6, fd, 0, 0, 0, 0, 0)) return 92;
+    unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+    unsigned buf[16] = {0};
+    for (;;) call(-31, (word)buf, 0x102, 0, sizeof buf, port, 500);
+}
+
+static int lifecycle_parent(void) {
+    // PID 1 cannot suspend/terminate itself, and unknown PIDs return ESRCH.
+    if (call(433, 1, 0, 0, 0, 0, 0) != -1) return 75;
+    if (call(434, 1, 0, 0, 0, 0, 0) != -3) return 76;
+    if (call(433, 9999, 0, 0, 0, 0, 0) != -3) return 77;
+    if (call(520, 1, 1, 42, 0, 0, 0) != -1) return 78;
+    if (call(520, 9999, 1, 42, 0, 0, 0) != -3) return 79;
+    unsigned child = 0, status = 0;
+    char *args[] = {"spawn-child", "--lifecycle-child", 0};
+    if (spawn(&child, "/sbin/spawn-child", 0, args, 0) || child != 2) return 82;
+    for (int i = 0; i < 400; ++i) {
+        long fd = call(5, (word)"/var/lifecycle-ready", 0, 0, 0, 0, 0);
+        if (fd >= 0) {
+            call(6, fd, 0, 0, 0, 0, 0);
+            break;
+        }
+        unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+        unsigned buf[16] = {0};
+        call(-31, (word)buf, 0x102, 0, sizeof buf, port, 10);
+        if (i == 399) return 83;
+    }
+    const unsigned char payload[] = {0x11, 0x22, 0x33, 0x44};
+    if (call(520, child, 1, 42, 1, sizeof payload, 0) != -14) return 84;
+    if (call(520, child, 1, 42, 0, 0, 1) != -14) return 85;
+    if (call(520, child, 1, 42, (word)payload, sizeof payload, (word)"lifecycle probe")) return 86;
+    if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status != 9) return 87;
+    if (call(520, child, 1, 42, 0, 0, 0) != -3) return 88;
+    return 0;
+}
+
+static int shutdown_parent(int wait_mode) {
+    unsigned pid = 0;
+    char *args[] = {"spawn-child", "--sleep-forever", 0};
+    if (spawn(&pid, "/sbin/spawn-child", 0, args, 0) || pid != 2) return 1;
+    // Wait until the child is running (waitpid WNOHANG returns 0).
+    unsigned status = 0;
+    if (call(7, pid, (word)&status, 1, 0, 0, 0) != 0) return 2;
+    if (!wait_mode) return 0; // Exit cleanly while child is still alive.
+    return wait_forever();
+}
+
 int main(int argc, char **argv, char **envp, char **apple) {
+    if (argc == 2 && same(argv[1], "--clock-sample")) return clock_sample(1);
+    if (argc == 2 && same(argv[1], "--sleep-forever")) return wait_forever();
+    if (argc == 2 && same(argv[1], "--lifecycle-child")) return lifecycle_child(call(20, 0, 0, 0, 0, 0, 0));
     if (argc == 2 && same(argv[1], "--app-child")) return app_helper();
     if (argc == 3 && same(argv[1], "--app-parent")) return app_parent(0, argv[2]);
     if (argc == 3 && same(argv[1], "--app-tamper")) return app_parent(1, argv[2]);
     const long pid = call(20, 0, 0, 0, 0, 0, 0);
+    if (envp[0] && same(envp[0], "SPAWN_LINK=1")) return system_image_link(pid, argc, argv, apple, 0);
+    if (envp[0] && same(envp[0], "SPAWN_LINK=missing")) return system_image_link(pid, argc, argv, apple, 1);
     if (pid == 1) {
         unsigned policy = 2;
         for (char **entry = envp; *entry; ++entry) {
+            if (same(*entry, "SPAWN_CLOCK=1")) return clock_tree();
+            if (same(*entry, "SPAWN_LIFECYCLE=1")) return lifecycle_parent();
+            if (same(*entry, "SPAWN_SHUTDOWN=exit")) return shutdown_parent(0);
+            if (same(*entry, "SPAWN_SHUTDOWN=wait")) return shutdown_parent(1);
             if (same(*entry, "SPAWN_POLICY=1")) policy = 1;
             if (same(*entry, "SPAWN_POLICY=3")) policy = 3;
             if (same(*entry, "SPAWN_POLICY=4")) policy = 4;

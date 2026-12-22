@@ -13,6 +13,8 @@ struct IOServiceMatch {
     std::string_view provider, name;
     bool hidServiceSupport = false; // Exact IOService + IOPropertyMatch query.
     bool hidPropertyTable = false;  // Direct io_service_match_property_table_bin.
+    bool backlightControl = false;  // IOPropertyMatch with only backlight-control=true.
+    bool backlightPropertyTable = false;
 };
 struct IOPropertyInfo {
     std::string_view key;
@@ -33,14 +35,14 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     if (data.size() < 8 || data.size() % 4 || word() != 0xd3) return std::nullopt;
     struct Value {
         uint32_t kind = 0;
-        bool isTrue = false, hidProperty = false;
+        bool isTrue = false, hidProperty = false, backlightProperty = false;
         std::string_view text{};
         uint64_t scalar = 0;
         bool string() const { return kind == 8 || kind == 9; }
     };
     std::vector<Value> objects;
     std::optional<std::string_view> provider, name;
-    bool hid = false;
+    bool hid = false, backlight = false;
     unsigned count = 0;
     auto parse = [&](auto& self, unsigned depth, bool last, Value& out) -> bool {
         if (depth > 16 || ++count > 2048 || data.size() < 4) return false;
@@ -69,6 +71,10 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
                 // constraints such as device usage pairs or an IONameMatch.
                 if (kind == 1 && n == 1 && key.text == "HIDServiceSupport")
                     out.hidProperty = value.isTrue;
+                if (kind == 1 && n == 1 && key.text == "backlight-control")
+                    out.backlightProperty = value.isTrue;
+                if (!depth && n == 1 && key.text == "IOPropertyMatch")
+                    backlight = value.backlightProperty;
                 if (!depth && n == 2 && key.text == "IOPropertyMatch")
                     hid = value.hidProperty;
                 if (!depth && key.text == "IOProviderClass") {
@@ -102,6 +108,6 @@ inline std::optional<IOServiceMatch> ioServiceMatch(std::span<const uint8_t> dat
     Value root;
     if (!parse(parse, 0, true, root) || !data.empty()) return std::nullopt;
     return IOServiceMatch{provider.value_or(std::string_view{}), name.value_or(std::string_view{}),
-                          hid && provider == "IOService", root.hidProperty};
+                          hid && provider == "IOService", root.hidProperty, backlight, root.backlightProperty};
 }
 } // namespace iuwp

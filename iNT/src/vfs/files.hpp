@@ -83,6 +83,32 @@ class Files {
     FileLocks fileLocks;
     using FileId = std::pair<uint32_t, uint64_t>;
     std::map<FileId, std::string> known;
+    // Windows may back less than a full 16 KiB guest page at EOF. Keep
+    // the real view pinned, but expose only a padded, read-only last page.
+    struct ReadTail {
+        FILE_ID_INFO id{};
+        std::shared_ptr<void> source;
+        size_t valid = 0;
+        alignas(64) std::array<uint8_t, idroid::vm::kPage> bytes{};
+        void refresh() { std::memcpy(bytes.data(), source.get(), valid); }
+    };
+    std::vector<std::weak_ptr<ReadTail>> readTails;
+
+    // VFS writes through another descriptor must also reach the padded
+    // bytes backed by the file, even after close, rename or descriptor reuse.
+    void refreshTails(HANDLE handle) {
+        if (readTails.empty()) return;
+        FILE_ID_INFO id{};
+        if (!GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof id)) return;
+        std::erase_if(readTails, [&](const auto& weak) {
+            auto page = weak.lock();
+            if (!page) return true;
+            if (page->id.VolumeSerialNumber == id.VolumeSerialNumber &&
+                !std::memcmp(&page->id.FileId, &id.FileId, sizeof id.FileId)) page->refresh();
+            return false;
+        });
+    }
+
     static constexpr FileId appDirectory{0, 3}; // device 0 also holds null and console
     static constexpr FileId passwdId{0, 4};
     static constexpr FileId hostsId{0, 5};
@@ -120,6 +146,7 @@ class Files {
     }
 
 public:
+    std::chrono::steady_clock::time_point executionDeadline = std::chrono::steady_clock::time_point::max();
     static FILE_ID_INFO identity(const std::filesystem::path& path) {
         auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -221,6 +248,7 @@ public:
     }
 
 private:
+    static constexpr uint32_t uniqueOpen = 0x2000; // XNU O_UNIQUE
     static constexpr uint32_t executeOnly = 0x40000000; // XNU O_EXEC, part of O_SEARCH
 
     static bool within(std::string_view path, std::string_view root) {
@@ -287,6 +315,10 @@ private:
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
             }
+            if (auto image = Mounts::systemImagePath(name); image != name) {
+                if (link) *link = image.substr(image.rfind('/') + 1);
+                name = image;
+            }
         }
         if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
         if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&
@@ -350,7 +382,7 @@ public:
         if (result.error) return result;
         // Keep the verified parent chain open until the timestamp update
         // completes. The leaf must also pass the link and device checks.
-        mutations::Path item;
+        mutations::Path item(hasSystemData());
         if (int e = item.resolve(dataDirectory(), dataRelative(name)))
             return {uint32_t(e), true};
         mutations::Item leaf;
@@ -365,7 +397,7 @@ public:
         auto result = dataPath(path, dir, name, operation != Change::unlink);
         if (result.error) return result;
         auto action = operation == Change::mkdir ? dataMkdir : operation == Change::rmdir ? dataRmdir : dataUnlink;
-        auto error = action(dataDirectory(), dataRelative(name));
+        auto error = action(dataDirectory(), dataRelative(name), hasSystemData());
         return {uint32_t(error), error != 0};
     }
 
@@ -373,7 +405,7 @@ private:
     Result swapBootFiles(std::string& oldName, std::string& newName) {
         using namespace idroid::darwin;
         namespace tx = mutations::txswap;
-        mutations::Path paths[2];
+        mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
         if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName))) return {uint32_t(e), true};
         if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName))) return {uint32_t(e), true};
@@ -443,7 +475,7 @@ public:
         if (second.error) return second;
         if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
-                                flags & exclusive, flags & swap);
+                                flags & exclusive, flags & swap, hasSystemData());
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -525,6 +557,8 @@ public:
         }
         path = name;
         if (files.size() >= descriptorLimit) return {EMFILE_, true};
+        const bool requireUnique = flags & uniqueOpen;
+        flags &= ~uniqueOpen; // O_UNIQUE applies only to the initial lookup.
         auto mode = flags & O_ACCMODE_;
         if (mode == O_ACCMODE_ || (flags & ~(O_ACCMODE_ | O_CREAT_ | O_EXCL_ | O_TRUNC_ |
             O_APPEND_ | O_NONBLOCK_ | O_CLOEXEC_ | O_NOCTTY_ | O_NOFOLLOW_ | O_NOFOLLOW_ANY_ |
@@ -648,7 +682,7 @@ public:
         // /Data. Keep validated image contents stable until the fd closes.
         DWORD sharing = FILE_SHARE_READ | FILE_SHARE_DELETE | (readOnlyMount && !metadata ? 0 : FILE_SHARE_WRITE);
         if (!path.empty()) {
-            mutations::Path item;
+            mutations::Path item(hasSystemData() && !readOnlyMount && within(name, dataRoot()));
             // Only the host prefix and fixed firmware roots are pinned.
             // Reopen and inspect the final handle on every stat/open.
             auto roots = readOnlyMount && (base == mounts.bundle || base == mounts.runtime ||
@@ -671,7 +705,7 @@ public:
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
-                                       sharing, h, info, &created))
+                                       sharing, h, info, &created, requireUnique))
                 return {uint32_t(e), true};
             if (lock && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                 BootMemory::FileOwner key{};
@@ -713,7 +747,7 @@ public:
                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         if (h == INVALID_HANDLE_VALUE) return failure();
         BY_HANDLE_FILE_INFORMATION info{};
-        if (int e = mutations::inspect(h, info); e || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (int e = mutations::inspect(h, info, requireUnique); e || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
             CloseHandle(h);
             return {e ? uint32_t(e) : uint32_t(ENOTDIR_), true};
         }
@@ -851,7 +885,9 @@ public:
     }
     Result lock(uint64_t fd, uint32_t command, FileLock& request) {
         auto& file = files.at(fd);
-        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, mounts.cancelled);
+        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, [this] {
+            return std::chrono::steady_clock::now() >= executionDeadline || (mounts.cancelled && mounts.cancelled());
+        });
         // OFD lock ownership is keyed by the Windows handle, which must stay stable.
         if (!error && command >= 90 && command != 92) file.description->usedOfdLocks = true;
         return {uint32_t(error), error != 0};
@@ -908,11 +944,21 @@ public:
         return files.contains(fd) && files.at(fd).readOnlyMount;
     }
 
+    // A read-only view can outlive close, rename and descriptor reuse. The
+    // file object never leaves this worker or gets reopened by guest path.
+    struct FileReader {
+        std::shared_ptr<void> handle;
+        void* base;
+        uint64_t length;
+        void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
+    };
+
     // Views are shared by file identity in the Windows cache manager. Map
     // from a host allocation boundary and expose just the guest subrange.
-    Result sharedView(uint64_t fd, uint64_t offset, uint64_t size, bool writable,
-                      std::shared_ptr<void>& out) const {
+    Result sharedView(uint64_t fd, uint64_t offset, uint64_t requested, bool writable,
+                      std::shared_ptr<void>& out, std::shared_ptr<void>& tail) {
         using namespace idroid::darwin;
+        auto size = idroid::vm::round_up(requested);
         const auto& file = files.at(fd);
         if (auto object = file.description->object) {
             auto pool = file.description->pool;
@@ -928,9 +974,12 @@ public:
             return {EACCES_, true};
         LARGE_INTEGER length{};
         if (!GetFileSizeEx(file.handle, &length)) return failure();
-        // Don't extend a file on mmap or expose inaccessible host pages at EOF.
-        if (offset > uint64_t(length.QuadPart) || size > uint64_t(length.QuadPart) - offset)
+        // Only rounding a read-only request may run past EOF. Never grow
+        // the file on mmap or give a writable mapping a detached tail.
+        if (offset > uint64_t(length.QuadPart) || (writable ? size : requested) > uint64_t(length.QuadPart) - offset)
             return {EINVAL_, true};
+        auto mapped = std::min(size, uint64_t(length.QuadPart) - offset);
+        auto prefix = idroid::vm::round_down(mapped);
         SYSTEM_INFO system{};
         GetSystemInfo(&system);
         uint64_t skip = offset % system.dwAllocationGranularity;
@@ -939,11 +988,30 @@ public:
                                           0, 0, nullptr);
         if (!section) return failure();
         auto view = MapViewOfFile(section, writable ? FILE_MAP_WRITE : FILE_MAP_READ,
-                                  DWORD(aligned >> 32), DWORD(aligned), size_t(skip + size));
+                                  DWORD(aligned >> 32), DWORD(aligned), size_t(skip + mapped));
         auto status = view ? Result{0} : failure();
         CloseHandle(section);
-        if (view) out = std::shared_ptr<void>(std::shared_ptr<void>(view, UnmapViewOfFile),
+        if (!view) return status;
+        // Only complete host-backed guest pages qualify for file transport.
+        if (prefix && !offset && !writable && file.readable && !file.readOnlyMount &&
+            hasSystemData() && within(file.name, Mounts::systemDataRoot)) {
+            HANDLE reader = nullptr;
+            if (DuplicateHandle(GetCurrentProcess(), file.handle, GetCurrentProcess(), &reader,
+                                FILE_GENERIC_READ, FALSE, 0))
+                out = {view, FileReader{{reader, CloseHandle}, view, prefix}};
+        }
+        if (!out) out = std::shared_ptr<void>(std::shared_ptr<void>(view, UnmapViewOfFile),
                                              static_cast<uint8_t*>(view) + skip);
+        if (mapped != prefix) {
+            auto page = std::make_shared<ReadTail>();
+            if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &page->id, sizeof page->id)) return failure();
+            page->source = {out, static_cast<uint8_t*>(out.get()) + prefix};
+            page->valid = size_t(mapped - prefix);
+            page->refresh();
+            std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
+            readTails.push_back(page);
+            tail = {page, page->bytes.data()};
+        }
         return status;
     }
 
@@ -1025,6 +1093,16 @@ public:
         return path == volumeRoot(path);
     }
 
+    Result openVolumePath(std::string_view path, bool noFollow) {
+        if (!noFollow) return open(path, 0, true);
+        std::string name;
+        std::string_view link;
+        auto result = normalize(path, idroid::darwin::AT_FDCWD_, name, &link);
+        if (result.error) return result;
+        // All virtual links live on the system volume. A link in a parent
+        // component (or before a trailing slash) still selects its target.
+        return open(link.empty() ? std::string_view{name} : "/", 0, true);
+    }
     Result volume(uint64_t fd, uint32_t uid, VolumeInfo& out) const {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
@@ -1176,6 +1254,7 @@ public:
         DWORD count = 0;
         bool ok = writing ? WriteFile(h, data, length, &count, nullptr) :
                             ReadFile(h, data, length, &count, nullptr);
+        if (ok && writing && count) refreshTails(h);
         return ok ? Result{count} : failure();
     }
 
@@ -1273,10 +1352,17 @@ public:
                 dir.offset += step;
                 continue;
             }
+            auto leaf = std::wstring_view(reinterpret_cast<const wchar_t*>(record.data() + header),
+                                          entry.FileNameLength / sizeof(wchar_t));
+            std::wstring scene;
+            if (systemDataFile(fd) && mutations::sceneName(leaf, mutations::sceneSeparator)) {
+                scene = leaf;
+                scene[7] = L':';
+                leaf = scene;
+            }
             char name[1024]; // Darwin __DARWIN_MAXPATHLEN
-            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-                reinterpret_cast<const wchar_t*>(record.data() + header),
-                int(entry.FileNameLength / sizeof(wchar_t)), name, sizeof name - 1, nullptr, nullptr);
+            int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf.data(),
+                int(leaf.size()), name, sizeof name - 1, nullptr, nullptr);
             if (!length) {
                 if (!used) return {EIO_, true};
                 break;

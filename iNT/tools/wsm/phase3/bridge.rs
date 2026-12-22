@@ -160,12 +160,18 @@ pub unsafe extern "C" fn phase3_section(
         // Sender keeps the view alive in the transport VM until send finishes.
         return mapping.page_ptr(0);
     }
+    // A file-backed reader is never an ordinary OOL snapshot.
+    if vm.read_only_file_mapping(*addr, size).is_some() {
+        return std::ptr::null_mut();
+    }
     let mapping = vm.shared_mapping(*addr, size).or_else(|| {
         // WSM promotes only full pages. For an unaligned length, copy into
         // a private, zero-padded section to avoid exposing trailing bytes.
         let private = SharedMapping::create(size).ok()?;
-        let bytes = unsafe { std::slice::from_raw_parts_mut(private.page_ptr(0), size) };
-        vm.guest_read_bytes(*addr, bytes).then(|| Arc::new(private))
+        let private = Arc::new(private);
+        // Validate every page, including short reads within a file lease.
+        vm.export_shared(*addr, size, private.clone(), false).ok()?;
+        Some(private)
     });
     retire(vm, *addr, len);
     let Some(mapping) = mapping else { return std::ptr::null_mut() };
@@ -174,8 +180,46 @@ pub unsafe extern "C" fn phase3_section(
     view
 }
 
+/// Export only an existing readable system-data file view. The receiver
+/// adopts the same read-only mapping and never falls back to a copy.
+///
 /// # Safety
-/// A non-null lease is returned by phase3_section and consumed exactly once.
+/// The caller owns the task exclusively. An outgoing handle is borrowed
+/// from the host VFS for this call only. Incoming addresses come from WSM.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_file_section(
+    task: &mut Task, addr: &mut u64, len: u32, lease: &mut *const SharedMapping,
+    file: std::os::windows::io::RawHandle,
+) -> *mut u8 {
+    use std::os::windows::io::BorrowedHandle;
+
+    if len == 0 || len > 16 << 20 || u64::from(len) % GUEST_PAGE_SIZE != 0 {
+        return std::ptr::null_mut();
+    }
+    let vm = &mut task.1;
+    let size = len as usize;
+    if *addr == 0 {
+        if file.is_null() || file as isize == -1 { return std::ptr::null_mut(); }
+        let handle = unsafe { BorrowedHandle::borrow_raw(file) };
+        let Ok(owned) = handle.try_clone_to_owned() else { return std::ptr::null_mut() };
+        let file = std::fs::File::from(owned);
+        let Ok(mapping) = SharedMapping::read_only_file(&file, size).map(Arc::new) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(base) = vm.import_shared(mapping.clone()) else { return std::ptr::null_mut() };
+        *addr = base;
+        return mapping.page_ptr(0);
+    }
+    if !file.is_null() { return std::ptr::null_mut(); }
+    let Some(mapping) = vm.read_only_file_mapping(*addr, size) else { return std::ptr::null_mut() };
+    retire(vm, *addr, len);
+    let view = mapping.page_ptr(0);
+    *lease = Arc::into_raw(mapping);
+    view
+}
+
+/// # Safety
+/// A non-null lease from either section function is consumed exactly once.
 /// For an outgoing section the task remains alive through this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phase3_release_section(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../src/ipc/io_digitizer_event.hpp"
+#include "../src/ipc/io_data_queue.hpp"
 #include <cstdio>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
@@ -11,7 +12,53 @@ static T readField(const uint8_t* bytes) {
     return value;
 }
 
+static int powerButton() {
+    using iuwp::ioPowerButtonEvents;
+    constexpr uint64_t down = 0x100000004, up = 0x100000104, sender = 0x100002003;
+    auto pair = ioPowerButtonEvents(down, up, sender);
+    CHECK(pair && pair->size() == 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        // 28-byte event header, then the 24C69 keyboard data. Check all
+        // padding and the byte at data+0x1c, including on key release.
+        const uint32_t expected[]{i ? 0x104u : 4u, 1, 0x2003, 1, 1, 0, 1,
+                                  32, 3, 1, 0, 0x0030000c, 1 - i, 0, 1};
+        CHECK((*pair)[i].size() == sizeof expected && !std::memcmp((*pair)[i].data(), expected, sizeof expected));
+    }
+    CHECK(!ioPowerButtonEvents(0, up, sender) && !ioPowerButtonEvents(down, down, sender) &&
+          !ioPowerButtonEvents(up, down, sender) && !ioPowerButtonEvents(down, UINT64_MAX, sender) &&
+          !ioPowerButtonEvents(down, up, 0) && !ioPowerButtonEvents(down, up, UINT64_MAX));
+
+    iuwp::IODataQueue q;
+    alignas(8) std::array<uint8_t, q.page> page{};
+    q.reset(page.data());
+    auto head = [&](uint32_t pos) { std::memcpy(page.data() + 4, &pos, 4); };
+    auto tail = [&] { return readField<uint32_t>(page.data() + 8); };
+    auto entry = [&](size_t offset, unsigned key) {
+        return readField<uint32_t>(page.data() + 12 + offset) == 60 &&
+               !std::memcmp(page.data() + 16 + offset, (*pair)[key].data(), 60);
+    };
+    bool wake = false;
+    for (unsigned i = 0; i < 127; ++i) {
+        CHECK(q.canPutPair(page.data(), 60) && q.putPair(page.data(), *pair, wake) && wake == (i == 0));
+        CHECK(tail() == (i + 1) * 128 && entry(i * 128, 0) && entry(i * 128 + 64, 1));
+    }
+    // Room for a down event alone must never change the page. On wrap,
+    // the release must not land exactly at the consumer's head.
+    for (auto pos : {0u, 64u, 127u, 0xffffffffu}) {
+        head(pos);
+        auto before = page;
+        CHECK(!q.canPutPair(page.data(), 60) && !q.putPair(page.data(), *pair, wake) && page == before);
+    }
+    head(128);
+    CHECK(q.putPair(page.data(), *pair, wake) && !wake && tail() == 64);
+    CHECK(entry(16256, 0) && readField<uint32_t>(page.data() + 12 + 16320) == 60 && entry(0, 1));
+    head(64);
+    CHECK(q.putPair(page.data(), *pair, wake) && wake && tail() == 192 && entry(64, 0) && entry(128, 1));
+    return 0;
+}
+
 int main() {
+    CHECK(!powerButton());
     using iuwp::ioDigitizerEvent;
     constexpr uint64_t ns = 250'000'000'000ull, ticks = 6'000'000'000ull, sender = 0x1000000a1ull;
     constexpr IuwpPointer base{IUWP_POINTER_DOWN, 0x10023, 0.25f, 0.75f, ns};
@@ -91,5 +138,5 @@ int main() {
         CHECK(!ioDigitizerEvent(base, invalid, sender));
         CHECK(!ioDigitizerEvent(base, ticks, invalid));
     }
-    std::puts("digitizer wire: four phases, field layout, endpoints and invalid inputs passed");
+    std::puts("digitizer and power button wire layouts, paired queue and invalid inputs passed");
 }

@@ -6,24 +6,36 @@ Clock::time_point inheritedNotificationPoll = Clock::time_point::min();
 static constexpr size_t maxSessionPayload = 16u << 20;
 static constexpr size_t maxSessionSections = 64;
 // In the private WSM transport only, the OOL pad byte distinguishes
-// snapshots and live readers. Regular guest OOL padding is cleared on send.
+// snapshots and live entries. Regular guest OOL padding is cleared on send.
 static constexpr uint8_t entrySnapshot = 0x80;
 static constexpr uint8_t entryReader = 0x41;
 // Private zero-length descriptor. Its only identity is the audit record
 // supplied by the transport. Guest OOL pad bytes are always cleared.
 static constexpr uint8_t senderTaskName = 0x42;
 static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge state
-static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear BGRA
+static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear pixels
+static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
+static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
+static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page then read-only data
+static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
+static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
 size_t pendingSessionBytes = 0;
-std::map<uint32_t, uint32_t> sessionOnce;
+struct SessionReply {
+    uint32_t raw;
+    PeerIdentity requester{}; // Only a successfully received header reply right.
+};
+std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
+bool taskNameBroker = false;
+bool foregroundReceiver = false;
 bool publishedImage = false;
-std::deque<BootAudit> observedPeers;
+std::deque<PeerIdentity> observedPeers;
 struct PeerTaskName {
-    BootAudit identity;
+    PeerIdentity target;
     bool delivered;
+    PeerIdentity issuer{};
 };
 std::map<uint32_t, PeerTaskName> peerTaskNames;
 
@@ -41,12 +53,15 @@ std::map<uint32_t, BankView> bankViews;
 std::map<uint32_t, uint32_t> newestSenderTask;
 uint64_t bankGeneration = 0;
 
-bool liveBankView(const BankView& v) {
-    auto it = newestSenderTask.find(v.audit.pid);
+bool liveSender(BootAudit audit, uint32_t senderTask) {
+    auto it = newestSenderTask.find(audit.pid);
     return systemTransport() && publishedImage && !sessionDisconnected &&
-           v.receiverVersion == kernel.auditVersion && v.senderTask &&
-           it != newestSenderTask.end() && it->second == v.senderTask &&
-           !session.peerImage(v.audit.pid, v.audit.version).empty();
+           senderTask && it != newestSenderTask.end() && it->second == senderTask &&
+           !session.peerImage(audit.pid, audit.version).empty();
+}
+
+bool liveBankView(const BankView& v) {
+    return v.receiverVersion == kernel.auditVersion && liveSender(v.audit, v.senderTask);
 }
 
 // Reserve only a name. Do not grant any reference until copyout succeeds.
@@ -75,25 +90,105 @@ std::vector<uint8_t> bankViewReply(const idroid::ipc::MsgArgs& m, Bytes request)
     return KernelMessages::bankVoucherQuery(m, request);
 }
 
-uint32_t nameForPeer(BootAudit peer, bool delivered) {
+uint32_t nameForPeer(PeerIdentity peer, bool delivered, size_t pending = 0) {
     for (auto& [port, entry] : peerTaskNames) {
-        if (entry.identity.token() != peer.token()) continue;
+        if (entry.target != peer) continue;
         entry.delivered |= delivered;
         return port;
     }
     if (peerTaskNames.size() >= 64) return 0;
-    auto name = newName();
+    auto name = newName(pending);
     if (name) peerTaskNames.emplace(name, PeerTaskName{peer, delivered});
     return name;
 }
 
-std::optional<BootAudit> livePeer(uint32_t pid) {
+// A forwarded snapshot is never a source of peer observations or memory.
+std::optional<PeerIdentity> observedPeer(uint32_t pid) const {
+    auto task = newestSenderTask.find(pid);
+    if (task == newestSenderTask.end()) return {};
+    for (const auto& peer : observedPeers)
+        if (peer.identity.pid == pid && peer.senderTask == task->second) return peer;
+    return {};
+}
+
+bool knownTarget(const PeerIdentity& target) {
+    return observedPeer(target.identity.pid) == target && liveSender(target.identity, target.senderTask);
+}
+
+uint8_t taskNameMarker(uint32_t name, const PeerIdentity& target, const SessionReply* reply = nullptr) {
+    auto peer = peerTaskNames.find(name);
+    if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || !kernelSends.contains(name) ||
+        peer == peerTaskNames.end() || peer->second.target != target) return 0;
+    // A launch grant can answer a live sibling's own one-shot request.
+    // It never authorizes ordinary sends, a descriptor or a parked retry.
+    if (reply && reply->requester.senderTask && knownTarget(reply->requester) &&
+        foregroundPeer(target.identity.pid) == target) return foregroundTaskReply;
+    return knownTarget(target) ? brokerTaskName : 0;
+}
+
+bool liveForegroundReply(const PeerIdentity& issuer, const PeerIdentity& target) {
+    // Validate the two exact task generations and the request/reply relationship
+    // in WSM. This is never an observation of a message from the application.
+    return foregroundReceiver && kernel.uid == 501 && kernel.gid == 501 && issuer.senderTask &&
+           liveSender(issuer.identity, issuer.senderTask) &&
+           session.validForegroundReply(issuer.senderTask, issuer.identity, target.senderTask, target.identity);
+}
+
+// Leave dead placeholders on incomplete delivery. As with bank queries,
+// reserve names now and grant urefs only once the trailer and body are out.
+struct BrokerGrant {
+    uint32_t count = 0;
+    PeerIdentity issuer{};
+};
+std::map<uint32_t, BrokerGrant> prepareBrokerNames(Envelope& e, uint32_t error, uint32_t bank) {
+    std::map<uint32_t, BrokerGrant> grants;
+    if (e.brokerNames.empty() || error || e.sender != Sender::session || selfPid <= 1 ||
+        e.bootAudit.uid || e.bootAudit.pid <= 1 || e.bootAudit.pid == selfPid ||
+        !liveSender(e.bootAudit, e.senderTask)) return grants;
+    size_t pending = bank && !kernelSends.contains(bank);
+    const PeerIdentity issuer{e.bootAudit, e.senderTask};
+    for (const auto& [offset, target, reply] : e.brokerNames) {
+        const bool direct = knownTarget(target);
+        const bool granted = !direct && reply && liveForegroundReply(issuer, target);
+        auto name = direct || granted ? nameForPeer(target, false, pending) : 0u;
+        if (trace) std::fprintf(stderr, " ipc=broker-task-received pid=%u version=%u live=%d",
+                                target.identity.pid, target.identity.version, int(bool(name)));
+        if (!name) continue;
+        auto refs = kernelSends.find(name);
+        auto count = refs == kernelSends.end() ? 0u : refs->second;
+        if (count == 65535 || grants[name].count >= 65535 - count) continue;
+        auto& grant = grants[name];
+        if (!grant.count && !count) ++pending;
+        if (granted) grant.issuer = issuer;
+        ++grant.count;
+        std::memcpy(e.bytes.data() + offset, &name, 4);
+    }
+    return grants;
+}
+
+// RunningBoard starts monitoring a launch as soon as launchd returns its PID.
+// A grant can answer local name/audit queries before the app's first send.
+// Never populate the receive history or authorize a descriptor from it.
+std::optional<PeerIdentity> foregroundPeer(uint32_t pid) {
+    if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || pid <= 1 || pid == selfPid ||
+        kernel.gid || !systemTransport() || sessionDisconnected) return {};
+    BootAudit audit{};
+    auto task = session.foregroundTask(pid, audit);
+    if (!task || audit.pid != pid || !audit.version || audit.uid != 501 || audit.gid != 501) return {};
+    auto newest = newestSenderTask.find(pid);
+    if (newest != newestSenderTask.end() && newest->second > task) return {};
+    return PeerIdentity{audit, task};
+}
+
+std::optional<PeerIdentity> livePeer(uint32_t pid) {
     if (!canQueryTaskNames()) return {};
-    auto it = std::ranges::find(observedPeers, pid, &BootAudit::pid);
+    auto peer = observedPeer(pid);
     // The private bridge checks the sender is a live signed sibling at
     // the delivered audit version. Guest-supplied PIDs alone never suffice.
-    if (it == observedPeers.end() || session.peerImage(pid, it->version).empty()) return {};
-    return *it;
+    if (peer && liveSender(peer->identity, peer->senderTask)) return peer;
+    auto granted = foregroundPeer(pid);
+    if (trace && granted) std::fprintf(stderr, " ipc=foreground-task pid=%u version=%u", pid, granted->identity.version);
+    return granted;
 }
 
 std::optional<BootAudit> taskNameIdentity(uint32_t name) {
@@ -104,21 +199,26 @@ std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     // An explicit send right grants this one audit query even to a mobile
     // receiver. It never grants a general task_name_for_pid lookup.
     if (!entry.delivered && !canQueryTaskNames()) return {};
-    if (peerImage(entry.identity.token()).empty()) return {};
-    return entry.identity;
+    // A sender-name descriptor can precede a failed OOL mapping. Its
+    // delivery must neither create nor cancel the independent launch grant.
+    if (!knownTarget(entry.target) && foregroundPeer(entry.target.identity.pid) != entry.target &&
+        !liveForegroundReply(entry.issuer, entry.target)) return {};
+    return entry.target.identity;
 }
 
-void observePeer(BootAudit audit) {
-    if (!publishedImage || audit.pid <= 1 || audit.pid == selfPid || !audit.version) return;
+void observePeer(BootAudit audit, uint32_t senderTask) {
+    if (!publishedImage || audit.pid <= 1 || audit.pid == selfPid || !audit.version || !senderTask) return;
+    auto task = newestSenderTask.find(audit.pid);
+    if (task == newestSenderTask.end() || task->second != senderTask) return;
     // Bounded by the largest boot session. A stale queued message must
     // never replace an observation of the sender's newer image.
-    auto it = std::ranges::find(observedPeers, audit.pid, &BootAudit::pid);
+    auto it = std::ranges::find_if(observedPeers, [&](const auto& peer) { return peer.identity.pid == audit.pid; });
     if (it != observedPeers.end()) {
-        if (it->version > audit.version) return;
+        if (it->senderTask == senderTask && it->identity.version > audit.version) return;
         observedPeers.erase(it);
     }
     if (observedPeers.size() == 64) observedPeers.pop_front();
-    observedPeers.push_back(audit);
+    observedPeers.push_back({audit, senderTask});
 }
 
 bool systemTransport() const {
@@ -206,6 +306,43 @@ struct SendWait {
     uint32_t bankVersion = 0;
     struct Source { uint32_t shared, transit, sends; };
     std::map<uint32_t, Source> sources;
+    std::set<uint32_t> localSends;
+    std::map<uint32_t, PeerIdentity> brokerCopies;
+
+    // An exported receiver can acquire its first local send right later,
+    // through either insert_right or a local message. Mirror one uref for
+    // the enqueue only. Never promote a send-only alias or a retired name.
+    uint32_t enqueue(std::vector<uint8_t>& auxiliary, uint32_t timeout, bool trace) {
+        using namespace idroid::ipc;
+        struct Mirrors {
+            SessionIpc& ipc;
+            std::vector<uint32_t> names;
+            ~Mirrors() {
+                for (auto raw : names) if (raw) ipc.call(SessionIpc::release, raw);
+            }
+        } mirrors{ipc, {}};
+        mirrors.names.reserve(localSends.size());
+        for (auto name : localSends) {
+            auto raw = sources.at(name).shared;
+            if (ipc.call(SessionIpc::type, raw) != TYPE_RECEIVE) continue;
+            if (ipc.call(SessionIpc::insert, raw)) return MACH_SEND_INVALID_RIGHT;
+            mirrors.names.push_back(raw);
+        }
+        auto kr = ipc.send(bytes, auxiliary, timeout);
+        if (mirrors.names.empty()) return kr;
+        if (trace) std::fprintf(stderr, " ipc=local-send-mirrors count=%zu kr=%x", mirrors.names.size(), kr);
+        // After a receive-right move retain backing only for a surviving
+        // send-only alias. All failures, including queue waits, unwind now.
+        if (!kr) for (auto name : moved) {
+            if (!localSends.contains(name)) continue;
+            const auto& source = sources.at(name);
+            auto consumed = used.find(name);
+            if (consumed != used.end() && source.sends <= consumed->second) continue;
+            auto mirror = std::ranges::find(mirrors.names, source.shared);
+            if (mirror != mirrors.names.end()) *mirror = 0;
+        }
+        return kr;
+    }
 
     SendWait(SessionIpc& session, const ReceivePlan& receive) : ipc(session), plan(receive) {}
     ~SendWait() {
@@ -290,13 +427,17 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     uint32_t target;
     if (once != sessionOnce.end()) {
         if (dest != 18) return MACH_SEND_INVALID_RIGHT;
-        target = once->second;
+        target = once->second.raw;
     } else {
         auto& p = ports.at(m.remote);
         if (!p.sends || (dest != copySend && dest != moveSend)) return MACH_SEND_INVALID_RIGHT;
         target = p.shared;
     }
-    if ((local != 21 && local != 0) || bool(local) != bool(m.local)) return MACH_SEND_INVALID_HEADER;
+    // QuartzCore replies on a send-once right with MOVE_SEND on a
+    // MACH_PORT_NULL reply field. Preserve its type, but export no right.
+    const bool typedNull = once != sessionOnce.end() && !m.local &&
+                           m.bits == ((moveSend << 8) | 18u) && systemTransport();
+    if (!typedNull && local != (m.local ? 21u : 0u)) return MACH_SEND_INVALID_HEADER;
     auto packet = std::make_unique<SendWait>(session, plan);
     auto& bytes = packet->bytes;
     bytes.resize(m.send_size);
@@ -351,6 +492,14 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         for (uint32_t i = 0; i < n; ++i) {
             auto d = takeDescriptor(rest);
             if (!d) return sendTooSmall;
+            // Only describe the failed transfer. Neither OOL contents nor
+            // private transport names belong in the guest trace.
+            const auto disposition = unsigned(d[10]);
+            auto rejected = [&](const char* reason) {
+                if (trace) std::fprintf(stderr, " ipc=right-rejected index=%u disposition=%u reason=%s",
+                                        i, disposition, reason);
+                return MACH_SEND_INVALID_RIGHT;
+            };
             if (d[11]) {
                 if (trace && d[11] == 2)
                     std::fprintf(stderr, " ipc=ool-ports count=%u disposition=%u copy=%u deallocate=%u",
@@ -371,7 +520,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                         auto name = array[j];
                         // Arrays carry only ordinary send rights, not special
                         // kernel descriptors with their own translation.
-                        if (name && name != UINT32_MAX && !ports.contains(name)) return MACH_SEND_INVALID_RIGHT;
+                        if (name && name != UINT32_MAX && !ports.contains(name) && !deadNames.contains(name))
+                            return rejected("array-name");
                         std::memcpy(rest.data() + j * 12, &name, 4);
                         rest[j * 12 + 10] = copySend;
                     }
@@ -405,36 +555,76 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             }
             auto name = field<uint32_t>(d);
             if (!name || name == UINT32_MAX) {
-                if (!emptyPortDisposition(d[10])) return MACH_SEND_INVALID_RIGHT;
+                if (!emptyPortDisposition(d[10])) return rejected("empty-disposition");
+                continue;
+            }
+            // If the guest has already observed the death, there is no
+            // longer a WSM alias. COPY_SEND preserves the dead-name urefs.
+            // Death of a still-exported alias is handled at WSM enqueue.
+            if (systemTransport() && d[10] == copySend && deadNames.contains(name)) {
+                std::memset(d, 0xff, 4);
+                d[10] = moveSend;
                 continue;
             }
             if (d[10] == 18 && systemTransport()) {
                 // A local send-once name is not a WSM name. Export the
                 // receiver and let WSM make exactly one right on enqueue.
                 auto alias = sendOnce.find(name);
-                if (alias == sendOnce.end() || !packet->localOnce.emplace(name, alias->second).second)
-                    return MACH_SEND_INVALID_RIGHT;
+                if (alias == sendOnce.end()) return rejected("missing-once");
+                if (!packet->localOnce.emplace(name, alias->second).second) return rejected("duplicate-once");
                 auto raw = exportPort(alias->second);
-                if (!raw) return MACH_SEND_INVALID_RIGHT;
+                if (!raw) return rejected("once-receiver");
                 std::memcpy(d, &raw, 4);
                 d[10] = 21;
                 continue;
             }
             const bool bank = name == KernelMessages::taskVoucher;
-            if (auto it = memoryEntries.find(name); bank || name == restrictedName || it != memoryEntries.end()) {
-                auto send = kernelSends.find(name);
-                if (send == kernelSends.end() || send->second <= used[name] ||
-                    (d[10] != moveSend && d[10] != copySend)) return MACH_SEND_INVALID_RIGHT;
-                if (d[10] == moveSend) ++used[name];
+            auto peer = peerTaskNames.find(name);
+            uint8_t marker = 0;
+            if (auto it = memoryEntries.find(name); bank || name == restrictedName ||
+                it != memoryEntries.end() || peer != peerTaskNames.end()) {
+                if (peer != peerTaskNames.end()) {
+                    if (d[10] != copySend) return rejected("task-name-disposition");
+                    auto reply = once == sessionOnce.end() ? nullptr : &once->second;
+                    marker = taskNameMarker(name, peer->second.target, reply);
+                    if (!marker) return rejected("task-name-broker");
+                } else {
+                    auto send = kernelSends.find(name);
+                    if (send == kernelSends.end() || send->second <= used[name] ||
+                        (d[10] != moveSend && d[10] != copySend)) return rejected("kernel-right");
+                    if (d[10] == moveSend) ++used[name];
+                }
                 if (bytes.size() > 65536 - 4) return sendTooLarge;
                 auto offset = size_t(d - bytes.data());
                 bytes.insert(bytes.begin() + offset + 12, 4, 0);
                 d = bytes.data() + offset;
                 rest = std::span(bytes).subspan(offset + 16);
+                if (peer != peerTaskNames.end()) {
+                    const auto& target = peer->second.target;
+                    constexpr uint32_t length = sizeof target;
+                    if (length > maxSessionPayload - total || snapshots.size() >= maxSessionSections)
+                        return sendTooLarge;
+                    uint64_t temporary = 0;
+                    auto view = session.mapping(temporary, length);
+                    if (!view) return sendInvalidMemory;
+                    std::memcpy(view.get(), &target, length);
+                    snapshots.push_back(std::move(view));
+                    packet->brokerCopies.emplace(name, target);
+                    total += length;
+                    std::memcpy(d, &temporary, 8);
+                    d[8] = 0;
+                    d[9] = 1;
+                    d[10] = marker;
+                    d[11] = 1;
+                    std::memcpy(d + 12, &length, 4);
+                    if (trace) std::fprintf(stderr, " ipc=broker-task-copy pid=%u version=%u",
+                                            target.identity.pid, target.identity.version);
+                    continue;
+                }
                 if (name == restrictedName || bank) {
-                    if (!systemTransport() || !publishedImage) return MACH_SEND_INVALID_RIGHT;
+                    if (!systemTransport() || !publishedImage) return rejected("unpublished");
                     if (bank) {
-                        if (selfPid <= 1 || !kernel.auditVersion) return MACH_SEND_INVALID_RIGHT;
+                        if (selfPid <= 1 || !kernel.auditVersion) return rejected("bank-identity");
                         packet->bankGeneration = bankGeneration;
                         packet->bankVersion = kernel.auditVersion;
                     }
@@ -449,9 +639,9 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
                 if (entry.surface && (!systemTransport() || !publishedImage || !entry.surface->address))
-                    return MACH_SEND_INVALID_RIGHT;
+                    return rejected("surface");
                 const bool named = entry.purge && entry.purge->prefix;
-                auto length = uint32_t(entry.size() + (named ? kPage : 0));
+                auto length = uint32_t(entry.size() + (named || entry.dataOffset ? kPage : 0));
                 if (length > maxSessionPayload - total ||
                     snapshots.size() >= maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
@@ -459,7 +649,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     temporary = entry.surface->address;
                     snapshots.push_back(entry.surface->view);
                 } else if (temporary) {
-                    snapshots.push_back(entry.shared.front());
+                    snapshots.push_back(entry.fileTransport ? entry.fileTransport : entry.shared.front());
                 } else {
                     auto view = session.mapping(temporary, length);
                     if (!view) return sendInvalidMemory;
@@ -471,7 +661,9 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 d[8] = 0;
                 d[9] = 1;
                 d[10] = entry.surface ? entrySurface : named ? entryNamed :
-                        entry.sessionAddress ? entryReader : uint8_t(entrySnapshot | entry.protection);
+                        !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
+                        entry.fileTransport ? entryFileReader : entry.dataOffset ? entryDisplacedReader :
+                        entry.protection == 3 ? entryReadWrite : entryReader;
                 d[11] = 1;
                 std::memcpy(d + 12, &length, 4);
                 continue;
@@ -486,7 +678,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             }
             auto& port = ports.at(name);
             uint32_t raw = port.shared;
-            if (d[10] == moveReceive || d[10] == makeSend) {
+            // A direct MAKE_SEND_ONCE descriptor carries the receive name.
+            // As for header replies, WSM creates the right at enqueue. No
+            // existing local send-once alias is consumed in commitShared.
+            if (d[10] == moveReceive || d[10] == makeSend || (d[10] == 21 && systemTransport())) {
                 if (d[10] == moveReceive) {
                     // A launch watch retains a send reference until the service
                     // takes ownership. Other local transfers still pin the port.
@@ -499,12 +694,20 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 }
                 raw = exportPort(name);
             } else if (d[10] == copySend || d[10] == moveSend) {
-                if (port.sends <= used[name]) return MACH_SEND_INVALID_RIGHT;
+                if (port.sends <= used[name]) return rejected("send-refs");
                 if (d[10] == moveSend) ++used[name];
                 d[10] = copySend;
                 if (!raw) raw = exportPort(name);
-            } else return MACH_SEND_INVALID_RIGHT;
-            if (!raw) return MACH_SEND_INVALID_RIGHT;
+            } else return rejected("disposition");
+            if (!raw) return rejected("export");
+            // While a local queue holds the receiver, its existing send
+            // urefs are still usable. UINT32_MAX denotes a remote owner.
+            if (port.shared && port.sends && systemTransport() && port.transit != UINT32_MAX &&
+                (!port.transit || ports.contains(port.transit)) &&
+                (d[10] == copySend || d[10] == moveReceive)) {
+                packet->sources[name] = {port.shared, port.transit, port.sends};
+                packet->localSends.insert(name);
+            }
             std::memcpy(d, &raw, 4);
         }
     }
@@ -516,11 +719,18 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     // same task. A blocking host call would prevent that thread running.
     // Never park a range that the guest could unmap and reuse meanwhile.
     const bool timed = m.options & 0x10;
-    const bool park = (!timed || m.timeout_ms) && systemTransport() &&
+    const auto timeoutMs = uint32_t(m.timeout_ms);
+    const bool park = (!timed || timeoutMs) && systemTransport() &&
                       once == sessionOnce.end() && deallocate.empty() &&
                       guest.memory.hasThreadPointer() && canHoldSend(*packet);
-    if (park && timed) packet->deadline = Clock::now() + std::chrono::milliseconds(m.timeout_ms);
-    auto kr = session.send(bytes, aux, park ? 0u : uint32_t(m.timeout_ms));
+    if (park && timed) packet->deadline = messageDeadline(timeoutMs);
+    // A parked send only probes WSM. A synchronous send passes its guest
+    // timeout to a host API whose millisecond count is limited to 32 bits.
+    uint32_t timeout = 0;
+    if (!park && timed && timeoutMs)
+        timeout = boundedSendWait(timeoutMs, Clock::now(), executionDeadline);
+    auto kr = packet->enqueue(aux, timeout, trace);
+    if (trace && kr == MACH_SEND_INVALID_RIGHT) std::fprintf(stderr, " ipc=right-rejected reason=transport");
     if (kr == MACH_SEND_TIMED_OUT && park && Clock::now() < packet->deadline) {
         for (auto [name, _] : used) {
             if (name == restrictedName || name == KernelMessages::taskVoucher || memoryEntries.contains(name))
@@ -596,6 +806,8 @@ uint32_t retryShared(SendWait& packet) {
     if (packet.bankVersion && (!publishedImage || !systemTransport() ||
         kernel.auditVersion != packet.bankVersion || bankGeneration != packet.bankGeneration))
         return MACH_SEND_INVALID_RIGHT;
+    for (auto& [name, target] : packet.brokerCopies)
+        if (!taskNameMarker(name, target)) return MACH_SEND_INVALID_RIGHT;
     // Another guest thread may have destroyed, transferred or exported a
     // right while this thread slept. Never apply stale changes after enqueue.
     for (auto [name, target] : packet.localOnce) {
@@ -620,7 +832,7 @@ uint32_t retryShared(SendWait& packet) {
         if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0))
             return MACH_SEND_INVALID_RIGHT;
     }
-    return session.send(packet.bytes, packet.aux, 0);
+    return packet.enqueue(packet.aux, 0, trace);
 }
 
 template<class Guest, class Notify>
@@ -653,8 +865,8 @@ void pollSenders(Guest& guest, Notify& notify) {
 // Resolve unmonitored rights on use instead of polling every name on a timer.
 void refreshSharedName(uint32_t name) {
     if (auto once = sessionOnce.find(name); once != sessionOnce.end()) {
-        if (session.call(SessionIpc::type, once->second) == idroid::ipc::TYPE_DEAD_NAME) {
-            session.call(SessionIpc::release, once->second);
+        if (session.call(SessionIpc::type, once->second.raw) == idroid::ipc::TYPE_DEAD_NAME) {
+            session.call(SessionIpc::release, once->second.raw);
             sessionOnce.erase(once);
             deadNames[name] = 1;
             nameGone(name, true);
@@ -779,7 +991,10 @@ void pollShared(uint32_t requested = 0) {
             auto& newest = newestSenderTask[audit.pid];
             newest = std::max(newest, sender);
         }
-        if (e.bytes[0] && e.bytes[0] != 18)
+        const bool typedNull = systemTransport() &&
+                               field<uint32_t>(e.bytes.data()) == ((18u << 8) | moveSend) &&
+                               !field<uint32_t>(e.bytes.data() + 8);
+        if (e.bytes[0] && e.bytes[0] != 18 && !typedNull)
             throw std::runtime_error("unsupported session reply disposition");
         auto n = descriptors(e);
         if (n) {
@@ -858,16 +1073,30 @@ void pollShared(uint32_t requested = 0) {
                     }
                     const bool named = d[10] == entryNamed && length > kPage && systemTransport();
                     // WSM copy_out marks every nonempty mapping for deallocation.
+                    const bool displaced = d[10] == entryDisplacedReader && length > kPage;
+                    const bool fileReader = d[10] == entryFileReader;
+                    const bool live = (d[10] == entryReader || d[10] == entryReadWrite || displaced || fileReader) &&
+                                      d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
-                    if (d[10] && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
-                        d[10] != (entrySnapshot | 3) && d[10] != entryReader) || !length || length % kPage))
+                    const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
+                                        d[11] == 1 && d[8] == 1 && d[9] == 1 &&
+                                        length == sizeof(PeerIdentity) && systemTransport();
+                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
+                        d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
                         if (!addr || length > maxSessionPayload - total || ++sections > maxSessionSections)
                             throw std::runtime_error("invalid shared Mach payload");
-                        auto view = session.mapping(addr, length);
+                        auto view = fileReader ? session.fileMapping(addr, length, nullptr) : session.mapping(addr, length);
                         if (!view) throw std::runtime_error("failed to import shared Mach payload");
                         total += length;
+                        if (broker) {
+                            PeerIdentity target;
+                            std::memcpy(&target, view.get(), sizeof target);
+                            e.brokerNames.push_back({uint32_t(d - e.bytes.data()), target, d[10] == foregroundTaskReply});
+                            restorePort(UINT32_MAX);
+                            continue;
+                        }
                         if (surface) {
                             auto shared = IOSurfaceStore::imported(std::move(view), length);
                             auto alias = publishedImage && sender && audit.pid > 1 ? queueSurface(shared) : 0;
@@ -876,7 +1105,7 @@ void pollShared(uint32_t requested = 0) {
                             continue;
                         }
                         if (d[10]) {
-                            if (named) length -= kPage;
+                            if (named || displaced) length -= kPage;
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
                                 throw std::runtime_error("shared memory entry quota exceeded");
                             auto alias = newName();
@@ -885,9 +1114,16 @@ void pollShared(uint32_t requested = 0) {
                             if (named) {
                                 if (makeNamed(imported, length, std::move(view)))
                                     throw std::runtime_error("shared named entry quota exceeded");
-                            } else if (d[10] == entryReader) {
+                            } else if (live) {
+                                auto data = static_cast<uint8_t*>(view.get());
+                                if (displaced) {
+                                    std::memcpy(&imported.dataOffset, data, sizeof imported.dataOffset);
+                                    if (!imported.dataOffset || imported.dataOffset >= kPage)
+                                        throw std::runtime_error("invalid shared entry data offset");
+                                    data += kPage;
+                                }
                                 for (size_t p = 0; p < length; p += kPage)
-                                    imported.shared.emplace_back(view, static_cast<uint8_t*>(view.get()) + p);
+                                    imported.shared.emplace_back(view, data + p);
                             } else {
                                 imported.bytes.resize(length);
                                 std::memcpy(imported.bytes.data(), view.get(), length);

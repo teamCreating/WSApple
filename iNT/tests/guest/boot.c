@@ -94,7 +94,13 @@ static int boot_owners(void) {
     unsigned info[36], attr[] = {5, 0x18000, 0, 0, 0, 0}, ids[3];
     if (call(136, name, 0755, 0, 0, 0, 0)) return 99;
     long fd = call(5, name, 0x1100100, 0, 0, 0, 0);
-    if (fd < 0 || call(123, fd, 501, 501, 0, 0, 0) ||
+    if (fd < 0 || call(16, (word)"/private/var/owner", 501, 501, 0, 0, 0) ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 501 || info[5] != 501 ||
+        call(16, moved, 501, 501, 0, 0, 0) != -2 ||
+        call(16, (word)"/sbin/launchd", 501, 501, 0, 0, 0) != -30 ||
+        call(15, name, 01777, 0, 0, 0, 0) != -45 ||
+        call(216, name, 0, 0, 1, 0, 0) != -45) return 137;
+    if (call(123, fd, 501, 501, 0, 0, 0) ||
         call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
         call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
         info[4] != 502 || info[5] != 20 || call(6, fd, 0, 0, 0, 0, 0) ||
@@ -158,14 +164,109 @@ static int relative_class_d(void) {
     return 0;
 }
 
+static int boot_snapshots(void) {
+    static const char scene[] = "sceneID:com.apple.purplebuddy-default";
+    if (call(136, (word)"/var/Snapshots", 0700, 0, 0, 0, 0)) return 127;
+    long dir = call(5, (word)"/private/var/Snapshots", 0x100000, 0, 0, 0, 0);
+    if (dir < 0 || call(475, dir, (word)scene, 0700, 0, 0, 0)) return 128;
+    // The host spelling and any DOS alias must not open the existing scene.
+    long alias = call(463, dir, (word)"SCENEI~1.PUR", 0, 0, 0, 0);
+    if ((alias != -2 && alias != -13) ||
+        call(463, dir, (word)"sceneID\uF03Acom.apple.purplebuddy-default", 0, 0, 0, 0) != -13 ||
+        call(475, dir, (word)"other:com.apple.purplebuddy-default", 0700, 0, 0, 0) != -13 ||
+        call(475, dir, (word)"sceneID:com.apple.purplebuddy-default:$DATA", 0700, 0, 0, 0) != -13) return 129;
+    // Exercise both rename endpoints, then keep using the directory descriptor.
+    if (call(488, dir, (word)scene, dir, (word)"pending", 4, 0) ||
+        call(488, dir, (word)"pending", dir, (word)scene, 4, 0) ||
+        call(128, (word)"/var/Snapshots", (word)"/private/var/moved", 0, 0, 0, 0)) return 130;
+    word buffer[64];
+    long bytes = call(344, dir, (word)buffer, sizeof buffer, 0, 0, 0);
+    if (bytes <= 0 || (word)bytes > sizeof buffer) return 131;
+    unsigned found = 0;
+    for (long pos = 0; pos < bytes;) {
+        struct Entry { word ino, next; unsigned short size, length; unsigned char type; char name[]; };
+        const struct Entry *e = (const void *)((const char *)buffer + pos);
+        if (bytes - pos < 24 || e->size > bytes - pos || (e->size & 7) ||
+            e->size < 22 + e->length || e->name[e->length]) return 131;
+        if (!equal(e->name, ".") && !equal(e->name, "..")) {
+            if (e->type != 4 || e->length != sizeof scene - 1 || !equal(e->name, scene)) return 131;
+            ++found;
+        }
+        pos += e->size;
+    }
+    // getattrlistbulk reopens the enumerated leaf relative to the renamed parent.
+    unsigned attrs[] = {5, 0x80000009u, 0, 0, 0, 0};
+    if (found != 1 || call(199, dir, 0, 0, 0, 0, 0) ||
+        call(461, dir, (word)attrs, (word)buffer, sizeof buffer, 0x20, 0) != 1 ||
+        !equal((const char *)buffer + 36, scene)) return 132;
+    long file = call(463, dir, (word)"sceneID:com.apple.purplebuddy-default/snapshot", 0xa02, 0600, 0, 0);
+    char path[1024];
+    if (file < 0 || output(file, "scene", 5) != 5 || call(92, file, 50, (word)path, 0, 0, 0) ||
+        !equal(path, "/private/var/moved/sceneID:com.apple.purplebuddy-default/snapshot") ||
+        call(6, file, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 133;
+    return 0;
+}
+
+static int fast_volume_attributes(void) {
+    // SpringBoard asks for XNU's fast statfs attributes with RETURN_REALDEV.
+    const unsigned attrs[] = {5, 0x80000004, 0x8078d001, 0, 0, 0};
+    const struct { const char *path, *mount; unsigned options; } cases[] = {
+        {"/", "/", 0x201}, {"/sbin/launchd", "/", 0x201},
+        {"/private/var", "/private/var", 0x201}, {"/var", "/", 0x201},
+        {"/var", "/private/var", 0x200}, {"/var/", "/private/var", 0x201},
+        {"/var/owner", "/private/var", 0x201}, {"/Library/Keychains", "/", 0x201}
+    };
+    unsigned fs[542], out[30];
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        unsigned bytes = cases[i].mount[1] ? 13 : 2;
+        unsigned options = cases[i].options;
+        unsigned padded = (bytes + 3) & ~3u;
+        unsigned size = 76 + 2 * padded + 8;
+        for (unsigned j = 0; j < 30; ++j) out[j] = ~0u;
+        if (call(345, (word)cases[i].mount, (word)fs, 0, 0, 0, 0) ||
+            call(220, (word)cases[i].path, (word)attrs, (word)out, sizeof out, options, 0) ||
+            out[0] != size || out[size / 4] != ~0u ||
+            out[1] != attrs[1] || out[2] != 0x78d001 || out[3] || out[4] || out[5] ||
+            out[6] != fs[12] || out[7] != fs[13] || out[8] != fs[15] ||
+            out[9] != 40 || out[10] != bytes || out[11] != fs[16] ||
+            out[12] != 28 + padded || out[13] != bytes || out[14] != fs[534] ||
+            out[15] != 16 + 2 * padded || out[16] != 5 || out[17] != fs[17] || out[18] != fs[14] ||
+            !equal((char *)&out[19], (char *)&fs[22]) ||
+            !equal((char *)&out[19] + padded, (char *)&fs[278]) ||
+            !equal((char *)&out[19] + 2 * padded, (char *)&fs[18])) return 134;
+        out[0] = out[1] = ~0u;
+        if (call(220, (word)cases[i].path, (word)attrs, (word)out, 4, options | 4, 0) ||
+            out[0] != size || out[1] != ~0u ||
+            call(220, (word)cases[i].path, (word)attrs, (word)out, 4, options, 0) ||
+            out[0] != 4 || out[1] != ~0u) return 135;
+    }
+    // Mixing the fast mask with PACK_INVAL must move every reference past
+    // the optional fixed fields and keep the unavailable volume name empty.
+    const unsigned mixed[] = {5, 0x80000204, 0xc07ef001, 0, 0, 0};
+    unsigned packed[59];
+    for (unsigned j = 0; j < 59; ++j) packed[j] = ~0u;
+    if (call(220, (word)"/private/var", (word)mixed, (word)packed, sizeof packed, 0x209, 0) ||
+        packed[0] != 232 || packed[58] != ~0u ||
+        packed[1] != 0x80000004 || packed[2] != 0x407ad001 ||
+        packed[13] != 136 || packed[14] != 13 || packed[15] != 144 || packed[16] != 1 ||
+        packed[18] != 136 || packed[19] != 13 || packed[21] != 2 || packed[25] != 2 ||
+        packed[34] != packed[2] || packed[43] != 52 || packed[44] != 5 ||
+        !equal((char *)&packed[47], "/private/var") || packed[51] ||
+        !equal((char *)&packed[52], "/private/var") || !equal((char *)&packed[56], "apfs"))
+        return 136;
+    return 0;
+}
+
 static int boot_volume_attributes(void) {
+    int fast = fast_volume_attributes();
+    if (fast) return fast;
     unsigned attrs[] = {5, 0x80000200, 0xc0062000, 0, 0, 0};
     unsigned out[36];
     // RETURNED_ATTRS, volume creation time, name reference, capabilities,
     // UUID, valid/native attributes and one padded NUL for the missing name.
     const unsigned expected[35] = {
         [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
-        [13] = 2, [17] = 2, [24] = 0x8a079e2f, [25] = 0x40020000, [26] = 5, [27] = 1
+        [13] = 2, [17] = 2, [24] = 0x8a079e2f, [25] = 0x407ad001, [26] = 5, [27] = 1
     };
     const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
     for (unsigned i = 0; i < 3; ++i) {
@@ -202,7 +303,8 @@ static int boot_volume_attributes(void) {
     attrs[1] = 0x80040000; // Flags match stat64 even when the host has NT-specific attributes.
     attrs[2] = 0;
     unsigned status[36];
-    if (call(338, path, (word)status, 0, 0, 0, 0) ||
+    if (call(220, path, (word)attrs, (word)out, sizeof out, 0x200, 0) != -45 ||
+        call(338, path, (word)status, 0, 0, 0, 0) ||
         call(220, path, (word)attrs, (word)out, sizeof out, 0, 0) ||
         out[0] != 28 || out[1] != attrs[1] || out[6] != status[29]) return 85;
     return 0;
@@ -253,12 +355,14 @@ static int boot_volumes(long executable) {
         call(92, executable, set_class, class_d, 0, 0, 0) != -30 ||
         call(92, 1, set_class, class_d, 0, 0, 0) != -45 ||
         call(92, -1, get_class, 0, 0, 0, 0) != -9) return 104;
-    int attributes = boot_volume_attributes();
-    if (attributes) return attributes;
     int ownership = boot_owners();
     if (ownership) return ownership;
+    int attributes = boot_volume_attributes();
+    if (attributes) return attributes;
     int save = relative_class_d();
     if (save) return save;
+    int snapshots = boot_snapshots();
+    if (snapshots) return snapshots;
     // 24C69 system symlinks select the data volume without following
     // Windows links or making the rest of /Library writable.
     {

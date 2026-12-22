@@ -24,6 +24,7 @@ const INVALID_NAME: u32 = 15;
 const INVALID_RIGHT: u32 = 17;
 const INVALID_VALUE: u32 = 18;
 const SEND_INVALID_RIGHT: u32 = 0x1000000a;
+const FILE_READER: u8 = 0x4d;
 const SEND_INVALID_MEMORY: u32 = 0x1000000c;
 const RCV_INVALID_DATA: u32 = 0x10004008;
 const LIMIT: usize = 64 * 1024;
@@ -280,6 +281,10 @@ pub(crate) enum Request {
     BootPublishImage(u32, Vec<u8>),
     BootPeerImage(u32, u32),
     BootStatuses(Vec<u32>),
+    BootEnableTaskNameBroker,
+    BootForegroundTask(u32),
+    BootEnableForegroundReceiver,
+    BootValidForegroundReply(u32, BootAudit, u32, BootAudit),
 }
 #[derive(Serialize, Deserialize, Default)]
 pub(crate) struct Packet {
@@ -342,6 +347,7 @@ pub(crate) enum Reply {
     ExitStatus(Option<u32>),
     BootImage(Vec<u8>),
     BootStatuses(Vec<[u32; 2]>),
+    BootForegroundTask(u32, BootAudit),
 }
 
 // Set by the boot supervisor when it creates a private task.
@@ -711,6 +717,26 @@ impl Client {
         }
         match self.call(Request::BootPeerImage(pid, version)) {
             Reply::BootImage(bytes) => Ok(bytes),
+            Reply::Value(Err(e)) => Err(e),
+            _ => Err(INVALID_RIGHT),
+        }
+    }
+    pub fn enable_task_name_broker(&mut self) -> u32 {
+        if !matches!(self.service, Service::Private(_)) { return INVALID_RIGHT; }
+        self.code(Request::BootEnableTaskNameBroker)
+    }
+    pub fn enable_foreground_receiver(&mut self) -> u32 {
+        if !matches!(self.service, Service::Private(_)) { return INVALID_RIGHT; }
+        self.code(Request::BootEnableForegroundReceiver)
+    }
+    pub fn valid_foreground_reply(&mut self, issuer: u32, broker: BootAudit, app: u32, target: BootAudit) -> u32 {
+        if !matches!(self.service, Service::Private(_)) { return INVALID_RIGHT; }
+        self.code(Request::BootValidForegroundReply(issuer, broker, app, target))
+    }
+    pub fn foreground_task(&mut self, pid: u32) -> Kr<(u32, BootAudit)> {
+        if !matches!(self.service, Service::Private(_)) { return Err(INVALID_RIGHT); }
+        match self.call(Request::BootForegroundTask(pid)) {
+            Reply::BootForegroundTask(id, audit) if id != 0 && audit.pid == pid => Ok((id, audit)),
             Reply::Value(Err(e)) => Err(e),
             _ => Err(INVALID_RIGHT),
         }
@@ -1215,7 +1241,11 @@ impl Client {
                     unmap.push((base, bytes.len() as u64));
                 }
             } else if len != 0 {
-                let mapping = if d[10] != 0 && live_tags.is_some_and(|tags| tags.contains(&d[10])) {
+                let mapping = if d[10] == FILE_READER {
+                    vm.read_only_file_mapping(base, len)
+                        .filter(|m| m.is_file_source())
+                        .ok_or(SEND_INVALID_MEMORY)?
+                } else if d[10] != 0 && live_tags.is_some_and(|tags| tags.contains(&d[10])) {
                     if d[8] != 0 || d[9] != 1 || d[11] != 1 {
                         return Err(SEND_INVALID_MEMORY);
                     }
@@ -1248,6 +1278,18 @@ impl Client {
 #[cfg(test)]
 mod spawn_tests {
     use super::*;
+
+    #[test]
+    fn ordinary_dispatch_rejects_boot_roles() {
+        let kernel = Arc::new(Kernel::default());
+        let client = Client::local(kernel.clone());
+        let (_, id) = client.local_task().unwrap();
+        let audit = BootAudit { pid: 4, uid: 501, gid: 501, version: 4 };
+        for request in [Request::BootEnableTaskNameBroker, Request::BootForegroundTask(4),
+            Request::BootEnableForegroundReceiver, Request::BootValidForegroundReply(3, audit, 4, audit)] {
+            assert!(matches!(kernel.dispatch(id, request), Reply::Value(Err(INVALID_RIGHT))));
+        }
+    }
 
     #[test]
     fn audit_membership_follows_spawn_and_outlives_parent() {

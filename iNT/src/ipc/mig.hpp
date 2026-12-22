@@ -161,14 +161,25 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
-    uint32_t digitizer = 0;
+    uint32_t digitizer = 0, backlight = 0, powerButton = 0;
+    uint32_t buttons = 0, product = 0, chosen = 0;
+    // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
+    // The dimensions selected by the caller still drive the actual panel.
+    bool knownPhonePanel() const {
+        return chosen && display.scale == 3 &&
+               ((display.width == 390 && display.height == 844) ||
+                (display.width == 393 && display.height == 852));
+    }
     static constexpr uint64_t digitizerID = 0x100002001ull;
+    static constexpr uint64_t backlightID = 0x100002002ull;
+    static constexpr uint64_t powerButtonID = 0x100002003ull;
     bool panelPowered = true;
     // Separate from the application's IUWP_PRESENT_* service. Success means
     // that the host has committed this exact frame, not just queued a repaint.
     std::function<bool(Frame, uint32_t token, uint32_t surface)> scanout;
     std::function<bool()> initiallyBlank;
     std::function<bool(uint32_t previous, uint32_t token)> clearScanout;
+    std::function<void(uint32_t offToken)> panelPower;
     // A primary-only update retains the backdrop of the same connection.
     uint32_t blackSwap = 0, clearedSwap = 0;
     bool primaryVisible = false;
@@ -183,9 +194,9 @@ public:
         uint32_t wake, service;
         bool consumed = false;
         enum Kind { iterator, interest, connection } kind = iterator;
-        // The projected device tree has just one branch, arm-io -> disp0.
-        // Ordinary matching and child iterators have no second entry.
-        uint32_t descendant = 0;
+        // The first iterator result is service. Subsequent results belong
+        // to the same device-tree walk or window HID service list.
+        std::array<uint32_t, 4> following{};
         uint8_t cursor = 0;
         // Only live framebuffer connections use these. Tokens are unique
         // across the task, and become usable when SwapBegin is copied out.
@@ -243,17 +254,38 @@ public:
             // A NULL SwapSetLayer sets both bits. With bit 31 absent the
             // background is unchanged. Do not infer one from black pixels.
             const bool primary = word(0x18c) == 1 && word(0x190) == 1;
-            if (primary) {
+            if (primary && !black) return Store::bad;
+            if (primary && primaryVisible) {
                 auto nonzero = [](uint8_t b) { return b != 0; };
-                if (!primaryVisible || !black || word(0x194) ||
+                if (word(0x194) ||
                     std::ranges::any_of(q.input.subspan(0xdc, 0x18c - 0xdc), nonzero) ||
                     std::ranges::any_of(q.input.subspan(0x2e8, 0x28), nonzero)) return Store::bad;
             } else {
-                // The power-off transaction clears all three layers and sets black.
+                // QuartzCore can repeat the primary withdrawal before the
+                // power-off clear. Both still advance the panel token.
                 std::array<uint32_t, 0x830 / 4> clear{};
                 clear[0xd8 / 4] = token;
-                clear[0x18c / 4] = clear[0x190 / 4] = 0x80000007;
-                clear[0x194 / 4] = 0xff000000;
+                clear[0x18c / 4] = clear[0x190 / 4] = primary ? 1 : 0x80000007;
+                if (primary) {
+                    // SwapSetTimestamps can fill seven independent uint64_t
+                    // slots. They are informational, never pointers or fences.
+                    std::memcpy(clear.data(), q.input.data(), 7 * sizeof(uint64_t));
+                    // QuartzCore's second SwapDebugInfo word can mark a
+                    // NULL layer. Leave all other debug fields zero.
+                    auto flags = field<uint64_t>(q.input.data() + 0x48);
+                    if (flags & ~uint64_t{0x2e}) return Store::bad;
+                    clear[0x48 / 4] = uint32_t(flags);
+                    // Even with a NULL surface, 24C69 SwapSetLayer maps
+                    // the low nibble through an eight-value mode table
+                    // and expands flag bits 5, 31, 6..10 into bytes.
+                    if (word(0x19c) > 7) return Store::bad;
+                    clear[0x19c / 4] = word(0x19c);
+                    auto bytes = reinterpret_cast<uint8_t*>(clear.data());
+                    for (size_t offset : {0x396, 0x398, 0x3af, 0x3b1, 0x3b3, 0x58e, 0x808}) {
+                        if (q.input[offset] > 1) return Store::bad;
+                        bytes[offset] = q.input[offset];
+                    }
+                } else clear[0x194 / 4] = 0xff000000;
                 if (std::memcmp(clear.data(), q.input.data(), sizeof clear)) return Store::bad;
             }
             if (black) {
@@ -319,12 +351,22 @@ public:
             auto words = ioDisplaySize(q, display.width, display.height, display.scale);
             return words ? response(m, 0, *words) : response(m, bad);
         }
+        case 28: // IOMobileFramebufferGetDotPitch
+            if (!scalarOnly(0, 1)) return response(m, bad);
+            if (!knownPhonePanel()) return response(m, unsupported);
+            return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{460}));
         case 18: // IsMainDisplay
         case 25: // GetDigitalOutState: the internal panel stays attached when powered down.
             if (!scalarOnly(0, 1)) return response(m, bad);
             return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{1}));
         case 12: // RequestPowerChange on the guest's virtual panel
             if (!scalarOnly(1, 0) || q.scalars[0] > 1) return response(m, bad);
+            if (panelPower && panelPowered != bool(q.scalars[0])) {
+                bool cleared = !q.scalars[0] && clearedSwap && blackSwap == clearedSwap &&
+                    !client.pending && !client.offered &&
+                    std::ranges::find(client.completed, clearedSwap) != client.completed.end();
+                panelPower(cleared ? clearedSwap : 0);
+            }
             clearedSwap = 0;
             if (!q.scalars[0]) {
                 blackSwap = 0;
@@ -372,9 +414,11 @@ public:
             return response(m, std::exchange(it.consumed, true) ? invalidArgument : 0);
         if (it.kind != IOObject::iterator) return response(m, badId);
         switch (m.id) {
-        case MIG_io_iterator_next:
-            if (it.cursor >= 2) return portReply(m, 0);
-            return portReply(m, it.cursor++ == 0 ? it.service : it.descendant);
+        case MIG_io_iterator_next: {
+            if (it.cursor > it.following.size()) return portReply(m, 0);
+            auto index = it.cursor++;
+            return portReply(m, index ? it.following[index - 1] : it.service);
+        }
         case MIG_io_iterator_reset: it.cursor = 0; return response(m, 0);
         case MIG_io_iterator_is_valid: {
             uint32_t valid[] = {1};
@@ -383,8 +427,12 @@ public:
         default: return response(m, badId);
         }
     }
+    bool isHidService(uint32_t service) const {
+        return service && digitizer && (service == digitizer || service == powerButton);
+    }
     bool registryInterest(const idroid::ipc::MsgArgs& m) const {
-        return m.remote && (m.remote == powerRoot || m.remote == digitizer) && m.id == ioInterest64;
+        return m.remote && (m.remote == powerRoot || isHidService(m.remote) || m.remote == backlight) &&
+               m.id == ioInterest64;
     }
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
@@ -392,16 +440,20 @@ public:
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
+        if (m.remote == buttons || m.remote == product || m.remote == chosen)
+            return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
+                   m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (!display.available()) return false;
-        if (m.remote == digitizer) {
+        if (isHidService(m.remote) || (m.remote == backlight && scanout)) {
             switch (m.id) {
+            case MIG_io_service_open_extended: return isHidService(m.remote);
+            case MIG_io_object_get_class:
             case MIG_io_object_conforms_to:
             case MIG_io_registry_entry_get_name:
             case MIG_io_registry_entry_get_registry_entry_id:
             case MIG_io_service_match_property_table_bin:
             case MIG_io_registry_entry_get_property_bin:
             case MIG_io_registry_entry_get_property_bin_buf:
-            case MIG_io_service_open_extended:
             case ioInterest64: return true;
             default: return false;
             }
@@ -419,10 +471,13 @@ public:
                                        std::vector<uint8_t>& outOfLine, Write write) const {
         using namespace idroid::gen;
         constexpr auto notFound = int32_t(0xe00002f0);
-        const bool touch = digitizer && m.remote == digitizer;
-        if (touch && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        const bool hid = isHidService(m.remote);
+        const bool button = hid && m.remote == powerButton;
+        const bool light = backlight && m.remote == backlight;
+        if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            return response(m, 0, std::array<uint32_t, 2>{uint32_t(digitizerID), uint32_t(digitizerID >> 32)});
+            auto id = light ? backlightID : button ? powerButtonID : digitizerID;
+            return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
         if (m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class) {
             if (request.size() != 24) return response(m, badArguments);
@@ -431,11 +486,17 @@ public:
                 std::memcpy(words.data() + 2, text, N);
                 return response(m, 0, words);
             };
-            if (touch) return label("WSAppleTouchScreen");
+            if (hid && m.id == MIG_io_object_get_class) return label("IOHIDEventService");
+            if (button) return label("WSApplePowerButton");
+            if (hid) return label("WSAppleTouchScreen");
+            if (light) return label("AppleARMBacklight");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            if (m.remote == buttons) return label("buttons");
+            if (m.remote == product) return label("product");
+            if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if (touch && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
+        if ((hid || light) && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             uint32_t matches = 0;
@@ -443,14 +504,14 @@ public:
                 size_t pos = 32;
                 auto name = ioString(request, pos, 128);
                 if (!name || pos != request.size()) return response(m, badArguments);
-                matches = *name == "IOHIDEventService" || *name == "IOService" ||
+                matches = *name == (hid ? "IOHIDEventService" : "AppleARMBacklight") || *name == "IOService" ||
                           *name == "IORegistryEntry" || *name == "OSObject";
             } else {
                 auto size = field<uint32_t>(request.data() + 32);
                 if (size > 4096 || size != request.size() - 36) return response(m, badArguments);
                 auto match = ioServiceMatch(request.subspan(36));
                 if (!match) return response(m, badArguments);
-                matches = match->hidPropertyTable;
+                matches = hid ? match->hidPropertyTable : match->backlightPropertyTable;
             }
             return response(m, 0, std::span(&matches, 1));
         }
@@ -464,8 +525,10 @@ public:
             constexpr uint32_t recursive = 1; // kIORegistryIterateRecursively
             auto options = field<uint32_t>(request.data() + pos);
             if (options & ~recursive) return response(m, int32_t(0xe00002c7));
-            IOObject it{0, display.available() ? armIO : 0};
-            if (it.service && (options & recursive)) it.descendant = displayNode;
+            IOObject it{0, display.available() ? armIO : buttons};
+            if (!display.available()) it.following = {product, chosen};
+            else if (options & recursive) it.following = {displayNode, buttons, product, chosen};
+            else it.following = {buttons, product, chosen};
             auto [kr, name] = create(it);
             return kr ? response(m, kr) : portReply(m, name);
         }
@@ -481,6 +544,9 @@ public:
                 return kr ? response(m, kr) : portReply(m, name);
             }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
+            if (product && *path == "IODeviceTree:/product") return portReply(m, product);
+            if (chosen && *path == "IODeviceTree:/chosen") return portReply(m, chosen);
             if (display.available() && *path == "IODeviceTree:/arm-io") return portReply(m, armIO);
             if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
             return response(m, notFound);
@@ -490,9 +556,19 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (touch) {
+            if (chosen && m.remote == chosen) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                static constexpr auto name = ioNodeData("chosen");
+                static constexpr auto triple = ioNodeData("\x03\0\0");
+                if (q->key == "name") data = name;
+                if (q->key == "display-scale" && knownPhonePanel()) data = triple;
+            } else if (m.remote && (m.remote == buttons || m.remote == product)) {
+                if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
+                data = m.remote == product ? ioProductProperty(q->key) : ioButtonsProperty(q->key);
+            } else if (light || hid) {
                 if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
-                property = ioDigitizerProperty(q->key, IODataQueue::capacity);
+                property = light ? ioBacklightProperty(q->key) :
+                                   ioDigitizerProperty(q->key, IODataQueue::capacity, button);
                 data = property;
             } else data = ioDisplayProperty(m.remote == framebuffer, q->key);
             if (data.empty()) return response(m, notFound);
@@ -516,7 +592,7 @@ public:
             auto wake = field<uint32_t>(request.data() + 28);
             size_t pos = 48;
             auto kind = ioString(request, pos, 128);
-            if (!wake || !kind || *kind != (touch ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+            if (!wake || !kind || *kind != (hid || light ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
                 pos + 4 > request.size())
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
@@ -527,7 +603,7 @@ public:
             return kr ? response(m, kr) : portReply(m, name);
         }
         const uint32_t open[] = {2, idroid::ipc::kTaskName, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1,
-                                 touch ? 0x65737563u : 0u, 0, 1, 0}; // 'esuc'
+                                 hid ? 0x65737563u : 0u, 0, 1, 0}; // 'esuc'
         if (request.size() != 24 + sizeof open || std::memcmp(request.data() + 24, open, sizeof open))
             return response(m, badArguments);
         auto [kr, name] = create(IOObject{0, m.remote, false, IOObject::connection});
@@ -576,12 +652,17 @@ public:
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            // 24C69 CoreBrightness enumerates the built-in backlight by
+            // property before checking AppleARMBacklight conformance.
+            if (match->backlightControl && display.available() && scanout) service = backlight;
             if (match->name == "IOCoreSurfaceRoot" && display.available()) service = surfaceRoot;
         }
         if (match->hidServiceSupport && event != "IOServiceTerminate" && display.available())
             service = digitizer;
         if (m.id == idroid::gen::MIG_io_service_get_matching_service_bin) return portReply(m, service);
-        auto [kr, name] = create(IOObject{wake, service});
+        IOObject it{wake, service};
+        if (match->hidServiceSupport && service) it.following[0] = powerButton;
+        auto [kr, name] = create(it);
         return kr ? response(m, kr) : portReply(m, name);
     }
     std::function<bool(Bytes)> trustedCodeHash;
@@ -849,11 +930,15 @@ public:
         return id == idroid::gen::MIG__mach_make_memory_entry ||
                id == idroid::gen::MIG_mach_make_memory_entry_64;
     }
-    template<class Create, class Destroy, class Entry, class Map, class Remap,
+    struct RegionInfo {
+        uint64_t address, length, offset;
+        uint32_t protection, maximum, shared;
+    };
+    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region,
              class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Attributes attributes, Context context, References references,
+                               Region region, Attributes attributes, Context context, References references,
                                Connection connection, Replace replace) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
@@ -1028,6 +1113,27 @@ public:
             if (request.size() != 24) return response(m, badArguments);
             ++synchronization;
             return response(m, 0);
+        }
+        if (m.id == MIG_mach_vm_region && m.remote == kTaskName) {
+            if (request.size() != 48 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            // XNU vm_region.h: VM_REGION_BASIC_INFO_64 is nine natural_t values.
+            auto flavor = field<uint32_t>(request.data() + 40);
+            auto capacity = field<uint32_t>(request.data() + 44);
+            if (flavor != 9 || capacity < 9 || capacity > 10) return response(m, invalidArgument);
+            RegionInfo info{};
+            auto kr = region(field<uint64_t>(request.data() + 32), info);
+            if (kr) return response(m, kr);
+            // The complex success reply has a null object_name descriptor, no RetCode.
+            uint32_t out[] = {0x80000000u | (18u << 8), 104, 0, m.local, 0, m.id + 100,
+                              1, 0, 0, 17u << 16, 0, 1, uint32_t(info.address), uint32_t(info.address >> 32),
+                              uint32_t(info.length), uint32_t(info.length >> 32), 9,
+                              info.protection, info.maximum, 1, info.shared, 0,
+                              uint32_t(info.offset), uint32_t(info.offset >> 32), 0, 0};
+            static_assert(sizeof out == 104);
+            std::vector<uint8_t> bytes(sizeof out);
+            std::memcpy(bytes.data(), out, sizeof out);
+            return bytes;
         }
         if (makesMemoryEntry(m.id) && m.remote == kTaskName) {
             // mach_vm.defs / iDroid: a null parent descriptor precedes NDR.

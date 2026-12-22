@@ -42,7 +42,17 @@ python tools/ipa.py run-pasteboard-group --sysroot .cache/sysroot com.xsxs18.Fil
 
 当登记槽和 bootstrap 指向两个不同的接收端口时，`phase3_boot_copy_send_v4` 在同一把锁下校验两个发送权和子进程的审计身份，再为同一个新任务分配两个独立别名。任一授权失败时，工作进程不取得任何新权利。该版桥提供队列长度查询，宿主可在接收权移交前检查就绪状态并保留待收消息。单端口仍可使用 v3 接口。
 
+24C69 的 runningboardd 在收到应用首条消息之前就会查询新进程的任务名。launchd 成功创建通过前台启动策略的原版应用后，在放行工作线程之前用 `phase3_boot_mark_foreground_v1` 标记该引导授权的初始审计身份。宿主校验 runningboardd 的固件、路径、签名和账户并发布镜像后，才能调用 `phase3_boot_enable_task_name_broker_v1`。私有桥再检查调用者是否为 root xpcproxy 首次换入的服务。
+
+`phase3_boot_foreground_task_v1` 仅返回同一父任务授权的应用任务编号和审计身份，供调用者本地查询 PID 和审计令牌。每次使用时都要核验任务和镜像代数。查询不记录消息送达，不能据此读取签名或建立凭证。任一端换入新镜像或退出都会终止原授权。运行这条前台启动路径须使用配套的私有桥。
+
+如果应用尚未直接给 runningboardd 发消息，runningboardd 仍可在完整收到同级进程的请求后，通过该请求头携带的一次性回复权回送只读任务名。发送时重新核验请求者与前台应用，限 `COPY_SEND`。普通发送、来自描述符的一次性权利以及部分投递的请求均不适用。一般接收方必须已经直接收到该应用的消息且身份仍有效，否则收到失效名称。
+
+原版 SpringBoard 可能先收到 runningboardd 的回复，再收到前台应用的首条消息。只有已核验 24C69 签名、路径和账户的 SpringBoard 能以直接启动的移动服务身份启用 `phase3_boot_enable_foreground_receiver_v1`。收到上述一次性回复时，`phase3_boot_valid_foreground_reply_v1` 核对三方任务、审计代数、同一父任务、服务角色和两端互相收件记录。通过完整投递后，SpringBoard 能对此名查询 PID 与审计令牌，使用时再次核验。该查询不创建应用观察记录，不授予读取签名、查询任意 PID 或转发的权限。实际收到应用消息后按原有规则处理。
+
 `phase3_boot_statuses` 供 launchd 和独立系统工作进程一次查询同一任务的 1 至 256 个接收端口。按传入顺序返回每个端口的消息数和是否仍有发送权，重复名称保留各自的位置。查询不取走消息，也不改动上一次接收的审计信息。宿主每次轮询重新取样，在实际接收时仍单独读取指定端口。旧库缺少此接口或批量查询失败时，宿主逐项查询。用配套库运行 `build/trust_ports.exe --boot-statuses` 可核对本地与私有管道两种路径。
+
+在 System Mode 的消息体中，若复制的发送权在入队前已成为死名，接收方得到 `MACH_PORT_DEAD`，发送方保留原死名引用。宿主处理已观察到的死亡，配套私有桥在队列锁内检查并发发生的死亡。此规则也适用于已经展开的端口数组。未知名称仍会导致整条消息失败，死名不能用作发送目标。使用配套 DLL 运行 `build/trust_ports.exe --service-bootstrap` 可检查带有一次性完成通知的图层提交。
 
 宿主创建任务时绑定客体 PID、UID、GID 和审计代数。成功 exec 时，`phase3_boot_exec` 只更新该 worker 已绑定任务的代数。调用通过宿主继承的私有管道传递，TCP 接口拒绝此请求。Mach 审计尾部保留入队时的身份。`phase3_boot_received_audit_v2` 将快照传给宿主，System Mode 需配套更新宿主和 DLL。WSM 传输任务号继续用于连接与端口权利。审计登录会话待实现。
 
@@ -91,6 +101,7 @@ WSM 及本组件采用 GPL-3.0-only。Cargo.lock 固定 IPC 层依赖。剪贴�
 | 账户 | UID 和主组 | 可选附属组 | 执行路径 | 签名标识 |
 | --- | --- | --- | --- | --- |
 | _installd | 33 | 299 | `/usr/libexec/installd` | `com.apple.installd` |
+| _distnote | 241 | 无 | `/usr/sbin/distnoted` | `com.apple.distnoted` |
 | _timed | 266 | 250、281、299 | `/usr/libexec/timed` | `com.apple.timed` |
 | _securityd | 64 | 250、299 | `/usr/libexec/securityd` | `com.apple.securityd` |
 | _iconservices | 276 | 299 | `/System/Library/CoreServices/iconservicesagent` | `com.apple.iconservicesagent` |
@@ -110,8 +121,20 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 持有者可通过 pid_for_task 和 TASK_AUDIT_TOKEN 查询这一发送者。非 root 进程仍不能按 PID 主动取得对方的任务名。此端口不授予控制任务、读写内存或向第三方转交的权限。短接收丢弃消息时不创建该权利。
 
+### 导出接收权后再取得本地发送权
+
+系统进程在第一次共享回调端口后，仍可通过 `mach_port_insert_right` 或本地消息取得该端口的发送权。向另一进程发送时，iNT 先核对本地引用数及接收权。若对应的 WSM 名称只有接收权，在本次入队期间为同一端口补一个发送引用。超时、失败及等待重试时释放临时引用。成功移动接收权后，仅当发送方仍有发送引用时保留对应的跨任务名称。
+
+`build/trust_ports.exe --service-bootstrap` 覆盖这两种来源、满队列、复制与移动发送权，以及同一消息转移收发权。跟踪中的 `ipc=local-send-mirrors` 仅记录本次补充的引用数和入队结果，不输出端口名称及消息内容。
+
+### 系统任务间传递图层的只读文件映射
+
+在系统数据卷中，QuartzCore 会把只读的 `MAP_SHARED` 文件视图交给 `mach_make_memory_entry_64`。对权限 `0x500001`，源范围从文件首字节开始，向上取整到 16 KiB 页后必须连续、同源且完整落在视图和文件内。允许只传较大文件的前几页。宿主使用映射保留的只读句柄，不按文件名重新打开。
+
+`file-reader.patch` 和 `phase3_file_section` 通过私有描述符 `0x4d` 交付只读文件节，沿用 16 MiB 上限。接收方取得独立引用，原有写入者的更新对其可见。当前与最大权限均只读，拒绝转发、截取已交付的映射或回退到普通 OOL 快照。宿主、DLL 和 sessiond 需配套构建。在 iNT 目录运行 `./.venv/Scripts/python.exe -B tests/cache.py -k boot_inherits_bootstrap_file_reader` 检查映射边界、权限和生命周期。
+
 ### 系统任务间传递 IOSurface
 
-已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
+已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA 或 `w30r`，直接送显只接受 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
 
 私有通道用 OOL 填充字节 0x45 标记整页共享区。首个 16 KiB 页保存宿主校验的布局和互斥锁，其后是客体状态页和像素页。整个区域上限为 16 MiB，客体只能映射后两部分。接收方不能再跨任务转发，普通内存映射也不能使用此发送权。调用 `build/trust_ports.exe --service-bootstrap` 可验证短接收、跨任务读写和锁、重复查找及释放。异常终止持锁进程后的锁恢复仍未实现。

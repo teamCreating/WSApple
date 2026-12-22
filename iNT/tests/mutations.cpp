@@ -99,6 +99,16 @@ int main() {
         CHECK(dataMkdir(home, path) != 0);
     }
     CHECK(dataMkdir(home, std::string(256, 'a')) == ENAMETOOLONG_);
+    constexpr auto scene = "sceneID:com.apple.Preferences-default"sv;
+    CHECK(dataMkdir(home, scene) == EACCES_);
+    for (auto path : {"x:$DATA"sv, "C:x"sv, "sceneID:com.apple.Preferences-default:$DATA"sv,
+                      "sceneID:com.apple.Preferences-default."sv, "sceneID:a..b-default"sv,
+                      "sceneID:com.apple.App\\file-default"sv}) {
+        CHECK(dataMkdir(home, path, true) == EACCES_);
+    }
+    CHECK(!dataMkdir(home, scene, true));
+    CHECK(dataMkdir(home, "sceneID:com.apple.Preferences-default/child:stream", true) == EACCES_);
+    CHECK(!dataRmdir(home, scene, true));
     CHECK(fs::is_empty(home));
 
     auto outside = root / "outside";

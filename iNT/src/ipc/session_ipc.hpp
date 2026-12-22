@@ -73,6 +73,7 @@ class SessionIpc {
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
+    void* (*fileSection)(void*, uint64_t*, uint32_t, const void**, HANDLE) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
     struct SectionRelease {
         decltype(releaseSection) release;
@@ -82,6 +83,7 @@ class SessionIpc {
         uint64_t address;
         uint32_t length;
         const void* lease;
+        uint32_t dataOffset;
         void operator()(void*) const noexcept { release(client, address, length, lease); }
     };
     uint32_t (*named)(void*, const char*, size_t, uint32_t) = nullptr;
@@ -127,6 +129,7 @@ class SessionIpc {
         control = std::bit_cast<decltype(control)>(GetProcAddress(dll, "phase3_v2_control"));
         message = std::bit_cast<decltype(message)>(GetProcAddress(dll, "phase3_v3_message"));
         section = std::bit_cast<decltype(section)>(GetProcAddress(dll, "phase3_section"));
+        fileSection = std::bit_cast<decltype(fileSection)>(GetProcAddress(dll, "phase3_file_section"));
         releaseSection = std::bit_cast<decltype(releaseSection)>(GetProcAddress(dll, "phase3_release_section"));
         bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(GetProcAddress(dll, "phase3_boot_copy_send_v4"));
         return close && control && message && section && releaseSection;
@@ -245,6 +248,44 @@ public:
         return {{std::move(endpoint), identity}, {lease, revoke}};
     }
     bool bootSession() const { return task && bootAudit; }
+    bool markForeground(BootAudit audit) {
+        if (!bootSession() || !bootCopy || !NotificationEndpoint::validIdentity(audit)) return false;
+        using Mark = uint32_t(*)(const void*, uint32_t, uint32_t, uint32_t, uint32_t);
+        static auto mark = std::bit_cast<Mark>(GetProcAddress(bootBridge(), "phase3_boot_mark_foreground_v1"));
+        return mark && !mark(task, audit.pid, audit.uid, audit.gid, audit.version);
+    }
+    bool enableTaskNameBroker() {
+        if (!bootSession() || !attached) return false;
+        using Enable = uint32_t(*)(void*);
+        static auto enable = std::bit_cast<Enable>(GetProcAddress(bootBridge(), "phase3_boot_enable_task_name_broker_v1"));
+        return enable && !enable(task);
+    }
+    bool enableForegroundReceiver() {
+        if (!bootSession() || !attached) return false;
+        using Enable = uint32_t(*)(void*);
+        static auto enable = std::bit_cast<Enable>(GetProcAddress(bootBridge(), "phase3_boot_enable_foreground_receiver_v1"));
+        return enable && !enable(task);
+    }
+    bool validForegroundReply(uint32_t brokerTask, BootAudit broker, uint32_t targetTask, BootAudit target) {
+        if (!bootSession() || !attached || !brokerTask || !targetTask || brokerTask == targetTask ||
+            broker.pid <= 1 || broker.pid > INT32_MAX || broker.uid || broker.gid ||
+            !broker.version || broker.version > INT32_MAX || broker.pid == target.pid ||
+            !NotificationEndpoint::validIdentity(target)) return false;
+        using Check = uint32_t(*)(void*, uint32_t, const BootAudit*, uint32_t, const BootAudit*);
+        static auto check = std::bit_cast<Check>(GetProcAddress(bootBridge(), "phase3_boot_valid_foreground_reply_v1"));
+        return check && !check(task, brokerTask, &broker, targetTask, &target);
+    }
+    uint32_t foregroundTask(uint32_t pid, BootAudit& out) {
+        out = {};
+        if (!bootSession() || !attached || pid <= 1 || pid > INT32_MAX) return 0;
+        using Query = uint32_t(*)(void*, uint32_t, BootAudit*);
+        static auto query = std::bit_cast<Query>(GetProcAddress(bootBridge(), "phase3_boot_foreground_task_v1"));
+        BootAudit audit;
+        auto id = query ? query(task, pid, &audit) : 0;
+        if (!id || audit.pid != pid || !NotificationEndpoint::validIdentity(audit)) return 0;
+        out = audit;
+        return id;
+    }
     static constexpr uint32_t maxPeerImage = 100 * 1024;
     bool publishImage(uint32_t version, const std::vector<uint8_t>& data) {
         if (!bootSession() || !attached || !version || data.empty() || data.size() > maxPeerImage) return false;
@@ -315,18 +356,31 @@ public:
     }
     // addr is zero for an outgoing snapshot, or a WSM VM address on receive.
     // An incoming view can outlive both the queued message and this client.
-    std::shared_ptr<void> mapping(uint64_t& addr, uint32_t length) {
+    std::shared_ptr<void> mapping(uint64_t& addr, uint32_t length, uint32_t dataOffset = 0) {
         const void* lease = nullptr;
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
-        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease}};
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
+    }
+    // Older bridges cannot transfer file sections. In that case the entry
+    // remains local and the normal live-alias check rejects remote sends.
+    std::shared_ptr<void> fileMapping(uint64_t& addr, uint32_t length, HANDLE file) {
+        if (!fileSection || !task || bool(addr) == bool(file)) return {};
+        const void* lease = nullptr;
+        auto base = addr;
+        void* view = fileSection(task, &base, length, &lease, file);
+        if (!view) return {};
+        addr = base;
+        return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, 0}};
     }
     // Aliasing page views retain the original section even after the last
     // memory-entry right is released. Imported leases have no sender address.
-    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length) const {
+    uint64_t readerAddress(const std::shared_ptr<void>& first, uint64_t length,
+                           uint32_t prefix, uint32_t dataOffset) const {
         auto release = std::get_deleter<SectionRelease>(first);
         if (!task || !release || release->lease || release->client != task ||
-            release->length != length || release->start != first.get()) return 0;
+            release->dataOffset != dataOffset || release->length != length + prefix ||
+            static_cast<uint8_t*>(release->start) + prefix != first.get()) return 0;
         return release->address;
     }
 };

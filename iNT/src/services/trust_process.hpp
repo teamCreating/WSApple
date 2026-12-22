@@ -79,7 +79,7 @@ class Worker {
     struct Close { void operator()(HANDLE h) const { CloseHandle(h); } };
     using Handle = std::unique_ptr<void, Close>;
     Channel channel;
-    Handle job;
+    Handle job, workerProcess;
     std::thread relay;
 
     static void check(bool ok) {
@@ -152,7 +152,7 @@ class Worker {
                              EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
                              env.data(), system, &startup.StartupInfo, &process));
         CloseHandle(process.hThread);
-        CloseHandle(process.hProcess);
+        workerProcess.reset(process.hProcess);
         if (trace) std::fprintf(stderr, " trustd client=%lu worker=%lu\n", GetCurrentProcessId(), process.dwProcessId);
         relay = std::thread([this, mach, trace, tx=std::move(send), rx=std::move(receive)]() mutable {
             MachRoute route(false, trace);
@@ -183,6 +183,9 @@ public:
     }
     ~Worker() {
         channel.close();
+        if (job) TerminateJobObject(job.get(), 1);
+        if (workerProcess) WaitForSingleObject(workerProcess.get(), 5000);
+        workerProcess.reset();
         job.reset(); // Closing the child's pipes also releases a blocked relay.
         if (relay.joinable()) relay.join();
     }

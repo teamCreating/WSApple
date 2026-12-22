@@ -322,6 +322,7 @@ impl Session {
             cmd.env("WSM_PHASE5", "1");
         }
         let mut daemon = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        let _ = job.assign(std::os::windows::io::AsRawHandle::as_raw_handle(&daemon));
         let mut startup = BufReader::new(daemon.stdout.take().unwrap());
         let mut session = Self {
             phase5,
@@ -355,8 +356,22 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        // Child::wait closes its stdin first, signalling EOF to serve().
-        let _ = self.daemon.wait();
+        // Close stdin first to signal EOF to serve(), then wait boundedly
+        // before terminating the daemon and any lingering workers via the job.
+        drop(self.daemon.stdin.take());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.daemon.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    let _ = self.daemon.kill();
+                    let _ = self.daemon.wait();
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        self.job.terminate_and_wait();
     }
 }
 

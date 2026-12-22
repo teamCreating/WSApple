@@ -40,6 +40,17 @@ BACK_IMAGE = image(45, BACK, 57)
 SPRING_IMAGE = image(15, SPRING, 16)
 
 
+def uikit_launch(name):
+    path = f"/Applications/{name}.app/{name}"
+    bundle = phase5a.APP_IDS[name]
+    spawn = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+             "app-container=matched home=1 system-application-image-category=14 "
+             "ipc=boot-copy port=1c03 task=100 pid=38 host-pid=54420 suspended=0 -> 0\n")
+    job = ("pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
+           f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [38]) <Notice>: service spawned with pid 38\n")
+    return path, bundle, spawn, job, image(38, path, 61)
+
+
 def icon_save(name, size):
     folder = "/var/mobile/Library/SpringBoard"
     tmp = f"{folder}/(A Document Being Saved By SpringBoard)"
@@ -107,6 +118,253 @@ class BootEvidence(unittest.TestCase):
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(redirect_stderr(StringIO()))
 
+    def test_uikit_spawn_failures_are_separate_from_service_attempts(self):
+        path = "/Applications/Setup.app/Setup"
+        failed = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                  "unsupported-spawn-policy=additional-attributes spawn-mac=2/2 -> errno 2d\n")
+        job = ("pc=23fd8802c write[4] 3 500 9dcom.apple.xpc.launchd|2026-12-20 16:53:15.703049 "
+               "(user/501/UIKitApplication:com.apple.purplebuddy[c6ec][rb-legacy]) <Error>: "
+               f"Service could not initialize: posix_spawn({path}) failed, error 0x2d - Operation not supported\n")
+        log = self.folder / "startup.stderr.log"
+        first = len(STARTUP.splitlines()) + 1
+        wrong = (job.replace("501/", "502/") + job.replace("c6ec", "other") +
+                 job.replace("purplebuddy", "Spotlight") + failed.replace("launch=3", "launch=1") +
+                 failed.replace("spawn-launch", "path=/Applications/Spotlight.app/Spotlight spawn-launch") +
+                 failed.replace(" -> errno", " -> 0 pc=10 -> errno") + failed.replace(path, path + ".old"))
+        log.write_text(STARTUP + failed + job + wrong, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"], {"com.apple.purplebuddy": {
+            "path": path, "attempts": [{"spawnLine": first, "errno": 45, "failure": "unsupportedPolicy",
+                                       "policy": "additional-attributes"}],
+            "launchdFailures": [{"line": first + 1, "errno": 45}]}})
+        self.assertEqual(set(report["services"]), set(phase5a.SERVICES))
+        self.assertFalse(report["targetImagesVerified"])
+
+    def test_uikit_direct_launch_needs_matching_job_and_worker(self):
+        path, bundle, spawn, job, worker = uikit_launch("Setup")
+        workers = self.folder / "workers"
+        workers.mkdir()
+
+        def inspect(events, trace=worker, identifiers=(UUID,)):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + events, encoding="utf-8")
+            (workers / "38.stderr.log").write_text(trace, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, identifiers)
+            self.assertFalse(report["targetImagesVerified"])
+            return report["applications"].get(bundle, {}).get("attempts", [])
+
+        first = len(STARTUP.splitlines()) + 1
+        self.assertEqual(inspect(spawn + job), [{
+            "spawnLine": first, "pid": 38, "launchdLine": first + 1, "imageVerified": True,
+            "worker": "workers/38.stderr.log", "version": 61, "imageLine": 1, "dyldLine": 2}])
+        self.assertFalse(inspect(spawn + job, identifiers=())[0]["imageVerified"])
+        for events in (job + spawn, spawn + job + job, spawn + spawn + job, spawn + job.replace("[38]", "[39]"),
+                       spawn + job.replace(bundle, "com.apple.Spotlight"), spawn + job.replace("501/", "0/"),
+                       spawn.replace("matched", "rejected") + job, spawn.replace("category=14", "category=0") + job):
+            self.assertFalse(any(row["imageVerified"] for row in inspect(events)))
+        for trace in ("", worker.splitlines()[0], worker + worker, worker.replace("gid=501", "gid=0"),
+                      worker.replace("platform=1", "platform=0"), worker.replace("parent=1", "parent=2"),
+                      worker.replace(path, path + ".old"), worker.replace(" f 26 ", " f 27 ")):
+            self.assertFalse(inspect(spawn + job, trace)[0]["imageVerified"])
+
+        # Both SpringBoard line numbers are local to its worker, including in the
+        # older capture where a different thread's syscall follows live=0.
+        launch = (f"pc=23a posix_spawn[244] 0 path={phase5a.RBS} task=100 pid=10 host-pid=10 suspended=0 -> 0\n"
+                  "com.apple.xpc.launchd| (system/com.apple.runningboardd [10]) <Notice>: service spawned with pid 10\n")
+        adopt = "ipc=boot-adopt port=1103 task="
+        rbs = (adopt + "108\n" + image(10, phase5a.RBS, 23).replace("=501", "=0") +
+               " ipc=recv port=5103 id=40000000 size=192 kr=0 sender=114  audit-pid=15 audit-uid=501 audit-gid=501 "
+               "audit-version=16  ipc=aux size=40 worker=3 flags=6e4002 events=1\n" +
+               MSG + "500040001 280000012 15103 2000000000000000 1 0 0 vector=332+0/0+0 "
+               "ipc=broker-task-copy pid=38 version=61 ipc=send port=15103 id=20000000 size=332 kr=0 -> 0\n")
+        send = (MSG + "500100231 200131513 b70300003703 4000000000000603 0 56ff0000000000 0 "
+                "vector=192+40/0+0 ipc=send port=3703 id=40000000 size=192 kr=0 -> 0\n")
+        reply = (" ipc=recv port=b703 id=20000000 size=336 kr=0 sender=108  audit-pid=10 audit-uid=0 audit-gid=0 "
+                 "audit-version=23  ipc=broker-task-received pid=38 version=61 live=1resumed thread=2 -> 0\n")
+        direct = (" ipc=recv port=3903 id=77494e74 size=104 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                  "audit-gid=501 audit-version=61 worker=7 flags=6e4006 events=1\n")
+        board = adopt + "114\n" + SPRING_IMAGE + send + reply + direct
+
+        def evidence(sb=board, broker=rbs, app=adopt + "136\n" + worker):
+            (workers / "15.stderr.log").write_text(sb, encoding="utf-8")
+            (workers / "10.stderr.log").write_text(broker, encoding="utf-8")
+            return inspect(launch + spawn + job, app)[0].get("firstTaskNameReply")
+
+        self.assertEqual(evidence(), {"springBoardLine": 5, "live": True, "firstAppAuditLine": 6})
+        earlier = board.replace("1resumed thread=2", "0pc=23fd88d84 fcntl[92] 7 5a 31ecadc08")
+        self.assertEqual(evidence(earlier + send + reply), {"springBoardLine": 5, "live": False, "firstAppAuditLine": 6})
+        for invalid in (board.replace("size=336", "size=332") + send + reply, board.replace("sender=136", "sender=135"),
+                        board.replace("audit-version=23", "audit-version=24"), board.replace("audit-gid=501", "audit-gid=0"),
+                        board.replace(reply, STOP + reply), board.replace("-> 0", "-> 1"), board + SPRING_IMAGE,
+                        board.replace("b7030000", "b8030000"), board.replace("sender=108", "sender=109")):
+            self.assertIsNone(evidence(invalid))
+        for invalid in (rbs.replace("sender=114", "sender=115"), rbs.replace("size=332 kr=0", "size=332 kr=1"),
+                        rbs.replace("version=61", "version=62"), rbs + rbs):
+            self.assertIsNone(evidence(broker=invalid))
+        self.assertIsNone(evidence(app=worker))
+
+    def quartzcore_evidence(self, tx, rx, name="Setup", proxy=None, startup=STARTUP):
+        workers = self.folder / "workers"
+        workers.mkdir(exist_ok=True)
+        adopt = "ipc=boot-adopt port=1103 task=111\n"
+        if proxy is None:
+            proxy = adopt + PROXY_IMAGE + adopt + BACK_IMAGE
+        _, bundle, spawn, job, worker = uikit_launch(name)
+        (self.folder / "startup.stderr.log").write_text(startup + spawn + job, encoding="utf-8")
+        (workers / "38.stderr.log").write_text(adopt.replace("111", "136") + worker + tx, encoding="utf-8")
+        (workers / "45.stderr.log").write_text(proxy + rx, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        return report["applications"][bundle]["attempts"][0].get("backboardd")
+
+    def test_uikit_quartzcore_sync_requires_two_ordered_audited_sides(self):
+        send = MSG + "400000001 4480130013 cc03 9d0900000603 1 0 0 ipc=send port=cc03 id=9d09 size=68 kr=0 -> 0\n"
+        wait = MSG + "400000102 0 0 0 12c0300000000 68 3e8 -> waiting thread=1\n"
+        reply = (" ipc=recv port=12c03 id=73796e63 size=36 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57 resumed thread=1 -> 0\n")
+        incoming = (MSG + "50300080e 200000000 0 0 a20300000000 2 0 vector=0+0/16384+128 "
+                    "ipc=recv port=48703 id=9d09 size=68 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                    "audit-gid=501 audit-version=61  -> 0\n")
+        answer = MSG + "400000001 2400000012 4c103 73796e6300000000 0 0 0 ipc=send port=4c103 id=73796e63 size=36 kr=0 -> 0\n"
+        client, server = send + wait + reply, incoming + answer
+        second, other = client.replace("12c03", "13103"), server.replace("4c103", "4c203")
+        evidence = self.quartzcore_evidence
+        rows = [{"send9d09Line": 4, "waitLine": 5, "receive9d09Line": 7, "sendSyncLine": 9, "receiveSyncLine": 6},
+                {"send9d09Line": 7, "waitLine": 8, "receive9d09Line": 10, "sendSyncLine": 11, "receiveSyncLine": 9}]
+        self.assertEqual(evidence(client + second, incoming + "pc=abc trap[-3] -> 1\n" + answer + other),
+                         {"pid": 45, "version": 57, "quartzCoreSync": rows})
+        # Numeric port names can coincide across processes.
+        self.assertIn("quartzCoreSync", evidence(client, server.replace("4c103", "cc03").replace("48703", "12c03")))
+        work = "resumed thread=34 -> 0\npc=a trap[-3] -> 1234\n"
+        work += wait.replace("12c03", "11503").replace("thread=1", "thread=34")
+        self.assertEqual(evidence(send + wait + work + reply, server)["quartzCoreSync"],
+                         [dict(rows[0], sendSyncLine=8, receiveSyncLine=9)])
+        for interruption in ("resumed thread=1 -> 10004003\n", wait, wait.replace("thread=1", "thread=34"),
+                             reply.replace("id=73796e63", "id=71").replace("thread=1", "thread=34")):
+            self.assertIsNone(evidence(send + wait + interruption + reply, server))
+        for bad in (send + reply, send + wait, wait + send + reply, client + send, client + client,
+                    client.replace("4480", "4481"), client.replace("603 1 0", "603 0 0"),
+                    client.replace("port=cc03", "port=cd03"), client.replace("port=12c03", "port=12d03"),
+                    client.replace("12c03", "cc03"), client.replace("3e8", "3e7"), client.replace("kr=0", "kr=1"),
+                    client.replace("resumed thread=1", "resumed thread=2"), client.replace("sender=111", "sender=112"),
+                    client.replace("pid=45", "pid=46"), client.replace("version=57", "version=58"),
+                    client.replace("uid=501", "uid=0"), client.replace("size=36", "size=40"), send + STOP + wait + reply):
+            self.assertIsNone(evidence(bad, server), bad)
+        for bad in (answer + incoming, incoming, server + answer, incoming + incoming + answer, server + other,
+                    server.replace("sender=136", "sender=111"), server.replace("pid=38", "pid=39"),
+                    server.replace("version=61", "version=62"), server.replace("gid=501", "gid=0"),
+                    server.replace("2400000012", "2400000013"), server.replace("size=68", "size=72"),
+                    server.replace("4c103", "48703"), server.replace("port=4c103", "port=4c203"),
+                    server.replace("-> 0", "-> 1"), incoming + STOP + answer):
+            self.assertIsNone(evidence(client, bad), bad)
+        self.assertIsNone(evidence(client + second, server + server))
+        self.assertIsNone(evidence(client + client, server + other))
+        self.assertIsNone(evidence(client + second.replace("cc03", "cd03"), server + other))
+        self.assertIsNone(evidence(client + second, server + other.replace("48703", "48803")))
+        commit = MSG + "400000001 4800130013 cc03 9c4200000603 0 0 0 ipc=send port=cc03 id=9c42 size=72 kr=0 -> 0\n"
+        received = incoming.replace("9d09", "9c42").replace("68", "72")
+        baseline = evidence(commit, received)
+        self.assertIn("quartzCore9c42", baseline)
+        self.assertIn("quartzCoreSync", evidence(commit + client, received + server))
+        self.assertEqual(evidence(commit + client.replace("cc03", "cd03"), received + server), baseline)
+        self.assertEqual(evidence(commit + client, received + incoming), baseline)
+        self.assertNotIn("quartzCoreSync", evidence(commit + client, server + received))
+
+    def test_uikit_quartzcore_requires_same_local_ports_and_ordered_deliveries(self):
+        adopt = "ipc=boot-adopt port=1103 task=111\n"
+        back = adopt + PROXY_IMAGE + adopt + BACK_IMAGE
+        first = MSG + "400000001 8e480130013 ca03 9c4200000603 1 0 0 ipc=send port=ca03 id=9c42 size=2276 kr=0 -> 0\n"
+        second = MSG + "400000001 4800130013 ca03 9c4200000603 0 0 0 ipc=send port=ca03 id=9c42 size=72 kr=0 -> 0\n"
+        last = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        vector = MSG + "50300080e 200000000 0 0 9e0300000000 2 0 vector=0+0/16384+128"
+        packet = (" ipc=recv port=47903 id=9c42 size=2276 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                  "audit-gid=501 audit-version=61 ")
+        one = vector + packet + " -> 0\n"
+        prefix = packet.replace("2276", "72") + "pc=abc "
+        two = prefix + "_kernelrpc_mach_port_deallocate_trap[-18] 103 48003 -> 0\n"
+        end = packet.replace("9c42", "9d0b").replace("2276", "24") + "resumed thread=35 -> 0\n"
+        client, server = first + second + last, one + two + end
+
+        def evidence(tx=client, rx=server, **kwargs):
+            return self.quartzcore_evidence(tx, rx, **kwargs)
+
+        commits = {"pid": 45, "version": 57, "quartzCore9c42": [
+            {"bytes": 2276, "sendLine": 4, "receiveLine": 7}, {"bytes": 72, "sendLine": 5, "receiveLine": 8}]}
+        both = dict(commits, quartzCore9d0b={"sendLine": 6, "receiveLine": 9})
+        self.assertEqual(evidence(), both)
+        self.assertEqual(evidence(name="Preferences"), both)
+        for syscall in ("trap[-3] -> a044205905c", "madvise[75] 50049c000 4000 7 -> 0"):
+            self.assertEqual(evidence(rx=one + prefix + syscall + "\n"), commits)
+        self.assertIsNone(evidence(name="InputUI"))
+        self.assertIsNone(evidence(proxy=back.replace("uid=501", "uid=0")))
+        self.assertIsNone(evidence(startup=STARTUP + STARTUP))
+        for invalid in (first, STOP + client, client + first, client.replace("8e48", "8e58"),
+                        client.replace("ca03 id", "cb03 id"), client.replace("00000603 1", "00000603 0"),
+                        client.replace("kr=0", "kr=1"), client.replace("-> 0", "-> 1"),
+                        first.replace("ca03", "cb03") + second + last, last + first + second):
+            self.assertIsNone(evidence(tx=invalid))
+        for invalid in (two + one + end, one + end, server + two, one + two.rstrip() + two + end,
+                        one + STOP + two, server.replace("kr=0", "kr=1"),
+                        server.replace("sender=136", "sender=111"), server.replace("audit-version=61", "audit-version=62"),
+                        server.replace("pid=38", "pid=39"), server.replace("gid=501", "gid=0"), server.replace("72", "80"),
+                        one + two.replace("47903", "48903") + end, server.replace("-> 0", "-> 1")):
+            self.assertIsNone(evidence(rx=invalid))
+        for missing in ("", end + end, end.replace("24", "28"), end.replace("47903", "48903"), end.replace("61", "62")):
+            self.assertEqual(evidence(rx=one + two + missing), commits)
+        self.assertEqual(evidence(tx=first + second + last.replace("ca03", "cb03")), commits)
+
+        # Two 24C69 queue retries. Only the successful enqueue has a send line.
+        wait = second.replace("ipc=send", "ipc=send-wait").replace(" kr=0 -> 0", " -> waiting thread=34")
+        retry = " ipc=send port=ca03 id=9c42 size=72 kr=0"
+        resume = "resumed thread=34 -> 0\n"
+        work = ("pc=23fd83a7c workq_kernreturn[368] 100 31ee82b80 2 0 "
+                "change(id=12803 filter=-8 flags=196 fflags=700020e qos=800020ff err=0) "
+                "change(id=500125800 filter=-17 flags=7 fflags=1 qos=0 err=0) -> 0\n")
+        queued = packet.replace("2276", "72")
+        worker = queued + "worker=10 flags=3e0000 events=1\n"
+        mutex = "pc=23fd8a0d8 psynch_mutexwait[301] 5004e2fb0 30000000402 300 3 20a0 -> waiting thread=8\n"
+        grant = queued + "resumed thread=8 -> 403\n"
+        tx = wait + retry + work + resume + wait + retry + resume
+        rx = worker + mutex + grant
+        self.assertEqual(evidence(tx, rx)["quartzCore9c42"], [
+            {"bytes": 72, "sendLine": 5, "receiveLine": 7}, {"bytes": 72, "sendLine": 8, "receiveLine": 9}])
+        for invalid in (retry + resume, wait, wait + wait + retry + resume, wait + retry + work,
+                        wait + retry + resume.replace("34", "35"), wait + retry.replace("kr=0", "kr=1") + resume,
+                        wait + retry.replace("ca03", "cb03") + resume, wait + retry + work + "resumed thread=34 -> 1\n"):
+            self.assertIsNone(evidence(invalid, worker))
+        for invalid in (grant, mutex + grant.replace("403", "503"), mutex.replace("thread=8", "thread=9") + grant):
+            self.assertIsNone(evidence(second, invalid))
+        owner6 = "pc=23fd8a0d8 psynch_mutexwait[301] 50058d098 f4000000f502 f400 6 20a0 -> waiting thread=10\n"
+        grant6 = queued + "resumed thread=10 -> f503\n"
+        self.assertEqual(evidence(second, owner6 + grant6)["quartzCore9c42"][0]["receiveLine"], 8)
+        self.assertIsNone(evidence(second, owner6.replace(" 6 ", " 0 ") + grant6))
+
+        # A successful dequeue can share its line with the result of an
+        # unrelated ulock_wait2. Only an outstanding matching wait qualifies.
+        ulock = "pc=23fd83ae4 ulock_wait2[544] 1050002 1eddf972c 5e02 0 0 -> waiting thread=9\n"
+        sent92 = second.replace("4800", "5c00").replace("72", "92")
+        received92 = packet.replace("2276", "92") + "resumed thread=9 -> 1\n"
+        self.assertEqual(evidence(sent92, ulock + received92)["quartzCore9c42"], [
+            {"bytes": 92, "sendLine": 4, "receiveLine": 8}])
+        for invalid in (received92, ulock + "resumed thread=9 -> 0\n" + received92,
+                        ulock.replace("thread=9", "thread=8") + received92,
+                        ulock.replace("1050002", "1050001") + received92,
+                        ulock + received92.replace("-> 1", "-> 2"),
+                        ulock + received92.replace("kr=0", "kr=1"),
+                        ulock + received92.replace("version=61", "version=62")):
+            self.assertIsNone(evidence(sent92, invalid))
+
+        short = second.replace("4800", "3c00").replace("72", "60")
+        delivered = one.replace("2276", "60")
+        self.assertEqual(len(evidence(short * 128, delivered * 128)["quartzCore9c42"]), 128)
+        self.assertIsNone(evidence(short * 129, delivered * 129))
+        large = first.replace("8e48", "29108").replace("2276", "10512")
+        other = packet.replace("47903", "42003").replace("9c42", "10000000").replace("2276", "1136")
+        joined = packet.replace("2276", "10512") + other + "worker=8 flags=6e4004 events=1\n"
+        self.assertEqual(evidence(large + last, joined)["quartzCore9c42"], [
+            {"bytes": 10512, "sendLine": 4, "receiveLine": 7}])
+        for invalid in (other.replace("42003", "47903"), other.replace("1136", "1132"),
+                        other.replace("sender=136", "sender=137"), other.replace("version=61", "version=62")):
+            self.assertIsNone(evidence(large, joined.replace(other, invalid)))
+
     def test_proxies_and_pending_waits(self):
         workers = self.folder / "workers"
         workers.mkdir()
@@ -155,16 +413,75 @@ class BootEvidence(unittest.TestCase):
                 worker.write_text(PROXY_IMAGE + trace, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_worker(worker, 45, BACK, True)["imageVerified"])
 
+    def test_first_run_resource_directories(self):
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = paths.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(extra), len(set(extra)))
+        # The extractor does not recurse into these resource directories.
+        for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
+            self.assertIn("System/Library/" + directory, extra)
+        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle"):
+            self.assertIn("System/Library/TextInput/" + directory, extra)
+        for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
+                       "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",
+                       "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
+                       "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
+                       "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",
+                       "WiFiKitUI.framework", "ManagedConfiguration.framework", "DeviceManagement.framework",
+                       "DeviceManagement.framework/DMDEffectivePolicies.momd",
+                       "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
+            self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
+
+    def test_direct_keybag_worker_does_not_verify_the_user_service(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        label = "com.apple.mobile.keybagd"
+        path = phase5a.SERVICES[label]
+        spawn = f"pc=123 posix_spawn[244] 0 path={path} spawn-attr=256 pid=6 host-pid=1500 suspended=1 -> 0\n"
+        root = image(6, path, 7).replace("uid=501 gid=501", "uid=0 gid=0")
+        log = self.folder / "startup.stderr.log"
+        worker = workers / "6.stderr.log"
+        log.write_text(STARTUP + spawn, encoding="utf-8")
+        worker.write_text(root + "private diagnostic\npc=123 exit[1] 47 -> 0\n", encoding="utf-8")
+        service = phase5a.inspect_boot(self.folder, [UUID])["services"][label]
+        self.assertFalse(service["imageVerified"])
+        self.assertEqual(service["attempts"], [])
+        self.assertEqual(service["directLaunches"], [{
+            "pid": 6, "version": 7, "spawnLine": len(STARTUP.splitlines()) + 1,
+            "imageLine": 1, "dyldLine": 2, "exitLine": 4, "exitCode": 71}])
+        for bad in (image(6, path, 7), root.replace("pid=6", "pid=9"), root + root,
+                    root.replace("platform=1", "platform=0"), root.replace(path, SPRING)):
+            worker.write_text(bad, encoding="utf-8")
+            self.assertNotIn("directLaunches", phase5a.inspect_boot(self.folder, [UUID])["services"][label])
+        worker.write_text(root, encoding="utf-8")
+        log.write_text(STARTUP + spawn + spawn, encoding="utf-8")
+        self.assertNotIn("directLaunches", phase5a.inspect_boot(self.folder, [UUID])["services"][label])
+
     def test_application_support_images(self):
         workers = self.folder / "workers"
         workers.mkdir()
         startup = STARTUP
-        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent")
+        budd = "com.apple.purplebuddy.budd"
+        labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
+                  budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
+                  "com.apple.mobile.keybagd", "com.apple.applekeystored",
+                  "com.apple.distnoted.xpc.daemon", "com.apple.followupd", "com.apple.configd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
+        self.assertIn("usr/libexec/seputil", extra)
+        self.assertNotIn("usr/libexec/init_data_protection", extra)
+        self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
+        self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
+        self.assertEqual(phase5a.SERVICES["com.apple.followupd"],
+                         "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd")
+        self.assertNotIn(budd, phase5a.TARGETS)
+        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
+            self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
-            self.assertIn(executable.lstrip("/"), extra)
+            frameworks = (budd, "com.apple.sleepd", "com.apple.followupd")
+            resource = executable.rsplit("/", 1)[0] if label in frameworks else executable
+            self.assertIn(resource.lstrip("/"), extra)
             proxy = pid != 31
             program = phase5a.PROXY if proxy else executable
             kind = "xpcproxy" if proxy else "service"
@@ -427,12 +744,15 @@ class BootEvidence(unittest.TestCase):
         path = self.folder / "24.stderr.log"
         lsd = phase5a.SERVICES["com.apple.lsd"]
         extra = (Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths").read_text().splitlines()
-        for app in ("Preferences", "Spotlight"):
+        for app in ("InputUI", "Preferences", "Setup", "Spotlight"):
             self.assertIn(f"Applications/{app}.app", extra)
+        for name in ("en.lproj", "LaunchScreen.storyboardc"):
+            self.assertIn(f"Applications/Setup.app/{name}", extra)
         proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
         info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Spotlight.app/Info.plist -> 4\n"
         program = info.replace("Info.plist", "Spotlight")
         prefs = program.replace("Spotlight", "Preferences")
+        setup = info.replace("Spotlight", "Setup") + program.replace("Spotlight", "Setup").replace(" 4 0 ", " 100 0 ")
 
         def inspect(trace):
             path.write_text(trace, encoding="utf-8")
@@ -440,22 +760,81 @@ class BootEvidence(unittest.TestCase):
 
         self.assertEqual(inspect(proxy + service + info + info + program + prefs),
                          {"Spotlight": {"infoLine": 5, "executableLine": 7}, "Preferences": {"executableLine": 8}})
+        self.assertEqual(inspect(proxy + service + setup + prefs + program.replace("Spotlight", "InputUI")),
+                         {"Setup": {"infoLine": 5, "executableLine": 6}, "Preferences": {"executableLine": 7},
+                          "InputUI": {"executableLine": 8}})
         for trace in (proxy + info + service, proxy + service + STOP + info,
                       proxy + service.replace("platform=1", "platform=0") + info,
                       proxy + service + info.replace("-> 4", "-> errno 2"),
+                      proxy + service + prefs.replace("/Preferences.app/", "/Setup.app/"),
+                      proxy + service + setup.replace("/Setup.app/", "/setup.app/"),
                       proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
             self.assertIsNone(inspect(trace))
+
+    def test_launch_services_cache_markers_require_paired_values_in_one_observed_store(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        path = workers / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        folder = f"var/mobile/Containers/Data/InternalDaemon/{UUID.upper()}/Library/Caches"
+        name = "com.apple.LaunchServices-35651616-v2"
+        main = self.folder / folder / f"{name}.csstore"
+        system = main.with_name("SystemDataOnly-" + main.name)
+        main.parent.mkdir(parents=True)
+
+        def rename(stem):
+            target = f"/private/{folder}/{stem}"
+            return f"pc=ab rename[128] ac ad path={target}(b07870ca~).csstore path={target}.csstore -> 0\n"
+
+        def store(*strings):
+            fields = b"".join(struct.pack("<I", len(s)) + s + bytes(-len(s) % 4) for s in strings)
+            end = 20 + len(fields)
+            return struct.pack("<4sH6xII", b"bdsl", 2, end, end) + fields
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            report = phase5a.inspect_worker(path, 24, lsd, True)
+            self.assertNotIn("applicationOpens", report)
+            self.assertNotIn("private-text", json.dumps(report))
+            self.assertNotIn(UUID.upper(), json.dumps(report))
+            return report.get("applicationCacheMarkers")
+
+        setup, buddy = b"/Applications/Setup.app/", b"com.apple.purplebuddy"
+        prefs, settings = b"/Applications/Preferences.app/", b"com.apple.Preferences"
+        commit = rename(main.stem)
+        trace = proxy + service + commit
+        self.assertIsNone(inspect(trace))
+        main.write_bytes(store(setup, buddy, prefs, b"private-text"))
+        system.write_bytes(store(prefs, settings, buddy))
+        self.assertEqual(inspect(trace + rename(system.stem)), {
+            "main": {"renameLine": 5, "apps": ["Setup"]},
+            "systemDataOnly": {"renameLine": 6, "apps": ["Preferences"]}})
+        for invalid in (proxy + commit + service, proxy + service + STOP + commit,
+                        trace.replace("uid=501", "uid=0"), trace.replace("platform=1", "platform=0"),
+                        trace.replace("-> 0\n", "-> errno 2\n", 1), trace.replace("csstore -> 0", "csstore -> errno 2"),
+                        trace.replace(UUID.upper(), "INVALID", 1), trace.replace(name, "Other", 1)):
+            self.assertIsNone(inspect(invalid))
+        valid = store(setup, buddy)
+        for bad in (store(setup, settings), store(prefs, buddy), store(setup, buddy + b".budd"),
+                    store(setup + b"Extra/", buddy), store(setup) + store(buddy), b"bad", valid[:-1],
+                    valid.replace(b"bdsl", b"bad!"), valid + bytes(1 << 20)):
+            main.write_bytes(bad)
+            self.assertIsNone(inspect(trace))
+        main.write_bytes(valid)
+        (self.folder / "alias").hardlink_to(main)
+        self.assertIsNone(inspect(trace))
 
     def test_hid_queue_requires_one_authenticated_exchange(self):
         workers = self.folder / "workers"
         workers.mkdir()
         (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
 
-        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE):
+        def inspect(client, server, back=PROXY_IMAGE + BACK_IMAGE, *, key="ioHidQueue"):
             (workers / "15.stderr.log").write_text(SPRING_IMAGE + client, encoding="utf-8")
             (workers / "45.stderr.log").write_text(back + server, encoding="utf-8")
             report = phase5a.inspect_boot(self.folder, [UUID])
-            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+            return report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get(key)
 
         call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
                 "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
@@ -500,6 +879,42 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(stopped["backboardd"]["receive11181Line"], 9)
         self.assertNotIn("send11181Line", inspect(client + start + cancel, server + received))
         self.assertNotIn("send11181Line", inspect(client + cancel, server + cancelled))
+        # 24C69 can set up another connection on a different thread in the
+        # same SpringBoard image. The second reply resumes in the same line.
+        second_call = call.replace("9403", "9603").replace("2603", "fb03").replace("thread=2", "thread=35")
+        second_reply = reply.replace("2603", "fb03").replace("32768", "147456").replace(
+            "pc=27 trap[-3] -> abc", "resumed thread=35 -> 0")
+        second = second_call + second_reply + start.replace("9403", "9603")
+        second_server = (server + received).replace("2a403", "2c603").replace("2b303", "2ca03").replace(
+            "+8000", "+24000")
+        both = client + start + second
+        paired = other + server + received + second_server
+        large = "ioHidQueue144KiB"
+        self.assertEqual(inspect(both, paired), result)
+        extra = inspect(both, paired, key=large)
+        self.assertEqual(extra, {"send1117fLine": 7, "receive111e3Line": 8, "resumeLine": 8,
+                                 "entryBytes": 147456, "send11180Line": 9, "backboardd": {
+                                     "pid": 45, "version": 57, "receive1117fLine": 13, "makeEntry4817Line": 14,
+                                     "send111e3Line": 15, "receive11180Line": 16}})
+        self.assertEqual(inspect(both + cancel, paired + cancelled)["send11181Line"], 10)
+        self.assertEqual(inspect(both + cancel, paired + cancelled, key=large), extra)
+        self.assertIsNone(inspect(client, server, key=large))
+        for bad in (client + call + second, call + second + reply + resumed, client + second_call,
+                    both.replace("147456", "32768"), both.replace("9603", "9403"),
+                    client + second.replace("sender=111", "sender=112"),
+                    client + second.replace("version=57", "version=58"),
+                    client + second.replace("pid=45", "pid=46"), second + client, both + second):
+            with self.subTest(second_client=bad):
+                self.assertIsNone(inspect(bad, paired))
+                self.assertIsNone(inspect(bad, paired, key=large))
+        for bad in (server, incoming + second_server + entry + sent, second_server + server,
+                    paired.replace("+24000", "+8000"), paired.replace("2c603", "2a403"),
+                    server + second_server.replace("sender=114", "sender=115"),
+                    server + second_server.replace("version=16", "version=17"),
+                    server + second_server.replace("pid=15", "pid=16"), paired + second_server):
+            with self.subTest(second_server=bad):
+                self.assertIsNone(inspect(both, bad))
+                self.assertIsNone(inspect(both, bad, key=large))
         for bad in (received.replace("2a403", "2c403"), received.replace("sender=114", "sender=115"),
                     received.replace("version=16", "version=17"), received.replace("kr=0", "kr=4")):
             self.assertNotIn("send11180Line", inspect(client + start, server + bad))
@@ -548,6 +963,7 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
             self.assertIn("--boot", command)
             self.assertIn("--trace", command)
+            self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
@@ -586,6 +1002,32 @@ class BootEvidence(unittest.TestCase):
             self.assertTrue(report["targetImagesVerified"])
             self.assertEqual(phase5a.os.environ["IUWP_BOOT_IPC_TRACE"], "1")
             self.assertEqual(phase5a.os.environ["IUWP_SUPERVISED"], "1")
+    def test_boot_clock_divisor_is_opt_in_and_keeps_host_timeout(self):
+        flag = "--boot-clock-divisor"
+        for index, (options, expected) in enumerate((((), 1), ((flag, "1"), 1), ((flag + "=64",), 64))):
+            with self.subTest(options=options):
+                self.evidence = self.folder / f"clock-{index}"
+                self.args[-1] = str(self.evidence)
+                code, report = self.run_collector("--timeout-ms", "15001", *options)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["bootClockDivisor"], expected)
+                self.assertEqual(report["timeoutMs"], 15001)
+                command = report["command"]
+                self.assertEqual(command[command.index("--timeout-ms") + 1], "15001")
+                self.assertEqual(command.count(flag), int(bool(options)))
+                if options:
+                    self.assertEqual(command[command.index(flag) + 1], str(expected))
+
+    def test_boot_clock_divisor_rejects_invalid_or_duplicate_values_before_launch(self):
+        flag = "--boot-clock-divisor"
+        invalid = ["", "0", "65", "-1", "+1", "1.5", "0x10", "1_0", " 1", "1 ", "\uFF11"]
+        with patch.object(subprocess, "run") as run:
+            for options in [(flag, v) for v in invalid] + [(flag,), (flag, "2", flag, "2"), (flag + "=1", flag, "3")]:
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, *options])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
 
     def test_window_requires_display(self):
         with patch.object(subprocess, "run") as run, self.assertRaises(SystemExit):
@@ -625,6 +1067,53 @@ class BootEvidence(unittest.TestCase):
             (self.evidence / "startup.stderr.log").write_text(STARTUP + trace)
             bad = phase5a.inspect_boot(self.evidence, [UUID], "2x2", window=True, capture_window=True)
             self.assertFalse(bad["panelOutput"]["verified"])
+
+    def test_window_swipe_and_touch_drain_use_separate_frame_sequences(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+        paint = PANEL.replace("system-panel", "system-paint")
+        swipe = "window-hid swipe-up sequence=2\n"
+        header = WINDOW_IMAGE + HID_MATCH + HID_OPEN + HID_MAP + HID_NOTIFY
+        second = SCANOUT.replace("sequence=1", "sequence=2")
+        third = SCANOUT.replace("sequence=1", "sequence=3")
+        fourth = SCANOUT.replace("sequence=1", "sequence=4")
+        drain = WAKE.replace("wake", "drained")
+        submitted = header + SCANOUT + second + WAKE + third
+        before = len(submitted.splitlines())
+
+        def inspect(worker, markers=paint + swipe):
+            (self.folder / "startup.stderr.log").write_text(STARTUP + markers, encoding="utf-8")
+            (workers / "45.stderr.log").write_text(worker, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True)
+            attempt = report["services"]["com.apple.backboardd"]["attempts"][0]
+            return report.get("windowSwipes", []), attempt["milestones"].get("windowHidQueueWake", [])
+
+        data = submitted + drain + fourth
+        swipes, wakes = inspect(data)
+        self.assertEqual(swipes, [{"sequence": 2, "startupLine": len(STARTUP.splitlines()) + 2,
+                                   "workerLine": before - 2}])
+        self.assertEqual(wakes, [{"line": before - 1, "drainedLine": before + 1,
+                                  "firstScanoutAfterDrain": {"sequence": 4, "line": before + 2}}])
+        # Touches also come from the mouse. No shared gesture ID exists.
+        self.assertEqual(inspect(data, paint), ([], wakes))
+        self.assertEqual(len(inspect(data, paint + swipe * 22)[0]), 16)
+        last = fourth.replace("sequence=4", "sequence=4294967295")
+        self.assertEqual(inspect(submitted + drain + last)[1][0]["firstScanoutAfterDrain"]["sequence"], 0xffffffff)
+        self.assertEqual(inspect(header + SCANOUT + second), (swipes, []))
+        for marker in (swipe + paint, paint + "guest " + swipe, paint + swipe.replace("=2", "=5"),
+                       paint + swipe.rstrip() + " x=123\n"):
+            self.assertEqual(inspect(data, marker), ([], wakes))
+        for gap in (WAKE, WAKE.replace("hid", "power"), STOP, "pc=ab exit[1] 0 -> 0\n", HID_NOTIFY,
+                    "pc=a panel-power=0 end\n", "pc=a withdraw=first end\n", image(45, "/other", 58)):
+            for worker in (submitted + gap + drain + fourth, submitted + drain + gap + fourth):
+                self.assertNotIn("firstScanoutAfterDrain", inspect(worker)[1][0])
+        for tail in (fourth.replace("version=57", "version=58"), fourth.replace("pid=45", "pid=46"),
+                     fourth.replace("2x2", "3x2"), fourth + fourth, fourth + second, "system-scanout ?\n"):
+            swipes, wakes = inspect(submitted + drain + tail)
+            self.assertFalse(swipes)
+            self.assertNotIn("firstScanoutAfterDrain", wakes[0])
+        self.assertNotIn("firstScanoutAfterDrain", inspect(data.replace(HID_NOTIFY, ""))[1][0])
 
     def test_window_paint_needs_a_matching_compositor_submission(self):
         workers = self.folder / "workers"
@@ -670,6 +1159,58 @@ class BootEvidence(unittest.TestCase):
         for end in (STOP, "pc=ab exit[1] 0 -> 0\n", image(45, "/other", 58)):
             self.assertFalse(wakes(PROXY_IMAGE + BACK_IMAGE + end + WAKE))
         self.assertEqual(wakes(BACK_IMAGE + WAKE * 20, proxy=False), [{"line": n} for n in range(3, 19)])
+        drained = WAKE.replace("queue-wake", "queue-drained")
+        self.assertEqual(wakes(BACK_IMAGE + drained, proxy=False), [])
+        self.assertEqual(wakes(BACK_IMAGE + WAKE + drained * 2, proxy=False), [{"line": 3, "drainedLine": 4}])
+        for gap in (drained.replace("7a03", "7b03"), drained.rstrip() + " x=123\n", STOP, "pc=ab exit[1] 0 -> 0\n"):
+            self.assertEqual(wakes(BACK_IMAGE + WAKE + gap + drained, proxy=False), [{"line": 3}])
+        self.assertEqual(wakes(BACK_IMAGE + WAKE * 2 + drained, proxy=False),
+                         [{"line": 3}, {"line": 4, "drainedLine": 5}])
+        self.assertNotIn("drainedLine", wakes(BACK_IMAGE + WAKE * 17 + drained, proxy=False)[-1])
+
+    def test_backlight_reads_require_one_live_compositor_service(self):
+        def read(size, key, plane):
+            return (MSG + f"200000003 {size:x}00001513 1b0300000f03 b4900000000 1b0300000000 48 0 "
+                    f"backlight-rpc=2889 property={key} mig=2889 ndr=1 arg0=0 arg1={plane} kr=0 -> 0\n")
+
+        def observed(lines, image=PROXY_IMAGE + BACK_IMAGE):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(image + lines, encoding="utf-8")
+            result = phase5a.inspect_worker(worker, 45, BACK, True)
+            return result.get("milestones", {}).get("backlightReads", {})
+
+        params = read(92, "IODisplayParameters", 1)
+        calibration = read(116, "backlight-calibration-parameters", 10)
+        curve = read(108, "backlight-marketing-table", 10)
+        full = params + calibration + curve
+        self.assertEqual(observed(full + params), {"parametersLine": 5, "calibrationLine": 6, "curveLine": 7})
+        for invalid in (calibration.replace("f03", "e03"), calibration.replace("740000", "700000"),
+                        calibration.replace("kr=0", "kr=-536870160"), calibration.replace("b49", "b48"),
+                        calibration.replace("-> 0", "-> waiting thread=1"), STOP + calibration,
+                        "pc=ab exit[1] 0 -> 0\n" + calibration, ""):
+            self.assertEqual(observed(params + invalid + curve), {"parametersLine": 5})
+        self.assertFalse(observed(calibration + curve))
+        self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("uid=501", "uid=0")))
+        self.assertFalse(observed(full, PROXY_IMAGE + BACK_IMAGE.replace("f 2d ", "f 2e ")))
+
+    def test_window_contacts_require_registration_and_are_independent_of_wakes(self):
+        worker = self.folder / "45.stderr.log"
+
+        def read(events, window=True):
+            worker.write_text(WINDOW_IMAGE + HID_MATCH + HID_OPEN + HID_MAP + events, encoding="utf-8")
+            return phase5a.inspect_worker(worker, 45, BACK, True, window=window).get("milestones", {})
+
+        sample = "window-hid contact phase=2 interval-ms=10 lag-ms=23\n"
+        trace = HID_NOTIFY + WAKE + sample * 2 + WAKE.replace("wake", "drained")
+        report = read(trace)
+        self.assertEqual(report["windowHidContacts"],
+                         [{"line": n, "phase": 2, "intervalMs": 10, "lagMs": 23} for n in (11, 12)])
+        self.assertEqual(report["windowHidQueueWake"], [{"line": 10, "drainedLine": 13}])
+        self.assertNotIn("windowHidContacts", read(trace, window=False))
+        for invalid in (sample + HID_NOTIFY, HID_NOTIFY + STOP + sample, HID_NOTIFY + sample.rstrip() + " x=1\n",
+                        HID_NOTIFY + sample.replace("phase=2", "phase=0"), HID_NOTIFY + sample.replace("23", "3"*16)):
+            self.assertNotIn("windowHidContacts", read(invalid))
+        self.assertEqual(len(read(HID_NOTIFY + sample * 70)["windowHidContacts"]), 64)
 
     def test_window_hid_setup_keeps_one_authenticated_connection(self):
         def setup(suffix, image=WINDOW_IMAGE, window=True):
@@ -703,6 +1244,36 @@ class BootEvidence(unittest.TestCase):
             self.assertNotIn("queueRegistered2867Line", setup(bad))
         self.assertEqual(setup(mapped + HID_OPEN.replace("4603", "4703") + HID_NOTIFY),
                          {**lines, "map2863Line": 8, "queueRegistered2867Line": 10})
+
+    def test_side_button_and_touch_have_independent_notification_streams(self):
+        power = DEVICE.replace("window-hid", "window-power").replace("1403", "1503")
+        header = WINDOW_IMAGE.replace(DEVICE, DEVICE + power)
+        opening = (HID_OPEN + HID_MAP + HID_NOTIFY).replace("1403", "1503").replace("4603", "4703")
+        wake = WAKE.replace("window-hid", "window-power").replace("7a03", "7b03")
+        off = (MSG + "200000003 5c00001513 b5030000a803 b3100000000 b50300000000 10bc 0 "
+               "panel-method=12 in=0 out=0/0 panel-power=0 mig=2865 ndr=1 arg0=12 arg1=1 kr=0 -> 0\n")
+        on = off.replace("power=0", "power=1")
+
+        def events(data, window=True):
+            worker = self.folder / "45.stderr.log"
+            worker.write_text(data, encoding="utf-8")
+            return phase5a.inspect_worker(worker, 45, BACK, True, window=window).get("milestones", {})
+
+        rows = events(header + opening + off + WAKE + wake + WAKE.replace("wake", "drained") +
+                      wake.replace("wake", "drained") + on + STOP + wake)
+        self.assertEqual(rows["windowPowerSetup"], {"deviceLine": 5, "open2862Line": 7,
+                                                    "map2863Line": 8, "queueRegistered2867Line": 9})
+        self.assertNotIn("windowHidSetup", rows)
+        self.assertEqual(rows["windowHidQueueWake"], [{"line": 11, "drainedLine": 13}])
+        self.assertEqual(rows["windowPowerQueueWake"], [{"line": 12, "drainedLine": 14}])
+        self.assertEqual(rows["panelPower"], [{"line": 10, "powered": False}, {"line": 15, "powered": True}])
+        for bad in (header.replace(power, ""), header.replace(power, power * 2),
+                    header.replace("1503", "1403"), header.replace("power pid=45", "power pid=46"),
+                    header.replace("57 device=1503", "58 device=1503")):
+            self.assertNotIn("windowPowerSetup", events(bad + opening))
+        self.assertNotIn("windowPowerSetup", events(header + opening, False))
+        self.assertNotIn("windowPowerQueueWake", events(header + opening.replace("4703", "4803", 1) + wake))
+        self.assertNotIn("panelPower", events(header + opening + on.replace("kr=0", "kr=4")))
 
     def test_panel_and_timeout_keep_boot_diagnostics_separate(self):
         code, report = self.run_collector("--display", "1x1@2", panel=True, timeout=True)
@@ -760,6 +1331,34 @@ class BootEvidence(unittest.TestCase):
             panel.write_bytes(pixels)
             self.assertFalse(inspect()["verified"])
 
+    def test_configd_override_tracks_extracted_program(self):
+        label, program = "com.apple.configd", "/usr/libexec/configd"
+        self.assertEqual(phase5a.SERVICES[label], program)
+        self.assertNotIn(label, phase5a.TARGETS)
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        original = plistlib.dumps({"LaunchDaemons": {
+            "/System/Library/LaunchDaemons/com.apple.configd.plist": {
+                "Label": label, "ProgramArguments": [program],
+                "MachServices": {"com.apple.SystemConfiguration.configd": True}},
+        }})
+        config.write_bytes(original)
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    executable = self.root / program.lstrip("/")
+                    executable.parent.mkdir(parents=True)
+                    executable.touch()
+                self.evidence = self.folder / ("present" if present else "missing")
+                self.args[-1] = str(self.evidence)
+                code, report = self.run_collector("--disable-missing-jobs")
+                self.assertEqual(code, 0)
+                self.assertEqual(report["disabledJobs"], {} if present else {label: program})
+                overrides = self.evidence / "var/db/com.apple.xpc.launchd/disabled.plist"
+                self.assertEqual(plistlib.loads(overrides.read_bytes()), {} if present else {label: True})
+                self.assertFalse(report["services"][label]["imageVerified"])
+                self.assertEqual(config.read_bytes(), original)
+
     def test_diagnostic_subset_only_changes_new_volume(self):
         config = self.root / "System/Library/xpc/launchd.plist"
         config.parent.mkdir(parents=True)
@@ -796,9 +1395,12 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(report["preparedLogDirs"], ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"])
         for directory in report["preparedLogDirs"]:
             self.assertTrue((self.evidence / "var" / directory).is_dir())
-        self.assertEqual(report["preparedUserDirs"], ["root/Library", "mobile/Library/MobileContainerManager", "keybags", "tmp"])
+        self.assertEqual(report["preparedUserDirs"], [
+            "root/Library/Preferences", "mobile/Library/MobileContainerManager",
+            "mobile/Library/Caches", "boot", "keybags", "run", "tmp"])
         for directory in report["preparedUserDirs"]:
             self.assertEqual(list((self.evidence / "var" / directory).iterdir()), [])
+        self.assertFalse((self.evidence / "var/mobile/Library/Preferences").exists())
         self.assertFalse((self.root / "var").exists())
         self.assertIn("390x844@3", report["command"])
         self.assertFalse(report["panelOutput"]["verified"])
@@ -816,8 +1418,11 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["disableMissingJobs"])
         self.assertNotIn("sessiondSha256", report)
         self.assertFalse((self.evidence / "var/tmp").exists())
+        self.assertFalse((self.evidence / "var/run").exists())
+        self.assertFalse((self.evidence / "var/root").exists())
         self.assertEqual(report["preparedLogDirs"], [])
         self.assertEqual(report["preparedUserDirs"], [])
+        self.assertFalse((self.evidence / "var/mobile/Library/Caches").exists())
         self.assertFalse((self.evidence / "var/keybags").exists())
         self.assertFalse((self.evidence / "var/db").exists())
 
@@ -836,6 +1441,521 @@ class BootEvidence(unittest.TestCase):
                     phase5a.main([*self.args[:-1], str(folder)])
             run.assert_not_called()
         self.assertFalse((self.root / "evidence").exists())
+
+    def _build_full_session(self, *, extra_startup="", sb_extra="", rbs_extra="", bb_extra="",
+                            apps=(), keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0):
+        """Construct a multi-service authentic 24C69 session for acceptance tests."""
+        workers = self.folder / "workers"
+        workers.mkdir(exist_ok=True)
+        rbs_path = phase5a.RBS
+        kb_path = phase5a.SERVICES["com.apple.mobile.keybagd"]
+        paint = PANEL.replace("system-panel", "system-paint")
+        startup = STARTUP
+        if aks_missing:
+            startup += ("pc=23fd8802c write[4] 3 31e768250 60com.apple.xpc.launchd|"
+                        "2026-12-21 07:07:34.241871 <Notice>: failed to find AppleKeyStore service\n")
+        startup += (
+            f"pc=23a posix_spawn[244] 0 path={rbs_path} task=100 pid=10 host-pid=1010 suspended=0 -> 0\n"
+            "com.apple.xpc.launchd| (system/com.apple.runningboardd [10]) <Notice>: service spawned with pid 10\n"
+        )
+        if keybag_direct_exit is not None:
+            startup += f"pc=23a posix_spawn[244] 0 path={kb_path} spawn-attr=256 pid=6 host-pid=1006 suspended=1 -> 0\n"
+            (workers / "6.stderr.log").write_text(
+                image(6, kb_path, 7).replace("=501", "=0") + f"pc=123 exit[1] {keybag_direct_exit:x} -> 0\n",
+                encoding="utf-8",
+            )
+        for app_pid, app_ver, app_task, app_name, app_trace in apps:
+            path = f"/Applications/{app_name}.app/{app_name}"
+            bundle = phase5a.APP_IDS[app_name]
+            startup += (
+                f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                f"app-container=matched home=1 system-application-image-category=14 "
+                f"ipc=boot-copy port=1c03 task=100 pid={app_pid} host-pid={50000 + app_pid} suspended=0 -> 0\n"
+                f"pc=23fd8802c write[4] 3 500501b20 9fcom.apple.xpc.launchd|2026-12-20 17:16:04.947018 "
+                f"(user/501/UIKitApplication:{bundle}[6335][rb-legacy] [{app_pid}]) <Notice>: service spawned with pid {app_pid}\n"
+            )
+            (workers / f"{app_pid}.stderr.log").write_text(
+                f"ipc=boot-adopt port=1103 task={app_task}\n" + image(app_pid, path, app_ver) + app_trace,
+                encoding="utf-8",
+            )
+        startup += paint + extra_startup
+        (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
+
+        aks_line = (MSG + f"200000003 5000001513 510300000703 af900000000 510300000000 30 0 "
+                    f"mig=2809 ndr=1 arg0=0 arg1=37 kr={sb_aks_kr} -> 0\n")
+        sb_trace = "ipc=boot-adopt port=1103 task=114\n" + SPRING_IMAGE + aks_line + sb_extra
+        (workers / "15.stderr.log").write_text(sb_trace, encoding="utf-8")
+
+        rbs_trace = "ipc=boot-adopt port=1103 task=108\n" + image(10, rbs_path, 23).replace("=501", "=0") + rbs_extra
+        (workers / "10.stderr.log").write_text(rbs_trace, encoding="utf-8")
+
+        bb_adopt = "ipc=boot-adopt port=1103 task=111\n"
+        bb_header = bb_adopt + PROXY_IMAGE + bb_adopt + BACK_IMAGE.replace("pc=", DEVICE + "pc=")
+        bb_trace = bb_header + HID_MATCH + HID_OPEN + HID_MAP + HID_NOTIFY + SCANOUT + bb_extra
+        (workers / "45.stderr.log").write_text(bb_trace, encoding="utf-8")
+        return phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True)
+
+    @staticmethod
+    def _broker_pair(app_pid, app_ver, app_task, *, live=True, rx_port="b703", rbs_port="15103"):
+        rbs = (
+            " ipc=recv port=5103 id=40000000 size=192 kr=0 sender=114  audit-pid=15 audit-uid=501 audit-gid=501 "
+            "audit-version=16  ipc=aux size=40 worker=3 flags=6e4002 events=1\n" +
+            MSG + f"500040001 280000012 {rbs_port} 2000000000000000 1 0 0 vector=332+0/0+0 "
+            f"ipc=broker-task-copy pid={app_pid} version={app_ver} ipc=send port={rbs_port} id=20000000 size=332 kr=0 -> 0\n"
+        )
+        sb = (
+            MSG + f"500100231 200131513 {rx_port}00003703 4000000000000603 0 56ff0000000000 0 "
+            "vector=192+40/0+0 ipc=send port=3703 id=40000000 size=192 kr=0 -> 0\n"
+            f" ipc=recv port={rx_port} id=20000000 size=336 kr=0 sender=108  audit-pid=10 audit-uid=0 audit-gid=0 "
+            f"audit-version=23  ipc=broker-task-received pid={app_pid} version={app_ver} live={int(live)}resumed thread=2 -> 0\n"
+            f" ipc=recv port=3903 id=77494e74 size=104 kr=0 sender={app_task}  audit-pid={app_pid} audit-uid=501 "
+            f"audit-gid=501 audit-version={app_ver} worker=7 flags=6e4006 events=1\n"
+        )
+        return rbs, sb
+
+    @staticmethod
+    def _qc_commit_and_sync(app_pid, app_ver, app_task, *, app_port="ca03", bb_port="47903",
+                            reply_port="12c03", bb_reply="4c103", resumed_sync=False):
+        c_tx = MSG + f"400000001 4800130013 {app_port} 9c4200000603 0 0 0 ipc=send port={app_port} id=9c42 size=72 kr=0 -> 0\n"
+        s_tx = (
+            MSG + f"400000001 4480130013 {app_port} 9d0900000603 1 0 0 ipc=send port={app_port} id=9d09 size=68 kr=0 -> 0\n" +
+            MSG + f"400000102 0 0 0 {reply_port}00000000 68 3e8 -> waiting thread=1\n" +
+            f" ipc=recv port={reply_port} id=73796e63 size=36 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+            f"audit-gid=501 audit-version=57 resumed thread=1 -> 0\n"
+        )
+        c_rx = (
+            f" ipc=recv port={bb_port} id=9c42 size=72 kr=0 sender={app_task}  audit-pid={app_pid} audit-uid=501 "
+            f"audit-gid=501 audit-version={app_ver} worker=5 flags=6e4004 events=1\n"
+        )
+        if resumed_sync:
+            s_in = (f" ipc=recv port={bb_port} id=9d09 size=68 kr=0 sender={app_task}  audit-pid={app_pid} "
+                    f"audit-uid=501 audit-gid=501 audit-version={app_ver} resumed thread=35 -> 0\n")
+        else:
+            s_in = (MSG + f"50300080e 200000000 0 0 a20300000000 2 0 vector=0+0/16384+128 "
+                    f"ipc=recv port={bb_port} id=9d09 size=68 kr=0 sender={app_task}  audit-pid={app_pid} "
+                    f"audit-uid=501 audit-gid=501 audit-version={app_ver}  -> 0\n")
+        s_ans = MSG + f"400000001 2400000012 {bb_reply} 73796e6300000000 0 0 0 ipc=send port={bb_reply} id=73796e63 size=36 kr=0 -> 0\n"
+        return c_tx + s_tx, c_rx + s_in + s_ans
+
+    def test_nsird_icon_save_and_real_24c69_ipc_variants(self):
+        # 1. NSIRD_SpringBoard_* temp dir under /var/mobile/tmp/ must verify atomic IconState save.
+        (self.folder / "startup.stderr.log").write_text(STARTUP, encoding="utf-8")
+        workers = self.folder / "workers"
+        workers.mkdir()
+        directory = self.folder / "var/mobile/Library/SpringBoard"
+        directory.mkdir(parents=True)
+        data = plistlib.dumps({"iconLists": [["com.apple.Preferences"]]}, fmt=plistlib.FMT_BINARY)
+        (directory / "DesiredIconState.plist").write_bytes(data)
+        tmp = "/var/mobile/tmp/NSIRD_SpringBoard_XLgO59"
+        nsird_save = (
+            "pc=a open[5] 11 40100000 0 path=/var/mobile/Library/SpringBoard -> 7\n"
+            f"pc=a mkdir[136] 12 1c0 path={tmp} -> 0\n"
+            f"pc=a open[5] 13 40100000 0 path={tmp}/ -> 8\n"
+            "pc=a openat_dprotected_np[218] 8 14 a02 4 0 1b6 ffffffff path=DesiredIconState.plist -> 9\n"
+            f"pc=a write[4] 9 15 {len(data):x} -> {len(data):x}\n"
+            "pc=a fsync[95] 9 -> 0\n"
+            "pc=a renameat[465] 8 16 7 17 path=DesiredIconState.plist path=DesiredIconState.plist -> 0\n"
+        )
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + nsird_save, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["preferencesInFinalIconState"],
+                         {"DesiredIconState.plist": {"pageIndex0": 0, "iconIndex0": 0}})
+        # Negative: mismatched NSIRD temp dir between mkdir and open must be rejected.
+        bad_save = nsird_save.replace(f"path={tmp}/", "path=/var/mobile/tmp/NSIRD_SpringBoard_OTHER1/")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + bad_save, encoding="utf-8")
+        self.assertNotIn("preferencesInFinalIconState", phase5a.inspect_boot(self.folder, [UUID]))
+
+        # 2. HID queue interleaved display reply (id=5b91df) on distinct port from same backboardd peer.
+        call = (MSG + "400304003 3480131513 260300009403 1117f00000603 260300000001 30 0 "
+                "ipc=send port=9403 id=1117f size=52 kr=0 -> waiting thread=2\n")
+        disp_interleaved = (" ipc=recv port=1f03 id=5b91df size=36 kr=0 sender=111  "
+                            "audit-pid=45 audit-uid=501 audit-gid=501 audit-version=57 ")
+        reply = (" ipc=recv port=2603 id=111e3 size=44 kr=0 sender=111  audit-pid=45 audit-uid=501 "
+                 "audit-gid=501 audit-version=57  ipc=entry size=32768 " + disp_interleaved + "resumed thread=2 -> 0\n")
+        incoming = (" ipc=recv port=2a403 id=1117f size=52 kr=0 sender=114  audit-pid=15 audit-uid=501 "
+                    "audit-gid=501 audit-version=16 worker=6 flags=6e4005 events=1\n")
+        entry = (MSG + "200000003 4480001513 2550300000103 12d100000000 2550300000001 40 0 "
+                 "memory-entry=0+8000 permission=60003 mig=4817 ndr=0 arg0=0 arg1=1245184 kr=0 -> 0\n")
+        sent = (MSG + "400000001 2880000012 2b303 111e300000000 1 0 0 "
+                "ipc=send port=2b303 id=111e3 size=40 kr=0 -> 0\n")
+        (workers / "15.stderr.log").write_text(SPRING_IMAGE + call + reply, encoding="utf-8")
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE + incoming + entry + sent, encoding="utf-8")
+        hid_q = phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"].get("ioHidQueue")
+        self.assertIsNotNone(hid_q)
+        # Negative: wrong sender/pid/port on interleaved 5b91df must reject ioHidQueue.
+        for bad_disp in (disp_interleaved.replace("port=1f03", "port=2603"),
+                         disp_interleaved.replace("audit-pid=45", "audit-pid=46"),
+                         disp_interleaved.replace("sender=111", "sender=112")):
+            (workers / "15.stderr.log").write_text(SPRING_IMAGE + call + reply.replace(disp_interleaved, bad_disp), encoding="utf-8")
+            self.assertNotIn("ioHidQueue", phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"])
+
+        # 3. 24C69 QuartzCore sync resumed delivery, worker flags=6e4004/5/6, joined 7584, and gettid retry.
+        tx_resumed, rx_resumed = self._qc_commit_and_sync(38, 61, 136, resumed_sync=True)
+        retry_wait = MSG + "400000001 4800130013 ca03 9c4200000603 0 0 0 ipc=send-wait port=ca03 id=9c42 size=72 -> waiting thread=34\n"
+        retry_gettid = " ipc=send port=ca03 id=9c42 size=72 kr=0pc=23fd897e8 gettid[286] 17ffffd960 17ffffd964 -> errno 3\nresumed thread=34 -> 0\n"
+        send_7584 = MSG + "400000001 1da080130013 ca03 9c4200000603 1 0 0 ipc=send port=ca03 id=9c42 size=7584 kr=0 -> 0\n"
+        rx_7584_joined = (
+            " ipc=recv port=47903 id=9c42 size=7584 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 "
+            " ipc=recv port=44403 id=10000000 size=1136 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 "
+            "worker=5 flags=6e4004 events=1\n"
+        )
+        rx_72_w6 = " ipc=recv port=47903 id=9c42 size=72 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 worker=9 flags=6e4005 events=1\n"
+        ev = self.quartzcore_evidence(tx_resumed + retry_wait + retry_gettid + send_7584, rx_resumed + rx_72_w6 + rx_7584_joined)
+        self.assertEqual(len(ev["quartzCoreSync"]), 1)
+        self.assertEqual([c["bytes"] for c in ev["quartzCore9c42"]], [72, 72, 7584])
+        # Negative: wrong audit on joined 7584 or unresumed gettid retry must reject 9c42.
+        bad_ev = self.quartzcore_evidence(tx_resumed + retry_wait + retry_gettid.replace("resumed thread=34 -> 0\n", ""),
+                                          rx_resumed + rx_72_w6)
+        self.assertNotIn("quartzCore9c42", bad_ev or {})
+
+    def test_setup_suspend_alone_requires_success_to_confirm_background(self):
+        for result, succeeded in (("errno 4e", False), ("0", True)):
+            with self.subTest(result=result):
+                report = self._build_full_session(
+                    rbs_extra=f"pc=a pid_suspend[433] 26 -> {result}\n",
+                    apps=[(38, 61, 136, "Setup", "")],
+                )
+                lifecycle = report["firstBootReadiness"]["setupLifecycle"]
+                self.assertTrue(lifecycle["suspendRequested"])
+                self.assertEqual(lifecycle["suspendSucceeded"], succeeded)
+                self.assertEqual(lifecycle["backgroundedUnderLock"], succeeded)
+
+    def test_first_boot_readiness_distinguishes_welcome_passcode_and_setup_onboarding(self):
+        # Case A: Welcome CoverSheet only (no swipe, AKS missing, keybagd init exited 71).
+        cs_open = "pc=a open[5] 17ffffd7a0 4 0 path=/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet.loctable -> 7\n"
+        rbs_p, sb_p = self._broker_pair(38, 61, 136)
+        tx1, rx1 = self._qc_commit_and_sync(38, 61, 136)
+        detach_tx = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        detach_rx = " ipc=recv port=47903 id=9d0b size=24 kr=0 sender=136  audit-pid=38 audit-uid=501 audit-gid=501 audit-version=61 resumed thread=35 -> 0\n"
+        rbs_susp = "pc=a pid_suspend[433] 26 -> errno 4e\n"
+        rep_welcome = self._build_full_session(
+            sb_extra=cs_open + sb_p,
+            rbs_extra=rbs_p + rbs_susp,
+            bb_extra=rx1 + detach_rx,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx)],
+            keybag_direct_exit=71, aks_missing=True, sb_aks_kr=-536870160,
+        )
+        fbr = rep_welcome["firstBootReadiness"]
+        self.assertEqual(fbr["screenState"], "welcome-coversheet")
+        self.assertFalse(fbr["appleKeyStoreReady"])
+        self.assertEqual(fbr["keybagDirectInitExitCode"], 71)
+        self.assertIsNotNone(fbr["launchdAppleKeyStoreMissingLine"])
+        self.assertFalse(fbr["passcodeGateDetected"])
+        self.assertTrue(fbr["setupLifecycle"]["warmupReady"])
+        self.assertTrue(fbr["setupLifecycle"]["backgroundedUnderLock"])
+        self.assertTrue(fbr["setupLifecycle"]["detached9d0b"])
+        self.assertTrue(fbr["setupLifecycle"]["suspendRequested"])
+        self.assertFalse(fbr["setupLifecycle"]["suspendSucceeded"])
+        self.assertFalse(fbr["setupLifecycle"]["postSwipeReactivated"])
+
+        # Case B: Swipe-up lands on Passcode Gate (LocalAuthenticationPrivateUI + TelephonyUI-10).
+        touch_open = "pc=a open[5] 17ffffcff0 4 0 path=/System/Library/EventTimingProfiles/D27.Touch.plist -> b\n"
+        la_open = "pc=a open[5] 17ffffc200 4 0 path=/System/Library/PrivateFrameworks/LocalAuthenticationPrivateUI.framework/checkmark.caml -> b\n"
+        keypad = "pc=a open[5] 5001e4800 0 0 path=/var/mobile/Library/Caches/TelephonyUI-10/en-1---white.png -> b\n"
+        seq2 = SCANOUT.replace("sequence=1", "sequence=2")
+        seq3 = SCANOUT.replace("sequence=1", "sequence=3")
+        rep_passcode = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + la_open + keypad,
+            rbs_extra=rbs_p + rbs_susp,
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx)],
+            keybag_direct_exit=71, aks_missing=True, sb_aks_kr=-536870160,
+        )
+        fbr_p = rep_passcode["firstBootReadiness"]
+        self.assertEqual(fbr_p["screenState"], "passcode-gate")
+        self.assertTrue(fbr_p["passcodeGateDetected"])
+        self.assertFalse(fbr_p["setupLifecycle"]["postSwipeReactivated"])
+
+        # Case C: Authentic Setup onboarding reached after swipe-up WITH realistic 0x9d0b
+        # under-lock detach -> post-swipe reactivation on a new distinct QuartzCore port pair.
+        tx2, rx2 = self._qc_commit_and_sync(38, 61, 136, app_port="ce03", bb_port="4a903",
+                                            reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        sb_post_ipc = (" ipc=recv port=3d703 id=20000000 size=44 kr=0 sender=136  audit-pid=38 audit-uid=501 "
+                       "audit-gid=501 audit-version=61 worker=18 flags=6e4006 events=1\n")
+        rep_setup = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        fbr_s = rep_setup["firstBootReadiness"]
+        self.assertTrue(fbr_s["appleKeyStoreReady"])
+        self.assertEqual(fbr_s["keybagDirectInitExitCode"], 0)
+        self.assertFalse(fbr_s["passcodeGateDetected"])
+        self.assertEqual(fbr_s["screenState"], "setup-onboarding")
+        self.assertTrue(fbr_s["setupLifecycle"]["detached9d0b"])
+        self.assertTrue(fbr_s["setupLifecycle"]["postSwipeReactivated"])
+        self.assertTrue(fbr_s["setupLifecycle"]["suspendSucceeded"])
+        self.assertTrue(fbr_s["setupLifecycle"]["resumeSucceeded"])
+        setup_bb = rep_setup["applications"]["com.apple.purplebuddy"]["attempts"][0]["backboardd"]
+        self.assertEqual(len(setup_bb["quartzCoreSync"]), 2)
+        self.assertTrue(setup_bb["quartzCoreSync"][1]["postDetach"])
+        self.assertEqual(len(setup_bb["quartzCoreResumed9c42"]), 1)
+
+        # Negative: reusing the retired (detached) QuartzCore port after 0x9d0b must be rejected.
+        tx2_same, rx2_same = self._qc_commit_and_sync(38, 61, 136, app_port="ca03", bb_port="47903",
+                                                      reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        rep_reused_port = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2_same + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2_same)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        self.assertFalse(rep_reused_port["firstBootReadiness"]["setupLifecycle"]["postSwipeReactivated"])
+
+        # Strict negative: passcode UI present even with post-swipe IPC must NOT classify as setup-onboarding.
+        rep_neg = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=cs_open + sb_p + touch_open + la_open + sb_post_ipc,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 26 -> 0\npc=a pid_resume[434] 26 -> 0\n",
+            bb_extra=rx1 + detach_rx + seq2 + WAKE + WAKE.replace("wake", "drained") + rx2 + seq3,
+            apps=[(38, 61, 136, "Setup", tx1 + detach_tx + tx2)],
+            keybag_direct_exit=0, aks_missing=False, sb_aks_kr=0,
+        )
+        self.assertEqual(rep_neg["firstBootReadiness"]["screenState"], "passcode-gate")
+        self.assertFalse(rep_neg["firstBootReadiness"]["setupLifecycle"]["postSwipeReactivated"])
+
+    def test_setup_watchdog_0x8badf00d_detection_and_negative_rejection(self):
+        rbs_p, sb_p = self._broker_pair(40, 66, 138)
+        tx1, rx1 = self._qc_commit_and_sync(40, 66, 138)
+        wd = "pc=23fd9711c terminate_with_payload[520] 28 a 8badf00d 0 0 5004c8f18 0 -> errno 4e\n"
+        rep = self._build_full_session(
+            sb_extra=sb_p, rbs_extra=rbs_p + wd, bb_extra=rx1,
+            apps=[(40, 66, 138, "Setup", tx1)],
+        )
+        sl = rep["firstBootReadiness"]["setupLifecycle"]
+        self.assertTrue(sl["watchdogDetected"])
+        self.assertTrue(sl["terminatedUnexpectedly"])
+        self.assertFalse(sl["warmupReady"])
+        att = rep["applications"]["com.apple.purplebuddy"]["attempts"][0]
+        self.assertEqual(att["watchdogViolations"], [{"line": 6, "namespace": 10, "code": "0x8badf00d", "ok": False, "errno": 78}])
+        # Negative: watchdog targeting a different PID (0x29 = 41) must not taint Setup (PID 40).
+        rep_other = self._build_full_session(
+            sb_extra=sb_p, rbs_extra=rbs_p + wd.replace(" 28 ", " 29 "), bb_extra=rx1,
+            apps=[(40, 66, 138, "Setup", tx1)],
+        )
+        self.assertFalse(rep_other["firstBootReadiness"]["setupLifecycle"]["watchdogDetected"])
+        self.assertTrue(rep_other["firstBootReadiness"]["setupLifecycle"]["warmupReady"])
+
+    def test_settings_round_trip_warm_vs_cold_and_strict_negatives(self):
+        # Stage 1: Preferences (PID 50, v80, task 150) launches -> QC sync -> scanout seq=2
+        # Stage 2: Swipe-up at seq=2 -> RBS suspend (0x32=50) + SplashBoard snapshot -> scanout seq=3 (Home)
+        # Stage 3A (Warm): Same PID 50 -> RBS resume -> post-Home QC commit+sync -> scanout seq=4
+        # Includes both continuous context AND post-0x9d0b detach context recreation on new distinct ports.
+        rbs_p, sb_p = self._broker_pair(50, 80, 150)
+        tx1, rx1 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="12c03", bb_reply="4c103")
+        tx2, rx2 = self._qc_commit_and_sync(50, 80, 150, app_port="ca03", bb_port="47903", reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        detach_tx = MSG + "400000001 1800130013 ca03 9d0b00000603 0 0 0 ipc=send port=ca03 id=9d0b size=24 kr=0 -> 0\n"
+        detach_rx = " ipc=recv port=47903 id=9d0b size=24 kr=0 sender=150  audit-pid=50 audit-uid=501 audit-gid=501 audit-version=80 resumed thread=35 -> 0\n"
+        tx2_new, rx2_new = self._qc_commit_and_sync(50, 80, 150, app_port="cf03", bb_port="49903", reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        seq2 = SCANOUT.replace("sequence=1", "sequence=2")
+        seq3 = SCANOUT.replace("sequence=1", "sequence=3")
+        seq4 = SCANOUT.replace("sequence=1", "sequence=4")
+        snap_dir = ("pc=a mkdirat[475] fffffffe 3283020e0 1ff path=/private/var/mobile/Containers/Data/Application/"
+                    "091090E5-55FC-475B-9A42-9D540EF0D76A/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default -> 0\n")
+        rbs_warm = "pc=a pid_suspend[433] 32 -> 0\npc=a setpriority[96] 6 32 6 -> 0\npc=a pid_resume[434] 32 -> 0\npc=a setpriority[96] 6 32 1 -> 0\n"
+        drain = WAKE.replace("wake", "drained")
+        for app_tx, bb_rx in ((tx1 + tx2, rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4),
+                              (tx1 + detach_tx + tx2_new, rx1 + seq2 + WAKE + drain + detach_rx + seq3 + rx2_new + seq4)):
+            rep_warm = self._build_full_session(
+                extra_startup="window-hid swipe-up sequence=2\n",
+                sb_extra=sb_p + snap_dir,
+                rbs_extra=rbs_p + rbs_warm,
+                bb_extra=bb_rx,
+                apps=[(50, 80, 150, "Preferences", app_tx)],
+            )
+            srt = rep_warm["settingsRoundTrip"]
+            self.assertTrue(srt["launched"])
+            self.assertTrue(srt["firstFrameSynced"])
+            self.assertTrue(srt["returnedToHome"])
+            self.assertTrue(srt["reactivated"])
+            self.assertEqual(srt["reactivationKind"], "warm")
+            self.assertTrue(srt["roundTripVerified"])
+            self.assertFalse(srt["terminatedUnexpectedly"])
+            self.assertEqual(srt["verifiedAttemptCount"], 1)
+
+        # Stage 3B (Cold relaunch): Second spawn PID 51 (v85, task 155) after Home scanout seq=3 -> must classify "cold-relaunch".
+        rbs_p2, sb_p2 = self._broker_pair(51, 85, 155, rx_port="b903", rbs_port="15203")
+        tx_cold, rx_cold = self._qc_commit_and_sync(51, 85, 155, app_port="cb03", bb_port="48903", reply_port="14103", bb_reply="4d103")
+        rep_cold = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir + sb_p2,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 32 -> 0\n" + rbs_p2,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx_cold + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + "pc=a exit[1] 0 -> 0\n"),
+                  (51, 85, 155, "Preferences", tx_cold)],
+        )
+        srt_cold = rep_cold["settingsRoundTrip"]
+        self.assertTrue(srt_cold["roundTripVerified"])
+        self.assertFalse(srt_cold["terminatedUnexpectedly"])
+        self.assertEqual(srt_cold["reactivationKind"], "cold-relaunch")
+        self.assertEqual(srt_cold["verifiedAttemptCount"], 2)
+
+        # Strict negatives for Settings round-trip:
+        # 0) Launch-time pid_resume/role=1 with ONLY splashBoardSnapshot (no suspend or role=6 drop) MUST fail warm reactivation.
+        rbs_launch_only = "pc=a pid_resume[434] 32 -> 0\npc=a setpriority[96] 6 32 1 -> 0\n"
+        rep_launch_resume = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_launch_only,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertTrue(rep_launch_resume["settingsRoundTrip"]["returnedToHome"])
+        self.assertFalse(rep_launch_resume["settingsRoundTrip"]["reactivated"])
+        self.assertEqual(rep_launch_resume["settingsRoundTrip"]["reactivationKind"], "none")
+        self.assertFalse(rep_launch_resume["settingsRoundTrip"]["roundTripVerified"])
+
+        # 0b) Mismatched or non-monotonic backboardd system-scanout MUST fail closed (reject scanout progression).
+        for bad_scanout in (seq4.replace("pid=45", "pid=46"), seq4.replace("version=57", "version=58"),
+                            seq4.replace("sequence=4", "sequence=3"), seq4.replace("sequence=4", "sequence=4294967296")):
+            rep_bad_so = self._build_full_session(
+                extra_startup="window-hid swipe-up sequence=2\n",
+                sb_extra=sb_p + snap_dir,
+                rbs_extra=rbs_p + rbs_warm,
+                bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + bad_scanout,
+                apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+            )
+            self.assertFalse(rep_bad_so["settingsRoundTrip"]["roundTripVerified"])
+        # 1) Missing RBS resume / focal role elevation (pid_resume returns ESRCH) -> warm reactivation MUST fail.
+        rep_no_resume = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + "pc=a pid_suspend[433] 32 -> errno 4e\npc=a pid_resume[434] 32 -> errno 3\n",
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_no_resume["settingsRoundTrip"]["reactivated"])
+        self.assertEqual(rep_no_resume["settingsRoundTrip"]["reactivationKind"], "none")
+        self.assertFalse(rep_no_resume["settingsRoundTrip"]["roundTripVerified"])
+
+        # 2) Missing post-reactivation scanout (no seq4 after rx2) -> MUST fail.
+        rep_no_scanout = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_no_scanout["settingsRoundTrip"]["reactivated"])
+        self.assertFalse(rep_no_scanout["settingsRoundTrip"]["roundTripVerified"])
+
+        # 3) Crash (stop pc=) on Preferences before/after reactivation -> MUST fail.
+        rep_crash = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2 + STOP)],
+        )
+        self.assertTrue(rep_crash["settingsRoundTrip"]["terminatedUnexpectedly"])
+        self.assertFalse(rep_crash["settingsRoundTrip"]["roundTripVerified"])
+
+        # 4) Watchdog 0x8badf00d on Preferences -> MUST fail.
+        wd_p = "pc=23fd9711c terminate_with_payload[520] 32 a 8badf00d 0 0 5004c8f18 0 -> 0\n"
+        rep_wd = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=2\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm + wd_p,
+            bb_extra=rx1 + seq2 + WAKE + drain + seq3 + rx2 + seq4,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertTrue(rep_wd["settingsRoundTrip"]["watchdogDetected"])
+        self.assertFalse(rep_wd["settingsRoundTrip"]["roundTripVerified"])
+
+        # 5) Swipe happened BEFORE Preferences first frame -> returnToHome MUST fail.
+        rep_early_swipe = self._build_full_session(
+            extra_startup="window-hid swipe-up sequence=1\n",
+            sb_extra=sb_p + snap_dir,
+            rbs_extra=rbs_p + rbs_warm,
+            bb_extra=WAKE + drain + rx1 + seq2 + rx2 + seq3,
+            apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+        )
+        self.assertFalse(rep_early_swipe["settingsRoundTrip"]["returnedToHome"])
+        self.assertFalse(rep_early_swipe["settingsRoundTrip"]["roundTripVerified"])
+
+    def test_settings_warm_requires_successful_background_before_foreground(self):
+        rbs, sb = self._broker_pair(50, 80, 150)
+        tx1, rx1 = self._qc_commit_and_sync(50, 80, 150)
+        tx2, rx2 = self._qc_commit_and_sync(50, 80, 150, reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        seq2, seq3, seq4 = (SCANOUT.replace("sequence=1", f"sequence={seq}") for seq in (2, 3, 4))
+        snapshot = ("pc=a mkdirat[475] fffffffe 3283020e0 1ff path=/private/var/mobile/Containers/Data/Application/"
+                    "091090E5-55FC-475B-9A42-9D540EF0D76A/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default -> 0\n")
+        for background, foreground in (("pid_suspend[433] 32", "pid_resume[434] 32"),
+                                       ("setpriority[96] 6 32 6", "setpriority[96] 6 32 1")):
+            failed = f"pc=a {background} -> errno 4e\n"
+            dropped = f"pc=a {background} -> 0\n"
+            restored = f"pc=a {foreground} -> 0\n"
+            for ops, snap, home, warm in (
+                (failed + restored, "", False, False),
+                (failed + restored, snapshot, True, False),
+                (failed + restored + dropped, "", True, False),
+                (dropped + f"pc=a {foreground} -> errno 3\n", "", True, False),
+                (dropped + restored, "", True, True),
+            ):
+                with self.subTest(ops=ops, snapshot=bool(snap)):
+                    report = self._build_full_session(
+                        extra_startup="window-hid swipe-up sequence=2\n",
+                        sb_extra=sb + snap,
+                        rbs_extra=rbs + ops,
+                        bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + seq3 + rx2 + seq4,
+                        apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+                    )
+                    rt = report["settingsRoundTrip"]
+                    self.assertTrue(rt["firstFrameSynced"])
+                    self.assertEqual(rt["returnedToHome"], home)
+                    self.assertEqual(rt["reactivated"], warm)
+                    self.assertEqual(rt["reactivationKind"], "warm" if warm else "none")
+                    self.assertEqual(rt["roundTripVerified"], warm)
+
+    def test_runtime_exit_classification_covers_boot_shutdown_and_legacy_125(self):
+        # Structured boot-shutdown trace line takes precedence when valid.
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP + "boot-shutdown reason=window-close exit=0\n", encoding="utf-8"
+        )
+        rep = phase5a.inspect_boot(self.folder, [UUID])
+        rep["runtimeExitCode"] = 0
+        self.assertEqual(phase5a.classify_runtime_exit(rep), {
+            "category": "window-close", "clean": True, "exitCode": 0,
+            "source": "boot-shutdown", "line": len(STARTUP.splitlines()) + 1,
+        })
+        # Mismatched non-zero exit code with window-close is NOT clean.
+        rep["runtimeExitCode"] = 125
+        self.assertFalse(phase5a.classify_runtime_exit(rep)["clean"])
+        # Unknown boot-shutdown reason is ignored (fail-closed) and falls back to diagnostic.
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP + "boot-shutdown reason=forged-reason exit=0\niuwp: guest wait exceeds execution budget\n",
+            encoding="utf-8",
+        )
+        rep_fb = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertNotIn("bootShutdown", rep_fb)
+        rep_fb["runtimeExitCode"] = 125
+        self.assertEqual(phase5a.classify_runtime_exit(rep_fb), {
+            "category": "budget-timeout", "clean": False, "exitCode": 125, "source": "diagnostic",
+        })
+        # Legacy diagnostic categories (no-frame, instruction-budget, guest-abort, collector-timeout, clean-exit).
+        cases = [
+            ({"runtimeExitCode": 0, "timedOut": False}, "clean-exit", True),
+            ({"runtimeExitCode": None, "timedOut": True}, "collector-timeout", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: no system display frame submitted"}}, "no-frame", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest exceeded execution budget"}}, "instruction-budget", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest abort (namespace 7, code 1)"}}, "guest-abort", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: unexpected error"}}, "runtime-error-125", False),
+        ]
+        for sample, expected_cat, expected_clean in cases:
+            with self.subTest(expected=expected_cat):
+                got = phase5a.classify_runtime_exit(sample)
+                self.assertEqual((got["category"], got["clean"]), (expected_cat, expected_clean))
+        # Also verify main() populates exitClassification and keeps strict non-zero exit on 125.
+        code, report = self.run_collector(status=125)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["exitClassification"]["category"], "instruction-budget")
+        self.assertFalse(report["exitClassification"]["clean"])
 
 
 if __name__ == "__main__":

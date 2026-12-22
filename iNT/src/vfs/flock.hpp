@@ -7,6 +7,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "kernel/commpage.h"
 #include "kernel/darwin.h"
 #include <algorithm>
 #include <chrono>
@@ -284,7 +285,10 @@ public:
             if (result != EAGAIN_ || cmd == 8 || cmd == 90) break;
             if (cancelled && cancelled()) { result = EINTR_; break; }
             if (timed) {
-                auto elapsed = steady_clock::now() - start;
+                // The guest may supply INT64_MAX seconds. Scale elapsed time
+                // instead of multiplying that timeout by the clock divisor.
+                auto elapsed = duration_cast<nanoseconds>(steady_clock::now() - start) /
+                               idroid::commpage::clockDivisor();
                 auto whole = duration_cast<seconds>(elapsed);
                 if (whole.count() > fl.sec || (whole.count() == fl.sec && elapsed - whole >= nanoseconds(fl.nsec))) {
                     result = ETIMEDOUT_;

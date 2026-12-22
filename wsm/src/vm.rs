@@ -1329,6 +1329,12 @@ impl VmSpace {
             if !self.pages.contains_key(&vpn) {
                 return false;
             }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            if matches!(&self.pages[&vpn].backing, PageBacking::Shared { mapping, .. }
+                if mapping.is_read_only_file())
+            {
+                return false;
+            }
             self.materialize_page(vpn);
             let ptr = self.pages[&vpn].writable_ptr();
             unsafe {
@@ -1438,6 +1444,14 @@ impl VmSpace {
     /// Reuse a previous export only when the entire section still matches.
     /// In particular, do not expose pages outside a requested subrange.
     pub fn shared_mapping(&self, addr: u64, size: usize) -> Option<Arc<SharedMapping>> {
+        self.complete_mapping(addr, size, false)
+    }
+
+    pub fn read_only_file_mapping(&self, addr: u64, size: usize) -> Option<Arc<SharedMapping>> {
+        self.complete_mapping(addr, size, true)
+    }
+
+    fn complete_mapping(&self, addr: u64, size: usize, file: bool) -> Option<Arc<SharedMapping>> {
         if addr & GUEST_PAGE_MASK != 0 || size as u64 & GUEST_PAGE_MASK != 0 {
             return None;
         }
@@ -1445,15 +1459,19 @@ impl VmSpace {
         let PageBacking::Shared { mapping, .. } = &self.pages.get(&start)?.backing else {
             return None;
         };
-        if mapping.len() != size {
+        if mapping.len() != size || mapping.is_read_only_file() != file {
             return None;
         }
         for offset in (0..size).step_by(GUEST_PAGE_SIZE as usize) {
             let entry = self
                 .pages
                 .get(&(start + (offset >> GUEST_PAGE_SHIFT) as u64))?;
-            if entry.prot & (PROT_READ | PROT_WRITE) != (PROT_READ | PROT_WRITE)
-                || !matches!(&entry.backing, PageBacking::Shared { mapping: m, offset: o }
+            let valid = if file {
+                entry.prot == PROT_READ && entry.max_prot == PROT_READ && !entry.cow
+            } else {
+                entry.prot & (PROT_READ | PROT_WRITE) == (PROT_READ | PROT_WRITE)
+            };
+            if !valid || !matches!(&entry.backing, PageBacking::Shared { mapping: m, offset: o }
                     if Arc::ptr_eq(m, mapping) && *o == offset)
             {
                 return None;
@@ -1471,7 +1489,7 @@ impl VmSpace {
         mapping: Arc<SharedMapping>,
         share: bool,
     ) -> Result<(), String> {
-        if size != mapping.len()
+        if mapping.is_read_only_file() || size != mapping.len()
             || addr < GUEST_VA_MIN
             || addr
                 .checked_add(size as u64)
@@ -1487,6 +1505,9 @@ impl VmSpace {
             let entry = self.pages.get(&vpn).ok_or("unmapped OOL source")?;
             if entry.prot & PROT_READ == 0 {
                 return Err("unreadable OOL source".into());
+            }
+            if matches!(&entry.backing, PageBacking::Shared { mapping, .. } if mapping.is_read_only_file()) {
+                return Err("file view requires a complete read-only transfer".into());
             }
             // Never detach an existing remote alias or grant writes to a read-only page.
             if entry.prot & PROT_WRITE == 0
@@ -1560,6 +1581,7 @@ impl VmSpace {
 
     /// Install an OOL mapping at a fresh worker-local address, with no execute permission.
     pub fn import_shared(&mut self, mapping: Arc<SharedMapping>) -> Result<u64, String> {
+        let prot = if mapping.is_read_only_file() { PROT_READ } else { PROT_READ | PROT_WRITE };
         let size = align_up_16k(mapping.len() as u64);
         let base = self
             .find_free_range(size, 0, false)
@@ -1569,8 +1591,8 @@ impl VmSpace {
             base,
             size,
             0,
-            PROT_READ | PROT_WRITE,
-            PROT_READ | PROT_WRITE,
+            prot,
+            prot,
         )
     }
 
@@ -1584,6 +1606,9 @@ impl VmSpace {
         max_prot: u32,
     ) -> Result<u64, String> {
         check_protection(prot, max_prot)?;
+        if mapping.is_read_only_file() && (prot != PROT_READ || max_prot != PROT_READ) {
+            return Err("invalid file view protection".into());
+        }
         let size = mapping_size(size).ok_or("invalid shared mapping size")?;
         if (base | offset) & GUEST_PAGE_MASK != 0
             || base < GUEST_VA_MIN

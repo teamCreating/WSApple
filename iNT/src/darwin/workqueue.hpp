@@ -3,6 +3,7 @@
 // and kernel/kevent.cpp for a cooperatively scheduled Darwin process.
 #pragma once
 #include "../ipc/ports.hpp"
+#include "../runtime/deadline.hpp"
 #include "../vfs/files.hpp"
 #include "../vfs/vnode.hpp"
 #include "kernel/commpage.h"
@@ -59,6 +60,7 @@ private:
         Clock::duration interval{};
         std::optional<SyncWait> waiter{};
         std::shared_ptr<VnodeWatch> watch{};
+        std::shared_ptr<void> peerExit{};
         uint32_t observed = 0, pending = 0;
         int64_t bytes = 0;
         bool gone = false, eof = false;
@@ -161,17 +163,18 @@ private:
         else if (e.data < 0) input = 0;
         e.flags |= clear;
         uint64_t delay;
-        auto room = uint64_t(duration_cast<nanoseconds>(Time::max() - now).count());
+        // Timer registration reports ERANGE instead of saturating a wait.
+        auto room = uint64_t(duration_cast<nanoseconds>(Time::max() - now).count()) / clockDivisor();
         if (unit) {
             if (input > UINT64_MAX / unit) return ERANGE_;
             delay = input * unit;
             if (e.fflags & absolute) {
-                auto wall = uint64_t(duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count());
+                auto wall = wallNanos();
                 delay -= std::min(wall, delay);
             }
         } else {
             if (e.fflags & absolute) {
-                auto ticks = uint64_t(duration_cast<Ticks>(now.time_since_epoch()).count());
+                auto ticks = guestTicks(uint64_t(duration_cast<nanoseconds>(now.time_since_epoch()).count()));
                 input -= std::min(ticks, input);
             }
             // Divide first to avoid overflowing on long Mach deadlines.
@@ -180,17 +183,20 @@ private:
                     (input % kTimebaseDenom * kTimebaseNumer + kTimebaseDenom - 1) / kTimebaseDenom;
         }
         if (delay > room) return ERANGE_;
-        auto interval = ceil<Clock::duration>(nanoseconds(delay));
+        auto interval = guestDelay(now, delay);
         n.deadline = now + interval;
         if (!(e.fflags & absolute)) n.interval = interval;
         return 0;
     }
 
     template<class P>
-    static uint32_t inspectQueue(P& p, const Event& e, bool& owned) {
+    static uint32_t inspectQueue(P& p, const Event& e, bool& owned, uint64_t* observed = nullptr) {
         if (!e.ext[1]) return 0;
         uint64_t value;
         if (!p.copyIn(e.ext[1], &value, sizeof value)) return idroid::darwin::EFAULT_;
+        // EV_EXTIDX_WL_VALUE is bidirectional. A caller retrying ESTALE
+        // needs the complete observed word, including the unmasked bits.
+        if (observed) *observed = value;
         if ((value ^ e.ext[3]) & e.ext[2]) return 70; // ESTALE
         owned = (uint32_t(value) & ~3u) != 0;
         return 0;
@@ -200,7 +206,7 @@ private:
     // the waiter, not the workloop itself. They never request a worker upcall.
     template<class P>
     uint32_t syncChange(P& p, uint64_t loop, Event e, std::list<Note>::iterator it,
-                        const SyncWait *continuation) {
+                        const SyncWait *continuation, uint64_t& observed) {
         using namespace idroid::darwin;
         constexpr uint32_t wait = 4, wake = 8, updateQos = 0x10, endOwner = 0x20,
                            discover = 0x80, ignoreStale = 0x100, intermediate = 0x200;
@@ -213,7 +219,7 @@ private:
             if (!(e.flags & disable) || (e.fflags & endOwner)) return EINVAL_;
         }
         bool owned = false;
-        if (auto status = inspectQueue(p, e, owned))
+        if (auto status = inspectQueue(p, e, owned, &observed))
             return status == 70 && (e.fflags & ignoreStale) ? 0 : status;
         // iDroid apply_workloop: a child queue's intermediate owner is a
         // priority inheritance hint. It must not signal the owner's waiter.
@@ -229,6 +235,7 @@ private:
             it = notes.insert(it, Note{e, false, false, false, loop});
         }
         if (waiting && !dropping) {
+            e.ext[3] = observed;
             it->event = e;
             it->waiter = *continuation;
             p.locks.blocking = true;
@@ -255,8 +262,10 @@ private:
     }
 
     template<class P>
-    uint32_t change(P& p, uint64_t loop, Event e, const SyncWait *continuation) {
+    uint32_t change(P& p, uint64_t loop, Event& request, const SyncWait *continuation) {
         using namespace idroid::darwin;
+        // Normalization of a knote must not alter the original receipt.
+        auto e = request;
         bool network = e.filter == -1 || e.filter == -2 || e.filter == -13;
         if (e.filter != -10 && e.filter != -8 && e.filter != -17 && e.filter != -7 &&
             e.filter != -4 && e.filter != proc && !network)
@@ -278,15 +287,15 @@ private:
                 if ((e.flags & remove) || !(e.flags & add)) return ENOENT_;
                 if (!(e.flags & disable)) return EINVAL_;
                 bool owned = false;
-                auto status = inspectQueue(p, e, owned);
+                auto status = inspectQueue(p, e, owned, &request.ext[3]);
                 if (status == 70 && (e.fflags & 0x100)) return 0;
                 return status ? status : ENOENT_;
             }
-            if (command == 4 || command == 8) return syncChange(p, loop, e, it, continuation);
+            if (command == 4 || command == 8) return syncChange(p, loop, e, it, continuation, request.ext[3]);
             if (e.ident != loop) return EINVAL_;
             if (command != 1) return ENOTSUP_; // NOTE_WL_THREAD_REQUEST
             bool owned = false;
-            auto status = inspectQueue(p, e, owned);
+            auto status = inspectQueue(p, e, owned, &request.ext[3]);
             if (status) return status == 70 && (e.fflags & 0x100) ? 0 : status;
             if (e.flags & remove) {
                 if (it != notes.end()) notes.erase(it);
@@ -315,12 +324,19 @@ private:
             if (!(e.fflags & noteExit) || (e.fflags & ~(noteExit | noteFork | noteExec | noteExitStatus)))
                 return ENOTSUP_;
             if ((e.flags & vanished) && (e.flags & dispatch2) != dispatch2) return EINVAL_;
-            if (e.ident > INT32_MAX || !p.hasChild(uint32_t(e.ident))) return ESRCH_;
+            if (e.ident > INT32_MAX) return ESRCH_;
+            std::shared_ptr<void> peer;
+            if (!p.hasChild(uint32_t(e.ident))) {
+                // BSProcessDeathWatcher also subscribes to a signed sibling.
+                // Only a parent may ask for a wait status or other transitions.
+                if (e.fflags != noteExit || !(peer = p.peerExitHandle(uint32_t(e.ident)))) return ESRCH_;
+            }
             if (it == notes.end() && notes.size() >= 4096) return ENOMEM_;
             bool enabled = !(e.flags & disable) && (it == notes.end() || it->enabled || (e.flags & enable));
             e.flags = (e.flags & ~(add | enable | disable | receipt)) | clear;
             if (!qos(e.qos)) e.qos = manager;
             Note note{e, enabled, false, false, loop};
+            note.peerExit = std::move(peer);
             note.deadline = Clock::now();
             if (it == notes.end()) notes.push_back(note);
             else *it = note;
@@ -462,7 +478,12 @@ private:
     template<class P>
     static bool active(Note& n, P& p) {
         if (n.event.filter == proc && n.enabled && !n.deleting && !n.active) {
-            if (auto status = p.childStatus(uint32_t(n.event.ident))) n.exited(*status);
+            if (n.peerExit) {
+                if (Clock::now() >= n.deadline) {
+                    if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
+                    else n.deadline = Clock::now() + std::chrono::milliseconds(16);
+                }
+            } else if (auto status = p.childStatus(uint32_t(n.event.ident))) n.exited(*status);
             else n.deadline = Clock::now() + std::chrono::milliseconds(4);
         }
         if (n.network() && n.enabled && !n.deleting) {
@@ -519,7 +540,7 @@ public:
     // wait4 can reap the child before the queue is serviced or re-enabled.
     void childExited(uint32_t pid, int status) {
         for (auto& n : notes)
-            if (n.event.filter == proc && n.event.ident == pid && !n.deleting) n.exited(status);
+            if (n.event.filter == proc && !n.peerExit && n.event.ident == pid && !n.deleting) n.exited(status);
     }
 
     void closeDescriptor(uint64_t fd) {

@@ -3,6 +3,7 @@
 
 #include "../vfs/files.hpp"
 #include "spawn_abi.hpp"
+#include "application_container.hpp"
 #include "persona.hpp"
 #include "../loader/link.hpp"
 #include "../security/boot_signing.hpp"
@@ -10,6 +11,7 @@
 #include "exit_reason.hpp"
 #include "proc_info.hpp"
 #include "boot_panel.hpp"
+#include "kernel/commpage.h"
 #include <atomic>
 #include <chrono>
 #include <type_traits>
@@ -68,19 +70,20 @@ struct BootSession {
 
 struct Startup {
     Display display{};
+    idroid::commpage::BootClock clock{};
     Mounts::Membership membership{};
     Mounts::Credentials credentials{};
     Mounts::Login login{};
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
     uint32_t launchPersona = 0;
-    uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0;
+    uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0, systemApplication = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
     uint64_t parentUniqueId = 0;
     uint32_t arguments, environment, textBytes, timeout, descriptorCount, signalMask;
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
-    uint32_t applicationChild = 0, networkMode = 0, supervised = 0, traceBootIpc = 0;
+    uint32_t applicationChild = 0, networkMode = 0, interactive = 0, supervised = 0, traceBootIpc = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
@@ -96,8 +99,8 @@ inline uint64_t makeProcessUniqueId() {
     return id;
 }
 
-inline Result executable(const std::filesystem::path& root, std::string_view guest,
-                         std::filesystem::path& target) {
+inline Result mountedExecutable(const std::filesystem::path& root, std::string_view guest,
+                                std::filesystem::path& target) {
     using namespace idroid::darwin;
     if (guest.empty() || guest.front() != '/') return {EINVAL_, true};
     std::wstring extended;
@@ -108,10 +111,17 @@ inline Result executable(const std::filesystem::path& root, std::string_view gue
     return {0};
 }
 
+inline Result executable(const std::filesystem::path& root, std::string_view guest,
+                         std::filesystem::path& target) {
+    // Only redirect the file lookup. The original guest path and argv travel
+    // separately to the new image, including when launchd invokes a link.
+    return mountedExecutable(root, Mounts::systemImagePath(guest), target);
+}
+
 inline Result applicationExecutable(const std::filesystem::path& bundle, std::string_view guest,
                                     std::filesystem::path& target) {
     if (!guest.starts_with(Mounts::app)) return {idroid::darwin::EACCES_, true};
-    return executable(bundle, guest.substr(Mounts::app.size() - 1), target);
+    return mountedExecutable(bundle, guest.substr(Mounts::app.size() - 1), target);
 }
 
 inline bool matchesInstalledImage(Bytes image, std::string_view sha256) {
@@ -380,6 +390,114 @@ struct Child {
     }
 };
 
+// Only launchd publishes direct workers. Guest PIDs are monotonic within
+// a boot. Keep each binding until wait reaps the process, so its Windows
+// process object stays pinned while another worker opens a wait handle.
+struct BootWorkers {
+    static constexpr uint32_t capacity = 64;
+    alignas(8) uint64_t bindings[capacity]{};
+    alignas(4) LONG suspendCount[capacity]{};
+    static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+
+    bool publish(uint32_t pid, DWORD worker) {
+        if (pid <= 1 || !worker) return false;
+        for (size_t i = 0; i < capacity; ++i) {
+            uint64_t empty = 0;
+            if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
+                InterlockedExchange(&suspendCount[i], 0);
+                return true;
+            }
+        }
+        return false;
+    }
+    void retire(uint32_t pid) {
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            if (value.load() >> 32 == pid) {
+                InterlockedExchange(&suspendCount[i], 0);
+                value.store(0);
+                return;
+            }
+        }
+    }
+    LONG* suspendCounter(uint32_t pid) {
+        if (pid <= 1) return nullptr;
+        for (size_t i = 0; i < capacity; ++i) {
+            if (std::atomic_ref(bindings[i]).load() >> 32 == pid)
+                return &suspendCount[i];
+        }
+        return nullptr;
+    }
+    std::shared_ptr<void> open(uint32_t pid) {
+        if (pid <= 1) return {};
+        for (auto& slot : bindings) {
+            auto value = std::atomic_ref(slot);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            // A concurrent reap can recycle the Windows PID. Discard a
+            // handle opened across a slot change, even if it is signalled.
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {};
+            return std::shared_ptr<void>(std::move(worker));
+        }
+        return {};
+    }
+    Result suspend(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            for (;;) {
+                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
+                if (cur >= INT32_MAX - 1) return {EINVAL_, true};
+                if (InterlockedCompareExchange(&suspendCount[i], cur + 1, cur) == cur) return {0};
+            }
+        }
+        return {ESRCH_, true};
+    }
+    Result resume(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            for (;;) {
+                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
+                if (cur <= 0) return {0};
+                if (InterlockedCompareExchange(&suspendCount[i], cur - 1, cur) == cur) return {0};
+            }
+        }
+        return {ESRCH_, true};
+    }
+    Result terminate(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            InterlockedExchange(&suspendCount[i], 0);
+            if (!TerminateProcess(worker.get(), guestSignalTag | DWORD(GuestSignal::kill)))
+                return {ESRCH_, true};
+            return {0};
+        }
+        return {ESRCH_, true};
+    }
+};
+
 class Table {
     struct IdentityCounters {
         LONG pid, auditVersion;
@@ -393,6 +511,7 @@ class Table {
         BootSession session;
         persona::Table personas;
         BootMemory memory;
+        BootWorkers workers;
     };
     Handle job;
     Handle pidMapping;
@@ -420,7 +539,7 @@ public:
     std::shared_ptr<BootPanel> panel;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
-    static constexpr uint32_t maximumProcessLimit = 64;
+    static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
     explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit)
         : pidMapping(std::move(inherited)), processLimit(limit) {
         const bool nested = bool(pidMapping);
@@ -445,6 +564,51 @@ public:
             throw std::runtime_error("cannot create system process job");
     }
 
+    ~Table() {
+        shutdown();
+    }
+
+    // Explicitly terminate the session job and wait for all member processes
+    // so child logs, data volume handles and IPC pipes are reclaimed before exit.
+    void shutdown() noexcept {
+        if (!job) return;
+        std::array<Handle, maximumProcessLimit + 1> members{};
+        size_t memberCount = 0;
+        alignas(JOBOBJECT_BASIC_PROCESS_ID_LIST) uint8_t buffer[
+            sizeof(JOBOBJECT_BASIC_PROCESS_ID_LIST) + maximumProcessLimit * sizeof(ULONG_PTR)]{};
+        auto* list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST*>(buffer);
+        if (QueryInformationJobObject(job.get(), JobObjectBasicProcessIdList,
+                                      list, sizeof buffer, nullptr)) {
+            const auto listed = std::min<size_t>(list->NumberOfProcessIdsInList, members.size());
+            for (size_t i = 0; i < listed; ++i) {
+                if (HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, DWORD(list->ProcessIdList[i])))
+                    members[memberCount++].reset(h);
+            }
+        }
+        TerminateJobObject(job.get(), 1);
+        std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles{};
+        DWORD count = 0;
+        for (const auto& record : children) {
+            boot->workers.retire(record.pid);
+            if (record.process && count < handles.size() &&
+                WaitForSingleObject(record.process.get(), 0) == WAIT_TIMEOUT)
+                handles[count++] = record.process.get();
+        }
+        if (count) WaitForMultipleObjects(count, handles.data(), TRUE, 5000);
+        for (size_t i = 0; i < memberCount; ++i)
+            WaitForSingleObject(members[i].get(), 5000);
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        for (int attempt = 0; attempt < 50; ++attempt) {
+            if (!QueryInformationJobObject(job.get(), JobObjectBasicAccountingInformation,
+                                           &accounting, sizeof accounting, nullptr) ||
+                accounting.ActiveProcesses == 0)
+                break;
+            Sleep(10);
+        }
+        children.clear();
+        job.reset();
+    }
+
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
     const BootSession& session() const { return boot->session; }
@@ -459,6 +623,29 @@ public:
         return it != children.end() && !it->exitCode();
     }
     bool has(uint32_t pid) { return child(pid) != nullptr; }
+    std::shared_ptr<void> peerExitHandle(uint32_t pid) {
+        return job ? nullptr : boot->workers.open(pid);
+    }
+    LONG* workerSuspendCounter(uint32_t pid) {
+        return job ? nullptr : boot->workers.suspendCounter(pid);
+    }
+    Result peerSuspend(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.suspend(pid);
+    }
+    Result peerResume(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.resume(pid);
+    }
+    Result peerTerminate(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.terminate(pid);
+    }
+    Result terminateChild(uint32_t pid) {
+        using namespace idroid::darwin;
+        auto record = child(pid);
+        if (!record || record->exitCode()) return {ESRCH_, true};
+        if (!TerminateProcess(record->process.get(), guestSignalTag | DWORD(GuestSignal::kill)))
+            return {ESRCH_, true};
+        return {0};
+    }
     Result exitReason(uint32_t pid, ExitReasonInfo& info, Bytes& data) {
         using namespace idroid::darwin;
         auto record = child(pid);
@@ -568,7 +755,8 @@ public:
                 handles[count++] = child.process.get();
         if (!count) return;
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
-        if (remaining > 0) WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(remaining));
+        if (remaining > 0)
+            WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
     }
 
     template<class Write>
@@ -584,6 +772,7 @@ public:
             if (!status) continue;
             auto pid = it->pid;
             if (!write(pid, *status)) return Result{EFAULT_, true};
+            if (job) boot->workers.retire(pid);
             children.erase(it);
             return Result{pid};
         }
@@ -592,11 +781,11 @@ public:
         return std::nullopt;
     }
 
-    template<class BootstrapGrant>
+    template<class BootstrapGrant, class ForegroundGrant>
     Result create(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
                   std::string_view guest, Startup state,
                   const std::vector<std::string>& argv, const std::vector<std::string>& env,
-                  std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap,
+                  std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap, ForegroundGrant grantForeground,
                   const std::shared_ptr<const codesign::BootTrust>& trust, const Mounts* application,
                   bool suspended, bool wantsBootstrap, const spawn_abi::Policy& policy, bool trace,
                   const std::shared_ptr<SharedEntry>& entry) {
@@ -625,6 +814,14 @@ public:
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
             auto image = parse(file, mode);
             auto checked = codesign::bootSigning(image, file, trust.get());
+            if (policy.systemApplication() &&
+                (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
+                 !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
+                 !spawn_abi::mobileGroups(state.credentials) || checked.identity.identifier != policy.signingIdentifier ||
+                 !checked.allowsSystemApplication(guest, state.parent))) {
+                if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
+                return {EACCES_, true};
+            }
             signing = std::move(checked.identity);
             if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
@@ -642,7 +839,10 @@ public:
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=port-limit-image");
                 return {EACCES_, true};
             }
-            if (policy.systemService()) {
+            if (policy.systemApplication()) {
+                if (trace) std::fprintf(stderr, " system-application-image-category=%u",
+                                        unsigned(checked.member->constraintCategory));
+            } else if (policy.systemService()) {
                 // Only a verified System Mode init can request this path.
                 // The pinned image was opened below the read-only guest root.
                 if (!checked.allowsSystemService(state.parent)) {
@@ -696,6 +896,7 @@ public:
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
         state.systemService = !application && state.parent == 1 && policy.systemService();
+        state.systemApplication = policy.systemApplication();
         const bool proxy = state.systemService &&
                            !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
         Handle panelWriter;
@@ -706,7 +907,7 @@ public:
         }
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
-        if (needsBootstrap && !suspended) return {ENOTSUP_, true};
+        if (needsBootstrap && (!suspended || state.systemApplication)) return {ENOTSUP_, true};
         auto executableHandle = duplicate(program.handle);
         Handle section;
         if (entry) {
@@ -829,11 +1030,24 @@ public:
         // Leave CPU priority boosts enabled for adaptive workers. Their
         // scheduling remains local to Windows, independent of Mach importance.
         if (policy.processType == spawn_abi::daemonAdaptive) flags |= NORMAL_PRIORITY_CLASS;
-        if (suspended) flags |= CREATE_SUSPENDED;
+        // Bind the initial audit generation only after successful creation,
+        // before either the child or the caller can act on this launch.
+        const bool publishWorker = job && !application && state.parent == 1 &&
+                                   (state.systemService || state.systemApplication);
+        if (suspended || state.systemApplication || publishWorker) flags |= CREATE_SUSPENDED;
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
-        children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, Handle(process.hProcess),
+        Handle worker(process.hProcess);
+        if ((publishWorker && !boot->workers.publish(state.pid, process.dwProcessId)) ||
+            (state.systemApplication && !grantForeground(audit)) ||
+            (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
+            if (publishWorker) boot->workers.retire(state.pid);
+            TerminateProcess(worker.get(), 1);
+            if (trace && state.systemApplication) std::fprintf(stderr, " foreground-task-unavailable");
+            return {EAGAIN_, true};
+        }
+        children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, std::move(worker),
                             suspended ? std::move(thread) : Handle{}, needsBootstrap, policy.crashBehavior,
                             state.foregroundApplication != 0, std::move(signing), std::move(identityView),
                             shortInfo(state.pid, state.parent, state.group, state.session, guest, state.credentials)});

@@ -31,6 +31,7 @@ static unsigned registered(unsigned task, unsigned reply) {
 }
 
 enum { audit_trailer = 3u << 24, reader_bytes = 2 * 16384, last_word = reader_bytes / sizeof(unsigned) - 1 };
+enum { icon_pass = 4, icon_bytes = 0xc70, reader_passes = icon_pass + 1 };
 
 static volatile unsigned *map_queue(unsigned task, unsigned reply, unsigned entry) {
     unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,entry,0,19u<<16,0,1,
@@ -60,6 +61,72 @@ static int queue_receive(unsigned m[32], unsigned port, unsigned id, unsigned si
                          unsigned pid, unsigned version) {
     return !call(-31, (word)m, audit_trailer | 0x102, 0, 32 * sizeof(unsigned), port, 3000) &&
            queue_message(m, port, id, size, pid, version);
+}
+
+// Export two pages from the start of a larger read-only file mapping.
+// Keep only an independently opened writable view for the later update.
+static int send_file_reader(unsigned task, unsigned reply, unsigned target, unsigned pid) {
+    const word path = (word)(pid == 2 ? "/var/layer-a" : "/var/layer-b");
+    const unsigned size = 3 * 16384;
+    long writer = call(5, path, 0xa02, 0600, 0, 0, 0);
+    if (writer < 0 || call(201, writer, size, 0, 0, 0, 0)) return 172;
+    long reader = call(5, path, 0, 0, 0, 0, 0);
+    if (reader < 0) return 173;
+    long source = call(197, 0, size, 1, 0x40001, reader, 0);
+    long edit = call(197, 0, size, 3, 0x40001, writer, 0);
+    if (source <= 0 || source % 16384 || edit <= 0 || call(6, reader, 0, 0, 0, 0, 0) ||
+        call(6, writer, 0, 0, 0, 0, 0)) return 174;
+    volatile unsigned *pixels = (volatile unsigned*)edit;
+    pixels[0] = pid;
+    pixels[last_word] = ~pid;
+    unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                         reader_bytes - 1,0,(unsigned)source,(unsigned)(source >> 32),0x500001};
+    if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 || !make[7] ||
+        make[12] != reader_bytes || make[13] || call(73, source, size, 0, 0, 0, 0)) return 175;
+    unsigned offer[32] = {0x80001513,40,target,reply,0,794,1,make[7],0,19u<<16};
+    if (call(-31, (word)offer, 0x103, 40, sizeof offer, reply, 3000) || offer[5] != 795 ||
+        call(-18, task, make[7], 0, 0, 0, 0)) return 176;
+    pixels[0] = pid + 1;
+    pixels[last_word] = ~(pid + 1);
+    unsigned written[32] = {0x1513,24,target,reply,0,796};
+    if (call(-31, (word)written, 0x103, 24, sizeof written, reply, 3000) || written[5] != 797)
+        return 177;
+    return 0;
+}
+
+static int receive_file_reader(unsigned task, unsigned reply, unsigned port, unsigned child,
+                               unsigned version, const volatile unsigned **result) {
+    unsigned request[32];
+    if (!queue_receive(request, port, 794, 40, child, version) || !request[2] ||
+        request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 178;
+    // The imported right cannot export a second file lease. Failure must
+    // leave the send-once reply right available for the acknowledgement.
+    unsigned forward[] = {0x80000012,40,request[2],0,0,798,1,request[7],0,19u<<16};
+    if (call(-31, (word)forward, 1, sizeof forward, 0, 0, 0) != 0x1000000c) return 179;
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
+                            0,0,reader_bytes,0,0,0,0x33100001,0,0,0,1,1,2};
+        if (pass == 0) map[23] = 3;
+        if (pass == 1) map[14]++; // The third file page is outside the entry.
+        if (call(-31, (word)map, 3, 100, sizeof map, reply, 0)) return 180;
+        if (pass < 2) {
+            if (map[1] != 36 || map[8] != (pass ? 4 : 17)) return 181;
+            continue;
+        }
+        if (map[1] != 44 || map[8]) return 182;
+        word address = map[9] | ((word)map[10] << 32);
+        if (!address || address % 16384 || call(74, address, reader_bytes, 3, 0, 0, 0) != -13)
+            return 183;
+        *result = (const volatile unsigned*)address;
+    }
+    const volatile unsigned *pixels = *result;
+    unsigned ready[] = {18,24,request[2],0,0,795};
+    if (call(-18, task, request[7], 0, 0, 0, 0) || pixels[0] != child || pixels[last_word] != ~child ||
+        call(-31, (word)ready, 1, sizeof ready, 0, 0, 0)) return 184;
+    if (!queue_receive(request, port, 796, 24, child, version) || !request[2] ||
+        pixels[0] != child + 1 || pixels[last_word] != ~(child + 1)) return 185;
+    unsigned done[] = {18,24,request[2],0,0,797};
+    return call(-31, (word)done, 1, sizeof done, 0, 0, 0) ? 186 : 0;
 }
 
 static int audited_status(unsigned pid, const unsigned token[8], int expected) {
@@ -468,9 +535,14 @@ int main(int argc, char **args, char **env) {
                 call(6, writer, 0, 0, 0, 0, 0) || call(5, private_file, 0, 0, 0, 0, 0) != -13 ||
                 call(216, private_file, 0x702, 4, 0, 0600, 0) != -13 ||
                 (after_exec && call(10, private_file, 0, 0, 0, 0, 0))) return 124;
-            if (dir < 0 || call(123, dir, 0, -1, 0, 0, 0) != -1 ||
+            if (dir < 0 || call(16, (word)"/var/owner", 0, -1, 0, 0, 0) != -1 ||
+                call(16, (word)"/var/owner", -1, 0, 0, 0, 0) != -1 ||
+                call(123, dir, 0, -1, 0, 0, 0) != -1 ||
                 call(123, dir, -1, 0, 0, 0, 0) != -1 || call(339, dir, (word)info, 0, 0, 0, 0) ||
                 info[4] != child_uid || info[5] != (after_exec ? advisory_group : 501) ||
+                call(16, (word)"/var/owner", -1, advisory_group, 0, 0, 0) ||
+                call(339, dir, (word)info, 0, 0, 0, 0) ||
+                info[4] != child_uid || info[5] != advisory_group ||
                 call(123, dir, -1, advisory_group, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 97;
         }
         if (via_slot) {
@@ -521,26 +593,40 @@ int main(int argc, char **args, char **env) {
             replace_boot_child("bootstrap-detached", 0);
             return 87;
         }
-        if (!use_credentials) {
+        if (same(child_mode, "file-reader")) {
+            int error = send_file_reader(task, reply, current, pid);
+            if (error) return error;
+        } else if (!use_credentials) {
             word base = 0;
             if (call(-10, task, (word)&base, reader_bytes, 3, 0, 0)) return 21;
             long data = call(197, 0, 3 * 16384, 3, 0x41002, -1, 0);
-            if (data <= 0) return 127;
-            // Unaligned data addresses and short plain shares stay invalid.
-            for (unsigned i = 0; i < 2; ++i) {
-                word start = data + i;
+            long icon = call(197, 0, 16384, 3, 0x41001, 0x49000000, 0);
+            if (data <= 0 || icon <= 0) return 127;
+            // Only read-only data-address entries accept a displacement.
+            // Plain and masked writable shares require whole pages.
+            static const struct { unsigned offset, permission; } invalid[] = {
+                {0, 0x400001}, {1, 0x400001}, {1, 0x400041}, {0, 0x400043}, {1, 0x500003}
+            };
+            for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+                word start = data + invalid[i].offset;
                 unsigned bad[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                                    7,0,(unsigned)start,(unsigned)(start >> 32),i ? 0x500001 : 0x400001};
+                                    7,0,(unsigned)start,(unsigned)(start >> 32),invalid[i].permission};
                 if (call(-31, (word)bad, 3, 68, sizeof bad, reply, 0) || bad[1] != 36 || bad[8] != 4)
                     return 128;
             }
             // Drop the first entry right before registering the same pages again.
             // With both slots populated, both entries use the bootstrap port.
-            for (unsigned pass = 0; pass < 4; ++pass) {
+            for (unsigned pass = 0; pass < reader_passes; ++pass) {
                 word start = pass < 2 ? base : (word)data;
+                unsigned length = pass < 2 ? reader_bytes : 7;
+                unsigned permission = pass < 2 ? 0x400001 : 0x500001;
+                if (pass == icon_pass) {
+                    start = (word)icon;
+                    length = icon_bytes;
+                    permission = 0x400041;
+                }
                 unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                                     pass < 2 ? reader_bytes : 7,0,(unsigned)start,(unsigned)(start >> 32),
-                                     pass < 2 ? 0x400001 : 0x500001};
+                                     length,0,(unsigned)start,(unsigned)(start >> 32),permission};
                 if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 ||
                     make[12] != (pass < 2 ? reader_bytes : 16384) || make[13]) return 22;
                 unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,784,1,make[7],0,19u<<16};
@@ -549,7 +635,10 @@ int main(int argc, char **args, char **env) {
                 // Both mappings must observe writes after the second acknowledgement.
                 ((volatile unsigned*)start)[0] = pid + pass;
                 if (pass < 2) ((volatile unsigned*)base)[last_word] = ~(pid + pass);
-                else ((volatile unsigned char*)data)[6] = pid + pass;
+                else if (pass == icon_pass) {
+                    ((volatile unsigned char*)icon)[icon_bytes - 1] = pid;
+                    ((volatile unsigned char*)icon)[16383] = pid + 1;
+                } else ((volatile unsigned char*)data)[6] = pid + pass;
             }
             // Neither half may borrow the transport address of the full region.
             for (unsigned half = 0; half < 2; ++half) {
@@ -561,6 +650,65 @@ int main(int argc, char **args, char **env) {
                 if (call(-31, (word)send, 1, sizeof send, 0, 0, 0) != 0x1000000c ||
                     call(-18, task, part[7], 0, 0, 0, 0)) return 96;
             }
+            // QuartzCore shares an aligned, non-page-sized data range. The
+            // rounded tail must also be writable before any page is promoted.
+            word pixels = data + 16384;
+            // The second child uses QuartzCore's anonymous purgeable allocation.
+            if (pid == 3) {
+                pixels = 0;
+                if (call(-10, task, (word)&pixels, reader_bytes, 0x33000003, 0, 0)) return 157;
+            }
+            if (call(-14, task, pixels + 16384, 16384, 0, 1, 0)) return 148;
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                     16388,0,(unsigned)pixels,(unsigned)(pixels >> 32),0x500003};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0)) return 149;
+                if (!pass) {
+                    if (make[1] != 36 || make[8] != 2 ||
+                        call(-14, task, pixels + 16384, 16384, 0, 3, 0)) return 150;
+                    continue;
+                }
+                if (make[1] != 56 || make[12] != reader_bytes || make[13]) return 151;
+                unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,789,1,make[7],0,19u<<16};
+                if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 790 ||
+                    call(-18, task, make[7], 0, 0, 0, 0) ||
+                    ((volatile unsigned*)pixels)[4096] != pid + pass) return 152;
+                ((volatile unsigned*)pixels)[0] = pid + pass;
+                if (pid == 3 && pass == 1) {
+                    unsigned mode = 2;
+                    if (call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode ||
+                        call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode != 2) return 158;
+                }
+            }
+            // Retain the data address across re-export, including a range
+            // which crosses the page boundary only because of the offset.
+            word buffer = 0;
+            unsigned displacement = pid == 2 ? 32 : 1;
+            if (call(-10, task, (word)&buffer, reader_bytes, 1, 0, 0)) return 159;
+            volatile unsigned char *bytes = (volatile unsigned char*)buffer;
+            bytes[0] = 42;
+            bytes[displacement] = pid;
+            bytes[displacement + 16383] = pid + 1;
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                word start = buffer + displacement;
+                unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                     16384,0,(unsigned)start,(unsigned)(start >> 32),0x500001};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 ||
+                    make[12] != reader_bytes - displacement || make[13]) return 160;
+                unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,791,1,make[7],0,19u<<16};
+                if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 792 ||
+                    call(-18, task, make[7], 0, 0, 0, 0)) return 161;
+                bytes[displacement] += 1;
+            }
+            // Reusing an outgoing section must not reuse its old data offset.
+            word shifted = buffer + displacement + 1;
+            unsigned different[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                      16384,0,(unsigned)shifted,(unsigned)(shifted >> 32),0x500001};
+            if (call(-31, (word)different, 3, 68, sizeof different, reply, 0) ||
+                different[1] != 56 || different[12] != reader_bytes - displacement - 1) return 170;
+            unsigned mismatch[] = {0x80000013,40,paired ? secondary : current,0,0,793,1,different[7],0,19u<<16};
+            if (call(-31, (word)mismatch, 1, sizeof mismatch, 0, 0, 0) != 0x1000000c ||
+                call(-18, task, different[7], 0, 0, 0, 0)) return 171;
             // IOHIDEventQueue's producer and consumer both update cursors.
             unsigned queue[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
                                   reader_bytes,0,0,0,0x60003};
@@ -616,6 +764,7 @@ int main(int argc, char **args, char **env) {
 
     int use_credentials = same(mode, "BOOT_CREDENTIALS=accepted");
     int use_bootstrap_exec = same(mode, "BOOT_BOOTSTRAP_EXEC=1");
+    int use_file = same(mode, "BOOT_FILE_READER=1");
     int deny_parent = same(mode, "BOOT_CREDENTIALS=unverified");
     int deny_child = same(mode, "BOOT_CREDENTIALS=untrusted-child");
     int use_registered = use_credentials || same(mode, "BOOT_REGISTERED=1");
@@ -624,7 +773,7 @@ int main(int argc, char **args, char **env) {
                                      {child_gid, advisory_group}, ~0u - 100u, "boot-audit"};
     prepare_credentials(desc, attr, &cred, sizeof attr);
     char *argv[] = {"boot-ipc-child", use_credentials ? "credentials" : use_registered ? "registered" :
-                                    use_bootstrap_exec ? "bootstrap-exec" : 0, 0};
+                                    use_bootstrap_exec ? "bootstrap-exec" : use_file ? "file-reader" : 0, 0};
     if (deny_parent || deny_child) {
         unsigned child = 0;
         long expected = deny_parent ? -1 : -13;
@@ -754,25 +903,37 @@ int main(int argc, char **args, char **env) {
             response[2] = request[2];
             if (call(-31, (word)response, 1, 28, 0, 0, 0)) return 64;
         }
-        const volatile unsigned *alias[4] = {0};
+        const volatile unsigned *alias[reader_passes] = {0};
+        volatile unsigned *pixels[2] = {0};
+        const volatile unsigned char *displaced[2] = {0};
         volatile unsigned *consumer = 0;
-        if (!use_credentials && !use_bootstrap_exec) {
+        const volatile unsigned *file_view = 0;
+        if (use_file) {
+            int error = receive_file_reader(task, reply, receive, child, old_version, &file_view);
+            if (error) return error;
+        } else if (!use_credentials && !use_bootstrap_exec) {
             unsigned target = secondary ? secondary : receive;
-            for (unsigned pass = 0; pass < 4; ++pass) {
+            for (unsigned pass = 0; pass < reader_passes; ++pass) {
                 if (call(-31, (word)request, audit_trailer | 0x102, 0, sizeof request, target, 3000) ||
                     request[3] != target || request[5] != 784 || request[1] != 40 ||
                     request[20] != child || request[22] != old_version) return 24;
                 unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
                                     0,0,reader_bytes,0,0,0,1,0,0,0,1,1,1};
                 if (pass >= 2) {
-                    map[14] = 7;
-                    map[18] = 0x33100001;
+                    map[14] = pass == icon_pass ? icon_bytes : 7;
+                    if (pass != icon_pass) map[18] = 0x33100001;
                     map[24] = 2;
                     unsigned denied[32];
                     for (unsigned i = 0; i < 25; ++i) denied[i] = map[i];
                     denied[23] = 3;
                     if (call(-31, (word)denied, 3, 100, sizeof denied, reply, 0) ||
                         denied[1] != 36 || denied[8] != 17) return 129;
+                    if (pass == icon_pass) {
+                        for (unsigned i = 0; i < 25; ++i) denied[i] = map[i];
+                        denied[14] = 16385;
+                        if (call(-31, (word)denied, 3, 100, sizeof denied, reply, 0) ||
+                            denied[1] != 36 || denied[8] != 4) return 146;
+                    }
                 }
                 if (call(-31, (word)map, 3, 100, sizeof map, reply, 0) || map[1] != 44 || map[8] ||
                     call(-18, task, request[7], 0, 0, 0, 0)) return 25;
@@ -781,6 +942,50 @@ int main(int argc, char **args, char **env) {
                 if (!alias[pass] || alias[pass][0] != (pass & 1 ? child + pass - 1 : 0) ||
                     (pass < 2 && alias[pass][last_word] != (pass ? ~child : 0)) ||
                     call(-31, (word)ready, 1, 24, 0, 0, 0)) return 26;
+            }
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!queue_receive(request, target, 789, 40, child, old_version) ||
+                    request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 153;
+                pixels[i] = map_queue(task, reply, request[7]);
+                unsigned expected = i && child != 3 ? child + 1 : 0;
+                unsigned mode = 0;
+                if (!pixels[i] || pixels[i][0] != expected || pixels[i][4096] != expected ||
+                    (i && (pixels[0][0] != expected || pixels[0][4096] != expected)) ||
+                    call(-11, task, (word)pixels[i], 1, (word)&mode, 0, 0) != 4 ||
+                    call(-18, task, request[7], 0, 0, 0, 0)) return 154;
+                pixels[i][4096] = child + i + 1;
+                unsigned ready[] = {18,24,request[2],0,0,790};
+                if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 155;
+            }
+            unsigned displacement = child == 2 ? 32 : 1;
+            for (unsigned i = 0; i < 2; ++i) {
+                if (!queue_receive(request, target, 791, 40, child, old_version) ||
+                    request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 162;
+                for (unsigned pass = 0; pass < 4; ++pass) {
+                    unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,request[7],0,19u<<16,0,1,
+                                        0,0,16384,0,0,0,0x33100001,0,0,0,1,1,2};
+                    if (pass == 0) map[23] = 3;
+                    if (pass == 1) map[14] = reader_bytes - displacement + 1;
+                    if (pass == 2) map[18] = 1;
+                    if (call(-31, (word)map, 3, 100, sizeof map, reply, 0)) return 163;
+                    if (pass < 2) {
+                        if (map[1] != 36 || map[8] != (pass ? 4 : 17)) return 164;
+                        continue;
+                    }
+                    if (map[1] != 44 || map[8]) return 165;
+                    word addr = map[9] | ((word)map[10] << 32);
+                    const volatile unsigned char *view = (const volatile unsigned char*)addr;
+                    if (pass == 2) {
+                        if (addr % 16384 || view[0] != 42 || view[displacement] != child + i) return 166;
+                    } else {
+                        if (addr % 16384 != displacement || view[0] != child + i || view[16383] != child + 1)
+                            return 167;
+                        displaced[i] = view;
+                    }
+                }
+                unsigned ready[] = {18,24,request[2],0,0,792};
+                if (call(-18, task, request[7], 0, 0, 0, 0) ||
+                    call(-31, (word)ready, 1, 24, 0, 0, 0)) return 168;
             }
             if (!queue_receive(request, target, 786, 40, child, old_version) ||
                 request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 134;
@@ -812,6 +1017,8 @@ int main(int argc, char **args, char **env) {
         }
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child ||
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
+        if (file_view && (file_view[0] != child + 1 || file_view[last_word] != ~(child + 1) ||
+            call(73, (word)file_view, reader_bytes, 0, 0, 0, 0))) return 187;
         if (consumer) {
             unsigned mode = 2;
             if (consumer[1] != 16 || consumer[2] != 24 || consumer[8] != child + 2 ||
@@ -823,6 +1030,13 @@ int main(int argc, char **args, char **env) {
         for (unsigned i = 2; i < 4; ++i)
             if (alias[i] && (alias[i][0] != child + 3 || ((const volatile unsigned char*)alias[i])[6] != child + 3))
                 return 130;
+        for (unsigned i = 0; i < 2; ++i)
+            if (pixels[i] && (pixels[i][0] != child + 2 || pixels[i][4096] != child + 2)) return 156;
+        for (unsigned i = 0; i < 2; ++i)
+            if (displaced[i] && displaced[i][0] != child + 2) return 169;
+        const volatile unsigned char *icon = (const volatile unsigned char*)alias[icon_pass];
+        if (icon && (alias[icon_pass][0] != child + icon_pass || icon[icon_bytes - 1] != child ||
+                     icon[16383] != child + 1)) return 147;
         if (secondary && (!set_bootstrap(task, reply, 0) || bootstrap(task, reply))) return 92;
         unsigned info[36];
         if (use_credentials && (call(338, (word)"/var/owner", (word)info, 0, 0, 0, 0) ||
@@ -838,5 +1052,6 @@ int main(int argc, char **args, char **env) {
         return output(1, "registered IPC OK\n", 18) == 18 ? 0 : 17;
     }
     if (!set_bootstrap(task, reply, 0) || bootstrap(task, reply)) return 10;
+    if (use_file) return output(1, "file IPC OK\n", 12) == 12 ? 0 : 11;
     return output(1, "boot IPC OK\n", 12) == 12 ? 0 : 11;
 }

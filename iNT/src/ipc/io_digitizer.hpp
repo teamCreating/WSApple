@@ -6,9 +6,10 @@
 #include <vector>
 
 namespace iuwp {
-// For a resolved foreground-window touch service only. The event service
+// For a resolved window touch or side button service. The event service
 // plugin skips mapMemory when QueueSize is explicitly zero.
-inline std::vector<uint8_t> ioDigitizerProperty(std::string_view key, uint32_t queueSize = 0) {
+inline std::vector<uint8_t> ioDigitizerProperty(std::string_view key, uint32_t queueSize = 0,
+                                                bool powerButton = false) {
     enum class Kind { flag, text, number, pairs };
     struct Property {
         std::string_view name;
@@ -16,15 +17,18 @@ inline std::vector<uint8_t> ioDigitizerProperty(std::string_view key, uint32_t q
         std::string_view text{};
         uint32_t number = 0;
     };
-    constexpr uint32_t digitizers = 0x0d, touchScreen = 4;
+    // Both the direct values and DeviceUsagePairs describe one fixed
+    // control. The side button is a Consumer Power control, not a keyboard.
+    const uint32_t usagePage = powerButton ? 0x0c : 0x0d;
+    const uint32_t usage = powerButton ? 0x30 : 4;
     const Property properties[]{
-        {"HIDServiceSupport", Kind::flag},
-        {"Built-In", Kind::flag},
-        {"DisplayIntegrated", Kind::flag},
-        {"Product", Kind::text, "WSApple"},
+        {"HIDServiceSupport", Kind::flag, {}, 1},
+        {"Built-In", Kind::flag, {}, 1},
+        {"DisplayIntegrated", Kind::flag, {}, uint32_t(!powerButton)},
+        {"Product", Kind::text, powerButton ? "WSApplePowerButton" : "WSApple"},
         {"Transport", Kind::text, "Virtual"},
-        {"PrimaryUsagePage", Kind::number, {}, digitizers},
-        {"PrimaryUsage", Kind::number, {}, touchScreen},
+        {"PrimaryUsagePage", Kind::number, {}, usagePage},
+        {"PrimaryUsage", Kind::number, {}, usage},
         {"DeviceUsagePairs", Kind::pairs},
         {"IOUserClientClass", Kind::text, "IOHIDEventServiceUserClient"},
         {"QueueSize", Kind::number, {}, queueSize},
@@ -54,16 +58,16 @@ inline std::vector<uint8_t> ioDigitizerProperty(std::string_view key, uint32_t q
         if (dictionary) text(property.name, true);
         uint32_t last = !dictionary || &property == std::end(properties) - 1 ? end : 0;
         switch (property.kind) {
-        case Kind::flag: word(last | 0x0b000001); break;
+        case Kind::flag: word(last | 0x0b000000 | property.number); break;
         case Kind::text: text(property.text, false, last); break;
         case Kind::number: number(property.number, last); break;
         case Kind::pairs:
             word(last | 0x02000001);
             word(end | 0x01000002);
             text("DeviceUsagePage", true);
-            number(digitizers, 0);
+            number(usagePage, 0);
             text("DeviceUsage", true);
-            number(touchScreen, end);
+            number(usage, end);
             break;
         }
         if (!dictionary) return out;

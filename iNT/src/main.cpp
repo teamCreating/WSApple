@@ -47,6 +47,9 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     if (paths.init || paths.systemPid) {
         auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
+        if (paths.systemApplication && (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+            !checked.allowsSystemApplication(paths.executableName, paths.systemParent)))
+            throw std::runtime_error("invalid system application image");
         paths.signing = std::move(checked.identity);
         if (paths.init) {
             if (image.hasCodeSignature && !(paths.signing.flags & codesign::bootStatusSigned))
@@ -84,6 +87,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
+        target.systemApplication = false;
         target.replaceImage = {};
         target.nanoAllocator = false;
         if (!request.keepBootstrap) target.systemBootstrap.reset();
@@ -237,12 +241,18 @@ static int runSystemChild(int argc, wchar_t** argv) {
         Startup state;
         std::memcpy(&state, view.get(), sizeof state);
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
-        if (state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
+        if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
+            state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
             state.arguments > maxStrings || state.environment > maxStrings ||
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
             state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
+            state.systemService > 1 || state.systemApplication > 1 || state.interactive > 1 ||
+            (state.systemApplication && (state.systemService || !state.foregroundApplication ||
+                !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+                state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
+                state.credentials.uid != 501 || state.credentials.gid != 501)) ||
             (state.posixCredentials && !state.credentials.uid) ||
             ((state.posixCredentials || state.foregroundApplication || state.portHardLimit || state.systemService) &&
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
@@ -254,6 +264,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         } else if (!state.parent || state.parent >= state.pid || state.networkMode ||
                    !state.pidMapping || !state.identityMapping ||
                    state.auditVersion <= Table::initAuditVersion || state.auditVersion > INT32_MAX) return 125;
+        idroid::commpage::bootClock = state.clock;
         inbox::Entry program;
         program.handle = reinterpret_cast<HANDLE>(state.executable);
         if (GetFileType(program.handle) != FILE_TYPE_DISK ||
@@ -308,6 +319,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
         paths.systemService = state.systemService != 0;
+        paths.systemApplication = state.systemApplication != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
         paths.systemAuditVersion = state.auditVersion;
@@ -344,6 +356,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.supervised = state.supervised;
         paths.traceBootIpc = state.traceBootIpc;
         paths.instructionLimit = state.instructions;
+        paths.interactive = state.interactive != 0;
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
         for (uint32_t n = 0; n < state.environment; ++n) paths.environment.push_back(next());
@@ -458,16 +471,37 @@ static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& fram
     if (!out) throw std::runtime_error("cannot save display frame");
 }
 
+static const char* classifyBootError(std::string_view message) {
+    if (message == "guest wait exceeds execution budget") return "budget-timeout";
+    if (message == "guest exceeded execution budget" ||
+        message == "guest exceeded execution budget or stopped unexpectedly") return "instruction-budget";
+    if (message == "no system display frame submitted") return "no-frame";
+    if (message.starts_with("guest abort (")) return "guest-abort";
+    if (message.starts_with("guest boot stopped: required child ")) return "critical-child";
+    return "error";
+}
+
+static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
+    if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
+}
+
 static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window) {
     using namespace iuwp::system_process;
     if (capture && (!*capture || std::filesystem::exists(capture)))
         throw std::runtime_error("boot frame requires a new output file");
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
-    iuwp::BootPointerGate pointers;
+    iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
+    pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
+        return panel->buttonRoute(painted, time);
+    };
+    pointers.pressButton = [panel](uint32_t route, uint64_t down, uint64_t up) {
+        return panel->pressButton(route, down, up);
+    };
     auto run = [&](const iuwp::Mounts& desktop) {
         // Keep the desktop's application presentation and input RPCs out of
         // launchd. Only the verified system compositor can publish a swap.
         auto guest = paths;
+        guest.interactive = desktop.interactive;
         auto limit = guest.bootProcessLimit ? guest.bootProcessLimit : Table::defaultProcessLimit;
         guest.systemChildren = std::make_shared<Table>(Handle{}, limit);
         guest.systemChildren->panel = panel;
@@ -490,13 +524,13 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             captured = true;
                             if (!window) return;
                         }
-                        desktop.present(std::move(frame));
+                        if (desktop.present) desktop.present(std::move(frame));
                     }
-                    if (last || (window && desktop.cancelled())) break;
+                    if (last || (window && desktop.cancelled && desktop.cancelled())) break;
                     if (window && stamp.sequence) {
-                        auto generation = panel->pointerGeneration(stamp);
+                        auto generation = panel->pointerSubscription(stamp);
                         if (pointers.offer(stamp.epoch, generation, GetTickCount64()))
-                            panel->pumpPointers(generation, desktop.pollPointer);
+                            panel->pumpPointers(*generation, desktop.pollPointer);
                     }
                     Sleep(8);
                 }
@@ -508,10 +542,17 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         try { result = iuwp::runSystemProcess(guest, trace); }
         catch (...) { bootFailure = std::current_exception(); }
         stop = true;
+        if (window) panel->closePointers();
         reader.join();
+        guest.systemChildren->shutdown();
         if (failure) std::rethrow_exception(failure);
         if (bootFailure) std::rethrow_exception(bootFailure);
         if (capture && !captured && !result) throw std::runtime_error("no system display frame submitted");
+        if (window && desktop.cancelled && desktop.cancelled() && !result) {
+            traceBootShutdown(trace, "window-close", 0);
+        } else {
+            traceBootShutdown(trace, "guest-exit", result);
+        }
         return result;
     };
     return window ? iuwp::runDesktop(L"iNT · iOS", paths, run, trace, iuwp::DesktopLaunch::direct, &pointers)
@@ -605,6 +646,7 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t instructions = 0;
     uint32_t timeout = 0;
     uint32_t bootProcessLimit = 0;
+    uint32_t bootClockDivisor = 0;
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
@@ -804,6 +846,20 @@ int wmain(int argc, wchar_t** argv) {
             systemData = argv[first++];
             continue;
         }
+        if (arg == L"--boot-clock-divisor") {
+            wchar_t* end = nullptr;
+            auto input = first + 1 < argc ? argv[first + 1] : L"";
+            auto value = std::wcstoul(input, &end, 10);
+            if (bootClockDivisor || *input < L'0' || *input > L'9' || *end ||
+                !value || value > idroid::commpage::BootClock::maxDivisor) {
+                std::fprintf(stderr, "expected one --boot-clock-divisor between 1 and %u\n",
+                             idroid::commpage::BootClock::maxDivisor);
+                return 125;
+            }
+            bootClockDivisor = uint32_t(value);
+            first += 2;
+            continue;
+        }
         if (arg == L"--boot-process-limit" || arg == L"--process-limit") {
             wchar_t* end = nullptr;
             auto input = first + 1 < argc ? argv[first + 1] : L"";
@@ -829,6 +885,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--system-data requires --boot\n");
         return 125;
     }
+    if (bootClockDivisor && (!boot || (bootClockDivisor > 1 && network != iuwp::NetworkMode::off))) {
+        std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
+        return 125;
+    }
     if (bootProcessLimit && !boot) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
@@ -836,7 +896,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -890,6 +950,9 @@ int wmain(int argc, wchar_t** argv) {
         paths.environment = std::move(environment);
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {
+            if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
+            if (trace && bootClockDivisor > 1)
+                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);
             paths.init = true;
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
@@ -898,7 +961,9 @@ int wmain(int argc, wchar_t** argv) {
             paths.instructionLimit = instructions;
             paths.timeoutMs = timeout;
             if (framePath || window) return runBootPanel(std::move(paths), trace, framePath, window);
-            return iuwp::runSystemProcess(paths, trace);
+            int status = iuwp::runSystemProcess(paths, trace);
+            traceBootShutdown(trace, "guest-exit", status);
+            return status;
         }
         for (auto& pickedFile : pickedFiles) {
             pickedFile = std::filesystem::absolute(pickedFile);
@@ -1113,6 +1178,7 @@ int wmain(int argc, wchar_t** argv) {
         return status;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "iuwp: %s\n", e.what());
+        if (boot) traceBootShutdown(trace, classifyBootError(e.what()), 125);
         return 125;
     }
 }

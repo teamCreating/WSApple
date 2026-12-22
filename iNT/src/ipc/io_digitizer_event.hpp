@@ -10,6 +10,33 @@
 #include <optional>
 
 namespace iuwp {
+// A short press is one indivisible input but two normal IODataQueue entries.
+// 24C69 IOHIDEventCreateKeyboardEvent uses a 32-byte body with absolute
+// options, even on release. Only the consumer-page power usage is exposed.
+using IOPowerPress = std::array<std::array<uint8_t, 60>, 2>;
+inline std::optional<IOPowerPress> ioPowerButtonEvents(uint64_t down, uint64_t up, uint64_t sender) {
+    static_assert(std::endian::native == std::endian::little);
+    if (!down || up <= down || up > INT64_MAX || !sender || sender == UINT64_MAX) return {};
+    IOPowerPress events{};
+    for (size_t i = 0; i < events.size(); ++i) {
+        auto* header = events[i].data();
+        auto* data = header + 28;
+        auto timestamp = i ? up : down;
+        std::memcpy(header, &timestamp, 8);
+        std::memcpy(header + 8, &sender, 8);
+        header[16] = 1; // Absolute, no attributes.
+        header[24] = 1; // One node.
+        data[0] = 32;
+        data[4] = 3; // Keyboard.
+        data[8] = 1;
+        data[0x10] = 0x0c;
+        data[0x12] = 0x30;
+        data[0x14] = i == 0;
+        data[0x1c] = 1;
+    }
+    return events;
+}
+
 // Pure conversion for the single foreground contact accepted by BootPanel.
 // The caller owns contact sequencing, converts time_ns to guest Mach ticks
 // and supplies the registry ID of the connected digitizer.

@@ -19,12 +19,16 @@ fn send_header(task: &mut Task, words: [u32; 6]) {
 
 impl Rpc {
     fn queued() -> Self {
+        Self::queued_with_server(|root, bootstrap| worker(root, bootstrap, 2))
+    }
+
+    fn queued_with_server(start: impl FnOnce(&mut Task, u32) -> (Box<Task>, u32)) -> Self {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let bootstrap = root.0.allocate(1).unwrap();
         let service = root.0.allocate(1).unwrap();
         assert_eq!(root.0.insert(bootstrap, bootstrap, 20), 0);
         assert_eq!(root.0.insert(service, service, 20), 0);
-        let (mut server, parent) = worker(&mut root, bootstrap, 2);
+        let (mut server, parent) = start(&mut root, bootstrap);
         let inbox = server.0.allocate(1).unwrap();
         assert_eq!(send_right(&mut server, parent, inbox, 20, 0x100), 0);
         let forward = received_right(&mut root, bootstrap);
@@ -107,6 +111,47 @@ fn boot_bootstrap_send_once_abandonment_and_failed_copyout_are_single_use() {
         }
         empty_queue(&mut rpc.caller, rpc.reply);
     }
+}
+
+#[test]
+fn boot_bootstrap_send_once_typed_null_reply() {
+    fn send(task: &mut Task, bits: u32, dest: u32, reply: u32, voucher: u32) -> u32 {
+        let words = [bits, 28, dest, reply, voucher, 0x201, 0];
+        for (i, word) in words.into_iter().enumerate() {
+            assert!(task.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+        }
+        task.0.mach_msg(&mut task.1, BUF, 28, 0, 0, 0, 0x11, 0)
+    }
+
+    let mut ordinary = Task(Client::default(), staging().unwrap());
+    let name = ordinary.0.allocate(1).unwrap();
+    assert_eq!(ordinary.0.insert(0x70003, name, 21), 0);
+    assert_eq!(send(&mut ordinary, 0x1112, 0x70003, 0, 0), 0x10000010);
+    assert_eq!(ordinary.0.port_type(0x70003), Ok(1 << 18));
+
+    let mut rpc = Rpc::queued();
+    let once = rpc.claim();
+    let server = &mut *rpc.server;
+    for bits in [0x1111, 0x1113, 0x1212, 0x1312, 0x1512, 0x131112, 0x80001112] {
+        assert_eq!(send(server, bits, once, 0, 0), 0x10000010);
+    }
+    assert_eq!(send(server, 0x1112, once, 0, rpc.parent), 0x10000010);
+    assert_eq!(send(server, 0x1112, once, rpc.listener, 0), 0x10000009);
+    assert_eq!(send(server, 0x1112, rpc.parent, 0, 0), 0x10000003);
+    assert_eq!(send(server, 0x1112, 0, 0, 0), 0x10000003);
+    assert_eq!(server.0.port_type(once), Ok(1 << 18));
+    empty_queue(&mut rpc.caller, rpc.reply);
+
+    assert_eq!(send(server, 0x1112, once, 0, 0), 0);
+    assert_eq!(send(server, 0x1112, once, 0, 0), 0x10000003);
+    let caller = &mut *rpc.caller;
+    assert_eq!(caller.0.mach_msg(&mut caller.1, 0, 0, BUF, 64, rpc.reply, 0x102, 0), 0);
+    for (i, word) in [0x1211, 28, 0, rpc.reply, 0, 0x201, 0].into_iter().enumerate() {
+        assert_eq!(caller.1.read_u32(BUF + 4 * i as u64), Some(word));
+    }
+    assert_eq!(caller.0.port_type(rpc.reply), Ok(1 << 17));
+    assert_eq!(caller.0.last_boot_audit(), Some(BootAudit { pid: 2, uid: 501, gid: 501, version: 2 }));
+    empty_queue(caller, rpc.reply);
 }
 
 #[test]

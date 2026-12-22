@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -27,34 +28,65 @@ public:
         uint32_t offset;
         bool empty;
     };
+private:
     // Match IODataQueuePeek. The end offset may equal capacity. On wrap
     // the old tail needs a length marker unless fewer than four bytes fit.
-    std::optional<Slot> reserve(const void* view, size_t bytes) const {
+    template<size_t N>
+    std::optional<std::array<Slot, N>> reserveEntries(const void* view, size_t bytes) const {
         if (!view || !bytes || bytes > capacity - 4 || (bytes & 3)) return {};
         Header h{};
         std::memcpy(&h, view, sizeof h);
         if (h.size != capacity || h.end != tail || h.head > capacity || (h.head & 3)) return {};
-        auto length = uint32_t(bytes) + 4;
-        if (h.head > tail) {
-            if (length >= h.head - tail) return {};
-        } else if (length > capacity - tail) {
-            if (length >= h.head) return {};
-            return Slot{0, h.head == tail};
+        const auto length = uint32_t(bytes) + 4;
+        std::array<Slot, N> slots{};
+        for (auto& slot : slots) {
+            slot = {h.end, h.head == h.end};
+            if (h.head > h.end) {
+                if (length >= h.head - h.end) return {};
+            } else if (length > capacity - h.end) {
+                if (length >= h.head) return {};
+                slot.offset = 0;
+            }
+            h.end = slot.offset + length;
         }
-        return Slot{tail, h.head == tail};
+        return slots;
+    }
+    void writeEntry(void* view, Slot slot, std::span<const uint8_t> data) {
+        auto* base = static_cast<uint8_t*>(view) + sizeof(Header);
+        auto bytes = uint32_t(data.size());
+        if (slot.offset != tail && tail <= capacity - 4)
+            std::memcpy(base + tail, &bytes, 4);
+        std::memcpy(base + slot.offset, &bytes, 4);
+        std::memcpy(base + slot.offset + 4, data.data(), data.size());
+        tail = slot.offset + bytes + 4;
+    }
+public:
+    std::optional<Slot> reserve(const void* view, size_t bytes) const {
+        auto slots = reserveEntries<1>(view, bytes);
+        if (!slots) return {};
+        return slots->front();
+    }
+    bool canPutPair(const void* view, size_t bytes) const {
+        return reserveEntries<2>(view, bytes).has_value();
     }
     bool put(void* view, std::span<const uint8_t> data, bool& wake) {
         auto slot = reserve(view, data.size());
         if (!slot) return false;
-        auto* base = static_cast<uint8_t*>(view) + sizeof(Header);
-        auto bytes = uint32_t(data.size());
-        if (slot->offset != tail && tail <= capacity - 4)
-            std::memcpy(base + tail, &bytes, 4);
-        std::memcpy(base + slot->offset, &bytes, 4);
-        std::memcpy(base + slot->offset + 4, data.data(), data.size());
-        tail = slot->offset + bytes + 4;
+        writeEntry(view, *slot, data);
         std::atomic_ref(static_cast<Header*>(view)->end).store(tail, std::memory_order_release);
         wake = slot->empty;
+        return true;
+    }
+    // Reserve both entries against one validated cursor snapshot, including
+    // wrap between entries. A consumer must never see an isolated key down.
+    template<size_t N>
+    bool putPair(void* view, const std::array<std::array<uint8_t, N>, 2>& data, bool& wake) {
+        auto slots = reserveEntries<2>(view, N);
+        if (!slots) return false;
+        writeEntry(view, (*slots)[0], data[0]);
+        writeEntry(view, (*slots)[1], data[1]);
+        std::atomic_ref(static_cast<Header*>(view)->end).store(tail, std::memory_order_release);
+        wake = slots->front().empty;
         return true;
     }
 };

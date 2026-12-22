@@ -78,17 +78,53 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
     --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
 ```
 
+要复测 24C69 的 D27AP 触摸路径，在具备该版系统文件和 `tools/firmware/phase5a.paths` 所列资源的本地系统根上运行以下诊断。此命令会停用缺少可执行文件的作业并调慢客体时钟。另用上面的默认时钟保留未筛选的启动记录。
+
+```powershell
+$evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHmmss))
+./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
+    --evidence-dir $evidence --boot-process-limit 64 --display 390x844@3 `
+    --prepare-log-dirs --prepare-user-dirs --disable-missing-jobs --boot-clock-divisor 4 `
+    --timeout-ms 1800000 --instruction-limit 12500000000 --window --capture-window-frame
+```
+
 `--prepare-user-dirs` 在新数据卷上预建空目录，包括各服务创建临时文件所需的 `/var/tmp`。报告列出创建的目录，并记录宿主及同目录下已有的 `iuwp_phase3.dll`、`phase3-sessiond.exe` 的 SHA-256，便于核对运行时版本。
+
+核对显示时，区分素材倍率、显示点尺寸和送显像素数。D27AP 的 `/product` 提供原版素材属性。纵向 `390x844@3` 和 `393x852@3` 两档的 `/chosen/display-scale` 为 3，选择器 28 返回 460。检查 MobileGestaltHelper 的 `chosen-rpc=2889 property=display-scale`、`panel-method=28` 和 SpringBoard 的 `product-rpc=2889 property=artwork-scale-factor` 是否成功。再独立核对 FrontBoard 的实际点尺寸和 backboardd 的像素尺寸。
 
 `phase5a.json` 按 launchd UUID、启动记录、子进程 PID、受信镜像和对应的 dyld 注册定位原始行。代理更换镜像还必须推进审计版本。若提取的系统根不完整，可另建目录加 `--disable-missing-jobs`，只在新数据卷停用绝对路径缺失的任务。报告附清单，这会改变依赖和时序。单独核对未筛选的结果。超出预算或客体异常会保留证据并返回失败。镜像进入、服务可用、首帧及输入必须分别验证。
 
+诊断跨架构翻译耗时造成的启动超时时，可在新的证据目录加 `--boot-clock-divisor 4`。每经过 4 秒宿主时间，客体经过 1 秒。范围 1 到 64，默认 1。仅允许在 `--boot` 中使用，倍率超过 1 时要求 `--network off`。报告记录 `bootClockDivisor`。启动进程和工作进程共享时钟起点及倍率，Mach 计时器、客体等待、日历读数和输入事件时间戳使用同一时间比例。文件元数据保留磁盘记录的时间。宿主运行预算、窗口按键判定和关闭超时仍按实际时间计算。比较时保留默认倍率的基线，单独记录慢速时钟下的结果。
+
 已核验的目标进程在 `services.*.attempts[].milestones` 中记录二进制设备通知注册、HID 请求与回复、显示请求的物理日志行，以及异常停止时可见的客体调用栈。常规请求每类最多保留 16 项，QuartzCore 远程上下文最多保留 64 项。应按同一 PID 和端口对照原始日志。HID 连接成功并不能验证触摸事件，显示请求的 `waiting` 也不能验证首帧。
+
+应用的 `applications.*.attempts[].backboardd` 在单个客户端端口和服务端端口可配对时记录 `quartzCore9c42` 的发送、接收行号及字节数。队列满时，以实际重发成功的行为准，另核对等待线程的恢复。若两端还记录了后续注销，会附上 `quartzCore9d0b`。多端口、无法解析的混杂消息或超过 128 次提交时可能省略该字段。收发成功只反映进程间通讯。
+
+另查 `applications.*.attempts[].backboardd.quartzCoreSync`。24C69 的 Setup 用 68 字节 `0x9d09` 传递一次性回复权，随后单独等待 36 字节的 `sync`。报告逐次列出请求发出、开始等待、backboardd 收件与回信、原线程收件的行号。两次收件的审计信息必须分别与发送进程匹配，端口名只在各自进程内比对。等待期间其他线程可以运行。遇到并发请求、等待被替换、端口重复或回信不完整时不生成这组数据。该项独立于整组 `0x9c42`，二者都不能单独证明图层可见。
 
 在 24C69 上，`iconStateSaves` 标出 SpringBoard 首次通过临时文件完整写入、同步并原子替换图标布局的日志行。每种文件另记最后一次匹配的替换行和长度。采集器仅识别实测的连续保存序列及 1 MiB 以内的二进制 plist。若本轮最终文件大小吻合，且“设置”标识在页面列表中直接出现一次，`preferencesInFinalIconState` 会记录从零开始的页号和列表索引。小组件也占列表项。预期布局 `DesiredIconState.plist` 和实际保存的 `IconState.plist` 分开记录，均不能据此推算触摸位置或证明画面已显示。
 
 指定 `--display` 后，采集器会请求 `--boot --frame <新目录>/panel.bmp`。仅原版 backboardd 通过 IOMobileFramebuffer 提交的全屏单层 BGRA 表面能产生这张图。采集器核对进程及审计版本、交换令牌、表面编号、像素尺寸和提交序号，同时检查 BMP 的完整性与 RGB 变化。`panelOutput.verified` 只说明显示路径交付了非纯色图像。还要查看图像和输入记录，才能判定主屏、应用切换及交互。若没有面板提交，不会生成占位图或覆盖已有文件。
 
 在上面的采集命令中添加 `--window` 并换用新的证据目录，可以在窗口中观察系统面板。直接运行宿主时，将 `--frame` 和文件名替换为 `--window`。两种模式都要求指定 `--display`。只有窗口模式向通过身份校验的 backboardd 提供虚拟触摸屏。原版 HID 插件须先匹配服务并订阅通知，窗口还须已绘制当前进程的画面且处于前台并拥有焦点，才会转发主触点或鼠标左键。切换显示进程或重新订阅会清空先前的输入。截帧模式不开启该设备。
+
+系统窗口有焦点且屏幕已点亮时，单独短按 F8（宿主时间不超过一秒）可以从底部中央向上滑动。按客体时间计算，画面和触摸订阅须已稳定至少 350 毫秒，距离上个触点样本须超过 350 毫秒。已有触点或积压输入会阻止新手势。
+
+虚拟触摸屏分六次轮询发送按下、四次移动和抬起。按客体时间计算，每次实际发送后至少等待 240 毫秒，给界面留出逐次处理移动的时间，完整手势至少持续 1.2 秒。轮询迟到时后续样本顺延。换算成宿主时间，使用 `--boot-clock-divisor 4` 时，等待画面稳定和完成手势分别至少需要 1.4 和 4.8 秒，倍率为 12 时分别为 4.2 和 14.4 秒。
+
+面板暂时忙时保留计划。首次发送前从安排手势时开始计时，之后每次发送都会重新计时。若窗口失焦或计时超过 350 毫秒客体时间，尚未开始的手势作废，已按下的触点在原订阅上取消。退订或订阅变化会丢弃旧计划。先检查主进程的 `window-hid swipe-up`，它表示已安排上滑。再检查 backboardd 的 `window-hid queue-wake` 和 `queue-drained`，最后观察客体画面。快捷键不会直接启动应用或改变锁定状态。
+
+窗口报告的 `windowSwipes` 最多记录 16 次 F8。每项给出宿主受理时已经绘制的帧序号、按键所在行和同一 backboardd 的送显行。已注册触摸队列的 `windowHidQueueWake[].firstScanoutAfterDrain` 单独记录读空后的首个面板提交。读空前的新帧不计，遇到另一条队列通知、撤层、面板电源变化或重新注册会中断等待。两项都要求首帧绘制已经核实，且送显进程、版本、尺寸及递增的序号一致。
+
+在已核实的 backboardd 注册触摸队列后，报告的 `milestones.windowHidContacts` 最多保存前 64 个入队样本。阶段 1、2、3、4 分别表示按下、移动、抬起、取消。按客体时钟计算，`intervalMs` 为距上次样本的间隔（首次为 0），`lagMs` 为采样至入队的延迟，均向下取整。记录不含坐标、触点编号或输入内容。一次唤醒可包含多个样本，入队不能证明系统识别了手势。
+
+stockflow-084347 的 F8 在第 4、18、67 帧受理，三次触摸队列读空后分别提交第 6、20、68 帧。第 5 和第 19 帧在读空前已经提交。宿主和设备日志没有共同的手势编号，鼠标输入也能唤醒队列，动画同样会导致送显。这两组记录不能逐项认定为同一次操作，也无法证明系统接受了手势或切换了页面。
+
+首次触摸时，SpringBoard 应能查询 `hw.targettype` 并打开 `/System/Library/EventTimingProfiles/D27.Touch.plist`。这个属性的值为 `D27`，与返回 `D27AP` 的 `hw.target` 分开。检查同一 PID 后续是否出现 `stop pc=` 或 `system child:`，并观察点亮后的触摸。进程仍在运行和读取触摸配置都不足以确认页面切换。
+
+在已绘制当前系统画面且有焦点的前台窗口中，单独短按 F9（按下到释放不超过一秒）会向虚拟侧边键发送一次按下和释放。系统熄屏后须等最后一次清层已绘制且同一显示连接完成关屏。单纯撤层不会启用唤醒，熄屏期间不转发触摸。切换焦点、窗口尺寸、显示进程或订阅会取消未完成的按键。该设备只提供 Consumer Power，不转发键盘文字或改变 Windows 电源状态。
+
+核对父进程的 `window-power short-press` 和 backboardd 的 `window-power queue-wake`、同端口的 `queue-drained`。确认唤醒还需看到关屏后新的 `panel-power=1`、面板提交与窗口画面。侧边键是迭代器的第二项，`windowPowerSetup` 通过该设备的打开请求、连接、映射和通知注册核对，不借用触屏的匹配记录。`windowPowerQueueWake` 只记录已注册侧键的队列通知，`panelPower` 记录虚拟面板接受的开关请求。侧边键通知不计入触摸证据。
 
 窗口采集报告将 `window` 设为真，不生成 `panelOutput`。已核验的 backboardd 在 `milestones.windowHidSetup` 中保留同一设备和连接完成的最长连续步骤。下列字段的值是 `workers/<pid>.stderr.log` 中从 1 开始的物理行号。
 
@@ -104,22 +140,64 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 在 `--window` 后加 `--capture-window-frame` 可同时保存面板送给窗口的首个含不同 RGB 像素的帧。此时启动器向宿主传入 `--boot --window --frame <新文件>`。位图保存在证据目录的 `panel.bmp`，仅限本地核查。采集器校验位图格式、尺寸、颜色差异和三份记录的帧标记，全部匹配时才将 `firstFrame` 标为 `verified`。若窗口跳过了被保存的帧，仍能单独检查 `windowPaint`，不能用其他帧的位图证明那次绘制。
 
-设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 只表示输入进入了设备队列并触发通知。应另外核对客体实际消费、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
+设备尚未匹配时没有 `windowHidSetup`。队列唤醒单列在 `milestones.windowHidQueueWake`，最多保留前 16 个通知行号，没有通知时该字段缺省。`window-hid queue-wake` 表示输入进入了设备队列并触发通知。若客体随后将读指针推进到宿主发布的尾部，采集器将同一通知端口对应的 `window-hid queue-drained` 行号记为 `drainedLine`。这只能确认设备队列读空，还需核对 SpringBoard 的响应、画面变化和应用前后台状态。应用专用的 `--tap` 或 `--swipe` 回放不适用于系统启动。
 
-在 SpringBoard 的 `milestones.ioHidQueue` 下可以核对 24C69 的进程间事件队列。请求 `0x1117f`、backboardd 创建 32 KiB 共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
+SpringBoard 的 `milestones.ioHidQueue` 和可选的 `ioHidQueue144KiB` 分别记录 24C69 的 32 KiB 和 144 KiB 进程间事件队列。两条队列各用独立控制端口，创建顺序及大小须在两端一致。请求 `0x1117f`、backboardd 创建共享条目、回复 `0x111e3` 和原等待线程恢复必须能按两端的进程与镜像版本配对。同一 backboardd 可服务多次 SpringBoard 启动。仅在双方端口和顺序都对应时，才补充启动 `0x11180` 和停止 `0x11181` 的行号。此处记录控制消息，实际输入响应需另行确认。
 
 冷启动时可先查 SpringBoard 请求 `0x9d5b`、backboardd 创建只读内存条目并回复 `0x9dbf`、SpringBoard 映射成功的三段记录。若遇到 `instructions_left=0`，单独提高超时无效。可在新目录用 `--timeout-ms 830000 --instruction-limit 6500000000` 重测，并核实系统根包含 `System/Library/Fonts/Core` 的完整顶层文件。
 
 在 24C69 上，SpringBoardHome 创建本地化分区索引时依赖 `System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj/UITableViewLocalizedSectionIndex.plist`。若主线程在 `UILocalizedIndexedCollation.m` 第 61 行断言失败，检查这个目录的访问结果和原版 plist 的 `UICollationKey`。同版固件的英文索引有 27 个分区标题。
 
-主屏首次布局还会请求 `com.apple.Spotlight` 的场景。若 FrontBoardServices 在 `identityForProcessIdentity:` 收到空参数，先核对 `Applications/Spotlight.app` 的原始清单及可执行文件，并用新数据目录重建 LaunchServices 索引。`services["com.apple.lsd"].attempts` 各次启动下的 `applicationOpens` 仅记录 mobile 域 lsd 首次成功打开 Spotlight 和 Preferences 清单、可执行文件的行号。还需独立核对应用登记结果及 SpringBoard 的场景请求。
+主屏首次布局还会请求 `com.apple.Spotlight` 的场景。若 FrontBoardServices 在 `identityForProcessIdentity:` 收到空参数，先核对 `Applications/Spotlight.app` 的原始清单及可执行文件，并用新数据目录重建 LaunchServices 索引。`services["com.apple.lsd"].attempts` 各次启动下的 `applicationOpens` 记录 mobile 域 lsd 成功打开 Setup、InputUI、Spotlight、Preferences 清单和程序的首个行号。若观察到该进程成功替换 24C69 的 LaunchServices 缓存，`applicationCacheMarkers` 列出 `main` 和 `systemDataOnly` 各自替换的行号，以及最终文件内同时含有相应长度前缀路径和应用标识的应用。只检查 1 MiB 内的单链接常规文件。字符串共存并不证明应用登记完成或已启动。
+
+空白数据卷可能进入首次设置。检查 `com.apple.purplebuddy.budd` 镜像和 dyld 记录，并核对 SetupAssistantSupportUI.framework 的字体及 Hello、HelloText、Welcome 子目录。固件提取命令只复制所列目录的顶层文件，遗漏子目录会使原版欢迎页缺少动画资源。保持原始首次设置状态，分开记录欢迎页、锁屏和主屏。
+
+配置服务另查 `services["com.apple.managedconfiguration.profiled"]`。核对 xpcproxy 换入同版 `/usr/libexec/profiled`、读取 ManagedConfiguration.framework 中的 `defaultRestrictions.plist` 及查询者收到的回复。服务启动不代表设置流程已经完成。
+
+若创建锁屏提示时出现 `CALayerInvalidGeometry`，检查 PassKitUIFoundation.framework 中的 `Payment_glyph*.caar` 是否可读。若 RunningBoard 报告找不到域属性，核对 `/System/Library/LifecyclePolicy/domains.plist` 和同级 `DomainAttributes/com.apple.frontboard.plist` 是否来自同版固件，并检查 runningboardd 的打开记录。单独提取 RunningBoard 目录不包含这两份策略。
+
+预热键盘时还会读取 TextInput.framework 的 `Keyboard-default.plist`、TextInputUI.framework 的 `KBLayouts_iPhone.dat` 和 `KBLayouts_Dynamic.dat`。若回车键标题为空，检查这些资源以及 `/System/Library/TextInput` 下的英语和多语种键盘包。iOS 系统窗口不会把宿主键盘文字传给这些组件。
 
 SpringBoard 的 `milestones.quartzCore9d0a` 记录创建远程上下文时的无效权限错误行或发送行。各进程内的端口名独立分配。只有发送和接收两端的 PID、审计版本、消息格式、顺序和等待线程都匹配时，报告才会附上 `receive9d6eLine`、`resumeLine` 以及 backboardd 对应的行号。此项按 24C69 已见的请求格式采集。向量形式的请求还要匹配两端的 40 字节辅助数据长度，报告用 `auxBytes` 标明。缺少匹配记录时要查看原始日志，往返成功也需要另行验证图层提交。
+
+SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次性回复端口。另查 backboardd 发出的 28 字节同编号回复和 SpringBoard 对应线程的恢复。24C69 的回信可带空的 MOVE_SEND 字段。若日志含 `1c00131112` 和 `kr=10000010`，先核实本次使用的宿主、桥库和会话进程是否都已更新。跨进程共享的线性 `w30r` 表面用于图层合成，最终送显仍要求 BGRA。
+
+原版首次设置提示需要图层数据实际到达 backboardd。若 `memory-entry` 成功而 `ipc=send` 的 `0x9c45` 或 `0x9c42` 返回 `1000000c`，核对只读文件映射的传递。在 fileflow-074045 中，SpringBoard 第 66185、82178、90091 行的三次发送成功，backboardd 第 65590、101097、106755 行的接收记录分别包含 65536、294912、65536 字节的内存项。每个被传输的内存项或表面使私有描述符增加 4 字节，收发记录中的消息总长可能不同。
+
+该轮背板进程第 124676 行与宿主第 59249、59252 行对应同一次 1170 × 2532 的第 3 帧提交、截帧和窗口绘制。原版窗口可见 “Swipe up to open”、手势条和信息按钮。两次上滑的触摸队列已读空，尚未观察到语言选择页、主屏和“设置”切换。将欢迎页和通过首次设置后的主屏分开记录。
+
+在 24C69 上，backboardd 接收 SpringBoard 消息后会注册 `EVFILT_PROC` 的 `NOTE_EXIT`。例如 watchflow-081915 的 SpringBoard 为 PID 16，backboardd 日志中对应 `id=10 filter=-5`（十六进制 PID）。若此时收到 `err=3`，原版服务可能按进程已退出清除系统手势流。只读监听需要已发布镜像、匹配的 UID/GID 和实际收到的对端消息。不能由正文中的 PID 或转交的任务名称建立。观察者只能等待真正的退出，无权读取同级进程的退出码。
+
+该轮正常上滑后，欢迎层消失并出现要求重启后输入密码的原版界面。自动熄屏后测试 F9，第 233378 行面板开启，第 253871 行提交第 86 帧，随后再次清层熄屏。未核实唤醒画面，也未进入首次设置语言页、主屏或“设置”。检查此类启动时保留原版认证流程，不在聊天、跟踪或报告里记录输入内容。
+
+`services["com.apple.mobile.keybagd"].directLaunches` 记录 launchd 直接启动、未匹配作业标签的 root 镜像。只列出 PID、版本、启动与 dyld 行号，以及有明确记录时的退出码和行号。它和 `attempts` 下的用户域作业分开。stockflow-084347 中，前者的 PID 6 以 71 退出，用户域的 PID 12 仍可完成镜像登记。分别检查原版 `keybagd`、`applekeystored` 和 MobileKeyBag、AppleKeyStore 的框架资源。仅有作业和镜像登记不足以证明数据保护服务已初始化。
+
+在没有 IOAcceleratorES 的虚拟设备上，24C69 的 QuartzCore 曾在 backboardd 中重试 300 次，每次等待 100 毫秒。可核对重复的服务查询及 `__semwait_signal`。这段等待约占 30 秒客体时间，在 8 倍时钟下就需要约 4 分钟宿主时间。设置启动预算时需另计后续初始化和窗口操作耗时。
+
+在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
+
+应用启动证据单列在 `applications[应用标识].attempts` 中。失败时记录原始启动行、错误码及可识别的拒绝原因，另列动态 UIKit 作业的 `launchdFailures`。同一应用可同时出现多个作业，不能按日志相邻关系配对。可信启动记录要求同一 PID 的唯一成功创建、匹配的 launchd 作业、平台映像、移动用户身份和 dyld 登记。即使 `imageVerified` 为真，仍要分别检查进程是否留存、画面及交互。
+
+若能把 SpringBoard 的请求、RunningBoard 的接收与回信、SpringBoard 的收件及应用首次直接通信匹配到同一组进程，应用启动尝试会附带 `firstTaskNameReply`。其中 `springBoardLine` 和 `firstAppAuditLine` 都是 SpringBoard 工作进程日志的行号。`live` 反映准备投递时能否为该回复分配有效的任务名。匹配不完整时省略该项，后续重试不能替代首次回复。
+
+用 once-014326 与 receiver-020341 回放，前者在第 77584 行得到失效名称，后者在第 75749 行得到有效名称。两轮应用的首条直接审计消息分别到第 78171 和 76342 行才出现。后者的 dmd 也成功打开两份 CoreData 模型并向 Setup 发回消息。仍需单独核对场景就绪、启动覆盖层移除和实际显示。
+
+在 application-010446 冷启动中，Setup 的 PID 38、40 均完成了上述登记。RunningBoard 在首条来自应用的审计消息到达前查询任务名失败，随即要求移除作业。PID 40 还在加载 Wi-Fi 页的表格单元时退出。准备新测试根时，核对 `WiFiKitUI.framework` 下的 `WFAdditionalSetupTableViewCell.nib` 和 `WFBuddyNetworkListCell.nib`。该轮记录了两次 F9 短按及两次侧边键队列读完，第一次之后面板熄屏。窗口正常关闭，尚未核实再次点亮、主屏和应用切换。
+
+在 foreground-013145 冷启动中，Setup 首次打开了 `WFAdditionalSetupTableViewCell.nib`，随后反复查找 `com.apple.dmd`。SpringBoard 同时查询 `com.apple.sleepd.sleepserver`。两项服务对应原版 `/usr/libexec/dmd` 与 `SleepDaemon.framework/sleepd`。补充资源后使用全新数据卷，分别核对报告中的 `services["com.apple.dmd"]`、`services["com.apple.sleepd"]`、来回消息和实际窗口。首次运行保持禁网，不写入注册或激活状态。仅凭缺失服务的重试次数无法确定界面等待的原因。
+
+在 once-014326 中，sleepd 已同 SpringBoard 双向通信，dmd 在 CoreData 打开模型时收到空 URL 并退出。固件工具不递归提取目录，需分别提取 `DeviceManagement.framework` 及其 `DMDEffectivePolicies.momd` 和 `DMDConfigurationDatabaseModel.momd`。检查每个目录的 `VersionInfo.plist` 及其指定的原版模型文件。只创建同名目录无法让 CoreData 加载数据模型。
 
 在 backboardd 日志中，`panel-method=5` 对应 SwapEnd。检查同次交换的令牌、图层掩码、表面及尺寸。初次熄屏前可能提交清空图层的请求，其表面和尺寸均为零。即使此时交换和等待成功，也不应计入首帧。只有带实际内容的 `system-scanout` 才会发布到桌面窗口或进入截帧检查。
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
-`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library`、`mobile/Library/MobileContainerManager` 和 `keybags`，由客体的 usermanagerd 生成测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
+`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library/Preferences`、`mobile/Library/MobileContainerManager`、`mobile/Library/Caches`、`boot`、`keybags`、`run` 和 `tmp`。由 launchd 自行创建 utmpx，移动用户的偏好目录仍交给原版服务创建。容器管理服务有时早于 SpringBoard 启动，需有缓存父目录才能创建自己的子目录。由客体生成容器、应用索引、测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
 
 排查 LaunchServices 时先核对 `ContainerManagerCommon.framework/User.plist` 及同目录引用的配置。24C69 上缺少配置会使容器服务返回错误 149，lsd 随后因取不到用户容器而中止。若容器服务进入 ICU 后在 libc++abi 的 LDRAA 指令中断，请重新运行构建脚本并执行 `tests/cache.py Cache.test_auth_page`，确认使用了配套的 Unicorn 和客体探针。
+
+`phase5a.json` 另输出三项只读聚合验收诊断，均沿用严格的 PID、审计版本、UID/GID 及平台签名关联，不替代人工或独立画面验收，也不放宽 `firstFrame`、`homeScreen`、`interaction`、`phase5A` 既有门禁：
+
+- `firstBootReadiness`：列出 13 项首次启动关键服务（含 `SpringBoard`、`backboardd`、`runningboardd`、`lsd`、`containermanagerd`、`usermanagerd`、`keybagd`、`applekeystored`、`configd`、`distnoted`、`profiled`、`budd`）的核验状态、AppleKeyStore 缺失/查找记录、`keybagd` 直接初始化退出码、`lsd` 缓存索引应用，以及基于真实资源与场景事件的界面状态分类（`no-frame`、`welcome-coversheet`、`passcode-gate`、`setup-onboarding`、`app-active-or-home`、`unknown`）。其下的 `setupLifecycle` 分别核对 Setup 的冷启动预热（`warmupReady`）、欢迎层下后台化（`backgroundedUnderLock`、`detached9d0b`、`suspendRequested`/`suspendSucceeded`）、上滑后重返前台（`postSwipeReactivated`，要求无密码页资源加载且具备上滑后的直接 IPC、QuartzCore 同步/提交与新送显）以及 RunningBoard 看门狗 `0x8badf00d` 终止（`watchdogDetected`）。
+- `settingsRoundTrip`：独立追踪“设置”（`com.apple.Preferences`）的往返阶段——前置条件（`lsdIndexed`、`iconStateLocated`，同时识别 `NSIRD_SpringBoard_*` 临时目录原子保存）、启动及首帧 QuartzCore 同步与送显（`launched`、`firstFrameSynced`）、上滑返回主屏与后台化证据（`returnedToHome`），以及再次激活（`reactivated`），并严格区分同 PID/版本恢复的 `warm` 与重新 `posix_spawn` 的 `cold-relaunch`；任一阶段缺失、顺序颠倒、看门狗 `0x8badf00d` 或进程崩溃均判定未通过。
+- `exitClassification`：优先解析宿主在 `--trace` 下输出的结构化 `boot-shutdown reason=... exit=...` 记录，兼容旧日志的 `runtimeExitCode`/`timedOut`/`runtimeDiagnostic`，明确区分正常退出（`window-close`、`guest-exit`、`clean-exit`）与 125 各类原因（`budget-timeout`、`instruction-budget`、`no-frame`、`guest-abort`、`critical-child`、`runtime-error-125`、`collector-timeout`）。

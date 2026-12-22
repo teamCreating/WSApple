@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <string>
+#include <string_view>
 
 namespace iuwp::spawn_abi {
 struct Block {
@@ -15,10 +17,68 @@ struct Block {
 };
 struct Descriptor {
     Block attributes, actions;
-    static constexpr size_t extensionCount = 7, personaIndex = 3, credentialsIndex = 4;
+    static constexpr size_t extensionCount = 7, macIndex = 1, personaIndex = 3, credentialsIndex = 4;
     std::array<Block, extensionCount> extensions;
 };
 static_assert(sizeof(Descriptor) == 144);
+// LP64 _posix_spawn_mac_policy_extensions. Only the first count slots
+// contain initialized entries. Data belongs to the spawning process.
+struct MacExtension {
+    std::array<char, 128> policy;
+    uint64_t data, length;
+    bool valid(size_t page) const {
+        return policy[0] && std::ranges::find(policy, '\0') != policy.end() &&
+               data && length && length <= page && data <= UINT64_MAX - length;
+    }
+};
+struct MacHeader {
+    int32_t capacity, count;
+    bool valid(uint64_t bytes, size_t page) const {
+        return bytes <= page && capacity >= count && count > 0 &&
+               bytes == sizeof(MacHeader) + uint64_t(capacity) * sizeof(MacExtension);
+    }
+};
+static_assert(sizeof(MacHeader) == 8 && sizeof(MacExtension) == 144);
+// 24C69 libsystem_sandbox stores lengths excluding the terminator.
+// Its setters leave the unused tails uninitialized.
+struct SandboxAttributes {
+    uint32_t version, bytes, profileLength, containerLength;
+    std::array<char, 64> profile;
+    std::array<char, 1024> container;
+    bool valid() const {
+        auto terminated = [](const auto& text, uint32_t length) {
+            return length < text.size() && std::ranges::find(text, '\0') == text.begin() + length;
+        };
+        return !version && bytes == sizeof(*this) && terminated(profile, profileLength) &&
+               terminated(container, containerLength);
+    }
+};
+static_assert(sizeof(SandboxAttributes) == 0x450);
+inline constexpr std::string_view mobileContainers = "/private/var/mobile/Containers/Data/Application/";
+inline bool applicationContainer(std::string_view path) {
+    if (!path.starts_with(mobileContainers)) return false;
+    path.remove_prefix(mobileContainers.size());
+    if (path.size() != 36) return false;
+    for (size_t i = 0; i < path.size(); ++i) {
+        auto c = path[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F')) return false;
+    }
+    return true;
+}
+
+// The original mobile account on this image is a member of these groups.
+// Validate the supplied list only. Never synthesize supplementary groups.
+inline bool mobileGroups(const auto& credentials) {
+    if (!credentials.valid() || credentials.uid != 501 || credentials.gid != 501) return false;
+    for (uint32_t i = 1; i < credentials.groupCount; ++i) {
+        auto g = credentials.groups[i];
+        if (g != 250 && g != 286 && g != 299) return false;
+        for (uint32_t j = 1; j < i; ++j) if (credentials.groups[j] == g) return false;
+    }
+    return true;
+}
 struct Coalition {
     uint64_t id;
     uint32_t role, reserved;
@@ -84,7 +144,7 @@ inline bool supportedAttributeLayout(uint64_t bytes) {
 }
 
 // XNU osfmk/kern/cs_blobs.h.
-constexpr uint8_t systemServiceLaunch = 1;
+constexpr uint8_t systemServiceLaunch = 1, applicationLaunch = 3;
 // XNU bsd/sys/spawn.h and bsd/kern/kern_exit.c.
 constexpr uint32_t panicOnCrash = 0x1, panicOnNonzeroExit = 0x2;
 constexpr uint32_t appDefault = 0x100, daemonInteractive = 0x400, daemonAdaptive = 0x600;
@@ -95,8 +155,13 @@ struct Policy {
     uint32_t processType = 0, crashBehavior = 0, taskSecurity = 0;
     uint8_t launchType = 0;
     bool replace = false;
+    std::string signingIdentifier{}, container{};
 
     bool systemService() const { return launchType == systemServiceLaunch; }
+    bool systemApplication() const {
+        return launchType == applicationLaunch && processType == appDefault && !replace &&
+               !taskSecurity && !crashBehavior;
+    }
 
     const char* unsupportedBehavior() const {
         if (crashBehavior & ~(panicOnCrash | panicOnNonzeroExit)) return "crash-policy";
@@ -147,7 +212,7 @@ inline bool defaultExtensions(std::span<uint8_t> data, const Policy& policy) {
         for (size_t offset : {170u, 171u, 177u, 178u, 179u}) data[offset] = 0;
     }
     // These fields are checked separately before the child is created.
-    if (policy.systemService()) data[0xa8] = 0;
+    if (policy.systemService() || policy.systemApplication()) data[0xa8] = 0;
     std::ranges::fill(data.subspan(0x24, 4), 0);
     std::ranges::fill(data.subspan(0x94, 4), 0);
     // Extension pointers and additional scalar fields must be inactive.

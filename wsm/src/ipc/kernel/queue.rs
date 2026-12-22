@@ -222,6 +222,10 @@ impl Kernel {
             return Err(BAD_HEADER);
         }
         let descriptors = message::descriptors(&packet.bytes)?;
+        let system = state.tasks.get(&t).ok_or(INVALID_DEST)?.boot_system;
+        if !system && descriptors.iter().any(|&off| packet.bytes[off + 10] == FILE_READER) {
+            return Err(SEND_INVALID_MEMORY);
+        }
         let mappings = message::open(&packet)?;
         let b = &mut packet.bytes;
         let bits = word(b, 0);
@@ -231,9 +235,10 @@ impl Kernel {
         let local = (bits >> 8) & 255;
         let voucher = word(b, 16);
         let voucher_disp = (bits >> 16) & 255;
+        let null_reply = system && bits == 0x1112 && reply == 0;
         if !(17..=21).contains(&remote)
             || !matches!((voucher, voucher_disp), (0, 0) | (1.., 17 | 19))
-            || (reply == 0 && local != 0)
+            || (reply == 0 && local != 0 && !null_reply)
             || (reply != 0 && !(17..=21).contains(&local))
         {
             return Err(BAD_HEADER);
@@ -290,7 +295,9 @@ impl Kernel {
                 made_sends.push(dest.id);
             }
             let mut new_bits = (bits & 0x80000000) | ((dest.kind as u32) << 8);
-            if reply != 0 {
+            if null_reply {
+                new_bits |= local;
+            } else if reply != 0 {
                 let right = space.take(reply, local).map_err(|_| 0x10000009u32)?;
                 if state.managed_port(right.id) {
                     return Err(SEND_INVALID_RIGHT);
@@ -315,6 +322,11 @@ impl Kernel {
                     21 => 18,
                     _ => return Err(SEND_INVALID_RIGHT),
                 };
+                // A fence can die while the sender waits for queue space.
+                if system && ty == 0 && disposition == 19 && matches!(space.get(word(b, off)), Ok(Right::Dead(_))) {
+                    put(b, off, u32::MAX);
+                    continue;
+                }
                 let mut stage = |slot, source| -> Kr<()> {
                     if source != 0 && source != u32::MAX {
                         let right = space
@@ -440,12 +452,13 @@ impl Kernel {
         if was_full {
             state.wake_senders(id);
         }
-        if too_large {
+        let denied = !state.tasks[&t].boot_system && msg.mappings.iter().any(SharedMapping::is_read_only_file);
+        if too_large || denied {
             state.discard_replies(&msg);
             state.kill(msg.receivers());
             state.notify_no_senders();
             state.collect_fileports();
-            return Err(0x10004004);
+            return Err(if denied { RCV_INVALID_DATA } else { 0x10004004 });
         }
         let Message {
             sender:

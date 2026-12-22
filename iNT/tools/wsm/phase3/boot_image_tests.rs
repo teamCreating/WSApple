@@ -29,6 +29,7 @@ fn boot_bootstrap_image_requires_private_direct_children_and_current_version() {
         let (mut child, _) = worker(&mut root, port, 2);
         if (pid, uid, gid) != (1, 0, 0) {
             assert_ne!(publish_image(&mut child, 2, b"child"), 0);
+            assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 2), 0);
             continue;
         }
         assert_ne!(publish_image(&mut child, 1, b"wrong"), 0);
@@ -40,6 +41,195 @@ fn boot_bootstrap_image_requires_private_direct_children_and_current_version() {
         assert!(peer_image(&mut root, 2, 2, 16).is_none());
         assert!(peer_image(&mut child, 2, 2, 16).is_none());
         assert!(peer_image(&mut child, 1, 1, 16).is_none());
+    }
+}
+
+fn foreground(task: &mut Task, pid: u32) -> Option<(u32, [u32; 4])> {
+    let mut audit = [u32::MAX; 4];
+    let id = unsafe { phase3_boot_foreground_task_v1(task, pid, &mut audit) };
+    if id == 0 {
+        assert_eq!(audit, [0; 4]);
+        return None;
+    }
+    Some((id, audit))
+}
+
+#[test]
+fn boot_bootstrap_foreground_requires_verified_proxy_exec_and_parent_approval() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let port = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(port, port, 20), 0);
+    let (mut broker, _) = proxy(&mut root, port, 0, 0, 0).unwrap();
+    let (mut app, _) = worker(&mut root, port, 4);
+    let (mut sibling, _) = worker(&mut root, port, 5);
+    assert_eq!(publish_image(&mut broker, 2, b"proxy"), 0);
+    assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    assert_eq!(phase3_boot_exec(&mut broker, 3), 0);
+    assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    assert_eq!(publish_image(&mut broker, 3, b"service"), 0);
+    assert_eq!(publish_image(&mut sibling, 5, b"service"), 0);
+    assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut root), 0);
+    assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut sibling), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&broker, 4, 501, 501, 4), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&app, 4, 501, 501, 4), 0);
+    for (pid, uid, gid, version) in [(1, 0, 0, 1), (2, 0, 0, 3), (4, 0, 501, 4),
+                                    (4, 501, 0, 4), (4, 501, 501, 5), (9, 501, 501, 4)] {
+        assert_ne!(phase3_boot_mark_foreground_v1(&root, pid, uid, gid, version), 0);
+    }
+    assert_eq!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
+    assert_eq!(foreground(&mut broker, 4), None);
+    assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    for pid in [0, 1, 2, 5, u32::MAX] {
+        assert_eq!(foreground(&mut broker, pid), None);
+    }
+    assert_eq!(foreground(&mut root, 4), None);
+    assert_eq!(foreground(&mut sibling, 4), None);
+    assert_eq!(foreground(&mut app, 4), None);
+    // Launchd's completed grant precedes the app's first publication and message.
+    let expected = Some((app.0.pid(), [4, 501, 501, 4]));
+    assert_eq!(foreground(&mut broker, 4), expected);
+    // Before the foreground app publishes its image, peer_image stays unavailable.
+    assert!(peer_image(&mut broker, 4, 4, 16).is_none());
+    assert_eq!(publish_image(&mut app, 4, b"app"), 0);
+    assert_eq!(foreground(&mut broker, 4), expected);
+    assert_eq!(broker.0.last_boot_audit(), None);
+    assert_eq!(broker.0.last_sender(), 0);
+    // TaskNameBroker can audit the published foreground app before its first IPC,
+    // strictly matching PID and audit version; non-brokers and wrong versions fail.
+    assert_eq!(peer_image(&mut broker, 4, 4, 16), Some(b"app".to_vec()));
+    assert!(peer_image(&mut broker, 4, 5, 16).is_none());
+    assert!(peer_image(&mut sibling, 4, 4, 16).is_none());
+    assert!(peer_image(&mut app, 2, 3, 16).is_none());
+    assert_eq!(phase3_boot_exec(&mut app, 6), 0);
+    assert_eq!(publish_image(&mut app, 6, b"replacement"), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 6), 0);
+    assert_eq!(foreground(&mut broker, 4), None);
+    assert!(peer_image(&mut broker, 4, 4, 16).is_none());
+    assert!(peer_image(&mut broker, 4, 6, 16).is_none());
+}
+
+#[test]
+fn boot_bootstrap_foreground_expires_on_exit_pid_reuse_and_broker_exec() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let port = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(port, port, 20), 0);
+    let (mut broker, _) = proxy(&mut root, port, 0, 0, 0).unwrap();
+    assert_eq!(phase3_boot_exec(&mut broker, 3), 0);
+    assert_eq!(publish_image(&mut broker, 3, b"service"), 0);
+    assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    let baseline = root.0.stats().unwrap().tasks;
+    let (app, _) = worker(&mut root, port, 4);
+    assert_eq!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
+    let original = app.0.pid();
+    assert_eq!(foreground(&mut broker, 4), Some((original, [4, 501, 501, 4])));
+    drop(app);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while root.0.stats().unwrap().tasks != baseline {
+        assert!(Instant::now() < deadline, "foreground worker did not detach");
+        std::thread::yield_now();
+    }
+    assert_eq!(foreground(&mut broker, 4), None);
+    let (replacement, _) = worker(&mut root, port, 4);
+    assert_ne!(replacement.0.pid(), original);
+    assert_eq!(foreground(&mut broker, 4), None);
+    assert_eq!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
+    assert_eq!(foreground(&mut broker, 4), Some((replacement.0.pid(), [4, 501, 501, 4])));
+    assert_eq!(phase3_boot_exec(&mut broker, 5), 0);
+    assert_eq!(publish_image(&mut broker, 5, b"replacement"), 0);
+    assert_ne!(phase3_boot_enable_task_name_broker_v1(&mut broker), 0);
+    assert_eq!(foreground(&mut broker, 4), None);
+}
+
+#[test]
+fn boot_bootstrap_foreground_reply_checks_all_three_live_images_without_granting_peers() {
+    for replaced in ["receiver", "issuer", "app", "reused"] {
+        let mut rpc = Rpc::queued_with_server(|root, bootstrap| {
+            let (mut service, port) = proxy(root, bootstrap, 0, 0, 0).unwrap();
+            assert_eq!(phase3_boot_exec(&mut service, 4), 0);
+            assert_eq!(publish_image(&mut service, 4, b"broker"), 0);
+            (service, port)
+        });
+        let baseline = rpc.root.0.stats().unwrap().tasks;
+        let (mut app, _) = worker(&mut rpc.root, rpc.service, 5);
+        let issuer = rpc.server.0.pid();
+        let id = app.0.pid();
+        let broker = [2, 0, 0, 4];
+        let target = [5, 501, 501, 5];
+        let valid = |task: &mut Task| {
+            phase3_boot_valid_foreground_reply_v1(task, issuer, &broker, id, &target) == 0
+        };
+        let caller = rpc.caller.0.pid();
+        let audit = |[pid, uid, gid, version]: [u32; 4]| BootAudit { pid, uid, gid, version };
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.root), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.server), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.caller), 0);
+        assert_eq!(publish_image(&mut rpc.caller, 3, b"receiver"), 0);
+        assert_eq!(phase3_boot_enable_foreground_receiver_v1(&mut rpc.caller), 0);
+        assert_ne!(phase3_boot_mark_foreground_v1(&rpc.root, 3, 501, 501, 3), 0);
+        if replaced != "app" {
+            assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+        }
+        if replaced != "issuer" {
+            assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut rpc.server), 0);
+        }
+        assert!(!valid(&mut rpc.caller));
+        let once = rpc.claim();
+        send_header(&mut rpc.server, [18, 24, once, 0, 0, 0x201]);
+        assert!(!valid(&mut rpc.caller));
+        let receiver = &mut *rpc.caller;
+        assert_eq!(receiver.0.mach_msg(&mut receiver.1, 0, 0, BUF, 64, rpc.reply, 0x102, 0), 0);
+        if replaced == "app" {
+            assert!(!valid(receiver));
+            assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+        } else if replaced == "issuer" {
+            assert!(!valid(receiver));
+            assert_eq!(phase3_boot_enable_task_name_broker_v1(&mut rpc.server), 0);
+        }
+        assert!(valid(receiver));
+        assert!(foreground(receiver, 5).is_none());
+        assert_eq!(publish_image(&mut app, 5, b"app"), 0);
+        assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut app), 0);
+        assert!(valid(receiver));
+        assert!(peer_image(receiver, 5, 5, 16).is_none());
+        assert_eq!(peer_image(&mut rpc.server, 5, 5, 16), Some(b"app".to_vec()));
+        assert_eq!(receiver.0.last_sender(), issuer);
+        assert_eq!(receiver.0.last_boot_audit(), Some(audit(broker)));
+        assert!(!valid(&mut app) && !valid(&mut rpc.server) && !valid(&mut rpc.root));
+        for index in 0..4 {
+            let (mut bad_broker, mut bad_target) = (broker, target);
+            bad_broker[index] ^= 1;
+            bad_target[index] ^= 1;
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, issuer, &bad_broker, id, &target), 0);
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, issuer, &broker, id, &bad_target), 0);
+        }
+        for (source, subject) in [(caller, id), (id, issuer), (issuer, caller), (issuer, issuer), (0, id), (issuer, 0)] {
+            assert_ne!(phase3_boot_valid_foreground_reply_v1(receiver, source, &broker, subject, &target), 0);
+        }
+        match replaced {
+            "receiver" => {
+                assert_eq!(phase3_boot_exec(receiver, 6), 0);
+                assert_eq!(publish_image(receiver, 6, b"receiver"), 0);
+                assert_ne!(phase3_boot_enable_foreground_receiver_v1(receiver), 0);
+            }
+            "issuer" => assert_eq!(phase3_boot_exec(&mut rpc.server, 6), 0),
+            "app" => assert_eq!(phase3_boot_exec(&mut app, 6), 0),
+            _ => {
+                drop(app);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rpc.root.0.stats().unwrap().tasks != baseline {
+                    assert!(Instant::now() < deadline, "foreground worker did not detach");
+                    std::thread::yield_now();
+                }
+                assert!(!valid(receiver));
+                let (replacement, _) = worker(&mut rpc.root, rpc.service, 5);
+                assert_ne!(replacement.0.pid(), id);
+                assert_eq!(phase3_boot_mark_foreground_v1(&rpc.root, 5, 501, 501, 5), 0);
+                assert!(!valid(receiver));
+            }
+        }
+        assert!(!valid(receiver));
     }
 }
 

@@ -49,15 +49,19 @@ impl Kernel {
             return Err(INVALID_RIGHT);
         }
         audit.version = version;
+        let proxy = worker.boot_proxy;
         worker.boot_proxy = false;
         state.end_boot_image(task);
+        if proxy {
+            state.tasks.get_mut(&task).unwrap().boot_image.role = boot_image::LaunchRole::ProxyService;
+        }
         Ok(0)
     }
 
     // Host-verified system proxies may drop to an enabled profile, GID first.
     // Enqueue takes a copy of BootAudit under this same lock.
     pub(crate) fn drop_boot_ids(&self, task: Id, uid: u32, gid: u32) -> Kr<u32> {
-        const ENABLED: &[u32] = &[501, 272, 33, 266, 64, 276, 263];
+        const ENABLED: &[u32] = &[501, 272, 33, 241, 266, 64, 276, 263];
         let mut state = self.state.lock().unwrap();
         if state.stopped || !ENABLED.contains(&gid) {
             return Err(INVALID_RIGHT);
@@ -115,6 +119,9 @@ impl Kernel {
         task.boot_system = system;
         if system && supervisor {
             task.boot_image.parent = Some(parent);
+            if !proxy && (audit.uid, audit.gid) == (501, 501) {
+                task.boot_image.role = boot_image::LaunchRole::DirectMobile;
+            }
         }
         let space = state.space(child);
         let name = space.grant(transfer);
