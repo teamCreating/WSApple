@@ -3392,7 +3392,7 @@ static int appleKeyStoreRPC() {
     CHECK(!callMethod(7, h0, 1, 0) && msg[8] == 0 && msg[10] == 1 && msg[11] == 0x4 && msg[12] == 0);
     CHECK(!callMethod(7, hBad, 1, 0) && msg[8] == iuwp::IOKeyStore::badArgument);
 
-    // 8. Selectors 0x11 / 0x23 (aks_get_device_state / aks_get_extended_device_state) via OOL buffer.
+    // 8. Selectors 0x11 / 0x23 (aks_get_device_state / aks_get_extended_device_state) via OOL and inline buffers.
     constexpr uint64_t outBuf = 2048;
     std::memset(reinterpret_cast<uint8_t*>(msg) + outBuf, 0, 128);
     CHECK(!callMethod(0x23, h0, 0, 0, outBuf, 128) && msg[8] == 0);
@@ -3400,16 +3400,23 @@ static int appleKeyStoreRPC() {
     auto expectedDer = iuwp::IOKeyStore::deviceStateDer();
     CHECK(derLen == expectedDer.size() && expectedDer[0] == 0x31 &&
           !std::memcmp(reinterpret_cast<uint8_t*>(msg) + outBuf, expectedDer.data(), derLen));
-    // Short output buffer fails with kIOReturnNoSpace.
+    // Inline structure output + short inline buffer (kIOReturnNoSpace) + bad handle.
+    CHECK(!callMethod(0x11, h0, 0, 128) && msg[8] == 0 && msg[9] == expectedDer.size() &&
+          !std::memcmp(msg + 10, expectedDer.data(), expectedDer.size()));
+    CHECK(!callMethod(0x11, h0, 0, 4) && msg[8] == iuwp::IOKeyStore::noSpace);
     CHECK(!callMethod(0x11, h0, 0, 0, outBuf, 4) && msg[8] == iuwp::IOKeyStore::noSpace);
+    CHECK(!callMethod(0x23, hBad, 0, 128) && msg[8] == iuwp::IOKeyStore::badArgument);
 
-    // 9. Selector 0x1f (aks_get_configuration -> empty DER SET {0x31, 0x00}).
+    // 9. Selector 0x1f (aks_get_configuration -> empty DER SET {0x31, 0x00}); bad handle fails.
     CHECK(!callMethod(0x1f, h0, 0, 0, outBuf, 128) && msg[8] == 0 && msg[11] == 2);
     CHECK(reinterpret_cast<uint8_t*>(msg)[outBuf] == 0x31 && reinterpret_cast<uint8_t*>(msg)[outBuf + 1] == 0x00);
+    CHECK(!callMethod(0x1f, hBad, 0, 128) && msg[8] == iuwp::IOKeyStore::badArgument);
 
-    // 10. Selector 0x08 (aks_lock_device), 0x1a/0x1b (aks_assert_hold/drop) succeed; unsupported selector fails closed.
+    // 10. Selector 0x08 (aks_lock_device), 0x1a/0x1b (aks_assert_hold/drop) succeed; bad handle & unsupported selector fail closed.
     CHECK(!callMethod(0x08, h0, 0, 0) && msg[8] == 0);
+    CHECK(!callMethod(0x08, hBad, 0, 0) && msg[8] == iuwp::IOKeyStore::badArgument);
     CHECK(!callMethod(0x1a, h0, 0, 0) && msg[8] == 0);
+    CHECK(!callMethod(0x1a, hBad, 0, 0) && msg[8] == iuwp::IOKeyStore::badArgument);
     CHECK(!callMethod(0x1b, h0, 0, 0) && msg[8] == 0);
     CHECK(!callMethod(0x42, {}, 0, 0) && msg[8] == iuwp::IOKeyStore::unsupported);
 
