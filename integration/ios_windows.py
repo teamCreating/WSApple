@@ -169,10 +169,20 @@ class Shortcut:
         with self.start() as (log, _, timing):
             if measure:
                 log_seen = qpc()
-            app.wait(lambda: not user.IsIconic(app.hwnd), "shortcut restore", timeout=15,
+            restored = None
+
+            def drawable():
+                nonlocal restored
+                if user.IsIconic(app.hwnd):
+                    return False
+                if measure and restored is None:
+                    restored = qpc()
+                return min(app.client_extent()) > 0
+
+            app.wait(drawable, "shortcut restore with a nonempty client", timeout=15,
                      poll_ms=2 if measure else 50)
             if measure:
-                restored = qpc()
+                client_ready = qpc()
             if ready is not None:
                 app.wait(ready, "restored application content", timeout=15,
                          poll_ms=5 if measure else 50)
@@ -183,7 +193,8 @@ class Shortcut:
                 frequency = ct.c_longlong()
                 if not kernel.QueryPerformanceFrequency(ct.byref(frequency)):
                     raise ct.WinError(ct.get_last_error())
-                elapsed = [(tick - start) * 1000 / frequency.value for tick in (log_seen, restored, content)]
+                elapsed = [(tick - start) * 1000 / frequency.value
+                           for tick in (log_seen, restored, client_ready, content)]
         if (before != windows(self.desktop) or not app.owns(app.hwnd)
                 or b"iUWP window reused" not in log.read_bytes()):
             raise AssertionError("relaunch did not keep the original PID and HWND")
@@ -408,7 +419,7 @@ def write_activation_report(options, firmware, samples, ipa):
                "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
-    log_seen, restored, content = zip(*samples)
+    log_seen, restored, client_ready, content = zip(*samples)
     ordered = sorted(content)
     percentile = lambda value: ordered[max(0, (len(ordered) * value + 99) // 100 - 1)]
     def digest(path):
@@ -430,6 +441,7 @@ def write_activation_report(options, firmware, samples, ipa):
         "percentile_method": "nearest-rank",
         "log_observed_ms": log_seen,
         "non_iconic_observed_ms": restored,
+        "client_ready_ms": client_ready,
         "activation_restore_ms": content,
         "p50_ms": percentile(50),
         "p95_ms": percentile(95),
@@ -440,6 +452,7 @@ def write_activation_report(options, firmware, samples, ipa):
             "ipa": digest(ipa),
             "harness": digest(Path(__file__)),
             "shortcut_helper": digest(ROOT / "integration/ios_link.ps1"),
+            "window_helper": digest(ROOT / "iNT/tests/lifecycle.py"),
         },
     }
     path = options.evidence / "activation-performance.json"

@@ -1321,3 +1321,9 @@ Earlier baseline d309ef8 on LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro
 Preserve local IPC traces and report unsupported methods without assuming volume state. Rebuilt x64 (SHA-256 prefix 10128A42CAC996DE), 53 Phase 5A collector tests passed. Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300. Guest iPhone14,7 d27ap iOS 27.3 24C69. Earlier default-clock runs d309ef8 and d3cf2da had identical runtime, bridge and sessiond hashes and pending SpringBoard 5b9175 and backboardd 5b8d92 sends without matching receive traces. They ended on timeout and instruction budget respectively, both without a verified panel.
 
 On the new host Calculator isolation and FileManager cancel/save passed. Routing framework mapped, but two restore runs failed before G2. The second trace in .local/phase5b/21RK00A5CD-d27ap-24C69-ac57422-repeat.log shows a zero client dimension during capture. The first exception was truncated.
+
+## 2026-12-23T05:18:48.5844182+08:00 — Wait for a drawable client during shortcut restoration
+
+Keep the original 15 second restore deadline and verify ownership before reading client geometry. An empty client during restoration delays capture. Record client readiness on the same clock and fingerprint lifecycle.py. Content checks and total latency include this wait.
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 26300. Guest iPhone14,7 (d27ap), iOS 27.3 24C69. Report .local/phase5b/21RK00A5CD-d27ap-24C69-9c19d7b-client. Routing 2.5.3 verified its framework, retained PID 60520 HWND 4329176 for all 30 Favorites restores and passed a fresh G2 query with TLS. P50 206.4606 ms passed. P95 695.9427 ms exceeded 500 ms. Four samples exceeded 500 ms. Three were already slow when IsIconic cleared and one spent another 532 ms after client readiness. Cause unresolved.

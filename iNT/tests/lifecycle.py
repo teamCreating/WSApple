@@ -134,13 +134,18 @@ class Window:
         if not user.PostMessageW(self.hwnd, message, wparam, lparam):
             raise ct.WinError(ct.get_last_error())
 
-    def client_size(self):
+    def client_extent(self):
+        """A restoring window can have an empty client even after IsIconic clears."""
         rect = wt.RECT()
         if not self.owns(self.hwnd) or not user.GetClientRect(self.hwnd, ct.byref(rect)):
             raise AssertionError("lost the test window")
-        if not rect.right or not rect.bottom:
-            raise AssertionError("missing client area")
         return rect.right, rect.bottom
+
+    def client_size(self):
+        size = self.client_extent()
+        if min(size) <= 0:
+            raise AssertionError("missing client area")
+        return size
 
     def client_image(self):
         """Ask only the test window to paint its entire client area, including letterboxing."""
