@@ -19,6 +19,7 @@ import time
 import zipfile
 
 from PIL import ImageChops
+from PIL.PngImagePlugin import PngInfo
 
 from ios_editor import exercise_editor
 
@@ -373,9 +374,21 @@ def query_train(shortcut, train, record):
 
 
 def exercise(options):
+    host_command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
+                    "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
+                    "$os=Get-CimInstance Win32_OperatingSystem; "
+                    "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; "
+                    "os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
+    host = json.loads(subprocess.check_output(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", host_command], text=True))
+
     def record(name, image):
         if options.evidence:
-            image.save(options.evidence / (name + ".png"))
+            metadata = PngInfo()
+            metadata.add_text("WSApple experiment host", json.dumps(host, ensure_ascii=False))
+            metadata.add_text("WSApple guest model", options.guest_model or "")
+            metadata.add_text("WSApple guest iOS", f"{info['firmware']['version']} ({info['firmware']['build']})")
+            image.save(options.evidence / (name + ".png"), pnginfo=metadata)
 
     if options.evidence:
         options.evidence.mkdir(parents=True, exist_ok=True)
@@ -383,6 +396,16 @@ def exercise(options):
         workspace = Path(temp) / "工作 区"
         info = json.loads(subprocess.check_output([options.tool, "prepare", "--source",
                                                    options.sysroot, "--out", workspace]))
+        if options.evidence:
+            report = {
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "host": host,
+                "guest_model_label": options.guest_model,
+                "guest_os": {"version": info["firmware"]["version"],
+                             "build": info["firmware"]["build"]},
+            }
+            (options.evidence / "experiment.json").write_text(
+                json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print("iOS", info["firmware"]["version"], info["firmware"]["build"], flush=True)
         labels = [key for key in ("calculator", "filemanager", "routing") if getattr(options, key)]
         for label, identifier, digest in verified_releases(*labels):

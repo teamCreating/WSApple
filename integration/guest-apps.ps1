@@ -58,6 +58,8 @@ if ($ActivationRepeat) {
         throw 'Activation measurements require Phase5B-iOS, -RoutingIpa and -ExperimentGuestModel.'
     }
     $options += '--activation-repeat', $ActivationRepeat, '--guest-model', $ExperimentGuestModel
+} elseif ($ExperimentGuestModel) {
+    $options += '--guest-model', $ExperimentGuestModel
 }
 if ($Evidence) {
     $options += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
