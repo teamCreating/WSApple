@@ -1002,6 +1002,28 @@ class BootEvidence(unittest.TestCase):
             self.assertTrue(report["targetImagesVerified"])
             self.assertEqual(phase5a.os.environ["IUWP_BOOT_IPC_TRACE"], "1")
             self.assertEqual(phase5a.os.environ["IUWP_SUPERVISED"], "1")
+
+    def test_model_labels_are_report_only(self):
+        code, report = self.run_collector("--host-model", " workstation A ", "--guest-model", "phone (board)")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["hostModelLabel"], "workstation A")
+        self.assertEqual(report["guestModelLabel"], "phone (board)")
+        for value in ("--host-model", "--guest-model", "workstation A", "phone (board)"):
+            self.assertNotIn(value, report["command"])
+
+    def test_omitted_model_labels_are_unknown(self):
+        code, report = self.run_collector()
+        self.assertEqual(code, 0)
+        self.assertIsNone(report["hostModelLabel"])
+        self.assertIsNone(report["guestModelLabel"])
+
+    def test_blank_model_labels_fail_before_boot(self):
+        for flag in ("--host-model", "--guest-model"):
+            with self.subTest(flag=flag), self.assertRaises(SystemExit) as error:
+                phase5a.main([*self.args, flag, "  "])
+            self.assertEqual(error.exception.code, 2)
+            self.assertFalse(self.evidence.exists())
+
     def test_boot_clock_divisor_is_opt_in_and_keeps_host_timeout(self):
         flag = "--boot-clock-divisor"
         for index, (options, expected) in enumerate((((), 1), ((flag, "1"), 1), ((flag + "=64",), 64))):

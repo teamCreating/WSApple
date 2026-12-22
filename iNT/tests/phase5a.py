@@ -2083,6 +2083,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("--host", type=Path, default=default_host())
+    parser.add_argument("--host-model", type=str.strip, help="Windows machine label for the report")
+    parser.add_argument("--guest-model", type=str.strip, help="iOS device and board label for the report")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
@@ -2101,6 +2103,8 @@ def main(argv=None):
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
+    if args.host_model == "" or args.guest_model == "":
+        parser.error("model labels cannot be blank")
     if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
         parser.error("--boot-clock-divisor may only be specified once")
     divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
@@ -2132,6 +2136,7 @@ def main(argv=None):
         if not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
+              "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,

@@ -70,10 +70,19 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 
 ### iOS 5A 进程证据
 
+The optional model labels are recorded as hostModelLabel and guestModelLabel in phase5a.json. Omitted labels are null. Run this setup before either example. Use the device, board and build from the IPSW used to prepare the system root.
+
+```powershell
+$machine = Get-CimInstance Win32_ComputerSystem
+$hostModel = "$($machine.Manufacturer) $($machine.Model)"
+$guestModel = Read-Host 'Guest device, board and iOS build'
+```
+
 在 WSApple 根目录用 `./build.ps1 -Target iNT -Bridge` 配套构建 x64 宿主和私有桥。`$bootRoot` 应包含 SpringBoard、backboardd、原始 launchd.plist、账户和组文件及配套系统服务。每次使用固件目录外的新输出目录。
 
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
+    --host-model $hostModel --guest-model $guestModel `
     --evidence-dir build/ios-5a --boot-process-limit 64 --display 393x852@3 `
     --prepare-log-dirs --prepare-user-dirs --timeout-ms 225000 --instruction-limit 2500000000
 ```
@@ -83,6 +92,7 @@ T3 图形正确性可用 `tests/firmware.py`、`tests/lifecycle.py` 和 `tests/b
 ```powershell
 $evidence = Join-Path 'build' ('ios-5a-window-' + (Get-Date -Format yyyyMMdd-HHmmss))
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `
+    --host-model $hostModel --guest-model $guestModel `
     --evidence-dir $evidence --boot-process-limit 64 --display 390x844@3 `
     --prepare-log-dirs --prepare-user-dirs --disable-missing-jobs --boot-clock-divisor 4 `
     --timeout-ms 1800000 --instruction-limit 12500000000 --window --capture-window-frame
