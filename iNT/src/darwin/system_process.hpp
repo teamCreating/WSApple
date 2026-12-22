@@ -99,8 +99,8 @@ inline uint64_t makeProcessUniqueId() {
     return id;
 }
 
-inline Result executable(const std::filesystem::path& root, std::string_view guest,
-                         std::filesystem::path& target) {
+inline Result mountedExecutable(const std::filesystem::path& root, std::string_view guest,
+                                std::filesystem::path& target) {
     using namespace idroid::darwin;
     if (guest.empty() || guest.front() != '/') return {EINVAL_, true};
     std::wstring extended;
@@ -111,10 +111,17 @@ inline Result executable(const std::filesystem::path& root, std::string_view gue
     return {0};
 }
 
+inline Result executable(const std::filesystem::path& root, std::string_view guest,
+                         std::filesystem::path& target) {
+    // Only redirect the file lookup. The original guest path and argv travel
+    // separately to the new image, including when launchd invokes a link.
+    return mountedExecutable(root, Mounts::systemImagePath(guest), target);
+}
+
 inline Result applicationExecutable(const std::filesystem::path& bundle, std::string_view guest,
                                     std::filesystem::path& target) {
     if (!guest.starts_with(Mounts::app)) return {idroid::darwin::EACCES_, true};
-    return executable(bundle, guest.substr(Mounts::app.size() - 1), target);
+    return mountedExecutable(bundle, guest.substr(Mounts::app.size() - 1), target);
 }
 
 inline bool matchesInstalledImage(Bytes image, std::string_view sha256) {

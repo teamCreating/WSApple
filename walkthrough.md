@@ -1017,3 +1017,9 @@ fresh5 的一次 F8 已抵达 backboardd，SpringBoard 未能逐次处理手势�
 在 24C69 的导出清单和进程证据中补入 /usr/libexec/configd，便于跟踪 Setup 依赖的系统配置服务。保留两项核心启动目标和原始 launchd.plist。诊断卷只有在程序缺失时才停用该作业。
 
 test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机系统根已核对原版文件的 SHA-256 为 13993D0A15FA76AA03F8F2BB8A141363F73665817B49F16BAE09208EB88DC612，启动和服务可用性待新卷实测。
+
+## 2026-12-22 09:00:25 UTC+08:00 · iOS 5A · 解析原版 data-protection 作业的系统链接
+
+24C69 的 launchd 内嵌作业执行 /usr/libexec/init_data_protection，旧卷记录 ENOENT。核对 APFS 后确认它是指向同目录 seputil 的相对符号链接。提取清单改收原版普通文件，系统卷的 readlink、打开文件和 spawn 共用该条精确路径映射。保留调用方传入的 argv 和可执行路径，不解析宿主链接，也不改变应用包的路径解析。
+
+独立构建的 SystemRoot.test_boot_spawns_system_image_link 通过，覆盖目标缺失、相似路径、规范路径及子进程身份。test_phase5a.py 41 项通过。是否可完成该作业和进入主屏仍需在新数据卷验证。

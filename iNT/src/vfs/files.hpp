@@ -315,6 +315,10 @@ private:
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
             }
+            if (auto image = Mounts::systemImagePath(name); image != name) {
+                if (link) *link = image.substr(image.rfind('/') + 1);
+                name = image;
+            }
         }
         if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
         if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&

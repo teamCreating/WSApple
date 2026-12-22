@@ -476,6 +476,21 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout), (125, b""), p.stderr)
         self.assertIn(b"--boot", p.stderr)
 
+    def test_boot_spawns_system_image_link(self):
+        image = self.root / "sbin/launchd"
+        image.parent.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        target = self.root / "usr/libexec/seputil"
+        target.parent.mkdir()
+        for mode in ("missing", "1"):
+            with self.subTest(mode=mode):
+                if mode == "1":
+                    target.write_bytes(probe)
+                p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--guest-env", f"SPAWN_LINK={mode}",
+                                    "--timeout-ms", "10000"], capture_output=True, timeout=15)
+                self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
+
     def test_boot_spawns_and_waits_for_child(self):
         image = self.root / "sbin/launchd"
         image.parent.mkdir()

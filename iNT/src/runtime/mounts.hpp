@@ -176,6 +176,11 @@ struct Mounts {
         }
         return 0;
     }
+    // The extracted system image contains regular files only. Resolve the
+    // verified same-directory APFS link without following host links.
+    static constexpr std::string_view systemImagePath(std::string_view path) {
+        return path == "/usr/libexec/init_data_protection" ? "/usr/libexec/seputil" : path;
+    }
     static constexpr std::string_view app = "/App/";
     static constexpr std::string_view data = "/Data/";
     static constexpr std::string_view systemDataRoot = "/private/var";

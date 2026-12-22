@@ -732,6 +732,27 @@ static int clock_sample(word sequence) {
     return output(1, sample, sizeof sample) != sizeof sample;
 }
 
+static int system_image_link(long pid, int argc, char **argv, char **apple, int missing) {
+    char *path = "/usr/libexec/init_data_protection";
+    if (pid != 1) {
+        if (argc != 1 || !same(argv[0], path) ||
+            !same(*apple, "executable_path=/usr/libexec/init_data_protection")) return 1;
+        return 0;
+    }
+    char target[8] = {0}, resolved[1024];
+    if (call(58, (word)path, (word)target, sizeof target, 0, 0, 0) != 7 || !same(target, "seputil") ||
+        call(58, (word)"/usr/libexec/init_data_protection-other", (word)target, sizeof target, 0, 0, 0) != -2) return 2;
+    unsigned child, status;
+    char *args[] = {path, 0}, *env[] = {"SPAWN_LINK=1", 0};
+    long fd = call(5, (word)path, 0, 0, 0, 0, 0);
+    if (missing) return fd != -2 || spawn(&child, path, 0, args, env) != -2;
+    if (fd < 0 || call(92, fd, 50, (word)resolved, 0, 0, 0) ||
+        !same(resolved, "/usr/libexec/seputil") || call(6, fd, 0, 0, 0, 0, 0)) return 3;
+    if (spawn(&child, path, 0, args, env)) return 4;
+    if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status) return 5;
+    return 0;
+}
+
 static int clock_tree(void) {
     unsigned pid, status;
     char *args[] = {"spawn-child", "--clock-sample", 0};
@@ -746,6 +767,8 @@ int main(int argc, char **argv, char **envp, char **apple) {
     if (argc == 3 && same(argv[1], "--app-parent")) return app_parent(0, argv[2]);
     if (argc == 3 && same(argv[1], "--app-tamper")) return app_parent(1, argv[2]);
     const long pid = call(20, 0, 0, 0, 0, 0, 0);
+    if (envp[0] && same(envp[0], "SPAWN_LINK=1")) return system_image_link(pid, argc, argv, apple, 0);
+    if (envp[0] && same(envp[0], "SPAWN_LINK=missing")) return system_image_link(pid, argc, argv, apple, 1);
     if (pid == 1) {
         unsigned policy = 2;
         for (char **entry = envp; *entry; ++entry) {

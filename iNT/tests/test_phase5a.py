@@ -468,6 +468,8 @@ class BootEvidence(unittest.TestCase):
                   "com.apple.distnoted.xpc.daemon", "com.apple.followupd", "com.apple.configd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
+        self.assertIn("usr/libexec/seputil", extra)
+        self.assertNotIn("usr/libexec/init_data_protection", extra)
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
         self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
         self.assertEqual(phase5a.SERVICES["com.apple.followupd"],

@@ -22,6 +22,7 @@ System/Library/PrivateFrameworks/DeviceManagement.framework/DMDEffectivePolicies
 System/Library/PrivateFrameworks/DeviceManagement.framework/DMDConfigurationDatabaseModel.momd
 System/Library/PrivateFrameworks/SleepDaemon.framework
 usr/libexec/mobileactivationd
+usr/libexec/seputil
 usr/libexec/keybagd
 usr/libexec/applekeystored
 usr/sbin/distnoted
