@@ -1339,3 +1339,11 @@ Keep the original nearest ranks and raw samples. Print and store the inclusive p
 Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 24C69. Routing 2.5.3 verified and mapped its framework, retained PID 62932 and HWND 4591320 through one warmup and 30 measured restores, and passed live G2 with TLS. P50 205.4811 ms and P95 219.0073 ms met both targets. Evidence under .local/phase5b/21RK00A5CD-d27ap-24C69-a725bd3-targets. Earlier latency outliers remain unexplained.
 
 Separate Phase 5A fresh volume on the same labeled machine and guest at 390x844@3, default clock, .local/phase5a/21RK00A5CD-d27ap-24C69-a725bd3/default. Target images verified. The launchd missing-service notice was absent, but AppleKeyStore selector 0 returned unsupported and direct keybagd exited 71. Budget timeout 125, no verified panel or Home interaction. No causal link established. Kept the discovery implementation and omitted the fixed device state from upstream c496c30.
+
+## 2026-12-23T05:49:58.7078416+08:00 — Time native iOS window restoration requests
+
+Recorded QPC before and after ShowWindowAsync and aligned both readings with the shell request. Older hosts yield nulls. The asynchronous return gives no guarantee that the window has painted. Preserved foreground activation and original ownership checks. Six activation tests passed, including malformed and legacy traces.
+
+Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 26300. Guest iPhone14,7 (d27ap), iOS 27.3 24C69. Both Phase5B-iOS suite runs passed Calculator isolation and cleanup, FileManager cancel and UTF-8 save, routing framework mapping and live G2 with TLS. Under .local/phase5b/21RK00A5CD-d27ap-24C69-2710d48-suite the baseline P50 was 207.4139 ms and P95 714.4767 ms. Four slow samples each passed the first content check and were already slow before observing a restored window.
+
+The sibling 2710d48-qpc run used rebuilt iNT SHA-256 prefix 45369edfbf65e18c with one existing initializer warning. PID 61388 and HWND 5443288 retained Favorites. All 30 native timing pairs were present. Request P50/P95 from shell invocation were 172.1583/181.707 ms, maximum API duration 0.062 ms. End-to-end P50/P95 were 214.9527/229.0161 ms. Earlier outliers remain unresolved.

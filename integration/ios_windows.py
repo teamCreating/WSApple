@@ -195,9 +195,12 @@ class Shortcut:
                     raise ct.WinError(ct.get_last_error())
                 elapsed = [(tick - start) * 1000 / frequency.value
                            for tick in (log_seen, restored, client_ready, content)]
+        trace = log.read_bytes()
         if (before != windows(self.desktop) or not app.owns(app.hwnd)
-                or b"iUWP window reused" not in log.read_bytes()):
+                or b"iUWP window reused" not in trace):
             raise AssertionError("relaunch did not keep the original PID and HWND")
+        if measure:
+            elapsed.extend(restore_request_times(trace, start, frequency.value))
         print(f"{self.name} restored PID {app.process.pid} HWND {app.hwnd}", flush=True)
         return elapsed
 
@@ -422,6 +425,19 @@ def qpc():
     return counter.value
 
 
+def restore_request_times(trace, start, frequency):
+    # Async return can follow the first non-iconic observation on another thread.
+    records = [line for line in trace.splitlines() if line.startswith(b"iUWP restore-qpc=")]
+    if not records:
+        return None, None
+    if len(records) != 1 or not re.fullmatch(rb"iUWP restore-qpc=[0-9]+,[0-9]+", records[0]):
+        raise ValueError("invalid native restore timing record")
+    begin, end = map(int, records[0].split(b"=")[1].split(b","))
+    if not start <= begin <= end:
+        raise ValueError("inconsistent native restore timestamps")
+    return (begin - start) * 1000 / frequency, (end - start) * 1000 / frequency
+
+
 def activation_metrics(content):
     """Evaluate the full shortcut-to-content latency using nearest ranks."""
     ordered = sorted(content)
@@ -444,7 +460,7 @@ def write_activation_report(options, firmware, samples, ipa):
                "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
-    log_seen, restored, client_ready, content, attempts = zip(*samples)
+    log_seen, restored, client_ready, content, request, returned, attempts = zip(*samples)
     def digest(path):
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -463,6 +479,8 @@ def write_activation_report(options, firmware, samples, ipa):
         "clock": "Windows QueryPerformanceCounter",
         **activation_metrics(content),
         "log_observed_ms": log_seen,
+        "restore_request_ms": request,
+        "restore_return_ms": returned,
         "non_iconic_observed_ms": restored,
         "client_ready_ms": client_ready,
         "activation_restore_ms": content,

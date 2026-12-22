@@ -1130,10 +1130,17 @@ bool activateDesktop(const wchar_t* home) {
         DWORD length = GetModuleFileNameW(nullptr, ours, 32768);
         if (!queried || !length || length >= 32768 ||
             !std::filesystem::equivalent(ours, theirs, error)) continue;
-        if (IsIconic(window)) ShowWindowAsync(window, SW_RESTORE);
+        LARGE_INTEGER begin{}, end{};
+        if (IsIconic(window)) {
+            QueryPerformanceCounter(&begin);
+            ShowWindowAsync(window, SW_RESTORE);
+            QueryPerformanceCounter(&end);
+        }
         auto popup = GetLastActivePopup(window);
         SetForegroundWindow(popup && IsWindowVisible(popup) ? popup : window);
         std::fputs("iUWP window reused\n", stderr);
+        if (begin.QuadPart && end.QuadPart)
+            std::fprintf(stderr, "iUWP restore-qpc=%lld,%lld\n", begin.QuadPart, end.QuadPart);
         return true;
     }
     return false;
