@@ -306,19 +306,29 @@ def exercise_routing(workspace, shortcut, ipa, record, activation_repeat=0):
         app.marker(b"pointer up")
         app.marker(b"idle frame submitted after input")
 
-        def favorites():
+        def favorites(attempts=None):
+            start = time.perf_counter_ns()
             image = frame(app)
+            captured = time.perf_counter_ns()
             body = image.crop((0, 0, 390, 790))
             changed = ImageChops.difference(image, query).crop((0, 0, 390, 790)).convert("L")
             low, high = body.convert("L").getextrema()
-            return selected(image, 1) and high - low > 80 and sum(changed.histogram()[32:]) > 1000
+            valid = selected(image, 1) and high - low > 80 and sum(changed.histogram()[32:]) > 1000
+            if attempts is not None:
+                checked = time.perf_counter_ns()
+                attempts.append({"frame_ms": (captured - start) / 1e6,
+                                 "validation_ms": (checked - captured) / 1e6, "valid": valid})
+            return valid
 
         app.wait(favorites, "routing Favorites content", timeout=30)
         record("routing-favorites", frame(app))
         shortcut.restore(app, ready=favorites)
         record("routing-restored", frame(app))
-        samples = [shortcut.restore(app, ready=favorites, measure=True)
-                   for _ in range(activation_repeat)]
+        samples = []
+        for _ in range(activation_repeat):
+            attempts = []
+            elapsed = shortcut.restore(app, ready=lambda: favorites(attempts), measure=True)
+            samples.append((*elapsed, attempts))
     # This pinned release ships thin arm64 images. Launch must leave both intact.
     with zipfile.ZipFile(ipa) as archive:
         prefix, = (name.removesuffix("Info.plist") for name in archive.namelist()
@@ -419,7 +429,7 @@ def write_activation_report(options, firmware, samples, ipa):
                "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
-    log_seen, restored, client_ready, content = zip(*samples)
+    log_seen, restored, client_ready, content, attempts = zip(*samples)
     ordered = sorted(content)
     percentile = lambda value: ordered[max(0, (len(ordered) * value + 99) // 100 - 1)]
     def digest(path):
@@ -443,6 +453,7 @@ def write_activation_report(options, firmware, samples, ipa):
         "non_iconic_observed_ms": restored,
         "client_ready_ms": client_ready,
         "activation_restore_ms": content,
+        "content_attempts": attempts,
         "p50_ms": percentile(50),
         "p95_ms": percentile(95),
         "sha256": {
