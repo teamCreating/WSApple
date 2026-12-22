@@ -1299,3 +1299,7 @@ Checked the IPA install, shortcut, console and regression entry points against t
 ## 2026-12-23T04:31:53.0922333+08:00 — Sync Home gesture tracking
 
 Fetched origin. All commits on phase5b-ios are present. Applied the iNT changes from wsapple-modules 3492ec8 so digitizer events preserve the starting edge across the gesture. LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300. Rebuilt x64 and passed io_digitizer and io_digitizer_event without guest firmware. SpringBoard transition remains unverified.
+
+## 2026-12-23T04:33:35.6062459+08:00 — Separate shortcut restoration observations
+
+Record QPC at first observed log, non-minimized window and validated content, before timing file readback. Include the actual shortcut target hash. Observations include polling delays. LENOVO 21RK00A5CD Core Ultra 5 225H Windows 11 Pro 26300, guest iPhone14,7 d27ap iOS 27.3 24C69. Five real routing restores under .local/phase5b/edge1 passed with median 374.75 ms. The log appeared at median 171.66 ms and the window at 348.21 ms.

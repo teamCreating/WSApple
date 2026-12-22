@@ -167,18 +167,23 @@ class Shortcut:
         before = windows(self.desktop)
         app.minimize(True)
         with self.start() as (log, _, timing):
+            if measure:
+                log_seen = qpc()
             app.wait(lambda: not user.IsIconic(app.hwnd), "shortcut restore", timeout=15,
                      poll_ms=2 if measure else 50)
+            if measure:
+                restored = qpc()
             if ready is not None:
                 app.wait(ready, "restored application content", timeout=15,
                          poll_ms=5 if measure else 50)
             elapsed = None
             if measure:
+                content = qpc()
                 start = int(timing.read_text(encoding="ascii"))
-                counter, frequency = ct.c_longlong(), ct.c_longlong()
-                if not kernel.QueryPerformanceCounter(ct.byref(counter)) or not kernel.QueryPerformanceFrequency(ct.byref(frequency)):
+                frequency = ct.c_longlong()
+                if not kernel.QueryPerformanceFrequency(ct.byref(frequency)):
                     raise ct.WinError(ct.get_last_error())
-                elapsed = (counter.value - start) * 1000 / frequency.value
+                elapsed = [(tick - start) * 1000 / frequency.value for tick in (log_seen, restored, content)]
         if (before != windows(self.desktop) or not app.owns(app.hwnd)
                 or b"iUWP window reused" not in log.read_bytes()):
             raise AssertionError("relaunch did not keep the original PID and HWND")
@@ -389,6 +394,13 @@ def exercise(options):
                 print("Cancel preserved Start. Saved Start中文测试 as UTF-8.", flush=True)
 
 
+def qpc():
+    counter = ct.c_longlong()
+    if not kernel.QueryPerformanceCounter(ct.byref(counter)):
+        raise ct.WinError(ct.get_last_error())
+    return counter.value
+
+
 def write_activation_report(options, firmware, samples, ipa):
     command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
                "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
@@ -396,7 +408,8 @@ def write_activation_report(options, firmware, samples, ipa):
                "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
-    ordered = sorted(samples)
+    log_seen, restored, content = zip(*samples)
+    ordered = sorted(content)
     percentile = lambda value: ordered[max(0, (len(ordered) * value + 99) // 100 - 1)]
     def digest(path):
         with path.open("rb") as stream:
@@ -412,14 +425,17 @@ def write_activation_report(options, firmware, samples, ipa):
         },
         "application": "moe.railway.ios",
         "repeat": len(samples),
-        "latency_definition": "shortcut process start to restored Favorites content observed on the existing window",
+        "latency_definition": "elapsed from shell invocation request to each observation, ending with restored Favorites content",
         "clock": "Windows QueryPerformanceCounter",
         "percentile_method": "nearest-rank",
-        "activation_restore_ms": samples,
+        "log_observed_ms": log_seen,
+        "non_iconic_observed_ms": restored,
+        "activation_restore_ms": content,
         "p50_ms": percentile(50),
         "p95_ms": percentile(95),
         "sha256": {
             "tool": digest(options.tool),
+            "shortcut_target": digest(options.tool.with_name("wsapple-window.exe")),
             "host": digest(options.host),
             "ipa": digest(ipa),
             "harness": digest(Path(__file__)),
