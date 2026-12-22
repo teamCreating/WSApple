@@ -396,25 +396,37 @@ struct Child {
 struct BootWorkers {
     static constexpr uint32_t capacity = 64;
     alignas(8) uint64_t bindings[capacity]{};
+    alignas(4) LONG suspendCount[capacity]{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
 
     bool publish(uint32_t pid, DWORD worker) {
         if (pid <= 1 || !worker) return false;
-        for (auto& slot : bindings) {
+        for (size_t i = 0; i < capacity; ++i) {
             uint64_t empty = 0;
-            if (std::atomic_ref(slot).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker))
+            if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
+                InterlockedExchange(&suspendCount[i], 0);
                 return true;
+            }
         }
         return false;
     }
     void retire(uint32_t pid) {
-        for (auto& slot : bindings) {
-            auto value = std::atomic_ref(slot);
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
+                InterlockedExchange(&suspendCount[i], 0);
                 value.store(0);
                 return;
             }
         }
+    }
+    LONG* suspendCounter(uint32_t pid) {
+        if (pid <= 1) return nullptr;
+        for (size_t i = 0; i < capacity; ++i) {
+            if (std::atomic_ref(bindings[i]).load() >> 32 == pid)
+                return &suspendCount[i];
+        }
+        return nullptr;
     }
     std::shared_ptr<void> open(uint32_t pid) {
         if (pid <= 1) return {};
@@ -430,6 +442,59 @@ struct BootWorkers {
             return std::shared_ptr<void>(std::move(worker));
         }
         return {};
+    }
+    Result suspend(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            for (;;) {
+                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
+                if (cur >= INT32_MAX - 1) return {EINVAL_, true};
+                if (InterlockedCompareExchange(&suspendCount[i], cur + 1, cur) == cur) return {0};
+            }
+        }
+        return {ESRCH_, true};
+    }
+    Result resume(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            for (;;) {
+                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
+                if (cur <= 0) return {0};
+                if (InterlockedCompareExchange(&suspendCount[i], cur - 1, cur) == cur) return {0};
+            }
+        }
+        return {ESRCH_, true};
+    }
+    Result terminate(uint32_t pid) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
+            auto binding = value.load();
+            if (binding >> 32 != pid) continue;
+            Handle worker(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(binding)));
+            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
+                return {ESRCH_, true};
+            InterlockedExchange(&suspendCount[i], 0);
+            if (!TerminateProcess(worker.get(), guestSignalTag | DWORD(GuestSignal::kill)))
+                return {ESRCH_, true};
+            return {0};
+        }
+        return {ESRCH_, true};
     }
 };
 
@@ -560,6 +625,26 @@ public:
     bool has(uint32_t pid) { return child(pid) != nullptr; }
     std::shared_ptr<void> peerExitHandle(uint32_t pid) {
         return job ? nullptr : boot->workers.open(pid);
+    }
+    LONG* workerSuspendCounter(uint32_t pid) {
+        return job ? nullptr : boot->workers.suspendCounter(pid);
+    }
+    Result peerSuspend(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.suspend(pid);
+    }
+    Result peerResume(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.resume(pid);
+    }
+    Result peerTerminate(uint32_t pid) {
+        return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.terminate(pid);
+    }
+    Result terminateChild(uint32_t pid) {
+        using namespace idroid::darwin;
+        auto record = child(pid);
+        if (!record || record->exitCode()) return {ESRCH_, true};
+        if (!TerminateProcess(record->process.get(), guestSignalTag | DWORD(GuestSignal::kill)))
+            return {ESRCH_, true};
+        return {0};
     }
     Result exitReason(uint32_t pid, ExitReasonInfo& info, Bytes& data) {
         using namespace idroid::darwin;

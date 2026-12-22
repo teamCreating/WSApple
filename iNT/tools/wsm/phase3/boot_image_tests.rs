@@ -100,17 +100,25 @@ fn boot_bootstrap_foreground_requires_verified_proxy_exec_and_parent_approval() 
     // Launchd's completed grant precedes the app's first publication and message.
     let expected = Some((app.0.pid(), [4, 501, 501, 4]));
     assert_eq!(foreground(&mut broker, 4), expected);
+    // Before the foreground app publishes its image, peer_image stays unavailable.
+    assert!(peer_image(&mut broker, 4, 4, 16).is_none());
     assert_eq!(publish_image(&mut app, 4, b"app"), 0);
     assert_eq!(foreground(&mut broker, 4), expected);
     assert_eq!(broker.0.last_boot_audit(), None);
     assert_eq!(broker.0.last_sender(), 0);
-    assert!(peer_image(&mut broker, 4, 4, 16).is_none());
+    // TaskNameBroker can audit the published foreground app before its first IPC,
+    // strictly matching PID and audit version; non-brokers and wrong versions fail.
+    assert_eq!(peer_image(&mut broker, 4, 4, 16), Some(b"app".to_vec()));
+    assert!(peer_image(&mut broker, 4, 5, 16).is_none());
+    assert!(peer_image(&mut sibling, 4, 4, 16).is_none());
     assert!(peer_image(&mut app, 2, 3, 16).is_none());
     assert_eq!(phase3_boot_exec(&mut app, 6), 0);
     assert_eq!(publish_image(&mut app, 6, b"replacement"), 0);
     assert_ne!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 4), 0);
     assert_ne!(phase3_boot_mark_foreground_v1(&root, 4, 501, 501, 6), 0);
     assert_eq!(foreground(&mut broker, 4), None);
+    assert!(peer_image(&mut broker, 4, 4, 16).is_none());
+    assert!(peer_image(&mut broker, 4, 6, 16).is_none());
 }
 
 #[test]
@@ -204,7 +212,7 @@ fn boot_bootstrap_foreground_reply_checks_all_three_live_images_without_granting
         assert_ne!(phase3_boot_enable_foreground_receiver_v1(&mut app), 0);
         assert!(valid(receiver));
         assert!(peer_image(receiver, 5, 5, 16).is_none());
-        assert!(peer_image(&mut rpc.server, 5, 5, 16).is_none());
+        assert_eq!(peer_image(&mut rpc.server, 5, 5, 16), Some(b"app".to_vec()));
         assert_eq!(receiver.0.last_sender(), issuer);
         assert_eq!(receiver.0.last_boot_audit(), Some(audit(broker)));
         assert!(!valid(&mut app) && !valid(&mut rpc.server) && !valid(&mut rpc.root));

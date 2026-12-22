@@ -2,6 +2,7 @@
 #include "trust_fixture.hpp"
 #include "../src/ipc/ports.hpp"
 #include "../src/darwin/boot_panel.hpp"
+#include "../src/darwin/system_process.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
@@ -3325,6 +3326,32 @@ static int bootClockTests() {
     return 0;
 }
 
+static int bootWorkerLifecycle() {
+    iuwp::system_process::BootWorkers workers{};
+    const DWORD selfWinPid = GetCurrentProcessId();
+    // Publishing a worker resets its suspend count and binds it to the guest PID.
+    workers.publish(7, selfWinPid);
+    auto* counter = workers.suspendCounter(7);
+    CHECK(counter && *counter == 0);
+    auto isErr = [](iuwp::Result r, uint64_t code) { return r.error && r.value == code; };
+    // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
+    CHECK(!workers.suspend(7).error && *counter == 1);
+    CHECK(!workers.suspend(7).error && *counter == 2);
+    CHECK(!workers.resume(7).error && *counter == 1);
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Resuming an already-running worker is idempotent and does not underflow.
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Unknown or invalid PIDs fail with ESRCH (3).
+    CHECK(isErr(workers.suspend(0), 3) && isErr(workers.suspend(1), 3) && isErr(workers.suspend(99), 3));
+    CHECK(isErr(workers.resume(0), 3) && isErr(workers.resume(1), 3) && isErr(workers.resume(99), 3));
+    CHECK(isErr(workers.terminate(0), 3) && isErr(workers.terminate(1), 3) && isErr(workers.terminate(99), 3));
+    // Retiring clears the slot so subsequent suspend/resume/terminate return ESRCH (3).
+    workers.retire(7);
+    CHECK(!workers.suspendCounter(7));
+    CHECK(isErr(workers.suspend(7), 3) && isErr(workers.resume(7), 3) && isErr(workers.terminate(7), 3));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
@@ -3332,6 +3359,7 @@ int main(int argc, char **argv) {
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!bootClockTests());
+    CHECK(!bootWorkerLifecycle());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
