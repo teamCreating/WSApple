@@ -74,10 +74,16 @@ int main(void) {
     CHECK(mincore_call(boundary - 1, 2, vec) == 0);
     CHECK((vec[0] & 0x1) == 1 && vec[1] == 0);
 
+    // High / PAC-tagged unmapped address (mirrors libsqlite3 pointer validation)
+    // reports 0 in vec and succeeds rather than returning ENOMEM.
+    one = 0xaa;
+    CHECK(mincore_call(0xab4f00029442fe24UL, 8, &one) == 0 && one == 0);
+
     // len == 0 succeeds without touching vec (even invalid vec).
     CHECK(mincore_call(base, 0, (void *)0) == 0);
-    // Overflow / out-of-guest-range returns ENOMEM.
+    // 64-bit wraparound returns ENOMEM.
     CHECK(mincore_call(~(word)0 - 1, 4, vec) == -enomem);
+    CHECK(mincore_call(~(word)0 - 16, 8, vec) == -enomem);
     // Bad vec returns EFAULT (read-only or unmapped).
     CHECK(mincore_call(base, page, (void *)0) == -efault);
     CHECK(call(74, base, page, 1, 0, 0, 0) == 0);

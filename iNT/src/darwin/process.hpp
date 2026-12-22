@@ -2835,15 +2835,18 @@ class Process {
 
     Result mincore(uint64_t base, uint64_t length, uint64_t vec) {
         using namespace idroid::darwin;
-        // XNU bsd/kern/kern_mman.c: unmapped pages report 0 rather than ENOMEM,
-        // len == 0 succeeds without touching vec, overflow/invalid range returns ENOMEM,
-        // and an unwritable vec returns EFAULT.
+        // XNU bsd/kern/kern_mman.c: len == 0 succeeds without touching vec,
+        // 64-bit address wraparound returns ENOMEM, unwritable vec returns EFAULT,
+        // and any unmapped page (including high/PAC-tagged addresses like
+        // libsqlite3's pointer checks) reports 0 in vec and returns 0.
         constexpr uint8_t incore = 0x1;
         constexpr uint8_t anonymous = 0x80;
         if (!length) return {0};
-        if (!range_in_guest(base, length)) return {ENOMEM_, true};
-        auto start = round_down(base), end = round_up(base + length);
-        if (end < start || !range_in_guest(start, end - start)) return {ENOMEM_, true};
+        if (length > UINT64_MAX - base) return {ENOMEM_, true};
+        uint64_t rawEnd = base + length;
+        if (rawEnd > UINT64_MAX - (kPage - 1)) return {ENOMEM_, true};
+        auto start = round_down(base), end = round_up(rawEnd);
+        if (end < start) return {ENOMEM_, true};
         uint64_t count = (end - start) / kPage;
         if (!accessible(vec, count, 2)) return {EFAULT_, true};
         std::array<uint8_t, 4096> chunk{};
