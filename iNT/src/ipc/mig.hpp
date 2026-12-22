@@ -7,6 +7,7 @@
 #include "io_digitizer.hpp"
 #include "io_data_queue.hpp"
 #include "io_method.hpp"
+#include "io_keystore.hpp"
 #include "io_surface_store.hpp"
 #include "../loader/image.hpp"
 #include "../runtime/display.hpp"
@@ -159,7 +160,7 @@ public:
     static constexpr uint32_t systemClock = 0x403, calendarClock = 0x303;
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
-    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
+    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, keyStore = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
     uint32_t buttons = 0, product = 0, chosen = 0;
@@ -400,6 +401,14 @@ public:
                                        SwapReply& offer) {
         using namespace idroid::gen;
         if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
+            !it.consumed && it.service && it.service == keyStore) {
+            auto q = ioMethodRequest(request);
+            if (!q) return response(m, badArguments);
+            std::vector<uint32_t> payload;
+            auto kr = IOKeyStore::call(*q, guest, payload);
+            return kr ? response(m, int32_t(kr)) : response(m, 0, payload);
+        }
+        if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
             !it.consumed && it.service && (it.service == framebuffer || it.service == surfaceRoot) &&
             display.available()) {
             auto q = ioMethodRequest(request);
@@ -440,6 +449,9 @@ public:
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
+        if (keyStore && m.remote == keyStore)
+            return m.id == MIG_io_service_open_extended || m.id == MIG_io_registry_entry_get_name ||
+                   m.id == MIG_io_object_get_class;
         if (m.remote == buttons || m.remote == product || m.remote == chosen)
             return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
@@ -490,6 +502,7 @@ public:
             if (button) return label("WSApplePowerButton");
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
+            if (keyStore && m.remote == keyStore) return label("AppleKeyStore");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
@@ -544,6 +557,7 @@ public:
                 return kr ? response(m, kr) : portReply(m, name);
             }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            if (keyStore && *path == "IOService:/IOResources/AppleKeyStore") return portReply(m, keyStore);
             if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
             if (product && *path == "IODeviceTree:/product") return portReply(m, product);
             if (chosen && *path == "IODeviceTree:/chosen") return portReply(m, chosen);
@@ -651,6 +665,7 @@ public:
         uint32_t service = 0;
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
+            if (match->provider == "AppleKeyStore" && keyStore) service = keyStore;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             // 24C69 CoreBrightness enumerates the built-in backlight by
             // property before checking AppleARMBacklight conformance.

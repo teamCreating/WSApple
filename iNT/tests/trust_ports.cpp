@@ -3325,6 +3325,100 @@ static int bootClockTests() {
     return 0;
 }
 
+static int appleKeyStoreRPC() {
+    Guest guest;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
+    auto reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body, bool complex = false) {
+        uint32_t head[]{complex ? 0x80001513u : 0x1513u, uint32_t(24 + body.size_bytes()), dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        if (!body.empty()) std::memcpy(msg + 6, body.data(), body.size_bytes());
+        return trap(M_mach_msg_trap, {0, 3, msg[1], sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main, {}) && msg[1] == 40 && msg[7]);
+    auto ioMain = msg[7];
+
+    // 1. Lookup by registry path IOService:/IOResources/AppleKeyStore (2809).
+    const char path[] = "IOService:/IOResources/AppleKeyStore";
+    std::array<uint32_t, 4 + (sizeof path + 3) / 4> pathReq{0, 1, 0, uint32_t(sizeof path)};
+    std::memcpy(pathReq.data() + 4, path, sizeof path);
+    CHECK(!rpc(ioMain, MIG_io_registry_entry_from_path, pathReq) && msg[1] == 40 && msg[7]);
+    auto service = msg[7];
+
+    // 2. Lookup by IOServiceGetMatchingService(IOProviderClass = "AppleKeyStore") (2880).
+    std::array<uint32_t, 15> matchReq{0, 1, 48, 0xd3, 0x81000001, 0x08000010, 0, 0, 0, 0, 0x8900000e, 0, 0, 0, 0};
+    std::memcpy(matchReq.data() + 6, "IOProviderClass", 16);
+    std::memcpy(matchReq.data() + 11, "AppleKeyStore", 14);
+    CHECK(!rpc(ioMain, MIG_io_service_get_matching_service_bin, matchReq) && msg[1] == 40 && msg[7] == service);
+
+    // 3. Reject non-zero connection type on IOServiceOpen.
+    uint32_t badOpen[]{2, task, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1, 1, 0, 1, 0};
+    CHECK(!rpc(service, MIG_io_service_open_extended, badOpen, true) && int32_t(msg[8]) == -304);
+
+    // 4. Open type-0 AppleKeyStoreUserClient connection.
+    uint32_t open[]{2, task, 0, 19u << 16, 0, 0, 1u << 24, 0, 0, 1, 0, 0, 1, 0};
+    CHECK(!rpc(service, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    auto client = msg[7];
+
+    auto callMethod = [&](uint32_t selector, std::span<const uint64_t> scalars, uint32_t scalarCap,
+                          uint32_t inlineCap, uint64_t outAddr = 0, uint64_t outLen = 0) {
+        std::vector<uint32_t> body{0, 1, selector, uint32_t(scalars.size())};
+        for (auto v : scalars) {
+            body.push_back(uint32_t(v));
+            body.push_back(uint32_t(v >> 32));
+        }
+        body.push_back(0); // inline input length
+        body.push_back(0); body.push_back(0); // inputAddress
+        body.push_back(0); body.push_back(0); // inputLength
+        body.push_back(inlineCap);
+        body.push_back(scalarCap);
+        body.push_back(uint32_t(outAddr)); body.push_back(uint32_t(outAddr >> 32));
+        body.push_back(uint32_t(outLen)); body.push_back(uint32_t(outLen >> 32));
+        return rpc(client, MIG_io_connect_method, body);
+    };
+
+    // 5. Selector 0 (connect init ping).
+    CHECK(!callMethod(0, {}, 0, 0) && msg[8] == 0);
+
+    // 6. Selector 0x0e (aks_get_system -> handle 0).
+    CHECK(!callMethod(0x0e, {}, 1, 0) && msg[8] == 0 && msg[10] == 1 && msg[11] == 0 && msg[12] == 0);
+
+    // 7. Selector 7 (aks_get_lock_state(0) -> bit 2 = 0x4 unlocked-since-boot; bad handle fails).
+    uint64_t h0[]{0}, hBad[]{99};
+    CHECK(!callMethod(7, h0, 1, 0) && msg[8] == 0 && msg[10] == 1 && msg[11] == 0x4 && msg[12] == 0);
+    CHECK(!callMethod(7, hBad, 1, 0) && msg[8] == iuwp::IOKeyStore::badArgument);
+
+    // 8. Selectors 0x11 / 0x23 (aks_get_device_state / aks_get_extended_device_state) via OOL buffer.
+    constexpr uint64_t outBuf = 2048;
+    std::memset(reinterpret_cast<uint8_t*>(msg) + outBuf, 0, 128);
+    CHECK(!callMethod(0x23, h0, 0, 0, outBuf, 128) && msg[8] == 0);
+    uint32_t derLen = msg[11];
+    auto expectedDer = iuwp::IOKeyStore::deviceStateDer();
+    CHECK(derLen == expectedDer.size() && expectedDer[0] == 0x31 &&
+          !std::memcmp(reinterpret_cast<uint8_t*>(msg) + outBuf, expectedDer.data(), derLen));
+    // Short output buffer fails with kIOReturnNoSpace.
+    CHECK(!callMethod(0x11, h0, 0, 0, outBuf, 4) && msg[8] == iuwp::IOKeyStore::noSpace);
+
+    // 9. Selector 0x1f (aks_get_configuration -> empty DER SET {0x31, 0x00}).
+    CHECK(!callMethod(0x1f, h0, 0, 0, outBuf, 128) && msg[8] == 0 && msg[11] == 2);
+    CHECK(reinterpret_cast<uint8_t*>(msg)[outBuf] == 0x31 && reinterpret_cast<uint8_t*>(msg)[outBuf + 1] == 0x00);
+
+    // 10. Selector 0x08 (aks_lock_device), 0x1a/0x1b (aks_assert_hold/drop) succeed; unsupported selector fails closed.
+    CHECK(!callMethod(0x08, h0, 0, 0) && msg[8] == 0);
+    CHECK(!callMethod(0x1a, h0, 0, 0) && msg[8] == 0);
+    CHECK(!callMethod(0x1b, h0, 0, 0) && msg[8] == 0);
+    CHECK(!callMethod(0x42, {}, 0, 0) && msg[8] == iuwp::IOKeyStore::unsupported);
+
+    // 11. Closing the connection rejects subsequent method calls.
+    CHECK(!rpc(client, MIG_io_service_close, {}) && msg[8] == 0);
+    CHECK(!callMethod(0, {}, 0, 0) && int32_t(msg[8]) == -304);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
@@ -3341,6 +3435,7 @@ int main(int argc, char **argv) {
     CHECK(!deviceTreeButtons(false));
     CHECK(!deviceTreeButtons(true));
     CHECK(!mobileFramebuffer());
+    CHECK(!appleKeyStoreRPC());
     CHECK(!localTaskName());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());
