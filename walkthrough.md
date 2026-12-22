@@ -1079,3 +1079,9 @@ eff201b 冷启动中 RunningBoard 为 SpringBoard 设置角色 4、为 PID 36 �
 eff201b 中 SpringBoard 和 Setup 分别发出 70 和 8 次 MIG 4807。补上当前任务的 56 字节请求解析，校验 NDR 和完整读写范围，以不超过 64 MiB 的快照处理重叠及别名。9b6e358 冷启动已确认角色 4、3 返回成功，该轮不含复制改动。
 
 重编 ARM64 cacheprotect 并用 ld64.py 重链。旧宿主两项保护测试在新增复制检查处失败，独立 x64 宿主 iuwp-copy.exe 的 cache.py 64 项通过，包括重叠、非法地址、坏 NDR、长度上限、零长度及跨只读页不部分写入。尚未证明与主屏转场有关。
+
+## 2026-12-23 03:55:02 UTC+08:00 · iOS 5A · 关联 IPC 等待完成线程
+
+15e291d 冷启动中 SpringBoard 16 次、Setup 8 次 mach_vm_copy 均成功。第 615 帧 F8 和随后直接拖动后仍见欢迎页，Setup 挂起后未再次恢复。phase5a-copy-15e291d 的 workers/45.stderr.log 第 21834 行线程 1 等待 13d03，第 21835 行同端口回复却拼接了线程 34，线程 1 到第 21851 行才运行。严格关联失败，不能据此认定预热失败。
+
+将 Unicorn 的 resumed 日志移至 pollWaits 完成回调，标记等待完成而非实际调度执行，保留就绪队列和寄存器恢复顺序。iuwp-trace.exe 编译成功，test_phase5a.py 49 项通过；尚待新卷复核线程归属及主屏。
