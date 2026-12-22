@@ -98,8 +98,31 @@ pub fn inspect(dir: &Path) -> Result<Firmware> {
 
     let main = main_cache(&system)?;
     let mut caches: Vec<Cache> = vec![cache_file(&main)?];
-    for (path, expected) in cache::members(&main)? {
-        let member = cache_file(&path)?;
+    let members = cache::members(&main)?;
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4)
+        .min(members.len());
+    // Keep results in manifest order even when a later hash finishes first.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<_> = members.iter().map(|_| std::sync::OnceLock::new()).collect();
+    std::thread::scope(|pool| {
+        let run = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some((path, _)) = members.get(i) else {
+                break;
+            };
+            let _ = slots[i].get_or_init(|| cache_file(path));
+        };
+        for _ in 1..workers {
+            if std::thread::Builder::new().spawn_scoped(pool, run).is_err() {
+                break;
+            }
+        }
+        run();
+    });
+    for ((path, expected), slot) in members.into_iter().zip(slots) {
+        let member = slot.into_inner().expect("all cache workers joined")?;
         ensure!(
             member.uuid == expected,
             "{} UUID mismatch, expected {} from {}, got {}",

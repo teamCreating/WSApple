@@ -1225,3 +1225,14 @@ LENOVO 21RK00A5CD, Core Ultra 5 225H (14C/14T), Windows 11 Pro x64 26300. Native
 ## 2026-12-23T03:05:31.6169582+08:00 · Sync RunningBoard application roles
 
 Integrated eff201b and retained both experiment histories. Verified foreground identity correlation with 50 collector tests and role transitions with trust_ports on LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 26300. These checks use no guest firmware.
+
+## 2026-12-23T03:16:45.3482128+08:00 · Bound parallel iOS subcache verification
+
+Use up to four workers including the caller. Keep full hashes and consume results in manifest order even if a later member completes first. The caller drains remaining work if spawning fails.
+
+LENOVO 21RK00A5CD, Core Ultra 5 225H (14C/14T), 33812254720 bytes RAM, Windows 11 Pro x64 26300. iPhone14,7 d27ap iOS 27.3 24C69, 87 caches. Release verify, warm workspace, order ABBAABBAAB. All ten commands succeeded with matching output. Times in seconds include CLI overhead. No app or display involved.
+
+- A 5edd413 SHA-256 BDCABB3F6365F678F29E2F435CE7F7FF9C0608D83EEC66B28320A2B7C99DE4A9 — 3.4494573, 3.3382339, 3.5849864, 3.4840363, 3.602467
+- B source blob 76ae36c SHA-256 42473B989C2CF12A91259CDAE4E510AA762AD79D0B6DCB412552386C931EEB9F — 1.6339697, 1.3233027, 1.4410143, 1.4340376, 1.3506722
+
+Median fell 58.8%. The later test build had a different digest (8E876795 prefix). Release tests passed including 16 unit tests and two synthetic CLI scenarios. The external macOS data test was skipped.
