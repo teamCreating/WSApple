@@ -1260,3 +1260,11 @@ Host used for the current iOS experiments is LENOVO 21RK00A5CD, Intel Core Ultra
 The workspace now separates manifest and path validation from full dyld runtime verification. Full runtime verification still runs before every new launch. The window command can inspect an already installed app and an existing persistent app home without provisioning volumes, then ask the native presenter to restore the matching window. Temporary environments and missing homes continue through the normal verified launch path. Added a regression covering default and named isolated homes, missing home behavior, temporary refusal, and invalid bundle IDs.
 
 Validation on this host passed the focused activation lookup unit test. The release build and real IPA routing, calculator, file manager, and network suites were run during the previous activation checkpoint on the same guest firmware. This patch has not yet repeated the real IPA suite. Measurements from the earlier firmware-verification benchmark only cover warm-cache dyld verification and do not establish full app startup or interaction latency.
+
+## 2026-12-23T03:47:58.0516833+08:00 — Real IPA regression after activation optimization
+
+Host LENOVO 21RK00A5CD (Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300). Guest iPhone14,7 board d27ap, iOS 27.3 build 24C69. This is not a Windows 10 compatibility run.
+
+After commit ef3d56b, the real IPA suite passed for Calculator, FileManager, and 交路查询. The routing framework was verified and mapped, the Favorites view survived a same-PID same-HWND window restoration, Calculator state and isolated history checks passed, concurrent temporary windows reclaimed their own data, and FileManager cancel/save preserved UTF-8 content. A separate fresh temporary routing environment completed the live G2 query with populated rows and a successful trustd TLS verdict.
+
+Evidence is under ignored .local/phase5b/activation-ef3d56b and .local/phase5b/network-ef3d56b. These runs establish functional coverage after the optimization. They do not yet provide repeated activation latency percentiles.
