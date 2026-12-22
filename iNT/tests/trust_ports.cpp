@@ -2,6 +2,7 @@
 #include "trust_fixture.hpp"
 #include "../src/ipc/ports.hpp"
 #include "../src/darwin/boot_panel.hpp"
+#include "../src/darwin/system_process.hpp"
 #include <algorithm>
 #include <cstdlib>
 #include <thread>
@@ -2337,14 +2338,21 @@ static int bootForegroundTaskNames() {
     CHECK(info(name, 15, 0) && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
     CHECK(info(name, 17, 4));
 
-    // The task audit alone cannot supply the peer image used by csops_audittoken.
-    auto unobserved = [&] {
-        return !broker.ports.observedIdentity(subject.pid) && broker.ports.peerImage(token).empty() &&
+    const std::vector<uint8_t> image{1, 2, 3};
+    // Before image publication, the task audit alone cannot supply peerImage.
+    // Once published, the verified TaskNameBroker may read peerImage for a live
+    // foreground sibling pre-IPC (for csops_audittoken), while ordinary siblings
+    // still cannot and direct observation / task-name forwarding still require IPC.
+    auto unobserved = [&](bool published) {
+        auto wrongVersion = subject;
+        wrongVersion.version += 1;
+        bool brokerImageOk = published ? (broker.ports.peerImage(token) == image) : broker.ports.peerImage(token).empty();
+        return !broker.ports.observedIdentity(subject.pid) && brokerImageOk &&
+               broker.ports.peerImage(wrongVersion.token()).empty() && ordinary.ports.peerImage(token).empty() &&
                broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT;
     };
-    const std::vector<uint8_t> image{1, 2, 3};
     Service app(subject.pid);
-    CHECK(unobserved() && !app.start(targetGrant, subject) && unobserved());
+    CHECK(unobserved(false) && !app.start(targetGrant, subject) && unobserved(true));
     CHECK(lookup(ordinary, subject.pid) == 5 && !ordinary.guest.words[128]);
 
     // Give the broker the receive right to the application's mailbox.
@@ -2380,10 +2388,10 @@ static int bootForegroundTaskNames() {
     CHECK(msg[5] == 107 && msg[7] == name && msg[9] == (17u << 16) && !msg[10] && !msg[11] && !msg[13]);
     CHECK(!broker.trap(M_pid_for_task, {name, 516}) && msg[129] == subject.pid);
     CHECK(info(name, 15, 0) && msg[9] == 8 && !std::memcmp(msg + 10, token.data(), sizeof token));
-    CHECK(unobserved());
+    CHECK(unobserved(true));
 
     const uint32_t hello[]{19, 24, targetGrant.name, 0, 0, 44};
-    CHECK(!send(target, hello) && unobserved());
+    CHECK(!send(target, hello) && unobserved(true));
     CHECK(!receive(inbox) && msg[5] == 44);
     auto observed = broker.ports.observedIdentity(subject.pid);
     CHECK(observed && observed->token() == token && broker.ports.peerImage(token) == image);
@@ -2532,7 +2540,8 @@ static int bootForegroundTaskReplies() {
     const uint32_t info[]{0x1513, 40, peer, rx.reply, 0, MIG_task_info_from_user, 0, 1, 15, 8};
     CHECK(!rx.send(info) && !receive(rx, rx.reply) && !reply[8] && reply[9] == 8 &&
           !std::memcmp(reply + 10, subject.token().data(), sizeof subject.token()));
-    CHECK(!broker.ports.observedIdentity(subject.pid) && broker.ports.peerImage(subject.token()).empty());
+    const std::vector<uint8_t> targetImage{7, 8, 9};
+    CHECK(!broker.ports.observedIdentity(subject.pid) && broker.ports.peerImage(subject.token()) == targetImage);
     CHECK(broker.sendName(name, 19) == MACH_SEND_INVALID_RIGHT);
 
     // A SEND_ONCE descriptor is not the request header's own reply right.
@@ -3325,6 +3334,32 @@ static int bootClockTests() {
     return 0;
 }
 
+static int bootWorkerLifecycle() {
+    iuwp::system_process::BootWorkers workers{};
+    const DWORD selfWinPid = GetCurrentProcessId();
+    // Publishing a worker resets its suspend count and binds it to the guest PID.
+    workers.publish(7, selfWinPid);
+    auto* counter = workers.suspendCounter(7);
+    CHECK(counter && *counter == 0);
+    auto isErr = [](iuwp::Result r, uint64_t code) { return r.error && r.value == code; };
+    // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
+    CHECK(!workers.suspend(7).error && *counter == 1);
+    CHECK(!workers.suspend(7).error && *counter == 2);
+    CHECK(!workers.resume(7).error && *counter == 1);
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Resuming an already-running worker is idempotent and does not underflow.
+    CHECK(!workers.resume(7).error && *counter == 0);
+    // Unknown or invalid PIDs fail with ESRCH (3).
+    CHECK(isErr(workers.suspend(0), 3) && isErr(workers.suspend(1), 3) && isErr(workers.suspend(99), 3));
+    CHECK(isErr(workers.resume(0), 3) && isErr(workers.resume(1), 3) && isErr(workers.resume(99), 3));
+    CHECK(isErr(workers.terminate(0), 3) && isErr(workers.terminate(1), 3) && isErr(workers.terminate(99), 3));
+    // Retiring clears the slot so subsequent suspend/resume/terminate return ESRCH (3).
+    workers.retire(7);
+    CHECK(!workers.suspendCounter(7));
+    CHECK(isErr(workers.suspend(7), 3) && isErr(workers.resume(7), 3) && isErr(workers.terminate(7), 3));
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
@@ -3332,6 +3367,7 @@ int main(int argc, char **argv) {
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!bootClockTests());
+    CHECK(!bootWorkerLifecycle());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());

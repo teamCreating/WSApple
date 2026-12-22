@@ -105,6 +105,7 @@ class Process {
     system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
+    LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
     uint64_t nextCoalition = 2; // COALITION_ID_KERNEL is reserved.
     std::filesystem::path processRoot;
@@ -2912,6 +2913,9 @@ public:
             "guest IPC port hard limit " + std::to_string(portHardLimit) + " exceeded by PID " +
             std::to_string(ports.selfPid) + " (" + std::to_string(count) + " entries)");
     }
+    bool isSuspended() const noexcept {
+        return suspendCounter && InterlockedCompareExchange(suspendCounter, 0, 0) > 0;
+    }
     // Only idle CPUs sleep here. A service reply may arrive sooner than
     // either the next guest timer or the process execution deadline.
     void waitForEvent(std::chrono::steady_clock::time_point next,
@@ -2920,6 +2924,11 @@ public:
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
         if (auto fatal = criticalChildExit()) throw fatal->failure();
+        if (isSuspended()) {
+            if (now >= deadline) throw std::runtime_error("guest wait exceeds execution budget");
+            std::this_thread::sleep_until(std::min(deadline, now + milliseconds(10)));
+            return;
+        }
         if (!awaitingCritical && next == steady_clock::time_point::max())
             throw std::runtime_error("no runnable guest threads");
         if (now >= deadline || (!cancellable && !awaitingCritical && !awaitingService() && next >= deadline))
@@ -3169,6 +3178,8 @@ public:
                 portHardLimit = paths.systemPortHardLimit;
                 systemIdentity = paths.systemIdentity;
                 dirtyStatus = systemIdentity ? &systemIdentity->dirtyStatus : nullptr;
+                if (children && ports.selfPid > 1 && paths.systemParent == 1)
+                    suspendCounter = children->workerSuspendCounter(ports.selfPid);
             }
             processSigning = paths.signing;
             ports.kernel.parentPid = paths.systemParent;
@@ -3572,7 +3583,36 @@ public:
         }
         case B_execve: return execve(a);
         case B_posix_spawn: return spawn(a);
-        case B_kill: case B_pid_resume: return signalChild(a, number == B_pid_resume);
+        case B_kill: return signalChild(a, false);
+        case B_pid_suspend: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto pid = uint32_t(a[0]);
+            if (pid <= 1 || pid == ports.selfPid) return {EPERM_, true};
+            if (ports.canManageSibling(pid)) return children->peerSuspend(pid);
+            if (ports.kernel.uid) return {EPERM_, true};
+            return {ESRCH_, true};
+        }
+        case B_pid_resume: {
+            auto pid = uint32_t(a[0]);
+            if (children && ports.selfPid > 1 && ports.canManageSibling(pid))
+                return children->peerResume(pid);
+            return signalChild(a, true);
+        }
+        case B_terminate_with_payload: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto pid = uint32_t(a[0]);
+            if (pid <= 1 || pid == ports.selfPid) return {EPERM_, true};
+            if (a[3] && a[4] && !accessible(a[3], std::min<uint64_t>(a[4], 4096), 1))
+                return {EFAULT_, true};
+            if (a[5]) {
+                std::string reason;
+                if (auto r = copyPath(a[5], reason, 1024, false); r.error) return r;
+            }
+            if (ports.selfPid == 1 && !ports.kernel.uid) return children->terminateChild(pid);
+            if (ports.canManageSibling(pid)) return children->peerTerminate(pid);
+            if (ports.kernel.uid) return {EPERM_, true};
+            return {ESRCH_, true};
+        }
         case B_wait4: case B_wait4_nocancel:
             if (auto result = waitChild(a)) return *result;
             threads[current].childWait = a;

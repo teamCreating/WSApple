@@ -1049,3 +1049,9 @@ test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机�
 ## 2026-12-23 01:03:34 UTC+08:00 · iOS 5A · 对照客体送帧与窗口绘制
 
 start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638 仅 4 次，上滑对应序号 1。运行时长和构建不同，不能据此认定回归。原 system-paint 只记录首次有效绘制，新增 trace 下的 window-scanout，在可见窗口成功绘制不同序号时记录进程身份、令牌、表面、序号和宿主毫秒计数，便于与 system-scanout 及上滑对照。不改变首帧或主屏判定。test_phase5a.py 48 项通过，主屏尚未验证。
+
+## 2026-12-23 01:42:33 UTC+08:00 · iOS 5A · 接入 RunningBoard 生命周期
+
+改动前 paint-2a7d400 窗口绘制到序号 2554，看到 Swipe up to open，未记录成功上滑，预算超时退出 125。Setup 45 的挂起和恢复请求均未成功，进程最终 exit(0)。引入 d6185d5、b9cab56 的同级进程调度、终止及 TaskNameBroker 身份查询与测试。Unicorn 在块回调中记住挂起导致的停止，避免返回调度循环前已恢复时误判执行结束。
+
+宿主及私有桥重建成功，桥接测试 36 项、test_phase5a.py 48 项和 SystemRoot.test_boot_lifecycle_terminate_with_payload 通过。尚未直接覆盖快速恢复竞态，需新卷复测 Setup 和主屏。

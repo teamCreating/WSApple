@@ -180,6 +180,19 @@ impl Kernel {
                 return state.tasks[&sender].image.bytes.clone().ok_or(INVALID_RIGHT);
             }
         }
+        // RunningBoard (TaskNameBroker) audits a newly launched foreground app
+        // via csops_audittoken before the app sends its first XPC message.
+        if (caller.uid, caller.gid) == (0, 0) && image.role == LaunchRole::TaskNameBroker {
+            if let Some((&id, task)) = state.tasks.iter().find(|(_, task)| {
+                task.image.role == LaunchRole::Foreground
+                    && task.boot_audit.is_some_and(|a| (a.pid, a.uid, a.gid, a.version) == (pid, 501, 501, version))
+            }) {
+                let (source, audit) = state.image_worker(id)?;
+                if source == parent && (audit.pid, audit.uid, audit.gid, audit.version) == (pid, 501, 501, version) {
+                    return task.image.bytes.clone().ok_or(INVALID_RIGHT);
+                }
+            }
+        }
         Err(INVALID_RIGHT)
     }
 }
