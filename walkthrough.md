@@ -1091,3 +1091,9 @@ eff201b 中 SpringBoard 和 Setup 分别发出 70 和 8 次 MIG 4807。补上当
 501c989 的六次触控均排空，未见 MIG 3420/3421。对照 tiann/iDroid aa2d258 的 kernel/iokit.cpp touch_from_host，按 460 ppi 和面板尺寸识别起点在 2 mm 边缘内的触点，持续给手指和手集合的子事件掩码加 FromEdgeTip，直到抬起或取消。保持原有采样节奏，成功入队才更新状态。
 
 edge-test.exe 验证边缘移入、中心移出和结束清理通过，x64 iuwp-edge.exe 编译成功。尚未验证实际主屏转场。
+
+## 2026-12-23 04:44:18 UTC+08:00 · iOS 5A · 边缘手势冷启动复核
+
+phase5a-edge-3492ec8 使用 24C69 新卷、390x844@3、时钟除数 8。欢迎页一次 F8 后 backboardd 排空六次采样，窗口显示 Enter Passcode 和重启后要求密码的提示。未输入密码，关闭窗口后宿主退出 0。报告首帧和目标镜像通过，screenState=passcode-gate。Setup 45 预热成功，挂起后未再次恢复。旧构建也曾进入密码页，不能归因于边缘标志或判定主屏通过。
+
+启动日志第 1308 行明确报告找不到 AppleKeyStore，直接启动的 keybagd 退出 71。固件已有 applekeystored 和作业 plist；宿主 mig.hpp 的注册表路径分支没有 AppleKeyStore。报告统计的 79 次未找到按 MIG 2809 请求形状和长度匹配，未逐条确认路径。后续需核实新卷初始化和设备服务，未改认证状态。
