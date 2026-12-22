@@ -1039,3 +1039,9 @@ test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机�
 ## 2026-12-22 09:29:15 UTC+08:00 · iOS 5A · 排除设置往返中的失败调度请求
 
 设置返回主屏及再次激活的判定只采用成功的 RunningBoard 调用，并保留原始失败记录和独立的快照证据。为挂起与恢复、进程角色切换两条路径新增 10 个子用例，旧版有 6 例误判，修复后 test_phase5a.py 47 项全部通过。
+
+## 2026-12-22 10:32:04 UTC+08:00 · iOS 5A · 修正 Setup 挂起失败时的后台状态误报
+
+仅有 RunningBoard 挂起记录时，Setup 的后台判定与 suspendSucceeded 共用系统调用成功结果。失败请求仍计入 suspendRequested，已核验的 QuartzCore 0x9d0b 场景脱离及 SplashBoard 快照仍可独立证明后台化。此改动仅影响首次启动诊断中的 backgroundedUnderLock。
+
+新增无场景脱离、无快照时的挂起成功和失败子用例。旧版在 errno 4e 时误报已进入后台，修复后 test_phase5a.py 48 项全部通过。

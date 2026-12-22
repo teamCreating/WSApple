@@ -1599,6 +1599,18 @@ class BootEvidence(unittest.TestCase):
                                           rx_resumed + rx_72_w6)
         self.assertNotIn("quartzCore9c42", bad_ev or {})
 
+    def test_setup_suspend_alone_requires_success_to_confirm_background(self):
+        for result, succeeded in (("errno 4e", False), ("0", True)):
+            with self.subTest(result=result):
+                report = self._build_full_session(
+                    rbs_extra=f"pc=a pid_suspend[433] 26 -> {result}\n",
+                    apps=[(38, 61, 136, "Setup", "")],
+                )
+                lifecycle = report["firstBootReadiness"]["setupLifecycle"]
+                self.assertTrue(lifecycle["suspendRequested"])
+                self.assertEqual(lifecycle["suspendSucceeded"], succeeded)
+                self.assertEqual(lifecycle["backgroundedUnderLock"], succeeded)
+
     def test_first_boot_readiness_distinguishes_welcome_passcode_and_setup_onboarding(self):
         # Case A: Welcome CoverSheet only (no swipe, AKS missing, keybagd init exited 71).
         cs_open = "pc=a open[5] 17ffffd7a0 4 0 path=/System/Library/PrivateFrameworks/CoverSheet.framework/CoverSheet.loctable -> 7\n"

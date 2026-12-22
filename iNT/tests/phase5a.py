@@ -1475,7 +1475,8 @@ def correlate_lifecycle(result, traces, ambiguous):
         c9c42_rows = bb_info.get("quartzCore9c42", []) + bb_info.get("quartzCoreResumed9c42", [])
         c9d0b = bb_info.get("quartzCore9d0b")
         warmup_ok = bool(first_setup.get("firstTaskNameReply", {}).get("live") and sync_rows and not watchdogs)
-        backgrounded = bool(c9d0b or suspends or first_setup.get("splashBoardSnapshot"))
+        suspend_ok = any(op["ok"] for op in suspends)
+        backgrounded = bool(c9d0b or suspend_ok or first_setup.get("splashBoardSnapshot"))
         post_swipe_reactivated = False
         if first_swipe_bb_line is not None and not passcode_detected and not _attempt_terminated_unexpectedly(first_setup):
             post_sync = any(row["receive9d09Line"] > first_swipe_bb_line for row in sync_rows)
@@ -1491,7 +1492,7 @@ def correlate_lifecycle(result, traces, ambiguous):
             backgroundedUnderLock=backgrounded,
             detached9d0b=bool(c9d0b),
             suspendRequested=bool(suspends),
-            suspendSucceeded=any(op["ok"] for op in suspends),
+            suspendSucceeded=suspend_ok,
             resumeRequested=bool(resumes),
             resumeSucceeded=any(op["ok"] for op in resumes),
             watchdogDetected=bool(watchdogs),
