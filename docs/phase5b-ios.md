@@ -113,6 +113,18 @@ The [window regression](../integration/ios_windows.py) checks that the signed ra
 
 The framework test runs offline. The separate iNT `--frame` path exhausted its default instruction budget on this app and succeeded with `--instruction-limit 3000000000`. The Windows shortcut tests used the normal window settings.
 
+### Window restoration measurements
+
+Use `-ActivationRepeat` with an explicit guest model label to repeat real shortcut restoration on the routing app. The test minimizes its existing window, opens the real `.lnk`, and waits until the same window displays validated Favorites content. It records every sample, P50, P95, host model, processor, Windows build, guest label, iOS build and SHA-256 digests in `activation-performance.json` under the evidence directory. The clock is Windows QueryPerformanceCounter and starts immediately before PowerShell invokes the shortcut through the Windows shell.
+
+```powershell
+./test.ps1 -Suite Phase5B-iOS -IosSysroot $system -RoutingIpa $routing `
+  -Evidence .local/phase5b/performance -ActivationRepeat 30 `
+  -ExperimentGuestModel 'iPhone14,7 (d27ap)'
+```
+
+On LENOVO 21RK00A5CD with an Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, the iPhone14,7 d27ap guest ran 30 real 交路查询 restorations on iOS 27.3 build 24C69. The same PID and HWND displayed Favorites after every restore. End-to-end P50 was 377.3 ms and P95 was 394.0 ms. The P95 met the 500 ms target. P50 remains above the 300 ms target. These measurements include Windows shell shortcut activation and guest content readback. They are not Windows 10 22H2 results. One earlier 30-sample attempt timed out while waiting for restored content. A five-sample run and this final 30-sample run passed. The JSON report is stored in the ignored `.local/phase5b/perf-release` directory on the test workstation.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.

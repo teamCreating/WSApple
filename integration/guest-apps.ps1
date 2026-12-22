@@ -12,7 +12,9 @@ param(
     [string]$MacRuntime,
     [string]$MacHost = "$PSScriptRoot/../wsm/target/release/wsm.exe",
     [string]$ZigPath = "$PSScriptRoot/../iNT/.venv/Lib/site-packages/ziglang/zig.exe",
-    [string]$RoutingTrain
+    [string]$RoutingTrain,
+    [ValidateRange(0, 64)][int]$ActivationRepeat = 0,
+    [string]$ExperimentGuestModel
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +52,12 @@ if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
         throw 'An online train query requires a Phase5B suite, -RoutingIpa and a train number.'
     }
     $options += '--routing-train', $RoutingTrain
+}
+if ($ActivationRepeat) {
+    if ($Suite -ne 'Phase5B-iOS' -or !$RoutingIpa -or !$ExperimentGuestModel) {
+        throw 'Activation measurements require Phase5B-iOS, -RoutingIpa and -ExperimentGuestModel.'
+    }
+    $options += '--activation-repeat', $ActivationRepeat, '--guest-model', $ExperimentGuestModel
 }
 if ($Evidence) {
     $options += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)

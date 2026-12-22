@@ -1268,3 +1268,13 @@ Host LENOVO 21RK00A5CD (Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300)
 After commit ef3d56b, the real IPA suite passed for Calculator, FileManager, and 交路查询. The routing framework was verified and mapped, the Favorites view survived a same-PID same-HWND window restoration, Calculator state and isolated history checks passed, concurrent temporary windows reclaimed their own data, and FileManager cancel/save preserved UTF-8 content. A separate fresh temporary routing environment completed the live G2 query with populated rows and a successful trustd TLS verdict.
 
 Evidence is under ignored .local/phase5b/activation-ef3d56b and .local/phase5b/network-ef3d56b. These runs establish functional coverage after the optimization. They do not yet provide repeated activation latency percentiles.
+
+## 2026-12-23T03:59:13.1299872+08:00 — Repeated iOS window restoration benchmark
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Explicit guest label iPhone14,7 (d27ap), iOS 27.3 build 24C69. The Windows 10 22H2 target was not measured.
+
+Added optional repeated restoration sampling to the real iOS window suite. The test starts a QPC timestamp immediately before Windows shell activation, then measures until the existing window is restored and the routing app Favorites content is observed. The report contains 30 raw samples, nearest-rank percentiles, host and guest labels, and SHA-256 values for the CLI, native host, IPA and test harness. The real IPA framework mapping and packaged file integrity checks also ran.
+
+Final 30-sample result passed with P50 377.321 ms and P95 393.9901 ms. P95 meets the 500 ms target. P50 is 77.321 ms above the 300 ms target. One earlier 30-sample attempt timed out while checking restored app content. A five-sample diagnostic and the final 30-sample run passed. Keep the intermittent content timeout visible as a stability issue.
+
+The full report is in ignored .local/phase5b/perf-release/activation-performance.json. Do not merge these values with the Windows 10 target or historical Xeon experiments.

@@ -83,6 +83,7 @@ class Shortcut:
         before = set(self.logs.glob("window-*.log"))
         output = self.logs / f"shell-{len(before)}.out"
         errors = output.with_suffix(".err")
+        timing = self.logs / f"shell-{len(before)}.qpc"
         # The shell proxy waits for a GUI executable, which may itself be
         # waiting on an error dialog before a native app window exists.
         job = kernel.CreateJobObjectW(None, None)
@@ -90,7 +91,8 @@ class Shortcut:
             raise ct.WinError(ct.get_last_error())
         child = None
         try:
-            child = spawn([*SHELL, self.link, "-Launch"], self.desktop[0], output, errors)
+            child = spawn([*SHELL, self.link, "-Launch", "-TimingPath", timing],
+                          self.desktop[0], output, errors)
             if not kernel.AssignProcessToJobObject(job, child.handle):
                 raise ct.WinError(ct.get_last_error())
             end = time.monotonic() + 60
@@ -100,7 +102,7 @@ class Shortcut:
                 if not _winapi.WaitForSingleObject(child.handle, 50) or time.monotonic() > end:
                     raise AssertionError(f"no host log for {self.name}: {windows(self.desktop)}")
             log, = logs
-            yield log, output
+            yield log, output, timing
             if _winapi.WaitForSingleObject(child.handle, 15000):
                 raise TimeoutError(f"shortcut did not exit: {self.name}")
             if _winapi.GetExitCodeProcess(child.handle):
@@ -125,7 +127,7 @@ class Shortcut:
     @contextmanager
     def open(self):
         previous = windows(self.desktop)
-        with self.start() as (log, output), log.open("rb") as trace:
+        with self.start() as (log, output, _), log.open("rb") as trace:
             end = time.monotonic() + 40
             while not (added := windows(self.desktop).keys() - previous.keys()):
                 if time.monotonic() > end:
@@ -161,15 +163,27 @@ class Shortcut:
                         _winapi.WaitForSingleObject(handle, 10000)
                 _winapi.CloseHandle(handle)
 
-    def restore(self, app):
+    def restore(self, app, ready=None, measure=False):
         before = windows(self.desktop)
         app.minimize(True)
-        with self.start() as (log, _):
-            app.wait(lambda: not user.IsIconic(app.hwnd), "shortcut restore", timeout=15)
+        with self.start() as (log, _, timing):
+            app.wait(lambda: not user.IsIconic(app.hwnd), "shortcut restore", timeout=15,
+                     poll_ms=2 if measure else 50)
+            if ready is not None:
+                app.wait(ready, "restored application content", timeout=15,
+                         poll_ms=5 if measure else 50)
+            elapsed = None
+            if measure:
+                start = int(timing.read_text(encoding="ascii"))
+                counter, frequency = ct.c_longlong(), ct.c_longlong()
+                if not kernel.QueryPerformanceCounter(ct.byref(counter)) or not kernel.QueryPerformanceFrequency(ct.byref(frequency)):
+                    raise ct.WinError(ct.get_last_error())
+                elapsed = (counter.value - start) * 1000 / frequency.value
         if (before != windows(self.desktop) or not app.owns(app.hwnd)
                 or b"iUWP window reused" not in log.read_bytes()):
             raise AssertionError("relaunch did not keep the original PID and HWND")
         print(f"{self.name} restored PID {app.process.pid} HWND {app.hwnd}", flush=True)
+        return elapsed
 
 
 def calculate(primary, other, record):
@@ -243,7 +257,7 @@ def check_framework(trace, framework, signed_size):
     raise AssertionError(f"no verified executable mapping for {framework}")
 
 
-def exercise_routing(workspace, shortcut, ipa, record):
+def exercise_routing(workspace, shortcut, ipa, record, activation_repeat=0):
     location = launcher.location(workspace / "Apps", shortcut.identifier)
     manifest, bundle = launcher.installation(location, shortcut.identifier)
     # This release embeds one framework. Read its executable and signature
@@ -285,9 +299,10 @@ def exercise_routing(workspace, shortcut, ipa, record):
 
         app.wait(favorites, "routing Favorites content", timeout=30)
         record("routing-favorites", frame(app))
-        shortcut.restore(app)
-        app.wait(favorites, "restored routing Favorites", timeout=30)
+        shortcut.restore(app, ready=favorites)
         record("routing-restored", frame(app))
+        samples = [shortcut.restore(app, ready=favorites, measure=True)
+                   for _ in range(activation_repeat)]
     # This pinned release ships thin arm64 images. Launch must leave both intact.
     with zipfile.ZipFile(ipa) as archive:
         prefix, = (name.removesuffix("Info.plist") for name in archive.namelist()
@@ -295,6 +310,7 @@ def exercise_routing(workspace, shortcut, ipa, record):
         for relative in ("Info.plist", manifest["executable"], framework):
             if (bundle / relative).read_bytes() != archive.read(prefix + relative):
                 raise AssertionError(f"installed file differs from the original IPA: {relative}")
+    return samples
 
 
 def query_train(shortcut, train, record):
@@ -355,7 +371,9 @@ def exercise(options):
                 temporary_windows(workspace, Shortcut(options, workspace, desktop,
                                                       "temporary", identifier, "-Temporary"))
             elif label == "routing":
-                exercise_routing(workspace, primary, ipa, record)
+                samples = exercise_routing(workspace, primary, ipa, record, options.activation_repeat)
+                if samples:
+                    write_activation_report(options, info, samples, ipa)
                 if options.routing_train:
                     online = Shortcut(options, workspace, desktop, "routing-online", identifier,
                                       "-Temporary", "-Network", "client")
@@ -371,6 +389,48 @@ def exercise(options):
                 print("Cancel preserved Start. Saved Start中文测试 as UTF-8.", flush=True)
 
 
+def write_activation_report(options, firmware, samples, ipa):
+    command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
+               "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
+               "$os=Get-CimInstance Win32_OperatingSystem; "
+               "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
+    host = json.loads(subprocess.check_output(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
+    ordered = sorted(samples)
+    percentile = lambda value: ordered[max(0, (len(ordered) * value + 99) // 100 - 1)]
+    def digest(path):
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
+
+    report = {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": host,
+        "guest_model_label": options.guest_model,
+        "guest_os": {
+            "version": firmware["firmware"]["version"],
+            "build": firmware["firmware"]["build"],
+        },
+        "application": "moe.railway.ios",
+        "repeat": len(samples),
+        "latency_definition": "shortcut process start to restored Favorites content observed on the existing window",
+        "clock": "Windows QueryPerformanceCounter",
+        "percentile_method": "nearest-rank",
+        "activation_restore_ms": samples,
+        "p50_ms": percentile(50),
+        "p95_ms": percentile(95),
+        "sha256": {
+            "tool": digest(options.tool),
+            "host": digest(options.host),
+            "ipa": digest(ipa),
+            "harness": digest(Path(__file__)),
+            "shortcut_helper": digest(ROOT / "integration/ios_link.ps1"),
+        },
+    }
+    path = options.evidence / "activation-performance.json"
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"Activation performance report {path}", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("tool", "host", "sysroot"):
@@ -378,10 +438,19 @@ if __name__ == "__main__":
     for argument in ("calculator", "filemanager", "routing", "evidence"):
         parser.add_argument("--" + argument, type=Path)
     parser.add_argument("--routing-train", help="also query this train number online in a fresh container")
+    parser.add_argument("--activation-repeat", type=int, default=0,
+                        help="measure this many routing window restores")
+    parser.add_argument("--guest-model", help="explicit guest model label for activation measurements")
     options = parser.parse_args()
     if options.routing_train is not None:
         if not options.routing or not re.fullmatch(r"[A-Za-z]*[0-9]+", options.routing_train):
             parser.error("--routing-train requires --routing and a train number such as G2")
+    if not 0 <= options.activation_repeat <= 64:
+        parser.error("--activation-repeat must be between 0 and 64")
+    if options.activation_repeat and (not options.routing or not options.evidence):
+        parser.error("--activation-repeat requires --routing and --evidence")
+    if options.activation_repeat and not options.guest_model:
+        parser.error("--activation-repeat requires an explicit --guest-model label")
     if bool(options.calculator) != bool(options.filemanager) or not (options.calculator or options.routing):
         parser.error("supply --calculator and --filemanager together, --routing, or both")
     exercise(options)

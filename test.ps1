@@ -15,6 +15,7 @@ param(
     [string]$BootSysroot,
     [string]$PortableZip,
     [ValidateRange(1, 20)][int]$Repeat = 3,
+    [ValidateRange(0, 64)][int]$ActivationRepeat = 0,
     [ValidateRange(2, 64)][int]$BootProcessLimit,
     [string]$RuntimeRoot,
     [string]$RustBin,
@@ -25,7 +26,8 @@ param(
     [string]$Evidence,
     [string]$FileManagerIpa,
     [string]$RoutingIpa,
-    [string]$RoutingTrain
+    [string]$RoutingTrain,
+    [string]$ExperimentGuestModel
 )
 $ErrorActionPreference = 'Stop'
 $phase1Args = 'RustBin', 'IosSysroot', 'IosBuild', 'MacHost', 'ZigPath'

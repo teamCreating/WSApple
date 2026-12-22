@@ -1,5 +1,5 @@
 #requires -Version 7.0
-param([string]$Link, [switch]$Launch)
+param([string]$Link, [switch]$Launch, [string]$TimingPath)
 
 $ErrorActionPreference = 'Stop'
 if ($Launch) {
@@ -7,6 +7,9 @@ if ($Launch) {
     # resolve the target, arguments and working directory.
     $start = [Diagnostics.ProcessStartInfo]::new($Link)
     $start.UseShellExecute = $true
+    if ($TimingPath) {
+        [IO.File]::WriteAllText($TimingPath, [Diagnostics.Stopwatch]::GetTimestamp().ToString([Globalization.CultureInfo]::InvariantCulture))
+    }
     $process = [Diagnostics.Process]::Start($start)
     $process.WaitForExit()
     exit $process.ExitCode
