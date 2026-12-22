@@ -1023,3 +1023,9 @@ test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机�
 24C69 的 launchd 内嵌作业执行 /usr/libexec/init_data_protection，旧卷记录 ENOENT。核对 APFS 后确认它是指向同目录 seputil 的相对符号链接。提取清单改收原版普通文件，系统卷的 readlink、打开文件和 spawn 共用该条精确路径映射。保留调用方传入的 argv 和可执行路径，不解析宿主链接，也不改变应用包的路径解析。
 
 独立构建的 SystemRoot.test_boot_spawns_system_image_link 通过，覆盖目标缺失、相似路径、规范路径及子进程身份。test_phase5a.py 41 项通过。是否可完成该作业和进入主屏仍需在新数据卷验证。
+
+## 2026-12-22 09:01:34 UTC+08:00 · iOS 5A · 合入首次启动与设置往返诊断
+
+合并 swarm-phase5a-qa-80673cfe 至当前分支。采证脚本按已核验的进程身份分开记录 Setup 预热、后台化、上滑后的重新激活及看门狗，并追踪设置首帧、返回、再次激活与退出原因。保留独立的主屏和触控验收条件。
+
+合并后的 test_phase5a.py 46 项通过。尚未取得新卷的主屏证据。
