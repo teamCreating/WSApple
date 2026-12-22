@@ -1303,3 +1303,9 @@ Fetched origin. All commits on phase5b-ios are present. Applied the iNT changes 
 ## 2026-12-23T04:33:35.6062459+08:00 — Separate shortcut restoration observations
 
 Record QPC at first observed log, non-minimized window and validated content, before timing file readback. Include the actual shortcut target hash. Observations include polling delays. LENOVO 21RK00A5CD Core Ultra 5 225H Windows 11 Pro 26300, guest iPhone14,7 d27ap iOS 27.3 24C69. Five real routing restores under .local/phase5b/edge1 passed with median 374.75 ms. The log appeared at median 171.66 ms and the window at 348.21 ms.
+
+## 2026-12-23T04:46:16.2532415+08:00 — Buffer shared workspace manifest reads
+
+Use BufReader to avoid per-byte file reads in serde_json for both platforms. Keep native window ownership checks and full launch verification. Discarded the experimental direct Rust restore path after 30 samples at P50 354.5387 ms and P95 390.5993 ms in .local/phase5b/direct1. It duplicated native checks for little observed benefit.
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. Rebuilt release and ran integration/ios_windows.py directly. All 30 routing restores retained PID 22996 and HWND 15863454 with Favorites visible. Recomputed nearest-rank P50 219.7208 ms and P95 237.5856 ms from .local/phase5b/buffered1/activation-performance.json. Framework verification, executable mapping, file integrity, live G2 results and trustd verdict passed. Calculator isolation and cleanup, FileManager IME cancel and UTF-8 save passed. Rust release tests passed with 17 unit tests and one ignored external test. No Windows 10 or manual desktop checks.

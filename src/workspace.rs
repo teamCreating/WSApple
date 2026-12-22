@@ -212,7 +212,7 @@ impl Workspace {
         let dir = absolute(dir)?;
         let path = dir.join(RECORD);
         normal_file(&path)?;
-        let ws: Self = serde_json::from_reader(File::open(&path)?)
+        let ws: Self = serde_json::from_reader(std::io::BufReader::new(File::open(&path)?))
             .with_context(|| path.display().to_string())?;
         ensure!(
             ws.schema == 1 && ws.runtime.is_absolute(),
