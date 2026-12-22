@@ -3343,6 +3343,10 @@ static int bootWorkerLifecycle() {
     CHECK(counter && *counter == 0);
     auto isErr = [](iuwp::Result r, uint64_t code) { return r.error && r.value == code; };
     // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
+    CHECK(!workers.role(7).error && workers.role(7).value == 0);
+    CHECK(!workers.role(7, 1).error && workers.role(7).value == 1);
+    CHECK(!workers.role(7, 6).error && workers.role(7).value == 6);
+    CHECK(isErr(workers.role(7, 99), 22) && workers.role(7).value == 6);
     CHECK(!workers.suspend(7).error && *counter == 1);
     CHECK(!workers.suspend(7).error && *counter == 2);
     CHECK(!workers.resume(7).error && *counter == 1);
@@ -3356,6 +3360,10 @@ static int bootWorkerLifecycle() {
     // Retiring clears the slot so subsequent suspend/resume/terminate return ESRCH (3).
     workers.retire(7);
     CHECK(!workers.suspendCounter(7));
+    CHECK(isErr(workers.role(7), 3));
+    CHECK(workers.publish(8, selfWinPid, true));
+    CHECK(isErr(workers.role(7, 6), 3) && workers.role(8).value == 1);
+    workers.retire(8);
     CHECK(isErr(workers.suspend(7), 3) && isErr(workers.resume(7), 3) && isErr(workers.terminate(7), 3));
     return 0;
 }

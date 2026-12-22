@@ -1204,8 +1204,24 @@ start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638
 
 宿主及私有桥重建成功，桥接测试 36 项、test_phase5a.py 48 项和 SystemRoot.test_boot_lifecycle_terminate_with_payload 通过。尚未直接覆盖快速恢复竞态，需新卷复测 Setup 和主屏。
 
+## 2026-12-23 02:30:21 UTC+08:00 · iOS 5A · 识别带前台身份的 RunningBoard 记录
+
+采证时核对系统调用的十六进制 PID、内联 foreground-task 的十进制 PID 和目标进程版本。旧解析器漏记成功和失败请求，新用例覆盖两类返回值及身份不匹配，test_phase5a.py 49 项通过。
+
+重放 rbs-3a0e6bc：Setup 45 版本 74 在 RunningBoard 日志第 16937 行恢复、第 25458 行挂起，均成功，此后无恢复。两次 setpriority 角色 1、6 返回 errno 78。窗口序号 2862 上滑后显示重启密码提示，预算超时退出 125，未进入主屏。
+
+## 2026-12-23 02:46:03 UTC+08:00 · iOS 5A · 共享 RunningBoard 应用角色
+
+为受权管理同级进程的 RunningBoard 接入 setpriority 的 Darwin 角色 1、6。共享表将客体 PID 和角色一起原子更新，回收时清空，避免旧请求污染复用槽位。进程自身、管理方和 launchd 可通过 getpriority 读取角色，不改变 Windows 调度优先级。
+
+x64 宿主重建成功。trust_ports.exe 覆盖角色读写、非法值与槽位复用。普通构建后 cache.py 有 15 项失败，按测试构建流程用 tests/ld64.py 重链探针后 64 项全通过。尚未冷启动验证角色变化对 Setup 的影响。
+
 ## 2026-12-23T02:59:35.3573590+08:00 · Integrate 5A runtime with standalone iOS windows
 
 Merged 3a0e6bc into f353b5e. Ported private boot roles, typed null replies, dead fences and read-only file leases to shared WSM sources. Verified virtual copy snapshot isolation separately from live file leases. Moved ordinary dispatch denial checks inside IPC. Preserved supervised tracing and standalone window paths.
 
 LENOVO 21RK00A5CD, Core Ultra 5 225H (14C/14T), Windows 11 Pro x64 26300. Native host built, 49 collector tests, 34 shared IPC and 31 bridge tests passed. Real iPhone14,7 d27ap 24C69 window regression pending.
+
+## 2026-12-23T03:05:31.6169582+08:00 · Sync RunningBoard application roles
+
+Integrated eff201b and retained both experiment histories. Verified foreground identity correlation with 50 collector tests and role transitions with trust_ports on LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 26300. These checks use no guest firmware.

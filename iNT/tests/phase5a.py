@@ -1052,7 +1052,9 @@ SB_SNAPSHOT = re.compile(ICON_PC + r"(?P<op>mkdirat\[475\] [0-9a-f]{1,16} [0-9a-
                          r"sceneID:(?P<bundle>com\.apple\.(?:purplebuddy|Preferences))-default(?:/[^/\s]+)? -> (?P<res>0|[1-9a-f][0-9a-f]{0,7})")
 SB_APP_IPC = re.compile(r" ipc=recv port=" + CA_PORT + r" id=[0-9a-f]{1,8} size=[1-9][0-9]{0,5}" +
                         TASK_AUDIT % (501, 501))
-RBS_SUSPEND = re.compile(ICON_PC + r"(?P<op>pid_suspend\[433\]|pid_resume\[434\]) (?P<pid>[1-9a-f][0-9a-f]{0,7}) -> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
+RBS_SUSPEND = re.compile(ICON_PC + r"(?P<op>pid_suspend\[433\]|pid_resume\[434\]) (?P<pid>[1-9a-f][0-9a-f]{0,7})"
+                         r"(?: ipc=foreground-task pid=(?P<peer>[1-9][0-9]{0,9}) version=(?P<version>[1-9][0-9]{0,9}))?"
+                         r" -> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
 RBS_ROLE = re.compile(ICON_PC + r"setpriority\[96\] 6 (?P<pid>[1-9a-f][0-9a-f]{0,7}) (?P<role>[0-9a-f]{1,4}) -> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
 RBS_WATCHDOG = re.compile(ICON_PC + r"terminate_with_payload\[520\] (?P<pid>[1-9a-f][0-9a-f]{0,7}) "
                           r"(?P<ns>[0-9a-f]{1,8}) (?P<code>[0-9a-f]{1,16}) (?:[0-9a-f]{1,16} ){4}-> (?P<res>0|errno [1-9a-f][0-9a-f]{0,3})")
@@ -1193,8 +1195,10 @@ class ApplicationTrace:
                 target_pid = str(int(m["pid"], 16))
                 kind = "suspend" if m["op"].startswith("pid_suspend") else "resume"
                 rows = self.rbs_lifecycle.setdefault(target_pid, [])
-                if len(rows) < 32:
+                if len(rows) < 32 and m["peer"] in (None, target_pid):
                     rows.append({"line": number, "op": kind, **_record_rbs_result(m["res"])})
+                    if m["version"] is not None:
+                        rows[-1]["targetVersion"] = int(m["version"])
             elif m := RBS_ROLE.fullmatch(line):
                 target_pid = str(int(m["pid"], 16))
                 rows = self.rbs_lifecycle.setdefault(target_pid, [])
@@ -1427,7 +1431,9 @@ def correlate_lifecycle(result, traces, ambiguous):
             if broker_ok and distinct_identities(broker.identity, target.identity):
                 if watchdogs := broker.watchdogs.get(pid_str):
                     attempt["watchdogViolations"] = watchdogs
-                if rbs_ops := broker.rbs_lifecycle.get(pid_str):
+                rbs_ops = [op for op in broker.rbs_lifecycle.get(pid_str, [])
+                           if "targetVersion" not in op or str(op["targetVersion"]) == target.identity[2]]
+                if rbs_ops:
                     attempt["runningBoardLifecycle"] = rbs_ops
             if board_ok and distinct_identities(board.identity, target.identity):
                 if ipc := board.direct_all.get(target.identity):

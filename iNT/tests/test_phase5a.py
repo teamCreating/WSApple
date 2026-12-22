@@ -1608,6 +1608,23 @@ class BootEvidence(unittest.TestCase):
                                           rx_resumed + rx_72_w6)
         self.assertNotIn("quartzCore9c42", bad_ev or {})
 
+    def test_setup_resume_with_inline_foreground_identity(self):
+        for pid, version, result, requested, succeeded in (
+            (38, 61, "0", True, True), (38, 61, "errno 3", True, False),
+            (39, 61, "0", False, False), (38, 62, "0", False, False),
+        ):
+            with self.subTest(pid=pid, version=version, result=result):
+                report = self._build_full_session(
+                    rbs_extra=f"pc=23fd88e08 pid_resume[434] 26 ipc=foreground-task pid={pid} version={version} -> {result}\n"
+                              "pc=a pid_suspend[433] 26 -> 0\n",
+                    apps=[(38, 61, 136, "Setup", "")],
+                )
+                lifecycle = report["firstBootReadiness"]["setupLifecycle"]
+                self.assertEqual(lifecycle["resumeRequested"], requested)
+                self.assertEqual(lifecycle["resumeSucceeded"], succeeded)
+                self.assertTrue(lifecycle["suspendSucceeded"])
+                self.assertFalse(lifecycle["postSwipeReactivated"])
+
     def test_setup_suspend_alone_requires_success_to_confirm_background(self):
         for result, succeeded in (("errno 4e", False), ("0", True)):
             with self.subTest(result=result):
