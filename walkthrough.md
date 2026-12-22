@@ -1055,3 +1055,9 @@ start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638
 改动前 paint-2a7d400 窗口绘制到序号 2554，看到 Swipe up to open，未记录成功上滑，预算超时退出 125。Setup 45 的挂起和恢复请求均未成功，进程最终 exit(0)。引入 d6185d5、b9cab56 的同级进程调度、终止及 TaskNameBroker 身份查询与测试。Unicorn 在块回调中记住挂起导致的停止，避免返回调度循环前已恢复时误判执行结束。
 
 宿主及私有桥重建成功，桥接测试 36 项、test_phase5a.py 48 项和 SystemRoot.test_boot_lifecycle_terminate_with_payload 通过。尚未直接覆盖快速恢复竞态，需新卷复测 Setup 和主屏。
+
+## 2026-12-23 02:30:21 UTC+08:00 · iOS 5A · 识别带前台身份的 RunningBoard 记录
+
+采证时核对系统调用的十六进制 PID、内联 foreground-task 的十进制 PID 和目标进程版本。旧解析器漏记成功和失败请求，新用例覆盖两类返回值及身份不匹配，test_phase5a.py 49 项通过。
+
+重放 rbs-3a0e6bc：Setup 45 版本 74 在 RunningBoard 日志第 16937 行恢复、第 25458 行挂起，均成功，此后无恢复。两次 setpriority 角色 1、6 返回 errno 78。窗口序号 2862 上滑后显示重启密码提示，预算超时退出 125，未进入主屏。
