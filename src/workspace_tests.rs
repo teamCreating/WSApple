@@ -1,5 +1,6 @@
 use super::*;
 use crate::{fixtures, session::Environment};
+use sha2::Digest;
 
 #[test]
 fn rejects_unknown_or_mixed_ipsw_families() {
@@ -201,6 +202,45 @@ fn windows_share_the_installed_program_but_use_the_selected_home() -> Result<()>
     assert_ne!(first.home, second.home);
     assert_ne!(second.home, fresh.home);
     assert!(!install.join("data").exists());
+    Ok(())
+}
+
+#[test]
+fn activation_lookup_only_returns_existing_persistent_app_homes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("system");
+    fixtures::ios(&source)?;
+    let root = tmp.path().join("workspace");
+    let ws = prepare(&source, &root, None, None)?;
+    let app = "org.test.activation";
+    let app_key = format!("{:x}", sha2::Sha256::digest(app.as_bytes()));
+    let install = root.join("Apps").join(app_key);
+    fs::create_dir_all(&install)?;
+    fs::write(install.join("current.json"), b"{}")?;
+    assert!(Workspace::activation_home(&root, &Environment::Default, app)?.is_none());
+    assert!(
+        Workspace::activation_home(&root, &Environment::Isolated("named".into()), app)?.is_none()
+    );
+
+    let session = ws.select(Environment::Default, Some(app.into()))?;
+    let home = session.home.as_ref().unwrap();
+    assert_eq!(
+        Workspace::activation_home(&root, &Environment::Default, app)?.as_deref(),
+        Some(home.as_path())
+    );
+    drop(session);
+
+    let isolated = ws.select(Environment::Isolated("named".into()), Some(app.into()))?;
+    assert_eq!(
+        Workspace::activation_home(&root, &Environment::Isolated("named".into()), app)?.as_deref(),
+        isolated.home.as_deref()
+    );
+    assert_ne!(
+        isolated.home,
+        Workspace::activation_home(&root, &Environment::Default, app)?
+    );
+    assert!(Workspace::activation_home(&root, &Environment::Temporary, app)?.is_none());
+    assert!(Workspace::activation_home(&root, &Environment::Default, "../escape").is_err());
     Ok(())
 }
 

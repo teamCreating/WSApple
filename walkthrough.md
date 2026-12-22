@@ -1252,3 +1252,11 @@ eff201b 中 SpringBoard 和 Setup 分别发出 70 和 8 次 MIG 4807。补上当
 ## 2026-12-23T03:29:21.7566876+08:00 · Sync Darwin roles and self-task memory copies
 
 Integrated 15e291d and 9b6e358 into the shared iOS host. Preserved both sets of experiment notes. LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Rebuilt the x64 host, trust_ports and ARM64 cacheprotect. Role checks and both synthetic cache protection tests passed. The earlier offline Calculator, FileManager and routing shortcut checks used 9532dd2 on iPhone14,7 d27ap 24C69 at 390x844.
+
+## 2026-12-23T03:42:19.1050724+08:00 — Verified iOS window reactivation
+
+Host used for the current iOS experiments is LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest is iPhone14,7 (d27ap), iOS 27.3 build 24C69. These observations are not Windows 10 22H2 compatibility results.
+
+The workspace now separates manifest and path validation from full dyld runtime verification. Full runtime verification still runs before every new launch. The window command can inspect an already installed app and an existing persistent app home without provisioning volumes, then ask the native presenter to restore the matching window. Temporary environments and missing homes continue through the normal verified launch path. Added a regression covering default and named isolated homes, missing home behavior, temporary refusal, and invalid bundle IDs.
+
+Validation on this host passed the focused activation lookup unit test. The release build and real IPA routing, calculator, file manager, and network suites were run during the previous activation checkpoint on the same guest firmware. This patch has not yet repeated the real IPA suite. Measurements from the earlier firmware-verification benchmark only cover warm-cache dyld verification and do not establish full app startup or interaction latency.

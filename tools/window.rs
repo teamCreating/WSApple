@@ -56,10 +56,10 @@ pub struct Window {
 
 impl Window {
     pub fn execute(self, describe: bool, graphical: bool) -> Result<i32> {
-        let ws = Workspace::open(&self.workspace)?;
-        let installation = ws.ios_installation(&self.app)?;
         let environment = self.selection.environment();
         if describe {
+            let ws = Workspace::open(&self.workspace)?;
+            let installation = ws.ios_installation(&self.app)?;
             let home = match environment {
                 Environment::Temporary => None,
                 _ => ws.select(environment, Some(self.app))?.home,
@@ -70,14 +70,7 @@ impl Window {
             );
             return Ok(0);
         }
-        let session = ws.select(environment, Some(self.app.clone()))?;
-        let mut cmd = session.window_command(
-            &self.python,
-            self.host.as_deref(),
-            self.display.as_deref(),
-            self.network,
-            self.trace_dir.is_some(),
-        )?;
+        let trace_enabled = self.trace_dir.is_some();
         let mut errors = if let Some(path) = self.trace_dir {
             let trace = tempfile::Builder::new()
                 .prefix("window-")
@@ -94,6 +87,46 @@ impl Window {
         } else {
             None
         };
+        #[cfg(windows)]
+        if let Some(home) = Workspace::activation_home(&self.workspace, &environment, &self.app)? {
+            use std::os::windows::process::CommandExt;
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            let default = if cfg!(target_arch = "aarch64") {
+                "iuwp-arm64.exe"
+            } else {
+                "iuwp.exe"
+            };
+            let host = self.host.clone().unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("iNT/build")
+                    .join(default)
+            });
+            // Only the native presenter can confirm both home identity and ownership.
+            // On any miss the regular verified launch still handles racing windows.
+            if host.is_absolute() && host.is_file() {
+                let mut activate = std::process::Command::new(host);
+                activate
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .arg("--activate-window")
+                    .arg(home);
+                if let Some(file) = &errors {
+                    activate.stderr(file.try_clone()?);
+                }
+                if activate.status().is_ok_and(|status| status.success()) {
+                    return Ok(0);
+                }
+            }
+        }
+        let ws = Workspace::open(&self.workspace)?;
+        ws.ios_installation(&self.app)?;
+        let session = ws.select(environment, Some(self.app.clone()))?;
+        let mut cmd = session.window_command(
+            &self.python,
+            self.host.as_deref(),
+            self.display.as_deref(),
+            self.network,
+            trace_enabled,
+        )?;
         if let Some(file) = &errors {
             cmd.stderr(file.try_clone()?);
         }

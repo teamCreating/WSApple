@@ -100,6 +100,32 @@ fn ios_home(data: &Path, identifier: &str) -> Result<PathBuf> {
 }
 
 impl Workspace {
+    /// Look up an existing application home without provisioning a volume.
+    pub fn activation_home(dir: &Path, env: &Environment, app: &str) -> Result<Option<PathBuf>> {
+        if matches!(env, Environment::Temporary) {
+            return Ok(None);
+        }
+        let ws = Self::read_record(dir)?;
+        ws.ios_installation(app)?;
+        let data = match env {
+            Environment::Default => ws.default_data,
+            Environment::Isolated(name) => {
+                ensure!(!name.trim().is_empty(), "empty environment name");
+                ws.environments
+                    .join("isolated")
+                    .join(key(name))
+                    .join("Data")
+            }
+            Environment::Temporary => return Ok(None),
+        };
+        let home = data.join(key(app)).join("data");
+        if !home.try_exists()? {
+            return Ok(None);
+        }
+        normal_dir(&home)?;
+        Ok(Some(home))
+    }
+
     /// Installed bundles are shared by all environments in one workspace.
     pub fn ios_installation(&self, identifier: &str) -> Result<PathBuf> {
         ensure!(

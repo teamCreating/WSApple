@@ -202,6 +202,13 @@ impl Workspace {
     /// Re-discover the host's cache set before starting a child. This catches
     /// changed search precedence and replaced files as well as removed members.
     pub fn open(dir: &Path) -> Result<Self> {
+        let ws = Self::read_record(dir)?;
+        ws.verify_runtime()?;
+        Ok(ws)
+    }
+
+    // Never expose a partially verified workspace to callers that can start guests.
+    pub(crate) fn read_record(dir: &Path) -> Result<Self> {
         let dir = absolute(dir)?;
         let path = dir.join(RECORD);
         normal_file(&path)?;
@@ -235,6 +242,11 @@ impl Workspace {
             !below(&ws.environments, &ws.runtime)? && !below(&ws.runtime, &ws.environments)?,
             "environment overlaps system files"
         );
+        Ok(ws)
+    }
+
+    fn verify_runtime(&self) -> Result<()> {
+        let ws = self;
         let current = inspect(&ws.runtime)?;
         let saved = &ws.firmware;
         ensure!(
@@ -277,7 +289,7 @@ impl Workspace {
         if let Some(extra) = current.caches.get(saved.caches.len()) {
             bail!("unexpected cache {}", extra.path.display());
         }
-        Ok(ws)
+        Ok(())
     }
 }
 
