@@ -416,6 +416,18 @@ class SystemRoot(unittest.TestCase):
             self.assertLessEqual(elapsed, after // 24 + 1)
             previous = after
 
+    def test_boot_lifecycle_terminate_with_payload(self):
+        image = self.install_init()
+        data = self.root.parent / "lifecycle-data"
+        data.mkdir()
+        probe = (BUILD / "spawn").read_bytes()
+        image.write_bytes(probe)
+        (image.parent / "spawn-child").write_bytes(probe)
+        p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
+                            "--guest-env", "SPAWN_LIFECYCLE=1"],
+                           capture_output=True, timeout=15)
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+
     def test_boot_jetsam_profile(self):
         self.install_init()
         folder = self.root / "System/Library/LaunchDaemons"

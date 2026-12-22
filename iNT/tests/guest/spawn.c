@@ -769,6 +769,50 @@ static int wait_forever(void) {
     for (;;) call(-31, (word)buf, 0x102, 0, sizeof buf, port, 60000);
 }
 
+static int lifecycle_child(long pid) {
+    // An unprivileged child must not be able to suspend, resume, or terminate PID 1 or itself.
+    if (call(433, 1, 0, 0, 0, 0, 0) != -1 || call(434, 1, 0, 0, 0, 0, 0) != -3 ||
+        call(433, pid, 0, 0, 0, 0, 0) != -1 || call(434, pid, 0, 0, 0, 0, 0) != -3 ||
+        call(520, 1, 1, 42, 0, 0, 0) != -1 || call(520, pid, 1, 42, 0, 0, 0) != -1) {
+        return 91;
+    }
+    long fd = call(5, (word)"/var/lifecycle-ready", 0x601, 0600, 0, 0, 0);
+    if (fd < 0 || output(fd, "ok", 2) != 2 || call(6, fd, 0, 0, 0, 0, 0)) return 92;
+    unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+    unsigned buf[16] = {0};
+    for (;;) call(-31, (word)buf, 0x102, 0, sizeof buf, port, 500);
+}
+
+static int lifecycle_parent(void) {
+    // PID 1 cannot suspend/terminate itself, and unknown PIDs return ESRCH.
+    if (call(433, 1, 0, 0, 0, 0, 0) != -1) return 75;
+    if (call(434, 1, 0, 0, 0, 0, 0) != -3) return 76;
+    if (call(433, 9999, 0, 0, 0, 0, 0) != -3) return 77;
+    if (call(520, 1, 1, 42, 0, 0, 0) != -1) return 78;
+    if (call(520, 9999, 1, 42, 0, 0, 0) != -3) return 79;
+    unsigned child = 0, status = 0;
+    char *args[] = {"spawn-child", "--lifecycle-child", 0};
+    if (spawn(&child, "/sbin/spawn-child", 0, args, 0) || child != 2) return 82;
+    for (int i = 0; i < 400; ++i) {
+        long fd = call(5, (word)"/var/lifecycle-ready", 0, 0, 0, 0, 0);
+        if (fd >= 0) {
+            call(6, fd, 0, 0, 0, 0, 0);
+            break;
+        }
+        unsigned port = call(-26, 0, 0, 0, 0, 0, 0);
+        unsigned buf[16] = {0};
+        call(-31, (word)buf, 0x102, 0, sizeof buf, port, 10);
+        if (i == 399) return 83;
+    }
+    const unsigned char payload[] = {0x11, 0x22, 0x33, 0x44};
+    if (call(520, child, 1, 42, 1, sizeof payload, 0) != -14) return 84;
+    if (call(520, child, 1, 42, 0, 0, 1) != -14) return 85;
+    if (call(520, child, 1, 42, (word)payload, sizeof payload, (word)"lifecycle probe")) return 86;
+    if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status != 9) return 87;
+    if (call(520, child, 1, 42, 0, 0, 0) != -3) return 88;
+    return 0;
+}
+
 static int shutdown_parent(int wait_mode) {
     unsigned pid = 0;
     char *args[] = {"spawn-child", "--sleep-forever", 0};
@@ -783,6 +827,7 @@ static int shutdown_parent(int wait_mode) {
 int main(int argc, char **argv, char **envp, char **apple) {
     if (argc == 2 && same(argv[1], "--clock-sample")) return clock_sample(1);
     if (argc == 2 && same(argv[1], "--sleep-forever")) return wait_forever();
+    if (argc == 2 && same(argv[1], "--lifecycle-child")) return lifecycle_child(call(20, 0, 0, 0, 0, 0, 0));
     if (argc == 2 && same(argv[1], "--app-child")) return app_helper();
     if (argc == 3 && same(argv[1], "--app-parent")) return app_parent(0, argv[2]);
     if (argc == 3 && same(argv[1], "--app-tamper")) return app_parent(1, argv[2]);
@@ -793,6 +838,7 @@ int main(int argc, char **argv, char **envp, char **apple) {
         unsigned policy = 2;
         for (char **entry = envp; *entry; ++entry) {
             if (same(*entry, "SPAWN_CLOCK=1")) return clock_tree();
+            if (same(*entry, "SPAWN_LIFECYCLE=1")) return lifecycle_parent();
             if (same(*entry, "SPAWN_SHUTDOWN=exit")) return shutdown_parent(0);
             if (same(*entry, "SPAWN_SHUTDOWN=wait")) return shutdown_parent(1);
             if (same(*entry, "SPAWN_POLICY=1")) policy = 1;

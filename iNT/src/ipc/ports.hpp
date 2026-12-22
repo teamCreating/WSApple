@@ -2364,8 +2364,15 @@ public:
     std::vector<uint8_t> peerImage(const std::array<uint32_t, 8>& token) {
         if (!publishedImage) return {};
         auto audit = observedIdentity(token[5]);
-        if (!audit || audit->token() != token) return {};
-        return session.peerImage(audit->pid, audit->version);
+        if (audit && audit->token() == token) return session.peerImage(audit->pid, audit->version);
+        if (auto fg = foregroundPeer(token[5]); fg && fg->identity.token() == token)
+            return session.peerImage(fg->identity.pid, fg->identity.version);
+        return {};
+    }
+    bool canManageSibling(uint32_t pid) {
+        if (!taskNameBroker || !canQueryTaskNames() || selfPid <= 1 || pid <= 1 || pid == selfPid ||
+            kernel.uid || kernel.gid || kernel.parentPid != 1) return false;
+        return livePeer(pid).has_value();
     }
     // An exit-only subscription grants no task name or exit status. Check
     // the delivered image once, then follow the OS process across exec.
