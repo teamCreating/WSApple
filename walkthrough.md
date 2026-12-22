@@ -1113,3 +1113,7 @@ iNT/build.ps1 成功编译，保留用户其他未提交改动。下一次冷启
 ## 2026-12-23 05:43:49 UTC+08:00 · Phase 5A · 补全 IOKit 空输出回复
 
 phase5a-long-c496c30-01 的 keybagd 退出 71，但 backboardd 18 的首帧 1170x2532 与窗口绘制匹配。F8 后目视确认重启密码页，未输入密码，正常关窗退出 0。141 次 AKS 调用全是 selector 0。原成功回复只有 36 字节，改用现有 ioScalarOutput 编码零内联长度、零标量个数和零带外长度。仅修正握手传输格式，不改认证或密钥包。
+
+## 2026-12-23 05:51:58 UTC+08:00 · Phase 5A · 补齐壁纸框架资源
+
+按 phase5a-long-c496c30-01 中 SpringBoard 17 查询的 14 个 Poster 和 WallpaperKit 框架补充 phase5a.paths。从同版 24C69 IPSW 提取顶层资源，向 phase5a-setup-24C69 新增 14 个目录，36 个文件逐项 SHA-256 一致。仅补资源，未启动有独立沙盒要求的 PosterBoard.app，也未改变认证或首次设置。资源存在不能证明壁纸已经绘制。
