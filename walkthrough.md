@@ -1109,3 +1109,7 @@ iNT/build.ps1 编译通过，test_phase5a.py 49 项通过。build/phase5a-aks-di
 对照 iDroid origin/main 的 AppleKeyStore user client 语义，恢复 selector 0 的成功空回复，并按现有无密码软件设备实现 selector 7 的开放状态和 selector 17/35 的 sls=3 DER 状态。引用密钥和包裹操作仍返回无 SEP 支持，避免伪造密钥材料。
 
 iNT/build.ps1 成功编译，保留用户其他未提交改动。下一次冷启动将检查 keybagd 是否不再以 71 退出，以及 backboardd 是否产生有效首帧。
+
+## 2026-12-23 05:43:49 UTC+08:00 · Phase 5A · 补全 IOKit 空输出回复
+
+phase5a-long-c496c30-01 的 keybagd 退出 71，但 backboardd 18 的首帧 1170x2532 与窗口绘制匹配。F8 后目视确认重启密码页，未输入密码，正常关窗退出 0。141 次 AKS 调用全是 selector 0。原成功回复只有 36 字节，改用现有 ioScalarOutput 编码零内联长度、零标量个数和零带外长度。仅修正握手传输格式，不改认证或密钥包。

@@ -415,7 +415,7 @@ public:
             // succeed before keybagd asks for the device state.
             if (q->selector == 0 && q->scalarCount == 0 && q->input.empty() &&
                 !q->inputLength && !q->inlineCapacity && !q->scalarCapacity && !q->outputLength)
-                return response(m, 0);
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 0>{}));
             // Match the no-passcode software device used by this guest. Selector 7
             // reports open keybag flags; selectors 17 and 35 return the DER state
             // consumed by MobileKeyBag.
