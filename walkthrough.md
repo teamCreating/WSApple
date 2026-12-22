@@ -1236,3 +1236,19 @@ LENOVO 21RK00A5CD, Core Ultra 5 225H (14C/14T), 33812254720 bytes RAM, Windows 1
 - B source blob 76ae36c SHA-256 42473B989C2CF12A91259CDAE4E510AA762AD79D0B6DCB412552386C931EEB9F — 1.6339697, 1.3233027, 1.4410143, 1.4340376, 1.3506722
 
 Median fell 58.8%. The later test build had a different digest (8E876795 prefix). Release tests passed including 16 unit tests and two synthetic CLI scenarios. The external macOS data test was skipped.
+
+## 2026-12-23 02:59:12 UTC+08:00 · iOS 5A · 补全 Darwin 角色与重置
+
+eff201b 冷启动中 RunningBoard 为 SpringBoard 设置角色 4、为 PID 36 设置角色 3 时收到 EINVAL。按 XNU resource_private.h 的 PRIO_DARWIN_ROLE 定义接受 0 至 7，用 optional 区分查询和写入 0 重置，保留权限及 PID 复用检查。
+
+独立 x64 宿主 iuwp-roles.exe 编译成功；重编并运行 trust_ports.exe 通过，覆盖全部角色、重置以及 8、UINT32_MAX 不改变旧值。正在运行的 eff201b 不含本次修复，尚未验证新宿主的画面。
+
+## 2026-12-23 03:11:28 UTC+08:00 · iOS 5A · 当前任务 mach_vm_copy
+
+eff201b 中 SpringBoard 和 Setup 分别发出 70 和 8 次 MIG 4807。补上当前任务的 56 字节请求解析，校验 NDR 和完整读写范围，以不超过 64 MiB 的快照处理重叠及别名。9b6e358 冷启动已确认角色 4、3 返回成功，该轮不含复制改动。
+
+重编 ARM64 cacheprotect 并用 ld64.py 重链。旧宿主两项保护测试在新增复制检查处失败，独立 x64 宿主 iuwp-copy.exe 的 cache.py 64 项通过，包括重叠、非法地址、坏 NDR、长度上限、零长度及跨只读页不部分写入。尚未证明与主屏转场有关。
+
+## 2026-12-23T03:29:21.7566876+08:00 · Sync Darwin roles and self-task memory copies
+
+Integrated 15e291d and 9b6e358 into the shared iOS host. Preserved both sets of experiment notes. LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Rebuilt the x64 host, trust_ports and ARM64 cacheprotect. Role checks and both synthetic cache protection tests passed. The earlier offline Calculator, FileManager and routing shortcut checks used 9532dd2 on iPhone14,7 d27ap 24C69 at 390x844.

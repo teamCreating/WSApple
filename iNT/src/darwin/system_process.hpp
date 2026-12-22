@@ -423,17 +423,17 @@ struct BootWorkers {
             }
         }
     }
-    Result role(uint32_t pid, uint32_t requested = 0) {
+    Result role(uint32_t pid, std::optional<uint32_t> requested = std::nullopt) {
         using namespace idroid::darwin;
         if (pid <= 1) return {ESRCH_, true};
-        if (requested && requested != spawn_abi::uiFocal && requested != 6) return {EINVAL_, true};
+        if (requested && *requested > spawn_abi::userInitiatedRole) return {EINVAL_, true};
         // Include the monotonic guest PID in the CAS across concurrent reap and reuse.
         for (auto& slot : roles) {
             auto value = std::atomic_ref(slot);
             auto current = value.load();
             while (current >> 32 == pid) {
                 if (!requested) return {uint32_t(current)};
-                if (value.compare_exchange_strong(current, (uint64_t(pid) << 32) | requested)) return {0};
+                if (value.compare_exchange_strong(current, (uint64_t(pid) << 32) | *requested)) return {0};
             }
         }
         return {ESRCH_, true};
@@ -680,7 +680,7 @@ public:
         data = Bytes(updates->exitData).first(info.dataSize);
         return {0};
     }
-    Result workerRole(uint32_t pid, uint32_t requested = 0) {
+    Result workerRole(uint32_t pid, std::optional<uint32_t> requested = std::nullopt) {
         return boot->workers.role(pid, requested);
     }
     Result darwinRole(uint32_t pid) {

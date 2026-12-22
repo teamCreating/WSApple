@@ -934,11 +934,11 @@ public:
         uint64_t address, length, offset;
         uint32_t protection, maximum, shared;
     };
-    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region,
+    template<class Create, class Destroy, class Entry, class Map, class Remap, class Region, class Copy,
              class Attributes, class Context, class References, class Connection, class Replace>
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
-                               Region region, Attributes attributes, Context context, References references,
+                               Region region, Copy copyVM, Attributes attributes, Context context, References references,
                                Connection connection, Replace replace) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
@@ -1113,6 +1113,13 @@ public:
             if (request.size() != 24) return response(m, badArguments);
             ++synchronization;
             return response(m, 0);
+        }
+        if (m.id == MIG_mach_vm_copy && m.remote == kTaskName) {
+            if (request.size() != 56 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            return response(m, copyVM(field<uint64_t>(request.data() + 32),
+                                      field<uint64_t>(request.data() + 40),
+                                      field<uint64_t>(request.data() + 48)));
         }
         if (m.id == MIG_mach_vm_region && m.remote == kTaskName) {
             if (request.size() != 48 || field<uint32_t>(request.data() + 24) ||

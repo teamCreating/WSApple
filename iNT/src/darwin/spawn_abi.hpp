@@ -149,7 +149,8 @@ constexpr uint8_t systemServiceLaunch = 1, applicationLaunch = 3;
 constexpr uint32_t panicOnCrash = 0x1, panicOnNonzeroExit = 0x2;
 constexpr uint32_t appDefault = 0x100, daemonInteractive = 0x400, daemonAdaptive = 0x600;
 // XNU bsd/sys/resource_private.h.
-constexpr uint32_t darwinRole = 6, uiFocal = 1;
+// PRIO_DARWIN_ROLE values from bsd/sys/resource_private.h, not Mach task_role_t.
+constexpr uint32_t darwinRole = 6, uiFocal = 1, userInitiatedRole = 7;
 
 struct Policy {
     uint32_t processType = 0, crashBehavior = 0, taskSecurity = 0;

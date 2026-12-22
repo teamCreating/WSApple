@@ -35,10 +35,27 @@ static int area(word task, word query, word base, word size, unsigned prot, unsi
            msg[17] == prot && msg[18] == max && pair64(22) == offset;
 }
 
+static int vm_copy(word task, word src, word len, word dst, unsigned ndr) {
+    unsigned request[] = {0x1513, 56, (unsigned)task, reply_port, 0, 4807, 0, ndr,
+                          (unsigned)src, (unsigned)(src >> 32), (unsigned)len, (unsigned)(len >> 32),
+                          (unsigned)dst, (unsigned)(dst >> 32)};
+    if (call(-31, (word)request, 3, sizeof request, sizeof request, reply_port, 0) ||
+        request[1] != 36 || request[5] != 4907) return -1;
+    return (int)request[8];
+}
+
 static int test_region(word task) {
     word start = 0;
     CHECK(!call(-10, task, (word)&start, 4 * page, 1, 0, 0));
     word middle = start + page;
+    volatile unsigned char *p = (volatile unsigned char *)start;
+    p[0] = 7; p[1] = 11; p[2] = 13;
+    CHECK(!vm_copy(task, start, 3, start + 1, 1));
+    CHECK(p[1] == 7 && p[2] == 11 && p[3] == 13);
+    CHECK(vm_copy(task, start, 1, start, 0) == -304);
+    CHECK(vm_copy(task, ~(word)0, 2, start, 1) == 1);
+    CHECK(vm_copy(task, start, (word)1 << 32, start, 1) == 6);
+    CHECK(!vm_copy(task, 0, 0, 0, 1));
     CHECK(area(task, middle + 1, start, 4 * page, 3, 3, 0));
     CHECK(!region(task, start, 9, 10, 1));
     CHECK(region(task, start, 9, 8, 1) == 4 && region(task, start, 9, 11, 1) == 4);
@@ -46,6 +63,7 @@ static int test_region(word task) {
     CHECK(region(task, ~(word)0, 9, 9, 1) == 1);
     CHECK(region(call(-29, 0, 0, 0, 0, 0, 0), start, 9, 9, 1) == -303);
     CHECK(!call(-14, task, middle, page, 0, 1, 0));
+    CHECK(vm_copy(task, start, 2, middle - 1, 1) == 2 && !p[page - 1]);
     CHECK(area(task, middle, middle, page, 1, 3, page));
     CHECK(!call(-14, task, middle, page, 1, 1, 0));
     CHECK(area(task, middle, middle, page, 1, 1, page));

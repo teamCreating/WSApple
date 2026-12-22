@@ -1746,6 +1746,18 @@ class Ports {
             }, [&](uint64_t address, KernelMessages::RegionInfo& info) -> uint32_t {
                 if constexpr (requires { guest.vmRegion(address, info); }) return guest.vmRegion(address, info);
                 return unsupported;
+            }, [&](uint64_t source, uint64_t length, uint64_t destination) -> uint32_t {
+                if (!length) return 0;
+                if (length > (64u << 20)) return shortage;
+                if (!guest.accessible(source, length, 1))
+                    return guest.accessible(source, length, 0) ? 2 : invalidAddress;
+                if (!guest.accessible(destination, length, 2))
+                    return guest.accessible(destination, length, 0) ? 2 : invalidAddress;
+                // Snapshot before writing: distinct VM addresses can alias the same backing.
+                std::vector<uint8_t> snapshot(length);
+                if (!guest.copyIn(source, snapshot.data(), length) ||
+                    !guest.copyOut(destination, snapshot.data(), length)) return invalidAddress;
+                return 0;
             }, [&](auto&&... args) {
                 return attributes(args...);
             }, [&](auto&&... args) {
