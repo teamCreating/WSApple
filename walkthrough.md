@@ -1085,3 +1085,9 @@ eff201b 中 SpringBoard 和 Setup 分别发出 70 和 8 次 MIG 4807。补上当
 15e291d 冷启动中 SpringBoard 16 次、Setup 8 次 mach_vm_copy 均成功。第 615 帧 F8 和随后直接拖动后仍见欢迎页，Setup 挂起后未再次恢复。phase5a-copy-15e291d 的 workers/45.stderr.log 第 21834 行线程 1 等待 13d03，第 21835 行同端口回复却拼接了线程 34，线程 1 到第 21851 行才运行。严格关联失败，不能据此认定预热失败。
 
 将 Unicorn 的 resumed 日志移至 pollWaits 完成回调，标记等待完成而非实际调度执行，保留就绪队列和寄存器恢复顺序。iuwp-trace.exe 编译成功，test_phase5a.py 49 项通过；尚待新卷复核线程归属及主屏。
+
+## 2026-12-23 04:25:53 UTC+08:00 · iOS 5A · 边缘触控标志
+
+501c989 的六次触控均排空，未见 MIG 3420/3421。对照 tiann/iDroid aa2d258 的 kernel/iokit.cpp touch_from_host，按 460 ppi 和面板尺寸识别起点在 2 mm 边缘内的触点，持续给手指和手集合的子事件掩码加 FromEdgeTip，直到抬起或取消。保持原有采样节奏，成功入队才更新状态。
+
+edge-test.exe 验证边缘移入、中心移出和结束清理通过，x64 iuwp-edge.exe 编译成功。尚未验证实际主屏转场。

@@ -22,6 +22,7 @@ class IODigitizerClient {
     uint64_t previousTicks = 0;
     std::function<bool(bool)> subscribe;
     PollPointer poll;
+    DigitizerEdge edge;
     PollPowerButton press;
 
     static uint64_t machTicks(uint64_t ns) {
@@ -61,7 +62,9 @@ class IODigitizerClient {
 public:
     static constexpr uint32_t notify64 = 2867;
     uint32_t wake = 0;
-    void bind(std::function<bool(bool)> control, PollPointer source) {
+    void bind(std::function<bool(bool)> control, PollPointer source, const auto& display) {
+        const float rim = 2.f * 460 / 25.4f / display.scale;
+        edge = {rim / display.width, rim / display.height};
         subscribe = std::move(control);
         poll = std::move(source);
     }
@@ -77,6 +80,7 @@ public:
             unread = false;
             tracedContacts = 0;
             previousTicks = 0;
+            edge.contact = 0;
             revokePending = !subscribe(false);
             drop(std::exchange(wake, 0));
         }
@@ -215,9 +219,11 @@ public:
                 auto p = poll();
                 if (!p) break;
                 const auto ticks = machTicks(p->time_ns);
-                auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID);
+                auto next = edge;
+                auto data = ioDigitizerEvent(*p, ticks, KernelMessages::digitizerID, next.sample(*p));
                 if (!data) continue;
                 if (!queue.put(view.get(), *data, signal)) break;
+                edge = next;
                 // A wake can cover several samples. Log only accepted phases
                 // and relative guest time, never contact IDs or positions.
                 if (trace && tracedContacts < 64) {

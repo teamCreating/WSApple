@@ -40,8 +40,22 @@ inline std::optional<IOPowerPress> ioPowerButtonEvents(uint64_t down, uint64_t u
 // Pure conversion for the single foreground contact accepted by BootPanel.
 // The caller owns contact sequencing, converts time_ns to guest Mach ticks
 // and supplies the registry ID of the connected digitizer.
+struct DigitizerEdge {
+    float rimX = 0, rimY = 0;
+    uint32_t contact = 0;
+
+    // iDroid touch_from_host: the 460 ppi sensor reports a 2 mm rim.
+    bool sample(const IuwpPointer& p) {
+        if (p.phase == IUWP_POINTER_DOWN)
+            contact = (p.x < rimX || p.x > 1 - rimX || p.y < rimY || p.y > 1 - rimY) ? p.id : 0;
+        const bool edge = contact && contact == p.id;
+        if (edge && (p.phase == IUWP_POINTER_UP || p.phase == IUWP_POINTER_CANCEL)) contact = 0;
+        return edge;
+    }
+};
+
 inline std::optional<std::array<uint8_t, 376>> ioDigitizerEvent(
-        const IuwpPointer& event, uint64_t machTimestamp, uint64_t sender) {
+        const IuwpPointer& event, uint64_t machTimestamp, uint64_t sender, bool fromEdge = false) {
     static_assert(std::endian::native == std::endian::little);
     static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559);
     // mapPointer already removed letterboxing. Captured contacts may reach 1.
@@ -92,7 +106,9 @@ inline std::optional<std::array<uint8_t, 376>> ioDigitizerEvent(
         real(0x18, event.y);
         // Slot index at +0x28 is zero. Keep Windows IDs out of HID identities.
         word(0x2c, child ? finger : hand);
-        word(0x34, mask);
+        // FromEdgeTip belongs to the finger and the aggregate, not the hand itself.
+        const auto fingerMask = mask | (fromEdge ? 0x800u : 0u);
+        word(0x34, child ? fingerMask : mask);
         if (child) {
             word(0x30, 2); // Single finger identity used by ioswine/touch.m.
             real(0x40, pressed ? 1.0 : 0.0);
@@ -103,7 +119,7 @@ inline std::optional<std::array<uint8_t, 376>> ioDigitizerEvent(
             real(0x68, 1.0);
             real(0x70, 1.0);
         } else {
-            word(0x38, mask); // IOHIDEventAppendEvent aggregates child masks.
+            word(0x38, fingerMask);
         }
     };
     node(false);

@@ -2415,7 +2415,7 @@ public:
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;
         kernel.digitizer = newName();
         if (!kernel.digitizer) return false;
-        digitizer.bind(std::move(control), std::move(source));
+        digitizer.bind(std::move(control), std::move(source), kernel.display);
         return true;
     }
     bool enablePowerButton(std::function<bool(bool)> control, PollPowerButton source) {
