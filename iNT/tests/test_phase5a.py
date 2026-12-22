@@ -1858,6 +1858,40 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(rep_early_swipe["settingsRoundTrip"]["returnedToHome"])
         self.assertFalse(rep_early_swipe["settingsRoundTrip"]["roundTripVerified"])
 
+    def test_settings_warm_requires_successful_background_before_foreground(self):
+        rbs, sb = self._broker_pair(50, 80, 150)
+        tx1, rx1 = self._qc_commit_and_sync(50, 80, 150)
+        tx2, rx2 = self._qc_commit_and_sync(50, 80, 150, reply_port="13103", bb_reply="4c203", resumed_sync=True)
+        seq2, seq3, seq4 = (SCANOUT.replace("sequence=1", f"sequence={seq}") for seq in (2, 3, 4))
+        snapshot = ("pc=a mkdirat[475] fffffffe 3283020e0 1ff path=/private/var/mobile/Containers/Data/Application/"
+                    "091090E5-55FC-475B-9A42-9D540EF0D76A/Library/SplashBoard/Snapshots/sceneID:com.apple.Preferences-default -> 0\n")
+        for background, foreground in (("pid_suspend[433] 32", "pid_resume[434] 32"),
+                                       ("setpriority[96] 6 32 6", "setpriority[96] 6 32 1")):
+            failed = f"pc=a {background} -> errno 4e\n"
+            dropped = f"pc=a {background} -> 0\n"
+            restored = f"pc=a {foreground} -> 0\n"
+            for ops, snap, home, warm in (
+                (failed + restored, "", False, False),
+                (failed + restored, snapshot, True, False),
+                (failed + restored + dropped, "", True, False),
+                (dropped + f"pc=a {foreground} -> errno 3\n", "", True, False),
+                (dropped + restored, "", True, True),
+            ):
+                with self.subTest(ops=ops, snapshot=bool(snap)):
+                    report = self._build_full_session(
+                        extra_startup="window-hid swipe-up sequence=2\n",
+                        sb_extra=sb + snap,
+                        rbs_extra=rbs + ops,
+                        bb_extra=rx1 + seq2 + WAKE + WAKE.replace("wake", "drained") + seq3 + rx2 + seq4,
+                        apps=[(50, 80, 150, "Preferences", tx1 + tx2)],
+                    )
+                    rt = report["settingsRoundTrip"]
+                    self.assertTrue(rt["firstFrameSynced"])
+                    self.assertEqual(rt["returnedToHome"], home)
+                    self.assertEqual(rt["reactivated"], warm)
+                    self.assertEqual(rt["reactivationKind"], "warm" if warm else "none")
+                    self.assertEqual(rt["roundTripVerified"], warm)
+
     def test_runtime_exit_classification_covers_boot_shutdown_and_legacy_125(self):
         # Structured boot-shutdown trace line takes precedence when valid.
         (self.folder / "startup.stderr.log").write_text(

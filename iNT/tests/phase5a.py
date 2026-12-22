@@ -1557,7 +1557,8 @@ def correlate_lifecycle(result, traces, ambiguous):
         sync_p = bb_p.get("quartzCoreSync", [])
         c9c42_p = bb_p.get("quartzCore9c42", [])
         c9c42_all_p = c9c42_p + bb_p.get("quartzCoreResumed9c42", [])
-        rbs_p = first_p.get("runningBoardLifecycle", [])
+        # Keep failed requests in the trace, but only successful calls establish a transition.
+        rbs_p = [op for op in first_p.get("runningBoardLifecycle", []) if op["ok"]]
         watchdogs_p = [w for a in prefs_attempts for w in a.get("watchdogViolations", [])
                        if w["code"] == "0x8badf00d"]
         first_sync_bb_line = sync_p[0]["sendSyncLine"] if sync_p else None
@@ -1604,10 +1605,9 @@ def correlate_lifecycle(result, traces, ambiguous):
                 # RunningBoard resume or focal role=1 elevation, plus post-home QC sync/commit and scanout.
                 bg_rbs_lines = [op["line"] for op in suspends_p + bg_roles_p]
                 min_bg_rbs = min(bg_rbs_lines) if bg_rbs_lines else None
-                warm_rbs = bool(min_bg_rbs is not None and (
-                    any(op["line"] > min_bg_rbs and op["ok"] for op in resumes_p) or
-                    any(op["line"] > min_bg_rbs and op["ok"] for op in fg_roles_p)
-                ))
+                warm_rbs = min_bg_rbs is not None and any(
+                    op["line"] > min_bg_rbs for op in resumes_p + fg_roles_p
+                )
                 post_home_sync = [row for row in sync_p if row["receive9d09Line"] > home_line]
                 post_home_commit = [row for row in c9c42_all_p if row["receiveLine"] > home_line]
                 react_bb_line = (
