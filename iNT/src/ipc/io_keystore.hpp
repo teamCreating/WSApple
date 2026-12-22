@@ -134,6 +134,7 @@ struct IOKeyStore {
             if (q.scalarCount > 2 || q.scalarCapacity || !q.input.empty() ||
                 q.inputLength || q.inlineCapacity || q.outputLength)
                 return badArgument;
+            if (q.scalarCount >= 1 && q.scalars[0] != systemKeybagHandle) return badArgument;
             // Locking a device with no passcode keeps lock_state = disabled (3).
             payload.assign({0, 0, 0, 0});
             return 0;
@@ -141,6 +142,7 @@ struct IOKeyStore {
         case 0x09: // aks_unlock_device
             if (q.scalarCount > 2 || q.scalarCapacity || q.inlineCapacity || q.outputLength)
                 return badArgument;
+            if (q.scalarCount >= 1 && q.scalars[0] != systemKeybagHandle) return badArgument;
             payload.assign({0, 0, 0, 0});
             return 0;
 
@@ -155,7 +157,8 @@ struct IOKeyStore {
 
         case 0x11: // aks_get_device_state
         case 0x23: { // aks_get_extended_device_state
-            if (q.scalarCount > 1 || q.inputLength) return badArgument;
+            if (q.scalarCount > 1 || !q.input.empty() || q.inputLength) return badArgument;
+            if (q.scalarCount >= 1 && q.scalars[0] != systemKeybagHandle) return badArgument;
             auto der = deviceStateDer();
             uint32_t err = 0;
             auto out = structOutput(q, der, guest, err);
@@ -169,11 +172,13 @@ struct IOKeyStore {
             if (q.scalarCount < 1 || q.scalarCount > 3 || q.scalarCapacity ||
                 !q.input.empty() || q.inputLength || q.inlineCapacity || q.outputLength)
                 return badArgument;
+            if (q.scalars[0] != systemKeybagHandle) return badArgument;
             payload.assign({0, 0, 0, 0});
             return 0;
 
         case 0x1f: { // aks_get_configuration
-            if (q.scalarCount > 2 || q.inputLength) return badArgument;
+            if (q.scalarCount > 2 || !q.input.empty() || q.inputLength) return badArgument;
+            if (q.scalarCount >= 1 && q.scalars[0] != systemKeybagHandle) return badArgument;
             auto der = emptyDictDer();
             uint32_t err = 0;
             auto out = structOutput(q, der, guest, err);
