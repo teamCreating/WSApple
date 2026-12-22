@@ -2383,6 +2383,7 @@ public:
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
         kernel.powerRoot = newName();
+        kernel.keyStore = newName();
         kernel.armIO = newName();
         kernel.displayNode = newName();
         kernel.framebuffer = newName();
