@@ -3961,11 +3961,23 @@ public:
         case B_getsid: case B_getpgid:
             if (uint32_t(a[0]) && uint32_t(a[0]) != ports.selfPid) return {ESRCH_, true};
             return {number == B_getsid ? sessionId : groupId};
+        case B_setpriority: {
+            if (a[0] != spawn_abi::darwinRole || !credentials || !children || !files.systemMode())
+                return {ENOSYS_, true};
+            auto pid = uint32_t(a[1]);
+            if (!ports.canManageSibling(pid)) return {EPERM_, true};
+            if (!uint32_t(a[2])) return {EINVAL_, true};
+            return children->workerRole(pid, uint32_t(a[2]));
+        }
         case B_getpriority: {
             if (a[0] != spawn_abi::darwinRole || !credentials) return {ENOSYS_, true};
             auto pid = uint32_t(a[1]);
-            if (!pid || pid == ports.selfPid) return {foregroundApplication ? spawn_abi::uiFocal : 0u};
+            if (!pid || pid == ports.selfPid) {
+                if (suspendCounter) return children->workerRole(ports.selfPid);
+                return {foregroundApplication ? spawn_abi::uiFocal : 0u};
+            }
             if (ports.kernel.uid) return {EPERM_, true};
+            if (children && ports.canManageSibling(pid)) return children->workerRole(pid);
             return children ? children->darwinRole(pid) : Result{ESRCH_, true};
         }
         case B_getuid: case B_geteuid: return {ports.kernel.uid};

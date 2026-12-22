@@ -1061,3 +1061,9 @@ start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638
 采证时核对系统调用的十六进制 PID、内联 foreground-task 的十进制 PID 和目标进程版本。旧解析器漏记成功和失败请求，新用例覆盖两类返回值及身份不匹配，test_phase5a.py 49 项通过。
 
 重放 rbs-3a0e6bc：Setup 45 版本 74 在 RunningBoard 日志第 16937 行恢复、第 25458 行挂起，均成功，此后无恢复。两次 setpriority 角色 1、6 返回 errno 78。窗口序号 2862 上滑后显示重启密码提示，预算超时退出 125，未进入主屏。
+
+## 2026-12-23 02:46:03 UTC+08:00 · iOS 5A · 共享 RunningBoard 应用角色
+
+为受权管理同级进程的 RunningBoard 接入 setpriority 的 Darwin 角色 1、6。共享表将客体 PID 和角色一起原子更新，回收时清空，避免旧请求污染复用槽位。进程自身、管理方和 launchd 可通过 getpriority 读取角色，不改变 Windows 调度优先级。
+
+x64 宿主重建成功。trust_ports.exe 覆盖角色读写、非法值与槽位复用。普通构建后 cache.py 有 15 项失败，按测试构建流程用 tests/ld64.py 重链探针后 64 项全通过。尚未冷启动验证角色变化对 Setup 的影响。

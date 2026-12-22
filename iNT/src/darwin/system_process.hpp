@@ -397,14 +397,16 @@ struct BootWorkers {
     static constexpr uint32_t capacity = 64;
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
+    alignas(8) uint64_t roles[capacity]{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
 
-    bool publish(uint32_t pid, DWORD worker) {
+    bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
         if (pid <= 1 || !worker) return false;
         for (size_t i = 0; i < capacity; ++i) {
             uint64_t empty = 0;
             if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
                 InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
             }
         }
@@ -415,10 +417,26 @@ struct BootWorkers {
             auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
                 InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(roles[i]).store(0);
                 value.store(0);
                 return;
             }
         }
+    }
+    Result role(uint32_t pid, uint32_t requested = 0) {
+        using namespace idroid::darwin;
+        if (pid <= 1) return {ESRCH_, true};
+        if (requested && requested != spawn_abi::uiFocal && requested != 6) return {EINVAL_, true};
+        // Include the monotonic guest PID in the CAS across concurrent reap and reuse.
+        for (auto& slot : roles) {
+            auto value = std::atomic_ref(slot);
+            auto current = value.load();
+            while (current >> 32 == pid) {
+                if (!requested) return {uint32_t(current)};
+                if (value.compare_exchange_strong(current, (uint64_t(pid) << 32) | requested)) return {0};
+            }
+        }
+        return {ESRCH_, true};
     }
     LONG* suspendCounter(uint32_t pid) {
         if (pid <= 1) return nullptr;
@@ -662,9 +680,13 @@ public:
         data = Bytes(updates->exitData).first(info.dataSize);
         return {0};
     }
+    Result workerRole(uint32_t pid, uint32_t requested = 0) {
+        return boot->workers.role(pid, requested);
+    }
     Result darwinRole(uint32_t pid) {
         auto record = child(pid);
         if (!record) return {idroid::darwin::ESRCH_, true};
+        if (job) if (auto role = workerRole(pid); !role.error) return role;
         return {record->foregroundApplication ? spawn_abi::uiFocal : 0u};
     }
     const Mounts::Membership* membership(uint32_t pid) {
@@ -1039,7 +1061,7 @@ public:
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
         Handle worker(process.hProcess);
-        if ((publishWorker && !boot->workers.publish(state.pid, process.dwProcessId)) ||
+        if ((publishWorker && !boot->workers.publish(state.pid, process.dwProcessId, state.foregroundApplication != 0)) ||
             (state.systemApplication && !grantForeground(audit)) ||
             (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
             if (publishWorker) boot->workers.retire(state.pid);
