@@ -791,6 +791,9 @@ struct Desktop {
                     // interval to deliver scene callbacks and finish saving.
                     self->closeDeadline = GetTickCount64() + SceneVisibility::closeTimeoutMs;
                     self->scene.close();
+                } else {
+                    self->closing = true;
+                    SetEvent(self->changed);
                 }
                 [[fallthrough]];
             case WM_KILLFOCUS:
@@ -827,6 +830,13 @@ struct Desktop {
                 self->placeIme();
                 return 0;
             }
+            case WM_ENDSESSION:
+                if (w) {
+                    self->closing = true;
+                    SetEvent(self->changed);
+                    self->stopWorker();
+                }
+                return 0;
             case WM_DESTROY:
                 self->resetImePlacement();
                 self->composition.hide(self->trace);

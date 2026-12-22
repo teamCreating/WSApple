@@ -1029,3 +1029,9 @@ test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机�
 合并 swarm-phase5a-qa-80673cfe 至当前分支。采证脚本按已核验的进程身份分开记录 Setup 预热、后台化、上滑后的重新激活及看门狗，并追踪设置首帧、返回、再次激活与退出原因。保留独立的主屏和触控验收条件。
 
 合并后的 test_phase5a.py 46 项通过。尚未取得新卷的主屏证据。
+
+## 2026-12-22 09:21:00 UTC+08:00 · iOS 5A · 整合启动窗口退出原因与子进程清理
+
+合入 swarm-exit125-cleanup-42e812e6 的关窗、显式预算和无帧退出诊断、交互模式传播及进程回收。保留独立 WSM 会话的作业清理改动。iNT 实际使用单独固定版本的 Phase 3 桥。
+
+重建 iNT 宿主和客体探针后，SystemRoot.test_boot_shutdown_reclaims_children_and_reports_reason、SystemRoot.test_boot_spawns_system_image_link 两项通过。使用既有私有桥的新卷 start7 已确认 launchd 成功创建 init_data_protection 进程，后续退出和 UI 仍待观察。

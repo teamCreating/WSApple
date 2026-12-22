@@ -229,7 +229,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
-            state.systemService > 1 || state.systemApplication > 1 ||
+            state.systemService > 1 || state.systemApplication > 1 || state.interactive > 1 ||
             (state.systemApplication && (state.systemService || !state.foregroundApplication ||
                 !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
                 state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
@@ -336,6 +336,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         }
         paths.timeoutMs = state.timeout;
         paths.instructionLimit = state.instructions;
+        paths.interactive = state.interactive != 0;
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
         for (uint32_t n = 0; n < state.environment; ++n) paths.environment.push_back(next());
@@ -450,6 +451,20 @@ static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& fram
     if (!out) throw std::runtime_error("cannot save display frame");
 }
 
+static const char* classifyBootError(std::string_view message) {
+    if (message == "guest wait exceeds execution budget") return "budget-timeout";
+    if (message == "guest exceeded execution budget" ||
+        message == "guest exceeded execution budget or stopped unexpectedly") return "instruction-budget";
+    if (message == "no system display frame submitted") return "no-frame";
+    if (message.starts_with("guest abort (")) return "guest-abort";
+    if (message.starts_with("guest boot stopped: required child ")) return "critical-child";
+    return "error";
+}
+
+static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
+    if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
+}
+
 static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window) {
     using namespace iuwp::system_process;
     if (capture && (!*capture || std::filesystem::exists(capture)))
@@ -466,6 +481,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         // Keep the desktop's application presentation and input RPCs out of
         // launchd. Only the verified system compositor can publish a swap.
         auto guest = paths;
+        guest.interactive = desktop.interactive;
         auto limit = guest.bootProcessLimit ? guest.bootProcessLimit : Table::defaultProcessLimit;
         guest.systemChildren = std::make_shared<Table>(Handle{}, limit);
         guest.systemChildren->panel = panel;
@@ -488,9 +504,9 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             captured = true;
                             if (!window) return;
                         }
-                        desktop.present(std::move(frame));
+                        if (desktop.present) desktop.present(std::move(frame));
                     }
-                    if (last || (window && desktop.cancelled())) break;
+                    if (last || (window && desktop.cancelled && desktop.cancelled())) break;
                     if (window && stamp.sequence) {
                         auto generation = panel->pointerSubscription(stamp);
                         if (pointers.offer(stamp.epoch, generation, GetTickCount64()))
@@ -506,10 +522,17 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         try { result = iuwp::runSystemProcess(guest, trace); }
         catch (...) { bootFailure = std::current_exception(); }
         stop = true;
+        if (window) panel->closePointers();
         reader.join();
+        guest.systemChildren->shutdown();
         if (failure) std::rethrow_exception(failure);
         if (bootFailure) std::rethrow_exception(bootFailure);
         if (capture && !captured && !result) throw std::runtime_error("no system display frame submitted");
+        if (window && desktop.cancelled && desktop.cancelled() && !result) {
+            traceBootShutdown(trace, "window-close", 0);
+        } else {
+            traceBootShutdown(trace, "guest-exit", result);
+        }
         return result;
     };
     return window ? iuwp::runDesktop(L"iNT · iOS", paths, run, trace, iuwp::DesktopLaunch::direct, &pointers)
@@ -913,7 +936,9 @@ int wmain(int argc, wchar_t** argv) {
             paths.instructionLimit = instructions;
             paths.timeoutMs = timeout;
             if (framePath || window) return runBootPanel(std::move(paths), trace, framePath, window);
-            return iuwp::runSystemProcess(paths, trace);
+            int status = iuwp::runSystemProcess(paths, trace);
+            traceBootShutdown(trace, "guest-exit", status);
+            return status;
         }
         for (auto& pickedFile : pickedFiles) {
             pickedFile = std::filesystem::absolute(pickedFile);
@@ -1127,6 +1152,7 @@ int wmain(int argc, wchar_t** argv) {
         return status;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "iuwp: %s\n", e.what());
+        if (boot) traceBootShutdown(trace, classifyBootError(e.what()), 125);
         return 125;
     }
 }

@@ -10,11 +10,15 @@ use std::ptr;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, OpenJobObjectW,
-    SetInformationJobObject,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, OpenJobObjectW,
+    QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::SystemServices::JOB_OBJECT_ASSIGN_PROCESS;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
 const JOB_ENV: &str = "WSM_SESSION_JOB";
 
@@ -63,6 +67,73 @@ impl WorkerJob {
 
     pub(super) fn configure(&self, cmd: &mut Command) {
         cmd.env(JOB_ENV, &self.name);
+    }
+
+    pub(super) fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> {
+        if unsafe { AssignProcessToJobObject(self._owner.as_raw_handle(), process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn terminate_and_wait(&self) {
+        unsafe {
+            // Snapshot member PIDs before TerminateJobObject so we can wait on
+            // the actual Windows process handles (ActiveProcesses can hit 0
+            // slightly before kernel process object rundown signals handles).
+            const MAX_IDS: usize = 64;
+            let mut pids = Vec::new();
+            let mut buf = [0usize; 2 + MAX_IDS];
+            const _: () = assert!(
+                align_of::<usize>() >= align_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                    && size_of::<[usize; 2 + MAX_IDS]>()
+                        >= size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+                            + (MAX_IDS - 1) * size_of::<usize>()
+            );
+            let list = buf.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+            if QueryInformationJobObject(
+                self._owner.as_raw_handle(),
+                JobObjectBasicProcessIdList,
+                list.cast(),
+                size_of_val(&buf) as u32,
+                ptr::null_mut(),
+            ) != 0
+            {
+                let count = ((*list).NumberOfProcessIdsInList as usize).min(MAX_IDS);
+                let slice = std::slice::from_raw_parts((*list).ProcessIdList.as_ptr(), count);
+                for &pid in slice {
+                    let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
+                    if !raw.is_null() {
+                        pids.push(OwnedHandle::from_raw_handle(raw));
+                    }
+                }
+            }
+            let _ = TerminateJobObject(self._owner.as_raw_handle(), 1);
+            for handle in &pids {
+                let _ = WaitForSingleObject(handle.as_raw_handle(), 5000);
+            }
+            let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            for _ in 0..50 {
+                if QueryInformationJobObject(
+                    self._owner.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    ptr::from_mut(&mut accounting).cast(),
+                    size_of_val(&accounting) as u32,
+                    ptr::null_mut(),
+                ) == 0
+                    || accounting.ActiveProcesses == 0
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+impl Drop for WorkerJob {
+    fn drop(&mut self) {
+        self.terminate_and_wait();
     }
 }
 

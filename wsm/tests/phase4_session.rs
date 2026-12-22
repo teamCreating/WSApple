@@ -69,8 +69,28 @@ fn session_reaps_descendants() {
         WAIT_TIMEOUT
     );
     drop(session);
+    // WorkerJob::terminate_and_wait guarantees worker and descendant have
+    // already exited before drop(session) returns (0 ms poll).
     for handle in [descendant.as_raw_handle(), worker.as_raw_handle()] {
-        assert_eq!(unsafe { WaitForSingleObject(handle, 5000) }, WAIT_OBJECT_0);
+        assert_eq!(unsafe { WaitForSingleObject(handle, 0) }, WAIT_OBJECT_0);
     }
     worker.wait().unwrap();
+}
+
+#[test]
+fn session_drop_reaps_daemon_synchronously() {
+    let session = Session::start(env!("CARGO_BIN_EXE_wsm-sessiond")).unwrap();
+    let daemon_pid = session.id();
+    let raw = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, daemon_pid) };
+    assert!(!raw.is_null());
+    let daemon = unsafe { OwnedHandle::from_raw_handle(raw) };
+    assert_eq!(
+        unsafe { WaitForSingleObject(daemon.as_raw_handle(), 0) },
+        WAIT_TIMEOUT
+    );
+    drop(session);
+    assert_eq!(
+        unsafe { WaitForSingleObject(daemon.as_raw_handle(), 0) },
+        WAIT_OBJECT_0
+    );
 }
