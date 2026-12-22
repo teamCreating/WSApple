@@ -1045,3 +1045,7 @@ test_phase5a.py 41 项通过，覆盖程序存在与缺失两种情况。本机�
 仅有 RunningBoard 挂起记录时，Setup 的后台判定与 suspendSucceeded 共用系统调用成功结果。失败请求仍计入 suspendRequested，已核验的 QuartzCore 0x9d0b 场景脱离及 SplashBoard 快照仍可独立证明后台化。此改动仅影响首次启动诊断中的 backgroundedUnderLock。
 
 新增无场景脱离、无快照时的挂起成功和失败子用例。旧版在 errno 4e 时误报已进入后台，修复后 test_phase5a.py 48 项全部通过。
+
+## 2026-12-23 01:03:34 UTC+08:00 · iOS 5A · 对照客体送帧与窗口绘制
+
+start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638 仅 4 次，上滑对应序号 1。运行时长和构建不同，不能据此认定回归。原 system-paint 只记录首次有效绘制，新增 trace 下的 window-scanout，在可见窗口成功绘制不同序号时记录进程身份、令牌、表面、序号和宿主毫秒计数，便于与 system-scanout 及上滑对照。不改变首帧或主屏判定。test_phase5a.py 48 项通过，主屏尚未验证。

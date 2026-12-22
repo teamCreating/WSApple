@@ -501,6 +501,11 @@ struct Desktop {
             if (paintedBoot.epoch != stamp.epoch || (!stamp.epoch && paintedBoot.sequence != stamp.sequence)) {
                 paintedAt = GetTickCount64();
             }
+            if (trace && stamp.sequence && stamp.sequence != paintedBoot.sequence) {
+                std::fprintf(stderr, "\nwindow-scanout pid=%u version=%u token=%u surface=%u "
+                             "sequence=%u tick=%llu\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
+                             stamp.sequence, static_cast<unsigned long long>(GetTickCount64()));
+            }
             paintedBoot = stamp;
             if (trace && !reportedBootPaint && image.variedBootRGB()) {
                 std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
