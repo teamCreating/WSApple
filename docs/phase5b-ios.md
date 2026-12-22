@@ -46,7 +46,7 @@ The links target `wsapple-window.exe`, which starts the app without a console. F
 | `-Isolated Work` | `--isolated Work` | A separate window and persistent data for that exact environment name. |
 | `-Temporary` | `--temporary` | Each open gets a new window and volume. The launcher removes that volume when the host exits. |
 
-The launcher rechecks the firmware inventory on every open, which can take several seconds. All environments share the versioned installation in `Apps`. Each uses its own [Phase 1 data directory](phase1.md#run-with-a-data-environment). The native host and approved helpers use the selected home. The host derives window ownership and the taskbar AppUserModelID from that directory's Windows file identity. A persistent shortcut carries the same ID. A temporary link has no fixed ID.
+New launches verify the full firmware inventory. Restoring an existing persistent window only requires manifest, installation and home lookup. All environments share the versioned installation in `Apps`. Each uses its own [Phase 1 data directory](phase1.md#run-with-a-data-environment). The native host and approved helpers use the selected home. The host derives window ownership and the taskbar AppUserModelID from that directory's Windows file identity. A persistent shortcut carries the same ID. A temporary link has no fixed ID.
 
 The launcher selects the embedded presenter or stages a private UIKit runtime as needed. Use `-Display 390x844` to specify the canvas, `-Python` to choose an interpreter, or `-HostPath` to select another native executable. The bridge still comes from `iNT/build/Runtime`. For diagnostics, `-TraceDirectory` or `--trace-dir` writes a separate log per open to an existing directory. Traces may include private app data. Forced termination of the launcher itself can leave a temporary volume behind.
 
@@ -54,9 +54,13 @@ The launcher selects the embedded presenter or stages a private UIKit runtime as
 
 Networking defaults to `off`. Use `-Network loopback` for services on this computer. Use `-Network client` for a trusted app that needs Windows DNS resolution and outbound access to the LAN and internet. The shortcut remembers this choice. The CLI accepts the same values with `--network`. Reopening a running window keeps the access it had at startup. Close it before switching modes in either direction.
 
-For example, after installing 交路查询 in this workspace, create a shortcut or launch it from PowerShell.
+The supported entry point is `tools/ios-shortcut.ps1`. It validates the installed app and environment by calling `wsapple.exe window --describe`, then creates a `.lnk` targeting `wsapple-window.exe`. Opening the link starts the app; opening it again asks the existing host window to restore. For command-line diagnostics, call `wsapple.exe window` directly. The `Phase5B-iOS` regression is routed through `test.ps1` to `integration/guest-apps.ps1` and then `integration/ios_windows.py`.
+
+Install 交路查询 from a local IPA, then choose the shortcut or console command.
 
 ```powershell
+$routing = '.local/phase5b/routing.ipa'
+python -B iNT/tools/ipa.py --library "$workspace/Apps" install --expected-id moe.railway.ios $routing
 ./tools/ios-shortcut.ps1 -Workspace $workspace -App moe.railway.ios -Output "$links/交路查询.lnk" -Network client
 ./wsm/target/release/wsapple.exe window --workspace $workspace --app moe.railway.ios --network client
 ```
@@ -123,7 +127,7 @@ Use `-ActivationRepeat` with an explicit guest model label to repeat real shortc
   -ExperimentGuestModel 'iPhone14,7 (d27ap)'
 ```
 
-On LENOVO 21RK00A5CD with an Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, the iPhone14,7 d27ap guest ran 30 real 交路查询 restorations on iOS 27.3 build 24C69. The same PID and HWND displayed Favorites after every restore. End-to-end P50 was 377.3 ms and P95 was 394.0 ms. The P95 met the 500 ms target. P50 remains above the 300 ms target. These measurements include Windows shell shortcut activation and guest content readback. They are not Windows 10 22H2 results. One earlier 30-sample attempt timed out while waiting for restored content. A five-sample run and this final 30-sample run passed. The JSON report is stored in the ignored `.local/phase5b/perf-release` directory on the test workstation.
+On host LENOVO 21RK00A5CD with an Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, the current iNT x64 host ran 30 real 交路查询 restorations. The same PID and HWND displayed Favorites after every restore. End-to-end P50 was 360.9511 ms and P95 was 396.5857 ms. P95 met the 500 ms target. P50 remained 60.9511 ms above the 300 ms target. These measurements include Windows shell shortcut activation and guest content readback. They are not Windows 10 22H2 results. One earlier 30-sample attempt timed out while waiting for restored content. The five-sample diagnostic and final 30-sample run passed. The latest JSON report is stored in the ignored `.local/phase5b/perf-d884b1f` directory on the test workstation.
 
 ### Network checks
 

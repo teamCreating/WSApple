@@ -1291,3 +1291,7 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Ran the current iNT x64 host against the real 交路查询 2.5.3 IPA from the Downloads folder using the existing release wsapple.exe and the Phase 5B Windows desktop harness. The suite wrapper could not start because Cargo was absent from this PowerShell session, so the harness was invoked directly with the existing release binary. The embedded EMURoutingTrackerFramework verified and mapped successfully. All 30 shortcut activations restored Favorites on the same PID 63248 and HWND 3676024.
 
 Windows QueryPerformanceCounter measured shortcut process start through restored Favorites content observation. P50 was 360.9511 ms and P95 was 396.5857 ms. P50 improved by 16.3699 ms relative to the previous recorded run at 377.321 ms, while remaining 60.9511 ms above the 300 ms target. P95 remains below 500 ms. Raw samples and binary, IPA, harness and helper digests are in ignored `.local/phase5b/perf-d884b1f/activation-performance.json`. The fresh regression completed without changing tracked code.
+
+## 2026-12-23T04:29:25.8215558+08:00 — Routing launch and measurement guide
+
+Checked the IPA install, shortcut, console and regression entry points against the scripts. Clarified firmware verification on fresh launch and recorded the prior 30-run result for LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300 and guest iPhone14,7 d27ap iOS 27.3 24C69. Documentation only.
