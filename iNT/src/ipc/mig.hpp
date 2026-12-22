@@ -159,7 +159,7 @@ public:
     static constexpr uint32_t systemClock = 0x403, calendarClock = 0x303;
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
-    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0;
+    uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
     uint32_t buttons = 0, product = 0, chosen = 0;
@@ -407,6 +407,13 @@ public:
             if (it.service == surfaceRoot) return surfaceMethod(m, *q, guest, surfaces, pending);
             return framebufferMethod(m, *q, it, surfaces, offer);
         }
+        if (m.id == MIG_io_connect_method && it.kind == IOObject::connection &&
+            !it.consumed && aksService && it.service == aksService) {
+            auto q = ioMethodRequest(request);
+            if (!q) return response(m, badArguments);
+            // Discovery alone cannot establish the volume's keybag state.
+            return response(m, int32_t(0xe00002c7));
+        }
         if (request.size() != 24) return response(m, badArguments);
         if (m.id == MIG_io_object_get_retain_count)
             return response(m, 0, std::span(&refs, 1));
@@ -440,6 +447,10 @@ public:
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
+        if (m.remote == aksService)
+            return m.id == MIG_io_service_open_extended ||
+                   m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
+                   m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == buttons || m.remote == product || m.remote == chosen)
             return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
@@ -474,6 +485,7 @@ public:
         const bool hid = isHidService(m.remote);
         const bool button = hid && m.remote == powerButton;
         const bool light = backlight && m.remote == backlight;
+        const bool aks = aksService && m.remote == aksService;
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
             auto id = light ? backlightID : button ? powerButtonID : digitizerID;
@@ -490,11 +502,27 @@ public:
             if (button) return label("WSApplePowerButton");
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
+            if (aks) return label("AppleKeyStore");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
+        }
+        if (aks && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+            if (request.size() != 24) return response(m, badArguments);
+            constexpr uint64_t id = 0x100002004ull;
+            return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
+        }
+        if (aks && m.id == MIG_io_object_conforms_to) {
+            if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            size_t pos = 32;
+            auto name = ioString(request, pos, 128);
+            if (!name || pos != request.size()) return response(m, badArguments);
+            uint32_t matches = *name == "AppleKeyStore" || *name == "IOService" ||
+                               *name == "IORegistryEntry" || *name == "OSObject";
+            return response(m, 0, std::span(&matches, 1));
         }
         if ((hid || light) && (m.id == MIG_io_object_conforms_to || m.id == MIG_io_service_match_property_table_bin)) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
@@ -544,6 +572,8 @@ public:
                 return kr ? response(m, kr) : portReply(m, name);
             }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
+            if (aksService && *path == "IOService:/AppleKeyStore")
+                return portReply(m, aksService);
             if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
             if (product && *path == "IODeviceTree:/product") return portReply(m, product);
             if (chosen && *path == "IODeviceTree:/chosen") return portReply(m, chosen);
@@ -651,6 +681,7 @@ public:
         uint32_t service = 0;
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
+            if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             // 24C69 CoreBrightness enumerates the built-in backlight by
             // property before checking AppleARMBacklight conformance.
