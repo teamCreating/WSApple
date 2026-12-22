@@ -1295,3 +1295,7 @@ Windows QueryPerformanceCounter measured shortcut process start through restored
 ## 2026-12-23T04:29:25.8215558+08:00 — Routing launch and measurement guide
 
 Checked the IPA install, shortcut, console and regression entry points against the scripts. Clarified firmware verification on fresh launch and recorded the prior 30-run result for LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300 and guest iPhone14,7 d27ap iOS 27.3 24C69. Documentation only.
+
+## 2026-12-23T04:31:53.0922333+08:00 — Sync Home gesture tracking
+
+Fetched origin. All commits on phase5b-ios are present. Applied the iNT changes from wsapple-modules 3492ec8 so digitizer events preserve the starting edge across the gesture. LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300. Rebuilt x64 and passed io_digitizer and io_digitizer_event without guest firmware. SpringBoard transition remains unverified.

@@ -109,6 +109,24 @@ int main() {
         p.id = 1;
         CHECK(ioDigitizerEvent(p, ticks, sender) == bytes);
     }
+    iuwp::DigitizerEdge rim{0.031f, 0.014f};
+    for (auto end : {IUWP_POINTER_UP, IUWP_POINTER_CANCEL}) {
+        auto p = base;
+        p.y = 0.995f;
+        for (auto phase : {IUWP_POINTER_DOWN, IUWP_POINTER_MOVE, end}) {
+            p.phase = phase;
+            auto bytes = ioDigitizerEvent(p, ticks, sender, rim.sample(p));
+            CHECK(bytes && !(readField<uint32_t>(bytes->data() + 28 + 52) & 0x800));
+            CHECK(readField<uint32_t>(bytes->data() + 28 + 56) & 0x800);
+            CHECK(readField<uint32_t>(bytes->data() + 188 + 28 + 52) & 0x800);
+            p.y = 0.46f;
+        }
+        CHECK(!rim.contact);
+        CHECK(!rim.sample(base));
+        p.phase = IUWP_POINTER_MOVE;
+        p.y = 0.995f;
+        CHECK(!rim.sample(p));
+    }
     auto edge = ioDigitizerEvent({IUWP_POINTER_UP, 1, 1.f, 0.f, ns}, ticks, sender);
     CHECK(edge && readField<double>(edge->data() + 44) == 1.0 && readField<double>(edge->data() + 52) == 0);
     CHECK(ioDigitizerEvent({IUWP_POINTER_CANCEL, 0x1ffff, 0.f, 1.f, ns}, ticks, sender));
