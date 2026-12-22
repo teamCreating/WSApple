@@ -1103,3 +1103,9 @@ phase5a-edge-3492ec8 使用 24C69 新卷、390x844@3、时钟除数 8。欢迎�
 抓取 tiann/iDroid origin/main aa2d258，对照 kernel/iokit.cpp 和上游测试。接入 AppleKeyStore 精确路径、匹配、类查询和连接。只追踪方法编号和参数尺寸；未实现的方法明确返回 unsupported，不预设数据卷的密码或锁定状态。
 
 iNT/build.ps1 编译通过，test_phase5a.py 49 项通过。build/phase5a-aks-discovery-0503 新卷中 keybagd 7 已打开服务，空参 selector 0 返回 0xe00002c7，进程退出 71。24C69 目标镜像验证通过，120 秒预算退出 125，未验证首帧或主屏。尚不能确认首帧与服务错误有关。
+
+## 2026-12-23 05:10:12 UTC+08:00 · iOS 5A · 接通 AppleKeyStore 初始方法
+
+对照 iDroid origin/main 的 AppleKeyStore user client 语义，恢复 selector 0 的成功空回复，并按现有无密码软件设备实现 selector 7 的开放状态和 selector 17/35 的 sls=3 DER 状态。引用密钥和包裹操作仍返回无 SEP 支持，避免伪造密钥材料。
+
+iNT/build.ps1 成功编译，保留用户其他未提交改动。下一次冷启动将检查 keybagd 是否不再以 71 退出，以及 backboardd 是否产生有效首帧。

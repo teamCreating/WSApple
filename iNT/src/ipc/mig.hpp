@@ -411,7 +411,24 @@ public:
             !it.consumed && aksService && it.service == aksService) {
             auto q = ioMethodRequest(request);
             if (!q) return response(m, badArguments);
-            // Discovery alone cannot establish the volume's keybag state.
+            // AppleKeyStore is an accepting user client. Its open/no-op selector must
+            // succeed before keybagd asks for the device state.
+            if (q->selector == 0 && q->scalarCount == 0 && q->input.empty() &&
+                !q->inputLength && !q->inlineCapacity && !q->scalarCapacity && !q->outputLength)
+                return response(m, 0);
+            // Match the no-passcode software device used by this guest. Selector 7
+            // reports open keybag flags; selectors 17 and 35 return the DER state
+            // consumed by MobileKeyBag.
+            if (q->selector == 7 && q->scalarCapacity >= 1 && q->input.empty() &&
+                !q->inputLength && !q->inlineCapacity && !q->outputLength)
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{6}));
+            if ((q->selector == 17 || q->selector == 35) && q->scalarCount == 1 &&
+                q->input.empty() && !q->inputLength && q->inlineCapacity >= 12 &&
+                !q->outputLength) {
+                constexpr std::array<uint32_t, 3> state{0x08300a31, 0x6c73030c, 0x03010273};
+                return response(m, 0, state);
+            }
+            // Reference-key and wrapping operations require SEP-backed material.
             return response(m, int32_t(0xe00002c7));
         }
         if (request.size() != 24) return response(m, badArguments);
