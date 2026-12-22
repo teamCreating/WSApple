@@ -1315,3 +1315,9 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Added independent optional host and guest labels to the collector and both boot examples. Blank values fail before boot, omitted values remain null, and labels stay out of runtime arguments. All 53 collector tests passed, including three label regressions.
 
 Earlier baseline d309ef8 on LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, 390x844@3, default clock, 64 processes, 225000 ms and 2500000000 instructions. A separate system copy with matching IPSW resources verified target images but produced no system-panel record. Boot stopped with budget-timeout (125), collector exit 1. AppleKeyStore was missing at startup log line 1230. Its role in the timeout is unknown. First frame, Home and interaction remain unverified. Original evidence preserved in .local/phase5a/21RK00A5CD-d27ap-24C69-d309ef8/default. The upstream f90e481 passcode screen was a separate run.
+
+## 2026-12-23T05:15:21.8107328+08:00 — Sync AppleKeyStore discovery from ac57422
+
+Preserve local IPC traces and report unsupported methods without assuming volume state. Rebuilt x64 (SHA-256 prefix 10128A42CAC996DE), 53 Phase 5A collector tests passed. Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro 26300. Guest iPhone14,7 d27ap iOS 27.3 24C69. Earlier default-clock runs d309ef8 and d3cf2da had identical runtime, bridge and sessiond hashes and pending SpringBoard 5b9175 and backboardd 5b8d92 sends without matching receive traces. They ended on timeout and instruction budget respectively, both without a verified panel.
+
+On the new host Calculator isolation and FileManager cancel/save passed. Routing framework mapped, but two restore runs failed before G2. The second trace in .local/phase5b/21RK00A5CD-d27ap-24C69-ac57422-repeat.log shows a zero client dimension during capture. The first exception was truncated.

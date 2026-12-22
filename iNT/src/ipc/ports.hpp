@@ -1661,6 +1661,14 @@ class Ports {
                 } else if (auto code = namedService(m, body)) return *code;
             }
             const bool surface = ioObjects.contains(m.remote) && isSurfaceClient(ioObjects.at(m.remote));
+            if (trace && kernel.aksService && m.id == idroid::gen::MIG_io_connect_method) {
+                auto it = ioObjects.find(m.remote);
+                if (it != ioObjects.end() && it->second.kind == KernelMessages::IOObject::connection &&
+                    !it->second.consumed && it->second.service == kernel.aksService)
+                    if (auto q = ioMethodRequest(request))
+                        std::fprintf(stderr, " aks-method=%u scalars=%u in=%zu out=%u/%u", q->selector,
+                                     q->scalarCount, q->input.size(), q->scalarCapacity, q->inlineCapacity);
+            }
             if (trace && surface && m.id == idroid::gen::MIG_io_connect_method)
                 if (auto q = ioMethodRequest(request)) traceSurfaceMethod(*q);
             const auto maxReply = m.remote == kernel.presentPort ? 36 + sizeof(IuwpInput) :
@@ -2419,6 +2427,7 @@ public:
         kernel.amfiService = newName();
         kernel.amfiClient = newName();
         kernel.powerRoot = newName();
+        kernel.aksService = newName();
         kernel.armIO = newName();
         kernel.displayNode = newName();
         kernel.framebuffer = newName();
