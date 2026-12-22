@@ -1067,3 +1067,9 @@ start7、start8 的 backboardd 分别记录 3743、3772 次送帧，swipe-201638
 为受权管理同级进程的 RunningBoard 接入 setpriority 的 Darwin 角色 1、6。共享表将客体 PID 和角色一起原子更新，回收时清空，避免旧请求污染复用槽位。进程自身、管理方和 launchd 可通过 getpriority 读取角色，不改变 Windows 调度优先级。
 
 x64 宿主重建成功。trust_ports.exe 覆盖角色读写、非法值与槽位复用。普通构建后 cache.py 有 15 项失败，按测试构建流程用 tests/ld64.py 重链探针后 64 项全通过。尚未冷启动验证角色变化对 Setup 的影响。
+
+## 2026-12-23 02:59:12 UTC+08:00 · iOS 5A · 补全 Darwin 角色与重置
+
+eff201b 冷启动中 RunningBoard 为 SpringBoard 设置角色 4、为 PID 36 设置角色 3 时收到 EINVAL。按 XNU resource_private.h 的 PRIO_DARWIN_ROLE 定义接受 0 至 7，用 optional 区分查询和写入 0 重置，保留权限及 PID 复用检查。
+
+独立 x64 宿主 iuwp-roles.exe 编译成功；重编并运行 trust_ports.exe 通过，覆盖全部角色、重置以及 8、UINT32_MAX 不改变旧值。正在运行的 eff201b 不含本次修复，尚未验证新宿主的画面。

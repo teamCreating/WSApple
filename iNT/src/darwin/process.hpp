@@ -3966,7 +3966,6 @@ public:
                 return {ENOSYS_, true};
             auto pid = uint32_t(a[1]);
             if (!ports.canManageSibling(pid)) return {EPERM_, true};
-            if (!uint32_t(a[2])) return {EINVAL_, true};
             return children->workerRole(pid, uint32_t(a[2]));
         }
         case B_getpriority: {

@@ -3342,11 +3342,15 @@ static int bootWorkerLifecycle() {
     auto* counter = workers.suspendCounter(7);
     CHECK(counter && *counter == 0);
     auto isErr = [](iuwp::Result r, uint64_t code) { return r.error && r.value == code; };
-    // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
     CHECK(!workers.role(7).error && workers.role(7).value == 0);
-    CHECK(!workers.role(7, 1).error && workers.role(7).value == 1);
-    CHECK(!workers.role(7, 6).error && workers.role(7).value == 6);
-    CHECK(isErr(workers.role(7, 99), 22) && workers.role(7).value == 6);
+    for (uint32_t role : {4u, 1u, 3u, 6u, 2u, 5u, 7u, 0u, 6u}) {
+        CHECK(!workers.role(7, role).error);
+        auto observed = workers.role(7);
+        CHECK(!observed.error && observed.value == role);
+    }
+    CHECK(isErr(workers.role(7, 8), 22) && workers.role(7).value == 6);
+    CHECK(isErr(workers.role(7, UINT32_MAX), 22) && workers.role(7).value == 6);
+    // Suspend -> verify suspended -> nested suspend -> resume -> still suspended -> resume -> resumed.
     CHECK(!workers.suspend(7).error && *counter == 1);
     CHECK(!workers.suspend(7).error && *counter == 2);
     CHECK(!workers.resume(7).error && *counter == 1);
