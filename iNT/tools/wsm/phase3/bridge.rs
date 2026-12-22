@@ -16,7 +16,12 @@ const INVALID: u32 = 4;
 const ENTRY_READER: u8 = 0x41;
 const ENTRY_NAMED: u8 = 0x43;
 const ENTRY_SURFACE: u8 = 0x45;
-const LIVE_ENTRIES: &[u8] = &[ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE];
+const ENTRY_DISPLACED_READER: u8 = 0x49;
+const ENTRY_READ_WRITE: u8 = 0x4b;
+// File readers use the separate read-only lease path in wsapple_ipc.
+const LIVE_ENTRIES: &[u8] = &[
+    ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE,
+];
 const RW: u32 = PROT_READ | PROT_WRITE;
 
 pub struct Task(Client, VmSpace);
@@ -260,9 +265,13 @@ fn only_staged_live_entries_follow_writes_after_send() {
         (ENTRY_READER, false, 17),
         (ENTRY_NAMED, false, 17),
         (ENTRY_SURFACE, false, 17),
+        (ENTRY_DISPLACED_READER, false, 17),
+        (ENTRY_READ_WRITE, false, 17),
         (ENTRY_READER, true, 42),
         (ENTRY_NAMED, true, 42),
         (ENTRY_SURFACE, true, 42),
+        (ENTRY_DISPLACED_READER, true, 42),
+        (ENTRY_READ_WRITE, true, 42),
     ] {
         let mut bytes = [0u8; 128];
         let words = [0x80000013, 44, port, 0, 0, 1, 1, base as u32, (base >> 32) as u32,
@@ -284,6 +293,10 @@ fn only_staged_live_entries_follow_writes_after_send() {
         let alias = task.1.read_u64(BUF + 28).unwrap();
         assert!(task.1.guest_write_bytes(base, &[42]));
         assert_eq!(task.1.read_u32(alias), Some(expected));
+        if tag == ENTRY_READ_WRITE {
+            assert!(task.1.guest_write_bytes(alias, &[73]));
+            assert_eq!(task.1.read_u32(base), Some(if staged { 73 } else { 42 }));
+        }
         retire(&mut task.1, alias, GUEST_PAGE_SIZE as u32);
     }
 }
