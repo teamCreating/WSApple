@@ -2833,6 +2833,38 @@ class Process {
         return {base};
     }
 
+    Result mincore(uint64_t base, uint64_t length, uint64_t vec) {
+        using namespace idroid::darwin;
+        if (!length) return {0};
+        const auto end = base + length;
+        const auto lo = round_down(base), hi = round_up(end);
+        if (end < base || hi < end) return {EINVAL_, true};
+        const auto count = (hi - lo) / kPage;
+        if (!accessible(vec, count, 2)) return {EFAULT_, true};
+
+        // iDroid kernel/bsd.cpp: SQLite can probe arbitrary pointer values.
+        // Inspect guest mappings without faulting in the queried pages.
+        constexpr uint8_t incore = 1, anonymous = 0x80;
+        std::array<uint8_t, 256> out{};
+        for (uint64_t done = 0; done < count;) {
+            const auto n = size_t(std::min<uint64_t>(out.size(), count - done));
+            for (size_t i = 0; i < n; ++i) {
+                const auto p = lo + (done + i) * kPage;
+                if (auto it = pages.find(p); it != pages.end())
+                    out[i] = it->second.source ? 0 : incore;
+                else if (memory.onStack(p, kPage))
+                    out[i] = incore;
+                else {
+                    unsigned prot = 0, maximum = 0;
+                    out[i] = cache && cache->permissions(p, prot, maximum) ? 0 : anonymous;
+                }
+            }
+            if (!copyOut(vec + done, out.data(), n)) return {EFAULT_, true};
+            done += n;
+        }
+        return {0};
+    }
+
     Result advise(uint64_t base, uint64_t length, int behavior) {
         using namespace idroid::darwin;
         // XNU bsd/sys/mman.h. Like iDroid, keep FREE and FREE_REUSABLE
@@ -4171,6 +4203,7 @@ public:
         case B_munmap: return change(a[0], a[1], 0, true);
         case B_mprotect: return change(a[0], a[1], a[2], false);
         case B_madvise: return advise(a[0], a[1], int(a[2]));
+        case B_mincore: return mincore(a[0], a[1], a[2]);
         case B_mmap: return allocate(a);
         default: return {ENOSYS_, true};
         }

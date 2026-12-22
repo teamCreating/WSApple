@@ -1117,3 +1117,7 @@ phase5a-long-c496c30-01 的 keybagd 退出 71，但 backboardd 18 的首帧 1170
 ## 2026-12-23 05:51:58 UTC+08:00 · Phase 5A · 补齐壁纸框架资源
 
 按 phase5a-long-c496c30-01 中 SpringBoard 17 查询的 14 个 Poster 和 WallpaperKit 框架补充 phase5a.paths。从同版 24C69 IPSW 提取顶层资源，向 phase5a-setup-24C69 新增 14 个目录，36 个文件逐项 SHA-256 一致。仅补资源，未启动有独立沙盒要求的 PosterBoard.app，也未改变认证或首次设置。资源存在不能证明壁纸已经绘制。
+
+## 2026-12-23 06:10:19 UTC+08:00 · Phase 5A · 接入 mincore(78)
+
+phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x136eec，18 最后的非对齐 8 字节 mincore 返回 ENOSYS。对照 tiann/iDroid aa2d258 的 kernel/bsd.cpp 和本仓库 54970af，采用前者的空洞 0x80、溢出 EINVAL 和不可写向量 EFAULT。按 16 KiB 客体页表、栈及缓存权限区分驻留和未调入页，分块写回，不读取被查询内容。是否消除崩溃待冷启动核实。
