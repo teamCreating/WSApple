@@ -2833,6 +2833,41 @@ class Process {
         return {base};
     }
 
+    Result mincore(uint64_t base, uint64_t length, uint64_t vec) {
+        using namespace idroid::darwin;
+        // XNU bsd/kern/kern_mman.c: unmapped pages report 0 rather than ENOMEM,
+        // len == 0 succeeds without touching vec, overflow/invalid range returns ENOMEM,
+        // and an unwritable vec returns EFAULT.
+        constexpr uint8_t incore = 0x1;
+        constexpr uint8_t anonymous = 0x80;
+        if (!length) return {0};
+        if (!range_in_guest(base, length)) return {ENOMEM_, true};
+        auto start = round_down(base), end = round_up(base + length);
+        if (end < start || !range_in_guest(start, end - start)) return {ENOMEM_, true};
+        uint64_t count = (end - start) / kPage;
+        if (!accessible(vec, count, 2)) return {EFAULT_, true};
+        std::array<uint8_t, 4096> chunk{};
+        uint64_t written = 0;
+        for (auto p = start; p < end;) {
+            size_t n = size_t(std::min<uint64_t>(chunk.size(), (end - p) / kPage));
+            for (size_t i = 0; i < n; ++i, p += kPage) {
+                uint8_t flags = 0;
+                if (auto it = pages.find(p); it != pages.end() && !it->second.source) {
+                    flags = incore;
+                    unsigned cp = 0, cm = 0;
+                    if (!it->second.media && !it->second.view && (!cache || !cache->permissions(p, cp, cm)))
+                        flags |= anonymous;
+                } else if (memory.onStack(p, kPage)) {
+                    flags = incore | anonymous;
+                }
+                chunk[i] = flags;
+            }
+            if (!copyOut(vec + written, chunk.data(), n)) return {EFAULT_, true};
+            written += n;
+        }
+        return {0};
+    }
+
     Result advise(uint64_t base, uint64_t length, int behavior) {
         using namespace idroid::darwin;
         // XNU bsd/sys/mman.h. Like iDroid, keep FREE and FREE_REUSABLE
@@ -4160,6 +4195,7 @@ public:
         case B_munmap: return change(a[0], a[1], 0, true);
         case B_mprotect: return change(a[0], a[1], a[2], false);
         case B_madvise: return advise(a[0], a[1], int(a[2]));
+        case B_mincore: return mincore(a[0], a[1], a[2]);
         case B_mmap: return allocate(a);
         default: return {ENOSYS_, true};
         }

@@ -3,11 +3,15 @@
 #define CHECK(condition) do { if (!(condition)) return __LINE__; } while (0)
 enum {
     page = 16384, words = page / sizeof(word), private_anonymous = 0x1002,
-    madv_zero = 11, eperm = 1, einval = 22
+    madv_zero = 11, eperm = 1, enomem = 12, efault = 14, einval = 22
 };
 
 static long advise(word address, word length, int behavior) {
     return call(75, address, length, behavior, 0, 0, 0);
+}
+
+static long mincore_call(word address, word length, void *vec) {
+    return call(78, address, length, (word)vec, 0, 0, 0);
 }
 
 static void fill(volatile word *p, word value) {
@@ -51,6 +55,34 @@ int main(void) {
     CHECK(matches(left, ~pattern));
     CHECK(advise(~(word)0 - 1, 4, madv_zero) == -einval);
     CHECK(advise(base, page, -1) == -einval);
+
+    // mincore[78] on mapped + unmapped hole + non-page-aligned start/len (like libsqlite3).
+    unsigned char vec[4] = {0xaa, 0xaa, 0xaa, 0xaa};
+    CHECK(mincore_call(base, 4 * page, vec) == 0);
+    CHECK((vec[0] & 0x1) == 1 && (vec[0] & 0x80) == 0x80);
+    CHECK((vec[1] & 0x1) == 1 && (vec[1] & 0x80) == 0x80);
+    CHECK(vec[2] == 0);
+    CHECK((vec[3] & 0x1) == 1 && (vec[3] & 0x80) == 0x80);
+
+    // Unaligned sub-page query inside resident page (mirrors libsqlite3 mincore(ptr, 8, &byte)).
+    unsigned char one = 0;
+    CHECK(mincore_call(base + 0x900, 8, &one) == 0);
+    CHECK((one & 0x1) == 1 && (one & 0x80) == 0x80);
+
+    // Unaligned 2-byte query spanning mapped page 1 into unmapped page 2.
+    vec[0] = vec[1] = 0x55;
+    CHECK(mincore_call(boundary - 1, 2, vec) == 0);
+    CHECK((vec[0] & 0x1) == 1 && vec[1] == 0);
+
+    // len == 0 succeeds without touching vec (even invalid vec).
+    CHECK(mincore_call(base, 0, (void *)0) == 0);
+    // Overflow / out-of-guest-range returns ENOMEM.
+    CHECK(mincore_call(~(word)0 - 1, 4, vec) == -enomem);
+    // Bad vec returns EFAULT (read-only or unmapped).
+    CHECK(mincore_call(base, page, (void *)0) == -efault);
+    CHECK(call(74, base, page, 1, 0, 0, 0) == 0);
+    CHECK(mincore_call(base, page, (void *)base) == -efault);
+    CHECK(call(74, base, page, 3, 0, 0, 0) == 0);
 
     // FREE and FREE_REUSABLE permit discard. Only a fresh write after
     // FREE_REUSE must be visible, regardless of memory pressure.
