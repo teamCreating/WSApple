@@ -1278,3 +1278,8 @@ Added optional repeated restoration sampling to the real iOS window suite. The t
 Final 30-sample result passed with P50 377.321 ms and P95 393.9901 ms. P95 meets the 500 ms target. P50 is 77.321 ms above the 300 ms target. One earlier 30-sample attempt timed out while checking restored app content. A five-sample diagnostic and the final 30-sample run passed. Keep the intermittent content timeout visible as a stability issue.
 
 The full report is in ignored .local/phase5b/perf-release/activation-performance.json. Do not merge these values with the Windows 10 target or historical Xeon experiments.
+## 2026-12-23T04:09:24+08:00 — Attribute IPC resume traces to completed waits
+
+Ported upstream change 501c9898be4aa8c2cbc7a867278d0284e90b7529 from origin/codex/wsapple-modules into the WSApple source actually compiled by iNT/build.ps1. The resume trace is now emitted by the IPC wait completion callback, where the completed thread index and reply are known. This keeps an interleaved ready thread from being recorded as the waiter that resumed. The trace reports wait completion, not when the guest thread later receives CPU time.
+
+On LENOVO 21RK00A5CD with Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, ./iNT/build.ps1 rebuilt the x64 host successfully. The compiler emitted four existing missing-field initializer warnings in iNT/src/darwin/ipc/mig.hpp. iNT/tests/test_phase5a.py passed all 50 tests. These checks used no guest firmware. The routing IPA is absent from the local workspace, so the real iPhone14,7 (d27ap), iOS 27.3 build 24C69 window regression was not repeated for this trace-only change. Prior real IPA evidence remains under .local/phase5b/perf-release and is not a result for this new binary.

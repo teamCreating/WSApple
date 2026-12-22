@@ -127,6 +127,10 @@ class Engine final : public Memory {
         }
         auto collect = [&] {
             return process.pollWaits([&](size_t thread, Result result) {
+                // Record the thread whose IPC wait completed before another
+                // ready thread can run and emit an interleaved trace line.
+                if (trace) std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", thread + 1,
+                    result.error ? "errno " : "", (unsigned long long)result.value);
                 contexts[thread].resumed = result;
                 ready.push_back(thread);
             });
@@ -176,8 +180,6 @@ class Engine final : public Memory {
         if (switched) iuwp_clrex(uc);
         process.switchThread(current);
         if (saved.resumed) {
-            if (trace) std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", current + 1,
-                saved.resumed->error ? "errno " : "", (unsigned long long)saved.resumed->value);
             setResult(*saved.resumed);
             saved.resumed.reset();
         }
