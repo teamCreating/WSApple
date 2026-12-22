@@ -1331,3 +1331,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 26300. Guest
 ## 2026-12-23T05:24:53.2283524+08:00 — Profile Favorites readback and validation per restore
 
 Record every attempt to distinguish slow frame capture and resizing from validation and retries. Retain full end-to-end QPC measurements. Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 26300. Guest iPhone14,7 (d27ap), iOS 27.3 24C69. Offline routing 2.5.3 retained PID 43096 and HWND 3148576 for 30 restores in .local/phase5b/21RK00A5CD-d27ap-24C69-c55f0b9-attempts. Each passed on first capture. Frame generation took at most 41.6682 ms and validation at most 2.8111 ms. Nearest-rank P50 202.2833 ms, P95 249.3301 ms, maximum 464.4171 ms. Only the harness digest changed since the preceding 695.9427 ms P95 run. The earlier outliers remain unexplained.
+
+## 2026-12-23T05:37:26.6544569+08:00 — Report Phase 5B latency targets independently
+
+Keep the original nearest ranks and raw samples. Print and store the inclusive per-percentile limits and outcomes while allowing the requested G2 test to finish. Three unit tests passed. Replayed the two prior 30-sample reports without modifying them. Both reproduced their original ranks, including the 695.9427 ms P95 miss and 249.3301 ms pass.
+
+Host LENOVO 21RK00A5CD, Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 24C69. Routing 2.5.3 verified and mapped its framework, retained PID 62932 and HWND 4591320 through one warmup and 30 measured restores, and passed live G2 with TLS. P50 205.4811 ms and P95 219.0073 ms met both targets. Evidence under .local/phase5b/21RK00A5CD-d27ap-24C69-a725bd3-targets. Earlier latency outliers remain unexplained.
+
+Separate Phase 5A fresh volume on the same labeled machine and guest at 390x844@3, default clock, .local/phase5a/21RK00A5CD-d27ap-24C69-a725bd3/default. Target images verified. The launchd missing-service notice was absent, but AppleKeyStore selector 0 returned unsupported and direct keybagd exited 71. Budget timeout 125, no verified panel or Home interaction. No causal link established. Kept the discovery implementation and omitted the fixed device state from upstream c496c30.

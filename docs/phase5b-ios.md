@@ -131,6 +131,8 @@ On host LENOVO 21RK00A5CD with an Intel Core Ultra 5 225H, Windows 11 Pro x64 bu
 
 On 2026-12-23, after buffering workspace manifest reads, 30 restorations on LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300 with guest iPhone14,7 (d27ap), iOS 27.3 build 24C69 reached P50 219.7208 ms and P95 237.5856 ms. Both met the targets. The report in `.local/phase5b/buffered1/activation-performance.json` includes cumulative timings for the first observed launcher log, restored window and validated Favorites content. Polling affects these observations. The harness now timestamps content before reading the timing file. The same run passed Calculator isolation, FileManager cancel and save, and a fresh online G2 query with TLS verification.
 
+The report compares the unrounded nearest ranks against inclusive limits of 300 ms for P50 and 500 ms for P95. Each entry under `targets` includes `limit_ms` and `met`. Check both results separately from the functional exit status. An exceeded limit leaves the requested network check enabled. Run the metric tests with `./iNT/.venv/Scripts/python.exe -B -m unittest discover -s integration -p test_ios_activation.py`.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.

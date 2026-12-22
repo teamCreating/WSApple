@@ -422,6 +422,21 @@ def qpc():
     return counter.value
 
 
+def activation_metrics(content):
+    """Evaluate the full shortcut-to-content latency using nearest ranks."""
+    ordered = sorted(content)
+    if not ordered:
+        raise ValueError("activation measurements require at least one restore")
+    metrics = {"percentile_method": "nearest-rank", "targets": {}}
+    for percentile, limit in ((50, 300), (95, 500)):
+        field = f"p{percentile}_ms"
+        rank = (len(ordered) * percentile + 99) // 100
+        value = ordered[rank - 1]
+        metrics[field] = value
+        metrics["targets"][field] = {"limit_ms": limit, "met": value <= limit}
+    return metrics
+
+
 def write_activation_report(options, firmware, samples, ipa):
     command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
                "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
@@ -430,8 +445,6 @@ def write_activation_report(options, firmware, samples, ipa):
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
     log_seen, restored, client_ready, content, attempts = zip(*samples)
-    ordered = sorted(content)
-    percentile = lambda value: ordered[max(0, (len(ordered) * value + 99) // 100 - 1)]
     def digest(path):
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -448,14 +461,12 @@ def write_activation_report(options, firmware, samples, ipa):
         "repeat": len(samples),
         "latency_definition": "elapsed from shell invocation request to each observation, ending with restored Favorites content",
         "clock": "Windows QueryPerformanceCounter",
-        "percentile_method": "nearest-rank",
+        **activation_metrics(content),
         "log_observed_ms": log_seen,
         "non_iconic_observed_ms": restored,
         "client_ready_ms": client_ready,
         "activation_restore_ms": content,
         "content_attempts": attempts,
-        "p50_ms": percentile(50),
-        "p95_ms": percentile(95),
         "sha256": {
             "tool": digest(options.tool),
             "shortcut_target": digest(options.tool.with_name("wsapple-window.exe")),
@@ -469,6 +480,9 @@ def write_activation_report(options, firmware, samples, ipa):
     path = options.evidence / "activation-performance.json"
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Activation performance report {path}", flush=True)
+    for field, target in report["targets"].items():
+        status = "met" if target["met"] else "exceeded"
+        print(f"{field}={report[field]} (limit {target['limit_ms']} ms, {status})", flush=True)
 
 
 if __name__ == "__main__":
