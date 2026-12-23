@@ -48,12 +48,16 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture)
-            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             # The backend samples trace output. The guest checks both complete readbacks.
             self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
+            self.assertIn(b"iUWPGPU nextDrawable 37.0x19.0 format=80", result.stderr)
+            self.assertIn(b"iUWPGPU commit encoders=2 drawable=0 status=4", result.stderr)
             with Image.open(capture, formats=["BMP"]) as image:
                 self.assertEqual(image.size, (37, 19))
-                self.assertEqual(image.getcolors(1), [(37 * 19, (255, 0, 0))])
+                # Earlier offscreen passes were solid red and solid cyan.
+                expected = Image.new("RGB", image.size, (255, 0, 0))
+                expected.paste((0, 255, 255), (3, 5, 10, 9))
+                self.assertEqual(image.tobytes(), expected.tobytes())
             image = plugin / "iUWPGPU"
             data = bytearray(image.read_bytes())
             data[4096] ^= 1

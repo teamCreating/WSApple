@@ -1675,3 +1675,13 @@ Correction to ea5a81e and a225713. Those versions accepted blit messages without
 Record ordered buffer fills, buffer uploads and texture region copies. Validate before executing, preserve retained and borrowed resource lifetimes, and order locks across queues. Copy native blocks and call them in order outside the queue lock after publishing terminal status. Both GPU tests passed with rebuilt guest binaries. The probe checks padded uploads, early releases, vertical overlap, invalid pitch, multiple encoders, descriptor snapshots, completion reentry and duplicate commit.
 
 Phigros 4.2.0 build 5 window trace phigros-window-20261223T211402+0800.log ended at the 45 s execution limit with exit 125. The first audio stream stopped with 135,027 silent frames. The compiler connection and local asset provider failed again. No playable output verified.
+
+## 2026-12-23T21:24:05.5033521+08:00 — Present only explicitly scheduled Metal drawables
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Connect CAMetalLayer acquisition for the opt-in device to a shared BGRA8 target. Submit it on present or at successful command buffer commit. Keep ordinary render targets offscreen. Bound tracing separately for texture creation, acquisition, presentation and command status.
+
+Both rebuilt GPU tests passed. The first capture contained the exact 7x4 cyan patch on a red 37x19 drawable after two offscreen clears. Module, audio, five firmware display and 17 lifecycle tests passed. The 20 UIKit dequeue-to-submit samples had median 27.8365 ms and P95 35.309 ms, excluding audio and scanout.
+
+Phigros 4.2.0 build 5 capture phigros-drawable-20261223T212309+0800.log exited 0 with a black 1280x720 bitmap, no observed drawable acquisition, a failed first encoder submission and compiler and provider errors. Unity requested combined shader-read and render-target usage, plus additional texture formats and private storage.

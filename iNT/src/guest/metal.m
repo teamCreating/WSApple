@@ -12,6 +12,19 @@ extern void *memcpy(void *, const void *, size_t);
 extern void *memmove(void *, const void *, size_t);
 extern void *memset(void *, int, size_t);
 extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
+extern char *getenv(const char *);
+extern int snprintf(char *, size_t, const char *, ...);
+extern long write(int, const void *, size_t);
+static _Bool tracing;
+// Bound each event independently so texture traffic cannot hide presentation.
+#define GPU_TRACE(limit, ...) do { \
+    static _Atomic unsigned samples; \
+    if (tracing && samples < (limit) && samples++ < (limit)) { \
+        char line[256]; \
+        int n = snprintf(line, sizeof line, "iUWPGPU " __VA_ARGS__); \
+        if (n > 0 && (size_t)n < sizeof line) write(2, line, n); \
+    } \
+} while (0)
 typedef unsigned long UInt;
 typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
@@ -50,7 +63,9 @@ __attribute__((objc_root_class))
 @property(readonly) UInt size, type, resourceOptions;
 @end
 @interface MTLTextureDescriptor : NSObject
-@property(readonly) UInt width, height, depth, textureType, pixelFormat, storageMode, usage;
++ (instancetype)texture2DDescriptorWithPixelFormat:(UInt)format width:(UInt)w height:(UInt)h mipmapped:(_Bool)m;
+@property(readonly) UInt width, height, depth, textureType, pixelFormat;
+@property UInt storageMode, usage;
 @property(readonly) UInt arrayLength, mipmapLevelCount, sampleCount;
 @end
 @interface Attachment : NSObject
@@ -262,7 +277,6 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 - (int)execute {
     os_unfair_lock_lock(&target->lock);
     int status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
-    if (!status) status = iuwp_submit_frame(target->pixels, target.width, target.height, target.width * 4);
     os_unfair_lock_unlock(&target->lock);
     return status;
 }
@@ -384,8 +398,69 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
 }
 @end
 
+// QuartzCore still owns layer geometry and device configuration. Only redirect
+// drawable acquisition for layers configured with the application-local device.
+extern void *class_getInstanceMethod(Class, SEL);
+extern void *method_setImplementation(void *, void *);
+typedef struct { double width, height; } LayerSize;
+@interface CAMetalLayer : NSObject
+@property(readonly) id device;
+@property(readonly) LayerSize drawableSize;
+@property(readonly) UInt pixelFormat;
+- (id)nextDrawable;
+@end
+@interface IUWPGPUDrawable : NSObject {
+    _Bool presented;
+}
+@property(nonatomic, retain) CAMetalLayer *layer;
+@property(nonatomic, retain) IUWPGPUTexture *texture;
+- (int)submit;
+@end
+@implementation IUWPGPUDrawable
+- (int)submit {
+    os_unfair_lock_lock(&_texture->lock);
+    int status = -1;
+    if (!presented) {
+        status = iuwp_submit_frame(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
+        GPU_TRACE(4, "present %lux%lu status=%d\n", _texture.width, _texture.height, status);
+        presented = !status;
+    }
+    os_unfair_lock_unlock(&_texture->lock);
+    return status;
+}
+- (void)present { [self submit]; }
+- (void)dealloc {
+    [_layer release];
+    [_texture release];
+    [super dealloc];
+}
+@end
+
+static id (*systemDrawable)(CAMetalLayer *, SEL);
+static id acquireDrawable(CAMetalLayer *layer, SEL action) {
+    IUWPGPUDevice *device = layer.device;
+    if (![device isKindOfClass:[IUWPGPUDevice class]]) return systemDrawable(layer, action);
+    LayerSize s = layer.drawableSize;
+    GPU_TRACE(4, "nextDrawable %.1fx%.1f format=%lu\n", s.width, s.height, layer.pixelFormat);
+    if (layer.pixelFormat != bgra8 || !(s.width >= 1 && s.width <= IUWP_GPU_MAX_DIMENSION &&
+        s.height >= 1 && s.height <= IUWP_GPU_MAX_DIMENSION)) return 0;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bgra8
+        width:(UInt)s.width height:(UInt)s.height mipmapped:0];
+    desc.storageMode = 0;
+    desc.usage = renderTarget;
+    IUWPGPUTexture *texture = [device newTextureWithDescriptor:desc];
+    if (!texture) return 0;
+    IUWPGPUDrawable *drawable = [IUWPGPUDrawable new];
+    drawable.layer = layer;
+    drawable.texture = texture;
+    [texture release];
+    return [drawable autorelease];
+}
+
 @interface IUWPGPUCommands : NSObject {
     NSMutableArray *encoders, *handlers;
+    IUWPGPUDrawable *drawable;
+    _Bool invalidPresentation;
     UInt state;
 }
 @property(nonatomic, retain) IUWPGPUQueue *commandQueue;
@@ -438,13 +513,19 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
     return pass;
 }
 - (id)blitCommandEncoder { return [self beginEncoder:[IUWPGPUBlit class]]; }
+- (void)presentDrawable:(IUWPGPUDrawable *)value {
+    if (state != pending) return;
+    if (drawable || ![value isKindOfClass:[IUWPGPUDrawable class]] || value.texture.device != self.device)
+        invalidPresentation = 1;
+    else drawable = [value retain];
+}
 - (void)commit {
     os_unfair_lock_lock(&_commandQueue->lock);
     if (state != pending) {
         os_unfair_lock_unlock(&_commandQueue->lock);
         return;
     }
-    state = committed;
+    state = invalidPresentation ? failed : committed;
     UInt count = [encoders count];
     for (UInt i = 0; i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
@@ -454,7 +535,8 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
         if ([encoder execute]) state = failed;
     }
-    if (state != failed) state = completed;
+    if (state != failed) state = [drawable submit] ? failed : completed;
+    GPU_TRACE(12, "commit encoders=%lu drawable=%d status=%lu\n", count, !!drawable, state);
     NSMutableArray *callbacks = handlers;
     handlers = 0;
     os_unfair_lock_unlock(&_commandQueue->lock);
@@ -477,6 +559,7 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
 - (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
 - (void)dealloc {
     [encoders release];
+    [drawable release];
     [_label release];
     [handlers release];
     [_commandQueue release];
@@ -504,6 +587,12 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
 @end
 
 @implementation IUWPGPUDevice
++ (void)load {
+    const char *value = getenv("IUWP_TRACE");
+    tracing = value && value[0] == '1' && !value[1];
+    void *method = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
+    if (method) systemDrawable = method_setImplementation(method, acquireDrawable);
+}
 - (id)initWithAcceleratorPort:(unsigned)port {
     self = [super init];
     if (!self) return 0;
@@ -575,6 +664,9 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     UInt w = desc.width, h = desc.height;
+    GPU_TRACE(32, "texture %lux%lu type=%lu format=%lu storage=%lu usage=%lu levels=%lu samples=%lu\n",
+              w, h, desc.textureType, desc.pixelFormat, desc.storageMode, desc.usage,
+              desc.mipmapLevelCount, desc.sampleCount);
     if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION || w * h * 4 > IUWP_GPU_MAX_BYTES ||
         desc.textureType != texture2D || desc.pixelFormat != bgra8 || desc.storageMode || desc.depth != 1 ||
         desc.arrayLength != 1 || desc.sampleCount != 1 || desc.mipmapLevelCount != 1 ||

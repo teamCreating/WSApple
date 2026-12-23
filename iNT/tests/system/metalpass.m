@@ -6,6 +6,15 @@ typedef struct { UInt x, y, z, width, height, depth; } Region;
 typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
 typedef struct { UInt location, length; } ByteRange;
+typedef struct { double width, height; } LayerSize;
+@interface CAMetalLayer
++ (instancetype)layer;
+@property(retain) id device;
+@property LayerSize drawableSize;
+@property UInt pixelFormat;
+@property _Bool framebufferOnly;
+- (id)nextDrawable;
+@end
 extern id MTLCreateSystemDefaultDevice(void);
 extern long write(int, const void *, UInt);
 extern void *memset(void *, int, UInt);
@@ -49,6 +58,9 @@ extern void *memset(void *, int, UInt);
 - (id)commandBufferWithUnretainedReferences;
 - (void)addCompletedHandler:(void (^)(id))handler;
 - (id)blitCommandEncoder;
+- (id)texture;
+- (id)layer;
+- (void)presentDrawable:(id)drawable;
 - (_Bool)retainedReferences;
 - (UInt)errorOptions;
 - (void)fillBuffer:(id)buffer range:(ByteRange)range value:(unsigned char)value;
@@ -206,6 +218,27 @@ int main(void) {
         if (![incomplete renderCommandEncoderWithDescriptor:pass]) return 7;
         [incomplete commit];
         if ([incomplete status] != 5 || !matches(texture, expected[1])) return 8;
+        CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.device = device;
+        layer.pixelFormat = 80;
+        layer.framebufferOnly = 0;
+        layer.drawableSize = (LayerSize){width, height};
+        id drawable = [layer nextDrawable];
+        if (!drawable || [drawable layer] != layer || ![drawable texture]) return 23;
+        attachment.texture = [drawable texture];
+        attachment.clearColor = colors[0];
+        id frame = [queue commandBuffer];
+        id clear = [frame renderCommandEncoderWithDescriptor:pass];
+        if (!clear) return 24;
+        [clear endEncoding];
+        blit = [frame blitCommandEncoder];
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0, 0, 0}
+                   sourceSize:(Size){7, 4, 1} toTexture:[drawable texture] destinationSlice:0 destinationLevel:0
+            destinationOrigin:(Origin){3, 5, 0}];
+        [blit endEncoding];
+        [frame presentDrawable:drawable];
+        [frame commit];
+        if ([frame status] != 4) return 25;
         [texture release];
         [queue release];
         [device release];
