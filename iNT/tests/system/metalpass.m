@@ -33,7 +33,8 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @end
 @interface MTLSamplerDescriptor
 + (instancetype)new;
-@property UInt sAddressMode;
+@property UInt sAddressMode, mipFilter;
+@property float lodMinClamp, lodMaxClamp;
 @end
 @interface MTLCompileOptions
 + (instancetype)new;
@@ -487,6 +488,44 @@ static int indexedDepth(id device, id queue, MTLRenderPipelineDescriptor *desc) 
     return 0;
 }
 
+static int mipSampling(id device, id queue, id pipeline, MTLRenderPassDescriptor *pass, id target) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+        width:2 height:2 mipmapped:1];
+    td.storageMode = 2;
+    td.usage = 1;
+    id image = [device newTextureWithDescriptor:td];
+    uint32_t base[] = {0xff223344, 0xff223344, 0xff223344, 0xff223344};
+    uint32_t mip = 0xffabcdef;
+    [image replaceRegion:(Region){0,0,0,2,2,1} mipmapLevel:0 withBytes:base bytesPerRow:8];
+    [image replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:1 withBytes:&mip bytesPerRow:4];
+    for (int i = 0; i < 3; ++i) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.mipFilter = 1;
+        sd.lodMinClamp = sd.lodMaxClamp = i ? 1 : 0;
+        id sampler = [device newSamplerStateWithDescriptor:sd];
+        [(id)sd release];
+        if (!image || !sampler) return 71;
+        id cmd = [queue commandBuffer];
+        id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:pipeline];
+        float shape[] = {-1, -1, 4, 4};
+        [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+        [enc setFragmentTexture:image atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [sampler release];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        if (i == 2) {
+            mip = 0xff576891;
+            [image replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:1 withBytes:&mip bytesPerRow:4];
+        }
+        [cmd commit];
+        if ([cmd status] != 4 || !matches(target, i ? mip : base[0])) return 72 + i;
+    }
+    [image release];
+    return 0;
+}
+
 static int draw(id device, id queue, int variant) {
     id v, f;
     if (variant) {
@@ -581,6 +620,10 @@ static int draw(id device, id queue, int variant) {
     c.loadAction = 2;
     c.storeAction = 1;
     c.clearColor = (Color){0, 0, 1, 1};
+    if (variant == 3) {
+        int result = mipSampling(device, queue, pipeline, pass, texture);
+        if (result) return result;
+    }
     id cmd = [queue commandBuffer];
     id enc = [cmd renderCommandEncoderWithDescriptor:pass];
     if (!enc) return 54;
@@ -650,7 +693,7 @@ static int draw(id device, id queue, int variant) {
     memset(shape, 0, sizeof shape);
     memset(color, 0, sizeof color);
     [enc endEncoding];
-    if (!matches(texture, 0)) return 55;
+    if (!matches(texture, variant == 3 ? 0xff576891 : 0)) return 55;
     [cmd commit];
     if ([cmd status] != 4) return 56;
     uint32_t out[height][width];

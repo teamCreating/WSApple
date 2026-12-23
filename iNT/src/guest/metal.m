@@ -290,7 +290,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     uint8_t *pixels;
     uint32_t lock;
     TextureLayout layout;
-    uint32_t attachment, resident, dirty;
+    uint32_t attachment, resident, dirty, sampleHandle;
     UInt purgeState;
 }
 @property(nonatomic, retain) id device, label;
@@ -330,6 +330,14 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     }
 }
 
+// Call with the texture locked, or during final release. The Vulkan copy is
+// immutable until a CPU upload, blit, render or purge changes the source.
+static void invalidateSample(IUWPGPUTexture *t) {
+    if (!t->sampleHandle) return;
+    iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=t->sampleHandle});
+    t->sampleHandle = 0;
+}
+
 @implementation IUWPGPUTexture
 - (UInt)pixelFormat { return layout.format; }
 - (UInt)textureType { return layout.type; }
@@ -353,6 +361,7 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     // hold addresses in this allocation, so empty it in place.
     if (state > keepCurrent && state <= empty) {
         if (state == empty && previous != empty) {
+            invalidateSample(self);
             memset(pixels, 0, self.allocatedSize);
             resident = dirty = 0;
         }
@@ -371,7 +380,10 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     UInt bytes = region.size.width * layout.texel;
     if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
     os_unfair_lock_lock(&lock);
-    if (upload) copyRows(external, local, region.size, bytes, 0);
+    if (upload) {
+        invalidateSample(self);
+        copyRows(external, local, region.size, bytes, 0);
+    }
     else copyRows(local, external, region.size, bytes, 0);
     os_unfair_lock_unlock(&lock);
 }
@@ -390,6 +402,7 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     [self transfer:(void *)src row:row image:image region:r level:level slice:slice upload:1];
 }
 - (void)dealloc {
+    invalidateSample(self);
     if (attachment) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease,.a=attachment});
     free(pixels);
     [_label release];
@@ -702,7 +715,7 @@ typedef struct {
 } DrawState;
 _Static_assert(sizeof(DrawState) == 104, "WSM draw ABI");
 typedef struct {
-    uint32_t width, height, format, index;
+    uint32_t handle, reserved, format, index;
     SamplerState sampler;
 } SampleBinding;
 _Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
@@ -931,16 +944,16 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         IUWPGPUTexture *t = textures[i];
         if (!t && !samplers[i]) continue;
         if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
-            t->layout.count != 1 || (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            t.width * t.height * t->layout.texel + overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
+            t->layout.sliceBytes > IUWP_GPU_LIBRARY_LIMIT || overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, !!sampled, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
             return;
         }
         sampled = t;
-        binding = (SampleBinding){t.width, t.height, t.pixelFormat, i, samplers[i]->state};
-        extra = sizeof binding + t.width * t.height * t->layout.texel;
+        binding = (SampleBinding){0, 0, 0, i, samplers[i]->state};
+        extra = sizeof binding;
     }
     DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
     if (!item) { invalid = 1; return; }
@@ -1018,6 +1031,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         int status = 0;
         if (clearColor) {
             os_unfair_lock_lock(&target->lock);
+            invalidateSample(target);
             status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
             os_unfair_lock_unlock(&target->lock);
         }
@@ -1032,9 +1046,17 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             if (item->sampled) {
                 IUWPGPUTexture *src = item->sampled;
                 os_unfair_lock_lock(&src->lock);
-                memcpy(item->arguments + inlineBytes + sizeof(SampleBinding), src->pixels,
-                       item->state.sampleBytes - sizeof(SampleBinding));
+                if (!src->sampleHandle) {
+                    src->sampleHandle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
+                        .a=src.width | (src.height << 16), .b=src.pixelFormat | (src->layout.count << 16),
+                        .data=(uintptr_t)src->pixels, .length=src->layout.sliceBytes});
+                    GPU_TRACE(24, "sample upload %lux%lu levels=%lu bytes=%lu success=%d\n",
+                        src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
+                }
+                uint32_t handle = src->sampleHandle;
+                memcpy(item->arguments + inlineBytes, &handle, sizeof handle);
                 os_unfair_lock_unlock(&src->lock);
+                if (!handle) return 1;
             }
             IUWPGPUTexture *ds = depth ? depth : stencil;
             Raster *r = &item->raster;
@@ -1059,6 +1081,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
                 }
             }
             os_unfair_lock_lock(&target->lock);
+            invalidateSample(target);
             status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=2,
                 .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
                 .width=(uint32_t)target.width, .height=(uint32_t)target.height,
@@ -1072,7 +1095,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
                 }
                 os_unfair_lock_unlock(&ds->lock);
             }
-            GPU_TRACE(16, "draw vertices=%u status=%d\n", item->state.count, status);
+            GPU_TRACE(24, "draw vertices=%u status=%d\n", item->state.count, status);
         }
         if (firstDraw || status) return status;
     }
@@ -1239,7 +1262,10 @@ static void readAspect(const Transfer *t) {
             os_unfair_lock_unlock(first);
             return 1;
         }
-        if (dst) dst->resident = 0;
+        if (dst) {
+            invalidateSample(dst);
+            dst->resident = 0;
+        }
         if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;

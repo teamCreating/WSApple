@@ -15,12 +15,14 @@ use reims_vgpu_vulkan::{
     rt_platform::{RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 enum Object {
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
     Pipeline(RtObj<RtRenderPipeline>, u64),
     Attachment(RtObj<RtTexture>),
+    Sampled(Arc<RtObj<RtTexture>>),
 }
 
 #[derive(Default)]
@@ -44,13 +46,13 @@ struct State {
 const _: () = assert!(size_of::<State>() == 104);
 
 struct Sample {
-    texture: RtObj<RtTexture>,
+    texture: Arc<RtObj<RtTexture>>,
     sampler: RtObj<RtSampler>,
     index: u64,
 }
 
 impl Sample {
-    fn decode(data: &[u8]) -> Option<Self> {
+    fn decode(data: &[u8], objects: &BTreeMap<u32, Object>) -> Option<Self> {
         let (header, pixels) = data.split_at_checked(80)?;
         let mut words = header
             .chunks_exact(4)
@@ -78,9 +80,7 @@ impl Sample {
             bias,
         ]: [u32; 20] = std::array::from_fn(|_| words.next().unwrap());
         let (lo, hi, bias) = (f32::from_bits(lo), f32::from_bits(hi), f32::from_bits(bias));
-        let rgba_len = layout(width, height, width.checked_mul(4)?)?;
-        if !matches!(format, 1 | 70 | 80)
-            || index >= 16
+        if index >= 16
             || min > 1
             || mag > 1
             || mip > 2
@@ -96,7 +96,6 @@ impl Sample {
             || average > 1
             || !(lo >= 0. && hi >= lo)
             || !bias.is_finite()
-            || pixels.len() != if format == 1 { rgba_len / 4 } else { rgba_len }
         {
             return None;
         }
@@ -122,6 +121,46 @@ impl Sample {
                 ..Default::default()
             })
             .ok()??;
+        // Original draws carry a one-level image. A zero format denotes an
+        // immutable uploaded texture handle, independently of sampler state.
+        let texture = if format == 0 && height == 0 && pixels.is_empty() {
+            let Object::Sampled(texture) = objects.get(&width)? else {
+                return None;
+            };
+            Arc::clone(texture)
+        } else {
+            Arc::new(Self::upload(width, height, format, 1, pixels)?)
+        };
+        Some(Self {
+            texture,
+            sampler,
+            index: index.into(),
+        })
+    }
+
+    fn upload(
+        width: u32,
+        height: u32,
+        format: u32,
+        levels: u32,
+        pixels: &[u8],
+    ) -> Option<RtObj<RtTexture>> {
+        layout(width, height, width.checked_mul(4)?)?;
+        if !matches!(format, 1 | 70 | 80) || !(1..=width.max(height).ilog2() + 1).contains(&levels)
+        {
+            return None;
+        }
+        let dimensions = |l: u32| ((width >> l).max(1), (height >> l).max(1));
+        let texels: usize = (0..levels)
+            .map(|l| {
+                let (w, h) = dimensions(l);
+                (w * h) as usize
+            })
+            .sum();
+        if pixels.len() != texels * if format == 1 { 1 } else { 4 } {
+            return None;
+        }
+        let device = PLATFORM.get()?.system_default_device()?;
         // A8Unorm returns (0, 0, 0, a). Expand only on the host so the guest
         // sends one byte per texel even on adapters without native A8 support.
         let expanded;
@@ -139,34 +178,37 @@ impl Sample {
             pixel_format: format.into(),
             width: width.into(),
             height: height.into(),
+            mipmap_level_count: levels.into(),
             usage: 1,
             resource_options: Some(0),
             ..Default::default()
         });
         let texture = device.new_texture(OnFault::Return, &desc).ok()??;
-        let region = MtlRegion::new(
-            MtlOrigin::default(),
-            MtlSize {
-                width: width.into(),
-                height: height.into(),
-                depth: 1,
-            },
-        );
-        texture
-            .replace_region(
-                region,
-                0,
-                0,
-                HostRange::of_slice(pixels),
-                u64::from(width) * 4,
-                0,
-            )
-            .ok()?;
-        Some(Self {
-            texture,
-            sampler,
-            index: index.into(),
-        })
+        let mut remaining = pixels;
+        for l in 0..levels {
+            let (w, h) = dimensions(l);
+            let (level, rest) = remaining.split_at_checked((w * h * 4) as usize)?;
+            remaining = rest;
+            let region = MtlRegion::new(
+                MtlOrigin::default(),
+                MtlSize {
+                    width: w.into(),
+                    height: h.into(),
+                    depth: 1,
+                },
+            );
+            texture
+                .replace_region(
+                    region,
+                    l.into(),
+                    0,
+                    HostRange::of_slice(level),
+                    u64::from(w) * 4,
+                    0,
+                )
+                .ok()?;
+        }
+        Some(texture)
     }
 }
 
@@ -345,7 +387,7 @@ impl Draw<'_> {
         .chain(
             [
                 self.sample.map(|s| SetFragmentTexture {
-                    texture: Some(&s.texture),
+                    texture: Some(s.texture.as_ref()),
                     index: s.index,
                 }),
                 self.sample.map(|s| SetFragmentSamplerStates {
@@ -542,6 +584,13 @@ impl Client {
             .system_default_device()?;
         let on = OnFault::Return;
         let object = match op {
+            9 => Object::Sampled(Arc::new(Sample::upload(
+                a & 0xffff,
+                a >> 16,
+                b & 0xffff,
+                b >> 16,
+                data,
+            )?)),
             6 if matches!(a, 252 | 260) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
@@ -768,7 +817,7 @@ impl Client {
                 let sample = if data.is_empty() {
                     None
                 } else {
-                    Some(Sample::decode(data)?)
+                    Some(Sample::decode(data, &self.objects)?)
                 };
                 let draw = Draw {
                     color_format: *format,

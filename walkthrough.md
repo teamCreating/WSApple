@@ -1815,3 +1815,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Preserve one byte per A8 texel on the wire and expand to zero RGB plus the sampled alpha on the Vulkan host. Bound rejected binding and command diagnostics separately. This resolves a rejected 256 by 256 alpha texture that invalidated the entire UI command buffer. The pixel test covers both addresses with different alpha values and private storage.
 
 Both GPU regressions passed including 16 draws. Real Phigros 4.2.0 build 5 in av-20261223T233912+0800 passed the audio and Metal gate at drawable 121. Verified the rendered title and Touch to start prompt visually. The 48 kHz stream had 582860 nonzero frames, 13.53 ms mean padding and 131 empty-before-refill events. The app still logged a bundle provider exception. This test does not measure physical latency or confirm gameplay.
+
+## 2026-12-23T23:50:00.8452494+08:00 — Phase 5B iOS Metal sampled texture residency and mip chains
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Separate immutable sampled textures from draw arguments so a 1408x1880 RGBA image and two large stage buffers can be submitted without raising the 16 MiB message budget. Upload complete validated 2D mip chains once per version, keep sampler state per draw, and release cached copies on upload, blit, purge, rendering and destruction. The WSM Vulkan bridge still accepts legacy inline draws.
+
+Built x64 iuwp and release wsm_reims, then rebuilt the guest with strict warnings. Both GPU tests passed. Three submissions selected mip 0, mip 1 and a replacement mip 1 with exact pixels and two uploads. Phigros 4.2.0 build 5, 720x1280 drawable, client network, low latency requested, tap at (0.5,0.605) after 120 frames. The previous black capture with rejected encoders changed to a purple screen with overlapping central text at drawables 143 and 203. Local runs av-20261223T234607+0800 and av-20261223T234748+0800 exited 0 with no sampled draw rejections. The longer run submitted 4,711,480 frames including 3,097,289 nonzero, 226 empty-before-refill observations in 19,768 writes. Gameplay and physical latency remain unverified.

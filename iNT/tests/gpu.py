@@ -51,7 +51,8 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture)
-            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 16)
+            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 19)
+            self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized and sampled readbacks.
             self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
             self.assertIn(b"iUWPGPU nextDrawable 37.0x19.0 format=80", result.stderr)
