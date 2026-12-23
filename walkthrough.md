@@ -1656,7 +1656,7 @@ The GPU regression still passes both tests after rebuilding iUWPGPU. A subsequen
 
 ## 2026-12-23T20:58:12.7314607+08:00 — Diagnose reported iOS interaction stalls against measured presentation evidence
 
-Created the Chinese Phase 5A/5B research report in `研究报告.md` after cross-checking local startup reports and the original shell-restore JSON, guest UI scheduling and BGRA snapshot paths, iDroid commit `a64df1c`, and the earlier lifecycle timings. Kept boot-to-first-frame, shell restore-to-Favorites, input-to-submit, and observed desktop frame changes as separate measurements. Interpreted the user's calculator, settings/history, interactive menu, route tabs and vehicle-list observations as distinct uninstrumented workloads, and explicitly kept suspected app/network work separate from the verified host renderer and guest translation paths.
+Created the Chinese Phase 5A/5B research report in `研究报告.md` after cross-checking local startup reports and the original shell-restore JSON, guest UI scheduling and BGRA snapshot paths, iDroid commit `a64df1c`, and the earlier lifecycle timings. Kept boot-to-first-frame, shell restore-to-Favorites, input-to-submit, and observed desktop frame changes as separate measurements, including the independent 20.501/26.186, 26.027/31.793 and 22.081/29.014 ms guest input-to-submit records without reading them as a monotonic trend. Interpreted the user's calculator, settings/history, interactive menu, route tabs and vehicle-list observations as distinct uninstrumented workloads, and explicitly kept suspected app/network work separate from the verified host renderer and guest translation paths.
 
 ## 2026-12-23T21:02:00+08:00 — Advance the real Phigros Metal command path
 
@@ -1685,3 +1685,9 @@ Connect CAMetalLayer acquisition for the opt-in device to a shared BGRA8 target.
 Both rebuilt GPU tests passed. The first capture contained the exact 7x4 cyan patch on a red 37x19 drawable after two offscreen clears. Module, audio, five firmware display and 17 lifecycle tests passed. The 20 UIKit dequeue-to-submit samples had median 27.8365 ms and P95 35.309 ms, excluding audio and scanout.
 
 Phigros 4.2.0 build 5 capture phigros-drawable-20261223T212309+0800.log exited 0 with a black 1280x720 bitmap, no observed drawable acquisition, a failed first encoder submission and compiler and provider errors. Unity requested combined shader-read and render-target usage, plus additional texture formats and private storage.
+
+## 2026-12-23T21:28:43.4780677+08:00 — Trace iOS startup and interaction delays in Calculator and EMURoutingTracker
+
+Completed the Chinese Phase 5A/5B report using WSApple 1edf4a1 and iDroid a64df1c. Estimated elapsed times from intact guest clock lines on both sides of each event. Separated delays before the next UIKit poll from work between that poll and submission. The logs do not identify individual controls or measure physical scanout. Documented the limits of older traced builds and the different Windows test hosts.
+
+Rechecked three application startup traces, four release-to-submit intervals, 71 consecutive submissions and the three Phase 5A readiness reports. Recomputed the nearest-rank percentiles in all 29 restore reports (1,308 samples). Checked Markdown tables and local evidence paths. No product code changed and no application was launched for this analysis.
