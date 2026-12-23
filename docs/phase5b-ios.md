@@ -1,10 +1,10 @@
 # Phase 5B · iOS applications on Windows
 
-Open a Windows shortcut to launch an installed iOS app. Open it again to restore the same window, including an open edit sheet. The [iOS acceptance checks](phases.md) passed on Windows 11 x64 with iOS 27.3 (24C69).
+Open a Windows shortcut to launch an installed iOS app. Open it again to restore the same window, including an open edit sheet. The automated [iOS acceptance checks](phases.md) passed on Windows 11 x64 with iOS 27.3 (24C69). Interactive taskbar and physical IME checks are still pending.
 
 ## Build and install
 
-Use x64 Developer PowerShell 7 with the MSVC build tools, Rust, Git, uv and Python 3.13 or newer with Pillow. The iNT test build prepares its own Python environment. Keep the checkout in place because the WSApple binaries use its [IPA launcher](../iNT/tools/ipa.py) and guest runtime. From the repository root, build both the native host and the matching UIKit bridge.
+Use Developer PowerShell 7 with the MSVC build tools, Rust, Git, uv and Python 3.13 or newer with Pillow. The iNT test build prepares its own Python environment. Keep the checkout in place because the WSApple binaries use its [IPA launcher](../iNT/tools/ipa.py) and guest runtime. From the repository root, build both the native Windows host and the matching UIKit bridge.
 
 ```powershell
 ./iNT/build.ps1 -Test
@@ -85,7 +85,7 @@ $guestModel = 'iPhone14,7 (d27ap)'  # Change this to match your firmware.
   -Evidence .local/phase5b/editor-evidence -ExperimentGuestModel $guestModel
 ```
 
-For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. The suite uses the x64 `iuwp.exe`. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
+For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. The suite selects the translated iNT host for the native Windows architecture. Use `iuwp.exe` on x64 and `iuwp-arm64.exe` on ARM64. `./iNT/build.ps1 -Test -Arm64` also builds the ARM64 host on x64 for inspection. Running the IPA suite on Windows ARM64 is a separate check. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
 
 ### Results on 2026-12-20
 
@@ -168,6 +168,19 @@ On 2026-12-23, a full three-IPA run with the new process timings used LENOVO 21R
 | Restore request to first non-minimized observation | 7.60 ms | 15.31 ms |
 
 The interval percentiles are computed independently. The largest interval in the slowest sample was the 179.57 ms from the shell request to launcher entry. These timings do not separate shell processing from operating system process startup or argument parsing. The earlier samples above 500 ms did not recur. The report and nine labeled PNGs are under `.local/phase5b/21RK00A5CD-d27ap-24C69-activation-stages/20261223T004320Z`.
+
+### Native Windows host selection
+
+On 2026-12-23, two offline routing runs used LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300 and guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. Both used the same launcher, host, script and IPA digests. Both mapped the embedded framework, kept the original PID and HWND on every restore, and validated Favorites on the first capture of every sample.
+
+| Run | Restores | PID / HWND | P50 | P95 | Maximum |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Offline, overlapping an ARM64 cross-build | 8 | 44164 / 20322492 | 342.15 ms | 1,417.17 ms | 1,417.17 ms |
+| Offline repeat, after the build finished | 64 | 53780 / 13112318 | 210.41 ms | 227.94 ms | 239.78 ms |
+
+In the slowest sample, the launcher entered at 677.65 ms, requested the native process at 687.36 ms, and the native activation handler entered at 1,378.09 ms. The concurrent build could have affected timing. The run does not establish a cause. The repeat met both targets. The matching JSON reports and three labeled PNGs per run are in the ignored workstation directories `.local/phase5b/21RK00A5CD-d27ap-24C69-host-arch` and `.local/phase5b/21RK00A5CD-d27ap-24C69-host-arch-repeat`.
+
+The standalone TapLamp run also exercised default host selection on x64 and passed all network mode checks. The ARM64 cross-build produced ARM64 PE images for the iNT hosts and both Rust launchers. Windows ARM64 execution and Windows 10 22H2 coverage remain pending.
 
 ### Network checks
 

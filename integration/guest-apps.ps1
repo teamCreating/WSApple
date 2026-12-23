@@ -71,7 +71,13 @@ if ($Evidence) {
 $targets = @()
 if ($IosSysroot) {
     $system = Convert-Path -LiteralPath $IosSysroot
-    $hostPath = Convert-Path -LiteralPath (Join-Path $IosBuild 'iuwp.exe')
+    $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    $hostImage = switch ($architecture) {
+        X64 { 'iuwp.exe' }
+        Arm64 { 'iuwp-arm64.exe' }
+        default { throw "Unsupported Windows host architecture $architecture" }
+    }
+    $hostPath = Convert-Path -LiteralPath (Join-Path $IosBuild $hostImage)
     $targets += @{ Platform = 'ios'; Source = $system; Runner = $hostPath }
 }
 if ($Suite -eq 'Phase4') {

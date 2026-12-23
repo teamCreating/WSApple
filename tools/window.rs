@@ -18,6 +18,29 @@ fn activation_tick(enabled: bool) -> i64 {
     tick
 }
 
+#[cfg(windows)]
+fn default_activation_host() -> Option<PathBuf> {
+    use windows_sys::Win32::System::{
+        SystemInformation::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64},
+        Threading::{GetCurrentProcess, IsWow64Process2},
+    };
+    // Match the IPA launcher's native machine lookup under Windows emulation.
+    let (mut process, mut native) = (0, 0);
+    if unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) } == 0 {
+        return None;
+    }
+    let executable = match native {
+        IMAGE_FILE_MACHINE_AMD64 => "iuwp.exe",
+        IMAGE_FILE_MACHINE_ARM64 => "iuwp-arm64.exe",
+        _ => return None,
+    };
+    Some(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("iNT/build")
+            .join(executable),
+    )
+}
+
 #[derive(Args)]
 pub struct Selection {
     /// Reopen or create a separate persistent user environment.
@@ -106,19 +129,12 @@ impl Window {
             use std::os::windows::process::CommandExt;
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
             let resolved = activation_tick(trace_enabled);
-            let default = if cfg!(target_arch = "aarch64") {
-                "iuwp-arm64.exe"
-            } else {
-                "iuwp.exe"
-            };
-            let host = self.host.clone().unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("iNT/build")
-                    .join(default)
-            });
             // Only the native presenter can confirm both home identity and ownership.
             // On any miss the regular verified launch still handles racing windows.
-            if host.is_absolute() && host.is_file() {
+            if let Some(host) = self.host.clone().or_else(default_activation_host)
+                && host.is_absolute()
+                && host.is_file()
+            {
                 let mut activate = std::process::Command::new(host);
                 activate
                     .creation_flags(CREATE_NO_WINDOW)

@@ -70,9 +70,10 @@ class Shortcut:
         self.logs = workspace / name
         self.logs.mkdir()
         self.identifier = identifier
+        host = ("-HostPath", options.host) if options.host is not None else ()
         details = json.loads(subprocess.check_output([
             *SHELL, self.link, "-Workspace", workspace, "-App", identifier, "-Tool", options.tool,
-            "-Python", sys.executable, "-HostPath", options.host, "-Display", "390x844",
+            "-Python", sys.executable, *host, "-Display", "390x844",
             "-TraceDirectory", self.logs, *flags]))
         self.home = Path(details["home"]) if details["home"] else None
         self.identity = details["id"]
@@ -378,7 +379,9 @@ def experiment_metadata(firmware, guest_model):
                     "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
                     "$os=Get-CimInstance Win32_OperatingSystem; "
                     "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; "
-                    "os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
+                    "os=$os.Caption; build=$os.BuildNumber; "
+                    "architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()} "
+                    "| ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", host_command], text=True))
     return {

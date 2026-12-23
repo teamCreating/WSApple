@@ -63,6 +63,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sysroot", type=Path, required=True)
     parser.add_argument("--tool", type=Path, default=ROOT / "wsm/target/release/wsapple.exe")
-    parser.add_argument("--host", type=Path, default=ROOT / "iNT/build/iuwp.exe")
+    parser.add_argument("--host", type=Path)
     parser.add_argument("--taplamp", type=Path, default=ROOT / "iNT/build/TapLamp.ipa")
     exercise(parser.parse_args())
