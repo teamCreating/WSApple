@@ -31,6 +31,10 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (void)setConstantValue:(const void *)value type:(UInt)type atIndex:(UInt)index;
 - (void)reset;
 @end
+@interface MTLSamplerDescriptor
++ (instancetype)new;
+@property UInt sAddressMode;
+@end
 @interface MTLCompileOptions
 + (instancetype)new;
 @property(copy) id preprocessorMacros;
@@ -86,6 +90,9 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newCommandQueue;
 - (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc;
+- (void)setFragmentSamplerState:(id)sampler atIndex:(UInt)index;
+- (void)setFragmentTexture:(id)texture atIndex:(UInt)index;
 - (id)newBufferWithBytes:(const void *)bytes length:(UInt)length options:(UInt)options;
 - (id)newBufferWithLength:(UInt)length options:(UInt)options;
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc;
@@ -384,15 +391,16 @@ static int draw(id device, id queue, int variant) {
         id library = [device newLibraryWithSource:
             @"#include <metal_stdlib>\nusing namespace metal;\n"
              "struct Out { float4 p [[position]]; };\n"
-             "vertex Out triangle(uint i [[vertex_id]], constant float4 &d [[buffer(0)]]) {"
+             "vertex Out triangle(uint32_t i [[vertex_id]], constant float4 &d [[buffer(0)]]) {"
              "  float2 uv = float2(i == 1, i == 2); Out o; o.p = float4(d.xy + uv*d.zw,0,1); return o; }\n"
              "constant bool swapRG [[function_constant(12)]];\n"
              "fragment Pixel tint(constant float4 &c [[buffer(0)]]) {"
+             " if (rint(c.w) == 0.0f) discard_fragment();"
              " float4 v = fma(swapRG ? c.yxzw : c, float4(3), float4(-1));"
              " return clamp(v, float4(0), float4(sqrt(abs(dot(c.xy,c.xy))) * exp2(c.z))); }\n"
              "#include <metal_texture>\n"
              "fragment float4 sampleFloat(texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]])"
-             " { return tex.sample(s, float2(0.5f)); }\n"
+             " { return tex.sample(s, float2(1.25f, 0.5f)); }\n"
              "fragment half4 sampleHalf(texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(0.25f)); }\n\0"
             options:options error:0];
@@ -407,7 +415,8 @@ static int draw(id device, id queue, int variant) {
         MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
         _Bool swap = variant == 2;
         [constants setConstantValue:&swap type:53 atIndex:12];
-        f = [library newFunctionWithName:@"tint" constantValues:constants error:0];
+        f = variant == 3 ? [library newFunctionWithName:@"sampleFloat"] :
+            [library newFunctionWithName:@"tint" constantValues:constants error:0];
         [constants reset];
         [(id)constants release];
         [library release];
@@ -451,14 +460,46 @@ static int draw(id device, id queue, int variant) {
     [pipeline release];
     float shape[] = {-1, -1, 4, 4}, color[] = {1, 0, 0, 1};
     [enc setVertexBytes:shape length:sizeof shape atIndex:0];
-    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    id image = 0, clamp = 0;
+    if (variant == 3) {
+        MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+            width:2 height:1 mipmapped:0];
+        src.storageMode = 0;
+        src.usage = 1;
+        image = [device newTextureWithDescriptor:src];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.sAddressMode = 2;
+        id repeat = [device newSamplerStateWithDescriptor:sd];
+        sd.sAddressMode = 0;
+        clamp = [device newSamplerStateWithDescriptor:sd];
+        [(id)sd release];
+        if (!image || !repeat || !clamp) return 63;
+        [enc setFragmentTexture:image atIndex:0];
+        [enc setFragmentSamplerState:repeat atIndex:0];
+        [repeat release];
+    } else [enc setFragmentBytes:color length:sizeof color atIndex:0];
     [enc setScissorRect:(Scissor){2, 3, 9, 8}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     color[0] = 0;
     color[1] = 1;
-    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    if (variant == 3) {
+        [enc setFragmentSamplerState:clamp atIndex:0];
+        [clamp release];
+    } else [enc setFragmentBytes:color length:sizeof color atIndex:0];
     [enc setScissorRect:(Scissor){8, 7, 6, 5}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    if (variant == 3) {
+        [enc setFragmentTexture:0 atIndex:0];
+        [enc setFragmentSamplerState:0 atIndex:0];
+        uint32_t texels[] = {0xffff0000, 0xff00ff00};
+        [image replaceRegion:(Region){0,0,0,2,1,1} mipmapLevel:0 withBytes:texels bytesPerRow:8];
+        [image release];
+    } else if (variant) {
+        color[3] = 0.5f; // ties to even, so all fragments must be discarded
+        [enc setFragmentBytes:color length:sizeof color atIndex:0];
+        [enc setScissorRect:(Scissor){0, 0, width, height}];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    }
     memset(shape, 0, sizeof shape);
     memset(color, 0, sizeof color);
     [enc endEncoding];
@@ -582,6 +623,8 @@ int main(void) {
         error = draw(device, queue, 1);
         if (error) return error;
         error = draw(device, queue, 2);
+        if (error) return error;
+        error = draw(device, queue, 3);
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;

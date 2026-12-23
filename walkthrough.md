@@ -1767,3 +1767,11 @@ The guest now supplies native sample-only texture2d and floating-point math over
 The release DLL build and both strict guest GPU tests passed. Six draws cover the precompiled fixture and both values of a bool specialization, including a channel swap checked at every pixel after resetting the original constants. Float and half texture functions compiled and loaded. Texture sampling during a draw is still untested.
 
 Phigros 4.2.0 build 5, network client, av-20261223T223733+0800. Indexed specialization succeeded and restored normal shutdown after a missing selector crash. Nine binary requests were sampled. The ninth 720x1280 drawable was solid and the 24/48 kHz streams submitted 131154/616704 silent frames. The integration gate correctly failed. A color-write-disabled pipeline with D32S8 and vertex layout remains unsupported.
+
+## 2026-12-23T23:06:36.0884963+08:00 — Phase 5B iOS — sampled fragment draws on Vulkan
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+The guest compiler now provides fixed-width types, ties-to-even rounding and native fragment discard. The plugin records sampler descriptors and captures the binding per draw while reading texture data at execution. WSM creates indexed textures because a views-only allocation cannot be bound directly. The initial transport supports a single matching fragment texture and sampler slot, one 2D RGBA8 or BGRA8 level, within the command size limit.
+
+Release bridge, strict guest build and both GPU tests passed. Ten drawn triangles exercised specialization, discard and repeat versus clamp at the same coordinates. Full pixel comparison verified the pre-commit texel update and sampler lifetime. Phigros 4.2.0 build 5 with client networking in av-20261223T230530+0800 bound a 4x4 RGBA texture and exited normally after drawable 9. The media check failed with a solid capture, zero successful pipelines and zero nonzero frames across 132114 and 438880 submitted frames. Vertex layouts, blending and D32S8 pipelines remain to be connected. The bundle provider also reported an invalid path.

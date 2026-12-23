@@ -54,7 +54,11 @@ static _Bool hasCompiler(void) {
 #define VECTOR(t, n) "typedef " #t " " #t #n " __attribute__((ext_vector_type(" #n ")));\n"
 #define VECTORS(t) VECTOR(t, 2) VECTOR(t, 3) VECTOR(t, 4)
 static const char metalTypes[] =
-    "#pragma once\nnamespace metal {\n"
+    "#pragma once\n"
+    "typedef unsigned int uint32_t; typedef int int32_t;\n"
+    "typedef unsigned short uint16_t; typedef short int16_t;\n"
+    "typedef unsigned char uint8_t; typedef signed char int8_t;\n"
+    "namespace metal {\n"
     "typedef unsigned int uint; typedef unsigned short ushort; typedef unsigned char uchar;\n"
     VECTORS(bool) VECTORS(char) VECTORS(uchar) VECTORS(short) VECTORS(ushort)
     VECTORS(int) VECTORS(uint) VECTORS(half) VECTORS(float) "}\n";
@@ -85,16 +89,26 @@ static const char metalTexture[] =
     "inline " #t #n " fma(" #t #n " x," #t #n " y," #t #n " z){" \
     "for(int i=0;i<" #n ";++i)x[i]=fma(x[i],y[i],z[i]);return x;}\n" \
     "inline " #t #n " sqrt(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=sqrt(x[i]);return x;}\n" \
+    "inline " #t #n " rint(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=rint(x[i]);return x;}\n" \
     "inline " #t #n " exp2(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=exp2(x[i]);return x;}\n" \
     "inline " #t " dot(" #t #n " x," #t #n " y){" #t " d=x[0]*y[0];" \
     "for(int i=1;i<" #n ";++i)d+=x[i]*y[i];return d;}\n"
 #define MATH_FLOAT(t) MATH_COMMON(t) \
     "inline " #t " fma(" #t " x," #t " y," #t " z){return " #t "(__builtin_fmaf(x,y,z));}\n" \
     "inline " #t " sqrt(" #t " x){return " #t "(__builtin_sqrtf(x));}\n" \
+    "inline " #t " rint(" #t " x){return " #t "(roundEvenFloat(x));}\n" \
     "inline " #t " exp2(" #t " x){return " #t "(__builtin_exp2f(x));}\n" \
     MATH_VECTOR(t, 2) MATH_VECTOR(t, 3) MATH_VECTOR(t, 4)
 static const char metalMath[] =
     "#pragma once\n#include <metal_types>\nnamespace metal {\n"
+    // The frontend emits an unsupported LLVM intrinsic for __builtin_rintf.
+    // At 2^23 and up every finite float is integral. Preserve the sign of zero.
+    "inline float roundEvenFloat(float x){\n"
+    "  uint bits=__builtin_bit_cast(uint,x); uint mag=bits & 0x7fffffffu;\n"
+    "  if(mag>=0x4b000000u)return x;\n"
+    "  float a=__builtin_bit_cast(float,mag); uint n=uint(a); float rem=a-float(n);\n"
+    "  if(rem>0.5f || (rem==0.5f && (n&1u))) ++n;\n"
+    "  return __builtin_bit_cast(float,__builtin_bit_cast(uint,float(n))|(bits&0x80000000u));\n}\n"
     MATH_FLOAT(float) MATH_FLOAT(half) "}\n";
 #undef MATH_FLOAT
 #undef MATH_VECTOR
@@ -144,7 +158,10 @@ static id compileLibrary(id device, NSString *source, MTLCompileOptions *options
     if (version) snprintf(flags, sizeof flags, "-x metal -std=metal%lu.%lu %s", version >> 16, version & 65535, math);
     else snprintf(flags, sizeof flags, "-x metal %s", math);
     const char *names[] = {"metal_stdlib", "metal_types", "metal_texture", "metal_math"};
-    const char *headers[] = {"#include <metal_texture>\n#include <metal_math>\n", metalTypes, metalTexture, metalMath};
+    const char *headers[] = {
+        "#pragma once\n#include <metal_texture>\n#include <metal_math>\n"
+        "namespace metal { inline void discard_fragment(){__metal_discard_fragment();} }\n",
+        metalTypes, metalTexture, metalMath};
     const unsigned headerCount = sizeof names / sizeof names[0];
     char *log = 0;
     void *output = 0;

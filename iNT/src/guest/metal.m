@@ -559,6 +559,26 @@ invalid:
     return f;
 }
 @end
+@interface SamplerDescriptor : NSObject
+@property(readonly) UInt minFilter, magFilter, mipFilter, sAddressMode, tAddressMode, rAddressMode;
+@property(readonly) UInt maxAnisotropy, compareFunction, borderColor, reductionMode;
+@property(readonly) _Bool normalizedCoordinates, supportArgumentBuffers, lodAverage;
+@property(readonly) float lodMinClamp, lodMaxClamp, lodBias;
+@property(readonly) id label;
+@end
+typedef struct {
+    uint32_t min, mag, mip, s, t, r, anisotropy, compare, border, reduction;
+    uint32_t normalized, argumentBuffers, average;
+    float minLod, maxLod, bias;
+} SamplerState;
+_Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
+@interface IUWPGPUSampler : IUWPGPUObject {
+@public
+    SamplerState state;
+}
+@end
+@implementation IUWPGPUSampler
+@end
 @interface IUWPGPUPipeline : IUWPGPUObject
 @end
 @implementation IUWPGPUPipeline
@@ -609,12 +629,18 @@ static _Bool simplePipeline(PipelineDescriptor *desc) {
 typedef struct {
     Viewport viewport;
     Scissor scissor;
-    uint32_t primitive, start, count, vertexBytes, fragmentBytes, reserved;
+    uint32_t primitive, start, count, vertexBytes, fragmentBytes, sampleBytes;
 } DrawState;
 _Static_assert(sizeof(DrawState) == 104, "WSM draw ABI");
+typedef struct {
+    uint32_t width, height, format, index;
+    SamplerState sampler;
+} SampleBinding;
+_Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
 typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
+    IUWPGPUTexture *sampled;
     DrawState state;
     uint8_t arguments[];
 } DrawItem;
@@ -628,6 +654,8 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     _Bool clearColor, clearDepth, clearStencil;
     _Bool storeColor;
     IUWPGPUPipeline *pipeline;
+    IUWPGPUTexture *textures[16];
+    IUWPGPUSampler *samplers[16];
     InlineBuffer *vertex, *fragment;
     DrawItem *firstDraw, *lastDraw;
     float z;
@@ -635,6 +663,24 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
 }
 @end
 @implementation IUWPGPUPass
+- (void)setFragmentTexture:(IUWPGPUTexture *)value atIndex:(UInt)index {
+    if (ended || index >= 16 || (value && (![value isKindOfClass:[IUWPGPUTexture class]] ||
+        value.device != device || (value.usage && !(value.usage & shaderRead))))) {
+        invalid = 1;
+        return;
+    }
+    if (keep) { [value retain]; [textures[index] release]; }
+    textures[index] = value;
+    GPU_TRACE(8, "fragment texture index=%lu format=%lu size=%lux%lu\n", index, value.pixelFormat, value.width, value.height);
+}
+- (void)setFragmentSamplerState:(IUWPGPUSampler *)value atIndex:(UInt)index {
+    if (ended || index >= 16 || (value && (![value isKindOfClass:[IUWPGPUSampler class]] || value.device != device))) {
+        invalid = 1;
+        return;
+    }
+    if (keep) { [value retain]; [samplers[index] release]; }
+    samplers[index] = value;
+}
 - (void)setRenderPipelineState:(IUWPGPUPipeline *)value {
     if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device) {
         invalid = 1;
@@ -663,10 +709,28 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     }
     if (!count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
     uint32_t vs = vertex ? (uint32_t)vertex->length : 0, fs = fragment ? (uint32_t)fragment->length : 0;
-    DrawItem *item = calloc(1, sizeof *item + vs + fs);
+    IUWPGPUTexture *sampled = 0;
+    SampleBinding binding = {0};
+    uint32_t extra = 0;
+    for (unsigned i = 0; i < 16; ++i) {
+        IUWPGPUTexture *t = textures[i];
+        if (!t && !samplers[i]) continue;
+        if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
+            t->layout.count != 1 || (t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
+            t.width * t.height * 4 > IUWP_GPU_LIBRARY_LIMIT - sizeof(DrawState) - vs - fs - sizeof binding) {
+            invalid = 1;
+            return;
+        }
+        sampled = t;
+        binding = (SampleBinding){t.width, t.height, t.pixelFormat, i, samplers[i]->state};
+        extra = sizeof binding + t.width * t.height * 4;
+    }
+    DrawItem *item = calloc(1, sizeof *item + vs + fs + extra);
     if (!item) { invalid = 1; return; }
     item->pipeline = keep ? [pipeline retain] : pipeline;
-    item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, 0};
+    item->sampled = keep ? [sampled retain] : sampled;
+    item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, extra};
+    if (extra) memcpy(item->arguments + vs + fs, &binding, sizeof binding);
     if (vs) memcpy(item->arguments, vertex->bytes, vs);
     if (fs) memcpy(item->arguments + vs, fragment->bytes, fs);
     if (lastDraw) lastDraw->next = item;
@@ -687,16 +751,29 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
 }
 - (int)execute {
     if (clearColor || (storeColor && firstDraw)) {
-        os_unfair_lock_lock(&target->lock);
-        int status = clearColor ? iuwp_gpu_clear(target->pixels, target.width, target.height, color) : 0;
+        int status = 0;
+        if (clearColor) {
+            os_unfair_lock_lock(&target->lock);
+            status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
+            os_unfair_lock_unlock(&target->lock);
+        }
         for (DrawItem *item = firstDraw; !status && item; item = item->next) {
+            uint32_t inlineBytes = item->state.vertexBytes + item->state.fragmentBytes;
+            if (item->sampled) {
+                IUWPGPUTexture *src = item->sampled;
+                os_unfair_lock_lock(&src->lock);
+                memcpy(item->arguments + inlineBytes + sizeof(SampleBinding), src->pixels,
+                       item->state.sampleBytes - sizeof(SampleBinding));
+                os_unfair_lock_unlock(&src->lock);
+            }
+            os_unfair_lock_lock(&target->lock);
             status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle,
                 .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
                 .width=(uint32_t)target.width, .height=(uint32_t)target.height,
-                .length=sizeof(DrawState) + item->state.vertexBytes + item->state.fragmentBytes});
-            GPU_TRACE(8, "draw vertices=%u status=%d\n", item->state.count, status);
+                .length=sizeof(DrawState) + inlineBytes + item->state.sampleBytes});
+            os_unfair_lock_unlock(&target->lock);
+            GPU_TRACE(16, "draw vertices=%u status=%d\n", item->state.count, status);
         }
-        os_unfair_lock_unlock(&target->lock);
         if (status) return status;
     }
     if (clearDepth) clearAspects(depth, 1, z, clearStencil && depth == stencil, ref);
@@ -710,9 +787,11 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
         DrawItem *item = firstDraw;
         firstDraw = item->next;
         if (keep) [item->pipeline release];
+        if (keep) [item->sampled release];
         free(item);
     }
     if (keep) {
+        for (unsigned i = 0; i < 16; ++i) { [textures[i] release]; [samplers[i] release]; }
         [pipeline release];
         [target release];
         [depth release];
@@ -1095,6 +1174,27 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 #include "metalcompiler.h"
 
 @implementation IUWPGPUDevice
+- (id)newSamplerStateWithDescriptor:(SamplerDescriptor *)d {
+    if (!d || d.minFilter > 1 || d.magFilter > 1 || d.mipFilter > 2 ||
+        d.sAddressMode > 5 || d.tAddressMode > 5 || d.rAddressMode > 5 ||
+        !d.maxAnisotropy || d.maxAnisotropy > 16 || d.compareFunction > 7 ||
+        !(d.lodMinClamp >= 0 && d.lodMinClamp <= d.lodMaxClamp)) return 0;
+    UInt border = [d respondsToSelector:@selector(borderColor)] ? d.borderColor : 0;
+    UInt reduction = [d respondsToSelector:@selector(reductionMode)] ? d.reductionMode : 0;
+    float bias = [d respondsToSelector:@selector(lodBias)] ? d.lodBias : 0;
+    if (border > 2 || reduction > 2 || !__builtin_isfinite(bias)) return 0;
+    IUWPGPUSampler *sampler = [IUWPGPUSampler new];
+    if (!sampler) return 0;
+    sampler.device = self;
+    sampler.label = d.label;
+    sampler->state = (SamplerState){d.minFilter, d.magFilter, d.mipFilter,
+        d.sAddressMode, d.tAddressMode, d.rAddressMode, d.maxAnisotropy, d.compareFunction,
+        border, reduction, d.normalizedCoordinates, d.supportArgumentBuffers, d.lodAverage,
+        d.lodMinClamp, d.lodMaxClamp, bias};
+    GPU_TRACE(6, "sampler filters=%lu/%lu/%lu address=%lu/%lu\n",
+              d.minFilter, d.magFilter, d.mipFilter, d.sAddressMode, d.tAddressMode);
+    return sampler;
+}
 + (void)load {
     const char *value = getenv("IUWP_TRACE");
     tracing = value && value[0] == '1' && !value[1];

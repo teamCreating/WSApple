@@ -3,11 +3,12 @@ use super::*;
 use metal2vulkan::library::FunctionStage;
 use reims_vgpu_vulkan::{
     core::platform::{
-        resource::{FunctionConstant, Library, RenderPipeline},
-        types::{MtlScissorRect, MtlViewport},
-        values::RenderPipelineDesc,
+        host_range::HostRange,
+        resource::{FunctionConstant, Library, RenderPipeline, Texture},
+        types::{MtlRegion, MtlScissorRect, MtlViewport, NsRange},
+        values::{RenderPipelineDesc, SamplerDesc},
     },
-    rt_platform::{RtFunction, RtLibrary, RtRenderPipeline},
+    rt_platform::{RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
 };
 use std::collections::BTreeMap;
 
@@ -33,14 +34,130 @@ struct State {
     count: u32,
     vertex_len: u32,
     fragment_len: u32,
-    reserved: u32,
+    sample_len: u32,
 }
 const _: () = assert!(size_of::<State>() == 104);
+
+struct Sample {
+    texture: RtObj<RtTexture>,
+    sampler: RtObj<RtSampler>,
+    index: u64,
+}
+
+impl Sample {
+    fn decode(data: &[u8]) -> Option<Self> {
+        let (header, pixels) = data.split_at_checked(80)?;
+        let mut words = header
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let [
+            width,
+            height,
+            format,
+            index,
+            min,
+            mag,
+            mip,
+            s,
+            t,
+            r,
+            aniso,
+            cmp,
+            border,
+            reduction,
+            normalized,
+            argument,
+            average,
+            lo,
+            hi,
+            bias,
+        ]: [u32; 20] = std::array::from_fn(|_| words.next().unwrap());
+        let (lo, hi, bias) = (f32::from_bits(lo), f32::from_bits(hi), f32::from_bits(bias));
+        if !matches!(format, 70 | 80)
+            || index >= 16
+            || min > 1
+            || mag > 1
+            || mip > 2
+            || s > 5
+            || t > 5
+            || r > 5
+            || !(1..=16).contains(&aniso)
+            || cmp > 7
+            || border > 2
+            || reduction > 2
+            || normalized > 1
+            || argument > 1
+            || average > 1
+            || !(lo >= 0. && hi >= lo)
+            || !bias.is_finite()
+            || layout(width, height, width.checked_mul(4)?)? != pixels.len()
+        {
+            return None;
+        }
+        let device = PLATFORM.get()?.system_default_device()?;
+        let sampler = device
+            .new_sampler_state(&SamplerDesc {
+                min_filter: Some(min.into()),
+                mag_filter: Some(mag.into()),
+                mip_filter: Some(mip.into()),
+                s_address_mode: Some(s.into()),
+                t_address_mode: Some(t.into()),
+                r_address_mode: Some(r.into()),
+                max_anisotropy: Some(aniso.into()),
+                compare_function: Some(cmp.into()),
+                border_color: Some(border.into()),
+                reduction_mode: Some(reduction.into()),
+                normalized_coordinates: Some(normalized != 0),
+                support_argument_buffers: Some(argument != 0),
+                lod_average: Some(average != 0),
+                lod_min_clamp: Some(lo),
+                lod_max_clamp: Some(hi),
+                lod_bias: Some(bias),
+                ..Default::default()
+            })
+            .ok()??;
+        // Sampling requires an indexed texture, unlike the render-only target.
+        let desc = PLATFORM.get()?.texture_descriptor(&TextureDesc {
+            pixel_format: format.into(),
+            width: width.into(),
+            height: height.into(),
+            usage: 1,
+            resource_options: Some(0),
+            ..Default::default()
+        });
+        let texture = device.new_texture(OnFault::Return, &desc).ok()??;
+        let region = MtlRegion::new(
+            MtlOrigin::default(),
+            MtlSize {
+                width: width.into(),
+                height: height.into(),
+                depth: 1,
+            },
+        );
+        texture
+            .replace_region(
+                region,
+                0,
+                0,
+                HostRange::of_slice(pixels),
+                u64::from(width) * 4,
+                0,
+            )
+            .ok()?;
+        Some(Self {
+            texture,
+            sampler,
+            index: index.into(),
+        })
+    }
+}
 
 pub(super) struct Draw<'a> {
     pipeline: &'a RtObj<RtRenderPipeline>,
     vertex: Option<RtObj<RtBuffer>>,
     fragment: Option<RtObj<RtBuffer>>,
+    sample: Option<&'a Sample>,
+    samplers: [Option<&'a RtObj<RtSampler>>; 1],
     state: State,
 }
 
@@ -65,6 +182,14 @@ impl Draw<'_> {
                 buffer: Some(b),
                 offset: 0,
                 index: 0,
+            }),
+            self.sample.map(|s| SetFragmentTexture {
+                texture: Some(&s.texture),
+                index: s.index,
+            }),
+            self.sample.map(|s| SetFragmentSamplerStates {
+                samplers: &self.samplers,
+                range: NsRange::new(s.index, 1),
             }),
             Some(DrawPrimitives {
                 primitive_type: s.primitive.into(),
@@ -179,13 +304,13 @@ impl Client {
                 let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
                 let v = s.viewport;
                 let r = s.scissor;
-                if s.reserved != 0
-                    || s.primitive > 4
+                if s.primitive > 4
                     || !(1..=1_048_576).contains(&s.count)
                     || s.start.checked_add(s.count).is_none()
                     || s.vertex_len > 4096
                     || s.fragment_len > 4096
-                    || args.len() != (s.vertex_len + s.fragment_len) as usize
+                    || args.len()
+                        != (s.vertex_len + s.fragment_len) as usize + s.sample_len as usize
                     || r.width == 0
                     || r.height == 0
                     || r.x.checked_add(r.width)? > w.into()
@@ -217,8 +342,16 @@ impl Client {
                     };
                     Some(Some(buf))
                 };
-                let (vs, fs) = args.split_at(s.vertex_len as usize);
+                let (vs, rest) = args.split_at(s.vertex_len as usize);
+                let (fs, data) = rest.split_at(s.fragment_len as usize);
+                let sample = if data.is_empty() {
+                    None
+                } else {
+                    Some(Sample::decode(data)?)
+                };
                 let draw = Draw {
+                    sample: sample.as_ref(),
+                    samplers: [sample.as_ref().map(|s| &s.sampler)],
                     pipeline,
                     vertex: buffer(vs)?,
                     fragment: buffer(fs)?,
