@@ -863,10 +863,13 @@ TASK_DIRECT = re.compile(CA_RX + "77494e74 size=104" + TASK_AUDIT % (501, 501) +
 APP_SEND = re.compile(CA_TRAP + r"400000001 (?P<bytes>[1-9a-f][0-9a-f]{1,3})(?:(?P<complex>8)|0)0130013 "
                       rf"(?P<rx>{CA_PORT}) (?P<id>9c42|9d0b)00000603 (?(complex)1|0) 0 0 "
                       r"ipc=send port=(?P=rx) id=(?P=id) size=(?P<size>[1-9][0-9]{1,4}) kr=0 -> 0")
-APP_WAIT = re.compile(CA_TRAP + rf"400000001 4800130013 (?P<port>{CA_PORT}) 9c4200000603 0 0 0 "
-                      r"ipc=send-wait port=(?P=port) id=9c42 size=72 -> waiting thread=([1-9][0-9]{0,9})")
-APP_RETRY = re.compile(rf" ipc=send port=({CA_PORT}) id=9c42 size=72 kr=0(?:"
-                       r"resumed thread=([1-9][0-9]{0,9}) -> 0|"
+# Only the two observed parked layouts: 72 bytes inline, or 92 with one descriptor.
+APP_WAIT = re.compile(CA_TRAP + r"400000001 (?:(?P<complex>5c8)|480)0130013 "
+                      rf"(?P<port>{CA_PORT}) 9c4200000603 (?(complex)1|0) 0 0 "
+                      r"ipc=send-wait port=(?P=port) id=9c42 size=(?P<size>(?(complex)92|72)) "
+                      r"-> waiting thread=(?P<thread>[1-9][0-9]{0,9})")
+APP_RETRY = re.compile(rf" ipc=send port=(?P<port>{CA_PORT}) id=9c42 size=(?P<size>72|92) kr=0(?:"
+                       r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> 0|"
                        r"pc=[0-9a-f]{1,16} workq_kernreturn\[368\] 100 [1-9a-f][0-9a-f]{0,15} 2 0 "
                        rf"change\(id={CA_PORT} filter=-8 flags=196 fflags=700020e qos=800020ff err=0\) "
                        r"change\(id=[1-9a-f][0-9a-f]{0,15} filter=-17 flags=7 fflags=1 qos=0 err=0\) -> 0|"
@@ -927,28 +930,33 @@ class AppTransactions:
         if self.wait:
             # A parked send commits only at a successful retry. Its thread
             # may resume separately, after unrelated work on another thread.
-            if not sending and not re.search(rf"(?:waiting|resumed) thread={self.wait}\b", line):
+            thread, size = self.wait
+            if not sending and not re.search(rf"(?:waiting|resumed) thread={thread}\b", line):
                 return
             retry = APP_RETRY.fullmatch(line)
             active_port = self.resumed_port if self.last else self.port
-            if retry and not self.queued and retry[1] == active_port and retry[2] in (None, self.wait):
+            if (retry and not self.queued and retry["port"] == active_port and
+                    retry["size"] == size and retry["thread"] in (None, thread)):
                 self.queued = number
-                if not retry[2]:
+                if not retry["thread"]:
                     return
-            elif not self.queued or line != f"resumed thread={self.wait} -> 0":
+            elif not self.queued or line != f"resumed thread={thread} -> 0":
                 self.commits = None
                 return
-            (self.resumed_commits if self.last else self.commits).append((72, self.queued))
+            (self.resumed_commits if self.last else self.commits).append((int(size), self.queued))
             self.wait = self.queued = None
         elif sending:
             wait = APP_WAIT.fullmatch(line)
-            if (wait and self.port in (None, wait[1]) and self.last is None and len(self.commits) < self.limit):
-                self.port, self.wait = wait.groups()
-            elif (wait and self.last and self.resumed_last is None and wait[1] not in self.retired_ports and
-                  self.resumed_port in (None, wait[1]) and len(self.resumed_commits) < self.limit):
-                self.resumed_port, self.wait = wait.groups()
+            if (wait and self.port in (None, wait["port"]) and self.last is None and len(self.commits) < self.limit):
+                self.port = wait["port"]
+            elif (wait and self.last and self.resumed_last is None and wait["port"] not in self.retired_ports and
+                  self.resumed_port in (None, wait["port"]) and self.resumed_commits is not None and
+                  len(self.resumed_commits) < self.limit):
+                self.resumed_port = wait["port"]
             else:
                 self.observe(number, line)
+                return
+            self.wait = wait["thread"], wait["size"]
 
     def observe(self, number, line, waits=None):
         if self.commits is None:

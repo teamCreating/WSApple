@@ -326,6 +326,24 @@ class BootEvidence(unittest.TestCase):
         rx = worker + mutex + grant
         self.assertEqual(evidence(tx, rx)["quartzCore9c42"], [
             {"bytes": 72, "sendLine": 5, "receiveLine": 7}, {"bytes": 72, "sendLine": 8, "receiveLine": 9}])
+
+        # Setup can park a complex commit before dropping the CoverSheet context.
+        wait92 = (MSG + "400000001 5c80130013 ca03 9c4200000603 1 0 0 "
+                  "ipc=send-wait port=ca03 id=9c42 size=92 -> waiting thread=1\n")
+        retry92 = " ipc=send port=ca03 id=9c42 size=92 kr=0resumed thread=1 -> 0\n"
+        worker92 = worker.replace("size=72", "size=92")
+        parked = wait92 + retry92
+        paired = evidence(parked + last + parked.replace("ca03", "ce03"),
+                          worker92 + end + worker92.replace("47903", "4a903"))
+        self.assertEqual(paired["quartzCore9c42"], [{"bytes": 92, "sendLine": 5, "receiveLine": 7}])
+        self.assertEqual(paired["quartzCoreResumed9c42"], [{"bytes": 92, "sendLine": 8, "receiveLine": 9}])
+        for invalid in (wait92.replace("5c8", "480") + retry92, wait92.replace("0603 1", "0603 0") + retry92,
+                        wait92.replace("size=92", "size=72") + retry92, wait92 + retry92.replace("92", "72"),
+                        wait92 + retry92.replace("ca03", "ce03"), wait92 + retry92.replace("thread=1", "thread=2"),
+                        wait92 + retry92.replace("kr=0", "kr=1"), retry92):
+            self.assertIsNone(evidence(invalid, worker92))
+        self.assertIsNone(evidence(parked, worker))
+
         for invalid in (retry + resume, wait, wait + wait + retry + resume, wait + retry + work,
                         wait + retry + resume.replace("34", "35"), wait + retry.replace("kr=0", "kr=1") + resume,
                         wait + retry.replace("ca03", "cb03") + resume, wait + retry + work + "resumed thread=34 -> 1\n"):

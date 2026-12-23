@@ -1143,3 +1143,9 @@ phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x13
 phase5a-springboard-verify-20261223-132447 中耗尽 125 亿条指令的是 backboardd 17，SpringBoard 为 18。报告退出 125，首帧通过但没有 F8 记录。keybagd 7 的系统句柄查询返回 unsupported，另外原有状态回复直接把 DER 放在长度位置。参照上游 b835d76，补全 IOService:/IOResources/AppleKeyStore 路径与原路径的映射、虚拟设备的只读系统句柄查询，校验句柄和参数，并为原有的 12 字节内联回复补齐长度、标量数及带外长度。未写入密钥包，未实现密钥操作。
 
 通过实际 Mach 入口验证两种路径、同长度错误路径、标量和内联回复、错误句柄以及短缓冲区。x64 iuwp-io.exe 编译成功，trust_ports-io.exe 返回 0，test_phase5a.py 的 49 项测试通过。真实固件的首次启动、手势及主屏仍待复测。
+
+## 2026-12-23 17:46:46 UTC+08:00 · Phase 5A · 关联 Setup 等待后重试的合成消息
+
+build/phase5a-io-63fdf75-20261223-141743 中第 177 帧上滑，backboardd 17 接收并排空触控，随后实际窗口进入语言选择页。Setup 46 第 20539 行的 92 字节 9c42 在队列满时等待，第 20540 行重试成功。之前只接受 72 字节，导致整段提交失效。按实测区分 72 字节内联和 92 字节单描述符，校验打包长度、端口、线程及重试大小，仅对成功重试计数。未改客体或主屏判定标准。
+
+test_phase5a.py 49 项通过，含跨上下文重试和错配负例。只读回放原日志，配对 65 次初始提交、9 次重激活提交，得到 setup-onboarding，未覆盖原报告。build/phase5a-setup-next-20261223-1451 则未出帧：Setup 发给 profiled 的 532 字节请求已被接收，未见上轮的 96 字节回复，RunningBoard 以 0x8badf00d 终止 Setup，最终预算超时 125。新卷 build/phase5a-setup-clock12-20261223-174403 正在用时钟除数 12 复测，尚无主屏证据。
