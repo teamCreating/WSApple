@@ -1057,7 +1057,9 @@ int wmain(int argc, wchar_t** argv) {
                 frame.flatten();
                 saveFrame(framePath, frame);
                 if (trace && metalFramesOnly)
-                    std::fprintf(stderr, "capture Metal drawable=%llu size=%ux%u\n", submitted, frame.width, frame.height);
+                    std::fprintf(stderr, "capture Metal drawable=%llu size=%ux%u capture_us=%lld\n", submitted,
+                        frame.width, frame.height, static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count()));
                 if (!queue->empty()) return;
                 if (next < steps.size()) {
                     // Leave input idle until the guest submits N more frames.

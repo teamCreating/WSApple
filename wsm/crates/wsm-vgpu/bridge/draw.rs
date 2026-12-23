@@ -29,6 +29,7 @@ struct PendingSample {
 
 enum Object {
     Upload(PendingSample),
+    StageBuffer(Arc<RtObj<RtBuffer>>, usize),
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
     Pipeline(RtObj<RtRenderPipeline>, u64),
@@ -298,7 +299,7 @@ impl Raster {
         let (header, rest) = args.split_at_checked(size_of::<Self>())?;
         // SAFETY: the complete wire record contains only 32-bit numeric fields.
         let r = unsafe { header.as_ptr().cast::<Self>().read_unaligned() };
-        if version != 2
+        if !matches!(version, 2 | 3)
             || r.compare > 7
             || r.write > 1
             || r.cull > 2
@@ -326,8 +327,8 @@ pub(super) struct Draw<'a> {
     depth: Option<<RtPlatform as Platform>::DepthStencilState>,
     attachment: Option<&'a RtObj<RtTexture>>,
     pipeline: &'a RtObj<RtRenderPipeline>,
-    vertex: Vec<(u64, RtObj<RtBuffer>)>,
-    fragment: Vec<(u64, RtObj<RtBuffer>)>,
+    vertex: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
+    fragment: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
     sample: Option<&'a Sample>,
     samplers: [Option<&'a RtObj<RtSampler>>; 1],
     state: State,
@@ -391,16 +392,24 @@ impl Draw<'_> {
         ]
         .into_iter()
         .flatten()
-        .chain(self.vertex.iter().map(|(index, buf)| SetVertexBuffer {
-            buffer: Some(buf),
-            offset: 0,
-            index: *index,
-        }))
-        .chain(self.fragment.iter().map(|(index, buf)| SetFragmentBuffer {
-            buffer: Some(buf),
-            offset: 0,
-            index: *index,
-        }))
+        .chain(
+            self.vertex
+                .iter()
+                .map(|(index, buf, offset)| SetVertexBuffer {
+                    buffer: Some(buf.as_ref()),
+                    offset: *offset,
+                    index: *index,
+                }),
+        )
+        .chain(
+            self.fragment
+                .iter()
+                .map(|(index, buf, offset)| SetFragmentBuffer {
+                    buffer: Some(buf.as_ref()),
+                    offset: *offset,
+                    index: *index,
+                }),
+        )
         .chain(
             [
                 self.sample.map(|s| SetFragmentTexture {
@@ -622,7 +631,24 @@ impl Client {
             .get_or_init(RtPlatform::new)
             .system_default_device()?;
         let on = OnFault::Return;
+        let buffer = |bytes: &[u8]| -> Option<RtObj<RtBuffer>> {
+            let buf = device
+                .new_buffer_of_length(on, bytes.len() as u64, 0)
+                .ok()??;
+            // SAFETY: a fresh shared allocation owned exclusively until submission.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    buf.contents().as_ptr::<u8>(),
+                    bytes.len(),
+                )
+            };
+            Some(buf)
+        };
         let object = match op {
+            10 if !data.is_empty() && a == 0 && b == 0 => {
+                Object::StageBuffer(Arc::new(buffer(data)?), data.len())
+            }
             9 => {
                 let (w, h, format, levels) = (a & 0xffff, a >> 16, b & 0xffff, b >> 16);
                 let length = Sample::byte_count(w, h, format, levels)?;
@@ -815,37 +841,46 @@ impl Client {
                 {
                     return None;
                 }
-                let buffer = |bytes: &[u8]| -> Option<RtObj<RtBuffer>> {
-                    let buf = device
-                        .new_buffer_of_length(on, bytes.len() as u64, 0)
-                        .ok()??;
-                    // SAFETY: a fresh shared allocation owned exclusively until submission.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            bytes.as_ptr(),
-                            buf.contents().as_ptr::<u8>(),
-                            bytes.len(),
-                        )
-                    };
-                    Some(buf)
-                };
                 let bindings = |mut data: &[u8]| {
                     let mut buffers = Vec::new();
                     if b == 0 && !data.is_empty() {
-                        buffers.push((0, buffer(data)?));
+                        buffers.push((0, Arc::new(buffer(data)?), 0));
                     } else {
                         let mut next = 0;
                         while !data.is_empty() {
                             let (header, tail) = data.split_at_checked(8)?;
                             let index = u32::from_le_bytes(header[..4].try_into().ok()?);
                             let size = u32::from_le_bytes(header[4..].try_into().ok()?);
-                            if index < next || index >= 31 || size == 0 {
+                            if index < next || index >= 31 {
                                 return None;
                             }
-                            let (bytes, rest) = tail.split_at_checked(size as usize)?;
-                            buffers.push((u64::from(index), buffer(bytes)?));
                             next = index + 1;
-                            data = rest;
+                            if size == 0 {
+                                // Version 3 reserves zero length for a handle and byte offset.
+                                if b != 3 {
+                                    return None;
+                                }
+                                let (reference, rest) = tail.split_at_checked(8)?;
+                                let handle = u32::from_le_bytes(reference[..4].try_into().ok()?);
+                                let offset = u32::from_le_bytes(reference[4..].try_into().ok()?);
+                                let Object::StageBuffer(buf, len) = self.objects.get(&handle)?
+                                else {
+                                    return None;
+                                };
+                                if offset as usize >= *len {
+                                    return None;
+                                }
+                                buffers.push((
+                                    u64::from(index),
+                                    Arc::clone(buf),
+                                    u64::from(offset),
+                                ));
+                                data = rest;
+                            } else {
+                                let (bytes, rest) = tail.split_at_checked(size as usize)?;
+                                buffers.push((u64::from(index), Arc::new(buffer(bytes)?), 0));
+                                data = rest;
+                            }
                         }
                     }
                     Some(buffers)

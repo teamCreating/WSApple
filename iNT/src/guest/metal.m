@@ -725,6 +725,17 @@ typedef struct {
     UInt offset, length;
     uint8_t *bytes;
 } StageBinding;
+// Large stage buffers are read at execution, after any earlier blit. A pass
+// owns one snapshot per buffer and retains its bindings until teardown.
+typedef struct StageUpload {
+    struct StageUpload *next;
+    IUWPGPUBuffer *buffer;
+    UInt offset, requested;
+    uint32_t handle;
+} StageUpload;
+static _Bool sharedStage(StageBinding slot) {
+    return slot.buffer && slot.length > 4096 && slot.length <= IUWP_GPU_LIBRARY_LIMIT;
+}
 @interface StencilDescriptor : NSObject
 @property(readonly) UInt stencilCompareFunction, stencilFailureOperation, depthFailureOperation, depthStencilPassOperation;
 @property(readonly) uint32_t readMask, writeMask;
@@ -788,6 +799,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUSampler *samplers[16];
     StageBinding stages[stageCount][stageSlots];
     DrawItem *firstDraw, *lastDraw;
+    StageUpload *uploads;
     Raster raster;
     float z;
     uint8_t ref;
@@ -927,8 +939,8 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     UInt sizes[stageCount] = {0};
     for (unsigned stage = 0; stage < stageCount; ++stage) {
         for (unsigned i = 0; i < stageSlots; ++i) {
-            UInt n = stages[stage][i].length;
-            if (n) sizes[stage] += 8 + n;
+            StageBinding slot = stages[stage][i];
+            if (slot.length) sizes[stage] += 8 + (sharedStage(slot) ? 8 : slot.length);
         }
     }
     if (sizes[0] + sizes[1] + overhead > IUWP_GPU_LIBRARY_LIMIT) {
@@ -976,15 +988,33 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         for (unsigned i = 0; i < stageSlots; ++i) {
             StageBinding slot = stages[stage][i];
             if (!slot.length) continue;
-            uint32_t header[] = {i, slot.length};
+            _Bool shared = sharedStage(slot);
+            uint32_t header[] = {i, shared ? 0 : slot.length};
             memcpy(out, header, sizeof header);
             out += sizeof header;
             if (slot.buffer) {
+                if (shared) {
+                    StageUpload *u = uploads;
+                    while (u && u->buffer != slot.buffer) u = u->next;
+                    if (!u) {
+                        u = calloc(1, sizeof *u);
+                        if (u) {
+                            u->buffer = slot.buffer;
+                            u->offset = slot.offset;
+                            u->next = uploads;
+                            uploads = u;
+                        } else invalid = 1;
+                    }
+                    if (u) {
+                        if (slot.offset < u->offset) u->offset = slot.offset;
+                        u->requested += slot.length;
+                    }
+                }
                 if (keep) [slot.buffer retain];
                 slot.bytes = out;
                 item->deferred[item->deferredCount++] = slot;
             } else memcpy(out, slot.bytes, slot.length);
-            out += slot.length;
+            out += shared ? 8 : slot.length;
         }
     }
     if (lastDraw) lastDraw->next = item;
@@ -1027,6 +1057,27 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     else scissor = s;
 }
 - (int)execute {
+    int status = 0;
+    UInt requested = 0, uploaded = 0;
+    for (StageUpload *u = uploads; u; u = u->next) {
+        UInt size = u->buffer.length - u->offset;
+        os_unfair_lock_lock(&u->buffer->lock);
+        u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
+            .data=(uintptr_t)u->buffer->storage + u->offset, .length=size});
+        os_unfair_lock_unlock(&u->buffer->lock);
+        if (!u->handle) { status = 1; break; }
+        requested += u->requested;
+        uploaded += size;
+    }
+    if (!status) status = [self executeDraws];
+    for (StageUpload *u = uploads; u; u = u->next) {
+        if (u->handle) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=u->handle});
+        u->handle = 0;
+    }
+    if (uploaded) GPU_TRACE(32, "stage requested=%lu uploaded=%lu status=%d\n", requested, uploaded, status);
+    return status;
+}
+- (int)executeDraws {
     if (clearColor || firstDraw) {
         int status = 0;
         if (clearColor) {
@@ -1039,6 +1090,14 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             uint32_t inlineBytes = item->state.vertexBytes + item->state.fragmentBytes;
             for (unsigned i = 0; i < item->deferredCount; ++i) {
                 StageBinding slot = item->deferred[i];
+                if ((i || !item->raster.indexSize) && sharedStage(slot)) {
+                    StageUpload *u = uploads;
+                    while (u && u->buffer != slot.buffer) u = u->next;
+                    if (!u || !u->handle) return 1;
+                    uint32_t reference[] = {u->handle, slot.offset - u->offset};
+                    memcpy(slot.bytes, reference, sizeof reference);
+                    continue;
+                }
                 os_unfair_lock_lock(&slot.buffer->lock);
                 memcpy(slot.bytes, (uint8_t *)slot.buffer->storage + slot.offset, slot.length);
                 os_unfair_lock_unlock(&slot.buffer->lock);
@@ -1094,7 +1153,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             }
             os_unfair_lock_lock(&target->lock);
             invalidateSample(target);
-            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=2,
+            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=uploads ? 3 : 2,
                 .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
                 .width=(uint32_t)target.width, .height=(uint32_t)target.height,
                 .length=sizeof(DrawState) + sizeof(Raster) + inlineBytes + item->state.sampleBytes +
@@ -1121,6 +1180,11 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             if (keep) [stages[stage][i].buffer release];
             free(stages[stage][i].bytes);
         }
+    }
+    while (uploads) {
+        StageUpload *u = uploads;
+        uploads = u->next;
+        free(u);
     }
     while (firstDraw) {
         DrawItem *item = firstDraw;

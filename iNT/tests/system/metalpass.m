@@ -649,7 +649,7 @@ static int draw(id device, id queue, int variant) {
         id positions = [device newBufferWithBytes:vertices length:sizeof vertices options:0];
         [enc setVertexBuffer:positions offset:16 atIndex:2];
         [positions release];
-        colors = [device newBufferWithLength:48 options:0];
+        colors = [device newBufferWithLength:8192 options:0];
         [enc setFragmentBuffers:(id[]){0,colors} offsets:(UInt[]){0,16} withRange:(ByteRange){26,2}];
     } else [enc setVertexBytes:shape length:sizeof shape atIndex:0];
     id image = 0, clamp = 0;
