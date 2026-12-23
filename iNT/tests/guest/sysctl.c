@@ -45,5 +45,23 @@ int main(void) {
     n = sizeof caps;
     if (named("hw.machine", caps, &n) || !arm64_machine(caps, n)) return 19;
     if (call(274, (word)"hw.machine", 10, 0, 0, (word)"other", 5) != -1) return 20;
+    unsigned pid = call(20, 0, 0, 0, 0, 0, 0);
+    unsigned proc[] = {1, 14, 1, pid};
+    unsigned record[164];
+    n = 0;
+    if (call(202, (word)proc, 4, 0, (word)&n, 0, 0) || n != 6 * 648) return 21;
+    n = 647;
+    record[0] = 123;
+    if (call(202, (word)proc, 4, (word)record, (word)&n, 0, 0) != -12 || record[0] != 123) return 22;
+    n = sizeof record;
+    record[162] = 77;
+    if (call(202, (word)proc, 4, (word)record, (word)&n, 0, 0) || n != 648 || record[162] != 77) return 23;
+    if (!record[0] || !(record[8] & 4) || record[9] != 2 || record[10] != pid ||
+        record[105] != (unsigned)call(25, 0, 0, 0, 0, 0, 0) ||
+        record[140] != (unsigned)call(39, 0, 0, 0, 0, 0, 0)) return 24;
+    if (call(202, (word)proc, 4, 0, (word)&n, (word)&pid, 4) != -1) return 25;
+    if (call(202, (word)proc, 3, 0, (word)&n, 0, 0) != -22) return 26;
+    proc[3] = ~pid;
+    if (call(202, (word)proc, 4, (word)record, (word)&n, 0, 0) || n) return 27;
     return 0;
 }

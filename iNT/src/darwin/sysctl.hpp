@@ -7,6 +7,7 @@
 #include "../vfs/files.hpp"
 #include "../network/interfaces.hpp"
 #include "system_process.hpp"
+#include "proc_info.hpp"
 
 namespace iuwp {
 class Sysctls {
@@ -60,6 +61,31 @@ class Sysctls {
 public:
     enum class Hardware { generic, d27ap };
 
+    // The OS volume provides SystemVersion as a flat XML property list.
+    // Leave the key absent for missing or unrecognized firmware metadata.
+    void loadBuildVersion(Files& files) {
+        auto fd = files.open("/System/Library/CoreServices/SystemVersion.plist", idroid::darwin::O_RDONLY_);
+        if (fd.error) return;
+        std::array<char, 16384> data;
+        auto r = files.readAt(fd.value, 0, data.data(), DWORD(data.size()));
+        files.close(fd.value);
+        if (r.error || r.value >= data.size()) return;
+        std::string_view xml(data.data(), r.value);
+        constexpr std::string_view key = "<key>ProductBuildVersion</key>";
+        auto pos = xml.find(key);
+        if (pos == xml.npos || xml.find(key, pos + key.size()) != xml.npos) return;
+        pos = xml.find_first_not_of(" \t\r\n", pos + key.size());
+        if (pos == xml.npos || !xml.substr(pos).starts_with("<string>")) return;
+        pos += 8;
+        auto end = xml.find("</string>", pos);
+        if (end == xml.npos || end == pos || end - pos > 64) return;
+        auto build = xml.substr(pos, end - pos);
+        if (build.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-") != build.npos) return;
+        std::vector<uint8_t> value(build.begin(), build.end());
+        value.push_back(0);
+        entries.push_back({"kern.osversion", {1, 65}, std::move(value), false});
+    }
+
     void configure(Bytes page, bool auth, int32_t processLimit = 1, Files* system = nullptr,
                    system_process::Table* boot = nullptr, Hardware hardware = Hardware::generic) {
         entries.clear();
@@ -68,7 +94,6 @@ public:
         auto memory = field<uint64_t>(page.data() + 0x038);
         auto bootTime = field<uint64_t>(page.data() + 0x0a0);
         add("kern.ostype", "Darwin", 1, 1);
-        add("kern.osversion", "24C69", 1, 65);
         // No ExclaveOS coprocessor or specialized boot environment is
         // present on this host. See iDroid kernel/bsd_sysctl.cpp.
         add("kern.exclaves_status", int32_t{0xff}); // EXCLAVES_STATUS_NOT_SUPPORTED
@@ -163,18 +188,43 @@ public:
             if (!guest.copyOut(a[3], &length, sizeof length)) return {EFAULT_, true};
             return truncated ? Result{ENOMEM_, true} : Result{0};
         };
-        // Unity and several production runtimes query KERN_PROC_PID before
-        // creating their graphics device.  WSM has no guest debugger, so a
-        // zeroed kinfo_proc is the correct answer for the caller-provided
-        // ABI size.  Keep the size supplied by the guest instead of assuming
-        // one SDK's private struct layout.
-        if (!byName && count == 4 && oid[0] == 1 && oid[1] == 14 && oid[2] == 1 &&
-            oid[3] == guest.ports.selfPid) {
-            uint64_t size = 0;
-            if (!a[3] || !guest.copyIn(a[3], &size, sizeof size) || size == 0 || size > 4096)
-                return {EFAULT_, true};
-            std::vector<uint8_t> process(size);
-            return reply(process, false);
+        // KERN_PROC_PID only enumerates the caller in an isolated process.
+        if (!byName && count >= 3 && oid[0] == 1 && oid[1] == 14 && oid[2] == 1) {
+            if (count != 4) return {EINVAL_, true};
+            if (a[4] || a[5]) return {EPERM_, true};
+            if (!a[3]) return {EFAULT_, true};
+            const bool self = oid[3] == guest.ports.selfPid;
+            if (!a[2]) {
+                // XNU sysdoproc adds KERN_PROCSLOP to sizing requests.
+                uint64_t estimate = (5 + unsigned(self)) * sizeof(KinfoProc64);
+                return guest.copyOut(a[3], &estimate, sizeof estimate) ? Result{0} : Result{EFAULT_, true};
+            }
+            if (!self) return reply({}, false);
+            uint64_t size, start;
+            if (!guest.copyIn(a[3], &size, sizeof size)) return {EFAULT_, true};
+            if (size < sizeof(KinfoProc64)) return {ENOMEM_, true}; // Only whole records are copied.
+            if (auto r = guest.processStart(start); r.error) return r;
+            KinfoProc64 info{};
+            info.startSeconds = start / 1'000'000;
+            info.startMicros = uint32_t(start % 1'000'000);
+            info.flags = 0x4; // P_LP64
+            info.status = 2; // SRUN
+            info.pid = guest.ports.selfPid;
+            auto name = guest.commandName();
+            std::copy_n(name.begin(), std::min(name.size(), sizeof info.command - 1), info.command);
+            info.parentPid = guest.ports.kernel.parentPid;
+            info.group = guest.groupId;
+            info.ttyDevice = UINT32_MAX;
+            info.uid = info.realUid = info.savedUid = guest.ports.kernel.uid;
+            info.realGid = info.savedGid = guest.ports.kernel.gid;
+            info.credReferences = 1;
+            info.groups[0] = info.realGid;
+            info.groupCount = 1;
+            if (guest.credentials && guest.credentials->groupCount) {
+                info.groupCount = uint16_t(std::min<size_t>(guest.credentials->groupCount, std::size(info.groups)));
+                std::copy_n(guest.credentials->groups.begin(), info.groupCount, info.groups);
+            }
+            return reply({reinterpret_cast<const uint8_t*>(&info), sizeof info}, false);
         }
         if (!byName && guest.network.mode != NetworkMode::off) {
             if (auto interfaces = interfaceList(std::span(oid).first(count))) {

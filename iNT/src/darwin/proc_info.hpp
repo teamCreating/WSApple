@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 
 namespace iuwp {
@@ -28,6 +29,34 @@ struct ProcBsdInfo {
     uint64_t startSeconds, startMicros;
 };
 static_assert(sizeof(ProcBsdInfo) == 136);
+
+// XNU user64_kinfo_proc. Never expose host pointers in historical slots.
+struct KinfoProc64 {
+    uint64_t startSeconds;
+    uint32_t startMicros, timePadding;
+    uint64_t vmspace, sigacts;
+    uint32_t flags;
+    uint8_t status, statusPadding[3];
+    uint32_t pid;
+    uint8_t scheduling[196];
+    uint8_t priority, userPriority;
+    int8_t nice;
+    char command[17];
+    uint8_t trailingProc[36];
+    uint64_t process, session;
+    uint8_t credentialLock[72];
+    uint64_t credential;
+    uint32_t realUid, savedUid, realGid, savedGid, references, padding;
+    uint32_t credReferences, uid;
+    uint16_t groupCount, groupPadding;
+    uint32_t groups[16];
+    uint8_t vm[68];
+    uint32_t parentPid, group, jobCount, ttyDevice;
+    uint8_t trailingEproc[72];
+};
+static_assert(sizeof(KinfoProc64) == 648 && offsetof(KinfoProc64, pid) == 40 &&
+              offsetof(KinfoProc64, command) == 243 && offsetof(KinfoProc64, process) == 296 &&
+              offsetof(KinfoProc64, uid) == 420 && offsetof(KinfoProc64, parentPid) == 560);
 
 struct ProcUniqueInfo {
     std::array<uint8_t, 16> uuid{};

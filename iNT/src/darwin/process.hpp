@@ -1576,6 +1576,23 @@ class Process {
         return {entrySize};
     }
 
+    Result processStart(uint64_t& unixMicros) const {
+        using namespace idroid::darwin;
+        FILETIME created, exited, kernelTime, userTime;
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernelTime, &userTime)) return {EIO_, true};
+        constexpr uint64_t windowsEpochMicros = 11'644'473'600'000'000ull;
+        const auto micros = ((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10;
+        if (micros < windowsEpochMicros) return {EIO_, true};
+        unixMicros = idroid::commpage::bootClock.processStartMicros(micros - windowsEpochMicros);
+        return {0};
+    }
+
+    std::string_view commandName() const {
+        auto name = std::string_view(executablePath);
+        if (auto slash = name.find_last_of("/\\"); slash != name.npos) name.remove_prefix(slash + 1);
+        return name;
+    }
+
     Result procBsdInfo(uint32_t flavor, uint64_t out, uint32_t capacity) {
         using namespace idroid::darwin;
         constexpr uint32_t shortFlavor = 13, withUnique = 18;
@@ -1587,8 +1604,7 @@ class Process {
         const auto& state = ports.kernel;
         const uint32_t flags = lp64 | (sessionId == ports.selfPid ? sessionLeader : 0);
         const ProcCredentials uids{state.uid, state.gid, state.uid, state.gid, state.uid, state.gid};
-        auto name = std::string_view(executablePath);
-        if (auto slash = name.find_last_of("/\\"); slash != name.npos) name.remove_prefix(slash + 1);
+        auto name = commandName();
         const auto copyName = [&](auto& field) {
             std::copy_n(name.begin(), std::min(name.size(), field.size() - 1), field.begin());
         };
@@ -1599,12 +1615,8 @@ class Process {
         }
         if (capacity < (flavor == withUnique ? sizeof(ProcBsdWithUniqueInfo) : sizeof(ProcBsdInfo)))
             return {ENOMEM_, true};
-        FILETIME created, exited, kernelTime, userTime;
-        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernelTime, &userTime)) return {EIO_, true};
-        constexpr uint64_t windowsEpochMicros = 11'644'473'600'000'000ull;
-        const auto micros = ((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10;
-        if (micros < windowsEpochMicros) return {EIO_, true};
-        const auto unixMicros = idroid::commpage::bootClock.processStartMicros(micros - windowsEpochMicros);
+        uint64_t unixMicros;
+        if (auto r = processStart(unixMicros); r.error) return r;
         ProcBsdInfo info{};
         info.flags = flags;
         info.status = running;
@@ -3381,6 +3393,7 @@ public:
                 sysctls.configure(data, bool(image.auth), children ? int32_t(children->limit()) : 1,
                                   paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
                                   hardware);
+                if (!paths.sysroot.empty()) sysctls.loadBuildVersion(files);
             }
             reserve(address, kPage, 1, data, false);
         }
