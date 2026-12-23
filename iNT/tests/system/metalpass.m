@@ -498,7 +498,20 @@ static int mipSampling(id device, id queue, id pipeline, MTLRenderPassDescriptor
     uint32_t mip = 0xffabcdef;
     [image replaceRegion:(Region){0,0,0,2,2,1} mipmapLevel:0 withBytes:base bytesPerRow:8];
     [image replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:1 withBytes:&mip bytesPerRow:4];
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
+        if (i == 3) {
+            // Level zero occupies an entire transport message. Clamp-to-edge
+            // at (1.25, 0.5) must fetch from the following chunk.
+            [image release];
+            td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80 width:2048 height:2048 mipmapped:1];
+            td.mipmapLevelCount = 2;
+            td.storageMode = 2;
+            td.usage = 1;
+            image = [device newTextureWithDescriptor:td];
+            mip = 0xff194894;
+            uint32_t patch[] = {mip, mip};
+            [image replaceRegion:(Region){1023,511,0,1,2,1} mipmapLevel:1 withBytes:patch bytesPerRow:4];
+        }
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
         sd.mipFilter = 1;
         sd.lodMinClamp = sd.lodMaxClamp = i ? 1 : 0;
@@ -693,7 +706,7 @@ static int draw(id device, id queue, int variant) {
     memset(shape, 0, sizeof shape);
     memset(color, 0, sizeof color);
     [enc endEncoding];
-    if (!matches(texture, variant == 3 ? 0xff576891 : 0)) return 55;
+    if (!matches(texture, variant == 3 ? 0xff194894 : 0)) return 55;
     [cmd commit];
     if ([cmd status] != 4) return 56;
     uint32_t out[height][width];

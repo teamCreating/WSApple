@@ -945,7 +945,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         if (!t && !samplers[i]) continue;
         if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
             (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            t->layout.sliceBytes > IUWP_GPU_LIBRARY_LIMIT || overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, !!sampled, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
@@ -1047,9 +1047,21 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
                 IUWPGPUTexture *src = item->sampled;
                 os_unfair_lock_lock(&src->lock);
                 if (!src->sampleHandle) {
-                    src->sampleHandle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
-                        .a=src.width | (src.height << 16), .b=src.pixelFormat | (src->layout.count << 16),
-                        .data=(uintptr_t)src->pixels, .length=src->layout.sliceBytes});
+                    uint32_t bytes = src->layout.sliceBytes;
+                    for (uint32_t pos = 0; pos < bytes;) {
+                        uint32_t chunk = bytes - pos;
+                        if (chunk > IUWP_GPU_LIBRARY_LIMIT) chunk = IUWP_GPU_LIBRARY_LIMIT;
+                        uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
+                            .a=pos ? src->sampleHandle : src.width | (src.height << 16),
+                            .b=pos ? (1u << 31) | pos : src.pixelFormat | (src->layout.count << 16),
+                            .data=(uintptr_t)(src->pixels + pos), .length=chunk});
+                        if (!result || (pos && result != src->sampleHandle)) {
+                            invalidateSample(src);
+                            break;
+                        }
+                        src->sampleHandle = result;
+                        pos += chunk;
+                    }
                     GPU_TRACE(24, "sample upload %lux%lu levels=%lu bytes=%lu success=%d\n",
                         src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
                 }

@@ -1,5 +1,6 @@
 """Exercise the optional shared Vulkan backend with a translated iOS client."""
 import argparse
+import ctypes
 import os
 import shutil
 from pathlib import Path
@@ -13,6 +14,41 @@ from ipa import BUILD, HOST
 
 
 class GPU(unittest.TestCase):
+    def test_sample_chunks(self):
+        dll = ctypes.CDLL(str(args.dll.resolve(strict=True)))
+        ptr, word = ctypes.c_void_p, ctypes.c_uint32
+        dll.wsm_reims_client_v1.restype = ptr
+        dll.wsm_reims_close_v1.argtypes = [ptr]
+        dll.wsm_reims_close_v1.restype = None
+        command = dll.wsm_reims_command_v1
+        command.argtypes = [ptr, word, word, word, ptr, word, word, word, ptr]
+        command.restype = word
+        client = dll.wsm_reims_client_v1()
+        self.assertTrue(client)
+        self.addCleanup(dll.wsm_reims_close_v1, client)
+        chunk = 16 * 1024 * 1024
+        pixels = ctypes.create_string_buffer(chunk)
+        size = 2048 | (2049 << 16)
+        descriptor = 80 | (1 << 16)
+        continuation = (1 << 31) | chunk
+
+        def upload(a, b, length):
+            return command(client, 9, a, b, pixels, length, 0, 0, None)
+
+        self.assertFalse(upload(size, descriptor, chunk - 1))
+        handle = upload(size, descriptor, chunk)
+        self.assertTrue(handle)
+        self.assertFalse(upload(handle, continuation + 1, 8192))
+        self.assertFalse(upload(handle, continuation, 8191))
+        self.assertTrue(command(client, 5, handle, 0, None, 0, 0, 0, None))
+        self.assertFalse(upload(handle, continuation, 8192))
+        retry = upload(size, descriptor, chunk)
+        self.assertTrue(retry)
+        self.assertNotEqual(retry, handle)
+        self.assertEqual(upload(retry, continuation, 8192), retry)
+        self.assertFalse(upload(retry, continuation, 8192))
+        self.assertTrue(command(client, 5, retry, 0, None, 0, 0, 0, None))
+
     def test_metal(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -51,7 +87,8 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture)
-            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 19)
+            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 20)
+            self.assertIn(b"sample upload 2048x2048 levels=2 bytes=20971520 success=1", result.stderr)
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized and sampled readbacks.
             self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)

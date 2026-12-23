@@ -17,7 +17,18 @@ use reims_vgpu_vulkan::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+const SAMPLE_CHUNK: usize = 16 * 1024 * 1024;
+const SAMPLE_CONTINUE: u32 = 1 << 31;
+
+struct PendingSample {
+    size: u32,
+    descriptor: u32,
+    length: usize,
+    bytes: Vec<u8>,
+}
+
 enum Object {
+    Upload(PendingSample),
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
     Pipeline(RtObj<RtRenderPipeline>, u64),
@@ -138,13 +149,7 @@ impl Sample {
         })
     }
 
-    fn upload(
-        width: u32,
-        height: u32,
-        format: u32,
-        levels: u32,
-        pixels: &[u8],
-    ) -> Option<RtObj<RtTexture>> {
+    fn byte_count(width: u32, height: u32, format: u32, levels: u32) -> Option<usize> {
         layout(width, height, width.checked_mul(4)?)?;
         if !matches!(format, 1 | 70 | 80) || !(1..=width.max(height).ilog2() + 1).contains(&levels)
         {
@@ -157,9 +162,21 @@ impl Sample {
                 (w * h) as usize
             })
             .sum();
-        if pixels.len() != texels * if format == 1 { 1 } else { 4 } {
+        let bytes = texels * if format == 1 { 1 } else { 4 };
+        (bytes <= 64 * 1024 * 1024).then_some(bytes)
+    }
+
+    fn upload(
+        width: u32,
+        height: u32,
+        format: u32,
+        levels: u32,
+        pixels: &[u8],
+    ) -> Option<RtObj<RtTexture>> {
+        if pixels.len() != Self::byte_count(width, height, format, levels)? {
             return None;
         }
+        let dimensions = |l: u32| ((width >> l).max(1), (height >> l).max(1));
         let device = PLATFORM.get()?.system_default_device()?;
         // A8Unorm returns (0, 0, 0, a). Expand only on the host so the guest
         // sends one byte per texel even on adapters without native A8 support.
@@ -576,6 +593,28 @@ impl Client {
             self.objects.remove(&a)?;
             return Some(1);
         }
+        // Only a completed upload can be sampled. Each client owns its handles,
+        // so independent queues can interleave chunks without sharing a cursor.
+        if op == 9 && b & SAMPLE_CONTINUE != 0 {
+            let slot = self.objects.get_mut(&a)?;
+            let Object::Upload(p) = slot else { return None };
+            if (b & !SAMPLE_CONTINUE) as usize != p.bytes.len()
+                || data.len() != (p.length - p.bytes.len()).min(SAMPLE_CHUNK)
+            {
+                return None;
+            }
+            p.bytes.extend_from_slice(data);
+            if p.bytes.len() == p.length {
+                *slot = Object::Sampled(Arc::new(Sample::upload(
+                    p.size & 0xffff,
+                    p.size >> 16,
+                    p.descriptor & 0xffff,
+                    p.descriptor >> 16,
+                    &p.bytes,
+                )?));
+            }
+            return Some(a);
+        }
         if !matches!(op, 4 | 7 | 8) && self.objects.len() >= 4096 {
             return None;
         }
@@ -584,13 +623,37 @@ impl Client {
             .system_default_device()?;
         let on = OnFault::Return;
         let object = match op {
-            9 => Object::Sampled(Arc::new(Sample::upload(
-                a & 0xffff,
-                a >> 16,
-                b & 0xffff,
-                b >> 16,
-                data,
-            )?)),
+            9 => {
+                let (w, h, format, levels) = (a & 0xffff, a >> 16, b & 0xffff, b >> 16);
+                let length = Sample::byte_count(w, h, format, levels)?;
+                if length <= SAMPLE_CHUNK {
+                    Object::Sampled(Arc::new(Sample::upload(w, h, format, levels, data)?))
+                } else {
+                    if data.len() != SAMPLE_CHUNK {
+                        return None;
+                    }
+                    let pending: usize = self
+                        .objects
+                        .values()
+                        .filter_map(|o| match o {
+                            Object::Upload(p) => Some(p.length),
+                            _ => None,
+                        })
+                        .sum();
+                    if pending + length > 256 * 1024 * 1024 {
+                        return None;
+                    }
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(length).ok()?;
+                    bytes.extend_from_slice(data);
+                    Object::Upload(PendingSample {
+                        size: a,
+                        descriptor: b,
+                        length,
+                        bytes,
+                    })
+                }
+            }
             6 if matches!(a, 252 | 260) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
