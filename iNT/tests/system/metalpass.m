@@ -30,7 +30,7 @@ extern void *memset(void *, int, UInt);
 @end
 @interface MTLTextureDescriptor
 + (instancetype)texture2DDescriptorWithPixelFormat:(UInt)format width:(UInt)w height:(UInt)h mipmapped:(_Bool)m;
-@property UInt storageMode, usage, pixelFormat;
+@property UInt storageMode, usage, pixelFormat, textureType, arrayLength, depth, mipmapLevelCount;
 @end
 @interface ColorAttachment
 @property(retain) id texture;
@@ -69,6 +69,12 @@ extern void *memset(void *, int, UInt);
       destinationOrigin:(Origin)d;
 - (void)copyFromBuffer:(id)source sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row sourceBytesPerImage:(UInt)image sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)origin options:(UInt)options;
 - (void)synchronizeResource:(id)resource;
+- (void)optimizeContentsForGPUAccess:(id)texture;
+- (UInt)setPurgeableState:(UInt)state;
+- (UInt)allocatedSize;
+- (void)replaceRegion:(Region)r mipmapLevel:(UInt)level withBytes:(const void *)src bytesPerRow:(UInt)row;
+- (void)getBytes:(void *)dst bytesPerRow:(UInt)row bytesPerImage:(UInt)image fromRegion:(Region)r
+     mipmapLevel:(UInt)level slice:(UInt)slice;
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)pass;
 - (void)endEncoding;
 - (void)commit;
@@ -124,6 +130,85 @@ static int matches(id texture, uint32_t color) {
     return 1;
 }
 
+static int transfers(id device, id queue) {
+    // Exercise distinct mip, array, cube face and volume offsets. Preserve
+    // padding in both dimensions and never expose private storage to getBytes.
+    const struct { UInt format, stride, type, slices, depth; } cases[] = {
+        {1, 1, 2, 1, 1}, {20, 2, 3, 3, 1}, {70, 4, 5, 6, 1}, {80, 4, 7, 1, 4}
+    };
+    uint8_t data[64], out[64];
+    for (UInt i = 0; i < sizeof data; ++i) data[i] = i + 1;
+    id source = [device newBufferWithBytes:data length:sizeof data options:0];
+    for (UInt i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:cases[i].format
+            width:4 height:4 mipmapped:1];
+        d.textureType = cases[i].type;
+        d.depth = cases[i].depth;
+        d.arrayLength = d.textureType == 3 ? cases[i].slices : 1;
+        d.usage = 1;
+        d.storageMode = 2;
+        id gpu = [device newTextureWithDescriptor:d];
+        d.storageMode = 0;
+        id cpu = [device newTextureWithDescriptor:d];
+        UInt slice = cases[i].slices - 1, planes = d.depth == 4 ? 2 : 1;
+        UInt bytes = (d.depth == 4 ? 73 : 21) * cases[i].stride * cases[i].slices;
+        if (!gpu || !cpu || [gpu allocatedSize] != bytes || [cpu allocatedSize] != bytes) return 30;
+        id commands = [queue commandBuffer];
+        id encoder = [commands blitCommandEncoder];
+        Size size = {2, 2, planes};
+        [encoder copyFromBuffer:source sourceOffset:4 sourceBytesPerRow:12 sourceBytesPerImage:28
+                     sourceSize:size toTexture:gpu destinationSlice:slice destinationLevel:1
+              destinationOrigin:(Origin){0} options:0];
+        [encoder optimizeContentsForGPUAccess:gpu];
+        [encoder copyFromTexture:gpu sourceSlice:slice sourceLevel:1 sourceOrigin:(Origin){0}
+                      sourceSize:size toTexture:cpu destinationSlice:slice destinationLevel:1
+               destinationOrigin:(Origin){0}];
+        [encoder endEncoding];
+        [commands commit];
+        if ([commands status] != 4) return 31;
+        Region region = {0, 0, 0, 2, 2, planes};
+        memset(out, 0xee, sizeof out);
+        [gpu getBytes:out bytesPerRow:12 bytesPerImage:28 fromRegion:region mipmapLevel:1 slice:slice];
+        if (out[0] != 0xee) return 32;
+        [cpu getBytes:out bytesPerRow:12 bytesPerImage:28 fromRegion:region mipmapLevel:1 slice:slice];
+        for (UInt j = 0; j < sizeof out; ++j) {
+            UInt inPlane = j % 28;
+            _Bool active = j / 28 < planes && inPlane / 12 < 2 && inPlane % 12 < 2 * cases[i].stride;
+            if (out[j] != (active ? data[4+j] : 0xee)) return 33;
+        }
+        if (slice) {
+            [cpu getBytes:out bytesPerRow:12 bytesPerImage:28 fromRegion:region mipmapLevel:1 slice:0];
+            if (out[0]) return 34;
+        }
+        [cpu getBytes:out bytesPerRow:12 bytesPerImage:28 fromRegion:region mipmapLevel:0 slice:slice];
+        if (out[0]) return 35;
+        if ([cpu setPurgeableState:3] != 2 || [cpu setPurgeableState:1] != 3 ||
+            [cpu setPurgeableState:4] != 3 || [cpu setPurgeableState:2] != 4) return 36;
+        [cpu getBytes:out bytesPerRow:12 bytesPerImage:28 fromRegion:region mipmapLevel:1 slice:slice];
+        if (out[0]) return 37;
+        [gpu release];
+        [cpu release];
+    }
+    [source release];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70
+        width:4 height:4 mipmapped:0];
+    d.storageMode = 0;
+    d.usage = 1;
+    id tex = [device newTextureWithDescriptor:d];
+    Region r = {1, 2, 0, 2, 1, 1};
+    [tex replaceRegion:r mipmapLevel:0 withBytes:data bytesPerRow:8];
+    [tex getBytes:out bytesPerRow:8 fromRegion:r mipmapLevel:0];
+    for (UInt i = 0; i < 8; ++i) if (out[i] != data[i]) return 38;
+    [tex release];
+    d.mipmapLevelCount = 4;
+    if ([device newTextureWithDescriptor:d]) return 39;
+    d.mipmapLevelCount = 1;
+    d.textureType = 3;
+    d.arrayLength = 1048577;
+    if ([device newTextureWithDescriptor:d]) return 40;
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -131,6 +216,8 @@ int main(void) {
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
+        error = transfers(device, queue);
+        if (error) return error;
         if ([queue commandBufferWithDescriptor:0]) return 9;
         id unretained = [queue commandBufferWithUnretainedReferences];
         if (!unretained || [unretained retainedReferences]) return 16;
@@ -139,7 +226,7 @@ int main(void) {
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
             width:width height:height mipmapped:0];
         desc.storageMode = 0;
-        desc.usage = 4;
+        desc.usage = 5;
         id texture = [device newTextureWithDescriptor:desc];
         if (!texture || !queue) return 2;
         id other = [device newTextureWithDescriptor:desc];
@@ -193,7 +280,7 @@ int main(void) {
         [bad commit];
         if (completions != 3 || [bad status] != 5 || *(uint32_t *)[source contents]) return 22;
         [source release];
-        desc.pixelFormat = 70;
+        desc.pixelFormat = 0;
         if ([device newTextureWithDescriptor:desc]) return 3;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
         ColorAttachment *attachment = [[pass colorAttachments] objectAtIndexedSubscript:0];

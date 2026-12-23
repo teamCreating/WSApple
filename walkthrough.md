@@ -1691,3 +1691,11 @@ Phigros 4.2.0 build 5 capture phigros-drawable-20261223T212309+0800.log exited 0
 Completed the Chinese Phase 5A/5B report using WSApple 1edf4a1 and iDroid a64df1c. Estimated elapsed times from intact guest clock lines on both sides of each event. Separated delays before the next UIKit poll from work between that poll and submission. The logs do not identify individual controls or measure physical scanout. Documented the limits of older traced builds and the different Windows test hosts.
 
 Rechecked three application startup traces, four release-to-submit intervals, 71 consecutive submissions and the three Phase 5A readiness reports. Recomputed the nearest-rank percentiles in all 29 restore reports (1,308 samples). Checked Markdown tables and local evidence paths. No product code changed and no application was launched for this analysis.
+
+## 2026-12-23T21:32:17.9902425+08:00 — Upload Metal texture subresources with checked row and image strides
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Store each mip chain within the 64 MiB allocation limit and share its addressing between CPU transfers and deferred blits. Handle shared and private textures, cube faces, array slices, 3D volumes and combined read and render usage. Keep CPU accesses restricted to shared storage. Coalesce tightly packed rows and count only executed transfers. The clear path still requires BGRA8.
+
+Both rebuilt GPU tests passed, including padded 1-, 2- and 4-byte texels, private-to-shared copies, untouched adjacent levels and slices, discard and invalid descriptors. Phigros 4.2.0 build 5 trace phigros-textures-20261223T213036+0800.log reached two 720x1280 drawable requests. A zero-copy blit and a subsequent 65,536-byte copy both completed. The run exited 125 at addScheduledHandler: before a verified frame. The first stream submitted 130,581 silent frames.

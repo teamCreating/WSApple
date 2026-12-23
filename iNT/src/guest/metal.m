@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Application-local Metal plug-in. Only shared, single-sample BGRA8 render
-// targets and color-only clear/store passes have an execution path here.
+// Application-local Metal plug-in. Uncompressed texture storage and blits
+// are independent of the Vulkan BGRA8 clear and presentation paths.
 #include "present.h"
 #include <stddef.h>
 
@@ -32,7 +32,9 @@ typedef struct { Origin origin; Size size; } Region;
 typedef struct { UInt size, align; } SizeAndAlign;
 typedef void (^Completion)(id);
 typedef struct { UInt location, length; } ByteRange;
-enum { texture2D = 2, bgra8 = 80, renderTarget = 4, loadClear = 2, store = 1 };
+enum { texture2D = 2, textureArray = 3, textureCube = 5, texture3D = 7 };
+enum { a8 = 1, r8 = 10, r16 = 20, rgba8 = 70, bgra8 = 80, depth32 = 252, depth32Stencil8 = 260 };
+enum { shaderRead = 1, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
 enum { pending = 0, committed = 2, completed = 4, failed = 5 };
 
 __attribute__((objc_root_class))
@@ -206,36 +208,153 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 }
 @end
 
+// Each slice holds a complete mip chain. For 3D textures the depth shrinks
+// with the other axes, whereas array layers and cube faces never shrink.
+typedef struct { UInt width, height, depth, offset, pitch, image; } TextureLevel;
+typedef struct {
+    TextureLevel level[15]; // 16384 through 1
+    UInt count, slices, sliceBytes, texel, type, format, storage, usage;
+} TextureLayout;
+static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
+    UInt w = desc.width, h = desc.height, d = desc.depth, layers = desc.arrayLength;
+    l->type = desc.textureType;
+    l->format = desc.pixelFormat;
+    l->storage = desc.storageMode;
+    l->usage = desc.usage;
+    l->count = desc.mipmapLevelCount;
+    if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+        d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
+        desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
+        (l->usage & ~(UInt)(shaderRead | renderTarget))) return 0;
+    if (l->type != texture3D && d != 1) return 0;
+    if (l->type != textureArray && layers != 1) return 0;
+    switch (l->type) {
+        case texture2D: case texture3D: case textureArray: l->slices = layers; break;
+        case textureCube: if (w != h) return 0; l->slices = 6; break;
+        default: return 0;
+    }
+    switch (l->format) {
+        case a8: case r8: l->texel = 1; break;
+        case r16: l->texel = 2; break;
+        case rgba8: case bgra8: l->texel = 4; break;
+        case depth32: case depth32Stencil8:
+            if (l->storage != privateStorage) return 0;
+            l->texel = l->format == depth32 ? 4 : 8;
+            break;
+        default: return 0;
+    }
+    UInt budget = IUWP_GPU_MAX_BYTES / l->slices;
+    l->sliceBytes = 0;
+    for (UInt i = 0; i < l->count; ++i) {
+        UInt pitch = w * l->texel, image = pitch * h;
+        if (d > (budget - l->sliceBytes) / image) return 0;
+        l->level[i] = (TextureLevel){w, h, d, l->sliceBytes, pitch, image};
+        l->sliceBytes += image * d;
+        if (w == 1 && h == 1 && d == 1 && i + 1 < l->count) return 0;
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+        if (d > 1) d >>= 1;
+    }
+    return 1;
+}
+
 @interface IUWPGPUTexture : NSObject {
 @public
     uint8_t *pixels;
     uint32_t lock;
+    TextureLayout layout;
+    UInt purgeState;
 }
-@property(nonatomic, retain) id device;
-@property(nonatomic) UInt width, height, usage;
+@property(nonatomic, retain) id device, label;
+@property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
 @end
+
+typedef struct { uint8_t *start; UInt row, image; } TextureSpan;
+static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
+    if (!t || slice >= t->layout.slices || level >= t->layout.count) return 0;
+    const TextureLevel *m = &t->layout.level[level];
+    if (!s.width || !s.height || !s.depth || o.x >= m->width || o.y >= m->height || o.z >= m->depth ||
+        s.width > m->width - o.x || s.height > m->height - o.y || s.depth > m->depth - o.z) return 0;
+    UInt offset = slice * t->layout.sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * t->layout.texel;
+    *span = (TextureSpan){t->pixels + offset, m->pitch, m->image};
+    return 1;
+}
+
+// Validate the last active byte without overflowing caller-supplied strides.
+static _Bool linearFits(UInt available, UInt bytes, Size s, UInt row, UInt image) {
+    if (row < bytes || bytes > available || s.height - 1 > (available - bytes) / row) return 0;
+    UInt active = (s.height - 1) * row + bytes;
+    if (!image) return s.depth == 1;
+    return image >= active && s.depth - 1 <= (available - active) / image;
+}
+
+static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool reverse) {
+    if (from.row == bytes && to.row == bytes) {
+        bytes *= s.height;
+        s.height = 1;
+    }
+    for (UInt i = 0; i < s.depth; ++i) {
+        UInt z = reverse ? s.depth - i - 1 : i;
+        for (UInt j = 0; j < s.height; ++j) {
+            UInt y = reverse ? s.height - j - 1 : j;
+            memmove(to.start + z * to.image + y * to.row, from.start + z * from.image + y * from.row, bytes);
+        }
+    }
+}
+
 @implementation IUWPGPUTexture
-- (UInt)pixelFormat { return bgra8; }
-- (UInt)textureType { return texture2D; }
-- (UInt)depth { return 1; }
-- (UInt)mipmapLevelCount { return 1; }
+- (UInt)pixelFormat { return layout.format; }
+- (UInt)textureType { return layout.type; }
+- (UInt)width { return layout.level[0].width; }
+- (UInt)height { return layout.level[0].height; }
+- (UInt)depth { return layout.level[0].depth; }
+- (UInt)mipmapLevelCount { return layout.count; }
 - (UInt)sampleCount { return 1; }
-- (UInt)arrayLength { return 1; }
-- (UInt)storageMode { return 0; }
-- (UInt)allocatedSize { return _width * _height * 4; }
-- (void)getBytes:(void *)dst bytesPerRow:(UInt)pitch fromRegion:(Region)region mipmapLevel:(UInt)level {
-    Origin o = region.origin;
-    Size s = region.size;
-    if (!dst || level || o.z || s.depth != 1 || !s.width || !s.height || o.x >= _width || o.y >= _height ||
-        s.width > _width - o.x || s.height > _height - o.y || pitch < s.width * 4 ||
-        (s.height > 1 && pitch > (SIZE_MAX - s.width * 4) / (s.height - 1))) return;
+- (UInt)arrayLength { return layout.type == textureArray ? layout.slices : 1; }
+- (UInt)storageMode { return layout.storage; }
+- (UInt)usage { return layout.usage; }
+- (UInt)allocatedSize { return layout.sliceBytes * layout.slices; }
+- (UInt)setPurgeableState:(UInt)state {
+    enum { keepCurrent = 1, nonVolatile = 2, volatileContents = 3, empty = 4 };
     os_unfair_lock_lock(&lock);
-    for (UInt y = 0; y < s.height; ++y)
-        memcpy((uint8_t *)dst + y * pitch, pixels + ((o.y + y) * _width + o.x) * 4, s.width * 4);
+    UInt previous = purgeState ? purgeState : nonVolatile;
+    // Keep volatile contents resident until explicitly discarded. Encoded blits
+    // hold addresses in this allocation, so empty it in place.
+    if (state > keepCurrent && state <= empty) {
+        if (state == empty && previous != empty) memset(pixels, 0, self.allocatedSize);
+        purgeState = state;
+    }
     os_unfair_lock_unlock(&lock);
+    return previous;
+}
+- (void)transfer:(void *)data row:(UInt)row image:(UInt)image region:(Region)region
+           level:(UInt)level slice:(UInt)slice upload:(_Bool)upload {
+    TextureSpan local, external = {data, row, image};
+    if (layout.storage || !data || !textureSpan(self, slice, level, region.origin, region.size, &local)) return;
+    UInt bytes = region.size.width * layout.texel;
+    if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
+    os_unfair_lock_lock(&lock);
+    if (upload) copyRows(external, local, region.size, bytes, 0);
+    else copyRows(local, external, region.size, bytes, 0);
+    os_unfair_lock_unlock(&lock);
+}
+- (void)getBytes:(void *)dst bytesPerRow:(UInt)row fromRegion:(Region)r mipmapLevel:(UInt)level {
+    [self transfer:dst row:row image:0 region:r level:level slice:0 upload:0];
+}
+- (void)getBytes:(void *)dst bytesPerRow:(UInt)row bytesPerImage:(UInt)image fromRegion:(Region)r
+     mipmapLevel:(UInt)level slice:(UInt)slice {
+    [self transfer:dst row:row image:image region:r level:level slice:slice upload:0];
+}
+- (void)replaceRegion:(Region)r mipmapLevel:(UInt)level withBytes:(const void *)src bytesPerRow:(UInt)row {
+    [self transfer:(void *)src row:row image:0 region:r level:level slice:0 upload:1];
+}
+- (void)replaceRegion:(Region)r mipmapLevel:(UInt)level slice:(UInt)slice withBytes:(const void *)src
+          bytesPerRow:(UInt)row bytesPerImage:(UInt)image {
+    [self transfer:(void *)src row:row image:image region:r level:level slice:slice upload:1];
 }
 - (void)dealloc {
     free(pixels);
+    [_label release];
     [_device release];
     [super dealloc];
 }
@@ -290,20 +409,11 @@ typedef struct Transfer {
     struct Transfer *next;
     id source, destination;
     uint32_t *srcLock, *dstLock;
-    uint8_t *src, *dst;
-    UInt bytes, rows, srcPitch, dstPitch;
+    TextureSpan src, dst;
+    Size size;
+    UInt bytes;
     unsigned char fill;
 } Transfer;
-
-static _Bool fits(IUWPGPUTexture *t, id device, Origin o, Size s) {
-    return [t isKindOfClass:[IUWPGPUTexture class]] && t.device == device && !o.z && s.depth == 1 &&
-           s.width && s.height && o.x < t.width && o.y < t.height &&
-           s.width <= t.width - o.x && s.height <= t.height - o.y;
-}
-
-static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
-    return t->pixels + (o.y * t.width + o.x) * 4;
-}
 
 @interface IUWPGPUBlit : IUWPGPUEncoder {
     Transfer *head, *tail;
@@ -328,28 +438,38 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
     if ((![resource isKindOfClass:[IUWPGPUTexture class]] && ![resource isKindOfClass:[IUWPGPUBuffer class]]) ||
         [resource device] != device || [resource storageMode]) invalid = 1;
 }
+- (void)optimizeContentsForGPUAccess:(IUWPGPUTexture *)texture {
+    // A placement hint. Blits and the clear backend share the same linear
+    // layout, so there is no second representation to populate or invalidate.
+    if (![texture isKindOfClass:[IUWPGPUTexture class]] || texture.device != device) invalid = 1;
+}
 - (void)copyFromTexture:(IUWPGPUTexture *)src sourceSlice:(UInt)slice sourceLevel:(UInt)level
            sourceOrigin:(Origin)o sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
        destinationSlice:(UInt)ds destinationLevel:(UInt)dl destinationOrigin:(Origin)d {
-    if (slice || level || ds || dl || !fits(src, device, o, s) || !fits(dst, device, d, s)) {
+    TextureSpan from, to;
+    if (![src isKindOfClass:[IUWPGPUTexture class]] || ![dst isKindOfClass:[IUWPGPUTexture class]] ||
+        src.device != device || dst.device != device || src.pixelFormat != dst.pixelFormat ||
+        !textureSpan(src, slice, level, o, s, &from) || !textureSpan(dst, ds, dl, d, s, &to)) {
         invalid = 1;
         return;
     }
     [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
-        .src=pixel(src, o), .dst=pixel(dst, d), .bytes=s.width * 4, .rows=s.height,
-        .srcPitch=src.width * 4, .dstPitch=dst.width * 4}];
+        .src=from, .dst=to, .bytes=s.width * src->layout.texel, .size=s}];
 }
 - (void)copyFromBuffer:(IUWPGPUBuffer *)src sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row
    sourceBytesPerImage:(UInt)image sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
       destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)o options:(UInt)options {
-    if (slice || level || options || !fits(dst, device, o, s) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
-        src.device != device || offset > src.length) { invalid = 1; return; }
-    UInt bytes = s.width * 4, available = src.length - offset;
-    if (row < bytes || bytes > available || s.height - 1 > (available - bytes) / row ||
-        (image && image < (s.height - 1) * row + bytes)) { invalid = 1; return; }
+    TextureSpan to;
+    if (options || ![dst isKindOfClass:[IUWPGPUTexture class]] || dst.device != device ||
+        !textureSpan(dst, slice, level, o, s, &to) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
+        src.device != device || offset > src.length || !linearFits(src.length - offset, s.width * dst->layout.texel, s, row, image)) {
+        GPU_TRACE(8, "invalid upload %lux%lux%lu slice=%lu level=%lu row=%lu image=%lu options=%lu target=%d\n",
+                  s.width, s.height, s.depth, slice, level, row, image, options, !!dst);
+        invalid = 1;
+        return;
+    }
     [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
-        .src=(uint8_t *)src->storage + offset, .dst=pixel(dst, o), .bytes=bytes, .rows=s.height,
-        .srcPitch=row, .dstPitch=dst.width * 4}];
+        .src={(uint8_t *)src->storage + offset, row, image}, .dst=to, .bytes=s.width * dst->layout.texel, .size=s}];
 }
 - (void)copyFromBuffer:(IUWPGPUBuffer *)src sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row
    sourceBytesPerImage:(UInt)image sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
@@ -360,10 +480,11 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
 - (void)fillBuffer:(IUWPGPUBuffer *)dst range:(ByteRange)range value:(unsigned char)value {
     if (![dst isKindOfClass:[IUWPGPUBuffer class]] || dst.device != device || range.location > dst.length ||
         range.length > dst.length - range.location) { invalid = 1; return; }
-    [self record:(Transfer){.destination=dst, .dstLock=&dst->lock, .dst=(uint8_t *)dst->storage + range.location,
+    [self record:(Transfer){.destination=dst, .dstLock=&dst->lock, .dst.start=(uint8_t *)dst->storage + range.location,
         .bytes=range.length, .fill=value}];
 }
 - (int)execute {
+    UInt copied = 0, copies = 0;
     for (Transfer *t = head; t; t = t->next) {
         // Acquire in address order even for opposite copies on different queues.
         uint32_t *first = t->dstLock, *second = t->srcLock;
@@ -371,17 +492,17 @@ static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
         if ((uintptr_t)second > (uintptr_t)first) { first = t->srcLock; second = t->dstLock; }
         os_unfair_lock_lock(first);
         if (second) os_unfair_lock_lock(second);
-        if (!t->src) memset(t->dst, t->fill, t->bytes);
+        if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
-            _Bool reverse = t->source == t->destination && t->dst > t->src;
-            for (UInt i = 0; i < t->rows; ++i) {
-                UInt y = reverse ? t->rows - 1 - i : i;
-                memmove(t->dst + y * t->dstPitch, t->src + y * t->srcPitch, t->bytes);
-            }
+            _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
+            copyRows(t->src, t->dst, t->size, t->bytes, reverse);
+            copied += t->bytes * t->size.height * t->size.depth;
+            ++copies;
         }
         if (second) os_unfair_lock_unlock(second);
         os_unfair_lock_unlock(first);
     }
+    GPU_TRACE(8, "blit copies=%lu bytes=%lu\n", copies, copied);
     return 0;
 }
 - (void)dealloc {
@@ -502,6 +623,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     Attachment *first = [colors objectAtIndexedSubscript:0];
     IUWPGPUTexture *target = first.texture;
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
+        target.pixelFormat != bgra8 || (target.usage && !(target.usage & renderTarget)) ||
         first.loadAction != loadClear || first.storeAction != store || first.resolveTexture ||
         first.level || first.slice || first.depthPlane) return 0;
     for (UInt i = 1; i < 8; ++i) if ([colors objectAtIndexedSubscript:i].texture) return 0;
@@ -667,18 +789,18 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     GPU_TRACE(32, "texture %lux%lu type=%lu format=%lu storage=%lu usage=%lu levels=%lu samples=%lu\n",
               w, h, desc.textureType, desc.pixelFormat, desc.storageMode, desc.usage,
               desc.mipmapLevelCount, desc.sampleCount);
-    if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION || w * h * 4 > IUWP_GPU_MAX_BYTES ||
-        desc.textureType != texture2D || desc.pixelFormat != bgra8 || desc.storageMode || desc.depth != 1 ||
-        desc.arrayLength != 1 || desc.sampleCount != 1 || desc.mipmapLevelCount != 1 ||
-        (desc.usage && desc.usage != renderTarget)) return 0;
+    TextureLayout layout = {0};
+    if (!makeLayout(&layout, desc)) {
+        GPU_TRACE(8, "unsupported texture %lux%lu type=%lu format=%lu storage=%lu usage=%lu\n",
+                  w, h, desc.textureType, desc.pixelFormat, desc.storageMode, desc.usage);
+        return 0;
+    }
     IUWPGPUTexture *texture = [IUWPGPUTexture new];
     if (!texture) return 0;
-    texture->pixels = calloc(w * h, 4);
+    texture->layout = layout;
+    texture->pixels = calloc(layout.slices, layout.sliceBytes);
     if (!texture->pixels) { [texture release]; return 0; }
     texture.device = self;
-    texture.width = w;
-    texture.height = h;
-    texture.usage = desc.usage;
     return texture;
 }
 @end
