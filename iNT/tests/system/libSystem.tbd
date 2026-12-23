@@ -12,5 +12,5 @@ exports:
                _mach_timebase_info, _open, _read, _close,
                _getpwuid, _getpwnam, _strncmp, _access, _lseek, _pread,
                _notify_register_mach_port, _notify_register_check, _notify_set_state, _notify_get_state,
-               _notify_post, _notify_cancel, _printf, _fflush ]
+               _notify_post, _notify_cancel, _printf, _fflush, _usleep ]
 ...

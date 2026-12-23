@@ -1530,3 +1530,9 @@ The standalone guest Metal probe exited 1 with no device before and after. Host 
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
 
 Replace the caller-sized empty process response with a fixed 648-byte user64_kinfo_proc. Share start time and executable naming with proc_info, use guest credentials, reject writes and short records, and use the mounted XML SystemVersion.plist for kern.osversion. Verified offsets against the Darwin arm64 definitions in x/sys. The rebuilt guest sysctl test exited 0 including PID, effective UID, parent PID, sizing and error cases. Phigros 4.2.0 build 5 in a 1280x720 window with client networking reached libunwind+0x3890 on thread 61 and exited 125. Unity reported Null Device and FMOD selected nosound. An isolated C++ throw and catch reproduced this trap with plain arm64 frames. A separately compiled signed-return sample exited 0.
+
+## 2026-12-23T14:55:23.3261796+08:00 — Probe iOS RemoteIO startup and render callbacks
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Build an output-only RemoteIO test with the iOS AudioToolbox client. Log each OSStatus and count frames from actual callbacks. Require callback delivery before reporting success. Rebuilt the guest objects and linked the test suite with ld64.py. With and without matching 24C69 AudioToolbox, AudioToolboxCore, AVFAudio and CoreAudio resources in the independent staging tree, creation and callback registration returned 0. AudioUnitInitialize returned 268435459 (MACH_SEND_INVALID_DEST), disposal returned 0 and the probe exited 4. No audio was played. The trace includes unresolved AURemoteIOServer requests. The arm64e dispatch, pthread and application IOSurface tests passed. Fetched origin and verified main and codex/phase5b-ios had no missing commits.
