@@ -1,5 +1,6 @@
 """Exercise the application PCM path on a Windows machine with a playback endpoint."""
 import argparse
+import os
 from pathlib import Path
 import re
 import shutil
@@ -46,9 +47,15 @@ class Audio(unittest.TestCase):
                         print(f"{rate} Hz, {calls} callbacks, {frames} frames, {nonzero} nonzero")
 
     def test_pcm(self):
+        for low in ("0", "1"):
+            with self.subTest(low_latency=low):
+                self.check_pcm(low)
+
+    def check_pcm(self, low):
         with tempfile.TemporaryDirectory() as tmp:
             p = subprocess.run([args.host, "--sysroot", args.sysroot, "--display", "320x480", "--frame",
-                                Path(tmp) / "unused.bmp", "--trace", BUILD / "pcm"], capture_output=True, timeout=20)
+                                Path(tmp) / "unused.bmp", "--trace", BUILD / "pcm"], capture_output=True, timeout=20,
+                               env=dict(os.environ, IUWP_AUDIO_LOW_LATENCY=low))
         self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1500:]))
         start = re.search(rb"audio WASAPI rate=(\d+) capacity=(\d+) clock_hz=(\d+)", p.stderr)
         end = re.search(rb"audio WASAPI submitted=(\d+) position=(\d+) clock_status=0\b", p.stderr)
@@ -57,6 +64,14 @@ class Audio(unittest.TestCase):
         rate, capacity, frequency = map(int, start.groups())
         submitted, position = map(int, end.groups())
         self.assertGreater(capacity, 0)
+        self.assertEqual(b"audio WASAPI period " in p.stderr, low == "1")
+        self.assertIn(f"PCM capacity={capacity} rate={rate}".encode(), p.stdout)
+        targets = re.findall(rb"\btarget=(\d+)", p.stderr)
+        self.assertEqual(len(targets), 2)
+        for target in targets:
+            self.assertTrue(0 < int(target) <= capacity)
+            if low == "0":
+                self.assertEqual(int(target), capacity)
         self.assertEqual(submitted, rate // 10)
         self.assertIn(f"PCM drained={submitted} ".encode(), p.stdout)
         self.assertGreaterEqual(position * rate, submitted * frequency)

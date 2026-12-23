@@ -40,9 +40,16 @@ def inspect_run(trace, frame, rc):
         failures.append("no nonzero output frames")
     if any(s["error"] for s in streams):
         failures.append("RemoteIO error")
-    if ([s["submitted"] for s in streams] != [int(n) for n, _ in played]
-            or not any(s["nonzero"] and int(p) for s, (_, p) in zip(streams, played))):
-        failures.append("WASAPI clock or submission mismatch")
+    if [s["submitted"] for s in streams] != [int(n) for n, _ in played]:
+        failures.append("WASAPI submission mismatch or missing clock record")
+    elif any(int(n) and not int(p) for n, p in played):
+        failures.append("WASAPI clock did not advance")
+    formats = re.findall(rb"audio WASAPI rate=(\d+) capacity=(\d+) clock_hz=(\d+)", trace)
+    queues = re.findall(rb"audio WASAPI writes=(\d+) empty_before_refill=(\d+) mean_padding_frames=([\d.]+) target=(\d+)", trace)
+    if len(streams) == len(formats) == len(queues):
+        for stream, (rate, capacity, _), (writes, empty, padding, target) in zip(streams, formats, queues):
+            stream.update(rate=int(rate), capacity=int(capacity), final_target=int(target), writes=int(writes),
+                          empty_before_refill=int(empty), mean_padding_ms=round(float(padding) * 1000 / int(rate), 3))
     return dict(exit_code=rc, failures=failures, audio=streams, sampled_presentations=len(presented),
                 frame_size=frame.size if frame else None,
                 sampled_source_requests=trace.count(b"iUWPGPU library source "),
@@ -68,7 +75,8 @@ def main():
     _, folder = launcher.installation(launcher.location(args.library, args.identifier), args.identifier)
     info = plistlib.loads((folder / "Info.plist").read_bytes())
     report.update(identifier=args.identifier, version=info.get("CFBundleShortVersionString"),
-                  build=info.get("CFBundleVersion"), wait_frames=args.frames, network=args.network)
+                  build=info.get("CFBundleVersion"), wait_frames=args.frames, network=args.network,
+                  low_latency_requested=os.environ.get("IUWP_AUDIO_LOW_LATENCY") == "1")
     env = dict(os.environ, IUWP_METAL="1", WSM_REIMS_DLL=str(args.dll.resolve(strict=True)))
     args.evidence.mkdir(parents=True, exist_ok=False)
     capture, log = args.evidence / "capture.bmp", args.evidence / "trace.log"
