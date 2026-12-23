@@ -1127,3 +1127,13 @@ phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x13
 检查 `origin/codex/ios-runtime-infra` 后确认，`06199a9` 是共同祖先 `15e291d` 之后直接补强 Darwin `mincore` 的提交；其后的提交集中在 Phase 5B 记录和回归，没有发现更晚的 SpringBoard 主屏专用修复。将该提交中与本分支 Phase 5A 直接相关的页来源传播移植到 `Process` 和 Mach 共享页：dyld cache、Mach-O 文件映射、`mmap` 和 `mach_vm_remap` 保留 `fileBacked`，`mincore` 区分驻留匿名页、冷文件页、驻留文件页、匿名空洞和 cache 空洞，并用一次映射遍历分块回写结果。
 
 已用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1` 构建通过；仅有既存的 `Frame::imeCaret` 缺省初始化警告。选择性暂存时保留了未提交的 `fileTail` 工作线（`ports_session.inc`、`vfs/files.hpp`、`bootipc.c` 以及两个重叠头文件中的尾页逻辑），本提交只包含页驻留和文件来源语义。尚未以真实固件冷启动证明主屏图标和 Dock；下一步仍需观察 SpringBoard 是否越过 `libsqlite3`/`mincore` 并取得 `panel.bmp` 的主屏画面证据。
+
+## 2026-12-23 10:41:27 UTC+08:00 · Phase 5A · 接通 shared cache VFS metadata
+
+将 `image.cache` 在 `Process::load()` 中传给 `Files`，让 AppleKeyStore 等只存在于 dyld shared cache 的客体映像可由 `stat64/lstat64/fstatat` 建立只读虚拟文件描述符。虚拟文件使用共享缓存映像地址作为 inode，不伪造宿主文件路径，也不改变普通 `open` 的行为。保留工作树中其他未提交改动，下一步构建并冷启动验证 keybagd 与 SpringBoard 是否越过 AppleKeyStore 查找。
+
+## 2026-12-23 10:56:30 UTC+08:00 · Phase 5A · 上游核对与 shared cache 冷启动
+
+检查 `origin/codex/ios-runtime-infra`：本地分支相对共同祖先落后 56 个提交，上游主要是 Phase 5B、RunningBoard、WSM 和验收记录。上游的 `9c19d7b` 只同步已在本地 `ac57422` 存在的 AppleKeyStore 发现/追踪逻辑，未发现可直接解决当前 SpringBoard 阻塞的专用修复，因此不合并大范围上游改动。
+
+使用本轮构建执行 `phase5a.py` 冷启动。`targetImagesVerified=true`，`stat64 /System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore` 已返回 0；SpringBoard 已启动并产生 27 条直接 IPC。最终 `runtimeExitCode=125`（预算超时），`keybagDirectInitExitCode=71`，`appleKeyStoreReady=false`，缺少 `com.apple.applekeystored`，`screenState=no-frame`，`windowPaint.verified=false`。`keybagd` 日志已越过 AppleKeyStore 映像查找，当前阻塞是 `/private/var/keybags/systembag.kb` 不存在/未初始化。

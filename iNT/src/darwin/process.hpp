@@ -3170,6 +3170,7 @@ public:
         ports.trace = image.trace;
         ports.configurePasteboard(paths.localPasteboard, paths.isolatedPasteboard);
         cache = image.cache;
+        files.setSharedCache(cache);
         loadDynamicRegion(paths);
         if (paths.init) ports.selfPid = 1;
         if (memory.supportsChildWait() && (paths.init || paths.systemChildren || !paths.spawnHelpers.empty())) {

@@ -1,5 +1,6 @@
 #pragma once
 #include "../runtime/mounts.hpp"
+#include "../loader/cache.hpp"
 #include "boot_memory.hpp"
 #include "../runtime/entropy.hpp"
 #include "kernel/darwin.h"
@@ -63,6 +64,7 @@ class Files {
         uint64_t guard = 0;
         uint32_t guardFlags = 0;
         std::string_view contents{}; // Immutable guest data with static lifetime.
+        bool sharedCacheImage = false;
         bool virtualDirectory() const { return !handle && (flags & idroid::darwin::O_DIRECTORY_); }
     };
     std::map<uint64_t, File> files{
@@ -83,6 +85,7 @@ class Files {
     FileLocks fileLocks;
     using FileId = std::pair<uint32_t, uint64_t>;
     std::map<FileId, std::string> known;
+    std::shared_ptr<SharedCache> sharedCache;
     // Windows may back less than a full 16 KiB guest page at EOF. Keep
     // the real view pinned, but expose only a padded, read-only last page.
     struct ReadTail {
@@ -536,6 +539,7 @@ public:
         bootData = std::move(pool);
         mounts.credentials = credentials;
     }
+    void setSharedCache(std::shared_ptr<SharedCache> cache) { sharedCache = std::move(cache); }
     Result createClassD(std::string_view path, uint32_t flags, uint16_t privateMode, int32_t dir) {
         using namespace idroid::darwin;
         if (!hasSystemData()) return {ENOTSUP_, true};
@@ -610,6 +614,13 @@ public:
         // fail at lookup, before the firmware mount's write check.
         if (systemMode() && path.starts_with("/dev/"))
             return {uint64_t((flags & O_CREAT_) ? EROFS_ : ENOENT_), true};
+        if (metadata && sharedCache && sharedCache->addressOf(path)) {
+            if (flags & O_DIRECTORY_) return {ENOTDIR_, true};
+            File file{nullptr, false, false, true, false, name, flags};
+            file.sharedCacheImage = true;
+            files.emplace(fd, std::move(file));
+            return {fd};
+        }
         std::filesystem::path base;
         bool readOnlyMount = false, firmware = false;
         if (path == "/App" || path.starts_with(Mounts::app)) {
@@ -1159,6 +1170,10 @@ public:
                 out.size = InterlockedCompareExchange(&object->length, 0, 0);
             } else if (pipeEnd(fd) != PipeEnd::none) {
                 out.mode = 0010660; // S_IFIFO
+            } else if (files.at(fd).sharedCacheImage) {
+                out.mode = 0100444;
+                out.ino = sharedCache->addressOf(files.at(fd).name);
+                out.nlink = 1;
             } else if (files.at(fd).description->socket) {
                 out.mode = 0140666;
                 out.nlink = 1;
