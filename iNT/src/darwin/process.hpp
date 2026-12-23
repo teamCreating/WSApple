@@ -123,6 +123,7 @@ class Process {
     struct ThreadState {
         uint64_t tsd = 0, qos = 0, stack = 0;
         uint32_t port = 0;
+        uint32_t suspendCount = 0;
         uint64_t workInterval = 0, identifier = 0;
         std::array<char, 64> name{}; // XNU MAXTHREADNAMESIZE, including the terminator
         uint32_t signalMask = 0;
@@ -3063,6 +3064,23 @@ public:
         if (!work.takeReturn()) return false;
         ++idleWorkers;
         return true;
+    }
+    bool suspended(size_t index) const { return threads[index].suspendCount != 0; }
+    int32_t holdThread(uint32_t name, bool suspend) {
+        if (!memory.supportsPthreads() || !name) return -303;
+        for (size_t i = 0; i < threads.size(); ++i) {
+            if (name != (i == current ? ports.currentThread() : threads[i].port)) continue;
+            auto& count = threads[i].suspendCount;
+            if (suspend) {
+                if (count == UINT32_MAX) return 6;
+                ++count;
+            } else {
+                if (!count) return 5;
+                --count;
+            }
+            return 0;
+        }
+        return -303;
     }
     void switchThread(size_t index) {
         threads[current].port = ports.currentThread();

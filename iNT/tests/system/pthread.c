@@ -5,6 +5,8 @@ extern int pthread_join(pthread_t, void **);
 extern pthread_t pthread_self(void);
 extern int pthread_main_np(void);
 extern unsigned pthread_mach_thread_np(pthread_t);
+extern int thread_suspend(unsigned);
+extern int thread_resume(unsigned);
 extern int pthread_threadid_np(pthread_t, unsigned long long *);
 extern long write(int, const void *, unsigned long);
 
@@ -13,6 +15,7 @@ struct Result {
     unsigned long long id;
     unsigned port;
     int on_main;
+    unsigned slot;
 };
 
 static void *worker(void *arg) {
@@ -26,20 +29,31 @@ static void *worker(void *arg) {
 
 // Force two simultaneous pthreads and a join on a still-running thread.
 static _Atomic unsigned ready, proceed;
+static _Atomic unsigned ticks[2];
 static void *parallel(void *arg) {
+    unsigned slot = ((struct Result *)arg)->slot;
     ++ready;
-    while (!proceed) {}
+    while (!proceed) ++ticks[slot];
     return worker(arg);
 }
 
 int main(void) {
     pthread_t main_thread = pthread_self();
     if (!main_thread || !pthread_main_np()) return 1;
-    struct Result pair[2];
+    struct Result pair[2] = {{.slot = 0}, {.slot = 1}};
     pthread_t children[2];
     for (int i = 0; i < 2; ++i)
         if (pthread_create(children + i, 0, parallel, pair + i)) return 3;
     while (ready != 2) {}
+    unsigned port = pthread_mach_thread_np(children[0]);
+    if (thread_resume(port) != 5 || thread_suspend(port) || thread_suspend(port)) return 8;
+    unsigned frozen = ticks[0];
+    for (int i = 0; i < 2; ++i) {
+        unsigned before = ticks[1];
+        while (ticks[1] == before) {}
+        if (ticks[0] != frozen || thread_resume(port)) return 9;
+    }
+    while (ticks[0] == frozen) {}
     proceed = 1;
     for (int i = 0; i < 2; ++i) {
         void *value;

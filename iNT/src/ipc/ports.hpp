@@ -1724,7 +1724,15 @@ class Ports {
                 response[38] = 18;
                 return response;
             };
-            auto bytes = m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
+            const bool threadControl = m.id == idroid::gen::MIG_thread_suspend || m.id == idroid::gen::MIG_thread_resume;
+            auto holdThread = [&]() -> int32_t {
+                if (request.size() != sizeof(Header) || (m.bits & complexMessage)) return -304;
+                if constexpr (requires { guest.holdThread(m.remote, true); })
+                    return guest.holdThread(m.remote, m.id == idroid::gen::MIG_thread_suspend);
+                return -303;
+            };
+            auto bytes = threadControl ? KernelMessages::response(m, holdThread()) :
+                m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
                 extractOnce() :
                 bankViews.contains(m.remote) ? bankViewReply(m, request) :
                 hid && m.id != idroid::gen::MIG_io_object_get_retain_count ?
@@ -1792,7 +1800,12 @@ class Ports {
                 if (name) std::fprintf(stderr, " lookup=%.*s", int(name->size()), name->data());
             }
             using namespace idroid::gen;
-            if (trace && request.size() == 52 && (m.id == MIG_task_set_special_port_from_user ||
+            if (trace && (threadControl || m.id == MIG_host_get_io_main)) {
+                const bool returnedPort = bytes.size() == 40 && (field<uint32_t>(bytes.data()) & complexMessage);
+                std::fprintf(stderr, " mig=%u target=%x name=%x kr=%d", m.id, m.remote,
+                             returnedPort ? field<uint32_t>(bytes.data() + 28) : 0,
+                             returnedPort ? 0 : field<int32_t>(bytes.data() + 32));
+            } else if (trace && request.size() == 52 && (m.id == MIG_task_set_special_port_from_user ||
                                                    m.id == MIG_host_set_special_port_from_user)) {
                 std::fprintf(stderr, " mig=%u special-set pid=%u selector=%u name=%x kr=%d", m.id, selfPid,
                              field<uint32_t>(request.data() + 48), field<uint32_t>(request.data() + 28),

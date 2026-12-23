@@ -114,6 +114,11 @@ class Engine final : public Memory {
         set(UC_ARM64_REG_NZCV, (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0));
     }
 
+    // Keep held threads in place, including those with a completed IPC wait.
+    auto runnable(std::deque<size_t>& queue) {
+        return std::find_if(queue.begin(), queue.end(), [this](size_t i) { return !process.suspended(i); });
+    }
+
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
         auto reason = std::exchange(action, Switch::none);
@@ -139,13 +144,13 @@ class Engine final : public Memory {
         auto next = collect();
         for (;;) {
             if (process.newPthread()) break;
-            if (!idle.empty()) {
+            if (runnable(idle) != idle.end()) {
                 if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
                     break;
                 // Sampling sockets and vnode watches advances their deadlines.
                 next = std::min(next, process.nextTimer());
             }
-            if (!ready.empty()) return resume(next);
+            if (auto it = runnable(ready); it != ready.end()) return resume(next, it);
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
             process.waitForEvent(next, deadline, bool(cancelled));
@@ -153,8 +158,12 @@ class Engine final : public Memory {
             next = collect();
         }
         auto pthread = process.newPthread();
-        current = pthread ? pthread : idle.front();
-        if (!pthread) idle.pop_front();
+        if (pthread) current = pthread;
+        else {
+            auto it = runnable(idle);
+            current = *it;
+            idle.erase(it);
+        }
         check(uc_context_restore(uc, initial.cpu.get()));
         process.switchThread(current);
         auto call = pthread ? process.startPthread() : process.startWorker();
@@ -168,11 +177,11 @@ class Engine final : public Memory {
         return call.pc;
     }
 
-    uint64_t resume(std::chrono::steady_clock::time_point next) {
+    uint64_t resume(std::chrono::steady_clock::time_point next, std::deque<size_t>::iterator it) {
         using Clock = std::chrono::steady_clock;
-        bool switched = current != ready.front();
-        current = ready.front();
-        ready.pop_front();
+        bool switched = current != *it;
+        current = *it;
+        ready.erase(it);
         auto& saved = contexts[current];
         check(uc_context_restore(uc, saved.cpu.get()));
         // A writer can restore the old value while the owner is asleep.
@@ -392,7 +401,8 @@ class Engine final : public Memory {
         else if (process.pthreadExited()) action = Switch::retire;
         else if (process.newPthread()) action = Switch::start;
         else if (process.workerReturned()) action = Switch::park;
-        else if (!idle.empty() && process.workPending()) action = Switch::start;
+        else if (process.suspended(current)) action = Switch::rotate;
+        else if (!idle.empty() && process.workPending() && runnable(idle) != idle.end()) action = Switch::start;
         else if (process.wakePending()) action = Switch::rotate;
         else if (!quantumLeft && !idle.empty() && process.nextTimer() != std::chrono::steady_clock::time_point::max())
             quantumLeft = 65536;

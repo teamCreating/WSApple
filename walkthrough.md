@@ -1496,3 +1496,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 ## 2026-12-23T11:36:00+08:00 - Advance Phigros past debugger detection
 
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest label for this experiment is iPhone14,7 (d27ap), iOS 27.3 build 24C69. The real Phigros 4.2.0 build 5 IPA was launched from the isolated installation with UIKit auto-presenter, 1280x720 capture, client networking and full trace. The initial run reached UnityFramework and then stopped at UnityAppController.mm debugger-attached assertion because KERN_PROC_PID returned ENOENT. Added a caller-sized zeroed kinfo_proc response for the current guest PID, which correctly reports no debugger in this runtime. The next run passed that assertion and advanced to Unity initialization, then exposed missing sysctl.proc_native and kern.osversion named entries. Added those entries using the existing 24C69 guest identity. No Metal frame was claimed. The corrected run still ended before a frame with an unmapped guest read, so graphics and audio latency remain unmeasured.
+
+## 2026-12-23T13:53:48.6285428+08:00 — Honor nested Mach thread holds in the translated iOS scheduler
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Use live thread send rights and a per-slot hold count. Keep paused CPU contexts and completed waits queued. Select only runnable contexts for rotation and workqueue upcalls. Trace compact thread and host I/O MIG replies separately from transport status.
+
+The two-pthread progress test exited 8 before the change and 0 afterwards. Firmware pthread create/join and condition tests passed. Phigros 4.2.0 build 5 (1280x720, client networking) passed thread_suspend but aborted at thread_get_state flavor 6 count 68, exit 125 without a frame. Host I/O main returned -303. Renderer remained Null Device and FMOD selected nosound. An earlier window run also aborted before any gameplay. WSM release GPU and display tests passed 9 checks including Vulkan BGRA readback and DXGI. These host checks do not establish guest Metal output. Both 5A and 5B main cache files contained Metal and QuartzCore and matched by SHA-256.
