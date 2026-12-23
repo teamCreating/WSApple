@@ -157,6 +157,7 @@ impl Target {
                 },
             )
             .map_err(|_| 13)?;
+            draw.attach(&pass);
             let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
             for command in draw.commands() {
                 if !render.encode(on, command).is_ok_and(|r| r.recorded()) {

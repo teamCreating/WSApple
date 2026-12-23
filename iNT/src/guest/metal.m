@@ -290,6 +290,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     uint8_t *pixels;
     uint32_t lock;
     TextureLayout layout;
+    uint32_t attachment, resident, dirty;
     UInt purgeState;
 }
 @property(nonatomic, retain) id device, label;
@@ -351,7 +352,10 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     // Keep volatile contents resident until explicitly discarded. Encoded blits
     // hold addresses in this allocation, so empty it in place.
     if (state > keepCurrent && state <= empty) {
-        if (state == empty && previous != empty) memset(pixels, 0, self.allocatedSize);
+        if (state == empty && previous != empty) {
+            memset(pixels, 0, self.allocatedSize);
+            resident = dirty = 0;
+        }
         purgeState = state;
     }
     os_unfair_lock_unlock(&lock);
@@ -383,6 +387,7 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
     [self transfer:(void *)src row:row image:image region:r level:level slice:slice upload:1];
 }
 - (void)dealloc {
+    if (attachment) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease,.a=attachment});
     free(pixels);
     [_label release];
     [_device release];
@@ -416,11 +421,43 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
 }
 @end
 
+enum { blitDepth = 1, blitStencil = 2 };
+// The texture lock serializes changes of ownership between the blitter and GPU.
+static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
+    mask &= upload ? ~t->resident : t->dirty;
+    if (!mask) return 1;
+    UInt count = t.width * t.height;
+    _Bool combined = t.pixelFormat == depth32Stencil8;
+    uint8_t *plane = combined ? calloc(count, 4) : t->pixels;
+    if (!plane) return 0;
+    _Bool ok = 1;
+    for (unsigned bit = 1; bit <= 2; bit <<= 1) {
+        if (!(mask & bit)) continue;
+        UInt size = bit == blitDepth ? 4 : 1, offset = bit == blitDepth ? 0 : 4;
+        if (combined && upload) {
+            for (UInt i = 0; i < count; ++i) memcpy(plane + i * size, t->pixels + i * 8 + offset, size);
+        }
+        ok = !!iuwp_gpu_command((IuwpGpuRequest){.op=upload ? IuwpWriteAspect : IuwpReadAspect,
+            .a=t->attachment, .b=combined ? bit : 0, .width=t.width, .height=t.height, .pixels=(uintptr_t)plane});
+        if (!ok) break;
+        if (combined && !upload) {
+            for (UInt i = 0; i < count; ++i) memcpy(t->pixels + i * 8 + offset, plane + i * size, size);
+        }
+        t->resident |= bit;
+        t->dirty &= ~bit;
+    }
+    if (combined) free(plane);
+    return ok;
+}
+
 // D32S8 uses one float and one stencil byte padded to eight bytes per texel.
 // Updating a single aspect must preserve the other even on a shared attachment.
 static void clearAspects(IUWPGPUTexture *t, _Bool depth, float z, _Bool stencil, uint8_t ref) {
     UInt count = t.width * t.height, stride = t->layout.texel;
     os_unfair_lock_lock(&t->lock);
+    unsigned changed = depth | (stencil << 1);
+    t->resident &= ~changed;
+    t->dirty &= ~changed;
     if (depth && (stencil || stride == 4)) {
         uint8_t value[8] = {0};
         memcpy(value, &z, sizeof z);
@@ -670,15 +707,56 @@ typedef struct {
     UInt offset, length;
     uint8_t *bytes;
 } StageBinding;
+@interface StencilDescriptor : NSObject
+@property(readonly) UInt stencilCompareFunction, stencilFailureOperation, depthFailureOperation, depthStencilPassOperation;
+@property(readonly) uint32_t readMask, writeMask;
+@end
+@interface DepthDescriptor : NSObject
+@property(readonly) UInt depthCompareFunction;
+@property(readonly) StencilDescriptor *frontFaceStencil, *backFaceStencil;
+@property(readonly) id label;
+- (_Bool)isDepthWriteEnabled;
+@end
+typedef struct { uint32_t enabled, compare, fail, zfail, pass, readMask, writeMask; } Face;
+typedef struct { uint32_t compare, write; Face front, back; } DepthState;
+static _Bool faceState(StencilDescriptor *d, Face *f) {
+    if (!d) return 1;
+    if (d.stencilCompareFunction > 7 || d.stencilFailureOperation > 7 || d.depthFailureOperation > 7 ||
+        d.depthStencilPassOperation > 7) return 0;
+    *f = (Face){1, d.stencilCompareFunction, d.stencilFailureOperation, d.depthFailureOperation,
+                d.depthStencilPassOperation, d.readMask, d.writeMask};
+    return 1;
+}
+@interface IUWPGPUDepth : IUWPGPUObject {
+@public
+    DepthState value;
+}
+@end
+@implementation IUWPGPUDepth
+@end
+typedef struct {
+    DepthState state;
+    uint32_t cull, winding, frontRef, backRef;
+    uint32_t handle, format, aspects, clears;
+    float z;
+    uint32_t ref, indexSize, instances;
+    int32_t baseVertex;
+    uint32_t baseInstance;
+    float bias, slope, clamp;
+    uint32_t fill;
+} Raster;
+_Static_assert(sizeof(Raster) == 136, "WSM raster ABI");
 typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *sampled;
-    StageBinding deferred[stageCount * stageSlots];
+    StageBinding deferred[stageCount * stageSlots + 1];
     unsigned deferredCount;
     DrawState state;
+    Raster raster;
     uint8_t arguments[];
 } DrawItem;
+_Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == sizeof(DrawState) + sizeof(Raster), "WSM draw payload");
 @interface IUWPGPUPass : IUWPGPUEncoder {
 @public
     Viewport viewport;
@@ -692,11 +770,43 @@ typedef struct DrawItem {
     IUWPGPUSampler *samplers[16];
     StageBinding stages[stageCount][stageSlots];
     DrawItem *firstDraw, *lastDraw;
+    Raster raster;
     float z;
     uint8_t ref;
 }
 @end
 @implementation IUWPGPUPass
+- (void)setTriangleFillMode:(UInt)mode {
+    if (ended || mode > 1) invalid = 1;
+    else raster.fill = mode;
+}
+- (void)setDepthBias:(float)bias slopeScale:(float)slope clamp:(float)clamp {
+    if (ended || !__builtin_isfinite(bias) || !__builtin_isfinite(slope) || !__builtin_isfinite(clamp)) {
+        invalid = 1;
+        return;
+    }
+    raster.bias = bias;
+    raster.slope = slope;
+    raster.clamp = clamp;
+}
+- (void)setDepthStencilState:(IUWPGPUDepth *)d {
+    if (ended || (d && (![d isKindOfClass:[IUWPGPUDepth class]] || d.device != device))) invalid = 1;
+    else raster.state = d ? d->value : (DepthState){.compare=7};
+}
+- (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back {
+    if (ended) invalid = 1;
+    raster.frontRef = front;
+    raster.backRef = back;
+}
+- (void)setStencilReferenceValue:(uint32_t)value { [self setStencilFrontReferenceValue:value backReferenceValue:value]; }
+- (void)setCullMode:(UInt)mode {
+    if (ended || mode > 2) invalid = 1;
+    else raster.cull = mode;
+}
+- (void)setFrontFacingWinding:(UInt)winding {
+    if (ended || winding > 1) invalid = 1;
+    else raster.winding = winding;
+}
 - (void)setFragmentTexture:(IUWPGPUTexture *)value atIndex:(UInt)index {
     if (ended || index >= 16 || (value && (![value isKindOfClass:[IUWPGPUTexture class]] ||
         value.device != device || (value.usage && !(value.usage & shaderRead))))) {
@@ -748,6 +858,26 @@ typedef struct DrawItem {
 - (void)setFragmentBuffer:(IUWPGPUBuffer *)b offset:(UInt)o atIndex:(UInt)i {
     [self bindBuffer:b offset:o index:i stage:1];
 }
+- (void)bindBuffers:(IUWPGPUBuffer *const *)buffers offsets:(const UInt *)offsets range:(ByteRange)r stage:(unsigned)stage {
+    if (ended || r.location > stageSlots || r.length > stageSlots - r.location ||
+        (r.length && (!buffers || !offsets))) { invalid = 1; return; }
+    for (UInt i = 0; i < r.length; ++i)
+        [self bindBuffer:buffers[i] offset:offsets[i] index:r.location+i stage:stage];
+}
+- (void)setVertexBuffers:(IUWPGPUBuffer *const *)b offsets:(const UInt *)o withRange:(ByteRange)r {
+    [self bindBuffers:b offsets:o range:r stage:0];
+}
+- (void)setFragmentBuffers:(IUWPGPUBuffer *const *)b offsets:(const UInt *)o withRange:(ByteRange)r {
+    [self bindBuffers:b offsets:o range:r stage:1];
+}
+- (void)setFragmentTextures:(IUWPGPUTexture *const *)t withRange:(ByteRange)r {
+    if (ended || r.location > 16 || r.length > 16 - r.location || (r.length && !t)) { invalid = 1; return; }
+    for (UInt i = 0; i < r.length; ++i) [self setFragmentTexture:t[i] atIndex:r.location+i];
+}
+- (void)setFragmentSamplerStates:(IUWPGPUSampler *const *)s withRange:(ByteRange)r {
+    if (ended || r.location > 16 || r.length > 16 - r.location || (r.length && !s)) { invalid = 1; return; }
+    for (UInt i = 0; i < r.length; ++i) [self setFragmentSamplerState:s[i] atIndex:r.location+i];
+}
 - (void)setVertexBufferOffset:(UInt)o atIndex:(UInt)i {
     if (i >= stageSlots || !stages[0][i].buffer) { invalid = 1; return; }
     [self setVertexBuffer:stages[0][i].buffer offset:o atIndex:i];
@@ -762,12 +892,19 @@ typedef struct DrawItem {
 - (void)setFragmentBytes:(const void *)bytes length:(UInt)n atIndex:(UInt)index {
     [self copyBytes:bytes length:n index:index stage:1];
 }
-- (void)drawPrimitives:(UInt)type vertexStart:(UInt)start vertexCount:(UInt)count {
-    if (ended || !pipeline || type > 4 || count > 1048576 || start > UINT32_MAX-count || depth || stencil) {
+- (void)recordDraw:(UInt)type start:(UInt)start count:(UInt)count indices:(IUWPGPUBuffer *)indices
+        indexSize:(UInt)size offset:(UInt)offset instances:(UInt)n baseVertex:(long)base baseInstance:(UInt)instance {
+    if (ended || !pipeline || type > 4 || count > 1048576 || start > UINT32_MAX-count ||
+        n > 1048576 || instance > UINT32_MAX-n || base < INT32_MIN || base > INT32_MAX ||
+        (size && ((size != 2 && size != 4) || ![indices isKindOfClass:[IUWPGPUBuffer class]] ||
+          indices.device != device || offset % size || offset > indices.length || count > (indices.length-offset)/size)) ||
+        (depth && stencil && depth != stencil)) {
         invalid = 1;
         return;
     }
-    if (!count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
+    if (!n || !count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
+    UInt indexBytes = size * count;
+    UInt overhead = sizeof(DrawState) + sizeof(Raster) + indexBytes;
     UInt sizes[stageCount] = {0};
     for (unsigned stage = 0; stage < stageCount; ++stage) {
         for (unsigned i = 0; i < stageSlots; ++i) {
@@ -775,7 +912,7 @@ typedef struct DrawItem {
             if (n) sizes[stage] += 8 + n;
         }
     }
-    if (sizes[0] + sizes[1] + sizeof(DrawState) > IUWP_GPU_LIBRARY_LIMIT) { invalid = 1; return; }
+    if (sizes[0] + sizes[1] + overhead > IUWP_GPU_LIBRARY_LIMIT) { invalid = 1; return; }
     uint32_t vs = sizes[0], fs = sizes[1];
     IUWPGPUTexture *sampled = 0;
     SampleBinding binding = {0};
@@ -785,7 +922,7 @@ typedef struct DrawItem {
         if (!t && !samplers[i]) continue;
         if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
             t->layout.count != 1 || (t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            t.width * t.height * 4 + sizeof(DrawState) + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            t.width * t.height * 4 + overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
             invalid = 1;
             return;
         }
@@ -793,10 +930,20 @@ typedef struct DrawItem {
         binding = (SampleBinding){t.width, t.height, t.pixelFormat, i, samplers[i]->state};
         extra = sizeof binding + t.width * t.height * 4;
     }
-    DrawItem *item = calloc(1, sizeof *item + vs + fs + extra);
+    DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
     if (!item) { invalid = 1; return; }
     item->pipeline = keep ? [pipeline retain] : pipeline;
     item->sampled = keep ? [sampled retain] : sampled;
+    item->raster = raster;
+    item->raster.indexSize = size;
+    item->raster.instances = n;
+    item->raster.baseVertex = base;
+    item->raster.baseInstance = instance;
+    if (indexBytes) {
+        if (keep) [indices retain];
+        item->deferred[item->deferredCount++] = (StageBinding){indices, offset, indexBytes,
+            item->arguments + vs + fs + extra};
+    }
     item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, extra};
     if (extra) memcpy(item->arguments + vs + fs, &binding, sizeof binding);
     uint8_t *out = item->arguments;
@@ -819,6 +966,29 @@ typedef struct DrawItem {
     else firstDraw = item;
     lastDraw = item;
 }
+- (void)drawPrimitives:(UInt)t vertexStart:(UInt)s vertexCount:(UInt)c instanceCount:(UInt)n baseInstance:(UInt)i {
+    [self recordDraw:t start:s count:c indices:0 indexSize:0 offset:0 instances:n baseVertex:0 baseInstance:i];
+}
+- (void)drawPrimitives:(UInt)t vertexStart:(UInt)s vertexCount:(UInt)c instanceCount:(UInt)n {
+    [self drawPrimitives:t vertexStart:s vertexCount:c instanceCount:n baseInstance:0];
+}
+- (void)drawPrimitives:(UInt)t vertexStart:(UInt)s vertexCount:(UInt)c {
+    [self drawPrimitives:t vertexStart:s vertexCount:c instanceCount:1];
+}
+- (void)drawIndexedPrimitives:(UInt)t indexCount:(UInt)c indexType:(UInt)k indexBuffer:(IUWPGPUBuffer *)b
+           indexBufferOffset:(UInt)o instanceCount:(UInt)n baseVertex:(long)v baseInstance:(UInt)i {
+    if (k > 1) { invalid = 1; return; }
+    [self recordDraw:t start:0 count:c indices:b indexSize:(2u << k) offset:o instances:n baseVertex:v baseInstance:i];
+}
+- (void)drawIndexedPrimitives:(UInt)t indexCount:(UInt)c indexType:(UInt)k indexBuffer:(IUWPGPUBuffer *)b
+           indexBufferOffset:(UInt)o instanceCount:(UInt)n {
+    [self drawIndexedPrimitives:t indexCount:c indexType:k indexBuffer:b indexBufferOffset:o instanceCount:n
+                     baseVertex:0 baseInstance:0];
+}
+- (void)drawIndexedPrimitives:(UInt)t indexCount:(UInt)c indexType:(UInt)k indexBuffer:(IUWPGPUBuffer *)b
+           indexBufferOffset:(UInt)o {
+    [self drawIndexedPrimitives:t indexCount:c indexType:k indexBuffer:b indexBufferOffset:o instanceCount:1];
+}
 // Raster state applies to draws. Attachment load actions cover the whole image.
 - (void)setViewport:(Viewport)v {
     if (ended || !__builtin_isfinite(v.x) || !__builtin_isfinite(v.y) ||
@@ -832,7 +1002,7 @@ typedef struct DrawItem {
     else scissor = s;
 }
 - (int)execute {
-    if (clearColor || (storeColor && firstDraw)) {
+    if (clearColor || firstDraw) {
         int status = 0;
         if (clearColor) {
             os_unfair_lock_lock(&target->lock);
@@ -854,15 +1024,45 @@ typedef struct DrawItem {
                        item->state.sampleBytes - sizeof(SampleBinding));
                 os_unfair_lock_unlock(&src->lock);
             }
+            IUWPGPUTexture *ds = depth ? depth : stencil;
+            Raster *r = &item->raster;
+            if (ds) {
+                os_unfair_lock_lock(&ds->lock);
+                if (!ds->attachment) {
+                    uint32_t wh[] = {ds.width, ds.height};
+                    ds->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
+                        .a=ds.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+                }
+                r->handle = ds->attachment;
+                r->format = ds.pixelFormat;
+                r->aspects = (depth ? 1u : 0) | (stencil ? 2u : 0);
+                if (item == firstDraw) {
+                    r->clears = clearDepth | (clearStencil << 1);
+                    r->z = z;
+                    r->ref = ref;
+                }
+                if (!r->handle || !syncAspects(ds, r->aspects & ~r->clears, 1)) {
+                    os_unfair_lock_unlock(&ds->lock);
+                    return 1;
+                }
+            }
             os_unfair_lock_lock(&target->lock);
-            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=1,
+            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=2,
                 .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
                 .width=(uint32_t)target.width, .height=(uint32_t)target.height,
-                .length=sizeof(DrawState) + inlineBytes + item->state.sampleBytes});
+                .length=sizeof(DrawState) + sizeof(Raster) + inlineBytes + item->state.sampleBytes +
+                        item->raster.indexSize * item->state.count});
             os_unfair_lock_unlock(&target->lock);
+            if (ds) {
+                if (!status) {
+                    ds->resident |= r->aspects;
+                    ds->dirty |= r->aspects;
+                }
+                os_unfair_lock_unlock(&ds->lock);
+            }
             GPU_TRACE(16, "draw vertices=%u status=%d\n", item->state.count, status);
         }
-        if (status) return status;
+        if (firstDraw || status) return status;
     }
     if (clearDepth) clearAspects(depth, 1, z, clearStencil && depth == stencil, ref);
     if (clearStencil && (!clearDepth || depth != stencil)) clearAspects(stencil, 0, 0, 1, ref);
@@ -894,7 +1094,7 @@ typedef struct DrawItem {
 }
 @end
 
-enum { blitDepth = 1, blitStencil = 2 };
+
 typedef struct Transfer {
     struct Transfer *next;
     id source, destination;
@@ -1020,6 +1220,14 @@ static void readAspect(const Transfer *t) {
         if ((uintptr_t)second > (uintptr_t)first) { first = t->srcLock; second = t->dstLock; }
         os_unfair_lock_lock(first);
         if (second) os_unfair_lock_lock(second);
+        IUWPGPUTexture *src = [t->source isKindOfClass:[IUWPGPUTexture class]] ? t->source : 0;
+        IUWPGPUTexture *dst = [t->destination isKindOfClass:[IUWPGPUTexture class]] ? t->destination : 0;
+        if ((src && !syncAspects(src, t->aspect ? t->aspect : 3, 0)) || (dst && !syncAspects(dst, 3, 0))) {
+            if (second) os_unfair_lock_unlock(second);
+            os_unfair_lock_unlock(first);
+            return 1;
+        }
+        if (dst) dst->resident = 0;
         if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
@@ -1180,10 +1388,12 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     pass->scissor = (Scissor){0, 0, target.width, target.height};
     pass->depth = _retainedReferences ? [depth.texture retain] : depth.texture;
     pass->stencil = _retainedReferences ? [stencil.texture retain] : stencil.texture;
+    pass->raster.state.compare = 7;
+    pass->raster.instances = 1;
     pass->storeColor = first.storeAction == store;
     pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
-    pass->clearDepth = pass->depth && depth.loadAction == loadClear && depth.storeAction == store;
-    pass->clearStencil = pass->stencil && stencil.loadAction == loadClear && stencil.storeAction == store;
+    pass->clearDepth = pass->depth && depth.loadAction == loadClear;
+    pass->clearStencil = pass->stencil && stencil.loadAction == loadClear;
     if (pass->clearColor) pass->color = first.clearColor;
     if (pass->clearDepth) pass->z = (float)depth.clearDepth;
     if (pass->clearStencil) pass->ref = (uint8_t)stencil.clearStencil;
@@ -1267,6 +1477,18 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 #include "metalcompiler.h"
 
 @implementation IUWPGPUDevice
+- (id)newDepthStencilStateWithDescriptor:(DepthDescriptor *)d {
+    if (!d || d.depthCompareFunction > 7) return 0;
+    DepthState value = {.compare=d.depthCompareFunction, .write=[d isDepthWriteEnabled]};
+    if (!faceState(d.frontFaceStencil, &value.front) || !faceState(d.backFaceStencil, &value.back)) return 0;
+    IUWPGPUDepth *result = [IUWPGPUDepth new];
+    if (!result) return 0;
+    result.device = self;
+    result.label = d.label;
+    result->value = value;
+    GPU_TRACE(8, "depth compare=%u write=%u faces=%u/%u\n", value.compare, value.write, value.front.enabled, value.back.enabled);
+    return result;
+}
 - (id)newSamplerStateWithDescriptor:(SamplerDescriptor *)d {
     if (!d || d.minFilter > 1 || d.magFilter > 1 || d.mipFilter > 2 ||
         d.sAddressMode > 5 || d.tAddressMode > 5 || d.rAddressMode > 5 ||

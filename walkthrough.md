@@ -1783,3 +1783,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 WSM now handles vertex strides, attribute offsets, color masks, blending and D32 or D32S8 pipeline formats. Draws carry per-stage slots in order. Inline bytes are snapshotted immediately. Buffer storage is read under its resource lock at submission so updates before commit apply. Legacy requests retain the original slot-zero decoding.
 
 Release WSM build and both strict guest GPU tests passed with 12 draws. The new regression used attribute 3 from slot 2 and offset changes on fragment slot 27. It compared additive blending, overlapping scissors and preserved blue and alpha for every pixel. Real Phigros 4.2.0 build 5 with client networking in av-20261223T230944+0800 created its first Vulkan pipeline and bound a 32-byte fragment buffer at slot 27. It then encountered an unimplemented depth stencil state selector and exited 125 before presentation.
+
+## 2026-12-23T23:26:06.9885620+08:00 — iOS indexed rasterization and persistent Vulkan depth and stencil
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Added versioned drawing with deferred 16-bit and 32-bit index reads, instancing, raster and depth/stencil state and ranged bindings. Keep the depth and stencil planes resident across draws and synchronize dirty planes on demand. The original draw formats remain readable.
+
+Rebuilt the x64 host, release WSM bridge and strict ARM64 guest tests. Both GPU tests passed including 14 successful draws. The overlapping indexed geometry test checks every color, depth and stencil value, nonzero index offsets and signed base vertex. Phigros 4.2.0 build 5 now passes the previous selector exceptions. Runs av-20261223T232333+0800 and av-20261223T232421+0800 exited normally at drawable 9 and 37. Both captures were solid. The latter submitted 124914 and 819680 silent audio frames. The resource provider still reported an invalid bundle path. Game acceptance remains open.

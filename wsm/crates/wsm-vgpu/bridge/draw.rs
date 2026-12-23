@@ -7,8 +7,9 @@ use reims_vgpu_vulkan::{
         resource::{FunctionConstant, Library, RenderPipeline, Texture},
         types::{MtlRegion, MtlScissorRect, MtlViewport, NsRange},
         values::{
-            AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, FullRenderPipelineDesc,
-            SamplerDesc, VertexDesc,
+            AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, DepthAttachmentSet,
+            DepthStencilDesc, FullRenderPipelineDesc, SamplerDesc, StencilAttachmentSet,
+            StencilDesc, VertexDesc,
         },
     },
     rt_platform::{RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
@@ -19,6 +20,7 @@ enum Object {
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
     Pipeline(RtObj<RtRenderPipeline>),
+    Attachment(RtObj<RtTexture>),
 }
 
 #[derive(Default)]
@@ -155,7 +157,101 @@ impl Sample {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Face {
+    enabled: u32,
+    compare: u32,
+    fail: u32,
+    zfail: u32,
+    pass: u32,
+    read_mask: u32,
+    write_mask: u32,
+}
+impl Face {
+    fn decode(self) -> Option<Option<StencilDesc>> {
+        if self.enabled > 1 || self.compare > 7 || self.fail > 7 || self.zfail > 7 || self.pass > 7
+        {
+            return None;
+        }
+        Some((self.enabled != 0).then_some(StencilDesc {
+            stencil_compare_function: self.compare.into(),
+            stencil_failure_operation: self.fail.into(),
+            depth_failure_operation: self.zfail.into(),
+            depth_stencil_pass_operation: self.pass.into(),
+            read_mask: self.read_mask,
+            write_mask: self.write_mask,
+        }))
+    }
+}
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Raster {
+    compare: u32,
+    write: u32,
+    front: Face,
+    back: Face,
+    cull: u32,
+    winding: u32,
+    front_ref: u32,
+    back_ref: u32,
+    handle: u32,
+    format: u32,
+    aspects: u32,
+    clears: u32,
+    z: f32,
+    reference: u32,
+    index_size: u32,
+    instances: u32,
+    base_vertex: i32,
+    base_instance: u32,
+    bias: f32,
+    slope: f32,
+    clamp: f32,
+    fill: u32,
+}
+const _: () = assert!(size_of::<Raster>() == 136);
+impl Raster {
+    fn decode(version: u32, args: &[u8]) -> Option<(Self, &[u8])> {
+        if version < 2 {
+            return Some((
+                Self {
+                    compare: 7,
+                    instances: 1,
+                    ..Default::default()
+                },
+                args,
+            ));
+        }
+        let (header, rest) = args.split_at_checked(size_of::<Self>())?;
+        // SAFETY: the complete wire record contains only 32-bit numeric fields.
+        let r = unsafe { header.as_ptr().cast::<Self>().read_unaligned() };
+        if version != 2
+            || r.compare > 7
+            || r.write > 1
+            || r.cull > 2
+            || r.winding > 1
+            || r.fill > 1
+            || !matches!(r.index_size, 0 | 2 | 4)
+            || !(1..=1048576).contains(&r.instances)
+            || r.base_instance.checked_add(r.instances).is_none()
+            || r.aspects > 3
+            || r.clears & !r.aspects != 0
+            || ![r.bias, r.slope, r.clamp, r.z]
+                .into_iter()
+                .all(f32::is_finite)
+        {
+            return None;
+        }
+        Some((r, rest))
+    }
+}
+
 pub(super) struct Draw<'a> {
+    raster: Raster,
+    indices: Option<RtObj<RtBuffer>>,
+    depth: Option<<RtPlatform as Platform>::DepthStencilState>,
+    attachment: Option<&'a RtObj<RtTexture>>,
     pipeline: &'a RtObj<RtRenderPipeline>,
     vertex: Vec<(u64, RtObj<RtBuffer>)>,
     fragment: Vec<(u64, RtObj<RtBuffer>)>,
@@ -165,9 +261,31 @@ pub(super) struct Draw<'a> {
 }
 
 impl Draw<'_> {
+    pub(super) fn attach(&self, pass: &<RtPlatform as Platform>::RenderPassDescriptor) {
+        let r = self.raster;
+        if r.aspects & 1 != 0 {
+            pass.set_depth_attachment(&DepthAttachmentSet {
+                texture: Some(self.attachment),
+                load_action: Some(if r.clears & 1 != 0 { 2 } else { 1 }),
+                store_action: Some(1),
+                clear_depth: Some(r.z.into()),
+                ..Default::default()
+            });
+        }
+        if r.aspects & 2 != 0 {
+            pass.set_stencil_attachment(&StencilAttachmentSet {
+                texture: Some(self.attachment),
+                load_action: Some(if r.clears & 2 != 0 { 2 } else { 1 }),
+                store_action: Some(1),
+                clear_stencil: Some(r.reference),
+                ..Default::default()
+            });
+        }
+    }
     pub(super) fn commands(&self) -> impl Iterator<Item = RenderCmd<'_, RtPlatform>> {
         use RenderCmd::*;
         let s = self.state;
+        let r = self.raster;
         [
             Some(SetRenderPipelineState {
                 pipeline_state: Some(self.pipeline),
@@ -176,6 +294,27 @@ impl Draw<'_> {
                 viewport: s.viewport,
             }),
             Some(SetScissorRect { rect: s.scissor }),
+            Some(SetCullMode {
+                cull_mode: r.cull.into(),
+            }),
+            Some(SetFrontFacingWinding {
+                front_facing_winding: r.winding.into(),
+            }),
+            Some(SetTriangleFillMode {
+                fill_mode: r.fill.into(),
+            }),
+            Some(SetDepthBias {
+                depth_bias: r.bias,
+                slope_scale: r.slope,
+                clamp: r.clamp,
+            }),
+            self.depth.as_ref().map(|d| SetDepthStencilState {
+                depth_stencil_state: Some(d),
+            }),
+            (r.aspects & 2 != 0).then_some(SetStencilFrontReferenceValue {
+                front_reference_value: r.front_ref,
+                back_reference_value: r.back_ref,
+            }),
         ]
         .into_iter()
         .flatten()
@@ -199,10 +338,25 @@ impl Draw<'_> {
                     samplers: &self.samplers,
                     range: NsRange::new(s.index, 1),
                 }),
-                Some(DrawPrimitives {
-                    primitive_type: s.primitive.into(),
-                    vertex_start: s.start.into(),
-                    vertex_count: s.count.into(),
+                Some(if let Some(indices) = &self.indices {
+                    DrawIndexedPrimitivesBase {
+                        primitive_type: s.primitive.into(),
+                        index_count: s.count.into(),
+                        index_type: u64::from(r.index_size == 4),
+                        index_buffer: indices,
+                        index_buffer_offset: 0,
+                        instance_count: r.instances.into(),
+                        base_vertex: r.base_vertex.into(),
+                        base_instance: r.base_instance.into(),
+                    }
+                } else {
+                    DrawPrimitivesBase {
+                        primitive_type: s.primitive.into(),
+                        vertex_start: s.start.into(),
+                        vertex_count: s.count.into(),
+                        instance_count: r.instances.into(),
+                        base_instance: r.base_instance.into(),
+                    }
                 }),
                 Some(EndEncoding),
             ]
@@ -355,7 +509,7 @@ impl Client {
             self.objects.remove(&a)?;
             return Some(1);
         }
-        if op != 4 && self.objects.len() >= 4096 {
+        if !matches!(op, 4 | 7 | 8) && self.objects.len() >= 4096 {
             return None;
         }
         let device = PLATFORM
@@ -363,6 +517,95 @@ impl Client {
             .system_default_device()?;
         let on = OnFault::Return;
         let object = match op {
+            6 if matches!(a, 252 | 260) && data.len() == 8 => {
+                let w = u32::from_le_bytes(data[..4].try_into().ok()?);
+                let h = u32::from_le_bytes(data[4..].try_into().ok()?);
+                layout(w, h, w.checked_mul(4)?)?;
+                Object::Attachment(device.new_texture_for_views(&TextureDesc {
+                    pixel_format: a.into(),
+                    width: w.into(),
+                    height: h.into(),
+                    usage: 4,
+                    resource_options: Some(0x20),
+                    ..Default::default()
+                })?)
+            }
+            7 | 8 if data.is_empty() => {
+                let (w, h, bytes) = output?;
+                let Object::Attachment(tex) = self.objects.get(&a)? else {
+                    return None;
+                };
+                if tex.width() != w as u64
+                    || tex.height() != h as u64
+                    || !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2))
+                {
+                    return None;
+                }
+                let row = w as usize * if b == 2 { 1 } else { 4 };
+                let pitch = row.next_multiple_of(256);
+                let len = pitch * h as usize;
+                let buf = device.new_buffer_of_length(on, len as u64, 0).ok()??;
+                let queue = device.new_command_queue()?;
+                let cb = queue.command_buffer(on).ok()??;
+                let enc = cb.blit_encoder(on).ok()??;
+                let size = MtlSize::new(w.into(), h.into(), 1);
+                let copy = if op == 8 {
+                    // SAFETY: the fresh shared buffer has len bytes and has not been submitted.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(buf.contents().as_ptr::<u8>(), len)
+                    };
+                    for (src, d) in bytes.chunks_exact(row).zip(dst.chunks_exact_mut(pitch)) {
+                        d[..row].copy_from_slice(src);
+                    }
+                    BlitCmd::CopyBufferToTextureOptions {
+                        source_buffer: Some(&buf),
+                        source_offset: 0,
+                        source_bytes_per_row: pitch as u64,
+                        source_bytes_per_image: len as u64,
+                        source_size: size,
+                        destination_texture: Some(tex),
+                        destination_slice: 0,
+                        destination_level: 0,
+                        destination_origin: MtlOrigin::default(),
+                        options: b.into(),
+                    }
+                } else {
+                    BlitCmd::CopyTextureToBufferOptions {
+                        source_texture: Some(tex),
+                        source_slice: 0,
+                        source_level: 0,
+                        source_origin: MtlOrigin::default(),
+                        source_size: size,
+                        destination_buffer: Some(&buf),
+                        destination_offset: 0,
+                        destination_bytes_per_row: pitch as u64,
+                        destination_bytes_per_image: len as u64,
+                        options: b.into(),
+                    }
+                };
+                for cmd in [copy, BlitCmd::EndEncoding] {
+                    if !enc.encode(on, cmd).ok()?.recorded() {
+                        return None;
+                    }
+                }
+                cb.commit(on).ok()?;
+                cb.wait_until_completed(on).ok()?;
+                if cb.status() != CommandBufferStatus::COMPLETED {
+                    return None;
+                }
+                if op == 7 {
+                    // SAFETY: submission is complete and the buffer remains owned here.
+                    let src =
+                        unsafe { std::slice::from_raw_parts(buf.contents().as_ptr::<u8>(), len) };
+                    if b == 2 {
+                        bytes[row * h as usize..].fill(0);
+                    }
+                    for (s, d) in src.chunks_exact(pitch).zip(bytes.chunks_exact_mut(row)) {
+                        d.copy_from_slice(&s[..row]);
+                    }
+                }
+                return Some(1);
+            }
             1 if data.starts_with(b"MTLB") => {
                 Object::Library(device.new_library(data).ok()?.ok()??)
             }
@@ -409,15 +652,18 @@ impl Client {
                 let (header, args) = data.split_at_checked(size_of::<State>())?;
                 // SAFETY: State has only integer and floating fields, and header has exactly its size.
                 let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
+                let (raster, args) = Raster::decode(b, args)?;
                 let v = s.viewport;
                 let r = s.scissor;
                 if s.primitive > 4
                     || !(1..=1_048_576).contains(&s.count)
                     || s.start.checked_add(s.count).is_none()
-                    || b > 1
                     || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
                     || args.len()
-                        != s.vertex_len as usize + s.fragment_len as usize + s.sample_len as usize
+                        != s.vertex_len as usize
+                            + s.fragment_len as usize
+                            + s.sample_len as usize
+                            + (raster.index_size * s.count) as usize
                     || r.width == 0
                     || r.height == 0
                     || r.x.checked_add(r.width)? > w.into()
@@ -468,13 +714,46 @@ impl Client {
                     Some(buffers)
                 };
                 let (vs, rest) = args.split_at(s.vertex_len as usize);
-                let (fs, data) = rest.split_at(s.fragment_len as usize);
+                let (fs, rest) = rest.split_at(s.fragment_len as usize);
+                let (data, indices) = rest.split_at(s.sample_len as usize);
+                let (attachment, depth) = if raster.aspects == 0 {
+                    (None, None)
+                } else {
+                    let Object::Attachment(tex) = self.objects.get(&raster.handle)? else {
+                        return None;
+                    };
+                    if tex.width() != u64::from(w)
+                        || tex.height() != u64::from(h)
+                        || tex.pixel_format() != u64::from(raster.format)
+                        || (raster.aspects & 2 != 0 && raster.format != 260)
+                    {
+                        return None;
+                    }
+                    let desc = DepthStencilDesc {
+                        depth_compare_function: Some(raster.compare.into()),
+                        depth_write_enabled: Some(raster.write != 0),
+                        front: raster.front.decode()?,
+                        back: raster.back.decode()?,
+                    };
+                    (
+                        Some(tex),
+                        Some(device.new_depth_stencil_state(&desc).ok()??),
+                    )
+                };
                 let sample = if data.is_empty() {
                     None
                 } else {
                     Some(Sample::decode(data)?)
                 };
                 let draw = Draw {
+                    raster,
+                    attachment,
+                    depth,
+                    indices: if indices.is_empty() {
+                        None
+                    } else {
+                        Some(buffer(indices)?)
+                    },
                     sample: sample.as_ref(),
                     samplers: [sample.as_ref().map(|s| &s.sampler)],
                     pipeline,
@@ -527,7 +806,7 @@ pub unsafe extern "C" fn wsm_reims_close_v1(client: *mut Mutex<Client>) {
 }
 
 /// # Safety
-/// The client must be live. Input and writable, tightly packed BGRA pixels
+/// The client must be live. Input and writable, tightly packed four-byte pixels (stencil uses the first width*height bytes)
 /// must be disjoint and valid for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wsm_reims_command_v1(
@@ -550,7 +829,7 @@ pub unsafe extern "C" fn wsm_reims_command_v1(
         } else {
             unsafe { std::slice::from_raw_parts(input, len as usize) }
         };
-        let output = if op == 4 {
+        let output = if matches!(op, 4 | 7 | 8) {
             if pixels.is_null() {
                 return None;
             }

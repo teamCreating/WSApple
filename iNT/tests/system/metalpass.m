@@ -39,7 +39,18 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 + (instancetype)new;
 @property(copy) id preprocessorMacros;
 @end
+@interface MTLStencilDescriptor
++ (instancetype)new;
+@property UInt stencilCompareFunction, depthStencilPassOperation;
+@end
+@interface MTLDepthStencilDescriptor
++ (instancetype)new;
+@property UInt depthCompareFunction;
+@property(getter=isDepthWriteEnabled) _Bool depthWriteEnabled;
+@property(copy) id frontFaceStencil, backFaceStencil;
+@end
 @interface MTLRenderPipelineDescriptor
+@property UInt depthAttachmentPixelFormat, stencilAttachmentPixelFormat;
 + (instancetype)new;
 @property(readonly) id vertexDescriptor;
 @property(retain) id vertexFunction, fragmentFunction;
@@ -87,6 +98,13 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
 - (UInt)functionType;
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
+- (id)newDepthStencilStateWithDescriptor:(id)d;
+- (void)setDepthStencilState:(id)d;
+- (void)setStencilReferenceValue:(uint32_t)ref;
+- (void)setFragmentBuffers:(const id *)b offsets:(const UInt *)o withRange:(ByteRange)r;
+- (void)drawIndexedPrimitives:(UInt)t indexCount:(UInt)n indexType:(UInt)k indexBuffer:(id)b indexBufferOffset:(UInt)o;
+- (void)drawIndexedPrimitives:(UInt)t indexCount:(UInt)n indexType:(UInt)k indexBuffer:(id)b indexBufferOffset:(UInt)o
+              instanceCount:(UInt)i baseVertex:(long)v baseInstance:(UInt)first;
 - (void)setRenderPipelineState:(id)pipeline;
 - (void)setVertexBytes:(const void *)bytes length:(UInt)length atIndex:(UInt)index;
 - (void)setFragmentBytes:(const void *)bytes length:(UInt)length atIndex:(UInt)index;
@@ -383,6 +401,92 @@ static id shader(id device, const char *path, id name) {
     return function;
 }
 
+static int indexedDepth(id device, id queue, MTLRenderPipelineDescriptor *desc) {
+    desc.depthAttachmentPixelFormat = desc.stencilAttachmentPixelFormat = 260;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+    d.depthCompareFunction = 1; // less
+    d.depthWriteEnabled = 1;
+    MTLStencilDescriptor *face = [MTLStencilDescriptor new];
+    face.stencilCompareFunction = 7;
+    face.depthStencilPassOperation = 2; // replace
+    d.frontFaceStencil = d.backFaceStencil = face;
+    id state = [device newDepthStencilStateWithDescriptor:d];
+    [(id)face release];
+    [(id)d release];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+        width:width height:height mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 4;
+    id color = [device newTextureWithDescriptor:td];
+    td.storageMode = 2;
+    td.pixelFormat = 260;
+    id ds = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.texture = color;
+    pass.depthAttachment.texture = pass.stencilAttachment.texture = ds;
+    c.storeAction = pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = 1;
+    c.loadAction = pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = 2;
+    c.clearColor = (Color){0,0,1,1};
+    pass.depthAttachment.clearDepth = 1;
+    pass.stencilAttachment.clearStencil = 9;
+    id readback = [device newBufferWithLength:width*height*5 options:0];
+    if (!state || !pipeline || !color || !ds || !readback) return 64;
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setDepthStencilState:state];
+    float shape[] = {-1,-1,4,4};
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    for (int i = 0; i < 2; ++i) {
+        float tint[] = {!i,i,0,1};
+        [enc setFragmentBytes:tint length:sizeof tint atIndex:0];
+        [enc setViewport:(Viewport){0,0,width,height,i ? 0.75 : 0.25,1}];
+        [enc setScissorRect:(Scissor){i ? 8 : 2,3,10,8}];
+        [enc setStencilReferenceValue:20+i];
+        id indices = [device newBufferWithLength:16 options:0];
+        if (!indices) return 65;
+        if (!i) {
+            [enc drawIndexedPrimitives:3 indexCount:3 indexType:0 indexBuffer:indices indexBufferOffset:2];
+            uint16_t *p = [indices contents];
+            p[0] = p[1] = 0; p[2] = 1; p[3] = 2;
+        } else {
+            [enc drawIndexedPrimitives:3 indexCount:3 indexType:1 indexBuffer:indices indexBufferOffset:4
+                          instanceCount:1 baseVertex:-1 baseInstance:2];
+            uint32_t *p = [indices contents];
+            p[0] = p[1] = 1; p[2] = 2; p[3] = 3;
+        }
+        [indices release];
+    }
+    [enc endEncoding];
+    id copy = [cmd blitCommandEncoder];
+    for (int i = 0; i < 2; ++i)
+        [copy copyFromTexture:ds sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0} sourceSize:(Size){width,height,1}
+            toBuffer:readback destinationOffset:i*width*height*4 destinationBytesPerRow:width*(i ? 1 : 4)
+            destinationBytesPerImage:0 options:1+i];
+    [copy endEncoding];
+    [cmd commit];
+    if ([cmd status] != 4) return 66;
+    uint32_t pixels[height][width];
+    [color getBytes:pixels bytesPerRow:width*4 fromRegion:(Region){0,0,0,width,height,1} mipmapLevel:0];
+    float *depth = [readback contents];
+    uint8_t *stencil = (uint8_t *)(depth + width*height);
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+        int active = y >= 3 && y < 11 && x >= 2 && x < 18;
+        int near = active && x < 12;
+        if (pixels[y][x] != (near ? 0xffff0000u : active ? 0xff00ff00u : 0xff0000ffu)) return 67;
+        if (depth[y*width+x] != (near ? 0.25f : active ? 0.75f : 1.0f)) return 68;
+        if (stencil[y*width+x] != (near ? 20 : active ? 21 : 9)) return 69;
+    }
+    [readback release];
+    [color release];
+    [ds release];
+    [state release];
+    [pipeline release];
+    return 0;
+}
+
 static int draw(id device, id queue, int variant) {
     id v, f;
     if (variant) {
@@ -459,6 +563,10 @@ static int draw(id device, id queue, int variant) {
         format.writeMask = 12; // red and green, preserve blue and alpha
     }
     id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    if (variant == 1) {
+        int result = indexedDepth(device, queue, desc);
+        if (result) return result;
+    }
     [(id)desc release];
     if (!pipeline) return 53;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
@@ -485,7 +593,7 @@ static int draw(id device, id queue, int variant) {
         [enc setVertexBuffer:positions offset:16 atIndex:2];
         [positions release];
         colors = [device newBufferWithLength:48 options:0];
-        [enc setFragmentBuffer:colors offset:16 atIndex:27];
+        [enc setFragmentBuffers:(id[]){0,colors} offsets:(UInt[]){0,16} withRange:(ByteRange){26,2}];
     } else [enc setVertexBytes:shape length:sizeof shape atIndex:0];
     id image = 0, clamp = 0;
     if (variant == 3) {
