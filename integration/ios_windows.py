@@ -373,7 +373,7 @@ def query_train(shortcut, train, record):
         print(f"Online routing query {train} displayed train and date rows.", flush=True)
 
 
-def exercise(options):
+def experiment_metadata(firmware, guest_model):
     host_command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
                     "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
                     "$os=Get-CimInstance Win32_OperatingSystem; "
@@ -381,13 +381,22 @@ def exercise(options):
                     "os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
     host = json.loads(subprocess.check_output(
         ["pwsh", "-NoProfile", "-NonInteractive", "-Command", host_command], text=True))
+    return {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "host": host,
+        "guest_model_label": guest_model,
+        "guest_os": {key: firmware[key] for key in ("version", "build")},
+    }
 
+
+def exercise(options):
     def record(name, image):
-        if options.evidence:
+        if experiment:
             metadata = PngInfo()
-            metadata.add_text("WSApple experiment host", json.dumps(host, ensure_ascii=False))
-            metadata.add_text("WSApple guest model", options.guest_model or "")
-            metadata.add_text("WSApple guest iOS", f"{info['firmware']['version']} ({info['firmware']['build']})")
+            metadata.add_text("WSApple experiment host", json.dumps(experiment["host"], ensure_ascii=False))
+            metadata.add_text("WSApple guest model", experiment["guest_model_label"])
+            guest = experiment["guest_os"]
+            metadata.add_text("WSApple guest iOS", f"{guest['version']} ({guest['build']})")
             image.save(options.evidence / (name + ".png"), pnginfo=metadata)
 
     if options.evidence:
@@ -396,16 +405,10 @@ def exercise(options):
         workspace = Path(temp) / "工作 区"
         info = json.loads(subprocess.check_output([options.tool, "prepare", "--source",
                                                    options.sysroot, "--out", workspace]))
-        if options.evidence:
-            report = {
-                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "host": host,
-                "guest_model_label": options.guest_model,
-                "guest_os": {"version": info["firmware"]["version"],
-                             "build": info["firmware"]["build"]},
-            }
+        experiment = experiment_metadata(info["firmware"], options.guest_model) if options.evidence else None
+        if experiment:
             (options.evidence / "experiment.json").write_text(
-                json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                json.dumps(experiment, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print("iOS", info["firmware"]["version"], info["firmware"]["build"], flush=True)
         labels = [key for key in ("calculator", "filemanager", "routing") if getattr(options, key)]
         for label, identifier, digest in verified_releases(*labels):
@@ -425,7 +428,7 @@ def exercise(options):
             elif label == "routing":
                 samples = exercise_routing(workspace, primary, ipa, record, options.activation_repeat)
                 if samples:
-                    write_activation_report(options, info, samples, ipa)
+                    write_activation_report(options, experiment, identifier, samples, ipa)
                 if options.routing_train:
                     online = Shortcut(options, workspace, desktop, "routing-online", identifier,
                                       "-Temporary", "-Network", "client")
@@ -476,27 +479,15 @@ def activation_metrics(content):
     return metrics
 
 
-def write_activation_report(options, firmware, samples, ipa):
-    command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
-               "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
-               "$os=Get-CimInstance Win32_OperatingSystem; "
-               "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; os=$os.Caption; build=$os.BuildNumber} | ConvertTo-Json -Compress")
-    host = json.loads(subprocess.check_output(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", command], text=True))
+def write_activation_report(options, experiment, identifier, samples, ipa):
     log_seen, restored, client_ready, content, request, returned, attempts = zip(*samples)
     def digest(path):
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
 
     report = {
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": host,
-        "guest_model_label": options.guest_model,
-        "guest_os": {
-            "version": firmware["firmware"]["version"],
-            "build": firmware["firmware"]["build"],
-        },
-        "application": "moe.railway.ios",
+        **experiment,
+        "application": identifier,
         "repeat": len(samples),
         "latency_definition": "elapsed from shell invocation request to each observation, ending with restored Favorites content",
         "clock": "Windows QueryPerformanceCounter",
@@ -526,7 +517,7 @@ def write_activation_report(options, firmware, samples, ipa):
         print(f"{field}={report[field]} (limit {target['limit_ms']} ms, {status})", flush=True)
 
 
-if __name__ == "__main__":
+def parse_options(args=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("tool", "host", "sysroot"):
         parser.add_argument("--" + argument, type=Path, required=True)
@@ -535,8 +526,8 @@ if __name__ == "__main__":
     parser.add_argument("--routing-train", help="also query this train number online in a fresh container")
     parser.add_argument("--activation-repeat", type=int, default=0,
                         help="measure this many routing window restores")
-    parser.add_argument("--guest-model", help="explicit guest model label for activation measurements")
-    options = parser.parse_args()
+    parser.add_argument("--guest-model", type=str.strip, help="actual guest model label for saved evidence")
+    options = parser.parse_args(args)
     if options.routing_train is not None:
         if not options.routing or not re.fullmatch(r"[A-Za-z]*[0-9]+", options.routing_train):
             parser.error("--routing-train requires --routing and a train number such as G2")
@@ -544,8 +535,12 @@ if __name__ == "__main__":
         parser.error("--activation-repeat must be between 0 and 64")
     if options.activation_repeat and (not options.routing or not options.evidence):
         parser.error("--activation-repeat requires --routing and --evidence")
-    if options.activation_repeat and not options.guest_model:
-        parser.error("--activation-repeat requires an explicit --guest-model label")
+    if options.evidence and not options.guest_model:
+        parser.error("--evidence requires an explicit --guest-model label")
     if bool(options.calculator) != bool(options.filemanager) or not (options.calculator or options.routing):
         parser.error("supply --calculator and --filemanager together, --routing, or both")
-    exercise(options)
+    return options
+
+
+if __name__ == "__main__":
+    exercise(parse_options())

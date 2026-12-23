@@ -1,8 +1,50 @@
 """Exercise Phase 5B report calculations without booting a guest."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from ios_windows import activation_metrics, restore_request_times
+from ios_windows import activation_metrics, experiment_metadata, parse_options, restore_request_times, write_activation_report
+
+
+class ExperimentEvidence(unittest.TestCase):
+    args = ["--tool", "tool.exe", "--host", "host.exe", "--sysroot", "firmware", "--routing", "routing.ipa"]
+
+    def test_saved_evidence_requires_guest_model(self):
+        for extra in ([], ["--guest-model", "  "]):
+            with self.subTest(extra=extra), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit):
+                    parse_options([*self.args, "--evidence", "evidence", *extra])
+                self.assertIn("--evidence requires an explicit --guest-model", errors.getvalue())
+        self.assertIsNone(parse_options(self.args).evidence)
+        options = parse_options([*self.args, "--evidence", "evidence", "--guest-model", "  Test Guest  "])
+        self.assertEqual(options.guest_model, "Test Guest")
+
+    def test_activation_report_reuses_metadata_and_actual_bundle_identifier(self):
+        firmware = {"version": "1.2", "build": "3E4", "device_class": None}
+        host_model = {"model": "Test Host", "build": "12345"}
+        with patch("ios_windows.subprocess.check_output", return_value=json.dumps(host_model)) as query:
+            experiment = experiment_metadata(firmware, "Test Guest")
+            self.assertEqual(experiment["guest_os"], {"version": "1.2", "build": "3E4"})
+            self.assertEqual(experiment["guest_model_label"], "Test Guest")
+            self.assertEqual(experiment["host"], host_model)
+            with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                directory = Path(tmp)
+                options = SimpleNamespace(evidence=directory, tool=directory / "wsapple.exe",
+                                          host=directory / "iuwp.exe")
+                ipa = directory / "fixture.ipa"
+                for path in (options.tool, options.tool.with_name("wsapple-window.exe"), options.host, ipa):
+                    path.write_bytes(b"fixture")
+                write_activation_report(options, experiment, "test.example.fixture", [(1, 2, 3, 4, 1, 2, 1)], ipa)
+                report = json.loads((directory / "activation-performance.json").read_text(encoding="utf-8"))
+            query.assert_called_once()
+        self.assertEqual({key: report[key] for key in experiment}, experiment)
+        self.assertEqual(report["application"], "test.example.fixture")
 
 
 class RestoreRequestTimes(unittest.TestCase):

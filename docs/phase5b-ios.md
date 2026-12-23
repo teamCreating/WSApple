@@ -77,10 +77,12 @@ python -B iNT/tests/trust_assets.py $system
 
 ## Reproduce the acceptance run
 
-Run the suite in an interactive Windows session. It verifies the IPA hashes against the [iNT compatibility catalog](../iNT/docs/compatibility.json), registers the extracted system in a disposable workspace and opens real shell links on a private Win32 desktop. It leaves personal app data and the interactive desktop alone. Omit `-Evidence` to skip the five PNG captures.
+Run the suite in an interactive Windows session. It verifies the IPA hashes against the [iNT compatibility catalog](../iNT/docs/compatibility.json), registers the extracted system in a disposable workspace and opens real shell links on a private Win32 desktop. It leaves personal app data and the interactive desktop alone. When saving evidence, supply the actual model and board of the guest firmware. The suite records the Windows host model and the iOS version and build separately. Omit `-Evidence` to skip saved captures.
 
 ```powershell
-./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -CalculatorIpa $calculator -FileManagerIpa $editor -Evidence .local/phase5b/evidence
+$guestModel = 'iPhone14,7 (d27ap)'  # Change this to match your firmware.
+./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -CalculatorIpa $calculator -FileManagerIpa $editor `
+  -Evidence .local/phase5b/editor-evidence -ExperimentGuestModel $guestModel
 ```
 
 For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. The suite uses the x64 `iuwp.exe`. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
@@ -108,7 +110,8 @@ Rebuild the native iNT host first. Use a local, unencrypted copy of 交路查询
 
 ```powershell
 $routing = '.local/phase5b/routing.ipa'
-./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -RoutingIpa $routing -Evidence .local/phase5b/evidence
+./test.ps1 -Suite Phase5B-iOS -IosSysroot "$workspace/firmware" -RoutingIpa $routing `
+  -Evidence .local/phase5b/routing-evidence -ExperimentGuestModel $guestModel
 ```
 
 On 2026-12-21, the Windows 11 x64 host ran all three apps against iOS 27.3 (24C69). The guest's dyld found `EMURoutingTrackerFramework.framework` under `/App/Frameworks`. The earlier host returned `EACCES` from `F_ADDFILESIGS_RETURN` because 53 ordinary SHA-256 slots differed from the unencrypted file. All 85 hashes in the CodeDirectory's pre-encryption table matched, covering 346,576 bytes. The loader now checks one complete table for eligible read-only app libraries. This checks file integrity and grants no signing identity or entitlements. A separate test changed the final covered byte of a disposable copy and dyld rejected it.
@@ -133,13 +136,27 @@ On 2026-12-23, after buffering workspace manifest reads, 30 restorations on LENO
 
 The report compares the unrounded nearest ranks against inclusive limits of 300 ms for P50 and 500 ms for P95. Each entry under `targets` includes `limit_ms` and `met`. Check both results separately from the functional exit status. An exceeded limit leaves the requested network check enabled. Run the metric tests with `./iNT/.venv/Scripts/python.exe -B -m unittest discover -s integration -p test_ios_activation.py`.
 
+### Latest acceptance on Windows 11 x64
+
+Both runs below used host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. The guest was iPhone14,7 (d27ap), iOS 27.3 build 24C69. The native runtime was built from `06199a9` and both runs used the same launcher, host and routing IPA digests.
+
+| Run on 2026-12-23 | Verified behavior | Restores | P50 | P95 |
+| --- | --- | ---: | ---: | ---: |
+| Routing with live G2 query | Embedded framework, same-window Favorites restoration, fresh HTTPS query with populated rows | 64 | 222.69 ms | 640.76 ms (over 500 ms) |
+| Calculator, FileManager and offline routing | Calculation and isolation, temporary cleanup, Chinese text composition and cancel/save, embedded framework and same-window Favorites restoration | 64 | 216.81 ms | 255.19 ms |
+
+Both functional runs passed. Eight of 64 restores in the online-enabled suite took more than 500 ms. The query ran after the latency samples were collected. The recorded delay accumulated before the native restore request in some samples and after it in others. The second suite met both targets. The tail latency target remains inconsistent across these runs. Both reports and their associated captures are in the ignored workstation directory `.local/phase5b/21RK00A5CD-d27ap-24C69-mincore`.
+
+Windows 10 22H2, Windows on ARM64, manual taskbar switching and physical IME candidate selection remain unverified. The automated suite uses a private Win32 desktop and does not interact with the visible Windows taskbar.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
 
 ```powershell
 python -X utf8 -B integration/ios_window_network.py --sysroot $system
-./test.ps1 -Suite Phase5B-iOS -IosSysroot $system -RoutingIpa $routing -RoutingTrain G2 -Evidence .local/phase5b/evidence
+./test.ps1 -Suite Phase5B-iOS -IosSysroot $system -RoutingIpa $routing -RoutingTrain G2 `
+  -Evidence .local/phase5b/online-evidence -ExperimentGuestModel $guestModel
 ```
 
 On 2026-12-21, the x64 host resolved names through Windows and the iOS 27.3 `trustd` evaluated the server certificates. A live G2 query returned multiple trainsets and dates for Shanghai Hongqiao to Beijing South. The test checks for populated rows and a successful TLS trust evaluation. It saves `routing-online.png` when requested. Results depend on the live service. The widget and station-pair searches remain untested.

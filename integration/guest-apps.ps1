@@ -54,11 +54,15 @@ if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
     $options += '--routing-train', $RoutingTrain
 }
 if ($ActivationRepeat) {
-    if ($Suite -ne 'Phase5B-iOS' -or !$RoutingIpa -or !$ExperimentGuestModel) {
-        throw 'Activation measurements require Phase5B-iOS, -RoutingIpa and -ExperimentGuestModel.'
+    if ($Suite -ne 'Phase5B-iOS' -or !$RoutingIpa -or !$Evidence) {
+        throw 'Activation measurements require Phase5B-iOS, -RoutingIpa and -Evidence.'
     }
-    $options += '--activation-repeat', $ActivationRepeat, '--guest-model', $ExperimentGuestModel
-} elseif ($ExperimentGuestModel) {
+    $options += '--activation-repeat', $ActivationRepeat
+}
+if ($Suite -ne 'Phase4' -and $Evidence -and [string]::IsNullOrWhiteSpace($ExperimentGuestModel)) {
+    throw 'Phase 5B evidence requires -ExperimentGuestModel with the actual guest model.'
+}
+if ($ExperimentGuestModel) {
     $options += '--guest-model', $ExperimentGuestModel
 }
 if ($Evidence) {
