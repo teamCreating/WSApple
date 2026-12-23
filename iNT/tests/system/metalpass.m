@@ -599,7 +599,7 @@ static int draw(id device, id queue, int variant) {
     if (variant == 3) {
         MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
             width:2 height:1 mipmapped:0];
-        src.storageMode = 0;
+        src.storageMode = 2;
         src.usage = 1;
         image = [device newTextureWithDescriptor:src];
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
@@ -629,6 +629,10 @@ static int draw(id device, id queue, int variant) {
         [enc setFragmentSamplerState:0 atIndex:0];
         uint32_t texels[] = {0xffff0000, 0xff00ff00};
         [image replaceRegion:(Region){0,0,0,2,1,1} mipmapLevel:0 withBytes:texels bytesPerRow:8];
+        uint32_t hidden[2] = {1,2};
+        [image getBytes:hidden bytesPerRow:8 fromRegion:(Region){0,0,0,2,1,1} mipmapLevel:0];
+        if (hidden[0] != 1 || hidden[1] != 2) return 70;
+        memset(texels, 0, sizeof texels);
         [image release];
     } else if (variant == 4) {
         [enc setFragmentBuffer:0 offset:0 atIndex:27];

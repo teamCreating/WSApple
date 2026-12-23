@@ -364,7 +364,10 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
 - (void)transfer:(void *)data row:(UInt)row image:(UInt)image region:(Region)region
            level:(UInt)level slice:(UInt)slice upload:(_Bool)upload {
     TextureSpan local, external = {data, row, image};
-    if (layout.storage || !data || !textureSpan(self, slice, level, region.origin, region.size, &local)) return;
+    // Accept replaceRegion uploads into the internal color staging image. The
+    // backend consumes this copy at submission. Private reads still require a blit.
+    if (layout.storage && (!upload || layout.format == depth32 || layout.format == depth32Stencil8)) return;
+    if (!data || !textureSpan(self, slice, level, region.origin, region.size, &local)) return;
     UInt bytes = region.size.width * layout.texel;
     if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
     os_unfair_lock_lock(&lock);

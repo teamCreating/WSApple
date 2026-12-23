@@ -1791,3 +1791,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Added versioned drawing with deferred 16-bit and 32-bit index reads, instancing, raster and depth/stencil state and ranged bindings. Keep the depth and stencil planes resident across draws and synchronize dirty planes on demand. The original draw formats remain readable.
 
 Rebuilt the x64 host, release WSM bridge and strict ARM64 guest tests. Both GPU tests passed including 14 successful draws. The overlapping indexed geometry test checks every color, depth and stencil value, nonzero index offsets and signed base vertex. Phigros 4.2.0 build 5 now passes the previous selector exceptions. Runs av-20261223T232333+0800 and av-20261223T232421+0800 exited normally at drawable 9 and 37. Both captures were solid. The latter submitted 124914 and 819680 silent audio frames. The resource provider still reported an invalid bundle path. Game acceptance remains open.
+
+## 2026-12-23T23:32:01.5141236+08:00 — Stage private color uploads for iOS Metal sampling
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Keep a checked copy of replaceRegion color uploads in the private staging image for later sampling. Direct getBytes reads remain unavailable. The GPU regression now overwrites the original input before submission and checks both sampling and read isolation. Both GPU tests passed with strict ARM64 builds before and after removing temporary pixel probes.
+
+Phigros 4.2.0 build 5 on client networking showed the Pigeon Games and TapTap splash at drawable 9 with 5195 nonblack pixels in av-20261223T232854+0800. With probes removed, av-20261223T233056+0800 exited normally at drawable 121 and submitted 109056 nonzero frames at 48 kHz. That capture was black, a later render pipeline failed and the resource provider still reported an invalid path. Physical audio output and playability are unverified.
