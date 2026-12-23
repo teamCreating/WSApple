@@ -1665,3 +1665,13 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 The real Phigros window run progressed past buffer-to-texture blits and reached command-buffer debug-group and completion-handler calls. The Metal plug-in now accepts those selectors and invokes completion blocks synchronously because command submission is synchronous. A fresh run passed the debug-group stage and entered Unity shader compilation, with repeated MTLCompilerService XPC_ERROR_CONNECTION_INVALID messages. It ended by guest execution budget, without a selector exception. Phigros audio submitted 824,928 frames in that run and remained unverified for nonzero samples in the game path.
 
 The independent Metal GPU regression passed both tests after rebuilding the plug-in. Modules, the two audio tests, five firmware display tests and the prior lifecycle suite remain green. The new methods do not claim shader compilation, drawable presentation, playable Phigros or audible game output. The untracked research report already present in the workspace was left untouched.
+
+## 2026-12-23T21:17:08.1066671+08:00 — Defer Metal blits and completion blocks until command submission
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Correction to ea5a81e and a225713. Those versions accepted blit messages without copying data and called completion handlers at registration. The 129,975 silent frames in the earlier 20:48 entry came from a window run. The black image came from a separate capture.
+
+Record ordered buffer fills, buffer uploads and texture region copies. Validate before executing, preserve retained and borrowed resource lifetimes, and order locks across queues. Copy native blocks and call them in order outside the queue lock after publishing terminal status. Both GPU tests passed with rebuilt guest binaries. The probe checks padded uploads, early releases, vertical overlap, invalid pitch, multiple encoders, descriptor snapshots, completion reentry and duplicate commit.
+
+Phigros 4.2.0 build 5 window trace phigros-window-20261223T211402+0800.log ended at the 45 s execution limit with exit 125. The first audio stream stopped with 135,027 silent frames. The compiler connection and local asset provider failed again. No playable output verified.

@@ -9,14 +9,16 @@ extern id IORegistryEntryCreateCFProperty(unsigned, id, void *, unsigned);
 extern void *calloc(size_t, size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
+extern void *memmove(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
 extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
 typedef unsigned long UInt;
 typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
 typedef struct { Origin origin; Size size; } Region;
 typedef struct { UInt size, align; } SizeAndAlign;
-typedef void (*IuwpBlockInvoke)(void *, id);
-typedef struct { void *isa; int flags; int reserved; IuwpBlockInvoke invoke; void *descriptor; } IuwpBlock;
+typedef void (^Completion)(id);
+typedef struct { UInt location, length; } ByteRange;
 enum { texture2D = 2, bgra8 = 80, renderTarget = 4, loadClear = 2, store = 1 };
 enum { pending = 0, committed = 2, completed = 4, failed = 5 };
 
@@ -26,10 +28,17 @@ __attribute__((objc_root_class))
 + (instancetype)new;
 - (instancetype)init;
 - (instancetype)retain;
+- (id)copy;
 - (instancetype)autorelease;
 - (void)release;
 - (void)dealloc;
 - (_Bool)isKindOfClass:(Class)cls;
+@end
+@interface NSMutableArray : NSObject
+- (void)addObject:(id)value;
+- (id)objectAtIndex:(UInt)index;
+- (id)lastObject;
+- (UInt)count;
 @end
 @interface _MTLDevice : NSObject
 @end
@@ -86,6 +95,7 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 
 @interface IUWPGPUBuffer : NSObject {
 @public
+    uint32_t lock;
     void *storage;
     Range allocation;
 }
@@ -222,24 +232,160 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 }
 @property(nonatomic, retain) id device, label;
 @end
-@interface IUWPGPUPass : NSObject {
+// Encoders record operations in command order. The command buffer owns the
+// encoders, including the resources needed through synchronous submission.
+@interface IUWPGPUEncoder : NSObject {
+@public
+    _Bool ended, invalid, keep;
+    id device;
+}
+@property(nonatomic, retain) id label;
+- (int)execute;
+@end
+@implementation IUWPGPUEncoder
+- (void)endEncoding { ended = 1; }
+- (int)execute { return -1; }
+- (void)dealloc {
+    [device release];
+    [_label release];
+    [super dealloc];
+}
+@end
+
+@interface IUWPGPUPass : IUWPGPUEncoder {
 @public
     IuwpClearColor color;
-    _Bool ended;
+    IUWPGPUTexture *target;
 }
-@property(nonatomic, retain) IUWPGPUTexture *target;
-@property(nonatomic, assign) IUWPGPUTexture *unretainedTarget;
 @end
 @implementation IUWPGPUPass
-- (void)endEncoding { ended = 1; }
+- (int)execute {
+    os_unfair_lock_lock(&target->lock);
+    int status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
+    if (!status) status = iuwp_submit_frame(target->pixels, target.width, target.height, target.width * 4);
+    os_unfair_lock_unlock(&target->lock);
+    return status;
+}
 - (void)dealloc {
-    [_target release];
+    if (keep) [target release];
+    [super dealloc];
+}
+@end
+
+typedef struct Transfer {
+    struct Transfer *next;
+    id source, destination;
+    uint32_t *srcLock, *dstLock;
+    uint8_t *src, *dst;
+    UInt bytes, rows, srcPitch, dstPitch;
+    unsigned char fill;
+} Transfer;
+
+static _Bool fits(IUWPGPUTexture *t, id device, Origin o, Size s) {
+    return [t isKindOfClass:[IUWPGPUTexture class]] && t.device == device && !o.z && s.depth == 1 &&
+           s.width && s.height && o.x < t.width && o.y < t.height &&
+           s.width <= t.width - o.x && s.height <= t.height - o.y;
+}
+
+static uint8_t *pixel(IUWPGPUTexture *t, Origin o) {
+    return t->pixels + (o.y * t.width + o.x) * 4;
+}
+
+@interface IUWPGPUBlit : IUWPGPUEncoder {
+    Transfer *head, *tail;
+}
+@end
+@implementation IUWPGPUBlit
+- (void)record:(Transfer)op {
+    if (ended || invalid) return;
+    Transfer *item = calloc(1, sizeof *item);
+    if (!item) { invalid = 1; return; }
+    *item = op;
+    if (keep) {
+        [op.source retain];
+        [op.destination retain];
+    }
+    if (tail) tail->next = item;
+    else head = item;
+    tail = item;
+}
+- (void)synchronizeResource:(id)resource {
+    // Shared resources have a single backing store. Commit serializes all writes.
+    if ((![resource isKindOfClass:[IUWPGPUTexture class]] && ![resource isKindOfClass:[IUWPGPUBuffer class]]) ||
+        [resource device] != device || [resource storageMode]) invalid = 1;
+}
+- (void)copyFromTexture:(IUWPGPUTexture *)src sourceSlice:(UInt)slice sourceLevel:(UInt)level
+           sourceOrigin:(Origin)o sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
+       destinationSlice:(UInt)ds destinationLevel:(UInt)dl destinationOrigin:(Origin)d {
+    if (slice || level || ds || dl || !fits(src, device, o, s) || !fits(dst, device, d, s)) {
+        invalid = 1;
+        return;
+    }
+    [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
+        .src=pixel(src, o), .dst=pixel(dst, d), .bytes=s.width * 4, .rows=s.height,
+        .srcPitch=src.width * 4, .dstPitch=dst.width * 4}];
+}
+- (void)copyFromBuffer:(IUWPGPUBuffer *)src sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row
+   sourceBytesPerImage:(UInt)image sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
+      destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)o options:(UInt)options {
+    if (slice || level || options || !fits(dst, device, o, s) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
+        src.device != device || offset > src.length) { invalid = 1; return; }
+    UInt bytes = s.width * 4, available = src.length - offset;
+    if (row < bytes || bytes > available || s.height - 1 > (available - bytes) / row ||
+        (image && image < (s.height - 1) * row + bytes)) { invalid = 1; return; }
+    [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
+        .src=(uint8_t *)src->storage + offset, .dst=pixel(dst, o), .bytes=bytes, .rows=s.height,
+        .srcPitch=row, .dstPitch=dst.width * 4}];
+}
+- (void)copyFromBuffer:(IUWPGPUBuffer *)src sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row
+   sourceBytesPerImage:(UInt)image sourceSize:(Size)s toTexture:(IUWPGPUTexture *)dst
+      destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)o {
+    [self copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:s
+               toTexture:dst destinationSlice:slice destinationLevel:level destinationOrigin:o options:0];
+}
+- (void)fillBuffer:(IUWPGPUBuffer *)dst range:(ByteRange)range value:(unsigned char)value {
+    if (![dst isKindOfClass:[IUWPGPUBuffer class]] || dst.device != device || range.location > dst.length ||
+        range.length > dst.length - range.location) { invalid = 1; return; }
+    [self record:(Transfer){.destination=dst, .dstLock=&dst->lock, .dst=(uint8_t *)dst->storage + range.location,
+        .bytes=range.length, .fill=value}];
+}
+- (int)execute {
+    for (Transfer *t = head; t; t = t->next) {
+        // Acquire in address order even for opposite copies on different queues.
+        uint32_t *first = t->dstLock, *second = t->srcLock;
+        if (first == second) second = 0;
+        if ((uintptr_t)second > (uintptr_t)first) { first = t->srcLock; second = t->dstLock; }
+        os_unfair_lock_lock(first);
+        if (second) os_unfair_lock_lock(second);
+        if (!t->src) memset(t->dst, t->fill, t->bytes);
+        else {
+            _Bool reverse = t->source == t->destination && t->dst > t->src;
+            for (UInt i = 0; i < t->rows; ++i) {
+                UInt y = reverse ? t->rows - 1 - i : i;
+                memmove(t->dst + y * t->dstPitch, t->src + y * t->srcPitch, t->bytes);
+            }
+        }
+        if (second) os_unfair_lock_unlock(second);
+        os_unfair_lock_unlock(first);
+    }
+    return 0;
+}
+- (void)dealloc {
+    while (head) {
+        Transfer *t = head;
+        head = t->next;
+        if (keep) {
+            [t->source release];
+            [t->destination release];
+        }
+        free(t);
+    }
     [super dealloc];
 }
 @end
 
 @interface IUWPGPUCommands : NSObject {
-    IUWPGPUPass *pass;
+    NSMutableArray *encoders, *handlers;
     UInt state;
 }
 @property(nonatomic, retain) IUWPGPUQueue *commandQueue;
@@ -247,30 +393,36 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 @property(nonatomic) _Bool retainedReferences;
 @property(nonatomic) UInt errorOptions;
 @end
-@interface IUWPGPUBlit : NSObject
-@end
-@implementation IUWPGPUBlit
-- (void)endEncoding {}
-- (void)synchronizeResource:(id)resource { (void)resource; }
-- (void)copyFromTexture:(id)source sourceSlice:(UInt)slice sourceLevel:(UInt)level sourceOrigin:(Origin)origin sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)destinationSlice destinationLevel:(UInt)destinationLevel destinationOrigin:(Origin)destinationOrigin { (void)source; (void)slice; (void)level; (void)origin; (void)size; (void)destination; (void)destinationSlice; (void)destinationLevel; (void)destinationOrigin; }
-- (void)copyFromBuffer:(id)source sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row sourceBytesPerImage:(UInt)image sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)origin options:(UInt)options { (void)source; (void)offset; (void)row; (void)image; (void)size; (void)destination; (void)slice; (void)level; (void)origin; (void)options; }
-- (void)fillBuffer:(id)buffer range:(struct { UInt location, length; })range value:(unsigned char)value { (void)buffer; (void)range; (void)value; }
-@end
 @implementation IUWPGPUCommands
 - (id)device { return _commandQueue.device; }
-- (void)addCompletedHandler:(id)handler {
-    // Unity uses this callback to release transient command resources. Invoke
-    // synchronously here because this backend commits synchronously as well.
-    if (handler) {
-        IuwpBlock *block = (IuwpBlock *)handler;
-        if (block->invoke) block->invoke(handler, self);
+- (void)addCompletedHandler:(Completion)handler {
+    if (!handler) return;
+    id block = [handler copy];
+    os_unfair_lock_lock(&_commandQueue->lock);
+    if (state == pending) {
+        if (!handlers) handlers = [NSMutableArray new];
+        [handlers addObject:block];
     }
+    os_unfair_lock_unlock(&_commandQueue->lock);
+    [block release];
+}
+- (id)beginEncoder:(Class)type {
+    IUWPGPUEncoder *last = [encoders lastObject];
+    if (state != pending || (last && !last->ended)) return 0;
+    if (!encoders) encoders = [NSMutableArray new];
+    IUWPGPUEncoder *encoder = [type new];
+    if (!encoder) return 0;
+    encoder->keep = _retainedReferences;
+    encoder->device = [_commandQueue.device retain];
+    [encoders addObject:encoder];
+    [encoder release];
+    return encoder;
 }
 - (void)pushDebugGroup:(id)name { (void)name; }
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(id)name { (void)name; }
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
-    if (state != pending || pass || !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
+    if (state != pending || !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
     Attachments *colors = desc.colorAttachments;
     Attachment *first = [colors objectAtIndexedSubscript:0];
     IUWPGPUTexture *target = first.texture;
@@ -279,32 +431,42 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
         first.level || first.slice || first.depthPlane) return 0;
     for (UInt i = 1; i < 8; ++i) if ([colors objectAtIndexedSubscript:i].texture) return 0;
     // Snapshot attachment state now. The caller may reuse the descriptor immediately.
-    pass = [IUWPGPUPass new];
+    IUWPGPUPass *pass = [self beginEncoder:[IUWPGPUPass class]];
     if (!pass) return 0;
-    if (_retainedReferences) pass.target = target;
-    else pass.unretainedTarget = target;
+    pass->target = _retainedReferences ? [target retain] : target;
     pass->color = first.clearColor;
     return pass;
 }
-- (id)blitCommandEncoder { return [IUWPGPUBlit new]; }
+- (id)blitCommandEncoder { return [self beginEncoder:[IUWPGPUBlit class]]; }
 - (void)commit {
     os_unfair_lock_lock(&_commandQueue->lock);
-    if (state == pending) {
-        if (!pass) state = completed;
-        else if (!pass->ended) state = failed;
-        else {
-            state = committed;
-            IUWPGPUTexture *texture = pass.target ?: pass.unretainedTarget;
-            os_unfair_lock_lock(&texture->lock);
-            int status = iuwp_gpu_clear(texture->pixels, texture.width, texture.height, pass->color);
-            if (!status && texture.width && texture.height)
-                status = iuwp_submit_frame(texture->pixels, (unsigned)texture.width,
-                                           (unsigned)texture.height, (unsigned)texture.width * 4);
-            os_unfair_lock_unlock(&texture->lock);
-            state = status ? failed : completed;
-        }
+    if (state != pending) {
+        os_unfair_lock_unlock(&_commandQueue->lock);
+        return;
     }
+    state = committed;
+    UInt count = [encoders count];
+    for (UInt i = 0; i < count; ++i) {
+        IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
+        if (!encoder->ended || encoder->invalid) { state = failed; break; }
+    }
+    for (UInt i = 0; state != failed && i < count; ++i) {
+        IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
+        if ([encoder execute]) state = failed;
+    }
+    if (state != failed) state = completed;
+    NSMutableArray *callbacks = handlers;
+    handlers = 0;
     os_unfair_lock_unlock(&_commandQueue->lock);
+    // User blocks may inspect status, release resources or submit to this queue.
+    [self retain];
+    UInt n = [callbacks count];
+    for (UInt i = 0; i < n; ++i) {
+        Completion callback = [callbacks objectAtIndex:i];
+        callback(self);
+    }
+    [callbacks release];
+    [self release];
 }
 - (UInt)status {
     os_unfair_lock_lock(&_commandQueue->lock);
@@ -314,8 +476,9 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 }
 - (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
 - (void)dealloc {
-    [pass release];
+    [encoders release];
     [_label release];
+    [handlers release];
     [_commandQueue release];
     [super dealloc];
 }

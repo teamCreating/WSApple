@@ -3,10 +3,18 @@
 typedef unsigned long UInt;
 typedef struct { double r, g, b, a; } Color;
 typedef struct { UInt x, y, z, width, height, depth; } Region;
+typedef struct { UInt x, y, z; } Origin;
+typedef struct { UInt width, height, depth; } Size;
+typedef struct { UInt location, length; } ByteRange;
 extern id MTLCreateSystemDefaultDevice(void);
 extern long write(int, const void *, UInt);
 extern void *memset(void *, int, UInt);
 
+@interface MTLCommandBufferDescriptor
++ (id)new;
+@property _Bool retainedReferences;
+@property UInt errorOptions;
+@end
 @interface MTLHeapDescriptor
 + (id)new;
 @property UInt size, storageMode;
@@ -39,7 +47,15 @@ extern void *memset(void *, int, UInt);
 - (id)commandBuffer;
 - (id)commandBufferWithDescriptor:(id)descriptor;
 - (id)commandBufferWithUnretainedReferences;
+- (void)addCompletedHandler:(void (^)(id))handler;
 - (id)blitCommandEncoder;
+- (_Bool)retainedReferences;
+- (UInt)errorOptions;
+- (void)fillBuffer:(id)buffer range:(ByteRange)range value:(unsigned char)value;
+- (void)copyFromTexture:(id)source sourceSlice:(UInt)slice sourceLevel:(UInt)level sourceOrigin:(Origin)o
+             sourceSize:(Size)s toTexture:(id)dst destinationSlice:(UInt)ds destinationLevel:(UInt)dl
+      destinationOrigin:(Origin)d;
+- (void)copyFromBuffer:(id)source sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row sourceBytesPerImage:(UInt)image sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)origin options:(UInt)options;
 - (void)synchronizeResource:(id)resource;
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)pass;
 - (void)endEncoding;
@@ -78,6 +94,13 @@ static int buffers(id device) {
 }
 
 enum { width = 37, height = 19, pitch = width + 3 };
+static int completions;
+__attribute__((noinline)) static void observe(id commands, int order, UInt expected) {
+    [commands addCompletedHandler:^(id finished) {
+        if ([finished status] != expected || completions + 1 != order) completions = -100;
+        else ++completions;
+    }];
+}
 static int matches(id texture, uint32_t color) {
     uint32_t pixels[height][pitch];
     memset(pixels, 0xa5, sizeof pixels);
@@ -96,24 +119,68 @@ int main(void) {
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
-        id described = [queue commandBufferWithDescriptor:0];
+        if ([queue commandBufferWithDescriptor:0]) return 9;
         id unretained = [queue commandBufferWithUnretainedReferences];
-        id blit = [described blitCommandEncoder];
-        if (described || !unretained) return 9;
-        id ordinary = [queue commandBuffer];
-        blit = [ordinary blitCommandEncoder];
-        if (!ordinary || !blit) return 16;
-        [blit synchronizeResource:device];
-        [blit endEncoding];
-        [ordinary commit];
-        [ordinary waitUntilCompleted];
-        if ([ordinary status] != 4) return 15;
+        if (!unretained || [unretained retainedReferences]) return 16;
+        [unretained commit];
+        if ([unretained status] != 4) return 15;
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
             width:width height:height mipmapped:0];
         desc.storageMode = 0;
         desc.usage = 4;
         id texture = [device newTextureWithDescriptor:desc];
         if (!texture || !queue) return 2;
+        id other = [device newTextureWithDescriptor:desc];
+        uint32_t pixels[] = {0, 1, 2, 0, 3, 4};
+        id source = [device newBufferWithBytes:pixels length:sizeof pixels options:0];
+        MTLCommandBufferDescriptor *cd = [MTLCommandBufferDescriptor new];
+        cd.retainedReferences = 1;
+        cd.errorOptions = 1;
+        id commands = [queue commandBufferWithDescriptor:cd];
+        cd.retainedReferences = 0;
+        cd.errorOptions = 0;
+        [(id)cd release];
+        if (![commands retainedReferences] || [commands errorOptions] != 1) return 17;
+        observe(commands, 1, 4);
+        observe(commands, 2, 4);
+        id blit = [commands blitCommandEncoder];
+        if (!blit || [commands blitCommandEncoder]) return 18;
+        [blit fillBuffer:source range:(ByteRange){4, 4} value:0xaa];
+        [blit copyFromBuffer:source sourceOffset:4 sourceBytesPerRow:12 sourceBytesPerImage:0
+                  sourceSize:(Size){2, 2, 1} toTexture:other destinationSlice:0 destinationLevel:0
+           destinationOrigin:(Origin){3, 4, 0} options:0];
+        [blit endEncoding];
+        blit = [commands blitCommandEncoder];
+        [blit copyFromTexture:other sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){3, 4, 0}
+                   sourceSize:(Size){2, 2, 1} toTexture:texture destinationSlice:0 destinationLevel:0
+            destinationOrigin:(Origin){1, 1, 0}];
+        [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){1, 1, 0}
+                   sourceSize:(Size){2, 2, 1} toTexture:texture destinationSlice:0 destinationLevel:0
+            destinationOrigin:(Origin){1, 2, 0}];
+        [blit synchronizeResource:texture];
+        [blit endEncoding];
+        if (completions || !matches(texture, 0) || ((uint32_t *)[source contents])[1] != 1) return 19;
+        [other release];
+        [source release];
+        [commands commit];
+        [commands waitUntilCompleted];
+        [commands commit];
+        if (completions != 2 || [commands status] != 4 || [commands blitCommandEncoder]) return 20;
+        uint32_t copied[4] = {0};
+        [texture getBytes:copied bytesPerRow:8 fromRegion:(Region){1, 2, 0, 2, 2, 1} mipmapLevel:0];
+        if (copied[0] != 0xaaaaaaaa || copied[1] != 2 || copied[2] != 3 || copied[3] != 4) return 21;
+        id bad = [queue commandBuffer];
+        observe(bad, 3, 5);
+        source = [device newBufferWithBytes:pixels length:sizeof pixels options:0];
+        blit = [bad blitCommandEncoder];
+        [blit fillBuffer:source range:(ByteRange){0, 4} value:5];
+        [blit copyFromBuffer:source sourceOffset:4 sourceBytesPerRow:~0UL sourceBytesPerImage:0
+                  sourceSize:(Size){2, 2, 1} toTexture:texture destinationSlice:0 destinationLevel:0
+           destinationOrigin:(Origin){0, 0, 0} options:0];
+        [blit endEncoding];
+        [bad commit];
+        if (completions != 3 || [bad status] != 5 || *(uint32_t *)[source contents]) return 22;
+        [source release];
         desc.pixelFormat = 70;
         if ([device newTextureWithDescriptor:desc]) return 3;
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
