@@ -7,6 +7,8 @@ from contextlib import contextmanager
 import msvcrt
 import os
 from pathlib import Path
+import re
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -108,11 +110,12 @@ class Window:
 
     def wait(self, ready, stage, timeout=180, poll_ms=50):
         end = time.monotonic() + timeout
-        while not ready():
+        while not (result := ready()):
             if _winapi.WaitForSingleObject(self.process.handle, poll_ms) == 0:
                 raise AssertionError(f"guest exited during {stage}")
             if time.monotonic() >= end:
                 raise TimeoutError(stage)
+        return result
 
     def marker(self, name, observe=None):
         # Guest stdout can be buffered until exit. Consume each bridge trace
@@ -611,6 +614,37 @@ class Lifecycle(unittest.TestCase):
             draws = [line for line in trace.splitlines() if line.startswith(b"desktop retained frame=")]
             self.assertTrue(any(line.endswith(b"changed=1") for line in draws), draws)
 
+    def test_queued_tap_timing(self):
+        """Time guest input dequeue through submission, excluding host queue and scanout."""
+        root, _, cmd = self.installed("SceneLifecycleProbe", "320x480")
+        cmd[1:1] = ["--guest-env", "IUWP_FRAME_TIMING=1"]
+        count = 20
+        with desktop_window(cmd, root) as app:
+            app.marker(b"frame submitted")
+            for _ in range(count):
+                app.click()
+                app.marker(b"pointer down")
+                app.marker(b"pointer up")
+                app.marker(b"frame submitted")
+                time.sleep(.02)
+            output = app.close()
+        self.assertEqual(output.count("event=tap "), count)
+        trace = (root / "stderr.log").read_bytes()
+        pending, samples = [], []
+        for stamp, phase in re.findall(rb"iUWPFrame (\d+) (input|released|submitted)\b", trace):
+            if phase == b"submitted" and not pending:
+                continue  # Initial layout or idle refresh.
+            self.assertEqual(phase, (b"input", b"input", b"released", b"submitted")[len(pending)])
+            pending.append(int(stamp))
+            if phase == b"submitted":
+                self.assertEqual(pending, sorted(pending))
+                samples.append(pending[-1] - pending[0])
+                pending.clear()
+        self.assertFalse(pending)
+        self.assertEqual(len(samples), count)
+        print(f"UIKit dequeue to submit (us) median={statistics.median(samples)} "
+              f"p95={sorted(samples)[-2]} samples={samples}")
+
     def test_dialog_actions(self):
         root, _, cmd = self.installed("DialogProbe", "360x780")
         expected = []
@@ -622,18 +656,18 @@ class Lifecycle(unittest.TestCase):
                 return app.client_image().resize((360, 780))
 
             def visible(image, title, actions):
-                def label(y):
-                    return image.crop((130, y - 11, 230, y + 11))
+                def label(x, y):
+                    return image.crop((x - 50, y - 11, x + 50, y + 11))
 
                 # A white sheet title is legible even against the original
                 # black button. Check that the material itself is visible.
                 shade = image.getpixel((70, title))
                 if max(shade) - min(shade) > 8 or not 15 < min(shade) < 250:
                     return False
-                low, high = label(title).convert("L").getextrema()
+                low, high = label(180, title).convert("L").getextrema()
                 return high - low > 100 and all(
-                    sum(n for n, (r, g, b) in label(y).getcolors(2200)
-                        if b > r + 90 and b > g + 50 and g > 60) > 40 for y in actions)
+                    sum(n for n, (r, g, b) in label(x, y).getcolors(2200)
+                        if b > r + 90 and b > g + 50 and g > 60) > 40 for x, y in actions)
 
             # Probe both halves outside the labels but inside each overlay.
             colors = [(0, 0, 255), (0, 0, 0)]
@@ -643,15 +677,23 @@ class Lifecycle(unittest.TestCase):
                 return [image.getpixel((70, y)) for y in (345, 679)] == colors
 
             app.wait(restored, "initial dialog buttons", 15)
-            for index, (kind, trigger, title, actions) in enumerate((
-                    ("alert", .25, 345, (398, 443)), ("sheet", .75, 628, (679, 745)))):
-                for y, choice, color in zip(actions, ("Apply", "Cancel"), ((0, 255, 0), (255, 255, 0))):
+            # UIKit can place Cancel to the left of Apply or stack it below.
+            layouts = {"alert": [(345, ((180, 398), (180, 443))), (368, ((247, 421), (112, 421)))],
+                       "sheet": [(628, ((180, 679), (180, 745)))]}
+            for index, (kind, trigger) in enumerate((("alert", .25), ("sheet", .75))):
+                for action, (choice, color) in enumerate((("Apply", (0, 255, 0)), ("Cancel", (255, 255, 0)))):
                     app.click(.5, trigger)
                     app.marker(b"pointer up")
-                    app.wait(lambda: visible(screenshot(), title, actions), f"{kind} title and actions", 30)
+                    def locate():
+                        image = screenshot()
+                        for title, actions in layouts[kind]:
+                            if visible(image, title, actions):
+                                return actions[action]
+
+                    x, y = app.wait(locate, f"{kind} title and actions", 30)
                     if choice == "Apply":
                         screenshot().save(BUILD / f"DialogProbe-{kind}.png")
-                    app.click(.5, y / 780)
+                    app.click(x / 360, y / 780)
                     app.marker(b"pointer up")
                     colors[index] = color
                     app.wait(restored, f"{kind} dismissed after {choice}", 30)

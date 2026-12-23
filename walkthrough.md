@@ -1556,3 +1556,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Select a consistent instruction-pointer convention across plain ARM64 applications and shared-cache frames. Keep private data signing and the full ARM64e configuration. This is a compatibility policy for translated execution. The four throw and catch cases went from 1/4 to 4/4. Enable the matrix in firmware runs. ARM64e dispatch and pthread checks and eight firmware checks passed.
 
 Phigros 4.2.0 build 5 passed the previous libunwind failure and exposed an uncaught GameCenterFoundation nil array element. Extracting the matching GameCenterUI, GameCenterUICore and GameKit bundles resolved that exception. The 1280x720 client-network window ran until the 120 s budget (exit 125) with 190 UIKit idle submissions. A separate four-frame wait and close exited 0 with a solid black RGB capture. Unity selected Null Device and FMOD selected nosound. No gameplay or latency measurement yet.
+
+## 2026-12-23T16:08:16.7575733+08:00 — Advance queued UIKit taps and measure guest submission time
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Advance the existing run-loop timer after an interactive press with pending input and again after a tap release. Preserve separate delivery turns, idle polling and the pan path. Check all 20 callbacks and retain the raw timing samples. The original and updated DialogProbe screenshots matched byte for byte. Detect the horizontal alert buttons as well as the stacked layout and still require both actions and their resulting colors.
+
+All 17 lifecycle tests passed. SceneLifecycleProbe at 320x480 measured 67.2 ms median and 83.1 ms P95 before the change, then 19.0 ms median and 23.7 ms P95 in the full run, including a 78.0 ms first tap. This interval covers guest input dequeue through submission only. Phigros 4.2.0 build 5 captured a solid black 1280x720 frame and closed with exit 0. The Metal probe returned 1, RemoteIO initialization returned 268435459 and the isolated audiomxd terminated with CAXException. Gameplay, host scanout and audio latency remain unverified.

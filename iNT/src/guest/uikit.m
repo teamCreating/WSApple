@@ -303,6 +303,8 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                     TRACE("pointer up");
                     if (iuwp_frame_marker) frameMarker("released");
                     followups = 2;
+                    // A tap needs another run-loop turn for UIKit actions and layout.
+                    if (moves < 2) CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
                 }
                 contact = 0;
                 needsFrame = 1;
@@ -320,6 +322,9 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                         // press spans multiple turns of the UIKit run loop.
                         holdUntil = CACurrentMediaTime() + .3;
                         TRACE("pointer down");
+                        // Drain queued input on a separate turn without increasing idle polling.
+                        if (iuwp_input_waiting() > 0)
+                            CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
                     }
                     needsFrame = 1;
                     return;

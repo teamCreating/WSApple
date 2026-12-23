@@ -19,6 +19,7 @@ extern CFRunLoopRef CFRunLoopGetMain(void);
 extern CFRunLoopTimerRef CFRunLoopTimerCreate(CFAllocatorRef, double, double, unsigned long, long,
                                              void (*)(CFRunLoopTimerRef, void *), CFRunLoopTimerContext *);
 extern void CFRunLoopAddTimer(CFRunLoopRef, CFRunLoopTimerRef, CFStringRef);
+extern void CFRunLoopTimerSetNextFireDate(CFRunLoopTimerRef, double);
 extern void CFRunLoopRemoveTimer(CFRunLoopRef, CFRunLoopTimerRef, CFStringRef);
 extern int CFRunLoopRunInMode(CFStringRef, double, unsigned char);
 extern void CFRunLoopStop(CFRunLoopRef);
