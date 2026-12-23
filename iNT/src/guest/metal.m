@@ -314,6 +314,9 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
 - (UInt)storageMode { return layout.storage; }
 - (UInt)usage { return layout.usage; }
 - (UInt)allocatedSize { return layout.sliceBytes * layout.slices; }
+// Device-created textures own their allocation, independent of any MTLHeap.
+- (id)heap { return 0; }
+- (UInt)heapOffset { return 0; }
 - (UInt)setPurgeableState:(UInt)state {
     enum { keepCurrent = 1, nonVolatile = 2, volatileContents = 3, empty = 4 };
     os_unfair_lock_lock(&lock);
@@ -579,7 +582,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 }
 
 @interface IUWPGPUCommands : NSObject {
-    NSMutableArray *encoders, *handlers;
+    NSMutableArray *encoders, *scheduledHandlers, *handlers;
     IUWPGPUDrawable *drawable;
     _Bool invalidPresentation;
     UInt state;
@@ -591,16 +594,25 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 @end
 @implementation IUWPGPUCommands
 - (id)device { return _commandQueue.device; }
-- (void)addCompletedHandler:(Completion)handler {
+- (void)storeHandler:(Completion)handler inList:(NSMutableArray **)list {
     if (!handler) return;
     id block = [handler copy];
     os_unfair_lock_lock(&_commandQueue->lock);
     if (state == pending) {
-        if (!handlers) handlers = [NSMutableArray new];
-        [handlers addObject:block];
+        if (!*list) *list = [NSMutableArray new];
+        [*list addObject:block];
     }
     os_unfair_lock_unlock(&_commandQueue->lock);
     [block release];
+}
+- (void)addScheduledHandler:(Completion)handler { [self storeHandler:handler inList:&scheduledHandlers]; }
+- (void)addCompletedHandler:(Completion)handler { [self storeHandler:handler inList:&handlers]; }
+- (void)deliverHandlers:(NSMutableArray *)callbacks {
+    UInt n = [callbacks count];
+    for (UInt i = 0; i < n; ++i) {
+        Completion callback = [callbacks objectAtIndex:i];
+        callback(self);
+    }
 }
 - (id)beginEncoder:(Class)type {
     IUWPGPUEncoder *last = [encoders lastObject];
@@ -618,10 +630,14 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 - (void)popDebugGroup {}
 - (void)insertDebugSignpost:(id)name { (void)name; }
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
-    if (state != pending || !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
+    if (state != pending || !desc) return 0;
     Attachments *colors = desc.colorAttachments;
     Attachment *first = [colors objectAtIndexedSubscript:0];
     IUWPGPUTexture *target = first.texture;
+    GPU_TRACE(8, "render format=%lu load=%lu store=%lu depth=%d stencil=%d\n",
+              target.pixelFormat, first.loadAction, first.storeAction,
+              !!desc.depthAttachment.texture, !!desc.stencilAttachment.texture);
+    if (desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
         target.pixelFormat != bgra8 || (target.usage && !(target.usage & renderTarget)) ||
         first.loadAction != loadClear || first.storeAction != store || first.resolveTexture ||
@@ -659,16 +675,15 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     }
     if (state != failed) state = [drawable submit] ? failed : completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=%d status=%lu\n", count, !!drawable, state);
-    NSMutableArray *callbacks = handlers;
-    handlers = 0;
-    os_unfair_lock_unlock(&_commandQueue->lock);
-    // User blocks may inspect status, release resources or submit to this queue.
+    NSMutableArray *scheduled = scheduledHandlers, *callbacks = handlers;
+    scheduledHandlers = handlers = 0;
     [self retain];
-    UInt n = [callbacks count];
-    for (UInt i = 0; i < n; ++i) {
-        Completion callback = [callbacks objectAtIndex:i];
-        callback(self);
-    }
+    os_unfair_lock_unlock(&_commandQueue->lock);
+    // Submission is synchronous, so execution has already finished when we
+    // can safely call user blocks. Preserve notification order on reentry.
+    [self deliverHandlers:scheduled];
+    [scheduled release];
+    [self deliverHandlers:callbacks];
     [callbacks release];
     [self release];
 }
@@ -679,10 +694,12 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return result;
 }
 - (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
+- (void)waitUntilScheduled { (void)[self status]; }
 - (void)dealloc {
     [encoders release];
     [drawable release];
     [_label release];
+    [scheduledHandlers release];
     [handlers release];
     [_commandQueue release];
     [super dealloc];

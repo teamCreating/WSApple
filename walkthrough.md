@@ -1699,3 +1699,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Store each mip chain within the 64 MiB allocation limit and share its addressing between CPU transfers and deferred blits. Handle shared and private textures, cube faces, array slices, 3D volumes and combined read and render usage. Keep CPU accesses restricted to shared storage. Coalesce tightly packed rows and count only executed transfers. The clear path still requires BGRA8.
 
 Both rebuilt GPU tests passed, including padded 1-, 2- and 4-byte texels, private-to-shared copies, untouched adjacent levels and slices, discard and invalid descriptors. Phigros 4.2.0 build 5 trace phigros-textures-20261223T213036+0800.log reached two 720x1280 drawable requests. A zero-copy blit and a subsequent 65,536-byte copy both completed. The run exited 125 at addScheduledHandler: before a verified frame. The first stream submitted 130,581 silent frames.
+
+## 2026-12-23T21:36:31.2304241+08:00 — Deliver Metal scheduling callbacks before completion notifications
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Copy scheduled blocks, drain them before completion blocks outside the synchronous queue lock, and expose the absence of a heap on device-owned textures. Both rebuilt GPU tests passed including nested submission, wait, duplicate commit and callback ordering.
+
+Phigros 4.2.0 build 5 trace phigros-textures-20261223T213403+0800.log exited 0 with four sampled successful presentations and a black 720x1280 capture. Both streams were silent across 501,221 frames. Unity requested depth and stencil attachments on clear and load passes, which this revision rejected. Compiler and provider errors persist.

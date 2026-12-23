@@ -52,11 +52,14 @@ extern void *memset(void *, int, UInt);
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc;
 - (UInt)usedSize;
 - (UInt)heapOffset;
+- (id)heap;
 - (void *)contents;
 - (id)commandBuffer;
 - (id)commandBufferWithDescriptor:(id)descriptor;
 - (id)commandBufferWithUnretainedReferences;
 - (void)addCompletedHandler:(void (^)(id))handler;
+- (void)addScheduledHandler:(void (^)(id))handler;
+- (void)waitUntilScheduled;
 - (id)blitCommandEncoder;
 - (id)texture;
 - (id)layer;
@@ -209,6 +212,28 @@ static int transfers(id device, id queue) {
     return 0;
 }
 
+static int scheduling(id queue) {
+    __block int step = 0;
+    id commands = [queue commandBuffer];
+    [commands addCompletedHandler:^(id done) {
+        step = step == 2 && [done status] == 4 ? 3 : -1;
+    }];
+    [commands addScheduledHandler:^(id scheduled) {
+        [scheduled waitUntilScheduled];
+        id nested = [queue commandBuffer];
+        [nested commit];
+        step = !step && [scheduled status] >= 3 && [nested status] == 4 ? 1 : -1;
+    }];
+    [commands addScheduledHandler:^(id scheduled) {
+        step = step == 1 && [scheduled status] >= 3 ? 2 : -1;
+    }];
+    if (step) return 41;
+    [commands commit];
+    [commands waitUntilCompleted];
+    [commands commit];
+    return step == 3 ? 0 : 42;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -217,6 +242,8 @@ int main(void) {
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
         error = transfers(device, queue);
+        if (error) return error;
+        error = scheduling(queue);
         if (error) return error;
         if ([queue commandBufferWithDescriptor:0]) return 9;
         id unretained = [queue commandBufferWithUnretainedReferences];
@@ -228,7 +255,7 @@ int main(void) {
         desc.storageMode = 0;
         desc.usage = 5;
         id texture = [device newTextureWithDescriptor:desc];
-        if (!texture || !queue) return 2;
+        if (!texture || !queue || [texture heap] || [texture heapOffset]) return 2;
         id other = [device newTextureWithDescriptor:desc];
         uint32_t pixels[] = {0, 1, 2, 0, 3, 4};
         id source = [device newBufferWithBytes:pixels length:sizeof pixels options:0];
