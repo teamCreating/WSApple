@@ -61,6 +61,45 @@ static const char metalTypes[] =
 #undef VECTORS
 #undef VECTOR
 
+// Map the sample-only 2D overload to the frontend's native texture operation.
+static const char metalTexture[] =
+    "#pragma once\n#include <metal_types>\nnamespace metal {\n"
+    "enum class access { sample };\n"
+    "struct sampler { __metal_sampler_t handle; };\n"
+    "template<class T, access A = access::sample> struct texture2d {\n"
+    "  __metal_texture_2d_t handle;\n"
+    "  typedef T pixel_type __attribute__((ext_vector_type(4)));\n"
+    "  pixel_type sample(sampler s, float2 uv) const {\n"
+    "    return __metal_sample_texture_2d_t(handle, s.handle, uv, false, int2(0),\n"
+    "        false, 0.0f, 0.0f, 0, nullptr, pixel_type(0));\n"
+    "  }\n};\n}\n";
+
+// This frontend exposes scalar fused arithmetic and elementwise extrema.
+// Use explicit vector overloads so scalar arguments can be broadcast by MSL.
+#define MATH_COMMON(t) \
+    "inline " #t " abs(" #t " x){return __builtin_elementwise_abs(x);}\n" \
+    "inline " #t " min(" #t " x," #t " y){return __builtin_elementwise_min(x,y);}\n" \
+    "inline " #t " max(" #t " x," #t " y){return __builtin_elementwise_max(x,y);}\n" \
+    "inline " #t " clamp(" #t " x," #t " lo," #t " hi){return min(max(x,lo),hi);}\n"
+#define MATH_VECTOR(t, n) MATH_COMMON(t##n) \
+    "inline " #t #n " fma(" #t #n " x," #t #n " y," #t #n " z){" \
+    "for(int i=0;i<" #n ";++i)x[i]=fma(x[i],y[i],z[i]);return x;}\n" \
+    "inline " #t #n " sqrt(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=sqrt(x[i]);return x;}\n" \
+    "inline " #t #n " exp2(" #t #n " x){for(int i=0;i<" #n ";++i)x[i]=exp2(x[i]);return x;}\n" \
+    "inline " #t " dot(" #t #n " x," #t #n " y){" #t " d=x[0]*y[0];" \
+    "for(int i=1;i<" #n ";++i)d+=x[i]*y[i];return d;}\n"
+#define MATH_FLOAT(t) MATH_COMMON(t) \
+    "inline " #t " fma(" #t " x," #t " y," #t " z){return " #t "(__builtin_fmaf(x,y,z));}\n" \
+    "inline " #t " sqrt(" #t " x){return " #t "(__builtin_sqrtf(x));}\n" \
+    "inline " #t " exp2(" #t " x){return " #t "(__builtin_exp2f(x));}\n" \
+    MATH_VECTOR(t, 2) MATH_VECTOR(t, 3) MATH_VECTOR(t, 4)
+static const char metalMath[] =
+    "#pragma once\n#include <metal_types>\nnamespace metal {\n"
+    MATH_FLOAT(float) MATH_FLOAT(half) "}\n";
+#undef MATH_FLOAT
+#undef MATH_VECTOR
+#undef MATH_COMMON
+
 // Keep application values in the preprocessor, never in the option parser.
 // Restore the source line numbers for diagnostics after the definitions.
 static char *withDefines(NSDictionary *macros, const char *text, size_t length) {
@@ -104,21 +143,27 @@ static id compileLibrary(id device, NSString *source, MTLCompileOptions *options
     const char *math = !options || options.fastMathEnabled ? "-ffast-math" : "-fno-fast-math";
     if (version) snprintf(flags, sizeof flags, "-x metal -std=metal%lu.%lu %s", version >> 16, version & 65535, math);
     else snprintf(flags, sizeof flags, "-x metal %s", math);
-    const char *names[] = {"metal_stdlib", "metal_types"};
-    const char *headers[] = {"#include <metal_types>\n", metalTypes};
+    const char *names[] = {"metal_stdlib", "metal_types", "metal_texture", "metal_math"};
+    const char *headers[] = {"#include <metal_texture>\n#include <metal_math>\n", metalTypes, metalTexture, metalMath};
+    const unsigned headerCount = sizeof names / sizeof names[0];
     char *log = 0;
     void *output = 0;
     id result = 0;
     NSDictionary *macros = options.preprocessorMacros;
     char *expanded = 0;
-    if (!text || !size || size > IUWP_GPU_LIBRARY_LIMIT || strlen(text) != size) text = 0;
+    if (!text || !size || size > IUWP_GPU_LIBRARY_LIMIT) text = 0;
+    if (text) {
+        // Some NSStrings include the final C terminator in the byte count.
+        if (!text[size - 1]) --size;
+        if (!size || strlen(text) != size) text = 0;
+    }
     if (text && macros.count) text = expanded = withDefines(macros, text, size);
     if (text) {
         void *compiler = cc.MTLGPUCompilerCreate(0);
         void *context = cc.LLVMContextCreate();
         if (compiler && context) {
             cc.MTLGPUCompilerSetTargetTriple(compiler, "air64-apple-ios17.0");
-            if (cc.MTLGPUCompilerBuildFromSourceToBuffer(compiler, context, text, headers, names, 2,
+            if (cc.MTLGPUCompilerBuildFromSourceToBuffer(compiler, context, text, headers, names, headerCount,
                                                          flags, &log, &output) && output) {
                 size_t length = cc.LLVMGetBufferSize(output);
                 if (length && length <= IUWP_GPU_LIBRARY_LIMIT) {

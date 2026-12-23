@@ -1757,3 +1757,13 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Resolve the firmware GPUCompiler 32023 ABI once, load the frontend before its lazy lookup, and keep compiler and LLVM context ownership local to each request. Compile bounded source, version, math options and macro definitions to in-memory MTLB. Feed the result through the existing library and pipeline path. The initial in-memory headers provide native vector aliases only. Other firmware without this ABI keeps the system path.
 
 Strict builds and both GPU tests passed. The probe rejects a syntax error and checks a macro-dependent vertex/fragment library, both function stages, two scissored draws and every pixel alongside precompiled inputs. Phigros 4.2.0 build 5 with client networking in av-20261223T222726+0800 reached drawable 9 but failed the media regression. Requests now reach the frontend with Metal 4.0 and four macros. The missing metal_texture header blocks compilation. The capture was solid and all 123507 and 405760 submitted audio frames were silent.
+
+## 2026-12-23T22:38:49.0271418+08:00 — Phase 5B iOS — compile texture sampling and specialize Metal functions
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+The guest now supplies native sample-only texture2d and floating-point math overloads, accepts a single counted trailing NUL and rejects embedded NULs. The optional plugin snapshots indexed function constants through the firmware accessors. The shared WSM Vulkan bridge validates record lengths, indices, data types and padding and forwards typed values to reims. Named values are rejected until name lookup is supported. Rebuild the bridge DLL and guest plugin together.
+
+The release DLL build and both strict guest GPU tests passed. Six draws cover the precompiled fixture and both values of a bool specialization, including a channel swap checked at every pixel after resetting the original constants. Float and half texture functions compiled and loaded. Texture sampling during a draw is still untested.
+
+Phigros 4.2.0 build 5, network client, av-20261223T223733+0800. Indexed specialization succeeded and restored normal shutdown after a missing selector crash. Nine binary requests were sampled. The ninth 720x1280 drawable was solid and the 24/48 kHz streams submitted 131154/616704 silent frames. The integration gate correctly failed. A color-write-disabled pipeline with D32S8 and vertex layout remains unsupported.

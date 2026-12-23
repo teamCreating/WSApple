@@ -49,6 +49,7 @@ __attribute__((objc_root_class))
 - (void)release;
 - (void)dealloc;
 - (_Bool)isKindOfClass:(Class)cls;
+- (_Bool)respondsToSelector:(SEL)sel;
 @end
 @interface NSMutableArray : NSObject
 - (void)addObject:(id)value;
@@ -479,21 +480,82 @@ extern size_t strlen(const char *);
 - (UInt)functionType { return handle >> 28; }
 - (void)dealloc { [_name release]; [super dealloc]; }
 @end
+@interface ConstantValues : NSObject
+- (NSMutableArray *)newIndexedConstantArray;
+- (NSMutableArray *)newNamedConstantArray;
+@end
+@interface IndexedConstant : NSObject
+@property(readonly) UInt index, dataType;
+@property(readonly) const void *data;
+@end
+typedef struct { uint32_t index, type; uint8_t bytes[32]; } ConstantRecord;
+_Static_assert(sizeof(ConstantRecord) == 40, "WSM function constant ABI");
+static UInt constantSize(UInt type) {
+    // MTLDataType scalar followed by its two-, three- and four-lane vectors.
+    static const struct { unsigned first, width; } families[] = {
+        {3,4}, {16,2}, {29,4}, {33,4}, {37,2}, {41,2}, {45,1}, {49,1}, {53,1}, {81,8}, {85,8}
+    };
+    for (UInt i = 0; i < sizeof families / sizeof families[0]; ++i) {
+        UInt delta = type - families[i].first;
+        if (delta < 4) return (delta + 1) * families[i].width;
+    }
+    return 0;
+}
 @interface IUWPGPULibrary : IUWPGPUObject
 @end
 @implementation IUWPGPULibrary
-- (id)newFunctionWithName:(NSString *)name {
+- (id)newFunction:(NSString *)name indexed:(NSMutableArray *)values {
     UInt length = [name lengthOfBytesUsingEncoding:4]; // NSUTF8StringEncoding
     if (!length || length > 1024) return 0;
     const char *bytes = name.UTF8String;
     if (!bytes || strlen(bytes) != length) return 0;
     IUWPGPUFunction *f = [IUWPGPUFunction new];
     if (!f) return 0;
-    f->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpFunction, .a=handle,
-        .data=(uintptr_t)bytes, .length=(uint32_t)length});
+    IuwpGpuRequest request = {.op=IuwpFunction, .a=handle, .data=(uintptr_t)bytes, .length=(uint32_t)length};
+    uint8_t *payload = 0;
+    if (values) {
+        UInt count = values.count;
+        if (count > 65536) goto invalid;
+        request.b = (uint32_t)length;
+        request.length = (uint32_t)(length + 1 + count * sizeof(ConstantRecord));
+        payload = calloc(1, request.length);
+        if (!payload) goto invalid;
+        memcpy(payload, bytes, length);
+        for (UInt i = 0; i < count; ++i) {
+            IndexedConstant *item = [values objectAtIndex:i];
+            UInt type = item.dataType, index = item.index, size = constantSize(type);
+            if (!size || index > UINT16_MAX || !item.data) goto invalid;
+            ConstantRecord record = {.index=(uint32_t)index, .type=(uint32_t)type};
+            memcpy(record.bytes, item.data, size);
+            memcpy(payload + length + 1 + i * sizeof record, &record, sizeof record);
+        }
+        request.data = (uintptr_t)payload;
+    }
+    f->handle = iuwp_gpu_command(request);
+    free(payload);
     if (!f->handle) { [f release]; return 0; }
     f.device = self.device;
     f.name = name;
+    return f;
+invalid:
+    free(payload);
+    [f release];
+    return 0;
+}
+- (id)newFunctionWithName:(NSString *)name { return [self newFunction:name indexed:0]; }
+- (id)newFunctionWithName:(NSString *)name constantValues:(ConstantValues *)values error:(id *)error {
+    id f = 0;
+    if (!values) f = [self newFunctionWithName:name];
+    else if ([values respondsToSelector:@selector(newIndexedConstantArray)] &&
+             [values respondsToSelector:@selector(newNamedConstantArray)]) {
+        NSMutableArray *indexed = [values newIndexedConstantArray];
+        NSMutableArray *named = [values newNamedConstantArray];
+        if (indexed && !named.count) f = [self newFunction:name indexed:indexed];
+        GPU_TRACE(12, "specialize indexed=%lu named=%lu success=%d\n", indexed.count, named.count, !!f);
+        [indexed release];
+        [named release];
+    }
+    if (!f && error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3 userInfo:0];
     return f;
 }
 @end

@@ -3,7 +3,7 @@ use super::*;
 use metal2vulkan::library::FunctionStage;
 use reims_vgpu_vulkan::{
     core::platform::{
-        resource::{Library, RenderPipeline},
+        resource::{FunctionConstant, Library, RenderPipeline},
         types::{MtlScissorRect, MtlViewport},
         values::RenderPipelineDesc,
     },
@@ -78,6 +78,32 @@ impl Draw<'_> {
     }
 }
 
+fn decode_constants(data: &[u8]) -> Option<Vec<FunctionConstant>> {
+    const RECORD: usize = 8 + FunctionConstant::MAX_BYTES;
+    if !data.len().is_multiple_of(RECORD) || data.len() > 65536 * RECORD {
+        return None;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut values = Vec::with_capacity(data.len() / RECORD);
+    for bytes in data.chunks_exact(RECORD) {
+        let index = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        let data_type = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        let size = FunctionConstant::size_of(data_type)?;
+        if index > u16::MAX.into()
+            || !seen.insert(index)
+            || bytes[8 + size..].iter().any(|&b| b != 0)
+        {
+            return None;
+        }
+        values.push(FunctionConstant {
+            index,
+            data_type,
+            value: bytes[8..].try_into().ok()?,
+        });
+    }
+    Some(values)
+}
+
 impl Client {
     fn command(
         &mut self,
@@ -102,14 +128,27 @@ impl Client {
             1 if data.starts_with(b"MTLB") => {
                 Object::Library(device.new_library(data).ok()?.ok()??)
             }
-            2 if (1..=1024).contains(&data.len()) => {
+            2 => {
                 let Object::Library(lib) = self.objects.get(&a)? else {
                     return None;
                 };
-                Object::Function(
-                    lib.new_function(on, std::str::from_utf8(data).ok()?)
-                        .ok()??,
-                )
+                // b == 0 preserves the original name-only request. Otherwise
+                // the NUL-terminated name is followed by packed indexed values.
+                let name_len = if b == 0 { data.len() } else { b as usize };
+                if !(1..=1024).contains(&name_len) {
+                    return None;
+                }
+                let name = std::str::from_utf8(data.get(..name_len)?).ok()?;
+                if name.contains('\0') {
+                    return None;
+                }
+                Object::Function(if b == 0 {
+                    lib.new_function(on, name).ok()??
+                } else {
+                    let records = data.get(name_len..)?.strip_prefix(&[0])?;
+                    let values = decode_constants(records)?;
+                    lib.new_function_with_constants(on, name, &values).ok()??
+                })
             }
             3 => {
                 let Object::Function(vertex) = self.objects.get(&a)? else {

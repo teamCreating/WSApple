@@ -26,6 +26,11 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @interface NSDictionary
 + (id)dictionaryWithObject:(id)value forKey:(id)key;
 @end
+@interface MTLFunctionConstantValues
++ (instancetype)new;
+- (void)setConstantValue:(const void *)value type:(UInt)type atIndex:(UInt)index;
+- (void)reset;
+@end
 @interface MTLCompileOptions
 + (instancetype)new;
 @property(copy) id preprocessorMacros;
@@ -70,6 +75,7 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newLibraryWithData:(id)data error:(id *)error;
 - (id)newLibraryWithSource:(id)source options:(id)options error:(id *)error;
 - (id)newFunctionWithName:(id)name;
+- (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
 - (UInt)functionType;
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
 - (void)setRenderPipelineState:(id)pipeline;
@@ -365,11 +371,14 @@ static id shader(id device, const char *path, id name) {
     return function;
 }
 
-static int draw(id device, id queue, _Bool fromSource) {
+static int draw(id device, id queue, int variant) {
     id v, f;
-    if (fromSource) {
+    if (variant) {
         id failure = 0;
         if ([device newLibraryWithSource:@"fragment @" options:0 error:&failure] || !failure) return 59;
+        failure = 0;
+        if ([device newLibraryWithSource:@"fragment float valid(){return 1.0f;}\0invalid"
+                                 options:0 error:&failure] || !failure) return 62;
         MTLCompileOptions *options = [MTLCompileOptions new];
         options.preprocessorMacros = [NSDictionary dictionaryWithObject:@"float4" forKey:@"Pixel"];
         id library = [device newLibraryWithSource:
@@ -377,12 +386,30 @@ static int draw(id device, id queue, _Bool fromSource) {
              "struct Out { float4 p [[position]]; };\n"
              "vertex Out triangle(uint i [[vertex_id]], constant float4 &d [[buffer(0)]]) {"
              "  float2 uv = float2(i == 1, i == 2); Out o; o.p = float4(d.xy + uv*d.zw,0,1); return o; }\n"
-             "fragment Pixel tint(constant float4 &c [[buffer(0)]]) { return c; }"
+             "constant bool swapRG [[function_constant(12)]];\n"
+             "fragment Pixel tint(constant float4 &c [[buffer(0)]]) {"
+             " float4 v = fma(swapRG ? c.yxzw : c, float4(3), float4(-1));"
+             " return clamp(v, float4(0), float4(sqrt(abs(dot(c.xy,c.xy))) * exp2(c.z))); }\n"
+             "#include <metal_texture>\n"
+             "fragment float4 sampleFloat(texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]])"
+             " { return tex.sample(s, float2(0.5f)); }\n"
+             "fragment half4 sampleHalf(texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]])"
+             " { return tex.sample(s, float2(0.25f)); }\n\0"
             options:options error:0];
         [(id)options release];
         if (!library) return 60;
+        id fp32 = [library newFunctionWithName:@"sampleFloat"];
+        id fp16 = [library newFunctionWithName:@"sampleHalf"];
+        if ([fp32 functionType] != 2 || [fp16 functionType] != 2) return 61;
+        [fp32 release];
+        [fp16 release];
         v = [library newFunctionWithName:@"triangle"];
-        f = [library newFunctionWithName:@"tint"];
+        MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
+        _Bool swap = variant == 2;
+        [constants setConstantValue:&swap type:53 atIndex:12];
+        f = [library newFunctionWithName:@"tint" constantValues:constants error:0];
+        [constants reset];
+        [(id)constants release];
         [library release];
     } else {
         v = shader(device, "/App/render_small.metallib", @"render_small");
@@ -443,6 +470,7 @@ static int draw(id device, id queue, _Bool fromSource) {
     for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
         uint32_t expected = x >= 8 && x < 14 && y >= 7 && y < 12 ? 0xff00ff00 :
                             x >= 2 && x < 11 && y >= 3 && y < 11 ? 0xffff0000 : 0xff0000ff;
+        if (variant == 2 && expected != 0xff0000ff) expected ^= 0x00ffff00;
         if (out[y][x] != expected) return 57;
     }
     [texture release];
@@ -552,6 +580,8 @@ int main(void) {
         error = draw(device, queue, 0);
         if (error) return error;
         error = draw(device, queue, 1);
+        if (error) return error;
+        error = draw(device, queue, 2);
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
