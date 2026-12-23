@@ -366,9 +366,12 @@ def query_train(shortcut, train, record):
         app.click(.5, .124)
         app.marker(b"pointer up")
 
+        image = None
+
         def results():
             # Look for multiple populated train/date rows. A title, spinner
             # or error dialog alone cannot satisfy these checks.
+            nonlocal image
             image = frame(app)
             for y in (44, 88, 132):
                 for left, right in ((44, 215), (230, 382)):
@@ -377,8 +380,15 @@ def query_train(shortcut, train, record):
                         return False
             return True
 
-        app.wait(results, f"live routing results for {train}", timeout=75, poll_ms=250)
-        record("routing-online", frame(app))
+        try:
+            app.wait(results, f"live routing results for {train}", timeout=75, poll_ms=250)
+        except TimeoutError as error:
+            record("routing-online-timeout", image)
+            with open(app.trace.name, "rb") as trace:
+                trust_replies = sum(b"trustd reply " in line for line in trace)
+            error.add_note(f"Guest TLS trust replies during this launch: {trust_replies}")
+            raise
+        record("routing-online", image)
         with open(app.trace.name, "rb") as trace:
             if not any(re.search(rb"trustd reply .* verdict=4\b", line) for line in trace):
                 raise AssertionError("no successful system TLS trust evaluation")

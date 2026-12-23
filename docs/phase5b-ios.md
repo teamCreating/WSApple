@@ -194,6 +194,8 @@ On 2026-12-23, an offline run on LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Win
 
 The restore message timestamp was available in 61 samples. Across those samples, the request-to-handler interval reached P50 2.89 ms and P95 6.75 ms. In sample 58, the helper requested restoration at 198.86 ms and the window entered the handler at 453.55 ms, an interval of 254.69 ms. The harness first observed the window no longer minimized at 448.55 ms. This locates the delay before the handler entry and leaves the cause open. Both JSON reports and all three labeled PNGs are under `.local/phase5b/21RK00A5CD-d27ap-24C69-window-size-20261223T011301Z` on the test workstation.
 
+A subsequent full run from `50f9fe9` used the same host and guest. Calculator and FileManager passed, and all 64 routing restores preserved PID 60916, HWND 15800510 and Favorites on the first capture. P50 was 211.51 ms, P95 was 692.21 ms and the maximum was 718.71 ms. Only P50 met its limit. Of the seven samples above 500 ms, six recorded entry to `WM_SIZE` between 336.04 and 521.25 ms after the restore request. The live G2 check subsequently timed out and the suite exited 1. The two reports and eight captures are under `.local/phase5b/21RK00A5CD-d27ap-24C69-50f9fe9-20261223T011635Z`.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
@@ -204,4 +206,6 @@ python -X utf8 -B integration/ios_window_network.py --sysroot $system
   -Evidence .local/phase5b/online-evidence -ExperimentGuestModel $guestModel
 ```
 
-On 2026-12-21, the x64 host resolved names through Windows and the iOS 27.3 `trustd` evaluated the server certificates. A live G2 query returned multiple trainsets and dates for Shanghai Hongqiao to Beijing South. The test checks for populated rows and a successful TLS trust evaluation. It saves `routing-online.png` when requested. Results depend on the live service. The widget and station-pair searches remain untested.
+On 2026-12-21, the x64 host resolved names through Windows and the iOS 27.3 `trustd` evaluated the server certificates. A live G2 query returned multiple trainsets and dates for Shanghai Hongqiao to Beijing South. The test checks for populated rows and a successful TLS trust evaluation. With evidence enabled it saves the checked frame as `routing-online.png` on success or the last checked frame as `routing-online-timeout.png` on a results timeout. The timeout also reports how many trust replies the guest logged during that launch.
+
+After the full-suite timeout on 2026-12-23, a routing-only repeat on LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, with guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, returned G2 train and date rows and passed the TLS trust check. Its four labeled captures are under `.local/phase5b/21RK00A5CD-d27ap-24C69-online-diagnostics-20261223T012127Z`. The cause of the timeout, widget operation and station-pair searches remain unverified.

@@ -7,10 +7,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
+
+from PIL import Image
 
 from ios_windows import (activation_metrics, activation_trace_times, experiment_metadata, parse_options,
-                         window_size_restore_time, write_activation_report)
+                         query_train, window_size_restore_time, write_activation_report)
 
 
 class ExperimentEvidence(unittest.TestCase):
@@ -51,6 +53,39 @@ class ExperimentEvidence(unittest.TestCase):
         self.assertEqual(report["native_activation_entry_ms"], [.8, .8])
         self.assertEqual(report["workspace_lookup_end_ms"], [.4, .4])
         self.assertEqual(report["window_size_restored_entry_ms"], [2.5, None])
+
+
+class RoutingQueryEvidence(unittest.TestCase):
+    def test_records_the_checked_frame_on_success_or_timeout(self):
+        for timed_out in (False, True):
+            with self.subTest(timed_out=timed_out), TemporaryDirectory() as tmp:
+                trace = Path(tmp) / "guest.log"
+                trace.write_bytes(b"trustd reply test verdict=4\n")
+                shortcut = MagicMock()
+                app = shortcut.open.return_value.__enter__.return_value
+                app.trace.name = trace
+                checked_frame = Image.new("L", (400, 200), color=255 if timed_out else 0)
+                timeout = TimeoutError("results")
+
+                def wait(ready, *_args, **_kwargs):
+                    self.assertEqual(ready(), not timed_out)
+                    if timed_out:
+                        raise timeout
+
+                app.wait.side_effect = wait
+                record = Mock()
+                with patch("ios_windows.frame", return_value=checked_frame) as capture:
+                    if timed_out:
+                        with self.assertRaises(TimeoutError) as caught:
+                            query_train(shortcut, "G2", record)
+                        self.assertIs(caught.exception, timeout)
+                        self.assertEqual(timeout.__notes__, ["Guest TLS trust replies during this launch: 1"])
+                        record.assert_called_once_with("routing-online-timeout", checked_frame)
+                    else:
+                        with redirect_stdout(io.StringIO()):
+                            query_train(shortcut, "G2", record)
+                        record.assert_called_once_with("routing-online", checked_frame)
+                capture.assert_called_once_with(app)
 
 
 class ActivationTraceTimes(unittest.TestCase):
