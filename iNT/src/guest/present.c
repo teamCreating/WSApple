@@ -33,6 +33,13 @@ typedef struct {
     Header header;
     uint32_t ndr[2];
     uint64_t address;
+    uint32_t width, height;
+    IuwpClearColor color;
+} ClearRequest;
+typedef struct {
+    Header header;
+    uint32_t ndr[2];
+    uint64_t address;
     uint32_t units;
 } TextRequest;
 typedef struct {
@@ -61,6 +68,7 @@ typedef union {
     WordReply word;
     CaretRequest caret;
     AudioRequest audio;
+    ClearRequest clear;
     unsigned char receive[sizeof(InputReply) + 8]; // Include the default Mach trailer.
 } Message;
 _Static_assert(sizeof(Header) == 24 && sizeof(Request) == 56 && offsetof(Request, address) == 32 &&
@@ -68,6 +76,7 @@ _Static_assert(sizeof(Header) == 24 && sizeof(Request) == 56 && offsetof(Request
 _Static_assert(sizeof(Reply) == 36 && offsetof(Reply, result) == 32, "display reply ABI");
 _Static_assert(sizeof(CaretRequest) == 48 && offsetof(CaretRequest, caret) == 32, "IME caret ABI");
 _Static_assert(sizeof(AudioRequest) == 48 && offsetof(AudioRequest, frames) == 40, "audio ABI");
+_Static_assert(sizeof(ClearRequest) == 80 && offsetof(ClearRequest, color) == 48, "GPU clear ABI");
 _Static_assert(sizeof(DocumentRequest) == 56 && offsetof(DocumentRequest, capacity) == 52, "picker ABI");
 _Static_assert(sizeof(TextRequest) == 44 && offsetof(TextRequest, units) == 40 &&
                sizeof(WordReply) == 40, "clipboard ABI");
@@ -116,6 +125,12 @@ static int exchange(Message *message, uint32_t id, uint32_t send_size, uint32_t 
     }
     int release = mach_port_mod_refs(mach_task_self_, reply, receive_right, -1);
     return status ? status : release;
+}
+
+int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color) {
+    Message message;
+    message.clear = (ClearRequest){{0}, {0, 1}, (uintptr_t)bgra, width, height, color};
+    return exchange(&message, IUWP_GPU_CLEAR, sizeof(ClearRequest), sizeof(Reply));
 }
 
 int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate) {

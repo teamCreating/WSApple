@@ -1608,3 +1608,13 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Extend the optional WSM reims bridge with a versioned, synchronous render pass taking an RGBA clear color. Use the same locked texture cache, queue, completion check and padded readback as the upload path. Older libraries still support blits. The new operation rejects non-finite colors and invalid lengths.
 
 Host-only tests used an Intel Arc 130T, driver 32.0.101.8991. All six wsm-display and four wsm-vgpu tests passed including Vulkan, D3D12 and DXGI. Two clear colors at each of 17x3, 1280x720 and 1x1 matched every active pixel and preserved padding. The runtime reports a possible color conversion precision difference from Metal. No guest device was exercised in this step.
+
+## 2026-12-23T17:46:25.3315106+08:00 — Submit bounded iOS render passes to the shared Vulkan backend
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Connect the ARM64 application presentation service to the opt-in WSM_REIMS_DLL clear entry point. Keep the DLL path under host control. Validate dimensions, byte count, address arithmetic and finite color components before synchronous BGRA8 readback. Keep audio and graphics transfers independent of one-shot UI state.
+
+On Intel Arc 130T driver 32.0.101.8991 the guest probe verified two colors across 77,361 pixels, then captured a 321x241 bitmap with RGB (51,102,153). Bad sizes and destinations failed. Without a configured backend the probe returned 2 and produced no bitmap. Strict guest compilation, module boundaries, five display tests and both audio tests passed.
+
+Phigros 4.2.0 build 5 with the DLL configured still selected Null Device after an empty IOAcceleratorES lookup. The 12-submission run logged at least 360 application callbacks and a local asset provider failure. All 64,227 and 522,048 audio frames were silent. The 1280x720 bitmap was black. The new command transport alone does not provide an iOS Metal device.

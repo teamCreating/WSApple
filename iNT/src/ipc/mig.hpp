@@ -719,6 +719,8 @@ public:
     }
     Present present;
     PlayAudio playAudio;
+    ClearTexture clearTexture;
+    std::vector<uint8_t> gpuPixels;
     std::vector<float> audioSamples;
     PollPointer pollPointer;
     PollInput pollInput;
@@ -730,8 +732,26 @@ public:
     template<class Read, class Write>
     std::vector<uint8_t> submit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write,
                                 const std::function<uint32_t(bool)>& boardInstance = {}) {
-        // Audio may run between a user input event and its one-shot UI reply.
+        // GPU and audio may run between a user input event and its one-shot UI reply.
         // Consume no clipboard, document or caret state on this path.
+        if (m.id == IUWP_GPU_CLEAR) {
+            if (!clearTexture) return response(m, badId);
+            if (request.size() != 80 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            const auto address = field<uint64_t>(request.data() + 32);
+            const auto w = field<uint32_t>(request.data() + 40);
+            const auto h = field<uint32_t>(request.data() + 44);
+            const auto color = field<IuwpClearColor>(request.data() + 48);
+            if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+                uint64_t(w) * h * 4 > IUWP_GPU_MAX_BYTES || !std::isfinite(color.red) ||
+                !std::isfinite(color.green) || !std::isfinite(color.blue) || !std::isfinite(color.alpha))
+                return response(m, invalidArgument);
+            const size_t size = size_t(w) * h * 4;
+            if (!address || address > UINT64_MAX - size) return response(m, 1);
+            gpuPixels.resize(size);
+            if (!clearTexture(w, h, color, gpuPixels)) return response(m, 5);
+            return response(m, write(address, gpuPixels.data(), size) ? 0 : 1);
+        }
         if (m.id == IUWP_AUDIO_OUTPUT) {
             if (!playAudio) return response(m, badId);
             if (request.size() != 48 || field<uint32_t>(request.data() + 24) != 0 ||

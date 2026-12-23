@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "../runtime/display.hpp"
+#include <windows.h>
+#include <bit>
+#include <cstdio>
+#include <filesystem>
+
+namespace iuwp {
+// The DLL path is host configuration. The application can only submit
+// bounded commands with copied arguments through its presentation port.
+inline ClearTexture gpuClear(bool trace) {
+    const DWORD count = GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0);
+    if (!count) return {};
+    std::wstring path(count, L'\0');
+    if (GetEnvironmentVariableW(L"WSM_REIMS_DLL", path.data(), count) != count - 1) return {};
+    path.resize(count - 1);
+    if (!std::filesystem::path(path).is_absolute()) throw std::runtime_error("WSM_REIMS_DLL requires an absolute path");
+    // Keep the process-wide reference alive for the Vulkan runtime's callbacks.
+    auto module = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) throw std::runtime_error("cannot load WSM_REIMS_DLL");
+    using Clear = int (*)(uint32_t, uint32_t, uint32_t, double, double, double, double, uint8_t*);
+    auto fn = std::bit_cast<Clear>(GetProcAddress(module, "wsm_reims_clear_bgra_v1"));
+    if (!fn) {
+        FreeLibrary(module);
+        throw std::runtime_error("WSM_REIMS_DLL lacks wsm_reims_clear_bgra_v1");
+    }
+    return [fn, trace, calls = 0u](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) mutable {
+        if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+            size_t(w) * h * 4 != out.size() || out.size() > IUWP_GPU_MAX_BYTES) return false;
+        int rc = fn(w, h, w * 4, c.red, c.green, c.blue, c.alpha, out.data());
+        if (trace && (rc || ++calls <= 2 || calls % 120 == 0))
+            std::fprintf(stderr, "GPU Vulkan clear %ux%u status=%d\n", w, h, rc);
+        return rc == 0;
+    };
+}
+}

@@ -141,6 +141,7 @@ struct Mounts {
     Display display;
     Present present;
     PlayAudio playAudio;
+    ClearTexture clearTexture;
     SceneVisibility* visibility = nullptr;
     PollPointer pollPointer;
     PollInput pollInput;

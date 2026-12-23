@@ -25,6 +25,10 @@
 #define IUWP_PRESENT_SUBTREE 19u
 #define IUWP_AUDIO_OUTPUT 20u
 #define IUWP_AUDIO_MAX_FRAMES 4096u
+#define IUWP_GPU_CLEAR 21u
+#define IUWP_GPU_MAX_DIMENSION 16384u
+#define IUWP_GPU_MAX_BYTES (64u * 1024u * 1024u)
+typedef struct { double red, green, blue, alpha; } IuwpClearColor;
 #define IUWP_DEFER_WHEEL (-2)
 // Full-width list viewport [top,bottom) and available pixel travel.
 typedef struct { uint32_t top, bottom, up, down; } IuwpList;
@@ -127,6 +131,8 @@ int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigne
 // Interleaved float stereo. Return accepted frames, free frames for a query
 // (NULL, 0, rate), or -1 on error. Release the stream with (NULL, 0, 0).
 int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate);
+// Synchronous render pass and tightly packed BGRA8Unorm readback.
+int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color);
 // Consecutive screen-sized, tightly packed textures, back to front.
 int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
                          const IuwpRetainedScene *scene);

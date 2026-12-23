@@ -6,6 +6,7 @@
 #include "windows/pointer.hpp"
 #include "windows/desktop.hpp"
 #include "windows/audio.hpp"
+#include "windows/gpu.hpp"
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
@@ -1168,6 +1169,7 @@ int wmain(int argc, wchar_t** argv) {
             if (!mounts.present || mounts.systemMode()) return iuwp::run(image, bytes, args, mounts);
             iuwp::AudioOutput audio(trace);
             auto application = mounts;
+            application.clearTexture = iuwp::gpuClear(trace);
             application.playAudio = [&](uint32_t rate, std::span<const float> samples) {
                 return audio.transfer(rate, samples);
             };

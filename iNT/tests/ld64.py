@@ -87,7 +87,7 @@ if __name__ == "__main__":
     for sample in ("network", "netwait", "pthread", "interfaces"):
         subprocess.run([*link, "-o", f"build/{sample}", "-e", "_main", f"build/{sample}.o",
                         f"tests/system/{sample}.tbd"], cwd=ROOT, check=True)
-    for sample in ("present", "pcm"):
+    for sample in ("present", "pcm", "gpu"):
         subprocess.run([*link, "-o", f"build/{sample}", "-e", "_main", f"build/{sample}.o", "build/submit.o",
                         "tests/system/libSystem.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/surface", "-e", "_main", "build/surface.o",

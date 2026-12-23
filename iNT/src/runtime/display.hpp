@@ -111,6 +111,7 @@ struct Frame {
 };
 using Present = std::function<void(Frame)>;
 using PlayAudio = std::function<int(uint32_t, std::span<const float>)>;
+using ClearTexture = std::function<bool(uint32_t, uint32_t, IuwpClearColor, std::span<uint8_t>)>;
 
 // Each session has one producer, either Win32 or a capture script. Preserve
 // minimize/restore pairs even when UIKit spends seconds rendering a frame.

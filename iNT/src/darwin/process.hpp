@@ -3362,7 +3362,10 @@ public:
         }
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
-        if (!paths.systemMode() && ports.kernel.presentPort) ports.kernel.playAudio = paths.playAudio;
+        if (!paths.systemMode() && ports.kernel.presentPort) {
+            ports.kernel.playAudio = paths.playAudio;
+            ports.kernel.clearTexture = paths.clearTexture;
+        }
         // Only the verified compositor acquired scanout above. Device
         // registration also needs the logical display installed by setDisplay.
         if (ports.kernel.scanout && children && children->panel && children->panel->windowEnabled()) {
