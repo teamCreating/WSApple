@@ -138,15 +138,18 @@ The report compares the unrounded nearest ranks against inclusive limits of 300 
 
 ### Latest acceptance on Windows 11 x64
 
-All three runs used host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. The guest was iPhone14,7 (d27ap), iOS 27.3 build 24C69. The native runtime was built from `06199a9`. The launcher, native host, regression scripts and routing IPA digests matched across the runs.
+All four runs used host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. The guest was iPhone14,7 (d27ap), iOS 27.3 build 24C69. The native runtime was built from `06199a9`. Its digest and those of the regression scripts and routing IPA matched across all four runs. The first three runs also used matching Rust launcher binaries. Cargo rebuilt the Rust launchers for the final offline repeat.
 
 | Run on 2026-12-23 | Verified behavior | Restores | P50 | P95 |
 | --- | --- | ---: | ---: | ---: |
 | Routing with live G2 query | Embedded framework, same-window Favorites restoration, fresh HTTPS query with populated rows | 64 | 222.69 ms | 640.76 ms (over 500 ms) |
 | Calculator, FileManager and offline routing | Calculation and isolation, temporary cleanup, Chinese text composition and cancel/save, embedded framework and same-window Favorites restoration | 64 | 216.81 ms | 255.19 ms |
 | Routing with live G2 query, repeat | Same checks as the first routing run | 64 | 227.37 ms | 312.47 ms |
+| Offline routing, rebuilt launchers | Embedded framework and same-window Favorites restoration | 64 | 233.63 ms | 330.32 ms |
 
-All three functional runs passed. The G2 query ran after timing in both routing runs. Eight restores in the first run took more than 500 ms. Three issued the native restore request in 165–172 ms and took another 414–513 ms to observe the window restored. The other five took 410–583 ms to issue the request. All eight passed the first Favorites capture check. The repeat kept PID 47964 and HWND 17897190, validated Favorites on the first capture in all 64 restores and had a maximum latency of 337.17 ms. The cause of the intermittent slow samples remains open. Reports and labeled captures are in the ignored workstation directory `.local/phase5b/21RK00A5CD-d27ap-24C69-mincore`.
+All four functional runs passed. The G2 query ran after timing in both online runs. Eight restores in the first run took more than 500 ms. Three issued the native restore request in 165–172 ms and took another 414–513 ms to observe the window restored. The other five took 410–583 ms to issue the request. All eight passed the first Favorites capture check. The online repeat kept PID 47964 and HWND 17897190, validated every first Favorites capture and had a maximum of 337.17 ms. The final offline repeat kept PID 2532 and HWND 18156224, validated every first Favorites capture and had a maximum of 350.89 ms. The cause of the intermittent slow samples remains open. Reports and labeled captures are in the ignored workstation directory `.local/phase5b/21RK00A5CD-d27ap-24C69-mincore`.
+
+The shared workspace loader also passed the [macOS data-volume regression](phase1.md#recheck-existing-workspaces) on the same Windows host with macOS 27.3 build 26C62, board j313ap (MacBookAir10,1). That run verified the firmware inventory and data isolation for six guest invocations. The window restoration timings above apply to iOS.
 
 Windows 10 22H2, Windows on ARM64, manual taskbar switching and physical IME candidate selection remain unverified. The automated suite uses a private Win32 desktop. In the interactive attempt, the shell shortcut started Calculator, but the desktop capture returned the Windows lock screen. To verify taskbar switching on an unlocked desktop, perform a calculation, minimize the app, select its taskbar button and check the PID, HWND and result. For the IME check, open the FileManager test document, type pinyin using Microsoft Pinyin, select a candidate, and check cancel and save against the document bytes.
 

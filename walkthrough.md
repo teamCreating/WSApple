@@ -1429,3 +1429,13 @@ On the same Windows host, cargo test --locked --release --workspace passed 312 t
 The same native host also reached the real launchd early startup checkpoint with the same guest firmware in System Mode with networking off. The final checkpoint was the SpringBoard spawn request. The runtime exhausted its 1,500,000,000-instruction budget and exited 125. The collector passed its early checkpoint check. Full boot and desktop interaction remain unverified. See boot.json and experiment.json in .local/phase5a/21RK00A5CD-d27ap-24C69-06199a9-boot-20261223T001747Z.
 
 Fetched origin before recording the audit. The branch already contains every commit from origin/main (f353b5e) and origin/codex/phase5b-ios (e0d5b9b).
+
+## 2026-12-23T08:29:15.2687910+08:00 — Record the offline routing repeat and shared macOS regression
+
+The offline routing repeat ran on LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. The guest was iPhone14,7 (d27ap), iOS 27.3 build 24C69. The native host, scripts and 交路查询 2.5.3 build 130 IPA matched the prior runs by SHA-256. Cargo rebuilt both Rust launchers, whose digests differ from the prior runs. The embedded framework mapped successfully. All 64 restores kept PID 2532 and HWND 18156224 and passed the first Favorites capture. P50 was 233.6305 ms, P95 was 330.3187 ms and the maximum was 350.8917 ms. All 64 native request timing pairs were present. The report and all three PNGs carry matching host and guest labels in .local/phase5b/21RK00A5CD-d27ap-24C69-mincore/tail-20261223T002346Z. The earlier 640.7618 ms P95 remains in the table with its unresolved cause.
+
+The shared workspace loader passed the real macOS Phase 1 data-volume regression on the same Windows host. The guest was MacBookAir10,1 (j313ap), macOS 27.3 build 26C62. The test verified 82 cache files, A/B isolation and persistence, fresh temporary volumes and read-only system access across six guest invocations. The run log is .local/phase5b/21RK00A5CD-j313ap-26C62-phase1-20261223T002626Z.log. The macOS test measured functional compatibility of the shared loader.
+
+Computer Use again captured the Windows lock screen. Prepared a separate offline FileManager shortcut and the disposable Example.txt fixture for the same iOS host/guest combination. The fixture contains UTF-8 `Start`. The shortcut and its labeled preparation record are under .local/phase5b/21RK00A5CD-taskbar-2026-12-23/editor-20261223T002706Z. Visible taskbar restoration, physical Microsoft Pinyin candidate selection, Windows 10 22H2 and Windows ARM64 execution remain pending.
+
+The GitHub API confirmed that this branch already contained the current tips of main (f353b5e) and codex/phase5b-ios (e0d5b9b).
