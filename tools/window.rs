@@ -8,6 +8,16 @@ use wsapple::{
     session::{Environment, WindowNetwork},
 };
 
+#[cfg(windows)]
+fn activation_tick(enabled: bool) -> i64 {
+    let mut tick = 0;
+    if enabled {
+        // The test harness and native host use the same system-wide clock.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut tick) };
+    }
+    tick
+}
+
 #[derive(Args)]
 pub struct Selection {
     /// Reopen or create a separate persistent user environment.
@@ -71,6 +81,8 @@ impl Window {
             return Ok(0);
         }
         let trace_enabled = self.trace_dir.is_some();
+        #[cfg(windows)]
+        let entry = activation_tick(trace_enabled);
         let mut errors = if let Some(path) = self.trace_dir {
             let trace = tempfile::Builder::new()
                 .prefix("window-")
@@ -88,9 +100,12 @@ impl Window {
             None
         };
         #[cfg(windows)]
+        let lookup = activation_tick(trace_enabled);
+        #[cfg(windows)]
         if let Some(home) = Workspace::activation_home(&self.workspace, &environment, &self.app)? {
             use std::os::windows::process::CommandExt;
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            let resolved = activation_tick(trace_enabled);
             let default = if cfg!(target_arch = "aarch64") {
                 "iuwp-arm64.exe"
             } else {
@@ -112,8 +127,25 @@ impl Window {
                 if let Some(file) = &errors {
                     activate.stderr(file.try_clone()?);
                 }
-                if activate.status().is_ok_and(|status| status.success()) {
-                    return Ok(0);
+                let spawn = activation_tick(trace_enabled);
+                if let Ok(mut child) = activate.spawn() {
+                    let spawned = activation_tick(trace_enabled);
+                    if child.wait().is_ok_and(|status| status.success()) {
+                        if trace_enabled
+                            && [entry, lookup, resolved, spawn, spawned]
+                                .iter()
+                                .all(|&tick| tick != 0)
+                            && let Some(file) = &mut errors
+                        {
+                            use std::io::Write;
+                            // Append after the child exits, outside the restore request path.
+                            let _ = writeln!(
+                                file,
+                                "WSApple activation-qpc={entry},{lookup},{resolved},{spawn},{spawned}"
+                            );
+                        }
+                        return Ok(0);
+                    }
                 }
             }
         }

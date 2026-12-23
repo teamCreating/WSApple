@@ -201,7 +201,7 @@ class Shortcut:
                 or b"iUWP window reused" not in trace):
             raise AssertionError("relaunch did not keep the original PID and HWND")
         if measure:
-            elapsed.extend(restore_request_times(trace, start, frequency.value))
+            elapsed.extend(activation_trace_times(trace, start, frequency.value))
         print(f"{self.name} restored PID {app.process.pid} HWND {app.hwnd}", flush=True)
         return elapsed
 
@@ -451,17 +451,27 @@ def qpc():
     return counter.value
 
 
-def restore_request_times(trace, start, frequency):
-    # Async return can follow the first non-iconic observation on another thread.
-    records = [line for line in trace.splitlines() if line.startswith(b"iUWP restore-qpc=")]
+def trace_ticks(trace, prefix, count):
+    records = [line.removeprefix(prefix) for line in trace.splitlines() if line.startswith(prefix)]
     if not records:
-        return None, None
-    if len(records) != 1 or not re.fullmatch(rb"iUWP restore-qpc=[0-9]+,[0-9]+", records[0]):
-        raise ValueError("invalid native restore timing record")
-    begin, end = map(int, records[0].split(b"=")[1].split(b","))
-    if not start <= begin <= end:
-        raise ValueError("inconsistent native restore timestamps")
-    return (begin - start) * 1000 / frequency, (end - start) * 1000 / frequency
+        return (None,) * count
+    if len(records) != 1 or not re.fullmatch(rb"[0-9]+(?:,[0-9]+){%d}" % (count - 1), records[0]):
+        raise ValueError(f"invalid {prefix.decode()} timing record")
+    return tuple(map(int, records[0].split(b",")))
+
+
+def activation_trace_times(trace, start, frequency):
+    launcher = trace_ticks(trace, b"WSApple activation-qpc=", 5)
+    native = trace_ticks(trace, b"iUWP activation-qpc=", 1)
+    restore = trace_ticks(trace, b"iUWP restore-qpc=", 2)
+    # The child can enter its activation handler before spawn() returns.
+    # ShowWindowAsync can return after another thread observes the window.
+    for stream in ((*launcher[:4], *native, *restore), launcher):
+        present = [start, *(tick for tick in stream if tick is not None)]
+        if present != sorted(present):
+            raise ValueError("inconsistent activation timestamps")
+    return [None if tick is None else (tick - start) * 1000 / frequency
+            for tick in (*restore, *launcher, *native)]
 
 
 def activation_metrics(content):
@@ -480,7 +490,8 @@ def activation_metrics(content):
 
 
 def write_activation_report(options, experiment, identifier, samples, ipa):
-    log_seen, restored, client_ready, content, request, returned, attempts = zip(*samples)
+    (log_seen, restored, client_ready, content, request, returned, launcher_entry, lookup, resolved,
+     spawn, spawned, native_entry, attempts) = zip(*samples)
     def digest(path):
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -493,6 +504,12 @@ def write_activation_report(options, experiment, identifier, samples, ipa):
         "clock": "Windows QueryPerformanceCounter",
         **activation_metrics(content),
         "log_observed_ms": log_seen,
+        "launcher_entry_ms": launcher_entry,
+        "workspace_lookup_start_ms": lookup,
+        "workspace_lookup_end_ms": resolved,
+        "native_spawn_start_ms": spawn,
+        "native_spawn_return_ms": spawned,
+        "native_activation_entry_ms": native_entry,
         "restore_request_ms": request,
         "restore_return_ms": returned,
         "non_iconic_observed_ms": restored,

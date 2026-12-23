@@ -1113,6 +1113,8 @@ struct Desktop {
 } // namespace
 
 bool activateDesktop(const wchar_t* home) {
+    LARGE_INTEGER entry{};
+    QueryPerformanceCounter(&entry);
     auto key = windowKey(home);
     HWND window = nullptr;
     while ((window = FindWindowExW(nullptr, window, Desktop::className, nullptr))) {
@@ -1139,6 +1141,7 @@ bool activateDesktop(const wchar_t* home) {
         auto popup = GetLastActivePopup(window);
         SetForegroundWindow(popup && IsWindowVisible(popup) ? popup : window);
         std::fputs("iUWP window reused\n", stderr);
+        if (entry.QuadPart) std::fprintf(stderr, "iUWP activation-qpc=%lld\n", entry.QuadPart);
         if (begin.QuadPart && end.QuadPart)
             std::fprintf(stderr, "iUWP restore-qpc=%lld,%lld\n", begin.QuadPart, end.QuadPart);
         return true;

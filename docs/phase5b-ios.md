@@ -136,6 +136,8 @@ On 2026-12-23, after buffering workspace manifest reads, 30 restorations on LENO
 
 The report compares the unrounded nearest ranks against inclusive limits of 300 ms for P50 and 500 ms for P95. Each entry under `targets` includes `limit_ms` and `met`. Check both results separately from the functional exit status. An exceeded limit leaves the requested network check enabled. Run the metric tests with `./iNT/.venv/Scripts/python.exe -B -m unittest discover -s integration -p test_ios_activation.py`.
 
+The launcher trace also reports when WSApple enters its launch path, resolves the workspace home, and starts the native process. The native host records when it enters the activation handler and requests restoration. All values in the report are relative to the shell request. The native handler can start before the parent observes that process creation returned. These fields are null for earlier binaries that lack the corresponding trace records.
+
 ### Latest acceptance on Windows 11 x64
 
 All four runs used host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. The guest was iPhone14,7 (d27ap), iOS 27.3 build 24C69. The native runtime was built from `06199a9`. Its digest and those of the regression scripts and routing IPA matched across all four runs. The first three runs also used matching Rust launcher binaries. Cargo rebuilt the Rust launchers for the final offline repeat.
@@ -152,6 +154,20 @@ All four functional runs passed. The G2 query ran after timing in both online ru
 The shared workspace loader also passed the [macOS data-volume regression](phase1.md#recheck-existing-workspaces) on the same Windows host with macOS 27.3 build 26C62, board j313ap (MacBookAir10,1). That run verified the firmware inventory and data isolation for six guest invocations. The window restoration timings above apply to iOS.
 
 Windows 10 22H2, Windows on ARM64, manual taskbar switching and physical IME candidate selection remain unverified. The automated suite uses a private Win32 desktop. In the interactive attempt, the shell shortcut started Calculator, but the desktop capture returned the Windows lock screen. To verify taskbar switching on an unlocked desktop, perform a calculation, minimize the app, select its taskbar button and check the PID, HWND and result. For the IME check, open the FileManager test document, type pinyin using Microsoft Pinyin, select a candidate, and check cancel and save against the document bytes.
+
+### Timing breakdown on the same Windows 11 x64 host
+
+On 2026-12-23, a full three-IPA run with the new process timings used LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300 and guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. All 64 交路查询 restores kept PID 61052 and HWND 14226874 and passed the first Favorites capture. P50 was 216.21 ms, P95 was 249.41 ms, and the maximum was 304.69 ms. The live G2 query passed after timing ended.
+
+| Interval | P50 | P95 |
+| --- | ---: | ---: |
+| Shell request to launcher entry | 120.46 ms | 153.96 ms |
+| Workspace lookup | 3.53 ms | 4.50 ms |
+| Native process start request to activation handler entry | 48.56 ms | 58.74 ms |
+| Native activation handler entry to restore request | 0.28 ms | 0.52 ms |
+| Restore request to first non-minimized observation | 7.60 ms | 15.31 ms |
+
+The interval percentiles are computed independently. The largest interval in the slowest sample was the 179.57 ms from the shell request to launcher entry. These timings do not separate shell processing from operating system process startup or argument parsing. The earlier samples above 500 ms did not recur. The report and nine labeled PNGs are under `.local/phase5b/21RK00A5CD-d27ap-24C69-activation-stages/20261223T004320Z`.
 
 ### Network checks
 
