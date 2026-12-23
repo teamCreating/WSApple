@@ -1653,3 +1653,15 @@ A fresh real Phigros launch with IUWP_METAL=1, the pinned WSM DLL, client networ
 The labeled Phigros window run exposed the next ordinary Metal compatibility selectors. The queue now accepts commandBufferWithDescriptor: and commandBufferWithUnretainedReferences, preserving the descriptor's retained-reference and error-option values. A minimal blit encoder surface now handles endEncoding, resource synchronization, texture copies and buffer-to-texture copies without changing the clear transport. The implementation remains conservative and does not report shader or drawable support.
 
 The GPU regression still passes both tests after rebuilding iUWPGPU. A subsequent Phigros window run progressed beyond commandBufferWithDescriptor: and reached a copyFromBuffer:...toTexture:...options: call. It then stopped on that newly observed selector before any rendered frame. This is an incremental compatibility finding, not evidence of playable rendering or audio output.
+
+## 2026-12-23T20:58:12.7314607+08:00 — Diagnose reported iOS interaction stalls against measured presentation evidence
+
+Created the Chinese Phase 5A/5B research report in `研究报告.md` after cross-checking local startup reports and the original shell-restore JSON, guest UI scheduling and BGRA snapshot paths, iDroid commit `a64df1c`, and the earlier lifecycle timings. Kept boot-to-first-frame, shell restore-to-Favorites, input-to-submit, and observed desktop frame changes as separate measurements. Interpreted the user's calculator, settings/history, interactive menu, route tabs and vehicle-list observations as distinct uninstrumented workloads, and explicitly kept suspected app/network work separate from the verified host renderer and guest translation paths.
+
+## 2026-12-23T21:02:00+08:00 — Advance the real Phigros Metal command path
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+The real Phigros window run progressed past buffer-to-texture blits and reached command-buffer debug-group and completion-handler calls. The Metal plug-in now accepts those selectors and invokes completion blocks synchronously because command submission is synchronous. A fresh run passed the debug-group stage and entered Unity shader compilation, with repeated MTLCompilerService XPC_ERROR_CONNECTION_INVALID messages. It ended by guest execution budget, without a selector exception. Phigros audio submitted 824,928 frames in that run and remained unverified for nonzero samples in the game path.
+
+The independent Metal GPU regression passed both tests after rebuilding the plug-in. Modules, the two audio tests, five firmware display tests and the prior lifecycle suite remain green. The new methods do not claim shader compilation, drawable presentation, playable Phigros or audible game output. The untracked research report already present in the workspace was left untouched.

@@ -15,6 +15,8 @@ typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
 typedef struct { Origin origin; Size size; } Region;
 typedef struct { UInt size, align; } SizeAndAlign;
+typedef void (*IuwpBlockInvoke)(void *, id);
+typedef struct { void *isa; int flags; int reserved; IuwpBlockInvoke invoke; void *descriptor; } IuwpBlock;
 enum { texture2D = 2, bgra8 = 80, renderTarget = 4, loadClear = 2, store = 1 };
 enum { pending = 0, committed = 2, completed = 4, failed = 5 };
 
@@ -256,6 +258,17 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 @end
 @implementation IUWPGPUCommands
 - (id)device { return _commandQueue.device; }
+- (void)addCompletedHandler:(id)handler {
+    // Unity uses this callback to release transient command resources. Invoke
+    // synchronously here because this backend commits synchronously as well.
+    if (handler) {
+        IuwpBlock *block = (IuwpBlock *)handler;
+        if (block->invoke) block->invoke(handler, self);
+    }
+}
+- (void)pushDebugGroup:(id)name { (void)name; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(id)name { (void)name; }
 - (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     if (state != pending || pass || !desc || desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
     Attachments *colors = desc.colorAttachments;
