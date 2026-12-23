@@ -1,0 +1,71 @@
+// Exercise public display links using both supported callback signatures.
+#import "../../third_party/ioswine/TapLamp/UIKitAPI.h"
+extern int puts(const char *), fflush(void *);
+extern NSString *const NSDefaultRunLoopMode;
+@interface NSRunLoop : NSObject
++ (instancetype)mainRunLoop;
+@end
+@interface CADisplayLink : NSObject
++ (instancetype)displayLinkWithTarget:(id)target selector:(SEL)selector;
+- (void)addToRunLoop:(NSRunLoop *)loop forMode:(NSString *)mode;
+- (void)removeFromRunLoop:(NSRunLoop *)loop forMode:(NSString *)mode;
+- (void)invalidate;
+@property(nonatomic) BOOL paused;
+@property(nonatomic) long preferredFramesPerSecond;
+@property(nonatomic, readonly) double timestamp, targetTimestamp, duration;
+@end
+
+@interface LinkDelegate : UIResponder <UIApplicationDelegate>
+@end
+@implementation LinkDelegate
+@end
+@interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate> {
+    CADisplayLink *driver, *client;
+    unsigned ticks, frames;
+    double last;
+    BOOL failed;
+}
+@property(nonatomic, strong) UIWindow *window;
+@end
+@implementation ProbeSceneDelegate
+- (void)advance {
+    ++ticks;
+    if (ticks == 3) client.paused = NO;
+    if (ticks == 9) [client addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    if (ticks == 18) {
+        [driver invalidate];
+        if (frames == 2 && !failed) {
+            self.window.rootViewController.view.backgroundColor = [UIColor greenColor];
+            puts("display link completed");
+        } else puts("display link failed");
+        fflush(0);
+    }
+}
+- (void)paint:(CADisplayLink *)link {
+    double span = link.targetTimestamp - link.timestamp;
+    if (link != client || link.timestamp <= last || !(link.duration > 0) ||
+        !(span > .032 && span < .035) || ticks < 3) failed = 1;
+    last = link.timestamp;
+    if (++frames == 1) [link removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    else {
+        if (ticks < 9 || frames != 2) failed = 1;
+        [link invalidate];
+    }
+}
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session
+      options:(UISceneConnectionOptions *)options {
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    self.window.rootViewController = [UIViewController new];
+    self.window.rootViewController.view.backgroundColor = [UIColor blueColor];
+    [self.window makeKeyAndVisible];
+    driver = [CADisplayLink displayLinkWithTarget:self selector:@selector(advance)];
+    client = [CADisplayLink displayLinkWithTarget:self selector:@selector(paint:)];
+    client.paused = 1;
+    client.preferredFramesPerSecond = 30;
+    [driver addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    [client addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+}
+@end
+int main(int argc, char **argv) {
+    @autoreleasepool { return UIApplicationMain(argc, argv, nil, @"LinkDelegate"); }
+}

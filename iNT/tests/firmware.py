@@ -32,6 +32,8 @@ def build_scene_probe(folder, sample):
     guest = ROOT / "tests/guest"
     shared = SOURCE / "TapLamp"
     frameworks = [ROOT / "tests/system/Foundation.tbd"] if sample in ("page", "webdom") else []
+    if sample == "displaylink":
+        frameworks.extend([ROOT / "tests/system/Foundation.tbd", ROOT / "tests/system/QuartzCore.tbd"])
     if sample in ("webkit", "webdom"):
         frameworks.append(ROOT / "tests/system/WebKit.tbd")
     ui_stub = guest / ("board.tbd" if sample == "board" else "scroll.tbd")
@@ -498,6 +500,22 @@ class Firmware(unittest.TestCase):
                 # Check the full width, away from the scroll indicator.
                 self.assertEqual(image.crop((0, 240, 360, 241)).getcolors(), [(360, color)], p.stdout)
             return p.stdout.splitlines()
+
+    def test_application_display_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            exe, identifier = build_scene_probe(folder, "displaylink")
+            runtime, frame = folder / "Runtime", folder / "link.bmp"
+            runtime.mkdir()
+            launcher.stage_uikit(exe.parent, runtime)
+            p = subprocess.run([HOST, "--sysroot", SYSROOT, "--home", launcher.prepare_data(folder),
+                                "--uikit-runtime", runtime, "--bundle-id", identifier,
+                                "--display", "320x480", "--frame", frame, "--wait-frames", "3", exe],
+                               capture_output=True, timeout=45)
+            self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1000:]))
+            self.assertEqual(p.stdout.splitlines(), [b"display link completed"])
+            with Image.open(frame, formats=["BMP"]) as image:
+                self.assertEqual(image.getpixel((160, 240)), (0, 255, 0))
 
     def test_scroll_paging(self):
         events = self.scroll_paging("scroll", 1, (0, 255, 0))

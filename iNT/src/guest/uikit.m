@@ -13,7 +13,7 @@ extern IuwpList iuwp_list_bounds(void *, double, unsigned, void **);
 extern IuwpList (*iuwp_list_hint)(void *, double, unsigned, void **);
 extern int iuwp_compose_windows(_Bool *animating, _Bool preview, _Bool yieldToWheel);
 extern double CACurrentMediaTime(void);
-extern void iuwp_install_scroll_clock(void);
+extern void iuwp_install_display_clock(_Bool trace);
 extern void iuwp_install_groups(void);
 extern void iuwp_install_audio(_Bool trace);
 extern void iuwp_install_webkit(_Bool trace);
@@ -134,6 +134,8 @@ static _Bool preferencesPending(void) {
     return domainPending([[NSBundle mainBundle] bundleIdentifier]) ||
            domainPending(iuwp_private_group());
 }
+
+_Bool iuwp_in_background(void) { return background; }
 
 // A synchronous bitmap can take longer than an entire swipe. Coalesce
 // the main-thread scroll clock's pulses and sample the settled position.
@@ -448,7 +450,7 @@ static void observeApplication(void) {
     @autoreleasepool {
         installLocalRendering();
         iuwp_install_audio(trace);
-        iuwp_install_scroll_clock();
+        iuwp_install_display_clock(trace);
         iuwp_install_photos(trace);
         iuwp_install_webkit(trace);
         iuwp_install_groups();

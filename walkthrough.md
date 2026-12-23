@@ -1590,3 +1590,13 @@ Negotiate ambient playback and buffer duration through the application bridge. O
 Strict compilation, PCM, silent and signal RemoteIO probes and all 17 lifecycle cases passed. One process delivered 9,714 frames at 24 kHz (9,520 nonzero) then 9,696 at 48 kHz (9,502 nonzero). Both device clocks advanced. The probe checked timestamps, a 10 ms slice limit and matching guest and host counts.
 
 Phigros 4.2.0 build 5 used 249 and 530 real callbacks at 24 and 48 kHz. All 60,387 and 299,328 frames were silent. Four-frame capture exited 0 with one black color at 1280x720. A separate 12-submission trace observed Unity creating and scheduling its display link without receiving a callback.
+
+## 2026-12-23T17:28:56.1041712+08:00 — Deliver main-loop CADisplayLink callbacks to application images
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Reuse the local compositor timer and the original run loop modes. Check the target image and callback signature, respect pause, background and preferred frame rate, and provide monotonic media timestamps. Retain the link and target through self-invalidation. Keep UIKit scroll integration separate.
+
+The SDK-free scene probe changed the captured center pixel from the initial blue to green after callbacks with and without an argument, pause, removal, rescheduling and invalidation. Strict compilation, both paging tests and the 17 lifecycle cases passed. The 20-tap run measured 26.0 ms median and 31.8 ms P95 from dequeue to submission. This run overlapped host file enumeration and does not establish a latency improvement.
+
+Phigros 4.2.0 build 5 at 1280x720 progressed from zero observed Unity callbacks in the control to at least 420 application callbacks over 14 UIKit submissions. The application reported a local bundle provider failure after opening and reading all 1,216 bytes. The capture still contained a single black color, Unity selected Null Device, and all 61,347 and 576,288 submitted audio frames were silent.
