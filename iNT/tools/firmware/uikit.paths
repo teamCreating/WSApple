@@ -4,6 +4,10 @@ usr/share/langid/langid.inv
 usr/share/locale/UTF-8/LC_CTYPE
 System/Library/CoreServices/SystemVersion.plist
 System/Library/Frameworks/Foundation.framework
+System/Library/Frameworks/IOSurface.framework
+System/Library/Frameworks/Metal.framework
+System/Library/Frameworks/QuartzCore.framework
+System/Library/PrivateFrameworks/GameCenterFoundation.framework
 System/Library/Frameworks/UIKit.framework/Info.plist
 System/Library/PrivateFrameworks/UIKitCore.framework/Info.plist
 System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle/Info.plist

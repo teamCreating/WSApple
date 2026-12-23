@@ -1510,3 +1510,9 @@ The two-pthread progress test exited 8 before the change and 0 afterwards. Firmw
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
 
 Implement the Darwin flavor 6 count 68 MIG reply from active or saved CPU state. Reject short buffers and unavailable contexts. Include queued wait results without restoring another thread. The two firmware pthread tests passed, including the short buffer, SP and PC checks. A 4 billion instruction Phigros run reached its budget. The longer 1280x720 window test completed 27 suspend, register read and resume sequences and reached PhysX and Odin initialization. Foundation then trapped following a missing GameCenterFoundation bundle lookup. No playable frame was confirmed. A successful remote fetch showed no missing commits from main or codex/phase5b-ios.
+
+## 2026-12-23T14:07:33.7223579+08:00 — Extract iOS graphics and Game Center framework resources for application workspaces
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Extend the shared UIKit extraction list consumed by the Rust workspace and desktop library. Extracted four original bundles from the matching IPSW. An initial hard-linked staging tree hit the filesystem link restriction on libobjc-trampolines. Repeated with independent copies. Phigros 4.2.0 build 5 then read GameCenterFoundation localization successfully and progressed to UI/Default before a libunwind trap at +0x3890 on thread 61. No frame. Trampoline, UIKit views and offscreen firmware tests all passed against the staged sysroot.
