@@ -539,9 +539,7 @@ static int mipSampling(id device, id queue, id pipeline, MTLRenderPassDescriptor
     return 0;
 }
 
-static int draw(id device, id queue, int variant) {
-    id v, f;
-    if (variant) {
+static int compileShaders(id device, id *result) {
         id failure = 0;
         if ([device newLibraryWithSource:@"fragment @" options:0 error:&failure] || !failure) return 59;
         failure = 0;
@@ -556,7 +554,9 @@ static int draw(id device, id queue, int variant) {
              "  float2 uv = float2(i == 1, i == 2); Out o; o.p = float4(d.xy + uv*d.zw,0,1); return o; }\n"
              "struct In {float2 xy [[attribute(3)]];};\n"
              "vertex Out fetch(In v [[stage_in]]) { Out o; o.p = float4(v.xy,0,1); return o; }\n"
-             "fragment Pixel readColor(constant float4 &c [[buffer(27)]]) {return c;}\n"
+             "fragment Pixel readColor(constant float4 &c [[buffer(27)]]) {"
+             "float4 v=select(float4(0),float4(1),c>float4(0.5));"
+             "v.w=select(0.0f,1.0f,c.w>0.5f); return v;}\n"
              "constant bool swapRG [[function_constant(12)]];\n"
              "fragment Pixel tint(constant float4 &c [[buffer(0)]]) {"
              " if (rint(c.w) == 0.0f) discard_fragment();"
@@ -565,6 +565,10 @@ static int draw(id device, id queue, int variant) {
              "#include <metal_texture>\n"
              "fragment float4 sampleFloat(texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(1.25f, 0.5f)); }\n"
+             "fragment float4 combine(texture2d<float> a [[texture(0)]], sampler s [[sampler(0)]],"
+             " texture2d<float> b [[texture(3)]], sampler t [[sampler(3)]]) {"
+             " float2 uv=float2(1.25f,0.5f); float4 v=a.sample(s,uv);"
+             " return float4(v.r,v.g,b.sample(t,uv).b,v.a); }\n"
              "fragment half4 sampleHalf(texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(0.25f)); }\n\0"
             options:options error:0];
@@ -575,15 +579,22 @@ static int draw(id device, id queue, int variant) {
         if ([fp32 functionType] != 2 || [fp16 functionType] != 2) return 61;
         [fp32 release];
         [fp16 release];
+        *result = library;
+        return 0;
+}
+
+static int draw(id device, id queue, int variant, id library) {
+    id v, f;
+    if (variant) {
         v = [library newFunctionWithName:variant == 4 ? @"fetch" : @"triangle"];
         MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
         _Bool swap = variant == 2;
         [constants setConstantValue:&swap type:53 atIndex:12];
-        f = variant == 4 ? [library newFunctionWithName:@"readColor"] : (variant == 3 || variant == 5) ? [library newFunctionWithName:@"sampleFloat"] :
+        f = variant == 6 ? [library newFunctionWithName:@"combine"] :
+            variant == 4 ? [library newFunctionWithName:@"readColor"] : (variant == 3 || variant == 5) ? [library newFunctionWithName:@"sampleFloat"] :
             [library newFunctionWithName:@"tint" constantValues:constants error:0];
         [constants reset];
         [(id)constants release];
-        [library release];
     } else {
         v = shader(device, "/App/render_small.metallib", @"render_small");
         f = shader(device, "/App/render_flat.metallib", @"render_flat");
@@ -624,7 +635,7 @@ static int draw(id device, id queue, int variant) {
     if (!pipeline) return 53;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
         width:width height:height mipmapped:0];
-    td.usage = 4;
+    td.usage = variant == 3 ? 5 : 4;
     td.storageMode = 0;
     id texture = [device newTextureWithDescriptor:td];
     MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -636,6 +647,23 @@ static int draw(id device, id queue, int variant) {
     if (variant == 3) {
         int result = mipSampling(device, queue, pipeline, pass, texture);
         if (result) return result;
+        // Reading the active target must reject the entire pass, even its clear.
+        id conflict = [queue commandBuffer];
+        id read = [conflict renderCommandEncoderWithDescriptor:pass];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        id sampler = [device newSamplerStateWithDescriptor:sd];
+        [(id)sd release];
+        if (!sampler || !read) return 75;
+        [read setRenderPipelineState:pipeline];
+        float shape[] = {-1, -1, 4, 4};
+        [read setVertexBytes:shape length:sizeof shape atIndex:0];
+        [read setFragmentTexture:texture atIndex:0];
+        [read setFragmentSamplerState:sampler atIndex:0];
+        [sampler release];
+        [read drawPrimitives:3 vertexStart:0 vertexCount:3];
+        [read endEncoding];
+        [conflict commit];
+        if ([conflict status] != 5 || !matches(texture, 0xff194894)) return 76;
     }
     id cmd = [queue commandBuffer];
     id enc = [cmd renderCommandEncoderWithDescriptor:pass];
@@ -653,7 +681,7 @@ static int draw(id device, id queue, int variant) {
         [enc setFragmentBuffers:(id[]){0,colors} offsets:(UInt[]){0,16} withRange:(ByteRange){26,2}];
     } else [enc setVertexBytes:shape length:sizeof shape atIndex:0];
     id image = 0, clamp = 0;
-    if ((variant == 3 || variant == 5)) {
+    if (variant == 3 || variant == 5 || variant == 6) {
         MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(variant == 5 ? 1 : 80)
             width:2 height:1 mipmapped:0];
         src.storageMode = 2;
@@ -668,6 +696,19 @@ static int draw(id device, id queue, int variant) {
         if (!image || !repeat || !clamp) return 63;
         [enc setFragmentTexture:image atIndex:0];
         [enc setFragmentSamplerState:repeat atIndex:0];
+        if (variant == 3) {
+            // The same binding in an inactive slot has no read hazard.
+            [enc setFragmentTexture:texture atIndex:1];
+            [enc setFragmentSamplerState:repeat atIndex:1];
+        }
+        if (variant == 6) {
+            id blue = [device newTextureWithDescriptor:src];
+            uint32_t pair[] = {0xff000000, 0xff00007f};
+            [blue replaceRegion:(Region){0,0,0,2,1,1} mipmapLevel:0 withBytes:pair bytesPerRow:8];
+            [enc setFragmentTexture:blue atIndex:3];
+            [enc setFragmentSamplerState:clamp atIndex:3];
+            [blue release];
+        }
         [repeat release];
     } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
     [enc setScissorRect:(Scissor){2, 3, 9, 8}];
@@ -677,14 +718,16 @@ static int draw(id device, id queue, int variant) {
         [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     color[0] = 0;
     color[1] = 1;
-    if ((variant == 3 || variant == 5)) {
+    if (variant == 3 || variant == 5 || variant == 6) {
         [enc setFragmentSamplerState:clamp atIndex:0];
         [clamp release];
     } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
     if (variant == 4) [enc setFragmentBufferOffset:32 atIndex:27];
     [enc setScissorRect:(Scissor){8, 7, 6, 5}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
-    if ((variant == 3 || variant == 5)) {
+    if (variant == 3 || variant == 5 || variant == 6) {
+        [enc setFragmentTexture:0 atIndex:3];
+        [enc setFragmentSamplerState:0 atIndex:3];
         [enc setFragmentTexture:0 atIndex:0];
         [enc setFragmentSamplerState:0 atIndex:0];
         uint32_t texels[] = {0xffff0000, 0xff00ff00};
@@ -725,6 +768,7 @@ static int draw(id device, id queue, int variant) {
         }
         if (variant == 5 && expected != 0xff0000ff)
             expected = expected == 0xff00ff00 ? 0xcf000000 : 0x42000000;
+        if (variant == 6 && expected != 0xff0000ff) expected |= 0x7f;
         if (out[y][x] != expected) return 57;
     }
     [texture release];
@@ -831,17 +875,12 @@ int main(void) {
         if ([incomplete status] != 5 || !matches(texture, expected[1])) return 8;
         error = aspects(device, queue, texture);
         if (error) return error;
-        error = draw(device, queue, 0);
+        id library = 0;
+        error = compileShaders(device, &library);
         if (error) return error;
-        error = draw(device, queue, 1);
-        if (error) return error;
-        error = draw(device, queue, 2);
-        if (error) return error;
-        error = draw(device, queue, 4);
-        if (error) return error;
-        error = draw(device, queue, 3);
-        if (error) return error;
-        error = draw(device, queue, 5);
+        for (int variant = 0; variant <= 6 && !error; ++variant)
+            error = draw(device, queue, variant, library);
+        [library release];
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;

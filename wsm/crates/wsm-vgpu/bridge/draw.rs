@@ -329,7 +329,7 @@ pub(super) struct Draw<'a> {
     pipeline: &'a RtObj<RtRenderPipeline>,
     vertex: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
     fragment: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
-    sample: Option<Sample>,
+    samples: Vec<Sample>,
     state: State,
 }
 
@@ -355,12 +355,16 @@ impl Draw<'_> {
             });
         }
     }
-    pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 1] {
-        [self.sample.as_ref().map(|s| &s.sampler)]
+    pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 16] {
+        let mut slots = [None; 16];
+        for s in &self.samples {
+            slots[s.index as usize] = Some(&s.sampler);
+        }
+        slots
     }
     pub(super) fn commands<'a>(
         &'a self,
-        samplers: &'a [Option<&'a RtObj<RtSampler>>; 1],
+        samplers: &'a [Option<&'a RtObj<RtSampler>>; 16],
     ) -> impl Iterator<Item = RenderCmd<'a, RtPlatform>> {
         use RenderCmd::*;
         let s = self.state;
@@ -415,16 +419,20 @@ impl Draw<'_> {
                     index: *index,
                 }),
         )
-        .chain(
+        .chain(self.samples.iter().flat_map(move |s| {
             [
-                self.sample.as_ref().map(|s| SetFragmentTexture {
+                SetFragmentTexture {
                     texture: Some(s.texture.as_ref()),
                     index: s.index,
-                }),
-                self.sample.as_ref().map(|s| SetFragmentSamplerStates {
-                    samplers,
+                },
+                SetFragmentSamplerStates {
+                    samplers: std::slice::from_ref(&samplers[s.index as usize]),
                     range: NsRange::new(s.index, 1),
-                }),
+                },
+            ]
+        }))
+        .chain(
+            [
                 Some(if let Some(indices) = &self.indices {
                     DrawIndexedPrimitivesBase {
                         primitive_type: s.primitive.into(),
@@ -628,6 +636,23 @@ impl Client {
                 )?));
             }
             return Some(a);
+        }
+        if op == 11 && b == 0 && data.is_empty() {
+            let Object::Pipeline(p, _) = self.objects.get(&a)? else {
+                return None;
+            };
+            // Bit 16 distinguishes an empty interface from a failed query.
+            let mut mask = 1 << 16;
+            for (slot, _) in p
+                .rt()
+                .texture_accesses(metal2vulkan::pipeline::Stage::Fragment)
+            {
+                if slot >= 16 {
+                    return None;
+                }
+                mask |= 1 << slot;
+            }
+            return Some(mask);
         }
         if !matches!(op, 4 | 7 | 8) && self.objects.len() >= 4096 {
             return None;
@@ -944,11 +969,27 @@ impl Client {
                             Some(device.new_depth_stencil_state(&desc).ok()??),
                         )
                     };
-                    let sample = if data.is_empty() {
-                        None
-                    } else {
-                        Some(Sample::decode(data, &self.objects)?)
-                    };
+                    let mut samples = Vec::new();
+                    // Legacy inline images have a nonzero format. Only handle
+                    // records have a fixed size and can appear in a sequence.
+                    if !data.is_empty() {
+                        if data.get(8..12)? != [0; 4] {
+                            samples.push(Sample::decode(data, &self.objects)?);
+                        } else {
+                            if data.len() > 16 * 80 || !data.len().is_multiple_of(80) {
+                                return None;
+                            }
+                            let mut next = 0;
+                            for record in data.chunks_exact(80) {
+                                let binding = Sample::decode(record, &self.objects)?;
+                                if binding.index < next {
+                                    return None;
+                                }
+                                next = binding.index + 1;
+                                samples.push(binding);
+                            }
+                        }
+                    }
                     let draw = Draw {
                         color_format: *format,
                         raster,
@@ -959,7 +1000,7 @@ impl Client {
                         } else {
                             Some(buffer(indices)?)
                         },
-                        sample,
+                        samples,
                         pipeline,
                         vertex: bindings(vs)?,
                         fragment: bindings(fs)?,

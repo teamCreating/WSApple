@@ -114,6 +114,21 @@ static const char metalMath[] =
 #undef MATH_VECTOR
 #undef MATH_COMMON
 
+// MSL select chooses the second argument for true lanes. Use scalar
+// conditionals to avoid integer mask conventions and floating-point mixing.
+#define SELECT_VECTOR(t, n) \
+    "inline " #t #n " select(" #t #n " a," #t #n " b,bool" #n " mask){" \
+    "for(int i=0;i<" #n ";++i)a[i]=mask[i]?b[i]:a[i];return a;}\n"
+#define SELECT_TYPE(t) \
+    "inline " #t " select(" #t " a," #t " b,bool mask){return mask?b:a;}\n" \
+    SELECT_VECTOR(t, 2) SELECT_VECTOR(t, 3) SELECT_VECTOR(t, 4)
+static const char metalRelational[] =
+    "#pragma once\n#include <metal_types>\nnamespace metal {\n"
+    SELECT_TYPE(float) SELECT_TYPE(half) SELECT_TYPE(int) SELECT_TYPE(uint)
+    SELECT_TYPE(short) SELECT_TYPE(ushort) SELECT_TYPE(char) SELECT_TYPE(uchar) "}\n";
+#undef SELECT_TYPE
+#undef SELECT_VECTOR
+
 // Keep application values in the preprocessor, never in the option parser.
 // Restore the source line numbers for diagnostics after the definitions.
 static char *withDefines(NSDictionary *macros, const char *text, size_t length) {
@@ -157,11 +172,12 @@ static id compileLibrary(id device, NSString *source, MTLCompileOptions *options
     const char *math = !options || options.fastMathEnabled ? "-ffast-math" : "-fno-fast-math";
     if (version) snprintf(flags, sizeof flags, "-x metal -std=metal%lu.%lu %s", version >> 16, version & 65535, math);
     else snprintf(flags, sizeof flags, "-x metal %s", math);
-    const char *names[] = {"metal_stdlib", "metal_types", "metal_texture", "metal_math"};
+    const char *names[] = {"metal_stdlib", "metal_types", "metal_texture", "metal_math", "metal_relational"};
     const char *headers[] = {
         "#pragma once\n#include <metal_texture>\n#include <metal_math>\n"
+        "#include <metal_relational>\n"
         "namespace metal { inline void discard_fragment(){__metal_discard_fragment();} }\n",
-        metalTypes, metalTexture, metalMath};
+        metalTypes, metalTexture, metalMath, metalRelational};
     const unsigned headerCount = sizeof names / sizeof names[0];
     char *log = 0;
     void *output = 0;

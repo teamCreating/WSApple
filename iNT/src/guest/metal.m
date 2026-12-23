@@ -18,8 +18,8 @@ extern long write(int, const void *, size_t);
 static _Bool tracing;
 // Bound each event independently so texture traffic cannot hide presentation.
 #define GPU_TRACE(limit, ...) do { \
-    static _Atomic unsigned samples; \
-    if (tracing && samples < (limit) && samples++ < (limit)) { \
+    static _Atomic unsigned traceCount; \
+    if (tracing && traceCount < (limit) && traceCount++ < (limit)) { \
         char line[256]; \
         int n = snprintf(line, sizeof line, "iUWPGPU " __VA_ARGS__); \
         if (n > 0 && (size_t)n < sizeof line) write(2, line, n); \
@@ -634,6 +634,7 @@ _Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
 @end
 @interface IUWPGPUPipeline : IUWPGPUObject {
 @public UInt colorFormat;
+    uint32_t fragmentTextures;
 }
 @end
 @implementation IUWPGPUPipeline
@@ -778,7 +779,7 @@ _Static_assert(sizeof(Raster) == 136, "WSM raster ABI");
 typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
-    IUWPGPUTexture *sampled;
+    IUWPGPUTexture *sampled[16];
     StageBinding deferred[stageCount * stageSlots + 1];
     unsigned deferredCount;
     DrawState state;
@@ -949,28 +950,31 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         return;
     }
     uint32_t vs = sizes[0], fs = sizes[1];
-    IUWPGPUTexture *sampled = 0;
-    SampleBinding binding = {0};
-    uint32_t extra = 0;
+    SampleBinding bindings[16];
+    unsigned samples = 0;
     for (unsigned i = 0; i < 16; ++i) {
         IUWPGPUTexture *t = textures[i];
-        if (!t && !samplers[i]) continue;
-        if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
+        // Encoder bindings survive pipeline switches. Check hazards only
+        // for texture slots accessed by this compiled fragment function.
+        if (!(pipeline->fragmentTextures & (1u << i))) continue;
+        if (!t || !samplers[i] || t == target || t->layout.type != texture2D ||
             (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
-                i, !!sampled, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
+                i, samples, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
             return;
         }
-        sampled = t;
-        binding = (SampleBinding){0, 0, 0, i, samplers[i]->state};
-        extra = sizeof binding;
+        bindings[samples++] = (SampleBinding){0, 0, 0, i, samplers[i]->state};
     }
+    uint32_t extra = samples * sizeof(SampleBinding);
     DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
     if (!item) { invalid = 1; return; }
     item->pipeline = keep ? [pipeline retain] : pipeline;
-    item->sampled = keep ? [sampled retain] : sampled;
+    for (unsigned j = 0; j < samples; ++j) {
+        IUWPGPUTexture *src = textures[bindings[j].index];
+        item->sampled[j] = keep ? [src retain] : src;
+    }
     item->raster = raster;
     item->raster.indexSize = size;
     item->raster.instances = n;
@@ -982,7 +986,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             item->arguments + vs + fs + extra};
     }
     item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, extra};
-    if (extra) memcpy(item->arguments + vs + fs, &binding, sizeof binding);
+    if (extra) memcpy(item->arguments + vs + fs, bindings, extra);
     uint8_t *out = item->arguments;
     for (unsigned stage = 0; stage < stageCount; ++stage) {
         for (unsigned i = 0; i < stageSlots; ++i) {
@@ -1171,8 +1175,8 @@ static uint32_t drawLength(const DrawItem *item) {
                 memcpy(slot.bytes, (uint8_t *)slot.buffer->storage + slot.offset, slot.length);
                 os_unfair_lock_unlock(&slot.buffer->lock);
             }
-            if (item->sampled) {
-                IUWPGPUTexture *src = item->sampled;
+            for (unsigned j = 0; j < item->state.sampleBytes / sizeof(SampleBinding); ++j) {
+                IUWPGPUTexture *src = item->sampled[j];
                 os_unfair_lock_lock(&src->lock);
                 if (!src->sampleHandle) {
                     uint32_t bytes = src->layout.sliceBytes;
@@ -1194,7 +1198,7 @@ static uint32_t drawLength(const DrawItem *item) {
                         src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
                 }
                 uint32_t handle = src->sampleHandle;
-                memcpy(item->arguments + inlineBytes, &handle, sizeof handle);
+                memcpy(item->arguments + inlineBytes + j * sizeof(SampleBinding), &handle, sizeof handle);
                 os_unfair_lock_unlock(&src->lock);
                 if (!handle) return 1;
             }
@@ -1235,7 +1239,8 @@ static uint32_t drawLength(const DrawItem *item) {
         DrawItem *item = firstDraw;
         firstDraw = item->next;
         if (keep) [item->pipeline release];
-        if (keep) [item->sampled release];
+        if (keep) for (unsigned j = 0; j < item->state.sampleBytes / sizeof(SampleBinding); ++j)
+            [item->sampled[j] release];
         if (keep) for (unsigned i = 0; i < item->deferredCount; ++i) [item->deferred[i].buffer release];
         free(item);
     }
@@ -1752,7 +1757,9 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
             result->colorFormat = state.colorFormat;
             result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle,
                 .data=(uintptr_t)&state, .length=offsetof(PipelineState, inputs) + state.count * sizeof(VertexInput)});
-            if (result->handle) result.device = self;
+            if (result->handle) result->fragmentTextures = iuwp_gpu_command((IuwpGpuRequest){
+                .op=IuwpFragmentTextures, .a=result->handle});
+            if (result->fragmentTextures & (1u << 16)) result.device = self;
             else { [result release]; result = 0; }
         }
     }
