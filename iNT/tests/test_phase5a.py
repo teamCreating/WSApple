@@ -509,13 +509,14 @@ class BootEvidence(unittest.TestCase):
         budd = "com.apple.purplebuddy.budd"
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
                   budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
-                  "com.apple.mobile.keybagd", "com.apple.applekeystored",
+                  "com.apple.mobile.keybagd", "com.apple.applekeystored", "com.apple.pluginkit.pkd",
                   "com.apple.distnoted.xpc.daemon", "com.apple.followupd", "com.apple.configd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertIn("usr/libexec/seputil", extra)
         self.assertNotIn("usr/libexec/init_data_protection", extra)
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
+        self.assertEqual(phase5a.SERVICES["com.apple.pluginkit.pkd"], "/usr/libexec/pkd")
         self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
         self.assertEqual(phase5a.SERVICES["com.apple.followupd"],
                          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd")

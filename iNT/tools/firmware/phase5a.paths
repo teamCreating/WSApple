@@ -13,6 +13,7 @@ usr/libexec/containermanagerd
 usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
+usr/libexec/pkd
 usr/libexec/installd
 usr/libexec/dmd
 usr/libexec/profiled

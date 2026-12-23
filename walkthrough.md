@@ -1185,3 +1185,11 @@ build/phase5a-prefs-12-20261223-1856 中，cfprefsd 收到 SpringBoard 的审计
 旧轮 Setup 46 在 183538 至 183592 行查询预览 PNG 时返回 ENOENT，lsd 30 在 7388 行打开 AppPlaceholders 也返回 ENOENT。固件提取按目录只取直属文件，因此在 phase5a.paths 显式列出三个浅色 LTR 预览及其 assets、Setup 和 Settings 的框架、MobilePhone 与 17 个固件原位占位包，以及 iPhone14,7 默认集合 62879BFA-F700-4384-83E1-7AD1CC0D0817 下 7565 的 390x844@3 前后景和各自 assets。Safari、信息和音乐是原版占位资源，不是安装或允许启动应用。Siri.app 标识 com.apple.siri 与布局的 com.apple.SiriApp 不匹配，未纳入。
 
 复制 24C69 完整测试根到 build/phase5a-dock-root-24C69-2244，在副本中从本机同版 IPSW 按新增的 40 项提取并核对。解析各 main.caml，解码 src 后逐一检查：Default、Medium、Large 分别 16、10、10 个引用，壁纸 Background、Floating 分别 2、11 个引用，无缺失。test_phase5a.py 52 项通过，git diff --check 通过。预览内置的主屏图片不算实际主屏；不改启动授权、激活或设置状态。
+
+## 2026-12-23 23:38:49 UTC+08:00 · Phase 5A · 快速设置等待 PlugInKit
+
+build/phase5a-dock-12-20261223-2248 中，外观页已加载预览并选中 Medium。请求 29 在第 752 帧点按空白页脚 (585,2322)，第 761 帧显示 Quickly Set Up iPhone，说明实际命中，按钮可见性仍待修复。请求 37 在第 1242、1243 帧完成 Set Up Without Another Device 的按下、抬起；第 1248、1905 帧均显示等待。请求 40 正常退出，phase5a.json 退出码为 0，未验收主屏或 Settings。
+
+workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pkd 并绑定连接 25703，83950 至 83951 发送 216 字节后主线程在 1f503 等待，停止前没有恢复。startup.stderr.log:52603 明确记录缺少 /usr/libexec/pkd。将该程序纳入 phase5a.paths，以及 phase5a.py 的支持服务和对应的映像测试；未改变目标进程或验收条件。
+
+从本机 D27AP 24C69 IPSW 提取 71040 字节原版 pkd，复制到独立系统根 build/phase5a-pkd-root-24C69-2334，核对副本和提取件 SHA-256 一致。test_phase5a.py 52 项通过，git diff --check 通过。新数据卷 build/phase5a-pkd-12-20261223-2335 已断网冷启动，是否收到服务回信需按本轮进程、连接和后续画面另验。
