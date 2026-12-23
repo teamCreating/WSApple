@@ -18,10 +18,15 @@ class UnicornAuth final : public PointerAuth {
     std::array<uint64_t, 10> keys;
     bool arm64eABI;
 
+    // A process has one instruction-pointer ABI, including shared-cache code.
+    // arm64 compact unwind records do not distinguish PACIBSP frames from
+    // ordinary frames. libunwind restores both with AUTIB. Keep private data
+    // signing independent of the calling convention.
+    bool enabled(unsigned key) const { return arm64eABI || key == 3; }
+
     uint64_t invoke(uint64_t value, unsigned key, uint64_t modifier, bool verify, bool generic = false) {
         if (key > 3) throw std::runtime_error("invalid PAC key");
-        // For an ARM64 main executable XNU leaves EnIA and EnDA clear.
-        if (!generic && !arm64eABI && (key == 0 || key == 2)) return value;
+        if (!generic && !enabled(key)) return value;
         auto slot = generic ? 8 : key + (verify ? 4 : 0);
         if (!iuwp_loader_pauth(signer, slot, value, modifier, &value))
             throw std::runtime_error("unexpected pointer authentication exception");
@@ -49,12 +54,13 @@ public:
         // range and preserve the tag byte of authenticated data pointers.
         system(6, 1, 1, 0, (3ull << 16) | (1 << 10) | 1, true);
         system(4, 1, 1, 0, (3ull << 40) | (1ull << 31), true);
-        // XNU selects user JOP signing from the main executable's subtype.
-        // ARM64 passes ordinary C callbacks to arm64e system libraries.
-        constexpr uint64_t bKeys = (1ull << 30) | (1 << 13);
-        constexpr uint64_t aKeys = (1ull << 31) | (1 << 27);
+        // SCTLR_EL1 EnIA, EnIB, EnDA, EnDB in loader key order.
+        constexpr uint64_t bits[] = {1ull << 31, 1ull << 30, 1ull << 27, 1ull << 13};
+        uint64_t authBits = 0;
+        for (unsigned key = 0; key < 4; ++key)
+            if (enabled(key)) authBits |= bits[key];
         constexpr uint64_t dze = 1ull << 14; // Allow EL0 DC ZVA, used by libsystem_platform bzero.
-        system(0, 1, 0, 0, dze | bKeys | (arm64eABI ? aKeys : 0), true);
+        system(0, 1, 0, 0, dze | authBits, true);
         constexpr uint64_t tbi0 = 1ull << 37, tbid0 = 1ull << 51;
         system(0, 2, 0, 2, 17 | (17 << 16) | tbi0 | tbid0);
         system(0, 1, 0, 2, 3 << 20, true);

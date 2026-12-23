@@ -1548,3 +1548,11 @@ Report the port and XPC error from the reply builder, avoiding a second parse of
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
 
 Compile the thrower and handler separately and verify the value and order of the two destructors in the guest. Run with iNT/tests/unwind.py and the extracted sysroot. The signed-return pair exited 0. The plain pair and both mixed configurations exited 125 at libunwind+0x3890, reproducing the Phigros 4.2.0 build 5 failure independently of Unity. Keep a failing exit code when any combination fails.
+
+## 2026-12-23T15:36:54.2390036+08:00 — Align translated arm64 return addresses across dyld frames and stage Game Center UI
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Select a consistent instruction-pointer convention across plain ARM64 applications and shared-cache frames. Keep private data signing and the full ARM64e configuration. This is a compatibility policy for translated execution. The four throw and catch cases went from 1/4 to 4/4. Enable the matrix in firmware runs. ARM64e dispatch and pthread checks and eight firmware checks passed.
+
+Phigros 4.2.0 build 5 passed the previous libunwind failure and exposed an uncaught GameCenterFoundation nil array element. Extracting the matching GameCenterUI, GameCenterUICore and GameKit bundles resolved that exception. The 1280x720 client-network window ran until the 120 s budget (exit 125) with 190 UIKit idle submissions. A separate four-frame wait and close exited 0 with a solid black RGB capture. Unity selected Null Device and FMOD selected nosound. No gameplay or latency measurement yet.

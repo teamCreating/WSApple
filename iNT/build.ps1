@@ -127,6 +127,7 @@ try {
         Invoke-BuildTool .venv/Scripts/python.exe tests/cache.py
         if ($Sysroot) {
             Invoke-BuildTool .venv/Scripts/python.exe tests/arm64e_threads.py $Sysroot
+            Invoke-BuildTool .venv/Scripts/python.exe tests/unwind.py $Sysroot
             Invoke-BuildTool .venv/Scripts/python.exe tests/file_watch.py $Sysroot
             Invoke-BuildTool .venv/Scripts/python.exe tests/frameworks.py $Sysroot
             Invoke-BuildTool .venv/Scripts/python.exe tests/persistence.py $Sysroot

@@ -811,7 +811,7 @@ Unicorn 的 32,768 项跳转缓存按 A64 指令地址折叠索引。一个 16 K
 
 `Runtime.test_execution_limits` 使用 `blockbudget` 检查指令预算。程序执行 260 轮循环，跨过 32767 条指令和 256 个块，再通过 Darwin 的 `getpid` 返回应用。预算为 33805 条指令时应返回 42，少一条时应报告超限。
 
-翻译后端在启用缓存或加载 ARM64e 程序时使用 Unicorn 的 ARM64 MAX CPU 和每次启动生成的密钥。加载器与客体各有独立 CPU 实例，共用密钥和 47 位虚拟地址配置，数据指针保留高字节标记。通过 dyld 启动时，按照主程序的 ARM64 或 ARM64e 子类型选择 A 密钥策略，系统库的 B 密钥保持启用。支持 ARM64E、ARM64E_USERLAND 和 ARM64E_USERLAND24 链式修复。测试使用 Clang 编译的认证调用与返回指令，链表由测试脚本从 LLD 输出的 PTR_64 样本转换。此验证仅覆盖这些 ABI 样本。Windows ARM64 的直接执行后端尚未支持 PAC。
+翻译后端在启用缓存或加载 ARM64e 程序时使用 Unicorn 的 ARM64 MAX CPU 和每次启动生成的密钥。加载器与客体各有独立 CPU 实例，共用密钥和 47 位虚拟地址配置，数据指针保留高字节标记。通过 dyld 启动时，根据主程序的 ABI 统一配置加载器和客体 CPU。普通 ARM64 进程的指令指针与返回地址使用普通地址，保留 DB 数据签名。ARM64e 进程保留全部签名。支持 ARM64E、ARM64E_USERLAND 和 ARM64E_USERLAND24 链式修复。测试使用 Clang 编译的认证调用与返回指令，链表由测试脚本从 LLD 输出的 PTR_64 样本转换。此验证仅覆盖这些 ABI 样本。Windows ARM64 的直接执行后端尚未支持 PAC。
 
 ## 导入测试 IPA
 
