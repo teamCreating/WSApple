@@ -14,7 +14,7 @@ from ipa import BUILD, HOST
 
 
 class GPU(unittest.TestCase):
-    def test_sample_chunks(self):
+    def client(self):
         dll = ctypes.CDLL(str(args.dll.resolve(strict=True)))
         ptr, word = ctypes.c_void_p, ctypes.c_uint32
         dll.wsm_reims_client_v1.restype = ptr
@@ -26,6 +26,19 @@ class GPU(unittest.TestCase):
         client = dll.wsm_reims_client_v1()
         self.assertTrue(client)
         self.addCleanup(dll.wsm_reims_close_v1, client)
+        return client, command
+
+    def test_invalid_batches(self):
+        client, command = self.client()
+        pixel = ctypes.c_uint32(0xFE012345)
+        for count, body in ((0, b""), (129, bytes(129 * 8)), (2, bytes(7)),
+                            (1, bytes(4) + b"\xff" * 4), (1, bytes(9))):
+            with self.subTest(count=count, length=len(body)):
+                self.assertFalse(command(client, 4, count, 4, body, len(body), 1, 1, ctypes.byref(pixel)))
+                self.assertEqual(pixel.value, 0xFE012345)
+
+    def test_sample_chunks(self):
+        client, command = self.client()
         chunk = 16 * 1024 * 1024
         pixels = ctypes.create_string_buffer(chunk)
         size = 2048 | (2049 << 16)
@@ -87,8 +100,11 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture)
-            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 20)
-            self.assertIn(b"stage requested=16336 uploaded=8176 status=0", result.stderr)
+            self.assertIn(b"iUWPGPU draw vertices=3 status=0", result.stderr)
+            self.assertNotIn(b"iUWPGPU execution failed", result.stderr)
+            self.assertIn(b"iUWPGPU batch draws=2 ", result.stderr)
+            self.assertIn(b"iUWPGPU batch draws=128 ", result.stderr)
+            self.assertIn(b"stage requested=1054688 uploaded=8176 status=0", result.stderr)
             self.assertIn(b"sample upload 2048x2048 levels=2 bytes=20971520 success=1", result.stderr)
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized and sampled readbacks.

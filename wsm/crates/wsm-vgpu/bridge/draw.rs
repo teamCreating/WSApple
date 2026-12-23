@@ -329,8 +329,7 @@ pub(super) struct Draw<'a> {
     pipeline: &'a RtObj<RtRenderPipeline>,
     vertex: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
     fragment: Vec<(u64, Arc<RtObj<RtBuffer>>, u64)>,
-    sample: Option<&'a Sample>,
-    samplers: [Option<&'a RtObj<RtSampler>>; 1],
+    sample: Option<Sample>,
     state: State,
 }
 
@@ -356,7 +355,13 @@ impl Draw<'_> {
             });
         }
     }
-    pub(super) fn commands(&self) -> impl Iterator<Item = RenderCmd<'_, RtPlatform>> {
+    pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 1] {
+        [self.sample.as_ref().map(|s| &s.sampler)]
+    }
+    pub(super) fn commands<'a>(
+        &'a self,
+        samplers: &'a [Option<&'a RtObj<RtSampler>>; 1],
+    ) -> impl Iterator<Item = RenderCmd<'a, RtPlatform>> {
         use RenderCmd::*;
         let s = self.state;
         let r = self.raster;
@@ -412,12 +417,12 @@ impl Draw<'_> {
         )
         .chain(
             [
-                self.sample.map(|s| SetFragmentTexture {
+                self.sample.as_ref().map(|s| SetFragmentTexture {
                     texture: Some(s.texture.as_ref()),
                     index: s.index,
                 }),
-                self.sample.map(|s| SetFragmentSamplerStates {
-                    samplers: &self.samplers,
+                self.sample.as_ref().map(|s| SetFragmentSamplerStates {
+                    samplers,
                     range: NsRange::new(s.index, 1),
                 }),
                 Some(if let Some(indices) = &self.indices {
@@ -808,133 +813,167 @@ impl Client {
                 Object::Pipeline(p, format)
             }
             4 => {
-                let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
-                    return None;
-                };
                 let (w, h, pixels) = output?;
-                let (header, args) = data.split_at_checked(size_of::<State>())?;
-                // SAFETY: State has only integer and floating fields, and header has exactly its size.
-                let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
-                let (raster, args) = Raster::decode(b, args)?;
-                let v = s.viewport;
-                let r = s.scissor;
-                if s.primitive > 4
-                    || !(1..=1_048_576).contains(&s.count)
-                    || s.start.checked_add(s.count).is_none()
-                    || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
-                    || args.len()
-                        != s.vertex_len as usize
-                            + s.fragment_len as usize
-                            + s.sample_len as usize
-                            + (raster.index_size * s.count) as usize
-                    || r.width == 0
-                    || r.height == 0
-                    || r.x.checked_add(r.width)? > w.into()
-                    || r.y.checked_add(r.height)? > h.into()
-                    || !(0.0..=1.0).contains(&v.znear)
-                    || !(0.0..=1.0).contains(&v.zfar)
-                    || ![v.origin_x, v.origin_y, v.width, v.height]
-                        .into_iter()
-                        .all(|x| x.abs() <= 32768.)
-                    || v.width <= 0.
-                    || v.height <= 0.
-                {
-                    return None;
-                }
-                let bindings = |mut data: &[u8]| {
-                    let mut buffers = Vec::new();
-                    if b == 0 && !data.is_empty() {
-                        buffers.push((0, Arc::new(buffer(data)?), 0));
-                    } else {
-                        let mut next = 0;
-                        while !data.is_empty() {
-                            let (header, tail) = data.split_at_checked(8)?;
-                            let index = u32::from_le_bytes(header[..4].try_into().ok()?);
-                            let size = u32::from_le_bytes(header[4..].try_into().ok()?);
-                            if index < next || index >= 31 {
-                                return None;
-                            }
-                            next = index + 1;
-                            if size == 0 {
-                                // Version 3 reserves zero length for a handle and byte offset.
-                                if b != 3 {
-                                    return None;
-                                }
-                                let (reference, rest) = tail.split_at_checked(8)?;
-                                let handle = u32::from_le_bytes(reference[..4].try_into().ok()?);
-                                let offset = u32::from_le_bytes(reference[4..].try_into().ok()?);
-                                let Object::StageBuffer(buf, len) = self.objects.get(&handle)?
-                                else {
-                                    return None;
-                                };
-                                if offset as usize >= *len {
-                                    return None;
-                                }
-                                buffers.push((
-                                    u64::from(index),
-                                    Arc::clone(buf),
-                                    u64::from(offset),
-                                ));
-                                data = rest;
-                            } else {
-                                let (bytes, rest) = tail.split_at_checked(size as usize)?;
-                                buffers.push((u64::from(index), Arc::new(buffer(bytes)?), 0));
-                                data = rest;
-                            }
-                        }
+                // V4 carries a bounded sequence of length-prefixed V3 draws.
+                // Validate every record before submitting the first command.
+                let mut records = Vec::new();
+                if b == 4 {
+                    if !(1..=128).contains(&a) {
+                        return None;
                     }
-                    Some(buffers)
-                };
-                let (vs, rest) = args.split_at(s.vertex_len as usize);
-                let (fs, rest) = rest.split_at(s.fragment_len as usize);
-                let (data, indices) = rest.split_at(s.sample_len as usize);
-                let (attachment, depth) = if raster.aspects == 0 {
-                    (None, None)
+                    let mut tail = data;
+                    for _ in 0..a {
+                        let (header, rest) = tail.split_at_checked(8)?;
+                        let id = u32::from_le_bytes(header[..4].try_into().ok()?);
+                        let len = u32::from_le_bytes(header[4..].try_into().ok()?);
+                        let (body, rest) = rest.split_at_checked(len as usize)?;
+                        records.push((id, 3, body));
+                        tail = rest;
+                    }
+                    if !tail.is_empty() {
+                        return None;
+                    }
                 } else {
-                    let Object::Attachment(tex) = self.objects.get(&raster.handle)? else {
+                    records.push((a, b, data));
+                }
+                let mut draws = Vec::with_capacity(records.len());
+                for (a, b, data) in records {
+                    let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
                         return None;
                     };
-                    if tex.width() != u64::from(w)
-                        || tex.height() != u64::from(h)
-                        || tex.pixel_format() != u64::from(raster.format)
-                        || (raster.aspects & 2 != 0 && raster.format != 260)
+                    let (header, args) = data.split_at_checked(size_of::<State>())?;
+                    // SAFETY: State has only integer and floating fields, and header has exactly its size.
+                    let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
+                    let (raster, args) = Raster::decode(b, args)?;
+                    let v = s.viewport;
+                    let r = s.scissor;
+                    if s.primitive > 4
+                        || !(1..=1_048_576).contains(&s.count)
+                        || s.start.checked_add(s.count).is_none()
+                        || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
+                        || args.len()
+                            != s.vertex_len as usize
+                                + s.fragment_len as usize
+                                + s.sample_len as usize
+                                + (raster.index_size * s.count) as usize
+                        || r.width == 0
+                        || r.height == 0
+                        || r.x.checked_add(r.width)? > w.into()
+                        || r.y.checked_add(r.height)? > h.into()
+                        || !(0.0..=1.0).contains(&v.znear)
+                        || !(0.0..=1.0).contains(&v.zfar)
+                        || ![v.origin_x, v.origin_y, v.width, v.height]
+                            .into_iter()
+                            .all(|x| x.abs() <= 32768.)
+                        || v.width <= 0.
+                        || v.height <= 0.
                     {
                         return None;
                     }
-                    let desc = DepthStencilDesc {
-                        depth_compare_function: Some(raster.compare.into()),
-                        depth_write_enabled: Some(raster.write != 0),
-                        front: raster.front.decode()?,
-                        back: raster.back.decode()?,
+                    let bindings = |mut data: &[u8]| {
+                        let mut buffers = Vec::new();
+                        if b == 0 && !data.is_empty() {
+                            buffers.push((0, Arc::new(buffer(data)?), 0));
+                        } else {
+                            let mut next = 0;
+                            while !data.is_empty() {
+                                let (header, tail) = data.split_at_checked(8)?;
+                                let index = u32::from_le_bytes(header[..4].try_into().ok()?);
+                                let size = u32::from_le_bytes(header[4..].try_into().ok()?);
+                                if index < next || index >= 31 {
+                                    return None;
+                                }
+                                next = index + 1;
+                                if size == 0 {
+                                    // Version 3 reserves zero length for a handle and byte offset.
+                                    if b != 3 {
+                                        return None;
+                                    }
+                                    let (reference, rest) = tail.split_at_checked(8)?;
+                                    let handle =
+                                        u32::from_le_bytes(reference[..4].try_into().ok()?);
+                                    let offset =
+                                        u32::from_le_bytes(reference[4..].try_into().ok()?);
+                                    let Object::StageBuffer(buf, len) =
+                                        self.objects.get(&handle)?
+                                    else {
+                                        return None;
+                                    };
+                                    if offset as usize >= *len {
+                                        return None;
+                                    }
+                                    buffers.push((
+                                        u64::from(index),
+                                        Arc::clone(buf),
+                                        u64::from(offset),
+                                    ));
+                                    data = rest;
+                                } else {
+                                    let (bytes, rest) = tail.split_at_checked(size as usize)?;
+                                    buffers.push((u64::from(index), Arc::new(buffer(bytes)?), 0));
+                                    data = rest;
+                                }
+                            }
+                        }
+                        Some(buffers)
                     };
-                    (
-                        Some(tex),
-                        Some(device.new_depth_stencil_state(&desc).ok()??),
-                    )
-                };
-                let sample = if data.is_empty() {
-                    None
-                } else {
-                    Some(Sample::decode(data, &self.objects)?)
-                };
-                let draw = Draw {
-                    color_format: *format,
-                    raster,
-                    attachment,
-                    depth,
-                    indices: if indices.is_empty() {
+                    let (vs, rest) = args.split_at(s.vertex_len as usize);
+                    let (fs, rest) = rest.split_at(s.fragment_len as usize);
+                    let (data, indices) = rest.split_at(s.sample_len as usize);
+                    let (attachment, depth) = if raster.aspects == 0 {
+                        (None, None)
+                    } else {
+                        let Object::Attachment(tex) = self.objects.get(&raster.handle)? else {
+                            return None;
+                        };
+                        if tex.width() != u64::from(w)
+                            || tex.height() != u64::from(h)
+                            || tex.pixel_format() != u64::from(raster.format)
+                            || (raster.aspects & 2 != 0 && raster.format != 260)
+                        {
+                            return None;
+                        }
+                        let desc = DepthStencilDesc {
+                            depth_compare_function: Some(raster.compare.into()),
+                            depth_write_enabled: Some(raster.write != 0),
+                            front: raster.front.decode()?,
+                            back: raster.back.decode()?,
+                        };
+                        (
+                            Some(tex),
+                            Some(device.new_depth_stencil_state(&desc).ok()??),
+                        )
+                    };
+                    let sample = if data.is_empty() {
                         None
                     } else {
-                        Some(buffer(indices)?)
-                    },
-                    sample: sample.as_ref(),
-                    samplers: [sample.as_ref().map(|s| &s.sampler)],
-                    pipeline,
-                    vertex: bindings(vs)?,
-                    fragment: bindings(fs)?,
-                    state: s,
-                };
-                return (submit(w, h, w * 4, Source::Draw(&draw), pixels) == 0).then_some(1);
+                        Some(Sample::decode(data, &self.objects)?)
+                    };
+                    let draw = Draw {
+                        color_format: *format,
+                        raster,
+                        attachment,
+                        depth,
+                        indices: if indices.is_empty() {
+                            None
+                        } else {
+                            Some(buffer(indices)?)
+                        },
+                        sample,
+                        pipeline,
+                        vertex: bindings(vs)?,
+                        fragment: bindings(fs)?,
+                        state: s,
+                    };
+                    if draws
+                        .first()
+                        .is_some_and(|d: &Draw| d.color_format != *format)
+                    {
+                        return None;
+                    }
+                    draws.push(draw);
+                }
+                return (submit(w, h, w * 4, Source::Draws(&draws), pixels) == 0).then_some(1);
             }
             _ => return None,
         };

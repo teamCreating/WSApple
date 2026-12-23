@@ -28,7 +28,7 @@ static CACHE: Mutex<Option<Target>> = Mutex::new(None);
 
 enum Source<'a> {
     Pixels(&'a [u8]),
-    Draw(&'a draw::Draw<'a>),
+    Draws(&'a [draw::Draw<'a>]),
     Clear(ClearColor),
 }
 
@@ -140,30 +140,35 @@ impl Target {
                 return Err(8);
             }
         }
-        if let Source::Draw(draw) = source {
+        if let Source::Draws(draws) = source {
             if !enc
                 .encode(on, BlitCmd::EndEncoding)
                 .is_ok_and(|r| r.recorded())
             {
                 return Err(8);
             }
-            let pass = PLATFORM.get().ok_or(2)?.new_render_pass_descriptor();
-            pass.set_color_attachment(
-                on,
-                0,
-                &ColorAttachmentSet {
-                    texture: Some(Some(&self.texture)),
-                    load_action: Some(1),
-                    store_action: Some(1),
-                    ..Default::default()
-                },
-            )
-            .map_err(|_| 13)?;
-            draw.attach(&pass);
-            let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
-            for command in draw.commands() {
-                if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
-                    return Err(15);
+            // Preserve per-draw binding isolation and load/store ordering,
+            // sharing one target upload, queue submission and readback.
+            for draw in draws {
+                let pass = PLATFORM.get().ok_or(2)?.new_render_pass_descriptor();
+                pass.set_color_attachment(
+                    on,
+                    0,
+                    &ColorAttachmentSet {
+                        texture: Some(Some(&self.texture)),
+                        load_action: Some(1),
+                        store_action: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|_| 13)?;
+                draw.attach(&pass);
+                let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
+                let samplers = draw.samplers();
+                for command in draw.commands(&samplers) {
+                    if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
+                        return Err(15);
+                    }
                 }
             }
             enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
@@ -304,7 +309,7 @@ fn submit(width: u32, height: u32, stride: u32, source: Source<'_>, output: &mut
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut cache = CACHE.lock().map_err(|_| 12)?;
         let format = match &source {
-            Source::Draw(draw) => draw.color_format,
+            Source::Draws(draws) => draws.first().ok_or(13)?.color_format,
             _ => 80,
         };
         let changed = cache
@@ -322,7 +327,9 @@ fn submit(width: u32, height: u32, stride: u32, source: Source<'_>, output: &mut
             *cache = None; // Never reuse a buffer after an incomplete submission.
         } else if changed {
             let name = if format == 70 { "RGBA8" } else { "BGRA8" };
-            eprintln!("reims-vgpu Vulkan {name} {width}x{height} submission and readback completed");
+            eprintln!(
+                "reims-vgpu Vulkan {name} {width}x{height} submission and readback completed"
+            );
         }
         result
     }))

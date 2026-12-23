@@ -671,7 +671,10 @@ static int draw(id device, id queue, int variant) {
         [repeat release];
     } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
     [enc setScissorRect:(Scissor){2, 3, 9, 8}];
-    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    // Force a 128-record batch followed by one draw. Both scissor regions
+    // must survive the boundary and the second draw must see its new offset.
+    for (int i = 0; i < (variant == 4 ? 128 : 1); ++i)
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     color[0] = 0;
     color[1] = 1;
     if ((variant == 3 || variant == 5)) {

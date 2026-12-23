@@ -1077,6 +1077,75 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     if (uploaded) GPU_TRACE(32, "stage requested=%lu uploaded=%lu status=%d\n", requested, uploaded, status);
     return status;
 }
+static uint32_t drawLength(const DrawItem *item) {
+    return sizeof(DrawState) + sizeof(Raster) + item->state.vertexBytes + item->state.fragmentBytes +
+        item->state.sampleBytes + item->raster.indexSize * item->state.count;
+}
+- (int)submitDraws:(DrawItem *)first until:(DrawItem *)stop count:(uint32_t)count bytes:(uint32_t)bytes {
+    IUWPGPUTexture *ds = depth ? depth : stencil;
+    Raster *r = &first->raster;
+    if (ds) {
+        os_unfair_lock_lock(&ds->lock);
+        if (!ds->attachment) {
+            uint32_t wh[] = {ds.width, ds.height};
+            ds->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
+                .a=ds.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+        }
+        r->handle = ds->attachment;
+        r->format = ds.pixelFormat;
+        r->aspects = (depth ? 1u : 0) | (stencil ? 2u : 0);
+        if (first == firstDraw) {
+            r->clears = clearDepth | (clearStencil << 1);
+            r->z = z;
+            r->ref = ref;
+        }
+        if (!r->handle || !syncAspects(ds, r->aspects & ~r->clears, 1)) {
+            os_unfair_lock_unlock(&ds->lock);
+            return 1;
+        }
+    }
+    uint8_t *batch = 0;
+    if (count > 1) {
+        batch = calloc(1, bytes);
+        if (!batch) {
+            if (ds) os_unfair_lock_unlock(&ds->lock);
+            return 1;
+        }
+        uint8_t *out = batch;
+        for (DrawItem *item = first; item != stop; item = item->next) {
+            if (ds && item != first) {
+                item->raster.handle = r->handle;
+                item->raster.format = r->format;
+                item->raster.aspects = r->aspects;
+            }
+            uint32_t header[] = {item->pipeline->handle, drawLength(item)};
+            memcpy(out, header, sizeof header);
+            out += sizeof header;
+            memcpy(out, &item->state, header[1]);
+            out += header[1];
+        }
+    } else bytes = drawLength(first);
+    os_unfair_lock_lock(&target->lock);
+    invalidateSample(target);
+    int status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw,
+        .a=batch ? count : first->pipeline->handle, .b=batch ? 4 : uploads ? 3 : 2,
+        .data=(uintptr_t)(batch ? batch : (uint8_t *)&first->state), .pixels=(uintptr_t)target->pixels,
+        .width=(uint32_t)target.width, .height=(uint32_t)target.height, .length=bytes});
+    free(batch);
+    os_unfair_lock_unlock(&target->lock);
+    if (ds) {
+        if (!status) {
+            ds->resident |= r->aspects;
+            ds->dirty |= r->aspects;
+        }
+        os_unfair_lock_unlock(&ds->lock);
+    }
+    if (count > 1) GPU_TRACE(24, "batch draws=%u bytes=%u status=%d\n", count, bytes, status);
+    for (DrawItem *item = first; item != stop; item = item->next) {
+        GPU_TRACE(24, "draw vertices=%u status=%d\n", item->state.count, status);
+    }
+    return status;
+}
 - (int)executeDraws {
     if (clearColor || firstDraw) {
         int status = 0;
@@ -1129,44 +1198,20 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
                 os_unfair_lock_unlock(&src->lock);
                 if (!handle) return 1;
             }
-            IUWPGPUTexture *ds = depth ? depth : stencil;
-            Raster *r = &item->raster;
-            if (ds) {
-                os_unfair_lock_lock(&ds->lock);
-                if (!ds->attachment) {
-                    uint32_t wh[] = {ds.width, ds.height};
-                    ds->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
-                        .a=ds.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
-                }
-                r->handle = ds->attachment;
-                r->format = ds.pixelFormat;
-                r->aspects = (depth ? 1u : 0) | (stencil ? 2u : 0);
-                if (item == firstDraw) {
-                    r->clears = clearDepth | (clearStencil << 1);
-                    r->z = z;
-                    r->ref = ref;
-                }
-                if (!r->handle || !syncAspects(ds, r->aspects & ~r->clears, 1)) {
-                    os_unfair_lock_unlock(&ds->lock);
-                    return 1;
-                }
-            }
-            os_unfair_lock_lock(&target->lock);
-            invalidateSample(target);
-            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=uploads ? 3 : 2,
-                .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
-                .width=(uint32_t)target.width, .height=(uint32_t)target.height,
-                .length=sizeof(DrawState) + sizeof(Raster) + inlineBytes + item->state.sampleBytes +
-                        item->raster.indexSize * item->state.count});
-            os_unfair_lock_unlock(&target->lock);
-            if (ds) {
-                if (!status) {
-                    ds->resident |= r->aspects;
-                    ds->dirty |= r->aspects;
-                }
-                os_unfair_lock_unlock(&ds->lock);
-            }
-            GPU_TRACE(24, "draw vertices=%u status=%d\n", item->state.count, status);
+        }
+        for (DrawItem *first = firstDraw; !status && first;) {
+            DrawItem *stop = first;
+            uint32_t bytes = 0, count = 0;
+            // A single legacy payload can occupy the entire wire budget.
+            do {
+                uint32_t length = 8 + drawLength(stop);
+                if (count && bytes + length > IUWP_GPU_LIBRARY_LIMIT) break;
+                bytes += length;
+                ++count;
+                stop = stop->next;
+            } while (stop && count < 128);
+            status = [self submitDraws:first until:stop count:count bytes:bytes];
+            first = stop;
         }
         if (firstDraw || status) return status;
     }
