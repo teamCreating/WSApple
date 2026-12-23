@@ -619,7 +619,9 @@ _Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
 @end
 @implementation IUWPGPUSampler
 @end
-@interface IUWPGPUPipeline : IUWPGPUObject
+@interface IUWPGPUPipeline : IUWPGPUObject {
+@public UInt colorFormat;
+}
 @end
 @implementation IUWPGPUPipeline
 @end
@@ -652,17 +654,17 @@ typedef struct {
 } VertexInput;
 typedef struct {
     uint32_t mask, blend, srcRGB, dstRGB, opRGB, srcAlpha, dstAlpha, opAlpha;
-    uint32_t depth, stencil, count;
+    uint32_t depth, stencil, count, colorFormat;
     VertexInput inputs[31];
 } PipelineState;
-_Static_assert(offsetof(PipelineState, inputs) == 44 && sizeof(VertexInput) == 28, "WSM pipeline ABI");
+_Static_assert(offsetof(PipelineState, inputs) == 48 && sizeof(VertexInput) == 28, "WSM pipeline ABI");
 static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     PipelineColor *c = (id)[desc.colorAttachments objectAtIndexedSubscript:0];
     GPU_TRACE(4, "pipeline format=%lu mask=%lu blend=%d samples=%lu depth=%lu stencil=%lu layout=%d coverage=%d alpha=%d raster=%d\n",
               c.pixelFormat, c.writeMask, [c isBlendingEnabled], desc.rasterSampleCount,
               desc.depthAttachmentPixelFormat, desc.stencilAttachmentPixelFormat, !!desc.vertexDescriptor,
               [desc isAlphaToCoverageEnabled], [desc isAlphaToOneEnabled], [desc isRasterizationEnabled]);
-    if (c.pixelFormat != bgra8 || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
+    if ((c.pixelFormat != bgra8 && c.pixelFormat != rgba8) || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
         (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth32 &&
          desc.depthAttachmentPixelFormat != depth32Stencil8) ||
         (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8) ||
@@ -671,7 +673,7 @@ static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     *state = (PipelineState){c.writeMask, [c isBlendingEnabled], c.sourceRGBBlendFactor,
         c.destinationRGBBlendFactor, c.rgbBlendOperation, c.sourceAlphaBlendFactor,
         c.destinationAlphaBlendFactor, c.alphaBlendOperation, desc.depthAttachmentPixelFormat,
-        desc.stencilAttachmentPixelFormat, 0, {{0}}};
+        desc.stencilAttachmentPixelFormat, 0, c.pixelFormat, {{0}}};
     // Metal may materialize an empty vertex descriptor on first access.
     // Only a non-invalid attribute format requests fixed-function fetch.
     Attachments *attributes = desc.vertexDescriptor.attributes;
@@ -829,7 +831,8 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     samplers[index] = value;
 }
 - (void)setRenderPipelineState:(IUWPGPUPipeline *)value {
-    if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device) {
+    if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device ||
+        value->colorFormat != target.pixelFormat) {
         invalid = 1;
         return;
     }
@@ -1375,10 +1378,14 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
               target.pixelFormat, first.loadAction, first.storeAction,
               !!desc.depthAttachment.texture, !!desc.stencilAttachment.texture);
     Attachment *depth = desc.depthAttachment, *stencil = desc.stencilAttachment;
+    if (target.pixelFormat != bgra8) {
+        GPU_TRACE(16, "offscreen format=%lu size=%lux%lu load=%lu store=%lu\n",
+                  target.pixelFormat, target.width, target.height, first.loadAction, first.storeAction);
+    }
     GPU_TRACE(6, "attachments depth=%lu/%lu stencil=%lu/%lu\n", depth.loadAction, depth.storeAction,
               stencil.loadAction, stencil.storeAction);
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
-        target.pixelFormat != bgra8 || (target.usage && !(target.usage & renderTarget)) ||
+        (target.pixelFormat != bgra8 && target.pixelFormat != rgba8) || (target.usage && !(target.usage & renderTarget)) ||
         !validAspect(depth, target, 0) || !validAspect(stencil, target, 1) ||
         first.loadAction > loadClear || first.storeAction > store || first.resolveTexture ||
         first.level || first.slice || first.depthPlane) return 0;
@@ -1397,7 +1404,11 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
     pass->clearDepth = pass->depth && depth.loadAction == loadClear;
     pass->clearStencil = pass->stencil && stencil.loadAction == loadClear;
-    if (pass->clearColor) pass->color = first.clearColor;
+    if (pass->clearColor) {
+        IuwpClearColor c = first.clearColor;
+        // The clear transport writes BGRA bytes, independent of pipeline state.
+        pass->color = target.pixelFormat == rgba8 ? (IuwpClearColor){c.blue, c.green, c.red, c.alpha} : c;
+    }
     if (pass->clearDepth) pass->z = (float)depth.clearDepth;
     if (pass->clearStencil) pass->ref = (uint8_t)stencil.clearStencil;
     return pass;
@@ -1578,13 +1589,20 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
         v.device == self && f.device == self && pipelineState(descriptor, &state)) {
         result = [IUWPGPUPipeline new];
         if (result) {
+            result->colorFormat = state.colorFormat;
             result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle,
                 .data=(uintptr_t)&state, .length=offsetof(PipelineState, inputs) + state.count * sizeof(VertexInput)});
             if (result->handle) result.device = self;
             else { [result release]; result = 0; }
         }
     }
-    if (!result && error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
+    if (!result) {
+        PipelineColor *color = (id)[descriptor.colorAttachments objectAtIndexedSubscript:0];
+        GPU_TRACE(16, "pipeline rejected format=%lu depth=%lu stencil=%lu samples=%lu vertex=%d fragment=%d\n",
+                  color.pixelFormat, descriptor.depthAttachmentPixelFormat, descriptor.stencilAttachmentPixelFormat,
+                  descriptor.rasterSampleCount, !!v, !!f);
+        if (error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
+    }
     GPU_TRACE(8, "render pipeline success=%d\n", !!result);
     return result;
 }

@@ -543,10 +543,11 @@ static int draw(id device, id queue, int variant) {
     [v release];
     [f release];
     ColorAttachment *format = [[desc colorAttachments] objectAtIndexedSubscript:0];
-    format.pixelFormat = 70;
+    format.pixelFormat = 10;
     id error = 0;
     if ([device newRenderPipelineStateWithDescriptor:desc error:&error] || !error) return 52;
-    format.pixelFormat = 80;
+    UInt pixelFormat = variant == 4 ? 70 : 80;
+    format.pixelFormat = pixelFormat;
     ColorAttachment *attribute = [[[desc vertexDescriptor] attributes] objectAtIndexedSubscript:30];
     attribute.format = 31; // MTLVertexFormatFloat4
     if (!attribute || [device newRenderPipelineStateWithDescriptor:desc error:0]) return 58;
@@ -569,7 +570,7 @@ static int draw(id device, id queue, int variant) {
     }
     [(id)desc release];
     if (!pipeline) return 53;
-    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pixelFormat
         width:width height:height mipmapped:0];
     td.usage = 4;
     td.storageMode = 0;
@@ -658,8 +659,8 @@ static int draw(id device, id queue, int variant) {
                             x >= 2 && x < 11 && y >= 3 && y < 11 ? 0xffff0000 : 0xff0000ff;
         if (variant == 2 && expected != 0xff0000ff) expected ^= 0x00ffff00;
         if (variant == 4) {
-            expected = 0xff0000ff;
-            if (x >= 2 && x < 11 && y >= 3 && y < 11) expected |= 0xff0000;
+            expected = 0xffff0000; // RGBA8 blue clear preserved by the write mask
+            if (x >= 2 && x < 11 && y >= 3 && y < 11) expected |= 0x0000ff;
             if (x >= 8 && x < 14 && y >= 7 && y < 12) expected |= 0x00ff00;
         }
         if (out[y][x] != expected) return 57;

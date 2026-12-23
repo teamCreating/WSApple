@@ -33,6 +33,7 @@ enum Source<'a> {
 }
 
 struct Target {
+    format: u64,
     width: u32,
     height: u32,
     pitch: usize,
@@ -43,7 +44,7 @@ struct Target {
 }
 
 impl Target {
-    fn new(width: u32, height: u32) -> Result<Self, i32> {
+    fn new(width: u32, height: u32, format: u64) -> Result<Self, i32> {
         let device = PLATFORM
             .get_or_init(RtPlatform::new)
             .system_default_device()
@@ -59,7 +60,7 @@ impl Target {
         };
         let texture = device
             .new_texture_for_views(&TextureDesc {
-                pixel_format: 80, // MTLPixelFormatBGRA8Unorm
+                pixel_format: format,
                 width: width.into(),
                 height: height.into(),
                 usage: 5,
@@ -68,6 +69,7 @@ impl Target {
             })
             .ok_or(4)?;
         Ok(Self {
+            format,
             width,
             height,
             pitch,
@@ -301,12 +303,16 @@ pub unsafe extern "C" fn wsm_reims_clear_bgra_v1(
 fn submit(width: u32, height: u32, stride: u32, source: Source<'_>, output: &mut [u8]) -> i32 {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut cache = CACHE.lock().map_err(|_| 12)?;
+        let format = match &source {
+            Source::Draw(draw) => draw.color_format,
+            _ => 80,
+        };
         let changed = cache
             .as_ref()
-            .is_none_or(|t| (t.width, t.height) != (width, height));
+            .is_none_or(|t| (t.width, t.height, t.format) != (width, height, format));
         if changed {
             *cache = None;
-            *cache = Some(Target::new(width, height)?);
+            *cache = Some(Target::new(width, height, format)?);
         }
         let result = cache
             .as_ref()
@@ -315,7 +321,8 @@ fn submit(width: u32, height: u32, stride: u32, source: Source<'_>, output: &mut
         if result.is_err() {
             *cache = None; // Never reuse a buffer after an incomplete submission.
         } else if changed {
-            eprintln!("reims-vgpu Vulkan BGRA8 {width}x{height} submission and readback completed");
+            let name = if format == 70 { "RGBA8" } else { "BGRA8" };
+            eprintln!("reims-vgpu Vulkan {name} {width}x{height} submission and readback completed");
         }
         result
     }))

@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 enum Object {
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
-    Pipeline(RtObj<RtRenderPipeline>),
+    Pipeline(RtObj<RtRenderPipeline>, u64),
     Attachment(RtObj<RtTexture>),
 }
 
@@ -248,6 +248,7 @@ impl Raster {
 }
 
 pub(super) struct Draw<'a> {
+    pub(super) color_format: u64,
     raster: Raster,
     indices: Option<RtObj<RtBuffer>>,
     depth: Option<<RtPlatform as Platform>::DepthStencilState>,
@@ -392,7 +393,7 @@ fn decode_constants(data: &[u8]) -> Option<Vec<FunctionConstant>> {
     Some(values)
 }
 
-fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]) -> Option<()> {
+fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]) -> Option<u64> {
     let mut color = ColorAttachmentDesc {
         pixel_format: 80,
         ..Default::default()
@@ -426,10 +427,20 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
             || !matches!(depth, 0 | 252 | 260)
             || !matches!(stencil, 0 | 260)
             || count > 31
-            || inputs.len() != count as usize * 28
         {
             return None;
         }
+        // Legacy descriptors have no format word and always used BGRA8.
+        let inputs = if inputs.len() == count as usize * 28 {
+            inputs
+        } else {
+            let (format, attrs) = inputs.split_at_checked(4)?;
+            color.pixel_format = word(format);
+            if !matches!(color.pixel_format, 70 | 80) || attrs.len() != count as usize * 28 {
+                return None;
+            }
+            attrs
+        };
         color.write_mask = mask;
         color.blending_enabled = blend != 0;
         color.source_rgb_blend_factor = sr;
@@ -492,8 +503,9 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
             desc.vertex_descriptor = Some(vertex);
         }
     }
+    let format = color.pixel_format;
     desc.colors.push((0, color));
-    Some(())
+    Some(format)
 }
 
 impl Client {
@@ -639,13 +651,13 @@ impl Client {
                     return None;
                 };
                 let mut desc = FullRenderPipelineDesc::new(vertex, Some(fragment));
-                pipeline_state(&mut desc, data)?;
+                let format = pipeline_state(&mut desc, data)?;
                 let p = device.new_render_pipeline_state_full(&desc).ok()??;
                 p.finish().ok()?;
-                Object::Pipeline(p)
+                Object::Pipeline(p, format)
             }
             4 => {
-                let Object::Pipeline(pipeline) = self.objects.get(&a)? else {
+                let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
                     return None;
                 };
                 let (w, h, pixels) = output?;
@@ -746,6 +758,7 @@ impl Client {
                     Some(Sample::decode(data)?)
                 };
                 let draw = Draw {
+                    color_format: *format,
                     raster,
                     attachment,
                     depth,
