@@ -23,14 +23,20 @@ class GPU(unittest.TestCase):
             for name in ("metal", "metalpass"):
                 shutil.copyfile(BUILD / name, root / "App" / name)
 
-            def launch(program, code, enabled=True):
+            def launch(program, code, enabled=True, frame=None):
                 env = os.environ.copy()
                 env.pop("WSM_REIMS_DLL", None)
                 if enabled:
                     env["WSM_REIMS_DLL"] = str(args.dll.resolve(strict=True))
-                p = subprocess.run([args.host, "--sysroot", args.sysroot, "--home", root / "home",
+                command = [args.host, "--sysroot", args.sysroot, "--home", root / "home",
                                     "--bundle-id", "org.iuwp.metal", "--uikit-runtime", runtime,
-                                    "--display", "320x480", "--window", "--trace", root / "App" / program],
+                                    "--display", "320x480", "--trace"]
+                if frame is None:
+                    command += ["--window"]
+                if frame is not None:
+                    command += ["--frame", frame]
+                command += [root / "App" / program]
+                p = subprocess.run(command,
                                    env=env, capture_output=True, timeout=45)
                 self.assertEqual(p.returncode, code, (p.stdout, p.stderr[-1600:]))
                 return p
@@ -40,10 +46,14 @@ class GPU(unittest.TestCase):
             shutil.copytree(BUILD / "Runtime" / plugin.name, plugin)
             self.assertIn(b"Metal device unavailable", launch("metal", 1, enabled=False).stderr)
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
-            result = launch("metalpass", 0)
-            self.assertIn(b"Metal pass readback verified", result.stdout)
+            capture = root / "metalpass.bmp"
+            result = launch("metalpass", 0, frame=capture)
+            self.assertEqual(result.returncode, 0, result.stderr[-2000:])
             # The backend samples trace output. The guest checks both complete readbacks.
             self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
+            with Image.open(capture, formats=["BMP"]) as image:
+                self.assertEqual(image.size, (37, 19))
+                self.assertEqual(image.getcolors(1), [(37 * 19, (255, 0, 0))])
             image = plugin / "iUWPGPU"
             data = bytearray(image.read_bytes())
             data[4096] ^= 1

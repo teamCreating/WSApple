@@ -28,6 +28,7 @@ extern void *memset(void *, int, UInt);
 @protocol MetalObjects
 - (UInt)registryID;
 - (id)newCommandQueue;
+- (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
 - (id)newBufferWithBytes:(const void *)bytes length:(UInt)length options:(UInt)options;
 - (id)newBufferWithLength:(UInt)length options:(UInt)options;
@@ -90,7 +91,7 @@ int main(void) {
         if (!device || ![device registryID]) return 1;
         int error = buffers(device);
         if (error) return error;
-        id queue = [device newCommandQueue];
+        id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
         MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
             width:width height:height mipmapped:0];
         desc.storageMode = 0;

@@ -263,6 +263,9 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
             IUWPGPUTexture *texture = pass.target;
             os_unfair_lock_lock(&texture->lock);
             int status = iuwp_gpu_clear(texture->pixels, texture.width, texture.height, pass->color);
+            if (!status && texture.width && texture.height)
+                status = iuwp_submit_frame(texture->pixels, (unsigned)texture.width,
+                                           (unsigned)texture.height, (unsigned)texture.width * 4);
             os_unfair_lock_unlock(&texture->lock);
             state = status ? failed : completed;
         }
@@ -359,6 +362,10 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     IUWPGPUQueue *queue = [IUWPGPUQueue new];
     queue.device = self;
     return queue;
+}
+- (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count {
+    if (!count || count > 1024) return 0;
+    return [self newCommandQueue];
 }
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     UInt w = desc.width, h = desc.height;
