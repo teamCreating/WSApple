@@ -1171,3 +1171,9 @@ build/phase5a-prefs-12-20261223-1856 中，cfprefsd 收到 SpringBoard 的审计
 仅支持已验证的系统 cfprefsd 为实际收到过消息、仍在线的 mobile 平台进程查询现有偏好文件。校验客户端映像和版本，限制为 mobile 偏好目录的直接子文件，沿用客体文件属主投影、显式属主和模式位，不发放任务权限，不改 unlinkat、认证或设置状态。x64 iuwp-prefcheck.exe 编译成功，codesign-prefcheck.exe build/signed-probe 通过，覆盖错误身份、过期版本、路径越界、只读文件和目录。
 
 新卷 build/phase5a-prefcheck-12-20261223-1904 中，cfprefsd 29 对 SpringBoard 17/version18 的查询返回 denied=0。workers/29.stderr.log 第 2549、2554 行和 2938、2943 行分别记录 42 字节写入并成功 renameat 替换 com.apple.springboard.plist 和 com.apple.UIKit.plist，卷上可见非空文件。偏好落盘已实测，语言切换与主屏仍待验证。
+
+## 2026-12-23 20:49:59 UTC+08:00 · Phase 5A · 继续真实 Setup 触摸路径
+
+复用 build/phase5a-prefcheck-12-20261223-1904 的独立诊断轮，仅通过 boot-touch-test 的真实 HID 路径操作客体。先从欢迎页上滑，选择 English；随后在国家列表中连续上滑，最终按实际帧选择了可见地区，Setup 依次显示 Appearance 页面。快照请求 1、3、4、6、8、10、11、13、14、16、18、20、24、26、28、32、34、36、38、41、43、45、47、49、51 均由 backboardd 生成 1170x2532 原图；上滑和点按请求的 DOWN/UP 由 test-hid 记录。Appearance 页的 Default/Medium 单选项可真实切换，证明 SpringBoard 触摸链仍可达。
+
+之后 SpringBoard worker 17 退出，backboardd 仍保留最后的 Appearance 合成帧（sequence=5456），pointer subscription 变为 generation=0，后续触摸被诊断模式按订阅状态拒绝。请求 53 正常停止宿主。phase5a.json：runtimeExitCode=0、timedOut=false、firstFrame/homeScreen/interaction=unverified、screenState=no-frame；Setup 已 launched 且 suspended/resumed，但 terminatedUnexpectedly=true、postSwipeReactivated=false；applekeystored 仍缺失。该轮确认启动链进入真实 Setup 和 Appearance，不宣称主屏成功。
