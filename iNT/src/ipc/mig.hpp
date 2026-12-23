@@ -934,7 +934,7 @@ public:
         bool edges = m.id == IUWP_PRESENT_LIST_EDGES;
         bool list = edges || m.id == IUWP_PRESENT_LIST;
         bool layers = list || sceneRequest || m.id == IUWP_PRESENT_LAYERS;
-        if (!layers && m.id != IUWP_PRESENT_FRAME) return response(m, badId);
+        if (!layers && m.id != IUWP_PRESENT_FRAME && m.id != IUWP_PRESENT_METAL) return response(m, badId);
         if (request.size() != (sceneRequest ? 88u : edges ? 80u : list ? 72u : 56u) || request[28] != 1) return response(m, badArguments);
         if (subtree && (field<uint32_t>(request.data() + 24) != 0 ||
                         field<uint32_t>(request.data() + 28) != 1)) return response(m, badArguments);
@@ -997,6 +997,7 @@ public:
             retained = {};
         }
         frame.imeCaret = caret;
+        frame.metalDrawable = m.id == IUWP_PRESENT_METAL;
         present(std::move(frame));
         return response(m, 0);
     }

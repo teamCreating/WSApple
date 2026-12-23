@@ -27,6 +27,7 @@
 #define IUWP_AUDIO_MAX_FRAMES 4096u
 #define IUWP_GPU_CLEAR 21u
 #define IUWP_GPU_COMMAND 22u
+#define IUWP_PRESENT_METAL 23u
 #define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease };
 typedef struct {
@@ -136,6 +137,7 @@ extern "C" {
 // Submit premultiplied BGRA8 pixels synchronously. Stride is in bytes.
 // Keep the buffer readable and unchanged until this call returns. Zero means success.
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride);
+int iuwp_submit_metal(const void *bgra, unsigned width, unsigned height, unsigned stride);
 // Interleaved float stereo. Return accepted frames, free frames for a query
 // (NULL, 0, rate), or -1 on error. Release the stream with (NULL, 0, 0).
 int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate);

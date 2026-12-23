@@ -1741,3 +1741,11 @@ The Windows host now scopes library, function and pipeline handles to a client. 
 Both GPU tests passed. Probe draw-20261223T220551 checked all 703 pixels after overlapping draws using the pinned render_small and render_flat libraries. Invalid formats, active vertex attributes and missing function names were rejected. Module, audio, five display and 17 lifecycle tests passed. UIKit dequeue to submission measured median 19.430 ms and P95 31.911 ms over 20 events, excluding host input and scanout.
 
 Phigros 4.2.0 build 5 with client networking in av-20261223T220604+0800 exited 0 but failed media regression. Its solid 1280x720 capture differed from four sampled 720x1280 presentations. Twelve sampled source requests, no sampled binary requests, zero successful sampled pipelines and 553,559 silent frames. The resource provider also reported an invalid path.
+
+## 2026-12-23T22:12:37.1870015+08:00 — Isolate Metal drawable capture from UIKit submissions
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Tag Metal drawable submissions separately and add --metal-frames-only for scripted capture. Count only selected submissions and match the final image to its host-reported sequence and dimensions. Desktop presentation and default frame scripts still accept all sources.
+
+Both GPU tests and all 26 launcher tests passed. Phigros 4.2.0 build 5 with client networking, av-20261223T221134+0800, reached Metal drawable 9 after eight waits. All 921,600 RGB pixels in the 720x1280 capture were black. Both audio streams submitted only silence (138,261 and 444,544 frames). The process exited 0 and the media regression correctly exited 1. Runtime compilation and pipeline creation still failed.

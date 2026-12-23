@@ -824,7 +824,7 @@ typedef struct { double width, height; } LayerSize;
     os_unfair_lock_lock(&_texture->lock);
     int status = -1;
     if (!presented) {
-        status = iuwp_submit_frame(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
+        status = iuwp_submit_metal(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
         GPU_TRACE(4, "present %lux%lu status=%d\n", _texture.width, _texture.height, status);
         presented = !status;
     }

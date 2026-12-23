@@ -15,7 +15,9 @@ from ios_windows import experiment_metadata
 from ipa import launcher
 
 
-def inspect_run(trace, frame, rc):
+def inspect_run(trace, frame, rc, expected_drawable):
+    captures = re.findall(rb"capture Metal drawable=(\d+) size=(\d+)x(\d+)", trace)
+    drawable = int(captures[-1][0]) if captures else None
     presented = re.findall(rb"iUWPGPU present (\d+)x(\d+) status=0\b", trace)
     audio = re.findall(rb"iUWPAudio stopped callbacks=(\d+) submitted=(\d+) nonzero=(\d+) error=(-?\d+)", trace)
     streams = [dict(zip(("callbacks", "submitted", "nonzero", "error"), map(int, row))) for row in audio]
@@ -25,11 +27,13 @@ def inspect_run(trace, frame, rc):
         failures.append("launch or shutdown failed")
     if not presented:
         failures.append("no successful Metal presentation")
+    if drawable != expected_drawable:
+        failures.append("requested Metal drawable was not captured")
     if frame is None:
         failures.append("no capture")
     else:
-        if not any(frame.size == (int(w), int(h)) for w, h in presented):
-            failures.append("capture dimensions do not match a sampled drawable")
+        if captures and frame.size != tuple(map(int, captures[-1][1:])):
+            failures.append("capture dimensions do not match the final Metal drawable")
         if frame.getcolors(1) is not None:
             failures.append("solid color capture")
     if b"Compiler encountered XPC_ERROR_CONNECTION_INVALID" in trace:
@@ -51,7 +55,7 @@ def inspect_run(trace, frame, rc):
             stream.update(rate=int(rate), capacity=int(capacity), final_target=int(target), writes=int(writes),
                           empty_before_refill=int(empty), mean_padding_ms=round(float(padding) * 1000 / int(rate), 3))
     return dict(exit_code=rc, failures=failures, audio=streams, sampled_presentations=len(presented),
-                frame_size=frame.size if frame else None,
+                captured_drawable=drawable, frame_size=frame.size if frame else None,
                 sampled_source_requests=trace.count(b"iUWPGPU library source "),
                 sampled_binary_requests=trace.count(b"iUWPGPU library data "),
                 sampled_pipelines_created=trace.count(b"iUWPGPU render pipeline success=1"))
@@ -81,7 +85,7 @@ def main():
     args.evidence.mkdir(parents=True, exist_ok=False)
     capture, log = args.evidence / "capture.bmp", args.evidence / "trace.log"
     command = [sys.executable, launcher.__file__, "--library", args.library, "run", "--sysroot", args.sysroot,
-               "--frame", capture, "--wait-frames", str(args.frames), "--close-after-frame", "--uikit",
+               "--frame", capture, "--metal-frames-only", "--wait-frames", str(args.frames), "--close-after-frame", "--uikit",
                "--network", args.network, "--display", args.display, "--timeout-ms", "90000",
                "--instruction-limit", "200000000000", "--trace", args.identifier]
     with log.open("wb") as output:
@@ -93,7 +97,7 @@ def main():
         metadata = PngInfo()
         metadata.add_text("WSApple experiment", json.dumps(report))
         frame.save(args.evidence / "frame.png", pnginfo=metadata)
-    report.update(inspect_run(log.read_bytes(), frame, rc))
+    report.update(inspect_run(log.read_bytes(), frame, rc, args.frames + 1))
     result = json.dumps(report, indent=2)
     (args.evidence / "report.json").write_text(result + "\n", encoding="utf-8")
     print(result)

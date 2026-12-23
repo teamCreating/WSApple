@@ -34,6 +34,7 @@ struct Frame {
     // Full-width scroll subtree, including both bands outside its viewport.
     std::vector<uint8_t> listTexture{};
     BootFrameStamp boot{};
+    bool metalDrawable = false;
 
     bool variedBootRGB() const {
         if (!boot.sequence || !boot.surface || !width || !height || width > 16384 || height > 16384 ||

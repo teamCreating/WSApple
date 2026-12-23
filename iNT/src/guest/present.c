@@ -150,11 +150,19 @@ int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate) {
     return result > INT32_MAX || (frames && result > frames) ? -1 : (int)result;
 }
 
-int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride) {
+static int submitPixels(unsigned source, const void *bgra, unsigned width, unsigned height, unsigned stride) {
     if (!bgra || !width || !height || width > stride / 4) return -1;
     Message message;
     message.request = (Request){{0}, {0, 1}, (uintptr_t)bgra, width, height, stride, IUWP_BGRA_PREMULTIPLIED};
-    return exchange(&message, IUWP_PRESENT_FRAME, sizeof(Request), sizeof(Reply));
+    return exchange(&message, source, sizeof(Request), sizeof(Reply));
+}
+
+int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride) {
+    return submitPixels(IUWP_PRESENT_FRAME, bgra, width, height, stride);
+}
+
+int iuwp_submit_metal(const void *bgra, unsigned width, unsigned height, unsigned stride) {
+    return submitPixels(IUWP_PRESENT_METAL, bgra, width, height, stride);
 }
 
 int iuwp_submit_layers(const void *bgra, unsigned width, unsigned height, unsigned count) {

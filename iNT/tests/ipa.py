@@ -212,7 +212,7 @@ class Launcher(unittest.TestCase):
         capture = ["--sysroot", "ios", "--display", "320x480", "--frame", "画面.bmp"]
         flag = "--close-after-frame"
         for mode in ("--uikit", "--auto-uikit"):
-            for options in ([], [flag], [flag, flag]):
+            for options in ([], [flag], [flag, flag], ["--metal-frames-only"], [flag, "--metal-frames-only"]):
                 with self.subTest(mode=mode, options=options):
                     self.start.reset_mock()
                     code = launcher.main([*cli, mode, *capture, *options, self.identifier, "--guest"])
@@ -221,7 +221,8 @@ class Launcher(unittest.TestCase):
                     command = self.start.call_args.args[0]
                     self.assertIn("--uikit-runtime", command)
                     self.assertEqual(command[-2:], [self.executable, "--guest"])
-                    self.assertEqual(command.count(flag), int(bool(options)))
+                    for option in (flag, "--metal-frames-only"):
+                        self.assertEqual(command.count(option), int(option in options))
 
     def test_close_after_frame_requires_uikit_capture(self):
         from catalog import executable

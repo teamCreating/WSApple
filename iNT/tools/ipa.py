@@ -641,7 +641,8 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         network=None, display=None, frame=None, trace=False, timeout_ms=None, instruction_limit=None, tap=None,
         uikit=False, auto_uikit=False, type_text=None, keys=(), pick_file=None, guest_env=(), cancel_picker=False,
         local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False,
-        use_saved_pasteboard=True, catalog_pasteboard=None, catalog_cancel=None, data_home=None):
+        use_saved_pasteboard=True, catalog_pasteboard=None, catalog_cancel=None, data_home=None,
+        metal_frames_only=False):
     if network is not None and network not in NETWORK_MODES:
         raise ValueError(f"--network must be one of {', '.join(NETWORK_MODES)}")
     home = location(library, identifier)
@@ -703,10 +704,11 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
             raise ValueError("invalid installed helper digest")
         command.extend(("--spawn-helper", "/App/" + spawn_helper_path(path), digest))
-    if close_after_frame:
-        if window or not (uikit and sysroot and display and frame):
-            raise ValueError("--close-after-frame requires a UIKit runtime, --sysroot, --display and --frame")
-        command.append("--close-after-frame")
+    for enabled, option in ((close_after_frame, "--close-after-frame"), (metal_frames_only, "--metal-frames-only")):
+        if enabled:
+            if window or not (uikit and sysroot and display and frame):
+                raise ValueError(f"{option} requires a UIKit runtime, --sysroot, --display and --frame")
+            command.append(option)
     if isolated_pasteboard:
         if local_pasteboard or not sysroot or ((window or frame) and not uikit):
             raise ValueError("--isolated-pasteboard requires --sysroot, UIKit for visual output, and no --local-pasteboard")
@@ -1129,6 +1131,8 @@ def main(argv=None):
     launch.add_argument("--sysroot", type=Path)
     launch.add_argument("--display")
     launch.add_argument("--frame", type=Path)
+    launch.add_argument("--metal-frames-only", action="store_true",
+                        help="only capture and advance scripted actions on Metal drawable presentations")
     launch.add_argument("--close-after-frame", action="store_true",
                         help="after the last capture, let UIKit enter the background and terminate")
     picker = launch.add_mutually_exclusive_group()
@@ -1199,7 +1203,7 @@ def main(argv=None):
                    uikit=cli.uikit, auto_uikit=cli.auto_uikit, data_home=cli.data_home,
                    local_pasteboard=cli.local_pasteboard, isolated_pasteboard=cli.isolated_pasteboard,
                    use_saved_pasteboard=not cli.no_pasteboard,
-                   close_after_frame=cli.close_after_frame,
+                   close_after_frame=cli.close_after_frame, metal_frames_only=cli.metal_frames_only,
                    display=cli.display, frame=cli.frame, trace=cli.trace, timeout_ms=cli.timeout_ms,
                    instruction_limit=cli.instruction_limit, tap=cli.steps,
                    pick_file=cli.pick_file, guest_env=cli.guest_env, cancel_picker=cli.cancel_picker)

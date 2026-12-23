@@ -625,6 +625,7 @@ int wmain(int argc, wchar_t** argv) {
     bool boot = false;
     std::map<std::string, std::string> spawnHelpers;
     bool trace = false, window = false, localPasteboard = false, closeAfterFrame = false;
+    bool metalFramesOnly = false;
     auto desktopLaunch = iuwp::DesktopLaunch::direct;
     auto network = iuwp::NetworkMode::off;
     iuwp::Display display;
@@ -685,6 +686,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (arg == L"--window") { window = true; ++first; continue; }
         if (arg == L"--close-after-frame") { closeAfterFrame = true; ++first; continue; }
+        if (arg == L"--metal-frames-only") { metalFramesOnly = true; ++first; continue; }
         if (arg == L"--cancel-picker") { cancelPicker = true; ++first; continue; }
         if (arg == L"--pick-file") {
             if (first + 1 >= argc || !*argv[first + 1] || pickedFiles.size() >= IUWP_DOCUMENT_COUNT) {
@@ -909,6 +911,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--window cannot be used with --frame, --tap, --swipe, --wait-frames, --wait-picker, --key or --type-text\n");
         return 125;
     }
+    if (metalFramesOnly && (boot || !runtime || !framePath || !display.available())) {
+        std::fprintf(stderr, "--metal-frames-only requires an application --uikit-runtime, --display and --frame\n");
+        return 1;
+    }
     if (closeAfterFrame && (!runtime || !framePath || !display.available())) {
         std::fprintf(stderr, "--close-after-frame requires --uikit-runtime, --display and --frame\n");
         return 125;
@@ -1044,10 +1050,14 @@ int wmain(int argc, wchar_t** argv) {
             auto local = std::make_shared<std::optional<std::u16string>>();
             paths.present = [framePath, queue, &steps, next = size_t{0}, local,
                              &done, requirePicker, &pickerReplies, closeAfterFrame,
-                             &scene, &closeDeadline](iuwp::Frame frame) mutable {
+                             &scene, &closeDeadline, trace, metalFramesOnly, submitted = uint64_t{0}](iuwp::Frame frame) mutable {
                 if (done && closeAfterFrame) return; // Preserve the requested foreground frame.
+                if (metalFramesOnly && !frame.metalDrawable) return;
+                ++submitted;
                 frame.flatten();
                 saveFrame(framePath, frame);
+                if (trace && metalFramesOnly)
+                    std::fprintf(stderr, "capture Metal drawable=%llu size=%ux%u\n", submitted, frame.width, frame.height);
                 if (!queue->empty()) return;
                 if (next < steps.size()) {
                     // Leave input idle until the guest submits N more frames.
