@@ -56,6 +56,8 @@ Networking defaults to `off`. Use `-Network loopback` for services on this compu
 
 The supported entry point is `tools/ios-shortcut.ps1`. It validates the installed app and environment by calling `wsapple.exe window --describe`, then creates a `.lnk` targeting `wsapple-window.exe`. Opening the link starts the app; opening it again asks the existing host window to restore. For command-line diagnostics, call `wsapple.exe window` directly. The `Phase5B-iOS` regression is routed through `test.ps1` to `integration/guest-apps.ps1` and then `integration/ios_windows.py`.
 
+For experimental Metal testing, build the guest runtime with `iNT/build.ps1 -Test` and the Vulkan backend with `wsm/scripts/build-vgpu.ps1`. Set `WSM_REIMS_DLL` to the absolute path of the resulting wsm_reims.dll and `IUWP_METAL=1` in the test process environment before running `iNT/tools/ipa.py` with UIKit enabled. The launcher stages a signed application-local plug-in. The current implementation supports automatic buffer heaps and shared BGRA8 clear and readback. Shader pipelines and drawable presentation remain unavailable. Run `iNT/tests/gpu.py <sysroot> <dll> -v` with the iNT test interpreter to check discovery, command submission, readback and the direct transport.
+
 Install 交路查询 from a local IPA, then choose the shortcut or console command.
 
 ```powershell

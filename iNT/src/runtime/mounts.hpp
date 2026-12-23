@@ -142,6 +142,7 @@ struct Mounts {
     Present present;
     PlayAudio playAudio;
     ClearTexture clearTexture;
+    bool metalPlugin = false;
     SceneVisibility* visibility = nullptr;
     PollPointer pollPointer;
     PollInput pollInput;
@@ -190,6 +191,7 @@ struct Mounts {
     static constexpr std::string_view data = "/Data/";
     static constexpr std::string_view systemDataRoot = "/private/var";
     static constexpr std::string_view runtimeRoot = "/Runtime/";
+    static constexpr std::string_view metalRoot = "/System/Library/Extensions/iUWPGPU.bundle";
     static constexpr std::string_view uiLibrary = "iUWPUIKit.dylib";
     static constexpr std::string_view pasteboardLibrary = "iUWPPasteboard.dylib";
     static constexpr std::string_view localPlist = "Application.plist";

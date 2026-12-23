@@ -167,6 +167,7 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
+    uint32_t gpuService = 0;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
     uint32_t buttons = 0, product = 0, chosen = 0;
     // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
@@ -450,6 +451,10 @@ public:
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
         if (!ioMain || !m.remote) return false;
+        if (m.remote == gpuService)
+            return m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf ||
+                   m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
+                   m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
@@ -492,6 +497,7 @@ public:
         const bool button = hid && m.remote == powerButton;
         const bool light = backlight && m.remote == backlight;
         const bool aks = aksService && m.remote == aksService;
+        const bool gpu = gpuService && m.remote == gpuService;
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
             auto id = light ? backlightID : button ? powerButtonID : digitizerID;
@@ -509,24 +515,25 @@ public:
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
             if (aks) return label("AppleKeyStore");
+            if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if (aks && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        if ((aks || gpu) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            constexpr uint64_t id = 0x100002004ull;
+            const uint64_t id = gpu ? 0x100000000ull + gpuService : 0x100002004ull;
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
-        if (aks && m.id == MIG_io_object_conforms_to) {
+        if ((aks || gpu) && m.id == MIG_io_object_conforms_to) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             size_t pos = 32;
             auto name = ioString(request, pos, 128);
             if (!name || pos != request.size()) return response(m, badArguments);
-            uint32_t matches = *name == "AppleKeyStore" || *name == "IOService" ||
+            uint32_t matches = *name == (gpu ? "IOAcceleratorES" : "AppleKeyStore") || *name == "IOService" ||
                                *name == "IORegistryEntry" || *name == "OSObject";
             return response(m, 0, std::span(&matches, 1));
         }
@@ -592,7 +599,19 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (chosen && m.remote == chosen) {
+            if (gpu) {
+                if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
+                std::string_view value;
+                if (q->key == "MetalPluginName") value = "iUWPGPU";
+                if (q->key == "MetalPluginClassName") value = "IUWPGPUDevice";
+                if (value.empty()) return response(m, notFound);
+                // OSSerializeBinary, single terminal string with word padding.
+                const uint32_t header[] = {0xd3, 0x89000000u | uint32_t(value.size())};
+                property.resize(sizeof header + ((value.size() + 3) & ~size_t(3)));
+                std::memcpy(property.data(), header, sizeof header);
+                std::memcpy(property.data() + sizeof header, value.data(), value.size());
+                data = property;
+            } else if (chosen && m.remote == chosen) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
                 static constexpr auto name = ioNodeData("chosen");
                 static constexpr auto triple = ioNodeData("\x03\0\0");
@@ -698,6 +717,7 @@ public:
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            if (match->provider == "IOAcceleratorES") service = gpuService;
             // 24C69 CoreBrightness enumerates the built-in backlight by
             // property before checking AppleARMBacklight conformance.
             if (match->backlightControl && display.available() && scanout) service = backlight;

@@ -5,4 +5,5 @@ install-name: '/System/Library/Frameworks/Metal.framework/Metal'
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _MTLCreateSystemDefaultDevice ]
+    objc-classes: [ _MTLDevice, MTLTextureDescriptor, MTLRenderPassDescriptor, MTLHeapDescriptor ]
 ...

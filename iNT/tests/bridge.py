@@ -1,5 +1,6 @@
 """Link the guest UIKit display and input bridge against the iOS system frameworks."""
 import argparse
+import plistlib
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ BUILD = ROOT / "build"
 ZIG = ROOT / ".venv/Lib/site-packages/ziglang"
 
 
-def build_library(name, sources, inputs, flags=(), *, executable=False,
+def build_library(name, sources, inputs, flags=(), *, executable=False, bundle=False,
                   output_directory=BUILD / "Runtime", zig=ZIG / "zig.exe", darwin_linker=None):
     output = output_directory.resolve() / name
     output.parent.mkdir(exist_ok=True, parents=True)
@@ -25,6 +26,8 @@ def build_library(name, sources, inputs, flags=(), *, executable=False,
                             "-o", obj], cwd=ROOT, check=True)
             objects.append(obj)
         kind = ["-e", "_main"] if executable else ["-dylib", "-install_name", f"/Runtime/{name}"]
+        if bundle:
+            kind = ["-bundle"]
         link = [darwin_linker, "-flavor", "darwin"] if darwin_linker else linker()
         subprocess.run([*link, "-arch", "arm64", "-platform_version", "ios", "17.0", "17.0",
                         *kind, "-fixup_chains",
@@ -44,6 +47,19 @@ def build_pasteboard(*, worker_only=False, **tools):
     build_library("iUWPPasted", sources, inputs, [*flags, "-DIUWP_PASTED_WORKER"], executable=True, **tools)
 
 
+def build_metal():
+    name = "iUWPGPU"
+    folder = BUILD / "Runtime" / (name + ".bundle")
+    frameworks = ("libSystem", "Foundation", "objc", "CoreFoundation", "Metal", "IOKit")
+    build_library(name, ["src/guest/metal.m"],
+                  ["build/submit.o", *(f"tests/system/{n}.tbd" for n in frameworks)],
+                  ["-Wall", "-Wextra", "-Werror"], bundle=True, output_directory=folder)
+    info = dict(CFBundleExecutable=name, CFBundleIdentifier="org.iuwp.gpu", CFBundleName=name,
+                CFBundlePackageType="BNDL", CFBundleSupportedPlatforms=["iPhoneOS"],
+                CFBundleVersion="1", NSPrincipalClass="IUWPGPUDevice")
+    (folder / "Info.plist").write_bytes(plistlib.dumps(info))
+
+
 def build():
     frameworks = ("libSystem", "objc", "Foundation", "bridge", "CoreFoundation", "CoreGraphics",
                   "IOKit", "BackBoardServices", "QuartzCore", "AudioToolbox")
@@ -51,6 +67,7 @@ def build():
     build_library("iUWPUIKit.dylib", [f"src/guest/{unit}.m" for unit in units],
                   ["build/submit.o", "build/snapshot.o", "build/touch.o", "build/keyboard.o",
                    *(f"tests/system/{name}.tbd" for name in frameworks)])
+    build_metal()
     build_pasteboard()
 
 

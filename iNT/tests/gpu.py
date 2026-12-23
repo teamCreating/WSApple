@@ -1,6 +1,7 @@
 """Exercise the optional shared Vulkan backend with a translated iOS client."""
 import argparse
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -12,6 +13,43 @@ from ipa import BUILD, HOST
 
 
 class GPU(unittest.TestCase):
+    def test_metal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = root / "Runtime"
+            for folder in (runtime, root / "home", root / "App"):
+                folder.mkdir()
+            shutil.copyfile(BUILD / "Runtime/iUWPUIKit.dylib", runtime / "iUWPUIKit.dylib")
+            for name in ("metal", "metalpass"):
+                shutil.copyfile(BUILD / name, root / "App" / name)
+
+            def launch(program, code, enabled=True):
+                env = os.environ.copy()
+                env.pop("WSM_REIMS_DLL", None)
+                if enabled:
+                    env["WSM_REIMS_DLL"] = str(args.dll.resolve(strict=True))
+                p = subprocess.run([args.host, "--sysroot", args.sysroot, "--home", root / "home",
+                                    "--bundle-id", "org.iuwp.metal", "--uikit-runtime", runtime,
+                                    "--display", "320x480", "--window", "--trace", root / "App" / program],
+                                   env=env, capture_output=True, timeout=45)
+                self.assertEqual(p.returncode, code, (p.stdout, p.stderr[-1600:]))
+                return p
+
+            self.assertIn(b"Metal device unavailable", launch("metal", 1).stderr)
+            plugin = runtime / "iUWPGPU.bundle"
+            shutil.copytree(BUILD / "Runtime" / plugin.name, plugin)
+            self.assertIn(b"Metal device unavailable", launch("metal", 1, enabled=False).stderr)
+            self.assertIn(b"Metal device available", launch("metal", 0).stdout)
+            result = launch("metalpass", 0)
+            self.assertIn(b"Metal pass readback verified", result.stdout)
+            # The backend samples trace output. The guest checks both complete readbacks.
+            self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
+            image = plugin / "iUWPGPU"
+            data = bytearray(image.read_bytes())
+            data[4096] ^= 1
+            image.write_bytes(data)
+            self.assertIn(b"invalid Metal bundle image", launch("metal", 125).stderr)
+
     def test_render_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "render.bmp"

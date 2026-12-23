@@ -1170,6 +1170,22 @@ int wmain(int argc, wchar_t** argv) {
             iuwp::AudioOutput audio(trace);
             auto application = mounts;
             application.clearTexture = iuwp::gpuClear(trace);
+            if (application.clearTexture && !mounts.runtime.empty()) {
+                std::wstring plugin, info;
+                if (iuwp::Mounts::resolve(mounts.runtime, "iUWPGPU.bundle/iUWPGPU", plugin) ||
+                    iuwp::Mounts::resolve(mounts.runtime, "iUWPGPU.bundle/Info.plist", info))
+                    throw std::runtime_error("invalid Metal bundle path");
+                if (std::filesystem::is_regular_file(plugin) && std::filesystem::is_regular_file(info)) {
+                    // The pinned loader walks from a drive root, without the Win32 extended path prefix.
+                    auto driver = iuwp::readMountedImage(mounts.runtime / "iUWPGPU.bundle" / "iUWPGPU");
+                    auto sig = iuwp::codesign::signature(driver);
+                    constexpr uint32_t machBundle = 8; // MH_BUNDLE
+                    if (!sig || !iuwp::signedRange(driver, sig->dataoff, sig->datasize) ||
+                        idroid::macho::parse_header(driver.data()).filetype != machBundle)
+                        throw std::runtime_error("invalid Metal bundle image");
+                    application.metalPlugin = true;
+                }
+            }
             application.playAudio = [&](uint32_t rate, std::span<const float> samples) {
                 return audio.transfer(rate, samples);
             };

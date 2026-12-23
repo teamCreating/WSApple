@@ -631,6 +631,11 @@ public:
                 base = mounts.runtime;
                 path = Mounts::localPlist;
             }
+        } else if (mounts.metalPlugin && within(path, Mounts::metalRoot)) {
+            if (writable || (flags & O_CREAT_)) return {EROFS_, true};
+            readOnlyMount = true;
+            base = mounts.runtime;
+            path.remove_prefix(Mounts::metalRoot.rfind('/') + 1);
         } else if (path == "/Runtime" || path.starts_with(Mounts::runtimeRoot)) {
             if (!hasRuntime()) return {ENOENT_, true};
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};

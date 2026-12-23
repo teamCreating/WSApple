@@ -597,6 +597,13 @@ def stage_uikit(folder, runtime):
     if not bridge.is_file():
         raise ValueError("missing UIKit runtime, run ./build.ps1 -Test")
     shutil.copyfile(bridge, runtime / bridge.name)
+    if os.environ.get("IUWP_METAL") == "1" and os.environ.get("WSM_REIMS_DLL"):
+        plugin = bridge.parent / "iUWPGPU.bundle"
+        if plugin.is_dir():
+            destination = runtime / plugin.name
+            destination.mkdir()
+            for name in ("Info.plist", plugin.stem):
+                shutil.copyfile(plugin / name, destination / name)
     original = (folder / "Info.plist").read_bytes()
     info = plistlib.loads(original)
     if not isinstance(info, dict):

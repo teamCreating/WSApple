@@ -1618,3 +1618,13 @@ Connect the ARM64 application presentation service to the opt-in WSM_REIMS_DLL c
 On Intel Arc 130T driver 32.0.101.8991 the guest probe verified two colors across 77,361 pixels, then captured a 321x241 bitmap with RGB (51,102,153). Bad sizes and destinations failed. Without a configured backend the probe returned 2 and produced no bitmap. Strict guest compilation, module boundaries, five display tests and both audio tests passed.
 
 Phigros 4.2.0 build 5 with the DLL configured still selected Null Device after an empty IOAcceleratorES lookup. The 12-submission run logged at least 360 application callbacks and a local asset provider failure. All 64,227 and 522,048 audio frames were silent. The 1280x720 bitmap was black. The new command transport alone does not provide an iOS Metal device.
+
+## 2026-12-23T18:20:24.4515278+08:00 — Load an opt-in iOS Metal device and submit Vulkan-backed clear passes
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Intel Arc 130T driver 32.0.101.8991. The application-local signed MH_BUNDLE is staged only with IUWP_METAL=1 and WSM_REIMS_DLL. Use the drive-rooted path for the pinned loader after checking the virtual paths. Expose IOAcceleratorES and the registry ID through IOKit. Implement buffer allocation, automatic heap range reuse, shared BGRA8 textures and synchronous clear and store commands. Firmware files stay unchanged. Removed the diagnostic lab hard links that caused normal firmware link validation to reject SystemVersion.plist.
+
+Both GPU tests passed, including disabled and absent plug-in cases, a modified image rejected at load, the original Metal probe, automatic heap exhaustion and reuse, two 37x19 render pass readbacks with row padding, descriptor snapshots, deferred submission and an incomplete encoder. The direct 321x241 capture also matched. The modules check, two audio tests, five firmware display tests, catalog and IPA tests passed. The separately enabled real Phigros 4.2.0 build 5 installation passed. The 20-sample lifecycle input probe measured UIKit dequeue to submission at median 20.501 ms and P95 26.186 ms, excluding hardware and audio.
+
+Real launch phigros-metal-20261223T182000+0800.log reached Unity Metal device initialization after a verified Vulkan clear. Unity read a null display surface at UnityFramework+0x14904, exiting 125 before a usable frame. Shader pipelines, drawable presentation, game audio and end-to-end latency remain unverified. Fetched origin with no missing main or codex/phase5b-ios commits.

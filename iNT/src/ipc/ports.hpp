@@ -2725,6 +2725,7 @@ public:
     }
     KernelMessages kernel;
     void enableKeychain() { kernel.keychainPort = newName(); }
+    void enableMetal() { kernel.gpuService = newName(); }
     void enableTrust(const trust::Client& client, trust::Channel* server) {
         trustServer = server;
         if (server) {
