@@ -510,6 +510,35 @@ class Process {
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 
+    Result preferenceWrite(uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
+        using namespace idroid::darwin;
+        using system_process::PreferenceWrite;
+        if (pid <= 1 || pid > INT32_MAX || !files.systemMode() || !files.hasSystemData() ||
+            !children || !credentials || !processSigning || !ports.canQueryTaskNames() ||
+            !PreferenceWrite::daemon(executablePath, *processSigning, ports.kernel.uid, ports.kernel.gid))
+            return {ESRCH_, true};
+        auto client = ports.observedIdentity(uint32_t(pid));
+        if (!client || !PreferenceWrite::client(*client, ports.peerImage(client->token()))) return {ESRCH_, true};
+        std::string op, path;
+        auto result = copyPath(operation, op, 80, false);
+        if (result.error) return result;
+        if (op != "file-write-data") return {ENOSYS_, true};
+        result = copyPath(argument, path, idroid::path::kMax, false);
+        if (result.error) return result;
+        if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+        auto file = files.open(path, 0, true);
+        uint64_t denied = 1;
+        if (!file.error) {
+            stat64_ info{};
+            result = fileStatus(file.value, info, &*client);
+            if (!result.error && files.systemDataFile(file.value)) denied = !PreferenceWrite::writable(*client, info);
+            files.close(file.value);
+            if (result.error) return result;
+        }
+        if (ports.trace) std::fprintf(stderr, " pref-version=%u denied=%u", client->version, uint32_t(denied));
+        return copyOut(output, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
         if (a[1] == 0x66 && files.systemMode()) {
@@ -590,6 +619,8 @@ class Process {
                 return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
             }
             if (check.type != 0x41 && check.type != 1) return {ENOSYS_, true};
+            if (check.type == 1 && uint32_t(check.pid) != ports.selfPid)
+                return preferenceWrite(check.pid, check.operation, check.argument, check.result);
             if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
             std::string op;
             auto result = copyPath(check.operation, op);
@@ -1682,12 +1713,14 @@ class Process {
         return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
     }
 
-    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data) {
+    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
-        data.uid = ports.kernel.uid;
-        data.gid = ports.kernel.gid;
+        // Untracked data files project the querying user's IDs. Explicit
+        // shared ownership below always overrides this default.
+        data.uid = subject ? subject->uid : ports.kernel.uid;
+        data.gid = subject ? subject->gid : ports.kernel.gid;
         if (children && credentials && files.systemDataFile(fd)) {
             auto pool = children->sharedMemory();
             BootMemory::Lock lock(*pool);

@@ -619,6 +619,41 @@ static bool checkFixedProxyRoles() {
     return !ok();
 }
 
+static bool checkPreferenceWrite() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Mounts::Signing image{};
+    image.flags = PreferenceWrite::required;
+    image.identifier = "com.apple.cfprefsd";
+    constexpr auto daemon = "/usr/sbin/cfprefsd";
+    if (!PreferenceWrite::daemon(daemon, image, 0, 0) || PreferenceWrite::daemon(daemon, image, 501, 501) ||
+        PreferenceWrite::daemon("/tmp/cfprefsd", image, 0, 0)) return false;
+    image.identifier = "org.example.client";
+    if (PreferenceWrite::daemon(daemon, image, 0, 0)) return false;
+    BootAudit mobile{18, 501, 501, 19};
+    auto bytes = PeerImage::encode(image, mobile.pid, mobile.version);
+    if (!PreferenceWrite::client(mobile, bytes) || PreferenceWrite::client(mobile, {}) ||
+        PreferenceWrite::client({18, 501, 501, 20}, bytes) || PreferenceWrite::client({18, 0, 0, 19}, bytes) ||
+        PreferenceWrite::client({19, 501, 501, 19}, bytes)) return false;
+    image.flags &= ~codesign::bootStatusValid;
+    if (PreferenceWrite::client(mobile, PeerImage::encode(image, 18, 19))) return false;
+    if (!PreferenceWrite::plist("/var/mobile/Library/Preferences/.GlobalPreferences.plist") ||
+        !PreferenceWrite::plist("/private/var/mobile/Library/Preferences/example.plist")) return false;
+    for (auto path : {"/var/mobile/Library/Preferences/../example.plist", "/var/root/Library/Preferences/a.plist",
+                      "/var/mobile/Library/Preferences/a:stream.plist", "/var/mobile/Library/Preferences/a.plist.tmp",
+                      "/var/mobile/Library/Preferences/sub\\file.plist", "/var/mobile/Library/PreferencesX/a.plist"})
+        if (PreferenceWrite::plist(path)) return false;
+    idroid::darwin::stat64_ info{};
+    info.mode = 0100600;
+    if (PreferenceWrite::writable(mobile, info)) return false;
+    info.uid = 501;
+    if (!PreferenceWrite::writable(mobile, info)) return false;
+    info.mode = 0100444;
+    if (PreferenceWrite::writable(mobile, info)) return false;
+    info.mode = 0040755;
+    return !PreferenceWrite::writable(mobile, info);
+}
+
 static bool checkPeerImage() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -849,6 +884,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
+    if (!checkPreferenceWrite()) return 40;
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;

@@ -216,6 +216,34 @@ struct PeerImage {
     }
 };
 
+// Only a live, observed mobile client can be the subject of cfprefsd's
+// file-write-data fallback. This does not grant the daemon a task right.
+struct PreferenceWrite {
+    static constexpr uint32_t required = codesign::bootStatusSigned | codesign::bootStatusValid |
+                                         codesign::bootStatusPlatform;
+    static bool daemon(std::string_view path, const Mounts::Signing& image, uint32_t uid, uint32_t gid) {
+        return !uid && !gid && path == "/usr/sbin/cfprefsd" && image.identifier == "com.apple.cfprefsd" &&
+               !image.serviceProxy && (image.flags & required) == required;
+    }
+    static bool client(BootAudit audit, Bytes liveImage) {
+        QueryIdentity image;
+        return audit.uid == 501 && audit.gid == 501 &&
+               PeerImage::decode(liveImage, audit.pid, audit.version, SigningQuery::status, image) &&
+               (image.flags & required) == required;
+    }
+    static bool plist(std::string_view path) {
+        if (path.starts_with("/private/")) path.remove_prefix(8);
+        constexpr std::string_view root = "/var/mobile/Library/Preferences/";
+        if (!path.starts_with(root)) return false;
+        path.remove_prefix(root.size());
+        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos;
+    }
+    static bool writable(BootAudit client, const idroid::darwin::stat64_& info) {
+        const auto bit = client.uid == info.uid ? 0200 : client.gid == info.gid ? 0020 : 0002;
+        return (info.mode & 0170000) == 0100000 && (info.mode & bit);
+    }
+};
+
 // Private host metadata for csops. The parent maps this section read-only.
 // The worker builds the next slot before publishing its generation. If the
 // worker exits mid-update, the last committed slot remains readable.

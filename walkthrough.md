@@ -1163,3 +1163,11 @@ x64 iuwp-touch.exe 编译通过，codesign-panel-test.exe build/signed-probe、b
 build/phase5a-touch-12-20261223-1826 实机固件的客体合成帧：第 26 帧欢迎页，上滑后第 85 帧语言列表，选择简体中文后第 120 帧中文地区页，点中国大陆后第 131 帧正在设置语言。RunningBoard 以 0x5bc1ea44 终止旧 SpringBoard 18、Setup 46 和 InputUI 36；SpringBoard 48 重新加载，backboardd 17 保留。第 340 帧仅有黑底和右上角指示，约 8 分钟未再更新。请求 13 正常结束，phase5a.json 退出码 0，不能据此判为主屏成功。
 
 cfprefsd 29 在 Setup 仍运行时多次创建、清理空的 .GlobalPreferences.plist，期间查询 PID 46 的 BSD 信息失败。为分辨写入前的权限检查和其他查询，给系统模式已有 trace 增加 Sandbox 目标 PID、过滤类型和长度受限的操作名，不输出过滤参数，不改变处理结果。x64 iuwp-prefs.exe 编译通过，用独立卷 build/phase5a-prefs-12-20261223-1856 复测。
+
+## 2026-12-23 19:07:41 UTC+08:00 · Phase 5A · 恢复偏好服务对客户端的文件权限查询
+
+build/phase5a-prefs-12-20261223-1856 中，cfprefsd 收到 SpringBoard 的审计身份，但 user-preference-write 未实现后的 file-write-data 查询返回 ESRCH。探测期间只有空文件创建和清理。该轮 SpringBoard 18 等待 0x5b9175 的显示回复，未出帧，test-stop 后报告退出码 0。
+
+仅支持已验证的系统 cfprefsd 为实际收到过消息、仍在线的 mobile 平台进程查询现有偏好文件。校验客户端映像和版本，限制为 mobile 偏好目录的直接子文件，沿用客体文件属主投影、显式属主和模式位，不发放任务权限，不改 unlinkat、认证或设置状态。x64 iuwp-prefcheck.exe 编译成功，codesign-prefcheck.exe build/signed-probe 通过，覆盖错误身份、过期版本、路径越界、只读文件和目录。
+
+新卷 build/phase5a-prefcheck-12-20261223-1904 中，cfprefsd 29 对 SpringBoard 17/version18 的查询返回 denied=0。workers/29.stderr.log 第 2549、2554 行和 2938、2943 行分别记录 42 字节写入并成功 renameat 替换 com.apple.springboard.plist 和 com.apple.UIKit.plist，卷上可见非空文件。偏好落盘已实测，语言切换与主屏仍待验证。
