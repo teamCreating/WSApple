@@ -46,8 +46,8 @@ def build_pasteboard(*, worker_only=False, **tools):
 
 def build():
     frameworks = ("libSystem", "objc", "Foundation", "bridge", "CoreFoundation", "CoreGraphics",
-                  "IOKit", "BackBoardServices", "QuartzCore")
-    units = ("uikit", "compositor", "picker", "photos", "scroll", "webkit", "groups")
+                  "IOKit", "BackBoardServices", "QuartzCore", "AudioToolbox")
+    units = ("uikit", "compositor", "picker", "photos", "scroll", "webkit", "groups", "audio")
     build_library("iUWPUIKit.dylib", [f"src/guest/{unit}.m" for unit in units],
                   ["build/submit.o", "build/snapshot.o", "build/touch.o", "build/keyboard.o",
                    *(f"tests/system/{name}.tbd" for name in frameworks)])

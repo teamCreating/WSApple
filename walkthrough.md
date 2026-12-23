@@ -1572,3 +1572,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Use the process-local presentation port for bounded interleaved float output. Copy guest samples synchronously before handing them to a lazy shared-mode render endpoint on the execution thread. Keep audio transfers independent of input and clipboard state. Report space and short writes without blocking the guest scheduler. Do not open capture devices or system-mode services.
 
 The optional iNT/tests/audio.py test sends 4,800 frames at 48 kHz from ARM64 and checks bad addresses and rates, partial transfers, padding and device clock progress. Closing at the first empty client buffer initially gave 29,488 ticks at 384 kHz. Keeping the endpoint alive for two more buffer durations produced 38,400 ticks and exit 0 twice. Capacity was 1,056 frames, with 10 and 11 short writes. Frame transport, display, application IOSurface and render display tests passed. The separate original RemoteIO and Unity clients still need integration.
+
+## 2026-12-23T16:48:25.8814698+08:00 — Drive Windows playback from an application-local RemoteIO AudioComponent
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Use the public process-local AudioComponentRegister API from the application bridge. The matching system component remains enumerable. Support one output stream with a joinable ARM64 render thread, time stamps and bounded mono or stereo Float32 and signed 16-bit conversion. No microphone or boot services are exposed. The standalone system client remains available without the bridge.
+
+Both audio tests passed. The original silent callback rendered 1,536 frames. A 512-frame maximum interleaved signal exercise produced 21 callbacks, 10,176 submitted frames, 9,972 nonzero frames and an advancing WASAPI clock. The earlier capture-mode attempt returned 125 because this audio-only probe submitted no picture. The interactive probe exited 0. Three window tests and strict compilation passed. Phigros 4.2.0 build 5 at 1280x720 registered and later opened the component, but FMOD had already fallen back to nosound. Capture and close exited 0 with a black frame and Null Device.
