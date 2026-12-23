@@ -18,26 +18,32 @@ class Audio(unittest.TestCase):
                 (root / name).mkdir()
             shutil.copyfile(BUILD / "Runtime/iUWPUIKit.dylib", root / "Runtime/iUWPUIKit.dylib")
             shutil.copyfile(BUILD / "remoteio", root / "App/remoteio")
-            for signal in (False, True):
-                with self.subTest(signal=signal):
+            for mode in ("0", "1", "switch"):
+                with self.subTest(mode=mode):
                     p = subprocess.run([args.host, "--sysroot", args.sysroot, "--home", root / "home",
                                         "--bundle-id", "org.iuwp.remoteio", "--uikit-runtime", root / "Runtime",
                                         "--display", "320x480", "--window", "--trace", "--guest-env",
-                                        f"IUWP_TEST_AUDIO_SIGNAL={int(signal)}", root / "App/remoteio"],
+                                        f"IUWP_TEST_AUDIO_SIGNAL={mode}", root / "App/remoteio"],
                                        capture_output=True, timeout=25)
                     self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1500:]))
-                    result = re.search(rb"stopped callbacks=(\d+) submitted=(\d+) nonzero=(\d+) error=0", p.stderr)
-                    self.assertIsNotNone(result, p.stderr[-1500:])
-                    calls, frames, nonzero = map(int, result.groups())
-                    self.assertGreater(calls, 0)
-                    self.assertIn(f"RemoteIO rendered frames={frames}".encode(), p.stdout)
-                    self.assertEqual(bool(nonzero), signal)
-                    self.assertIn(f"audio WASAPI submitted={frames} ".encode(), p.stderr)
-                    if signal:
-                        self.assertGreaterEqual(frames, 9600)
-                        self.assertGreater(nonzero, frames * .9)
-                        self.assertRegex(p.stderr, rb"position=[1-9]\d* clock_status=0\b")
-                    print(result[0].decode())
+                    rates = [24000, 48000] if mode == "switch" else [48000]
+                    self.assertEqual([int(n) for n in re.findall(rb"audio WASAPI rate=(\d+)", p.stderr)], rates)
+                    guest = re.findall(rb"RemoteIO rendered frames=(\d+)", p.stdout)
+                    results = re.findall(rb"stopped callbacks=(\d+) submitted=(\d+) nonzero=(\d+) error=0", p.stderr)
+                    host = re.findall(rb"audio WASAPI submitted=(\d+) position=(\d+) clock_status=0\b", p.stderr)
+                    for rows in (guest, results, host):
+                        self.assertEqual(len(rows), len(rates), (p.stdout, p.stderr[-1500:]))
+                    for rate, count, result, (sent, position) in zip(rates, guest, results, host):
+                        calls, frames, nonzero = map(int, result)
+                        self.assertGreater(calls, 0)
+                        self.assertEqual(int(count), frames)
+                        self.assertEqual(int(sent), frames)
+                        self.assertEqual(bool(nonzero), mode != "0")
+                        if mode != "0":
+                            self.assertGreaterEqual(frames, 9600)
+                            self.assertGreater(nonzero, frames * .9)
+                            self.assertGreater(int(position), 0)
+                        print(f"{rate} Hz, {calls} callbacks, {frames} frames, {nonzero} nonzero")
 
     def test_pcm(self):
         with tempfile.TemporaryDirectory() as tmp:

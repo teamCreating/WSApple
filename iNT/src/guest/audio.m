@@ -62,8 +62,22 @@ typedef struct {
     float scratch[IUWP_AUDIO_MAX_FRAMES * 2];
     float stereo[IUWP_AUDIO_MAX_FRAMES * 2];
 } Unit;
-static _Atomic(Unit *) owner;
+// The control path owns endpoint transitions. Never hold this lock while
+// calling into the framework, joining a thread or running a render callback.
+extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
+static uint32_t sessionLock;
+static Unit *owner;
+static _Atomic unsigned preferredRate = 48000;
+static _Atomic double preferredSeconds;
+static unsigned sessionRate, sessionCapacity;
+static _Atomic _Bool ambient;
+static _Bool sessionActive;
 static _Bool diagnostics;
+static unsigned sliceFrames(unsigned hz, unsigned limit) {
+    double request = preferredSeconds * hz;
+    if (request <= 0 || request >= limit) return limit;
+    return request < 1 ? 1 : (unsigned)(request + .5);
+}
 #define LOG(...) do { if (diagnostics) { char line[192]; int n = snprintf(line, sizeof line, "iUWPAudio " __VA_ARGS__); \
     if (n > 0 && (size_t)n < sizeof line) write(2, line, n); } } while (0)
 
@@ -119,7 +133,8 @@ static void *pump(void *context) {
         int room = iuwp_audio_output(0, 0, rate);
         if (room < 0) { error = failedInit; break; }
         if (!room) { usleep(2000); continue; }
-        unsigned n = (unsigned)room < u->limit ? (unsigned)room : u->limit;
+        unsigned limit = sliceFrames(rate, u->limit);
+        unsigned n = (unsigned)room < limit ? (unsigned)room : limit;
         error = renderBlock(u, n, sent);
         if (error) break;
         ++calls;
@@ -142,15 +157,32 @@ static void *pump(void *context) {
     u->running = 0;
     return 0;
 }
+static _Bool releaseEndpoint(void) {
+    if (sessionRate && iuwp_audio_output(0, 0, 0)) return 0;
+    sessionRate = sessionCapacity = 0;
+    return 1;
+}
+static _Bool openEndpoint(unsigned hz) {
+    if (sessionRate == hz) return 1;
+    if (owner || !releaseEndpoint()) return 0;
+    int size = iuwp_audio_output(0, 0, hz);
+    if (size <= 0) return 0;
+    sessionRate = hz;
+    sessionCapacity = size;
+    return 1;
+}
 static int initialize(Unit *u) {
-    if (u->initialized) return 0;
     if (!u->enabled || !u->callback.render) return failedInit;
-    Unit *empty = 0;
-    if (!__c11_atomic_compare_exchange_strong(&owner, &empty, u, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return cannotDoNow;
-    int size = iuwp_audio_output(0, 0, (unsigned)u->format.rate);
-    if (size <= 0) { owner = 0; return failedInit; }
-    u->capacity = size;
+    os_unfair_lock_lock(&sessionLock);
+    if (owner || !openEndpoint((unsigned)u->format.rate)) {
+        int status = owner == u ? 0 : owner ? cannotDoNow : failedInit;
+        os_unfair_lock_unlock(&sessionLock);
+        return status;
+    }
+    owner = u;
+    u->capacity = sessionCapacity;
     u->initialized = 1;
+    os_unfair_lock_unlock(&sessionLock);
     LOG("initialized rate=%u channels=%u flags=%x bits=%u capacity=%u\n", (unsigned)u->format.rate,
         u->format.channels, u->format.flags, u->format.bits, u->capacity);
     return 0;
@@ -166,9 +198,11 @@ static int stop(Unit *u) {
 static int uninitialize(Unit *u) {
     int rc = stop(u);
     if (rc || !u->initialized) return rc;
+    os_unfair_lock_lock(&sessionLock);
     u->initialized = 0;
-    rc = iuwp_audio_output(0, 0, 0);
     owner = 0;
+    rc = !releaseEndpoint();
+    os_unfair_lock_unlock(&sessionLock);
     return rc ? failedInit : 0;
 }
 static int start(Unit *u) {
@@ -182,7 +216,7 @@ static int start(Unit *u) {
 static int openUnit(void *self, void *instance) {
     (void)instance;
     Unit *u = self;
-    u->format = (Format){48000, 'lpcm', floatPCM | packed | planar, 4, 1, 4, 2, 32, 0};
+    u->format = (Format){preferredRate, 'lpcm', floatPCM | packed | planar, 4, 1, 4, 2, 32, 0};
     u->limit = IUWP_AUDIO_MAX_FRAMES;
     u->enabled = 1;
     LOG("opened\n");
@@ -223,6 +257,7 @@ static int setProperty(Unit *u, unsigned id, unsigned scope, unsigned bus, const
         Format f = u->format;
         if (id == streamFormat) memcpy(&f, data, bytes);
         else memcpy(&f.rate, data, bytes);
+        LOG("format rate=%.0f channels=%u flags=%x bits=%u bytes=%u\n", f.rate, f.channels, f.flags, f.bits, f.frameBytes);
         if (!supported(f)) return formatUnsupported;
         u->format = f;
     } else {
@@ -273,10 +308,124 @@ static void *factory(const Description *description) {
     if (u) u->plugin = (Interface){openUnit, closeUnit, lookup, 0};
     return u;
 }
+extern Class objc_getClass(const char *);
+extern void *class_getInstanceMethod(Class, SEL);
+extern void *method_setImplementation(void *, void *);
+@interface NSString
+- (_Bool)isEqualToString:(id)other;
+@end
+static _Bool (*systemCategory)(id, SEL, id, unsigned long, id *);
+static _Bool (*systemActive)(id, SEL, _Bool, id *);
+static id (*systemGetCategory)(id, SEL);
+static unsigned long (*systemOptions)(id, SEL);
+static double (*systemRate)(id, SEL), (*systemDuration)(id, SEL);
+static double (*systemPreferredDuration)(id, SEL);
+static _Bool (*systemSetDuration)(id, SEL, double, id *);
+static double (*systemPreferredRate)(id, SEL);
+static _Bool (*systemSetRate)(id, SEL, double, id *);
+
+// Shared WASAPI mixes output with other applications. Leave recording,
+// exclusive categories and unsupported routing requests with AVFAudio.
+static _Bool setCategory(id self, SEL cmd, id category, unsigned long options, id *error) {
+    if (!(options & ~1ul) && [(NSString *)category isEqualToString:@"AVAudioSessionCategoryAmbient"]) {
+        // Selecting a category does not activate the session or open hardware.
+        ambient = 1;
+        return 1;
+    }
+    _Bool ok = systemCategory(self, cmd, category, options, error);
+    if (ok) {
+        os_unfair_lock_lock(&sessionLock);
+        ambient = sessionActive = 0;
+        if (!owner) releaseEndpoint();
+        os_unfair_lock_unlock(&sessionLock);
+    }
+    return ok;
+}
+static id getCategory(id self, SEL cmd) {
+    return ambient ? @"AVAudioSessionCategoryAmbient" : systemGetCategory(self, cmd);
+}
+static unsigned long getOptions(id self, SEL cmd) {
+    return ambient ? 1 : systemOptions(self, cmd);
+}
+static _Bool activate(id self, SEL cmd, _Bool active, id *error) {
+    if (!ambient) return systemActive(self, cmd, active, error);
+    os_unfair_lock_lock(&sessionLock);
+    _Bool ok = active ? (owner || openEndpoint(preferredRate)) : (!owner && releaseEndpoint());
+    if (ok) sessionActive = active;
+    os_unfair_lock_unlock(&sessionLock);
+    if (!ok) return systemActive(self, cmd, active, error);
+    LOG("session active=%d\n", active);
+    return 1;
+}
+static double rate(id self, SEL cmd) {
+    os_unfair_lock_lock(&sessionLock);
+    unsigned hz = sessionRate;
+    os_unfair_lock_unlock(&sessionLock);
+    return ambient && hz ? (double)hz : systemRate(self, cmd);
+}
+static double getPreferredRate(id self, SEL cmd) {
+    return ambient ? (double)preferredRate : systemPreferredRate(self, cmd);
+}
+static _Bool setRate(id self, SEL cmd, double value, id *error) {
+    if (!ambient || !(value >= 8000 && value <= 192000) || (unsigned)value != value)
+        return systemSetRate(self, cmd, value, error);
+    os_unfair_lock_lock(&sessionLock);
+    // Inactive sessions and live units apply the preference on next open.
+    unsigned previous = sessionRate;
+    _Bool ok = !sessionActive || owner || openEndpoint((unsigned)value);
+    if (ok) preferredRate = (unsigned)value;
+    else if (previous) openEndpoint(previous);
+    os_unfair_lock_unlock(&sessionLock);
+    if (!ok) return systemSetRate(self, cmd, value, error);
+    LOG("session preferred rate=%.0f\n", value);
+    return 1;
+}
+static double duration(id self, SEL cmd) {
+    os_unfair_lock_lock(&sessionLock);
+    unsigned hz = sessionRate, capacity = sessionCapacity;
+    os_unfair_lock_unlock(&sessionLock);
+    return ambient && hz ? (double)sliceFrames(hz, capacity) / hz : systemDuration(self, cmd);
+}
+static double getPreferredDuration(id self, SEL cmd) {
+    return ambient && preferredSeconds > 0 ? preferredSeconds : systemPreferredDuration(self, cmd);
+}
+static _Bool setDuration(id self, SEL cmd, double value, id *error) {
+    if (!ambient || !(value > 0 && value <= 1.0)) return systemSetDuration(self, cmd, value, error);
+    preferredSeconds = value;
+    LOG("session preferred duration=%.6f\n", value);
+    return 1;
+}
+static void installSession(void) {
+    Class cls = objc_getClass("AVAudioSession");
+    if (!cls || systemCategory) return;
+    void *category = class_getInstanceMethod(cls, @selector(setCategory:withOptions:error:));
+    void *active = class_getInstanceMethod(cls, @selector(setActive:error:));
+    void *get = class_getInstanceMethod(cls, @selector(category));
+    void *options = class_getInstanceMethod(cls, @selector(categoryOptions));
+    void *sample = class_getInstanceMethod(cls, @selector(sampleRate));
+    void *buffer = class_getInstanceMethod(cls, @selector(IOBufferDuration));
+    void *preferred = class_getInstanceMethod(cls, @selector(preferredIOBufferDuration));
+    void *setBuffer = class_getInstanceMethod(cls, @selector(setPreferredIOBufferDuration:error:));
+    void *preferredHz = class_getInstanceMethod(cls, @selector(preferredSampleRate));
+    void *setHz = class_getInstanceMethod(cls, @selector(setPreferredSampleRate:error:));
+    if (!category || !active || !get || !options || !sample || !buffer || !preferred || !setBuffer ||
+        !preferredHz || !setHz) return;
+    systemPreferredRate = method_setImplementation(preferredHz, getPreferredRate);
+    systemSetRate = method_setImplementation(setHz, setRate);
+    systemPreferredDuration = method_setImplementation(preferred, getPreferredDuration);
+    systemSetDuration = method_setImplementation(setBuffer, setDuration);
+    systemGetCategory = method_setImplementation(get, getCategory);
+    systemOptions = method_setImplementation(options, getOptions);
+    systemRate = method_setImplementation(sample, rate);
+    systemDuration = method_setImplementation(buffer, duration);
+    systemActive = method_setImplementation(active, activate);
+    systemCategory = method_setImplementation(category, setCategory);
+}
 void iuwp_install_audio(_Bool trace) {
     diagnostics = trace;
     const Description remote = {'auou', 'rioc', 'appl', 0, 0};
     // Register in this process only. The system implementation stays enumerable.
     void *component = AudioComponentRegister(&remote, @"iNT: Windows Output", 0x20000, factory);
     LOG("registration=%d\n", component != 0);
+    if (component) installSession();
 }

@@ -68,7 +68,8 @@ if __name__ == "__main__":
     link = [*linker(), "-arch", "arm64", "-platform_version", "ios", "17.0", "17.0", "-fixup_chains"]
     build_frameworks(link)
     subprocess.run([*link, "-o", "build/remoteio", "-e", "_main", "build/remoteio.o",
-                    "tests/system/libSystem.tbd", "tests/system/AudioToolbox.tbd"], cwd=ROOT, check=True)
+                    "tests/system/libSystem.tbd", "tests/system/AudioToolbox.tbd", "tests/system/AVFAudio.tbd",
+                    "tests/system/objc.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/system", "-e", "_main", "build/system.o",
                     "tests/system/libSystem.tbd", "tests/system/objc.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-adhoc_codesign", "-o", "build/signed-probe", "-e", "_main", "build/system.o",
