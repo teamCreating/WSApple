@@ -546,6 +546,15 @@ class Process {
             // is still checked separately on each descriptor.
             struct { uint64_t result, pid, operation, type, argument; } check{};
             if (!copyIn(a[2], &check, sizeof check)) return {EFAULT_, true};
+            if (ports.trace && files.systemMode()) {
+                // Log the query even when the filter or peer is unsupported.
+                // Don't print the filter argument (e.g. a preference path).
+                std::string op;
+                const bool named = !copyPath(check.operation, op, 80, false).error && !op.empty() &&
+                    op.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-*") == std::string::npos;
+                std::fprintf(stderr, " sandbox-pid=%u filter=%llx op=%s", uint32_t(check.pid),
+                    (unsigned long long)check.type, named ? op.c_str() : "?");
+            }
             if (!check.type && !check.argument && files.systemMode()) {
                 if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
                 std::string op;

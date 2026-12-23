@@ -1157,3 +1157,9 @@ build/phase5a-setup-clock12-20261223-174403 中 Setup 收到 profiled 的 96 字
 新增显式断网的 --boot-touch-test。仅由原有已校验的 backboardd 注册虚拟触摸屏，按独立目录中的编号请求保存原图、分时投递上滑或点按。按订阅、有效期、帧序号和队列状态核对，点按还检查图像一致。侧键、窗口绘制及窗口验收不变。没有写入认证、激活或 Setup 完成状态。
 
 x64 iuwp-touch.exe 编译通过，codesign-panel-test.exe build/signed-probe、boot_touch_test.exe（除数 1、4、64）及 test_phase5a.py 的 51 项测试通过。build/phase5a-touch-12-20261223-1826 已开始独立冷启动，SpringBoard 18 已加载，backboardd 17 version 32 注册 test-hid。仍待真实画面和触控验证。
+
+## 2026-12-23 18:56:00 UTC+08:00 · Phase 5A · 语言切换与偏好查询跟踪
+
+build/phase5a-touch-12-20261223-1826 实机固件的客体合成帧：第 26 帧欢迎页，上滑后第 85 帧语言列表，选择简体中文后第 120 帧中文地区页，点中国大陆后第 131 帧正在设置语言。RunningBoard 以 0x5bc1ea44 终止旧 SpringBoard 18、Setup 46 和 InputUI 36；SpringBoard 48 重新加载，backboardd 17 保留。第 340 帧仅有黑底和右上角指示，约 8 分钟未再更新。请求 13 正常结束，phase5a.json 退出码 0，不能据此判为主屏成功。
+
+cfprefsd 29 在 Setup 仍运行时多次创建、清理空的 .GlobalPreferences.plist，期间查询 PID 46 的 BSD 信息失败。为分辨写入前的权限检查和其他查询，给系统模式已有 trace 增加 Sandbox 目标 PID、过滤类型和长度受限的操作名，不输出过滤参数，不改变处理结果。x64 iuwp-prefs.exe 编译通过，用独立卷 build/phase5a-prefs-12-20261223-1856 复测。
