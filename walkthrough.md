@@ -1707,3 +1707,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Copy scheduled blocks, drain them before completion blocks outside the synchronous queue lock, and expose the absence of a heap on device-owned textures. Both rebuilt GPU tests passed including nested submission, wait, duplicate commit and callback ordering.
 
 Phigros 4.2.0 build 5 trace phigros-textures-20261223T213403+0800.log exited 0 with four sampled successful presentations and a black 720x1280 capture. Both streams were silent across 501,221 frames. Unity requested depth and stencil attachments on clear and load passes, which this revision rejected. Compiler and provider errors persist.
+
+## 2026-12-23T21:43:40.7261734+08:00 — Validate Metal depth and stencil clears through private texture readback
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+The iOS Metal plug-in snapshots depth, stencil and color attachment actions, validates matching targets and accepts viewport and scissor state. Clear/load/store operations preserve individual D32S8 aspects in guest backing storage. Combined fills double the initialized prefix. Ordered texture-to-buffer blits extract depth or stencil with the same option bits as the shared Vulkan backend. Checked offsets and strides protect row padding. The fixture tests independent clears, load preservation, descriptor reuse, invalid transfers and exact pixels.
+
+Strict builds and both GPU tests passed, along with 1 module, 2 audio, 5 display and 17 lifecycle tests. UIKit input dequeue to submission measured median 30.3255 ms and P95 45.083 ms over 20 events. This excludes host input, scanout and audio. Phigros 4.2.0 build 5 capture 20261223T214120+0800 reached successful Metal presentation and a 65,536-byte blit. All 921,600 pixels remained black and both streams were silent (136,581 and 367,360 submitted frames). Compiler service errors persist. Draws and audible game output remain unverified.

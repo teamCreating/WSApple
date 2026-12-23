@@ -74,6 +74,8 @@ __attribute__((objc_root_class))
 @property(readonly) UInt level, slice, depthPlane, loadAction, storeAction;
 @property(readonly) id texture, resolveTexture;
 @property(readonly) IuwpClearColor clearColor;
+@property(readonly) double clearDepth;
+@property(readonly) uint32_t clearStencil;
 @end
 @interface Attachments : NSObject
 - (Attachment *)objectAtIndexedSubscript:(UInt)index;
@@ -389,25 +391,90 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
 }
 @end
 
+// D32S8 uses one float and one stencil byte padded to eight bytes per texel.
+// Updating a single aspect must preserve the other even on a shared attachment.
+static void clearAspects(IUWPGPUTexture *t, _Bool depth, float z, _Bool stencil, uint8_t ref) {
+    UInt count = t.width * t.height, stride = t->layout.texel;
+    os_unfair_lock_lock(&t->lock);
+    if (depth && (stencil || stride == 4)) {
+        uint8_t value[8] = {0};
+        memcpy(value, &z, sizeof z);
+        if (stencil) value[4] = ref;
+        UInt bytes = count * stride;
+        if (!ref && z == 0) memset(t->pixels, 0, bytes);
+        else {
+            // Double the initialized prefix to avoid a translated loop per pixel.
+            memcpy(t->pixels, value, stride);
+            for (UInt n = stride; n < bytes; n *= 2)
+                memcpy(t->pixels + n, t->pixels, n < bytes - n ? n : bytes - n);
+        }
+    } else {
+        for (UInt i = 0; i < count; ++i) {
+            if (depth) __builtin_memcpy(t->pixels + i * stride, &z, sizeof z);
+            else t->pixels[i * stride + 4] = ref;
+        }
+    }
+    os_unfair_lock_unlock(&t->lock);
+}
+
+static _Bool validAspect(Attachment *a, IUWPGPUTexture *color, _Bool stencil) {
+    IUWPGPUTexture *t = a.texture;
+    if (!t) return 1;
+    return [t isKindOfClass:[IUWPGPUTexture class]] && t.device == color.device &&
+           t.width == color.width && t.height == color.height && (!t.usage || (t.usage & renderTarget)) &&
+           (t.pixelFormat == depth32Stencil8 || (!stencil && t.pixelFormat == depth32)) &&
+           !a.level && !a.slice && !a.depthPlane && !a.resolveTexture &&
+           a.loadAction <= loadClear && a.storeAction <= store;
+}
+
+typedef struct { double x, y, width, height, nearZ, farZ; } Viewport;
+typedef struct { UInt x, y, width, height; } Scissor;
 @interface IUWPGPUPass : IUWPGPUEncoder {
 @public
+    Viewport viewport;
+    Scissor scissor;
     IuwpClearColor color;
-    IUWPGPUTexture *target;
+    IUWPGPUTexture *target, *depth, *stencil;
+    _Bool clearColor, clearDepth, clearStencil;
+    float z;
+    uint8_t ref;
 }
 @end
 @implementation IUWPGPUPass
+// Raster state applies to draws. Attachment load actions cover the whole image.
+- (void)setViewport:(Viewport)v {
+    if (ended || !__builtin_isfinite(v.x) || !__builtin_isfinite(v.y) ||
+        !__builtin_isfinite(v.width) || !__builtin_isfinite(v.height) || v.width < 0 || v.height < 0 ||
+        !(v.nearZ >= 0 && v.nearZ <= 1 && v.farZ >= 0 && v.farZ <= 1)) invalid = 1;
+    else viewport = v;
+}
+- (void)setScissorRect:(Scissor)s {
+    if (ended || s.x > target.width || s.y > target.height ||
+        s.width > target.width - s.x || s.height > target.height - s.y) invalid = 1;
+    else scissor = s;
+}
 - (int)execute {
-    os_unfair_lock_lock(&target->lock);
-    int status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
-    os_unfair_lock_unlock(&target->lock);
-    return status;
+    if (clearColor) {
+        os_unfair_lock_lock(&target->lock);
+        int status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
+        os_unfair_lock_unlock(&target->lock);
+        if (status) return status;
+    }
+    if (clearDepth) clearAspects(depth, 1, z, clearStencil && depth == stencil, ref);
+    if (clearStencil && (!clearDepth || depth != stencil)) clearAspects(stencil, 0, 0, 1, ref);
+    return 0;
 }
 - (void)dealloc {
-    if (keep) [target release];
+    if (keep) {
+        [target release];
+        [depth release];
+        [stencil release];
+    }
     [super dealloc];
 }
 @end
 
+enum { blitDepth = 1, blitStencil = 2 };
 typedef struct Transfer {
     struct Transfer *next;
     id source, destination;
@@ -415,8 +482,21 @@ typedef struct Transfer {
     TextureSpan src, dst;
     Size size;
     UInt bytes;
-    unsigned char fill;
+    unsigned char fill, aspect;
 } Transfer;
+
+static void readAspect(const Transfer *t) {
+    for (UInt z = 0; z < t->size.depth; ++z) {
+        for (UInt y = 0; y < t->size.height; ++y) {
+            const uint8_t *src = t->src.start + z * t->src.image + y * t->src.row;
+            uint8_t *dst = t->dst.start + z * t->dst.image + y * t->dst.row;
+            for (UInt x = 0; x < t->size.width; ++x) {
+                if (t->aspect == blitDepth) __builtin_memcpy(dst + x * 4, src + x * 8, 4);
+                else dst[x] = src[x * 8 + 4];
+            }
+        }
+    }
+}
 
 @interface IUWPGPUBlit : IUWPGPUEncoder {
     Transfer *head, *tail;
@@ -480,6 +560,31 @@ typedef struct Transfer {
     [self copyFromBuffer:src sourceOffset:offset sourceBytesPerRow:row sourceBytesPerImage:image sourceSize:s
                toTexture:dst destinationSlice:slice destinationLevel:level destinationOrigin:o options:0];
 }
+- (void)copyFromTexture:(IUWPGPUTexture *)src sourceSlice:(UInt)slice sourceLevel:(UInt)level
+           sourceOrigin:(Origin)o sourceSize:(Size)s toBuffer:(IUWPGPUBuffer *)dst destinationOffset:(UInt)offset
+ destinationBytesPerRow:(UInt)row destinationBytesPerImage:(UInt)image options:(UInt)options {
+    TextureSpan from;
+    if (![src isKindOfClass:[IUWPGPUTexture class]] || src.device != device ||
+        !textureSpan(src, slice, level, o, s, &from) || ![dst isKindOfClass:[IUWPGPUBuffer class]] ||
+        dst.device != device || offset > dst.length) { invalid = 1; return; }
+    UInt stride = src->layout.texel;
+    // A combined depth/stencil texture has no portable packed buffer layout.
+    if (src.pixelFormat == depth32Stencil8) {
+        if (options == blitDepth) stride = 4;
+        else if (options == blitStencil) stride = 1;
+        else { invalid = 1; return; }
+    } else if (options) { invalid = 1; return; }
+    if (!linearFits(dst.length - offset, s.width * stride, s, row, image)) { invalid = 1; return; }
+    [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
+        .src=from, .dst={(uint8_t *)dst->storage + offset, row, image}, .bytes=s.width * stride,
+        .size=s, .aspect=options}];
+}
+- (void)copyFromTexture:(IUWPGPUTexture *)src sourceSlice:(UInt)slice sourceLevel:(UInt)level
+           sourceOrigin:(Origin)o sourceSize:(Size)s toBuffer:(IUWPGPUBuffer *)dst destinationOffset:(UInt)offset
+ destinationBytesPerRow:(UInt)row destinationBytesPerImage:(UInt)image {
+    [self copyFromTexture:src sourceSlice:slice sourceLevel:level sourceOrigin:o sourceSize:s toBuffer:dst
+        destinationOffset:offset destinationBytesPerRow:row destinationBytesPerImage:image options:0];
+}
 - (void)fillBuffer:(IUWPGPUBuffer *)dst range:(ByteRange)range value:(unsigned char)value {
     if (![dst isKindOfClass:[IUWPGPUBuffer class]] || dst.device != device || range.location > dst.length ||
         range.length > dst.length - range.location) { invalid = 1; return; }
@@ -498,7 +603,8 @@ typedef struct Transfer {
         if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
-            copyRows(t->src, t->dst, t->size, t->bytes, reverse);
+            if (t->aspect) readAspect(t);
+            else copyRows(t->src, t->dst, t->size, t->bytes, reverse);
             copied += t->bytes * t->size.height * t->size.depth;
             ++copies;
         }
@@ -637,17 +743,31 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     GPU_TRACE(8, "render format=%lu load=%lu store=%lu depth=%d stencil=%d\n",
               target.pixelFormat, first.loadAction, first.storeAction,
               !!desc.depthAttachment.texture, !!desc.stencilAttachment.texture);
-    if (desc.depthAttachment.texture || desc.stencilAttachment.texture) return 0;
+    Attachment *depth = desc.depthAttachment, *stencil = desc.stencilAttachment;
+    GPU_TRACE(6, "attachments depth=%lu/%lu stencil=%lu/%lu\n", depth.loadAction, depth.storeAction,
+              stencil.loadAction, stencil.storeAction);
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
         target.pixelFormat != bgra8 || (target.usage && !(target.usage & renderTarget)) ||
-        first.loadAction != loadClear || first.storeAction != store || first.resolveTexture ||
+        !validAspect(depth, target, 0) || !validAspect(stencil, target, 1) ||
+        first.loadAction > loadClear || first.storeAction > store || first.resolveTexture ||
         first.level || first.slice || first.depthPlane) return 0;
     for (UInt i = 1; i < 8; ++i) if ([colors objectAtIndexedSubscript:i].texture) return 0;
     // Snapshot attachment state now. The caller may reuse the descriptor immediately.
     IUWPGPUPass *pass = [self beginEncoder:[IUWPGPUPass class]];
     if (!pass) return 0;
     pass->target = _retainedReferences ? [target retain] : target;
-    pass->color = first.clearColor;
+    pass->viewport = (Viewport){0, 0, target.width, target.height, 0, 1};
+    pass->scissor = (Scissor){0, 0, target.width, target.height};
+    pass->depth = _retainedReferences ? [depth.texture retain] : depth.texture;
+    pass->stencil = _retainedReferences ? [stencil.texture retain] : stencil.texture;
+    // With no draw calls only a stored clear changes defined contents. Load
+    // preserves prior bytes, and discarded results need no backing-store writes.
+    pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
+    pass->clearDepth = pass->depth && depth.loadAction == loadClear && depth.storeAction == store;
+    pass->clearStencil = pass->stencil && stencil.loadAction == loadClear && stencil.storeAction == store;
+    if (pass->clearColor) pass->color = first.clearColor;
+    if (pass->clearDepth) pass->z = (float)depth.clearDepth;
+    if (pass->clearStencil) pass->ref = (uint8_t)stencil.clearStencil;
     return pass;
 }
 - (id)blitCommandEncoder { return [self beginEncoder:[IUWPGPUBlit class]]; }

@@ -7,6 +7,8 @@ typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
 typedef struct { UInt location, length; } ByteRange;
 typedef struct { double width, height; } LayerSize;
+typedef struct { double x, y, width, height, nearZ, farZ; } Viewport;
+typedef struct { UInt x, y, width, height; } Scissor;
 @interface CAMetalLayer
 + (instancetype)layer;
 @property(retain) id device;
@@ -36,9 +38,12 @@ extern void *memset(void *, int, UInt);
 @property(retain) id texture;
 @property UInt loadAction, storeAction;
 @property Color clearColor;
+@property double clearDepth;
+@property uint32_t clearStencil;
 @end
 @interface MTLRenderPassDescriptor
 + (instancetype)renderPassDescriptor;
+@property(readonly) ColorAttachment *depthAttachment, *stencilAttachment;
 - (id)colorAttachments;
 - (ColorAttachment *)objectAtIndexedSubscript:(UInt)index;
 @end
@@ -72,6 +77,14 @@ extern void *memset(void *, int, UInt);
       destinationOrigin:(Origin)d;
 - (void)copyFromBuffer:(id)source sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row sourceBytesPerImage:(UInt)image sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)origin options:(UInt)options;
 - (void)synchronizeResource:(id)resource;
+- (void)copyFromTexture:(id)src sourceSlice:(UInt)slice sourceLevel:(UInt)level sourceOrigin:(Origin)o
+             sourceSize:(Size)s toBuffer:(id)dst destinationOffset:(UInt)offset
+ destinationBytesPerRow:(UInt)row destinationBytesPerImage:(UInt)image options:(UInt)options;
+- (void)copyFromTexture:(id)src sourceSlice:(UInt)slice sourceLevel:(UInt)level sourceOrigin:(Origin)o
+             sourceSize:(Size)s toBuffer:(id)dst destinationOffset:(UInt)offset
+ destinationBytesPerRow:(UInt)row destinationBytesPerImage:(UInt)image;
+- (void)setViewport:(Viewport)v;
+- (void)setScissorRect:(Scissor)s;
 - (void)optimizeContentsForGPUAccess:(id)texture;
 - (UInt)setPurgeableState:(UInt)state;
 - (UInt)allocatedSize;
@@ -234,6 +247,80 @@ static int scheduling(id queue) {
     return step == 3 ? 0 : 42;
 }
 
+static int aspects(id device, id queue, id color) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    ColorAttachment *d = pass.depthAttachment, *s = pass.stencilAttachment;
+    c.texture = color;
+    c.loadAction = c.storeAction = d.storeAction = s.storeAction = 1;
+    d.texture = color;
+    if ([[queue commandBuffer] renderCommandEncoderWithDescriptor:pass]) return 43;
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:260
+        width:width-1 height:height mipmapped:0];
+    desc.storageMode = 2;
+    desc.usage = 4;
+    id small = [device newTextureWithDescriptor:desc];
+    d.texture = small;
+    if (!small || [[queue commandBuffer] renderCommandEncoderWithDescriptor:pass]) return 44;
+    [small release];
+    desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:260 width:width height:height mipmapped:0];
+    desc.storageMode = 2;
+    desc.usage = 4;
+    id tex = [device newTextureWithDescriptor:desc];
+    d.texture = s.texture = tex;
+    enum { plane = pitch * height, bytes = 8 + plane * 5 };
+    id out = [device newBufferWithLength:bytes options:0];
+    uint8_t *raw = [out contents];
+    if (!tex || !raw) return 45;
+    Size size = {width, height, 1};
+    for (int i = 0; i < 4; ++i) {
+        id cmd = [queue commandBuffer];
+        d.loadAction = i < 2 ? 2 : 1;
+        s.loadAction = i % 2 ? 1 : 2;
+        d.clearDepth = i ? 0.75 : 0.25;
+        s.clearStencil = i ? 17 : 83;
+        id render = [cmd renderCommandEncoderWithDescriptor:pass];
+        if (!render) return 46;
+        d.clearDepth = 0;
+        s.clearStencil = 0;
+        [render setViewport:(Viewport){1, 1, 2, 2, 0, 1}];
+        [render setScissorRect:(Scissor){1, 1, 1, 1}];
+        [render endEncoding];
+        memset(raw, 0xa5, bytes);
+        id copy = [cmd blitCommandEncoder];
+        [copy copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0} sourceSize:size
+            toBuffer:out destinationOffset:4 destinationBytesPerRow:pitch*4 destinationBytesPerImage:0 options:1];
+        [copy copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0} sourceSize:size
+            toBuffer:out destinationOffset:4+plane*4 destinationBytesPerRow:pitch destinationBytesPerImage:0 options:2];
+        [copy copyFromTexture:color sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){1,1,0} sourceSize:(Size){1,1,1}
+            toBuffer:out destinationOffset:bytes-4 destinationBytesPerRow:4 destinationBytesPerImage:0];
+        [copy endEncoding];
+        if (raw[4] != 0xa5) return 47;
+        [cmd commit];
+        if ([cmd status] != 4 || *(uint32_t *)raw != 0xa5a5a5a5 || *(uint32_t *)(raw+bytes-4) != 0xff00ffff) return 48;
+        for (int p = 0; p < plane; ++p) {
+            _Bool active = p % pitch < width;
+            uint32_t depth = i ? 0x3f400000 : 0x3e800000;
+            if (((uint32_t *)(raw+4))[p] != (active ? depth : 0xa5a5a5a5) ||
+                raw[4+plane*4+p] != (active ? (i < 2 ? 83 : 17) : 0xa5)) return 49;
+        }
+    }
+    const struct { UInt option, row, offset; } bad[] = {{3, 320, 0}, {1, 4, 0}, {2, pitch, bytes-1}, {0, 320, 0}};
+    for (UInt i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
+        id cmd = [queue commandBuffer], copy = [cmd blitCommandEncoder];
+        [copy fillBuffer:out range:(ByteRange){0, 4} value:0];
+        [copy copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0} sourceSize:(Size){width,1,1}
+            toBuffer:out destinationOffset:bad[i].offset destinationBytesPerRow:bad[i].row
+            destinationBytesPerImage:0 options:bad[i].option];
+        [copy endEncoding];
+        [cmd commit];
+        if ([cmd status] != 5 || raw[0] != 0xa5) return 50;
+    }
+    [out release];
+    [tex release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -332,6 +419,8 @@ int main(void) {
         if (![incomplete renderCommandEncoderWithDescriptor:pass]) return 7;
         [incomplete commit];
         if ([incomplete status] != 5 || !matches(texture, expected[1])) return 8;
+        error = aspects(device, queue, texture);
+        if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
         layer.pixelFormat = 80;
