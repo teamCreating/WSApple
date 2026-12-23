@@ -2,6 +2,7 @@
 #pragma once
 #include "../runtime/display.hpp"
 #include <windows.h>
+#include <array>
 #include <bit>
 #include <cstdio>
 #include <filesystem>
@@ -9,7 +10,7 @@
 namespace iuwp {
 // The DLL path is host configuration. The application can only submit
 // bounded commands with copied arguments through its presentation port.
-inline ClearTexture gpuClear(bool trace) {
+inline ClearTexture gpuClear(bool trace, std::function<std::string()>& deviceName) {
     const DWORD count = GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0);
     if (!count) return {};
     std::wstring path(count, L'\0');
@@ -24,6 +25,14 @@ inline ClearTexture gpuClear(bool trace) {
     if (!fn) {
         FreeLibrary(module);
         throw std::runtime_error("WSM_REIMS_DLL lacks wsm_reims_clear_bgra_v1");
+    }
+    using Name = int (*)(char*, uint32_t);
+    if (auto name = std::bit_cast<Name>(GetProcAddress(module, "wsm_reims_device_name_v1"))) {
+        deviceName = [name]() -> std::string {
+            std::array<char, 256> value{};
+            if (name(value.data(), uint32_t(value.size())) || value.back()) return {};
+            return value.data();
+        };
     }
     return [fn, trace, calls = 0u](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) mutable {
         if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||

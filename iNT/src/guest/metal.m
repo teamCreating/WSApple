@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 extern int IORegistryEntryGetRegistryEntryID(unsigned, uint64_t *);
+extern id IORegistryEntryCreateCFProperty(unsigned, id, void *, unsigned);
 extern void *calloc(size_t, size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
@@ -59,6 +60,7 @@ __attribute__((objc_root_class))
 @end
 @interface IUWPGPUDevice : _MTLDevice <MTLDevice, MTLDeviceSPI> {
     uint64_t registry;
+    id adapterName;
 }
 - (SizeAndAlign)heapBufferSizeAndAlignWithLength:(UInt)length options:(UInt)options;
 @end
@@ -302,9 +304,14 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
         [self release];
         return 0;
     }
+    adapterName = IORegistryEntryCreateCFProperty(port, @"model", 0, 0);
     return self;
 }
-- (id)name { return @"iNT Vulkan"; }
+- (id)name { return adapterName ?: @"iNT Vulkan"; }
+- (void)dealloc {
+    [adapterName release];
+    [super dealloc];
+}
 - (uint64_t)registryID { return registry; }
 - (UInt)featureProfile { return 0; }
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {

@@ -1169,7 +1169,8 @@ int wmain(int argc, wchar_t** argv) {
             if (!mounts.present || mounts.systemMode()) return iuwp::run(image, bytes, args, mounts);
             iuwp::AudioOutput audio(trace);
             auto application = mounts;
-            application.clearTexture = iuwp::gpuClear(trace);
+            std::function<std::string()> gpuName;
+            application.clearTexture = iuwp::gpuClear(trace, gpuName);
             if (application.clearTexture && !mounts.runtime.empty()) {
                 std::wstring plugin, info;
                 if (iuwp::Mounts::resolve(mounts.runtime, "iUWPGPU.bundle/iUWPGPU", plugin) ||
@@ -1184,6 +1185,7 @@ int wmain(int argc, wchar_t** argv) {
                         idroid::macho::parse_header(driver.data()).filetype != machBundle)
                         throw std::runtime_error("invalid Metal bundle image");
                     application.metalPlugin = true;
+                    if (gpuName) application.gpuName = gpuName();
                 }
             }
             application.playAudio = [&](uint32_t rate, std::span<const float> samples) {

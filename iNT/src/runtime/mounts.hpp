@@ -143,6 +143,7 @@ struct Mounts {
     PlayAudio playAudio;
     ClearTexture clearTexture;
     bool metalPlugin = false;
+    std::string gpuName;
     SceneVisibility* visibility = nullptr;
     PollPointer pollPointer;
     PollInput pollInput;

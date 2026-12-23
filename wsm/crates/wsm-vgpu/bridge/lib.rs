@@ -203,6 +203,33 @@ pub unsafe extern "C" fn wsm_reims_bgra_v1(
     submit(width, height, stride, Source::Pixels(input), output)
 }
 
+/// Copy the default Vulkan device's UTF-8 name, including its NUL terminator.
+/// An undersized buffer is left untouched.
+/// # Safety
+/// Output must be writable for capacity bytes during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wsm_reims_device_name_v1(output: *mut u8, capacity: u32) -> i32 {
+    if output.is_null() || capacity == 0 {
+        return 1;
+    }
+    std::panic::catch_unwind(|| {
+        let Some(device) = PLATFORM.get_or_init(RtPlatform::new).system_default_device() else {
+            return 2;
+        };
+        let name = device.facts().name.as_bytes();
+        if name.is_empty() || name.len() >= capacity as usize || name.contains(&0) {
+            return 1;
+        }
+        // SAFETY: the caller owns the destination and its capacity includes the terminator.
+        unsafe {
+            std::ptr::copy_nonoverlapping(name.as_ptr(), output, name.len());
+            output.add(name.len()).write(0);
+        }
+        0
+    })
+    .unwrap_or(12)
+}
+
 /// Clear a BGRA8 render target with linear RGBA channels and read back its active pixels.
 /// # Safety
 /// Output must be writable for stride * height bytes during this synchronous call.

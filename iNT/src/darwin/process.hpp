@@ -3365,7 +3365,10 @@ public:
         if (!paths.systemMode() && ports.kernel.presentPort) {
             ports.kernel.playAudio = paths.playAudio;
             ports.kernel.clearTexture = paths.clearTexture;
-            if (paths.metalPlugin && paths.clearTexture) ports.enableMetal();
+            if (paths.metalPlugin && paths.clearTexture) {
+                ports.enableMetal();
+                ports.kernel.gpuName = paths.gpuName;
+            }
         }
         // Only the verified compositor acquired scanout above. Device
         // registration also needs the logical display installed by setDisplay.

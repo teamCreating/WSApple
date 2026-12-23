@@ -168,6 +168,7 @@ public:
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t gpuService = 0;
+    std::string gpuName;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
     uint32_t buttons = 0, product = 0, chosen = 0;
     // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
@@ -604,6 +605,7 @@ public:
                 std::string_view value;
                 if (q->key == "MetalPluginName") value = "iUWPGPU";
                 if (q->key == "MetalPluginClassName") value = "IUWPGPUDevice";
+                if (q->key == "model") value = gpuName;
                 if (value.empty()) return response(m, notFound);
                 // OSSerializeBinary, single terminal string with word padding.
                 const uint32_t header[] = {0xd3, 0x89000000u | uint32_t(value.size())};
