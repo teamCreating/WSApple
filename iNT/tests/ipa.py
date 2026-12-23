@@ -445,6 +445,31 @@ class Installation(unittest.TestCase):
             self.assertIn(reason, result.stderr)
         return result.stdout
 
+    def test_real_phigros_ipa_install_if_supplied(self):
+        """Install the real Unity IPA when the local regression asset is available."""
+        archive = os.environ.get("WSAPPLE_PHIGROS_IPA")
+        if not archive:
+            self.skipTest("set WSAPPLE_PHIGROS_IPA to run the real Phigros regression")
+        archive = Path(archive)
+        if not archive.is_file():
+            self.skipTest(f"Phigros IPA not found: {archive}")
+
+        with zipfile.ZipFile(archive) as package:
+            expanded = sum(item.file_size for item in package.infolist())
+        self.assertGreater(expanded, 2 << 30)
+        self.assertLessEqual(expanded, launcher.MAX_INSTALL)
+
+        result = subprocess.run(
+            [sys.executable, ROOT / "tools/ipa.py", "--library", self.library,
+             "install", "--expected-id", "games.Pigeon.Phigros", archive],
+            capture_output=True, timeout=300)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        home = launcher.location(self.library, "games.Pigeon.Phigros")
+        record, bundle = launcher.installation(home, "games.Pigeon.Phigros")
+        self.assertEqual(record["identifier"], "games.Pigeon.Phigros")
+        self.assertEqual(record["executable"], "Phigros")
+        self.assertTrue((bundle / "Frameworks/UnityFramework.framework/UnityFramework").is_file())
+
     def test_installed_app_spawns_own_helper(self):
         identifier = "org.iuwp.spawn"
         probe = (BUILD / "spawn").read_bytes()

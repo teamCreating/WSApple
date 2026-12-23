@@ -28,7 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "third_party/idroid/scripts"))
 import ipa_preflight as upstream
 
-MAX_INSTALL = 2 << 30
+# Unity game bundles can exceed 2 GiB after expansion while still fitting the
+# per-image and helper limits below. Keep a bounded archive-wide budget for
+# installation without excluding real development IPAs.
+MAX_INSTALL = 4 << 30
 MAX_IMAGE = 256 << 20
 MAX_PLIST = 16 << 20
 MAX_SPAWN_HELPERS = 16
