@@ -6,5 +6,5 @@ exports:
   - targets: [ arm64-ios ]
     symbols: [ _MTLCreateSystemDefaultDevice ]
     objc-classes: [ _MTLDevice, MTLTextureDescriptor, MTLRenderPassDescriptor, MTLHeapDescriptor, MTLCommandBufferDescriptor,
-                    MTLRenderPipelineDescriptor ]
+                    MTLRenderPipelineDescriptor, MTLCompileOptions ]
 ...

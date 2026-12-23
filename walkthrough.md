@@ -1749,3 +1749,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Tag Metal drawable submissions separately and add --metal-frames-only for scripted capture. Count only selected submissions and match the final image to its host-reported sequence and dimensions. Desktop presentation and default frame scripts still accept all sources.
 
 Both GPU tests and all 26 launcher tests passed. Phigros 4.2.0 build 5 with client networking, av-20261223T221134+0800, reached Metal drawable 9 after eight waits. All 921,600 RGB pixels in the 720x1280 capture were black. Both audio streams submitted only silence (138,261 and 444,544 frames). The process exited 0 and the media regression correctly exited 1. Runtime compilation and pipeline creation still failed.
+
+## 2026-12-23T22:29:07.0024502+08:00 — Compile Metal source in the translated iOS guest and draw through Vulkan
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Resolve the firmware GPUCompiler 32023 ABI once, load the frontend before its lazy lookup, and keep compiler and LLVM context ownership local to each request. Compile bounded source, version, math options and macro definitions to in-memory MTLB. Feed the result through the existing library and pipeline path. The initial in-memory headers provide native vector aliases only. Other firmware without this ABI keeps the system path.
+
+Strict builds and both GPU tests passed. The probe rejects a syntax error and checks a macro-dependent vertex/fragment library, both function stages, two scissored draws and every pixel alongside precompiled inputs. Phigros 4.2.0 build 5 with client networking in av-20261223T222726+0800 reached drawable 9 but failed the media regression. Requests now reach the frontend with Metal 4.0 and four macros. The missing metal_texture header blocks compilation. The capture was solid and all 123507 and 405760 submitted audio frames were silent.

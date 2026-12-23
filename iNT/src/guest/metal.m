@@ -44,6 +44,7 @@ __attribute__((objc_root_class))
 - (instancetype)init;
 - (instancetype)retain;
 - (id)copy;
+- (id)description;
 - (instancetype)autorelease;
 - (void)release;
 - (void)dealloc;
@@ -56,9 +57,21 @@ __attribute__((objc_root_class))
 - (UInt)count;
 @end
 @interface NSString : NSObject
++ (id)stringWithUTF8String:(const char *)text;
 @property(readonly) UInt length;
 @property(readonly) const char *UTF8String;
 - (UInt)lengthOfBytesUsingEncoding:(UInt)encoding;
+@end
+@interface NSDictionary : NSObject
++ (id)dictionaryWithObject:(id)value forKey:(id)key;
+- (NSMutableArray *)allKeys;
+- (id)objectForKey:(id)key;
+- (UInt)count;
+@end
+@interface MTLCompileOptions : NSObject
+@property(readonly) UInt languageVersion;
+@property(readonly) NSDictionary *preprocessorMacros;
+@property(readonly) _Bool fastMathEnabled;
 @end
 @interface NSError : NSObject
 + (id)errorWithDomain:(id)domain code:(long)code userInfo:(id)info;
@@ -1017,6 +1030,8 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 }
 @end
 
+#include "metalcompiler.h"
+
 @implementation IUWPGPUDevice
 + (void)load {
     const char *value = getenv("IUWP_TRACE");
@@ -1044,7 +1059,8 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 - (uint64_t)registryID { return registry; }
 - (UInt)featureProfile { return 0; }
 - (id)newLibraryWithSource:(NSString *)source options:(id)options error:(id *)error {
-    id result = [super newLibraryWithSource:source options:options error:error];
+    id result = hasCompiler() ? compileLibrary(self, source, options, error) :
+                               [super newLibraryWithSource:source options:options error:error];
     GPU_TRACE(12, "library source units=%lu options=%d success=%d\n", source.length, !!options, !!result);
     return result;
 }

@@ -23,6 +23,13 @@ extern void *memset(void *, int, UInt);
 extern int open(const char *, int, ...), close(int);
 extern long read(int, void *, UInt);
 extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
+@interface NSDictionary
++ (id)dictionaryWithObject:(id)value forKey:(id)key;
+@end
+@interface MTLCompileOptions
++ (instancetype)new;
+@property(copy) id preprocessorMacros;
+@end
 @interface MTLRenderPipelineDescriptor
 + (instancetype)new;
 @property(readonly) id vertexDescriptor;
@@ -61,6 +68,7 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @protocol MetalObjects
 - (id)attributes;
 - (id)newLibraryWithData:(id)data error:(id *)error;
+- (id)newLibraryWithSource:(id)source options:(id)options error:(id *)error;
 - (id)newFunctionWithName:(id)name;
 - (UInt)functionType;
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
@@ -357,9 +365,29 @@ static id shader(id device, const char *path, id name) {
     return function;
 }
 
-static int draw(id device, id queue) {
-    id v = shader(device, "/App/render_small.metallib", @"render_small");
-    id f = shader(device, "/App/render_flat.metallib", @"render_flat");
+static int draw(id device, id queue, _Bool fromSource) {
+    id v, f;
+    if (fromSource) {
+        id failure = 0;
+        if ([device newLibraryWithSource:@"fragment @" options:0 error:&failure] || !failure) return 59;
+        MTLCompileOptions *options = [MTLCompileOptions new];
+        options.preprocessorMacros = [NSDictionary dictionaryWithObject:@"float4" forKey:@"Pixel"];
+        id library = [device newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+             "struct Out { float4 p [[position]]; };\n"
+             "vertex Out triangle(uint i [[vertex_id]], constant float4 &d [[buffer(0)]]) {"
+             "  float2 uv = float2(i == 1, i == 2); Out o; o.p = float4(d.xy + uv*d.zw,0,1); return o; }\n"
+             "fragment Pixel tint(constant float4 &c [[buffer(0)]]) { return c; }"
+            options:options error:0];
+        [(id)options release];
+        if (!library) return 60;
+        v = [library newFunctionWithName:@"triangle"];
+        f = [library newFunctionWithName:@"tint"];
+        [library release];
+    } else {
+        v = shader(device, "/App/render_small.metallib", @"render_small");
+        f = shader(device, "/App/render_flat.metallib", @"render_flat");
+    }
     if ([v functionType] != 1 || [f functionType] != 2) return 51;
     MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
     desc.vertexFunction = v;
@@ -521,7 +549,9 @@ int main(void) {
         if ([incomplete status] != 5 || !matches(texture, expected[1])) return 8;
         error = aspects(device, queue, texture);
         if (error) return error;
-        error = draw(device, queue);
+        error = draw(device, queue, 0);
+        if (error) return error;
+        error = draw(device, queue, 1);
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;
