@@ -28,6 +28,7 @@ typedef struct { Reply base; IuwpPointer event; } PointerReply;
 typedef struct { Reply base; IuwpInput event; } InputReply;
 typedef struct { Reply base; uint32_t value; } WordReply;
 typedef struct { Header header; uint32_t ndr[2]; IuwpImeCaret caret; } CaretRequest;
+typedef struct { Header header; uint32_t ndr[2]; uint64_t address; uint32_t frames, rate; } AudioRequest;
 typedef struct {
     Header header;
     uint32_t ndr[2];
@@ -59,12 +60,14 @@ typedef union {
     DocumentRequest document;
     WordReply word;
     CaretRequest caret;
+    AudioRequest audio;
     unsigned char receive[sizeof(InputReply) + 8]; // Include the default Mach trailer.
 } Message;
 _Static_assert(sizeof(Header) == 24 && sizeof(Request) == 56 && offsetof(Request, address) == 32 &&
                offsetof(Request, width) == 40 && offsetof(Request, format) == 52, "display request ABI");
 _Static_assert(sizeof(Reply) == 36 && offsetof(Reply, result) == 32, "display reply ABI");
 _Static_assert(sizeof(CaretRequest) == 48 && offsetof(CaretRequest, caret) == 32, "IME caret ABI");
+_Static_assert(sizeof(AudioRequest) == 48 && offsetof(AudioRequest, frames) == 40, "audio ABI");
 _Static_assert(sizeof(DocumentRequest) == 56 && offsetof(DocumentRequest, capacity) == 52, "picker ABI");
 _Static_assert(sizeof(TextRequest) == 44 && offsetof(TextRequest, units) == 40 &&
                sizeof(WordReply) == 40, "clipboard ABI");
@@ -113,6 +116,15 @@ static int exchange(Message *message, uint32_t id, uint32_t send_size, uint32_t 
     }
     int release = mach_port_mod_refs(mach_task_self_, reply, receive_right, -1);
     return status ? status : release;
+}
+
+int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate) {
+    if (!!stereo != !!frames || frames > IUWP_AUDIO_MAX_FRAMES) return -1;
+    Message message;
+    message.audio = (AudioRequest){{0}, {0, 1}, (uintptr_t)stereo, frames, rate};
+    if (exchange(&message, IUWP_AUDIO_OUTPUT, sizeof(AudioRequest), sizeof(WordReply))) return -1;
+    uint32_t result = message.word.value;
+    return result > INT32_MAX || (frames && result > frames) ? -1 : (int)result;
 }
 
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride) {

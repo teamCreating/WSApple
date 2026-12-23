@@ -1564,3 +1564,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Advance the existing run-loop timer after an interactive press with pending input and again after a tap release. Preserve separate delivery turns, idle polling and the pan path. Check all 20 callbacks and retain the raw timing samples. The original and updated DialogProbe screenshots matched byte for byte. Detect the horizontal alert buttons as well as the stacked layout and still require both actions and their resulting colors.
 
 All 17 lifecycle tests passed. SceneLifecycleProbe at 320x480 measured 67.2 ms median and 83.1 ms P95 before the change, then 19.0 ms median and 23.7 ms P95 in the full run, including a 78.0 ms first tap. This interval covers guest input dequeue through submission only. Phigros 4.2.0 build 5 captured a solid black 1280x720 frame and closed with exit 0. The Metal probe returned 1, RemoteIO initialization returned 268435459 and the isolated audiomxd terminated with CAXException. Gameplay, host scanout and audio latency remain unverified.
+
+## 2026-12-23T16:26:33.2293685+08:00 — Stream bounded stereo PCM from iOS application clients to Windows WASAPI
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Use the process-local presentation port for bounded interleaved float output. Copy guest samples synchronously before handing them to a lazy shared-mode render endpoint on the execution thread. Keep audio transfers independent of input and clipboard state. Report space and short writes without blocking the guest scheduler. Do not open capture devices or system-mode services.
+
+The optional iNT/tests/audio.py test sends 4,800 frames at 48 kHz from ARM64 and checks bad addresses and rates, partial transfers, padding and device clock progress. Closing at the first empty client buffer initially gave 29,488 ticks at 384 kHz. Keeping the endpoint alive for two more buffer durations produced 38,400 ticks and exit 0 twice. Capacity was 1,056 frames, with 10 and 11 short writes. Frame transport, display, application IOSurface and render display tests passed. The separate original RemoteIO and Unity clients still need integration.

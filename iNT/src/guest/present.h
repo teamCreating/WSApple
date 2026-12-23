@@ -23,6 +23,8 @@
 #define IUWP_STAGE_IME_CARET 17u
 #define IUWP_TAKE_DOCUMENT_DROP 18u
 #define IUWP_PRESENT_SUBTREE 19u
+#define IUWP_AUDIO_OUTPUT 20u
+#define IUWP_AUDIO_MAX_FRAMES 4096u
 #define IUWP_DEFER_WHEEL (-2)
 // Full-width list viewport [top,bottom) and available pixel travel.
 typedef struct { uint32_t top, bottom, up, down; } IuwpList;
@@ -122,6 +124,9 @@ extern "C" {
 // Submit premultiplied BGRA8 pixels synchronously. Stride is in bytes.
 // Keep the buffer readable and unchanged until this call returns. Zero means success.
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride);
+// Interleaved float stereo. Return accepted frames, free frames for a query
+// (NULL, 0, rate), or -1 on error. Release the stream with (NULL, 0, 0).
+int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate);
 // Consecutive screen-sized, tightly packed textures, back to front.
 int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
                          const IuwpRetainedScene *scene);

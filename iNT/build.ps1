@@ -67,7 +67,7 @@ try {
     }
     if ($Test -or $Sysroot) {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector tests/system/guest.c -o build/system.o
-        foreach ($sample in 'dispatch', 'mutex', 'condition', 'exclusive', 'after', 'runloop', 'graphics', 'metal', 'surface', 'remoteio', 'display', 'cas', 'frontboard', 'present', 'arenas', 'account', 'network', 'netwait', 'pthread', 'interfaces') {
+        foreach ($sample in 'dispatch', 'mutex', 'condition', 'exclusive', 'after', 'runloop', 'graphics', 'metal', 'surface', 'remoteio', 'pcm', 'display', 'cas', 'frontboard', 'present', 'arenas', 'account', 'network', 'netwait', 'pthread', 'interfaces') {
             Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector "tests/system/$sample.c" -o "build/$sample.o"
         }
         foreach ($sample in 'foundation', 'bundle', 'persistence', 'defaults', 'listing', 'uikit', 'offscreen', 'views', 'symbol', 'stream', 'urlsession', 'trust') {

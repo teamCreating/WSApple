@@ -5,6 +5,7 @@
 #include "loader/sysroot.hpp"
 #include "windows/pointer.hpp"
 #include "windows/desktop.hpp"
+#include "windows/audio.hpp"
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
@@ -1164,7 +1165,13 @@ int wmain(int argc, wchar_t** argv) {
             };
         }
         auto run = [&](const iuwp::Mounts& mounts) {
-            return iuwp::run(image, bytes, args, mounts);
+            if (!mounts.present || mounts.systemMode()) return iuwp::run(image, bytes, args, mounts);
+            iuwp::AudioOutput audio(trace);
+            auto application = mounts;
+            application.playAudio = [&](uint32_t rate, std::span<const float> samples) {
+                return audio.transfer(rate, samples);
+            };
+            return iuwp::run(image, bytes, args, application);
         };
         if (window) {
             auto name = std::filesystem::path(argv[first]).filename().wstring();

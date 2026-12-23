@@ -140,6 +140,7 @@ struct Mounts {
     bool applicationChild = false;
     Display display;
     Present present;
+    PlayAudio playAudio;
     SceneVisibility* visibility = nullptr;
     PollPointer pollPointer;
     PollInput pollInput;

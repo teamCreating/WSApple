@@ -718,6 +718,8 @@ public:
         return name && (name == frontBoardPort || name == hidPort || name == trustPort || name == keychainPort);
     }
     Present present;
+    PlayAudio playAudio;
+    std::vector<float> audioSamples;
     PollPointer pollPointer;
     PollInput pollInput;
     std::function<bool(bool wheelOnly)> inputWaiting;
@@ -728,6 +730,26 @@ public:
     template<class Read, class Write>
     std::vector<uint8_t> submit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write,
                                 const std::function<uint32_t(bool)>& boardInstance = {}) {
+        // Audio may run between a user input event and its one-shot UI reply.
+        // Consume no clipboard, document or caret state on this path.
+        if (m.id == IUWP_AUDIO_OUTPUT) {
+            if (!playAudio) return response(m, badId);
+            if (request.size() != 48 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            const auto address = field<uint64_t>(request.data() + 32);
+            const auto frames = field<uint32_t>(request.data() + 40);
+            const auto rate = field<uint32_t>(request.data() + 44);
+            if (bool(address) != bool(frames) || frames > IUWP_AUDIO_MAX_FRAMES ||
+                ((frames || rate) && (rate < 8000 || rate > 192000))) return response(m, invalidArgument);
+            audioSamples.resize(size_t(frames) * 2);
+            const auto bytes = audioSamples.size() * sizeof(float);
+            if (bytes && (address > UINT64_MAX - bytes || !read(address, audioSamples.data(), bytes)))
+                return response(m, 1);
+            const int result = playAudio(rate, audioSamples);
+            if (result < 0) return response(m, 5);
+            const uint32_t accepted[] = {uint32_t(result)};
+            return response(m, 0, accepted);
+        }
         // The action is single use and expires on the next display request,
         // including a failed transfer, a new poll or a frame submission.
         auto action = std::exchange(clipboard, {});
