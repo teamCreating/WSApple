@@ -475,6 +475,30 @@ public:
 
     bool hasThreadPointer() const override { return true; }
     bool supportsPthreads() const override { return true; }
+    bool threadState(size_t index, ArmThreadState64& state) override {
+        auto& saved = contexts.at(index);
+        if (index != current && !saved.cpu) return false;
+        auto readReg = [&](int id) -> uint64_t {
+            if (index == current) return reg(id);
+            uint64_t value = 0;
+            check(uc_context_reg_read(saved.cpu.get(), id, &value));
+            return value;
+        };
+        for (int i = 0; i < 29; ++i) state.x[i] = readReg(UC_ARM64_REG_X0 + i);
+        state.fp = readReg(UC_ARM64_REG_FP);
+        state.lr = readReg(UC_ARM64_REG_LR);
+        state.sp = readReg(UC_ARM64_REG_SP);
+        state.pc = readReg(UC_ARM64_REG_PC);
+        state.cpsr = uint32_t(readReg(UC_ARM64_REG_NZCV));
+        state.flags = 0;
+        // A completed wait has a pending syscall result until resume().
+        if (index != current && saved.resumed) {
+            state.x[0] = saved.resumed->value;
+            if (saved.resumed->second) state.x[1] = *saved.resumed->second;
+            state.cpsr = (state.cpsr & ~carry) | (saved.resumed->error ? carry : 0);
+        }
+        return true;
+    }
     bool supportsChildWait() const override { return true; }
     bool canMapGuestCode() const override { return true; }
     bool supportsSharedFiles() const override { return true; }

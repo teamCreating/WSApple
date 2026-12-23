@@ -1504,3 +1504,9 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300.
 Use live thread send rights and a per-slot hold count. Keep paused CPU contexts and completed waits queued. Select only runnable contexts for rotation and workqueue upcalls. Trace compact thread and host I/O MIG replies separately from transport status.
 
 The two-pthread progress test exited 8 before the change and 0 afterwards. Firmware pthread create/join and condition tests passed. Phigros 4.2.0 build 5 (1280x720, client networking) passed thread_suspend but aborted at thread_get_state flavor 6 count 68, exit 125 without a frame. Host I/O main returned -303. Renderer remained Null Device and FMOD selected nosound. An earlier window run also aborted before any gameplay. WSM release GPU and display tests passed 9 checks including Vulkan BGRA readback and DXGI. These host checks do not establish guest Metal output. Both 5A and 5B main cache files contained Metal and QuartzCore and matched by SHA-256.
+
+## 2026-12-23T14:05:01.4959869+08:00 — Return ARM64 register state for live iOS threads
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Implement the Darwin flavor 6 count 68 MIG reply from active or saved CPU state. Reject short buffers and unavailable contexts. Include queued wait results without restoring another thread. The two firmware pthread tests passed, including the short buffer, SP and PC checks. A 4 billion instruction Phigros run reached its budget. The longer 1280x720 window test completed 27 suspend, register read and resume sequences and reached PhysX and Odin initialization. Foundation then trapped following a missing GameCenterFoundation bundle lookup. No playable frame was confirmed. A successful remote fetch showed no missing commits from main or codex/phase5b-ios.

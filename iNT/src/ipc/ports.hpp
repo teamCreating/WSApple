@@ -1731,7 +1731,23 @@ class Ports {
                     return guest.holdThread(m.remote, m.id == idroid::gen::MIG_thread_suspend);
                 return -303;
             };
-            auto bytes = threadControl ? KernelMessages::response(m, holdThread()) :
+            auto getThreadState = [&]() {
+                if (request.size() != 40 || (m.bits & complexMessage) || request[28] != 1)
+                    return KernelMessages::response(m, -304);
+                constexpr uint32_t arm64 = 6, count = sizeof(ArmThreadState64) / sizeof(uint32_t);
+                if (field<uint32_t>(request.data() + 32) != arm64 || field<uint32_t>(request.data() + 36) < count)
+                    return KernelMessages::response(m, invalidArgument);
+                ArmThreadState64 state{};
+                if constexpr (requires { guest.getThreadState(m.remote, state); }) {
+                    if (auto kr = guest.getThreadState(m.remote, state)) return KernelMessages::response(m, kr);
+                    uint32_t payload[1 + count] = {count};
+                    std::memcpy(payload + 1, &state, sizeof state);
+                    return KernelMessages::response(m, 0, payload);
+                }
+                return KernelMessages::response(m, -303);
+            };
+            auto bytes = m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
+                threadControl ? KernelMessages::response(m, holdThread()) :
                 m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
                 extractOnce() :
                 bankViews.contains(m.remote) ? bankViewReply(m, request) :

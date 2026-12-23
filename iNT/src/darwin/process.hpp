@@ -3066,21 +3066,29 @@ public:
         return true;
     }
     bool suspended(size_t index) const { return threads[index].suspendCount != 0; }
+    std::optional<size_t> threadIndex(uint32_t name) const {
+        if (!memory.supportsPthreads() || !name) return {};
+        for (size_t i = 0; i < threads.size(); ++i)
+            if (name == (i == current ? ports.currentThread() : threads[i].port)) return i;
+        return {};
+    }
+    int32_t getThreadState(uint32_t name, ArmThreadState64& state) {
+        auto index = threadIndex(name);
+        if (!index) return -303;
+        return memory.threadState(*index, state) ? 0 : 5;
+    }
     int32_t holdThread(uint32_t name, bool suspend) {
-        if (!memory.supportsPthreads() || !name) return -303;
-        for (size_t i = 0; i < threads.size(); ++i) {
-            if (name != (i == current ? ports.currentThread() : threads[i].port)) continue;
-            auto& count = threads[i].suspendCount;
-            if (suspend) {
-                if (count == UINT32_MAX) return 6;
-                ++count;
-            } else {
-                if (!count) return 5;
-                --count;
-            }
-            return 0;
+        auto index = threadIndex(name);
+        if (!index) return -303;
+        auto& count = threads[*index].suspendCount;
+        if (suspend) {
+            if (count == UINT32_MAX) return 6;
+            ++count;
+        } else {
+            if (!count) return 5;
+            --count;
         }
-        return -303;
+        return 0;
     }
     void switchThread(size_t index) {
         threads[current].port = ports.currentThread();

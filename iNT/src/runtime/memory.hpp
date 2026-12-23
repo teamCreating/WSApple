@@ -19,6 +19,7 @@ public:
         throw std::runtime_error("shared file mapping unavailable");
     }
     virtual bool supportsPthreads() const { return false; }
+    virtual bool threadState(size_t, ArmThreadState64&) { return false; }
     virtual bool supportsChildWait() const { return false; }
     virtual void threadPointer(uint64_t) { throw std::runtime_error("guest TLS unavailable"); }
     virtual ~Memory() = default;

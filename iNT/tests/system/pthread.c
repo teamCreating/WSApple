@@ -7,6 +7,7 @@ extern int pthread_main_np(void);
 extern unsigned pthread_mach_thread_np(pthread_t);
 extern int thread_suspend(unsigned);
 extern int thread_resume(unsigned);
+extern int thread_get_state(unsigned, int, unsigned *, unsigned *);
 extern int pthread_threadid_np(pthread_t, unsigned long long *);
 extern long write(int, const void *, unsigned long);
 
@@ -48,6 +49,12 @@ int main(void) {
     unsigned port = pthread_mach_thread_np(children[0]);
     if (thread_resume(port) != 5 || thread_suspend(port) || thread_suspend(port)) return 8;
     unsigned frozen = ticks[0];
+    unsigned long long state[34];
+    unsigned count = 67;
+    if (thread_get_state(port, 6, (unsigned *)state, &count) != 4) return 250;
+    count = 68;
+    if (thread_get_state(port, 6, (unsigned *)state, &count) || count != 68 ||
+        !state[31] || (state[31] & 15) || !state[32] || (state[32] & 3)) return 251;
     for (int i = 0; i < 2; ++i) {
         unsigned before = ticks[1];
         while (ticks[1] == before) {}
