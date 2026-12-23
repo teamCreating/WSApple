@@ -182,6 +182,10 @@ In the slowest sample, the launcher entered at 677.65 ms, requested the native p
 
 The standalone TapLamp run also exercised default host selection on x64 and passed all network mode checks. The ARM64 cross-build produced ARM64 PE images for the iNT hosts and both Rust launchers. Windows ARM64 execution and Windows 10 22H2 coverage remain pending.
 
+The full three-IPA run on `cc50b79` used the same host and guest models. Calculator retained `2 + 3 = 5` across restoration, preserved named-environment isolation, and reclaimed both temporary volumes. FileManager retained the edit sheet, preserved `Start` on cancel and saved `Start中文测试` as UTF-8. The routing app mapped its embedded framework and validated Favorites on the first capture in all 64 timed restores in PID 15580 and HWND 5703510. The live G2 query returned train and date rows after successful iOS TLS trust evaluation.
+
+The timed restores reached P50 215.09 ms, P95 257.91 ms and a maximum of 729.71 ms. Two samples exceeded 500 ms. In both, the native host requested restoration at about 173 ms and the harness first observed the window restored at about 682 ms. The interval includes the asynchronous Windows restore and the harness observation. Both reports and all nine labeled captures are under `.local/phase5b/21RK00A5CD-d27ap-24C69-cc50b79-20261223T010329Z` on the test workstation.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
