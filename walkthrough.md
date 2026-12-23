@@ -1775,3 +1775,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 The guest compiler now provides fixed-width types, ties-to-even rounding and native fragment discard. The plugin records sampler descriptors and captures the binding per draw while reading texture data at execution. WSM creates indexed textures because a views-only allocation cannot be bound directly. The initial transport supports a single matching fragment texture and sampler slot, one 2D RGBA8 or BGRA8 level, within the command size limit.
 
 Release bridge, strict guest build and both GPU tests passed. Ten drawn triangles exercised specialization, discard and repeat versus clamp at the same coordinates. Full pixel comparison verified the pre-commit texel update and sampler lifetime. Phigros 4.2.0 build 5 with client networking in av-20261223T230530+0800 bound a 4x4 RGBA texture and exited normally after drawable 9. The media check failed with a solid capture, zero successful pipelines and zero nonzero frames across 132114 and 438880 submitted frames. Vertex layouts, blending and D32S8 pipelines remain to be connected. The bundle provider also reported an invalid path.
+
+## 2026-12-23T23:11:50.8046046+08:00 — Phase 5B iOS — Metal pipeline descriptors and indexed stage bindings
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+WSM now handles vertex strides, attribute offsets, color masks, blending and D32 or D32S8 pipeline formats. Draws carry per-stage slots in order. Inline bytes are snapshotted immediately. Buffer storage is read under its resource lock at submission so updates before commit apply. Legacy requests retain the original slot-zero decoding.
+
+Release WSM build and both strict guest GPU tests passed with 12 draws. The new regression used attribute 3 from slot 2 and offset changes on fragment slot 27. It compared additive blending, overlapping scissors and preserved blue and alpha for every pixel. Real Phigros 4.2.0 build 5 with client networking in av-20261223T230944+0800 created its first Vulkan pipeline and bound a 32-byte fragment buffer at slot 27. It then encountered an unimplemented depth stencil state selector and exited 125 before presentation.

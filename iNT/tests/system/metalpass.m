@@ -60,7 +60,8 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @property UInt storageMode, usage, pixelFormat, textureType, arrayLength, depth, mipmapLevelCount;
 @end
 @interface ColorAttachment
-@property UInt format;
+@property UInt format, stride, offset, bufferIndex, writeMask, destinationRGBBlendFactor;
+@property(getter=isBlendingEnabled) _Bool blendingEnabled;
 @property UInt pixelFormat;
 @property(retain) id texture;
 @property UInt loadAction, storeAction;
@@ -76,6 +77,10 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 @end
 @protocol MetalObjects
 - (id)attributes;
+- (id)layouts;
+- (void)setVertexBuffer:(id)b offset:(UInt)o atIndex:(UInt)i;
+- (void)setFragmentBuffer:(id)b offset:(UInt)o atIndex:(UInt)i;
+- (void)setFragmentBufferOffset:(UInt)o atIndex:(UInt)i;
 - (id)newLibraryWithData:(id)data error:(id *)error;
 - (id)newLibraryWithSource:(id)source options:(id)options error:(id *)error;
 - (id)newFunctionWithName:(id)name;
@@ -393,6 +398,9 @@ static int draw(id device, id queue, int variant) {
              "struct Out { float4 p [[position]]; };\n"
              "vertex Out triangle(uint32_t i [[vertex_id]], constant float4 &d [[buffer(0)]]) {"
              "  float2 uv = float2(i == 1, i == 2); Out o; o.p = float4(d.xy + uv*d.zw,0,1); return o; }\n"
+             "struct In {float2 xy [[attribute(3)]];};\n"
+             "vertex Out fetch(In v [[stage_in]]) { Out o; o.p = float4(v.xy,0,1); return o; }\n"
+             "fragment Pixel readColor(constant float4 &c [[buffer(27)]]) {return c;}\n"
              "constant bool swapRG [[function_constant(12)]];\n"
              "fragment Pixel tint(constant float4 &c [[buffer(0)]]) {"
              " if (rint(c.w) == 0.0f) discard_fragment();"
@@ -411,11 +419,11 @@ static int draw(id device, id queue, int variant) {
         if ([fp32 functionType] != 2 || [fp16 functionType] != 2) return 61;
         [fp32 release];
         [fp16 release];
-        v = [library newFunctionWithName:@"triangle"];
+        v = [library newFunctionWithName:variant == 4 ? @"fetch" : @"triangle"];
         MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
         _Bool swap = variant == 2;
         [constants setConstantValue:&swap type:53 atIndex:12];
-        f = variant == 3 ? [library newFunctionWithName:@"sampleFloat"] :
+        f = variant == 4 ? [library newFunctionWithName:@"readColor"] : variant == 3 ? [library newFunctionWithName:@"sampleFloat"] :
             [library newFunctionWithName:@"tint" constantValues:constants error:0];
         [constants reset];
         [(id)constants release];
@@ -439,6 +447,17 @@ static int draw(id device, id queue, int variant) {
     attribute.format = 31; // MTLVertexFormatFloat4
     if (!attribute || [device newRenderPipelineStateWithDescriptor:desc error:0]) return 58;
     attribute.format = 0;
+    if (variant == 4) {
+        attribute = [[[desc vertexDescriptor] attributes] objectAtIndexedSubscript:3];
+        attribute.format = 29;
+        attribute.bufferIndex = 2;
+        attribute.offset = 4;
+        ColorAttachment *layout = [[[desc vertexDescriptor] layouts] objectAtIndexedSubscript:2];
+        layout.stride = 12;
+        format.blendingEnabled = 1;
+        format.destinationRGBBlendFactor = 1;
+        format.writeMask = 12; // red and green, preserve blue and alpha
+    }
     id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
     [(id)desc release];
     if (!pipeline) return 53;
@@ -459,7 +478,15 @@ static int draw(id device, id queue, int variant) {
     [enc setRenderPipelineState:pipeline];
     [pipeline release];
     float shape[] = {-1, -1, 4, 4}, color[] = {1, 0, 0, 1};
-    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    id colors = 0;
+    if (variant == 4) {
+        float vertices[] = {0,0,0,0, 0,-1,-1, 0,3,-1, 0,-1,3};
+        id positions = [device newBufferWithBytes:vertices length:sizeof vertices options:0];
+        [enc setVertexBuffer:positions offset:16 atIndex:2];
+        [positions release];
+        colors = [device newBufferWithLength:48 options:0];
+        [enc setFragmentBuffer:colors offset:16 atIndex:27];
+    } else [enc setVertexBytes:shape length:sizeof shape atIndex:0];
     id image = 0, clamp = 0;
     if (variant == 3) {
         MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
@@ -477,7 +504,7 @@ static int draw(id device, id queue, int variant) {
         [enc setFragmentTexture:image atIndex:0];
         [enc setFragmentSamplerState:repeat atIndex:0];
         [repeat release];
-    } else [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
     [enc setScissorRect:(Scissor){2, 3, 9, 8}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     color[0] = 0;
@@ -485,7 +512,8 @@ static int draw(id device, id queue, int variant) {
     if (variant == 3) {
         [enc setFragmentSamplerState:clamp atIndex:0];
         [clamp release];
-    } else [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    if (variant == 4) [enc setFragmentBufferOffset:32 atIndex:27];
     [enc setScissorRect:(Scissor){8, 7, 6, 5}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     if (variant == 3) {
@@ -494,6 +522,11 @@ static int draw(id device, id queue, int variant) {
         uint32_t texels[] = {0xffff0000, 0xff00ff00};
         [image replaceRegion:(Region){0,0,0,2,1,1} mipmapLevel:0 withBytes:texels bytesPerRow:8];
         [image release];
+    } else if (variant == 4) {
+        [enc setFragmentBuffer:0 offset:0 atIndex:27];
+        float *data = [colors contents];
+        data[4] = data[9] = 1;
+        [colors release];
     } else if (variant) {
         color[3] = 0.5f; // ties to even, so all fragments must be discarded
         [enc setFragmentBytes:color length:sizeof color atIndex:0];
@@ -512,6 +545,11 @@ static int draw(id device, id queue, int variant) {
         uint32_t expected = x >= 8 && x < 14 && y >= 7 && y < 12 ? 0xff00ff00 :
                             x >= 2 && x < 11 && y >= 3 && y < 11 ? 0xffff0000 : 0xff0000ff;
         if (variant == 2 && expected != 0xff0000ff) expected ^= 0x00ffff00;
+        if (variant == 4) {
+            expected = 0xff0000ff;
+            if (x >= 2 && x < 11 && y >= 3 && y < 11) expected |= 0xff0000;
+            if (x >= 8 && x < 14 && y >= 7 && y < 12) expected |= 0x00ff00;
+        }
         if (out[y][x] != expected) return 57;
     }
     [texture release];
@@ -623,6 +661,8 @@ int main(void) {
         error = draw(device, queue, 1);
         if (error) return error;
         error = draw(device, queue, 2);
+        if (error) return error;
+        error = draw(device, queue, 4);
         if (error) return error;
         error = draw(device, queue, 3);
         if (error) return error;

@@ -6,7 +6,10 @@ use reims_vgpu_vulkan::{
         host_range::HostRange,
         resource::{FunctionConstant, Library, RenderPipeline, Texture},
         types::{MtlRegion, MtlScissorRect, MtlViewport, NsRange},
-        values::{RenderPipelineDesc, SamplerDesc},
+        values::{
+            AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, FullRenderPipelineDesc,
+            SamplerDesc, VertexDesc,
+        },
     },
     rt_platform::{RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
 };
@@ -154,8 +157,8 @@ impl Sample {
 
 pub(super) struct Draw<'a> {
     pipeline: &'a RtObj<RtRenderPipeline>,
-    vertex: Option<RtObj<RtBuffer>>,
-    fragment: Option<RtObj<RtBuffer>>,
+    vertex: Vec<(u64, RtObj<RtBuffer>)>,
+    fragment: Vec<(u64, RtObj<RtBuffer>)>,
     sample: Option<&'a Sample>,
     samplers: [Option<&'a RtObj<RtSampler>>; 1],
     state: State,
@@ -173,33 +176,39 @@ impl Draw<'_> {
                 viewport: s.viewport,
             }),
             Some(SetScissorRect { rect: s.scissor }),
-            self.vertex.as_ref().map(|b| SetVertexBuffer {
-                buffer: Some(b),
-                offset: 0,
-                index: 0,
-            }),
-            self.fragment.as_ref().map(|b| SetFragmentBuffer {
-                buffer: Some(b),
-                offset: 0,
-                index: 0,
-            }),
-            self.sample.map(|s| SetFragmentTexture {
-                texture: Some(&s.texture),
-                index: s.index,
-            }),
-            self.sample.map(|s| SetFragmentSamplerStates {
-                samplers: &self.samplers,
-                range: NsRange::new(s.index, 1),
-            }),
-            Some(DrawPrimitives {
-                primitive_type: s.primitive.into(),
-                vertex_start: s.start.into(),
-                vertex_count: s.count.into(),
-            }),
-            Some(EndEncoding),
         ]
         .into_iter()
         .flatten()
+        .chain(self.vertex.iter().map(|(index, buf)| SetVertexBuffer {
+            buffer: Some(buf),
+            offset: 0,
+            index: *index,
+        }))
+        .chain(self.fragment.iter().map(|(index, buf)| SetFragmentBuffer {
+            buffer: Some(buf),
+            offset: 0,
+            index: *index,
+        }))
+        .chain(
+            [
+                self.sample.map(|s| SetFragmentTexture {
+                    texture: Some(&s.texture),
+                    index: s.index,
+                }),
+                self.sample.map(|s| SetFragmentSamplerStates {
+                    samplers: &self.samplers,
+                    range: NsRange::new(s.index, 1),
+                }),
+                Some(DrawPrimitives {
+                    primitive_type: s.primitive.into(),
+                    vertex_start: s.start.into(),
+                    vertex_count: s.count.into(),
+                }),
+                Some(EndEncoding),
+            ]
+            .into_iter()
+            .flatten(),
+        )
     }
 }
 
@@ -227,6 +236,110 @@ fn decode_constants(data: &[u8]) -> Option<Vec<FunctionConstant>> {
         });
     }
     Some(values)
+}
+
+fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]) -> Option<()> {
+    let mut color = ColorAttachmentDesc {
+        pixel_format: 80,
+        ..Default::default()
+    };
+    // Empty input is the original one-color pipeline request.
+    if !data.is_empty() {
+        let (header, inputs) = data.split_at_checked(44)?;
+        let word = |b: &[u8]| u64::from(u32::from_le_bytes(b.try_into().unwrap()));
+        let mut fields = header.chunks_exact(4).map(word);
+        let [
+            mask,
+            blend,
+            sr,
+            dr,
+            op,
+            sa,
+            da,
+            alpha,
+            depth,
+            stencil,
+            count,
+        ]: [u64; 11] = std::array::from_fn(|_| fields.next().unwrap());
+        if mask > 15
+            || blend > 1
+            || sr > 18
+            || dr > 18
+            || sa > 18
+            || da > 18
+            || op > 4
+            || alpha > 4
+            || !matches!(depth, 0 | 252 | 260)
+            || !matches!(stencil, 0 | 260)
+            || count > 31
+            || inputs.len() != count as usize * 28
+        {
+            return None;
+        }
+        color.write_mask = mask;
+        color.blending_enabled = blend != 0;
+        color.source_rgb_blend_factor = sr;
+        color.destination_rgb_blend_factor = dr;
+        color.rgb_blend_operation = op;
+        color.source_alpha_blend_factor = sa;
+        color.destination_alpha_blend_factor = da;
+        color.alpha_blend_operation = alpha;
+        desc.depth_pixel_format = depth;
+        desc.stencil_pixel_format = stencil;
+        let mut vertex = VertexDesc::default();
+        for input in inputs.chunks_exact(28) {
+            let mut fields = input.chunks_exact(4).map(word);
+            let [
+                attribute_index,
+                format,
+                offset,
+                buffer_index,
+                stride,
+                step_function,
+                step_rate,
+            ]: [u64; 7] = std::array::from_fn(|_| fields.next().unwrap());
+            if attribute_index >= 31
+                || buffer_index >= 31
+                || format == 0
+                || stride == 0
+                || step_function > 2
+                || vertex
+                    .attributes
+                    .iter()
+                    .any(|a| a.attribute_index == attribute_index)
+            {
+                return None;
+            }
+            let layout = BufferLayoutDesc {
+                buffer_index,
+                stride,
+                step_function,
+                step_rate,
+            };
+            if let Some(prev) = vertex
+                .layouts
+                .iter()
+                .find(|l| l.buffer_index == buffer_index)
+            {
+                if *prev != layout {
+                    return None;
+                }
+            } else {
+                vertex.layouts.push(layout);
+            }
+            vertex.attributes.push(AttributeDesc {
+                attribute_index,
+                format,
+                offset,
+                buffer_index,
+            });
+        }
+        if count != 0 {
+            desc.vertex_descriptor = Some(vertex);
+        }
+    }
+    desc.colors.push((0, color));
+    Some(())
 }
 
 impl Client {
@@ -282,15 +395,9 @@ impl Client {
                 let Object::Function(fragment) = self.objects.get(&b)? else {
                     return None;
                 };
-                let p = device
-                    .new_render_pipeline_state(&RenderPipelineDesc {
-                        label: None,
-                        vertex,
-                        fragment,
-                        color0_pixel_format: 80,
-                        resource_index: None,
-                    })
-                    .ok()??;
+                let mut desc = FullRenderPipelineDesc::new(vertex, Some(fragment));
+                pipeline_state(&mut desc, data)?;
+                let p = device.new_render_pipeline_state_full(&desc).ok()??;
                 p.finish().ok()?;
                 Object::Pipeline(p)
             }
@@ -307,10 +414,10 @@ impl Client {
                 if s.primitive > 4
                     || !(1..=1_048_576).contains(&s.count)
                     || s.start.checked_add(s.count).is_none()
-                    || s.vertex_len > 4096
-                    || s.fragment_len > 4096
+                    || b > 1
+                    || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
                     || args.len()
-                        != (s.vertex_len + s.fragment_len) as usize + s.sample_len as usize
+                        != s.vertex_len as usize + s.fragment_len as usize + s.sample_len as usize
                     || r.width == 0
                     || r.height == 0
                     || r.x.checked_add(r.width)? > w.into()
@@ -325,10 +432,7 @@ impl Client {
                 {
                     return None;
                 }
-                let buffer = |bytes: &[u8]| -> Option<Option<RtObj<RtBuffer>>> {
-                    if bytes.is_empty() {
-                        return Some(None);
-                    }
+                let buffer = |bytes: &[u8]| -> Option<RtObj<RtBuffer>> {
                     let buf = device
                         .new_buffer_of_length(on, bytes.len() as u64, 0)
                         .ok()??;
@@ -340,7 +444,28 @@ impl Client {
                             bytes.len(),
                         )
                     };
-                    Some(Some(buf))
+                    Some(buf)
+                };
+                let bindings = |mut data: &[u8]| {
+                    let mut buffers = Vec::new();
+                    if b == 0 && !data.is_empty() {
+                        buffers.push((0, buffer(data)?));
+                    } else {
+                        let mut next = 0;
+                        while !data.is_empty() {
+                            let (header, tail) = data.split_at_checked(8)?;
+                            let index = u32::from_le_bytes(header[..4].try_into().ok()?);
+                            let size = u32::from_le_bytes(header[4..].try_into().ok()?);
+                            if index < next || index >= 31 || size == 0 {
+                                return None;
+                            }
+                            let (bytes, rest) = tail.split_at_checked(size as usize)?;
+                            buffers.push((u64::from(index), buffer(bytes)?));
+                            next = index + 1;
+                            data = rest;
+                        }
+                    }
+                    Some(buffers)
                 };
                 let (vs, rest) = args.split_at(s.vertex_len as usize);
                 let (fs, data) = rest.split_at(s.fragment_len as usize);
@@ -353,8 +478,8 @@ impl Client {
                     sample: sample.as_ref(),
                     samplers: [sample.as_ref().map(|s| &s.sampler)],
                     pipeline,
-                    vertex: buffer(vs)?,
-                    fragment: buffer(fs)?,
+                    vertex: bindings(vs)?,
+                    fragment: bindings(fs)?,
                     state: s,
                 };
                 return (submit(w, h, w * 4, Source::Draw(&draw), pixels) == 0).then_some(1);

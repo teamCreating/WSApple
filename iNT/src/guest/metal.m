@@ -585,13 +585,18 @@ _Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
 @end
 @interface PipelineColor : NSObject
 @property(readonly) UInt pixelFormat, writeMask;
+@property(readonly) UInt sourceRGBBlendFactor, destinationRGBBlendFactor, rgbBlendOperation;
+@property(readonly) UInt sourceAlphaBlendFactor, destinationAlphaBlendFactor, alphaBlendOperation;
 - (_Bool)isBlendingEnabled;
 @end
 @interface VertexAttribute : NSObject
-@property(readonly) UInt format;
+@property(readonly) UInt format, offset, bufferIndex;
+@end
+@interface VertexLayout : NSObject
+@property(readonly) UInt stride, stepFunction, stepRate;
 @end
 @interface VertexDescriptor : NSObject
-@property(readonly) Attachments *attributes;
+@property(readonly) Attachments *attributes, *layouts;
 @end
 @interface PipelineDescriptor : NSObject
 @property(readonly) IUWPGPUFunction *vertexFunction, *fragmentFunction;
@@ -602,22 +607,44 @@ _Static_assert(sizeof(SamplerState) == 64, "WSM sampler ABI");
 - (_Bool)isAlphaToOneEnabled;
 - (_Bool)isRasterizationEnabled;
 @end
-static _Bool simplePipeline(PipelineDescriptor *desc) {
+typedef struct {
+    uint32_t index, format, offset, buffer, stride, step, rate;
+} VertexInput;
+typedef struct {
+    uint32_t mask, blend, srcRGB, dstRGB, opRGB, srcAlpha, dstAlpha, opAlpha;
+    uint32_t depth, stencil, count;
+    VertexInput inputs[31];
+} PipelineState;
+_Static_assert(offsetof(PipelineState, inputs) == 44 && sizeof(VertexInput) == 28, "WSM pipeline ABI");
+static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
     PipelineColor *c = (id)[desc.colorAttachments objectAtIndexedSubscript:0];
     GPU_TRACE(4, "pipeline format=%lu mask=%lu blend=%d samples=%lu depth=%lu stencil=%lu layout=%d coverage=%d alpha=%d raster=%d\n",
               c.pixelFormat, c.writeMask, [c isBlendingEnabled], desc.rasterSampleCount,
               desc.depthAttachmentPixelFormat, desc.stencilAttachmentPixelFormat, !!desc.vertexDescriptor,
               [desc isAlphaToCoverageEnabled], [desc isAlphaToOneEnabled], [desc isRasterizationEnabled]);
-    if (c.pixelFormat != bgra8 || c.writeMask != 15 || [c isBlendingEnabled] ||
-        desc.rasterSampleCount != 1 || desc.depthAttachmentPixelFormat || desc.stencilAttachmentPixelFormat ||
+    if (c.pixelFormat != bgra8 || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
+        (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth32 &&
+         desc.depthAttachmentPixelFormat != depth32Stencil8) ||
+        (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8) ||
         [desc isAlphaToCoverageEnabled] || [desc isAlphaToOneEnabled] ||
         ![desc isRasterizationEnabled]) return 0;
+    *state = (PipelineState){c.writeMask, [c isBlendingEnabled], c.sourceRGBBlendFactor,
+        c.destinationRGBBlendFactor, c.rgbBlendOperation, c.sourceAlphaBlendFactor,
+        c.destinationAlphaBlendFactor, c.alphaBlendOperation, desc.depthAttachmentPixelFormat,
+        desc.stencilAttachmentPixelFormat, 0, {{0}}};
     // Metal may materialize an empty vertex descriptor on first access.
     // Only a non-invalid attribute format requests fixed-function fetch.
     Attachments *attributes = desc.vertexDescriptor.attributes;
     for (UInt i = 0; attributes && i < 31; ++i) {
         VertexAttribute *a = (id)[attributes objectAtIndexedSubscript:i];
-        if (a.format) return 0;
+        if (!a.format) continue;
+        if (a.bufferIndex >= 31 || a.offset > UINT32_MAX || a.format > UINT32_MAX) return 0;
+        VertexLayout *l = (id)[desc.vertexDescriptor.layouts objectAtIndexedSubscript:a.bufferIndex];
+        if (!l.stride || l.stride > UINT32_MAX || l.stepFunction > 2 || l.stepRate > UINT32_MAX) return 0;
+        state->inputs[state->count++] = (VertexInput){i, a.format, a.offset, a.bufferIndex,
+                                                     l.stride, l.stepFunction, l.stepRate};
+        GPU_TRACE(16, "attribute index=%lu format=%lu offset=%lu slot=%lu stride=%lu step=%lu rate=%lu\n",
+                  i, a.format, a.offset, a.bufferIndex, l.stride, l.stepFunction, l.stepRate);
     }
     for (UInt i = 1; i < 8; ++i) {
         PipelineColor *other = (id)[desc.colorAttachments objectAtIndexedSubscript:i];
@@ -637,14 +664,21 @@ typedef struct {
     SamplerState sampler;
 } SampleBinding;
 _Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
+enum { stageSlots = 31, stageCount = 2 };
+typedef struct {
+    IUWPGPUBuffer *buffer;
+    UInt offset, length;
+    uint8_t *bytes;
+} StageBinding;
 typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *sampled;
+    StageBinding deferred[stageCount * stageSlots];
+    unsigned deferredCount;
     DrawState state;
     uint8_t arguments[];
 } DrawItem;
-typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
 @interface IUWPGPUPass : IUWPGPUEncoder {
 @public
     Viewport viewport;
@@ -656,7 +690,7 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *textures[16];
     IUWPGPUSampler *samplers[16];
-    InlineBuffer *vertex, *fragment;
+    StageBinding stages[stageCount][stageSlots];
     DrawItem *firstDraw, *lastDraw;
     float z;
     uint8_t ref;
@@ -689,18 +723,44 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     if (keep) { [value retain]; [pipeline release]; }
     pipeline = value;
 }
-- (void)copyBytes:(const void *)bytes length:(UInt)n index:(UInt)index buffer:(InlineBuffer **)buffer {
-    if (ended || index || !bytes || !n || n > sizeof (*buffer)->bytes) { invalid = 1; return; }
-    if (!*buffer) *buffer = calloc(1, sizeof **buffer);
-    if (!*buffer) { invalid = 1; return; }
-    (*buffer)->length = n;
-    memcpy((*buffer)->bytes, bytes, n);
+- (void)bind:(StageBinding)value stage:(unsigned)stage index:(UInt)i {
+    StageBinding *slot = &stages[stage][i];
+    if (keep) { [value.buffer retain]; [slot->buffer release]; }
+    free(slot->bytes);
+    *slot = value;
+}
+- (void)copyBytes:(const void *)bytes length:(UInt)n index:(UInt)i stage:(unsigned)stage {
+    if (ended || i >= stageSlots || !bytes || !n || n > 4096) { invalid = 1; return; }
+    uint8_t *copy = calloc(1, n);
+    if (!copy) { invalid = 1; return; }
+    memcpy(copy, bytes, n);
+    [self bind:(StageBinding){0, 0, n, copy} stage:stage index:i];
+}
+- (void)bindBuffer:(IUWPGPUBuffer *)buf offset:(UInt)o index:(UInt)i stage:(unsigned)stage {
+    if (ended || i >= stageSlots || (buf && (![buf isKindOfClass:[IUWPGPUBuffer class]] ||
+        buf.device != device || o >= buf.length))) { invalid = 1; return; }
+    GPU_TRACE(20, "buffer stage=%u slot=%lu offset=%lu size=%lu\n", stage, i, o, buf.length);
+    [self bind:(StageBinding){buf, o, buf ? buf.length - o : 0, 0} stage:stage index:i];
+}
+- (void)setVertexBuffer:(IUWPGPUBuffer *)b offset:(UInt)o atIndex:(UInt)i {
+    [self bindBuffer:b offset:o index:i stage:0];
+}
+- (void)setFragmentBuffer:(IUWPGPUBuffer *)b offset:(UInt)o atIndex:(UInt)i {
+    [self bindBuffer:b offset:o index:i stage:1];
+}
+- (void)setVertexBufferOffset:(UInt)o atIndex:(UInt)i {
+    if (i >= stageSlots || !stages[0][i].buffer) { invalid = 1; return; }
+    [self setVertexBuffer:stages[0][i].buffer offset:o atIndex:i];
+}
+- (void)setFragmentBufferOffset:(UInt)o atIndex:(UInt)i {
+    if (i >= stageSlots || !stages[1][i].buffer) { invalid = 1; return; }
+    [self setFragmentBuffer:stages[1][i].buffer offset:o atIndex:i];
 }
 - (void)setVertexBytes:(const void *)bytes length:(UInt)n atIndex:(UInt)index {
-    [self copyBytes:bytes length:n index:index buffer:&vertex];
+    [self copyBytes:bytes length:n index:index stage:0];
 }
 - (void)setFragmentBytes:(const void *)bytes length:(UInt)n atIndex:(UInt)index {
-    [self copyBytes:bytes length:n index:index buffer:&fragment];
+    [self copyBytes:bytes length:n index:index stage:1];
 }
 - (void)drawPrimitives:(UInt)type vertexStart:(UInt)start vertexCount:(UInt)count {
     if (ended || !pipeline || type > 4 || count > 1048576 || start > UINT32_MAX-count || depth || stencil) {
@@ -708,7 +768,15 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
         return;
     }
     if (!count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
-    uint32_t vs = vertex ? (uint32_t)vertex->length : 0, fs = fragment ? (uint32_t)fragment->length : 0;
+    UInt sizes[stageCount] = {0};
+    for (unsigned stage = 0; stage < stageCount; ++stage) {
+        for (unsigned i = 0; i < stageSlots; ++i) {
+            UInt n = stages[stage][i].length;
+            if (n) sizes[stage] += 8 + n;
+        }
+    }
+    if (sizes[0] + sizes[1] + sizeof(DrawState) > IUWP_GPU_LIBRARY_LIMIT) { invalid = 1; return; }
+    uint32_t vs = sizes[0], fs = sizes[1];
     IUWPGPUTexture *sampled = 0;
     SampleBinding binding = {0};
     uint32_t extra = 0;
@@ -717,7 +785,7 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
         if (!t && !samplers[i]) continue;
         if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
             t->layout.count != 1 || (t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            t.width * t.height * 4 > IUWP_GPU_LIBRARY_LIMIT - sizeof(DrawState) - vs - fs - sizeof binding) {
+            t.width * t.height * 4 + sizeof(DrawState) + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
             invalid = 1;
             return;
         }
@@ -731,8 +799,22 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     item->sampled = keep ? [sampled retain] : sampled;
     item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, extra};
     if (extra) memcpy(item->arguments + vs + fs, &binding, sizeof binding);
-    if (vs) memcpy(item->arguments, vertex->bytes, vs);
-    if (fs) memcpy(item->arguments + vs, fragment->bytes, fs);
+    uint8_t *out = item->arguments;
+    for (unsigned stage = 0; stage < stageCount; ++stage) {
+        for (unsigned i = 0; i < stageSlots; ++i) {
+            StageBinding slot = stages[stage][i];
+            if (!slot.length) continue;
+            uint32_t header[] = {i, slot.length};
+            memcpy(out, header, sizeof header);
+            out += sizeof header;
+            if (slot.buffer) {
+                if (keep) [slot.buffer retain];
+                slot.bytes = out;
+                item->deferred[item->deferredCount++] = slot;
+            } else memcpy(out, slot.bytes, slot.length);
+            out += slot.length;
+        }
+    }
     if (lastDraw) lastDraw->next = item;
     else firstDraw = item;
     lastDraw = item;
@@ -759,6 +841,12 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
         }
         for (DrawItem *item = firstDraw; !status && item; item = item->next) {
             uint32_t inlineBytes = item->state.vertexBytes + item->state.fragmentBytes;
+            for (unsigned i = 0; i < item->deferredCount; ++i) {
+                StageBinding slot = item->deferred[i];
+                os_unfair_lock_lock(&slot.buffer->lock);
+                memcpy(slot.bytes, (uint8_t *)slot.buffer->storage + slot.offset, slot.length);
+                os_unfair_lock_unlock(&slot.buffer->lock);
+            }
             if (item->sampled) {
                 IUWPGPUTexture *src = item->sampled;
                 os_unfair_lock_lock(&src->lock);
@@ -767,7 +855,7 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
                 os_unfair_lock_unlock(&src->lock);
             }
             os_unfair_lock_lock(&target->lock);
-            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle,
+            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle, .b=1,
                 .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
                 .width=(uint32_t)target.width, .height=(uint32_t)target.height,
                 .length=sizeof(DrawState) + inlineBytes + item->state.sampleBytes});
@@ -781,13 +869,18 @@ typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
     return 0;
 }
 - (void)dealloc {
-    free(vertex);
-    free(fragment);
+    for (unsigned stage = 0; stage < stageCount; ++stage) {
+        for (unsigned i = 0; i < stageSlots; ++i) {
+            if (keep) [stages[stage][i].buffer release];
+            free(stages[stage][i].bytes);
+        }
+    }
     while (firstDraw) {
         DrawItem *item = firstDraw;
         firstDraw = item->next;
         if (keep) [item->pipeline release];
         if (keep) [item->sampled release];
+        if (keep) for (unsigned i = 0; i < item->deferredCount; ++i) [item->deferred[i].buffer release];
         free(item);
     }
     if (keep) {
@@ -1255,11 +1348,13 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
         return original;
     }
     IUWPGPUPipeline *result = 0;
+    PipelineState state;
     if ([v isKindOfClass:[IUWPGPUFunction class]] && [f isKindOfClass:[IUWPGPUFunction class]] &&
-        v.device == self && f.device == self && simplePipeline(descriptor)) {
+        v.device == self && f.device == self && pipelineState(descriptor, &state)) {
         result = [IUWPGPUPipeline new];
         if (result) {
-            result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle});
+            result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle,
+                .data=(uintptr_t)&state, .length=offsetof(PipelineState, inputs) + state.count * sizeof(VertexInput)});
             if (result->handle) result.device = self;
             else { [result release]; result = 0; }
         }
