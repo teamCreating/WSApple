@@ -109,7 +109,7 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 
 ## Phase 5B　独立应用集成到 Windows
 
-**iOS 验收记录**　[快捷方式与复现步骤](phase5b-ios.md)。Windows 11 x64 与 iOS 27.3（24C69）上已通过 Calculator 原窗口唤回、三类环境隔离、FileManager 中文上屏、取消与保存测试。自动化用例发送 Win32 输入法消息，实体键盘选词和任务栏手动切换仍待验证。`Phase5B` 与 `Phase5B-iOS` 目前调用同一套 iOS 窗口测试。
+**iOS 验收记录**　[快捷方式与复现步骤](phase5b-ios.md)。宿主为 LENOVO 21RK00A5CD（Windows 11 Pro x64 26300），来宾为 iPhone14,7（d27ap，iOS 27.3 24C69）。已通过 Calculator 原窗口唤回与三类环境隔离、FileManager 中文上屏与取消和保存、交路查询内嵌框架加载与在线 G2 查询。自动化用例发送 Win32 输入法消息。实体键盘选词、任务栏手动切换、Windows 10 22H2 和 Windows ARM64 运行仍待验证。`Phase5B` 与 `Phase5B-iOS` 目前调用同一套 iOS 窗口测试。
 
 **可运行成果**　从 Windows 快捷方式启动应用，后台按需准备服务。用户只看到应用窗口，可使用输入法、任务栏和窗口切换。建立应用、环境、窗口与附属对话框的对应关系。
 

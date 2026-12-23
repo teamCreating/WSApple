@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from ios_windows import (activation_metrics, activation_trace_times, experiment_metadata, parse_options,
-                         write_activation_report)
+                         window_size_restore_time, write_activation_report)
 
 
 class ExperimentEvidence(unittest.TestCase):
@@ -42,13 +42,15 @@ class ExperimentEvidence(unittest.TestCase):
                 for path in (options.tool, options.tool.with_name("wsapple-window.exe"), options.host, ipa):
                     path.write_bytes(b"fixture")
                 write_activation_report(options, experiment, "test.example.fixture",
-                                        [(1, 2, 3, 4, 1, 2, .2, .3, .4, .5, .6, .8, [])], ipa)
+                                        [(1, 2, 3, 4, 1, 2, .2, .3, .4, .5, .6, .8, 2.5, []),
+                                         (1, 2, 3, 4, 1, 2, .2, .3, .4, .5, .6, .8, None, [])], ipa)
                 report = json.loads((directory / "activation-performance.json").read_text(encoding="utf-8"))
             query.assert_called_once()
         self.assertEqual({key: report[key] for key in experiment}, experiment)
         self.assertEqual(report["application"], "test.example.fixture")
-        self.assertEqual(report["native_activation_entry_ms"], [.8])
-        self.assertEqual(report["workspace_lookup_end_ms"], [.4])
+        self.assertEqual(report["native_activation_entry_ms"], [.8, .8])
+        self.assertEqual(report["workspace_lookup_end_ms"], [.4, .4])
+        self.assertEqual(report["window_size_restored_entry_ms"], [2.5, None])
 
 
 class ActivationTraceTimes(unittest.TestCase):
@@ -73,6 +75,21 @@ class ActivationTraceTimes(unittest.TestCase):
                       b"iUWP activation-qpc=125\niUWP restore-qpc=120,123"):
             with self.subTest(trace=trace), self.assertRaises(ValueError):
                 activation_trace_times(trace, 100, 2000)
+
+
+    def test_window_size_trace_uses_first_marker_at_or_after_request(self):
+        trace = io.BytesIO(b"iUWP window-size-restored-qpc=119\r\n"
+                           b"frame submitted\r\n"
+                           b"iUWP window-size-restored-qpc=120\r\n"
+                           b"iUWP window-size-restored-qpc=150\r\n")
+        self.assertEqual(window_size_restore_time(trace, 120, 100, 2000), 10)
+
+    def test_window_size_trace_missing_marker_or_request(self):
+        marker = b"iUWP window-size-restored-qpc=123"
+        self.assertIsNone(window_size_restore_time(io.BytesIO(marker + b"\n"), None, 100, 2000))
+        self.assertIsNone(window_size_restore_time(io.BytesIO(marker + b"\n"), 124, 100, 2000))
+        self.assertIsNone(window_size_restore_time(io.BytesIO(marker), 120, 100, 2000))
+        self.assertIsNone(window_size_restore_time(io.BytesIO(b"frame submitted\n"), 120, 100, 2000))
 
 
 class ActivationMetrics(unittest.TestCase):

@@ -166,6 +166,15 @@ class Shortcut:
                 _winapi.CloseHandle(handle)
 
     def restore(self, app, ready=None, measure=False):
+        if measure:
+            # Keep lifecycle marker reads independent of performance evidence.
+            with open(app.trace.name, "rb") as window_trace:
+                window_trace.seek(0, 2)
+                return self._restore(app, ready, window_trace)
+        return self._restore(app, ready)
+
+    def _restore(self, app, ready, window_trace=None):
+        measure = window_trace is not None
         before = windows(self.desktop)
         app.minimize(True)
         with self.start() as (log, _, timing):
@@ -203,6 +212,8 @@ class Shortcut:
             raise AssertionError("relaunch did not keep the original PID and HWND")
         if measure:
             elapsed.extend(activation_trace_times(trace, start, frequency.value))
+            request, _ = trace_ticks(trace, b"iUWP restore-qpc=", 2)
+            elapsed.append(window_size_restore_time(window_trace, request, start, frequency.value))
         print(f"{self.name} restored PID {app.process.pid} HWND {app.hwnd}", flush=True)
         return elapsed
 
@@ -477,6 +488,19 @@ def activation_trace_times(trace, start, frequency):
             for tick in (*restore, *launcher, *native)]
 
 
+def window_size_restore_time(trace, request, start, frequency):
+    """Return the original window's first restore WM_SIZE after the helper's request."""
+    if request is None:
+        return None
+    prefix = b"iUWP window-size-restored-qpc="
+    for line in trace:
+        if line.startswith(prefix) and line.endswith(b"\n"):
+            tick, = trace_ticks(line, prefix, 1)
+            if tick >= request:
+                return (tick - start) * 1000 / frequency
+    return None
+
+
 def activation_metrics(content):
     """Evaluate the full shortcut-to-content latency using nearest ranks."""
     ordered = sorted(content)
@@ -494,7 +518,7 @@ def activation_metrics(content):
 
 def write_activation_report(options, experiment, identifier, samples, ipa):
     (log_seen, restored, client_ready, content, request, returned, launcher_entry, lookup, resolved,
-     spawn, spawned, native_entry, attempts) = zip(*samples)
+     spawn, spawned, native_entry, window_size_restored, attempts) = zip(*samples)
     def digest(path):
         with path.open("rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -515,6 +539,7 @@ def write_activation_report(options, experiment, identifier, samples, ipa):
         "native_activation_entry_ms": native_entry,
         "restore_request_ms": request,
         "restore_return_ms": returned,
+        "window_size_restored_entry_ms": window_size_restored,
         "non_iconic_observed_ms": restored,
         "client_ready_ms": client_ready,
         "activation_restore_ms": content,

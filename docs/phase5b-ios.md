@@ -186,6 +186,14 @@ The full three-IPA run on `cc50b79` used the same host and guest models. Calcula
 
 The timed restores reached P50 215.09 ms, P95 257.91 ms and a maximum of 729.71 ms. Two samples exceeded 500 ms. In both, the native host requested restoration at about 173 ms and the harness first observed the window restored at about 682 ms. The interval includes the asynchronous Windows restore and the harness observation. Both reports and all nine labeled captures are under `.local/phase5b/21RK00A5CD-d27ap-24C69-cc50b79-20261223T010329Z` on the test workstation.
 
+### Restore message timing
+
+The routing report records when the original window enters its restore `WM_SIZE` handler. The harness correlates that timestamp with the activation helper’s restore request after validating Favorites. A missing timestamp is recorded as `null`. The harness can observe that the window is no longer minimized before the handler runs.
+
+On 2026-12-23, an offline run on LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300 used guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. All 64 measured restores kept PID 7620 and HWND 34019068 and passed the first Favorites capture. P50 was 211.39 ms, P95 was 264.47 ms, and the maximum was 496.83 ms. Both percentile targets passed.
+
+The restore message timestamp was available in 61 samples. Across those samples, the request-to-handler interval reached P50 2.89 ms and P95 6.75 ms. In sample 58, the helper requested restoration at 198.86 ms and the window entered the handler at 453.55 ms, an interval of 254.69 ms. The harness first observed the window no longer minimized at 448.55 ms. This locates the delay before the handler entry and leaves the cause open. Both JSON reports and all three labeled PNGs are under `.local/phase5b/21RK00A5CD-d27ap-24C69-window-size-20261223T011301Z` on the test workstation.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.

@@ -81,6 +81,7 @@ struct Desktop {
     HANDLE changed = nullptr;
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
+    bool wasMinimized = false;
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
     bool reportedBootPaint = false;
@@ -818,7 +819,13 @@ struct Desktop {
             case WM_SETFOCUS:
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
-            case WM_SIZE:
+            case WM_SIZE: {
+                LARGE_INTEGER restored{};
+                if (self->trace && !self->key.empty()) {
+                    bool minimized = w == SIZE_MINIMIZED;
+                    if (std::exchange(self->wasMinimized, minimized) && !minimized)
+                        QueryPerformanceCounter(&restored);
+                }
                 self->paintedBoot = {};
                 if (self->boot) self->boot->cancelButton();
                 self->endPreview();
@@ -826,7 +833,10 @@ struct Desktop {
                 self->scene.show(w != SIZE_MINIMIZED);
                 self->placeIme();
                 InvalidateRect(hwnd, nullptr, FALSE);
+                if (restored.QuadPart)
+                    std::fprintf(stderr, "iUWP window-size-restored-qpc=%lld\n", restored.QuadPart);
                 return 0;
+            }
             case WM_DPICHANGED: {
                 self->updateIcons(LOWORD(w));
                 auto r = reinterpret_cast<RECT*>(l);
