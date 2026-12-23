@@ -31,6 +31,10 @@ __attribute__((objc_root_class))
 @end
 @interface _MTLDevice : NSObject
 @end
+@interface MTLCommandBufferDescriptor : NSObject
+@property(readonly) _Bool retainedReferences;
+@property(readonly) UInt errorOptions;
+@end
 @interface MTLHeapDescriptor : NSObject
 @property(readonly) UInt size, type, resourceOptions;
 @end
@@ -214,7 +218,7 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 @public
     uint32_t lock;
 }
-@property(nonatomic, retain) id device;
+@property(nonatomic, retain) id device, label;
 @end
 @interface IUWPGPUPass : NSObject {
 @public
@@ -222,6 +226,7 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     _Bool ended;
 }
 @property(nonatomic, retain) IUWPGPUTexture *target;
+@property(nonatomic, assign) IUWPGPUTexture *unretainedTarget;
 @end
 @implementation IUWPGPUPass
 - (void)endEncoding { ended = 1; }
@@ -236,6 +241,18 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     UInt state;
 }
 @property(nonatomic, retain) IUWPGPUQueue *commandQueue;
+@property(nonatomic, retain) id label;
+@property(nonatomic) _Bool retainedReferences;
+@property(nonatomic) UInt errorOptions;
+@end
+@interface IUWPGPUBlit : NSObject
+@end
+@implementation IUWPGPUBlit
+- (void)endEncoding {}
+- (void)synchronizeResource:(id)resource { (void)resource; }
+- (void)copyFromTexture:(id)source sourceSlice:(UInt)slice sourceLevel:(UInt)level sourceOrigin:(Origin)origin sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)destinationSlice destinationLevel:(UInt)destinationLevel destinationOrigin:(Origin)destinationOrigin { (void)source; (void)slice; (void)level; (void)origin; (void)size; (void)destination; (void)destinationSlice; (void)destinationLevel; (void)destinationOrigin; }
+- (void)copyFromBuffer:(id)source sourceOffset:(UInt)offset sourceBytesPerRow:(UInt)row sourceBytesPerImage:(UInt)image sourceSize:(Size)size toTexture:(id)destination destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)origin options:(UInt)options { (void)source; (void)offset; (void)row; (void)image; (void)size; (void)destination; (void)slice; (void)level; (void)origin; (void)options; }
+- (void)fillBuffer:(id)buffer range:(struct { UInt location, length; })range value:(unsigned char)value { (void)buffer; (void)range; (void)value; }
 @end
 @implementation IUWPGPUCommands
 - (id)device { return _commandQueue.device; }
@@ -250,17 +267,21 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     for (UInt i = 1; i < 8; ++i) if ([colors objectAtIndexedSubscript:i].texture) return 0;
     // Snapshot attachment state now. The caller may reuse the descriptor immediately.
     pass = [IUWPGPUPass new];
-    pass.target = target;
+    if (!pass) return 0;
+    if (_retainedReferences) pass.target = target;
+    else pass.unretainedTarget = target;
     pass->color = first.clearColor;
     return pass;
 }
+- (id)blitCommandEncoder { return [IUWPGPUBlit new]; }
 - (void)commit {
     os_unfair_lock_lock(&_commandQueue->lock);
     if (state == pending) {
-        if (!pass || !pass->ended) state = failed;
+        if (!pass) state = completed;
+        else if (!pass->ended) state = failed;
         else {
             state = committed;
-            IUWPGPUTexture *texture = pass.target;
+            IUWPGPUTexture *texture = pass.target ?: pass.unretainedTarget;
             os_unfair_lock_lock(&texture->lock);
             int status = iuwp_gpu_clear(texture->pixels, texture.width, texture.height, pass->color);
             if (!status && texture.width && texture.height)
@@ -281,17 +302,26 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 - (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
 - (void)dealloc {
     [pass release];
+    [_label release];
     [_commandQueue release];
     [super dealloc];
 }
 @end
 @implementation IUWPGPUQueue
-- (id)commandBuffer {
+- (id)commandsRetainingResources:(_Bool)retain options:(UInt)options {
     IUWPGPUCommands *commands = [IUWPGPUCommands new];
     commands.commandQueue = self;
+    commands.retainedReferences = retain;
+    commands.errorOptions = options;
     return [commands autorelease];
 }
+- (id)commandBuffer { return [self commandsRetainingResources:1 options:0]; }
+- (id)commandBufferWithUnretainedReferences { return [self commandsRetainingResources:0 options:0]; }
+- (id)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)desc {
+    return desc ? [self commandsRetainingResources:desc.retainedReferences options:desc.errorOptions] : 0;
+}
 - (void)dealloc {
+    [_label release];
     [_device release];
     [super dealloc];
 }
