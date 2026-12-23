@@ -3307,16 +3307,16 @@ public:
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
         // Only the verified compositor acquired scanout above. Device
         // registration also needs the logical display installed by setDisplay.
-        if (ports.kernel.scanout && children && children->panel && children->panel->windowEnabled()) {
+        if (ports.kernel.scanout && children && children->panel && children->panel->touchEnabled()) {
             auto panel = children->panel;
             auto pid = ports.selfPid;
             auto version = paths.systemAuditVersion;
             auto enabled = ports.enableDigitizer(
                 [panel, pid, version](bool enable) { return panel->setPointerSubscription(pid, version, enable); },
                 [panel, pid, version] { return panel->popPointer(pid, version); });
-            if (ports.trace) std::fprintf(stderr, "window-hid pid=%u version=%u device=%x enabled=%d\n",
-                                          pid, version, ports.kernel.digitizer, int(enabled));
-            if (enabled) {
+            if (ports.trace) std::fprintf(stderr, "%s-hid pid=%u version=%u device=%x enabled=%d\n",
+                panel->windowEnabled() ? "window" : "test", pid, version, ports.kernel.digitizer, int(enabled));
+            if (enabled && panel->windowEnabled()) {
                 ports.kernel.panelPower = [panel, pid, version](uint32_t token) {
                     panel->panelPower(pid, version, token);
                 };

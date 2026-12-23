@@ -1036,7 +1036,7 @@ class AppTransactions:
 
 # 24C69 first-boot readiness, scene lifecycle, watchdog, and app-switching markers.
 BOOT_SHUTDOWN_REASONS = frozenset((
-    "window-close", "guest-exit", "budget-timeout", "instruction-budget",
+    "window-close", "test-stop", "guest-exit", "budget-timeout", "instruction-budget",
     "no-frame", "guest-abort", "critical-child", "error",
 ))
 BOOT_SHUTDOWN = re.compile(r"boot-shutdown reason=([a-z0-9-]+) exit=(-?[0-9]{1,10})")
@@ -1679,8 +1679,10 @@ def classify_runtime_exit(report):
     timed_out = bool(report.get("timedOut"))
     diag = (report.get("runtimeDiagnostic") or {}).get("text", "")
     if shutdown:
+        normal = shutdown["reason"] in ("window-close", "guest-exit") or (
+            shutdown["reason"] == "test-stop" and report.get("bootTouchTest") is True)
         return {"category": shutdown["reason"],
-                "clean": shutdown["exitCode"] == 0 and exit_code == 0 and shutdown["reason"] in ("window-close", "guest-exit"),
+                "clean": shutdown["exitCode"] == 0 and exit_code == 0 and normal,
                 "exitCode": exit_code, "source": "boot-shutdown", "line": shutdown["line"]}
     if timed_out:
         return {"category": "collector-timeout", "clean": False, "exitCode": exit_code, "source": "collector"}
@@ -2098,8 +2100,11 @@ def main(argv=None):
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
                         help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
-    parser.add_argument("--window", action="store_true",
-                        help="show the boot display in a window (requires --display)")
+    display_mode = parser.add_mutually_exclusive_group()
+    display_mode.add_argument("--window", action="store_true",
+                              help="show the boot display in a window (requires --display)")
+    display_mode.add_argument("--boot-touch-test", action="store_true",
+                              help="run headless touch diagnostics in the evidence directory (requires --display)")
     parser.add_argument("--capture-window-frame", action="store_true",
                         help="also save the first nonuniform compositor frame and compare its stamp to the first paint")
     parser.add_argument("--prepare-log-dirs", action="store_true",
@@ -2114,6 +2119,8 @@ def main(argv=None):
     divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
     if args.window and not args.display:
         parser.error("--window requires --display")
+    if args.boot_touch_test and not args.display:
+        parser.error("--boot-touch-test requires --display")
     if args.capture_window_frame and not args.window:
         parser.error("--capture-window-frame requires --window")
     if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
@@ -2137,7 +2144,9 @@ def main(argv=None):
         command.extend(["--display", args.display])
         if args.window:
             command.append("--window")
-        if not args.window or args.capture_window_frame:
+        if args.boot_touch_test:
+            command.extend(["--boot-touch-test", folder / "touch"])
+        elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
@@ -2147,6 +2156,10 @@ def main(argv=None):
               "preparedLogDirs": [], "preparedUserDirs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
+    if args.boot_touch_test:
+        report.update(bootTouchTest=True, bootTouchTestDir=str(folder / "touch"),
+                      bootTouchTestLimitation="Headless diagnostics do not verify a window first frame, "
+                                              "the home screen, or interaction.")
     try:
         report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
         with host.open("rb") as executable:
@@ -2180,7 +2193,9 @@ def main(argv=None):
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
-        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window,
+        # Host-managed touch snapshots are not panel captures or window paints.
+        report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
+                                   window=args.window,
                                    capture_window=args.capture_window_frame))
         report["exitClassification"] = classify_runtime_exit(report)
         if args.capture_window_frame and report["panelOutput"]["verified"]:
@@ -2190,7 +2205,9 @@ def main(argv=None):
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
-    if args.display and (not args.window or args.capture_window_frame):
+    if args.boot_touch_test:
+        print(report["bootTouchTestLimitation"])
+    elif args.display and (not args.window or args.capture_window_frame):
         print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
     print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
     if "error" in report:

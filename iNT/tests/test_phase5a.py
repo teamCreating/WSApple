@@ -983,7 +983,16 @@ class BootEvidence(unittest.TestCase):
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
-            if "--capture-window-frame" in extra:
+            self.assertEqual("--boot-touch-test" in command, "--boot-touch-test" in extra)
+            if "--boot-touch-test" in extra:
+                touch = self.evidence / "touch"
+                self.assertEqual(command[-4:], ["--display", extra[extra.index("--display") + 1],
+                                                "--boot-touch-test", touch])
+                self.assertNotIn("--frame", command)
+                self.assertNotIn("input", kwargs)
+                self.assertNotIn("stdin", kwargs)
+                touch.mkdir()  # The host, not the collector, owns the new directory.
+            elif "--capture-window-frame" in extra:
                 self.assertEqual(command[-3:], ["--window", "--frame", self.evidence / "panel.bmp"])
             elif "--window" in extra:
                 self.assertEqual(command[-3:], ["--display", extra[extra.index("--display") + 1], "--window"])
@@ -1043,6 +1052,34 @@ class BootEvidence(unittest.TestCase):
             phase5a.main([*self.args, "--window"])
         run.assert_not_called()
         self.assertFalse(self.evidence.exists())
+
+    def test_boot_touch_test_requires_a_headless_display(self):
+        with patch.object(subprocess, "run") as run:
+            for options in ((), ("--display", "2x2", "--window"), ("--display", "2x2", "--capture-window-frame")):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, "--boot-touch-test", *options])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+
+    def test_boot_touch_test_is_diagnostic_even_with_a_matching_panel(self):
+        code, report = self.run_collector("--display", "2x2", "--boot-touch-test", panel=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["targetImagesVerified"])
+        self.assertTrue(report["bootTouchTest"])
+        self.assertEqual(report["bootTouchTestDir"], str(self.evidence / "touch"))
+        self.assertIn("do not verify", report["bootTouchTestLimitation"])
+        self.assertEqual(report["network"], "off")
+        self.assertEqual(report["display"], "2x2")
+        self.assertFalse(report["window"])
+        for key in ("panelOutput", "windowPaint", "windowSwipes"):
+            self.assertNotIn(key, report)
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A"):
+            self.assertEqual(report[key], "unverified")
+        report["bootShutdown"] = {"reason": "test-stop", "exitCode": 0, "line": 2}
+        self.assertTrue(phase5a.classify_runtime_exit(report)["clean"])
+        del report["bootTouchTest"]
+        self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")

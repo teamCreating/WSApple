@@ -1149,3 +1149,11 @@ phase5a-springboard-verify-20261223-132447 中耗尽 125 亿条指令的是 back
 build/phase5a-io-63fdf75-20261223-141743 中第 177 帧上滑，backboardd 17 接收并排空触控，随后实际窗口进入语言选择页。Setup 46 第 20539 行的 92 字节 9c42 在队列满时等待，第 20540 行重试成功。之前只接受 72 字节，导致整段提交失效。按实测区分 72 字节内联和 92 字节单描述符，校验打包长度、端口、线程及重试大小，仅对成功重试计数。未改客体或主屏判定标准。
 
 test_phase5a.py 49 项通过，含跨上下文重试和错配负例。只读回放原日志，配对 65 次初始提交、9 次重激活提交，得到 setup-onboarding，未覆盖原报告。build/phase5a-setup-next-20261223-1451 则未出帧：Setup 发给 profiled 的 532 字节请求已被接收，未见上轮的 96 字节回复，RunningBoard 以 0x8badf00d 终止 Setup，最终预算超时 125。新卷 build/phase5a-setup-clock12-20261223-174403 正在用时钟除数 12 复测，尚无主屏证据。
+
+## 2026-12-23 18:28:06 UTC+08:00 · Phase 5A · 独立验证客体面板和触摸设备
+
+build/phase5a-setup-clock12-20261223-174403 中 Setup 收到 profiled 的 96 字节回复，backboardd 送显到第 5976 帧。宿主窗口最小化，只有第 3 帧 panel.bmp，没有 system-paint 或上滑。为避免内存争用，主动终止这一轮，phase5a.json 记录 4294967295，窗口未验证。比较三轮 SpringBoard 处理 Setup 前期 FrontBoard 请求区间内的首末时钟样本，折算宿主时间约 12.40、83.66、5.20 秒；这不是精确 IPC 时延，不能只归因于 profiled 或时钟除数。
+
+新增显式断网的 --boot-touch-test。仅由原有已校验的 backboardd 注册虚拟触摸屏，按独立目录中的编号请求保存原图、分时投递上滑或点按。按订阅、有效期、帧序号和队列状态核对，点按还检查图像一致。侧键、窗口绘制及窗口验收不变。没有写入认证、激活或 Setup 完成状态。
+
+x64 iuwp-touch.exe 编译通过，codesign-panel-test.exe build/signed-probe、boot_touch_test.exe（除数 1、4、64）及 test_phase5a.py 的 51 项测试通过。build/phase5a-touch-12-20261223-1826 已开始独立冷启动，SpringBoard 18 已加载，backboardd 17 version 32 注册 test-hid。仍待真实画面和触控验证。

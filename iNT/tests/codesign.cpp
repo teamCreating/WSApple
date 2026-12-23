@@ -213,7 +213,8 @@ static bool checkBootPanel() {
     if (!mapping) return false;
     BootPanel worker(display, mapping.get());
     mapping.reset();
-    if (supervisor.windowEnabled() || worker.windowEnabled() || worker.setPointerSubscription(13, 23, true))
+    if (supervisor.windowEnabled() || worker.windowEnabled() || supervisor.touchEnabled() ||
+        worker.touchEnabled() || worker.setPointerSubscription(13, 23, true))
         return false;
     BootPanel::Stamp stamp{13, 23, 1, 42, 0}, received{};
     Frame source{}, copy{};
@@ -255,7 +256,8 @@ static bool checkPanelPointers() {
     frame.width = 4;
     frame.height = 2;
     frame.bgra.resize(32);
-    if (!panel.windowEnabled() || !worker.windowEnabled() || panel.initiallyBlank() ||
+    if (!panel.windowEnabled() || !worker.windowEnabled() || !panel.touchEnabled() || !worker.touchEnabled() ||
+        panel.initiallyBlank() ||
         !worker.initiallyBlank() || !other.initiallyBlank() ||
         panel.setPointerSubscription(13, 23, true) || worker.setPointerSubscription(1, 23, true) ||
         !worker.setPointerSubscription(13, 23, true) || panel.pointerGeneration(owner) ||
@@ -337,6 +339,71 @@ static bool checkPanelPointers() {
     panel.closePointers();
     return !worker.windowEnabled() && !worker.popPointer(14, 25) && !panel.pointerGeneration(shown) &&
            !worker.setPointerSubscription(14, 25, true);
+}
+
+static bool checkPanelTestInput() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 1};
+    BootPanel panel(display, nullptr, BootPanel::Input::test);
+    BootPanel worker(display, panel.handle()), other(display, panel.handle(), true);
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 2;
+    frame.height = 1;
+    frame.bgra.resize(8);
+    frame.bgra[0] = 0xff;
+    if (panel.windowEnabled() || worker.windowEnabled() || other.windowEnabled() ||
+        !panel.touchEnabled() || !worker.touchEnabled() || worker.setButtonSubscription(13, 23, true) ||
+        !worker.setPointerSubscription(13, 23, true) || !worker.publish(frame, stamp) ||
+        panel.pointerGeneration(stamp) || !panel.take(copy, shown) || panel.buttonRoute(shown, GetTickCount64()))
+        return false;
+    const auto route = panel.pointerGeneration(shown);
+    uint64_t polled = 0;
+    auto send = [&](uint32_t id, uint32_t phase, uint32_t sequence = 0) {
+        return panel.pumpPointers(id, [&, sent = false]() mutable -> std::optional<IuwpPointer> {
+            if (sent) return {};
+            sent = true;
+            return IuwpPointer{phase, 1, 0.5f, 0.5f, ++polled};
+        }, sequence);
+    };
+    auto receive = [&](uint32_t phase) {
+        auto p = worker.popPointer(13, 23);
+        return p && p->phase == phase;
+    };
+    // Neither an old snapshot nor a newer, as yet unread frame authorizes DOWN.
+    ++stamp.token;
+    if (!route || !worker.publish(frame, stamp) || send(route, IUWP_POINTER_DOWN, shown.sequence) ||
+        send(route, IUWP_POINTER_DOWN, stamp.sequence) || !panel.take(copy, shown) ||
+        send(route, IUWP_POINTER_DOWN) || send(route, IUWP_POINTER_DOWN, shown.sequence - 1) || polled ||
+        !send(route, IUWP_POINTER_DOWN, shown.sequence) || other.popPointer(13, 23) ||
+        !receive(IUWP_POINTER_DOWN) || send(route, IUWP_POINTER_DOWN, shown.sequence) || polled != 1)
+        return false;
+
+    // Redraw while held. A terminal sample cannot authorize another DOWN,
+    // even in the same poll batch or while the terminal sample is unread.
+    ++stamp.token;
+    if (!worker.publish(frame, stamp) || !send(route, IUWP_POINTER_MOVE) ||
+        panel.pumpPointers(route, [&] {
+            auto phase = polled == 2 ? IUWP_POINTER_UP : IUWP_POINTER_DOWN;
+            return IuwpPointer{phase, 1, 0.5f, 0.5f, ++polled};
+        }) != 1 || !panel.take(copy, shown) || send(route, IUWP_POINTER_DOWN, shown.sequence) || polled != 3 ||
+        !receive(IUWP_POINTER_MOVE) || !receive(IUWP_POINTER_UP) || !send(route, IUWP_POINTER_DOWN, shown.sequence))
+        return false;
+
+    if (!worker.clear(13, 23, stamp.token, 4) || worker.popPointer(13, 23) || panel.pointerGeneration(shown) ||
+        send(route, IUWP_POINTER_UP) || !panel.take(copy, shown) || shown.surface || shown.epoch) return false;
+    stamp.token = 5;
+    if (!worker.publish(frame, stamp) || !panel.take(copy, shown)) return false;
+    const auto fresh = panel.pointerGeneration(shown);
+    if (!fresh || fresh == route || send(route, IUWP_POINTER_DOWN, shown.sequence) ||
+        !send(fresh, IUWP_POINTER_DOWN, shown.sequence) || !worker.setPointerSubscription(13, 23, false) ||
+        !worker.setPointerSubscription(13, 23, true) || worker.popPointer(13, 23) ||
+        send(fresh, IUWP_POINTER_UP) || !send(panel.pointerGeneration(shown), IUWP_POINTER_DOWN, shown.sequence))
+        return false;
+    panel.closePointers();
+    return !worker.touchEnabled() && !panel.touchEnabled() && !worker.popPointer(13, 23) &&
+           !worker.setPointerSubscription(13, 23, true);
 }
 
 static bool checkPanelButton() {
@@ -788,6 +855,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkRestrictMarker()) return 16;
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;
+    if (!checkPanelTestInput()) return 27;
     if (!checkInheritedServiceIdentity()) return 19;
     if (!checkServiceJetsam()) return 20;
     if (!checkPanelButton()) return 21;
