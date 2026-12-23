@@ -188,6 +188,7 @@ class Ports {
         std::vector<uint8_t> bytes;
         uint32_t protection, inFlight;
         std::vector<std::shared_ptr<void>> shared{};
+        std::vector<uint8_t> filePages{}; // Empty for anonymous entries.
         std::shared_ptr<SharedEntry> section{};
         uint64_t sessionAddress = 0;
         uint32_t dataOffset = 0;
@@ -353,7 +354,8 @@ class Ports {
             if (length > (64u << 20) - entryBytes) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
-                                                dataShare, entry.dataOffset, &entry.fileTransport))
+                                                dataShare, entry.dataOffset, &entry.fileTransport,
+                                                &entry.filePages))
                 return error;
         } else {
             entry.bytes.resize(round_up(length));
@@ -391,7 +393,10 @@ class Ports {
             auto size = round_up(length + displacement);
             auto backing = std::span(entry.shared).subspan(offset / kPage, size / kPage);
             if (!copy) {
-                auto kr = guest.mapPages(address, size, mask, flags, current, maximum, backing, 0, entry.purge);
+                auto origins = std::span(entry.filePages);
+                if (!origins.empty()) origins = origins.subspan(offset / kPage, size / kPage);
+                auto kr = guest.mapPages(address, size, mask, flags, current, maximum, backing,
+                                         origins, 0, entry.purge);
                 if (!kr) address += displacement;
                 return kr;
             }

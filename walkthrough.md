@@ -1121,3 +1121,9 @@ phase5a-long-c496c30-01 的 keybagd 退出 71，但 backboardd 18 的首帧 1170
 ## 2026-12-23 06:10:19 UTC+08:00 · Phase 5A · 接入 mincore(78)
 
 phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x136eec，18 最后的非对齐 8 字节 mincore 返回 ENOSYS。对照 tiann/iDroid aa2d258 的 kernel/bsd.cpp 和本仓库 54970af，采用前者的空洞 0x80、溢出 EINVAL 和不可写向量 EFAULT。按 16 KiB 客体页表、栈及缓存权限区分驻留和未调入页，分块写回，不读取被查询内容。是否消除崩溃待冷启动核实。
+
+## 2026-12-23 09:57:25 UTC+08:00 · Phase 5A · 检查上游并移植页来源语义
+
+检查 `origin/codex/ios-runtime-infra` 后确认，`06199a9` 是共同祖先 `15e291d` 之后直接补强 Darwin `mincore` 的提交；其后的提交集中在 Phase 5B 记录和回归，没有发现更晚的 SpringBoard 主屏专用修复。将该提交中与本分支 Phase 5A 直接相关的页来源传播移植到 `Process` 和 Mach 共享页：dyld cache、Mach-O 文件映射、`mmap` 和 `mach_vm_remap` 保留 `fileBacked`，`mincore` 区分驻留匿名页、冷文件页、驻留文件页、匿名空洞和 cache 空洞，并用一次映射遍历分块回写结果。
+
+已用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1` 构建通过；仅有既存的 `Frame::imeCaret` 缺省初始化警告。选择性暂存时保留了未提交的 `fileTail` 工作线（`ports_session.inc`、`vfs/files.hpp`、`bootipc.c` 以及两个重叠头文件中的尾页逻辑），本提交只包含页驻留和文件来源语义。尚未以真实固件冷启动证明主屏图标和 Dock；下一步仍需观察 SpringBoard 是否越过 `libsqlite3`/`mincore` 并取得 `panel.bmp` 的主屏画面证据。
