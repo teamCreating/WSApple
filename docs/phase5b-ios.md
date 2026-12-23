@@ -196,6 +196,25 @@ The restore message timestamp was available in 61 samples. Across those samples,
 
 A subsequent full run from `50f9fe9` used the same host and guest. Calculator and FileManager passed, and all 64 routing restores preserved PID 60916, HWND 15800510 and Favorites on the first capture. P50 was 211.51 ms, P95 was 692.21 ms and the maximum was 718.71 ms. Only P50 met its limit. Of the seven samples above 500 ms, six recorded entry to `WM_SIZE` between 336.04 and 521.25 ms after the restore request. The live G2 check subsequently timed out and the suite exited 1. The two reports and eight captures are under `.local/phase5b/21RK00A5CD-d27ap-24C69-50f9fe9-20261223T011635Z`.
 
+### Restore API comparison
+
+On 2026-12-23, four offline routing runs used host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300 and guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. Both hosts were built before the experiment. The baseline used ShowWindowAsync(SW_RESTORE). The candidate posted WM_SYSCOMMAND with SC_RESTORE to the existing window. The launcher, harness and IPA digests matched across all runs. Each run mapped the embedded framework and passed the first Favorites capture in all 64 timed restores with one PID and HWND.
+
+| Run order | PID / HWND | P50 | P95 | Maximum | Samples without a WM_SIZE timestamp |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Baseline 1 | 47472 / 10229422 | 227.05 ms | 274.40 ms | 315.97 ms | 11 |
+| Candidate 1 | 24496 / 6166422 | 230.46 ms | 304.09 ms | 354.00 ms | 9 |
+| Candidate 2 | 65272 / 21174626 | 229.34 ms | 274.35 ms | 364.58 ms | 10 |
+| Baseline 2 | 11680 / 12916794 | 228.77 ms | 273.22 ms | 289.60 ms | 4 |
+
+All four runs met both percentile targets. No sample exceeded 500 ms. The candidate showed no consistent speedup, so the runtime retains ShowWindowAsync. The previous long delays did not recur during the comparison. The four reports and twelve labeled PNGs are under .local/phase5b/21RK00A5CD-d27ap-24C69-restore-comparison-20261223T012721Z on the test workstation.
+
+### Interactive Microsoft Pinyin check
+
+On 2026-12-23, the unlocked Windows desktop ran real shell shortcuts from c93e3ec on host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, with guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. Calculator history showed 2 + 3 = 5 before the window was minimized (PID 5140, HWND 10818114). The Computer Use window inventory did not expose the taskbar, so taskbar-button restoration remains pending.
+
+In FileManager (PID 34944, HWND 17174484), Computer Use sent keystrokes to Microsoft Pinyin. Its candidate window showed 中文 for zhongwen, and selecting that candidate displayed Start中文 in Example.txt. Cancel preserved the original bytes (5374617274). Reopening the file, selecting 中文 again and saving wrote exactly Start中文 in UTF-8 (5374617274E4B8ADE69687). This exercised the Windows input method through injected keys. Physical keyboard coverage remains pending. The experiment label and byte checks are under .local/phase5b/21RK00A5CD-taskbar-2026-12-23/interactive-20261223T013429Z.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
