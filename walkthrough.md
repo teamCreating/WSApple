@@ -1137,3 +1137,9 @@ phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x13
 检查 `origin/codex/ios-runtime-infra`：本地分支相对共同祖先落后 56 个提交，上游主要是 Phase 5B、RunningBoard、WSM 和验收记录。上游的 `9c19d7b` 只同步已在本地 `ac57422` 存在的 AppleKeyStore 发现/追踪逻辑，未发现可直接解决当前 SpringBoard 阻塞的专用修复，因此不合并大范围上游改动。
 
 使用本轮构建执行 `phase5a.py` 冷启动。`targetImagesVerified=true`，`stat64 /System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore` 已返回 0；SpringBoard 已启动并产生 27 条直接 IPC。最终 `runtimeExitCode=125`（预算超时），`keybagDirectInitExitCode=71`，`appleKeyStoreReady=false`，缺少 `com.apple.applekeystored`，`screenState=no-frame`，`windowPaint.verified=false`。`keybagd` 日志已越过 AppleKeyStore 映像查找，当前阻塞是 `/private/var/keybags/systembag.kb` 不存在/未初始化。
+
+## 2026-12-23 14:11:04 UTC+08:00 · Phase 5A · 修正虚拟 AppleKeyStore 查询的 MIG 接口
+
+phase5a-springboard-verify-20261223-132447 中耗尽 125 亿条指令的是 backboardd 17，SpringBoard 为 18。报告退出 125，首帧通过但没有 F8 记录。keybagd 7 的系统句柄查询返回 unsupported，另外原有状态回复直接把 DER 放在长度位置。参照上游 b835d76，补全 IOService:/IOResources/AppleKeyStore 路径与原路径的映射、虚拟设备的只读系统句柄查询，校验句柄和参数，并为原有的 12 字节内联回复补齐长度、标量数及带外长度。未写入密钥包，未实现密钥操作。
+
+通过实际 Mach 入口验证两种路径、同长度错误路径、标量和内联回复、错误句柄以及短缓冲区。x64 iuwp-io.exe 编译成功，trust_ports-io.exe 返回 0，test_phase5a.py 的 49 项测试通过。真实固件的首次启动、手势及主屏仍待复测。

@@ -419,13 +419,21 @@ public:
             // Match the no-passcode software device used by this guest. Selector 7
             // reports open keybag flags; selectors 17 and 35 return the DER state
             // consumed by MobileKeyBag.
-            if (q->selector == 7 && q->scalarCapacity >= 1 && q->input.empty() &&
-                !q->inputLength && !q->inlineCapacity && !q->outputLength)
-                return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{6}));
-            if ((q->selector == 17 || q->selector == 35) && q->scalarCount == 1 &&
-                q->input.empty() && !q->inputLength && q->inlineCapacity >= 12 &&
-                !q->outputLength) {
-                constexpr std::array<uint32_t, 3> state{0x08300a31, 0x6c73030c, 0x03010273};
+            constexpr uint64_t systemHandle = 0;
+            if (q->selector == 14 || q->selector == 7) {
+                const bool getSystem = q->selector == 14;
+                if (q->scalarCount != (getSystem ? 0u : 1u) || (!getSystem && q->scalars[0] != systemHandle) ||
+                    q->scalarCapacity != 1 || !q->input.empty() || q->inputLength || q->inlineCapacity || q->outputLength)
+                    return response(m, int32_t(0xe00002c2));
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{getSystem ? systemHandle : 6}));
+            }
+            if (q->selector == 17 || q->selector == 35) {
+                if (q->scalarCount != 1 || q->scalars[0] != systemHandle || q->scalarCapacity ||
+                    !q->input.empty() || q->inputLength || q->outputLength)
+                    return response(m, int32_t(0xe00002c2));
+                if (q->inlineCapacity < 12) return response(m, int32_t(0xe00002bf));
+                // MIG counts the inline bytes before the DER and appends the scalar count and OOL size.
+                constexpr std::array<uint32_t, 7> state{12, 0x08300a31, 0x6c73030c, 0x03010273, 0, 0, 0};
                 return response(m, 0, state);
             }
             // Reference-key and wrapping operations require SEP-backed material.
@@ -589,7 +597,7 @@ public:
                 return kr ? response(m, kr) : portReply(m, name);
             }
             if (*path == "IOPower:/IOPowerConnection/IOPMrootDomain") return portReply(m, powerRoot);
-            if (aksService && *path == "IOService:/AppleKeyStore")
+            if (aksService && (*path == "IOService:/IOResources/AppleKeyStore" || *path == "IOService:/AppleKeyStore"))
                 return portReply(m, aksService);
             if (buttons && *path == "IODeviceTree:/buttons") return portReply(m, buttons);
             if (product && *path == "IODeviceTree:/product") return portReply(m, product);
