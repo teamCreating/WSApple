@@ -68,6 +68,7 @@ public:
         auto memory = field<uint64_t>(page.data() + 0x038);
         auto bootTime = field<uint64_t>(page.data() + 0x0a0);
         add("kern.ostype", "Darwin", 1, 1);
+        add("kern.osversion", "24C69", 1, 65);
         // No ExclaveOS coprocessor or specialized boot environment is
         // present on this host. See iDroid kernel/bsd_sysctl.cpp.
         add("kern.exclaves_status", int32_t{0xff}); // EXCLAVES_STATUS_NOT_SUPPORTED
@@ -101,6 +102,7 @@ public:
         add("hw.cpu64bit_capable", 1u);
         add("hw.cachelinesize", uint64_t(field<uint16_t>(page.data() + 0x026)));
         add("hw.tbfrequency", idroid::commpage::kFrequency);
+        add("sysctl.proc_native", 1u);
         add("hw.pagesize32", kPage);
         add("hw.optional.arm64", 1u);
         add("hw.optional.arm.FEAT_PAuth", uint32_t(auth));
@@ -161,6 +163,19 @@ public:
             if (!guest.copyOut(a[3], &length, sizeof length)) return {EFAULT_, true};
             return truncated ? Result{ENOMEM_, true} : Result{0};
         };
+        // Unity and several production runtimes query KERN_PROC_PID before
+        // creating their graphics device.  WSM has no guest debugger, so a
+        // zeroed kinfo_proc is the correct answer for the caller-provided
+        // ABI size.  Keep the size supplied by the guest instead of assuming
+        // one SDK's private struct layout.
+        if (!byName && count == 4 && oid[0] == 1 && oid[1] == 14 && oid[2] == 1 &&
+            oid[3] == guest.ports.selfPid) {
+            uint64_t size = 0;
+            if (!a[3] || !guest.copyIn(a[3], &size, sizeof size) || size == 0 || size > 4096)
+                return {EFAULT_, true};
+            std::vector<uint8_t> process(size);
+            return reply(process, false);
+        }
         if (!byName && guest.network.mode != NetworkMode::off) {
             if (auto interfaces = interfaceList(std::span(oid).first(count))) {
                 if (a[4] || a[5]) return {EPERM_, true};
