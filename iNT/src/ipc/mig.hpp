@@ -38,7 +38,7 @@ class KernelMessages {
     bool finalDyldInfo = false;
 
     // Inline lookup replies follow ioswine libsystem_kernel/src/launchd.c.
-    std::vector<uint8_t> lookup(const idroid::ipc::MsgArgs& m, Bytes request) const {
+    std::vector<uint8_t> lookup(const idroid::ipc::MsgArgs& m, Bytes request, bool trace) const {
         auto name = ioswine::xpc::lookupName(request.subspan(24));
         uint32_t port = name ? displayService(*name) : 0;
         if (name && *name == "com.apple.frontboard.systemappservices") port = frontBoardPort;
@@ -46,7 +46,13 @@ class KernelMessages {
         if (name && *name == "com.apple.trustd") port = trustPort;
         if (name && *name == "com.apple.securityd") port = keychainPort;
         if (name && *name == IUWP_DISPLAY_SERVICE) port = presentPort;
-        auto body = port ? ioswine::xpc::reply(0, true, pid, 1) : ioswine::xpc::reply(name ? 124 : 22);
+        const int error = port ? 0 : name ? 124 : 22;
+        if (trace && name) {
+            std::fprintf(stderr, " lookup=");
+            for (unsigned char c : *name) std::fputc(c > 32 && c < 127 ? c : '?', stderr);
+            std::fprintf(stderr, " lookup-port=%x lookup-error=%d", port, error);
+        }
+        auto body = port ? ioswine::xpc::reply(error, true, pid, 1) : ioswine::xpc::reply(error);
         uint32_t size = uint32_t(body.size()) + (port ? 40u : 24u);
         uint32_t header[] = {(18u << 8) | (port ? 0x80000000u : 0u), size, 0, m.local, 0, 0x20000000,
                              1, port, 0, 17u << 16};
@@ -979,7 +985,7 @@ public:
     std::vector<uint8_t> reply(const idroid::ipc::MsgArgs& m, Bytes request, std::vector<uint8_t>& outOfLine,
                                Create createSemaphore, Destroy destroySemaphore, Entry makeEntry, Map map, Remap remap,
                                Region region, Copy copyVM, Attributes attributes, Context context, References references,
-                               Connection connection, Replace replace) {
+                               Connection connection, Replace replace, bool trace = false) {
         using namespace idroid::ipc;
         using namespace idroid::gen;
         if (ioMain && m.remote == kHostName && m.id == MIG_host_get_io_main && request.size() == 24)
@@ -1139,7 +1145,7 @@ public:
         }
         if (m.remote == bootstrap) {
             if ((m.id == 0x400000cf || m.id == 0x40000324) && request.size() >= 24)
-                return lookup(m, request);
+                return lookup(m, request, trace);
             // launchd protocol_jobmgr.defs. This isolated namespace has no
             // registered external services and is its own root.
             if (m.id == 406 && request.size() == 24) return portReply(m, bootstrap);

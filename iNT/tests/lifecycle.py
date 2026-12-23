@@ -604,7 +604,9 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("TapLamp: touchUpInside -> ON", output)
         # Frame uploads, pointer polls and shutdown share a task-local send right.
         trace = (root / "stderr.log").read_bytes()
-        self.assertEqual(trace.count(b" lookup=org.iuwp.display"), 1)
+        lookups = [line for line in trace.splitlines() if b" lookup=org.iuwp.display " in line]
+        self.assertEqual(len(lookups), 1, lookups)
+        self.assertRegex(lookups[0], rb" lookup-port=[1-9a-f][0-9a-f]* lookup-error=0 ")
         if retained:
             draws = [line for line in trace.splitlines() if line.startswith(b"desktop retained frame=")]
             self.assertTrue(any(line.endswith(b"changed=1") for line in draws), draws)

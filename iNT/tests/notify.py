@@ -19,7 +19,7 @@ def verify_denied(host, sysroot, probe):
             env=clean_session_environment(), capture_output=True, timeout=15,
         )
     if (result.returncode != 30 or b"register-mach status=9" not in result.stdout.splitlines()
-            or b"lookup=com.apple.system.notification_center" not in result.stderr):
+            or b"lookup=com.apple.system.notification_center lookup-port=0 lookup-error=124" not in result.stderr):
         raise RuntimeError(f"unexpected notification lookup outcome {result.returncode}\n"
                            f"{result.stdout[-500:]!r}\n{result.stderr[-2200:]!r}")
     print("Original libnotify reported NOTIFY_STATUS_SERVER_NOT_FOUND after public bootstrap lookup")

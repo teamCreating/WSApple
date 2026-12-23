@@ -1810,11 +1810,7 @@ class Ports {
                 return match;
             }, [&](uint32_t& slot, uint32_t name, bool validateOnly = false) {
                 return replaceSpecial(slot, name, validateOnly);
-            });
-            if (trace && m.remote == KernelMessages::bootstrap && request.size() >= 24) {
-                auto name = ioswine::xpc::lookupName(Bytes(request).subspan(24));
-                if (name) std::fprintf(stderr, " lookup=%.*s", int(name->size()), name->data());
-            }
+            }, trace);
             using namespace idroid::gen;
             if (trace && (threadControl || m.id == MIG_host_get_io_main)) {
                 const bool returnedPort = bytes.size() == 40 && (field<uint32_t>(bytes.data()) & complexMessage);

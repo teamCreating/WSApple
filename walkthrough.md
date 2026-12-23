@@ -1536,3 +1536,9 @@ Replace the caller-sized empty process response with a fixed 648-byte user64_kin
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
 
 Build an output-only RemoteIO test with the iOS AudioToolbox client. Log each OSStatus and count frames from actual callbacks. Require callback delivery before reporting success. Rebuilt the guest objects and linked the test suite with ld64.py. With and without matching 24C69 AudioToolbox, AudioToolboxCore, AVFAudio and CoreAudio resources in the independent staging tree, creation and callback registration returned 0. AudioUnitInitialize returned 268435459 (MACH_SEND_INVALID_DEST), disposal returned 0 and the probe exited 4. No audio was played. The trace includes unresolved AURemoteIOServer requests. The arm64e dispatch, pthread and application IOSurface tests passed. Fetched origin and verified main and codex/phase5b-ios had no missing commits.
+
+## 2026-12-23T15:02:27.7601301+08:00 — Trace local bootstrap lookup results separately from Mach transport
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Report the port and XPC error from the reply builder, avoiding a second parse of each traced lookup. Restrict service names to printable characters. The denied libnotify control passed. After correcting a test regex and limiting failure output to the matching line, both TapLamp window modes passed. Phigros 4.2.0 build 5 in a 1280x720 window reported 10 AURemoteIOServer and 7 AudioSession lookups with port zero and error 124, then exited 125 at libunwind+0x3890. The standalone RemoteIO client saw the same missing endpoint and returned MACH_SEND_INVALID_DEST from initialization.
