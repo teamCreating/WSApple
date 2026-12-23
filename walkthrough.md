@@ -1177,3 +1177,11 @@ build/phase5a-prefs-12-20261223-1856 中，cfprefsd 收到 SpringBoard 的审计
 复用 build/phase5a-prefcheck-12-20261223-1904 的独立诊断轮，仅通过 boot-touch-test 的真实 HID 路径操作客体。先从欢迎页上滑，选择 English；随后在国家列表中连续上滑，最终按实际帧选择了可见地区，Setup 依次显示 Appearance 页面。快照请求 1、3、4、6、8、10、11、13、14、16、18、20、24、26、28、32、34、36、38、41、43、45、47、49、51 均由 backboardd 生成 1170x2532 原图；上滑和点按请求的 DOWN/UP 由 test-hid 记录。Appearance 页的 Default/Medium 单选项可真实切换，证明 SpringBoard 触摸链仍可达。
 
 之后 SpringBoard worker 17 退出，backboardd 仍保留最后的 Appearance 合成帧（sequence=5456），pointer subscription 变为 generation=0，后续触摸被诊断模式按订阅状态拒绝。请求 53 正常停止宿主。phase5a.json：runtimeExitCode=0、timedOut=false、firstFrame/homeScreen/interaction=unverified、screenState=no-frame；Setup 已 launched 且 suspended/resumed，但 terminatedUnexpectedly=true、postSwipeReactivated=false；applekeystored 仍缺失。该轮确认启动链进入真实 Setup 和 Appearance，不宣称主屏成功。
+
+## 2026-12-23 22:46:54 UTC+08:00 · Phase 5A · 补足外观预览、Dock 与默认壁纸资源
+
+复核 phase5a-prefcheck-12-20261223-1904：backboardd 18 首先耗尽 1000 亿条指令，SpringBoard 17 随后 exit(0)。卷上地区是 en_CK，文字档位为 Medium。改用 6000 亿条指令，在 phase5a-resume-12-20261223-2229 以独立副本、断网、时钟除数 12 复测。Setup 44 仍从欢迎页开始，触摸请求 3 的六次采样、请求 7 的 English 点按后分别在第 588、622 帧看到语言和地区列表。请求 9 正常停止，退出码 0，没有 Setup 看门狗或异常退出；仍未验证主屏或 Settings。
+
+旧轮 Setup 46 在 183538 至 183592 行查询预览 PNG 时返回 ENOENT，lsd 30 在 7388 行打开 AppPlaceholders 也返回 ENOENT。固件提取按目录只取直属文件，因此在 phase5a.paths 显式列出三个浅色 LTR 预览及其 assets、Setup 和 Settings 的框架、MobilePhone 与 17 个固件原位占位包，以及 iPhone14,7 默认集合 62879BFA-F700-4384-83E1-7AD1CC0D0817 下 7565 的 390x844@3 前后景和各自 assets。Safari、信息和音乐是原版占位资源，不是安装或允许启动应用。Siri.app 标识 com.apple.siri 与布局的 com.apple.SiriApp 不匹配，未纳入。
+
+复制 24C69 完整测试根到 build/phase5a-dock-root-24C69-2244，在副本中从本机同版 IPSW 按新增的 40 项提取并核对。解析各 main.caml，解码 src 后逐一检查：Default、Medium、Large 分别 16、10、10 个引用，壁纸 Background、Floating 分别 2、11 个引用，无缺失。test_phase5a.py 52 项通过，git diff --check 通过。预览内置的主屏图片不算实际主屏；不改启动授权、激活或设置状态。

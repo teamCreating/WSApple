@@ -450,6 +450,33 @@ class BootEvidence(unittest.TestCase):
                        "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
 
+    def test_d27_setup_and_home_resources(self):
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = set(paths.read_text(encoding="utf-8").splitlines())
+        for size in ("default", "medium", "large"):
+            preview = f"Applications/Setup.app/LTR-Light-{size}~iphone.ca"
+            self.assertIn(preview, extra)
+            self.assertIn(preview + "/assets", extra)
+        # Only Phone is an installed app on this OS volume. Keep the other
+        # Dock bundles in the directory LaunchServices scans for placeholders.
+        self.assertIn("Applications/MobilePhone.app", extra)
+        for app in ("MobileSafari", "MobileSMS", "Music"):
+            self.assertIn(f"System/Library/AppPlaceholders/{app}.app", extra)
+            self.assertNotIn(f"Applications/{app}.app", extra)
+        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI"):
+            self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
+        self.assertIn("Library/Wallpaper/DefaultWallpapers~iphone.plist", extra)
+        self.assertIn("Library/Wallpaper/Collections/Collections~iphone.plist", extra)
+        collection = "Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection"
+        size = "390w-844h@3x~iphone"
+        wallpaper = f"{collection}/Wallpapers/7565.iOS_17-{size}.wallpaper"
+        self.assertIn(collection, extra)
+        self.assertIn(wallpaper, extra)
+        for layer in ("Background", "Floating"):
+            animation = f"{wallpaper}/7565.iOS_17_{layer}-{size}.ca"
+            self.assertIn(animation, extra)
+            self.assertIn(animation + "/assets", extra)
+
     def test_direct_keybag_worker_does_not_verify_the_user_service(self):
         workers = self.folder / "workers"
         workers.mkdir()
