@@ -1600,3 +1600,11 @@ Reuse the local compositor timer and the original run loop modes. Check the targ
 The SDK-free scene probe changed the captured center pixel from the initial blue to green after callbacks with and without an argument, pause, removal, rescheduling and invalidation. Strict compilation, both paging tests and the 17 lifecycle cases passed. The 20-tap run measured 26.0 ms median and 31.8 ms P95 from dequeue to submission. This run overlapped host file enumeration and does not establish a latency improvement.
 
 Phigros 4.2.0 build 5 at 1280x720 progressed from zero observed Unity callbacks in the control to at least 420 application callbacks over 14 UIKit submissions. The application reported a local bundle provider failure after opening and reading all 1,216 bytes. The capture still contained a single black color, Unity selected Null Device, and all 61,347 and 576,288 submitted audio frames were silent.
+
+## 2026-12-23T17:38:35.3012976+08:00 — Share a Vulkan BGRA8 clear and readback operation across display clients
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Extend the optional WSM reims bridge with a versioned, synchronous render pass taking an RGBA clear color. Use the same locked texture cache, queue, completion check and padded readback as the upload path. Older libraries still support blits. The new operation rejects non-finite colors and invalid lengths.
+
+Host-only tests used an Intel Arc 130T, driver 32.0.101.8991. All six wsm-display and four wsm-vgpu tests passed including Vulkan, D3D12 and DXGI. Two clear colors at each of 17x3, 1280x720 and 1x1 matched every active pixel and preserved padding. The runtime reports a possible color conversion precision difference from Metal. No guest device was exercised in this step.

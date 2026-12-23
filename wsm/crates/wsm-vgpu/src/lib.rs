@@ -9,8 +9,9 @@ use windows_sys::Win32::{
 };
 
 type Submit = unsafe extern "C" fn(u32, u32, u32, *const u8, *mut u8) -> i32;
+type Clear = unsafe extern "C" fn(u32, u32, u32, f64, f64, f64, f64, *mut u8) -> i32;
 type Control = unsafe extern "C" fn(u32, u32, *const u8, usize, *mut u8, usize) -> i32;
-static BACKEND: OnceLock<(std::path::PathBuf, Submit, Option<Control>)> = OnceLock::new();
+static BACKEND: OnceLock<(std::path::PathBuf, Reims)> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Context {
@@ -19,7 +20,9 @@ pub struct Context {
     pub va_span: u64,
 }
 
+#[derive(Clone, Copy)]
 pub struct Reims {
+    clear: Option<Clear>,
     submit: Submit,
     dispatch: Option<Control>,
 }
@@ -68,19 +71,29 @@ impl Reims {
                     GetProcAddress(module, c"wsm_reims_control_v1".as_ptr().cast()).map(|proc| {
                         std::mem::transmute::<unsafe extern "system" fn() -> isize, Control>(proc)
                     });
-                if BACKEND.set((path.clone(), submit, dispatch)).is_err() {
+                let clear = GetProcAddress(module, c"wsm_reims_clear_bgra_v1".as_ptr().cast()).map(
+                    |proc| std::mem::transmute::<unsafe extern "system" fn() -> isize, Clear>(proc),
+                );
+                if BACKEND
+                    .set((
+                        path.clone(),
+                        Self {
+                            submit,
+                            dispatch,
+                            clear,
+                        },
+                    ))
+                    .is_err()
+                {
                     FreeLibrary(module);
                 }
             }
         }
-        let (loaded, submit, dispatch) = BACKEND.get().unwrap();
+        let (loaded, backend) = BACKEND.get().unwrap();
         if *loaded != path {
             return Err("cannot change the reims-vgpu DLL in a live process".into());
         }
-        Ok(Self {
-            submit: *submit,
-            dispatch: *dispatch,
-        })
+        Ok(*backend)
     }
 
     fn request(&self, op: u32, arg: u32, data: &[u8], capacity: usize) -> Result<Vec<u8>, String> {
@@ -150,6 +163,46 @@ impl Reims {
         self.request(7, ring, &[], 0).map(drop)
     }
 
+    fn validate_layout(
+        width: u32,
+        height: u32,
+        stride: u32,
+        available: usize,
+    ) -> Result<(), String> {
+        let size = u64::from(stride) * u64::from(height);
+        if !(1..=16384).contains(&width)
+            || !(1..=16384).contains(&height)
+            || stride < width * 4
+            || size > 256 * 1024 * 1024
+            || size > available as u64
+        {
+            return Err("invalid reims-vgpu BGRA8 layout".into());
+        }
+        Ok(())
+    }
+
+    /// Submit a color-only render pass and synchronously read back active BGRA pixels.
+    pub fn clear_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        stride: u32,
+        rgba: [f64; 4],
+        output: &mut [u8],
+    ) -> Result<(), String> {
+        Self::validate_layout(width, height, stride, output.len())?;
+        let clear = self
+            .clear
+            .ok_or("WSM_REIMS_DLL lacks wsm_reims_clear_bgra_v1")?;
+        let [r, g, b, a] = rgba;
+        // SAFETY: the exclusive slice covers every row until the call returns.
+        let code = unsafe { clear(width, height, stride, r, g, b, a, output.as_mut_ptr()) };
+        if code != 0 {
+            return Err(format!("reims-vgpu clear failed (code {code})"));
+        }
+        Ok(())
+    }
+
     /// Process one BGRA8 plane at byte offset zero. Only active pixels
     /// are written. The caller holds the frame lease until this returns.
     pub fn blit(
@@ -160,15 +213,7 @@ impl Reims {
         pixels: &[u8],
         output: &mut [u8],
     ) -> Result<(), String> {
-        let size = u64::from(stride) * u64::from(height);
-        if !(1..=16384).contains(&width)
-            || !(1..=16384).contains(&height)
-            || stride < width * 4
-            || size > 256 * 1024 * 1024
-            || size > pixels.len().min(output.len()) as u64
-        {
-            return Err("invalid reims-vgpu BGRA8 layout".into());
-        }
+        Self::validate_layout(width, height, stride, pixels.len().min(output.len()))?;
         // Both buffers are disjoint and cover every row for the synchronous call.
         let code =
             unsafe { (self.submit)(width, height, stride, pixels.as_ptr(), output.as_mut_ptr()) };
@@ -328,6 +373,37 @@ mod tests {
         gpu.close_context(first.id).unwrap();
         assert!(gpu.control(first.id, &command).is_err());
         gpu.close_context(next.id).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a Vulkan GPU and WSM_REIMS_DLL, see docs/reims-vgpu.md"]
+    fn reims_vulkan_bgra_clear() {
+        let mut gpu = Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
+        for (width, height, stride) in [(17, 3, 71), (1280, 720, 5120), (1, 1, 4)] {
+            let len = (stride * height) as usize;
+            let mut out = vec![0xa5; len];
+            assert!(
+                gpu.clear_bgra(width, height, stride, [0.; 4], &mut out[1..])
+                    .is_err()
+            );
+            assert!(
+                gpu.clear_bgra(width, height, stride, [f64::NAN; 4], &mut out)
+                    .is_err()
+            );
+            assert!(out.iter().all(|&b| b == 0xa5));
+            for (rgba, expected) in [
+                ([0.2, 0.4, 0.6, 1.0], [153, 102, 51, 255]),
+                ([1., 0., 0., 1.], [0, 0, 255, 255]),
+            ] {
+                gpu.clear_bgra(width, height, stride, rgba, &mut out)
+                    .unwrap();
+                for row in out.chunks_exact(stride as usize) {
+                    let (active, padding) = row.split_at(width as usize * 4);
+                    assert!(active.chunks_exact(4).all(|pixel| pixel == expected));
+                    assert!(padding.iter().all(|&v| v == 0xa5));
+                }
+            }
+        }
     }
 
     #[test]
