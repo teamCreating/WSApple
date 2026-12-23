@@ -68,6 +68,7 @@ if __name__ == "__main__":
     link = [*linker(), "-arch", "arm64", "-platform_version", "ios", "17.0", "17.0", "-fixup_chains"]
     build_frameworks(link)
     subprocess.run([*link, "-o", "build/metalpass", "-e", "_main", "build/metalpass.o",
+                    "tests/system/CoreFoundation.tbd",
                     "tests/system/libSystem.tbd", "tests/system/Metal.tbd", "tests/system/Foundation.tbd",
                     "tests/system/objc.tbd", "tests/system/QuartzCore.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/remoteio", "-e", "_main", "build/remoteio.o",

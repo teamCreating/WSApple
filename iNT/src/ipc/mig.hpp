@@ -742,6 +742,7 @@ public:
     Present present;
     PlayAudio playAudio;
     ClearTexture clearTexture;
+    GpuCommand gpuCommand;
     std::vector<uint8_t> gpuPixels;
     std::vector<float> audioSamples;
     PollPointer pollPointer;
@@ -756,6 +757,27 @@ public:
                                 const std::function<uint32_t(bool)>& boardInstance = {}) {
         // GPU and audio may run between a user input event and its one-shot UI reply.
         // Consume no clipboard, document or caret state on this path.
+        if (m.id == IUWP_GPU_COMMAND) {
+            if (!gpuCommand) return response(m, badId);
+            static_assert(sizeof(IuwpGpuRequest) == 40);
+            if (request.size() != 72 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            const auto q = field<IuwpGpuRequest>(request.data() + 32);
+            const bool draw = q.op == IuwpDraw;
+            const size_t size = size_t(q.width) * q.height * 4;
+            if (q.op < IuwpLibrary || q.op > IuwpRelease || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+                bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
+                q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
+                size > IUWP_GPU_MAX_BYTES || draw != bool(size) || draw != bool(q.pixels) ||
+                q.pixels > UINT64_MAX - size) return response(m, invalidArgument);
+            std::vector<uint8_t> data(q.length);
+            if (q.length && !read(q.data, data.data(), data.size())) return response(m, 1);
+            gpuPixels.resize(size);
+            if (draw && !read(q.pixels, gpuPixels.data(), size)) return response(m, 1);
+            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, data, q.width, q.height, gpuPixels)};
+            if (draw && result[0] && !write(q.pixels, gpuPixels.data(), size)) return response(m, 1);
+            return response(m, 0, result);
+        }
         if (m.id == IUWP_GPU_CLEAR) {
             if (!clearTexture) return response(m, badId);
             if (request.size() != 80 || field<uint32_t>(request.data() + 24) != 0 ||

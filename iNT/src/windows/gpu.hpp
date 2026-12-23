@@ -6,11 +6,12 @@
 #include <bit>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 
 namespace iuwp {
 // The DLL path is host configuration. The application can only submit
 // bounded commands with copied arguments through its presentation port.
-inline ClearTexture gpuClear(bool trace, std::function<std::string()>& deviceName) {
+inline ClearTexture gpuClear(bool trace, std::function<std::string()>& deviceName, GpuCommand& command) {
     const DWORD count = GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0);
     if (!count) return {};
     std::wstring path(count, L'\0');
@@ -32,6 +33,22 @@ inline ClearTexture gpuClear(bool trace, std::function<std::string()>& deviceNam
             std::array<char, 256> value{};
             if (name(value.data(), uint32_t(value.size())) || value.back()) return {};
             return value.data();
+        };
+    }
+    using Open = void* (*)();
+    using Close = void (*)(void*);
+    using Submit = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, const uint8_t*, uint32_t,
+                               uint32_t, uint32_t, uint8_t*);
+    auto open = std::bit_cast<Open>(GetProcAddress(module, "wsm_reims_client_v1"));
+    auto close = std::bit_cast<Close>(GetProcAddress(module, "wsm_reims_close_v1"));
+    auto submit = std::bit_cast<Submit>(GetProcAddress(module, "wsm_reims_command_v1"));
+    if (open && close && submit) {
+        std::shared_ptr<void> client(open(), close);
+        command = [client, submit](uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
+                                   uint32_t w, uint32_t h, std::span<uint8_t> out) -> uint32_t {
+            if (data.size() > IUWP_GPU_LIBRARY_LIMIT || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+                size_t(w) * h * 4 != out.size()) return 0;
+            return submit(client.get(), op, a, b, data.data(), uint32_t(data.size()), w, h, out.data());
         };
     }
     return [fn, trace, calls = 0u](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) mutable {

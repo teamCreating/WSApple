@@ -22,6 +22,9 @@ class GPU(unittest.TestCase):
             shutil.copyfile(BUILD / "Runtime/iUWPUIKit.dylib", runtime / "iUWPUIKit.dylib")
             for name in ("metal", "metalpass"):
                 shutil.copyfile(BUILD / name, root / "App" / name)
+            shaders = Path(__file__).resolve().parents[2] / "wsm/target/reims-vgpu/tests/shaders"
+            for name in ("render_small.metallib", "render_flat.metallib"):
+                shutil.copyfile(shaders / name, root / "App" / name)
 
             def launch(program, code, enabled=True, frame=None):
                 env = os.environ.copy()
@@ -48,6 +51,7 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture)
+            self.assertEqual(result.stderr.count(b"iUWPGPU draw vertices=3 status=0"), 2)
             # The backend samples trace output. The guest checks both complete readbacks.
             self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
             self.assertIn(b"iUWPGPU nextDrawable 37.0x19.0 format=80", result.stderr)

@@ -20,6 +20,15 @@ typedef struct { UInt x, y, width, height; } Scissor;
 extern id MTLCreateSystemDefaultDevice(void);
 extern long write(int, const void *, UInt);
 extern void *memset(void *, int, UInt);
+extern int open(const char *, int, ...), close(int);
+extern long read(int, void *, UInt);
+extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
+@interface MTLRenderPipelineDescriptor
++ (instancetype)new;
+@property(readonly) id vertexDescriptor;
+@property(retain) id vertexFunction, fragmentFunction;
+- (id)colorAttachments;
+@end
 
 @interface MTLCommandBufferDescriptor
 + (id)new;
@@ -35,6 +44,8 @@ extern void *memset(void *, int, UInt);
 @property UInt storageMode, usage, pixelFormat, textureType, arrayLength, depth, mipmapLevelCount;
 @end
 @interface ColorAttachment
+@property UInt format;
+@property UInt pixelFormat;
 @property(retain) id texture;
 @property UInt loadAction, storeAction;
 @property Color clearColor;
@@ -48,6 +59,15 @@ extern void *memset(void *, int, UInt);
 - (ColorAttachment *)objectAtIndexedSubscript:(UInt)index;
 @end
 @protocol MetalObjects
+- (id)attributes;
+- (id)newLibraryWithData:(id)data error:(id *)error;
+- (id)newFunctionWithName:(id)name;
+- (UInt)functionType;
+- (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
+- (void)setRenderPipelineState:(id)pipeline;
+- (void)setVertexBytes:(const void *)bytes length:(UInt)length atIndex:(UInt)index;
+- (void)setFragmentBytes:(const void *)bytes length:(UInt)length atIndex:(UInt)index;
+- (void)drawPrimitives:(UInt)type vertexStart:(UInt)start vertexCount:(UInt)count;
 - (UInt)registryID;
 - (id)newCommandQueue;
 - (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count;
@@ -321,6 +341,86 @@ static int aspects(id device, id queue, id color) {
     return 0;
 }
 
+static id shader(id device, const char *path, id name) {
+    int fd = open(path, 0);
+    if (fd < 0) return 0;
+    uint8_t bytes[16384];
+    long n = read(fd, bytes, sizeof bytes);
+    close(fd);
+    if (n <= 0 || n >= (long)sizeof bytes) return 0;
+    id data = dispatch_data_create(bytes, n, 0, 0);
+    id library = [device newLibraryWithData:data error:0];
+    [data release];
+    id function = [library newFunctionWithName:name];
+    if ([library newFunctionWithName:@"missing_entry"]) return 0;
+    [library release];
+    return function;
+}
+
+static int draw(id device, id queue) {
+    id v = shader(device, "/App/render_small.metallib", @"render_small");
+    id f = shader(device, "/App/render_flat.metallib", @"render_flat");
+    if ([v functionType] != 1 || [f functionType] != 2) return 51;
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = v;
+    desc.fragmentFunction = f;
+    [v release];
+    [f release];
+    ColorAttachment *format = [[desc colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 70;
+    id error = 0;
+    if ([device newRenderPipelineStateWithDescriptor:desc error:&error] || !error) return 52;
+    format.pixelFormat = 80;
+    ColorAttachment *attribute = [[[desc vertexDescriptor] attributes] objectAtIndexedSubscript:30];
+    attribute.format = 31; // MTLVertexFormatFloat4
+    if (!attribute || [device newRenderPipelineStateWithDescriptor:desc error:0]) return 58;
+    attribute.format = 0;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    [(id)desc release];
+    if (!pipeline) return 53;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+        width:width height:height mipmapped:0];
+    td.usage = 4;
+    td.storageMode = 0;
+    id texture = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.texture = texture;
+    c.loadAction = 2;
+    c.storeAction = 1;
+    c.clearColor = (Color){0, 0, 1, 1};
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 54;
+    [enc setRenderPipelineState:pipeline];
+    [pipeline release];
+    float shape[] = {-1, -1, 4, 4}, color[] = {1, 0, 0, 1};
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    [enc setScissorRect:(Scissor){2, 3, 9, 8}];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    color[0] = 0;
+    color[1] = 1;
+    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    [enc setScissorRect:(Scissor){8, 7, 6, 5}];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    memset(shape, 0, sizeof shape);
+    memset(color, 0, sizeof color);
+    [enc endEncoding];
+    if (!matches(texture, 0)) return 55;
+    [cmd commit];
+    if ([cmd status] != 4) return 56;
+    uint32_t out[height][width];
+    [texture getBytes:out bytesPerRow:sizeof out[0] fromRegion:(Region){0,0,0,width,height,1} mipmapLevel:0];
+    for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+        uint32_t expected = x >= 8 && x < 14 && y >= 7 && y < 12 ? 0xff00ff00 :
+                            x >= 2 && x < 11 && y >= 3 && y < 11 ? 0xffff0000 : 0xff0000ff;
+        if (out[y][x] != expected) return 57;
+    }
+    [texture release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -420,6 +520,8 @@ int main(void) {
         [incomplete commit];
         if ([incomplete status] != 5 || !matches(texture, expected[1])) return 8;
         error = aspects(device, queue, texture);
+        if (error) return error;
+        error = draw(device, queue);
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;

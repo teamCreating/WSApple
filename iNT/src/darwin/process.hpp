@@ -3365,6 +3365,7 @@ public:
         if (!paths.systemMode() && ports.kernel.presentPort) {
             ports.kernel.playAudio = paths.playAudio;
             ports.kernel.clearTexture = paths.clearTexture;
+            ports.kernel.gpuCommand = paths.gpuCommand;
             if (paths.metalPlugin && paths.clearTexture) {
                 ports.enableMetal();
                 ports.kernel.gpuName = paths.gpuName;

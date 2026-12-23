@@ -667,6 +667,7 @@ dependencies = [
 name = "wsm-reims"
 version = "0.1.0"
 dependencies = [
+ "metal2vulkan",
  "reims-vgpu",
  "reims-vgpu-graphics",
  "reims-vgpu-vulkan",

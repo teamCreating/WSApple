@@ -26,6 +26,14 @@
 #define IUWP_AUDIO_OUTPUT 20u
 #define IUWP_AUDIO_MAX_FRAMES 4096u
 #define IUWP_GPU_CLEAR 21u
+#define IUWP_GPU_COMMAND 22u
+#define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
+enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease };
+typedef struct {
+    uint64_t data, pixels;
+    uint32_t op, a, b, length, width, height;
+} IuwpGpuRequest;
+uint32_t iuwp_gpu_command(IuwpGpuRequest request);
 #define IUWP_GPU_MAX_DIMENSION 16384u
 #define IUWP_GPU_MAX_BYTES (64u * 1024u * 1024u)
 typedef struct { double red, green, blue, alpha; } IuwpClearColor;

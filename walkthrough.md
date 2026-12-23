@@ -1731,3 +1731,13 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 IUWP_AUDIO_LOW_LATENCY=1 requests a shorter supported shared period and limits queued audio with room for scheduling jitter. The refill budget grows after an empty refill and recovers after one stable second. Empty queries at open and drain report a consistent endpoint capacity. Both PCM configurations drained 4,800 frames and RemoteIO silence, signal and rate switching passed. Keep this mode disabled by default because a shorter queue can increase empty refills.
 
 Phigros 4.2.0 build 5, client network. The device reported a 480-frame minimum and default at 48 kHz. Before queue tuning, av-20261223T215118+0800 averaged 13.92 ms of padding at writes with 5 empty refills in 1,638 writes. Tuned run av-20261223T215458+0800 averaged 13.308 ms with 10 in 1,564. These are queue observations only. All 512,701 frames were silent despite matching WASAPI counts and advancing clocks. The new report distinguishes those outcomes. The process exited 0 and the regression exited 1 with a solid frame, missing compiler service, failed pipeline and silence.
+
+## 2026-12-23T22:09:43.1195093+08:00 — Draw precompiled iOS Metal functions through the shared Vulkan backend
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+The Windows host now scopes library, function and pipeline handles to a client. The plug-in reports the function stage from metallib metadata, validates the actual vertex attributes and snapshots inline arguments, viewport and scissor at each draw. The shared Rust bridge loads the BGRA8 destination, draws and reads back synchronously. Support is limited to simple single-target passes with inline data at slot zero. Each draw still transfers the full target. Runtime MSL compilation remains unavailable.
+
+Both GPU tests passed. Probe draw-20261223T220551 checked all 703 pixels after overlapping draws using the pinned render_small and render_flat libraries. Invalid formats, active vertex attributes and missing function names were rejected. Module, audio, five display and 17 lifecycle tests passed. UIKit dequeue to submission measured median 19.430 ms and P95 31.911 ms over 20 events, excluding host input and scanout.
+
+Phigros 4.2.0 build 5 with client networking in av-20261223T220604+0800 exited 0 but failed media regression. Its solid 1280x720 capture differed from four sampled 720x1280 presentations. Twelve sampled source requests, no sampled binary requests, zero successful sampled pipelines and 553,559 silent frames. The resource provider also reported an invalid path.

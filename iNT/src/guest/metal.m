@@ -57,6 +57,11 @@ __attribute__((objc_root_class))
 @end
 @interface NSString : NSObject
 @property(readonly) UInt length;
+@property(readonly) const char *UTF8String;
+- (UInt)lengthOfBytesUsingEncoding:(UInt)encoding;
+@end
+@interface NSError : NSObject
++ (id)errorWithDomain:(id)domain code:(long)code userInfo:(id)info;
 @end
 @interface _MTLDevice : NSObject
 - (id)newLibraryWithSource:(NSString *)source options:(id)options error:(id *)error;
@@ -435,6 +440,110 @@ static _Bool validAspect(Attachment *a, IUWPGPUTexture *color, _Bool stencil) {
 
 typedef struct { double x, y, width, height, nearZ, farZ; } Viewport;
 typedef struct { UInt x, y, width, height; } Scissor;
+extern id dispatch_data_create_map(id, const void **, size_t *);
+extern size_t dispatch_data_get_size(id);
+extern size_t strlen(const char *);
+
+// Object names are local to the application's presentation endpoint.
+@interface IUWPGPUObject : NSObject {
+@public
+    uint32_t handle;
+}
+@property(nonatomic, retain) id device, label;
+@end
+@implementation IUWPGPUObject
+- (void)dealloc {
+    if (handle) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=handle});
+    [_device release];
+    [_label release];
+    [super dealloc];
+}
+@end
+@interface IUWPGPUFunction : IUWPGPUObject
+@property(nonatomic, copy) NSString *name;
+@end
+@implementation IUWPGPUFunction
+- (UInt)functionType { return handle >> 28; }
+- (void)dealloc { [_name release]; [super dealloc]; }
+@end
+@interface IUWPGPULibrary : IUWPGPUObject
+@end
+@implementation IUWPGPULibrary
+- (id)newFunctionWithName:(NSString *)name {
+    UInt length = [name lengthOfBytesUsingEncoding:4]; // NSUTF8StringEncoding
+    if (!length || length > 1024) return 0;
+    const char *bytes = name.UTF8String;
+    if (!bytes || strlen(bytes) != length) return 0;
+    IUWPGPUFunction *f = [IUWPGPUFunction new];
+    if (!f) return 0;
+    f->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpFunction, .a=handle,
+        .data=(uintptr_t)bytes, .length=(uint32_t)length});
+    if (!f->handle) { [f release]; return 0; }
+    f.device = self.device;
+    f.name = name;
+    return f;
+}
+@end
+@interface IUWPGPUPipeline : IUWPGPUObject
+@end
+@implementation IUWPGPUPipeline
+@end
+@interface PipelineColor : NSObject
+@property(readonly) UInt pixelFormat, writeMask;
+- (_Bool)isBlendingEnabled;
+@end
+@interface VertexAttribute : NSObject
+@property(readonly) UInt format;
+@end
+@interface VertexDescriptor : NSObject
+@property(readonly) Attachments *attributes;
+@end
+@interface PipelineDescriptor : NSObject
+@property(readonly) IUWPGPUFunction *vertexFunction, *fragmentFunction;
+@property(readonly) Attachments *colorAttachments;
+@property(readonly) UInt depthAttachmentPixelFormat, stencilAttachmentPixelFormat, rasterSampleCount;
+@property(readonly) VertexDescriptor *vertexDescriptor;
+- (_Bool)isAlphaToCoverageEnabled;
+- (_Bool)isAlphaToOneEnabled;
+- (_Bool)isRasterizationEnabled;
+@end
+static _Bool simplePipeline(PipelineDescriptor *desc) {
+    PipelineColor *c = (id)[desc.colorAttachments objectAtIndexedSubscript:0];
+    GPU_TRACE(4, "pipeline format=%lu mask=%lu blend=%d samples=%lu depth=%lu stencil=%lu layout=%d coverage=%d alpha=%d raster=%d\n",
+              c.pixelFormat, c.writeMask, [c isBlendingEnabled], desc.rasterSampleCount,
+              desc.depthAttachmentPixelFormat, desc.stencilAttachmentPixelFormat, !!desc.vertexDescriptor,
+              [desc isAlphaToCoverageEnabled], [desc isAlphaToOneEnabled], [desc isRasterizationEnabled]);
+    if (c.pixelFormat != bgra8 || c.writeMask != 15 || [c isBlendingEnabled] ||
+        desc.rasterSampleCount != 1 || desc.depthAttachmentPixelFormat || desc.stencilAttachmentPixelFormat ||
+        [desc isAlphaToCoverageEnabled] || [desc isAlphaToOneEnabled] ||
+        ![desc isRasterizationEnabled]) return 0;
+    // Metal may materialize an empty vertex descriptor on first access.
+    // Only a non-invalid attribute format requests fixed-function fetch.
+    Attachments *attributes = desc.vertexDescriptor.attributes;
+    for (UInt i = 0; attributes && i < 31; ++i) {
+        VertexAttribute *a = (id)[attributes objectAtIndexedSubscript:i];
+        if (a.format) return 0;
+    }
+    for (UInt i = 1; i < 8; ++i) {
+        PipelineColor *other = (id)[desc.colorAttachments objectAtIndexedSubscript:i];
+        if (other.pixelFormat) return 0;
+    }
+    return 1;
+}
+
+typedef struct {
+    Viewport viewport;
+    Scissor scissor;
+    uint32_t primitive, start, count, vertexBytes, fragmentBytes, reserved;
+} DrawState;
+_Static_assert(sizeof(DrawState) == 104, "WSM draw ABI");
+typedef struct DrawItem {
+    struct DrawItem *next;
+    IUWPGPUPipeline *pipeline;
+    DrawState state;
+    uint8_t arguments[];
+} DrawItem;
+typedef struct { UInt length; uint8_t bytes[4096]; } InlineBuffer;
 @interface IUWPGPUPass : IUWPGPUEncoder {
 @public
     Viewport viewport;
@@ -442,11 +551,53 @@ typedef struct { UInt x, y, width, height; } Scissor;
     IuwpClearColor color;
     IUWPGPUTexture *target, *depth, *stencil;
     _Bool clearColor, clearDepth, clearStencil;
+    _Bool storeColor;
+    IUWPGPUPipeline *pipeline;
+    InlineBuffer *vertex, *fragment;
+    DrawItem *firstDraw, *lastDraw;
     float z;
     uint8_t ref;
 }
 @end
 @implementation IUWPGPUPass
+- (void)setRenderPipelineState:(IUWPGPUPipeline *)value {
+    if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device) {
+        invalid = 1;
+        return;
+    }
+    if (keep) { [value retain]; [pipeline release]; }
+    pipeline = value;
+}
+- (void)copyBytes:(const void *)bytes length:(UInt)n index:(UInt)index buffer:(InlineBuffer **)buffer {
+    if (ended || index || !bytes || !n || n > sizeof (*buffer)->bytes) { invalid = 1; return; }
+    if (!*buffer) *buffer = calloc(1, sizeof **buffer);
+    if (!*buffer) { invalid = 1; return; }
+    (*buffer)->length = n;
+    memcpy((*buffer)->bytes, bytes, n);
+}
+- (void)setVertexBytes:(const void *)bytes length:(UInt)n atIndex:(UInt)index {
+    [self copyBytes:bytes length:n index:index buffer:&vertex];
+}
+- (void)setFragmentBytes:(const void *)bytes length:(UInt)n atIndex:(UInt)index {
+    [self copyBytes:bytes length:n index:index buffer:&fragment];
+}
+- (void)drawPrimitives:(UInt)type vertexStart:(UInt)start vertexCount:(UInt)count {
+    if (ended || !pipeline || type > 4 || count > 1048576 || start > UINT32_MAX-count || depth || stencil) {
+        invalid = 1;
+        return;
+    }
+    if (!count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
+    uint32_t vs = vertex ? (uint32_t)vertex->length : 0, fs = fragment ? (uint32_t)fragment->length : 0;
+    DrawItem *item = calloc(1, sizeof *item + vs + fs);
+    if (!item) { invalid = 1; return; }
+    item->pipeline = keep ? [pipeline retain] : pipeline;
+    item->state = (DrawState){viewport, scissor, (uint32_t)type, (uint32_t)start, (uint32_t)count, vs, fs, 0};
+    if (vs) memcpy(item->arguments, vertex->bytes, vs);
+    if (fs) memcpy(item->arguments + vs, fragment->bytes, fs);
+    if (lastDraw) lastDraw->next = item;
+    else firstDraw = item;
+    lastDraw = item;
+}
 // Raster state applies to draws. Attachment load actions cover the whole image.
 - (void)setViewport:(Viewport)v {
     if (ended || !__builtin_isfinite(v.x) || !__builtin_isfinite(v.y) ||
@@ -460,9 +611,16 @@ typedef struct { UInt x, y, width, height; } Scissor;
     else scissor = s;
 }
 - (int)execute {
-    if (clearColor) {
+    if (clearColor || (storeColor && firstDraw)) {
         os_unfair_lock_lock(&target->lock);
-        int status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
+        int status = clearColor ? iuwp_gpu_clear(target->pixels, target.width, target.height, color) : 0;
+        for (DrawItem *item = firstDraw; !status && item; item = item->next) {
+            status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDraw, .a=item->pipeline->handle,
+                .data=(uintptr_t)&item->state, .pixels=(uintptr_t)target->pixels,
+                .width=(uint32_t)target.width, .height=(uint32_t)target.height,
+                .length=sizeof(DrawState) + item->state.vertexBytes + item->state.fragmentBytes});
+            GPU_TRACE(8, "draw vertices=%u status=%d\n", item->state.count, status);
+        }
         os_unfair_lock_unlock(&target->lock);
         if (status) return status;
     }
@@ -471,7 +629,16 @@ typedef struct { UInt x, y, width, height; } Scissor;
     return 0;
 }
 - (void)dealloc {
+    free(vertex);
+    free(fragment);
+    while (firstDraw) {
+        DrawItem *item = firstDraw;
+        firstDraw = item->next;
+        if (keep) [item->pipeline release];
+        free(item);
+    }
     if (keep) {
+        [pipeline release];
         [target release];
         [depth release];
         [stencil release];
@@ -766,8 +933,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     pass->scissor = (Scissor){0, 0, target.width, target.height};
     pass->depth = _retainedReferences ? [depth.texture retain] : depth.texture;
     pass->stencil = _retainedReferences ? [stencil.texture retain] : stencil.texture;
-    // With no draw calls only a stored clear changes defined contents. Load
-    // preserves prior bytes, and discarded results need no backing-store writes.
+    pass->storeColor = first.storeAction == store;
     pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
     pass->clearDepth = pass->depth && depth.loadAction == loadClear && depth.storeAction == store;
     pass->clearStencil = pass->stencil && stencil.loadAction == loadClear && stencil.storeAction == store;
@@ -883,12 +1049,44 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return result;
 }
 - (id)newLibraryWithData:(id)data error:(id *)error {
-    id result = [super newLibraryWithData:data error:error];
+    IUWPGPULibrary *result = 0;
+    const void *bytes = 0;
+    size_t length = 0;
+    if (data && dispatch_data_get_size(data) <= IUWP_GPU_LIBRARY_LIMIT) {
+        id mapped = dispatch_data_create_map(data, &bytes, &length);
+        if (mapped && bytes && length && length <= IUWP_GPU_LIBRARY_LIMIT) {
+            result = [IUWPGPULibrary new];
+            if (result) {
+                result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpLibrary,
+                    .data=(uintptr_t)bytes, .length=(uint32_t)length});
+                if (result->handle) result.device = self;
+                else { [result release]; result = 0; }
+            }
+        }
+        [mapped release];
+    }
+    if (!result && error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:2 userInfo:0];
     GPU_TRACE(12, "library data success=%d\n", !!result);
     return result;
 }
-- (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(id *)error {
-    id result = [super newRenderPipelineStateWithDescriptor:descriptor error:error];
+- (id)newRenderPipelineStateWithDescriptor:(PipelineDescriptor *)descriptor error:(id *)error {
+    IUWPGPUFunction *v = descriptor.vertexFunction, *f = descriptor.fragmentFunction;
+    if (![v isKindOfClass:[IUWPGPUFunction class]] && ![f isKindOfClass:[IUWPGPUFunction class]]) {
+        id original = [super newRenderPipelineStateWithDescriptor:descriptor error:error];
+        GPU_TRACE(8, "render pipeline success=%d\n", !!original);
+        return original;
+    }
+    IUWPGPUPipeline *result = 0;
+    if ([v isKindOfClass:[IUWPGPUFunction class]] && [f isKindOfClass:[IUWPGPUFunction class]] &&
+        v.device == self && f.device == self && simplePipeline(descriptor)) {
+        result = [IUWPGPUPipeline new];
+        if (result) {
+            result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=v->handle, .b=f->handle});
+            if (result->handle) result.device = self;
+            else { [result release]; result = 0; }
+        }
+    }
+    if (!result && error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
     GPU_TRACE(8, "render pipeline success=%d\n", !!result);
     return result;
 }

@@ -1,6 +1,7 @@
 //! Minimal C ABI for WSM. The upstream Metal-shaped API remains private to
 //! this DLL, including all allocations owned by the Rust 1.98.1 toolchain.
 mod control;
+mod draw;
 
 use reims_vgpu_vulkan::{
     RtPlatform,
@@ -27,6 +28,7 @@ static CACHE: Mutex<Option<Target>> = Mutex::new(None);
 
 enum Source<'a> {
     Pixels(&'a [u8]),
+    Draw(&'a draw::Draw<'a>),
     Clear(ClearColor),
 }
 
@@ -103,9 +105,13 @@ impl Target {
                 return Err(15);
             }
         }
-        let enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
+        let mut enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
         let size = MtlSize::new(self.width.into(), self.height.into(), 1);
-        if let Source::Pixels(input) = source {
+        if !matches!(source, Source::Clear(_)) {
+            let input = match source {
+                Source::Pixels(input) => input,
+                _ => &*output,
+            };
             // SAFETY: the cache lock and synchronous completion of the preceding
             // submission exclude all other access. Only active pixels are copied.
             let upload = unsafe {
@@ -131,6 +137,33 @@ impl Target {
             if !enc.encode(on, copy).is_ok_and(|r| r.recorded()) {
                 return Err(8);
             }
+        }
+        if let Source::Draw(draw) = source {
+            if !enc
+                .encode(on, BlitCmd::EndEncoding)
+                .is_ok_and(|r| r.recorded())
+            {
+                return Err(8);
+            }
+            let pass = PLATFORM.get().ok_or(2)?.new_render_pass_descriptor();
+            pass.set_color_attachment(
+                on,
+                0,
+                &ColorAttachmentSet {
+                    texture: Some(Some(&self.texture)),
+                    load_action: Some(1),
+                    store_action: Some(1),
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| 13)?;
+            let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
+            for command in draw.commands() {
+                if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
+                    return Err(15);
+                }
+            }
+            enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
         }
         let ops = [
             BlitCmd::CopyTextureToBuffer {
@@ -213,7 +246,10 @@ pub unsafe extern "C" fn wsm_reims_device_name_v1(output: *mut u8, capacity: u32
         return 1;
     }
     std::panic::catch_unwind(|| {
-        let Some(device) = PLATFORM.get_or_init(RtPlatform::new).system_default_device() else {
+        let Some(device) = PLATFORM
+            .get_or_init(RtPlatform::new)
+            .system_default_device()
+        else {
             return 2;
         };
         let name = device.facts().name.as_bytes();

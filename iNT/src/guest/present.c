@@ -56,6 +56,7 @@ _Static_assert(sizeof(EdgeRequest) == 80 && offsetof(EdgeRequest, edges) == 72, 
 typedef struct { EdgeRequest base; uint64_t scene; } SceneRequest;
 _Static_assert(sizeof(SceneRequest) == 88, "retained windows ABI");
 typedef union {
+    struct { Header header; uint32_t ndr[2]; IuwpGpuRequest command; } gpu;
     SceneRequest scene;
     EdgeRequest edges;
     ListRequest list;
@@ -131,6 +132,13 @@ int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor c
     Message message;
     message.clear = (ClearRequest){{0}, {0, 1}, (uintptr_t)bgra, width, height, color};
     return exchange(&message, IUWP_GPU_CLEAR, sizeof(ClearRequest), sizeof(Reply));
+}
+
+uint32_t iuwp_gpu_command(IuwpGpuRequest request) {
+    Message message = {.gpu = {{0}, {0, 1}, request}};
+    _Static_assert(sizeof message.gpu == 72, "GPU command ABI");
+    if (exchange(&message, IUWP_GPU_COMMAND, sizeof message.gpu, sizeof(WordReply))) return 0;
+    return message.word.value;
 }
 
 int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate) {
