@@ -215,6 +215,10 @@ On 2026-12-23, the unlocked Windows desktop ran real shell shortcuts from c93e3e
 
 In FileManager (PID 34944, HWND 17174484), Computer Use sent keystrokes to Microsoft Pinyin. Its candidate window showed 中文 for zhongwen, and selecting that candidate displayed Start中文 in Example.txt. Cancel preserved the original bytes (5374617274). Reopening the file, selecting 中文 again and saving wrote exactly Start中文 in UTF-8 (5374617274E4B8ADE69687). This exercised the Windows input method through injected keys. Physical keyboard coverage remains pending. The experiment label and byte checks are under .local/phase5b/21RK00A5CD-taskbar-2026-12-23/interactive-20261223T013429Z.
 
+### Final three-IPA online acceptance on Windows 11 x64
+
+On 2026-12-23, the full suite ran on host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, with guest iPhone14,7 (d27ap), iOS 27.3 build 24C69. Calculator passed state restoration, named environment isolation and temporary cleanup. FileManager passed edit sheet restoration, Cancel and UTF-8 Save. 交路查询 2.5.3 build 130 mapped its embedded framework and returned populated G2 train and date rows after a successful guest TLS trust evaluation. Every one of 64 timed Favorites restores passed the first capture with PID 13132 and HWND 16389562. P50 was 233.33 ms and P95 was 255.22 ms. Both limits passed. Nine PNG files embed matching host and guest labels. The experiment report, performance report and captures are under .local/phase5b/21RK00A5CD-d27ap-24C69-final-3a66b38 on the test workstation.
+
 ### Network checks
 
 The [TapLamp shortcut regression](../integration/ios_window_network.py) checks default and explicit modes, invalid input and reactivation in both directions without contacting an external service. Adding `-RoutingTrain` to the IPA suite explicitly allows the routing app to contact its service in a fresh temporary container. Choose a train with at least three recent records.
