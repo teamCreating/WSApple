@@ -76,6 +76,7 @@ class Process {
         std::shared_ptr<Files::Media> source{};
         std::shared_ptr<PurgeState> purgeState{};
         std::shared_ptr<void> view{};
+        bool fileBacked = false;
         bool permanent = false;
         bool charged = false;
         // Keep allocation boundaries through partial unmaps and protection
@@ -353,7 +354,7 @@ class Process {
 
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
-                 std::shared_ptr<void> view = {}) {
+                 std::shared_ptr<void> view = {}, bool fileBacked = false) {
         if (size > (media ? mediaAvailable() : privateAvailable()))
             throw std::runtime_error("process exceeds memory budget");
         auto next = pages.lower_bound(base);
@@ -363,6 +364,9 @@ class Process {
         else if (!media) memory.map(base, size, prot, data);
         for (auto p = base; p < base + size; p += kPage) {
             Page page{prot, maximum ? maximum : prot, releasable, bool(media), media};
+            // Eager file snapshots have no view. Anonymous pages can have
+            // a view after sharing, so track the mapping's origin separately.
+            page.fileBacked = fileBacked;
             page.setRegion(base, size);
             // A subsequent remap can start in the middle of a file view.
             if (view) page.view = {view, static_cast<uint8_t*>(view.get()) + (p - base)};
@@ -2461,7 +2465,8 @@ class Process {
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
                           uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
-                          std::shared_ptr<void>* fileTransport = nullptr) {
+                          std::shared_ptr<void>* fileTransport = nullptr,
+                          std::vector<uint8_t>* filePages = nullptr) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
@@ -2478,6 +2483,10 @@ class Process {
                 return krUnsupported;
             if (!page.releasable || page.permanent || page.media || (page.maximum & 4))
                 return krUnsupported;
+            if (filePages && page.fileBacked) {
+                if (filePages->empty()) filePages->resize(size / kPage);
+                (*filePages)[(p - source) / kPage] = 1;
+            }
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
@@ -2553,12 +2562,13 @@ class Process {
     }
     uint32_t mapPages(uint64_t& address, uint64_t size, uint64_t mask, uint32_t flags,
                       uint32_t prot, uint32_t maximum, std::span<const std::shared_ptr<void>> backing,
-                      uint64_t source = 0, const std::shared_ptr<PurgeState>& purge = {}) {
+                      std::span<const uint8_t> filePages, uint64_t source = 0,
+                      const std::shared_ptr<PurgeState>& purge = {}) {
         if (auto error = prepareMapping(address, size, mask, flags)) return error;
         if (source) promotePages(source, size, backing);
         for (size_t i = 0; i < backing.size(); ++i) {
             auto p = address + i * kPage;
-            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i]);
+            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i], !filePages.empty() && filePages[i]);
             auto& page = pages.at(p);
             page.setRegion(address, size);
             if (purge) page.purgeState = purge;
@@ -2579,12 +2589,19 @@ class Process {
         if (!range_in_guest(source, size)) return krAddress;
         uint32_t current = 7, limit = 7;
         bool mutableSource = false;
+        // Capture origins before an overlapping remap replaces the source.
+        // Anonymous arenas do not need an extra allocation.
+        std::vector<uint8_t> filePages;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p) && !pageIn(p, 0)) return krAddress;
             auto& page = pages.at(p);
             current &= page.prot;
             limit &= page.maximum;
             mutableSource |= (page.maximum & 2) != 0 || bool(page.view);
+            if (!copy && page.fileBacked) {
+                if (filePages.empty()) filePages.resize(size / kPage);
+                filePages[(p - source) / kPage] = 1;
+            }
         }
         if (!(current & 1)) return krProtection;
         if (!modern) {
@@ -2599,7 +2616,8 @@ class Process {
             SharedPages backing;
             uint32_t access = 1;
             if (auto error = capturePages(source, size, backing, access, false)) return error;
-            if (auto error = mapPages(address, size, mask, flags & ~returnData, prot, maximum, backing, source))
+            if (auto error = mapPages(address, size, mask, flags & ~returnData, prot, maximum,
+                                      backing, filePages, source))
                 return error;
             address += offset;
             return krSuccess;
@@ -2608,6 +2626,8 @@ class Process {
         if (!copyIn(source, data.data(), data.size())) return krProtection;
         if (auto error = prepareMapping(address, size, mask, flags & ~returnData)) return error;
         reserve(address, size, prot, data, true, maximum);
+        for (size_t i = 0; i < filePages.size(); ++i)
+            pages.at(address + i * kPage).fileBacked = filePages[i];
         address += offset;
         return krSuccess;
     }
@@ -2829,15 +2849,57 @@ class Process {
         auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient || readOnlySnapshot) ? 1 : 3;
         if (tail) {
             auto prefix = size - kPage;
-            if (prefix) reserve(base, prefix, unsigned(a[2]), {}, true, maximum, {}, std::move(view));
-            reserve(base + prefix, kPage, unsigned(a[2]), {}, true, maximum, {}, std::move(tail));
+            if (prefix) reserve(base, prefix, unsigned(a[2]), {}, true, maximum, {}, std::move(view), file);
+            reserve(base + prefix, kPage, unsigned(a[2]), {}, true, maximum, {}, std::move(tail), file);
             // Both backings belong to the same guest mmap region.
             for (auto p = base; p < base + size; p += kPage) pages.at(p).setRegion(base, size);
         } else {
-            reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view));
+            reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view), file);
         }
         if (vmFlags & purgeable) makePurgeable(base, size);
         return {base};
+    }
+
+    Result mincore(uint64_t base, uint64_t length, uint64_t vec) {
+        using namespace idroid::darwin;
+        // XNU bsd/kern/kern_mman.c sets MINCORE_ANONYMOUS whenever
+        // VM_PAGE_QUERY_PAGE_EXTERNAL is absent, including the zero
+        // disposition returned by vm_map_page_range_info_internal for holes.
+        constexpr uint8_t incore = 0x1;
+        constexpr uint8_t anonymous = 0x80;
+        if (!length) return {0};
+        if (length > UINT64_MAX - base) return {EINVAL_, true};
+        const auto rawEnd = base + length;
+        if (rawEnd > UINT64_MAX - (kPage - 1)) return {EINVAL_, true};
+        const auto start = round_down(base), end = round_up(rawEnd);
+        const auto count = (end - start) / kPage;
+        if (!accessible(vec, count, 2)) return {EFAULT_, true};
+        // Walk the resident map once. A query must not fault in cold
+        // resources or cache pages. Only the output vector needs access.
+        auto it = pages.lower_bound(start);
+        std::array<uint8_t, 256> chunk;
+        uint64_t written = 0;
+        for (auto p = start; p < end;) {
+            size_t n = size_t(std::min<uint64_t>(chunk.size(), (end - p) / kPage));
+            for (size_t i = 0; i < n; ++i, p += kPage) {
+                uint8_t flags = anonymous;
+                if (it != pages.end() && it->first == p) {
+                    const auto& page = it++->second;
+                    flags = page.fileBacked ? 0 : anonymous;
+                    if (!page.source) flags |= incore;
+                } else if (memory.onStack(p, kPage)) {
+                    flags |= incore;
+                } else if (cache && cache->overlaps(p, kPage)) {
+                    // The reserved shared region includes unmapped gaps.
+                    unsigned prot, maximum;
+                    if (cache->permissions(p, prot, maximum)) flags = 0;
+                }
+                chunk[i] = flags;
+            }
+            memory.write(vec + written, chunk.data(), n);
+            written += n;
+        }
+        return {0};
     }
 
     Result advise(uint64_t base, uint64_t length, int behavior) {
@@ -3099,6 +3161,7 @@ public:
                                      std::to_string(cachePageLimit * kPage / (1u << 20)) + " MiB)");
         if (!cache->readPage(base, page)) return false;
         memory.map(base, kPage, rights.prot, page);
+        rights.fileBacked = true;
         pages.emplace(base, rights);
         ++cachePages;
         if (ports.trace && !(cachePages % 1024))
@@ -3299,7 +3362,8 @@ public:
             if (cache && cache->overlaps(s.base, round_up(s.size)))
                 throw std::runtime_error("image overlaps dyld shared region");
             auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
-            reserve(s.base, round_up(s.size), s.protection, file.subspan(s.offset, s.bytes), false, maximum);
+            reserve(s.base, round_up(s.size), s.protection, file.subspan(s.offset, s.bytes), false,
+                    maximum, {}, {}, s.bytes != 0);
         }
         const uint64_t bottom = guest_hi() - image.stack;
         stackBottom = bottom;
@@ -4183,6 +4247,7 @@ public:
         case B_munmap: return change(a[0], a[1], 0, true);
         case B_mprotect: return change(a[0], a[1], a[2], false);
         case B_madvise: return advise(a[0], a[1], int(a[2]));
+        case B_mincore: return mincore(a[0], a[1], a[2]);
         case B_mmap: return allocate(a);
         default: return {ENOSYS_, true};
         }

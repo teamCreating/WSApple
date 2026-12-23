@@ -73,6 +73,8 @@ static int shared_pages(void) {
     b[0] = 21;
     a[size - 1] = 22;
     if (a[0] != 21 || b[size - 1] != 22) return 20;
+    unsigned char state;
+    if (call(78, large, page, (word)&state, 0, 0, 0) || (state & 0x81) != 0x81) return 40;
 
     // Share an unaligned slice across two pages through a second alias.
     if (map_range(remap_new, 0, large + page - 3, 8, anywhere, read, rw, 0)) return 21;
@@ -114,6 +116,11 @@ __asm__(".text\n"
 
 static int executable_pages(void) {
     const word size = 257 * page;
+    // Sharing a read-only executable page preserves its external origin.
+    if (map_range(remap_old, 0, (word)stubs, page, anywhere, 0, 0, 0)) return 41;
+    unsigned char state;
+    if (call(78, message.reply.target, page, (word)&state, 0, 0, 0) || (state & 0x81) != 1 ||
+        call(-12, task, message.reply.target, page, 0, 0, 0)) return 42;
     word target = 0;
     for (u32 pass = 0; pass < 3; ++pass) {
         word slide = pass & 1;

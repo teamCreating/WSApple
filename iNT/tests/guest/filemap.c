@@ -43,11 +43,14 @@ int main(void) {
 
     long copy = map_file(0, byfd.size, 3, fd, 0);
     if (copy <= 0 || *(u32*)copy != header[0]) return 8;
+    unsigned char state = 0;
+    if (call(78, copy, page, (word)&state, 0, 0, 0) || (state & 0x81) != 1) return 31;
     *(volatile u32*)copy = 0;
     if (pread_at(fd, header, 4, 0) != 4 || header[0] != 0xfeedfacf) return 9;
     if (map_file(0, page, 7, fd, 0) != -13 || map_file(0, 1, 1, fd, 1) != -22) return 10;
     long shared = call(197, 0, page, 1, 0x40001, fd, 0);
     if (shared <= 0 || *(u32 *)shared != header[0]) return 24;
+    if (call(78, shared, page, (word)&state, 0, 0, 0) || (state & 0x81) != 1) return 32;
     if (call(74, shared, page, 3, 0, 0, 0) != -13 || call(73, shared, page, 0, 0, 0, 0)) return 25;
     if (call(197, 0, page, 3, 1, fd, 0) != -13 || call(197, 0, page, 1, 3, fd, 0) != -22) return 26;
     const word resilient = 0x4000, span = (byfd.size + page - 1) & ~(page - 1);

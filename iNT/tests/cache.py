@@ -91,6 +91,10 @@ class Cache(unittest.TestCase):
             self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"dyld_v1", b""))
             self.assertEqual(Path(str(self.path) + ".01.data").read_bytes(), self.sub)
 
+    def test_mincore_distinguishes_cold_pages_from_holes(self):
+        p = self.launch("mincore")
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"dyld_v1", b""))
+
     def test_permissions(self):
         for case in ("write", "tagged", "revoke", "anonymous"):
             p = self.launch(case)

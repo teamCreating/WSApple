@@ -1115,6 +1115,7 @@ void pollShared(uint32_t requested = 0) {
                                 if (makeNamed(imported, length, std::move(view)))
                                     throw std::runtime_error("shared named entry quota exceeded");
                             } else if (live) {
+                                if (fileReader) imported.filePages.assign(length / kPage, 1);
                                 auto data = static_cast<uint8_t*>(view.get());
                                 if (displaced) {
                                     std::memcpy(&imported.dataOffset, data, sizeof imported.dataOffset);

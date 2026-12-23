@@ -7,6 +7,17 @@ int main(int argc, char **argv) {
     if (call(294, -1, 0, 0, 0, 0, 0)) return 3;
     if (output(1, (const void *)base, 7) != 7) return 4;
     const word page = 16384;
+    if (argc > 1 && argv[1][0] == 'm') {
+        // Only the header was read. The fifth page is a gap in the reservation.
+        unsigned char vec[5];
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            if (pass && *(volatile word *)(base + 2 * page) != base + 128) return 36;
+            if (call(78, base, 5 * page, (word)vec, 0, 0, 0)) return 37;
+            if ((vec[0] & 0x81) != 1 || (vec[1] & 0x81) || (vec[2] & 0x81) != pass ||
+                (vec[3] & 0x81) || (vec[4] & 0x81) != 0x80) return 38;
+        }
+        return 0;
+    }
     if (argc > 1 && argv[1][0] == 'x') {
         // A direct branch into a second executable cache page. Warm both
         // translation blocks, revoke the destination, then take it again.

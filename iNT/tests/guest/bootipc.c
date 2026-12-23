@@ -117,6 +117,9 @@ static int receive_file_reader(unsigned task, unsigned reply, unsigned port, uns
         word address = map[9] | ((word)map[10] << 32);
         if (!address || address % 16384 || call(74, address, reader_bytes, 3, 0, 0, 0) != -13)
             return 183;
+        unsigned char states[2];
+        if (call(78, address, reader_bytes, (word)states, 0, 0, 0) ||
+            (states[0] & 0x81) != 1 || (states[1] & 0x81) != 1) return 188;
         *result = (const volatile unsigned*)address;
     }
     const volatile unsigned *pixels = *result;

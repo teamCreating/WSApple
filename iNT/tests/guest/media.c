@@ -14,7 +14,13 @@ static int budget(long fd, int dyld) {
     if (base <= 0) return 20;
     if (dyld && media(fd, 64 << 20, 0) <= 0) return 27;
     word last = base + limit - page;
+    // Query across output chunks without loading any of the resource.
+    unsigned char states[limit / page];
+    if (call(78, base, limit, (word)states, 0, 0, 0)) return 28;
+    for (word i = 0; i < sizeof states; ++i) if (states[i]) return 29;
     if (*(volatile char *)last != 'E' || media(fd, page, 0) != -12) return 21;
+    if (call(78, base, limit, (word)states, 0, 0, 0)) return 30;
+    if ((states[sizeof states - 1] & 0x81) != 1 || states[sizeof states - 2]) return 31;
 
     // A private fixed mapping replaces one cold page. Release two more
     // (one cold, one resident) and check the exact amount of credit.
