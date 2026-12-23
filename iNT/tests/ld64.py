@@ -86,6 +86,11 @@ if __name__ == "__main__":
                         f"tests/system/{sample}.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/present", "-e", "_main", "build/present.o", "build/submit.o",
                     "tests/system/libSystem.tbd"], cwd=ROOT, check=True)
+    subprocess.run([*link, "-o", "build/surface", "-e", "_main", "build/surface.o",
+                    "tests/system/libSystem.tbd", "tests/system/CoreFoundation.tbd", "tests/system/IOSurface.tbd"],
+                   cwd=ROOT, check=True)
+    subprocess.run([*link, "-o", "build/metal", "-e", "_main", "build/metal.o",
+                    "tests/system/libSystem.tbd", "tests/system/Metal.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/graphics", "-e", "_main", "build/graphics.o",
                     "tests/system/libSystem.tbd", "tests/system/CoreGraphics.tbd"], cwd=ROOT, check=True)
     subprocess.run([*link, "-o", "build/display", "-e", "_main", "build/display.o",

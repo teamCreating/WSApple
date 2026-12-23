@@ -1755,7 +1755,7 @@ class Ports {
                 hid->request(m, request, memory, io->second, retainWake,
                              [this](uint32_t wake) { releaseIOWake(wake); }, trace) :
                 kernel.registryRequest(m) ? kernel.registryReply(m, request, makeIOObject, outOfLine, write) :
-                matching ? kernel.matchingReply(m, request, makeIOObject) :
+                matching ? kernel.matchingReply(m, request, makeIOObject, trace) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
                                                                     kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
                 (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
@@ -2744,6 +2744,12 @@ public:
                     SceneVisibility* visibility = nullptr, std::function<bool(bool wheelOnly)> waiting = {}) {
         kernel.display = display;
         if (display.available()) {
+            // A display client can discover its process-local IOSurface root.
+            // Boot-only services and hardware controls remain unregistered.
+            if (!kernel.ioMain) {
+                kernel.ioMain = newName();
+                kernel.surfaceRoot = newName();
+            }
             kernel.displayPort = newName();
             kernel.renderPort = newName();
             if (present) {

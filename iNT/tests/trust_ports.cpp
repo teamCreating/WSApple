@@ -1825,6 +1825,9 @@ static int bootSendWait() {
         }
     }
     app.setDisplay({393, 852, 3});
+    CHECK(app.kernel.ioMain && app.kernel.surfaceRoot);
+    CHECK(!app.kernel.aksService && !app.kernel.amfiService && !app.kernel.amfiClient &&
+          !app.kernel.powerRoot && !app.kernel.framebuffer && !app.kernel.backlight && !app.kernel.digitizer);
     for (auto name : {"com.apple.backboard.display.services", "com.apple.CARenderServer"}) {
         auto body = dictionary([&](Writer& w) { w.text("name", name); });
         CHECK(ioswine::xpc::lookupName(body) == name);

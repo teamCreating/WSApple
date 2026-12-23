@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/IOSurface.framework/IOSurface'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _IOSurfaceCreate, _IOSurfaceGetWidth, _IOSurfaceGetHeight, _IOSurfaceGetBytesPerRow,
+               _IOSurfaceGetBaseAddress, _IOSurfaceLock, _IOSurfaceUnlock,
+               _kIOSurfaceWidth, _kIOSurfaceHeight, _kIOSurfacePixelFormat, _kIOSurfaceBytesPerElement ]
+...

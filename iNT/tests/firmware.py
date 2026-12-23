@@ -852,6 +852,13 @@ class Firmware(unittest.TestCase):
         p = subprocess.run([*runner, BUILD / "display"], capture_output=True, timeout=20)
         self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"", b""))
 
+    def test_application_iosurface(self):
+        p = subprocess.run([HOST, "--sysroot", SYSROOT, "--display", "1280x720", "--trace", BUILD / "surface"],
+                           capture_output=True, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr[-2000:])
+        self.assertIn(b"io-match=IOCoreSurfaceRoot", p.stderr)
+        self.assertIn(b"surface-method=0 ", p.stderr)
+
     def test_coregraphics(self):
         p = subprocess.run([HOST, "--sysroot", SYSROOT, BUILD / "graphics"],
                            capture_output=True, timeout=20)

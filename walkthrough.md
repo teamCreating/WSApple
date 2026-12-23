@@ -1516,3 +1516,11 @@ Implement the Darwin flavor 6 count 68 MIG reply from active or saved CPU state.
 Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
 
 Extend the shared UIKit extraction list consumed by the Rust workspace and desktop library. Extracted four original bundles from the matching IPSW. An initial hard-linked staging tree hit the filesystem link restriction on libobjc-trampolines. Repeated with independent copies. Phigros 4.2.0 build 5 then read GameCenterFoundation localization successfully and progressed to UI/Default before a libunwind trap at +0x3890 on thread 61. No frame. Trampoline, UIKit views and offscreen firmware tests all passed against the staged sysroot.
+
+## 2026-12-23T14:20:14.5313894+08:00 — Expose process-local IOSurface to iOS display clients and probe Metal discovery
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Register only the I/O main and IOSurface root for display clients outside boot mode. Trace matching dictionaries. Verify boot services stay absent in the port suite. A new guest firmware regression uses original IOSurface and CoreFoundation to allocate a 17 by 3 BGRA buffer, write the final pixel and read it back after relocking. It passed along with trust_ports, TapLamp, display, UIKit image and views, render displays and pthread create/join.
+
+The standalone guest Metal probe exited 1 with no device before and after. Host I/O main changed from -303 to success. Both the probe and Phigros query IOAcceleratorES and receive an empty iterator. Both slices of the existing reims-graphics bundle declare macOS platform 1 and import versioned macOS frameworks. No iOS accelerator was advertised. The Phigros trace also shows repeated com.apple.audio.AURemoteIOServer lookups and the same libunwind trap.

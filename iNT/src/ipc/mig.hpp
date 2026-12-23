@@ -645,7 +645,8 @@ public:
         return bytes;
     }
     template<class Create>
-    std::vector<uint8_t> matchingReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create) const {
+    std::vector<uint8_t> matchingReply(const idroid::ipc::MsgArgs& m, Bytes request, Create create,
+                                       bool trace = false) const {
         auto word = [&](size_t pos) { return field<uint32_t>(request.data() + pos); };
         uint32_t wake = 0;
         std::string_view event;
@@ -676,6 +677,14 @@ public:
         if (pos != request.size()) return response(m, badArguments);
         auto match = ioServiceMatch(query);
         if (!match) return response(m, badArguments);
+        if (trace) {
+            std::fprintf(stderr, " io-match");
+            for (auto value : {match->provider, match->name}) {
+                if (value.empty()) continue;
+                std::fputc('=', stderr);
+                for (unsigned char c : value) std::fputc(c >= 32 && c <= 126 ? c : '?', stderr);
+            }
+        }
         // Never skip extra predicates. Termination notifications never
         // enumerate live devices. Registry names and classes are distinct.
         uint32_t service = 0;
