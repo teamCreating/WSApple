@@ -55,7 +55,13 @@ __attribute__((objc_root_class))
 - (id)lastObject;
 - (UInt)count;
 @end
+@interface NSString : NSObject
+@property(readonly) UInt length;
+@end
 @interface _MTLDevice : NSObject
+- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(id *)error;
+- (id)newLibraryWithData:(id)data error:(id *)error;
+- (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(id *)error;
 @end
 @interface MTLCommandBufferDescriptor : NSObject
 @property(readonly) _Bool retainedReferences;
@@ -871,6 +877,21 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 }
 - (uint64_t)registryID { return registry; }
 - (UInt)featureProfile { return 0; }
+- (id)newLibraryWithSource:(NSString *)source options:(id)options error:(id *)error {
+    id result = [super newLibraryWithSource:source options:options error:error];
+    GPU_TRACE(12, "library source units=%lu options=%d success=%d\n", source.length, !!options, !!result);
+    return result;
+}
+- (id)newLibraryWithData:(id)data error:(id *)error {
+    id result = [super newLibraryWithData:data error:error];
+    GPU_TRACE(12, "library data success=%d\n", !!result);
+    return result;
+}
+- (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(id *)error {
+    id result = [super newRenderPipelineStateWithDescriptor:descriptor error:error];
+    GPU_TRACE(8, "render pipeline success=%d\n", !!result);
+    return result;
+}
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
     UInt size = desc.size, options = desc.resourceOptions;
     if (desc.type || ![self heapBufferSizeAndAlignWithLength:size options:options].size) return 0;
