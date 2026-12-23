@@ -918,7 +918,11 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             if (n) sizes[stage] += 8 + n;
         }
     }
-    if (sizes[0] + sizes[1] + overhead > IUWP_GPU_LIBRARY_LIMIT) { invalid = 1; return; }
+    if (sizes[0] + sizes[1] + overhead > IUWP_GPU_LIBRARY_LIMIT) {
+        GPU_TRACE(8, "rejected buffers bytes=%lu/%lu\n", sizes[0], sizes[1]);
+        invalid = 1;
+        return;
+    }
     uint32_t vs = sizes[0], fs = sizes[1];
     IUWPGPUTexture *sampled = 0;
     SampleBinding binding = {0};
@@ -927,14 +931,16 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         IUWPGPUTexture *t = textures[i];
         if (!t && !samplers[i]) continue;
         if (sampled || !t || !samplers[i] || t == target || t->layout.type != texture2D ||
-            t->layout.count != 1 || (t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
-            t.width * t.height * 4 + overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            t->layout.count != 1 || (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
+            t.width * t.height * t->layout.texel + overhead + vs + fs + sizeof binding > IUWP_GPU_LIBRARY_LIMIT) {
+            GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
+                i, !!sampled, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
             return;
         }
         sampled = t;
         binding = (SampleBinding){t.width, t.height, t.pixelFormat, i, samplers[i]->state};
-        extra = sizeof binding + t.width * t.height * 4;
+        extra = sizeof binding + t.width * t.height * t->layout.texel;
     }
     DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
     if (!item) { invalid = 1; return; }
@@ -1430,11 +1436,18 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     UInt count = [encoders count];
     for (UInt i = 0; i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-        if (!encoder->ended || encoder->invalid) { state = failed; break; }
+        if (!encoder->ended || encoder->invalid) {
+            GPU_TRACE(12, "rejected encoder index=%lu/%lu ended=%d invalid=%d\n", i, count, encoder->ended, encoder->invalid);
+            state = failed;
+            break;
+        }
     }
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-        if ([encoder execute]) state = failed;
+        if ([encoder execute]) {
+            GPU_TRACE(12, "execution failed index=%lu/%lu\n", i, count);
+            state = failed;
+        }
     }
     if (state != failed) state = [drawable submit] ? failed : completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=%d status=%lu\n", count, !!drawable, state);

@@ -78,7 +78,8 @@ impl Sample {
             bias,
         ]: [u32; 20] = std::array::from_fn(|_| words.next().unwrap());
         let (lo, hi, bias) = (f32::from_bits(lo), f32::from_bits(hi), f32::from_bits(bias));
-        if !matches!(format, 70 | 80)
+        let rgba_len = layout(width, height, width.checked_mul(4)?)?;
+        if !matches!(format, 1 | 70 | 80)
             || index >= 16
             || min > 1
             || mag > 1
@@ -95,7 +96,7 @@ impl Sample {
             || average > 1
             || !(lo >= 0. && hi >= lo)
             || !bias.is_finite()
-            || layout(width, height, width.checked_mul(4)?)? != pixels.len()
+            || pixels.len() != if format == 1 { rgba_len / 4 } else { rgba_len }
         {
             return None;
         }
@@ -121,6 +122,18 @@ impl Sample {
                 ..Default::default()
             })
             .ok()??;
+        // A8Unorm returns (0, 0, 0, a). Expand only on the host so the guest
+        // sends one byte per texel even on adapters without native A8 support.
+        let expanded;
+        let (format, pixels) = if format == 1 {
+            expanded = pixels
+                .iter()
+                .flat_map(|&a| [0, 0, 0, a])
+                .collect::<Vec<u8>>();
+            (70, expanded.as_slice())
+        } else {
+            (format, pixels)
+        };
         // Sampling requires an indexed texture, unlike the render-only target.
         let desc = PLATFORM.get()?.texture_descriptor(&TextureDesc {
             pixel_format: format.into(),

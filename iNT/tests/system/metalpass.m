@@ -527,7 +527,7 @@ static int draw(id device, id queue, int variant) {
         MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
         _Bool swap = variant == 2;
         [constants setConstantValue:&swap type:53 atIndex:12];
-        f = variant == 4 ? [library newFunctionWithName:@"readColor"] : variant == 3 ? [library newFunctionWithName:@"sampleFloat"] :
+        f = variant == 4 ? [library newFunctionWithName:@"readColor"] : (variant == 3 || variant == 5) ? [library newFunctionWithName:@"sampleFloat"] :
             [library newFunctionWithName:@"tint" constantValues:constants error:0];
         [constants reset];
         [(id)constants release];
@@ -597,8 +597,8 @@ static int draw(id device, id queue, int variant) {
         [enc setFragmentBuffers:(id[]){0,colors} offsets:(UInt[]){0,16} withRange:(ByteRange){26,2}];
     } else [enc setVertexBytes:shape length:sizeof shape atIndex:0];
     id image = 0, clamp = 0;
-    if (variant == 3) {
-        MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+    if ((variant == 3 || variant == 5)) {
+        MTLTextureDescriptor *src = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(variant == 5 ? 1 : 80)
             width:2 height:1 mipmapped:0];
         src.storageMode = 2;
         src.usage = 1;
@@ -618,17 +618,18 @@ static int draw(id device, id queue, int variant) {
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
     color[0] = 0;
     color[1] = 1;
-    if (variant == 3) {
+    if ((variant == 3 || variant == 5)) {
         [enc setFragmentSamplerState:clamp atIndex:0];
         [clamp release];
     } else if (variant != 4) [enc setFragmentBytes:color length:sizeof color atIndex:0];
     if (variant == 4) [enc setFragmentBufferOffset:32 atIndex:27];
     [enc setScissorRect:(Scissor){8, 7, 6, 5}];
     [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
-    if (variant == 3) {
+    if ((variant == 3 || variant == 5)) {
         [enc setFragmentTexture:0 atIndex:0];
         [enc setFragmentSamplerState:0 atIndex:0];
         uint32_t texels[] = {0xffff0000, 0xff00ff00};
+        if (variant == 5) texels[0] = 0x0000cf42;
         [image replaceRegion:(Region){0,0,0,2,1,1} mipmapLevel:0 withBytes:texels bytesPerRow:8];
         uint32_t hidden[2] = {1,2};
         [image getBytes:hidden bytesPerRow:8 fromRegion:(Region){0,0,0,2,1,1} mipmapLevel:0];
@@ -663,6 +664,8 @@ static int draw(id device, id queue, int variant) {
             if (x >= 2 && x < 11 && y >= 3 && y < 11) expected |= 0x0000ff;
             if (x >= 8 && x < 14 && y >= 7 && y < 12) expected |= 0x00ff00;
         }
+        if (variant == 5 && expected != 0xff0000ff)
+            expected = expected == 0xff00ff00 ? 0xcf000000 : 0x42000000;
         if (out[y][x] != expected) return 57;
     }
     [texture release];
@@ -778,6 +781,8 @@ int main(void) {
         error = draw(device, queue, 4);
         if (error) return error;
         error = draw(device, queue, 3);
+        if (error) return error;
+        error = draw(device, queue, 5);
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];
         layer.device = device;

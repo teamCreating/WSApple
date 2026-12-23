@@ -1807,3 +1807,11 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Carry the color format in the pipeline description, retain compatibility with the original BGRA descriptor and include the format in the Vulkan target cache key. Check pipeline and target compatibility. Swizzle only the clear value for the existing BGRA clear transport. Check RGBA8 blending and masked writes between equal-size BGRA8 passes.
 
 Release WSM and strict guest builds passed both GPU tests. Phigros 4.2.0 build 5 requested RGBA8 in av-20261223T233308+0800 for UI, shadow and blur passes. With the fix, av-20261223T233552+0800 no longer reported pipeline creation failures and recorded 136393 nonzero frames at 48 kHz. Drawable 121 was still black. The resource provider exception persisted.
+
+## 2026-12-23T23:40:41.3514253+08:00 — Render alpha-only Metal samples and verify the Phigros title screen
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Preserve one byte per A8 texel on the wire and expand to zero RGB plus the sampled alpha on the Vulkan host. Bound rejected binding and command diagnostics separately. This resolves a rejected 256 by 256 alpha texture that invalidated the entire UI command buffer. The pixel test covers both addresses with different alpha values and private storage.
+
+Both GPU regressions passed including 16 draws. Real Phigros 4.2.0 build 5 in av-20261223T233912+0800 passed the audio and Metal gate at drawable 121. Verified the rendered title and Touch to start prompt visually. The 48 kHz stream had 582860 nonzero frames, 13.53 ms mean padding and 131 empty-before-refill events. The app still logged a bundle provider exception. This test does not measure physical latency or confirm gameplay.
