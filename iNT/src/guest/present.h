@@ -31,7 +31,7 @@
 #define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
-       IuwpFragmentTextures };
+       IuwpFragmentTextures, IuwpDrawResident };
 typedef struct {
     uint64_t data, pixels;
     uint32_t op, a, b, length, width, height;

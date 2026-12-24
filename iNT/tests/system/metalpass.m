@@ -775,6 +775,137 @@ static int draw(id device, id queue, int variant, id library) {
     return 0;
 }
 
+static int residentColor(id device, id queue, id library) {
+    id v = [library newFunctionWithName:@"triangle"];
+    id fSample = [library newFunctionWithName:@"sampleFloat"];
+    if (!v || !fSample) return 80;
+    const UInt formats[] = {80, 70}; // BGRA8, RGBA8
+    for (int fi = 0; fi < 2; ++fi) {
+        UInt fmt = formats[fi];
+        MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+        pd.vertexFunction = v;
+        pd.fragmentFunction = fSample;
+        ColorAttachment *ca = [[pd colorAttachments] objectAtIndexedSubscript:0];
+        ca.pixelFormat = fmt;
+        id pSample = [device newRenderPipelineStateWithDescriptor:pd error:0];
+        [(id)pd release];
+        if (!pSample) return 81;
+
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
+            width:4 height:4 mipmapped:0];
+        td.storageMode = 2; // private offscreen target
+        td.usage = 5;       // renderTarget | shaderRead
+        id offscreen = [device newTextureWithDescriptor:td];
+        td.storageMode = 0; // shared destination for readback
+        id dst = [device newTextureWithDescriptor:td];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.sAddressMode = 0;
+        id sampler = [device newSamplerStateWithDescriptor:sd];
+        [(id)sd release];
+        if (!offscreen || !dst || !sampler) return 82;
+
+        // 1. Clear-only pass on RGBA8 / BGRA8 resident target (with depth/stencil
+        // on the first iteration) verifies logical RGBA order and null-draw handling.
+        td.pixelFormat = 260;
+        td.storageMode = 2;
+        id ds = fi == 0 ? [device newTextureWithDescriptor:td] : 0;
+        td.pixelFormat = fmt;
+        td.storageMode = 0;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+        c.texture = offscreen;
+        c.loadAction = 2;
+        c.storeAction = 1;
+        c.clearColor = (Color){1, 0, 0, 1}; // red
+        if (ds) {
+            pass.depthAttachment.texture = pass.stencilAttachment.texture = ds;
+            pass.depthAttachment.loadAction = pass.stencilAttachment.loadAction = 2;
+            pass.depthAttachment.storeAction = pass.stencilAttachment.storeAction = 1;
+            pass.depthAttachment.clearDepth = 0.5;
+            pass.stencilAttachment.clearStencil = 7;
+        }
+        id cmd = [queue commandBuffer];
+        id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc endEncoding];
+        pass.depthAttachment.texture = pass.stencilAttachment.texture = 0;
+        [ds release];
+        // 2. Sample offscreen directly in a second pass with NO CPU readback.
+        c.texture = dst;
+        c.clearColor = (Color){0, 0, 1, 1};
+        enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:pSample];
+        float shape[] = {-1, -1, 4, 4};
+        [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+        [enc setFragmentTexture:offscreen atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [cmd commit];
+        if ([cmd status] != 4) return 83;
+        uint32_t expectedRed = fmt == 80 ? 0xffff0000u : 0xff0000ffu;
+        uint32_t out[16];
+        [dst getBytes:out bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
+        for (int i = 0; i < 16; ++i) if (out[i] != expectedRed) return 84;
+
+        // 3. Feedback hazard on resident target must still be rejected.
+        id bad = [queue commandBuffer];
+        c.texture = offscreen;
+        c.loadAction = 1;
+        enc = [bad renderCommandEncoderWithDescriptor:pass];
+        [enc setRenderPipelineState:pSample];
+        [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+        [enc setFragmentTexture:offscreen atIndex:0];
+        [enc setFragmentSamplerState:sampler atIndex:0];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+        [enc endEncoding];
+        [bad commit];
+        if ([bad status] != 5) return 85;
+
+        // 4. Partial replaceRegion on a dirty rendered target preserves untouched pixels.
+        td.storageMode = 0;
+        id sharedOff = [device newTextureWithDescriptor:td];
+        c.texture = sharedOff;
+        c.loadAction = 2;
+        c.clearColor = (Color){1, 0, 0, 1};
+        cmd = [queue commandBuffer];
+        enc = [cmd renderCommandEncoderWithDescriptor:pass];
+        [enc endEncoding];
+        [cmd commit];
+        if ([cmd status] != 4) return 86;
+        uint32_t green = fmt == 80 ? 0xff00ff00u : 0xff00ff00u;
+        // Overwrite only left half (x=0..1); right half (x=2..3) must remain red.
+        uint32_t patch[8];
+        for (int i = 0; i < 8; ++i) patch[i] = green;
+        [sharedOff replaceRegion:(Region){0,0,0,2,4,1} mipmapLevel:0 withBytes:patch bytesPerRow:8];
+        [sharedOff getBytes:out bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
+        for (int y = 0; y < 4; ++y) for (int x = 0; x < 4; ++x)
+            if (out[y*4+x] != (x < 2 ? green : expectedRed)) return 87;
+
+        // 5. Blit readback from a GPU-resident rendered target matches rendered pixels.
+        id buf = [device newBufferWithLength:64 options:0];
+        cmd = [queue commandBuffer];
+        id blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:offscreen sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0}
+                   sourceSize:(Size){4,4,1} toBuffer:buf destinationOffset:0
+       destinationBytesPerRow:16 destinationBytesPerImage:0];
+        [blit endEncoding];
+        [cmd commit];
+        if ([cmd status] != 4) return 88;
+        uint32_t *bp = [buf contents];
+        for (int i = 0; i < 16; ++i) if (bp[i] != expectedRed) return 89;
+
+        [buf release];
+        [sharedOff release];
+        [sampler release];
+        [dst release];
+        [offscreen release];
+        [pSample release];
+    }
+    [v release];
+    [fSample release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -880,6 +1011,7 @@ int main(void) {
         if (error) return error;
         for (int variant = 0; variant <= 6 && !error; ++variant)
             error = draw(device, queue, variant, library);
+        if (!error) error = residentColor(device, queue, library);
         [library release];
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];

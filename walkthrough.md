@@ -1864,3 +1864,13 @@ Built the x64 host, release bridge and strict guest. All four GPU tests passed i
 - 思路是将接收失败限定在本次权利授予的补偿，保留已提交发送与已出队事实；同时区分逐文件摘要、补充笔记、分支差异和版本比较，避免夸大审查深度。
 - 来源许可线索只做提示，未解析项仍标为 unresolved；分发代码前需逐项确认上游许可。
 - 验证采用 PowerShell 7 离线清单核对与 git diff --check，不运行项目构建或测试。
+
+## 2026-12-25T01:04:58.9163548+08:00 — Phase 5B iOS GPU-resident color render targets
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Keep single-level 2D RGBA8 and BGRA8 render targets GPU-resident across render passes and fragment samples via the new IuwpDrawResident (op 12) bridge command. Extend IuwpAttachment (op 6) to allocate indexed private color textures (usage 5) and IuwpReadAspect/IuwpWriteAspect (ops 7/8) to transfer color data lazily on CPU access, partial overwrite, or final drawable presentation. Reuse one RtQueue and growable upload/readback staging buffers per Client, and preserve logical RGBA clear colors for resident clears. Guard depth/stencil locking in submitResident: so clear-only passes with attached depth/stencil textures do not dereference a null DrawItem raster pointer. Legacy op 4 and wsm_reims_clear_bgra_v1 remain intact.
+
+Built wsm_reims.dll, x64 iuwp.exe, strict iUWPGPU.bundle and metalpass. All 5 tests in iNT/tests/gpu.py passed in 5.085 s, including resident RGBA8/BGRA8 clear-only passes (with depth/stencil), direct offscreen sampling without readback, feedback hazard rejection, partial replaceRegion: preservation, blit readback, and invalid IuwpDrawResident arguments.
+
+Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, tap (0.5,0.605) on drawable 121. Compared av-20261224T001450+0800 and av-20261225T010327+0800 (exit 0 at drawable 161, zero rejections). Target recreate/readback log lines fell from 1,736 to 1 (initial 1x1 probe) and sampled uploads in the bounded trace fell from 24 to 12. Over 160 intervals span fell from 29,845.363 to 27,734.094 ms (median 130.050 to 123.982 ms, P95 240.986 to 219.277 ms); post-tap [121..161] span fell from 9,756.463 to 8,584.176 ms (median 190.422 to 170.431 ms, P95 228.980 to 187.975 ms). Frame intervals include synchronous BMP capture writes. The 48 kHz stream submitted 1,129,272 frames (387,017 nonzero) with 211 empty-before-refill observations in 4,833 writes (mean_padding_frames=585.75, target=1056). Overlapping central labels and the C9SecretAssetBundleProvider exception remain for the next steps.

@@ -338,6 +338,38 @@ static void invalidateSample(IUWPGPUTexture *t) {
     t->sampleHandle = 0;
 }
 
+enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
+static _Bool isResidentColor(IUWPGPUTexture *t) {
+    return t && t->layout.type == texture2D && t->layout.count == 1 &&
+           (t.pixelFormat == bgra8 || t.pixelFormat == rgba8);
+}
+// Call with t->lock held. Keeps single-level 2D color targets GPU-resident
+// across render passes and samples until CPU access or presentation.
+static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
+    if (!isResidentColor(t)) return 1;
+    if (upload) {
+        if (!t->attachment) {
+            uint32_t wh[] = {(uint32_t)t.width, (uint32_t)t.height};
+            t->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
+                .a=(uint32_t)t.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+            if (!t->attachment) return 0;
+        }
+        if (t->resident & colorAspect) return 1;
+        if (!iuwp_gpu_command((IuwpGpuRequest){.op=IuwpWriteAspect, .a=t->attachment, .b=0,
+            .width=(uint32_t)t.width, .height=(uint32_t)t.height, .pixels=(uintptr_t)t->pixels}))
+            return 0;
+        t->resident |= colorAspect;
+        t->dirty &= ~colorAspect;
+        return 1;
+    }
+    if (!(t->dirty & colorAspect)) return 1;
+    if (!iuwp_gpu_command((IuwpGpuRequest){.op=IuwpReadAspect, .a=t->attachment, .b=0,
+        .width=(uint32_t)t.width, .height=(uint32_t)t.height, .pixels=(uintptr_t)t->pixels}))
+        return 0;
+    t->dirty &= ~colorAspect;
+    return 1;
+}
+
 @implementation IUWPGPUTexture
 - (UInt)pixelFormat { return layout.format; }
 - (UInt)textureType { return layout.type; }
@@ -381,10 +413,25 @@ static void invalidateSample(IUWPGPUTexture *t) {
     if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
     os_unfair_lock_lock(&lock);
     if (upload) {
+        _Bool full = layout.count == 1 && layout.slices == 1 && !slice && !level &&
+                     !region.origin.x && !region.origin.y && !region.origin.z &&
+                     region.size.width == layout.level[0].width &&
+                     region.size.height == layout.level[0].height && region.size.depth == 1;
+        if (!full && (dirty & colorAspect) && !syncColor(self, 0)) {
+            os_unfair_lock_unlock(&lock);
+            return;
+        }
         invalidateSample(self);
+        resident &= ~colorAspect;
+        dirty &= ~colorAspect;
         copyRows(external, local, region.size, bytes, 0);
+    } else {
+        if ((dirty & colorAspect) && !syncColor(self, 0)) {
+            os_unfair_lock_unlock(&lock);
+            return;
+        }
+        copyRows(local, external, region.size, bytes, 0);
     }
-    else copyRows(local, external, region.size, bytes, 0);
     os_unfair_lock_unlock(&lock);
 }
 - (void)getBytes:(void *)dst bytesPerRow:(UInt)row fromRegion:(Region)r mipmapLevel:(UInt)level {
@@ -437,7 +484,6 @@ static void invalidateSample(IUWPGPUTexture *t) {
 }
 @end
 
-enum { blitDepth = 1, blitStencil = 2 };
 // The texture lock serializes changes of ownership between the blitter and GPU.
 static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
     mask &= upload ? ~t->resident : t->dirty;
@@ -795,6 +841,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUTexture *target, *depth, *stencil;
     _Bool clearColor, clearDepth, clearStencil;
     _Bool storeColor;
+    uint32_t loadAction;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *textures[16];
     IUWPGPUSampler *samplers[16];
@@ -1150,13 +1197,90 @@ static uint32_t drawLength(const DrawItem *item) {
     }
     return status;
 }
+- (int)submitResident:(DrawItem *)first until:(DrawItem *)stop count:(uint32_t)count
+                bytes:(uint32_t)bytes load:(uint32_t)load {
+    IUWPGPUTexture *ds = first && (depth || stencil) ? (depth ? depth : stencil) : 0;
+    Raster *r = first ? &first->raster : 0;
+    uint32_t *firstLock = &target->lock, *secondLock = ds ? &ds->lock : 0;
+    if (secondLock == firstLock) secondLock = 0;
+    if ((uintptr_t)secondLock > (uintptr_t)firstLock) {
+        firstLock = &ds->lock;
+        secondLock = &target->lock;
+    }
+    os_unfair_lock_lock(firstLock);
+    if (secondLock) os_unfair_lock_lock(secondLock);
+    int status = 1;
+    uint8_t *payload = 0;
+    if (ds) {
+        if (!ds->attachment) {
+            uint32_t wh[] = {(uint32_t)ds.width, (uint32_t)ds.height};
+            ds->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
+                .a=(uint32_t)ds.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+        }
+        r->handle = ds->attachment;
+        r->format = (uint32_t)ds.pixelFormat;
+        r->aspects = (depth ? 1u : 0) | (stencil ? 2u : 0);
+        if (first == firstDraw) {
+            r->clears = clearDepth | (clearStencil << 1);
+            r->z = z;
+            r->ref = ref;
+        }
+        if (!r->handle || !syncAspects(ds, r->aspects & ~r->clears, 1)) goto done;
+    }
+    if (!target->attachment) {
+        uint32_t wh[] = {(uint32_t)target.width, (uint32_t)target.height};
+        target->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
+            .a=(uint32_t)target.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+    }
+    if (!target->attachment || (load == 1 && !syncColor(target, 1))) goto done;
+    invalidateSample(target);
+    payload = calloc(1, bytes);
+    if (!payload) goto done;
+    if (load == loadClear) memcpy(payload, &color, sizeof color);
+    uint8_t *out = payload + sizeof color;
+    for (DrawItem *item = first; item != stop; item = item->next) {
+        if (ds && item != first) {
+            item->raster.handle = r->handle;
+            item->raster.format = r->format;
+            item->raster.aspects = r->aspects;
+        }
+        uint32_t header[] = {item->pipeline->handle, drawLength(item)};
+        memcpy(out, header, sizeof header);
+        out += sizeof header;
+        memcpy(out, &item->state, header[1]);
+        out += header[1];
+    }
+    status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawResident,
+        .a=target->attachment, .b=(count << 8) | load,
+        .data=(uintptr_t)payload, .length=bytes});
+    if (!status) {
+        target->resident |= colorAspect;
+        target->dirty |= colorAspect;
+        if (ds) {
+            ds->resident |= r->aspects;
+            ds->dirty |= r->aspects;
+        }
+    }
+done:
+    free(payload);
+    if (secondLock) os_unfair_lock_unlock(secondLock);
+    os_unfair_lock_unlock(firstLock);
+    if (count > 1) GPU_TRACE(24, "batch draws=%u bytes=%u status=%d\n", count, bytes, status);
+    for (DrawItem *item = first; item != stop; item = item->next) {
+        GPU_TRACE(24, "draw vertices=%u status=%d\n", item->state.count, status);
+    }
+    return status;
+}
 - (int)executeDraws {
     if (clearColor || firstDraw) {
         int status = 0;
-        if (clearColor) {
+        _Bool resident = isResidentColor(target);
+        if (!resident && clearColor) {
+            IuwpClearColor bgra = target.pixelFormat == rgba8
+                ? (IuwpClearColor){color.blue, color.green, color.red, color.alpha} : color;
             os_unfair_lock_lock(&target->lock);
             invalidateSample(target);
-            status = iuwp_gpu_clear(target->pixels, target.width, target.height, color);
+            status = iuwp_gpu_clear(target->pixels, target.width, target.height, bgra);
             os_unfair_lock_unlock(&target->lock);
         }
         for (DrawItem *item = firstDraw; !status && item; item = item->next) {
@@ -1177,45 +1301,74 @@ static uint32_t drawLength(const DrawItem *item) {
             }
             for (unsigned j = 0; j < item->state.sampleBytes / sizeof(SampleBinding); ++j) {
                 IUWPGPUTexture *src = item->sampled[j];
+                uint32_t handle = 0;
                 os_unfair_lock_lock(&src->lock);
-                if (!src->sampleHandle) {
-                    uint32_t bytes = src->layout.sliceBytes;
-                    for (uint32_t pos = 0; pos < bytes;) {
-                        uint32_t chunk = bytes - pos;
-                        if (chunk > IUWP_GPU_LIBRARY_LIMIT) chunk = IUWP_GPU_LIBRARY_LIMIT;
-                        uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
-                            .a=pos ? src->sampleHandle : src.width | (src.height << 16),
-                            .b=pos ? (1u << 31) | pos : src.pixelFormat | (src->layout.count << 16),
-                            .data=(uintptr_t)(src->pixels + pos), .length=chunk});
-                        if (!result || (pos && result != src->sampleHandle)) {
-                            invalidateSample(src);
-                            break;
-                        }
-                        src->sampleHandle = result;
-                        pos += chunk;
+                if (resident && src->attachment && (src->resident & colorAspect) && isResidentColor(src)) {
+                    handle = src->attachment;
+                } else {
+                    if ((src->dirty & colorAspect) && !syncColor(src, 0)) {
+                        os_unfair_lock_unlock(&src->lock);
+                        return 1;
                     }
-                    GPU_TRACE(24, "sample upload %lux%lu levels=%lu bytes=%lu success=%d\n",
-                        src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
+                    if (!src->sampleHandle) {
+                        uint32_t bytes = src->layout.sliceBytes;
+                        for (uint32_t pos = 0; pos < bytes;) {
+                            uint32_t chunk = bytes - pos;
+                            if (chunk > IUWP_GPU_LIBRARY_LIMIT) chunk = IUWP_GPU_LIBRARY_LIMIT;
+                            uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
+                                .a=pos ? src->sampleHandle : src.width | (src.height << 16),
+                                .b=pos ? (1u << 31) | pos : src.pixelFormat | (src->layout.count << 16),
+                                .data=(uintptr_t)(src->pixels + pos), .length=chunk});
+                            if (!result || (pos && result != src->sampleHandle)) {
+                                invalidateSample(src);
+                                break;
+                            }
+                            src->sampleHandle = result;
+                            pos += chunk;
+                        }
+                        GPU_TRACE(24, "sample upload %lux%lu levels=%lu bytes=%lu success=%d\n",
+                            src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
+                    }
+                    handle = src->sampleHandle;
                 }
-                uint32_t handle = src->sampleHandle;
                 memcpy(item->arguments + inlineBytes + j * sizeof(SampleBinding), &handle, sizeof handle);
                 os_unfair_lock_unlock(&src->lock);
                 if (!handle) return 1;
             }
         }
-        for (DrawItem *first = firstDraw; !status && first;) {
-            DrawItem *stop = first;
-            uint32_t bytes = 0, count = 0;
-            // A single legacy payload can occupy the entire wire budget.
-            do {
-                uint32_t length = 8 + drawLength(stop);
-                if (count && bytes + length > IUWP_GPU_LIBRARY_LIMIT) break;
-                bytes += length;
-                ++count;
-                stop = stop->next;
-            } while (stop && count < 128);
-            status = [self submitDraws:first until:stop count:count bytes:bytes];
-            first = stop;
+        if (resident) {
+            if (!status && !firstDraw && clearColor) {
+                status = [self submitResident:0 until:0 count:0 bytes:sizeof(IuwpClearColor) load:loadClear];
+            }
+            for (DrawItem *first = firstDraw; !status && first;) {
+                DrawItem *stop = first;
+                uint32_t bytes = sizeof(IuwpClearColor), count = 0;
+                do {
+                    uint32_t length = 8 + drawLength(stop);
+                    if (count && bytes + length > IUWP_GPU_LIBRARY_LIMIT) break;
+                    bytes += length;
+                    ++count;
+                    stop = stop->next;
+                } while (stop && count < 128);
+                uint32_t load = first == firstDraw ? loadAction : 1;
+                status = [self submitResident:first until:stop count:count bytes:bytes load:load];
+                first = stop;
+            }
+        } else {
+            for (DrawItem *first = firstDraw; !status && first;) {
+                DrawItem *stop = first;
+                uint32_t bytes = 0, count = 0;
+                // A single legacy payload can occupy the entire wire budget.
+                do {
+                    uint32_t length = 8 + drawLength(stop);
+                    if (count && bytes + length > IUWP_GPU_LIBRARY_LIMIT) break;
+                    bytes += length;
+                    ++count;
+                    stop = stop->next;
+                } while (stop && count < 128);
+                status = [self submitDraws:first until:stop count:count bytes:bytes];
+                first = stop;
+            }
         }
         if (firstDraw || status) return status;
     }
@@ -1383,7 +1536,10 @@ static void readAspect(const Transfer *t) {
         if (second) os_unfair_lock_lock(second);
         IUWPGPUTexture *src = [t->source isKindOfClass:[IUWPGPUTexture class]] ? t->source : 0;
         IUWPGPUTexture *dst = [t->destination isKindOfClass:[IUWPGPUTexture class]] ? t->destination : 0;
-        if ((src && !syncAspects(src, t->aspect ? t->aspect : 3, 0)) || (dst && !syncAspects(dst, 3, 0))) {
+        _Bool fullDst = dst && isResidentColor(dst) && t->src.start && t->dst.start == dst->pixels &&
+                        t->size.width == dst.width && t->size.height == dst.height && t->size.depth == 1;
+        if ((src && (!syncAspects(src, t->aspect ? t->aspect : 3, 0) || !syncColor(src, 0))) ||
+            (dst && (!syncAspects(dst, 3, 0) || (!fullDst && !syncColor(dst, 0))))) {
             if (second) os_unfair_lock_unlock(second);
             os_unfair_lock_unlock(first);
             return 1;
@@ -1391,6 +1547,7 @@ static void readAspect(const Transfer *t) {
         if (dst) {
             invalidateSample(dst);
             dst->resident = 0;
+            dst->dirty = 0;
         }
         if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
@@ -1442,7 +1599,7 @@ typedef struct { double width, height; } LayerSize;
 - (int)submit {
     os_unfair_lock_lock(&_texture->lock);
     int status = -1;
-    if (!presented) {
+    if (!presented && syncColor(_texture, 0)) {
         status = iuwp_submit_metal(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
         GPU_TRACE(4, "present %lux%lu status=%d\n", _texture.width, _texture.height, status);
         presented = !status;
@@ -1559,14 +1716,11 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     pass->raster.state.compare = 7;
     pass->raster.instances = 1;
     pass->storeColor = first.storeAction == store;
+    pass->loadAction = (uint32_t)first.loadAction;
     pass->clearColor = first.loadAction == loadClear && first.storeAction == store;
     pass->clearDepth = pass->depth && depth.loadAction == loadClear;
     pass->clearStencil = pass->stencil && stencil.loadAction == loadClear;
-    if (pass->clearColor) {
-        IuwpClearColor c = first.clearColor;
-        // The clear transport writes BGRA bytes, independent of pipeline state.
-        pass->color = target.pixelFormat == rgba8 ? (IuwpClearColor){c.blue, c.green, c.red, c.alpha} : c;
-    }
+    if (pass->clearColor) pass->color = first.clearColor;
     if (pass->clearDepth) pass->z = (float)depth.clearDepth;
     if (pass->clearStencil) pass->ref = (uint8_t)stencil.clearStencil;
     return pass;

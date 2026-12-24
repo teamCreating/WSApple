@@ -28,6 +28,23 @@ class GPU(unittest.TestCase):
         self.addCleanup(dll.wsm_reims_close_v1, client)
         return client, command
 
+    def test_invalid_resident_draws(self):
+        client, command = self.client()
+        wh = (4).to_bytes(4, "little") + (4).to_bytes(4, "little")
+        target = command(client, 6, 80, 0, wh, len(wh), 0, 0, None)
+        self.assertTrue(target)
+        clear = bytes(32)
+        # Bad handle, bad load action (>2), bad draw count (>128), short header, trailing bytes.
+        for handle, b, body in ((0, 2, clear), (target, 3, clear), (target, (129 << 8) | 2, clear),
+                                (target, 2, bytes(31)), (target, 2, clear + b"\x00"),
+                                (target, (1 << 8) | 2, clear + bytes(4))):
+            with self.subTest(handle=handle, b=b, length=len(body)):
+                self.assertFalse(command(client, 12, handle, b, body, len(body), 0, 0, None))
+        # Valid clear-only pass on resident target, then release.
+        self.assertTrue(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
+        self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
+        self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
+
     def test_invalid_batches(self):
         client, command = self.client()
         pixel = ctypes.c_uint32(0xFE012345)
@@ -107,8 +124,7 @@ class GPU(unittest.TestCase):
             self.assertIn(b"stage requested=1054688 uploaded=8176 status=0", result.stderr)
             self.assertIn(b"sample upload 2048x2048 levels=2 bytes=20971520 success=1", result.stderr)
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
-            # The guest checks precompiled, specialized and sampled readbacks.
-            self.assertIn(b"GPU Vulkan clear 37x19 status=0", result.stderr)
+            # The guest checks precompiled, specialized, sampled and resident readbacks.
             self.assertIn(b"iUWPGPU nextDrawable 37.0x19.0 format=80", result.stderr)
             self.assertIn(b"iUWPGPU commit encoders=2 drawable=0 status=4", result.stderr)
             with Image.open(capture, formats=["BMP"]) as image:

@@ -34,6 +34,7 @@ enum Object {
     Function(RtObj<RtFunction>),
     Pipeline(RtObj<RtRenderPipeline>, u64),
     Attachment(RtObj<RtTexture>),
+    ColorTarget(Arc<RtObj<RtTexture>>),
     Sampled(Arc<RtObj<RtTexture>>),
 }
 
@@ -41,7 +42,12 @@ enum Object {
 pub struct Client {
     objects: BTreeMap<u32, Object>,
     serial: u32,
+    queue: Option<RtObj<RtQueue>>,
+    upload: Option<(RtObj<RtBuffer>, usize)>,
+    readback: Option<(RtObj<RtBuffer>, usize)>,
 }
+
+const RESIDENT_CLEAR_HEADER: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -136,10 +142,10 @@ impl Sample {
         // Original draws carry a one-level image. A zero format denotes an
         // immutable uploaded texture handle, independently of sampler state.
         let texture = if format == 0 && height == 0 && pixels.is_empty() {
-            let Object::Sampled(texture) = objects.get(&width)? else {
-                return None;
-            };
-            Arc::clone(texture)
+            match objects.get(&width)? {
+                Object::Sampled(texture) | Object::ColorTarget(texture) => Arc::clone(texture),
+                _ => return None,
+            }
         } else {
             Arc::new(Self::upload(width, height, format, 1, pixels)?)
         };
@@ -654,7 +660,7 @@ impl Client {
             }
             return Some(mask);
         }
-        if !matches!(op, 4 | 7 | 8) && self.objects.len() >= 4096 {
+        if !matches!(op, 4 | 7 | 8 | 12) && self.objects.len() >= 4096 {
             return None;
         }
         let device = PLATFORM
@@ -674,6 +680,203 @@ impl Client {
                 )
             };
             Some(buf)
+        };
+        fn staging<'a>(
+            device: &<RtPlatform as Platform>::Device,
+            slot: &'a mut Option<(RtObj<RtBuffer>, usize)>,
+            len: usize,
+        ) -> Option<&'a RtObj<RtBuffer>> {
+            if slot.as_ref().is_none_or(|(_, cap)| *cap < len) {
+                let buf = device
+                    .new_buffer_of_length(OnFault::Return, len as u64, 0)
+                    .ok()??;
+                *slot = Some((buf, len));
+            }
+            slot.as_ref().map(|(buf, _)| buf)
+        }
+        fn queue_of<'a>(
+            device: &<RtPlatform as Platform>::Device,
+            slot: &'a mut Option<RtObj<RtQueue>>,
+        ) -> Option<&'a RtObj<RtQueue>> {
+            if slot.is_none() {
+                *slot = Some(device.new_command_queue()?);
+            }
+            slot.as_ref()
+        }
+        let decode_draws = |a: u32, b: u32, data: &[u8], w: u32, h: u32| -> Option<Vec<Draw<'_>>> {
+            // V4 carries a bounded sequence of length-prefixed V3 draws.
+            // Validate every record before submitting the first command.
+            let mut records = Vec::new();
+            if b == 4 {
+                if !(1..=128).contains(&a) {
+                    return None;
+                }
+                let mut tail = data;
+                for _ in 0..a {
+                    let (header, rest) = tail.split_at_checked(8)?;
+                    let id = u32::from_le_bytes(header[..4].try_into().ok()?);
+                    let len = u32::from_le_bytes(header[4..].try_into().ok()?);
+                    let (body, rest) = rest.split_at_checked(len as usize)?;
+                    records.push((id, 3, body));
+                    tail = rest;
+                }
+                if !tail.is_empty() {
+                    return None;
+                }
+            } else {
+                records.push((a, b, data));
+            }
+            let mut draws = Vec::with_capacity(records.len());
+            for (a, b, data) in records {
+                let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
+                    return None;
+                };
+                let (header, args) = data.split_at_checked(size_of::<State>())?;
+                // SAFETY: State has only integer and floating fields, and header has exactly its size.
+                let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
+                let (raster, args) = Raster::decode(b, args)?;
+                let v = s.viewport;
+                let r = s.scissor;
+                if s.primitive > 4
+                    || !(1..=1_048_576).contains(&s.count)
+                    || s.start.checked_add(s.count).is_none()
+                    || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
+                    || args.len()
+                        != s.vertex_len as usize
+                            + s.fragment_len as usize
+                            + s.sample_len as usize
+                            + (raster.index_size * s.count) as usize
+                    || r.width == 0
+                    || r.height == 0
+                    || r.x.checked_add(r.width)? > w.into()
+                    || r.y.checked_add(r.height)? > h.into()
+                    || !(0.0..=1.0).contains(&v.znear)
+                    || !(0.0..=1.0).contains(&v.zfar)
+                    || ![v.origin_x, v.origin_y, v.width, v.height]
+                        .into_iter()
+                        .all(|x| x.abs() <= 32768.)
+                    || v.width <= 0.
+                    || v.height <= 0.
+                {
+                    return None;
+                }
+                let bindings = |mut data: &[u8]| {
+                    let mut buffers = Vec::new();
+                    if b == 0 && !data.is_empty() {
+                        buffers.push((0, Arc::new(buffer(data)?), 0));
+                    } else {
+                        let mut next = 0;
+                        while !data.is_empty() {
+                            let (header, tail) = data.split_at_checked(8)?;
+                            let index = u32::from_le_bytes(header[..4].try_into().ok()?);
+                            let size = u32::from_le_bytes(header[4..].try_into().ok()?);
+                            if index < next || index >= 31 {
+                                return None;
+                            }
+                            next = index + 1;
+                            if size == 0 {
+                                // Version 3 reserves zero length for a handle and byte offset.
+                                if b != 3 {
+                                    return None;
+                                }
+                                let (reference, rest) = tail.split_at_checked(8)?;
+                                let handle = u32::from_le_bytes(reference[..4].try_into().ok()?);
+                                let offset = u32::from_le_bytes(reference[4..].try_into().ok()?);
+                                let Object::StageBuffer(buf, len) = self.objects.get(&handle)?
+                                else {
+                                    return None;
+                                };
+                                if offset as usize >= *len {
+                                    return None;
+                                }
+                                buffers.push((
+                                    u64::from(index),
+                                    Arc::clone(buf),
+                                    u64::from(offset),
+                                ));
+                                data = rest;
+                            } else {
+                                let (bytes, rest) = tail.split_at_checked(size as usize)?;
+                                buffers.push((u64::from(index), Arc::new(buffer(bytes)?), 0));
+                                data = rest;
+                            }
+                        }
+                    }
+                    Some(buffers)
+                };
+                let (vs, rest) = args.split_at(s.vertex_len as usize);
+                let (fs, rest) = rest.split_at(s.fragment_len as usize);
+                let (data, indices) = rest.split_at(s.sample_len as usize);
+                let (attachment, depth) = if raster.aspects == 0 {
+                    (None, None)
+                } else {
+                    let Object::Attachment(tex) = self.objects.get(&raster.handle)? else {
+                        return None;
+                    };
+                    if tex.width() != u64::from(w)
+                        || tex.height() != u64::from(h)
+                        || tex.pixel_format() != u64::from(raster.format)
+                        || (raster.aspects & 2 != 0 && raster.format != 260)
+                    {
+                        return None;
+                    }
+                    let desc = DepthStencilDesc {
+                        depth_compare_function: Some(raster.compare.into()),
+                        depth_write_enabled: Some(raster.write != 0),
+                        front: raster.front.decode()?,
+                        back: raster.back.decode()?,
+                    };
+                    (
+                        Some(tex),
+                        Some(device.new_depth_stencil_state(&desc).ok()??),
+                    )
+                };
+                let mut samples = Vec::new();
+                // Legacy inline images have a nonzero format. Only handle
+                // records have a fixed size and can appear in a sequence.
+                if !data.is_empty() {
+                    if data.get(8..12)? != [0; 4] {
+                        samples.push(Sample::decode(data, &self.objects)?);
+                    } else {
+                        if data.len() > 16 * 80 || !data.len().is_multiple_of(80) {
+                            return None;
+                        }
+                        let mut next = 0;
+                        for record in data.chunks_exact(80) {
+                            let binding = Sample::decode(record, &self.objects)?;
+                            if binding.index < next {
+                                return None;
+                            }
+                            next = binding.index + 1;
+                            samples.push(binding);
+                        }
+                    }
+                }
+                let draw = Draw {
+                    color_format: *format,
+                    raster,
+                    attachment,
+                    depth,
+                    indices: if indices.is_empty() {
+                        None
+                    } else {
+                        Some(buffer(indices)?)
+                    },
+                    samples,
+                    pipeline,
+                    vertex: bindings(vs)?,
+                    fragment: bindings(fs)?,
+                    state: s,
+                };
+                if draws
+                    .first()
+                    .is_some_and(|d: &Draw| d.color_format != *format)
+                {
+                    return None;
+                }
+                draws.push(draw);
+            }
+            Some(draws)
         };
         let object = match op {
             10 if !data.is_empty() && a == 0 && b == 0 => {
@@ -710,6 +913,23 @@ impl Client {
                     })
                 }
             }
+            6 if matches!(a, 70 | 80) && data.len() == 8 => {
+                let w = u32::from_le_bytes(data[..4].try_into().ok()?);
+                let h = u32::from_le_bytes(data[4..].try_into().ok()?);
+                layout(w, h, w.checked_mul(4)?)?;
+                // Usage 5 (ShaderRead | RenderTarget) allocates an indexed texture
+                // that can be rendered into, blitted to/from, and sampled directly.
+                let desc = PLATFORM.get()?.texture_descriptor(&TextureDesc {
+                    pixel_format: a.into(),
+                    width: w.into(),
+                    height: h.into(),
+                    mipmap_level_count: 1,
+                    usage: 5,
+                    resource_options: Some(0x20),
+                    ..Default::default()
+                });
+                Object::ColorTarget(Arc::new(device.new_texture(on, &desc).ok()??))
+            }
             6 if matches!(a, 252 | 260) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
@@ -725,42 +945,85 @@ impl Client {
             }
             7 | 8 if data.is_empty() => {
                 let (w, h, bytes) = output?;
-                let Object::Attachment(tex) = self.objects.get(&a)? else {
-                    return None;
+                let (tex, is_color) = match self.objects.get(&a)? {
+                    Object::Attachment(tex) => {
+                        if !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2)) {
+                            return None;
+                        }
+                        (tex, false)
+                    }
+                    Object::ColorTarget(tex) => {
+                        if b != 0 || !matches!(tex.pixel_format(), 70 | 80) {
+                            return None;
+                        }
+                        (tex.as_ref(), true)
+                    }
+                    _ => return None,
                 };
-                if tex.width() != w as u64
-                    || tex.height() != h as u64
-                    || !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2))
-                {
+                if tex.width() != w as u64 || tex.height() != h as u64 {
                     return None;
                 }
                 let row = w as usize * if b == 2 { 1 } else { 4 };
                 let pitch = row.next_multiple_of(256);
                 let len = pitch * h as usize;
-                let buf = device.new_buffer_of_length(on, len as u64, 0).ok()??;
-                let queue = device.new_command_queue()?;
+                let buf = staging(
+                    &device,
+                    if op == 8 {
+                        &mut self.upload
+                    } else {
+                        &mut self.readback
+                    },
+                    len,
+                )?;
+                let queue = queue_of(&device, &mut self.queue)?;
                 let cb = queue.command_buffer(on).ok()??;
                 let enc = cb.blit_encoder(on).ok()??;
                 let size = MtlSize::new(w.into(), h.into(), 1);
                 let copy = if op == 8 {
-                    // SAFETY: the fresh shared buffer has len bytes and has not been submitted.
+                    // SAFETY: the staging buffer is owned exclusively by this locked Client.
                     let dst = unsafe {
                         std::slice::from_raw_parts_mut(buf.contents().as_ptr::<u8>(), len)
                     };
                     for (src, d) in bytes.chunks_exact(row).zip(dst.chunks_exact_mut(pitch)) {
                         d[..row].copy_from_slice(src);
                     }
-                    BlitCmd::CopyBufferToTextureOptions {
-                        source_buffer: Some(&buf),
-                        source_offset: 0,
-                        source_bytes_per_row: pitch as u64,
-                        source_bytes_per_image: len as u64,
+                    if is_color {
+                        BlitCmd::CopyBufferToTexture {
+                            source_buffer: buf,
+                            source_offset: 0,
+                            source_bytes_per_row: pitch as u64,
+                            source_bytes_per_image: len as u64,
+                            source_size: size,
+                            destination_texture: tex,
+                            destination_slice: 0,
+                            destination_level: 0,
+                            destination_origin: MtlOrigin::default(),
+                        }
+                    } else {
+                        BlitCmd::CopyBufferToTextureOptions {
+                            source_buffer: Some(buf),
+                            source_offset: 0,
+                            source_bytes_per_row: pitch as u64,
+                            source_bytes_per_image: len as u64,
+                            source_size: size,
+                            destination_texture: Some(tex),
+                            destination_slice: 0,
+                            destination_level: 0,
+                            destination_origin: MtlOrigin::default(),
+                            options: b.into(),
+                        }
+                    }
+                } else if is_color {
+                    BlitCmd::CopyTextureToBuffer {
+                        source_texture: tex,
+                        source_slice: 0,
+                        source_level: 0,
+                        source_origin: MtlOrigin::default(),
                         source_size: size,
-                        destination_texture: Some(tex),
-                        destination_slice: 0,
-                        destination_level: 0,
-                        destination_origin: MtlOrigin::default(),
-                        options: b.into(),
+                        destination_buffer: buf,
+                        destination_offset: 0,
+                        destination_bytes_per_row: pitch as u64,
+                        destination_bytes_per_image: len as u64,
                     }
                 } else {
                     BlitCmd::CopyTextureToBufferOptions {
@@ -769,7 +1032,7 @@ impl Client {
                         source_level: 0,
                         source_origin: MtlOrigin::default(),
                         source_size: size,
-                        destination_buffer: Some(&buf),
+                        destination_buffer: Some(buf),
                         destination_offset: 0,
                         destination_bytes_per_row: pitch as u64,
                         destination_bytes_per_image: len as u64,
@@ -783,11 +1046,15 @@ impl Client {
                 }
                 cb.commit(on).ok()?;
                 cb.wait_until_completed(on).ok()?;
-                if cb.status() != CommandBufferStatus::COMPLETED {
+                let completed = cb.status() == CommandBufferStatus::COMPLETED;
+                drop(enc);
+                drop(cb);
+                if !completed {
+                    self.queue = None;
                     return None;
                 }
                 if op == 7 {
-                    // SAFETY: submission is complete and the buffer remains owned here.
+                    // SAFETY: submission is complete and the staging buffer remains owned here.
                     let src =
                         unsafe { std::slice::from_raw_parts(buf.contents().as_ptr::<u8>(), len) };
                     if b == 2 {
@@ -839,182 +1106,122 @@ impl Client {
             }
             4 => {
                 let (w, h, pixels) = output?;
-                // V4 carries a bounded sequence of length-prefixed V3 draws.
-                // Validate every record before submitting the first command.
-                let mut records = Vec::new();
-                if b == 4 {
-                    if !(1..=128).contains(&a) {
+                let draws = decode_draws(a, b, data, w, h)?;
+                return (submit(w, h, w * 4, Source::Draws(&draws), pixels) == 0).then_some(1);
+            }
+            12 => {
+                let load_action = b & 0xff;
+                let draw_count = b >> 8;
+                if load_action > 2 || draw_count > 128 {
+                    return None;
+                }
+                let (header, rest) = data.split_at_checked(RESIDENT_CLEAR_HEADER)?;
+                let clear = if load_action == 2 {
+                    let red = f64::from_le_bytes(header[0..8].try_into().ok()?);
+                    let green = f64::from_le_bytes(header[8..16].try_into().ok()?);
+                    let blue = f64::from_le_bytes(header[16..24].try_into().ok()?);
+                    let alpha = f64::from_le_bytes(header[24..32].try_into().ok()?);
+                    if ![red, green, blue, alpha].into_iter().all(f64::is_finite) {
                         return None;
                     }
-                    let mut tail = data;
-                    for _ in 0..a {
-                        let (header, rest) = tail.split_at_checked(8)?;
-                        let id = u32::from_le_bytes(header[..4].try_into().ok()?);
-                        let len = u32::from_le_bytes(header[4..].try_into().ok()?);
-                        let (body, rest) = rest.split_at_checked(len as usize)?;
-                        records.push((id, 3, body));
-                        tail = rest;
+                    Some(ClearColor {
+                        red,
+                        green,
+                        blue,
+                        alpha,
+                    })
+                } else {
+                    None
+                };
+                let Object::ColorTarget(target) = self.objects.get(&a)? else {
+                    return None;
+                };
+                let target_format = target.pixel_format();
+                let target_w = u32::try_from(target.width()).ok()?;
+                let target_h = u32::try_from(target.height()).ok()?;
+                let draws = if draw_count == 0 {
+                    if !rest.is_empty() {
+                        return None;
                     }
-                    if !tail.is_empty() {
+                    Vec::new()
+                } else {
+                    decode_draws(draw_count, 4, rest, target_w, target_h)?
+                };
+                if draws.iter().any(|d| {
+                    d.color_format != target_format
+                        || d.samples
+                            .iter()
+                            .any(|s| Arc::ptr_eq(&s.texture, target))
+                }) {
+                    return None;
+                }
+                if draws.is_empty() && clear.is_none() {
+                    return Some(1);
+                }
+                let queue = queue_of(&device, &mut self.queue)?;
+                let cb = queue.command_buffer(on).ok()??;
+                let platform = PLATFORM.get()?;
+                if draws.is_empty() {
+                    let pass = platform.new_render_pass_descriptor();
+                    pass.set_color_attachment(
+                        on,
+                        0,
+                        &ColorAttachmentSet {
+                            texture: Some(Some(target.as_ref())),
+                            load_action: Some(2),
+                            store_action: Some(1),
+                            clear_color: clear,
+                            ..Default::default()
+                        },
+                    )
+                    .ok()?;
+                    let render = cb.render_encoder(on, &pass).ok()??;
+                    if !render
+                        .encode(on, RenderCmd::EndEncoding)
+                        .is_ok_and(|r| r.recorded())
+                    {
                         return None;
                     }
                 } else {
-                    records.push((a, b, data));
-                }
-                let mut draws = Vec::with_capacity(records.len());
-                for (a, b, data) in records {
-                    let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
-                        return None;
-                    };
-                    let (header, args) = data.split_at_checked(size_of::<State>())?;
-                    // SAFETY: State has only integer and floating fields, and header has exactly its size.
-                    let s = unsafe { header.as_ptr().cast::<State>().read_unaligned() };
-                    let (raster, args) = Raster::decode(b, args)?;
-                    let v = s.viewport;
-                    let r = s.scissor;
-                    if s.primitive > 4
-                        || !(1..=1_048_576).contains(&s.count)
-                        || s.start.checked_add(s.count).is_none()
-                        || (b == 0 && (s.vertex_len > 4096 || s.fragment_len > 4096))
-                        || args.len()
-                            != s.vertex_len as usize
-                                + s.fragment_len as usize
-                                + s.sample_len as usize
-                                + (raster.index_size * s.count) as usize
-                        || r.width == 0
-                        || r.height == 0
-                        || r.x.checked_add(r.width)? > w.into()
-                        || r.y.checked_add(r.height)? > h.into()
-                        || !(0.0..=1.0).contains(&v.znear)
-                        || !(0.0..=1.0).contains(&v.zfar)
-                        || ![v.origin_x, v.origin_y, v.width, v.height]
-                            .into_iter()
-                            .all(|x| x.abs() <= 32768.)
-                        || v.width <= 0.
-                        || v.height <= 0.
-                    {
-                        return None;
-                    }
-                    let bindings = |mut data: &[u8]| {
-                        let mut buffers = Vec::new();
-                        if b == 0 && !data.is_empty() {
-                            buffers.push((0, Arc::new(buffer(data)?), 0));
-                        } else {
-                            let mut next = 0;
-                            while !data.is_empty() {
-                                let (header, tail) = data.split_at_checked(8)?;
-                                let index = u32::from_le_bytes(header[..4].try_into().ok()?);
-                                let size = u32::from_le_bytes(header[4..].try_into().ok()?);
-                                if index < next || index >= 31 {
-                                    return None;
-                                }
-                                next = index + 1;
-                                if size == 0 {
-                                    // Version 3 reserves zero length for a handle and byte offset.
-                                    if b != 3 {
-                                        return None;
-                                    }
-                                    let (reference, rest) = tail.split_at_checked(8)?;
-                                    let handle =
-                                        u32::from_le_bytes(reference[..4].try_into().ok()?);
-                                    let offset =
-                                        u32::from_le_bytes(reference[4..].try_into().ok()?);
-                                    let Object::StageBuffer(buf, len) =
-                                        self.objects.get(&handle)?
-                                    else {
-                                        return None;
-                                    };
-                                    if offset as usize >= *len {
-                                        return None;
-                                    }
-                                    buffers.push((
-                                        u64::from(index),
-                                        Arc::clone(buf),
-                                        u64::from(offset),
-                                    ));
-                                    data = rest;
+                    for (i, draw) in draws.iter().enumerate() {
+                        let pass = platform.new_render_pass_descriptor();
+                        pass.set_color_attachment(
+                            on,
+                            0,
+                            &ColorAttachmentSet {
+                                texture: Some(Some(target.as_ref())),
+                                load_action: Some(if i == 0 {
+                                    u64::from(load_action)
                                 } else {
-                                    let (bytes, rest) = tail.split_at_checked(size as usize)?;
-                                    buffers.push((u64::from(index), Arc::new(buffer(bytes)?), 0));
-                                    data = rest;
-                                }
-                            }
-                        }
-                        Some(buffers)
-                    };
-                    let (vs, rest) = args.split_at(s.vertex_len as usize);
-                    let (fs, rest) = rest.split_at(s.fragment_len as usize);
-                    let (data, indices) = rest.split_at(s.sample_len as usize);
-                    let (attachment, depth) = if raster.aspects == 0 {
-                        (None, None)
-                    } else {
-                        let Object::Attachment(tex) = self.objects.get(&raster.handle)? else {
-                            return None;
-                        };
-                        if tex.width() != u64::from(w)
-                            || tex.height() != u64::from(h)
-                            || tex.pixel_format() != u64::from(raster.format)
-                            || (raster.aspects & 2 != 0 && raster.format != 260)
-                        {
-                            return None;
-                        }
-                        let desc = DepthStencilDesc {
-                            depth_compare_function: Some(raster.compare.into()),
-                            depth_write_enabled: Some(raster.write != 0),
-                            front: raster.front.decode()?,
-                            back: raster.back.decode()?,
-                        };
-                        (
-                            Some(tex),
-                            Some(device.new_depth_stencil_state(&desc).ok()??),
+                                    1
+                                }),
+                                store_action: Some(1),
+                                clear_color: if i == 0 { clear } else { None },
+                                ..Default::default()
+                            },
                         )
-                    };
-                    let mut samples = Vec::new();
-                    // Legacy inline images have a nonzero format. Only handle
-                    // records have a fixed size and can appear in a sequence.
-                    if !data.is_empty() {
-                        if data.get(8..12)? != [0; 4] {
-                            samples.push(Sample::decode(data, &self.objects)?);
-                        } else {
-                            if data.len() > 16 * 80 || !data.len().is_multiple_of(80) {
+                        .ok()?;
+                        draw.attach(&pass);
+                        let render = cb.render_encoder(on, &pass).ok()??;
+                        let samplers = draw.samplers();
+                        for command in draw.commands(&samplers) {
+                            if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
                                 return None;
                             }
-                            let mut next = 0;
-                            for record in data.chunks_exact(80) {
-                                let binding = Sample::decode(record, &self.objects)?;
-                                if binding.index < next {
-                                    return None;
-                                }
-                                next = binding.index + 1;
-                                samples.push(binding);
-                            }
                         }
                     }
-                    let draw = Draw {
-                        color_format: *format,
-                        raster,
-                        attachment,
-                        depth,
-                        indices: if indices.is_empty() {
-                            None
-                        } else {
-                            Some(buffer(indices)?)
-                        },
-                        samples,
-                        pipeline,
-                        vertex: bindings(vs)?,
-                        fragment: bindings(fs)?,
-                        state: s,
-                    };
-                    if draws
-                        .first()
-                        .is_some_and(|d: &Draw| d.color_format != *format)
-                    {
-                        return None;
-                    }
-                    draws.push(draw);
                 }
-                return (submit(w, h, w * 4, Source::Draws(&draws), pixels) == 0).then_some(1);
+                cb.commit(on).ok()?;
+                cb.wait_until_completed(on).ok()?;
+                let status = cb.status();
+                let error = (status != CommandBufferStatus::COMPLETED).then(|| cb.error());
+                drop(cb);
+                if let Some(error) = error {
+                    eprintln!("reims-vgpu resident command buffer error {error:?}");
+                    self.queue = None;
+                    return None;
+                }
+                return Some(1);
             }
             _ => return None,
         };
