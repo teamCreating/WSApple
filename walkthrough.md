@@ -1855,3 +1855,12 @@ Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300,
 Implement scalar and per-lane select overloads. Query the compiled Vulkan pipeline for the active fragment texture slots, so stale bindings left by a pipeline change cannot invalidate a pass. Snapshot each active texture and sampler in slot order and validate the sequence while retaining legacy inline image support. Reject reads of the active render target. Compile the shared test shaders once to keep the original guest instruction budget.
 
 Built the x64 host, release bridge and strict guest. All four GPU tests passed including sparse slots 0 and 3, independently selected colors, sampler changes and active versus idle feedback hazards. Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, tap (0.5,0.605) on drawable 121. In av-20261224T001450+0800 the process exited 0 at drawable 161. No sampled draw rejection or compiler error remained. The background changed from purple to a shaded scene with overlapping labels. A resource provider exception remains. Post-tap capture median 190.422 ms and P95 228.980 ms include disk writes. The 48 kHz stream submitted 1,118,592 frames, 371,951 nonzero, with 203 empty-before-refill observations in 4,785 writes. Gameplay and physical latency remain unverified.
+
+## 2026-12-24 12:56:31 +08:00 PrismOS 分支审查梳理
+
+- 新增 docs/prismos-review.md，收敛 PrismOS 的 IPC 实验设计、赛题约束、源码边界、验收断言和已知限制。
+- 新增 docs/prismos/branches.csv、files.csv、changes.csv，覆盖 14 个远端分支的快照、逐路径版本和共同祖先差异。
+- 新增 docs/prismos/verify.ps1，从本地 Git 对象核对快照清单和差异，便于离线复查。
+- 思路是将接收失败限定在本次权利授予的补偿，保留已提交发送与已出队事实；同时区分逐文件摘要、补充笔记、分支差异和版本比较，避免夸大审查深度。
+- 来源许可线索只做提示，未解析项仍标为 unresolved；分发代码前需逐项确认上游许可。
+- 验证采用 PowerShell 7 离线清单核对与 git diff --check，不运行项目构建或测试。
