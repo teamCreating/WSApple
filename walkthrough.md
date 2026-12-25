@@ -1,5 +1,13 @@
 # Walkthrough
 
+## 2026-12-26 00:03:49 UTC+08:00 · WSApple Phase 5B GPU 边界审计
+
+复核 `wsm/src/ipc/kernel/display.rs`、`wsm/crates/wsm-vgpu/bridge/lib.rs`、`wsm/crates/wsm-display/src/gpu.rs` 与固定版本的 `target/reims-vgpu`。当前帧仍从共享 IOSurface 复制到宿主 `Vec`，经 `wsm_reims_bgra_v1` 做 CPU upload → Vulkan 私有纹理 blit → CPU readback，再复制进 DXGI upload heap；bridge 和 Direct3D 呈现都是同步等待。该结果确认 Phase 5B 不是 Metal 端到端执行或零 CPU 回读呈现。
+
+新增 `wsm/docs/reims-vgpu.md` 的 Windows 外部纹理能力审计：固定上游版本提供 `GpuDevice::import_d3d11_surface` 与 `GpuDevice::new_exported_surface`，涉及 D3D11 NT 共享句柄及外部队列交接；WSM bridge 尚未暴露这些接口，也未建立 IOSurface 资源生命周期、Direct3D 消费及 Vulkan/Direct3D fence 协议。构建脚本把 pinned 上游取到了 `wsm/target`，但构建在环境缺少 `cargo` 命令时停止，故本次结论来自源码而非新编译或 GPU 运行测试。
+
+工作树另有 `iNT/src/darwin/process.hpp`、`iNT/src/ipc/ports.hpp`、`iNT/src/ipc/ports_session.inc`、`iNT/src/vfs/files.hpp`、`iNT/tests/guest/bootipc.c` 的既存未提交改动，本次未触碰。
+
 ## 2026-12-19T17:23:50+08:00 Import iNT under /iNT
 
 Import A-BenLi06/iNT at f1da472727e4a0c861e0e11670fee032a949e8e9 from codex/ios27-userspace. Keep the original Git tree intact under iNT and retain the source commit as the second parent so its history remains available. The existing root readme.md stays unchanged.
