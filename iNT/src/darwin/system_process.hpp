@@ -236,10 +236,35 @@ struct PreferenceWrite {
         constexpr std::string_view root = "/var/mobile/Library/Preferences/";
         if (!path.starts_with(root)) return false;
         path.remove_prefix(root.size());
-        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos;
+        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
+               path.find("..") == path.npos;
+    }
+    static bool managedPlist(std::string_view path) {
+        if (path.starts_with("/private/")) path.remove_prefix(8);
+        constexpr std::string_view root = "/var/Managed Preferences/mobile/";
+        if (!path.starts_with(root)) return false;
+        path.remove_prefix(root.size());
+        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
+               path.find("..") == path.npos;
+    }
+    static bool domainPath(std::string_view domain, bool managed, std::string& path) {
+        if (domain.empty() || domain.size() > 255 || domain == "." || domain == ".." ||
+            domain.find("..") != domain.npos || domain.find_first_of("/\\:") != domain.npos)
+            return false;
+        const std::string_view mapped =
+            (domain == "Apple Global Domain" || domain == "kCFPreferencesAnyApplication")
+                ? std::string_view(".GlobalPreferences")
+                : domain;
+        path = std::string(managed ? "/var/Managed Preferences/mobile/" : "/var/mobile/Library/Preferences/") +
+               std::string(mapped) + ".plist";
+        return managed ? managedPlist(path) : plist(path);
     }
     static bool writable(BootAudit client, const idroid::darwin::stat64_& info) {
         const auto bit = client.uid == info.uid ? 0200 : client.gid == info.gid ? 0020 : 0002;
+        return (info.mode & 0170000) == 0100000 && (info.mode & bit);
+    }
+    static bool readable(BootAudit client, const idroid::darwin::stat64_& info) {
+        const auto bit = client.uid == info.uid ? 0400 : client.gid == info.gid ? 0040 : 0004;
         return (info.mode & 0170000) == 0100000 && (info.mode & bit);
     }
 };
