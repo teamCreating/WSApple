@@ -1677,8 +1677,10 @@ class Ports {
             KernelMessages::SwapReply swapReply{};
             auto read = [&](auto... args) { return guest.copyIn(args...); };
             auto write = [&](auto... args) { return guest.copyOut(args...); };
-            auto makeIOObject = [&](KernelMessages::IOObject it) -> std::pair<uint32_t, uint32_t> {
+            auto makeIOObject = [&](KernelMessages::IOObject it, bool unsupported = false)
+                -> std::pair<uint32_t, uint32_t> {
                 if (it.wake && !canReceive(it.wake)) return {invalidRight, 0};
+                if (unsupported) return {0xe00002c7, 0}; // kIOReturnUnsupported, without retaining wake
                 auto name = ioObjects.size() < 1024 ? newName() : 0;
                 if (!name) return {shortage, 0};
                 if (it.wake) {

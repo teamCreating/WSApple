@@ -427,13 +427,14 @@ struct BootWorkers {
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+    static_assert(std::atomic_ref<LONG>::is_always_lock_free);
 
     bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
         if (pid <= 1 || !worker) return false;
         for (size_t i = 0; i < capacity; ++i) {
             uint64_t empty = 0;
             if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
-                InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
             }
@@ -444,7 +445,7 @@ struct BootWorkers {
         for (size_t i = 0; i < capacity; ++i) {
             auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
-                InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store(0);
                 value.store(0);
                 return;
@@ -499,10 +500,11 @@ struct BootWorkers {
             Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
+            auto count = std::atomic_ref(suspendCount[i]);
+            LONG cur = count.load();
             for (;;) {
-                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
                 if (cur >= INT32_MAX - 1) return {EINVAL_, true};
-                if (InterlockedCompareExchange(&suspendCount[i], cur + 1, cur) == cur) return {0};
+                if (count.compare_exchange_weak(cur, cur + 1)) return {0};
             }
         }
         return {ESRCH_, true};
@@ -517,10 +519,11 @@ struct BootWorkers {
             Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
+            auto count = std::atomic_ref(suspendCount[i]);
+            LONG cur = count.load();
             for (;;) {
-                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
                 if (cur <= 0) return {0};
-                if (InterlockedCompareExchange(&suspendCount[i], cur - 1, cur) == cur) return {0};
+                if (count.compare_exchange_weak(cur, cur - 1)) return {0};
             }
         }
         return {ESRCH_, true};
@@ -535,7 +538,7 @@ struct BootWorkers {
             Handle worker(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
-            InterlockedExchange(&suspendCount[i], 0);
+            std::atomic_ref(suspendCount[i]).store(0);
             if (!TerminateProcess(worker.get(), guestSignalTag | DWORD(GuestSignal::kill)))
                 return {ESRCH_, true};
             return {0};

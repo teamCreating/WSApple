@@ -2500,6 +2500,12 @@ class Process {
     // of either virtual address. Promote ordinary data pages to the same
     // pointer-backed mappings used for MAP_SHARED, once per source page.
     using SharedPages = std::vector<std::shared_ptr<void>>;
+    static bool sameViewAt(const std::shared_ptr<void>& first, const std::shared_ptr<void>& next,
+                           uint64_t offset) {
+        // Adjacent allocations with unrelated lifetimes must remain separate mappings.
+        return first && next && !first.owner_before(next) && !next.owner_before(first) &&
+               reinterpret_cast<uintptr_t>(next.get()) == reinterpret_cast<uintptr_t>(first.get()) + offset;
+    }
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
                           uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
@@ -2544,9 +2550,7 @@ class Process {
             bool contiguous = bool(first.view);
             for (auto p = source + kPage; contiguous && p < source + size; p += kPage) {
                 const auto& page = pages.at(p);
-                contiguous = page.purgeState == first.purgeState && !page.view.owner_before(first.view) &&
-                    !first.view.owner_before(page.view) &&
-                    page.view.get() == static_cast<uint8_t*>(first.view.get()) + (p - source);
+                contiguous = page.purgeState == first.purgeState && sameViewAt(first.view, page.view, p - source);
             }
             if (contiguous) {
                 *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
@@ -2591,10 +2595,17 @@ class Process {
                 ++first;
             } while (first != last && first->first == end && !first->second.view);
             memory.unmap(start, end - start);
-            for (; it != first; ++it) {
-                auto& page = it->second;
-                page.view = backing[(it->first - source) / kPage];
-                memory.mapShared(it->first, kPage, page.prot, page.view.get());
+            // Each Unicorn map flushes the TLB. Map one run per protection and view.
+            while (it != first) {
+                auto run = it;
+                auto i = (it->first - source) / kPage;
+                do {
+                    it->second.view = backing[i++];
+                    ++it;
+                } while (it != first && it->second.prot == run->second.prot &&
+                         sameViewAt(run->second.view, backing[i], it->first - run->first));
+                memory.mapShared(run->first, source + i * kPage - run->first,
+                                 run->second.prot, run->second.view.get());
             }
         }
     }
@@ -2604,12 +2615,18 @@ class Process {
                       uint64_t source = 0, const std::shared_ptr<PurgeState>& purge = {}) {
         if (auto error = prepareMapping(address, size, mask, flags)) return error;
         if (source) promotePages(source, size, backing);
-        for (size_t i = 0; i < backing.size(); ++i) {
-            auto p = address + i * kPage;
-            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i], !filePages.empty() && filePages[i]);
-            auto& page = pages.at(p);
-            page.setRegion(address, size);
-            if (purge) page.purgeState = purge;
+        for (size_t i = 0; i < backing.size();) {
+            auto start = i++;
+            while (i < backing.size() && sameViewAt(backing[start], backing[i], (i - start) * kPage)) ++i;
+            auto p = address + start * kPage;
+            reserve(p, (i - start) * kPage, prot, {}, true, maximum, {}, backing[start]);
+            auto it = pages.find(p);
+            for (auto j = start; j < i; ++j, ++it) {
+                auto& page = it->second;
+                page.fileBacked = !filePages.empty() && filePages[j];
+                page.setRegion(address, size);
+                if (purge) page.purgeState = purge;
+            }
         }
         return krSuccess;
     }
@@ -3009,7 +3026,7 @@ public:
             std::to_string(ports.selfPid) + " (" + std::to_string(count) + " entries)");
     }
     bool isSuspended() const noexcept {
-        return suspendCounter && InterlockedCompareExchange(suspendCounter, 0, 0) > 0;
+        return suspendCounter && std::atomic_ref(*suspendCounter).load() > 0;
     }
     // Only idle CPUs sleep here. A service reply may arrive sooner than
     // either the next guest timer or the process execution deadline.

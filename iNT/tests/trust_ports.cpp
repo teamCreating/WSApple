@@ -88,21 +88,42 @@ static std::array<uint32_t, 45> hidFirstMatch(uint32_t wake) {
     return data;
 }
 
-static int ioNotifications() {
+static int ioNotifications(bool d27ap) {
     Guest guest;
     iuwp::Ports app(123);
-    app.enableIOKit();
+    app.enableIOKit(d27ap);
     auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
     auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
     auto reply = trap(M_mach_reply_port), wake = trap(M_mach_reply_port), notify = trap(M_mach_reply_port);
     auto& msg = guest.words;
     auto rpc = [&](uint32_t dest, uint32_t id, uint32_t size = 24, bool wait = true) {
-        uint32_t head[]{size == 204 ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        uint32_t head[]{id == 2884 ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
         std::memcpy(msg, head, sizeof head);
         return trap(M_mach_msg_trap, {0, wait ? 3u : 1u, size, sizeof msg, reply});
     };
     CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
     auto main = msg[7];
+    auto diagnostic = [&](uint32_t port, const char* event, bool exact = true) {
+        std::array<uint32_t, 38> body{1, port, 0, 20 << 16, 0, 1, 0, 17};
+        std::memcpy(body.data() + 8, event, 17);
+        body[13] = 68;
+        auto q = body.data() + 14;
+        q[0] = 0xd3; q[1] = 0x81000001;
+        q[2] = 0x08000010; std::memcpy(q + 3, "IOProviderClass", 16);
+        q[7] = 0x89000021; std::memcpy(q + 8, "AppleDiagnosticDataAccessReadOnly", 33);
+        if (!exact) q[8] ^= 1;
+        body[31] = 3;
+        std::ranges::copy(body, msg + 6);
+        return rpc(main, 2884, 176);
+    };
+    CHECK(!diagnostic(task, "IOServiceMatched") && msg[1] == 36 && msg[8] == 17);
+    auto other = trap(M_mach_reply_port);
+    CHECK(!diagnostic(other, "IOServicePublish") && msg[1] == 40 && msg[7]);
+    CHECK(!diagnostic(other, "IOServiceMatched", false) && msg[1] == 40 && msg[7]);
+    // The NO_SENDERS count below must exclude the rejected registration.
+    CHECK(!diagnostic(d27ap ? wake : other, "IOServiceMatched"));
+    if (d27ap) CHECK(msg[1] == 36 && msg[8] == 0xe00002c7);
+    else CHECK(msg[1] == 40 && msg[7]);
     auto build = [&] { std::ranges::copy(hidFirstMatch(wake), msg + 6); };
     {
         build();
@@ -3464,7 +3485,8 @@ int main(int argc, char **argv) {
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
-    CHECK(!ioNotifications());
+    CHECK(!ioNotifications(false));
+    CHECK(!ioNotifications(true));
     CHECK(!digitizerRPC());
     CHECK(!keyStoreQueries());
     CHECK(!systemPower());

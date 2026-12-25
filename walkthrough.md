@@ -1233,3 +1233,10 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 在 WSM 私有桥增加可选 `phase3_boot_poll`，合并队列深度和死名监视，只有真正检查 NO_SENDERS 时才请求发送权状态。旧 DLL 回退到既有查询。指定端口收件直接查表，不再遍历所有端口。launchd 的子进程退出探测遵守已有 4 毫秒间隔。
 - 减少已驻留页的重复查表。Unicorn 用页号索引共享缓存物理槽，非共享取指继续由物理映射检查执行权限。未修改调度量子或 Windows 全局定时器。
 - 离线验证：4 项 Rust 定向测试、配套 Release DLL 的 `trust_ports.exe` 与 `--boot-statuses` 均通过。按要求未启动 iOS，未验证 180 秒目标；复测需记录真实窗口绘制及可交互时间，不能从旧样本直接扣减等待推算达标。
+
+## 2026-12-25 23:50:50 UTC+08:00 · WSApple · 诊断通知与连续共享映射
+
+- 24C69 的 MobileGestalt 在只读诊断设备缺失时会注册匹配通知，再等待 5 秒客体时间。仅 D27AP 对单一 IOProviderClass 的 AppleDiagnosticDataAccessReadOnly、IOServiceMatched 64 位通知返回不支持。保持消息和接收权校验，不持有唤醒权，不影响其他通知或设备。
+- 共享内存提升和接收时，按相同所有权、宿主地址连续的区间向 Unicorn 注册，源端按权限切分，减少大块图层每 16 KiB 重复刷新 TLB。保留逐页文件来源、别名、区域和清除状态。跨进程挂起计数改用无锁 atomic_ref，轮询只读，不更改检查频率。
+- x64 构建、trust_ports（含两种设备配置、错误端口、近似名称、其他事件和 NO_SENDERS 计数）、--boot-statuses、ARM64 mementry 和 remap 均通过。
+- 一次 180 秒离线启动（build/phase5a-perf-20261225-2346，D27AP 24C69，新数据卷，时钟除数 4，禁用缺失作业，带跟踪和窗口）已验证目标系统镜像。workers/17.stderr.log:7589 和 33.stderr.log:4360 确认两处查询返回不支持。宿主约 180 秒后以 125 退出，日志标记 instruction-budget，没有有效绘制或交互证据，未达到三分钟目标。
