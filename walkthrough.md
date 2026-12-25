@@ -2025,3 +2025,24 @@ Rebuilt `snapshot.o`, `touch.o`, `iuwp.exe`, and `iUWPUIKit.dylib`. Verified:
 - `iNT/tests/runtime.py`: **39/39 OK**.
 - `iNT/tests/gpu.py`: **6/6 OK**.
 - Phigros 4.2.0 build 5 traced capture (`av-20261225T185634+0800`, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 120 --trace`): **EXIT 0**, `mig=1` blank UIKit frames dropped from **64 → 0** (`mig=24` = **425**, `mig=23` = 0).
+
+## 2026-12-25T19:00:56.9859405+08:00 — Phase 5B iOS fixed-size audio render blocks and 150 ms WASAPI headroom
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Fix severe audio crackling reported during interactive playtesting. A temporary 48 kHz PCM dump during Phigros gameplay (reverted before committing) showed the waveform itself had clean format, stereo balance, speed (`ratio=1.000`), DC offset (`+0.0003`), clipping (`0.002%`), and zero NaN/Inf — but two scheduling/framing bugs caused constant pops and dropouts:
+1. `iNT/src/guest/audio.m` passed `n = min(room, limit)` to CoreAudio's render callback, producing **3,945 ragged writes** out of 10,356 (`224`, `192`, `160`, `128`, `8` frames instead of FMOD's expected `256` frames) and **±0.72 full-scale step discontinuities** at ragged boundaries (16 of 17 jumps > 0.25 were on ragged boundaries — 10× the interior rate).
+2. `IUWP_AUDIO_LOW_LATENCY=1` started at `target = 720` frames (15 ms) while Unicorn single-threaded scheduling produced `755` write gaps > 15 ms and `256` gaps > 30 ms (max `65.15 ms`), oscillating continuously with 1 s decay and 15 underruns.
+
+Changes:
+- `iNT/src/guest/audio.m`: In `pump()`, wait `usleep(2000)` whenever `preferredSeconds > 0 && limit > 0 && limit <= u->capacity / 2 && (unsigned)room < limit` so `renderBlock` always receives exact `limit`-frame callbacks.
+- `iNT/src/windows/audio.hpp`: Increase non-`IAudioClient3` `sharedBuffer` from 100 ms to **150 ms** (`7,200` frames at 48 kHz). When `IUWP_AUDIO_LOW_LATENCY=1`, enforce a 40 ms initial floor (`rate / 25` when capacity permits), step up by `period * 2` (+20 ms) on underrun, and require 10 clean seconds before decaying by `period / 4`.
+
+Rebuilt `iuwp.exe` and `iUWPUIKit.dylib`. Verified:
+- `iNT/tests/audio.py`: **2/2 OK** (5.946 s, `capacity=7200` at 48 kHz; 24 kHz exact 40×240, 48 kHz exact 20×480).
+- `iNT/tests/runtime.py`: **39/39 OK** (7.290 s).
+- `iNT/tests/gpu.py`: **6/6 OK** (5.724 s).
+- Phigros 4.2.0 build 5 traced capture (`av-20261225T185932+0800`, default 150 ms buffer without `IUWP_AUDIO_LOW_LATENCY=1`):
+  - **EXIT 0**, `mig=1` = **0**, `mig=24` = **425**, `mig=23` = **0**.
+  - 24 kHz WASAPI: `123` writes × **exact `1,024` frames** = `125,952`, `empty_before_refill=0` (`target=3600`, `mean_padding_frames=2423.46`).
+  - 48 kHz WASAPI: `11,106` writes × **exact `256` frames** = `2,843,136` (**zero ragged writes**), `empty_before_refill` fell **15 → 2** (`target=7200`, `mean_padding_frames=6524.11` = ~136 ms headroom).

@@ -132,8 +132,11 @@ static void *pump(void *context) {
     while (u->running) {
         int room = iuwp_audio_output(0, 0, rate);
         if (room < 0) { error = failedInit; break; }
-        if (!room) { usleep(2000); continue; }
         unsigned limit = sliceFrames(rate, u->limit);
+        if (!room || (preferredSeconds > 0 && limit > 0 && limit <= u->capacity / 2 && (unsigned)room < limit)) {
+            usleep(2000);
+            continue;
+        }
         unsigned n = (unsigned)room < limit ? (unsigned)room : limit;
         error = renderBlock(u, n, sent);
         if (error) break;

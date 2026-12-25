@@ -63,7 +63,7 @@ class AudioOutput {
             if (trace) std::fprintf(stderr, "audio WASAPI period default=%u minimum=%u active_low=%d\n",
                                     normal, minimum, int(lowLatency));
         }
-        constexpr REFERENCE_TIME sharedBuffer = 1'000'000; // 100 ms adaptive headroom
+        constexpr REFERENCE_TIME sharedBuffer = 1'500'000; // 150 ms adaptive headroom
         if (!lowLatency && FAILED(hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, sharedBuffer, 0, &format, nullptr)))
             return hr;
         if (FAILED(hr = client->GetBufferSize(&capacity))) return hr;
@@ -71,9 +71,12 @@ class AudioOutput {
         if (FAILED(hr = client->GetService(IID_PPV_ARGS(&clock)))) return hr;
         if (FAILED(hr = clock->GetFrequency(&frequency))) return hr;
         if (!capacity || !frequency) return E_FAIL;
-        // Leave half a period for scheduling jitter beyond one engine read.
-        // Unsupported formats retain the endpoint's full conversion buffer.
-        initialTarget = target = period && period < capacity ? period + std::min(capacity - period, period / 2) : capacity;
+        // Leave scheduling headroom beyond one engine read (at least 40 ms
+        // under translated scheduling when capacity permits). Unsupported
+        // formats retain the endpoint's full conversion buffer.
+        initialTarget = target = period && period < capacity
+            ? std::min(capacity, std::max(period + std::min(capacity - period, period / 2), hz / 25))
+            : capacity;
         rate = hz;
         if (trace) std::fprintf(stderr, "audio WASAPI rate=%u capacity=%u clock_hz=%llu target=%u\n",
                                 hz, capacity, frequency, target);
@@ -137,9 +140,9 @@ public:
         if (FAILED(hr = render->ReleaseBuffer(frames, 0))) return fail(hr);
         if (playing && !queued) {
             stableFrames = 0;
-            target += std::min(capacity - target, std::max(1u, period));
-        } else if (target > initialTarget && (stableFrames += frames) >= rate) {
-            // Recover one step after a second without an empty refill.
+            target += std::min(capacity - target, std::max(1u, period * 2));
+        } else if (target > initialTarget && (stableFrames += frames) >= uint64_t(rate) * 10) {
+            // Recover one step only after ten clean seconds without an empty refill.
             stableFrames = 0;
             target -= std::min(target - initialTarget, std::max(1u, period / 4));
         }
