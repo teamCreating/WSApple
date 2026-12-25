@@ -20,6 +20,7 @@ extern void iuwp_install_webkit(_Bool trace);
 extern void *iuwp_key_window(void);
 extern int iuwp_deliver_pointer(void *, const IuwpPointer *);
 extern void *iuwp_touched_view(void);
+extern unsigned iuwp_active_touch_count(void);
 extern _Bool iuwp_web_tap(void *, void *, double, double);
 extern void *iuwp_selection_candidate(void *hit);
 extern void iuwp_focus_selection(void *window, void *candidate);
@@ -245,7 +246,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                 unsigned limit = interactive ? 2 * IUWP_MOVE_HISTORY : IUWP_MOVE_HISTORY;
                 for (unsigned i = 0; i < limit; ++i) {
                     if (iuwp_deliver_pointer(window, &event.pointer)) {
-                        contact = 0;
+                        contact = iuwp_active_touch_count() ? contact : 0;
                         TRACE("move delivery failed");
                         return;
                     }
@@ -297,7 +298,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             }
             void *candidate = hit ? iuwp_selection_candidate(hit) : 0;
             if (iuwp_deliver_pointer(window, &delivery)) {
-                contact = 0;
+                contact = iuwp_active_touch_count() ? contact : 0;
                 static const char failure[] = "iUWPUIKit pointer delivery failed\n";
                 write(2, failure, sizeof failure - 1);
             } else if (event.pointer.phase == IUWP_POINTER_UP || event.pointer.phase == IUWP_POINTER_CANCEL) {
@@ -309,7 +310,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
                     // A tap needs another run-loop turn for UIKit actions and layout.
                     if (moves < 2) CFRunLoopTimerSetNextFireDate(timer, CFAbsoluteTimeGetCurrent());
                 }
-                contact = 0;
+                contact = iuwp_active_touch_count() ? contact : 0;
                 needsFrame = 1;
                 // A pan already updated the view. Start the first redraw
                 // now, leaving the normal follow-ups for deceleration.

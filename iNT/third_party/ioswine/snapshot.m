@@ -31,6 +31,7 @@ extern int iuwp_submit_subtree(const void *bgra, IuwpList list, const void *text
 __attribute__((objc_root_class))
 @interface NSObject
 - (_Bool)respondsToSelector:(SEL)selector;
+- (_Bool)isKindOfClass:(Class)cls;
 @end
 @interface NSArray : NSObject
 + (instancetype)arrayWithObject:(id)object;
@@ -48,6 +49,13 @@ __attribute__((objc_root_class))
 @interface CALayer : NSObject
 - (CGRect)bounds;
 - (void)renderInContext:(void *)context;
+- (_Bool)isHidden;
+- (float)opacity;
+- (NSArray *)sublayers;
+- (id)device;
+@end
+@interface UIViewController : NSObject
+- (UIViewController *)presentedViewController;
 @end
 @interface UIScreen : NSObject
 + (instancetype)mainScreen;
@@ -68,6 +76,7 @@ __attribute__((objc_root_class))
 - (UIScreen *)screen;
 - (double)windowLevel;
 - (_Bool)isKeyWindow;
+- (UIViewController *)rootViewController;
 @end
 @interface UIWindowScene : NSObject
 - (UIScreen *)screen;
@@ -462,6 +471,44 @@ int iuwp_present_view(void *view, double scale) {
     }
 }
 
+static _Bool layerHasOpaqueMetal(CALayer *layer, CGRect target, Class metalClass, unsigned depth) {
+    if (!layer || !metalClass || depth >= 16) return 0;
+    if ([layer respondsToSelector:@selector(isHidden)] && [layer isHidden]) return 0;
+    if ([layer respondsToSelector:@selector(opacity)] && !([layer opacity] > 0)) return 0;
+    if ([(NSObject *)layer isKindOfClass:metalClass]) {
+        id device = [layer respondsToSelector:@selector(device)] ? [layer device] : 0;
+        CGRect bounds = [layer bounds];
+        double tw = target.size.width, th = target.size.height;
+        double bw = bounds.size.width, bh = bounds.size.height;
+        double tmin = tw < th ? tw : th, tmax = tw < th ? th : tw;
+        double bmin = bw < bh ? bw : bh, bmax = bw < bh ? bh : bw;
+        if (device && bmin >= tmin * 0.9 && bmax >= tmax * 0.9)
+            return 1;
+    }
+    if (![layer respondsToSelector:@selector(sublayers)]) return 0;
+    NSArray *children = [layer sublayers];
+    unsigned long n = [children count];
+    for (unsigned long i = 0; i < n; ++i) {
+        if (layerHasOpaqueMetal([children objectAtIndex:i], target, metalClass, depth + 1))
+            return 1;
+    }
+    return 0;
+}
+
+static _Bool windowUsesFullMetal(UIView *view) {
+    Class windowClass = objc_getClass("UIWindow");
+    Class metalClass = objc_getClass("CAMetalLayer");
+    if (!windowClass || !metalClass || ![view isKindOfClass:windowClass]) return 0;
+    UIWindow *window = (UIWindow *)view;
+    if ([window respondsToSelector:@selector(rootViewController)]) {
+        UIViewController *root = [window rootViewController];
+        if (root && [root respondsToSelector:@selector(presentedViewController)] &&
+            [root presentedViewController])
+            return 0;
+    }
+    return layerHasOpaqueMetal([window layer], [window bounds], metalClass, 0);
+}
+
 int iuwp_paint_windows(SampleWindow sample, PaintWindow paint, _Bool *motion, _Bool deferFirst, _Bool preview, _Bool yieldToWheel) {
     if (!pthread_main_np()) return -1;
     @autoreleasepool {
@@ -479,6 +526,10 @@ int iuwp_paint_windows(SampleWindow sample, PaintWindow paint, _Bool *motion, _B
             count = collect(sceneWindows(scene), screen, entries, count);
         }
         count = collect([app windows], screen, entries, count);
+        // CoreGraphics renderInContext cannot rasterize CAMetalLayer contents.
+        // Skip full-screen Metal windows without modal overlays so blank UIKit
+        // snapshots do not flash over active Metal output or break touch state.
+        if (count == 1 && windowUsesFullMetal(entries[0].view)) return 0;
         return render(entries, count, screen, [screen scale], sample, paint, motion, deferFirst, preview, yieldToWheel);
     }
 }

@@ -966,6 +966,13 @@ struct Desktop {
         UpdateWindow(window);
     }
 
+    static bool isBlankFrame(const Frame& frame) {
+        const auto& px = frame.bgra;
+        for (size_t i = 0; i + 3 < px.size(); i += 4)
+            if (px[i] | px[i + 1] | px[i + 2]) return false;
+        return !px.empty();
+    }
+
     void submit(Frame frame) {
         uint64_t pixels = uint64_t(frame.width) * frame.height;
         if (!pixels || !frame.layers || frame.layers > IUWP_MAX_LAYERS ||
@@ -1061,7 +1068,8 @@ struct Desktop {
                     drag = pendingDrag;
                     picker = request;
                 }
-                if (!next.bgra.empty()) {
+                if (!next.bgra.empty() &&
+                    !(image.metalDrawable && !next.metalDrawable && isBlankFrame(next))) {
                     composedPan.reset();
                     if (image.bgra.empty()) KillTimer(window, 1);
                     // UIKit can send smaller animation frames. Pointer positions

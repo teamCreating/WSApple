@@ -254,6 +254,13 @@ void *iuwp_touched_view(void) {
     return 0;
 }
 
+unsigned iuwp_active_touch_count(void) {
+    unsigned count = 0;
+    for (int i = 0; i < maxTouches; ++i)
+        if (slots[i].window) ++count;
+    return count;
+}
+
 int iuwp_deliver_pointer(void *window, const IuwpPointer *event) {
     if (!window || !event || !pthread_main_np() ||
         !(event->x >= 0 && event->x <= 1 && event->y >= 0 && event->y <= 1)) return -1;

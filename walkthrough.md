@@ -2010,3 +2010,18 @@ Orientation check (untraced, `--display 1280x720`, `av-20261225T182305+0800`, `E
 End-to-end live rhythm gameplay hit verification (untraced, `--display 720x1280 --metal-frames-only --instruction-limit 300000000000 --timeout-ms 300000`, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 800` followed by 45 `--tap 0.5,0.80 --wait-frames 8` pairs, `av-20261225T182541+0800`):
 - **EXIT 0**, elapsed **`112.31 s`** (~1,460 drawables including synchronous BMP writes), zero draw rejections, zero `NSInvalidArgumentException`, zero aborts/crashes.
 - Visual inspection of `frame.png` (**`1280×720`** native landscape) confirms crisp `Introduction EZ Lv.1` live gameplay with the top-left progress bar advancing, pause `||` button, judgement line, and live score reaching **`0025484`** (up from `0000000`), proving end-to-end touch delivery, hit judgement, and scoring work cleanly.
+
+## 2026-12-25T18:58:28.3385943+08:00 — Phase 5B iOS suppress blank UIKit snapshots over full-screen Metal layers
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Fix the ~0.56 s black-screen flicker reported during interactive `--window` playtesting (and the accompanying `cancelContact()` caused by aspect-ratio flipping between `1280×720` Metal frames and `720×1280` blank CoreGraphics snapshots):
+- `iNT/third_party/ioswine/snapshot.m`: In `iuwp_paint_windows`, skip CoreGraphics software rasterization when a single `UIWindow` has no presented modal `UIViewController` and contains a visible, device-backed `CAMetalLayer` covering at least 90% of the window's bounds (comparing sorted min/max dimensions to handle 90° rotated landscape Metal layers cleanly).
+- `iNT/src/windows/desktop.cpp`: Add `isBlankFrame` guard in the desktop loop to drop any stray all-black non-Metal frame arriving while a Metal drawable is displayed.
+- `iNT/third_party/ioswine/touch.m` & `iNT/src/guest/uikit.m`: Export `iuwp_active_touch_count()` so releasing one finger in a multi-touch chord never clears `contact` while other fingers remain held.
+
+Rebuilt `snapshot.o`, `touch.o`, `iuwp.exe`, and `iUWPUIKit.dylib`. Verified:
+- `iNT/build/pointer.exe`: EXIT 0.
+- `iNT/tests/runtime.py`: **39/39 OK**.
+- `iNT/tests/gpu.py`: **6/6 OK**.
+- Phigros 4.2.0 build 5 traced capture (`av-20261225T185634+0800`, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 120 --trace`): **EXIT 0**, `mig=1` blank UIKit frames dropped from **64 → 0** (`mig=24` = **425**, `mig=23` = 0).
