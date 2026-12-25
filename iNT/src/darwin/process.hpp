@@ -100,6 +100,12 @@ class Process {
         std::array<char, 32> name{}; // THREAD_GROUP_MAXNAME
     };
     std::map<uint64_t, Coalition> coalitions;
+    struct OpenSemaphore {
+        std::shared_ptr<BootMemory> pool;
+        BootMemory::Semaphore* semaphore;
+    };
+    std::map<uint64_t, OpenSemaphore> openSemaphores;
+    uint64_t nextSemaphore = 1;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
     uint32_t launchPersona = 0;
@@ -3976,6 +3982,50 @@ public:
             if (result.error) return result;
             return files.sharedObject(children->sharedMemory(), name, number == B_shm_unlink,
                                       uint32_t(a[1]), uint32_t(a[2]), *credentials);
+        }
+        case B_sem_open: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            if (openSemaphores.size() >= 128) return {EMFILE_, true};
+            auto pool = children->sharedMemory();
+            BootMemory::Semaphore* sem = nullptr;
+            int error = BootSemaphores::open(*pool, name, uint32_t(a[1]), uint32_t(a[2]), a[3],
+                                             credentials->uid, credentials->groups.data(),
+                                             credentials->groupCount, sem);
+            if (error) return {uint64_t(error), true};
+            uint64_t handle = nextSemaphore++;
+            while (!handle || openSemaphores.contains(handle)) {
+                handle = nextSemaphore++;
+                if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            }
+            if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            openSemaphores.emplace(handle, OpenSemaphore{std::move(pool), sem});
+            return {handle};
+        }
+        case B_sem_close: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            openSemaphores.erase(it);
+            return {0};
+        }
+        case B_sem_unlink: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            int error = BootSemaphores::unlink(*children->sharedMemory(), name, credentials->uid);
+            return error ? Result{uint64_t(error), true} : Result{0};
+        }
+        case B_sem_trywait: case B_sem_post: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            int error = number == B_sem_trywait ? BootSemaphores::tryWait(*it->second.semaphore)
+                                                : BootSemaphores::post(*it->second.semaphore);
+            return error ? Result{uint64_t(error), true} : Result{0};
         }
         case B_ftruncate: {
             auto result = files.truncate(a[0], a[1]);

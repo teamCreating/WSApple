@@ -1242,3 +1242,11 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 ## 2026-12-25 23:11:06 UTC+08:00 · Phase 5A · 在 --prepare-home-prefs 中预置 com.apple.migration.plist 并保留 limitation 说明
 
 对照 `.cache/iDroid/tools/fwprep/data.go` 的 `markMigrated()`，在 `iNT/tests/phase5a.py` 的 `--prepare-home-prefs` 中补充读取 `System/Library/CoreServices/SystemVersion.plist` 的 `ProductBuildVersion`，存在非空值时写入 `mobile/Library/Preferences/com.apple.migration.plist`（含 `DMLastMigrationResults`、`DMUserDataDisposition` 与 `LastSystemVersion`），避免首次启动进入迁移/Setup 流程；同时修复 `--disable-missing-jobs` 覆盖已有 `report["limitation"]` 的问题，改为追加说明。更新 `iNT/tests/test_phase5a.py` 中 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists` 以覆盖 `com.apple.migration.plist` 与双标志 limitation 保留，53/53 单测通过。
+
+## 2026-12-25 23:51:44 UTC+08:00 · Phase 5A · 实现启动会话级 POSIX 命名信号量以消除 purplebuddy.sentinel 误判
+
+在 `build/phase5a-home2-12-20261225-2311`（`runtimeExitCode=125`、`budget-timeout`，`targetImagesVerified=true`）中，已确认 `mobileactivationd`（pid 38）达到 `Activation State: Activated`，`cfprefsd`（pid 29）以 `denied=0` 放行 `SpringBoard`（pid 18）读取 `com.apple.purplebuddy.plist`（0x130 字节）和 `Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=True` 生效，未出现 CoverSheet 锁屏页），且 `preferencesInFinalIconState` 已记录 `DesiredIconState.plist`（`pageIndex0=0, iconIndex0=17`）。
+
+反汇编 `24C69` `SetupAssistant.framework` 中的 `_BYSetupAssistantNeedsToRun`（`0x1cd45ac18`）及哨兵函数（`0x1cd45aeb4`），并对照 `workers/18.stderr.log` 的 `18:L25166`/`L25169`，确认 `Setup.app` 仍被拉起的根因是 `iNT` 未实现 `B_sem_open`/`B_sem_close`/`B_sem_unlink`：`sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1)` 返回 `ENOSYS`（`errno 4e`），后续 `sem_open("purplebuddy.sentinel", 0)` 失败后返回 `!0 = YES`。
+
+在 `iNT/src/vfs/boot_memory.hpp` 中新增启动会话私有的 `BootMemory::Semaphore` 表与 `BootSemaphores`（`open`/`unlink`/`tryWait`/`post`，校验名称长度、`O_CREAT`/`O_EXCL`、`SEM_VALUE_MAX`、属主/组/模式读位与 `unlink` 权限，支持槽位复用）；在 `iNT/src/darwin/process.hpp` 中接入 `B_sem_open`、`B_sem_close`、`B_sem_unlink`、`B_sem_trywait`、`B_sem_post` 并维护进程局部非零句柄表 `openSemaphores`；在 `iNT/tests/codesign.cpp` 中新增 `checkBootSemaphores()` 单测。`iNT/build/codesign-sem.exe build/signed-probe` 通过，`iNT/build/iuwp-home3.exe` 编译通过（仅保留既有 4 条 `-Wmissing-field-initializers` 警告）。
