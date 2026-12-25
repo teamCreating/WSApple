@@ -1905,3 +1905,17 @@ Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 dra
 - Audio: 24 kHz WASAPI `empty_before_refill` 1 → 0 (515 writes); 48 kHz WASAPI `empty_before_refill` 209 → 115 in 3,929 writes (`submitted=926,176`, `nonzero=121,801`, `mean_padding_frames=586.75`).
 
 Because `d=1..121` dropped from 20.35 s to 9.81 s, the tap on drawable 121 landed before intro fade-in completed. A delayed-tap verification run (`av-20261225T134622+0800`, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 50`, exit 0, 293 drawables in 26,372.926 ms, median 68.817 ms, P95 102.017 ms, zero rejections) visually confirmed the full-scale Privacy Policy `MsgBox` renders identically and cleanly. Its 48 kHz WASAPI stream submitted 1,435,128 frames (563,136 nonzero) with 214 `empty_before_refill` observations in 6,109 writes (`mean_padding_frames=594.19`, `target=1056`). Next: add adaptive WASAPI shared buffer headroom and advance past the Privacy Policy dialog.
+
+## 2026-12-25T17:42:27.3377637+08:00 — Phase 5B iOS adaptive WASAPI shared buffer headroom
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Request a 100 ms shared ring buffer (`REFERENCE_TIME = 1'000'000`) on the non-`IAudioClient3` `Initialize(...)` path in `iNT/src/windows/audio.hpp` while preserving the low initial target (`period + min(capacity - period, period / 2)` = 720 frames / 15 ms at 48 kHz when `IUWP_AUDIO_LOW_LATENCY=1`). Step `target` up by one full engine period on underrun (`empty_before_refill`) instead of `period / 4`, keeping the gentle `period / 4` recovery after each clean second.
+
+Rebuilt x64 `iNT/build/iuwp.exe`. All tests in `iNT/tests/audio.py` passed (`2 tests in 5.785 s`, `capacity=4800` frames at 48 kHz, `test_remoteio` modes 0/1/switch, `test_pcm` low_latency=0 and 1).
+
+Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 50` (`av-20261225T174001+0800`, exit 0, 293 drawables in 31,555.059 ms, median 84.411 ms, P95 111.806 ms, zero draw rejections/compile errors):
+- 24 kHz WASAPI: `capacity=2400`, `empty_before_refill=0` across 551 writes (`134,913` frames, `0` nonzero).
+- 48 kHz WASAPI: `capacity=4800`, `initialTarget=720`, adapted `target=2880`, `empty_before_refill` fell from `214` (in `av-20261225T134622+0800`) to `13` (16.5× reduction) across 7,654 writes (`1,833,656` frames, `850,069` nonzero, `mean_padding_frames=2006.24`).
+
+A follow-up two-tap capture (`av-20261225T174113+0800`, adding `--tap 0.756,0.810 --wait-frames 80` on `Accept`) dismissed the Privacy Policy dialog back to the title screen (`301` drawables, 48 kHz `empty_before_refill=15` in 8,207 writes, `target=4080`) and then hit an ARM64 `brk` trap at `0x18054145c` (`0xd4360020`, `LR 0x18054135c`) immediately after `psynch_rw_rdlock[306]` returned `errno 0x4e` (`ENOSYS`). Next: implement `psynch_rw_*` syscalls and continue advancing past the Privacy Policy dialog.

@@ -63,7 +63,8 @@ class AudioOutput {
             if (trace) std::fprintf(stderr, "audio WASAPI period default=%u minimum=%u active_low=%d\n",
                                     normal, minimum, int(lowLatency));
         }
-        if (!lowLatency && FAILED(hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &format, nullptr)))
+        constexpr REFERENCE_TIME sharedBuffer = 1'000'000; // 100 ms adaptive headroom
+        if (!lowLatency && FAILED(hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, sharedBuffer, 0, &format, nullptr)))
             return hr;
         if (FAILED(hr = client->GetBufferSize(&capacity))) return hr;
         if (FAILED(hr = client->GetService(IID_PPV_ARGS(&render)))) return hr;
@@ -136,7 +137,7 @@ public:
         if (FAILED(hr = render->ReleaseBuffer(frames, 0))) return fail(hr);
         if (playing && !queued) {
             stableFrames = 0;
-            target += std::min(capacity - target, std::max(1u, period / 4));
+            target += std::min(capacity - target, std::max(1u, period));
         } else if (target > initialTarget && (stableFrames += frames) >= rate) {
             // Recover one step after a second without an empty refill.
             stableFrames = 0;
