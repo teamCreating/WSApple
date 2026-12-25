@@ -521,7 +521,8 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(phase5a.SERVICES["com.apple.followupd"],
                          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd")
         self.assertNotIn(budd, phase5a.TARGETS)
-        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
+        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework",
+                          "PlugInKitDaemon.framework"):
             self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]

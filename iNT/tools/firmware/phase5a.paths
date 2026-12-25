@@ -14,6 +14,7 @@ usr/libexec/containermanagerd_system
 usr/libexec/MobileGestaltHelper
 usr/libexec/lsd
 usr/libexec/pkd
+System/Library/PrivateFrameworks/PlugInKitDaemon.framework
 usr/libexec/installd
 usr/libexec/dmd
 usr/libexec/profiled

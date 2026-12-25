@@ -1193,3 +1193,11 @@ build/phase5a-dock-12-20261223-2248 中，外观页已加载预览并选中 Medi
 workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pkd 并绑定连接 25703，83950 至 83951 发送 216 字节后主线程在 1f503 等待，停止前没有恢复。startup.stderr.log:52603 明确记录缺少 /usr/libexec/pkd。将该程序纳入 phase5a.paths，以及 phase5a.py 的支持服务和对应的映像测试；未改变目标进程或验收条件。
 
 从本机 D27AP 24C69 IPSW 提取 71040 字节原版 pkd，复制到独立系统根 build/phase5a-pkd-root-24C69-2334，核对副本和提取件 SHA-256 一致。test_phase5a.py 52 项通过，git diff --check 通过。新数据卷 build/phase5a-pkd-12-20261223-2335 已断网冷启动，是否收到服务回信需按本轮进程、连接和后续画面另验。
+
+## 2026-12-25 21:26:52 UTC+08:00 · Phase 5A · 补齐 PlugInKitDaemon.framework 并通过快速设置
+
+复核 uild/phase5a-pkd-12-20261223-2335：workers/{45,46,49..62}.stderr.log 中 /usr/libexec/pkd 连续 16 次因缺少 /System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon 中止（OS 卷仅含 Info.plist，二进制位于 Cryptex1,SystemOS 卷）。从本地 D27AP 24C69 IPSW 提取 Info.plist（873 字节，SHA-256 343AC6BF12D485C1655BF9ECFE37AA65A830FE9B53220050DB04D90B29396977）及 Cryptex1,SystemOS 的 PlugInKitDaemon（306400 字节，SHA-256 F26934F675A4AB3B77E1EE08A2513BF61074CF9FE943A11329FFD5D838FEB589），放入独立测试根 uild/phase5a-pkd2-root-24C69-2007。
+
+更新 iNT/tools/firmware/phase5a.paths、iNT/tests/test_phase5a.py 与 iNT/docs/TESTING.md（注明从 Cryptex1,SystemOS 提取该框架二进制）。	est_phase5a.py 52 项通过，git diff --check 无错误。
+
+在独立数据卷 uild/phase5a-pkd2-12-20261225-2008（断网、时钟除数 12、--boot-touch-test）实测：pkd（pid 45）正常从 /System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon 加载并注册 dyld，零中止、零重启。点按外观页继续区域及 Quickly Set Up iPhone 的 Set Up Without Another Device（请求 28，585,2340）后，45.stderr.log（L2479–2686）收到并处理多条 udit-pid=46 请求（日志由 176313 增至 244258 字节），Setup（pid 46）继续查询 hid-services/coretelephony、打开 Keyboard-en_US.plist 并提交新的 QuartzCore 图层（L67605–69336）。继续推进后续向导至主屏与 Settings。
