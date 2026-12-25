@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #requires -Version 7.3
 param([switch]$RuntimeOnly, [switch]$UpstreamTests, [string]$OutputDirectory,
-      [string]$ExportSource, [string]$RustBin, [string]$CargoHome)
+      [string]$ExportSource, [string]$RustBin, [string]$CargoHome, [switch]$BootArm64)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $source = $PSScriptRoot
+if ($BootArm64) {
+    if ($UpstreamTests) { throw 'The upstream test suite requires the x64 probe.' }
+    $RuntimeOnly = $true
+}
 if ($OutputDirectory) { $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory, $PWD.Path) }
 if ($ExportSource) {
     $ExportSource = [IO.Path]::GetFullPath($ExportSource, $PWD.Path)
@@ -28,8 +32,11 @@ if (!(Test-Path $archive)) {
 if ((Get-FileHash $archive).Hash -ne $hash) { throw "Unexpected WSM archive: $archive" }
 tar.exe -xf $archive -C "$dir/upstream" --strip-components 1
 
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-& "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+$component = $BootArm64 ? 'ARM64' : 'x86.x64'
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath
+if (!$vs) { throw "Missing Visual Studio MSVC tools for $component" }
+$arch = $BootArm64 ? 'arm64' : 'amd64'
+& "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch $arch -HostArch amd64 -SkipAutomaticLocation | Out-Null
 $env:CARGO_HOME = $CargoHome ? [IO.Path]::GetFullPath($CargoHome, $PWD.Path) : "$dir/cargo-home"
 if (!$RustBin -and (Test-Path "$probe/toolchain/bin/rustc.exe")) { $RustBin = "$probe/toolchain/bin" }
 if ($RustBin) { $env:PATH = "$(Resolve-Path -LiteralPath $RustBin);$env:PATH" }
@@ -54,6 +61,7 @@ $patches = @('sender', 'restart', 'managed', 'vectors', 'generation', 'private',
              'boot-audit', 'boot-audit-version', 'catalog-grant', 'boot-credentials', 'boot-service-port',
              'boot-image', 'send-once', 'boot-status', 'dead-copy', 'boot-foreground', 'boot-foreground-reply',
              'null-reply', 'file-reader')
+if ($BootArm64) { $patches += 'arm64-vm' }
 # Run at the workspace root. In a subdirectory Git silently skips patches
 # with a diff --git header if --directory omits the repository prefix.
 $workspace = Split-Path -Parent $root
@@ -76,6 +84,23 @@ if ($ExportSource) {
     return
 }
 $env:CARGO_TARGET_DIR = "$dir/bin"
+if ($BootArm64) {
+    # System Boot uses a local kernel and inherited pipes, not the x64 session daemon.
+    $target = 'aarch64-pc-windows-msvc'
+    $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static',
+            "--remap-path-prefix=$env:CARGO_HOME=wsm-cargo", "--remap-path-prefix=$dir=wsm-phase3") -join [char]31
+        cargo build --locked --release --lib --target $target
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
+    }
+    if ($OutputDirectory) {
+        New-Item -Force -ItemType Directory $OutputDirectory | Out-Null
+        Copy-Item "$dir/bin/$target/release/iuwp_phase3.dll" $OutputDirectory
+    }
+    return
+}
 cargo test --locked --lib --release -- maximum_protection restart_tests managed_endpoints managed_catalog invalid_token boot_bootstrap
 cargo build --locked --release
 

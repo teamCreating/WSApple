@@ -1281,3 +1281,11 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
   - **`PosterBoard`（pid 37）与壁纸**：11,186 行，`crashes=0`，成功以 `attrs=c0079e0d/0/5/1/0` 访问并创建 `var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/{Extensions,GalleryCache}`，但两个子目录仍为空、未拉起海报 `.appex`；`chmod` 目录返回 `errno 2d`（`ENOTSUP`），壁纸仍为黑色。
   - **`iconservicesagent`（pid 36）与图标**：28,624 行，`crashes=0`，已成功打开 `IconsetResources.bundle/Assets.car` 与 `/Library/Preferences/FeatureFlags/Domain/IconServices.plist`（fd=3）。`IconsCache` 中 5 个 `.isdata` 全部非零（含 147,504 B 的 `32F6A5C5`，139,361/147,456 非零字节），`SBIconLocal-64x64s3r16p64.ZOtGqR` 前 6 槽位均非零。但 `home5_frame1.png`（`seq=3`，`nonzero=8,443/2,962,440`）仅显示 `6:20`、电池、`Settings` 标签与 `Q Search`，不仅壁纸与 `Settings` 图标缺失，连 Dock `Phone` 图标在 `seq=3` 时也尚未出现。
   - **`Preferences`（pid 49）与黑屏**：点击 `(178, 306)` 成功拉起 `Preferences`（pid 49，45,301 行，`crashes=0`），提交 46 次 `memory-entry`、`id=9c43 size=584`（较 `home4` 的 `376` 更大）及 `9d10`/`9d11`，`backboardd`（pid 17）于 `seq=6` 扫描输出，但 `home5_settings.png` 与 15 秒后的 `home5_settings2.png`（均 `seq=6`）仍为 100% 黑色（`nonzero=0/2,962,440`）。后续需继续排查 `RB_DISABLE_GPU=1` 下 `Preferences` / `backboardd` 合成黑屏原因、`PRBPosterExtensionDataStore` 为空与无 Metal 壁纸渲染链路、以及 `SpringBoard` 图标绘制/显示时机。
+
+## 2026-12-26 02:53:58 UTC+08:00 · Phase 5A · Windows ARM64 原生组件预览包
+
+- 从已提交的 c2e1112 独立构建，避免夹带其他工作树中的 GPU 实验。按无需转译的要求仅发布原生组件测试，不含 Unicorn、x64 程序、Apple 固件或运行数据。原生后端尚不支持 ARM64e/PAC、dyld 与共享缓存启动、工作队列及延迟等待，因此本次不含完整系统启动、主屏或 Settings 真机验收。
+- 放开 SessionIpc::bootBridge 的 Windows ARM64 限制；WSM phase3 的 -BootArm64 单独应用共享映射补丁，用 Rust 1.90.0 与静态 CRT 编译进程内桥，不改变 x64 应用会话流程。独立提供带锁定依赖和许可证的桥源码 ZIP，已离线重编通过。
+- 新增 iNT/tools/phase5a-arm64 的 Zig 0.14.1 构建、白名单打包与 PowerShell 7 测试脚本。解压后执行 pwsh -NoProfile -File ./test.ps1，检查内存、TLS、场景、触控、IPC 与 8 个 Mach-O；可加 -Sysroot 执行 4 项文件预检。每项限时 60 秒并写入独立 results-*/report.json；触控测试允许正常诊断日志。
+- 验证：Phase 5A 单测 54/54，WSM x64 筛选测试 36 项通过。x64 对照运行脚本无固件 16/16、24C69 为 20/20，空目录的 4 项预检如期失败且退出 1；最终 8 个去调试信息的来宾亦通过 x64 对照。ZIP 校验通过，9 个 EXE 与 1 个 DLL 均为 AA64、8 个 Mach-O 均为 ARM64。未在 ARM64 硬件上执行。
+- 预发布标签 phase5a-arm64-native-preview.1；主包 WSApple-Phase5A-native-win-arm64-preview.1.zip 的 SHA-256 为 6d12c52cb16d87540452549c453c5e452b70c25df3b67511574ccb5dfdc5d3c3。
