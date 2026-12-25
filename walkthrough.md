@@ -1219,3 +1219,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 对比本地 iDroid `tools/fwprep/registry.go` 与 `mobileactivationd.log.0`（原为 `is_prodfused_demoted: false`、`should_hactivate: false`、`Activation State: Unactivated`），在 `iNT/src/ipc/io_registry.hpp` 新增 `ioChosenProperty()` 并由 `iNT/src/ipc/mig.hpp` 复用，向 D27AP `IODeviceTree:/chosen` 暴露 6 个只读熔丝属性：`certificate-production-status=1`、`certificate-security-mode=1`、`effective-production-status-ap=0`、`effective-production-status-sep=1`、`effective-security-mode-ap=1`、`effective-security-mode-sep=1`，其余行为保持不变。
 
 在 `iNT/tests/trust_ports.cpp` 补充 6 项断言。构建 `iNT/build/trust_ports-home.exe` 并运行通过；构建 `iNT/build/iuwp-home.exe` 成功。
+
+## 2026-12-25 21:56:02 UTC+08:00 · Phase 5A · 新增显式诊断开关 --prepare-home-prefs
+
+参照 iDroid `tools/fwprep/data.go`，在 `iNT/tests/phase5a.py` 增加可选参数 `--prepare-home-prefs`（默认关闭，不影响常规冷启动）。开启时仅在新建数据卷写入三份二进制 plist：`mobile/Library/Preferences/com.apple.purplebuddy.plist`（完成向导标记与 `en-US`/`en_US`）、`Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=true`、`SBDisallowGlassTime=true`）、`Managed Preferences/mobile/.GlobalPreferences.plist`（`CAEnableDeepFramebuffer=false`），并在报告中标记 `preparedHomePrefs=true` 与限制说明。
+
+在 `iNT/tests/test_phase5a.py` 新增 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists`（修正 `plistlib.FMT_BINARY` 需传入 naive UTC `datetime`）。53 项单元测试全部通过。

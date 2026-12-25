@@ -1110,6 +1110,39 @@ class BootEvidence(unittest.TestCase):
         del report["bootTouchTest"]
         self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
+    def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
+        default_dir = self.folder / "default-home-prefs"
+        self.args[-1] = str(default_dir)
+        self.evidence = default_dir
+        code, default_report = self.run_collector()
+        self.assertEqual(code, 0)
+        self.assertFalse(default_report["preparedHomePrefs"])
+        expected_paths = (
+            "mobile/Library/Preferences/com.apple.purplebuddy.plist",
+            "Managed Preferences/mobile/com.apple.springboard.plist",
+            "Managed Preferences/mobile/.GlobalPreferences.plist",
+        )
+        for rel in expected_paths:
+            self.assertFalse((default_dir / "var" / rel).exists())
+
+        seeded_dir = self.folder / "seeded-home-prefs"
+        self.args[-1] = str(seeded_dir)
+        self.evidence = seeded_dir
+        code, seeded_report = self.run_collector("--prepare-home-prefs")
+        self.assertEqual(code, 0)
+        self.assertTrue(seeded_report["preparedHomePrefs"])
+        self.assertIn("purplebuddy", seeded_report["limitation"])
+        buddy = plistlib.loads((seeded_dir / "var" / expected_paths[0]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertTrue(buddy["SetupDone"])
+        self.assertTrue(buddy["SetupFinishedAllSteps"])
+        self.assertTrue(buddy["ForceNoBuddy"])
+        self.assertEqual(buddy["Language"], "en-US")
+        self.assertEqual(buddy["Locale"], "en_US")
+        sb = plistlib.loads((seeded_dir / "var" / expected_paths[1]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(sb, {"SBDontLockEver": True, "SBDisallowGlassTime": True})
+        gp = plistlib.loads((seeded_dir / "var" / expected_paths[2]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(gp, {"CAEnableDeepFramebuffer": False})
+
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")
         self.assertEqual(code, 0)

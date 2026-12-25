@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
 import argparse
+from datetime import datetime
 from hashlib import file_digest, sha256
 import json
 import math
@@ -2112,6 +2113,9 @@ def main(argv=None):
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
                         help="create empty home and session directories for guest-generated test data")
+    parser.add_argument("--prepare-home-prefs", action="store_true",
+                        help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
+                             "to the Home Screen with 8-bit BGRA framebuffer")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
@@ -2154,7 +2158,7 @@ def main(argv=None):
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
-              "preparedLogDirs": [], "preparedUserDirs": [],
+              "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
     if args.boot_touch_test:
@@ -2183,6 +2187,37 @@ def main(argv=None):
                               "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
+        if args.prepare_home_prefs:
+            prefs = {
+                "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
+                    "SetupDone": True,
+                    "SetupFinishedAllSteps": True,
+                    "SetupState": "SetupUsingAssistant",
+                    "SetupVersion": 11,
+                    "ForceNoBuddy": True,
+                    "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
+                    "setupMigratorVersion": 13,
+                    "HSA2UpgradeMiniBuddy3Ran": True,
+                    "PaymentMiniBuddy4Ran": True,
+                    "Language": "en-US",
+                    "Locale": "en_US",
+                },
+                "Managed Preferences/mobile/com.apple.springboard.plist": {
+                    "SBDontLockEver": True,
+                    "SBDisallowGlassTime": True,
+                },
+                "Managed Preferences/mobile/.GlobalPreferences.plist": {
+                    "CAEnableDeepFramebuffer": False,
+                },
+            }
+            for relative, payload in prefs.items():
+                destination = data / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            report["preparedHomePrefs"] = True
+            note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
+                    "SBDisallowGlassTime, and CAEnableDeepFramebuffer=false.")
+            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
         if args.disable_missing_jobs:
             report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
                                     "are disabled in this run's new /var. Job dependencies and timing may change.")
