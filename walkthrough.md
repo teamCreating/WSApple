@@ -1194,22 +1194,22 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 从本机 D27AP 24C69 IPSW 提取 71040 字节原版 pkd，复制到独立系统根 build/phase5a-pkd-root-24C69-2334，核对副本和提取件 SHA-256 一致。test_phase5a.py 52 项通过，git diff --check 通过。新数据卷 build/phase5a-pkd-12-20261223-2335 已断网冷启动，是否收到服务回信需按本轮进程、连接和后续画面另验。
 
-## 2026-12-25 21:26:52 UTC+08:00 · Phase 5A · 补齐 PlugInKitDaemon.framework 并通过快速设置
+## 2026-12-25 21:26:50 UTC+08:00 · Phase 5A · 补齐 PlugInKitDaemon.framework 并通过快速设置
 
-复核 uild/phase5a-pkd-12-20261223-2335：workers/{45,46,49..62}.stderr.log 中 /usr/libexec/pkd 连续 16 次因缺少 /System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon 中止（OS 卷仅含 Info.plist，二进制位于 Cryptex1,SystemOS 卷）。从本地 D27AP 24C69 IPSW 提取 Info.plist（873 字节，SHA-256 343AC6BF12D485C1655BF9ECFE37AA65A830FE9B53220050DB04D90B29396977）及 Cryptex1,SystemOS 的 PlugInKitDaemon（306400 字节，SHA-256 F26934F675A4AB3B77E1EE08A2513BF61074CF9FE943A11329FFD5D838FEB589），放入独立测试根 uild/phase5a-pkd2-root-24C69-2007。
+复核 `build/phase5a-pkd-12-20261223-2335`：`workers/{45,46,49..62}.stderr.log` 中 `/usr/libexec/pkd` 连续 16 次因缺少 `/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon` 中止（OS 卷仅含 `Info.plist`，二进制位于 `Cryptex1,SystemOS` 卷）。从本地 D27AP 24C69 IPSW 提取 `Info.plist`（873 字节，SHA-256 `343AC6BF12D485C1655BF9ECFE37AA65A830FE9B53220050DB04D90B29396977`）及 Cryptex1,SystemOS 的 `PlugInKitDaemon`（306400 字节，SHA-256 `F26934F675A4AB3B77E1EE08A2513BF61074CF9FE943A11329FFD5D838FEB589`），放入独立测试根 `build/phase5a-pkd2-root-24C69-2007`。
 
-更新 iNT/tools/firmware/phase5a.paths、iNT/tests/test_phase5a.py 与 iNT/docs/TESTING.md（注明从 Cryptex1,SystemOS 提取该框架二进制）。	est_phase5a.py 52 项通过，git diff --check 无错误。
+更新 `iNT/tools/firmware/phase5a.paths`、`iNT/tests/test_phase5a.py` 与 `iNT/docs/TESTING.md`（注明从 `Cryptex1,SystemOS` 提取该框架二进制）。`test_phase5a.py` 52 项通过，`git diff --check` 无错误。
 
-在独立数据卷 uild/phase5a-pkd2-12-20261225-2008（断网、时钟除数 12、--boot-touch-test）实测：pkd（pid 45）正常从 /System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon 加载并注册 dyld，零中止、零重启。点按外观页继续区域及 Quickly Set Up iPhone 的 Set Up Without Another Device（请求 28，585,2340）后，45.stderr.log（L2479–2686）收到并处理多条 udit-pid=46 请求（日志由 176313 增至 244258 字节），Setup（pid 46）继续查询 hid-services/coretelephony、打开 Keyboard-en_US.plist 并提交新的 QuartzCore 图层（L67605–69336）。继续推进后续向导至主屏与 Settings。
+在独立数据卷 `build/phase5a-pkd2-12-20261225-2008`（断网、时钟除数 12、`--boot-touch-test`）实测：`pkd`（pid 45）正常从 `/System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon` 加载并注册 dyld，零中止、零重启。点按外观页继续区域及 `Quickly Set Up iPhone` 的 `Set Up Without Another Device`（请求 28，585,2340）后，`45.stderr.log`（L2479–2686）收到并处理多条 `audit-pid=46` 请求（日志由 176313 增至 244258 字节），`Setup`（pid 46）继续查询 `hid-services`/`coretelephony`、打开 `Keyboard-en_US.plist` 并提交新的 QuartzCore 图层（L67605–69336）。
 
 ## 2026-12-25 21:32:52 UTC+08:00 · Phase 5A · Setup 推进至 Wi-Fi 激活门禁并干净退出
 
-uild/phase5a-pkd2-12-20261225-2008（系统根 uild/phase5a-pkd2-root-24C69-2007，断网、时钟除数 12、--boot-touch-test）完整向导实测路径：
-- 欢迎层 1.snap（seq=5963）→ 上滑 2.up.1 → 3.snap（seq=5999，Swipe up to open）→ 上滑 4.up.3 → 过渡帧 6.snap（白底 seq=6049）/8.snap（黑底 seq=6050）→ 语言列表 12.snap（seq=6051）。
-- 点按 English（13.tap 300,780）→ 国家/地区 16.snap（seq=6058）→ 点按 Afghanistan（17.tap 300,980）→ 外观页 23.snap（seq=6065，默认壁纸与图标预览正常渲染）。
-- 点按外观页空白继续页脚（24.tap 585,2322）→ Quickly Set Up iPhone 26.snap（seq=6068）→ 点按 Set Up Without Another Device（28.tap 585,2340）。pkd（pid 45，version 76）正常处理 udit-pid=46 请求且零重启。
-- 进入 Written and Spoken Languages 31.snap（seq=6101，底部主按钮同样空白、Customize 可见）→ 点按主继续区域（32.tap 585,2170）→ 进入 Wi-Fi Network 34.snap（seq=6105，5 秒后 35.snap 不变），画面仅显示 Connect to Mac or PC，无离线跳过按钮。
+`build/phase5a-pkd2-12-20261225-2008`（系统根 `build/phase5a-pkd2-root-24C69-2007`，断网、时钟除数 12、`--boot-touch-test`）完整向导实测路径：
+- 欢迎层 `1.snap`（`seq=5963`）→ 上滑 `2.up.1` → `3.snap`（`seq=5999`，`Swipe up to open`）→ 上滑 `4.up.3` → 过渡帧 `6.snap`（白底 `seq=6049`）/`8.snap`（黑底 `seq=6050`）→ 语言列表 `12.snap`（`seq=6051`）。
+- 点按 `English`（`13.tap` 300,780）→ 国家/地区 `16.snap`（`seq=6058`）→ 点按 `Afghanistan`（`17.tap` 300,980）→ 外观页 `23.snap`（`seq=6065`，默认壁纸与图标预览正常渲染）。
+- 点按外观页空白继续页脚（`24.tap` 585,2322）→ `Quickly Set Up iPhone` `26.snap`（`seq=6068`）→ 点按 `Set Up Without Another Device`（`28.tap` 585,2340）。`pkd`（pid 45，version 76）正常处理 `audit-pid=46` 请求且零重启。
+- 进入 `Written and Spoken Languages` `31.snap`（`seq=6101`，底部主按钮同样空白、`Customize` 可见）→ 点按主继续区域（`32.tap` 585,2170）→ 进入 `Wi-Fi Network` `34.snap`（`seq=6105`，5 秒后 `35.snap` 不变），画面仅显示 `Connect to Mac or PC`，无离线跳过按钮。
 
-根因核验：Setup（pid 46，workers/46.stderr.log:L72223）查询 com.apple.mobileactivationd，mobileactivationd（pid 38，ar/mobile/Library/Logs/mobileactivationd/mobileactivationd.log.0）记录 Could not find an activation record. 与 Activation State: Unactivated，data_ark.plist 记录 -BrickState: True。因此原版 iOS 24C69 在未激活状态下不提供离线 Continue Without Wi-Fi。按仓库约束（不伪造激活记录或绕过向导状态），主屏、Dock、壁纸与打开 Settings 仍未达成且保持 unverified。
+根因核验：`Setup`（pid 46，`workers/46.stderr.log:L72223`）查询 `com.apple.mobileactivationd`，`mobileactivationd`（pid 38，`var/mobile/Library/Logs/mobileactivationd/mobileactivationd.log.0`）记录 `Could not find an activation record.` 与 `Activation State: Unactivated`，`data_ark.plist` 记录 `-BrickState: True`。因此原版 iOS 24C69 在未激活状态下不提供离线 `Continue Without Wi-Fi`。按仓库约束（不伪造激活记录或绕过向导状态），主屏、Dock、壁纸与打开 `Settings` 仍未达成且保持 `unverified`。
 
-发送 36.stop.req 干净退出：phase5a.json 为 untimeExitCode=0、	imedOut=false、	argetImagesVerified=true、exitClassification.category=test-stop（clean=true）、com.apple.pluginkit.pkd 的 imageVerified=true/proxyVerified=true、com.apple.mobileactivationd 已核验、preferencesInFinalIconState.DesiredIconState.plist={"pageIndex0":0,"iconIndex0":17}，全部 46 个工作进程 guest abort / Library not loaded 计数为 0。irstFrame/homeScreen/interaction/phase5A 保持 unverified，settingsRoundTrip.launched=false。
+发送 `36.stop.req` 干净退出：`phase5a.json` 为 `runtimeExitCode=0`、`timedOut=false`、`targetImagesVerified=true`、`exitClassification.category=test-stop`（`clean=true`）、`com.apple.pluginkit.pkd` 的 `imageVerified=true`/`proxyVerified=true`、`com.apple.mobileactivationd` 已核验、`preferencesInFinalIconState.DesiredIconState.plist={"pageIndex0":0,"iconIndex0":17}`，全部 46 个工作进程 `guest abort` / `Library not loaded` 计数为 0。`firstFrame`/`homeScreen`/`interaction`/`phase5A` 保持 `unverified`，`settingsRoundTrip.launched=false`。
