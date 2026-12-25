@@ -1761,6 +1761,8 @@ static int bootStatuses() {
         std::vector<uint8_t> bytes(sizeof message), aux;
         std::memcpy(bytes.data(), message, sizeof message);
         CHECK(!task->send(bytes, aux, 0));
+        CHECK(task->wakeEvent() && WaitForSingleObject(task->wakeEvent(), 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(task->wakeEvent(), 0) == WAIT_TIMEOUT);
         const uint32_t ports[]{empty, active, 0, active};
         uint32_t counts[8]{};
         CHECK(!task->bootStatuses(ports, counts, 0) &&

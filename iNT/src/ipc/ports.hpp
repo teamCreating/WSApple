@@ -2217,6 +2217,10 @@ public:
     bool blocking = false;
     bool awaitingService() const { return !pendingTrust.empty(); }
     void waitForService(Clock::time_point when) { trustClient->waitUntil(when); }
+    HANDLE messageEvent() const {
+        return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
+    }
+    void messageSignalled() { sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
         next = std::min(next, sendPoll);

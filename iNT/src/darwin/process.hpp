@@ -3072,11 +3072,20 @@ public:
         auto wake = std::min(next, deadline);
         if (cancellable) wake = std::min(wake, now + milliseconds(25));
         if (wake <= now) return;
-        if (awaitingService()) ports.waitForService(wake);
-        else if (children && (awaitingCritical ||
-            std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); })))
-            children->idleUntil(wake);
-        else std::this_thread::sleep_until(wake);
+        if (awaitingService()) return ports.waitForService(wake);
+        // A wake hint only advances the next poll. Queue ownership, guest
+        // timeouts and notifications are still resolved by pollWaits().
+        auto message = ports.messageEvent();
+        if (children && (awaitingCritical ||
+            std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
+            if (children->idleUntil(wake, message)) ports.messageSignalled();
+        } else if (message) {
+            auto remaining = ceil<milliseconds>(wake - steady_clock::now()).count();
+            if (remaining <= 0) return;
+            auto result = WaitForSingleObject(message, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+            if (result == WAIT_OBJECT_0) ports.messageSignalled();
+            else if (result == WAIT_FAILED) std::this_thread::sleep_until(wake);
+        } else std::this_thread::sleep_until(wake);
     }
     template<class Notify>
     auto pollWaits(Notify notify) {

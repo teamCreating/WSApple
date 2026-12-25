@@ -57,6 +57,22 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
     Box::into_raw(Box::new(Task(client, vm)))
 }
 
+/// Optional auto-reset event for a newly created system task. The supervisor
+/// owns the returned handle and grants only SYNCHRONIZE to the worker.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_wake_v1(root: &mut Task, pid: u32, version: u32) -> RawHandle {
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let Some((kernel, parent)) = root.0.local_task() else { return null_mut() };
+    let raw = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if raw.is_null() { return null_mut(); }
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let Ok(writer) = event.try_clone() else { return null_mut() };
+    if kernel.boot_wake(parent, pid, version, writer).is_err() { return null_mut(); }
+    event.into_raw_handle()
+}
+
 /// # Safety
 /// Root is the exclusive task returned by phase3_boot_root_v3. Two distinct,
 /// valid pipe handles are consumed even on failure.

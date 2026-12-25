@@ -1,0 +1,110 @@
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -64,5 +64,6 @@
+     boot_audit: Option<BootAudit>,
+     boot_proxy: bool,
+     boot_system: bool,
++    wake: Option<Arc<std::os::windows::io::OwnedHandle>>,
+     image: boot_image::BootImage,
+     space: Space,
+@@ -100,6 +101,17 @@
+     queue: VecDeque<Message>,
+     // A receive right in transit is owned by its destination queue.
+-    transit: Option<Id>,
+-}
++    transit: Option<Id>,
++    wake: std::sync::Weak<std::os::windows::io::OwnedHandle>,
++}
++impl Port {
++    fn enqueue(&mut self, message: Message) {
++        use std::os::windows::io::AsRawHandle;
++        self.queue.push_back(message);
++        // Events are hints, never substitutes for queue or rights checks.
++        if self.queue.len() == 1 && let Some(event) = self.wake.upgrade() {
++            unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
++        }
++    }
++}
+ struct Semaphore {
+     count: u32,
+@@ -418,5 +430,5 @@
+                 if let Some(dest) = self.ports.get_mut(&target) {
+                     dest.boot.used();
+-                    dest.queue.push_back(Message::dead_name(sequence, n));
++                    dest.enqueue(Message::dead_name(sequence, n));
+                 }
+             }
+@@ -521,5 +533,6 @@
+             Request::Allocate(1) => {
+                 let boot = if self.tasks[&t].boot_system { BootPort::Fresh(t) } else { BootPort::Ordinary };
+-                let id = self.port(Port { boot, ..Port::default() });
++                let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
++                let id = self.port(Port { boot, wake, ..Port::default() });
+                 Ok(self.space(t).grant(Transfer { id, kind: 16 }))
+             }
+@@ -925,5 +938,24 @@
+     }
+
+-    // Snapshot Status words 4 and 6 with one bounded set of receive objects.
++    // Only the local supervisor can register a wakeup, before the first
++    // receive right is allocated. No handles cross the request protocol.
++    pub(crate) fn boot_wake(&self, root: Id, pid: u32, version: u32,
++                            event: std::os::windows::io::OwnedHandle) -> Kr<()> {
++        let mut state = self.state.lock().unwrap();
++        if state.stopped || !state.tasks.get(&root).is_some_and(|task|
++            task.boot_system && task.boot_audit.is_some_and(|a| a.pid == 1)) {
++            return Err(INVALID_RIGHT);
++        }
++        let target = state.tasks.values_mut().find(|task| task.boot_system &&
++            task.boot_audit.is_some_and(|a| (a.pid, a.version) == (pid, version)))
++            .ok_or(INVALID_RIGHT)?;
++        if target.wake.is_some() || target.space.names.values().any(|r| r.receiver().is_ok()) {
++            return Err(INVALID_RIGHT);
++        }
++        target.wake = Some(Arc::new(event));
++        Ok(())
++    }
++
++    // Snapshot Status words 4 and 6 with one bounded set of receive objects.
+     // As in phase3_v2_control, an invalid or send-only name reads as zero.
+     pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
+diff --git a/ipc/kernel/queue.rs b/ipc/kernel/queue.rs
+--- a/ipc/kernel/queue.rs
++++ b/ipc/kernel/queue.rs
+@@ -49,5 +49,5 @@
+             put(&mut bytes, 20, 71);
+             port.boot.used();
+-            port.queue.push_back(Message {
++            port.enqueue(Message {
+                 sender: 0,
+                 boot_audit: None,
+@@ -243,5 +243,7 @@
+             state.ports.get_mut(&dest.id).unwrap().boot.used();
+             for id in msg.receivers() {
+-                state.ports.get_mut(&id).unwrap().transit = Some(dest.id)
++                let port = state.ports.get_mut(&id).unwrap();
++                port.wake = Default::default();
++                port.transit = Some(dest.id);
+             }
+             // Only MOVE_* mutates a right. Keep reservations and cancel
+@@ -257,5 +259,5 @@
+                 }
+             }
+-            state.ports.get_mut(&dest.id).unwrap().queue.push_back(msg);
++            state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
+             return Ok(0);
+         }
+@@ -307,9 +309,11 @@
+             ..
+         } = q.pop_front().unwrap();
+         put(&mut packet.bytes, 12, member);
++        let wake = state.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
+         for (offset, right) in transfers {
+             let name = if let Some(p) = state.ports.get_mut(&right.id) {
+                 if right.kind == 16 {
+-                    p.transit = None
++                    p.transit = None;
++                    p.wake = wake.clone();
+                 }
+                 let task = state.tasks.get_mut(&t).unwrap();

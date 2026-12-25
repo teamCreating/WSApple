@@ -143,6 +143,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             // by the verified proxy after validating the replacement image.
             auto endpoint = std::make_shared<BootstrapEndpoint>();
             endpoint->attached = paths.systemBootstrap->attached;
+            endpoint->wake = paths.systemBootstrap->wake;
             target.registeredBootstrap = request.registered != 0;
             endpoint->name = target.registeredBootstrap ? request.registered : request.bootstrap;
             endpoint->second = target.registeredBootstrap ? request.bootstrap : 0;
@@ -332,7 +333,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
             paths.systemBootstrap = std::make_shared<BootstrapEndpoint>(
                 BootstrapEndpoint{std::move(input), std::move(output), state.bootstrapName});
             paths.systemBootstrap->second = state.secondaryBootstrap;
-        } else if (state.bootstrapInput || state.bootstrapOutput || state.secondaryBootstrap) {
+            if (state.bootstrapWake)
+                paths.systemBootstrap->wake.reset(reinterpret_cast<HANDLE>(state.bootstrapWake), CloseIpcHandle{});
+        } else if (state.bootstrapInput || state.bootstrapOutput || state.secondaryBootstrap || state.bootstrapWake) {
             return 125;
         }
         paths.timeoutMs = state.timeout;

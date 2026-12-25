@@ -46,6 +46,7 @@ struct BootstrapEndpoint {
     // The worker's Mach task outlives an individual guest address space.
     std::shared_ptr<void> attached{};
     uint32_t second = 0;
+    std::shared_ptr<void> wake{};
 };
 
 struct NotificationEndpoint {
@@ -98,6 +99,15 @@ class SessionIpc {
     uint32_t (*bootCopyPair)(void*, uint32_t, HANDLE, HANDLE, uint32_t, uint32_t,
                              uint32_t, uint32_t, uint32_t, uint32_t*) = nullptr;
     void (*bootAudit)(const void*, BootAudit*) = nullptr;
+    std::shared_ptr<void> wake;
+
+    std::shared_ptr<void> createWake(BootAudit identity) const {
+        using CreateWake = HANDLE (*)(void*, uint32_t, uint32_t);
+        static auto create = std::bit_cast<CreateWake>(GetProcAddress(bootBridge(), "phase3_boot_wake_v1"));
+        if (create && task)
+            if (auto handle = create(task, identity.pid, identity.version)) return {handle, CloseIpcHandle{}};
+        return {};
+    }
 
     static BootstrapEndpoint copyInherited(auto grant) {
         HANDLE input, output;
@@ -190,8 +200,10 @@ public:
         if (!root || !bootCopy || !bootAudit || !bind(dll)) return false;
         module = std::shared_ptr<void>(dll, [](void*) {});
         task = root(identity.pid, identity.uid, identity.gid, identity.version);
+        wake = createWake(identity);
         return task != nullptr;
     }
+    HANDLE wakeEvent() const { return wake.get(); }
     bool bootChild(BootstrapEndpoint& endpoint) {
         auto dll = bootBridge();
         if (task || module || hasServices() || !dll) return false;
@@ -205,6 +217,7 @@ public:
             endpoint.attached.reset(child, close);
         }
         attached = endpoint.attached;
+        wake = endpoint.wake;
         task = attached.get();
         return task != nullptr;
     }
@@ -226,6 +239,7 @@ public:
         });
         if (second && !alias) return {};
         child.second = alias;
+        if (child.name) child.wake = createWake(identity);
         return child;
     }
     bool dropProxyIds(uint32_t uid, uint32_t gid) {

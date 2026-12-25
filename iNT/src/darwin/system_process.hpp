@@ -88,6 +88,7 @@ struct Startup {
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
+    uint64_t bootstrapWake = 0;
 };
 inline constexpr size_t maxText = 128 * 1024, maxStrings = 1024;
 inline constexpr auto childIdentity = UINT32_MAX;
@@ -824,17 +825,21 @@ public:
                    WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT;
         });
     }
-    void idleUntil(std::chrono::steady_clock::time_point when) const {
+    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message) const {
         using namespace std::chrono;
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles;
         DWORD count = 0;
         for (auto& child : children)
             if (WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT)
                 handles[count++] = child.process.get();
-        if (!count) return;
+        if (!count) return false;
+        const auto messageIndex = count;
+        if (message && count < handles.size()) handles[count++] = message;
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
-        if (remaining > 0)
-            WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+        if (remaining <= 0) return false;
+        auto result = WaitForMultipleObjects(count, handles.data(), FALSE,
+                                             DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+        return messageIndex < count && result == WAIT_OBJECT_0 + messageIndex;
     }
 
     template<class Write>
@@ -1027,6 +1032,13 @@ public:
         state.secondaryBootstrap = endpoint.second;
         state.bootstrapInput = uintptr_t(bootstrapInput.get());
         state.bootstrapOutput = uintptr_t(bootstrapOutput.get());
+        Handle bootstrapWake;
+        HANDLE reader = nullptr;
+        if (endpoint.wake && DuplicateHandle(GetCurrentProcess(), endpoint.wake.get(), GetCurrentProcess(),
+                                             &reader, SYNCHRONIZE, TRUE, 0)) {
+            bootstrapWake.reset(reader);
+            state.bootstrapWake = uintptr_t(reader);
+        }
         state.descriptorCount = uint32_t(descriptors.size());
         auto bytes = DWORD(sizeof state + descriptors.size_bytes() + strings.size());
         Handle memory(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr));
@@ -1065,6 +1077,7 @@ public:
         if (bootstrapInput && bootstrapOutput) {
             inherited.push_back(bootstrapInput.get());
             inherited.push_back(bootstrapOutput.get());
+            if (bootstrapWake) inherited.push_back(bootstrapWake.get());
         }
         SIZE_T attrBytes = 0;
         // Descendants automatically join their parent's Windows Job. Only

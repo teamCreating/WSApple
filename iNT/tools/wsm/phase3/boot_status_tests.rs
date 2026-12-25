@@ -85,6 +85,46 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
 }
 
 #[test]
+fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let event = |root: &mut Task, pid| {
+        let raw = phase3_boot_wake_v1(root, pid, pid);
+        assert!(!raw.is_null());
+        unsafe { OwnedHandle::from_raw_handle(raw) }
+    };
+    let poll = |h: &OwnedHandle| unsafe { WaitForSingleObject(h.as_raw_handle(), 0) };
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let parent = event(&mut root, 1);
+    let service = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(service, service, 20), 0);
+    let (mut child, dst) = worker(&mut root, service, 2);
+    assert!(phase3_boot_wake_v1(&mut child, 2, 2).is_null());
+    assert!(phase3_boot_wake_v1(&mut root, 2, 3).is_null());
+    let worker = event(&mut root, 2);
+    assert!(phase3_boot_wake_v1(&mut root, 2, 2).is_null());
+    let inbox = child.0.allocate(1).unwrap();
+    assert_eq!(send_right(&mut child, dst, inbox, 20, 41), 0);
+    assert_eq!(poll(&parent), WAIT_OBJECT_0);
+    assert_eq!(poll(&parent), WAIT_TIMEOUT);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    let reply = received_right(&mut root, service);
+    assert_eq!(send_right(&mut root, reply, service, 20, 42), 0);
+    assert_eq!(poll(&worker), WAIT_OBJECT_0);
+    received_right(&mut child, inbox);
+    assert_eq!(send_right(&mut child, dst, inbox, 16, 43), 0);
+    assert_eq!(poll(&parent), WAIT_OBJECT_0);
+    assert_eq!(send_right(&mut root, reply, service, 20, 44), 0);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(received_right(&mut root, service), reply);
+    received_right(&mut root, reply);
+    assert_eq!(send_right(&mut root, reply, service, 20, 45), 0);
+    assert_eq!(poll(&parent), WAIT_OBJECT_0);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
+}
+
+#[test]
 fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
     let service = root.0.allocate(1).unwrap();
