@@ -299,6 +299,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     TextureLayout layout;
     uint32_t attachment, resident, dirty, sampleHandle;
     UInt purgeState;
+    _Bool framebufferOnly;
 }
 @property(nonatomic, retain) id device, label;
 @property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
@@ -389,6 +390,22 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 - (UInt)storageMode { return layout.storage; }
 - (UInt)usage { return layout.usage; }
 - (UInt)allocatedSize { return layout.sliceBytes * layout.slices; }
+- (_Bool)isFramebufferOnly { return framebufferOnly; }
+- (_Bool)allowGPUOptimizedContents { return 1; }
+- (_Bool)isSparse { return 0; }
+- (_Bool)isAliasable { return 0; }
+- (id)rootResource { return 0; }
+- (id)parentTexture { return 0; }
+- (UInt)parentRelativeLevel { return 0; }
+- (UInt)parentRelativeSlice { return 0; }
+- (id)buffer { return 0; }
+- (UInt)bufferOffset { return 0; }
+- (UInt)bufferBytesPerRow { return 0; }
+- (UInt)cpuCacheMode { return 0; }
+- (UInt)hazardTrackingMode { return 0; }
+- (UInt)resourceOptions { return layout.storage << 4; }
+- (void *)iosurface { return 0; }
+- (UInt)iosurfacePlane { return 0; }
 // Device-created textures own their allocation, independent of any MTLHeap.
 - (id)heap { return 0; }
 - (UInt)heapOffset { return 0; }
@@ -1637,6 +1654,7 @@ typedef struct { double width, height; } LayerSize;
 @property(readonly) id device;
 @property(readonly) LayerSize drawableSize;
 @property(readonly) UInt pixelFormat;
+@property(readonly) _Bool framebufferOnly;
 - (id)nextDrawable;
 @end
 @interface IUWPGPUDrawable : NSObject {
@@ -1676,10 +1694,12 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
         s.height >= 1 && s.height <= IUWP_GPU_MAX_DIMENSION)) return 0;
     MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:bgra8
         width:(UInt)s.width height:(UInt)s.height mipmapped:0];
+    _Bool fbOnly = layer.framebufferOnly;
     desc.storageMode = 0;
-    desc.usage = renderTarget;
+    desc.usage = fbOnly ? renderTarget : (renderTarget | shaderRead);
     IUWPGPUTexture *texture = [device newTextureWithDescriptor:desc];
     if (!texture) return 0;
+    texture->framebufferOnly = fbOnly;
     IUWPGPUDrawable *drawable = [IUWPGPUDrawable new];
     drawable.layer = layer;
     drawable.texture = texture;

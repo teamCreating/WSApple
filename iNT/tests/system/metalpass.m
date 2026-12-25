@@ -153,6 +153,11 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (void)optimizeContentsForGPUAccess:(id)texture;
 - (UInt)setPurgeableState:(UInt)state;
 - (UInt)allocatedSize;
+- (_Bool)isFramebufferOnly;
+- (_Bool)allowGPUOptimizedContents;
+- (_Bool)isSparse;
+- (id)parentTexture;
+- (UInt)resourceOptions;
 - (void)replaceRegion:(Region)r mipmapLevel:(UInt)level withBytes:(const void *)src bytesPerRow:(UInt)row;
 - (void)getBytes:(void *)dst bytesPerRow:(UInt)row bytesPerImage:(UInt)image fromRegion:(Region)r
      mipmapLevel:(UInt)level slice:(UInt)slice;
@@ -1034,6 +1039,8 @@ int main(void) {
         desc.usage = 5;
         id texture = [device newTextureWithDescriptor:desc];
         if (!texture || !queue || [texture heap] || [texture heapOffset]) return 2;
+        if ([texture isFramebufferOnly] || ![texture allowGPUOptimizedContents] ||
+            [texture isSparse] || [texture parentTexture] || [texture resourceOptions]) return 2;
         id other = [device newTextureWithDescriptor:desc];
         uint32_t pixels[] = {0, 1, 2, 0, 3, 4};
         id source = [device newBufferWithBytes:pixels length:sizeof pixels options:0];
@@ -1127,7 +1134,13 @@ int main(void) {
         layer.framebufferOnly = 0;
         layer.drawableSize = (LayerSize){width, height};
         id drawable = [layer nextDrawable];
-        if (!drawable || [drawable layer] != layer || ![drawable texture]) return 23;
+        if (!drawable || [drawable layer] != layer || ![drawable texture] ||
+            [[drawable texture] isFramebufferOnly]) return 23;
+        layer.framebufferOnly = 1;
+        id fbDrawable = [layer nextDrawable];
+        if (!fbDrawable || ![[fbDrawable texture] isFramebufferOnly]) return 23;
+        [fbDrawable release];
+        layer.framebufferOnly = 0;
         attachment.texture = [drawable texture];
         attachment.clearColor = colors[0];
         id frame = [queue commandBuffer];
