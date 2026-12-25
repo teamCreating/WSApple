@@ -2226,3 +2226,12 @@ Kept `perf/wsapple-ios-system-boot` and `perf/wsapple-ios-system-gpu` open becau
 Merged `origin/codex/wsapple-modules` at `3e007ec` into `codex/ios-runtime-infra` with merge commit `daa0d9c`, then confirmed the integration branch tracks the pushed commit and the modules commit is its second parent. Archived and removed twelve merged or superseded remote branches: `codex/phase1`, `codex/phase5b-ios`, `codex/wsapple-core`, `codex/wsapple-modules`, `codex/wsapple-phase2`, `codex/wsapple-phase3`, `codex/wsapple-plan`, and the five `swarm-*` branches. Each original tip is retained by a pushed `archive/*-20261226` annotated tag.
 
 The only remaining unmerged remote branches are `perf/wsapple-ios-system-boot` and `perf/wsapple-ios-system-gpu`; both remain open for integration and validation.
+
+
+## 2026-12-26 03:20:47 UTC+08:00 · Move shared IPC and graphics into module directories
+
+Moved the reusable IPC implementation from wsm/src into core/ipc/src, and moved the display and vGPU crates from wsm/crates into graphics/display and graphics/vgpu. Renamed the shared crate packages to wsapple-display and wsapple-vgpu, then updated workspace dependencies and WSM call sites. macOS and iOS platform entry points continue to consume the common module crate, with platform-specific API handling kept at the boundary.
+
+Updated the vGPU build script and Phase 3 source exporter to use the module directories. Refreshed the Phase 3 lockfile and portable source manifest checks for the new package names and paths. Updated ARCHITECTURE.md to describe the moved modules and shared implementation scope.
+
+Validation passed with cargo check --locked -p wsm, cargo test --locked -p wsapple-ipc --lib --no-run, cargo metadata --locked --no-deps --format-version 1, exported Phase 3 source generation plus locked metadata validation, and git diff --check. The IPC build reports two existing deprecation warnings for Atomic::fetch_update.

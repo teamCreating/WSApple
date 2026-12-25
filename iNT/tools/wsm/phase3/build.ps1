@@ -32,7 +32,7 @@ if ($ExportSource) {
     # Keep local path dependencies in the same relative layout as the workspace.
     # Only the FFI crate moves, from iNT/tools/wsm/phase3 to phase3.
     New-Item -ItemType Directory -Path $ExportSource, "$ExportSource/phase3", "$ExportSource/origins",
-        "$ExportSource/core/ipc", "$ExportSource/core/abi", "$ExportSource/wsm/src" | Out-Null
+        "$ExportSource/core/ipc", "$ExportSource/core/abi", "$ExportSource/graphics" | Out-Null
     Copy-Item -Path "$source/*.rs", "$source/Cargo.lock" -Destination "$ExportSource/phase3"
     (Get-Content "$source/Cargo.toml" -Raw).Replace('../../../../core/ipc', '../core/ipc') |
         Set-Content "$ExportSource/phase3/Cargo.toml" -NoNewline -Encoding utf8
@@ -41,12 +41,10 @@ if ($ExportSource) {
     foreach ($item in 'Cargo.toml','build.rs','arm64.def','arm64.hpp','darwin.hpp','src') {
         Copy-Item -LiteralPath "$workspace/core/abi/$item" -Destination "$ExportSource/core/abi" -Recurse
     }
-    foreach ($item in 'transport.rs','ipc.rs','ipc','session.rs','session','private.rs','commpage.rs','vm.rs','shared.rs','surface.rs') {
-        Copy-Item -LiteralPath "$workspace/wsm/src/$item" -Destination "$ExportSource/wsm/src" -Recurse
-    }
-    foreach ($name in 'wsm-vgpu','wsm-display') {
-        $crate = "$workspace/wsm/crates/$name"
-        $dest = New-Item -ItemType Directory -Path "$ExportSource/wsm/crates/$name"
+    Copy-Item -LiteralPath "$workspace/core/ipc/src" -Destination "$ExportSource/core/ipc" -Recurse
+    foreach ($name in 'vgpu','display') {
+        $crate = "$workspace/graphics/$name"
+        $dest = New-Item -ItemType Directory -Path "$ExportSource/graphics/$name"
         Copy-Item -LiteralPath "$crate/Cargo.toml", "$crate/src" -Recurse -Destination $dest
     }
     Copy-Item -LiteralPath "$workspace/wsm/LICENSE", "$source/README.md", "$source/build.ps1" -Destination "$ExportSource/origins"

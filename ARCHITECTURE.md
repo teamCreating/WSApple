@@ -38,7 +38,7 @@ flowchart TD
 
 两个宿主共用 [Mach-O 命令解析与选片](core/macho/load.hpp) 和 [Darwin ABI](core/abi/darwin.hpp)。Rust 经版本化 C 接口接收段信息，C++ 用同一解析器的访问器读取 iOS 专有装载命令。两端共用 16 KiB 页范围、权限、缓存映射与系统调用分类检查。各自的 VM 保留分配器、分页、地址上限和缓存重定位策略。执行器的线程上下文留在 [engines](engines/) 对应的进程中。调用路径与验证方法见 [Phase 2](docs/phase2.md)。
 
-[wsapple-ipc](core/ipc/Cargo.toml) 将会话、端口、消息、共享映射及工作进程 VM 编成一个 Rust 库。[WSM](wsm/src/lib.rs) 直接引用，iNT x64 通过 [C ABI](iNT/tools/wsm/phase3/bridge.rs) 调用。两端的会话服务共用连接和内核实现，各会话独立持有任务、端口和队列。只有 iOS 协调器显式启用服务目录或重启接管。桥与会话服务应配套更新，详细测试见 [Phase 3](docs/phase3.md)。
+[wsapple-ipc](core/ipc/Cargo.toml) 将会话、端口、消息、共享映射及工作进程 VM 编成一个 Rust 库，源码归属 `core/ipc/`。窗口与可选 GPU 后端归属 `graphics/`。两个平台的会话服务共用连接和内核实现，各会话独立持有任务、端口和队列。iOS 协调器可显式启用服务目录或重启接管。平台桥与会话服务应配套更新，详细测试见 [Phase 3](docs/phase3.md)。
 
 [WSM 697e412](https://github.com/teamCreating/wsm/commit/697e412f620551f779b6ca6be27ccbb10743f21b) 的任务终止、端口提取和接收端属性与 iOS 的启动任务、一次性发送权及服务端口共用该实现。Windows 进程和会话服务必须成套构建。iOS 的私有请求只通过会话桥处理。
 
@@ -63,4 +63,4 @@ WSM 的 Phase 5 对应此处的 **Phase 5A · 完整用户态与真实交互** �
 2. 修改 iNT 运行时接口时，运行 `./test.ps1 -Suite Quick` 检查依赖方向，随后用 `./build.ps1 -Test -Bridge` 重建并回归。涉及真实固件时另按 [测试入口](iNT/docs/TESTING.md) 选择用例。
 3. 修改 WSM 后运行 `./test.ps1 -Suite WSM`。需要固件的测试显式指定本地目录，使用独立的可写数据卷。共享测试通过只说明覆盖到的指令和 ABI 行为一致。
 
-本次整合基于 [WSApple ab4bb7d](https://github.com/teamCreating/WSApple/tree/ab4bb7d424633ce2716c22c08048eedf0d506222) 与 iNT `3ac86eb`。Git 远端名称属于本机配置。其他克隆可用 `git remote add wsapple https://github.com/teamCreating/WSApple.git` 和 `git fetch wsapple` 获取后续更新。保留上游的 `iNT/`、`wsm/` 路径，便于按模块审查差异。
+本次整合基于 [WSApple ab4bb7d](https://github.com/teamCreating/WSApple/tree/ab4bb7d424633ce2716c22c08048eedf0d506222) 与 iNT `3ac86eb`。Git 远端名称属于本机配置。其他克隆可用 `git remote add wsapple https://github.com/teamCreating/WSApple.git` 和 `git fetch wsapple` 获取后续更新。源码按职责归入模块，iOS 与 macOS 只在平台 API 和启动适配处保留差异。

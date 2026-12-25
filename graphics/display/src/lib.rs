@@ -504,7 +504,7 @@ mod tests {
     #[ignore = "requires WSM_REIMS_DLL and a Vulkan GPU"]
     fn reims_to_dxgi() {
         let (w, h) = (321, 241);
-        let mut gpu = wsm_vgpu::Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
+        let mut gpu = wsapple_vgpu::Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
         let native = Native::new(w, h).unwrap();
         let mut presenter = gpu::Presenter::new(native.hwnd, w, h).unwrap();
         let mut rendered = vec![0; (w * h * 4) as usize];

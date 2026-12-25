@@ -188,9 +188,9 @@ fn snapshot(i: usize) -> Dictionary {
         5 => {
             // WindowServer queries HIDParameters before the event server
             // starts. HIDClickTime is a nanosecond interval, encoded as data.
-            let ns = wsm_display::double_click_time().as_nanos() as u64;
+            let ns = wsapple_display::double_click_time().as_nanos() as u64;
             let click = Value::Data(ns.to_le_bytes().to_vec());
-            let space = Value::Array(wsm_display::double_click_space().map(Value::from).to_vec());
+            let space = Value::Array(wsapple_display::double_click_space().map(Value::from).to_vec());
             let params = dict([("HIDClickTime", click), ("HIDClickSpace", space)]);
             d.insert("HIDParameters".into(), params.into());
         }
@@ -423,10 +423,10 @@ mod tests {
             let fields = codec::dictionary(&params).unwrap();
             let data = fields["HIDClickTime"].as_data().unwrap();
             let ns = u64::from_le_bytes(data.try_into().unwrap());
-            assert_eq!(u128::from(ns), wsm_display::double_click_time().as_nanos());
+            assert_eq!(u128::from(ns), wsapple_display::double_click_time().as_nanos());
             assert_eq!(
                 fields["HIDClickSpace"].as_array().unwrap().as_slice(),
-                wsm_display::double_click_space().map(Value::from)
+                wsapple_display::double_click_space().map(Value::from)
             );
         }
     }

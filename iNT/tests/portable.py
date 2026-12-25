@@ -68,13 +68,14 @@ def check_pasteboard_payload(payload, manifest, entries):
         if json.loads(source.read("origins/wsm.json")) != wsm or source.read("NOTICE.txt") != payload.read(notice):
             raise ValueError("independent pasteboard source provenance does not match the payload")
         if wsm.get("package") == "wsapple-ipc":
-            local = {name for name in files if name.startswith(("core/", "wsm/", "phase3/"))
+            local = {name for name in files if name.startswith(("core/", "graphics/", "phase3/"))
                      and not name.startswith(("phase3/vendor/", "phase3/.cargo/"))}
             if not {"core/abi/Cargo.toml", "core/abi/arm64.def", "core/abi/arm64.hpp",
                     "core/abi/darwin.hpp", "core/abi/build.rs", "core/abi/src/ffi.cpp", "core/abi/src/lib.rs",
-                    "core/ipc/Cargo.toml", "wsm/src/transport.rs", "wsm/src/ipc.rs",
-                    "wsm/src/ipc/kernel.rs", "wsm/src/session.rs", "wsm/src/shared.rs", "wsm/src/vm.rs",
-                    "phase3/Cargo.toml"} <= local or local != set(wsm["files"]):
+                    "core/ipc/Cargo.toml", "core/ipc/src/lib.rs", "core/ipc/src/ipc.rs",
+                    "core/ipc/src/ipc/kernel.rs", "core/ipc/src/session.rs", "core/ipc/src/shared.rs", "core/ipc/src/vm.rs",
+                    "graphics/display/Cargo.toml", "graphics/display/src/lib.rs",
+                    "graphics/vgpu/Cargo.toml", "graphics/vgpu/src/lib.rs", "phase3/Cargo.toml"} <= local or local != set(wsm["files"]):
                 raise ValueError("incomplete WSApple IPC source manifest")
             for name, digest in wsm["files"].items():
                 with source.open(name) as component:

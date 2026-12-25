@@ -1133,8 +1133,8 @@ dependencies = [
  "tempfile",
  "windows-sys",
  "wsapple-abi",
- "wsm-display",
- "wsm-vgpu",
+ "wsapple-display",
+ "wsapple-vgpu",
 ]
 
 [[package]]
@@ -1159,18 +1159,18 @@ dependencies = [
  "wsapple-abi",
  "wsapple-ipc",
  "wsapple-macho",
- "wsm-display",
+ "wsapple-display",
  "wsm-dynarmic-sys",
  "wsm-fwprep",
- "wsm-vgpu",
+ "wsapple-vgpu",
 ]
 
 [[package]]
-name = "wsm-display"
+name = "wsapple-display"
 version = "0.1.0"
 dependencies = [
  "windows",
- "wsm-vgpu",
+ "wsapple-vgpu",
 ]
 
 [[package]]
@@ -1203,7 +1203,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "wsm-vgpu"
+name = "wsapple-vgpu"
 version = "0.1.0"
 dependencies = [
  "windows-sys",

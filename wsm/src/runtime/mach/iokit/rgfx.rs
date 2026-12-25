@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
-use wsm_vgpu::Reims;
+use wsapple_vgpu::Reims;
 
 const FIRST_BLOCK: u64 = 0x0840_0000;
 const PAGE: u64 = 0x4000;

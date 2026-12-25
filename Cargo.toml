@@ -7,11 +7,11 @@ members = [
     "wsm",
     "wsm/crates/wsm-fwprep",
     "wsm/crates/wsm-dynarmic-sys",
-    "wsm/crates/wsm-vgpu",
-    "wsm/crates/wsm-display",
+    "graphics/vgpu",
+    "graphics/display",
 ]
 default-members = ["wsm"]
-exclude = ["iNT", ".cache", "wsm/target", "wsm/crates/wsm-vgpu/bridge"]
+exclude = ["iNT", ".cache", "wsm/target", "graphics/vgpu/bridge"]
 
 [package]
 name = "wsapple"

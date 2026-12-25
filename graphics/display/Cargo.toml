@@ -1,5 +1,5 @@
 [package]
-name = "wsm-display"
+name = "wsapple-display"
 version = "0.1.0"
 edition = "2024"
 publish = false
@@ -18,4 +18,4 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
-wsm-vgpu = { path = "../wsm-vgpu" }
+wsapple-vgpu = { path = "../vgpu" }

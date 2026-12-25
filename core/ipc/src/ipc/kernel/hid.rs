@@ -2,7 +2,7 @@
 //! session kernel lock. A guest updates its queue head through the mapped view.
 use super::*;
 use std::sync::atomic::{AtomicU32, Ordering};
-use wsm_display::Input;
+use wsapple_display::Input;
 
 const MAPPING: usize = 65536;
 const HEADER: usize = 12;

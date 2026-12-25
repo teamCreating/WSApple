@@ -87,7 +87,7 @@ try {
         $env:PATH += ";$ninja"
     }
     $env:CMAKE_GENERATOR = 'Ninja'
-    cargo +1.98.1-x86_64-pc-windows-msvc build --locked --manifest-path crates/wsm-vgpu/bridge/Cargo.toml --target-dir target/wsm-vgpu --release -j 4
+    cargo +1.98.1-x86_64-pc-windows-msvc build --locked --manifest-path ../graphics/vgpu/bridge/Cargo.toml --target-dir target/wsm-vgpu --release -j 4
     if ($LASTEXITCODE) { throw 'Failed to build the WSM reims-vgpu bridge' }
     Export-ReimsGuestBundle
     (Resolve-Path 'target/wsm-vgpu/release/wsm_reims.dll').Path

@@ -342,8 +342,8 @@ impl Kernel {
 // mutex first also orders independent producers' submissions.
 #[derive(Default)]
 pub(super) struct Presenter {
-    window: Option<(u32, u32, wsm_display::Window)>,
-    gpu: Option<wsm_vgpu::Reims>,
+    window: Option<(u32, u32, wsapple_display::Window)>,
+    gpu: Option<wsapple_vgpu::Reims>,
     completed: u64,
     nonuniform: bool,
     nonuniform_count: u64,
@@ -463,7 +463,7 @@ impl Presenter {
             return Ok(());
         }
         if self.gpu.is_none() {
-            self.gpu = wsm_vgpu::Reims::from_env()?;
+            self.gpu = wsapple_vgpu::Reims::from_env()?;
         }
         let gpu = self
             .gpu
@@ -473,7 +473,7 @@ impl Presenter {
         gpu.blit(w, h, w * 4, &packed, &mut rendered)?;
         if !matches!(self.window,Some((a,b,_)) if (a,b)==(w,h)) {
             let weak = Arc::downgrade(kernel);
-            let mut window = wsm_display::Window::open(w, h, move |event| {
+            let mut window = wsapple_display::Window::open(w, h, move |event| {
                 if let Some(kernel) = weak.upgrade() {
                     kernel.input(event);
                 }
