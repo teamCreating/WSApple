@@ -2220,3 +2220,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 Merged `origin/codex/wsapple-modules` into `codex/ios-runtime-infra`, preserving the existing runtime scheduling and `mincore` behavior alongside the Phase 5A service, diagnostics, and tests. Replaced the VFS-to-loader dependency with a callback lookup and added an inbox regression test. Updated the native-memory test expectation to match the iPhone hardware profile. Validation passed: `iNT/build.ps1 -Test` (66 cache and system-root checks), `test.ps1 -Suite Quick`, all 57 Phase 5A Python tests, and `git diff --check`.
 
 Kept `perf/wsapple-ios-system-boot` and `perf/wsapple-ios-system-gpu` open because both received recent commits and still need integration or end-to-end validation. The five `swarm-*` tips are superseded. Archive tags will preserve their exact tips before the remote branches are removed.
+
+## 2026-12-26 03:02:00 UTC+08:00 · Remote branch cleanup completed
+
+Merged `origin/codex/wsapple-modules` at `3e007ec` into `codex/ios-runtime-infra` with merge commit `daa0d9c`, then confirmed the integration branch tracks the pushed commit and the modules commit is its second parent. Archived and removed twelve merged or superseded remote branches: `codex/phase1`, `codex/phase5b-ios`, `codex/wsapple-core`, `codex/wsapple-modules`, `codex/wsapple-phase2`, `codex/wsapple-phase3`, `codex/wsapple-plan`, and the five `swarm-*` branches. Each original tip is retained by a pushed `archive/*-20261226` annotated tag.
+
+The only remaining unmerged remote branches are `perf/wsapple-ios-system-boot` and `perf/wsapple-ios-system-gpu`; both remain open for integration and validation.
