@@ -41,7 +41,7 @@ try {
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
     if ($SystemGpu) {
-        Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py
+        if (!$Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py }
         if ($Test) {
             if (!$env:WSM_REIMS_DLL) { throw 'Set WSM_REIMS_DLL to the absolute path of wsm_reims.dll' }
             foreach ($testName in 'system_gpu', 'system_gpu_panel') {
@@ -59,6 +59,9 @@ try {
         Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" src/execution/unicorn.cpp "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
     }
     Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe
+    if ($SystemGpu -and $Sysroot) {
+        Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py --sysroot $Sysroot
+    }
     if ($Arm64) {
         Invoke-BuildTool $zig c++ -target aarch64-windows-gnu @desktop -DIUWP_NATIVE_BACKEND src/execution/native.cpp -lws2_32 -liphlpapi -lcrypt32 -o build/iuwp-native-arm64.exe
         Build-TranslatedHost arm64 aarch64-windows-gnu build/iuwp-arm64.exe

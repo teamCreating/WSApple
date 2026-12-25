@@ -6,7 +6,7 @@ exports:
   - targets: [ arm64-ios ]
     symbols: [ __Unwind_Resume, _malloc, _free, _snprintf, _strcmp, _memcmp, _bzero, _write, _getpid, _pthread_main_np, _getenv, _strlen,
                __NSConcreteStackBlock, __NSConcreteGlobalBlock, __Block_object_assign, __Block_object_dispose, _memmove,
-               _dlopen, _dlsym, _dispatch_once_f,
+               _dlopen, _dlerror, _dlsym, _dispatch_once_f,
                _dispatch_async, _dispatch_data_create, _dispatch_data_create_map, _dispatch_data_get_size,
                __dispatch_main_q, _bootstrap_port, _bootstrap_look_up, _mach_task_self_,
                _mach_port_mod_refs, _mach_port_deallocate, _mach_reply_port, _mach_msg, _vm_deallocate,

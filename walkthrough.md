@@ -1301,3 +1301,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - 把 system_gpu_panel.cpp 加入 -SystemGpu -Test。用两个独立任务的不同本地 ID 绑定同一 IOSurface，核对初始上传、双向写入、跨任务锁、只读解锁、种子和脏页按需下载；验证后续绘制不影响在途票据，BootPanel 不携带像素。
 - 隐藏 HWND 上执行真实 DirectComposition 提交；8×4 的 GPU、CPU、再 GPU 三帧上传量分别为 0、128、0 字节，D3D11 暂存读回核对快照颜色（仅测试使用）。Zig 编译无警告，连续两次运行成功。24C69 第一次整机启动 180 秒超时，尚无系统绘制结果。
+
+## 2026-12-26 03:41:58 UTC+08:00 · Phase 5A · 24C69 arm64e Metal 插件装载
+
+- 真实 backboardd 是 arm64e，普通 arm64 插件在只读检查后即被卸载。arm64e 的传统绑定格式又在 dlopen 报 bad bind opcode。改用带 PAC 的 Clang arm64e 对象，按 arm64e.py 的模式转换 LLD 生成的链式修复，给类、父类、只读元数据和方法列表添加 Darwin ABI 所需的认证重定位，最后生成本插件的 ad-hoc 签名。未关闭宿主验证，也未改动系统固件。
+- 新增 tests/gpu/load.c，以 --sysroot 和 --host 运行 tests/gpu_bundle.py 时在临时目录调用固件 dyld 并检查 IUWPGPUDevice 注册，成功后再部署。24C69 实测 arm64e Metal plug-in loaded；codesign.exe 验证 169856 字节共 42 页，拒绝损坏副本。
+- build/phase5a-gpu-b 的传统绑定只完成可执行映射，随后被卸载；build/phase5a-gpu-c 中 backboardd 已执行到设备初始化，但查询 org.iuwp.gpu 时在 libxpc 触发 SIGTRAP，后续直接复用 IOAcceleratorES 端口。
