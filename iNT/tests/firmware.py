@@ -943,6 +943,14 @@ class Firmware(unittest.TestCase):
         self.assertIn(b"psynch_cvbroad[303]", p.stderr)
         self.assertIn(b"resumed thread=1 -> errno 3c", p.stderr)
 
+    def test_pthread_rwlock(self):
+        p = subprocess.run([HOST, "--sysroot", SYSROOT, "--trace", BUILD / "rwlock"],
+                           capture_output=True, timeout=20)
+        self.assertEqual((p.returncode, p.stdout), (0, b"rwlock ok\n"), p.stderr[-1024:])
+        self.assertIn(b"psynch_rw_rdlock[306]", p.stderr)
+        self.assertIn(b"psynch_rw_wrlock[307]", p.stderr)
+        self.assertIn(b"psynch_rw_unlock[308]", p.stderr)
+
     def test_dispatch_after(self):
         p = subprocess.run([HOST, "--sysroot", SYSROOT, BUILD / "after"],
                            capture_output=True, timeout=20)

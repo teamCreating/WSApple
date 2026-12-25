@@ -48,6 +48,130 @@ class Ulocks {
         }
     };
     std::map<uint64_t, Mutex> mutexes;
+    struct RwLock {
+        struct Ticket { size_t thread; uint32_t seq; };
+        std::vector<Ticket> readers, writers; // sorted ascending by seqLower
+        bool initCleared = false;
+        bool overlapGuard = false;
+        uint32_t lastUnlockSeq = 0x80u; // PTHRW_RWL_INIT
+        uint32_t lastSeqWord = 0x01u;   // PTHRW_RWS_INIT
+        uint32_t nextSeqWord = 0x01u;   // PTHRW_RWS_INIT
+        uint32_t prepostCount = 0;
+        uint32_t prepostLseq = 0;
+        uint32_t prepostSseq = 0x01u;   // PTHRW_RWS_INIT
+    };
+    std::map<uint64_t, RwLock> rwlocks;
+    static constexpr uint32_t rwMask = 0xffffff00u, rwBitMask = 0xffu, rwInc = 0x100u;
+    static constexpr uint32_t rwKBit = 0x01u, rwEBit = 0x02u, rwWBit = 0x04u, rwMBit = 0x40u, rwIBit = 0x80u;
+    static constexpr uint32_t rwsSBit = 0x01u, rwsSaveMask = 0x04u;
+    static bool seqLower(uint32_t x, uint32_t y) { return int32_t((x & rwMask) - (y & rwMask)) < 0; }
+    static bool seqLowerEq(uint32_t x, uint32_t y) { return int32_t((x & rwMask) - (y & rwMask)) <= 0; }
+    static bool seqHigher(uint32_t x, uint32_t y) { return int32_t((x & rwMask) - (y & rwMask)) > 0; }
+    static bool seqHigherEq(uint32_t x, uint32_t y) { return int32_t((x & rwMask) - (y & rwMask)) >= 0; }
+    static uint32_t seqDiff(uint32_t upto, uint32_t lowest) {
+        uint32_t d = seqLower(upto, lowest) ? ((lowest & rwMask) - (upto & rwMask))
+                                            : ((upto & rwMask) - (lowest & rwMask));
+        return d >> 8;
+    }
+    static bool insertSorted(std::vector<RwLock::Ticket>& q, size_t thread, uint32_t seq) {
+        for (auto it = q.begin(); it != q.end(); ++it) {
+            if (it->seq == seq) return false;
+            if (seqHigher(it->seq, seq)) {
+                q.insert(it, {thread, seq});
+                return true;
+            }
+        }
+        q.push_back({thread, seq});
+        return true;
+    }
+    static uint32_t countUpTo(const std::vector<RwLock::Ticket>& q, uint32_t upto) {
+        uint32_t count = 0;
+        for (auto& entry : q) {
+            if (seqHigher(entry.seq, upto)) break;
+            ++count;
+        }
+        return count;
+    }
+    static bool checkRwInit(RwLock& rw, uint32_t lgenval) {
+        bool isInit = (lgenval & rwIBit) != 0;
+        if (isInit && !rw.initCleared) {
+            rw.nextSeqWord = rwsSBit;
+            rw.overlapGuard = false;
+            rw.prepostCount = 0;
+            rw.prepostLseq = 0;
+            rw.prepostSseq = rwsSBit;
+            rw.lastUnlockSeq = rwIBit;
+            rw.lastSeqWord = rwsSBit;
+            rw.initCleared = true;
+        }
+        return isInit;
+    }
+    bool handleRwUnlock(RwLock& rw, uint32_t rw_wc, int prepostMode, uint32_t premgen,
+                        uint32_t& updatebits, bool& shouldBlock) {
+        rw.lastSeqWord = rw_wc;
+        rw.lastUnlockSeq = rw_wc & rwMask;
+        rw.overlapGuard = false;
+        shouldBlock = true;
+        bool hasRead = !rw.readers.empty() || prepostMode == 1;
+        uint32_t lowRead = 0;
+        if (!rw.readers.empty()) {
+            lowRead = rw.readers.front().seq;
+            if (prepostMode == 1 && seqLower(premgen, lowRead)) lowRead = premgen;
+        } else if (prepostMode == 1) {
+            lowRead = premgen;
+        }
+        bool hasWrite = !rw.writers.empty() || prepostMode == 2;
+        uint32_t lowWrite = 0;
+        if (!rw.writers.empty()) {
+            lowWrite = rw.writers.front().seq;
+            if (prepostMode == 2 && seqLower(premgen, lowWrite)) lowWrite = premgen;
+        } else if (prepostMode == 2) {
+            lowWrite = premgen;
+        }
+        if (!hasRead && !hasWrite) return false;
+        bool grantRead = hasRead && (!hasWrite || seqLower(lowRead, lowWrite));
+        if (grantRead) {
+            updatebits = hasWrite ? (rwWBit | rwKBit) : 0;
+            uint32_t numNeeded = 0;
+            bool curReturns = false;
+            if (hasWrite) {
+                for (auto& r : rw.readers) {
+                    if (seqLower(r.seq, lowWrite)) ++numNeeded;
+                    else break;
+                }
+                if (prepostMode == 1 && seqLower(premgen, lowWrite)) {
+                    curReturns = true;
+                    ++numNeeded;
+                }
+            } else {
+                rw.overlapGuard = true;
+                numNeeded = uint32_t(rw.readers.size());
+                if (prepostMode == 1) {
+                    curReturns = true;
+                    ++numNeeded;
+                }
+            }
+            updatebits += (numNeeded << 8);
+            rw.nextSeqWord = (rw_wc & rwMask) + updatebits;
+            if (curReturns) shouldBlock = false;
+            while (!rw.readers.empty() && (!hasWrite || seqLower(rw.readers.front().seq, lowWrite))) {
+                completed.push_back({rw.readers.front().thread, {updatebits}});
+                rw.readers.erase(rw.readers.begin());
+            }
+        } else {
+            updatebits = rwInc | rwKBit | rwEBit;
+            if (prepostMode == 2 && lowWrite == premgen) {
+                shouldBlock = false;
+                if (!rw.writers.empty()) updatebits |= rwWBit;
+            } else {
+                if (rw.writers.size() > 1 || prepostMode == 2) updatebits |= rwWBit;
+                completed.push_back({rw.writers.front().thread, {updatebits}});
+                rw.writers.erase(rw.writers.begin());
+            }
+            rw.nextSeqWord = (rw_wc & rwMask) + updatebits;
+        }
+        return true;
+    }
     static Result failure(uint32_t op, uint32_t error) {
         return op & noErrno ? Result{0ull - error} : Result{error, true};
     }
@@ -107,6 +231,87 @@ public:
         }
         if (queue.empty() && !state.grants) mutexes.erase(it);
         return {result};
+    }
+
+    // Private Darwin psynch rwlocks, following libpthread/kern/kern_synch.c.
+    // Guest threads share one virtual CPU, so wait queues live here and
+    // recent idle state (overlapGuard, lastUnlockSeq, seq words) is retained
+    // for racing readers until slot eviction is needed.
+    Result rwlock(size_t thread, int number, const Args& a) {
+        using namespace idroid::darwin;
+        using namespace idroid::gen;
+        if (number == B_psynch_rw_longrdlock || number == B_psynch_rw_yieldwrlock) return {ESRCH_, true};
+        uint64_t address = a[0];
+        uint32_t lgenval = uint32_t(a[1]);
+        uint32_t ugenval = uint32_t(a[2]);
+        uint32_t rw_wc = uint32_t(a[3]);
+        uint32_t flags = uint32_t(a[4]);
+        if (!address) return {EINVAL_, true};
+        if ((flags & 0x30u) == 0x10u) return {ENOTSUP_, true}; // Process-shared.
+        constexpr size_t maxRwlocks = 4096;
+        if (rwlocks.size() >= maxRwlocks && !rwlocks.contains(address)) {
+            auto idle = rwlocks.end();
+            for (auto it = rwlocks.begin(); it != rwlocks.end(); ++it) {
+                auto& s = it->second;
+                if (s.readers.empty() && s.writers.empty() && s.prepostCount == 0) {
+                    idle = it;
+                    break;
+                }
+            }
+            if (idle == rwlocks.end()) return {ENOMEM_, true};
+            rwlocks.erase(idle);
+        }
+        auto& rw = rwlocks.try_emplace(address).first->second;
+        if (number == B_psynch_rw_unlock) {
+            bool isInit = checkRwInit(rw, lgenval);
+            if (rw.lastUnlockSeq != rwIBit && seqLower(ugenval, rw.lastUnlockSeq)) return {0};
+            uint32_t curgen = lgenval & rwMask;
+            uint32_t diff = seqDiff(lgenval, ugenval);
+            uint32_t count = countUpTo(rw.readers, curgen) + countUpTo(rw.writers, curgen);
+            if (count == 0 || count < diff) {
+                if ((rw.prepostSseq & rwsSBit) != 0 || seqHigherEq(rw_wc, rw.prepostSseq)) {
+                    rw.prepostCount = diff - count;
+                    rw.prepostLseq = curgen;
+                    rw.prepostSseq = rw_wc;
+                    return {lgenval};
+                }
+                return {0};
+            }
+            if (isInit && rw.initCleared) rw.initCleared = false;
+            rw.prepostCount = 0;
+            rw.prepostLseq = 0;
+            rw.prepostSseq = rwsSBit;
+            uint32_t updatebits = 0;
+            bool unusedBlock = true;
+            if (!handleRwUnlock(rw, rw_wc, 0, 0, updatebits, unusedBlock)) return {EINVAL_, true};
+            return {updatebits};
+        }
+        bool isRead = (number == B_psynch_rw_rdlock);
+        uint32_t lockseq = lgenval & rwMask;
+        checkRwInit(rw, lgenval);
+        if (isRead && rw.overlapGuard && !(rw_wc & rwsSaveMask) && !(lgenval & rwWBit)) {
+            if (seqLowerEq(rw_wc, rw.nextSeqWord) || seqHigherEq(rw.lastSeqWord, rw_wc)) {
+                rw.nextSeqWord += rwInc;
+                return {rwInc | (rw.nextSeqWord & rwBitMask) | rwMBit};
+            }
+        }
+        if (rw.prepostCount != 0 && seqLowerEq(lockseq, rw.prepostLseq)) {
+            --rw.prepostCount;
+            if (rw.prepostCount == 0) {
+                uint32_t ppSseq = rw.prepostSseq;
+                rw.prepostLseq = 0;
+                rw.prepostSseq = rwsSBit;
+                rw.initCleared = false;
+                uint32_t updatebits = 0;
+                bool shouldBlock = true;
+                if (!handleRwUnlock(rw, ppSseq, isRead ? 1 : 2, lockseq, updatebits, shouldBlock))
+                    return {EINVAL_, true};
+                if (!shouldBlock) return {updatebits};
+            }
+        }
+        if (!insertSorted(isRead ? rw.readers : rw.writers, thread, lockseq)) return {EBUSY_, true};
+        blocking = true;
+        return {0};
     }
 
     // Like iDroid's psynch_cvwait, compare U with libpthread's snapshot

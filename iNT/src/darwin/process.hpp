@@ -4244,6 +4244,10 @@ public:
         case B_psynch_cvbroad: case B_psynch_cvclrprepost:
             if (!memory.hasThreadPointer()) return {ENOSYS_, true};
             return locks.condition(*this, number, a);
+        case B_psynch_rw_longrdlock: case B_psynch_rw_yieldwrlock:
+        case B_psynch_rw_rdlock: case B_psynch_rw_wrlock: case B_psynch_rw_unlock:
+            if (!memory.hasThreadPointer()) return {ENOSYS_, true};
+            return locks.rwlock(current, number, a);
         case B_ulock_wait: case B_ulock_wait2: case B_ulock_wake:
             if (!memory.hasThreadPointer()) return {ENOSYS_, true};
             return locks.syscall(*this, number, a);

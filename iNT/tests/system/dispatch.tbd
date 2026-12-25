@@ -10,6 +10,9 @@ exports:
                _pthread_mutex_trylock, _pthread_mutex_unlock, _pthread_mutex_destroy,
                _pthread_cond_init, _pthread_cond_wait, _pthread_cond_timedwait_relative_np,
                _pthread_cond_signal, _pthread_cond_broadcast, _pthread_cond_destroy,
+               _pthread_rwlock_init, _pthread_rwlock_rdlock, _pthread_rwlock_tryrdlock,
+               _pthread_rwlock_wrlock, _pthread_rwlock_trywrlock, _pthread_rwlock_unlock,
+               _pthread_rwlock_destroy, _sched_yield, _usleep,
                _dispatch_get_global_queue, _dispatch_async_f, _dispatch_semaphore_create,
                _dispatch_time, _dispatch_after_f, ___ulock_wait2, ___ulock_wake,
                _dispatch_semaphore_wait, _dispatch_semaphore_signal, _dispatch_release, _write ]
