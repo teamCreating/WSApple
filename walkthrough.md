@@ -1240,3 +1240,10 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 共享内存提升和接收时，按相同所有权、宿主地址连续的区间向 Unicorn 注册，源端按权限切分，减少大块图层每 16 KiB 重复刷新 TLB。保留逐页文件来源、别名、区域和清除状态。跨进程挂起计数改用无锁 atomic_ref，轮询只读，不更改检查频率。
 - x64 构建、trust_ports（含两种设备配置、错误端口、近似名称、其他事件和 NO_SENDERS 计数）、--boot-statuses、ARM64 mementry 和 remap 均通过。
 - 一次 180 秒离线启动（build/phase5a-perf-20261225-2346，D27AP 24C69，新数据卷，时钟除数 4，禁用缺失作业，带跟踪和窗口）已验证目标系统镜像。workers/17.stderr.log:7589 和 33.stderr.log:4360 确认两处查询返回不支持。宿主约 180 秒后以 125 退出，日志标记 instruction-budget，没有有效绘制或交互证据，未达到三分钟目标。
+
+## 2026-12-26 02:25:48 UTC+08:00 · WSApple · 减少偏好访问和时钟陷入开销
+
+- 上一轮 workers/29.stderr.log 中，SpringBoard 与 backboardd 的偏好读取检查共 959 次返回 ENOSYS。复用项目提交 a7c6a7d 的 cfprefsd 读取检查及 codesign 断言，保留调用方身份、在线客户端、文件类型及权限位验证。没有预填激活或迁移状态。
+- 使用已校验的固定挂载根句柄复用系统数据卷宿主前缀，以及固件的 System/Library/FeatureFlags 目录。重新挂载即释放；不缓存可变目录、最终文件或负结果。扩展 inbox 测试覆盖目录替换、缺失文件创建及根句柄释放。
+- 旧日志中约四成调用为无参数时钟陷入，先读取 X16，-3/-4 不读取 X0 至 X7；保留定时器、预算、调度和诊断路径。
+- x64 宿主编译成功，inbox.exe 与 codesign.exe（signed-probe）通过。未重复启动整机，本批耗时收益待实测。

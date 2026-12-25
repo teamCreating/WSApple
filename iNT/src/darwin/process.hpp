@@ -510,7 +510,7 @@ class Process {
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 
-    Result preferenceWrite(uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
+    Result preferenceAccess(uint64_t type, uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
         using namespace idroid::darwin;
         using system_process::PreferenceWrite;
         if (pid <= 1 || pid > INT32_MAX || !files.systemMode() || !files.hasSystemData() ||
@@ -522,16 +522,39 @@ class Process {
         std::string op, path;
         auto result = copyPath(operation, op, 80, false);
         if (result.error) return result;
-        if (op != "file-write-data") return {ENOSYS_, true};
-        result = copyPath(argument, path, idroid::path::kMax, false);
-        if (result.error) return result;
-        if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+        bool isWrite = false;
+        if (type == 1) {
+            if (op == "file-write-data") {
+                result = copyPath(argument, path, idroid::path::kMax, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+                isWrite = true;
+            } else if (op == "file-read-data") {
+                result = copyPath(argument, path, idroid::path::kMax, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::plist(path) && !PreferenceWrite::managedPlist(path)) return {ENOSYS_, true};
+            } else {
+                return {ENOSYS_, true};
+            }
+        } else if (type == 0x1c) {
+            if (op == "managed-preference-read" || op == "user-preference-read") {
+                std::string domain;
+                result = copyPath(argument, domain, 256, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::domainPath(domain, op == "managed-preference-read", path)) return {ENOSYS_, true};
+            } else {
+                return {ENOSYS_, true};
+            }
+        } else {
+            return {ENOSYS_, true};
+        }
         auto file = files.open(path, 0, true);
         uint64_t denied = 1;
         if (!file.error) {
             stat64_ info{};
             result = fileStatus(file.value, info, &*client);
-            if (!result.error && files.systemDataFile(file.value)) denied = !PreferenceWrite::writable(*client, info);
+            if (!result.error && files.systemDataFile(file.value))
+                denied = isWrite ? !PreferenceWrite::writable(*client, info) : !PreferenceWrite::readable(*client, info);
             files.close(file.value);
             if (result.error) return result;
         }
@@ -618,9 +641,10 @@ class Process {
                 uint64_t denied = !(flags & codesign::bootStatusPlatform);
                 return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
             }
-            if (check.type != 0x41 && check.type != 1) return {ENOSYS_, true};
-            if (check.type == 1 && uint32_t(check.pid) != ports.selfPid)
-                return preferenceWrite(check.pid, check.operation, check.argument, check.result);
+            if (check.type != 0x41 && check.type != 1 && check.type != 0x1c) return {ENOSYS_, true};
+            if ((check.type == 1 || check.type == 0x1c) && uint32_t(check.pid) != ports.selfPid)
+                return preferenceAccess(check.type, check.pid, check.operation, check.argument, check.result);
+            if (check.type == 0x1c) return {ENOSYS_, true};
             if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
             std::string op;
             auto result = copyPath(check.operation, op);

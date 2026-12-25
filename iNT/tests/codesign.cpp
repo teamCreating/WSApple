@@ -641,17 +641,45 @@ static bool checkPreferenceWrite() {
         !PreferenceWrite::plist("/private/var/mobile/Library/Preferences/example.plist")) return false;
     for (auto path : {"/var/mobile/Library/Preferences/../example.plist", "/var/root/Library/Preferences/a.plist",
                       "/var/mobile/Library/Preferences/a:stream.plist", "/var/mobile/Library/Preferences/a.plist.tmp",
-                      "/var/mobile/Library/Preferences/sub\\file.plist", "/var/mobile/Library/PreferencesX/a.plist"})
+                      "/var/mobile/Library/Preferences/sub\\file.plist", "/var/mobile/Library/PreferencesX/a.plist",
+                      "/var/mobile/Library/Preferences/a..b.plist"})
         if (PreferenceWrite::plist(path)) return false;
+    if (!PreferenceWrite::managedPlist("/var/Managed Preferences/mobile/com.apple.springboard.plist") ||
+        !PreferenceWrite::managedPlist("/private/var/Managed Preferences/mobile/.GlobalPreferences.plist"))
+        return false;
+    for (auto path : {"/var/Managed Preferences/mobile/../a.plist", "/var/Managed Preferences/mobile/a..b.plist",
+                      "/var/Managed Preferences/mobile/a:b.plist", "/var/Managed Preferences/mobile/sub\\a.plist",
+                      "/var/Managed Preferences/mobile/a.plist.tmp", "/var/Managed Preferences/root/a.plist",
+                      "/var/mobile/Library/Preferences/a.plist"})
+        if (PreferenceWrite::managedPlist(path)) return false;
+    std::string resolved;
+    if (!PreferenceWrite::domainPath("com.apple.purplebuddy", false, resolved) ||
+        resolved != "/var/mobile/Library/Preferences/com.apple.purplebuddy.plist" ||
+        !PreferenceWrite::domainPath("com.apple.purplebuddy", true, resolved) ||
+        resolved != "/var/Managed Preferences/mobile/com.apple.purplebuddy.plist" ||
+        !PreferenceWrite::domainPath("Apple Global Domain", false, resolved) ||
+        resolved != "/var/mobile/Library/Preferences/.GlobalPreferences.plist" ||
+        !PreferenceWrite::domainPath("kCFPreferencesAnyApplication", true, resolved) ||
+        resolved != "/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+        return false;
+    for (auto domain : {"", ".", "..", "a..b", "a/b", "a\\b", "a:b"})
+        if (PreferenceWrite::domainPath(domain, false, resolved) ||
+            PreferenceWrite::domainPath(domain, true, resolved)) return false;
     idroid::darwin::stat64_ info{};
     info.mode = 0100600;
-    if (PreferenceWrite::writable(mobile, info)) return false;
+    if (PreferenceWrite::writable(mobile, info) || PreferenceWrite::readable(mobile, info)) return false;
     info.uid = 501;
-    if (!PreferenceWrite::writable(mobile, info)) return false;
+    if (!PreferenceWrite::writable(mobile, info) || !PreferenceWrite::readable(mobile, info)) return false;
+    info.mode = 0100400;
+    if (PreferenceWrite::writable(mobile, info) || !PreferenceWrite::readable(mobile, info)) return false;
+    info.mode = 0100200;
+    if (!PreferenceWrite::writable(mobile, info) || PreferenceWrite::readable(mobile, info)) return false;
     info.mode = 0100444;
-    if (PreferenceWrite::writable(mobile, info)) return false;
+    if (PreferenceWrite::writable(mobile, info) || !PreferenceWrite::readable(mobile, info)) return false;
+    info.uid = 0;
+    if (!PreferenceWrite::readable(mobile, info)) return false;
     info.mode = 0040755;
-    return !PreferenceWrite::writable(mobile, info);
+    return !PreferenceWrite::writable(mobile, info) && !PreferenceWrite::readable(mobile, info);
 }
 
 static bool checkPeerImage() {

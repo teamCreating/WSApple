@@ -383,9 +383,11 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
         if (instruction != 0xd4001001) throw std::runtime_error("expected Darwin svc #0x80");
-        Args args;
-        for (int i = 0; i < int(args.size()); ++i) args[i] = reg(UC_ARM64_REG_X0 + i);
         auto number = int32_t(reg(UC_ARM64_REG_X16));
+        Args args{};
+        // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
+        if (number != -3 && number != -4)
+            for (int i = 0; i < int(args.size()); ++i) args[i] = reg(UC_ARM64_REG_X0 + i);
         if (cpuTiming.start) recordPhase(number, args);
         auto result = process.invoke(pc, number, args);
         setResult(result);

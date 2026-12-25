@@ -85,6 +85,17 @@ int main() {
             auto link = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
             CHECK(link.error && link.value == ELOOP_);
         }
+        // The data volume is fixed, but its guest-visible descendants can change.
+        auto movedVolume = root / "MovedVolume";
+        CHECK(!MoveFileW(boot.systemData.c_str(), movedVolume.c_str()));
+        CHECK(MoveFileW(dir.c_str(), (dir.parent_path() / "previous").c_str()));
+        CHECK(fs::create_directory(dir));
+        CHECK(systemFiles.open(cache, O_RDONLY_).error);
+        CHECK(std::ofstream(file) << "replacement");
+        auto replacement = systemFiles.open(cache, O_RDONLY_);
+        CHECK(!replacement.error && !systemFiles.close(replacement.value).error);
+        systemFiles.mount({});
+        CHECK(MoveFileW(boot.systemData.c_str(), movedVolume.c_str()));
     }
     // A read-only root is pinned across opens, but neither guest path
     // components nor their metadata may be cached across replacement.
@@ -160,8 +171,19 @@ int main() {
         CHECK(!log.error && !firmware.close(log.value).error);
         CHECK(MoveFileW(prefs.c_str(), (alternate / "Old").c_str()));
         CHECK(probe().error);
+        auto flags = system / "Library" / "FeatureFlags";
+        auto flag = [&] { return firmware.open("/System/Library/FeatureFlags/Test.plist", idroid::darwin::O_RDONLY_); };
+        CHECK(flag().error);
+        CHECK(fs::create_directory(flags));
+        CHECK(flag().error);
+        CHECK(std::ofstream(flags / "Test.plist") << "flag");
+        auto present = flag();
+        CHECK(!present.error && !firmware.close(present.value).error);
+        CHECK(fs::remove(flags / "Test.plist") && flag().error);
+        CHECK(!MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
         paths.sysroot = moved;
         firmware.mount(paths);
+        CHECK(MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
         CHECK(lookup().error);
         CHECK(MoveFileW(alternate.c_str(), (root / "MovedLibrary").c_str()));
         CHECK(MoveFileW(frameworks.c_str(), (root / "MovedFrameworks").c_str()));
