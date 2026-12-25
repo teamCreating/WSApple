@@ -403,6 +403,44 @@ mod tests {
     include!("dead_copy_tests.rs");
 
     #[test]
+    fn boot_bootstrap_send_commits_each_moved_name_once_after_validation() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        let (mut child, dst) = worker(&mut root, service, 2);
+        let port = child.0.allocate(1).unwrap();
+        let other = child.0.allocate(1).unwrap();
+        assert_eq!(child.0.insert(port, port, 20), 0);
+        // Move a send right as both reply and descriptor. One uref is insufficient.
+        let send = |task: &mut Task| {
+            let words = [0x80001113, 40, dst, port, 0, 77, 1, port, 0, 17 << 16];
+            for (i, word) in words.into_iter().enumerate() {
+                assert!(task.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+            }
+            task.0.mach_msg(&mut task.1, BUF, 40, 0, 0, 0, 0x11, 0)
+        };
+        assert_eq!(send(&mut child), 0x1000000a);
+        assert_eq!(child.0.refs(port, 0), Ok(1));
+        empty_queue(&mut root, service);
+        assert_eq!(child.0.modify(port, 0, 1), 0);
+        assert_eq!(root.0.set_qlimit(service, 0), 0);
+        assert_eq!(send(&mut child), 0x10000004);
+        assert_eq!(child.0.refs(port, 0), Ok(2));
+        assert_eq!(root.0.set_qlimit(service, 5), 0);
+        assert_eq!(send(&mut child), 0);
+        assert_eq!(child.0.refs(port, 0), Ok(0));
+        assert_eq!(child.0.refs(port, 1), Ok(1));
+        assert_eq!(child.0.refs(other, 1), Ok(1));
+        let got = received_right(&mut root, service);
+        assert_eq!(root.1.read_u32(BUF + 8), Some(got));
+        assert_eq!(root.0.refs(got, 0), Ok(2));
+        assert_eq!(send_right(&mut root, got, got, 17, 78), 0);
+        assert_eq!(root.0.refs(got, 0), Ok(1));
+        assert_eq!(send_right(&mut root, got, got, 17, 79), 0);
+        assert!(root.0.port_type(got).is_err());
+    }
+
+    #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {
         let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
         let bootstrap = root.0.allocate(1).unwrap();
