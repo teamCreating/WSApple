@@ -1296,3 +1296,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 在已发布的系统任务中暴露 IOAcceleratorES 和独立 GPU Mach 服务，保持 backboardd 面板权限不变。独立 Worker 持有 Vulkan 和 D3D11 设备；按 Vulkan LUID 选择同一块显卡。任务资源表独立，BGRA8 IOSurface 通过宿主共享头绑定同一 NT 纹理，显式 CPU 访问才同步脏数据。窗口 SwapEnd 使用有界 GPU 快照、fence 和单次票据，DComp 做 GPU 拷贝；截图和触控诊断保留 CPU 路径。不是物理零拷贝，Vulkan 提交仍有同步等待。
 - 构建：wsm/scripts/build-vgpu.ps1，iNT/build.ps1 -SystemGpu；将宿主 WSM_REIMS_DLL 设为 wsm/target/wsm-vgpu/release/wsm_reims.dll 的绝对路径，再启动 --boot --window。未配置时默认 CPU。主机与 trust_ports 编译通过，trust_ports 退出 0；system_gpu.cpp 实测独立进程、双客户端交叉读写、错误输入、过期票据与快照像素均通过。RTX 3050 与 Intel 混合显卡上 Vulkan/D3D11 比色通过。
 - 24C69 真实窗口试跑 build/phase5a-gpu-a：RTX 3050 Worker 就绪，backboardd 打开插件，尚未证实 dyld 成功加载或系统上屏。后续需验证 arm64e ABI、合成器兼容性和资源生命周期；此提交不是全链路验收。
+
+## 2026-12-26 03:38:38 UTC+08:00 · Phase 5A · IOSurface 到 DirectComposition 集成验证
+
+- 把 system_gpu_panel.cpp 加入 -SystemGpu -Test。用两个独立任务的不同本地 ID 绑定同一 IOSurface，核对初始上传、双向写入、跨任务锁、只读解锁、种子和脏页按需下载；验证后续绘制不影响在途票据，BootPanel 不携带像素。
+- 隐藏 HWND 上执行真实 DirectComposition 提交；8×4 的 GPU、CPU、再 GPU 三帧上传量分别为 0、128、0 字节，D3D11 暂存读回核对快照颜色（仅测试使用）。Zig 编译无警告，连续两次运行成功。24C69 第一次整机启动 180 秒超时，尚无系统绘制结果。

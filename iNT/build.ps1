@@ -44,8 +44,10 @@ try {
         Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py
         if ($Test) {
             if (!$env:WSM_REIMS_DLL) { throw 'Set WSM_REIMS_DLL to the absolute path of wsm_reims.dll' }
-            Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode tests/system_gpu.cpp -o build/system_gpu.exe
-            Invoke-BuildTool ./build/system_gpu.exe
+            foreach ($testName in 'system_gpu', 'system_gpu_panel') {
+                Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode "tests/$testName.cpp" -luser32 -lole32 -luuid -o "build/$testName.exe"
+                Invoke-BuildTool "./build/$testName.exe"
+            }
         }
     }
     if ($Test) { Invoke-BuildTool .venv/Scripts/python.exe tests/modules.py }
