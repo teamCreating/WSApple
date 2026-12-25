@@ -4,6 +4,7 @@
 #include "../../third_party/ioswine/layer_scene.h"
 
 #define IUWP_DISPLAY_SERVICE "org.iuwp.display"
+#define IUWP_GPU_SERVICE "org.iuwp.gpu"
 #define IUWP_PRESENT_FRAME 1u
 #define IUWP_POLL_POINTER 2u
 #define IUWP_POLL_INPUT 3u
@@ -23,6 +24,19 @@
 #define IUWP_STAGE_IME_CARET 17u
 #define IUWP_TAKE_DOCUMENT_DROP 18u
 #define IUWP_PRESENT_SUBTREE 19u
+#define IUWP_GPU_CLEAR 21u
+#define IUWP_GPU_COMMAND 22u
+#define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
+#define IUWP_GPU_MAX_DIMENSION 16384u
+#define IUWP_GPU_MAX_BYTES (64u * 1024u * 1024u)
+enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
+       IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
+       IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment };
+typedef struct {
+    uint64_t data, pixels;
+    uint32_t op, a, b, length, width, height;
+} IuwpGpuRequest;
+typedef struct { double red, green, blue, alpha; } IuwpClearColor;
 #define IUWP_DEFER_WHEEL (-2)
 // Full-width list viewport [top,bottom) and available pixel travel.
 typedef struct { uint32_t top, bottom, up, down; } IuwpList;
@@ -122,6 +136,8 @@ extern "C" {
 // Submit premultiplied BGRA8 pixels synchronously. Stride is in bytes.
 // Keep the buffer readable and unchanged until this call returns. Zero means success.
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride);
+uint32_t iuwp_gpu_command(IuwpGpuRequest request);
+int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color);
 // Consecutive screen-sized, tightly packed textures, back to front.
 int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
                          const IuwpRetainedScene *scene);

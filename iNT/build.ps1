@@ -1,6 +1,6 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$Arm64, [string]$Sysroot, [switch]$Library)
+param([switch]$Test, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
@@ -40,6 +40,14 @@ try {
     $packages = '.venv/Lib/site-packages'
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
+    if ($SystemGpu) {
+        Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py
+        if ($Test) {
+            if (!$env:WSM_REIMS_DLL) { throw 'Set WSM_REIMS_DLL to the absolute path of wsm_reims.dll' }
+            Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode tests/system_gpu.cpp -o build/system_gpu.exe
+            Invoke-BuildTool ./build/system_gpu.exe
+        }
+    }
     if ($Test) { Invoke-BuildTool .venv/Scripts/python.exe tests/modules.py }
 
     $desktop = @('-std=c++20', '-O2', '-Wall', '-Wextra', '-municode', '-Ithird_party/idroid',

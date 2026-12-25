@@ -11,6 +11,7 @@
 #include "exit_reason.hpp"
 #include "proc_info.hpp"
 #include "boot_panel.hpp"
+#include "../services/gpu_channel.hpp"
 #include "kernel/commpage.h"
 #include <atomic>
 #include <chrono>
@@ -85,6 +86,7 @@ struct Startup {
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
+    gpu::Handles graphics{};
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
@@ -620,6 +622,7 @@ class Table {
 
 public:
     std::shared_ptr<BootPanel> panel;
+    std::shared_ptr<gpu::Channel> graphics;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
     static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
@@ -997,6 +1000,9 @@ public:
         const bool proxy = state.systemService &&
                            !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
         Handle panelWriter;
+        std::array<gpu::Handle, 4> gpuHandles;
+        if (graphics && !application && state.parent == 1 && (state.systemService || state.systemApplication))
+            gpuHandles = graphics->inherit(state.graphics);
         if (panel && panel->handle() && (proxy || (state.systemService && guest == "/usr/libexec/backboardd"))) {
             panelWriter = duplicate(panel->handle());
             if (!panelWriter) return {EAGAIN_, true};
@@ -1077,6 +1083,7 @@ public:
         if (counter) inherited.push_back(counter.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
         if (panelWriter) inherited.push_back(panelWriter.get());
+        for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());

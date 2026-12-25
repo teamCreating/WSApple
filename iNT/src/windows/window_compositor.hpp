@@ -119,6 +119,7 @@ public:
 
     void replace(const Frame& previous, const Frame& next) {
         clearEdges();
+        if (previous.sharedTexture || next.sharedTexture) return trim(0);
         if (previous.width != next.width || previous.height != next.height) return trim(0);
         trim(next.layers);
         size_t bytes = size_t(next.width) * next.height * 4;
@@ -137,7 +138,7 @@ public:
         }
     }
     void flatten(Frame& frame) {
-        if (frame.layers > 1) {
+        if (!frame.sharedTexture && frame.layers > 1) {
             trim(0);
             frame.flatten();
         }
@@ -147,7 +148,8 @@ public:
     bool paint(HWND window, HDC dc, RECT viewport, const Frame& frame, int shift) {
         uploaded = 0;
         RECT client{};
-        if (frame.bgra.empty() || !GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0)
+        if (frame.bgra.empty() || frame.sharedTexture || !GetClientRect(window, &client) ||
+            client.right <= 0 || client.bottom <= 0)
             return false;
         if (!prepare(dc, client)) {
             discard();

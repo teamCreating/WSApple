@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,6 +27,9 @@ struct Frame {
     std::vector<uint8_t> edges{};
     std::optional<IuwpImeCaret> imeCaret;
     std::function<bool(uint8_t*, size_t)> copyScanout;
+    std::shared_ptr<void> sharedTexture{}; // Host-owned DXGI NT handle, never a guest address.
+    uint64_t adapterLuid = 0, gpuTicket = 0;
+    bool empty() const { return bgra.empty() && !sharedTexture; }
 
     // Host-only partial edge texture. Positive rows are above the list,
     // negative rows below. Zero preserves UIKit's two-band wire format.
@@ -53,7 +58,8 @@ struct Frame {
     // Reuse only displayable pixels from the last confirmed frame, never
     // another preview. A changed overlay disables list geometry at submit.
     void recoverListRows(const Frame& previous) {
-        if (!edges.empty() || width != previous.width || height != previous.height ||
+        if (sharedTexture || previous.sharedTexture || !edges.empty() ||
+            width != previous.width || height != previous.height ||
             !(list.up || list.down) || !(previous.list.up || previous.list.down)) return;
         int dy = listShiftFrom(previous);
         if (!dy) return;
@@ -91,7 +97,7 @@ struct Frame {
     // ioswine layer_scene.h texture draws with unit opacity and full UVs.
     // Keep the original stack until a CPU consumer actually needs pixels.
     void flatten() {
-        if (layers == 1) return;
+        if (sharedTexture || layers == 1) return;
         size_t bytes = size_t(width) * height * 4;
         for (size_t offset = bytes; offset < bgra.size(); offset += bytes) {
             for (size_t i = 0; i < bytes; i += 4) {
@@ -110,6 +116,9 @@ struct Frame {
     }
 };
 using Present = std::function<void(Frame)>;
+using ClearTexture = std::function<bool(uint32_t, uint32_t, IuwpClearColor, std::span<uint8_t>)>;
+using GpuCommand = std::function<uint32_t(uint32_t, uint32_t, uint32_t, std::span<const uint8_t>,
+                                          uint32_t, uint32_t, std::span<uint8_t>)>;
 
 // Each session has one producer, either Win32 or a capture script. Preserve
 // minimize/restore pairs even when UIKit spends seconds rendering a frame.

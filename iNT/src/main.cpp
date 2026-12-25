@@ -9,6 +9,7 @@
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
 #include "darwin/boot_touch_test.hpp"
+#include "services/gpu_process.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -30,6 +31,25 @@
 #endif
 
 namespace iuwp {
+
+static std::filesystem::path systemMetalBundle() {
+    std::wstring host(32768, 0);
+    auto n = GetModuleFileNameW(nullptr, host.data(), DWORD(host.size()));
+    if (!n || n >= host.size()) return {};
+    host.resize(n);
+    auto path = std::filesystem::path(host).parent_path() / L"Runtime" / L"iUWPGPU.bundle";
+    if (!std::filesystem::is_regular_file(path / L"Info.plist") ||
+        !std::filesystem::is_regular_file(path / L"iUWPGPU")) return {};
+    return path;
+}
+
+static void selectMetalBundle(Mounts& paths) {
+    paths.metalBundle.clear();
+    if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
+        paths.systemBootstrap && (paths.systemService || paths.systemApplication) &&
+        !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+        paths.metalBundle = systemMetalBundle();
+}
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
                             const inbox::Entry* pinned = nullptr) {
@@ -70,6 +90,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             }
         }
     }
+    selectMetalBundle(paths);
     prepareSystem(image, file, paths);
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
@@ -153,6 +174,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             target.systemBootstrap = std::move(endpoint);
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
+        selectMetalBundle(target);
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
         pending.emplace(std::move(next));
@@ -274,6 +296,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             BOOL inJob = FALSE;
             if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 125;
             paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)));
+            if (state.graphics[0]) {
+                if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
+                paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);
+            }
             if (state.panelMapping) {
                 if (!state.systemService || state.parent != 1) return 125;
                 Handle mapping(reinterpret_cast<HANDLE>(state.panelMapping));
@@ -483,6 +509,19 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     }
     auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
+    std::unique_ptr<iuwp::gpu::Worker> graphics;
+    if (GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0)) {
+        try {
+            if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/iUWPGPU.bundle");
+            graphics = std::make_unique<iuwp::gpu::Worker>();
+            auto& box = graphics->channel->box();
+            box.scanout = window && !capture && !test;
+            if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
+                                    box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
+        }
+    }
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
@@ -498,6 +537,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         auto limit = guest.bootProcessLimit ? guest.bootProcessLimit : Table::defaultProcessLimit;
         guest.systemChildren = std::make_shared<Table>(Handle{}, limit);
         guest.systemChildren->panel = panel;
+        if (graphics) guest.systemChildren->graphics = graphics->channel;
         guest.cancelled = desktop.cancelled;
         bool captured = false;
         std::exception_ptr failure;
@@ -519,6 +559,12 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     }
                     iuwp::Frame frame{};
                     if (panel->take(frame, stamp)) {
+                        if (frame.gpuTicket && (!graphics || !graphics->take(frame))) {
+                            if (trace) std::fprintf(stderr, "system-gpu dropped ticket=%llu\n",
+                                                   static_cast<unsigned long long>(frame.gpuTicket));
+                            if (last) break;
+                            continue;
+                        }
                         if (capture && !captured && (!window || frame.variedBootRGB())) {
                             saveFrame(capture, frame, true);
                             if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
@@ -611,6 +657,7 @@ static int inspectSystem(const wchar_t* directory) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--gpu-worker") return iuwp::gpu::runWorker(argc, argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--check-system") return inspectSystem(argv[2]);
 #ifndef IUWP_NATIVE_BACKEND
     if (argc > 1 && std::wstring_view(argv[1]) == L"--trust-worker") return iuwp::runTrust(argc, argv);

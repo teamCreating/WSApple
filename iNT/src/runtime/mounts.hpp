@@ -129,6 +129,8 @@ struct Mounts {
     std::filesystem::path bundle;
     std::filesystem::path sysroot;
     std::filesystem::path runtime;
+    std::filesystem::path metalBundle;
+    static constexpr std::string_view metalRoot = "/System/Library/Extensions/iUWPGPU.bundle";
     std::vector<std::string_view> runtimeLibraries;
     bool localInfo = false;
     bool localPasteboard = false, isolatedPasteboard = false;

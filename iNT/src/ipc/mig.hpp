@@ -46,6 +46,7 @@ class KernelMessages {
         if (name && *name == "com.apple.trustd") port = trustPort;
         if (name && *name == "com.apple.securityd") port = keychainPort;
         if (name && *name == IUWP_DISPLAY_SERVICE) port = presentPort;
+        if (name && *name == IUWP_GPU_SERVICE) port = gpuPort;
         auto body = port ? ioswine::xpc::reply(0, true, pid, 1) : ioswine::xpc::reply(name ? 124 : 22);
         uint32_t size = uint32_t(body.size()) + (port ? 40u : 24u);
         uint32_t header[] = {(18u << 8) | (port ? 0x80000000u : 0u), size, 0, m.local, 0, 0x20000000,
@@ -161,6 +162,8 @@ public:
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
+    uint32_t gpuService = 0;
+    std::string gpuName;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
     uint32_t buttons = 0, product = 0, chosen = 0;
     // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
@@ -316,6 +319,7 @@ public:
         frame.width = width;
         frame.height = height;
         frame.boot.surface = id;
+        if (!surfaces.scanoutTicket(id, frame.gpuTicket)) return Store::busy;
         frame.copyScanout = [&surfaces, id, width, height](uint8_t* pixels, size_t stride) {
             return surfaces.copyTo(id, width, height, pixels, stride) == 0;
         };
@@ -473,6 +477,10 @@ public:
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
         if (!ioMain || !m.remote) return false;
+        if (m.remote == gpuService)
+            return m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf ||
+                   m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
+                   m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
         if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
@@ -515,6 +523,7 @@ public:
         const bool button = hid && m.remote == powerButton;
         const bool light = backlight && m.remote == backlight;
         const bool aks = aksService && m.remote == aksService;
+        const bool gpu = gpuService && m.remote == gpuService;
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
             auto id = light ? backlightID : button ? powerButtonID : digitizerID;
@@ -532,24 +541,25 @@ public:
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
             if (aks) return label("AppleKeyStore");
+            if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if (aks && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        if ((aks || gpu) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            constexpr uint64_t id = 0x100002004ull;
+            const uint64_t id = gpu ? 0x100000000ull + gpuService : 0x100002004ull;
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
-        if (aks && m.id == MIG_io_object_conforms_to) {
+        if ((aks || gpu) && m.id == MIG_io_object_conforms_to) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             size_t pos = 32;
             auto name = ioString(request, pos, 128);
             if (!name || pos != request.size()) return response(m, badArguments);
-            uint32_t matches = *name == "AppleKeyStore" || *name == "IOService" ||
+            uint32_t matches = *name == (gpu ? "IOAcceleratorES" : "AppleKeyStore") || *name == "IOService" ||
                                *name == "IORegistryEntry" || *name == "OSObject";
             return response(m, 0, std::span(&matches, 1));
         }
@@ -615,7 +625,20 @@ public:
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (chosen && m.remote == chosen) {
+            if (gpu) {
+                if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
+                std::string_view value;
+                if (q->key == "MetalPluginName") value = "iUWPGPU";
+                if (q->key == "MetalPluginClassName") value = "IUWPGPUDevice";
+                if (q->key == "model") value = gpuName;
+                if (value.empty()) return response(m, notFound);
+                // OSSerializeBinary, single terminal string with word padding.
+                const uint32_t header[] = {0xd3, 0x89000000u | uint32_t(value.size())};
+                property.resize(sizeof header + ((value.size() + 3) & ~size_t(3)));
+                std::memcpy(property.data(), header, sizeof header);
+                std::memcpy(property.data() + sizeof header, value.data(), value.size());
+                data = property;
+            } else if (chosen && m.remote == chosen) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
                 data = ioChosenProperty(q->key, knownPhonePanel());
             } else if (m.remote && (m.remote == buttons || m.remote == product)) {
@@ -709,6 +732,7 @@ public:
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
+            if (match->provider == "IOAcceleratorES") service = gpuService;
             // 24C69 CoreBrightness enumerates the built-in backlight by
             // property before checking AppleARMBacklight conformance.
             if (match->backlightControl && display.available() && scanout) service = backlight;
@@ -723,12 +747,16 @@ public:
         return kr ? response(m, kr) : portReply(m, name);
     }
     std::function<bool(Bytes)> trustedCodeHash;
-    uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
+    uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0, gpuPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
     bool serviceEndpoint(uint32_t name) const {
         return name && (name == frontBoardPort || name == hidPort || name == trustPort || name == keychainPort);
     }
     Present present;
+    ClearTexture clearTexture;
+    GpuCommand gpuCommand;
+    std::vector<uint8_t> gpuData;
+    std::vector<uint8_t> gpuPixels;
     PollPointer pollPointer;
     PollInput pollInput;
     std::function<bool(bool wheelOnly)> inputWaiting;
@@ -736,6 +764,57 @@ public:
     PickDocument pickDocument;
     // The display bridge is local to this task. Never expose a guest
     // pointer to the UI thread, or copy the unused end of a padded row.
+    template<class Read, class Write>
+    std::vector<uint8_t> gpuSubmit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write) {
+        if (m.id == IUWP_GPU_COMMAND) {
+            if (!gpuCommand) return response(m, badId);
+            static_assert(sizeof(IuwpGpuRequest) == 40);
+            if (request.size() != 72 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            const auto q = field<IuwpGpuRequest>(request.data() + 32);
+            const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect;
+            const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect;
+            const bool usesPixels = inputPixels || outputPixels;
+            const bool surface = q.op == IuwpSurfaceAttachment;
+            const size_t size = size_t(q.width) * q.height * 4;
+            if (q.op < IuwpLibrary || q.op > IuwpSurfaceAttachment || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+                bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
+                q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
+                size > IUWP_GPU_MAX_BYTES ||
+                (surface ? (!q.a || q.b || !q.width || !q.height || q.data || q.length || q.pixels)
+                         : (usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
+                            q.pixels > UINT64_MAX - size)))
+                return response(m, invalidArgument);
+            gpuData.resize(q.length);
+            if (q.length && !read(q.data, gpuData.data(), gpuData.size())) return response(m, 1);
+            gpuPixels.clear();
+            if (usesPixels) gpuPixels.resize(size);
+            if (inputPixels && !read(q.pixels, gpuPixels.data(), size)) return response(m, 1);
+            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, gpuData, q.width, q.height, gpuPixels)};
+            if (outputPixels && result[0] && !write(q.pixels, gpuPixels.data(), size)) return response(m, 1);
+            return response(m, 0, result);
+        }
+        if (m.id == IUWP_GPU_CLEAR) {
+            if (!clearTexture) return response(m, badId);
+            if (request.size() != 80 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            const auto address = field<uint64_t>(request.data() + 32);
+            const auto w = field<uint32_t>(request.data() + 40);
+            const auto h = field<uint32_t>(request.data() + 44);
+            const auto color = field<IuwpClearColor>(request.data() + 48);
+            if (!w || !h || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+                uint64_t(w) * h * 4 > IUWP_GPU_MAX_BYTES || !std::isfinite(color.red) ||
+                !std::isfinite(color.green) || !std::isfinite(color.blue) || !std::isfinite(color.alpha))
+                return response(m, invalidArgument);
+            const size_t size = size_t(w) * h * 4;
+            if (!address || address > UINT64_MAX - size) return response(m, 1);
+            gpuPixels.resize(size);
+            if (!clearTexture(w, h, color, gpuPixels)) return response(m, 5);
+            return response(m, write(address, gpuPixels.data(), size) ? 0 : 1);
+        }
+        return response(m, badId);
+    }
+
     template<class Read, class Write>
     std::vector<uint8_t> submit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write,
                                 const std::function<uint32_t(bool)>& boardInstance = {}) {

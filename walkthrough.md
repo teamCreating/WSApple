@@ -1289,3 +1289,10 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 新增 iNT/tools/phase5a-arm64 的 Zig 0.14.1 构建、白名单打包与 PowerShell 7 测试脚本。解压后执行 pwsh -NoProfile -File ./test.ps1，检查内存、TLS、场景、触控、IPC 与 8 个 Mach-O；可加 -Sysroot 执行 4 项文件预检。每项限时 60 秒并写入独立 results-*/report.json；触控测试允许正常诊断日志。
 - 验证：Phase 5A 单测 54/54，WSM x64 筛选测试 36 项通过。x64 对照运行脚本无固件 16/16、24C69 为 20/20，空目录的 4 项预检如期失败且退出 1；最终 8 个去调试信息的来宾亦通过 x64 对照。ZIP 校验通过，9 个 EXE 与 1 个 DLL 均为 AA64、8 个 Mach-O 均为 ARM64。未在 ARM64 硬件上执行。
 - 预发布标签 phase5a-arm64-native-preview.1；主包 WSApple-Phase5A-native-win-arm64-preview.1.zip 的 SHA-256 为 6d12c52cb16d87540452549c453c5e452b70c25df3b67511574ccb5dfdc5d3c3。
+
+## 2026-12-26 03:23:50 UTC+08:00 · Phase 5A · 引入 iOS Phase 5B Metal 桥和独立的系统 GPU 进程
+
+- 更正此前 WSM/macOS 调研：真正的 iOS Phase 5B 在 origin/codex/ios-runtime-infra 的 3d87b36，包含 66f1bb7、fe4b7f5、dc5e2d3。它复用常驻目标及暂存缓冲，但跳过 System Mode，直呈末端仍有 IuwpReadAspect。仅移植客体 Metal 驱动、指令和 reims 翻译，不合并会覆盖 Phase 5A 的整条分支，也不接管系统 CAMetalLayer。
+- 在已发布的系统任务中暴露 IOAcceleratorES 和独立 GPU Mach 服务，保持 backboardd 面板权限不变。独立 Worker 持有 Vulkan 和 D3D11 设备；按 Vulkan LUID 选择同一块显卡。任务资源表独立，BGRA8 IOSurface 通过宿主共享头绑定同一 NT 纹理，显式 CPU 访问才同步脏数据。窗口 SwapEnd 使用有界 GPU 快照、fence 和单次票据，DComp 做 GPU 拷贝；截图和触控诊断保留 CPU 路径。不是物理零拷贝，Vulkan 提交仍有同步等待。
+- 构建：wsm/scripts/build-vgpu.ps1，iNT/build.ps1 -SystemGpu；将宿主 WSM_REIMS_DLL 设为 wsm/target/wsm-vgpu/release/wsm_reims.dll 的绝对路径，再启动 --boot --window。未配置时默认 CPU。主机与 trust_ports 编译通过，trust_ports 退出 0；system_gpu.cpp 实测独立进程、双客户端交叉读写、错误输入、过期票据与快照像素均通过。RTX 3050 与 Intel 混合显卡上 Vulkan/D3D11 比色通过。
+- 24C69 真实窗口试跑 build/phase5a-gpu-a：RTX 3050 Worker 就绪，backboardd 打开插件，尚未证实 dyld 成功加载或系统上屏。后续需验证 arm64e ABI、合成器兼容性和资源生命周期；此提交不是全链路验收。

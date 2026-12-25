@@ -1,5 +1,6 @@
 #pragma once
 #include "io_surface.hpp"
+#include "../services/gpu_channel.hpp"
 #include <windows.h>
 #include <array>
 #include <atomic>
@@ -38,7 +39,8 @@ public:
 private:
     static constexpr uint32_t page = 0x4000, maxBytes = 256u << 20;
     // [host-only header][guest status][guest pixels]. The first page must
-    // never be mapped in the guest. Only the lock is mutable in this header.
+    // never be mapped in the guest. The lock protects pixels and the broker
+    // identity across aliases, including concurrent first imports by two tasks.
     static constexpr uint32_t maxShared = 16u << 20, magic = 0x31505549;
     inline static std::atomic_uint64_t serial{0x100001000ull};
     // A receiver can map the same section at several different host addresses.
@@ -54,6 +56,8 @@ private:
         IOSurfaceLayout layout;
         LONG lock;
         FILETIME created;
+        uint64_t gpuKey = 0;
+        bool gpuDirty = false;
     };
     static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
@@ -87,6 +91,28 @@ private:
         ~Entry() { unlock(); }
     };
     std::map<uint32_t, Entry> entries;
+    std::shared_ptr<gpu::Client> graphics;
+    std::map<uint32_t, std::shared_ptr<Shared>> attachments;
+    struct SurfaceLock {
+        Header* h;
+        explicit SurfaceLock(const Shared& s) : h(static_cast<Header*>(s.view.get())) {
+            if (InterlockedCompareExchange(&h->lock, 1, 0)) h = nullptr;
+        }
+        ~SurfaceLock() { if (h) InterlockedExchange(&h->lock, 0); }
+    };
+    // Called with the host-only section lock. Only explicit CPU accesses and
+    // the initial CPU contents need a transfer; resident draws stay on the GPU.
+    bool transfer(Header& h, bool upload) const {
+        if (!h.gpuKey || (!upload && !h.gpuDirty)) return true;
+        if (!graphics) return false;
+        const auto& p = h.layout;
+        gpu::Request q{upload ? gpu::upload : gpu::download, 0, 0, p.width, p.height};
+        q.key = h.gpuKey;
+        auto pixels = reinterpret_cast<uint8_t*>(&h) + 2 * page + p.offset;
+        if (!graphics->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
+        h.gpuDirty = false;
+        return true;
+    }
     uint32_t last = 0;
     bool retired = false;
     // Include page padding and state. A remap or a display lease can keep
@@ -158,6 +184,59 @@ public:
     IOSurfaceStore() = default;
     IOSurfaceStore(const IOSurfaceStore&) = delete;
     IOSurfaceStore& operator=(const IOSurfaceStore&) = delete;
+
+    void enableMetal(std::shared_ptr<gpu::Client> client) { graphics = std::move(client); }
+    uint32_t gpuCommand(uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
+                        uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
+        if (!graphics || !op || op > IuwpSurfaceAttachment) return 0;
+        gpu::Request q{op, a, b, w, h};
+        if (op == IuwpSurfaceAttachment) {
+            if (b || !data.empty() || !pixels.empty() || validateScanout(a, w, h, size_t(w) * 4)) return 0;
+            auto backing = share(a);
+            if (!backing) return 0;
+            SurfaceLock lock(*backing);
+            if (!lock.h) return 0;
+            // Never forward a task-local ID as a broker key or NT handle.
+            q.a = 0;
+            q.key = lock.h->gpuKey;
+            auto r = graphics->command(q);
+            if (!r.result || !r.value) return 0;
+            if (!q.key) {
+                lock.h->gpuKey = r.value;
+                if (!transfer(*lock.h, true)) {
+                    lock.h->gpuKey = 0;
+                    graphics->command({IuwpRelease, r.result});
+                    return 0;
+                }
+            }
+            attachments.emplace(r.result, std::move(backing));
+            return r.result;
+        }
+        auto it = attachments.find(a);
+        if (it != attachments.end() && (op == IuwpDrawResident || op == IuwpWriteAspect || op == IuwpReadAspect)) {
+            SurfaceLock lock(*it->second);
+            if (!lock.h) return 0;
+            auto result = graphics->command(q, data, pixels).result;
+            if (result && op != IuwpReadAspect) lock.h->gpuDirty = true;
+            return result;
+        }
+        auto result = graphics->command(q, data, pixels).result;
+        if (result && op == IuwpRelease) attachments.erase(a);
+        return result;
+    }
+
+    bool scanoutTicket(uint32_t id, uint64_t& ticket) const {
+        auto backing = share(id);
+        if (!backing || !graphics || !graphics->channel->box().scanout) return true;
+        SurfaceLock lock(*backing);
+        if (!lock.h) return false;
+        if (!lock.h->gpuKey) return true;
+        const auto& p = lock.h->layout;
+        gpu::Request q{gpu::snapshot, 0, 0, p.width, p.height};
+        q.key = lock.h->gpuKey;
+        ticket = graphics->command(q).value;
+        return ticket != 0;
+    }
 
     // Selector 0. The dispatcher checks the parent scalar and reply capacity.
     uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out) {
@@ -319,6 +398,10 @@ public:
         const uint64_t pitch = uint64_t(width) * 4;
         auto& e = entries.at(id);
         if (e.shared && InterlockedCompareExchange(&e.header()->lock, 1, 0)) return busy;
+        if (e.shared && !transfer(*e.header(), false)) {
+            InterlockedExchange(&e.header()->lock, 0);
+            return busy;
+        }
         auto src = source->backing.get() + p.offset;
         for (size_t y = 0; y < height; ++y)
             std::memcpy(pixels + y * destinationStride, src + y * p.stride, size_t(pitch));
@@ -353,6 +436,10 @@ public:
             if (options & ~3ull) return unsupported;
             if (index == 2 && !e.acquire()) return busy;
             if (index == 3 && !e.locked) return bad;
+            if (e.shared && index == 2 && !transfer(*e.header(), false)) {
+                e.unlock();
+                return busy;
+            }
             uint32_t seed;
             std::memcpy(&seed, state + 12, sizeof seed);
             if (index == 3 && !(options & 1)) ++seed;
@@ -365,6 +452,7 @@ public:
                     return error;
                 }
             }
+            if (e.shared && index == 3 && !(options & 1) && !transfer(*e.header(), true)) return busy;
             put(state, 12, seed);
             if (index == 3) e.unlock();
             return 0;

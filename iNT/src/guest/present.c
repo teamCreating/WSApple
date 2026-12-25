@@ -48,6 +48,14 @@ _Static_assert(sizeof(EdgeRequest) == 80 && offsetof(EdgeRequest, edges) == 72, 
 typedef struct { EdgeRequest base; uint64_t scene; } SceneRequest;
 _Static_assert(sizeof(SceneRequest) == 88, "retained windows ABI");
 typedef union {
+    struct { Header header; uint32_t ndr[2]; IuwpGpuRequest command; } gpu;
+    struct {
+        Header header;
+        uint32_t ndr[2];
+        uint64_t address;
+        uint32_t width, height;
+        IuwpClearColor color;
+    } clear;
     SceneRequest scene;
     EdgeRequest edges;
     ListRequest list;
@@ -83,14 +91,16 @@ static int exchange(Message *message, uint32_t id, uint32_t send_size, uint32_t 
     // The host reserves this kernel service for the lifetime of the task.
     // Retain one send right across COPY_SENDs, including idle input polls.
     // Leave failures uncached and release any competing first lookup.
-    static uint32_t display;
-    uint32_t server = __atomic_load_n(&display, __ATOMIC_ACQUIRE);
+    static uint32_t display, gpu;
+    const int graphics = id == IUWP_GPU_COMMAND || id == IUWP_GPU_CLEAR;
+    uint32_t *cached = graphics ? &gpu : &display;
+    uint32_t server = __atomic_load_n(cached, __ATOMIC_ACQUIRE);
     if (!server) {
-        int lookup = bootstrap_look_up(bootstrap_port, IUWP_DISPLAY_SERVICE, &server);
+        int lookup = bootstrap_look_up(bootstrap_port, graphics ? IUWP_GPU_SERVICE : IUWP_DISPLAY_SERVICE, &server);
         if (lookup) return lookup;
         if (!server) return -1;
         uint32_t expected = 0;
-        if (!__atomic_compare_exchange_n(&display, &expected, server, 0,
+        if (!__atomic_compare_exchange_n(cached, &expected, server, 0,
                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
             mach_port_deallocate(mach_task_self_, server);
             server = expected;
@@ -113,6 +123,19 @@ static int exchange(Message *message, uint32_t id, uint32_t send_size, uint32_t 
     }
     int release = mach_port_mod_refs(mach_task_self_, reply, receive_right, -1);
     return status ? status : release;
+}
+
+int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color) {
+    Message message = {.clear = {{0}, {0, 1}, (uintptr_t)bgra, width, height, color}};
+    _Static_assert(sizeof message.clear == 80, "GPU clear ABI");
+    return exchange(&message, IUWP_GPU_CLEAR, sizeof message.clear, sizeof(Reply));
+}
+
+uint32_t iuwp_gpu_command(IuwpGpuRequest request) {
+    Message message = {.gpu = {{0}, {0, 1}, request}};
+    _Static_assert(sizeof message.gpu == 72, "GPU command ABI");
+    if (exchange(&message, IUWP_GPU_COMMAND, sizeof message.gpu, sizeof(WordReply))) return 0;
+    return message.word.value;
 }
 
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride) {

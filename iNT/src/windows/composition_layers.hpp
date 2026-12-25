@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "../runtime/display.hpp"
+#include "gpu_adapter.hpp"
 #include "texture_damage.hpp"
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <dcomp.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
@@ -18,6 +20,8 @@ class CompositionLayers {
     struct Layer {
         ComPtr<IDCompositionVisual> visual;
         ComPtr<IDCompositionSurface> surface;
+        std::shared_ptr<void> shared;
+        uint64_t sharedLuid = 0;
         TextureBands dirty{};
         TextureScroll copy{};
     };
@@ -51,11 +55,14 @@ class CompositionLayers {
     RECT viewport{};
     HMODULE d3d = nullptr, dcomp = nullptr;
     ComPtr<ID3D11Device> gpu;
+    ComPtr<ID3D11Device1> gpu1;
     ComPtr<ID3D11DeviceContext> context;
     ComPtr<IDCompositionDevice> device;
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> root;
     bool visible = false, initialized = false, unavailable = false;
+    HWND targetWindow = nullptr;
+    uint64_t adapterLuid = 0;
     uint64_t retryAfter = 0;
     size_t uploaded = 0;
     bool committed = false;
@@ -72,7 +79,10 @@ class CompositionLayers {
         target.Reset();
         device.Reset();
         context.Reset();
+        gpu1.Reset();
         gpu.Reset();
+        targetWindow = nullptr;
+        adapterLuid = 0;
     }
 
     bool fail(const char* operation, bool trace) {
@@ -83,28 +93,59 @@ class CompositionLayers {
         return false;
     }
 
-    bool prepare(HWND window, bool trace) {
-        if (device) return true;
+    static uint64_t dxgiLuid(IDXGIAdapter* adapter) {
+        DXGI_ADAPTER_DESC desc{};
+        if (!adapter || FAILED(adapter->GetDesc(&desc))) return 0;
+        return uint64_t(desc.AdapterLuid.LowPart) | (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32);
+    }
+
+    bool prepare(HWND window, uint64_t requestedLuid, bool trace) {
+        if (device) {
+            if (targetWindow == window && (!requestedLuid || requestedLuid == adapterLuid)) return true;
+            if (targetWindow != window) return fail("change composition window", trace);
+            // D3D11 and DirectComposition bind resources to one adapter. Rebuild
+            // every surface and visual when a producer switches adapters.
+            const bool wasInitialized = initialized;
+            release();
+            initialized = wasInitialized;
+            unavailable = false;
+            retryAfter = 0;
+        }
         if (unavailable || GetTickCount64() < retryAfter) return false;
         if (!d3d) d3d = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!dcomp) dcomp = LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!d3d || !dcomp) return fail("load system libraries", trace);
-        auto createGpu = std::bit_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d, "D3D11CreateDevice"));
         auto createDevice = std::bit_cast<decltype(&DCompositionCreateDevice)>(
             GetProcAddress(dcomp, "DCompositionCreateDevice"));
-        if (!createGpu || !createDevice) return fail("resolve system libraries", trace);
-        if (FAILED(createGpu(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                             nullptr, 0, D3D11_SDK_VERSION, gpu.GetAddressOf(), nullptr, context.GetAddressOf())))
-            return fail("create D3D11 hardware device", trace);
+        if (!createDevice) return fail("resolve system libraries", trace);
+        if (requestedLuid) {
+            if (FAILED(createAdapterDevice(requestedLuid, gpu.GetAddressOf(), context.GetAddressOf())))
+                return fail("create exact-adapter D3D11 device", trace);
+        } else {
+            auto createGpu = std::bit_cast<decltype(&D3D11CreateDevice)>(GetProcAddress(d3d, "D3D11CreateDevice"));
+            if (!createGpu) return fail("resolve system libraries", trace);
+            if (FAILED(createGpu(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                 nullptr, 0, D3D11_SDK_VERSION, gpu.GetAddressOf(), nullptr, context.GetAddressOf())))
+                return fail("create D3D11 hardware device", trace);
+        }
+        if (FAILED(gpu.As(&gpu1))) return fail("create D3D11.1 device", trace);
         ComPtr<IDXGIDevice> dxgi;
-        if (FAILED(gpu.As(&dxgi)) || FAILED(createDevice(dxgi.Get(), IID_PPV_ARGS(device.GetAddressOf()))) ||
+        ComPtr<IDXGIAdapter> selected;
+        if (FAILED(gpu.As(&dxgi)) || FAILED(dxgi->GetAdapter(selected.GetAddressOf())))
+            return fail("query D3D11 adapter", trace);
+        adapterLuid = dxgiLuid(selected.Get());
+        if (!adapterLuid || (requestedLuid && adapterLuid != requestedLuid))
+            return fail("verify D3D11 adapter LUID", trace);
+        if (FAILED(createDevice(dxgi.Get(), IID_PPV_ARGS(device.GetAddressOf()))) ||
             FAILED(device->CreateTargetForHwnd(window, TRUE, target.GetAddressOf())) ||
-            FAILED(device->CreateVisual(root.GetAddressOf()))) return fail("create window visual tree", trace);
+            FAILED(device->CreateVisual(root.GetAddressOf())))
+            return fail("create window visual tree", trace);
+        targetWindow = window;
         if (trace) {
-            ComPtr<IDXGIAdapter> adapter;
             DXGI_ADAPTER_DESC desc{};
-            if (SUCCEEDED(dxgi->GetAdapter(adapter.GetAddressOf())) && SUCCEEDED(adapter->GetDesc(&desc)))
-                std::fprintf(stderr, "desktop DirectComposition adapter=%ls\n", desc.Description);
+            if (SUCCEEDED(selected->GetDesc(&desc)))
+                std::fprintf(stderr, "desktop DirectComposition adapter=%ls luid=%016llx\n",
+                             desc.Description, static_cast<unsigned long long>(adapterLuid));
         }
         initialized = true;
         return true;
@@ -136,6 +177,43 @@ class CompositionLayers {
         if (FAILED(targetSurface->EndDraw()) || !ok) return false;
         uploaded += size_t(rows) * columns * 4;
         return true;
+    }
+
+    bool copyShared(IDCompositionSurface* targetSurface, const Frame& frame) {
+        if (!gpu1 || !frame.sharedTexture || frame.adapterLuid != adapterLuid) return false;
+        RECT area{0, 0, LONG(width), LONG(height)};
+        POINT offset{};
+        ComPtr<IDXGISurface> surface;
+        if (FAILED(targetSurface->BeginDraw(&area, IID_PPV_ARGS(surface.GetAddressOf()), &offset)))
+            return false;
+        ComPtr<IDXGISurface2> surface2;
+        ComPtr<ID3D11Texture2D> destination, source;
+        UINT subresource = 0;
+        DXGI_SURFACE_DESC desc{};
+        bool ok = offset.x >= 0 && offset.y >= 0 && SUCCEEDED(surface->GetDesc(&desc)) &&
+            uint64_t(offset.x) + width <= desc.Width && uint64_t(offset.y) + height <= desc.Height &&
+            SUCCEEDED(surface.As(&surface2)) &&
+            SUCCEEDED(surface2->GetResource(IID_PPV_ARGS(destination.GetAddressOf()), &subresource)) &&
+            SUCCEEDED(gpu1->OpenSharedResource1(reinterpret_cast<HANDLE>(frame.sharedTexture.get()),
+                                                IID_PPV_ARGS(source.GetAddressOf())));
+        if (ok) {
+            D3D11_TEXTURE2D_DESC from{}, to{};
+            source->GetDesc(&from);
+            destination->GetDesc(&to);
+            ok = from.Width == width && from.Height == height && from.MipLevels == 1 &&
+                 from.ArraySize == 1 && from.SampleDesc.Count == 1 &&
+                 from.Format == to.Format && from.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+            if (ok) {
+                context->CopySubresourceRegion(destination.Get(), subresource, UINT(offset.x), UINT(offset.y), 0,
+                                               source.Get(), 0, nullptr);
+                context->Flush();
+            }
+        }
+        source.Reset();
+        destination.Reset();
+        surface2.Reset();
+        surface.Reset();
+        return SUCCEEDED(targetSurface->EndDraw()) && ok;
     }
 
     void damageWhole(Layer& layer) {
@@ -325,6 +403,10 @@ public:
 
     void replace(const Frame& previous, const Frame& next) {
         if (!device || width != next.width || height != next.height) return;
+        if (previous.sharedTexture || next.sharedTexture) {
+            for (uint32_t i = 0; i < count; ++i) damageWhole(layers[i]);
+            return;
+        }
         // A differently sized frame may have been skipped while hidden.
         if (list.texture && !list.dirty && (previous.width != width || previous.height != height ||
             previous.listTexture != next.listTexture)) list.dirty = true;
@@ -362,7 +444,11 @@ public:
                unsigned animationMs = 0, bool drag = false) {
         uploaded = 0;
         committed = false;
-        if (!enabled || frame.bgra.empty() || IsRectEmpty(&bounds)) return false;
+        if (!enabled || frame.empty() || IsRectEmpty(&bounds)) return false;
+        if (frame.sharedTexture &&
+            (frame.layers != 1 || !frame.bgra.empty() || !frame.adapterLuid || frame.gpuTicket ||
+             shift || !frame.listTexture.empty() || !frame.edges.empty()))
+            return false;
         Frame::EdgeBand band{};
         const auto area = listBounds(frame, shift);
         if (shift && !area.rows) {
@@ -376,7 +462,7 @@ public:
                 size_t(band.source + band.rows) > frame.edges.size() / (size_t(frame.width) * 4))
                 return false;
         }
-        if (!prepare(window, trace)) return false;
+        if (!prepare(window, frame.sharedTexture ? frame.adapterLuid : 0, trace)) return false;
         bool changed = !visible;
         if (width != frame.width || height != frame.height) {
             if (FAILED(root->RemoveAllVisuals())) return fail("reset visual size", trace);
@@ -409,6 +495,26 @@ public:
         TextureScroll copied{};
         for (uint32_t i = 0; i < count; ++i) {
             auto& layer = layers[i];
+            if (frame.sharedTexture) {
+                const bool same = layer.shared &&
+                    !layer.shared.owner_before(frame.sharedTexture) &&
+                    !frame.sharedTexture.owner_before(layer.shared) &&
+                    layer.sharedLuid == frame.adapterLuid;
+                if (!same) {
+                    if (!copyShared(layer.surface.Get(), frame)) return fail("copy shared texture", trace);
+                    layer.shared = frame.sharedTexture;
+                    layer.sharedLuid = frame.adapterLuid;
+                    layer.copy = {};
+                    layer.dirty = {};
+                    changed = true;
+                }
+                continue;
+            }
+            if (layer.shared) {
+                layer.shared.reset();
+                layer.sharedLuid = 0;
+                damageWhole(layer);
+            }
             if (layer.copy.last) {
                 if (scrollTexture(layer.surface.Get(), layer.copy)) {
                     copied = layer.copy;

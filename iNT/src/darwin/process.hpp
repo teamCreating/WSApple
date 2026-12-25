@@ -3325,6 +3325,9 @@ public:
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                    if (!paths.metalBundle.empty() && children && ports.enableMetal(children->graphics) && ports.trace)
+                        std::fprintf(stderr, "system-gpu pid=%u path=%s adapter=%s\n", ports.selfPid,
+                                     executablePath.c_str(), ports.kernel.gpuName.c_str());
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
@@ -3356,6 +3359,9 @@ public:
                             if (log) std::fprintf(stderr, "\nsystem-scanout pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", pid, version, token, surface,
                                 frame.width, frame.height, stamp.sequence);
+                            if (log && frame.gpuTicket) std::fprintf(stderr,
+                                "system-gpu scanout pid=%u sequence=%u ticket=%llu\n", pid, stamp.sequence,
+                                static_cast<unsigned long long>(frame.gpuTicket));
                             return true;
                         };
                     }

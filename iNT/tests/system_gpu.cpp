@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "../src/services/gpu_process.hpp"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <limits>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace gpu = iuwp::gpu;
+
+constexpr uint32_t width = 8;
+constexpr uint32_t height = 4;
+constexpr size_t rowBytes = size_t(width) * 4;
+constexpr size_t pixelBytes = rowBytes * height;
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        std::fprintf(stderr, "system_gpu: check failed at line %d: %s\n", __LINE__, #expr); \
+        return false; \
+    } \
+} while (false)
+
+struct Color {
+    double red, green, blue, alpha;
+};
+
+constexpr Color firstColor{0.25, 0.50, 0.75, 1.00};
+constexpr Color secondColor{0.75, 0.25, 0.50, 1.00};
+constexpr Color thirdColor{0.50, 0.75, 0.25, 1.00};
+constexpr Color fourthColor{0.75, 0.50, 0.25, 1.00};
+constexpr Color fifthColor{0.25, 0.75, 0.50, 1.00};
+
+std::array<uint8_t, 32> clearData(Color color) {
+    const std::array<double, 4> values{color.red, color.green, color.blue, color.alpha};
+    return std::bit_cast<std::array<uint8_t, 32>>(values);
+}
+
+std::array<uint8_t, 4> expectedBgra(Color color) {
+    const auto channel = [](double value) {
+        return static_cast<uint8_t>(std::lround(value * 255.0));
+    };
+    return {channel(color.blue), channel(color.green), channel(color.red), channel(color.alpha)};
+}
+
+bool pixelsMatch(std::span<const uint8_t> pixels, Color color) {
+    if (pixels.size() != pixelBytes) return false;
+    const auto expected = expectedBgra(color);
+    for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+        for (size_t component = 0; component < expected.size(); ++component) {
+            if (std::abs(int(pixels[offset + component]) - int(expected[component])) > 2) {
+                std::fprintf(stderr,
+                             "system_gpu: pixel %zu BGRA=(%u,%u,%u,%u), expected=(%u,%u,%u,%u)\n",
+                             offset / 4, pixels[offset], pixels[offset + 1], pixels[offset + 2],
+                             pixels[offset + 3], expected[0], expected[1], expected[2], expected[3]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool clear(gpu::Client& client, uint32_t object, Color color) {
+    gpu::Request request{};
+    request.op = IuwpDrawResident;
+    request.a = object;
+    request.b = 2; // MTL::LoadAction::Clear, followed by the 32-byte double[4] value.
+    const auto data = clearData(color);
+    const auto reply = client.command(request, data);
+    if (reply.result != 1) {
+        std::fprintf(stderr, "system_gpu: resident clear returned %u\n", reply.result);
+        return false;
+    }
+    return true;
+}
+
+bool readResident(gpu::Client& client, uint32_t object, std::vector<uint8_t>& pixels,
+                  size_t pitch = 0) {
+    gpu::Request request{};
+    request.op = IuwpReadAspect;
+    request.a = object;
+    request.b = 0; // Color aspect, four bytes per pixel.
+    request.width = width;
+    request.height = height;
+    if (!pitch) pitch = rowBytes;
+    pixels.assign(pitch * height, 0xa5);
+    const auto reply = client.command(request, {}, pixels, pitch);
+    if (reply.result != 1) {
+        std::fprintf(stderr, "system_gpu: resident readback returned %u\n", reply.result);
+        return false;
+    }
+    if (pitch != rowBytes) {
+        for (uint32_t y = 0; y < height; ++y)
+            for (size_t x = rowBytes; x < pitch; ++x)
+                if (pixels[size_t(y) * pitch + x] != 0xa5) return false;
+        std::vector<uint8_t> tight(pixelBytes);
+        for (uint32_t y = 0; y < height; ++y)
+            std::memcpy(tight.data() + size_t(y) * rowBytes,
+                        pixels.data() + size_t(y) * pitch, rowBytes);
+        pixels = std::move(tight);
+    }
+    return true;
+}
+
+bool checkResident(gpu::Client& client, uint32_t object, Color color, size_t pitch = 0) {
+    std::vector<uint8_t> pixels;
+    CHECK(readResident(client, object, pixels, pitch));
+    CHECK(pixelsMatch(pixels, color));
+    return true;
+}
+
+uint64_t snapshot(gpu::Client& client, uint64_t key) {
+    gpu::Request request{};
+    request.op = gpu::snapshot;
+    request.key = key;
+    request.width = width;
+    request.height = height;
+    const auto reply = client.command(request);
+    if (reply.result != 1 || !reply.value) {
+        std::fprintf(stderr, "system_gpu: snapshot returned result=%u value=%llu\n", reply.result,
+                     static_cast<unsigned long long>(reply.value));
+        return 0;
+    }
+    return reply.value;
+}
+
+bool readSharedD3D11(const iuwp::Frame& frame, std::vector<uint8_t>& pixels) {
+    CHECK(frame.sharedTexture != nullptr);
+    CHECK(frame.adapterLuid != 0);
+
+    gpu::ComPtr<ID3D11Device> device;
+    gpu::ComPtr<ID3D11DeviceContext> context;
+    HRESULT hr = iuwp::createAdapterDevice(frame.adapterLuid, device.GetAddressOf(), context.GetAddressOf());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu: createAdapterDevice failed: 0x%08lx\n", hr);
+        return false;
+    }
+
+    gpu::ComPtr<ID3D11Device1> device1;
+    hr = device.As(&device1);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu: ID3D11Device1 unavailable: 0x%08lx\n", hr);
+        return false;
+    }
+    gpu::ComPtr<ID3D11Texture2D> shared;
+    hr = device1->OpenSharedResource1(reinterpret_cast<HANDLE>(frame.sharedTexture.get()),
+                                      IID_PPV_ARGS(shared.GetAddressOf()));
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu: OpenSharedResource1 failed: 0x%08lx\n", hr);
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC source{};
+    shared->GetDesc(&source);
+    CHECK(source.Width == frame.width);
+    CHECK(source.Height == frame.height);
+    CHECK(source.MipLevels == 1);
+    CHECK(source.ArraySize == 1);
+    CHECK(source.SampleDesc.Count == 1);
+    CHECK(source.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+
+    D3D11_TEXTURE2D_DESC staging = source;
+    staging.Usage = D3D11_USAGE_STAGING;
+    staging.BindFlags = 0;
+    staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging.MiscFlags = 0;
+    gpu::ComPtr<ID3D11Texture2D> copy;
+    hr = device->CreateTexture2D(&staging, nullptr, copy.GetAddressOf());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu: staging texture creation failed: 0x%08lx\n", hr);
+        return false;
+    }
+    context->CopyResource(copy.Get(), shared.Get());
+
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu: staging map failed: 0x%08lx\n", hr);
+        return false;
+    }
+    const bool pitchOk = mapped.RowPitch >= rowBytes && mapped.pData != nullptr;
+    if (pitchOk) {
+        pixels.resize(pixelBytes);
+        for (uint32_t y = 0; y < height; ++y)
+            std::memcpy(pixels.data() + size_t(y) * rowBytes,
+                        static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch,
+                        rowBytes);
+    }
+    context->Unmap(copy.Get(), 0);
+    CHECK(pitchOk);
+    return true;
+}
+
+bool takeAndCheck(gpu::Worker& worker, uint64_t ticket, Color color) {
+    iuwp::Frame frame{};
+    frame.width = width;
+    frame.height = height;
+    frame.gpuTicket = ticket;
+    CHECK(worker.take(frame));
+    CHECK(frame.adapterLuid == worker.channel->box().luid);
+    std::vector<uint8_t> pixels;
+    CHECK(readSharedD3D11(frame, pixels));
+    CHECK(pixelsMatch(pixels, color));
+    return true;
+}
+
+bool testMalformed(gpu::Worker& worker, gpu::Client& firstClient, uint32_t object, uint64_t key) {
+    // Requests rejected by local validation never enter the worker mailbox.
+    CHECK(worker.channel->call(gpu::Request{}).result == 0);
+
+    gpu::Request zeroWidth{};
+    zeroWidth.op = IuwpSurfaceAttachment;
+    zeroWidth.width = 0;
+    zeroWidth.height = height;
+    zeroWidth.client = firstClient.id;
+    CHECK(worker.channel->call(zeroWidth).result == 0);
+
+    gpu::Request oversized{};
+    oversized.op = IuwpReadAspect;
+    oversized.a = object;
+    oversized.width = IUWP_GPU_MAX_DIMENSION + 1;
+    oversized.height = 1;
+    oversized.client = firstClient.id;
+    CHECK(worker.channel->call(oversized).result == 0);
+
+    // A resident clear requires exactly one clear header and a finite value.
+    gpu::Request resident{};
+    resident.op = IuwpDrawResident;
+    resident.a = object;
+    resident.b = 2;
+    const auto valid = clearData(firstColor);
+    CHECK(firstClient.command(resident, std::span<const uint8_t>(valid.data(), 31)).result == 0);
+    const std::array<double, 4> nonfinite{
+        std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0, 1.0};
+    const auto invalid = std::bit_cast<std::array<uint8_t, 32>>(nonfinite);
+    CHECK(firstClient.command(resident, invalid).result == 0);
+    resident.a = object + 1000;
+    CHECK(firstClient.command(resident, valid).result == 0);
+
+    // Wrong dimensions on an existing surface, bad readback stride and a bad key.
+    gpu::Request rebound{};
+    rebound.op = IuwpSurfaceAttachment;
+    rebound.key = key;
+    rebound.width = width + 1;
+    rebound.height = height;
+    CHECK(firstClient.command(rebound).result == 0);
+
+    gpu::Request read{};
+    read.op = IuwpReadAspect;
+    read.a = object;
+    read.b = 0;
+    read.width = width;
+    read.height = height;
+    std::vector<uint8_t> pixels(pixelBytes);
+    CHECK(firstClient.command(read, {}, pixels, rowBytes - 1).result == 0);
+
+    gpu::Request missing{};
+    missing.op = gpu::snapshot;
+    missing.key = key + 1000;
+    missing.width = width;
+    missing.height = height;
+    CHECK(firstClient.command(missing).result == 0);
+    return true;
+}
+
+bool testWrongClient(gpu::Worker& worker, gpu::Client& firstClient, uint32_t object, uint64_t key) {
+    const uint64_t unknown = firstClient.id + 0x10000;
+    const auto data = clearData(firstColor);
+
+    gpu::Request draw{};
+    draw.op = IuwpDrawResident;
+    draw.a = object;
+    draw.b = 2;
+    draw.client = unknown;
+    CHECK(worker.channel->call(draw, data).result == 0);
+
+    gpu::Request bind{};
+    bind.op = IuwpSurfaceAttachment;
+    bind.key = key;
+    bind.width = width;
+    bind.height = height;
+    bind.client = unknown;
+    CHECK(worker.channel->call(bind).result == 0);
+
+    gpu::Request close{};
+    close.op = gpu::close;
+    close.client = unknown;
+    CHECK(worker.channel->call(close).result == 0);
+    return true;
+}
+
+bool runTest() {
+    gpu::Worker worker;
+    CHECK(worker.channel->box().luid != 0);
+    CHECK(worker.channel->box().name[0] != '\0');
+
+    gpu::Client firstClient(worker.channel);
+    gpu::Client secondClient(worker.channel);
+    CHECK(firstClient.id != 0);
+    CHECK(secondClient.id != 0);
+    CHECK(firstClient.id != secondClient.id);
+
+    gpu::Request attach{};
+    attach.op = IuwpSurfaceAttachment;
+    attach.width = width;
+    attach.height = height;
+    const auto firstBind = firstClient.command(attach);
+    CHECK(firstBind.result != 0);
+    CHECK(firstBind.value != 0);
+    const uint32_t firstObject = firstBind.result;
+    const uint64_t key = firstBind.value;
+
+    CHECK(testMalformed(worker, firstClient, firstObject, key));
+    CHECK(clear(firstClient, firstObject, firstColor));
+    CHECK(checkResident(firstClient, firstObject, firstColor));
+    // A padded read must copy rows tightly and leave the caller's extra bytes alone.
+    CHECK(checkResident(firstClient, firstObject, firstColor, rowBytes + 16));
+
+    // Rebind the broker surface to an independent client and its local name.
+    gpu::Request rebind{};
+    rebind.op = IuwpSurfaceAttachment;
+    rebind.key = key;
+    rebind.width = width;
+    rebind.height = height;
+    const auto secondBind = secondClient.command(rebind);
+    CHECK(secondBind.result != 0);
+    CHECK(secondBind.value == key);
+    const uint32_t secondObject = secondBind.result;
+
+    CHECK(testWrongClient(worker, firstClient, firstObject, key));
+    CHECK(checkResident(firstClient, firstObject, firstColor));
+    CHECK(checkResident(secondClient, secondObject, firstColor));
+
+    // Both clients render into the same imported image and read the other's result.
+    CHECK(clear(secondClient, secondObject, secondColor));
+    CHECK(checkResident(firstClient, firstObject, secondColor));
+    CHECK(checkResident(secondClient, secondObject, secondColor));
+    CHECK(clear(firstClient, firstObject, thirdColor));
+    CHECK(checkResident(secondClient, secondObject, thirdColor));
+    CHECK(clear(secondClient, secondObject, fourthColor));
+    CHECK(checkResident(firstClient, firstObject, fourthColor));
+    CHECK(clear(firstClient, firstObject, fifthColor));
+    CHECK(checkResident(secondClient, secondObject, fifthColor));
+
+    // Four unclaimed snapshots exceed the broker's three-frame window. The
+    // oldest ticket is skipped, while the remaining immutable copies survive
+    // later rendering and are opened through D3D11 for actual pixel checks.
+    const uint64_t firstTicket = snapshot(firstClient, key);
+    CHECK(firstTicket != 0);
+    CHECK(clear(secondClient, secondObject, thirdColor));
+    const uint64_t secondTicket = snapshot(secondClient, key);
+    CHECK(secondTicket > firstTicket);
+    CHECK(clear(firstClient, firstObject, fourthColor));
+    const uint64_t thirdTicket = snapshot(firstClient, key);
+    CHECK(thirdTicket > secondTicket);
+    CHECK(clear(secondClient, secondObject, fifthColor));
+    const uint64_t fourthTicket = snapshot(secondClient, key);
+    CHECK(fourthTicket > thirdTicket);
+
+    CHECK(clear(firstClient, firstObject, firstColor));
+    CHECK(checkResident(secondClient, secondObject, firstColor));
+
+    iuwp::Frame stale{};
+    stale.width = width;
+    stale.height = height;
+    stale.gpuTicket = firstTicket;
+    CHECK(!worker.take(stale));
+    CHECK(stale.sharedTexture == nullptr);
+    CHECK(stale.adapterLuid == 0);
+
+    CHECK(takeAndCheck(worker, secondTicket, thirdColor));
+    CHECK(takeAndCheck(worker, thirdTicket, fourthColor));
+    CHECK(takeAndCheck(worker, fourthTicket, fifthColor));
+
+    iuwp::Frame redeemed{};
+    redeemed.width = width;
+    redeemed.height = height;
+    redeemed.gpuTicket = secondTicket;
+    CHECK(!worker.take(redeemed));
+    return true;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--gpu-worker")
+        return iuwp::gpu::runWorker(argc, argv);
+    try {
+        if (!runTest()) return 1;
+        std::puts("system_gpu: GPU process integration passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "system_gpu: %s\n", error.what());
+        return 125;
+    }
+}
