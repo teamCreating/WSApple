@@ -743,6 +743,7 @@ public:
     PlayAudio playAudio;
     ClearTexture clearTexture;
     GpuCommand gpuCommand;
+    std::vector<uint8_t> gpuData;
     std::vector<uint8_t> gpuPixels;
     std::vector<float> audioSamples;
     PollPointer pollPointer;
@@ -772,11 +773,11 @@ public:
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
                 size > IUWP_GPU_MAX_BYTES || usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
                 q.pixels > UINT64_MAX - size) return response(m, invalidArgument);
-            std::vector<uint8_t> data(q.length);
-            if (q.length && !read(q.data, data.data(), data.size())) return response(m, 1);
+            gpuData.resize(q.length);
+            if (q.length && !read(q.data, gpuData.data(), gpuData.size())) return response(m, 1);
             gpuPixels.resize(size);
             if (inputPixels && !read(q.pixels, gpuPixels.data(), size)) return response(m, 1);
-            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, data, q.width, q.height, gpuPixels)};
+            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, gpuData, q.width, q.height, gpuPixels)};
             if (outputPixels && result[0] && !write(q.pixels, gpuPixels.data(), size)) return response(m, 1);
             return response(m, 0, result);
         }

@@ -906,6 +906,112 @@ static int residentColor(id device, id queue, id library) {
     return 0;
 }
 
+static int stageReuse(id device, id queue, id library) {
+    id v = [library newFunctionWithName:@"triangle"];
+    id f = [library newFunctionWithName:@"readColor"];
+    if (!v || !f) return 90;
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = v;
+    pd.fragmentFunction = f;
+    ColorAttachment *ca = [[pd colorAttachments] objectAtIndexedSubscript:0];
+    ca.pixelFormat = 70; // RGBA8
+    id pipeline = [device newRenderPipelineStateWithDescriptor:pd error:0];
+    [(id)pd release];
+    [v release];
+    [f release];
+    if (!pipeline) return 91;
+
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70
+        width:4 height:4 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 4; // renderTarget
+    id texA = [device newTextureWithDescriptor:td];
+    id texB = [device newTextureWithDescriptor:td];
+    id texC = [device newTextureWithDescriptor:td];
+    id texD = [device newTextureWithDescriptor:td];
+    id buf = [device newBufferWithLength:16384 options:0];
+    if (!texA || !texB || !texC || !texD || !buf) return 92;
+
+    float *data = [buf contents];
+    memset(data, 0, 16384);
+    // Offset 0: magenta {1, 0, 1, 1} -> 0xffff00ff
+    data[0] = 1; data[2] = 1; data[3] = 1;
+    // Offset 4096 (1024 floats): green {0, 1, 0, 1} -> 0xff00ff00
+    data[1024 + 1] = 1; data[1024 + 3] = 1;
+
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.loadAction = 2;
+    c.storeAction = 1;
+    c.clearColor = (Color){0, 0, 0, 1};
+    float shape[] = {-1, -1, 4, 4};
+
+    // Commit 1: pass A uses offset 0, pass B reuses same upload at offset 4096,
+    // blit zeroes R at offset 0 (turning magenta into blue), pass C must see blue.
+    id cmd = [queue commandBuffer];
+    c.texture = texA;
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBuffer:buf offset:0 atIndex:27];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    c.texture = texB;
+    enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBuffer:buf offset:4096 atIndex:27];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    id blit = [cmd blitCommandEncoder];
+    [blit fillBuffer:buf range:(ByteRange){0, 4} value:0];
+    [blit endEncoding];
+
+    c.texture = texC;
+    enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBuffer:buf offset:0 atIndex:27];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
+    [cmd commit];
+    if ([cmd status] != 4) return 93;
+
+    // Commit 2: CPU mutates offset 0 to yellow {1, 1, 0, 1} -> 0xff00ffff;
+    // in-place stage buffer update must deliver the new color.
+    data[0] = 1; data[1] = 1; data[2] = 0; data[3] = 1;
+    cmd = [queue commandBuffer];
+    c.texture = texD;
+    enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBuffer:buf offset:0 atIndex:27];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    [cmd commit];
+    if ([cmd status] != 4) return 94;
+
+    id targets[] = {texA, texB, texC, texD};
+    const uint32_t expected[] = {0xffff00ffu, 0xff00ff00u, 0xffff0000u, 0xff00ffffu};
+    for (int i = 0; i < 4; ++i) {
+        uint32_t out[16] = {0};
+        [targets[i] getBytes:out bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
+        for (int p = 0; p < 16; ++p)
+            if (out[p] != expected[i]) return 95 + i;
+    }
+
+    [buf release];
+    [texD release];
+    [texC release];
+    [texB release];
+    [texA release];
+    [pipeline release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
@@ -1012,6 +1118,7 @@ int main(void) {
         for (int variant = 0; variant <= 6 && !error; ++variant)
             error = draw(device, queue, variant, library);
         if (!error) error = residentColor(device, queue, library);
+        if (!error) error = stageReuse(device, queue, library);
         [library release];
         if (error) return error;
         CAMetalLayer *layer = [CAMetalLayer layer];

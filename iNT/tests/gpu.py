@@ -45,6 +45,29 @@ class GPU(unittest.TestCase):
         self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
         self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
 
+    def test_invalid_stage_buffer_updates(self):
+        client, command = self.client()
+        data64 = bytes(64)
+        data16 = b"\x01" * 16
+        # Unknown handle and non-zero offset during creation must fail.
+        self.assertFalse(command(client, 10, 9999, 0, data16, len(data16), 0, 0, None))
+        self.assertFalse(command(client, 10, 0, 4, data16, len(data16), 0, 0, None))
+        # Non-StageBuffer handle (ColorTarget attachment) must fail.
+        wh = (4).to_bytes(4, "little") + (4).to_bytes(4, "little")
+        target = command(client, 6, 80, 0, wh, len(wh), 0, 0, None)
+        self.assertTrue(target)
+        self.assertFalse(command(client, 10, target, 0, data16, len(data16), 0, 0, None))
+        # Create valid 64-byte StageBuffer and check empty/OOB rejections.
+        stage = command(client, 10, 0, 0, data64, len(data64), 0, 0, None)
+        self.assertTrue(stage)
+        self.assertFalse(command(client, 10, stage, 0, None, 0, 0, 0, None))
+        self.assertFalse(command(client, 10, stage, 60, data16[:8], 8, 0, 0, None))
+        self.assertFalse(command(client, 10, stage, 64, data16[:4], 4, 0, 0, None))
+        # Valid in-place update returns the same handle.
+        self.assertEqual(command(client, 10, stage, 16, data16, len(data16), 0, 0, None), stage)
+        self.assertTrue(command(client, 5, stage, 0, None, 0, 0, 0, None))
+        self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
+
     def test_invalid_batches(self):
         client, command = self.client()
         pixel = ctypes.c_uint32(0xFE012345)
@@ -121,7 +144,7 @@ class GPU(unittest.TestCase):
             self.assertNotIn(b"iUWPGPU execution failed", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=2 ", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=128 ", result.stderr)
-            self.assertIn(b"stage requested=1054688 uploaded=8176 status=0", result.stderr)
+            self.assertIn(b"stage requested=1054688 uploaded=8192 status=0", result.stderr)
             self.assertIn(b"sample upload 2048x2048 levels=2 bytes=20971520 success=1", result.stderr)
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized, sampled and resident readbacks.

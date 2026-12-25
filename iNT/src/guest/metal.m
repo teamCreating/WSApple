@@ -142,6 +142,9 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     uint32_t lock;
     void *storage;
     Range allocation;
+    uint32_t stageHandle;
+    UInt stageLength;
+    uint64_t stageEpoch;
 }
 @property(nonatomic, retain) IUWPGPUHeap *heap;
 @property(nonatomic, retain) id device, label;
@@ -155,6 +158,10 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 - (UInt)heapOffset { return allocation.offset; }
 - (void *)contents { return self.storageMode ? 0 : storage; }
 - (void)dealloc {
+    if (stageHandle) {
+        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=stageHandle});
+        stageHandle = 0;
+    }
     if (_heap) {
         os_unfair_lock_lock(&_heap->lock);
         Range **slot = &_heap->head;
@@ -473,10 +480,12 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 }
 @property(nonatomic, retain) id label;
 - (int)execute;
+- (int)executeWithEpoch:(uint64_t)epoch;
 @end
 @implementation IUWPGPUEncoder
 - (void)endEncoding { ended = 1; }
 - (int)execute { return -1; }
+- (int)executeWithEpoch:(uint64_t)epoch { (void)epoch; return [self execute]; }
 - (void)dealloc {
     [device release];
     [_label release];
@@ -777,9 +786,11 @@ typedef struct {
 typedef struct StageUpload {
     struct StageUpload *next;
     IUWPGPUBuffer *buffer;
-    UInt offset, requested;
+    UInt offset, uploadOffset, requested;
     uint32_t handle;
+    _Bool persistent;
 } StageUpload;
+static uint64_t stageEpochCounter = 0;
 static _Bool sharedStage(StageBinding slot) {
     return slot.buffer && slot.length > 4096 && slot.length <= IUWP_GPU_LIBRARY_LIMIT;
 }
@@ -1108,24 +1119,62 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     else scissor = s;
 }
 - (int)execute {
+    return [self executeWithEpoch:0];
+}
+- (int)executeWithEpoch:(uint64_t)epoch {
     int status = 0;
     UInt requested = 0, uploaded = 0;
     for (StageUpload *u = uploads; u; u = u->next) {
-        UInt size = u->buffer.length - u->offset;
+        UInt bufLen = u->buffer.length;
         os_unfair_lock_lock(&u->buffer->lock);
-        u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
-            .data=(uintptr_t)u->buffer->storage + u->offset, .length=size});
+        if (bufLen <= IUWP_GPU_LIBRARY_LIMIT) {
+            u->persistent = 1;
+            u->uploadOffset = 0;
+            if (u->buffer->stageHandle && u->buffer->stageLength == bufLen &&
+                epoch && u->buffer->stageEpoch == epoch) {
+                u->handle = u->buffer->stageHandle;
+            } else {
+                if (u->buffer->stageHandle && u->buffer->stageLength == bufLen) {
+                    u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
+                        .a=u->buffer->stageHandle, .b=0,
+                        .data=(uintptr_t)u->buffer->storage, .length=(uint32_t)bufLen});
+                } else {
+                    if (u->buffer->stageHandle) {
+                        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=u->buffer->stageHandle});
+                        u->buffer->stageHandle = 0;
+                        u->buffer->stageLength = 0;
+                    }
+                    u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
+                        .a=0, .b=0,
+                        .data=(uintptr_t)u->buffer->storage, .length=(uint32_t)bufLen});
+                    if (u->handle) {
+                        u->buffer->stageHandle = u->handle;
+                        u->buffer->stageLength = bufLen;
+                    }
+                }
+                if (u->handle) {
+                    u->buffer->stageEpoch = epoch;
+                    uploaded += bufLen;
+                }
+            }
+        } else {
+            UInt size = bufLen - u->offset;
+            u->persistent = 0;
+            u->uploadOffset = u->offset;
+            u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
+                .data=(uintptr_t)u->buffer->storage + u->offset, .length=(uint32_t)size});
+            if (u->handle) uploaded += size;
+        }
         os_unfair_lock_unlock(&u->buffer->lock);
         if (!u->handle) { status = 1; break; }
         requested += u->requested;
-        uploaded += size;
     }
     if (!status) status = [self executeDraws];
     for (StageUpload *u = uploads; u; u = u->next) {
-        if (u->handle) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=u->handle});
+        if (u->handle && !u->persistent) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=u->handle});
         u->handle = 0;
     }
-    if (uploaded) GPU_TRACE(32, "stage requested=%lu uploaded=%lu status=%d\n", requested, uploaded, status);
+    if (requested || uploaded) GPU_TRACE(32, "stage requested=%lu uploaded=%lu status=%d\n", requested, uploaded, status);
     return status;
 }
 static uint32_t drawLength(const DrawItem *item) {
@@ -1291,7 +1340,7 @@ done:
                     StageUpload *u = uploads;
                     while (u && u->buffer != slot.buffer) u = u->next;
                     if (!u || !u->handle) return 1;
-                    uint32_t reference[] = {u->handle, slot.offset - u->offset};
+                    uint32_t reference[] = {u->handle, slot.offset - u->uploadOffset};
                     memcpy(slot.bytes, reference, sizeof reference);
                     continue;
                 }
@@ -1536,6 +1585,7 @@ static void readAspect(const Transfer *t) {
         if (second) os_unfair_lock_lock(second);
         IUWPGPUTexture *src = [t->source isKindOfClass:[IUWPGPUTexture class]] ? t->source : 0;
         IUWPGPUTexture *dst = [t->destination isKindOfClass:[IUWPGPUTexture class]] ? t->destination : 0;
+        IUWPGPUBuffer *dstBuf = [t->destination isKindOfClass:[IUWPGPUBuffer class]] ? t->destination : 0;
         _Bool fullDst = dst && isResidentColor(dst) && t->src.start && t->dst.start == dst->pixels &&
                         t->size.width == dst.width && t->size.height == dst.height && t->size.depth == 1;
         if ((src && (!syncAspects(src, t->aspect ? t->aspect : 3, 0) || !syncColor(src, 0))) ||
@@ -1549,6 +1599,7 @@ static void readAspect(const Transfer *t) {
             dst->resident = 0;
             dst->dirty = 0;
         }
+        if (dstBuf) dstBuf->stageEpoch = 0;
         if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
@@ -1748,9 +1799,10 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
             break;
         }
     }
+    uint64_t epoch = __atomic_add_fetch(&stageEpochCounter, 1, __ATOMIC_RELAXED);
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-        if ([encoder execute]) {
+        if ([encoder executeWithEpoch:epoch]) {
             GPU_TRACE(12, "execution failed index=%lu/%lu\n", i, count);
             state = failed;
         }

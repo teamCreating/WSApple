@@ -660,8 +660,30 @@ impl Client {
             }
             return Some(mask);
         }
-        if !matches!(op, 4 | 7 | 8 | 12) && self.objects.len() >= 4096 {
+        if !matches!(op, 4 | 7 | 8 | 12) && !(op == 10 && a != 0) && self.objects.len() >= 4096 {
             return None;
+        }
+        if op == 10 && a != 0 {
+            if data.is_empty() {
+                return None;
+            }
+            let Object::StageBuffer(buf, cap) = self.objects.get(&a)? else {
+                return None;
+            };
+            let offset = usize::try_from(b).ok()?;
+            if offset.checked_add(data.len())? > *cap {
+                return None;
+            }
+            // SAFETY: draws execute synchronously before returning, so the GPU
+            // is idle when updating an existing StageBuffer in place.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    buf.contents().as_ptr::<u8>().add(offset),
+                    data.len(),
+                );
+            }
+            return Some(a);
         }
         let device = PLATFORM
             .get_or_init(RtPlatform::new)
