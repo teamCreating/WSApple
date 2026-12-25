@@ -2068,3 +2068,155 @@ Phigros 4.2.0 build 5 traced comparison (default 150 ms buffer, `--wait-frames 2
 In `av-20261225T191746+0800` (**EXIT 0**, `mig=1` = **0**, `mig=24` = **424**, 24 kHz `empty_before_refill=0`): **10,578 / 10,590 (99.89%)** FMOD mixer semaphore signals ran in exact 1:1 lockstep (`ahead=1`), and all 12 `>1` events occurred in a single 29 ms dip (`t = 30.066..30.095 s`) — a **99.54%** reduction in `>3` wraps. All `10,589` 48 kHz writes were exact 256-frame blocks (`2,710,784` frames).
 
 Regression suites: `audio.py` **2/2 OK**, `runtime.py` **39/39 OK**, `firmware.py` (`mutex`/`condition`/`rwlock`) **3/3 OK**, `gpu.py` **6/6 OK**.
+
+## 2026-12-23 03:55:02 UTC+08:00 · iOS 5A · 关联 IPC 等待完成线程
+
+15e291d 冷启动中 SpringBoard 16 次、Setup 8 次 mach_vm_copy 均成功。第 615 帧 F8 和随后直接拖动后仍见欢迎页，Setup 挂起后未再次恢复。phase5a-copy-15e291d 的 workers/45.stderr.log 第 21834 行线程 1 等待 13d03，第 21835 行同端口回复却拼接了线程 34，线程 1 到第 21851 行才运行。严格关联失败，不能据此认定预热失败。
+
+将 Unicorn 的 resumed 日志移至 pollWaits 完成回调，标记等待完成而非实际调度执行，保留就绪队列和寄存器恢复顺序。iuwp-trace.exe 编译成功，test_phase5a.py 49 项通过；尚待新卷复核线程归属及主屏。
+
+## 2026-12-23 04:25:53 UTC+08:00 · iOS 5A · 边缘触控标志
+
+501c989 的六次触控均排空，未见 MIG 3420/3421。对照 tiann/iDroid aa2d258 的 kernel/iokit.cpp touch_from_host，按 460 ppi 和面板尺寸识别起点在 2 mm 边缘内的触点，持续给手指和手集合的子事件掩码加 FromEdgeTip，直到抬起或取消。保持原有采样节奏，成功入队才更新状态。
+
+edge-test.exe 验证边缘移入、中心移出和结束清理通过，x64 iuwp-edge.exe 编译成功。尚未验证实际主屏转场。
+
+## 2026-12-23 04:44:18 UTC+08:00 · iOS 5A · 边缘手势冷启动复核
+
+phase5a-edge-3492ec8 使用 24C69 新卷、390x844@3、时钟除数 8。欢迎页一次 F8 后 backboardd 排空六次采样，窗口显示 Enter Passcode 和重启后要求密码的提示。未输入密码，关闭窗口后宿主退出 0。报告首帧和目标镜像通过，screenState=passcode-gate。Setup 45 预热成功，挂起后未再次恢复。旧构建也曾进入密码页，不能归因于边缘标志或判定主屏通过。
+
+启动日志第 1308 行明确报告找不到 AppleKeyStore，直接启动的 keybagd 退出 71。固件已有 applekeystored 和作业 plist；宿主 mig.hpp 的注册表路径分支没有 AppleKeyStore。报告统计的 79 次未找到按 MIG 2809 请求形状和长度匹配，未逐条确认路径。后续需核实新卷初始化和设备服务，未改认证状态。
+
+## 2026-12-23 05:06:08 UTC+08:00 · iOS 5A · AppleKeyStore 服务发现与调用采证
+
+抓取 tiann/iDroid origin/main aa2d258，对照 kernel/iokit.cpp 和上游测试。接入 AppleKeyStore 精确路径、匹配、类查询和连接。只追踪方法编号和参数尺寸；未实现的方法明确返回 unsupported，不预设数据卷的密码或锁定状态。
+
+iNT/build.ps1 编译通过，test_phase5a.py 49 项通过。build/phase5a-aks-discovery-0503 新卷中 keybagd 7 已打开服务，空参 selector 0 返回 0xe00002c7，进程退出 71。24C69 目标镜像验证通过，120 秒预算退出 125，未验证首帧或主屏。尚不能确认首帧与服务错误有关。
+
+## 2026-12-23 05:10:12 UTC+08:00 · iOS 5A · 接通 AppleKeyStore 初始方法
+
+对照 iDroid origin/main 的 AppleKeyStore user client 语义，恢复 selector 0 的成功空回复，并按现有无密码软件设备实现 selector 7 的开放状态和 selector 17/35 的 sls=3 DER 状态。引用密钥和包裹操作仍返回无 SEP 支持，避免伪造密钥材料。
+
+iNT/build.ps1 成功编译，保留用户其他未提交改动。下一次冷启动将检查 keybagd 是否不再以 71 退出，以及 backboardd 是否产生有效首帧。
+
+## 2026-12-23 05:43:49 UTC+08:00 · Phase 5A · 补全 IOKit 空输出回复
+
+phase5a-long-c496c30-01 的 keybagd 退出 71，但 backboardd 18 的首帧 1170x2532 与窗口绘制匹配。F8 后目视确认重启密码页，未输入密码，正常关窗退出 0。141 次 AKS 调用全是 selector 0。原成功回复只有 36 字节，改用现有 ioScalarOutput 编码零内联长度、零标量个数和零带外长度。仅修正握手传输格式，不改认证或密钥包。
+
+## 2026-12-23 05:51:58 UTC+08:00 · Phase 5A · 补齐壁纸框架资源
+
+按 phase5a-long-c496c30-01 中 SpringBoard 17 查询的 14 个 Poster 和 WallpaperKit 框架补充 phase5a.paths。从同版 24C69 IPSW 提取顶层资源，向 phase5a-setup-24C69 新增 14 个目录，36 个文件逐项 SHA-256 一致。仅补资源，未启动有独立沙盒要求的 PosterBoard.app，也未改变认证或首次设置。资源存在不能证明壁纸已经绘制。
+
+## 2026-12-23 06:10:19 UTC+08:00 · Phase 5A · 接入 mincore(78)
+
+phase5a-poster-c326d64-01 的 SpringBoard 18、46、47 均停在 libsqlite3+0x136eec，18 最后的非对齐 8 字节 mincore 返回 ENOSYS。对照 tiann/iDroid aa2d258 的 kernel/bsd.cpp 和本仓库 54970af，采用前者的空洞 0x80、溢出 EINVAL 和不可写向量 EFAULT。按 16 KiB 客体页表、栈及缓存权限区分驻留和未调入页，分块写回，不读取被查询内容。是否消除崩溃待冷启动核实。
+
+## 2026-12-23 09:57:25 UTC+08:00 · Phase 5A · 检查上游并移植页来源语义
+
+检查 `origin/codex/ios-runtime-infra` 后确认，`06199a9` 是共同祖先 `15e291d` 之后直接补强 Darwin `mincore` 的提交；其后的提交集中在 Phase 5B 记录和回归，没有发现更晚的 SpringBoard 主屏专用修复。将该提交中与本分支 Phase 5A 直接相关的页来源传播移植到 `Process` 和 Mach 共享页：dyld cache、Mach-O 文件映射、`mmap` 和 `mach_vm_remap` 保留 `fileBacked`，`mincore` 区分驻留匿名页、冷文件页、驻留文件页、匿名空洞和 cache 空洞，并用一次映射遍历分块回写结果。
+
+已用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1` 构建通过；仅有既存的 `Frame::imeCaret` 缺省初始化警告。选择性暂存时保留了未提交的 `fileTail` 工作线（`ports_session.inc`、`vfs/files.hpp`、`bootipc.c` 以及两个重叠头文件中的尾页逻辑），本提交只包含页驻留和文件来源语义。尚未以真实固件冷启动证明主屏图标和 Dock；下一步仍需观察 SpringBoard 是否越过 `libsqlite3`/`mincore` 并取得 `panel.bmp` 的主屏画面证据。
+
+## 2026-12-23 10:41:27 UTC+08:00 · Phase 5A · 接通 shared cache VFS metadata
+
+将 `image.cache` 在 `Process::load()` 中传给 `Files`，让 AppleKeyStore 等只存在于 dyld shared cache 的客体映像可由 `stat64/lstat64/fstatat` 建立只读虚拟文件描述符。虚拟文件使用共享缓存映像地址作为 inode，不伪造宿主文件路径，也不改变普通 `open` 的行为。保留工作树中其他未提交改动，下一步构建并冷启动验证 keybagd 与 SpringBoard 是否越过 AppleKeyStore 查找。
+
+## 2026-12-23 10:56:30 UTC+08:00 · Phase 5A · 上游核对与 shared cache 冷启动
+
+检查 `origin/codex/ios-runtime-infra`：本地分支相对共同祖先落后 56 个提交，上游主要是 Phase 5B、RunningBoard、WSM 和验收记录。上游的 `9c19d7b` 只同步已在本地 `ac57422` 存在的 AppleKeyStore 发现/追踪逻辑，未发现可直接解决当前 SpringBoard 阻塞的专用修复，因此不合并大范围上游改动。
+
+使用本轮构建执行 `phase5a.py` 冷启动。`targetImagesVerified=true`，`stat64 /System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore` 已返回 0；SpringBoard 已启动并产生 27 条直接 IPC。最终 `runtimeExitCode=125`（预算超时），`keybagDirectInitExitCode=71`，`appleKeyStoreReady=false`，缺少 `com.apple.applekeystored`，`screenState=no-frame`，`windowPaint.verified=false`。`keybagd` 日志已越过 AppleKeyStore 映像查找，当前阻塞是 `/private/var/keybags/systembag.kb` 不存在/未初始化。
+
+## 2026-12-23 14:11:04 UTC+08:00 · Phase 5A · 修正虚拟 AppleKeyStore 查询的 MIG 接口
+
+phase5a-springboard-verify-20261223-132447 中耗尽 125 亿条指令的是 backboardd 17，SpringBoard 为 18。报告退出 125，首帧通过但没有 F8 记录。keybagd 7 的系统句柄查询返回 unsupported，另外原有状态回复直接把 DER 放在长度位置。参照上游 b835d76，补全 IOService:/IOResources/AppleKeyStore 路径与原路径的映射、虚拟设备的只读系统句柄查询，校验句柄和参数，并为原有的 12 字节内联回复补齐长度、标量数及带外长度。未写入密钥包，未实现密钥操作。
+
+通过实际 Mach 入口验证两种路径、同长度错误路径、标量和内联回复、错误句柄以及短缓冲区。x64 iuwp-io.exe 编译成功，trust_ports-io.exe 返回 0，test_phase5a.py 的 49 项测试通过。真实固件的首次启动、手势及主屏仍待复测。
+
+## 2026-12-23 17:46:46 UTC+08:00 · Phase 5A · 关联 Setup 等待后重试的合成消息
+
+build/phase5a-io-63fdf75-20261223-141743 中第 177 帧上滑，backboardd 17 接收并排空触控，随后实际窗口进入语言选择页。Setup 46 第 20539 行的 92 字节 9c42 在队列满时等待，第 20540 行重试成功。之前只接受 72 字节，导致整段提交失效。按实测区分 72 字节内联和 92 字节单描述符，校验打包长度、端口、线程及重试大小，仅对成功重试计数。未改客体或主屏判定标准。
+
+test_phase5a.py 49 项通过，含跨上下文重试和错配负例。只读回放原日志，配对 65 次初始提交、9 次重激活提交，得到 setup-onboarding，未覆盖原报告。build/phase5a-setup-next-20261223-1451 则未出帧：Setup 发给 profiled 的 532 字节请求已被接收，未见上轮的 96 字节回复，RunningBoard 以 0x8badf00d 终止 Setup，最终预算超时 125。新卷 build/phase5a-setup-clock12-20261223-174403 正在用时钟除数 12 复测，尚无主屏证据。
+
+## 2026-12-23 18:28:06 UTC+08:00 · Phase 5A · 独立验证客体面板和触摸设备
+
+build/phase5a-setup-clock12-20261223-174403 中 Setup 收到 profiled 的 96 字节回复，backboardd 送显到第 5976 帧。宿主窗口最小化，只有第 3 帧 panel.bmp，没有 system-paint 或上滑。为避免内存争用，主动终止这一轮，phase5a.json 记录 4294967295，窗口未验证。比较三轮 SpringBoard 处理 Setup 前期 FrontBoard 请求区间内的首末时钟样本，折算宿主时间约 12.40、83.66、5.20 秒；这不是精确 IPC 时延，不能只归因于 profiled 或时钟除数。
+
+新增显式断网的 --boot-touch-test。仅由原有已校验的 backboardd 注册虚拟触摸屏，按独立目录中的编号请求保存原图、分时投递上滑或点按。按订阅、有效期、帧序号和队列状态核对，点按还检查图像一致。侧键、窗口绘制及窗口验收不变。没有写入认证、激活或 Setup 完成状态。
+
+x64 iuwp-touch.exe 编译通过，codesign-panel-test.exe build/signed-probe、boot_touch_test.exe（除数 1、4、64）及 test_phase5a.py 的 51 项测试通过。build/phase5a-touch-12-20261223-1826 已开始独立冷启动，SpringBoard 18 已加载，backboardd 17 version 32 注册 test-hid。仍待真实画面和触控验证。
+
+## 2026-12-23 18:56:00 UTC+08:00 · Phase 5A · 语言切换与偏好查询跟踪
+
+build/phase5a-touch-12-20261223-1826 实机固件的客体合成帧：第 26 帧欢迎页，上滑后第 85 帧语言列表，选择简体中文后第 120 帧中文地区页，点中国大陆后第 131 帧正在设置语言。RunningBoard 以 0x5bc1ea44 终止旧 SpringBoard 18、Setup 46 和 InputUI 36；SpringBoard 48 重新加载，backboardd 17 保留。第 340 帧仅有黑底和右上角指示，约 8 分钟未再更新。请求 13 正常结束，phase5a.json 退出码 0，不能据此判为主屏成功。
+
+cfprefsd 29 在 Setup 仍运行时多次创建、清理空的 .GlobalPreferences.plist，期间查询 PID 46 的 BSD 信息失败。为分辨写入前的权限检查和其他查询，给系统模式已有 trace 增加 Sandbox 目标 PID、过滤类型和长度受限的操作名，不输出过滤参数，不改变处理结果。x64 iuwp-prefs.exe 编译通过，用独立卷 build/phase5a-prefs-12-20261223-1856 复测。
+
+## 2026-12-23 19:07:41 UTC+08:00 · Phase 5A · 恢复偏好服务对客户端的文件权限查询
+
+build/phase5a-prefs-12-20261223-1856 中，cfprefsd 收到 SpringBoard 的审计身份，但 user-preference-write 未实现后的 file-write-data 查询返回 ESRCH。探测期间只有空文件创建和清理。该轮 SpringBoard 18 等待 0x5b9175 的显示回复，未出帧，test-stop 后报告退出码 0。
+
+仅支持已验证的系统 cfprefsd 为实际收到过消息、仍在线的 mobile 平台进程查询现有偏好文件。校验客户端映像和版本，限制为 mobile 偏好目录的直接子文件，沿用客体文件属主投影、显式属主和模式位，不发放任务权限，不改 unlinkat、认证或设置状态。x64 iuwp-prefcheck.exe 编译成功，codesign-prefcheck.exe build/signed-probe 通过，覆盖错误身份、过期版本、路径越界、只读文件和目录。
+
+新卷 build/phase5a-prefcheck-12-20261223-1904 中，cfprefsd 29 对 SpringBoard 17/version18 的查询返回 denied=0。workers/29.stderr.log 第 2549、2554 行和 2938、2943 行分别记录 42 字节写入并成功 renameat 替换 com.apple.springboard.plist 和 com.apple.UIKit.plist，卷上可见非空文件。偏好落盘已实测，语言切换与主屏仍待验证。
+
+## 2026-12-23 20:49:59 UTC+08:00 · Phase 5A · 继续真实 Setup 触摸路径
+
+复用 build/phase5a-prefcheck-12-20261223-1904 的独立诊断轮，仅通过 boot-touch-test 的真实 HID 路径操作客体。先从欢迎页上滑，选择 English；随后在国家列表中连续上滑，最终按实际帧选择了可见地区，Setup 依次显示 Appearance 页面。快照请求 1、3、4、6、8、10、11、13、14、16、18、20、24、26、28、32、34、36、38、41、43、45、47、49、51 均由 backboardd 生成 1170x2532 原图；上滑和点按请求的 DOWN/UP 由 test-hid 记录。Appearance 页的 Default/Medium 单选项可真实切换，证明 SpringBoard 触摸链仍可达。
+
+之后 SpringBoard worker 17 退出，backboardd 仍保留最后的 Appearance 合成帧（sequence=5456），pointer subscription 变为 generation=0，后续触摸被诊断模式按订阅状态拒绝。请求 53 正常停止宿主。phase5a.json：runtimeExitCode=0、timedOut=false、firstFrame/homeScreen/interaction=unverified、screenState=no-frame；Setup 已 launched 且 suspended/resumed，但 terminatedUnexpectedly=true、postSwipeReactivated=false；applekeystored 仍缺失。该轮确认启动链进入真实 Setup 和 Appearance，不宣称主屏成功。
+
+## 2026-12-23 22:46:54 UTC+08:00 · Phase 5A · 补足外观预览、Dock 与默认壁纸资源
+
+复核 phase5a-prefcheck-12-20261223-1904：backboardd 18 首先耗尽 1000 亿条指令，SpringBoard 17 随后 exit(0)。卷上地区是 en_CK，文字档位为 Medium。改用 6000 亿条指令，在 phase5a-resume-12-20261223-2229 以独立副本、断网、时钟除数 12 复测。Setup 44 仍从欢迎页开始，触摸请求 3 的六次采样、请求 7 的 English 点按后分别在第 588、622 帧看到语言和地区列表。请求 9 正常停止，退出码 0，没有 Setup 看门狗或异常退出；仍未验证主屏或 Settings。
+
+旧轮 Setup 46 在 183538 至 183592 行查询预览 PNG 时返回 ENOENT，lsd 30 在 7388 行打开 AppPlaceholders 也返回 ENOENT。固件提取按目录只取直属文件，因此在 phase5a.paths 显式列出三个浅色 LTR 预览及其 assets、Setup 和 Settings 的框架、MobilePhone 与 17 个固件原位占位包，以及 iPhone14,7 默认集合 62879BFA-F700-4384-83E1-7AD1CC0D0817 下 7565 的 390x844@3 前后景和各自 assets。Safari、信息和音乐是原版占位资源，不是安装或允许启动应用。Siri.app 标识 com.apple.siri 与布局的 com.apple.SiriApp 不匹配，未纳入。
+
+复制 24C69 完整测试根到 build/phase5a-dock-root-24C69-2244，在副本中从本机同版 IPSW 按新增的 40 项提取并核对。解析各 main.caml，解码 src 后逐一检查：Default、Medium、Large 分别 16、10、10 个引用，壁纸 Background、Floating 分别 2、11 个引用，无缺失。test_phase5a.py 52 项通过，git diff --check 通过。预览内置的主屏图片不算实际主屏；不改启动授权、激活或设置状态。
+
+## 2026-12-23 23:38:49 UTC+08:00 · Phase 5A · 快速设置等待 PlugInKit
+
+build/phase5a-dock-12-20261223-2248 中，外观页已加载预览并选中 Medium。请求 29 在第 752 帧点按空白页脚 (585,2322)，第 761 帧显示 Quickly Set Up iPhone，说明实际命中，按钮可见性仍待修复。请求 37 在第 1242、1243 帧完成 Set Up Without Another Device 的按下、抬起；第 1248、1905 帧均显示等待。请求 40 正常退出，phase5a.json 退出码为 0，未验收主屏或 Settings。
+
+workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pkd 并绑定连接 25703，83950 至 83951 发送 216 字节后主线程在 1f503 等待，停止前没有恢复。startup.stderr.log:52603 明确记录缺少 /usr/libexec/pkd。将该程序纳入 phase5a.paths，以及 phase5a.py 的支持服务和对应的映像测试；未改变目标进程或验收条件。
+
+从本机 D27AP 24C69 IPSW 提取 71040 字节原版 pkd，复制到独立系统根 build/phase5a-pkd-root-24C69-2334，核对副本和提取件 SHA-256 一致。test_phase5a.py 52 项通过，git diff --check 通过。新数据卷 build/phase5a-pkd-12-20261223-2335 已断网冷启动，是否收到服务回信需按本轮进程、连接和后续画面另验。
+
+## 2026-12-25 21:26:50 UTC+08:00 · Phase 5A · 补齐 PlugInKitDaemon.framework 并通过快速设置
+
+复核 `build/phase5a-pkd-12-20261223-2335`：`workers/{45,46,49..62}.stderr.log` 中 `/usr/libexec/pkd` 连续 16 次因缺少 `/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon` 中止（OS 卷仅含 `Info.plist`，二进制位于 `Cryptex1,SystemOS` 卷）。从本地 D27AP 24C69 IPSW 提取 `Info.plist`（873 字节，SHA-256 `343AC6BF12D485C1655BF9ECFE37AA65A830FE9B53220050DB04D90B29396977`）及 Cryptex1,SystemOS 的 `PlugInKitDaemon`（306400 字节，SHA-256 `F26934F675A4AB3B77E1EE08A2513BF61074CF9FE943A11329FFD5D838FEB589`），放入独立测试根 `build/phase5a-pkd2-root-24C69-2007`。
+
+更新 `iNT/tools/firmware/phase5a.paths`、`iNT/tests/test_phase5a.py` 与 `iNT/docs/TESTING.md`（注明从 `Cryptex1,SystemOS` 提取该框架二进制）。`test_phase5a.py` 52 项通过，`git diff --check` 无错误。
+
+在独立数据卷 `build/phase5a-pkd2-12-20261225-2008`（断网、时钟除数 12、`--boot-touch-test`）实测：`pkd`（pid 45）正常从 `/System/Cryptexes/OS/System/Library/PrivateFrameworks/PlugInKitDaemon.framework/PlugInKitDaemon` 加载并注册 dyld，零中止、零重启。点按外观页继续区域及 `Quickly Set Up iPhone` 的 `Set Up Without Another Device`（请求 28，585,2340）后，`45.stderr.log`（L2479–2686）收到并处理多条 `audit-pid=46` 请求（日志由 176313 增至 244258 字节），`Setup`（pid 46）继续查询 `hid-services`/`coretelephony`、打开 `Keyboard-en_US.plist` 并提交新的 QuartzCore 图层（L67605–69336）。
+
+## 2026-12-25 21:32:52 UTC+08:00 · Phase 5A · Setup 推进至 Wi-Fi 激活门禁并干净退出
+
+`build/phase5a-pkd2-12-20261225-2008`（系统根 `build/phase5a-pkd2-root-24C69-2007`，断网、时钟除数 12、`--boot-touch-test`）完整向导实测路径：
+- 欢迎层 `1.snap`（`seq=5963`）→ 上滑 `2.up.1` → `3.snap`（`seq=5999`，`Swipe up to open`）→ 上滑 `4.up.3` → 过渡帧 `6.snap`（白底 `seq=6049`）/`8.snap`（黑底 `seq=6050`）→ 语言列表 `12.snap`（`seq=6051`）。
+- 点按 `English`（`13.tap` 300,780）→ 国家/地区 `16.snap`（`seq=6058`）→ 点按 `Afghanistan`（`17.tap` 300,980）→ 外观页 `23.snap`（`seq=6065`，默认壁纸与图标预览正常渲染）。
+- 点按外观页空白继续页脚（`24.tap` 585,2322）→ `Quickly Set Up iPhone` `26.snap`（`seq=6068`）→ 点按 `Set Up Without Another Device`（`28.tap` 585,2340）。`pkd`（pid 45，version 76）正常处理 `audit-pid=46` 请求且零重启。
+- 进入 `Written and Spoken Languages` `31.snap`（`seq=6101`，底部主按钮同样空白、`Customize` 可见）→ 点按主继续区域（`32.tap` 585,2170）→ 进入 `Wi-Fi Network` `34.snap`（`seq=6105`，5 秒后 `35.snap` 不变），画面仅显示 `Connect to Mac or PC`，无离线跳过按钮。
+
+根因核验：`Setup`（pid 46，`workers/46.stderr.log:L72223`）查询 `com.apple.mobileactivationd`，`mobileactivationd`（pid 38，`var/mobile/Library/Logs/mobileactivationd/mobileactivationd.log.0`）记录 `Could not find an activation record.` 与 `Activation State: Unactivated`，`data_ark.plist` 记录 `-BrickState: True`。因此原版 iOS 24C69 在未激活状态下不提供离线 `Continue Without Wi-Fi`。按仓库约束（不伪造激活记录或绕过向导状态），主屏、Dock、壁纸与打开 `Settings` 仍未达成且保持 `unverified`。
+
+发送 `36.stop.req` 干净退出：`phase5a.json` 为 `runtimeExitCode=0`、`timedOut=false`、`targetImagesVerified=true`、`exitClassification.category=test-stop`（`clean=true`）、`com.apple.pluginkit.pkd` 的 `imageVerified=true`/`proxyVerified=true`、`com.apple.mobileactivationd` 已核验、`preferencesInFinalIconState.DesiredIconState.plist={"pageIndex0":0,"iconIndex0":17}`，全部 46 个工作进程 `guest abort` / `Library not loaded` 计数为 0。`firstFrame`/`homeScreen`/`interaction`/`phase5A` 保持 `unverified`，`settingsRoundTrip.launched=false`。
+
+## 2026-12-25 21:55:58 UTC+08:00 · Phase 5A · IOKit /chosen 补充降级熔丝状态
+
+对比本地 iDroid `tools/fwprep/registry.go` 与 `mobileactivationd.log.0`（原为 `is_prodfused_demoted: false`、`should_hactivate: false`、`Activation State: Unactivated`），在 `iNT/src/ipc/io_registry.hpp` 新增 `ioChosenProperty()` 并由 `iNT/src/ipc/mig.hpp` 复用，向 D27AP `IODeviceTree:/chosen` 暴露 6 个只读熔丝属性：`certificate-production-status=1`、`certificate-security-mode=1`、`effective-production-status-ap=0`、`effective-production-status-sep=1`、`effective-security-mode-ap=1`、`effective-security-mode-sep=1`，其余行为保持不变。
+
+在 `iNT/tests/trust_ports.cpp` 补充 6 项断言。构建 `iNT/build/trust_ports-home.exe` 并运行通过；构建 `iNT/build/iuwp-home.exe` 成功。
+
+## 2026-12-25 21:56:02 UTC+08:00 · Phase 5A · 新增显式诊断开关 --prepare-home-prefs
+
+参照 iDroid `tools/fwprep/data.go`，在 `iNT/tests/phase5a.py` 增加可选参数 `--prepare-home-prefs`（默认关闭，不影响常规冷启动）。开启时仅在新建数据卷写入三份二进制 plist：`mobile/Library/Preferences/com.apple.purplebuddy.plist`（完成向导标记与 `en-US`/`en_US`）、`Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=true`、`SBDisallowGlassTime=true`）、`Managed Preferences/mobile/.GlobalPreferences.plist`（`CAEnableDeepFramebuffer=false`），并在报告中标记 `preparedHomePrefs=true` 与限制说明。
+
+在 `iNT/tests/test_phase5a.py` 新增 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists`（修正 `plistlib.FMT_BINARY` 需传入 naive UTC `datetime`）。53 项单元测试全部通过。
+
+## 2026-12-26 03:00:00 UTC+08:00 · Branch integration and archive cleanup
+
+Merged `origin/codex/wsapple-modules` into `codex/ios-runtime-infra`, preserving the existing runtime scheduling and `mincore` behavior alongside the Phase 5A service, diagnostics, and tests. Replaced the VFS-to-loader dependency with a callback lookup and added an inbox regression test. Updated the native-memory test expectation to match the iPhone hardware profile. Validation passed: `iNT/build.ps1 -Test` (66 cache and system-root checks), `test.ps1 -Suite Quick`, all 57 Phase 5A Python tests, and `git diff --check`.
+
+Kept `perf/wsapple-ios-system-boot` and `perf/wsapple-ios-system-gpu` open because both received recent commits and still need integration or end-to-end validation. The five `swarm-*` tips are superseded. Archive tags will preserve their exact tips before the remote branches are removed.

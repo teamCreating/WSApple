@@ -90,7 +90,7 @@ try {
         Invoke-BuildTool ./build/commpage-test.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 third_party/idroid/tests/host/sysctltest.cpp -o build/sysctltest.exe
         Invoke-BuildTool ./build/sysctltest.exe
-        foreach ($unit in 'xpcwire', 'scene', 'pointer', 'trust_wire', 'io_digitizer', 'io_digitizer_event') {
+        foreach ($unit in 'xpcwire', 'scene', 'pointer', 'boot_touch_test', 'trust_wire', 'io_digitizer', 'io_digitizer_event') {
             Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra "tests/$unit.cpp" -o "build/$unit.exe"
             Invoke-BuildTool "./build/$unit.exe"
         }

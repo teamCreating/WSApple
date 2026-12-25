@@ -146,6 +146,25 @@ inline std::span<const uint8_t> ioProductProperty(std::string_view key) {
     return {};
 }
 
+// Read-only D27AP /chosen properties. The fuse properties report a
+// production-fused demoted host environment where no Apple Secure Boot chain,
+// SEP identity, or baseband is present, matching mobileactivationd's demoted
+// activation path.
+inline std::span<const uint8_t> ioChosenProperty(std::string_view key, bool knownPanel) {
+    static constexpr auto name = ioNodeData("chosen");
+    static constexpr auto zero = ioNodeData("\0\0\0");
+    static constexpr auto one = ioNodeData("\x01\0\0");
+    static constexpr auto triple = ioNodeData("\x03\0\0");
+    if (key == "name") return name;
+    if (key == "display-scale" && knownPanel) return triple;
+    if (key == "effective-production-status-ap") return zero;
+    if (key == "certificate-production-status" || key == "certificate-security-mode" ||
+        key == "effective-production-status-sep" || key == "effective-security-mode-ap" ||
+        key == "effective-security-mode-sep")
+        return one;
+    return {};
+}
+
 // Call only for a resolved disp0 tree node or an existing framebuffer.
 inline std::span<const uint8_t> ioDisplayProperty(bool framebuffer, std::string_view key) {
     // Single internal panel on D27AP. Expose the device-tree identifiers

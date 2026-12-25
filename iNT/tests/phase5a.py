@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
 import argparse
+from datetime import datetime
 from hashlib import file_digest, sha256
 import json
 import math
@@ -32,6 +33,7 @@ SERVICES = {
     "com.apple.cfprefsd.xpc.daemon.system": "/usr/sbin/cfprefsd",
     "com.apple.mobile.usermanagerd": "/usr/libexec/usermanagerd",
     "com.apple.lsd": "/usr/libexec/lsd",
+    "com.apple.pluginkit.pkd": "/usr/libexec/pkd",
     "com.apple.purplebuddy.budd": "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd",
     "com.apple.followupd": "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd",
     "com.apple.iconservices.iconservicesagent": "/System/Library/CoreServices/iconservicesagent",
@@ -863,10 +865,13 @@ TASK_DIRECT = re.compile(CA_RX + "77494e74 size=104" + TASK_AUDIT % (501, 501) +
 APP_SEND = re.compile(CA_TRAP + r"400000001 (?P<bytes>[1-9a-f][0-9a-f]{1,3})(?:(?P<complex>8)|0)0130013 "
                       rf"(?P<rx>{CA_PORT}) (?P<id>9c42|9d0b)00000603 (?(complex)1|0) 0 0 "
                       r"ipc=send port=(?P=rx) id=(?P=id) size=(?P<size>[1-9][0-9]{1,4}) kr=0 -> 0")
-APP_WAIT = re.compile(CA_TRAP + rf"400000001 4800130013 (?P<port>{CA_PORT}) 9c4200000603 0 0 0 "
-                      r"ipc=send-wait port=(?P=port) id=9c42 size=72 -> waiting thread=([1-9][0-9]{0,9})")
-APP_RETRY = re.compile(rf" ipc=send port=({CA_PORT}) id=9c42 size=72 kr=0(?:"
-                       r"resumed thread=([1-9][0-9]{0,9}) -> 0|"
+# Only the two observed parked layouts: 72 bytes inline, or 92 with one descriptor.
+APP_WAIT = re.compile(CA_TRAP + r"400000001 (?:(?P<complex>5c8)|480)0130013 "
+                      rf"(?P<port>{CA_PORT}) 9c4200000603 (?(complex)1|0) 0 0 "
+                      r"ipc=send-wait port=(?P=port) id=9c42 size=(?P<size>(?(complex)92|72)) "
+                      r"-> waiting thread=(?P<thread>[1-9][0-9]{0,9})")
+APP_RETRY = re.compile(rf" ipc=send port=(?P<port>{CA_PORT}) id=9c42 size=(?P<size>72|92) kr=0(?:"
+                       r"resumed thread=(?P<thread>[1-9][0-9]{0,9}) -> 0|"
                        r"pc=[0-9a-f]{1,16} workq_kernreturn\[368\] 100 [1-9a-f][0-9a-f]{0,15} 2 0 "
                        rf"change\(id={CA_PORT} filter=-8 flags=196 fflags=700020e qos=800020ff err=0\) "
                        r"change\(id=[1-9a-f][0-9a-f]{0,15} filter=-17 flags=7 fflags=1 qos=0 err=0\) -> 0|"
@@ -927,28 +932,33 @@ class AppTransactions:
         if self.wait:
             # A parked send commits only at a successful retry. Its thread
             # may resume separately, after unrelated work on another thread.
-            if not sending and not re.search(rf"(?:waiting|resumed) thread={self.wait}\b", line):
+            thread, size = self.wait
+            if not sending and not re.search(rf"(?:waiting|resumed) thread={thread}\b", line):
                 return
             retry = APP_RETRY.fullmatch(line)
             active_port = self.resumed_port if self.last else self.port
-            if retry and not self.queued and retry[1] == active_port and retry[2] in (None, self.wait):
+            if (retry and not self.queued and retry["port"] == active_port and
+                    retry["size"] == size and retry["thread"] in (None, thread)):
                 self.queued = number
-                if not retry[2]:
+                if not retry["thread"]:
                     return
-            elif not self.queued or line != f"resumed thread={self.wait} -> 0":
+            elif not self.queued or line != f"resumed thread={thread} -> 0":
                 self.commits = None
                 return
-            (self.resumed_commits if self.last else self.commits).append((72, self.queued))
+            (self.resumed_commits if self.last else self.commits).append((int(size), self.queued))
             self.wait = self.queued = None
         elif sending:
             wait = APP_WAIT.fullmatch(line)
-            if (wait and self.port in (None, wait[1]) and self.last is None and len(self.commits) < self.limit):
-                self.port, self.wait = wait.groups()
-            elif (wait and self.last and self.resumed_last is None and wait[1] not in self.retired_ports and
-                  self.resumed_port in (None, wait[1]) and len(self.resumed_commits) < self.limit):
-                self.resumed_port, self.wait = wait.groups()
+            if (wait and self.port in (None, wait["port"]) and self.last is None and len(self.commits) < self.limit):
+                self.port = wait["port"]
+            elif (wait and self.last and self.resumed_last is None and wait["port"] not in self.retired_ports and
+                  self.resumed_port in (None, wait["port"]) and self.resumed_commits is not None and
+                  len(self.resumed_commits) < self.limit):
+                self.resumed_port = wait["port"]
             else:
                 self.observe(number, line)
+                return
+            self.wait = wait["thread"], wait["size"]
 
     def observe(self, number, line, waits=None):
         if self.commits is None:
@@ -1028,7 +1038,7 @@ class AppTransactions:
 
 # 24C69 first-boot readiness, scene lifecycle, watchdog, and app-switching markers.
 BOOT_SHUTDOWN_REASONS = frozenset((
-    "window-close", "guest-exit", "budget-timeout", "instruction-budget",
+    "window-close", "test-stop", "guest-exit", "budget-timeout", "instruction-budget",
     "no-frame", "guest-abort", "critical-child", "error",
 ))
 BOOT_SHUTDOWN = re.compile(r"boot-shutdown reason=([a-z0-9-]+) exit=(-?[0-9]{1,10})")
@@ -1671,8 +1681,10 @@ def classify_runtime_exit(report):
     timed_out = bool(report.get("timedOut"))
     diag = (report.get("runtimeDiagnostic") or {}).get("text", "")
     if shutdown:
+        normal = shutdown["reason"] in ("window-close", "guest-exit") or (
+            shutdown["reason"] == "test-stop" and report.get("bootTouchTest") is True)
         return {"category": shutdown["reason"],
-                "clean": shutdown["exitCode"] == 0 and exit_code == 0 and shutdown["reason"] in ("window-close", "guest-exit"),
+                "clean": shutdown["exitCode"] == 0 and exit_code == 0 and normal,
                 "exitCode": exit_code, "source": "boot-shutdown", "line": shutdown["line"]}
     if timed_out:
         return {"category": "collector-timeout", "clean": False, "exitCode": exit_code, "source": "collector"}
@@ -2092,14 +2104,20 @@ def main(argv=None):
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
                         help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
-    parser.add_argument("--window", action="store_true",
-                        help="show the boot display in a window (requires --display)")
+    display_mode = parser.add_mutually_exclusive_group()
+    display_mode.add_argument("--window", action="store_true",
+                              help="show the boot display in a window (requires --display)")
+    display_mode.add_argument("--boot-touch-test", action="store_true",
+                              help="run headless touch diagnostics in the evidence directory (requires --display)")
     parser.add_argument("--capture-window-frame", action="store_true",
                         help="also save the first nonuniform compositor frame and compare its stamp to the first paint")
     parser.add_argument("--prepare-log-dirs", action="store_true",
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
                         help="create empty home and session directories for guest-generated test data")
+    parser.add_argument("--prepare-home-prefs", action="store_true",
+                        help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
+                             "to the Home Screen with 8-bit BGRA framebuffer")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     args = parser.parse_args(argv)
@@ -2110,6 +2128,8 @@ def main(argv=None):
     divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
     if args.window and not args.display:
         parser.error("--window requires --display")
+    if args.boot_touch_test and not args.display:
+        parser.error("--boot-touch-test requires --display")
     if args.capture_window_frame and not args.window:
         parser.error("--capture-window-frame requires --window")
     if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 64:
@@ -2133,7 +2153,9 @@ def main(argv=None):
         command.extend(["--display", args.display])
         if args.window:
             command.append("--window")
-        if not args.window or args.capture_window_frame:
+        if args.boot_touch_test:
+            command.extend(["--boot-touch-test", folder / "touch"])
+        elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
@@ -2141,9 +2163,13 @@ def main(argv=None):
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
-              "preparedLogDirs": [], "preparedUserDirs": [],
+              "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
+    if args.boot_touch_test:
+        report.update(bootTouchTest=True, bootTouchTestDir=str(folder / "touch"),
+                      bootTouchTestLimitation="Headless diagnostics do not verify a window first frame, "
+                                              "the home screen, or interaction.")
     try:
         report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
         with host.open("rb") as executable:
@@ -2166,6 +2192,37 @@ def main(argv=None):
                               "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
+        if args.prepare_home_prefs:
+            prefs = {
+                "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
+                    "SetupDone": True,
+                    "SetupFinishedAllSteps": True,
+                    "SetupState": "SetupUsingAssistant",
+                    "SetupVersion": 11,
+                    "ForceNoBuddy": True,
+                    "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
+                    "setupMigratorVersion": 13,
+                    "HSA2UpgradeMiniBuddy3Ran": True,
+                    "PaymentMiniBuddy4Ran": True,
+                    "Language": "en-US",
+                    "Locale": "en_US",
+                },
+                "Managed Preferences/mobile/com.apple.springboard.plist": {
+                    "SBDontLockEver": True,
+                    "SBDisallowGlassTime": True,
+                },
+                "Managed Preferences/mobile/.GlobalPreferences.plist": {
+                    "CAEnableDeepFramebuffer": False,
+                },
+            }
+            for relative, payload in prefs.items():
+                destination = data / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            report["preparedHomePrefs"] = True
+            note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
+                    "SBDisallowGlassTime, and CAEnableDeepFramebuffer=false.")
+            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
         if args.disable_missing_jobs:
             report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
                                     "are disabled in this run's new /var. Job dependencies and timing may change.")
@@ -2182,7 +2239,9 @@ def main(argv=None):
                 report["runtimeExitCode"] = run.returncode
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
-        report.update(inspect_boot(folder, report["launchdUUIDs"], args.display, window=args.window,
+        # Host-managed touch snapshots are not panel captures or window paints.
+        report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
+                                   window=args.window,
                                    capture_window=args.capture_window_frame))
         report["exitClassification"] = classify_runtime_exit(report)
         if args.capture_window_frame and report["panelOutput"]["verified"]:
@@ -2192,7 +2251,9 @@ def main(argv=None):
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")
-    if args.display and (not args.window or args.capture_window_frame):
+    if args.boot_touch_test:
+        print(report["bootTouchTestLimitation"])
+    elif args.display and (not args.window or args.capture_window_frame):
         print(f"Panel output verified: {report.get('panelOutput', {}).get('verified', False)}.")
     print(f"Runtime exit code: {report['runtimeExitCode']}. Evidence: {output}")
     if "error" in report:

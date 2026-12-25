@@ -464,6 +464,60 @@ static int digitizerRPC() {
     return 0;
 }
 
+static int keyStoreQueries() {
+    Guest guest;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}, bool complex = false) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{complex ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 3, size, sizeof msg, reply});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    auto lookup = [&]<size_t N>(const char (&path)[N]) {
+        std::array<uint32_t, 4 + (N + 3) / 4> body{0, 1, 0, N};
+        std::memcpy(body.data() + 4, path, N);
+        return rpc(main, MIG_io_registry_entry_from_path, body);
+    };
+    CHECK(!lookup("IOService:/IOResources/AppleKeyStore") && msg[1] == 40 && msg[7]);
+    auto service = msg[7];
+    CHECK(!lookup("IOService:/AppleKeyStore") && msg[1] == 40 && msg[7] == service);
+    CHECK(!lookup("IOService:/IOResources/AppleKeyStorX") && msg[1] == 36 && msg[8] == 0xe00002f0);
+    uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 0, 0, 1, 0};
+    CHECK(!rpc(service, MIG_io_service_open_extended, open, true) && msg[1] == 52 && msg[7] && !msg[12]);
+    auto client = msg[7];
+    uint32_t getSystem[15]{0, 1, 14};
+    getSystem[10] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, getSystem) && msg[1] == 60 && !msg[8] && !msg[9] &&
+          msg[10] == 1 && !msg[11] && !msg[12] && !msg[13] && !msg[14]);
+    getSystem[10] = 0;
+    CHECK(!rpc(client, MIG_io_connect_method, getSystem) && msg[1] == 36 && msg[8] == 0xe00002c2);
+    uint32_t query[17]{0, 1, 7, 1};
+    query[12] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, query) && msg[1] == 60 && !msg[8] && msg[10] == 1 && msg[11] == 6);
+    query[12] = 0;
+    constexpr uint8_t der[]{0x31, 10, 0x30, 8, 0x0c, 3, 's', 'l', 's', 2, 1, 3};
+    for (auto selector : {17u, 35u}) {
+        query[2] = selector;
+        query[11] = selector == 17 ? 4096 : sizeof der;
+        CHECK(!rpc(client, MIG_io_connect_method, query) && msg[1] == 64 && !msg[8] && msg[9] == sizeof der &&
+              !std::memcmp(msg + 10, der, sizeof der) && !msg[13] && !msg[14] && !msg[15]);
+        query[5] = 1;
+        CHECK(!rpc(client, MIG_io_connect_method, query) && msg[1] == 36 && msg[8] == 0xe00002c2);
+        query[5] = 0;
+        query[11] = sizeof der - 1;
+        CHECK(!rpc(client, MIG_io_connect_method, query) && msg[1] == 36 && msg[8] == 0xe00002bf);
+    }
+    CHECK(!rpc(client, MIG_io_service_close) && !msg[8]);
+    return 0;
+}
+
 static int systemPower() {
     Guest guest;
     iuwp::Ports app(123);
@@ -632,6 +686,12 @@ static int deviceTreeButtons(bool d27ap) {
     CHECK(!property(product, "artwork-display-gamut", "P3"));
     CHECK(!property(product, "graphics-featureset-class", "APPLE8"));
     CHECK(!property(chosen, "display-scale", 3u));
+    CHECK(!property(chosen, "certificate-production-status", 1u));
+    CHECK(!property(chosen, "certificate-security-mode", 1u));
+    CHECK(!property(chosen, "effective-production-status-ap", 0u));
+    CHECK(!property(chosen, "effective-production-status-sep", 1u));
+    CHECK(!property(chosen, "effective-security-mode-ap", 1u));
+    CHECK(!property(chosen, "effective-security-mode-sep", 1u));
     iuwp::KernelMessages::IOObject client{0, app.kernel.framebuffer};
     iuwp::KernelMessages::SwapReply offer{};
     iuwp::IOSurfaceStore surfaces;
@@ -3388,6 +3448,7 @@ int main(int argc, char **argv) {
     CHECK(!sameNameCopySend());
     CHECK(!ioNotifications());
     CHECK(!digitizerRPC());
+    CHECK(!keyStoreQueries());
     CHECK(!systemPower());
     CHECK(!deviceTreeButtons(false));
     CHECK(!deviceTreeButtons(true));

@@ -10,6 +10,7 @@
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
+#include "darwin/boot_touch_test.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -487,11 +488,19 @@ static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
     if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
 }
 
-static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window) {
+static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window,
+                        const wchar_t* touchDirectory) {
     using namespace iuwp::system_process;
     if (capture && (!*capture || std::filesystem::exists(capture)))
         throw std::runtime_error("boot frame requires a new output file");
-    auto panel = std::make_shared<BootPanel>(paths.display, nullptr, window);
+    std::optional<BootTouchTest> test;
+    std::atomic<bool> cancelled = false;
+    if (touchDirectory) {
+        test.emplace(touchDirectory, idroid::commpage::clockDivisor());
+        paths.cancelled = [&] { return cancelled.load(); };
+    }
+    auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
+    auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
@@ -516,6 +525,16 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                 BootPanel::Stamp stamp{};
                 for (;;) {
                     bool last = stop.load();
+                    if (test) {
+                        panel->take(test->image, stamp);
+                        if (last) break;
+                        if (!test->poll(*panel, saveFrame)) {
+                            cancelled = true;
+                            break;
+                        }
+                        Sleep(8);
+                        continue;
+                    }
                     iuwp::Frame frame{};
                     if (panel->take(frame, stamp)) {
                         if (capture && !captured && (!window || frame.variedBootRGB())) {
@@ -536,21 +555,26 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     }
                     Sleep(8);
                 }
-            } catch (...) { failure = std::current_exception(); }
-            if (window) panel->closePointers();
+            } catch (...) {
+                failure = std::current_exception();
+                if (test) cancelled = true;
+            }
+            if (window || test) panel->closePointers();
         });
         int result = 125;
         std::exception_ptr bootFailure;
         try { result = iuwp::runSystemProcess(guest, trace); }
         catch (...) { bootFailure = std::current_exception(); }
         stop = true;
-        if (window) panel->closePointers();
+        if (window || test) panel->closePointers();
         reader.join();
         guest.systemChildren->shutdown();
         if (failure) std::rethrow_exception(failure);
         if (bootFailure) std::rethrow_exception(bootFailure);
         if (capture && !captured && !result) throw std::runtime_error("no system display frame submitted");
-        if (window && desktop.cancelled && desktop.cancelled() && !result) {
+        if (test && cancelled) {
+            traceBootShutdown(trace, "test-stop", result);
+        } else if (window && desktop.cancelled && desktop.cancelled() && !result) {
             traceBootShutdown(trace, "window-close", 0);
         } else {
             traceBootShutdown(trace, "guest-exit", result);
@@ -631,6 +655,7 @@ int wmain(int argc, wchar_t** argv) {
     iuwp::Display display;
     std::string bundleIdentifier;
     const wchar_t* framePath = nullptr;
+    const wchar_t* touchDirectory = nullptr;
     std::vector<std::filesystem::path> pickedFiles;
     bool cancelPicker = false;
     std::vector<std::string> environment;
@@ -685,6 +710,11 @@ int wmain(int argc, wchar_t** argv) {
             continue;
         }
         if (arg == L"--window") { window = true; ++first; continue; }
+        if (arg == L"--boot-touch-test" && !touchDirectory && first + 1 < argc) {
+            touchDirectory = argv[first + 1];
+            first += 2;
+            continue;
+        }
         if (arg == L"--close-after-frame") { closeAfterFrame = true; ++first; continue; }
         if (arg == L"--metal-frames-only") { metalFramesOnly = true; ++first; continue; }
         if (arg == L"--cancel-picker") { cancelPicker = true; ++first; continue; }
@@ -889,6 +919,11 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--system-data requires --boot\n");
         return 125;
     }
+    if (touchDirectory && (!*touchDirectory || !boot || !display.available() || window || framePath ||
+                           network != iuwp::NetworkMode::off)) {
+        std::fprintf(stderr, "--boot-touch-test NEW_DIR requires --boot --display and --network off, without --window or --frame\n");
+        return 125;
+    }
     if (bootClockDivisor && (!boot || (bootClockDivisor > 1 && network != iuwp::NetworkMode::off))) {
         std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
         return 125;
@@ -968,7 +1003,8 @@ int wmain(int argc, wchar_t** argv) {
             paths.executableName = "/sbin/launchd";
             paths.instructionLimit = instructions;
             paths.timeoutMs = timeout;
-            if (framePath || window) return runBootPanel(std::move(paths), trace, framePath, window);
+            if (framePath || window || touchDirectory)
+                return runBootPanel(std::move(paths), trace, framePath, window, touchDirectory);
             int status = iuwp::runSystemProcess(paths, trace);
             traceBootShutdown(trace, "guest-exit", status);
             return status;

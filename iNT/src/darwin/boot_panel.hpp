@@ -1,4 +1,4 @@
-// Private BGRA scanout and optional window contact queue. No host addresses,
+// Private BGRA scanout and optional contact queue. No host addresses,
 // text, callbacks or guest mappings cross the section.
 #pragma once
 #include "../runtime/display.hpp"
@@ -10,6 +10,7 @@ namespace iuwp::system_process {
 class BootPanel {
 public:
     using Stamp = BootFrameStamp;
+    enum class Input : LONG { none, window, test };
 
 private:
     static constexpr uint32_t capacity = 64;
@@ -36,7 +37,7 @@ private:
     struct Header {
         LONG busy;
         Stamp stamp;
-        LONG window;
+        LONG input;
         uint32_t serial;
         Contacts contacts;
         Button button;
@@ -61,6 +62,7 @@ private:
     uint32_t subscriber = 0, version = 0, generation = 0;
     uint32_t buttonPid = 0, buttonAudit = 0, buttonGeneration = 0;
 
+    Input inputMode() const { return Input(InterlockedCompareExchange(&shared->input, 0, 0)); }
     bool owns(uint32_t pid, uint32_t audit) const {
         return shared->stamp.pid == pid && shared->stamp.version == audit;
     }
@@ -79,8 +81,11 @@ private:
     }
 
 public:
+    explicit BootPanel(Display display, HANDLE inherited = nullptr, bool window = false)
+        : BootPanel(display, inherited, window ? Input::window : Input::none) {}
+
     // The supervisor owns the section. A worker only retains its view.
-    explicit BootPanel(Display display, HANDLE inherited = nullptr, bool window = false) {
+    BootPanel(Display display, HANDLE inherited, Input input) {
         auto w = std::round(double(display.width) * display.scale);
         auto h = std::round(double(display.height) * display.scale);
         if (!display.available() || w < 1 || h < 1 || w > 16384 || h > 16384 || w * h > (16u << 20))
@@ -98,7 +103,7 @@ public:
             if (section) CloseHandle(section);
             throw std::runtime_error("cannot map boot panel");
         }
-        if (section) shared->window = window;
+        if (section) shared->input = LONG(input);
     }
     BootPanel(const BootPanel&) = delete;
     BootPanel& operator=(const BootPanel&) = delete;
@@ -112,12 +117,16 @@ public:
         if (section) CloseHandle(section);
     }
     HANDLE handle() const { return section; }
-    bool windowEnabled() const { return InterlockedCompareExchange(&shared->window, 0, 0) == 1; }
+    bool windowEnabled() const { return inputMode() == Input::window; }
+    bool touchEnabled() const {
+        auto mode = inputMode();
+        return mode == Input::window || mode == Input::test;
+    }
 
-    // Closing the supervisor window revokes delivery even if a worker
+    // Closing the supervisor input route revokes delivery even if a worker
     // outlives it or the shared lock is temporarily unavailable.
     void closePointers() {
-        if (!section || !InterlockedExchange(&shared->window, 0)) return;
+        if (!section || !InterlockedExchange(&shared->input, LONG(Input::none))) return;
         Lock lock(shared);
         if (lock.owner) {
             shared->contacts = {};
@@ -191,7 +200,7 @@ public:
         if (section || pid <= 1 || audit <= 1 ||
             (subscriber && (subscriber != pid || version != audit))) return false;
         Lock lock(shared);
-        if (!lock.owner || !windowEnabled()) return false;
+        if (!lock.owner || !touchEnabled()) return false;
         auto& contacts = shared->contacts;
         if (!enabled) {
             if (!subscriber) return false;
@@ -214,7 +223,7 @@ public:
     // An unreadable panel can still own an in-flight contact. Zero means
     // that the displayed route has actually gone away.
     std::optional<uint32_t> pointerSubscription(const Stamp& shown) const {
-        if (!section || !windowEnabled() || !shown.sequence || shown.sequence > consumed.sequence ||
+        if (!section || !touchEnabled() || !shown.sequence || shown.sequence > consumed.sequence ||
             !shown.epoch || shown.epoch != consumed.epoch ||
             shown.pid != consumed.pid || shown.version != consumed.version) return 0;
         Lock lock(shared);
@@ -227,19 +236,29 @@ public:
         return pointerSubscription(shown).value_or(0);
     }
 
-    // Only pull from the desktop when space exists. Its own bounded queue
+    // Only pull from the source when space exists. The desktop's bounded queue
     // reserves room for UP/CANCEL. Do not consume those on contention.
-    uint32_t pumpPointers(uint32_t shownGeneration, const PollPointer& poll) {
+    uint32_t pumpPointers(uint32_t shownGeneration, const PollPointer& poll, uint32_t firstSequence = 0) {
         if (!section || !shownGeneration || !poll) return 0;
         Lock lock(shared, 1);
-        if (!lock.owner || !windowEnabled() || !owns(consumed.pid, consumed.version)) return 0;
+        if (!lock.owner || !owns(consumed.pid, consumed.version)) return 0;
         auto& q = shared->contacts;
         if (q.generation != shownGeneration || shared->stamp.epoch != consumed.epoch) return 0;
+        // A diagnostic DOWN belongs to the exact snapshot read by the supervisor.
+        // Later samples may follow redraws, but never start another gesture.
+        const auto mode = inputMode();
+        if (mode == Input::test) {
+            if (firstSequence) {
+                if (q.count || q.active || consumed.sequence != firstSequence ||
+                    shared->stamp.sequence != firstSequence) return 0;
+            } else if (!q.active) return 0;
+        } else if (mode != Input::window || firstSequence) return 0;
         uint32_t copied = 0;
         for (unsigned i = 0; i < 16 && q.count < capacity; ++i) {
             auto p = poll();
             if (!p) break;
             if (q.push(*p)) ++copied;
+            if (mode == Input::test && !q.active) break;
         }
         return copied;
     }
@@ -247,7 +266,7 @@ public:
     std::optional<IuwpPointer> popPointer(uint32_t pid, uint32_t audit) {
         if (!generation || subscriber != pid || version != audit) return {};
         Lock lock(shared, 1);
-        if (!lock.owner || !windowEnabled()) return {};
+        if (!lock.owner || !touchEnabled()) return {};
         auto& q = shared->contacts;
         if (q.generation != generation || !owns(pid, audit) || !q.count) return {};
         auto point = q.points[q.head];
@@ -289,9 +308,9 @@ public:
         if (!lock.owner || shared->stamp.sequence == UINT32_MAX) return false;
         const bool takeover = !owns(next.pid, next.version);
         const bool start = takeover || !shared->stamp.surface;
-        if (windowEnabled() && start) {
+        if (touchEnabled() && start) {
             // Boot audit versions increase across both spawn and exec. Never
-            // let a retired worker reclaim a newer window's input route.
+            // let a retired worker reclaim a newer compositor's input route.
             if (takeover && next.version <= shared->stamp.version) return false;
             shared->contacts = {};
             if (next.pid == subscriber && next.version == version) arm();
@@ -311,7 +330,7 @@ public:
         if (!section) return false;
         Lock lock(shared);
         if (!lock.owner || shared->stamp.sequence == consumed.sequence ||
-            (!shared->stamp.surface && !windowEnabled())) return false;
+            (!shared->stamp.surface && !touchEnabled())) return false;
         frame = {};
         frame.width = width;
         frame.height = height;

@@ -50,7 +50,8 @@ static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64
     for (bool system : {true, false}) {
         for (auto hardware : {Sysctls::Hardware::d27ap, Sysctls::Hardware::generic}) {
             sys.configure(page, true, 1, system ? &files : nullptr, nullptr, hardware);
-            bool identified = system && hardware == Sysctls::Hardware::d27ap;
+            // A mounted iPhone OS image can also select this profile in Application Mode.
+            const bool identified = hardware == Sysctls::Hardware::d27ap;
             check("hw.machine", 1, identified ? "iPhone14,7" : "arm64");
             check("hw.model", 2, identified ? "D27AP" : "");
             check("hw.target", 26, identified ? "D27AP" : "");

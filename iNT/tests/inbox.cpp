@@ -44,6 +44,22 @@ int main() {
     Files guest;
     guest.mount(paths);
     {
+        using namespace idroid::darwin;
+        constexpr auto image = "/usr/lib/test-cache-image.dylib";
+        guest.setCacheImageLookup([](std::string_view path) {
+            return path == image ? 0x180001000ull : 0ull;
+        });
+        CHECK(guest.open(image, O_RDONLY_).error);
+        auto dir = guest.open(image, O_DIRECTORY_, true);
+        CHECK(dir.error && dir.value == ENOTDIR_);
+        auto fd = guest.open(image, O_RDONLY_, true);
+        CHECK(!fd.error);
+        guest.setCacheImageLookup({});
+        stat64_ info{};
+        CHECK(!guest.stat(fd.value, info).error && info.ino == 0x180001000ull && info.mode == 0100444);
+        CHECK(!guest.close(fd.value).error && guest.open(image, O_RDONLY_, true).error);
+    }
+    {
         // Stock daemons open their temporary directory and cache with
         // O_UNIQUE in combination with different no-follow flags.
         using namespace idroid::darwin;

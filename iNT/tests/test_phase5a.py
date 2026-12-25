@@ -326,6 +326,24 @@ class BootEvidence(unittest.TestCase):
         rx = worker + mutex + grant
         self.assertEqual(evidence(tx, rx)["quartzCore9c42"], [
             {"bytes": 72, "sendLine": 5, "receiveLine": 7}, {"bytes": 72, "sendLine": 8, "receiveLine": 9}])
+
+        # Setup can park a complex commit before dropping the CoverSheet context.
+        wait92 = (MSG + "400000001 5c80130013 ca03 9c4200000603 1 0 0 "
+                  "ipc=send-wait port=ca03 id=9c42 size=92 -> waiting thread=1\n")
+        retry92 = " ipc=send port=ca03 id=9c42 size=92 kr=0resumed thread=1 -> 0\n"
+        worker92 = worker.replace("size=72", "size=92")
+        parked = wait92 + retry92
+        paired = evidence(parked + last + parked.replace("ca03", "ce03"),
+                          worker92 + end + worker92.replace("47903", "4a903"))
+        self.assertEqual(paired["quartzCore9c42"], [{"bytes": 92, "sendLine": 5, "receiveLine": 7}])
+        self.assertEqual(paired["quartzCoreResumed9c42"], [{"bytes": 92, "sendLine": 8, "receiveLine": 9}])
+        for invalid in (wait92.replace("5c8", "480") + retry92, wait92.replace("0603 1", "0603 0") + retry92,
+                        wait92.replace("size=92", "size=72") + retry92, wait92 + retry92.replace("92", "72"),
+                        wait92 + retry92.replace("ca03", "ce03"), wait92 + retry92.replace("thread=1", "thread=2"),
+                        wait92 + retry92.replace("kr=0", "kr=1"), retry92):
+            self.assertIsNone(evidence(invalid, worker92))
+        self.assertIsNone(evidence(parked, worker))
+
         for invalid in (retry + resume, wait, wait + wait + retry + resume, wait + retry + work,
                         wait + retry + resume.replace("34", "35"), wait + retry.replace("kr=0", "kr=1") + resume,
                         wait + retry.replace("ca03", "cb03") + resume, wait + retry + work + "resumed thread=34 -> 1\n"):
@@ -432,6 +450,33 @@ class BootEvidence(unittest.TestCase):
                        "DeviceManagement.framework/DMDConfigurationDatabaseModel.momd"):
             self.assertIn("System/Library/PrivateFrameworks/" + bundle, extra)
 
+    def test_d27_setup_and_home_resources(self):
+        paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
+        extra = set(paths.read_text(encoding="utf-8").splitlines())
+        for size in ("default", "medium", "large"):
+            preview = f"Applications/Setup.app/LTR-Light-{size}~iphone.ca"
+            self.assertIn(preview, extra)
+            self.assertIn(preview + "/assets", extra)
+        # Only Phone is an installed app on this OS volume. Keep the other
+        # Dock bundles in the directory LaunchServices scans for placeholders.
+        self.assertIn("Applications/MobilePhone.app", extra)
+        for app in ("MobileSafari", "MobileSMS", "Music"):
+            self.assertIn(f"System/Library/AppPlaceholders/{app}.app", extra)
+            self.assertNotIn(f"Applications/{app}.app", extra)
+        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI"):
+            self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
+        self.assertIn("Library/Wallpaper/DefaultWallpapers~iphone.plist", extra)
+        self.assertIn("Library/Wallpaper/Collections/Collections~iphone.plist", extra)
+        collection = "Library/Wallpaper/Collections/iOS_17~iphone.wallpaperCollection"
+        size = "390w-844h@3x~iphone"
+        wallpaper = f"{collection}/Wallpapers/7565.iOS_17-{size}.wallpaper"
+        self.assertIn(collection, extra)
+        self.assertIn(wallpaper, extra)
+        for layer in ("Background", "Floating"):
+            animation = f"{wallpaper}/7565.iOS_17_{layer}-{size}.ca"
+            self.assertIn(animation, extra)
+            self.assertIn(animation + "/assets", extra)
+
     def test_direct_keybag_worker_does_not_verify_the_user_service(self):
         workers = self.folder / "workers"
         workers.mkdir()
@@ -464,18 +509,20 @@ class BootEvidence(unittest.TestCase):
         budd = "com.apple.purplebuddy.budd"
         labels = ("com.apple.systemstatusd", "com.apple.analyticsd", "com.apple.iconservices.iconservicesagent",
                   budd, "com.apple.dmd", "com.apple.sleepd", "com.apple.managedconfiguration.profiled",
-                  "com.apple.mobile.keybagd", "com.apple.applekeystored",
+                  "com.apple.mobile.keybagd", "com.apple.applekeystored", "com.apple.pluginkit.pkd",
                   "com.apple.distnoted.xpc.daemon", "com.apple.followupd", "com.apple.configd")
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertIn("usr/libexec/seputil", extra)
         self.assertNotIn("usr/libexec/init_data_protection", extra)
         self.assertEqual(phase5a.SERVICES[budd], "/System/Library/PrivateFrameworks/SetupAssistant.framework/budd")
+        self.assertEqual(phase5a.SERVICES["com.apple.pluginkit.pkd"], "/usr/libexec/pkd")
         self.assertEqual(phase5a.SERVICES["com.apple.distnoted.xpc.daemon"], "/usr/sbin/distnoted")
         self.assertEqual(phase5a.SERVICES["com.apple.followupd"],
                          "/System/Library/PrivateFrameworks/CoreFollowUp.framework/followupd")
         self.assertNotIn(budd, phase5a.TARGETS)
-        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework"):
+        for framework in ("MobileKeyBag.framework", "AppleKeyStore.framework",
+                          "PlugInKitDaemon.framework"):
             self.assertIn("System/Library/PrivateFrameworks/" + framework, extra)
         for pid, label in enumerate(labels, 31):
             executable = phase5a.SERVICES[label]
@@ -967,7 +1014,16 @@ class BootEvidence(unittest.TestCase):
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
-            if "--capture-window-frame" in extra:
+            self.assertEqual("--boot-touch-test" in command, "--boot-touch-test" in extra)
+            if "--boot-touch-test" in extra:
+                touch = self.evidence / "touch"
+                self.assertEqual(command[-4:], ["--display", extra[extra.index("--display") + 1],
+                                                "--boot-touch-test", touch])
+                self.assertNotIn("--frame", command)
+                self.assertNotIn("input", kwargs)
+                self.assertNotIn("stdin", kwargs)
+                touch.mkdir()  # The host, not the collector, owns the new directory.
+            elif "--capture-window-frame" in extra:
                 self.assertEqual(command[-3:], ["--window", "--frame", self.evidence / "panel.bmp"])
             elif "--window" in extra:
                 self.assertEqual(command[-3:], ["--display", extra[extra.index("--display") + 1], "--window"])
@@ -1056,6 +1112,67 @@ class BootEvidence(unittest.TestCase):
             phase5a.main([*self.args, "--window"])
         run.assert_not_called()
         self.assertFalse(self.evidence.exists())
+
+    def test_boot_touch_test_requires_a_headless_display(self):
+        with patch.object(subprocess, "run") as run:
+            for options in ((), ("--display", "2x2", "--window"), ("--display", "2x2", "--capture-window-frame")):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, "--boot-touch-test", *options])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+
+    def test_boot_touch_test_is_diagnostic_even_with_a_matching_panel(self):
+        code, report = self.run_collector("--display", "2x2", "--boot-touch-test", panel=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["targetImagesVerified"])
+        self.assertTrue(report["bootTouchTest"])
+        self.assertEqual(report["bootTouchTestDir"], str(self.evidence / "touch"))
+        self.assertIn("do not verify", report["bootTouchTestLimitation"])
+        self.assertEqual(report["network"], "off")
+        self.assertEqual(report["display"], "2x2")
+        self.assertFalse(report["window"])
+        for key in ("panelOutput", "windowPaint", "windowSwipes"):
+            self.assertNotIn(key, report)
+        for key in ("firstFrame", "homeScreen", "interaction", "phase5A"):
+            self.assertEqual(report[key], "unverified")
+        report["bootShutdown"] = {"reason": "test-stop", "exitCode": 0, "line": 2}
+        self.assertTrue(phase5a.classify_runtime_exit(report)["clean"])
+        del report["bootTouchTest"]
+        self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
+
+    def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
+        default_dir = self.folder / "default-home-prefs"
+        self.args[-1] = str(default_dir)
+        self.evidence = default_dir
+        code, default_report = self.run_collector()
+        self.assertEqual(code, 0)
+        self.assertFalse(default_report["preparedHomePrefs"])
+        expected_paths = (
+            "mobile/Library/Preferences/com.apple.purplebuddy.plist",
+            "Managed Preferences/mobile/com.apple.springboard.plist",
+            "Managed Preferences/mobile/.GlobalPreferences.plist",
+        )
+        for rel in expected_paths:
+            self.assertFalse((default_dir / "var" / rel).exists())
+
+        seeded_dir = self.folder / "seeded-home-prefs"
+        self.args[-1] = str(seeded_dir)
+        self.evidence = seeded_dir
+        code, seeded_report = self.run_collector("--prepare-home-prefs")
+        self.assertEqual(code, 0)
+        self.assertTrue(seeded_report["preparedHomePrefs"])
+        self.assertIn("purplebuddy", seeded_report["limitation"])
+        buddy = plistlib.loads((seeded_dir / "var" / expected_paths[0]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertTrue(buddy["SetupDone"])
+        self.assertTrue(buddy["SetupFinishedAllSteps"])
+        self.assertTrue(buddy["ForceNoBuddy"])
+        self.assertEqual(buddy["Language"], "en-US")
+        self.assertEqual(buddy["Locale"], "en_US")
+        sb = plistlib.loads((seeded_dir / "var" / expected_paths[1]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(sb, {"SBDontLockEver": True, "SBDisallowGlassTime": True})
+        gp = plistlib.loads((seeded_dir / "var" / expected_paths[2]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(gp, {"CAEnableDeepFramebuffer": False})
 
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")

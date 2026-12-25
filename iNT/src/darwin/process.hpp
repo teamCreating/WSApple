@@ -513,6 +513,35 @@ class Process {
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 
+    Result preferenceWrite(uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
+        using namespace idroid::darwin;
+        using system_process::PreferenceWrite;
+        if (pid <= 1 || pid > INT32_MAX || !files.systemMode() || !files.hasSystemData() ||
+            !children || !credentials || !processSigning || !ports.canQueryTaskNames() ||
+            !PreferenceWrite::daemon(executablePath, *processSigning, ports.kernel.uid, ports.kernel.gid))
+            return {ESRCH_, true};
+        auto client = ports.observedIdentity(uint32_t(pid));
+        if (!client || !PreferenceWrite::client(*client, ports.peerImage(client->token()))) return {ESRCH_, true};
+        std::string op, path;
+        auto result = copyPath(operation, op, 80, false);
+        if (result.error) return result;
+        if (op != "file-write-data") return {ENOSYS_, true};
+        result = copyPath(argument, path, idroid::path::kMax, false);
+        if (result.error) return result;
+        if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+        auto file = files.open(path, 0, true);
+        uint64_t denied = 1;
+        if (!file.error) {
+            stat64_ info{};
+            result = fileStatus(file.value, info, &*client);
+            if (!result.error && files.systemDataFile(file.value)) denied = !PreferenceWrite::writable(*client, info);
+            files.close(file.value);
+            if (result.error) return result;
+        }
+        if (ports.trace) std::fprintf(stderr, " pref-version=%u denied=%u", client->version, uint32_t(denied));
+        return copyOut(output, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
         if (a[1] == 0x66 && files.systemMode()) {
@@ -549,6 +578,15 @@ class Process {
             // is still checked separately on each descriptor.
             struct { uint64_t result, pid, operation, type, argument; } check{};
             if (!copyIn(a[2], &check, sizeof check)) return {EFAULT_, true};
+            if (ports.trace && files.systemMode()) {
+                // Log the query even when the filter or peer is unsupported.
+                // Don't print the filter argument (e.g. a preference path).
+                std::string op;
+                const bool named = !copyPath(check.operation, op, 80, false).error && !op.empty() &&
+                    op.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-*") == std::string::npos;
+                std::fprintf(stderr, " sandbox-pid=%u filter=%llx op=%s", uint32_t(check.pid),
+                    (unsigned long long)check.type, named ? op.c_str() : "?");
+            }
             if (!check.type && !check.argument && files.systemMode()) {
                 if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
                 std::string op;
@@ -584,6 +622,8 @@ class Process {
                 return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
             }
             if (check.type != 0x41 && check.type != 1) return {ENOSYS_, true};
+            if (check.type == 1 && uint32_t(check.pid) != ports.selfPid)
+                return preferenceWrite(check.pid, check.operation, check.argument, check.result);
             if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
             std::string op;
             auto result = copyPath(check.operation, op);
@@ -1690,12 +1730,14 @@ class Process {
         return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
     }
 
-    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data) {
+    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
-        data.uid = ports.kernel.uid;
-        data.gid = ports.kernel.gid;
+        // Untracked data files project the querying user's IDs. Explicit
+        // shared ownership below always overrides this default.
+        data.uid = subject ? subject->uid : ports.kernel.uid;
+        data.gid = subject ? subject->gid : ports.kernel.gid;
         if (children && credentials && files.systemDataFile(fd)) {
             auto pool = children->sharedMemory();
             BootMemory::Lock lock(*pool);
@@ -3227,6 +3269,9 @@ public:
             ports.joinApplicationSession();
         ports.configurePasteboard(paths.localPasteboard, paths.isolatedPasteboard);
         cache = image.cache;
+        files.setCacheImageLookup([images = cache](std::string_view path) {
+            return images ? images->addressOf(path) : 0;
+        });
         loadDynamicRegion(paths);
         if (paths.init) ports.selfPid = 1;
         if (memory.supportsChildWait() && (paths.init || paths.systemChildren || !paths.spawnHelpers.empty())) {
@@ -3373,16 +3418,16 @@ public:
         }
         // Only the verified compositor acquired scanout above. Device
         // registration also needs the logical display installed by setDisplay.
-        if (ports.kernel.scanout && children && children->panel && children->panel->windowEnabled()) {
+        if (ports.kernel.scanout && children && children->panel && children->panel->touchEnabled()) {
             auto panel = children->panel;
             auto pid = ports.selfPid;
             auto version = paths.systemAuditVersion;
             auto enabled = ports.enableDigitizer(
                 [panel, pid, version](bool enable) { return panel->setPointerSubscription(pid, version, enable); },
                 [panel, pid, version] { return panel->popPointer(pid, version); });
-            if (ports.trace) std::fprintf(stderr, "window-hid pid=%u version=%u device=%x enabled=%d\n",
-                                          pid, version, ports.kernel.digitizer, int(enabled));
-            if (enabled) {
+            if (ports.trace) std::fprintf(stderr, "%s-hid pid=%u version=%u device=%x enabled=%d\n",
+                panel->windowEnabled() ? "window" : "test", pid, version, ports.kernel.digitizer, int(enabled));
+            if (enabled && panel->windowEnabled()) {
                 ports.kernel.panelPower = [panel, pid, version](uint32_t token) {
                     panel->panelPower(pid, version, token);
                 };
