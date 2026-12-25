@@ -2046,3 +2046,25 @@ Rebuilt `iuwp.exe` and `iUWPUIKit.dylib`. Verified:
   - **EXIT 0**, `mig=1` = **0**, `mig=24` = **425**, `mig=23` = **0**.
   - 24 kHz WASAPI: `123` writes × **exact `1,024` frames** = `125,952`, `empty_before_refill=0` (`target=3600`, `mean_padding_frames=2423.46`).
   - 48 kHz WASAPI: `11,106` writes × **exact `256` frames** = `2,843,136` (**zero ragged writes**), `empty_before_refill` fell **15 → 2** (`target=7200`, `mean_padding_frames=6524.11` = ~136 ms headroom).
+
+## 2026-12-25T19:19:58.1526733+08:00 — Phase 5B wake-before-requeue scheduling and buffer-gated audio pacing
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Fix severe comb-filtering / standing-wave audio distortion (and erratic `dspTime`-driven note-fall bursts) reported after expanding the WASAPI buffer to 150 ms. Traced analysis of `av-20261225T185932+0800` confirmed all guest clocks run at exact **1.000×** (`mach_absolute_time` = `24.0026–24.0046 MHz`, `CACurrentMediaTime` / `CADisplayLink` = `1.00×`), while `engines/ios/unicorn.cpp::schedule()` pushed `current` back onto `ready` **before** calling `collect()` (`pollWaits`). Because FMOD's CoreAudio render callback signals a semaphore to wake its mixer thread after reading each 256-frame block, `pump()` immediately re-ran ahead of the woken mixer thread in bursts up to 28 calls (`max_ahead = 23`; `1,526` times ahead by `> 3` blocks), wrapping FMOD's small ring buffer and repeating ~21.3 ms audio slices.
+
+Changes:
+- `engines/ios/unicorn.cpp`: Defer `ready.push_back(current)` until **after** `collect()` in `schedule()` so woken threads (semaphore, ulock, condvar, Mach IPC) run ahead of the signaller.
+- `iNT/src/guest/audio.m`: In `pump()`, pace real-time callbacks with `usleep(1000)` only once at least 25% of the endpoint ring buffer is queued (`remaining <= u->capacity - u->capacity / 4`), so startup and low-buffer recovery fill immediately while steady-state playback stays in 1:1 lockstep with the producer mixer thread.
+
+Phigros 4.2.0 build 5 traced comparison (default 150 ms buffer, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 120 --trace`):
+| Config | `max_ahead` | `>1` | `>2` | `>3` | 48 kHz `empty_before_refill` | `mean_padding` | `ratio` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`e8c211b`) | 23 | 2,917 | 2,184 | 1,526 | 2 | 6,524.11 | — |
+| `unicorn.cpp` yield only (`av-20261225T191539+0800`) | 18 | 105 | 65 | 40 | 1 | 6,524.08 | 1.002 |
+| Yield + always `usleep(1000)` (`av-20261225T191322+0800`) | 1 | 0 | 0 | 0 | 26 | 6,016.45 | 0.997 |
+| **Yield + gated `usleep(1000)` (`av-20261225T191746+0800`)** | **6** | **12** | **11** | **7** | **2** | **6,177.00** | **1.001** |
+
+In `av-20261225T191746+0800` (**EXIT 0**, `mig=1` = **0**, `mig=24` = **424**, 24 kHz `empty_before_refill=0`): **10,578 / 10,590 (99.89%)** FMOD mixer semaphore signals ran in exact 1:1 lockstep (`ahead=1`), and all 12 `>1` events occurred in a single 29 ms dip (`t = 30.066..30.095 s`) — a **99.54%** reduction in `>3` wraps. All `10,589` 48 kHz writes were exact 256-frame blocks (`2,710,784` frames).
+
+Regression suites: `audio.py` **2/2 OK**, `runtime.py` **39/39 OK**, `firmware.py` (`mutex`/`condition`/`rwlock`) **3/3 OK**, `gpu.py` **6/6 OK**.

@@ -155,6 +155,12 @@ static void *pump(void *context) {
         if (error) break;
         if (calls == 1 || calls == 32)
             LOG("callbacks=%u submitted=%llu nonzero=%llu\n", calls, sent, nonzero);
+        // Pace real-time callbacks once at least a quarter of the ring buffer
+        // is filled so startup/recovery fill immediately while steady-state
+        // playback stays in lockstep with the producer mixer thread.
+        unsigned remaining = (unsigned)room > n ? (unsigned)room - n : 0;
+        if (preferredSeconds > 0 && u->running && remaining <= u->capacity - u->capacity / 4)
+            usleep(1000);
     }
     LOG("stopped callbacks=%u submitted=%llu nonzero=%llu error=%d\n", calls, sent, nonzero, error);
     u->running = 0;

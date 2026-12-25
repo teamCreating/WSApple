@@ -122,13 +122,14 @@ class Engine final : public Memory {
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
         auto reason = std::exchange(action, Switch::none);
+        bool requeue = false;
         if (reason == Switch::park) {
             if (!current) throw std::runtime_error("cannot park main thread");
             idle.push_front(current);
         } else if (reason != Switch::retire) {
             contexts[current].save(uc);
             contexts[current].synchronization = process.synchronization();
-            if (reason != Switch::wait) ready.push_back(current);
+            requeue = reason != Switch::wait;
         }
         auto collect = [&] {
             return process.pollWaits([&](size_t thread, Result result) {
@@ -142,6 +143,9 @@ class Engine final : public Memory {
         };
         bool service = process.awaitingService();
         auto next = collect();
+        // Queue threads woken by current ahead of current so signallers yield
+        // to their consumers/producers instead of outrunning small ring buffers.
+        if (requeue) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
             if (runnable(idle) != idle.end()) {
