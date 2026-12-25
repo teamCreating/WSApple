@@ -613,10 +613,7 @@ public:
             std::span<const uint8_t> data;
             if (chosen && m.remote == chosen) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
-                static constexpr auto name = ioNodeData("chosen");
-                static constexpr auto triple = ioNodeData("\x03\0\0");
-                if (q->key == "name") data = name;
-                if (q->key == "display-scale" && knownPhonePanel()) data = triple;
+                data = ioChosenProperty(q->key, knownPhonePanel());
             } else if (m.remote && (m.remote == buttons || m.remote == product)) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
                 data = m.remote == product ? ioProductProperty(q->key) : ioButtonsProperty(q->key);

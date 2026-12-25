@@ -686,6 +686,12 @@ static int deviceTreeButtons(bool d27ap) {
     CHECK(!property(product, "artwork-display-gamut", "P3"));
     CHECK(!property(product, "graphics-featureset-class", "APPLE8"));
     CHECK(!property(chosen, "display-scale", 3u));
+    CHECK(!property(chosen, "certificate-production-status", 1u));
+    CHECK(!property(chosen, "certificate-security-mode", 1u));
+    CHECK(!property(chosen, "effective-production-status-ap", 0u));
+    CHECK(!property(chosen, "effective-production-status-sep", 1u));
+    CHECK(!property(chosen, "effective-security-mode-ap", 1u));
+    CHECK(!property(chosen, "effective-security-mode-sep", 1u));
     iuwp::KernelMessages::IOObject client{0, app.kernel.framebuffer};
     iuwp::KernelMessages::SwapReply offer{};
     iuwp::IOSurfaceStore surfaces;

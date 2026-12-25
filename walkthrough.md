@@ -1213,3 +1213,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 根因核验：`Setup`（pid 46，`workers/46.stderr.log:L72223`）查询 `com.apple.mobileactivationd`，`mobileactivationd`（pid 38，`var/mobile/Library/Logs/mobileactivationd/mobileactivationd.log.0`）记录 `Could not find an activation record.` 与 `Activation State: Unactivated`，`data_ark.plist` 记录 `-BrickState: True`。因此原版 iOS 24C69 在未激活状态下不提供离线 `Continue Without Wi-Fi`。按仓库约束（不伪造激活记录或绕过向导状态），主屏、Dock、壁纸与打开 `Settings` 仍未达成且保持 `unverified`。
 
 发送 `36.stop.req` 干净退出：`phase5a.json` 为 `runtimeExitCode=0`、`timedOut=false`、`targetImagesVerified=true`、`exitClassification.category=test-stop`（`clean=true`）、`com.apple.pluginkit.pkd` 的 `imageVerified=true`/`proxyVerified=true`、`com.apple.mobileactivationd` 已核验、`preferencesInFinalIconState.DesiredIconState.plist={"pageIndex0":0,"iconIndex0":17}`，全部 46 个工作进程 `guest abort` / `Library not loaded` 计数为 0。`firstFrame`/`homeScreen`/`interaction`/`phase5A` 保持 `unverified`，`settingsRoundTrip.launched=false`。
+
+## 2026-12-25 21:55:58 UTC+08:00 · Phase 5A · IOKit /chosen 补充降级熔丝状态
+
+对比本地 iDroid `tools/fwprep/registry.go` 与 `mobileactivationd.log.0`（原为 `is_prodfused_demoted: false`、`should_hactivate: false`、`Activation State: Unactivated`），在 `iNT/src/ipc/io_registry.hpp` 新增 `ioChosenProperty()` 并由 `iNT/src/ipc/mig.hpp` 复用，向 D27AP `IODeviceTree:/chosen` 暴露 6 个只读熔丝属性：`certificate-production-status=1`、`certificate-security-mode=1`、`effective-production-status-ap=0`、`effective-production-status-sep=1`、`effective-security-mode-ap=1`、`effective-security-mode-sep=1`，其余行为保持不变。
+
+在 `iNT/tests/trust_ports.cpp` 补充 6 项断言。构建 `iNT/build/trust_ports-home.exe` 并运行通过；构建 `iNT/build/iuwp-home.exe` 成功。
