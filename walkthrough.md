@@ -1998,3 +1998,15 @@ Rebuilt `pointer.exe`, `touch.o`, `iuwp.exe`, and `iUWPUIKit.dylib`. Verified:
 - `iNT/build/pointer.exe`: **EXIT 0**.
 - `iNT/tests/runtime.py`: **39/39 OK** (6.842 s).
 - `iNT/tests/gpu.py`: **6/6 OK** (4.772 s).
+
+## 2026-12-25T18:28:00.7366306+08:00 — Phase 5B Phigros 4.2.0 live gameplay hit verification (score 0025484)
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Orientation check (untraced, `--display 1280x720`, `av-20261225T182305+0800`, `EXIT 0` in `93.77 s`):
+- Passing a landscape panel (`--display 1280x720`) caused UIKit to rotate Phigros into a portrait `720×1280` drawable. Visual inspection confirmed the cyan Tap note falling cleanly toward the white judgement line at `y ≈ 0.80` (score remained `0000000` because test taps were at `y = 0.5` before notes reached the line).
+- `--display 720x1280` is the intended physical portrait panel size: UIKit rotates landscape-only apps such as Phigros into crisp native `1280×720` landscape drawables, and `desktop.cpp` fits/rescales the resizable `WS_OVERLAPPEDWINDOW` cleanly via `viewport()` and `mapPointer()`.
+
+End-to-end live rhythm gameplay hit verification (untraced, `--display 720x1280 --metal-frames-only --instruction-limit 300000000000 --timeout-ms 300000`, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 800` followed by 45 `--tap 0.5,0.80 --wait-frames 8` pairs, `av-20261225T182541+0800`):
+- **EXIT 0**, elapsed **`112.31 s`** (~1,460 drawables including synchronous BMP writes), zero draw rejections, zero `NSInvalidArgumentException`, zero aborts/crashes.
+- Visual inspection of `frame.png` (**`1280×720`** native landscape) confirms crisp `Introduction EZ Lv.1` live gameplay with the top-left progress bar advancing, pause `||` button, judgement line, and live score reaching **`0025484`** (up from `0000000`), proving end-to-end touch delivery, hit judgement, and scoring work cleanly.
