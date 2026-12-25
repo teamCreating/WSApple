@@ -165,6 +165,13 @@ int iuwp_submit_metal(const void *bgra, unsigned width, unsigned height, unsigne
     return submitPixels(IUWP_PRESENT_METAL, bgra, width, height, stride);
 }
 
+int iuwp_submit_metal_resident(uint32_t handle, uint32_t width, uint32_t height) {
+    if (!handle || !width || !height) return -1;
+    Message message;
+    message.request = (Request){{0}, {0, 1}, 0, width, height, handle, IUWP_BGRA_PREMULTIPLIED};
+    return exchange(&message, IUWP_PRESENT_METAL_RESIDENT, sizeof(Request), sizeof(Reply));
+}
+
 int iuwp_submit_layers(const void *bgra, unsigned width, unsigned height, unsigned count) {
     Message message;
     message.request = (Request){{0}, {0, 1}, (uintptr_t)bgra, width, height, count, IUWP_BGRA_PREMULTIPLIED};

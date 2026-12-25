@@ -1139,7 +1139,15 @@ int main(void) {
         layer.framebufferOnly = 1;
         id fbDrawable = [layer nextDrawable];
         if (!fbDrawable || ![[fbDrawable texture] isFramebufferOnly]) return 23;
-        [fbDrawable release];
+        attachment.texture = [fbDrawable texture];
+        attachment.clearColor = colors[1];
+        id fbFrame = [queue commandBuffer];
+        id fbClear = [fbFrame renderCommandEncoderWithDescriptor:pass];
+        if (!fbClear) return 24;
+        [fbClear endEncoding];
+        [fbFrame presentDrawable:fbDrawable];
+        [fbFrame commit];
+        if ([fbFrame status] != 4 || !matches([fbDrawable texture], expected[1])) return 25;
         layer.framebufferOnly = 0;
         attachment.texture = [drawable texture];
         attachment.clearColor = colors[0];

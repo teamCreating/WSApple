@@ -1668,9 +1668,18 @@ typedef struct { double width, height; } LayerSize;
 - (int)submit {
     os_unfair_lock_lock(&_texture->lock);
     int status = -1;
-    if (!presented && syncColor(_texture, 0)) {
-        status = iuwp_submit_metal(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
-        GPU_TRACE(4, "present %lux%lu status=%d\n", _texture.width, _texture.height, status);
+    if (!presented) {
+        _Bool resident = isResidentColor(_texture) && _texture.pixelFormat == bgra8 &&
+                         _texture->attachment && (_texture->dirty & colorAspect);
+        if (resident) {
+            status = iuwp_submit_metal_resident(_texture->attachment,
+                                                (uint32_t)_texture.width,
+                                                (uint32_t)_texture.height);
+        } else if (syncColor(_texture, 0)) {
+            status = iuwp_submit_metal(_texture->pixels, _texture.width, _texture.height, _texture.width * 4);
+        }
+        GPU_TRACE(4, "present %lux%lu resident=%d status=%d\n",
+                  _texture.width, _texture.height, (int)resident, status);
         presented = !status;
     }
     os_unfair_lock_unlock(&_texture->lock);

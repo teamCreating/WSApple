@@ -932,6 +932,28 @@ public:
             }
             return response(m, 0, std::bit_cast<std::array<uint32_t, 40>>(input));
         }
+        if (m.id == IUWP_PRESENT_METAL_RESIDENT) {
+            if (request.size() != 56 || field<uint32_t>(request.data() + 24) != 0 ||
+                field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
+            if (!gpuCommand) return response(m, badId);
+            uint64_t address = field<uint64_t>(request.data() + 32);
+            auto width = field<uint32_t>(request.data() + 40);
+            auto height = field<uint32_t>(request.data() + 44);
+            auto handle = field<uint32_t>(request.data() + 48);
+            auto format = field<uint32_t>(request.data() + 52);
+            constexpr uint32_t maxSide = IUWP_GPU_MAX_DIMENSION, maxBytes = IUWP_GPU_MAX_BYTES;
+            if (address || !handle || format != IUWP_BGRA_PREMULTIPLIED || !width || !height ||
+                width > maxSide || height > maxSide || uint64_t(width) * height > maxBytes / 4)
+                return response(m, invalidArgument);
+            Frame frame{width, height, std::vector<uint8_t>(size_t(width) * height * 4), 1};
+            if (!gpuCommand(IuwpReadAspect, handle, 0, {}, width, height, frame.bgra))
+                return response(m, 5);
+            retained = {};
+            frame.imeCaret = caret;
+            frame.metalDrawable = true;
+            present(std::move(frame));
+            return response(m, 0);
+        }
         bool subtree = m.id == IUWP_PRESENT_SUBTREE;
         bool sceneRequest = subtree || m.id == IUWP_PRESENT_RETAINED;
         bool edges = m.id == IUWP_PRESENT_LIST_EDGES;

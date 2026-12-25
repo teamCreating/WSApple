@@ -115,7 +115,7 @@ class GPU(unittest.TestCase):
             for name in ("render_small.metallib", "render_flat.metallib"):
                 shutil.copyfile(shaders / name, root / "App" / name)
 
-            def launch(program, code, enabled=True, frame=None):
+            def launch(program, code, enabled=True, frame=None, extra=()):
                 env = os.environ.copy()
                 env.pop("WSM_REIMS_DLL", None)
                 if enabled:
@@ -127,7 +127,7 @@ class GPU(unittest.TestCase):
                     command += ["--window"]
                 if frame is not None:
                     command += ["--frame", frame]
-                command += [root / "App" / program]
+                command += [*extra, root / "App" / program]
                 p = subprocess.run(command,
                                    env=env, capture_output=True, timeout=45)
                 self.assertEqual(p.returncode, code, (p.stdout, p.stderr[-1600:]))
@@ -139,7 +139,7 @@ class GPU(unittest.TestCase):
             self.assertIn(b"Metal device unavailable", launch("metal", 1, enabled=False).stderr)
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
             capture = root / "metalpass.bmp"
-            result = launch("metalpass", 0, frame=capture)
+            result = launch("metalpass", 0, frame=capture, extra=("--wait-frames", "1"))
             self.assertIn(b"iUWPGPU draw vertices=3 status=0", result.stderr)
             self.assertNotIn(b"iUWPGPU execution failed", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=2 ", result.stderr)
@@ -149,6 +149,9 @@ class GPU(unittest.TestCase):
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized, sampled and resident readbacks.
             self.assertIn(b"iUWPGPU nextDrawable 37.0x19.0 format=80", result.stderr)
+            self.assertIn(b"mig=24 ", result.stderr)
+            self.assertIn(b"iUWPGPU present 37x19 resident=1 status=0", result.stderr)
+            self.assertIn(b"mig=23 ", result.stderr)
             self.assertIn(b"iUWPGPU commit encoders=2 drawable=0 status=4", result.stderr)
             with Image.open(capture, formats=["BMP"]) as image:
                 self.assertEqual(image.size, (37, 19))

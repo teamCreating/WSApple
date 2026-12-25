@@ -1962,3 +1962,23 @@ Implement standard read-only `MTLTexture`/`MTLResource` metadata getters on `IUW
 Extended `iNT/tests/system/metalpass.m` to assert `isFramebufferOnly`, `allowGPUOptimizedContents`, `isSparse`, `parentTexture`, and `resourceOptions` on regular textures and `CAMetalLayer` drawables (`framebufferOnly = 0` and `1`). Rebuilt strict `iUWPGPU.bundle` (`-Wall -Wextra -Werror`) and strict `metalpass`; all 6 tests in `iNT/tests/gpu.py` passed in 4.874 s.
 
 Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 100` (`av-20261225T180700+0800`): Privacy Policy persisted across runs (single tap on `Touch to start` opened Calibration directly), exited `0` at drawable `405` (`46,701.649 ms`, median `71.925 ms`, P95 `147.616 ms`, zero rejections/exceptions), clearing `d=384` (`Loaded Objects now: 3374`). Audio: 24 kHz `empty_before_refill=0` in 461 writes; 48 kHz `empty_before_refill=15` in 10,143 writes (`2,428,936` frames, `target=2280`). Next: wait longer post-back-arrow to capture the loaded live chart / menu screen.
+
+## 2026-12-25T18:20:58.7636318+08:00 — Phase 5B iOS zero-guest-copy resident Metal presentation
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Add `IUWP_PRESENT_METAL_RESIDENT` (MIG ID 24) and `iuwp_submit_metal_resident(handle, width, height)` across `iNT/src/guest/present.h`, `iNT/src/guest/present.c`, `iNT/src/ipc/mig.hpp`, and `iNT/src/guest/metal.m` to eliminate the redundant guest-RAM readback and 3.6 MiB guest→host pixel copy on resident `CAMetalLayer` drawables:
+- `iuwp_submit_metal_resident` packs the GPU attachment handle in the `stride` slot with `address = 0` and `format = IUWP_BGRA_PREMULTIPLIED`.
+- `KernelMessages::submit` validates the 56-byte message, NDR header, `gpuCommand`, zero `address`, nonzero `handle`, format, and dimensions, then reads the color aspect directly into host `Frame::bgra` via `IuwpReadAspect` and presents with `metalDrawable = true` while clearing `retained` and consuming `stagedCaret`.
+- `-[IUWPGPUDrawable submit]` selects `iuwp_submit_metal_resident` when `isResidentColor(_texture) && _texture.pixelFormat == bgra8 && _texture->attachment && (_texture->dirty & colorAspect)`, leaving `dirty & colorAspect` set so subsequent CPU readbacks (`getBytes:`) still synchronize accurately, and falls back to `syncColor` + `iuwp_submit_metal` otherwise.
+
+Extended `iNT/tests/system/metalpass.m` to present a clear-only `framebufferOnly = 1` `CAMetalLayer` drawable (verifying `matches([fbDrawable texture], expected[1])` afterward) before the existing red+cyan-blit frame, and removed the redundant manual `[fbDrawable release]` on the autoreleased drawable. Updated `iNT/tests/gpu.py` to pass `--wait-frames 1` for `metalpass` and assert `mig=24`, `iUWPGPU present 37x19 resident=1 status=0`, and `mig=23`.
+
+Rebuilt `submit.o`, `iuwp.exe`, `iUWPUIKit.dylib`, `iUWPGPU.bundle`, and `metalpass` (strict `-Wall -Wextra -Werror`). All 6 tests in `iNT/tests/gpu.py` passed in 4.773 s.
+
+Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 60 --tap 0.057,0.060 --wait-frames 240 --trace` (`av-20261225T181909+0800` vs prior `av-20261225T180908+0800`):
+- **EXIT 0**, **545 drawables**, `mig=24` = **545**, `mig=23` = **0** (100% resident presentation), zero draw rejections/exceptions.
+- Overall `[1..545]` span: `53,852.248 ms` → `52,743.923 ms` (median `64.184 ms`, P95 `115.242 ms`).
+- Live gameplay `[420..545]` span: `6,285.970 ms`, median **`61.583 ms` → `50.527 ms`** (**19.8 FPS**, 18.0% faster), P95 **`69.987 ms` → `56.167 ms`** (19.7% faster), including synchronous BMP capture writes.
+- Visual inspection of `frame.png` (`1280×720`) confirms clean `Introduction EZ Lv.1` tutorial rendering (`"The score is at the top right corner"`, pause `||`, crisp judgement line, `0000000` score HUD).
+- Audio: 24 kHz WASAPI `113,313` frames (`target=2400`, `clock_status=0`); 48 kHz WASAPI `2,717,896` frames submitted across `11,348` writes, `15` `empty_before_refill` observations (`mean_padding_frames=1562.61`, `target=1800`).
