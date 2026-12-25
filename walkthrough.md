@@ -1225,3 +1225,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 参照 iDroid `tools/fwprep/data.go`，在 `iNT/tests/phase5a.py` 增加可选参数 `--prepare-home-prefs`（默认关闭，不影响常规冷启动）。开启时仅在新建数据卷写入三份二进制 plist：`mobile/Library/Preferences/com.apple.purplebuddy.plist`（完成向导标记与 `en-US`/`en_US`）、`Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=true`、`SBDisallowGlassTime=true`）、`Managed Preferences/mobile/.GlobalPreferences.plist`（`CAEnableDeepFramebuffer=false`），并在报告中标记 `preparedHomePrefs=true` 与限制说明。
 
 在 `iNT/tests/test_phase5a.py` 新增 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists`（修正 `plistlib.FMT_BINARY` 需传入 naive UTC `datetime`）。53 项单元测试全部通过。
+
+## 2026-12-25 23:08:23 +08:00 · WSApple iOS system scanout GPU path
+
+在新分支 `perf/wsapple-ios-system-gpu` 中，让 Phase 5A system-mode 窗口默认尝试 D3D11 DirectComposition。启动面板纹理使用 `DXGI_ALPHA_MODE_IGNORE`，保留 iOS framebuffer 的不透明像素语义；设备或合成失败时沿用已有 D2D/GDI 回退。SwapEnd 现在先校验 IOSurface，再在持有 surface 锁期间按源行距直接写进 BootPanel 共享缓冲，省去临时整帧 vector 和一次 12 MB 级复制；stamp 仍在完整写入后发布。更新 `trust_ports` 让同步 sink 检查直写像素。
+
+验证：`trust_ports` 编译并运行通过；Windows x64 宿主 `iuwp-gpu.exe` 编译通过。编译输出包含已有聚合初始化及 Windows 头文件顺序警告。该改动只加速宿主窗口扫描输出并减少一次 CPU 搬运；来宾 `IOAcceleratorES` / Metal 仍未实现，因此不代表 QuartzCore 来宾渲染已 GPU 加速。

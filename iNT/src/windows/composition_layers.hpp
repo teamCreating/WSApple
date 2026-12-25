@@ -400,7 +400,8 @@ public:
             auto& layer = layers[count++];
             if (FAILED(device->CreateVisual(layer.visual.GetAddressOf())) ||
                 FAILED(device->CreateSurface(width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
-                           DXGI_ALPHA_MODE_PREMULTIPLIED, layer.surface.GetAddressOf())) ||
+                           frame.boot.sequence ? DXGI_ALPHA_MODE_IGNORE : DXGI_ALPHA_MODE_PREMULTIPLIED,
+                           layer.surface.GetAddressOf())) ||
                 FAILED(layer.visual->SetContent(layer.surface.Get())) ||
                 FAILED(root->AddVisual(layer.visual.Get(), TRUE, below))) return fail("add layer", trace);
             damageWhole(layer);

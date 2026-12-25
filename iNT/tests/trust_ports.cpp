@@ -1173,7 +1173,10 @@ static int mobileFramebuffer() {
         if (++attempts == 1 || surface != source || token != wait[4]) return false;
         BootPanel::Stamp stamp{13, 23, token, surface, 0};
         if (!producer.publish(frame, stamp)) return false;
-        captured = std::move(frame);
+        captured.width = frame.width;
+        captured.height = frame.height;
+        captured.bgra.resize(size_t(frame.width) * frame.height * 4);
+        if (!frame.copyScanout || !frame.copyScanout(captured.bgra.data(), size_t(frame.width) * 4)) return false;
         return true;
     };
     // A compositor's initial power-off clears three empty layers. No

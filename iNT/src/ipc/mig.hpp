@@ -311,10 +311,14 @@ public:
             height != std::round(double(display.height) * display.scale) ||
             word(0xec) || word(0xf0) || word(0x14c) || word(0x150) ||
             word(0x154) != width || word(0x158) != height) return Store::unsupported;
+        if (auto error = surfaces.validateScanout(id, width, height, size_t(width) * 4)) return error;
         Frame frame{};
         frame.width = width;
         frame.height = height;
-        if (auto error = surfaces.snapshot(id, width, height, frame.bgra)) return error;
+        frame.boot.surface = id;
+        frame.copyScanout = [&surfaces, id, width, height](uint8_t* pixels, size_t stride) {
+            return surfaces.copyTo(id, width, height, pixels, stride) == 0;
+        };
         if (!scanout(std::move(frame), token, id)) return 0xe00002bc; // kIOReturnError
         blackSwap = replace || black ? token : 0;
         primaryVisible = true;

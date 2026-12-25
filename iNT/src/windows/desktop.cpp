@@ -1184,7 +1184,7 @@ int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mo
     desktop.trace = trace;
     desktop.layerServer = std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_LAYER_SERVER=1") != paths.environment.end();
-    desktop.composition.enabled = desktop.layerServer || std::find(paths.environment.begin(), paths.environment.end(),
+    desktop.composition.enabled = boot || desktop.layerServer || std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_DIRECT_COMPOSITION=1") != paths.environment.end();
     desktop.create(title, paths.display, paths.runtime.empty() ? std::filesystem::path{} : paths.home);
     return desktop.run(std::move(paths), std::move(runGuest));

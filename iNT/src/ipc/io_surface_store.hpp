@@ -291,9 +291,7 @@ public:
         return View{e.layout, {e.pixels, static_cast<const uint8_t*>(e.pixels.get())}, !e.busy()};
     }
 
-    // Only the current task's delivered, unlocked mappings can be scanned out.
-    // Neither guest pointers nor writable aliases escape the scheduler turn.
-    uint32_t snapshot(uint32_t id, uint32_t width, uint32_t height, std::vector<uint8_t>& pixels) const {
+    uint32_t validateScanout(uint32_t id, uint32_t width, uint32_t height, size_t destinationStride) const {
         auto source = view(id);
         if (!source) return missing;
         if (!source->displayable) return busy;
@@ -303,19 +301,38 @@ public:
         if (p.format != surfaceBGRA || p.bytesPerElement != 4 || p.width != width || p.height != height)
             return unsupported;
         const uint64_t pitch = uint64_t(width) * 4;
-        if (!pitch || !height || pitch > p.stride || uint64_t(p.stride) * height + p.offset > p.allocSize)
-            return bad;
+        if (destinationStride < pitch || !pitch || !height || pitch > p.stride ||
+            uint64_t(p.stride) * height + p.offset > p.allocSize) return bad;
         if (pitch * height > (64u << 20)) return noMemory;
-        try {
-            pixels.resize(size_t(pitch * height));
-        } catch (const std::bad_alloc&) { return noMemory; }
+        return 0;
+    }
+
+    // Copy into the destination while the IOSurface lease is locked, avoiding
+    // an intermediate frame allocation and a second full-frame copy.
+    uint32_t copyTo(uint32_t id, uint32_t width, uint32_t height, uint8_t* pixels,
+                    size_t destinationStride) const {
+        if (!pixels) return bad;
+        if (auto error = validateScanout(id, width, height, destinationStride)) return error;
+        auto source = view(id);
+        if (!source || !source->displayable) return busy;
+        const auto& p = source->layout;
+        const uint64_t pitch = uint64_t(width) * 4;
         auto& e = entries.at(id);
         if (e.shared && InterlockedCompareExchange(&e.header()->lock, 1, 0)) return busy;
         auto src = source->backing.get() + p.offset;
         for (size_t y = 0; y < height; ++y)
-            std::memcpy(pixels.data() + y * pitch, src + y * p.stride, size_t(pitch));
+            std::memcpy(pixels + y * destinationStride, src + y * p.stride, size_t(pitch));
         if (e.shared) InterlockedExchange(&e.header()->lock, 0);
         return 0;
+    }
+
+    // Standalone display clients still receive an owned, tightly packed frame.
+    uint32_t snapshot(uint32_t id, uint32_t width, uint32_t height, std::vector<uint8_t>& pixels) const {
+        uint64_t size = uint64_t(width) * height * 4;
+        if (!size || size > (64u << 20)) return noMemory;
+        try { pixels.resize(size_t(size)); }
+        catch (const std::bad_alloc&) { return noMemory; }
+        return copyTo(id, width, height, pixels.data(), size_t(width) * 4);
     }
 
     // iokit_user_client_trap on an open IOCoreSurfaceRoot connection.
