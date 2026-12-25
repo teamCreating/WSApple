@@ -18,12 +18,11 @@ std::optional<PointerChange> windowPointer(PointerQueue& pointers, RECT r, UINT 
         if (!pointers.push(IUWP_POINTER_CANCEL, id)) return {};
         return PointerChange{IUWP_POINTER_CANCEL, {}};
     };
-    auto active = pointers.contact();
     bool press = message == WM_POINTERDOWN;
     if (press) {
-        if (active || !IS_POINTER_PRIMARY_WPARAM(flags) || !IS_POINTER_FIRSTBUTTON_WPARAM(flags) ||
-            IS_POINTER_CANCELED_WPARAM(flags)) return {};
-    } else if (active != id) return {};
+        if (pointers.hasContact(id) || pointers.hasContact(1) ||
+            !IS_POINTER_INCONTACT_WPARAM(flags) || IS_POINTER_CANCELED_WPARAM(flags)) return {};
+    } else if (!pointers.hasContact(id)) return {};
     if (message == WM_POINTERCAPTURECHANGED || IS_POINTER_CANCELED_WPARAM(flags) ||
         (message == WM_POINTERUPDATE && !IS_POINTER_INCONTACT_WPARAM(flags))) return cancel();
 

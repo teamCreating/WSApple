@@ -62,19 +62,21 @@ __attribute__((objc_root_class))
 
 enum { began, moved, stationary, ended, cancelled };
 enum {
+    maxTouches = 10,
     handType = 3, collection = 2, displayIntegrated = 0x80000,
     rangeMask = 1, touchMask = 2, positionMask = 4, cancelMask = 0x80,
     majorRadius = 0xb0014, minorRadius = 0xb0015
 };
 
-// Main thread only. A missed press owns the pointer until release, but has
-// no UITouch. Entering a view during that gesture must not start a new one.
+// Main thread only. A missed press owns its pointer slot until release, but
+// has no UITouch. Entering a view during that gesture must not start a new one.
 static struct {
     UIWindow *window;
     UITouch *touch;
     uint32_t pointer;
     double start;
-} active;
+    float x, y;
+} slots[maxTouches];
 
 static _Bool methods(id object, const SEL *required) {
     for (; *required; ++required)
@@ -82,9 +84,31 @@ static _Bool methods(id object, const SEL *required) {
     return 1;
 }
 
-static void releaseTouch(void) {
-    [active.touch release];
-    active.touch = 0;
+static void releaseSlotTouch(int index) {
+    [slots[index].touch release];
+    slots[index].touch = 0;
+}
+
+static void clearSlot(int index) {
+    releaseSlotTouch(index);
+    [slots[index].window release];
+    slots[index].window = 0;
+    slots[index].pointer = 0;
+    slots[index].start = 0;
+    slots[index].x = 0;
+    slots[index].y = 0;
+}
+
+static int findSlot(uint32_t id) {
+    for (int i = 0; i < maxTouches; ++i)
+        if (slots[i].window && slots[i].pointer == id) return i;
+    return -1;
+}
+
+static int freeSlot(void) {
+    for (int i = 0; i < maxTouches; ++i)
+        if (!slots[i].window) return i;
+    return -1;
 }
 
 static _Bool machTicks(uint64_t ns, uint64_t *ticks) {
@@ -99,12 +123,12 @@ static _Bool machTicks(uint64_t ns, uint64_t *ticks) {
     return 1;
 }
 
-static int deliver(const IuwpPointer *p, long phase, HIDEvent hand, HIDEvent finger) {
-    UIWindow *window = active.window;
+static int deliver(UIWindow *window, const IuwpPointer *p, long phase, int changedIdx,
+                   const int *activeIdx, int activeCount, HIDEvent hand, const HIDEvent *fingers) {
     UIApplication *app = [UIApplication sharedApplication];
     if (![app respondsToSelector:@selector(_touchesEventForWindow:)]) return -1;
     UIEvent *event = [app _touchesEventForWindow:window];
-    UITouch *touch = active.touch;
+    UITouch *touch = slots[changedIdx].touch;
     if (!methods(event, (SEL[]){@selector(_clearTouches), @selector(_setHIDEvent:),
             @selector(_setTimestamp:), @selector(_addTouch:forDelayedDelivery:),
             @selector(_removeTouch:), 0})) return -1;
@@ -118,70 +142,116 @@ static int deliver(const IuwpPointer *p, long phase, HIDEvent hand, HIDEvent fin
     CGRect b = [window bounds];
     CGPoint point = {b.origin.x + p->x * b.size.width, b.origin.y + p->y * b.size.height};
     double now = p->time_ns / 1e9;
+    HIDEvent changedFinger = 0;
+    for (int k = 0; k < activeCount; ++k) {
+        if (activeIdx[k] == changedIdx) {
+            changedFinger = fingers[k];
+            break;
+        }
+    }
     [touch setPhase:phase];
     [touch setTimestamp:now];
     [touch _setLocationInWindow:point resetPrevious:phase == began];
-    [touch _setHidEvent:finger];
+    [touch _setHidEvent:changedFinger];
     [event _clearTouches];
     [event _setHIDEvent:hand];
     [event _setTimestamp:now];
     if (phase == began) {
-        [touch _setIsFirstTouchForView:1];
-        [touch setInitialTouchTimestamp:active.start];
+        [touch setInitialTouchTimestamp:slots[changedIdx].start];
         [touch setTapCount:1];
         UIView *hit = [window hitTest:point withEvent:event];
         if (!hit) {
-            releaseTouch();
+            releaseSlotTouch(changedIdx);
             return 0;
         }
+        _Bool firstForView = 1;
+        for (int k = 0; k < activeCount; ++k) {
+            int j = activeIdx[k];
+            if (j != changedIdx && [slots[j].touch view] == hit) {
+                firstForView = 0;
+                break;
+            }
+        }
+        [touch _setIsFirstTouchForView:firstForView];
         [touch setView:hit];
     }
-    [event _addTouch:touch forDelayedDelivery:0];
+    for (int k = 0; k < activeCount; ++k) {
+        int j = activeIdx[k];
+        UITouch *t = slots[j].touch;
+        if (j != changedIdx) {
+            [t setPhase:stationary];
+            [t setTimestamp:now];
+            [t _setHidEvent:fingers[k]];
+        }
+        [event _addTouch:t forDelayedDelivery:0];
+    }
     [app sendEvent:event];
-    // UIKit may cancel the contact synchronously during dispatch.
-    long current = [touch phase];
-    if (current == began || current == moved) [touch setPhase:stationary];
-    if (current == ended || current == cancelled) {
-        [event _removeTouch:touch];
-        releaseTouch();
+    // UIKit may cancel any active contact synchronously during dispatch.
+    for (int k = 0; k < activeCount; ++k) {
+        int j = activeIdx[k];
+        UITouch *t = slots[j].touch;
+        long current = [t phase];
+        if (current == began || current == moved) [t setPhase:stationary];
+        if (current == ended || current == cancelled) {
+            [event _removeTouch:t];
+            releaseSlotTouch(j);
+        }
     }
     return 0;
 }
 
-static int digitizer(const IuwpPointer *p, long phase) {
+static int digitizer(UIWindow *window, const IuwpPointer *p, long phase, int changedIdx) {
     uint64_t ticks;
     if (!machTicks(p->time_ns, &ticks)) return -1;
-    unsigned pressed = phase == began || phase == moved;
-    unsigned mask = phase == moved ? positionMask : rangeMask | touchMask;
-    if (phase == began) mask |= positionMask;
-    if (phase == cancelled) mask |= cancelMask;
-    HIDEvent hand = IOHIDEventCreateDigitizerEvent(0, ticks, handType, 0, 0, mask, 0,
-        p->x, p->y, 0, 0, 0, 1, pressed, collection | displayIntegrated);
-    if (!hand) return -1;
-    // One physical finger slot. ioswine uses slot + 2 as its path identity.
-    HIDEvent finger = IOHIDEventCreateDigitizerFingerEvent(0, ticks, 0, 2, mask,
-        p->x, p->y, 0, pressed, 0, pressed, pressed, displayIntegrated);
-    if (!finger) {
-        CFRelease(hand);
-        return -1;
+    int activeIdx[maxTouches];
+    int activeCount = 0;
+    for (int i = 0; i < maxTouches; ++i) {
+        if (slots[i].window == window && slots[i].touch)
+            activeIdx[activeCount++] = i;
     }
-    unsigned context = [active.window respondsToSelector:@selector(_contextId)] ? [active.window _contextId] : 0;
+    unsigned anyPressed = (phase == began || phase == moved) || activeCount > 1;
+    unsigned handMask = phase == moved ? positionMask : rangeMask | touchMask;
+    if (phase == began) handMask |= positionMask;
+    if (phase == cancelled) handMask |= cancelMask;
+    HIDEvent hand = IOHIDEventCreateDigitizerEvent(0, ticks, handType, 0, 0, handMask, 0,
+        p->x, p->y, 0, 0, 0, 1, anyPressed, collection | displayIntegrated);
+    if (!hand) return -1;
+    HIDEvent fingers[maxTouches] = {0};
+    for (int k = 0; k < activeCount; ++k) {
+        int i = activeIdx[k];
+        _Bool isChanged = i == changedIdx;
+        unsigned fMask = isChanged ? handMask : 0;
+        unsigned fPressed = isChanged ? (phase == began || phase == moved) : 1;
+        // ioswine uses slot + 2 as the finger path identity.
+        HIDEvent finger = IOHIDEventCreateDigitizerFingerEvent(0, ticks, (uint32_t)i, (uint32_t)(i + 2),
+            fMask, slots[i].x, slots[i].y, 0, fPressed, 0, fPressed, fPressed, displayIntegrated);
+        if (!finger) {
+            for (int m = 0; m < k; ++m) CFRelease(fingers[m]);
+            CFRelease(hand);
+            return -1;
+        }
+        IOHIDEventSetFloatValue(finger, majorRadius, 0);
+        IOHIDEventSetFloatValue(finger, minorRadius, 0);
+        IOHIDEventAppendEvent(hand, finger, 0);
+        fingers[k] = finger;
+    }
+    unsigned context = [window respondsToSelector:@selector(_contextId)] ? [window _contextId] : 0;
     if (context) {
-        BKSHIDEventSetDigitizerInfo(hand, context, 0, 0, 0, active.start, 1);
+        BKSHIDEventSetDigitizerInfo(hand, context, 0, 0, 0, slots[changedIdx].start, 1);
         IOHIDEventSetSenderID(hand, context);
     }
-    IOHIDEventSetFloatValue(finger, majorRadius, 0);
-    IOHIDEventSetFloatValue(finger, minorRadius, 0);
-    IOHIDEventAppendEvent(hand, finger, 0);
-    int result = deliver(p, phase, hand, finger);
-    CFRelease(finger);
+    int result = deliver(window, p, phase, changedIdx, activeIdx, activeCount, hand, fingers);
+    for (int k = 0; k < activeCount; ++k) CFRelease(fingers[k]);
     CFRelease(hand);
     return result;
 }
 
-// Borrow the hit-test target while UIKit still owns the current touch.
+// Borrow the hit-test target while UIKit still owns a current touch.
 void *iuwp_touched_view(void) {
-    return active.touch && [active.touch phase] != cancelled ? [active.touch view] : 0;
+    for (int i = 0; i < maxTouches; ++i)
+        if (slots[i].touch && [slots[i].touch phase] != cancelled)
+            return [slots[i].touch view];
+    return 0;
 }
 
 int iuwp_deliver_pointer(void *window, const IuwpPointer *event) {
@@ -196,25 +266,34 @@ int iuwp_deliver_pointer(void *window, const IuwpPointer *event) {
         default: return -1;
     }
     @autoreleasepool {
+        int idx = findSlot(event->id);
         if (phase == began) {
-            if (active.window) return -1;
-            active.touch = [objc_getClass("UITouch") new];
-            if (!active.touch) return -1;
-            active.window = [(UIWindow *)window retain];
-            active.pointer = event->id;
-            active.start = event->time_ns / 1e9;
+            if (idx >= 0) return -1;
+            idx = freeSlot();
+            if (idx < 0) return -1;
+            slots[idx].touch = [objc_getClass("UITouch") new];
+            if (!slots[idx].touch) return -1;
+            slots[idx].window = [(UIWindow *)window retain];
+            slots[idx].pointer = event->id;
+            slots[idx].start = event->time_ns / 1e9;
+            slots[idx].x = event->x;
+            slots[idx].y = event->y;
         } else {
-            if (active.window != window || active.pointer != event->id) return -1;
-            // A recognizer can also cancel a touch between pointer samples.
-            long previous = [active.touch phase];
-            if (previous == ended || previous == cancelled) releaseTouch();
+            if (idx < 0 || slots[idx].window != window) return -1;
+            if (phase != cancelled) {
+                slots[idx].x = event->x;
+                slots[idx].y = event->y;
+            }
         }
-        int result = active.touch ? digitizer(event, phase) : 0;
-        if (result || phase == ended || phase == cancelled) {
-            if (active.touch) releaseTouch();
-            [active.window release];
-            active.window = 0;
+        // A recognizer can cancel any active touch between pointer samples.
+        for (int i = 0; i < maxTouches; ++i) {
+            if (slots[i].window == window && slots[i].touch) {
+                long previous = [slots[i].touch phase];
+                if (previous == ended || previous == cancelled) releaseSlotTouch(i);
+            }
         }
+        int result = slots[idx].touch ? digitizer((UIWindow *)window, event, phase, idx) : 0;
+        if (result || phase == ended || phase == cancelled) clearSlot(idx);
         return result;
     }
 }

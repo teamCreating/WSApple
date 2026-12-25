@@ -423,7 +423,7 @@ int main() {
     CHECK(!q.push(IUWP_POINTER_MOVE, 1, *point));
     CHECK(q.push(IUWP_POINTER_DOWN, 1, *origin));
     CHECK(!q.wheel(*point, .25f));
-    CHECK(!q.push(IUWP_POINTER_DOWN, 2, *origin));
+    CHECK(!q.push(IUWP_POINTER_DOWN, 1, *origin));
     CHECK(!q.push(IUWP_POINTER_CANCEL, 2) && q.contact() == 1);
     for (unsigned i = 1; i <= 1000; ++i)
         CHECK(q.push(IUWP_POINTER_MOVE, 1, {i / 1000.f, .5f}));
@@ -541,5 +541,89 @@ int main() {
     CHECK(matches(q.pollInput(), IUWP_KEY_ESCAPE));
     CHECK(matches(q.pollInput(), IUWP_KEY_TEXT, u"x"));
     CHECK(q.pushKey(IUWP_KEY_DELETE) && !q.poll() && !q.pollInput());
+
+    // Multi-touch: 4 simultaneous contacts with interleaved moves and non-LIFO release.
+    {
+        PointerQueue mt;
+        for (uint32_t id : {10u, 11u, 12u, 13u})
+            CHECK(mt.push(IUWP_POINTER_DOWN, id, {id / 20.f, .25f}));
+        CHECK(mt.activeContacts().size() == 4 && mt.hasContact(12u) && !mt.hasContact(99u));
+        CHECK(!mt.wheel(*point, .25f) && !mt.swipe(*origin, *point));
+        for (unsigned step = 1; step <= 6; ++step)
+            CHECK(mt.push(IUWP_POINTER_MOVE, 11u, {.1f * step, .5f}));
+        CHECK(mt.push(IUWP_POINTER_MOVE, 13u, {.9f, .5f}));
+        CHECK(mt.push(IUWP_POINTER_UP, 11u, {.7f, .5f}));
+        CHECK(mt.push(IUWP_POINTER_UP, 13u, {.95f, .5f}));
+        CHECK(mt.activeContacts().size() == 2 && mt.hasContact(10u) && mt.hasContact(12u));
+        CHECK(mt.push(IUWP_POINTER_CANCEL, 10u));
+        CHECK(mt.push(IUWP_POINTER_UP, 12u, {.6f, .75f}));
+        CHECK(!mt.contact() && mt.activeContacts().empty());
+        uint64_t prev = 0;
+        unsigned moves11 = 0;
+        while (auto ev = mt.poll()) {
+            CHECK(ev->time_ns > prev);
+            prev = ev->time_ns;
+            if (ev->id == 11u && ev->phase == IUWP_POINTER_MOVE) ++moves11;
+        }
+        CHECK(moves11 == IUWP_MOVE_HISTORY);
+    }
+
+    // Multi-touch: enforce 10-contact limit and reuse freed slots.
+    {
+        PointerQueue mt;
+        for (uint32_t id = 20; id < 30; ++id)
+            CHECK(mt.push(IUWP_POINTER_DOWN, id, *point));
+        CHECK(mt.activeContacts().size() == 10);
+        CHECK(!mt.push(IUWP_POINTER_DOWN, 30u, *point));
+        CHECK(mt.push(IUWP_POINTER_UP, 24u, *edge));
+        CHECK(mt.push(IUWP_POINTER_DOWN, 30u, *origin));
+        CHECK(mt.activeContacts().size() == 10 && mt.hasContact(30u) && !mt.hasContact(24u));
+        for (auto id : mt.activeContacts()) CHECK(mt.push(IUWP_POINTER_CANCEL, id));
+        CHECK(mt.activeContacts().empty());
+    }
+
+    // Multi-touch via windowPointer: non-primary secondary finger alongside primary.
+    {
+        PointerQueue mtNative;
+        constexpr WORD secondary = POINTER_MESSAGE_FLAG_INCONTACT | POINTER_MESSAGE_FLAG_FIRSTBUTTON;
+        auto msg = [&](UINT m, WORD id, WORD flags, int x, int y) {
+            return windowPointer(mtNative, rect, m, MAKEWPARAM(id, flags), MAKELPARAM(x, y),
+                                 [](UINT32, UINT32*, POINTER_INFO*) { return false; });
+        };
+        CHECK(msg(WM_POINTERDOWN, 7, primary, -200, 220));
+        // Duplicate active native ID rejected; non-primary secondary finger accepted.
+        CHECK(!msg(WM_POINTERDOWN, 7, primary, -200, 220));
+        auto sec = msg(WM_POINTERDOWN, 8, secondary, -150, 220);
+        CHECK(sec && sec->phase == IUWP_POINTER_DOWN && sec->point.x == .75f);
+        CHECK(mtNative.activeContacts().size() == 2);
+        // Moving and lifting secondary independently preserves primary.
+        CHECK(msg(WM_POINTERUPDATE, 8, secondary, -150, 120));
+        CHECK(msg(WM_POINTERUP, 8, 0, -150, 120));
+        CHECK(mtNative.hasContact(0x10007u) && !mtNative.hasContact(0x10008u));
+        CHECK(msg(WM_POINTERUP, 7, 0, -200, 220) && mtNative.activeContacts().empty());
+        // If mouse (id 1) is held, windowPointer rejects a new touch contact.
+        CHECK(mtNative.push(IUWP_POINTER_DOWN, 1, *point));
+        CHECK(!msg(WM_POINTERDOWN, 9, primary, -200, 220));
+        CHECK(mtNative.push(IUWP_POINTER_UP, 1, *point));
+    }
+
+    // Backpressure: reserve 1 release slot per active contact.
+    {
+        PointerQueue bp;
+        CHECK(bp.push(IUWP_POINTER_DOWN, 1u, *origin));
+        CHECK(bp.push(IUWP_POINTER_DOWN, 2u, *point));
+        CHECK(bp.push(IUWP_POINTER_DOWN, 3u, *edge));
+        // 3 DOWNs queued, 3 held => 58 key events leave 3 reserved release slots.
+        unsigned keys = 0;
+        while (bp.pushKey(IUWP_KEY_DELETE)) ++keys;
+        CHECK(keys == 58); // 3 DOWN + 58 KEY + 3 reserved release slots == 64.
+        CHECK(!bp.push(IUWP_POINTER_DOWN, 4u, *origin));
+        CHECK(!bp.pushKey(IUWP_KEY_DELETE));
+        // All 3 held contacts can still release cleanly.
+        CHECK(bp.push(IUWP_POINTER_UP, 2u, *point));
+        CHECK(bp.push(IUWP_POINTER_CANCEL, 1u));
+        CHECK(bp.push(IUWP_POINTER_UP, 3u, *edge));
+        CHECK(bp.activeContacts().empty());
+    }
     return 0;
 }

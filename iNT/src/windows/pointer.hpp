@@ -7,6 +7,7 @@
 #include <span>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace iuwp {
 struct PointerPosition { float x, y; };
@@ -53,12 +54,33 @@ struct WheelBatch { uint64_t sequence; float delta; };
 class PointerQueue {
     friend class BootPointerGate;
     static constexpr size_t capacity = 64;
+    static constexpr size_t maxContacts = 10;
     std::mutex mutex;
     std::array<PendingInput, capacity> events{};
     size_t head = 0, count = 0;
-    std::optional<IuwpPointer> active;
+    std::array<std::optional<IuwpPointer>, maxContacts> contacts{};
     std::optional<PointerPosition> lastWheel;
     uint64_t lastPointerTime = 0, wheelSequence = 0;
+
+    size_t activeCount() const {
+        size_t n = 0;
+        for (const auto& c : contacts) if (c) ++n;
+        return n;
+    }
+
+    std::optional<IuwpPointer>* findContact(uint32_t id) {
+        for (auto& c : contacts) if (c && c->id == id) return &c;
+        return nullptr;
+    }
+
+    std::optional<IuwpPointer>* freeSlot() {
+        for (auto& c : contacts) if (!c) return &c;
+        return nullptr;
+    }
+
+    void clearContacts() {
+        for (auto& c : contacts) c.reset();
+    }
 
     static uint64_t timestamp() {
         using namespace std::chrono;
@@ -95,25 +117,42 @@ public:
 
     std::optional<uint32_t> contact() {
         std::lock_guard lock(mutex);
-        if (!active) return {};
-        return active->id;
+        for (const auto& c : contacts) if (c) return c->id;
+        return {};
+    }
+
+    bool hasContact(uint32_t id) {
+        std::lock_guard lock(mutex);
+        return findContact(id) != nullptr;
+    }
+
+    std::vector<uint32_t> activeContacts() {
+        std::lock_guard lock(mutex);
+        std::vector<uint32_t> ids;
+        for (const auto& c : contacts) if (c) ids.push_back(c->id);
+        return ids;
     }
 
 private:
     bool pushAt(uint32_t phase, uint32_t id, PointerPosition position, uint64_t time) {
-        // Reserve a slot for UP or CANCEL from the moment DOWN is accepted.
-        // Under backpressure skip whole new gestures, never orphan a contact.
+        // Reserve a slot for UP or CANCEL per active contact from the moment
+        // DOWN is accepted. Under backpressure skip whole new gestures, never
+        // orphan a contact.
+        std::optional<IuwpPointer>* slot = nullptr;
+        const size_t held = activeCount();
         if (phase == IUWP_POINTER_DOWN) {
-            if (active || count + 2 > events.size()) return false;
+            slot = freeSlot();
+            if (findContact(id) || !slot || count + held + 2 > events.size()) return false;
         } else {
-            if (!active || active->id != id) return false;
-            if (phase == IUWP_POINTER_CANCEL) position = {active->x, active->y};
+            slot = findContact(id);
+            if (!slot) return false;
+            if (phase == IUWP_POINTER_CANCEL) position = {(*slot)->x, (*slot)->y};
             else if (phase != IUWP_POINTER_MOVE && phase != IUWP_POINTER_UP) return false;
         }
         lastPointerTime = std::max(time, lastPointerTime + 1);
         IuwpPointer event{phase, id, position.x, position.y, lastPointerTime};
-        if (phase == IUWP_POINTER_UP || phase == IUWP_POINTER_CANCEL) active.reset();
-        else active = event;
+        if (phase == IUWP_POINTER_UP || phase == IUWP_POINTER_CANCEL) slot->reset();
+        else *slot = event;
         if (phase == IUWP_POINTER_MOVE) {
             // ioswine touch.c keeps the first pair for the pan threshold
             // and the last pair for velocity. Never compact across a key.
@@ -128,7 +167,7 @@ private:
                 prior(1) = event;
                 return true;
             }
-            if (count + 2 > capacity) {
+            if (count + held + 1 > capacity) {
                 if (moves) prior(1) = event;
                 return true;
             }
@@ -160,7 +199,7 @@ public:
 
     bool wheel(PointerPosition point, float delta, WheelBatch* batch = nullptr) {
         std::lock_guard lock(mutex);
-        if (active || !std::isfinite(delta) || !delta) return false;
+        if (activeCount() || !std::isfinite(delta) || !delta) return false;
         auto* last = count ? &events[(head + count - 1) % capacity] : nullptr;
         // Trackpads may send many partial detents between two UIKit ticks.
         // Coalesce only consecutive events over the same target.
@@ -188,7 +227,7 @@ public:
     // Application-mode replay still publishes the complete swipe at once.
     bool swipe(PointerPosition from, PointerPosition to) {
         std::lock_guard lock(mutex);
-        if (active || count) return false;
+        if (activeCount() || count) return false;
         const auto duration = swipeMs * 1'000'000;
         auto now = timestamp();
         auto start = std::max(lastPointerTime + 1, now > duration ? now - duration : uint64_t{1});
@@ -208,7 +247,8 @@ public:
         std::lock_guard lock(mutex);
         if (bool(clipboard.copy) != writesClipboard(key) || bool(clipboard.paste) != readsClipboard(key))
             return false;
-        const auto available = capacity - count - active.has_value();
+        const auto held = activeCount();
+        const auto available = count + held < capacity ? capacity - count - held : 0;
         if (key != IUWP_KEY_TEXT) {
             if (!available || !text.empty() || key < IUWP_KEY_DELETE || key == IUWP_KEY_WHEEL ||
                 key > IUWP_KEY_FORWARD_DELETE) return false;
@@ -252,7 +292,7 @@ public:
 
     bool pushDocumentDrop(TakeDocuments take) {
         std::lock_guard lock(mutex);
-        if (!take || count + active.has_value() == capacity) return false;
+        if (!take || count + activeCount() >= capacity) return false;
         auto& event = append();
         event.key = IUWP_INPUT_DOCUMENT_DROP;
         event.documents = std::move(take);
@@ -306,7 +346,7 @@ class BootPointerGate {
         if (!enabled || painted != version || eventTime < since || eventTime < paintedAt)
             return false;
         if (!active) {
-            queue.active.reset();
+            queue.clearContacts();
             while (queue.count) queue.pop();
             active = true;
         }
@@ -370,7 +410,7 @@ public:
         std::lock_guard input(queue.mutex);
         auto previous = std::exchange(swipeGeneration, 0);
         if (heldRoute || swipe || !painted.surface || !painted.sequence ||
-            !acceptLocked(queue, painted.epoch, paintedAt, eventTime) || queue.active || queue.count) return false;
+            !acceptLocked(queue, painted.epoch, paintedAt, eventTime) || queue.activeCount() || queue.count) return false;
         if (down) {
             swipePressed = eventTime;
             swipeGeneration = generation;

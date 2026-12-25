@@ -1982,3 +1982,19 @@ Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 dra
 - Live gameplay `[420..545]` span: `6,285.970 ms`, median **`61.583 ms` → `50.527 ms`** (**19.8 FPS**, 18.0% faster), P95 **`69.987 ms` → `56.167 ms`** (19.7% faster), including synchronous BMP capture writes.
 - Visual inspection of `frame.png` (`1280×720`) confirms clean `Introduction EZ Lv.1` tutorial rendering (`"The score is at the top right corner"`, pause `||`, crisp judgement line, `0000000` score HUD).
 - Audio: 24 kHz WASAPI `113,313` frames (`target=2400`, `clock_status=0`); 48 kHz WASAPI `2,717,896` frames submitted across `11,348` writes, `15` `empty_before_refill` observations (`mean_padding_frames=1562.61`, `target=1800`).
+
+## 2026-12-25T18:22:51.3408677+08:00 — Phase 5B iOS 10-contact multi-touch support
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Extend the host pointer queue, Win32 pointer adapter, desktop window dispatcher, and guest `touch.m` delivery bridge from single-contact to **up to 10 simultaneous contacts** for rhythm-game chords and holds:
+- `iNT/src/windows/pointer.hpp`: Replaced single `active` slot with `std::array<std::optional<IuwpPointer>, 10> contacts{}`; added `hasContact(id)`, `activeContacts()`, and locked helpers (`activeCount`, `findContact`, `freeSlot`, `clearContacts`). Reserved one release slot per active contact under backpressure across `pushAt`, `pushKey`, and `pushDocumentDrop`; blocked `wheel`/`swipe` whenever any contact is held; updated `BootPointerGate` to clear all contacts on route change.
+- `iNT/src/windows/window_pointer.hpp`: Allowed non-primary secondary `WM_POINTERDOWN` touch contacts (requiring `IS_POINTER_INCONTACT_WPARAM(flags)` and rejecting duplicate active IDs, held mouse `1`, and canceled flags); checked `pointers.hasContact(id)` for updates, releases, and cancels.
+- `iNT/src/windows/desktop.cpp`: `cancelContact()` cancels every active contact in `pointers.activeContacts()`; `pointer()` ends single-finger list preview when more than one contact is active; `mouse()` rejects `WM_LBUTTONDOWN` while any contact is active and checks `hasContact(1)` for move/up; `WM_CAPTURECHANGED` checks `hasContact(1)`.
+- `iNT/third_party/ioswine/touch.m`: Replaced single `active` state with a 10-slot `slots[10]` table tracking per-pointer `UIWindow`, `UITouch`, `start`, and normalized position (preserving missed-press slot ownership until release). Each event emits one `IOHIDEventCreateDigitizerEvent` hand containing one `IOHIDEventCreateDigitizerFingerEvent` child per active slot (`index = i`, `identity = i + 2`), updates stationary touches without resetting location, sets `_setIsFirstTouchForView:` only when no other active slot targets the same view, attaches all active touches to `UIEvent` before `sendEvent:`, transitions `began`/`moved` to `stationary`, and cleans up ended/cancelled touches.
+- `iNT/tests/pointer.cpp`: Updated duplicate/unknown-cancel assertions and added tests for 4 simultaneous contacts with non-LIFO release and per-ID move coalescing, the 10-contact limit and slot reuse, non-primary secondary finger delivery alongside primary in `windowPointer`, and per-contact release slot reservation under backpressure.
+
+Rebuilt `pointer.exe`, `touch.o`, `iuwp.exe`, and `iUWPUIKit.dylib`. Verified:
+- `iNT/build/pointer.exe`: **EXIT 0**.
+- `iNT/tests/runtime.py`: **39/39 OK** (6.842 s).
+- `iNT/tests/gpu.py`: **6/6 OK** (4.772 s).

@@ -536,9 +536,10 @@ struct Desktop {
 
     void cancelContact() {
         highSurrogate = 0;
-        if (auto id = pointers.contact()) {
+        auto ids = pointers.activeContacts();
+        if (!ids.empty()) {
             endPreview();
-            pointers.push(IUWP_POINTER_CANCEL, *id);
+            for (auto id : ids) pointers.push(IUWP_POINTER_CANCEL, id);
         }
         if (GetCapture() == window) ReleaseCapture();
     }
@@ -613,7 +614,7 @@ struct Desktop {
         OffsetRect(&r, origin.x, origin.y);
         if (auto change = windowPointer(pointers, r, message, flags, location, GetPointerInfoHistory)) {
             highSurrogate = 0;
-            if (change->phase == IUWP_POINTER_CANCEL) endPreview();
+            if (change->phase == IUWP_POINTER_CANCEL || pointers.activeContacts().size() > 1) endPreview();
             else preview(change->phase, change->point);
         }
     }
@@ -622,9 +623,7 @@ struct Desktop {
         if (!acceptsPointer()) return cancelContact();
         if (finished || image.bgra.empty()) return;
         bool press = message == WM_LBUTTONDOWN;
-        auto active = pointers.contact();
-        if (active && *active != 1) return;
-        if ((press && active) || (!press && !active)) return;
+        if (press ? pointers.contact().has_value() : !pointers.hasContact(1)) return;
         highSurrogate = 0;
         if (message == WM_MOUSEMOVE && !(buttons & MK_LBUTTON)) return cancelContact();
         auto r = viewport();
@@ -814,7 +813,7 @@ struct Desktop {
                 self->cancelContact();
                 break;
             case WM_CAPTURECHANGED:
-                if (self->pointers.contact() == 1) self->cancelContact();
+                if (self->pointers.hasContact(1)) self->cancelContact();
                 break;
             case WM_SETFOCUS:
                 if (self->boot) self->paintedAt = GetTickCount64();
