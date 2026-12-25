@@ -145,6 +145,7 @@ struct Mounts {
     std::function<bool(bool wheelOnly)> inputWaiting;
     PickDocument pickDocument;
     std::vector<std::string> environment;
+    std::vector<std::string> systemEnvironment;
     std::function<bool()> cancelled;
     bool interactive = false;
     NetworkMode network = NetworkMode::off;

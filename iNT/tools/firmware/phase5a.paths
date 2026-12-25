@@ -187,3 +187,14 @@ System/Library/ExtensionKit/Extensions/LegacyPoster.appex
 System/Library/ExtensionKit/Extensions/LoadingPoster.appex
 System/Library/ExtensionKit/Extensions/NullPoster.appex
 System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex
+usr/libexec/freezer_app_ranking_model.mlmodelc
+usr/libexec/freezer_app_ranking_model.mlmodelc/analytics
+usr/libexec/DuetActivityScheduler.momd
+System/Library/DuetActivityScheduler/Scheduler/BackgroundProcessingConfigurations.bundle
+System/Library/DuetActivityScheduler/Scheduler/DuetActivitySchedulerDaemon.bundle
+System/Library/DuetActivityScheduler/Scheduler/DuetActivitySchedulerDaemon.bundle/DuetActivityScheduler.momd
+System/Library/DuetActivityScheduler/Scheduler/Resources
+System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.COREOS_DRM_APRS.plist
+System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.COREOS_POWER_EXPERIENCE_POWER_TUNING.plist
+System/Library/Trial/NamespaceDescriptors/com.apple.Trial.NamespaceDescriptor.252.dasd.plist
+System/Library/CoreServices/IconsetResources.bundle

@@ -1129,6 +1129,7 @@ class BootEvidence(unittest.TestCase):
             "Managed Preferences/mobile/com.apple.springboard.plist",
             "Managed Preferences/mobile/.GlobalPreferences.plist",
             "mobile/Library/Preferences/com.apple.migration.plist",
+            "preferences/FeatureFlags/Domain/IconServices.plist",
         )
         for rel in expected_paths:
             self.assertFalse((default_dir / "var" / rel).exists())
@@ -1140,6 +1141,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(seeded_report["preparedHomePrefs"])
         self.assertIn("purplebuddy", seeded_report["limitation"])
+        self.assertIn("EnhancedGlass=false", seeded_report["limitation"])
         self.assertIn("Diagnostic subset.", seeded_report["limitation"])
         buddy = plistlib.loads((seeded_dir / "var" / expected_paths[0]).read_bytes(), fmt=plistlib.FMT_BINARY)
         self.assertTrue(buddy["SetupDone"])
@@ -1161,6 +1163,22 @@ class BootEvidence(unittest.TestCase):
             },
             "LastSystemVersion": "24C69",
         })
+        icon_flags = plistlib.loads((seeded_dir / "var" / expected_paths[4]).read_bytes(), fmt=plistlib.FMT_XML)
+        self.assertEqual(icon_flags, {
+            "EnhancedGlass": {"Enabled": False},
+            "debug_placeholder_icons": {"Enabled": False},
+            "interior_debug_content": {"Enabled": False},
+        })
+
+    def test_system_env_is_forwarded_and_recorded(self):
+        env_dir = self.folder / "system-env"
+        self.args[-1] = str(env_dir)
+        self.evidence = env_dir
+        code, report = self.run_collector("--system-env", "RB_DISABLE_GPU=1")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["systemEnv"], ["RB_DISABLE_GPU=1"])
+        idx = report["command"].index("--system-env")
+        self.assertEqual(report["command"][idx + 1], "RB_DISABLE_GPU=1")
 
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")

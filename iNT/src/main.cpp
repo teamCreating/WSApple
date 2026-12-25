@@ -131,6 +131,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             return {8, true};
         }
         target.environment = std::move(request.env);
+        target.systemEnvironment = paths.systemEnvironment;
+        system_process::mergeSystemEnvironment(target.environment, target.systemEnvironment);
         target.systemFiles = std::move(request.files);
         target.systemSignalMask = request.signalMask;
         target.systemGroup = request.group;
@@ -226,7 +228,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
         if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
-            state.arguments > maxStrings || state.environment > maxStrings ||
+            state.arguments > maxStrings || state.environment > maxStrings || state.systemEnvironment > maxStrings ||
+            (state.applicationChild && state.systemEnvironment) ||
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
@@ -341,6 +344,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
         for (uint32_t n = 0; n < state.environment; ++n) paths.environment.push_back(next());
+        for (uint32_t n = 0; n < state.systemEnvironment; ++n) paths.systemEnvironment.push_back(next());
         if (!input.empty()) return 125;
         view.reset();
         data.reset();
@@ -633,6 +637,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::filesystem::path> pickedFiles;
     bool cancelPicker = false;
     std::vector<std::string> environment;
+    std::vector<std::string> systemEnvironment;
     const wchar_t* runtime = nullptr;
     struct FrameStep {
         iuwp::PointerPosition point{};
@@ -700,7 +705,9 @@ int wmain(int argc, wchar_t** argv) {
             first += 2;
             continue;
         }
-        if (arg == L"--guest-env" && first + 1 < argc) {
+        if ((arg == L"--guest-env" || arg == L"--system-env") && first + 1 < argc) {
+            bool bootWide = arg == L"--system-env";
+            auto& targetEnv = bootWide ? systemEnvironment : environment;
             std::string entry;
             try { entry = utf8(argv[first + 1]); }
             catch (const std::runtime_error& error) {
@@ -711,13 +718,15 @@ int wmain(int argc, wchar_t** argv) {
             auto key = entry.substr(0, pos);
             if (!pos || pos == std::string::npos || key == "HOME" || key == "CFFIXED_USER_HOME" ||
                 key == "TMPDIR" || key.starts_with("DYLD_") ||
+                (bootWide && (key.starts_with("LD_") || key.starts_with("__XPC"))) ||
                 key == "FEATUREFLAGS_ENABLED" || key == "FEATUREFLAGS_DISABLED" || key == "IUWP_TRACE" ||
                 key == "IUWP_INTERACTIVE" ||
-                std::any_of(environment.begin(), environment.end(), [&](auto& e) { return e.starts_with(key + "="); })) {
-                std::fprintf(stderr, "expected --guest-env NAME=VALUE with a unique, non-reserved name\n");
+                std::any_of(targetEnv.begin(), targetEnv.end(), [&](auto& e) { return e.starts_with(key + "="); })) {
+                std::fprintf(stderr, "expected %s NAME=VALUE with a unique, non-reserved name\n",
+                             bootWide ? "--system-env" : "--guest-env");
                 return 2;
             }
-            environment.push_back(std::move(entry));
+            targetEnv.push_back(std::move(entry));
             first += 2;
             continue;
         }
@@ -905,10 +914,14 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
     }
+    if (!systemEnvironment.empty() && !boot) {
+        std::fprintf(stderr, "--system-env requires --boot\n");
+        return 2;
+    }
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -961,6 +974,8 @@ int wmain(int argc, wchar_t** argv) {
         paths.environment = std::move(environment);
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {
+            paths.systemEnvironment = std::move(systemEnvironment);
+            iuwp::system_process::mergeSystemEnvironment(paths.environment, paths.systemEnvironment);
             if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
             if (trace && bootClockDivisor > 1)
                 std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);

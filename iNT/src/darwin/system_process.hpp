@@ -80,7 +80,7 @@ struct Startup {
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
     uint64_t parentUniqueId = 0;
-    uint32_t arguments, environment, textBytes, timeout, descriptorCount, signalMask;
+    uint32_t arguments, environment, systemEnvironment = 0, textBytes, timeout, descriptorCount, signalMask;
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0;
@@ -92,6 +92,18 @@ struct Startup {
 inline constexpr size_t maxText = 128 * 1024, maxStrings = 1024;
 inline constexpr auto childIdentity = UINT32_MAX;
 inline constexpr auto maxStartup = sizeof(Startup) + maxBootDescriptors * sizeof(BootDescriptor) + maxText;
+
+inline void mergeSystemEnvironment(std::vector<std::string>& env, const std::vector<std::string>& systemEnv) {
+    for (const auto& entry : systemEnv) {
+        auto pos = entry.find('=');
+        if (!pos || pos == std::string::npos) continue;
+        std::string_view key(entry.data(), pos);
+        bool exists = std::any_of(env.begin(), env.end(), [&](std::string_view item) {
+            return item.size() > key.size() && item[key.size()] == '=' && item.compare(0, key.size(), key) == 0;
+        });
+        if (!exists) env.push_back(entry);
+    }
+}
 
 inline uint64_t makeProcessUniqueId() {
     uint64_t id;
@@ -834,7 +846,7 @@ public:
             WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
     }
 
-    template<class Write>
+        template<class Write>
     std::optional<Result> wait(int32_t selector, uint32_t group, bool noHang, Write write) {
         using namespace idroid::darwin;
         bool found = false;
@@ -863,7 +875,8 @@ public:
                   std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap, ForegroundGrant grantForeground,
                   const std::shared_ptr<const codesign::BootTrust>& trust, const Mounts* application,
                   bool suspended, bool wantsBootstrap, const spawn_abi::Policy& policy, bool trace,
-                  const std::shared_ptr<SharedEntry>& entry) {
+                  const std::shared_ptr<SharedEntry>& entry,
+                  const std::vector<std::string>& systemEnv = {}) {
         using namespace idroid::darwin;
         if (full()) {
             if (trace) std::fprintf(stderr, " child-table-full=%zu/%u", children.size(), processLimit - 1);
@@ -953,8 +966,16 @@ public:
             strings += application->bundleIdentifier;
             strings.push_back(0);
         }
-        for (const auto* vector : {&argv, &env}) {
+        std::vector<std::string> mergedEnv;
+        const auto& effectiveEnv = (!application && !systemEnv.empty()) ? (mergedEnv = env, mergeSystemEnvironment(mergedEnv, systemEnv), mergedEnv) : env;
+        for (const auto* vector : {&argv, &effectiveEnv}) {
             for (const auto& value : *vector) {
+                strings += value;
+                strings.push_back(0);
+            }
+        }
+        if (!application) {
+            for (const auto& value : systemEnv) {
                 strings += value;
                 strings.push_back(0);
             }
@@ -966,7 +987,8 @@ public:
         if (state.group == childIdentity) state.group = state.pid;
         if (state.session == childIdentity) state.session = state.pid;
         state.arguments = uint32_t(argv.size());
-        state.environment = uint32_t(env.size());
+        state.environment = uint32_t(effectiveEnv.size());
+        state.systemEnvironment = application ? 0u : uint32_t(systemEnv.size());
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};

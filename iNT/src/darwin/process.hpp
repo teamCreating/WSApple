@@ -123,6 +123,7 @@ class Process {
     uint64_t childInstructions = 0;
     uint32_t childTimeout = 0;
     bool childInteractive = false;
+    std::vector<std::string> systemEnvironment;
     std::function<Result(Mounts::Exec)> replaceImage;
     std::filesystem::path systemData;
     struct ThreadState {
@@ -1520,7 +1521,7 @@ class Process {
                                       [&](BootAudit audit) { return ports.markForeground(audit); },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
-                                      policy, ports.trace, registered);
+                                      policy, ports.trace, registered, systemEnvironment);
         if (child.error) return child;
         const auto pid = uint32_t(child.value);
         for (auto name : watchPorts) ports.watch(name, pid);
@@ -1896,10 +1897,10 @@ class Process {
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
         constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, flags = 0x40000;
         constexpr uint32_t fileID = 0x02000000;
-        constexpr uint32_t fullPath = 0x08000000, returned = 0x80000000;
+        constexpr uint32_t fullPath = 0x08000000, dataProtect = 0x40000000, returned = 0x80000000;
         constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
-                                   accessed | owner | group | mode | flags | fileID | fullPath | returned;
+                                   accessed | owner | group | mode | flags | fileID | fullPath | dataProtect | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
         struct Attributes {
             uint16_t count, reserved;
@@ -2036,7 +2037,7 @@ class Process {
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 3;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 1 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
@@ -2078,6 +2079,8 @@ class Process {
             }
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
+            // DATA_PROTECT_FLAGS: class D (4), matching F_GETPROTECTIONCLASS.
+            if (attrs.common & dataProtect) words[next++] = 4;
             // Mixed requests are common during URL traversal. Only mark the
             // applicable group as returned, even when reserving invalid slots.
             auto dirs = options & packInvalid ? attrs.directory : dirBits;
@@ -3258,6 +3261,7 @@ public:
             childInstructions = paths.instructionLimit;
             childTimeout = paths.timeoutMs;
             childInteractive = paths.interactive;
+            systemEnvironment = paths.systemEnvironment;
         }
         if (paths.systemPid) ports.selfPid = paths.systemPid;
         if (paths.notificationService) {
