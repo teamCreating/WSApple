@@ -84,6 +84,7 @@ class Engine final : public Memory {
     uint64_t remainingInstructions = 100'000'000;
     std::chrono::steady_clock::time_point deadline;
     uint32_t blocksUntilClockCheck = 0;
+    std::chrono::steady_clock::time_point nextChildCheck{};
     std::function<bool()> cancelled;
     bool closing() const { return cancelled && cancelled(); }
     // A single emulated CPU shares the address space and the process budget.
@@ -119,11 +120,14 @@ class Engine final : public Memory {
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
         auto reason = std::exchange(action, Switch::none);
+        // With no other ready thread the current CPU stays at the head
+        // through collect(). Only starting fresh work can displace it.
+        const bool keepCpu = reason == Switch::rotate && ready.empty();
         if (reason == Switch::park) {
             if (!current) throw std::runtime_error("cannot park main thread");
             idle.push_front(current);
         } else if (reason != Switch::retire) {
-            contexts[current].save(uc);
+            if (!keepCpu) contexts[current].save(uc);
             contexts[current].synchronization = process.synchronization();
             if (reason != Switch::wait) ready.push_back(current);
         }
@@ -146,13 +150,14 @@ class Engine final : public Memory {
                 // Sampling sockets and vnode watches advances their deadlines.
                 next = std::min(next, process.nextTimer());
             }
-            if (!ready.empty()) return resume(next);
+            if (!ready.empty()) return resume(next, keepCpu);
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
             process.waitForEvent(next, deadline, bool(cancelled));
             if (waitStart) cpuTiming.waits += ns() - waitStart;
             next = collect();
         }
+        if (keepCpu) contexts[current].save(uc);
         auto pthread = process.newPthread();
         current = pthread ? pthread : idle.front();
         if (!pthread) idle.pop_front();
@@ -169,13 +174,13 @@ class Engine final : public Memory {
         return call.pc;
     }
 
-    uint64_t resume(std::chrono::steady_clock::time_point next) {
+    uint64_t resume(std::chrono::steady_clock::time_point next, bool keepCpu) {
         using Clock = std::chrono::steady_clock;
         bool switched = current != ready.front();
         current = ready.front();
         ready.pop_front();
         auto& saved = contexts[current];
-        check(uc_context_restore(uc, saved.cpu.get()));
+        if (!keepCpu) check(uc_context_restore(uc, saved.cpu.get()));
         // A writer can restore the old value while the owner is asleep.
         // Drop its saved exclusive reservation before it can issue STLXR.
         if (switched) iuwp_clrex(uc);
@@ -245,9 +250,18 @@ class Engine final : public Memory {
         // Reuse the mandatory block hook across all guest thread switches.
         if (!engine.blocksUntilClockCheck) {
             auto now = std::chrono::steady_clock::now();
-            if (engine.closing() || now >= engine.deadline || engine.process.criticalChildExit()) {
+            if (engine.closing() || now >= engine.deadline) {
                 uc_emu_stop(uc);
                 return;
+            }
+            // Only coalesce scans inside long stretches of guest code.
+            // Syscalls and returns to the scheduler still check unconditionally.
+            if (now >= engine.nextChildCheck) {
+                if (engine.process.criticalChildExit()) {
+                    uc_emu_stop(uc);
+                    return;
+                }
+                engine.nextChildCheck = now + std::chrono::milliseconds(1);
             }
             if (engine.process.isSuspended()) {
                 // A peer can resume us before uc_emu_start returns.
