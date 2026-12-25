@@ -4,18 +4,57 @@
 #define oid_for(key) call(202, (word)lookup, 2, (word)oid, (word)&n, (word)(key), sizeof(key))
 #define query(words, dst) call(202, (word)oid, words, (word)(dst), (word)&n, 0, 0)
 
-static int arm64_machine(const unsigned char* s, word n) {
-    const char expected[] = "arm64";
-    if (n != sizeof expected) return 0;
+static int eq_str(const unsigned char* s, word n, const char* expected) {
+    word len = 0;
+    while (expected[len]) ++len;
+    if (n != len + 1) return 0;
     for (word i = 0; i < n; ++i)
-        if (s[i] != expected[i]) return 0;
+        if (s[i] != (unsigned char)expected[i]) return 0;
     return 1;
 }
 
-int main(void) {
+static int arm64_machine(const unsigned char* s, word n) {
+    return eq_str(s, n, "arm64");
+}
+
+int main(int argc, char** argv) {
     unsigned lookup[2] = {0, 3}, oid[2] = {0};
     word n = 0, value = 0;
     const volatile unsigned char *page = (const volatile unsigned char*)0xfffffc000ul;
+    if (argc > 1 && argv[1][0] == 'i') {
+        unsigned char buf[64];
+        if (named("hw.machine", 0, &n) || n != 11) return 30;
+        n = sizeof oid;
+        if (oid_for("hw.machine") || n != 8 || oid[0] != 6 || oid[1] != 1) return 31;
+        n = sizeof buf;
+        if (query(2, buf) || !eq_str(buf, n, "iPhone14,7")) return 32;
+        n = sizeof buf;
+        if (named("hw.machine", buf, &n) || !eq_str(buf, n, "iPhone14,7")) return 33;
+        if (call(274, (word)"hw.machine", 10, 0, 0, (word)"other", 5) != -1) return 34;
+        n = sizeof oid;
+        if (oid_for("hw.model") || n != 8 || oid[0] != 6 || oid[1] != 2) return 35;
+        n = sizeof buf;
+        if (query(2, buf) || !eq_str(buf, n, "D27AP")) return 36;
+        n = sizeof oid;
+        if (oid_for("hw.target") || n != 8 || oid[0] != 6 || oid[1] != 26) return 37;
+        n = sizeof buf;
+        if (query(2, buf) || !eq_str(buf, n, "D27AP")) return 38;
+        n = sizeof oid;
+        if (oid_for("hw.product") || n != 8 || oid[0] != 6 || oid[1] != 27) return 39;
+        n = sizeof buf;
+        if (query(2, buf) || !eq_str(buf, n, "iPhone14,7")) return 40;
+        if (call(274, (word)"hw.product", 10, 0, 0, (word)"other", 5) != -1) return 41;
+        n = sizeof buf;
+        if (named("hw.targettype", buf, &n) || !eq_str(buf, n, "D27")) return 42;
+        n = sizeof oid;
+        if (oid_for("kern.osversion") || n != 8 || oid[0] != 1 || oid[1] != 65) return 43;
+        n = sizeof buf;
+        if (query(2, buf) || !eq_str(buf, n, "24C69")) return 44;
+        n = sizeof buf;
+        if (named("kern.osproductversion", buf, &n) || !eq_str(buf, n, "27.3")) return 45;
+        if (call(274, (word)"kern.osproductversion", 21, 0, 0, (word)"1.0", 3) != -1) return 46;
+        return 0;
+    }
     if (named("hw.pagesize", 0, &n) || n != 8) return 1;
     if (oid_for("hw.pagesize") || n != 8 || oid[0] != 6 || oid[1] != 7) return 2;
     n = 4;

@@ -961,6 +961,43 @@ class SystemRoot(unittest.TestCase):
         p = self.run_image("sysctl")
         self.assertEqual((p.returncode, p.stderr), (0, b""))
 
+    def test_sysctl_iphone_firmware_profile(self):
+        core = self.root / "System/Library/CoreServices"
+        core.mkdir(parents=True, exist_ok=True)
+        plist = core / "SystemVersion.plist"
+        plist.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict>\n'
+            '<key>ProductBuildVersion</key><string>24C69</string>\n'
+            '<key>ProductName</key><string>iPhone OS</string>\n'
+            '<key>ProductVersion</key><string>27.3</string>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        p = self.run_image("sysctl", "iphone")
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        plist.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict>\n'
+            '<key>ProductBuildVersion</key><string>24C69</string>\n'
+            '<key>ProductName</key><string>macOS</string>\n'
+            '<key>ProductVersion</key><string>15.0</string>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        p = self.run_image("sysctl")
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+        plist.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<plist version="1.0"><dict>\n'
+            '<key>ProductName</key><string>iPhone OS</string>\n'
+            '<key>ProductName</key><string>iPhone OS</string>\n'
+            '</dict></plist>\n',
+            encoding="utf-8",
+        )
+        p = self.run_image("sysctl")
+        self.assertEqual((p.returncode, p.stderr), (0, b""))
+
     def test_installed_app(self):
         ipa = self.root.parent / "system.ipa"
         package(ipa, "org.iuwp.system", image=(BUILD / "sysroot").read_bytes())

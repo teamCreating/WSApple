@@ -3399,10 +3399,16 @@ public:
             auto data = idroid::commpage::page(address == kCommpage, ports.kernel.memorySize,
                                                 bool(image.auth), memory.hasThreadPointer());
             if (address == kCommpage) {
+                Sysctls::SystemVersion systemVersion{};
+                if (!paths.sysroot.empty()) {
+                    systemVersion = Sysctls::readSystemVersion(files);
+                    if (!paths.systemMode() && systemVersion.productName == "iPhone OS")
+                        hardware = Sysctls::Hardware::d27ap;
+                }
                 sysctls.configure(data, bool(image.auth), children ? int32_t(children->limit()) : 1,
                                   paths.systemMode() ? &files : nullptr, paths.systemMode() ? children.get() : nullptr,
                                   hardware);
-                if (!paths.sysroot.empty()) sysctls.loadBuildVersion(files);
+                if (!paths.sysroot.empty()) sysctls.applySystemVersion(systemVersion);
             }
             reserve(address, kPage, 1, data, false);
         }

@@ -58,32 +58,65 @@ class Sysctls {
                            {product.begin(), product.end()}, false});
     }
 
+    static std::string xmlStringValue(std::string_view xml, std::string_view keyName, std::string_view allowed) {
+        std::string key;
+        key.reserve(keyName.size() + 11);
+        key.append("<key>").append(keyName).append("</key>");
+        auto pos = xml.find(key);
+        if (pos == xml.npos || xml.find(key, pos + key.size()) != xml.npos) return {};
+        pos = xml.find_first_not_of(" \t\r\n", pos + key.size());
+        if (pos == xml.npos || !xml.substr(pos).starts_with("<string>")) return {};
+        pos += 8;
+        auto end = xml.find("</string>", pos);
+        if (end == xml.npos || end == pos || end - pos > 64) return {};
+        auto value = xml.substr(pos, end - pos);
+        if (value.find_first_not_of(allowed) != value.npos) return {};
+        return std::string(value);
+    }
+
 public:
     enum class Hardware { generic, d27ap };
+    struct SystemVersion {
+        std::string build;
+        std::string productVersion;
+        std::string productName;
+    };
 
     // The OS volume provides SystemVersion as a flat XML property list.
-    // Leave the key absent for missing or unrecognized firmware metadata.
-    void loadBuildVersion(Files& files) {
+    // Leave fields empty for missing or unrecognized firmware metadata.
+    static SystemVersion readSystemVersion(Files& files) {
         auto fd = files.open("/System/Library/CoreServices/SystemVersion.plist", idroid::darwin::O_RDONLY_);
-        if (fd.error) return;
+        if (fd.error) return {};
         std::array<char, 16384> data;
         auto r = files.readAt(fd.value, 0, data.data(), DWORD(data.size()));
         files.close(fd.value);
-        if (r.error || r.value >= data.size()) return;
+        if (r.error || r.value >= data.size()) return {};
         std::string_view xml(data.data(), r.value);
-        constexpr std::string_view key = "<key>ProductBuildVersion</key>";
-        auto pos = xml.find(key);
-        if (pos == xml.npos || xml.find(key, pos + key.size()) != xml.npos) return;
-        pos = xml.find_first_not_of(" \t\r\n", pos + key.size());
-        if (pos == xml.npos || !xml.substr(pos).starts_with("<string>")) return;
-        pos += 8;
-        auto end = xml.find("</string>", pos);
-        if (end == xml.npos || end == pos || end - pos > 64) return;
-        auto build = xml.substr(pos, end - pos);
-        if (build.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-") != build.npos) return;
-        std::vector<uint8_t> value(build.begin(), build.end());
-        value.push_back(0);
-        entries.push_back({"kern.osversion", {1, 65}, std::move(value), false});
+        constexpr std::string_view versionChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.-";
+        constexpr std::string_view nameChars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz .-";
+        return {
+            xmlStringValue(xml, "ProductBuildVersion", versionChars),
+            xmlStringValue(xml, "ProductVersion", versionChars),
+            xmlStringValue(xml, "ProductName", nameChars),
+        };
+    }
+
+    void applySystemVersion(const SystemVersion& version) {
+        if (!version.build.empty()) {
+            std::vector<uint8_t> value(version.build.begin(), version.build.end());
+            value.push_back(0);
+            entries.push_back({"kern.osversion", {1, 65}, std::move(value), false});
+        }
+        if (!bootSession && !version.productVersion.empty()) {
+            std::vector<uint8_t> value(version.productVersion.begin(), version.productVersion.end());
+            value.push_back(0);
+            entries.push_back({"kern.osproductversion", {0x1000 + uint32_t(entries.size()), 0},
+                               std::move(value), false});
+        }
+    }
+
+    void loadBuildVersion(Files& files) {
+        applySystemVersion(readSystemVersion(files));
     }
 
     void configure(Bytes page, bool auth, int32_t processLimit = 1, Files* system = nullptr,
@@ -106,7 +139,7 @@ public:
         add("kern.usrstack64", guest_hi(), 1, 59);
         // XNU kern_mib.c exposes both the target/product pair used by
         // MobileGestalt and the older model/machine names on iOS.
-        if (system && hardware == Hardware::d27ap) {
+        if (hardware == Hardware::d27ap) {
             add("hw.machine", "iPhone14,7", 6, 1);
             add("hw.model", "D27AP", 6, 2);
             add("hw.target", "D27AP", 6, 26);
