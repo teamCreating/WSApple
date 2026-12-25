@@ -78,6 +78,49 @@ int main(void) {
     CHECK(!close(reader) && output(writer, "x", 1) == -EPIPE);
     CHECK(!close(writer));
 
+    // Classic kqueue/kevent watches on anonymous pipe ends (Boost.Asio).
+    struct kevent {
+        word ident;
+        short filter;
+        unsigned short flags;
+        unsigned fflags;
+        long data;
+        word udata;
+    };
+    struct timespec { long seconds, nanos; };
+    enum {
+        kqueue = 362, kevent_call = 363,
+        EVFILT_READ = -1, EVFILT_WRITE = -2,
+        EV_ADD = 1, EV_CLEAR = 32, EV_EOF = 0x8000
+    };
+    int kq = (int)call(kqueue, 0, 0, 0, 0, 0, 0);
+    CHECK(kq >= 0);
+    CHECK(!pair(pipe2, O_NONBLOCK | O_CLOEXEC | O_CLOFORK, fds));
+    reader = fds[0];
+    writer = fds[1];
+    struct kevent bad_r = {(word)reader, EVFILT_WRITE, EV_ADD, 0, 0, 0};
+    struct kevent bad_w = {(word)writer, EVFILT_READ, EV_ADD, 0, 0, 0};
+    CHECK(call(kevent_call, (word)kq, (word)&bad_r, 1, 0, 0, 0) == -EINVAL);
+    CHECK(call(kevent_call, (word)kq, (word)&bad_w, 1, 0, 0, 0) == -EINVAL);
+    struct kevent regs[2] = {
+        {(word)reader, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, 0x1234},
+        {(word)writer, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, 0x5678},
+    };
+    struct kevent ev;
+    const struct timespec zero = {0, 0};
+    CHECK(call(kevent_call, (word)kq, (word)regs, 2, 0, 0, 0) == 0);
+    CHECK(call(kevent_call, (word)kq, 0, 0, (word)&ev, 1, (word)&zero) == 1);
+    CHECK(ev.ident == (word)writer && ev.filter == EVFILT_WRITE && ev.udata == 0x5678);
+    CHECK(call(kevent_call, (word)kq, 0, 0, (word)&ev, 1, (word)&zero) == 0);
+    CHECK(output(writer, "hi", 2) == 2);
+    CHECK(call(kevent_call, (word)kq, 0, 0, (word)&ev, 1, (word)&zero) == 1);
+    CHECK(ev.ident == (word)reader && ev.filter == EVFILT_READ && ev.data == 2 && ev.udata == 0x1234);
+    CHECK(read_into(reader, buf, 2) == 2 && buf[0] == 'h' && buf[1] == 'i');
+    CHECK(!close(writer));
+    CHECK(call(kevent_call, (word)kq, 0, 0, (word)&ev, 1, (word)&zero) == 1);
+    CHECK(ev.ident == (word)reader && ev.filter == EVFILT_READ && (ev.flags & EV_EOF));
+    CHECK(!close(reader) && !close(kq));
+
     // With exactly one slot left, creation must unwind the first descriptor.
     int limit = 3;
     while (call(dup, 0, 0, 0, 0, 0, 0) == limit) ++limit;

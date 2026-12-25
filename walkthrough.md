@@ -1931,3 +1931,24 @@ Added `iNT/tests/system/rwlock.c` (exercising writer-blocks-readers, reader-bloc
 Rebuilt x64 `iNT/build/iuwp.exe` and `iNT/build/rwlock`. All 39 tests in `iNT/tests/runtime.py` passed (7.217 s), and `Firmware.test_firstfit_mutex`, `Firmware.test_pthread_condition`, and `Firmware.test_pthread_rwlock` passed (3 tests in 0.586 s).
 
 Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 50 --tap 0.756,0.810 --wait-frames 80` (`av-20261225T175159+0800`). Phigros cleared the `0x18054145c` rwlock trap, accepted the Privacy Policy dialog, and proceeded into TapTap SDK initialization (`TDSCommonService initTrackWithConfig`, `setXUA`, `TDSLoginService initWithClientID`, `TapSdkCore started`, `TapAntiAddictionService init`), reaching 253 drawables with 12 `empty_before_refill` observations across 5,936 writes at 48 kHz (`target=3600`, `1,422,256` frames submitted). It then hit a new `abort()` trap on `thread=62` at `0x18959fa54` (`libsystem_c.dylib+0x79a54`, `0xd4200020`, `frame[1..6]` in `0x2cf406d9c`..`0x2cf4188bc` / `TapSdkCore`). Next: investigate the `thread=62` `TapSdkCore` `abort()` and continue past SDK init toward the main menu.
+
+## 2026-12-25T17:59:27.2311203+08:00 — Phase 5B iOS kqueue pipe filters (Phigros reaches Gameplay Calibration)
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991. Guest iPhone14,7 (d27ap), iOS 27.3 build 24C69, translated ARM64.
+
+Enable classic `kqueue`/`kevent` `EVFILT_READ` and `EVFILT_WRITE` filters on anonymous pipe descriptors in `iNT/src/vfs/legacy_queue.hpp`:
+- In `LegacyQueue::submit`, accept stream descriptors including pipes (previously `p.files.socket(e.ident)` rejected pipes with `ENOTSUP`), and return `EINVAL` for mismatched directions (`EVFILT_WRITE` on read end or `EVFILT_READ` on write end).
+- In `LegacyQueue::collect`, poll `p.files.stream(event.ident)` so buffered data and `EV_EOF` are reported for pipes.
+
+Previously, `TapSdkCore`'s Boost.Asio reactor called `kevent[363]` on its wakeup pipe and received `ENOTSUP` (`0x2d` / 45), throwing an uncaught `boost::system::system_error` that called `abort()` on `thread=62`.
+
+Extended `iNT/tests/guest/pipe.c` with `kqueue` (362) and `kevent` (363) coverage verifying mismatched-direction `EINVAL`, `EV_CLEAR` edge-triggered write/read notifications, byte count reporting, and `EV_EOF` after closing the write end.
+
+Rebuilt x64 `iNT/build/iuwp.exe` and `iNT/build/pipe`. All 39 tests in `iNT/tests/runtime.py` passed (7.175 s), including `test_anonymous_pipe_with_network_off`.
+
+Phigros 4.2.0 build 5, client network, low latency, 720x1280 panel, 1280x720 drawable, `--wait-frames 240 --tap 0.5,0.605 --wait-frames 50 --tap 0.756,0.810 --wait-frames 80` (`av-20261225T175806+0800`):
+- **EXIT 0**, zero draw rejections/compile errors/exceptions, 72 successful `kevent[363]` calls, clean `TapSdkCore stopped` shutdown.
+- **375 drawables** in 41,471.350 ms (median 70.493 ms, P95 118.960 ms), including synchronous BMP capture writes.
+- Visual inspection of `frame.png` confirms Phigros advanced past the Privacy Policy dialog and TapTap SDK initialization into the live first-run **Gameplay / Calibration** screen (`Gameplay` / `Profile` / `Misc.` tabs, back arrow, `Chart Offset 0ms`, `Note Size`, `Background Dim`, `Enable Hitsound`, and the cyan judgement line + note preview).
+- 24 kHz WASAPI: `empty_before_refill=0` across 469 writes (`114,753` frames).
+- 48 kHz WASAPI: `2,248,712` frames submitted (`819,669` nonzero), `14` `empty_before_refill` observations across 9,389 writes (`mean_padding_frames=1690.24`, adapted `target=2280`).

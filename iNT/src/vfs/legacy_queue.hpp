@@ -78,8 +78,12 @@ public:
                         it->watch->sample(p.files.vnodeHandle(e.ident), it->event.fflags, false);
                         watch->pending |= it->watch->pending & e.fflags;
                     }
-                } else if (e.filter != user && !p.files.socket(e.ident)) {
-                    return {ENOTSUP_, true};
+                } else if (e.filter != user) {
+                    if (!p.files.stream(e.ident)) return {ENOTSUP_, true};
+                    auto end = p.files.pipeEnd(e.ident);
+                    if ((end == PipeEnd::read && e.filter != readFilter) ||
+                        (end == PipeEnd::write && e.filter != writeFilter))
+                        return {EINVAL_, true};
                 }
                 if (fresh) {
                     it = notes.insert(it, Note{e, p.files.generation(e.ident)});
@@ -138,7 +142,7 @@ public:
                 event.fflags = n.watch->pending;
                 event.data = 0;
             } else {
-                auto socket = p.files.socket(event.ident);
+                auto socket = p.files.stream(event.ident);
                 if (!socket) continue;
                 bool closed = false;
                 state = socket->events(event.filter, event.fflags, n.event.data, event.data, closed);
