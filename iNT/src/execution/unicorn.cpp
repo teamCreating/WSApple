@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <unordered_map>
 
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -76,7 +77,8 @@ class Engine final : public Memory {
     // The cache's physical pages live in a dense pool inside its reserved
     // address range. Guest accesses go through Unicorn's virtual TLB. The
     // physical slots are never exposed as guest mappings by identity.
-    std::map<uint64_t, uint64_t> slots;
+    // Hash page numbers, not addresses with identical low alignment bits.
+    std::unordered_map<uint64_t, uint64_t> slots;
     SharedCache* cache = nullptr;
     uint64_t physicalEnd = 0;
     uint64_t remainingInstructions = 100'000'000;
@@ -288,7 +290,7 @@ class Engine final : public Memory {
             physicalEnd = end;
         }
         for (uint64_t off = 0; off < length; off += kPage)
-            slots.emplace(base + off, next + off);
+            slots.emplace((base + off) / kPage, next + off);
         if (!data.empty()) check(uc_mem_write(uc, next, data.data(), data.size()));
     }
 
@@ -299,7 +301,7 @@ class Engine final : public Memory {
             auto page = round_down(base + i);
             auto offset = base + i - page;
             auto count = std::min<size_t>(kPage - offset, length - i);
-            auto address = cache->overlaps(page, kPage) ? slots.at(page) : page;
+            auto address = cache->overlaps(page, kPage) ? slots.at(page / kPage) : page;
             transfer(address + offset, i, count);
             i += count;
         }
@@ -422,12 +424,13 @@ class Engine final : public Memory {
                 address &= 0x00ffffffffffffffull;
             auto prot = type == UC_MEM_WRITE ? UC_PROT_WRITE : type == UC_MEM_FETCH ? UC_PROT_EXEC : UC_PROT_READ;
             auto page = round_down(address);
-            auto permissions = self->process.pageProtection(page, type == UC_MEM_READ, type == UC_MEM_WRITE);
             bool shared = self->cache->overlaps(page, kPage);
             // Unicorn invalidates code via get_page_addr_code even on data
             // being unmapped. Identity fetches (including the end PC) use
             // the physical mapping's own execute protection.
-            if (!shared && (type == UC_MEM_FETCH || !permissions)) {
+            auto permissions = !shared && type == UC_MEM_FETCH ? std::nullopt :
+                self->process.pageProtection(page, type == UC_MEM_READ, type == UC_MEM_WRITE);
+            if (!shared && !permissions) {
                 entry->paddr = address;
                 entry->perms = prot;
                 return true;
@@ -440,7 +443,7 @@ class Engine final : public Memory {
             if (!(*permissions & prot))
                 check(type == UC_MEM_WRITE ? UC_ERR_WRITE_PROT :
                       type == UC_MEM_FETCH ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT);
-            entry->paddr = shared ? self->slots.at(page) + address - page : address;
+            entry->paddr = shared ? self->slots.at(page / kPage) + address - page : address;
             // A refill replaces the previous entry. Keep all current rights
             // so a store on the stack does not evict its read translation.
             entry->perms = uc_prot(tagged ? *permissions & ~UC_PROT_EXEC : *permissions);

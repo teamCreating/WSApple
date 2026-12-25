@@ -414,8 +414,8 @@ class Process {
         if (!releasable && memory.onStack(addr, length)) return true;
         if (addr >= guest_hi() || length > guest_hi() - addr) return false;
         for (auto p = round_down(addr); p < addr + length; p += kPage) {
-            if (cache && !releasable && !pages.contains(p) && !pageIn(p, prot)) return false;
             auto it = pages.find(p);
+            if (it == pages.end() && cache && !releasable && pageIn(p, prot)) it = pages.find(p);
             if (it == pages.end() || (it->second.prot & prot) != prot ||
                 (releasable && !it->second.releasable && !(allowPermanent && it->second.permanent))) return false;
             if ((prot & 1) && it->second.source) loadMedia(p, it->second);

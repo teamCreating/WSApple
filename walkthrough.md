@@ -1225,3 +1225,11 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 参照 iDroid `tools/fwprep/data.go`，在 `iNT/tests/phase5a.py` 增加可选参数 `--prepare-home-prefs`（默认关闭，不影响常规冷启动）。开启时仅在新建数据卷写入三份二进制 plist：`mobile/Library/Preferences/com.apple.purplebuddy.plist`（完成向导标记与 `en-US`/`en_US`）、`Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=true`、`SBDisallowGlassTime=true`）、`Managed Preferences/mobile/.GlobalPreferences.plist`（`CAEnableDeepFramebuffer=false`），并在报告中标记 `preparedHomePrefs=true` 与限制说明。
 
 在 `iNT/tests/test_phase5a.py` 新增 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists`（修正 `plistlib.FMT_BINARY` 需传入 naive UTC `datetime`）。53 项单元测试全部通过。
+
+## 2026-12-25 22:53:58 UTC+08:00 · WSApple · 缩短 iOS System Mode 启动等待
+
+- 根据 D27AP 24C69 的既有诊断日志 `phase5a-pkd2-12-20261225-2008`，开启跟踪、离线且时钟除数为 12 时，从首条计时陷入至首次 `system-scanout` 约 796 秒。backboardd 在此期间为 IOAcceleratorES 重试 300 次，单次等待 100 毫秒客体时间，合计约 363 秒宿主时间。这个样本不是默认配置的交互耗时。
+- 静态核对 QuartzCore 查询分支：成功但为空的迭代器会引发重试。只对可送显且面板就绪的进程、仅按 IOProviderClass 批量枚举 IOAcceleratorES 时报告不支持。保留单项查找、通知、其他匹配及原版软件送显路径；不改客体时钟、超时或固件。
+- 在 WSM 私有桥增加可选 `phase3_boot_poll`，合并队列深度和死名监视，只有真正检查 NO_SENDERS 时才请求发送权状态。旧 DLL 回退到既有查询。指定端口收件直接查表，不再遍历所有端口。launchd 的子进程退出探测遵守已有 4 毫秒间隔。
+- 减少已驻留页的重复查表。Unicorn 用页号索引共享缓存物理槽，非共享取指继续由物理映射检查执行权限。未修改调度量子或 Windows 全局定时器。
+- 离线验证：4 项 Rust 定向测试、配套 Release DLL 的 `trust_ports.exe` 与 `--boot-statuses` 均通过。按要求未启动 iOS，未验证 180 秒目标；复测需记录真实窗口绘制及可交互时间，不能从旧样本直接扣减等待推算达标。

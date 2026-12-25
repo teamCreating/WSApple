@@ -1,0 +1,120 @@
+diff --git a/ipc.rs b/ipc.rs
+--- a/ipc.rs
++++ b/ipc.rs
+@@ -59,4 +59,5 @@
+     BootEnableForegroundReceiver,
+     BootValidForegroundReply(u32, BootAudit, u32, BootAudit),
++    BootPoll(Vec<u32>, Vec<u32>),
+ }
+ #[derive(Serialize, Deserialize, Default)]
+@@ -236,5 +237,20 @@
+         }
+     }
++    pub(crate) fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
++        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
++            flags.iter().any(|&f| f > 2) {
++            return Err(INVALID_VALUE);
++        }
++        match &self.service {
++            Service::Local(kernel, task) => kernel.boot_poll(*task, names, flags),
++            Service::Private(_) => match self.call(Request::BootPoll(names.to_vec(), flags.to_vec())) {
++                Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
++                Reply::Value(Err(e)) => Err(e),
++                _ => Err(INVALID_RIGHT),
++            },
++            _ => Err(INVALID_RIGHT),
++        }
++    }
+     pub(crate) fn boot_statuses(&mut self, ports: &[u32]) -> Kr<Vec<[u32; 2]>> {
+         match &self.service {
+             Service::Local(kernel, task) => kernel.boot_statuses(*task, ports),
+diff --git a/ipc/kernel.rs b/ipc/kernel.rs
+--- a/ipc/kernel.rs
++++ b/ipc/kernel.rs
+@@ -122,3 +122,7 @@
+ impl Right {
++    fn type_bits(&self) -> u32 {
++        self.counts().iter().enumerate()
++            .fold(0, |v, (i, &c)| v | (((c > 0) as u32) << (16 + i)))
++    }
+     fn counts(&self) -> [u32; 5] {
+         match self {
+@@ -548,10 +552,5 @@
+             Request::Insert(n, source, d) => s.insert(n, source, d),
+             Request::Member(n, set, op) => s.member(n, set, op),
+-            Request::Type(n) => Ok(s
+-                .get(n)?
+-                .counts()
+-                .iter()
+-                .enumerate()
+-                .fold(0, |v, (i, &c)| v | (((c > 0) as u32) << (16 + i)))),
++            Request::Type(n) => Ok(s.get(n)?.type_bits()),
+             Request::Refs(n, r) => s
+                 .get(n)?
+@@ -930,27 +929,50 @@
+     pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
+-        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) { return Err(INVALID_VALUE); }
++        let flags = [1; BOOT_STATUS_LIMIT];
++        self.boot_poll(t, names, flags.get(..names.len()).ok_or(INVALID_VALUE)?)
++    }
++
++    pub(crate) fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
++        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
++            flags.iter().any(|&f| f > 2) {
++            return Err(INVALID_VALUE);
++        }
+         let state = self.state.lock().unwrap();
+         let task = state.tasks.get(&t).filter(|t| t.boot_system && t.boot_audit.is_some())
+             .ok_or(INVALID_RIGHT)?;
+         if state.stopped { return Err(INVALID_RIGHT); }
+
++        let mut rows = vec![[0, 0]; names.len()];
++        let mut pending = Vec::new();
+         let mut no_senders = BTreeSet::new();
+-        let objects: Vec<_> = names.iter().map(|&name| {
+-            let right = task.space.get(name).ok()?;
+-            let id = right.receiver().ok()?;
+-            if right.counts()[0] == 0 { no_senders.insert(id); }
+-            Some(id)
+-        }).collect();
++        for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
++            let Ok(right) = task.space.get(name) else { continue };
++            if flag == 2 {
++                rows[i][0] = right.type_bits();
++                continue;
++            }
++            let Ok(id) = right.receiver() else { continue };
++            rows[i][0] = state.ports[&id].queue.len() as u32;
++            if flag == 1 {
++                if right.counts()[0] != 0 {
++                    rows[i][1] = 1;
++                } else {
++                    no_senders.insert(id);
++                    pending.push((i, id));
++                }
++            }
++        }
++        // Type and queue-only batches never walk other tasks' namespaces.
++        if pending.is_empty() { return Ok(rows); }
+         for right in state.tasks.values().flat_map(|task| task.space.names.values()) {
+             if no_senders.is_empty() { break; }
+             if let Right::Port { object, sends: 1.., .. } = right {
+                 no_senders.remove(object);
+             }
+         }
+-        Ok(objects.into_iter().map(|object| match object {
+-            Some(id) => [state.ports[&id].queue.len() as u32, u32::from(!no_senders.contains(&id))],
+-            None => [0, 0],
+-        }).collect())
++        for (i, id) in pending {
++            rows[i][1] = u32::from(!no_senders.contains(&id));
++        }
++        Ok(rows)
+     }
+
+     pub(crate) fn dispatch(&self, t: Id, req: Request) -> Reply {
+@@ -963,3 +985,4 @@
+             | Request::BootPublishImage(..) | Request::BootPeerImage(..) | Request::BootStatuses(_)
++            | Request::BootPoll(..)
+             | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
+             | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) =>

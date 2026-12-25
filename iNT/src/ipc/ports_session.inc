@@ -884,16 +884,31 @@ bool canPollQueue(const Port& port) const {
            pendingSessionBytes <= maxSessionPayload;
 }
 
-void checkBootQueues(std::span<Port*> batch) {
-    uint32_t names[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
-    for (size_t i = 0; i < batch.size(); ++i) names[i] = batch[i]->shared;
-    const bool snapshot = batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size()));
+struct BootWatch { uint32_t name; Port* port; };
+
+void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
+    uint32_t names[SessionIpc::maxStatuses], fields[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
     for (size_t i = 0; i < batch.size(); ++i) {
-        auto& port = *batch[i];
+        const auto& port = *batch[i].port;
+        names[i] = port.shared;
+        fields[i] = port.transit == UINT32_MAX ? SessionIpc::rightType :
+            !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
+    }
+    const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
+    // Older bridges report zero for send-only names. Query their type separately.
+    const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
+    for (size_t i = 0; i < batch.size(); ++i) {
+        auto& port = *batch[i].port;
+        if (fields[i] == SessionIpc::rightType) {
+            auto type = mixed ? counts[2*i] : session.call(SessionIpc::type, port.shared);
+            if (type == idroid::ipc::TYPE_DEAD_NAME) dead.push_back(batch[i].name);
+            continue;
+        }
         // An earlier NO_SENDERS in this batch can have filled a local queue.
         if (!canPollQueue(port)) continue;
         port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
-        if (!port.pendingMessages && !port.sends && !port.inFlight && port.noSenders &&
+        if (!port.pendingMessages && fields[i] == SessionIpc::queueAndSenders &&
+            !port.sends && !port.inFlight && port.noSenders &&
             !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared)))
             notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
     }
@@ -913,11 +928,19 @@ void pollShared(uint32_t requested = 0) {
             refreshSharedName(name);
         }
     }
-    std::array<Port*, SessionIpc::maxStatuses> batch;
+    std::array<BootWatch, SessionIpc::maxStatuses> batch;
     size_t count = 0;
+    auto watch = [&](uint32_t name, Port& port) {
+        batch[count++] = {name, &port};
+        if (count == batch.size()) {
+            checkBootQueues(batch, dead);
+            count = 0;
+        }
+    };
     const bool readiness = !requested && systemTransport() && session.queuedReceives();
-    for (auto& [name, port] : ports) {
-        if (requested && name != requested) continue;
+    for (auto it = requested ? ports.find(requested) : ports.begin(); it != ports.end();
+         it = requested ? ports.end() : std::next(it)) {
+        auto& [name, port] = *it;
         if (!port.shared) continue;
         if (name == inheritedNotificationService) {
             // A send-only grant may have no pending reply or dead-name request.
@@ -932,21 +955,19 @@ void pollShared(uint32_t requested = 0) {
             sessionPoll = std::min(sessionPoll, next);
         }
         if (port.transit == UINT32_MAX) {
-            if ((!port.sends && !port.inFlight) ||
-                ((port.backup || deathNotices.contains(name)) &&
-                 session.call(SessionIpc::type, port.shared) == idroid::ipc::TYPE_DEAD_NAME))
-                dead.push_back(name);
+            if (!port.sends && !port.inFlight) dead.push_back(name);
+            else if (port.backup || deathNotices.contains(name)) {
+                if (readiness) watch(name, port);
+                else if (session.call(SessionIpc::type, port.shared) == idroid::ipc::TYPE_DEAD_NAME)
+                    dead.push_back(name);
+            }
             continue;
         }
         if (!canPollQueue(port)) continue;
         // Readiness must not consume a boot service's first message.
         // The dispatcher transfers its queue together with the receive right.
         if (readiness) {
-            batch[count++] = &port;
-            if (count == batch.size()) {
-                checkBootQueues(batch);
-                count = 0;
-            }
+            watch(name, port);
             continue;
         }
         port.pendingMessages = 0;
@@ -1161,7 +1182,7 @@ void pollShared(uint32_t requested = 0) {
         queued += size + e.aux.size() + e.portNames.size() * 4;
         port.queue.push_back(std::move(e));
     }
-    if (count) checkBootQueues(std::span(batch).first(count));
+    if (count) checkBootQueues(std::span(batch).first(count), dead);
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
         // rights and queued data, but retire remote aliases exactly once.

@@ -755,6 +755,23 @@ static int mobileFramebuffer() {
 
     app.setDisplay({393, 852, 3});
     {
+        uint32_t gpu[15]{0, 1, 48, 0xd3, 0x81000001, 0x08000010};
+        std::memcpy(gpu + 6, "IOProviderClass", 16);
+        gpu[10] = 0x8900000f;
+        std::memcpy(gpu + 11, "IOAcceleratorES", 15);
+        auto enumerateEmpty = [&] {
+            return !rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 40 && msg[7] &&
+                   !rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7];
+        };
+        CHECK(enumerateEmpty());
+        app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
+        CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 36 && msg[8] == 0xe00002c7);
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, gpu) && msg[1] == 40 && !msg[7]);
+        gpu[11] ^= 1;
+        CHECK(enumerateEmpty());
+        app.kernel.scanout = {};
+    }
+    {
         // CoreBrightness looks up one property, then checks the service class.
         uint32_t query[18]{0, 1, 60, 0xd3, 0x81000001, 0x08000010};
         std::memcpy(query + 6, "IOPropertyMatch", 16);
@@ -1730,6 +1747,10 @@ static int bootStatuses() {
         CHECK(task->bootStatuses(ports, counts, 4));
         const uint32_t expected[]{0, 0, 1, 1, 0, 0, 1, 1};
         CHECK(std::ranges::equal(counts, expected));
+        const uint32_t fields[]{SessionIpc::rightType, SessionIpc::queueDepth,
+                                SessionIpc::queueDepth, SessionIpc::queueAndSenders};
+        const uint32_t mixed[]{task->call(SessionIpc::type, empty), 0, 1, 0, 0, 0, 1, 1};
+        CHECK(task->bootPoll(ports, fields, counts, 4) && std::ranges::equal(counts, mixed));
         bytes.resize(256);
         CHECK(!task->poll(active, bytes, aux) && !std::memcmp(bytes.data() + 20, message + 5, 4));
         CHECK(task->bootStatuses(ports, counts, 4) && !counts[2] && counts[3] && !counts[6] && counts[7]);

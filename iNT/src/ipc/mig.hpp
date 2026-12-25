@@ -702,6 +702,11 @@ public:
         // enumerate live devices. Registry names and classes are distinct.
         uint32_t service = 0;
         if (field<uint32_t>(query.data() + 4) == 0x81000001 && event != "IOServiceTerminate") {
+            // The scanout-only panel cannot hot-plug a GPU. A successful empty
+            // enumeration makes QuartzCore wait for one for 30 guest seconds.
+            if (scanout && display.available() && match->provider == "IOAcceleratorES" &&
+                m.id == idroid::gen::MIG_io_service_get_matching_services_bin)
+                return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;

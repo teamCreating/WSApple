@@ -47,6 +47,8 @@ impl Pipe {
                     .unwrap_or_else(|e| Reply::Value(Err(e))),
                 Request::BootStatuses(ports) => kernel.boot_statuses(task, &ports)
                     .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
+                Request::BootPoll(ports, flags) => kernel.boot_poll(task, &ports, &flags)
+                    .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
                 request => kernel.dispatch(task, request),
             };
             if revoked() || write_frame(&mut self.1, &reply).is_err() {

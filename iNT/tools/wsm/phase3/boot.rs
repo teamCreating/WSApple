@@ -296,6 +296,30 @@ pub unsafe extern "C" fn phase3_boot_statuses(
     0
 }
 
+/// Snapshot task-local rights without receiving a message. Each flag selects
+/// [queue, 0] (0), [queue, has_sender] (1) or [type, 0] (2). Errors write nothing.
+///
+/// # Safety
+/// The host owns the task exclusively. Names and flags each point to count
+/// aligned readable u32 values, and results to 2 * count writable u32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
+    if task.is_null() || names.is_null() || flags.is_null() || results.is_null() ||
+        !(1..=BOOT_STATUS_LIMIT).contains(&(count as usize)) {
+        return super::INVALID;
+    }
+    let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
+    let flags = unsafe { std::slice::from_raw_parts(flags, count as usize) };
+    let rows = match unsafe { &mut *task }.0.boot_poll(names, flags) {
+        Ok(rows) if rows.len() == names.len() => rows,
+        _ => return super::INVALID,
+    };
+    unsafe { std::ptr::copy_nonoverlapping(rows.as_flattened().as_ptr(), results, rows.len() * 2); }
+    0
+}
+
 /// Publish an opaque snapshot for the current verified platform image.
 ///
 /// # Safety
