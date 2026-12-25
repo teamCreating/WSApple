@@ -2210,6 +2210,20 @@ def main(argv=None):
                     "CAEnableDeepFramebuffer": False,
                 },
             }
+            system_version = root / "System/Library/CoreServices/SystemVersion.plist"
+            if system_version.is_file():
+                with system_version.open("rb") as stream:
+                    build_version = plistlib.load(stream).get("ProductBuildVersion")
+                if isinstance(build_version, str) and build_version:
+                    prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
+                        "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
+                        "DMUserDataDisposition": {
+                            "EraseIsRapidReturnToService": False,
+                            "SyntheticDidUpgrade": False,
+                            "buildVersion": build_version,
+                        },
+                        "LastSystemVersion": build_version,
+                    }
             for relative, payload in prefs.items():
                 destination = data / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -2219,8 +2233,9 @@ def main(argv=None):
                     "SBDisallowGlassTime, and CAEnableDeepFramebuffer=false.")
             report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
         if args.disable_missing_jobs:
-            report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
-                                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             report["disabledJobs"] = disable_missing_jobs(root, data)
         with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
             try:

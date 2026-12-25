@@ -1111,6 +1111,13 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
     def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
+        sys_ver = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        sys_ver.parent.mkdir(parents=True, exist_ok=True)
+        sys_ver.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}, fmt=plistlib.FMT_XML))
+        launchd_cfg = self.root / "System/Library/xpc/launchd.plist"
+        launchd_cfg.parent.mkdir(parents=True, exist_ok=True)
+        launchd_cfg.write_bytes(plistlib.dumps({"LaunchDaemons": {}}, fmt=plistlib.FMT_XML))
+
         default_dir = self.folder / "default-home-prefs"
         self.args[-1] = str(default_dir)
         self.evidence = default_dir
@@ -1121,6 +1128,7 @@ class BootEvidence(unittest.TestCase):
             "mobile/Library/Preferences/com.apple.purplebuddy.plist",
             "Managed Preferences/mobile/com.apple.springboard.plist",
             "Managed Preferences/mobile/.GlobalPreferences.plist",
+            "mobile/Library/Preferences/com.apple.migration.plist",
         )
         for rel in expected_paths:
             self.assertFalse((default_dir / "var" / rel).exists())
@@ -1128,10 +1136,11 @@ class BootEvidence(unittest.TestCase):
         seeded_dir = self.folder / "seeded-home-prefs"
         self.args[-1] = str(seeded_dir)
         self.evidence = seeded_dir
-        code, seeded_report = self.run_collector("--prepare-home-prefs")
+        code, seeded_report = self.run_collector("--prepare-home-prefs", "--disable-missing-jobs")
         self.assertEqual(code, 0)
         self.assertTrue(seeded_report["preparedHomePrefs"])
         self.assertIn("purplebuddy", seeded_report["limitation"])
+        self.assertIn("Diagnostic subset.", seeded_report["limitation"])
         buddy = plistlib.loads((seeded_dir / "var" / expected_paths[0]).read_bytes(), fmt=plistlib.FMT_BINARY)
         self.assertTrue(buddy["SetupDone"])
         self.assertTrue(buddy["SetupFinishedAllSteps"])
@@ -1142,6 +1151,16 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(sb, {"SBDontLockEver": True, "SBDisallowGlassTime": True})
         gp = plistlib.loads((seeded_dir / "var" / expected_paths[2]).read_bytes(), fmt=plistlib.FMT_BINARY)
         self.assertEqual(gp, {"CAEnableDeepFramebuffer": False})
+        migration = plistlib.loads((seeded_dir / "var" / expected_paths[3]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(migration, {
+            "DMLastMigrationResults": {"buildVersion": "24C69", "success": True},
+            "DMUserDataDisposition": {
+                "EraseIsRapidReturnToService": False,
+                "SyntheticDidUpgrade": False,
+                "buildVersion": "24C69",
+            },
+            "LastSystemVersion": "24C69",
+        })
 
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")
