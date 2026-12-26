@@ -57,6 +57,11 @@ try {
     function Build-TranslatedHost($architecture, $target, $exe) {
         ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture
         Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" -Isrc ../engines/ios/unicorn.cpp "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
+        if ($Test -and $architecture -eq [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
+            $pollTest = "build/$architecture/unicorn_budget.exe"
+            Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_budget.c "build/$architecture/unicorn.a" -o $pollTest
+            Invoke-BuildTool "./$pollTest"
+        }
     }
     Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe
     if ($SystemGpu -and $Sysroot) {

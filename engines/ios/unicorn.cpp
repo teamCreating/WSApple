@@ -9,6 +9,7 @@
 
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
+extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
 extern "C" void iuwp_translation_stats(uc_engine*, uint64_t[3]);
 extern "C" void iuwp_dispatch_stats(uc_engine*, uint64_t[15]);
 
@@ -656,16 +657,15 @@ public:
         using namespace std::chrono;
         bool system = image.viaDyld && cache;
         // This worker owns the engine and starts it without a Unicorn timeout.
-        // External stop requests are polled in its block hook.
+        // External stop requests are polled at block entry.
         counter = iuwp_attach_budget(uc, seed, cache ? cache->base() : 0, cache ? cache->end() : 0, true);
         if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
         if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
-        uc_hook budget;
         auto setting = std::getenv("IUWP_PROFILE_GUEST");
         bool profile = setting && std::string_view(setting) == "1";
         if (profile && cache) imageStarts = cache->imageStarts();
         auto callback = profile ? countBlock<true> : countBlock<false>;
-        check(uc_hook_add(uc, &budget, UC_HOOK_BLOCK, reinterpret_cast<void*>(callback), this, 1, 0));
+        iuwp_bind_poll(uc, callback, this);
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);
         // A window or a supervising Job owns the worker lifetime. Explicit

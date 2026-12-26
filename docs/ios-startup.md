@@ -107,3 +107,104 @@ and the lifetime of translated blocks unchanged.
 trials in these series. The round number is the execution order within
 each series, shared by both builds for simultaneous pairs. Pilot runs
 used to select the observation budget are excluded.
+
+## Unicorn block entry on 24C69
+
+The Windows x64 A build is `86aab0d` (host SHA-256 prefix `310959a7`).
+B is the release host with the shared budget callback and x64 code generator
+(prefix `8deeb0d`). Both used the same iOS 24C69 files, UIKit bridge, app
+releases and display options on a Core Ultra 5 225H, Windows build 26300.
+Each trial started a fresh guest process and data directory. The Windows
+file cache was left intact. The [48 individual app measurements](ios-unicorn-86aab0d.csv)
+include an intermediate build, the complete sequential series and the pairs.
+
+### Where time goes
+
+A separate dispatch profile of A counted 15,366,622 indirect lookups for
+Calculator and 32,631,914 for FileManager through first submission. The
+first lookup tier hit 94.2% and 95.0% respectively. Translation took 1.54 s
+of 5.62 s and 2.19 s of 9.03 s, with 286,872 and 374,753 generated blocks.
+Dispatch instrumentation changes generated code, so those times are excluded
+from the comparisons below.
+
+Every translated block checked a fixed instruction and block allowance.
+The x64 generator now emits the check before the first guest instruction,
+when no temporary registers are live. This avoids putting the check,
+conditional callback and join through the optimizer and register allocator.
+The slow path still publishes the block PC and invokes the same budget and
+exit logic. ARM64 hosts keep the portable IR sequence. On both hosts, the
+permanent callback now belongs to the engine. Only removable hooks need a
+per-block record for invalidation. Phase 5A workers and Phase 5B apps use the
+same implementation. No generated code is shared across processes.
+
+### Timing under variable background load
+
+The initial x64 emitter alone (`poll`, ABBA, two samples per build) reduced
+median translation time by 13.1% and 15.7% and first submission time by
+4.3% and 7.0% for Calculator and FileManager respectively. This pilot still
+used the old removable hook. Its process counters were unavailable.
+
+The complete sequential series (`app`, ABBA BAAB ABBA, six samples per
+build) showed slower first submissions. Calculator went from 8.67 to 10.38 s
+(+19.7%) and FileManager from 12.46 to 15.07 s (+20.9%). A compiler ran
+during the first quartet. Load also varied in the second and third quartets.
+FileManager on A ranged from 9.10 to 29.36 s. All samples remain in the CSV.
+
+To compare the same periods of load, four pairs (`paired`) ran on separate
+private desktops at the same time. Only the benchmark processes were pinned.
+A used logical processors 10, 11, 11, 10 and B used the opposite order.
+The times below are milliseconds. The last column is the median of the four
+within-pair percentage changes. It can differ from the ratio of medians.
+
+| App and measure | A median | B median | Median paired change |
+| --- | ---: | ---: | ---: |
+| Calculator first submission | 10060.9 | 9528.4 | −8.7% |
+| Calculator visible content | 10421.9 | 9900.6 | −9.0% |
+| Calculator translation | 3438.7 | 2809.7 | −19.9% |
+| Calculator execution and dispatch | 5785.0 | 5825.8 | −3.1% |
+| Calculator process CPU | 7500.0 | 6796.9 | −11.5% |
+| Calculator peak commit (MiB) | 592.6 | 571.9 | −3.5% |
+| FileManager first submission | 18491.6 | 17883.0 | −6.1% |
+| FileManager visible content | 18880.0 | 18319.9 | −5.5% |
+| FileManager translation | 5095.9 | 4143.3 | −17.4% |
+| FileManager execution and dispatch | 12316.3 | 12554.3 | −1.3% |
+| FileManager process CPU | 12351.6 | 11382.8 | −6.6% |
+| FileManager peak commit (MiB) | 705.2 | 677.6 | −3.9% |
+
+Translation, process CPU and peak commit fell in all eight app pairs.
+First submission improved in three Calculator pairs and two FileManager
+pairs. Individual changes ranged from −20.0% to +11.8% for Calculator and
+−17.2% to +10.9% for FileManager. These measurements support cheaper
+translation. Startup latency and execution time still vary with scheduling.
+
+### First translation and replay
+
+A local Windows x64 test mapped 131,072 consecutive two-instruction blocks
+(`add x0, x0, #1` followed by a direct branch to the following block).
+Each process traversed the range once, then replayed it 16 times with the
+same engine. The poll verified and reset the two counters every 16,384
+blocks. Each run checked the final X0 and budget. The original used the
+registered block hook and B used the permanent callback.
+
+For each build, six fresh processes ran in ABBA BAAB ABBA order.
+`QueryProcessCycleTime` deltas divided by the number of blocks gave these
+medians. These synthetic costs include dispatch and instruction execution.
+
+| Scheduling | First pass A | First pass B | Replay A | Replay B |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 15888.7 | 9308.7 | 252.6 | 252.3 |
+| Logical processor 10 | 18576.6 | 12515.1 | 207.4 | 210.2 |
+
+The first pass fell by 41.4% and 32.6%, while replay changed by −0.1%
+and +1.3%. The short synthetic blocks emphasize entry costs. Use the real
+apps above to evaluate startup latency.
+
+### Shared Phase 5A path
+
+A single A then B pair used the 24C69 boot root, 64 workers at most,
+a 90 s limit and three billion instructions per run. A observed SpringBoard
+at 7.44 s and backboardd at 12.00 s. B observed them at 6.41 s and 10.00 s.
+Both runs verified launchd and both target images. After that checkpoint A
+returned 125 at the time limit and B returned 125 at the instruction limit.
+The 16.7% difference in image milestone time is a single observation.
+It does not measure home screen readiness or establish a repeatable gain.

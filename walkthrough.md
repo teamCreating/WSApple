@@ -2688,4 +2688,14 @@ A temporary release microbenchmark compared the old mapping copy plus row packin
 
 Record the residual emulation interval, waits, process CPU and peak commit when the benchmark first observes a real UIKit submission. Separate diagnostic dispatch runs by input identity and validate the complete counter shape. Sampling Windows process counters beside the guest clock makes host scheduling effects more visible. The process counters include creation and observer delay.
 
-Five offline parser and comparison tests passed. A diagnostic baseline on 24C69 observed roughly 14.7 million indirect branch lookups before Calculator submitted and 32.6 million before FileManager submitted. Both runs reported zero unwound translations. These instrumented runs are separate from the latency comparison.
+Five offline parser and comparison tests passed. A diagnostic baseline on 24C69 observed roughly 15.4 million indirect branch lookups before Calculator submitted and 32.6 million before FileManager submitted. Both runs reported zero unwound translations. These instrumented runs are separate from the latency comparison.
+
+## 2026-12-27 00:27:42 UTC+08:00 · Emit x64 Unicorn entry polls directly and keep permanent budgets out of hook tracking
+
+The iOS engine binds its permanent poll before translation. This removes an invalidation record per translated block while preserving independent Unicorn hook removal. The x64 emitter charges both counters directly at TB entry and publishes the full A64 PC before a slow poll. Windows ARM64 uses the portable IR sequence. Phase 5A and 5B share the budget, callback and stop logic.
+
+Added a test to the native host test build for individual and simultaneous counter overflow, stop PC above 4 GiB, register state, removable hooks and reuse. It passed with 14,000 CMP and branch combinations, the shared TLB and synchronous and asynchronous stop checks. All 39 runtime, 69 cache, two arm64e thread, 107 Phase5Infra and 83 SystemBoot tests passed, along with the shared Darwin launcher and the real 24C69 Calculator and FileManager window scenarios. Cross-compiled the Windows ARM64 archive. No native ARM64 execution was available.
+
+The 48 app measurements in docs/ios-unicorn-86aab0d.csv include a pilot and all sequential and paired trials. In four concurrent pairs translation fell by a median 19.9 percent for Calculator and 17.4 percent for FileManager. Process CPU and peak commit also fell in every pair. First submission changed by -8.7 and -6.1 percent within pairs but +19.7 and +20.9 percent across sequential medians under variable background load. The synthetic replay showed no reliable warm execution gain. Corrected the earlier Calculator lookup sum to 15,366,622. See docs/ios-startup.md for the measurement boundaries and variation.
+
+Both 5A collectors verified launchd and the two target images in a single comparison. The last target was observed at 12.00 s on A and 10.00 s on B. The baseline stopped at its time limit and B at the instruction limit, both with exit 125 after verification. This is not a full home screen test.

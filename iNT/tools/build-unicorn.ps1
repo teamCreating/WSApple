@@ -38,6 +38,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
     $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
     $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
+    $entryPoll = "$PSScriptRoot/unicorn/x64-entry-poll.patch"
+    $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -125,6 +127,9 @@ try {
         (Get-Content -LiteralPath $compareRegister -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn A64 register comparisons' }
+        (Get-Content -LiteralPath $entryPoll -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot emit Unicorn x64 block entry polls' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions

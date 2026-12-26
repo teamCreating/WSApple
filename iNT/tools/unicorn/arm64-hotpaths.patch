@@ -380,7 +380,9 @@ diff --git a/qemu/accel/tcg/translate-all.c b/qemu/accel/tcg/translate-all.c
 diff --git a/include/uc_priv.h b/include/uc_priv.h
 --- a/include/uc_priv.h
 +++ b/include/uc_priv.h
-@@ -363,4 +363,6 @@
+@@ -363,4 +363,8 @@
++    uc_cb_hookcode_t iuwp_poll_cb;
++    void *iuwp_poll_data;
      struct list hooks_to_del;
      int hooks_count[UC_HOOK_MAX];
 +    bool iuwp_budget;
@@ -417,7 +419,7 @@ diff --git a/qemu/include/exec/cpu-defs.h b/qemu/include/exec/cpu-defs.h
 diff --git a/qemu/accel/tcg/translator.c b/qemu/accel/tcg/translator.c
 --- a/qemu/accel/tcg/translator.c
 +++ b/qemu/accel/tcg/translator.c
-@@ -17,3 +17,14 @@
+@@ -18,4 +18,25 @@
  #include <uc_priv.h>
 
 +/* Install after CPU creation and before translating application code.
@@ -431,81 +433,95 @@ diff --git a/qemu/accel/tcg/translator.c b/qemu/accel/tcg/translator.c
 +    cpu_neg(uc->cpu)->iuwp_budget = seed;
 +    return &cpu_neg(uc->cpu)->iuwp_budget;
 +}
++
++/* This poll lives as long as the engine. Register it before the first
++ * translation, independently of removable Unicorn hooks and their
++ * per-block invalidation lists. */
++void iuwp_bind_poll(uc_engine *uc, uc_cb_hookcode_t callback, void *opaque)
++{
++    uc->iuwp_poll_cb = callback;
++    uc->iuwp_poll_data = opaque;
++}
++
  /* Pairs with tcg_clear_temp_count.
-@@ -41,4 +52,6 @@
+    To be called by #TranslatorOps.{translate_insn,tb_stop} if
+@@ -41,4 +62,9 @@
      TCGOp *prev_op = NULL;
      bool block_hook = false;
-+    TCGOp *budget_charge = NULL;
-+    TCGLabel *budget_ok = NULL;
++#ifdef HOST_I386
++    tcg_ctx->iuwp_entry_poll = false;
++#else
++    TCGOp *budget_charge = NULL, *budget_size = NULL;
++#endif
 
      /* Initialize DisasContext */
-@@ -76,13 +89,53 @@
-     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_BLOCK, tb->pc)) {
--        ops->pc_sync(db, cpu);
-+        if (uc->iuwp_budget && uc->hooks_count[UC_HOOK_BLOCK_IDX] == 1) {
-+            /* Two 15-bit counters, with bit 15 of each half reserved
-+             * for overflow. Enter the normal callback before executing
-+             * a block which would exceed either allowance. */
-+            intptr_t offset = (intptr_t)offsetof(ArchCPU, neg.iuwp_budget) -
-+                              (intptr_t)offsetof(ArchCPU, env);
-+            TCGv_i32 value = tcg_temp_new_i32(tcg_ctx);
-+            TCGv_i32 charge = tcg_const_i32(tcg_ctx, 0xf8f8f8f8);
-+            budget_charge = tcg_last_op(tcg_ctx);
-+            budget_ok = gen_new_label(tcg_ctx);
-+            tcg_gen_ld_i32(tcg_ctx, value, tcg_ctx->cpu_env, offset);
-+            tcg_gen_add_i32(tcg_ctx, value, value, charge);
-+            tcg_gen_st_i32(tcg_ctx, value, tcg_ctx->cpu_env, offset);
-+            /* Fold Unicorn's exit sign bit into the overflow test.
-+             * The helper rechecks exit after the budget callback. */
-+            TCGv_i32 exit_flag = tcg_temp_new_i32(tcg_ctx);
-+            /* Loading just the upper half puts the exit sign at bit 15.
-+             * The final mask already tests it for instruction overflow. */
-+            tcg_gen_ld16u_i32(tcg_ctx, exit_flag, tcg_ctx->cpu_env,
-+                              (intptr_t)offsetof(ArchCPU, neg.icount_decr.u16.high) -
-+                              (intptr_t)offsetof(ArchCPU, env));
-+            tcg_gen_or_i32(tcg_ctx, value, value, exit_flag);
-+            tcg_temp_free_i32(tcg_ctx, exit_flag);
-+            tcg_gen_andi_i32(tcg_ctx, value, value, 0x80008000u);
-+            tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, value, 0, budget_ok);
-+            tcg_temp_free_i32(tcg_ctx, charge);
-+            tcg_temp_free_i32(tcg_ctx, value);
-+        }
-+        /* The inline path has no block callback. Sync the guest PC
-+         * when the budget, exit or ordinary hook needs it. */
-+        ops->pc_sync(db, cpu);
-         prev_op = tcg_last_op(tcg_ctx);
-         block_hook = true;
--        gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
-+        if (budget_ok) {
-+            /* As with gen_uc_tracecode, patch the first movi below
-+             * once the final size of this block is known. */
-+            TCGv_i32 size = tcg_const_i32(tcg_ctx, 0xf8f8f8f8);
-+            gen_helper_iuwp_poll(tcg_ctx, tcg_ctx->cpu_env, size);
-+            tcg_temp_free_i32(tcg_ctx, size);
-+            gen_set_label(tcg_ctx, budget_ok);
-+        } else {
-+            gen_uc_tracecode(tcg_ctx, 0xf8f8f8f8, UC_HOOK_BLOCK_IDX, uc, db->pc_first);
-+        }
+@@ -70,4 +96,44 @@
      }
 
++    if (uc->iuwp_poll_cb) {
++#ifdef HOST_I386
++        /* x64 emits the poll directly at the start of the block. */
++        tcg_ctx->iuwp_entry_poll = true;
++#else
++        /* Two 15-bit counters, with bit 15 of each half reserved
++         * for overflow. Enter the normal callback before executing
++         * a block which would exceed either allowance. */
++        intptr_t offset = (intptr_t)offsetof(ArchCPU, neg.iuwp_budget) -
++                          (intptr_t)offsetof(ArchCPU, env);
++        TCGv_i32 value = tcg_temp_new_i32(tcg_ctx);
++        TCGv_i32 charge = tcg_const_i32(tcg_ctx, 0xf8f8f8f8);
++        budget_charge = tcg_last_op(tcg_ctx);
++        TCGLabel *budget_ok = gen_new_label(tcg_ctx);
++        tcg_gen_ld_i32(tcg_ctx, value, tcg_ctx->cpu_env, offset);
++        tcg_gen_add_i32(tcg_ctx, value, value, charge);
++        tcg_gen_st_i32(tcg_ctx, value, tcg_ctx->cpu_env, offset);
++        /* Fold Unicorn's exit sign bit into the overflow test.
++         * The helper rechecks exit after the budget callback. */
++        TCGv_i32 exit_flag = tcg_temp_new_i32(tcg_ctx);
++        /* Loading just the upper half puts the exit sign at bit 15.
++         * The final mask already tests it for instruction overflow. */
++        tcg_gen_ld16u_i32(tcg_ctx, exit_flag, tcg_ctx->cpu_env,
++                          (intptr_t)offsetof(ArchCPU, neg.icount_decr.u16.high) -
++                          (intptr_t)offsetof(ArchCPU, env));
++        tcg_gen_or_i32(tcg_ctx, value, value, exit_flag);
++        tcg_temp_free_i32(tcg_ctx, exit_flag);
++        tcg_gen_andi_i32(tcg_ctx, value, value, 0x80008000u);
++        tcg_gen_brcondi_i32(tcg_ctx, TCG_COND_EQ, value, 0, budget_ok);
++        tcg_temp_free_i32(tcg_ctx, charge);
++        tcg_temp_free_i32(tcg_ctx, value);
++        ops->pc_sync(db, cpu);
++        TCGv_i32 size = tcg_const_i32(tcg_ctx, 0xf8f8f8f8);
++        budget_size = tcg_last_op(tcg_ctx);
++        gen_helper_iuwp_poll(tcg_ctx, tcg_ctx->cpu_env, size);
++        tcg_temp_free_i32(tcg_ctx, size);
++        gen_set_label(tcg_ctx, budget_ok);
++#endif
++    }
++
+     /* Unicorn: trace this block on request
+      * Only hook this block if it is not broken from previous translation due to
+@@ -83,6 +149,7 @@
      // tcg_dump_ops(tcg_ctx, false, "translator loop");
 
 -    /* Start translating.  */
 -    gen_tb_start(tcg_ctx, db->tb);
-+    if (!budget_ok) {
++    if (!uc->iuwp_poll_cb) {
 +        gen_tb_start(tcg_ctx, db->tb);
 +    }
      // tcg_dump_ops(tcg_ctx, false, "tb start");
 
-@@ -168,4 +220,8 @@
+@@ -151,4 +218,11 @@
+     hooked_regions_check(uc, db->tb->pc, db->tb->size);
 
-         tcg_op->args[1] = db->tb->size;
-+        if (budget_charge) {
-+            uint32_t insns = db->tb->size / 4;
-+            budget_charge->args[1] = (1u << 16) | (insns ? insns : 1);
-+        }
-     }
- }
++#ifndef HOST_I386
++    if (budget_charge) {
++        uint32_t insns = db->tb->size / 4;
++        budget_charge->args[1] = (1u << 16) | (insns ? insns : 1);
++        budget_size->args[1] = db->tb->size;
++    }
++#endif
+     if (block_hook) {
+         TCGOp *tcg_op;
 diff --git a/qemu/include/tcg/tcg-opc.h b/qemu/include/tcg/tcg-opc.h
 --- a/qemu/include/tcg/tcg-opc.h
 +++ b/qemu/include/tcg/tcg-opc.h
@@ -572,7 +588,7 @@ diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
 +    return iuwp_lookup_slow(env);
  }
 
-@@ -166,23 +185,41 @@
+@@ -166,23 +185,40 @@
  }
 
 +static void QEMU_NORETURN finish_exit_request(uc_engine *uc, uintptr_t pc)
@@ -588,14 +604,13 @@ diff --git a/qemu/accel/tcg/tcg-runtime.c b/qemu/accel/tcg/tcg-runtime.c
 +    cpu_loop_exit_restore(uc->cpu, pc);
 +}
 +
-+/* Only installed for the single, fixed iUWP block hook. pc_sync has
++/* Only installed for the fixed iUWP poll. The entry sequence has
 + * already stored the entry PC. Preserve the order of hook and exit. */
 +void HELPER(iuwp_poll)(CPUArchState *env, uint32_t size)
 +{
 +    uc_engine *uc = env->uc;
 +    if (cpu_neg(uc->cpu)->iuwp_budget & 0x80008000u) {
-+        struct hook *hook = uc->hook[UC_HOOK_BLOCK_IDX].head->data;
-+        ((uc_cb_hookcode_t)hook->callback)(uc, env->pc, size, hook->user_data);
++        uc->iuwp_poll_cb(uc, env->pc, size, uc->iuwp_poll_data);
 +    }
 +    if (cpu_loop_exit_requested(uc->cpu)) {
 +        finish_exit_request(uc, GETPC());
