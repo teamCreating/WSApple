@@ -143,9 +143,12 @@ class Engine final : public Memory {
     bool stoppedForSuspend = false;
 
     void setResult(Result result) {
-        set(UC_ARM64_REG_X0, result.value);
-        if (result.second) set(UC_ARM64_REG_X1, *result.second);
-        set(UC_ARM64_REG_NZCV, (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0));
+        // Commit the optional second result only when the trap defines it.
+        static constexpr int bank[] = {UC_ARM64_REG_X0, UC_ARM64_REG_NZCV, UC_ARM64_REG_X1};
+        uint64_t flags = (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0);
+        uint64_t second = result.second.value_or(0);
+        void* values[] = {&result.value, &flags, &second};
+        check(uc_reg_write_batch(uc, bank, values, result.second ? 3 : 2));
     }
 
     // Keep held threads in place, including those with a completed IPC wait.

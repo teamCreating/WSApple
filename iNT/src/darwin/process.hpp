@@ -3432,7 +3432,8 @@ public:
     }
     bool pageIn(uint64_t addr, unsigned access) {
         auto base = round_down(addr);
-        if (auto it = pages.find(base); it != pages.end()) {
+        auto it = pages.lower_bound(base);
+        if (it != pages.end() && it->first == base) {
             // A lazy media reservation already has logical permissions but
             // no backing in the CPU page table until its first read.
             if (access != 1 || !it->second.source || !(it->second.prot & 1)) return false;
@@ -3449,7 +3450,10 @@ public:
         if (!cache->readPage(base, page)) return false;
         memory.map(base, kPage, rights.prot, page);
         rights.fileBacked = true;
-        pages.emplace(base, rights);
+        // The TLB fill immediately asks for the live protection. Reuse the
+        // insertion position and the same stable node as subsequent refills.
+        auto inserted = pages.emplace_hint(it, base, std::move(rights));
+        recentPage(base) = &*inserted;
         ++cachePages;
         if (ports.trace && !(cachePages % 1024))
             std::fprintf(stderr, " resident_pages=%zu cache_pages=%zu\n",

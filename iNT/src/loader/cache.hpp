@@ -54,6 +54,23 @@ class SharedCache {
         }
     };
 
+    // Most per-file header and mapping fields share the first host page.
+    // Snapshot just that page during discovery, never a guest data page.
+    struct Header {
+        File& file;
+        std::array<uint8_t, 4096> bytes;
+        explicit Header(File& source) : file(source) {
+            file.read(0, bytes.data(), std::min<uint64_t>(bytes.size(), file.length));
+        }
+        template<class T> T get(uint64_t pos) const {
+            if (pos > bytes.size() - sizeof(T)) return file.get<T>(pos);
+            file.bounds(pos, sizeof(T));
+            T value;
+            std::memcpy(&value, bytes.data() + pos, sizeof value);
+            return value;
+        }
+    };
+
     struct Mapping {
         ioswine::dsc::MapSlide table;
         File* file;
@@ -90,22 +107,23 @@ class SharedCache {
         return address - mapping.table.address < mapping.table.size ? &mapping : nullptr;
     }
 
-    void mapFile(File& file, const ioswine::dsc::Subcache* expected) {
+    void mapFile(const Header& header, const ioswine::dsc::Subcache* expected) {
+        auto& file = header.file;
         using namespace ioswine::dsc;
-        auto magic = file.get<std::array<char, 16>>(0);
+        auto magic = header.get<std::array<char, 16>>(0);
         if (std::memcmp(magic.data(), "dyld_v1", 7) ||
             std::string_view(magic.data(), magic.size()).find("arm64") == std::string_view::npos ||
-            file.get<uint32_t>(mappingOffset) < imagesCount + 4)
+            header.get<uint32_t>(mappingOffset) < imagesCount + 4)
             throw std::runtime_error("expected modern ARM64 dyld shared cache");
-        auto id = file.get<std::array<uint8_t, 16>>(uuid);
+        auto id = header.get<std::array<uint8_t, 16>>(uuid);
         if (expected && std::memcmp(id.data(), expected->uuid, id.size()))
             throw std::runtime_error("dyld subcache UUID mismatch");
-        auto offset = file.get<uint32_t>(mapSlideOffset);
-        auto count = file.get<uint32_t>(mapSlideCount);
+        auto offset = header.get<uint32_t>(mapSlideOffset);
+        auto count = header.get<uint32_t>(mapSlideCount);
         if (!count || count > 512 || mappings.size() + count > 4096)
             throw std::runtime_error("invalid cache mapping count");
         for (size_t i = 0; i < count; ++i) {
-            auto m = file.get<MapSlide>(offset + i * sizeof(MapSlide));
+            auto m = header.get<MapSlide>(offset + i * sizeof(MapSlide));
             file.bounds(m.fileOffset, m.size);
             if (!wsapple::abi::valid_cache_mapping(m.address, m.size, m.fileOffset, file.length,
                                                     first, limit, m.protection, m.maxProtection))
@@ -116,7 +134,7 @@ class SharedCache {
             if (m.slideSize) {
                 file.bounds(m.slideOffset, m.slideSize);
                 auto& slide = entry.slide;
-                slide = file.get<Slide5>(m.slideOffset);
+                slide = header.get<Slide5>(m.slideOffset);
                 if (slide.version != 5 || slide.pageSize != kPage ||
                     slide.count > m.size / kPage || sizeof slide + 2ull * slide.count > m.slideSize)
                     throw std::runtime_error("unsupported or truncated dyld slide table");
@@ -204,7 +222,7 @@ public:
     uint64_t dynamicAddress = 0, dynamicSize = 0;
     explicit SharedCache(const std::filesystem::path& path) {
         using namespace ioswine::dsc;
-        auto& main = files.emplace_back(path);
+        Header main(files.emplace_back(path));
         first = main.get<uint64_t>(regionStart);
         auto size = main.get<uint64_t>(regionSize);
         if (!size || !range_in_guest(first, size)) throw std::runtime_error("invalid dyld shared region");
@@ -213,8 +231,9 @@ public:
         auto start = main.get<uint32_t>(subcacheOffset);
         auto count = main.get<uint32_t>(subcacheCount);
         if (count > 256) throw std::runtime_error("excessive dyld subcache count");
-        for (size_t i = 0; i < count; ++i) {
-            auto sub = main.get<Subcache>(start + i * sizeof(Subcache));
+        std::vector<Subcache> members(count);
+        if (count) main.file.read(start, members.data(), count * sizeof(Subcache));
+        for (const auto& sub : members) {
             auto end = std::find(std::begin(sub.suffix), std::end(sub.suffix), char{});
             std::string suffix(sub.suffix, end);
             if (end == std::end(sub.suffix) || !wsapple::abi::valid_suffix(suffix))
@@ -223,7 +242,7 @@ public:
             subpath += suffix;
             if (std::filesystem::is_symlink(std::filesystem::symlink_status(subpath)))
                 throw std::runtime_error("unexpected dyld subcache symlink");
-            mapFile(files.emplace_back(subpath), &sub);
+            mapFile(Header(files.emplace_back(subpath)), &sub);
         }
         // dyld_cache_header.dynamicDataOffset / dynamicDataMaxSize
         if (main.get<uint32_t>(mappingOffset) >= 0x200) {

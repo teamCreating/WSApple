@@ -159,6 +159,19 @@ class Cache(unittest.TestCase):
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"", b""))
         self.assertEqual(self.path.read_bytes(), cache)
 
+    def test_cache_metadata_straddles_header_read(self):
+        # Place the member table and the two slide mappings across the
+        # discovery read boundary in their respective files.
+        start = 4096 - 8
+        self.main[start:start + 56] = self.main[0x600:0x638]
+        struct.pack_into("<I", self.main, 0x188, start)
+        self.sub[start:start + 112] = self.sub[0x400:0x470]
+        struct.pack_into("<I", self.sub, 0x138, start)
+        p = self.launch()
+        self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"dyld_v1", b""))
+        struct.pack_into("<I", self.sub, 0x138, len(self.sub) - 8)
+        self.assertIn(b"outside file", self.launch().stderr)
+
     def test_bad_dynamic_region(self):
         for offset, length in [(PAGE, PAGE), (63 * PAGE, PAGE + 1), (5 * PAGE, 40)]:
             struct.pack_into("<QQ", self.main, 0x1f0, offset, length)

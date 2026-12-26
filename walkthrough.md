@@ -2667,3 +2667,11 @@ The four new offline tests and all seven Phase5Infra groups passed. The initial 
 Inspect the common mapping table in a single 4 KiB prefix and extend to the previous 4 MiB bound only when needed. Feed the inspected prefix and remaining stream through the existing SHA-256 implementation on one handle. Use up to eight independent iOS member workers, retaining manifest order. New processes still verify every byte. Neither an unchanged timestamp nor a matching UUID proves unchanged contents.
 
 All 18 workspace library and 20 runnable fwprep tests passed. Added a mapping that straddles the prefix and a same-size last-byte mutation. Three ABBA rounds on 24C69 verified all 87 members (6,423,150,592 bytes). The six-sample medians were 3096.5 ms for 1f59abf and 2121.2 ms for the new verifier, down 31.5 percent. The separate boot collector does not use this CLI.
+
+## 2026-12-26 21:24:59 UTC+08:00 · Batch iOS cache discovery and reuse live Unicorn page lookups
+
+Read contiguous dyld metadata from a bounded prefix and batch the validated member table. Keep checked file reads for fields crossing the prefix. On cache faults, reuse the insertion position and the live page node for protection lookup. Write the syscall result and carry together, preserving X1 when the trap has no second result. The same paths serve Phase 5A and Phase 5B.
+
+The 69 cache tests include a cross-boundary table and truncated mapping. All 39 runtime tests, both thread checks, the shared launcher, seven Phase5Infra groups, six SystemBoot groups and real Calculator and FileManager scenarios passed. Checked window and data isolation, concurrent cleanup, restored editing, cancel and UTF-8 save.
+
+Recorded 70 measurements in docs/ios-startup-24C69.csv and recomputed the tables in docs/ios-startup.md. Native system discovery fell from 101.0 to 93.2 ms. One 5A pair reached both verified images in 24.72 and 19.68 seconds before budget exits. Default scheduling gave +17.5 percent for Calculator and -7.5 percent for FileManager. The four affinity-controlled pairs had median changes of -0.8 and +1.9 percent. These results do not establish a consistent first-frame gain, a faster translator or complete SpringBoard startup.
