@@ -32,6 +32,8 @@ $key += " $((Get-FileHash -LiteralPath $authenticatedLoad).Hash)"
 $localStoreExit = "$PSScriptRoot/unicorn/local-store-exit.patch"
 $key += " $((Get-FileHash -LiteralPath $localStoreExit).Hash)"
 if ($Architecture -eq 'x64') {
+    $localLoadExit = "$PSScriptRoot/unicorn/local-load-exit.patch"
+    $key += " $((Get-FileHash -LiteralPath $localLoadExit).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -109,6 +111,11 @@ try {
     (Get-Content -LiteralPath $localStoreExit -Raw).Replace("`r`n", "`n") |
         git -C $repo apply --cached --whitespace=error -
     if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local store exit check' }
+    if ($Architecture -eq 'x64') {
+        (Get-Content -LiteralPath $localLoadExit -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local load exit check' }
+    }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
         # for both Windows hosts, including _WIN64 on ARM64.
