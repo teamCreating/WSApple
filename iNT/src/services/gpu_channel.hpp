@@ -19,12 +19,14 @@ struct Request {
         if (length > IUWP_GPU_LIBRARY_LIMIT || width > IUWP_GPU_MAX_DIMENSION ||
             height > IUWP_GPU_MAX_DIMENSION || bytes() > IUWP_GPU_MAX_BYTES) return false;
         switch (op) {
+        case acquire:
+            return key && !client && !length && ((!width && !height) || bytes());
         case clear: return bytes() && length == sizeof(IuwpClearColor);
         case upload: case download: case snapshot: return key && bytes() && !length;
         case IuwpSurfaceAttachment: return bytes() && !length && !a && !b;
         case IuwpDraw: case IuwpReadAspect: case IuwpWriteAspect: return bytes() != 0;
         default: return !width && !height && ((op && op <= IuwpDrawResident) ||
-            op == open || op == close || op == acquire || op == stop);
+            op == open || op == close || op == stop);
         }
     }
 };
@@ -76,7 +78,8 @@ public:
         if (data.size() > IUWP_GPU_LIBRARY_LIMIT) return {};
         q.length = uint32_t(data.size());
         const bool input = q.op == IuwpWriteAspect || q.op == IuwpDraw || q.op == upload;
-        const bool output = q.op == IuwpReadAspect || q.op == IuwpDraw || q.op == clear || q.op == download;
+        const bool output = q.op == IuwpReadAspect || q.op == IuwpDraw || q.op == clear || q.op == download ||
+                            (q.op == acquire && q.width);
         const size_t row = size_t(q.width) * 4;
         if (!stride) stride = row;
         if (!q.valid() || ((input || output) && (stride < row || stride > pixels.size() / q.height))) return {};

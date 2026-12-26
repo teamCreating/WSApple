@@ -306,6 +306,22 @@ bool runTest() {
     CHECK(firstClient.id != 0);
     CHECK(secondClient.id != 0);
     CHECK(firstClient.id != secondClient.id);
+    // Two tightly packed mip levels. Reject a short final row for every format.
+    for (uint32_t format : {1u, 10u, 20u, 30u, 70u, 80u, 115u}) {
+        const size_t stride = format <= 10 ? 1 : format <= 30 ? 2 : format == 115 ? 8 : 4;
+        std::vector<uint8_t> data((width * height + width * height / 4) * stride);
+        gpu::Request sample{};
+        sample.op = IuwpSampleTexture;
+        sample.a = width | (height << 16);
+        sample.b = format | (2u << 16);
+        CHECK(!firstClient.command(sample, std::span(data).first(data.size() - 1)).result);
+        const auto handle = firstClient.command(sample, data).result;
+        CHECK(handle);
+        gpu::Request drop{};
+        drop.op = IuwpRelease;
+        drop.a = handle;
+        firstClient.command(drop);
+    }
 
     gpu::Request attach{};
     attach.op = IuwpSurfaceAttachment;

@@ -156,10 +156,19 @@ impl Sample {
         })
     }
 
+    fn texel_size(format: u32) -> Option<usize> {
+        match format {
+            1 | 10 => Some(1),       // A8, R8
+            20 | 30 => Some(2),      // R16, RG8
+            70 | 80 => Some(4),      // RGBA8, BGRA8
+            115 => Some(8),          // RGBA16Float compositor lookup tables
+            _ => None,
+        }
+    }
+
     fn byte_count(width: u32, height: u32, format: u32, levels: u32) -> Option<usize> {
         layout(width, height, width.checked_mul(4)?)?;
-        if !matches!(format, 1 | 70 | 80) || !(1..=width.max(height).ilog2() + 1).contains(&levels)
-        {
+        if !(1..=width.max(height).ilog2() + 1).contains(&levels) {
             return None;
         }
         let dimensions = |l: u32| ((width >> l).max(1), (height >> l).max(1));
@@ -169,7 +178,7 @@ impl Sample {
                 (w * h) as usize
             })
             .sum();
-        let bytes = texels * if format == 1 { 1 } else { 4 };
+        let bytes = texels.checked_mul(Self::texel_size(format)?)?;
         (bytes <= 64 * 1024 * 1024).then_some(bytes)
     }
 
@@ -208,10 +217,11 @@ impl Sample {
             ..Default::default()
         });
         let texture = device.new_texture(OnFault::Return, &desc).ok()??;
+        let stride = Self::texel_size(format)?;
         let mut remaining = pixels;
         for l in 0..levels {
             let (w, h) = dimensions(l);
-            let (level, rest) = remaining.split_at_checked((w * h * 4) as usize)?;
+            let (level, rest) = remaining.split_at_checked((w * h) as usize * stride)?;
             remaining = rest;
             let region = MtlRegion::new(
                 MtlOrigin::default(),
@@ -227,7 +237,7 @@ impl Sample {
                     l.into(),
                     0,
                     HostRange::of_slice(level),
-                    u64::from(w) * 4,
+                    u64::from(w) * stride as u64,
                     0,
                 )
                 .ok()?;

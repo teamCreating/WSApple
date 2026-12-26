@@ -136,7 +136,7 @@ def build_metal(*, output_directory=BUILD / "Runtime", zig=ZIG, darwin_linker=No
         def compile_unit(unit):
             obj = Path(tmp) / (Path(unit).stem + ".o")
             subprocess.run([str(zig), "clang", "-target", "arm64e-apple-ios17.0",
-                            "-fptrauth-calls", "-fptrauth-returns",
+                            "-fptrauth-calls", "-fptrauth-returns", "-fptrauth-intrinsics",
                             "-isystem", Path(zig).parent / "lib/include", "-ffreestanding",
                             "-fblocks", "-mno-red-zone", "-fno-stack-protector", "-O2",
                             "-Wall", "-Wextra", "-Werror", "-DIUWP_SYSTEM_GPU=1",

@@ -515,7 +515,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
             if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/iUWPGPU.bundle");
             graphics = std::make_unique<iuwp::gpu::Worker>();
             auto& box = graphics->channel->box();
-            box.scanout = window && !capture && !test;
+            box.scanout = window && !test;
             if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {
@@ -559,14 +559,22 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     }
                     iuwp::Frame frame{};
                     if (panel->take(frame, stamp)) {
-                        if (frame.gpuTicket && (!graphics || !graphics->take(frame))) {
+                        const auto ticket = frame.gpuTicket;
+                        iuwp::Frame readback{};
+                        if (ticket && (!graphics || !graphics->take(frame, capture && !captured ? &readback : nullptr))) {
                             if (trace) std::fprintf(stderr, "system-gpu dropped ticket=%llu\n",
                                                    static_cast<unsigned long long>(frame.gpuTicket));
                             if (last) break;
                             continue;
                         }
-                        if (capture && !captured && (!window || frame.variedBootRGB())) {
-                            saveFrame(capture, frame, true);
+                        if (ticket && trace) std::fprintf(stderr,
+                            "system-gpu acquired pid=%u sequence=%u ticket=%llu luid=%llx\n",
+                            stamp.pid, stamp.sequence, static_cast<unsigned long long>(ticket),
+                            static_cast<unsigned long long>(frame.adapterLuid));
+                        const auto& pixels = ticket ? readback : frame;
+                        if (capture && !captured && (!window || pixels.variedBootRGB())) {
+                            saveFrame(capture, pixels, true);
+                            frame.capturedVariedRGB = ticket && window;
                             if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                                 frame.width, frame.height, stamp.sequence);

@@ -68,10 +68,19 @@ public:
         HANDLE wait[] = {channel->replyEvent(), pi.hProcess};
         check(WaitForMultipleObjects(2, wait, FALSE, 30000) == WAIT_OBJECT_0 && channel->box().luid);
     }
-    bool take(Frame& frame) {
+    bool take(Frame& frame, Frame* capture = nullptr) {
         Request request{acquire};
         request.key = frame.gpuTicket;
-        auto h = channel->call(request).value;
+        if (capture) {
+            request.width = frame.width;
+            request.height = frame.height;
+            if (!request.valid() || !request.bytes()) return false;
+            capture->width = request.width;
+            capture->height = request.height;
+            capture->boot = frame.boot;
+            capture->bgra.resize(request.bytes());
+        }
+        auto h = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{}).value;
         HANDLE local = nullptr;
         if (!h || !DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(h), GetCurrentProcess(),
                                     &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;

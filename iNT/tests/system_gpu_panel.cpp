@@ -450,7 +450,11 @@ bool runTest() {
     CHECK(shown.sequence == 1 && shown.epoch == 1);
     CHECK(!panel.take(taken, shown));
 
-    CHECK(worker.take(taken));
+    iuwp::Frame evidence{};
+    CHECK(worker.take(taken, &evidence));
+    CHECK(taken.bgra.empty() && evidence.boot.sequence == shown.sequence);
+    CHECK(pixelsMatch(evidence.bgra, greenColor));
+    CHECK(!evidence.variedBootRGB());
     CHECK(taken.gpuTicket == 0);
     CHECK(taken.adapterLuid == worker.channel->box().luid);
     std::vector<uint8_t> staged;

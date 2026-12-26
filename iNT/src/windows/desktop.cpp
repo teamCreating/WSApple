@@ -506,12 +506,17 @@ struct Desktop {
                 paintedAt = GetTickCount64();
             }
             if (trace && stamp.sequence && stamp.sequence != paintedBoot.sequence) {
+                if (composed && image.sharedTexture)
+                    std::fprintf(stderr, "\nsystem-gpu painted pid=%u sequence=%u surface=%u "
+                        "luid=%llx backend=dcomp upload=%zu\n", stamp.pid, stamp.sequence,
+                        stamp.surface, static_cast<unsigned long long>(image.adapterLuid), composition.uploadBytes());
                 std::fprintf(stderr, "\nwindow-scanout pid=%u version=%u token=%u surface=%u "
                              "sequence=%u tick=%llu\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                              stamp.sequence, static_cast<unsigned long long>(GetTickCount64()));
             }
             paintedBoot = stamp;
-            if (trace && !reportedBootPaint && !image.sharedTexture && image.variedBootRGB()) {
+            if (trace && !reportedBootPaint &&
+                (image.sharedTexture ? composed && image.capturedVariedRGB : image.variedBootRGB())) {
                 std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
                              "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                              image.width, image.height, stamp.sequence);
@@ -609,7 +614,7 @@ struct Desktop {
 
     void pointer(UINT message, WPARAM flags, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || closing || image.empty() || image.sharedTexture) return;
+        if (finished || closing || image.empty() || (!boot && image.sharedTexture)) return;
         auto r = viewport();
         POINT origin{};
         if (!ClientToScreen(window, &origin)) return cancelContact();
@@ -617,13 +622,13 @@ struct Desktop {
         if (auto change = windowPointer(pointers, r, message, flags, location, GetPointerInfoHistory)) {
             highSurrogate = 0;
             if (change->phase == IUWP_POINTER_CANCEL) endPreview();
-            else preview(change->phase, change->point);
+            else if (!boot) preview(change->phase, change->point);
         }
     }
 
     void mouse(UINT message, WPARAM buttons, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || image.empty() || image.sharedTexture) return;
+        if (finished || image.empty() || (!boot && image.sharedTexture)) return;
         bool press = message == WM_LBUTTONDOWN;
         auto active = pointers.contact();
         if (active && *active != 1) return;
@@ -641,7 +646,7 @@ struct Desktop {
         }
         auto phase = press ? IUWP_POINTER_DOWN : message == WM_LBUTTONUP ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
         bool accepted = pointers.push(phase, 1, *p);
-        if (accepted) preview(phase, *p);
+        if (accepted && !boot) preview(phase, *p);
         if (!accepted || phase == IUWP_POINTER_UP) ReleaseCapture();
     }
 

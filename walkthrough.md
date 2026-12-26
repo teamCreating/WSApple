@@ -1342,3 +1342,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - current-i 开启窗口采集（scanout=0，360 秒），current-j 使用普通窗口（scanout=1，540 秒），均未记录首帧。根据 iconservicesagent 真实调用修正 getGPUPriority/getBackgroundGPUPriority 选择器。current-j 已越过此处，随后因找不到 RenderBox 的 default.metallib 中止。将 RenderBox.framework 加入清单，从同一 IPSW 补齐 Info.plist 和两个 metallib。
 - current-k（420 秒，未设置 RB_DISABLE_GPU）中，backboardd 和 iconservicesagent 均在 RTX 3050 通道完成 1×1 清屏。后者打开 RenderBox.framework/default.metallib 并发送 mig=22，随后在 minimumTextureBufferAlignmentForPixelFormat: 处中止。backboardd 未见此前的中止。SpringBoard 创建 SBIconLocal 文件，但没有 system-paint 或可确认的 GPU 绘制。退出 125（budget-timeout），主屏、交互和 CPU 降幅未验证。IOSurface 5、9、20、27 的错误在此前 home6 CPU 模式成功运行中同样存在。
 - 最后按当前线性缓冲区 16 字节分配单位补齐两种对齐查询，未支持格式返回 0。最新插件位于 iNT/build/gpu-verified/Runtime，配套宿主复制自 gpu-verify。固件加载探针覆盖两个实际优先级读取接口和对齐查询，最终 55 项 Phase 5A 测试通过。本次最后的对齐改动仅在探针中验证，current-k 为该改动前的整机证据。
+
+### 2026-12-26 15:29:52 UTC+08:00 · Phase 5A 系统 Metal 渲染与共享帧验证
+
+- current-p 实际启动已走到 QuartzCore 的两条固定渲染管线。修正 IOSurface 格式识别，解析 MTLB 中函数各自的具名常量，补齐 arm64e block 生命周期与完成通知、线性缓冲区视图、堆纹理和合成器调用的接口。仅在跟踪时保留重定向的短行 GPU 诊断。
+- 主屏需要 256×1 RGBA16Float 查找表。为 R8、R16、RG8、RGBA16Float 按实际字节宽度传到 Vulkan，避免转为 8 位颜色。增加堆分配回收和双层 mip 长度检查。arm64e 固件探针通过；RTX 3050 上新链接的 release/deps/wsm_reims.dll 通过 system_gpu 的七种格式测试。整机进程占用旧 DLL，退出后再完成 Cargo 输出同步。
+- 截图模式保留共享纹理直显，按需读取快照以核验画面，打点关联 GPU 票据、帧和窗口提交，鼠标和触控接受共享纹理帧。system_gpu_panel 验证 DComp 上传 0 → CPU 回退 128 → GPU 0 字节，Phase 5A 单元测试 55 项通过。以上不等同主屏验收，current-q 正在跑堆纹理版。

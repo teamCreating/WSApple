@@ -108,6 +108,27 @@ public:
         if (q.op == acquire) {
             auto it = frames.find(q.key);
             if (it == frames.end() || !ready(q.key)) return {};
+            // Optional diagnostic snapshot of this exact immutable ticket.
+            // Normal presentation never stages pixels on the CPU.
+            if (q.width) {
+                const auto& frame = it->second;
+                if (frame.width != q.width || frame.height != q.height) return {};
+                D3D11_TEXTURE2D_DESC desc{};
+                frame.image->GetDesc(&desc);
+                desc.Usage = D3D11_USAGE_STAGING;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                desc.BindFlags = desc.MiscFlags = 0;
+                ComPtr<ID3D11Texture2D> staging;
+                if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.GetAddressOf()))) return {};
+                context->CopyResource(staging.Get(), frame.image.Get());
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return {};
+                const auto* src = static_cast<const uint8_t*>(mapped.pData);
+                const size_t row = size_t(q.width) * 4;
+                for (size_t y = 0; y < q.height; ++y)
+                    std::memcpy(box.pixels + y * row, src + y * mapped.RowPitch, row);
+                context->Unmap(staging.Get(), 0);
+            }
             // Only the supervisor redeems tickets, in order on its reader thread.
             claimed = std::move(it->second.handle);
             frames.erase(it);

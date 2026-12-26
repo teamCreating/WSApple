@@ -2220,6 +2220,13 @@ class Process {
         while (done < length) {
             size_t count = std::min<uint64_t>(sizeof chunk, length - done);
             if (writing) memory.read(addr + done, chunk, count);
+            // launchd often redirects worker stderr to /dev/null. Preserve the
+            // bounded, single-line Metal diagnostics in the per-task trace.
+            if (!console && writing && fd == 2 && ports.trace && children && !done &&
+                count == length && count >= 9 && count < 256 && !std::memcmp(chunk, "iUWPGPU ", 8) &&
+                chunk[count - 1] == '\n' && std::all_of(chunk, chunk + count - 1,
+                    [](uint8_t ch) { return ch >= 32 && ch < 127; }))
+                std::fprintf(stderr, " %.*s", int(count - 1), reinterpret_cast<const char*>(chunk));
             Result result{};
             if (console) {
                 result.value = std::fwrite(chunk, 1, count, files.standardOutput(fd) ? stdout : stderr);
