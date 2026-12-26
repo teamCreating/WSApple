@@ -1387,3 +1387,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - Luna 1023Z 独占整机记录中，运行前可用内存约 9.9 GB、CPU 10%，未观察到 GPU 或其他宿主并发。Setup 约 141 秒启动，163.2 秒到 12288 页，完成预热。启动日志第 59278 行 system-panel 首次取得图像，第 59318 行 system-paint 夹在约 165.98 和 167.21 秒之间。phase5a.json 首帧、面板与窗口均 verified，screenState 为 welcome-coversheet，背板与窗口后续序列到 71，最终 180 秒预算退出 125。
 - 原始 panel.bmp 虽为非均匀的 1170×2532 图像，RGB 仅 0–1，肉眼几乎全黑。为避免只凭淡入第一帧宣称欢迎页已清晰可见，在 --window、--trace 和已有截图参数下增加宿主选项 IUWP_BOOT_CAPTURE_CONTRAST=1。原始首帧记录不变，同时用新文件另存至少 512 个暗像素和 512 个亮像素的首张候选图，记录帧身份和窗口启动计时基准，便于与 window-scanout 的 tick 核对。阈值仅用于选择补充截图，仍需目视检查。未启用时不扫描其他帧。宿主已重新编译。
+
+## 2026-12-26 18:37:15 UTC+08:00 · WSApple · 三分钟内可见首次启动欢迎界面
+
+- f205161，Luna 独占验证目录 build/phase5a-perf-20261226-1031Z-contrast。启动前 CPU 4%、可用内存约 9.4 GB，未观察到其他 GPU 实验、iuwp 或编译。独立 24C69 数据卷，系统根 phase5a-pkd2-root-24C69-2007，关闭网络，390×844@3，时钟除数 4，进程上限 64，指令限额 600000000000，180000 ms 墙钟预算。启用 CPU 统计及补充截图，不预写主屏偏好。宿主和 WSM 哈希分别与 phase5a.json 的 0e563a7e…、791415be… 一致。
+- startup.stderr.log 第 2 行窗口计时基准 950744718 ms。序列 1 在 950913890 ms 绘制，耗时 169.172 秒。第 61877 行补充截图与第 61880 行窗口实际绘制对应到 workers/17.stderr.log 第 165730 行同一 backboardd 提交，PID 17、version 31、token 2、surface 5、sequence 2。窗口 tick 950916359，差值 171641 ms。独立核对宿主日志文件创建到补充 BMP 写完为 172.676 秒。
+- 目视核验 panel.bmp.contrast.bmp（1170×2532，SHA-256 769bc79c2a128dd0dff3564331b369a79fc56026a891e01f892740392aea638f），状态栏、Swipe up to open、信息图标和手势条清晰可见。原始 panel.bmp 单独保留。phase5a.json 的 firstFrame、windowPaint、panelOutput 通过，screenState=welcome-coversheet，Setup PID 48 的 warmupReady=true。到 180 秒测试预算结束，退出 125。该次到达欢迎界面在三分钟内，未验证上滑交互、主屏或完整 Phase 5A，不代表所有负载下稳定达标。
