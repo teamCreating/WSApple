@@ -1328,3 +1328,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 将既有 IUWP_PROFILE_TRANSLATION=1 诊断开关传给开启跟踪的系统宿主子进程，仅在 Windows helper 环境中传入这一固定值。客体 envp、非跟踪启动和普通应用不变。复用已有的关键子进程检查，在客体执行期间每约 5 秒输出 iUWPBootCpu，不引入定时线程。
 - process_cpu_ms 是 Windows 进程自创建以来的内核及用户 CPU 时间。其他累计时间从本次映像执行起算，emu_ms 含 translation_ms 与 interrupt_ms，scheduler_ms 含 wait_ms，不能直接相加。墙钟可能包含抢占，空闲期没有新块时不会强行唤醒采样。
 - x64 构建成功。Luna 已补验 395bfae 的 mementry、remap 和 7 个 cache 用例，连同 3 条 memory 路径共 12 项通过。新计时开关由 Luna 在独占启动 build/phase5a-perf-20261226-0900Z 中启用，确认 launchd、SpringBoard、backboardd、lsd 均有计时记录。
+
+## 2026-12-26 17:10:05 UTC+08:00 · WSApple · 降低具备入队唤醒事件时的空队列轮询负担
+
+- 3261b08 的独占计时测试 build/phase5a-perf-20261226-0900Z 由 GPT-6 Luna 执行。SpringBoard 本轮为 PID 17，约 123.5 秒到达 17408 页，Setup 约 165.5 秒开始执行，最终 180 秒 budget-timeout，退出 125，无有效首帧。最后一个 SpringBoard 样本为映像执行 160.0 秒、进程 CPU 101.0 秒、模拟执行 103.8 秒（含翻译 14.3 秒及中断 12.4 秒）、调度 56.2 秒（含空闲等待 41.5 秒）。部分长时间空闲的后台服务在等待以外也累计了约 10 秒调度墙钟，不能将这部分全算作 CPU。
+- 对有 WSM 唤醒事件和队列深度接口的安静接收端，将保底轮询间隔从 3 ms 调整为 12 ms。空闲时仍由事件即时唤醒，忙时每 3 ms 检查一次事件，唤醒后重新查询真实队列。对死亡通知、NO_SENDERS、积压或暂时无法接收、同步服务等待及旧接口保留快速轮询。未修改客体时钟或计时器期限。
+- x64 编译通过，Luna 重编 trust_ports，默认、--boot-statuses、--service-bootstrap 均退出 0。已有 imeCaret 与 winsock2.h 警告仍在。整机净收益尚未验证。

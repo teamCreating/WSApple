@@ -26,6 +26,7 @@ struct SessionReply {
 };
 std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
+Clock::time_point nextWakeCheck = Clock::time_point::min();
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool taskNameBroker = false;
@@ -916,9 +917,18 @@ void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
 
 void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
-    if (!requested && now < sessionPoll) return;
-    if (!requested) sessionPoll = Clock::time_point::max();
-    auto next = now + std::chrono::milliseconds(3);
+    const auto next = now + std::chrono::milliseconds(3);
+    if (!requested) {
+        if (now < sessionPoll) {
+            // Busy guests do not enter the idle wait. Sample their auto-reset
+            // event at the old cadence, then read the actual queue depths.
+            if (now < nextWakeCheck || !session.wakeEvent()) return;
+            nextWakeCheck = next;
+            if (WaitForSingleObject(session.wakeEvent(), 0) == WAIT_TIMEOUT) return;
+        }
+        nextWakeCheck = next;
+        sessionPoll = Clock::time_point::max();
+    }
     std::vector<uint8_t> bytes, aux;
     std::vector<uint32_t> dead;
     for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
@@ -938,6 +948,10 @@ void pollShared(uint32_t requested = 0) {
         }
     };
     const bool readiness = !requested && systemTransport() && session.queuedReceives();
+    // A quiet WSM receiver sleeps on its event. Keep a bounded fallback
+    // for missed hints. Revocation and NO_SENDERS have no enqueue signal.
+    const auto quiet = readiness && session.wakeEvent() && !awaitingService()
+        ? now + std::chrono::milliseconds(12) : next;
     for (auto it = requested ? ports.find(requested) : ports.begin(); it != ports.end();
          it = requested ? ports.end() : std::next(it)) {
         auto& [name, port] = *it;
@@ -952,7 +966,10 @@ void pollShared(uint32_t requested = 0) {
             }
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         } else {
-            sessionPoll = std::min(sessionPoll, next);
+            const bool watchDeath = port.transit == UINT32_MAX && (port.backup || deathNotices.contains(name));
+            const bool watchSenders = !port.transit && !port.sends && !port.inFlight && port.noSenders;
+            const bool deferred = !port.transit && (!canPollQueue(port) || port.pendingMessages);
+            sessionPoll = std::min(sessionPoll, watchDeath || watchSenders || deferred ? next : quiet);
         }
         if (port.transit == UINT32_MAX) {
             if (!port.sends && !port.inFlight) dead.push_back(name);
