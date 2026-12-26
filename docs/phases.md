@@ -9,7 +9,8 @@ WSApple 从两个已有实现起步。Phase 0–6 是验收顺序，允许并行
 | 装载、执行与内存 | `./test.ps1 -Suite Phase2Offline` | [含固件的完整验收](phase2.md) |
 | 会话与 IPC 互通 | `./test.ps1 -Suite Phase3` | [共享库与桥接](phase3.md) |
 | 系统引导与按需服务 | `./test.ps1 -Suite Phase4`，提供 `-IosSysroot` 或 `-MacRuntime` 加测对应固件 | [会话、服务与故障隔离](phase4.md) |
-| iOS 引导与图形观测 | `./test.ps1 -Suite SystemBoot` 和 `./iNT/.venv/Scripts/python.exe -B iNT/tests/test_phase5a.py` | [iOS 宿主](../iNT/README.md) |
+| iOS 5A / 5B 基础设施 | `./test.ps1 -Suite Phase5Infra` | [共享构建与离线检查](phase5-ios.md) |
+| iOS 引导与图形观测 | `./test.ps1 -Suite Phase5A`，用 `-IosSysroot $bootRoot -Evidence $run` 采集启动记录 | [系统证据](phase5-ios.md#collect-system-evidence) |
 | macOS 引导与图形 | `./test.ps1 -Suite WSM` | [固件与窗口实测条件](../wsm/README.md) |
 | iOS 独立窗口 | `./test.ps1 -Suite Phase5B-iOS -IosSysroot $ios -CalculatorIpa $calculator -FileManagerIpa $editor` | [快捷方式与窗口验收](phase5b-ios.md) |
 

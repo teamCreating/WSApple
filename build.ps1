@@ -7,12 +7,13 @@ param(
     [string]$Sysroot,
     [switch]$Library,
     [switch]$Bridge,
+    [switch]$SystemGpu,
     [ValidateRange(1, 32)][int]$Jobs = 4,
     [string]$RustBin,
     [string]$CargoHome
 )
 $ErrorActionPreference = 'Stop'
-if ($Target -eq 'WSM' -and ($Sysroot -or $Library -or $Arm64 -or $Bridge)) {
+if ($Target -eq 'WSM' -and ($Sysroot -or $Library -or $Arm64 -or $Bridge -or $SystemGpu)) {
     throw 'The selected iNT build options require -Target iNT or All.'
 }
 if ($Sysroot) { $Sysroot = [IO.Path]::GetFullPath($Sysroot, $PWD.ProviderPath) }
@@ -36,7 +37,7 @@ if ($Target -in 'All', 'iNT') {
         Invoke-WorkspaceBuild 'iNT/tools/wsm/phase3/build.ps1' ($rust + @(
             '-RuntimeOnly', '-OutputDirectory', "$PSScriptRoot/iNT/build"))
     }
-    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -Sysroot $Sysroot
+    & "$PSScriptRoot/iNT/build.ps1" -Test:$Test -Arm64:$Arm64 -Library:$Library -SystemGpu:$SystemGpu -Sysroot $Sysroot
 }
 if ($Target -eq 'All' -and $Test) {
     # Verify the shared ABI before the larger Cargo instruction suite.

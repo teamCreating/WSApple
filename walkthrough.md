@@ -2595,3 +2595,13 @@ The default branch main at f353b5e is an ancestor of the integration tree. There
 - codex/ios-runtime-infra at b61ca80 via archive/codex-ios-runtime-infra-20261226
 - perf/wsapple-ios-system-boot at 84f97ff via archive/perf-wsapple-ios-system-boot-20261226
 - perf/wsapple-ios-system-gpu at 51dcc47 via archive/perf-wsapple-ios-system-gpu-20261226
+
+## 2026-12-26 19:51:26 UTC+08:00 · Consolidate iOS Phase 5A and 5B infrastructure
+
+Shared Windows vGPU path resolution, DLL bindings and Metal bundle metadata between the system and independent application paths. Kept the system broker and worker responsible for adapter matching and shared textures. Application callbacks retain clear-only support and bounded client commands. The arm64e system and arm64 application bundles remain separate so either can be rebuilt without replacing the other.
+
+Exposed SystemGpu through the root build. Added Phase5Infra for offline checks and Phase5A / Phase5A-iOS for SystemBoot or explicit firmware collection. Forwarded display and execution limits, preserved failed reports and exit status, and aligned the Phase5B aliases. Shared host metadata between the window and Metal/audio collectors and covered both presentation trace formats. Documented the commands and evidence boundaries in docs/phase5-ios.md.
+
+On Windows x64, the test build with Bridge and SystemGpu, the GPU worker and DirectComposition checks, the arm64e plug-in load, six application GPU cases, Quick, all six SystemBoot groups and 102 Phase5Infra tests passed. Calculator and FileManager on 24C69 passed window restoration, isolation and editing checks. Metal/audio trace tests used fixtures. Native Windows ARM64 and end-to-end audio playback were not tested.
+
+A 24C69 system run verified launchd and the target images, including SpringBoard and backboardd. The runtime exited with code 125 after the 120-second budget and produced no panel record. The collector returned failure and retained phase5a.json under .local/phase5a/infra-20261226-194636. First frame, home screen and interaction remain unverified. A separate bounded run confirmed that 2000 ms and 3,000,000,000 instructions reach the collector.

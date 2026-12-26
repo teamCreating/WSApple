@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase1', 'Phase2Offline', 'Phase2', 'Phase3', 'Phase4', 'Phase5B', 'Phase5B-iOS')]
+    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full', 'Shared', 'WSM', 'Phase0', 'Phase1', 'Phase2Offline', 'Phase2', 'Phase3', 'Phase4', 'Phase5Infra', 'Phase5A', 'Phase5A-iOS', 'Phase5B', 'Phase5B-iOS')]
     [string]$Suite = 'Quick',
     [string[]]$Case,
     [string]$Sysroot,
@@ -13,6 +13,10 @@ param(
     [string]$TrustSysroot,
     [string]$TrustChain,
     [string]$BootSysroot,
+    [ValidateRange(1, [int]::MaxValue)][int]$BootTimeoutMs,
+    [ValidateRange(1, [long]::MaxValue)][long]$BootInstructionLimit,
+    [string]$BootDisplay,
+    [switch]$BootWindow,
     [string]$PortableZip,
     [ValidateRange(1, 20)][int]$Repeat = 3,
     [ValidateRange(0, 64)][int]$ActivationRepeat = 0,
@@ -31,6 +35,27 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $phase1Args = 'RustBin', 'IosSysroot', 'IosBuild', 'MacHost', 'ZigPath'
+if ($Suite -eq 'Phase5Infra') {
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Suite', 'Case') { throw "Phase5Infra is offline and does not use -$key." }
+    }
+}
+if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
+    # Keep SystemBoot's synthetic cases and optional userspace checkpoint separate
+    # from a real Phase 5A collection, which owns a new evidence directory.
+    if ($PSBoundParameters.ContainsKey('Evidence') -or $PSBoundParameters.ContainsKey('IosSysroot')) {
+        & "$PSScriptRoot/integration/guest-apps.ps1" @PSBoundParameters
+        exit $LASTEXITCODE
+    }
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin 'Suite', 'Case', 'BootSysroot', 'BootProcessLimit') {
+            throw "Unexpected option for the Phase5A regression suite: -$key. For collection use -IosSysroot and -Evidence."
+        }
+    }
+    $Suite = 'SystemBoot'
+    $PSBoundParameters['Suite'] = $Suite
+}
+if ($BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot collection options require Phase5A with -IosSysroot and -Evidence.' }
 if ($Suite -in 'Phase4', 'Phase5B', 'Phase5B-iOS') {
     & "$PSScriptRoot/integration/guest-apps.ps1" @PSBoundParameters
     exit 0
@@ -46,7 +71,7 @@ if ($Suite -eq 'Phase1') {
     exit 0
 }
 if ($PSBoundParameters.Keys | Where-Object { $_ -in $phase1Args -or $_ -in 'Evidence', 'FileManagerIpa', 'RoutingIpa', 'RoutingTrain' }) {
-    throw 'The selected arguments require a matching Phase1, Phase4 or Phase5B suite.'
+    throw 'The selected arguments require a matching Phase1, Phase4, Phase5A or Phase5B suite.'
 }
 if ($Suite -in 'Phase2Offline','Phase2') {
     $allowed = if ($Suite -eq 'Phase2') { 'Suite','Sysroot','MacRuntime' } else { 'Suite' }

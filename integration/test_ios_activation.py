@@ -11,7 +11,8 @@ from unittest.mock import MagicMock, Mock, patch
 
 from PIL import Image
 
-from ios_windows import (activation_metrics, activation_trace_times, experiment_metadata, parse_options,
+from ios_evidence import experiment_metadata
+from ios_windows import (activation_metrics, activation_trace_times, parse_options,
                          query_train, window_size_restore_time, write_activation_report)
 
 
@@ -31,7 +32,7 @@ class ExperimentEvidence(unittest.TestCase):
     def test_activation_report_reuses_metadata_and_actual_bundle_identifier(self):
         firmware = {"version": "1.2", "build": "3E4", "device_class": None}
         host_model = {"model": "Test Host", "build": "12345"}
-        with patch("ios_windows.subprocess.check_output", return_value=json.dumps(host_model)) as query:
+        with patch("ios_evidence.subprocess.check_output", return_value=json.dumps(host_model)) as query:
             experiment = experiment_metadata(firmware, "Test Guest")
             self.assertEqual(experiment["guest_os"], {"version": "1.2", "build": "3E4"})
             self.assertEqual(experiment["guest_model_label"], "Test Guest")

@@ -1,13 +1,13 @@
 """Build and package the iOS system-mode iUWPGPU.bundle plug-in."""
 import argparse
 from hashlib import sha256
-import plistlib
 from pathlib import Path
 import shutil
 import struct
 import subprocess
 import tempfile
 
+from bridge import METAL_FLAGS, METAL_NAME, metal_inputs, write_metal_info
 from ld64 import ROOT, linker
 
 BUILD = ROOT / "build"
@@ -125,10 +125,10 @@ def finish_arm64e(binary, file_type):
 
 
 def build_metal(*, output_directory=BUILD / "Runtime" / "System", zig=ZIG, darwin_linker=None, probe=False):
-    name = "iUWPGPU"
+    name = METAL_NAME
     folder = output_directory.resolve() / (name + ".bundle")
     folder.mkdir(exist_ok=True, parents=True)
-    inputs = sorted((ROOT / "tests/gpu").glob("*.tbd"))
+    inputs = metal_inputs()
     link = [str(darwin_linker), "-flavor", "darwin"] if darwin_linker else linker()
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         binary = Path(tmp) / name
@@ -139,7 +139,7 @@ def build_metal(*, output_directory=BUILD / "Runtime" / "System", zig=ZIG, darwi
                             "-fptrauth-calls", "-fptrauth-returns", "-fptrauth-intrinsics",
                             "-isystem", Path(zig).parent / "lib/include", "-ffreestanding",
                             "-fblocks", "-mno-red-zone", "-fno-stack-protector", "-O2",
-                            "-Wall", "-Wextra", "-Werror", "-DIUWP_SYSTEM_GPU=1",
+                            *METAL_FLAGS, "-DIUWP_SYSTEM_GPU=1",
                             "-c", unit, "-o", obj], cwd=ROOT, check=True)
             if struct.unpack_from("<III", obj.read_bytes()) != (0xFEEDFACF, 0x0100000C, 2):
                 raise ValueError("Metal system plug-in requires arm64e objects")
@@ -160,10 +160,7 @@ def build_metal(*, output_directory=BUILD / "Runtime" / "System", zig=ZIG, darwi
                            cwd=ROOT, check=True)
             finish_arm64e(test, 2)
             test.replace(folder.parent / test.name)
-    info = dict(CFBundleExecutable=name, CFBundleIdentifier="org.iuwp.gpu", CFBundleName=name,
-                CFBundlePackageType="BNDL", CFBundleSupportedPlatforms=["iPhoneOS"],
-                **{"CFBundleVersion": "1"}, NSPrincipalClass="IUWPGPUDevice")
-    (folder / "Info.plist").write_bytes(plistlib.dumps(info))
+    write_metal_info(folder)
     print(f"Built {folder / name}")
     return folder
 

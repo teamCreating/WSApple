@@ -13,7 +13,7 @@ WSApple 面向两个目标。完整的 macOS 与 iOS 用户态由各自的系统
 | [Phase 2](docs/phase2.md) | 共用 Mach-O 解析、Darwin ABI、页语义与 arm64e 执行 |
 | [Phase 3](docs/phase3.md) | 共用 Mach IPC、服务授权、跨进程消息与资源回收 |
 | [Phase 4](docs/phase4.md) | 系统引导、按需服务、跨进程通知与新增依赖故障隔离。两端均有真实固件记录 |
-| Phase 5A | [iOS 系统引导与渲染](iNT/README.md)和 [macOS 登录与 Aqua](wsm/README.md)的阶段性实现。完整桌面、主屏与注销仍需真实交互验证 |
+| [Phase 5A](docs/phase5-ios.md) | [iOS 系统引导与渲染](iNT/README.md)和 [macOS 登录与 Aqua](wsm/README.md)的阶段性实现。完整桌面、主屏与注销仍需真实交互验证 |
 | [Phase 5B iOS](docs/phase5b-ios.md) | Windows 快捷方式唤回同一窗口、数据环境隔离、中文输入及取消与保存。macOS 独立窗口仍待验证 |
 | Phase 6 | 同一实例在系统界面与 Windows 独立窗口间切换、持久性与发布验收 |
 

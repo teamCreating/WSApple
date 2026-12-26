@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Platform', 'Full')]
+    [ValidateSet('Quick', 'Kernel', 'Framework', 'Applications', 'Services', 'Performance', 'SystemBoot', 'Phase5Infra', 'Platform', 'Full')]
     [string]$Suite = 'Quick',
     [string[]]$Case,
     [string]$Sysroot,
@@ -37,9 +37,10 @@ try {
             [string]$Name,
             [string[]]$Arguments,
             [string[]]$RequiredFiles = @(),
-            [string]$Unavailable
+            [string]$Unavailable,
+            [string[]]$AlsoIn = @()
         )
-        if ($Suite -ne 'Full' -and $Suite -ne $Group) { return }
+        if ($Suite -ne 'Full' -and $Suite -ne $Group -and $Suite -notin $AlsoIn) { return }
         if ($Case -and $Name -notin $Case) { return }
         $missing = @($python) + $RequiredFiles | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) }
         $reason = if ($Unavailable) { $Unavailable } elseif ($missing) { "Missing files: $($missing -join ', ')" }
@@ -69,11 +70,17 @@ try {
     $calculatorMissing = if (!$CalculatorIpa) { 'Specify -CalculatorIpa with the verified Calculator fixture.' } else { $systemMissing }
     $serviceMissing = if ($architecture -ne 'X64') { 'The WSM service bridge currently targets x64.' } else { $systemMissing }
     $trustMissing = if (!$TrustSysroot -or !$TrustChain) { 'Specify -TrustSysroot and -TrustChain for offline replay.' }
-    $bootMissing = if (!(Select-String -Path tests/cache.py -Pattern 'def test_boot_identity' -Quiet)) {
-        'System Mode boot tests are available on the System Mode development branch.'
+    Invoke-RegressionCase Quick modules @('tests/modules.py') -AlsoIn Phase5Infra
+    Invoke-RegressionCase Quick launcher @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'ipa.py', '-k', 'Launcher') -AlsoIn Phase5Infra
+    $integrationChecks = [ordered]@{
+        'phase5-entrypoints' = 'test_phase5_entrypoints.py'
+        'phase5b-activation' = 'test_ios_activation.py'
+        'phase5b-metal-audio' = 'test_ios_metal_audio.py'
     }
-    Invoke-RegressionCase Quick modules @('tests/modules.py')
-    Invoke-RegressionCase Quick launcher @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'ipa.py', '-k', 'Launcher')
+    foreach ($name in $integrationChecks.Keys) {
+        $file = $integrationChecks[$name]
+        Invoke-RegressionCase Phase5Infra $name @('-m', 'unittest', 'discover', '-s', '../integration', '-p', $file) @("../integration/$file")
+    }
     Invoke-RegressionCase Quick window-drop @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'window_picker.py', '-k', 'test_drop')
     Invoke-RegressionCase Kernel runtime @('tests/runtime.py') @($hostFile, 'build/hello', 'build/memory')
     Invoke-RegressionCase Kernel cache @('tests/cache.py') @($hostFile)
@@ -108,16 +115,16 @@ try {
         '-k', 'boot_registered_memory', '-k', 'boot_jetsam_profile', '-k', 'boot_spawn_coalitions'
     )
     $bootFixtures = @($hostFile, 'build/boot', 'build/linker-probe', 'build/spawn', 'build/spawn.o', 'build/signed-probe')
-    Invoke-RegressionCase SystemBoot boot-abi $bootAbi $bootFixtures $bootMissing
+    Invoke-RegressionCase SystemBoot boot-abi $bootAbi $bootFixtures
     $bootIpc = @('tests/cache.py', '-k', 'boot_inherits_bootstrap', '-k', 'boot_inherits_registered', '-k', 'boot_preserves_bootstrap')
     Invoke-RegressionCase SystemBoot boot-bootstrap $bootIpc @($hostFile, 'build/linker-probe', 'build/bootipc', 'build/iuwp_phase3.dll') $bootIpcMissing
     $bootCredentials = @('tests/cache.py', '-k', 'boot_drops_spawn_credentials')
     Invoke-RegressionCase SystemBoot boot-credentials $bootCredentials @($hostFile, 'build/linker-probe', 'build/bootipc.o', 'build/iuwp_phase3.dll') $bootIpcMissing
     $bootAppPolicy = @('tests/cache.py', '-k', 'boot_sets_foreground_policy')
-    Invoke-RegressionCase SystemBoot boot-app-policy $bootAppPolicy @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
+    Invoke-RegressionCase SystemBoot boot-app-policy $bootAppPolicy @($hostFile, 'build/linker-probe', 'build/bootipc.o')
     $bootPorts = @('tests/cache.py', '-k', 'boot_applies_port_hard_limit')
-    Invoke-RegressionCase SystemBoot boot-port-space $bootPorts @($hostFile, 'build/linker-probe', 'build/bootipc.o') $bootMissing
-    Invoke-RegressionCase SystemBoot phase5a-evidence @('tests/test_phase5a.py') @('tests/phase5a.py', 'tests/test_phase5a.py')
+    Invoke-RegressionCase SystemBoot boot-port-space $bootPorts @($hostFile, 'build/linker-probe', 'build/bootipc.o')
+    Invoke-RegressionCase SystemBoot phase5a-evidence @('tests/test_phase5a.py') @('tests/phase5a.py', 'tests/test_phase5a.py') -AlsoIn Phase5Infra
     if ($BootSysroot) {
         $originalBoot = @('tests/userspace.py', $BootSysroot, '--host', $hostFile,
                           '--evidence-dir', (Join-Path $report.FullName 'original-boot'),

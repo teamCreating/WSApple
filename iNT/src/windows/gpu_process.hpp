@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-#include "gpu.hpp"
+#include "gpu_broker.hpp"
 
 namespace iuwp::gpu {
 inline int runWorker(int argc, wchar_t** argv) {
@@ -14,11 +14,7 @@ inline int runWorker(int argc, wchar_t** argv) {
         }
         Channel channel(handles);
         auto& box = channel.box();
-        std::wstring path(32768, 0);
-        auto n = GetEnvironmentVariableW(L"WSM_REIMS_DLL", path.data(), DWORD(path.size()));
-        if (!n || n >= path.size()) return 125;
-        path.resize(n);
-        Broker broker(path, box);
+        Broker broker(bridgePath(), box);
         if (!SetEvent(channel.replyEvent())) return 125;
         while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
             bool quit = box.request.op == stop;

@@ -1,10 +1,15 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('Phase4', 'Phase5B', 'Phase5B-iOS')][string]$Suite,
+    [Parameter(Mandatory)][ValidateSet('Phase4', 'Phase5A', 'Phase5A-iOS', 'Phase5B', 'Phase5B-iOS')][string]$Suite,
     [string]$RustBin,
     [string]$IosSysroot,
     [string]$IosBuild = "$PSScriptRoot/../iNT/build",
+    [ValidateRange(2, 64)][int]$BootProcessLimit,
+    [ValidateRange(1, [int]::MaxValue)][int]$BootTimeoutMs,
+    [ValidateRange(1, [long]::MaxValue)][long]$BootInstructionLimit,
+    [string]$BootDisplay,
+    [switch]$BootWindow,
     [string]$CalculatorIpa,
     [string]$FileManagerIpa,
     [string]$RoutingIpa,
@@ -46,28 +51,6 @@ function Invoke-SystemSessionChecks {
 
 $python = "$PSScriptRoot/../iNT/.venv/Scripts/python.exe"
 if (!(Test-Path -LiteralPath $python)) { $python = 'python' }
-$options = @()
-if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
-    if ($Suite -eq 'Phase4' -or !$RoutingIpa -or !$RoutingTrain) {
-        throw 'An online train query requires a Phase5B suite, -RoutingIpa and a train number.'
-    }
-    $options += '--routing-train', $RoutingTrain
-}
-if ($ActivationRepeat) {
-    if ($Suite -ne 'Phase5B-iOS' -or !$RoutingIpa -or !$Evidence) {
-        throw 'Activation measurements require Phase5B-iOS, -RoutingIpa and -Evidence.'
-    }
-    $options += '--activation-repeat', $ActivationRepeat
-}
-if ($Suite -ne 'Phase4' -and $Evidence -and [string]::IsNullOrWhiteSpace($ExperimentGuestModel)) {
-    throw 'Phase 5B evidence requires -ExperimentGuestModel with the actual guest model.'
-}
-if ($ExperimentGuestModel) {
-    $options += '--guest-model', $ExperimentGuestModel
-}
-if ($Evidence) {
-    $options += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
-}
 $targets = @()
 if ($IosSysroot) {
     $system = Convert-Path -LiteralPath $IosSysroot
@@ -79,6 +62,49 @@ if ($IosSysroot) {
     }
     $hostPath = Convert-Path -LiteralPath (Join-Path $IosBuild $hostImage)
     $targets += @{ Platform = 'ios'; Source = $system; Runner = $hostPath }
+}
+if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
+    $allowed = 'Suite', 'IosSysroot', 'IosBuild', 'Evidence', 'ExperimentGuestModel',
+               'BootProcessLimit', 'BootTimeoutMs', 'BootInstructionLimit', 'BootDisplay', 'BootWindow'
+    foreach ($key in $PSBoundParameters.Keys) {
+        if ($key -notin $allowed) { throw "Unexpected option for Phase5A: -$key" }
+    }
+    if (!$IosSysroot -or !$Evidence) { throw 'Phase5A collection requires both -IosSysroot and -Evidence.' }
+    if ($BootWindow -and !$BootDisplay) { throw '-BootWindow requires -BootDisplay.' }
+    $options = @($system, '--host', $hostPath, '--evidence-dir', $Evidence)
+    if ($BootProcessLimit) { $options += '--boot-process-limit', "$BootProcessLimit" }
+    if ($BootTimeoutMs) { $options += '--timeout-ms', "$BootTimeoutMs" }
+    if ($BootInstructionLimit) { $options += '--instruction-limit', "$BootInstructionLimit" }
+    if ($BootDisplay) { $options += '--display', $BootDisplay }
+    if ($BootWindow) { $options += '--window' }
+    if ($ExperimentGuestModel) { $options += '--guest-model', $ExperimentGuestModel }
+    # Phase 5A writes a report even on a rejected run. Preserve its exit status.
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $python -X utf8 -B "$PSScriptRoot/../iNT/tests/phase5a.py" @options
+    exit $LASTEXITCODE
+}
+if ($BootProcessLimit -or $BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot options require Phase5A.' }
+$options = @()
+if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
+    if ($Suite -eq 'Phase4' -or !$RoutingIpa -or !$RoutingTrain) {
+        throw 'An online train query requires a Phase5B suite, -RoutingIpa and a train number.'
+    }
+    $options += '--routing-train', $RoutingTrain
+}
+if ($ActivationRepeat) {
+    if ($Suite -eq 'Phase4' -or !$RoutingIpa -or !$Evidence) {
+        throw 'Activation measurements require a Phase5B suite, -RoutingIpa and -Evidence.'
+    }
+    $options += '--activation-repeat', $ActivationRepeat
+}
+if ($Suite -ne 'Phase4' -and $Evidence -and [string]::IsNullOrWhiteSpace($ExperimentGuestModel)) {
+    throw 'Phase 5B evidence requires -ExperimentGuestModel with the actual guest model.'
+}
+if ($ExperimentGuestModel) {
+    $options += '--guest-model', $ExperimentGuestModel
+}
+if ($Evidence) {
+    $options += '--evidence', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
 }
 if ($Suite -eq 'Phase4') {
     if ($CalculatorIpa -or $FileManagerIpa -or $RoutingIpa) { throw 'IPA arguments require a Phase5B suite.' }

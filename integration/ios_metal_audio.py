@@ -11,14 +11,13 @@ import sys
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
-from ios_windows import experiment_metadata
-from ipa import launcher
+from ios_evidence import experiment_metadata
 
 
 def inspect_run(trace, frame, rc, expected_drawable):
     captures = re.findall(rb"capture Metal drawable=(\d+) size=(\d+)x(\d+)", trace)
     drawable = int(captures[-1][0]) if captures else None
-    presented = re.findall(rb"iUWPGPU present (\d+)x(\d+) status=0\b", trace)
+    presented = re.findall(rb"iUWPGPU present (\d+)x(\d+)(?: resident=[01])? status=0\b", trace)
     audio = re.findall(rb"iUWPAudio stopped callbacks=(\d+) submitted=(\d+) nonzero=(\d+) error=(-?\d+)", trace)
     streams = [dict(zip(("callbacks", "submitted", "nonzero", "error"), map(int, row))) for row in audio]
     played = re.findall(rb"audio WASAPI submitted=(\d+) position=(\d+) clock_status=0\b", trace)
@@ -62,6 +61,9 @@ def inspect_run(trace, frame, rc, expected_drawable):
 
 
 def main():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "iNT"))
+    from tools import ipa as launcher
+
     parser = argparse.ArgumentParser(description=__doc__)
     for path in ("library", "sysroot", "dll", "evidence"):
         parser.add_argument("--" + path, type=Path, required=True)

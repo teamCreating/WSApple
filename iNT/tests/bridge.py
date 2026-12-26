@@ -47,17 +47,26 @@ def build_pasteboard(*, worker_only=False, **tools):
     build_library("iUWPPasted", sources, inputs, [*flags, "-DIUWP_PASTED_WORKER"], executable=True, **tools)
 
 
-def build_metal():
-    name = "iUWPGPU"
-    folder = BUILD / "Runtime" / (name + ".bundle")
-    frameworks = ("libSystem", "Foundation", "objc", "CoreFoundation", "Metal", "IOKit", "QuartzCore", "IOSurface")
-    build_library(name, ["src/guest/metal.m"],
-                  ["build/submit.o", *(f"tests/gpu/{n}.tbd" for n in frameworks)],
-                  ["-Wall", "-Wextra", "-Werror"], bundle=True, output_directory=folder)
-    info = dict(CFBundleExecutable=name, CFBundleIdentifier="org.iuwp.gpu", CFBundleName=name,
+METAL_NAME = "iUWPGPU"
+METAL_FLAGS = ("-Wall", "-Wextra", "-Werror")
+
+
+def metal_inputs():
+    return sorted((ROOT / "tests/gpu").glob("*.tbd"))
+
+
+def write_metal_info(folder):
+    info = dict(CFBundleExecutable=METAL_NAME, CFBundleIdentifier="org.iuwp.gpu", CFBundleName=METAL_NAME,
                 CFBundlePackageType="BNDL", CFBundleSupportedPlatforms=["iPhoneOS"],
                 CFBundleVersion="1", NSPrincipalClass="IUWPGPUDevice")
     (folder / "Info.plist").write_bytes(plistlib.dumps(info))
+
+
+def build_metal():
+    folder = BUILD / "Runtime" / (METAL_NAME + ".bundle")
+    build_library(METAL_NAME, ["src/guest/metal.m"], ["build/submit.o", *metal_inputs()],
+                  METAL_FLAGS, bundle=True, output_directory=folder)
+    write_metal_info(folder)
 
 
 def build():

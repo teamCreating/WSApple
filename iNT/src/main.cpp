@@ -6,7 +6,7 @@
 #include "windows/pointer.hpp"
 #include "windows/desktop.hpp"
 #include "windows/audio.hpp"
-#include "windows/gpu.hpp"
+#include "windows/gpu_app.hpp"
 #include "windows/document.hpp"
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
@@ -559,7 +559,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
     std::unique_ptr<iuwp::gpu::Worker> graphics;
-    if (GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0)) {
+    if (!iuwp::gpu::bridgePath().empty()) {
         try {
             if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/System/iUWPGPU.bundle");
             graphics = std::make_unique<iuwp::gpu::Worker>();

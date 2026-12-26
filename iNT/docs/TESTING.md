@@ -20,6 +20,7 @@
 
 | 套件 | 覆盖与运行条件 |
 | --- | --- |
+| Phase5Infra | [5A 与 5B 离线检查](../../docs/phase5-ios.md)，覆盖模块依赖、启动选项、系统证据、窗口唤回和音视频日志。 |
 | Quick | T0 IPA 启动选项，需已有 Python 虚拟环境。 |
 | Kernel | T1 Mach-O、Mach、VM、BSD、缓存及路径。 |
 | Framework | T2 原版系统库与持久化，需系统目录及客体构建。 |

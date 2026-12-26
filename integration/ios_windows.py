@@ -22,6 +22,7 @@ from PIL import ImageChops
 from PIL.PngImagePlugin import PngInfo
 
 from ios_editor import exercise_editor
+from ios_evidence import experiment_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "iNT/tests"))
@@ -393,24 +394,6 @@ def query_train(shortcut, train, record):
             if not any(re.search(rb"trustd reply .* verdict=4\b", line) for line in trace):
                 raise AssertionError("no successful system TLS trust evaluation")
         print(f"Online routing query {train} displayed train and date rows.", flush=True)
-
-
-def experiment_metadata(firmware, guest_model):
-    host_command = ("$cs=Get-CimInstance Win32_ComputerSystem; "
-                    "$cpu=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); "
-                    "$os=Get-CimInstance Win32_OperatingSystem; "
-                    "@{model=$cs.Model; manufacturer=$cs.Manufacturer; cpu=$cpu; "
-                    "os=$os.Caption; build=$os.BuildNumber; "
-                    "architecture=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()} "
-                    "| ConvertTo-Json -Compress")
-    host = json.loads(subprocess.check_output(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", host_command], text=True))
-    return {
-        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "host": host,
-        "guest_model_label": guest_model,
-        "guest_os": {key: firmware[key] for key in ("version", "build")},
-    }
 
 
 def exercise(options):
