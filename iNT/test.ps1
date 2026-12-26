@@ -74,6 +74,7 @@ try {
     Invoke-RegressionCase Quick launcher @('-m', 'unittest', 'discover', '-s', 'tests', '-p', 'ipa.py', '-k', 'Launcher') -AlsoIn Phase5Infra
     $integrationChecks = [ordered]@{
         'phase5-entrypoints' = 'test_phase5_entrypoints.py'
+        'phase5-startup' = 'test_ios_startup.py'
         'phase5b-activation' = 'test_ios_activation.py'
         'phase5b-metal-audio' = 'test_ios_metal_audio.py'
     }

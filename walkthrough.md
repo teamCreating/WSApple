@@ -2655,3 +2655,9 @@ The focused pair, the full 68-case cache suite and the 24C69 data test passed. T
 Mapped each finding to its implementation commit and checks. Pinned the original review links to 9a7d022 and verified each referenced source path and line against that tree. Retained five intentional boundaries between layers and roles.
 
 The release workspace passed 319 top-level Rust tests plus ten opt-in tests, with nine opt-in cases left unrun. Rechecked the shared Darwin launcher matrix, 102 Phase5Infra tests, all six SystemBoot groups and the 24C69 Calculator and FileManager scenarios after the VFS change. Full SpringBoard startup, macOS desktop login, audio playback and native Windows ARM64 remain outside the verified scope.
+
+## 2026-12-26 21:06:27 UTC+08:00 · Benchmark verified iOS boot images and application first submissions
+
+Added a repeatable startup runner for isolated firmware verification, the existing Phase 5A image checkpoint and the Phase 5B first UIKit submission. The application stage waits for a guest marker before testing visibility, so the Windows loading indicator cannot satisfy it. The boot observer follows exec transitions in worker logs, requires the collector's image checks and records budget exits separately from readiness. Incomplete or mismatched reports cannot serve as regression baselines.
+
+The four new offline tests and all seven Phase5Infra groups passed. The initial short boot trial missed the targets. With the fixed 60 s budget and three billion instructions on 24C69 the baseline observed SpringBoard at 17.14 s and backboardd at 24.72 s before exit 125. This measures image loading only. The initial Calculator and FileManager first submissions were 14.03 and 24.94 s under variable background load. Three CLI verification runs had a 5.40 s median. Saved these runs under .local/startup-1f59abf for paired checks.
