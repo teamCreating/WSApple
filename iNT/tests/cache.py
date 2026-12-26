@@ -38,6 +38,13 @@ def subcache(main, offset, suffix, identifier=SUB_ID):
     struct.pack_into("<16sQ32s", main, 0x600, identifier, offset, suffix)
 
 
+def index_image(main, index, name, address):
+    struct.pack_into("<II", main, 0x1c0, 0x800, index + 1)
+    pos = 0x900 + index * 128
+    struct.pack_into("<3QII", main, 0x800 + index * 32, address, 0, 0, pos, 0)
+    struct.pack_into("128s", main, pos, name)
+
+
 def make_sparse(stream):
     handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
     returned = ctypes.c_uint32()
@@ -943,10 +950,21 @@ class SystemRoot(unittest.TestCase):
                 self.assertEqual((p.returncode, p.stdout), (125, b""), p.stderr)
                 self.assertIn(b"--boot", p.stderr)
 
-    def test_readonly_system(self):
+    def check_readonly_system(self):
         p = self.run_image()
         self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"dyld_v1", b""))
         self.assertEqual(self.dyld.read_bytes(), (BUILD / "linker-probe").read_bytes())
+
+    def test_readonly_system(self):
+        self.check_readonly_system()
+
+    def test_cached_image_stat_resolves_after_close(self):
+        # The sysroot probe asks fsgetpath for the inode returned by fstatat.
+        # Some firmware also indexes the on-disk loader in its shared cache.
+        main = bytearray(self.cache.read_bytes())
+        index_image(main, 0, b"/usr/lib/dyld", BASE + 0x1000)
+        self.cache.write_bytes(main)
+        self.check_readonly_system()
 
     def test_standalone_image_directory(self):
         image = self.root.parent / "独立程序"
@@ -1075,10 +1093,7 @@ class CachedLibrary(unittest.TestCase):
             pos += size
 
     def index(self, index, name, address):
-        struct.pack_into("<II", self.main, 0x1c0, 0x800, index + 1)
-        pos = 0x900 + index * 128
-        struct.pack_into("<3QII", self.main, 0x800 + index * 32, address, 0, 0, pos, 0)
-        struct.pack_into("128s", self.main, pos, name)
+        index_image(self.main, index, name, address)
 
     def save(self):
         self.path.write_bytes(self.main)

@@ -1202,6 +1202,9 @@ public:
                 out.mode = 0100444;
                 out.ino = inode;
                 out.nlink = 1;
+                // fstatat closes the metadata descriptor before fsgetpath can
+                // resolve the synthetic identity. Preserve the first alias.
+                known.try_emplace(FileId{uint32_t(out.dev), inode}, files.at(fd).name);
             } else if (files.at(fd).description->socket) {
                 out.mode = 0140666;
                 out.nlink = 1;
