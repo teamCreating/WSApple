@@ -1110,6 +1110,15 @@ public:
         environment += system;
         environment.push_back(0);
 
+        // Forward only the host profiler switch to traced boot workers.
+        // This is the Windows helper environment, not the guest's envp.
+        wchar_t timing[2]{};
+        if (trace && !application &&
+            GetEnvironmentVariableW(L"IUWP_PROFILE_TRANSLATION", timing, 2) == 1 && timing[0] == L'1') {
+            environment += L"IUWP_PROFILE_TRANSLATION=1";
+            environment.push_back(0);
+        }
+
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof startup;
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;

@@ -33,6 +33,26 @@ class Engine final : public Memory {
         return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
     }
 
+    // Sample from the existing child liveness check, without another
+    // timer thread. Wall times can include host preemption. Scheduler
+    // time includes waits and emulation includes interrupts and translation.
+    std::chrono::steady_clock::time_point nextBootSample = std::chrono::steady_clock::time_point::max();
+    void recordBootSample() const noexcept {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
+        auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        auto ms = [](uint64_t nanos) { return (unsigned long long)(nanos / 1'000'000); };
+        const auto now = ns();
+        const auto& t = cpuTiming;
+        std::fprintf(stderr, "\niUWPBootCpu host=%lu elapsed_ms=%llu process_cpu_ms=%llu emu_ms=%llu "
+                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu\n",
+                    GetCurrentProcessId(), ms(now - t.start),
+                    (unsigned long long)((ticks(kernel) + ticks(user)) / 10000),
+                    ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
+                    ms(t.interrupts), ms(t.scheduler), ms(t.waits),
+                    (unsigned long long)t.translation[1], slotCount);
+    }
+
     // Use just the controlled UIKit marker names. Keep guest text, addresses
     // and other output out of the CPU timing records.
     void recordPhase(int32_t trap, const Args& args) {
@@ -276,6 +296,10 @@ class Engine final : public Memory {
                     return;
                 }
                 engine.nextChildCheck = now + std::chrono::milliseconds(1);
+                if (now >= engine.nextBootSample) {
+                    engine.nextBootSample = now + std::chrono::seconds(5);
+                    engine.recordBootSample();
+                }
             }
             if (engine.process.isSuspended()) {
                 // A peer can resume us before uc_emu_start returns.
@@ -553,6 +577,8 @@ public:
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
         const bool timed = cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
+        if (timed && trace && (paths.init || paths.systemPid))
+            nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Set the translation granule before Unicorn initializes its CPU.
         // Each mapping, cache slot and protection boundary is a Darwin page.
         if (image.cache) check(uc_ctl_set_page_size(uc, uint32_t(kPage)));

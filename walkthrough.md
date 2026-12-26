@@ -1322,3 +1322,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 30f3e11 的独占测试 build/phase5a-perf-20261226-0849Z 由 GPT-6 Luna 运行，未发现并行 GPU 实验或其他 iuwp。开跑前 CPU 占用 75%、可用内存 6349 MB，约 82 秒时为 100% 和 2157 MB。SpringBoard 约 49.9 秒至 4096 页，101.6 秒至 8192 页，155.8 秒至 17408 页。180 秒时宿主返回 125，未拉起 Setup 或绘制有效帧。backboardd 收到 4006 条 MIG 2881 不支持，尚不能据此确认是关键路径。
 - 原 freeRange 对每个已占用页重复执行 lower_bound。维护连续占用区间，首次适配按对齐要求跳过整段地址，保留提示地址回绕、空洞复用、冷文件页和 PROT_NONE。dyld 整段按原方式排除。连续插入页表时复用插入位置。
 - 新夹具首次将跨空洞释放交给 BSD munmap，返回 19。查明其要求范围全覆盖后改为同时断言 BSD 返回 ENOMEM 及 Mach 可以跨空洞释放。x64 编译成功，Luna 在独立工作树验证 memory 正常、写保护和解除映射三条路径全部通过。
+
+## 2026-12-26 17:02:11 UTC+08:00 · WSApple · 为独占启动增加分进程耗时采样
+
+- 将既有 IUWP_PROFILE_TRANSLATION=1 诊断开关传给开启跟踪的系统宿主子进程，仅在 Windows helper 环境中传入这一固定值。客体 envp、非跟踪启动和普通应用不变。复用已有的关键子进程检查，在客体执行期间每约 5 秒输出 iUWPBootCpu，不引入定时线程。
+- process_cpu_ms 是 Windows 进程自创建以来的内核及用户 CPU 时间。其他累计时间从本次映像执行起算，emu_ms 含 translation_ms 与 interrupt_ms，scheduler_ms 含 wait_ms，不能直接相加。墙钟可能包含抢占，空闲期没有新块时不会强行唤醒采样。
+- x64 构建成功。Luna 已补验 395bfae 的 mementry、remap 和 7 个 cache 用例，连同 3 条 memory 路径共 12 项通过。新计时开关由 Luna 在独占启动 build/phase5a-perf-20261226-0900Z 中启用，确认 launchd、SpringBoard、backboardd、lsd 均有计时记录。
