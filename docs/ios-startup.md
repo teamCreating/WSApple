@@ -208,3 +208,40 @@ Both runs verified launchd and both target images. After that checkpoint A
 returned 125 at the time limit and B returned 125 at the instruction limit.
 The 16.7% difference in image milestone time is a single observation.
 It does not measure home screen readiness or establish a repeatable gain.
+
+## Shared return dispatch and x64 block entry on 24C69
+
+Both Phase 5 engines use the same Unicorn build. The A64 jump cache
+uses 65,536 pointers per CPU instead of 32,768 (+256 KiB on x64).
+The aligned PC is folded in chunks of the cache width. Page offsets
+still vary only in the low bits covered by page invalidation. Code-page
+write protection checks only populated MMU modes, retaining main and
+victim table checks within each dirty mode. The x64 entry poll emits
+accumulator-immediate ADD and TEST, saving two bytes per block before
+alignment. Both counters and the asynchronous exit flag remain checked.
+
+In separate profiled launches the RET fast fraction, excluding explicit
+exits, rose from 93.862% to 94.357% in Calculator and from 94.171% to
+94.924% in FileManager. RET fallbacks fell from 553,748 to 501,402 and
+from 1,064,169 to 926,756 respectively. Explicit exits changed from
+113,513 to 113,503 and from 156,946 to 157,011.
+
+[Startup observations](ios-dispatch-948c444.csv) use identical 948c444
+frontends with baseline and candidate archives, no dispatch profiling,
+one process per logical processor 10 and 11 and an ABBA then BAAB crossover
+on processor 10. Times are medians in ms over eight concurrent pairs.
+
+| App | Visible A → B | Translation A → B | Execution A → B | Process CPU A → B |
+| --- | ---: | ---: | ---: | ---: |
+| Calculator | 4692.39 → 4636.92 | 1233.58 → 1194.35 | 2761.98 → 2710.18 | 3898.44 → 3937.50 |
+| FileManager | 7549.48 → 7623.47 | 1662.15 → 1672.99 | 5116.43 → 5061.72 | 6195.31 → 6078.12 |
+
+Calculator became visible sooner in seven pairs. FileManager split four
+and four, with a 1.0% higher median. Its interrupt median increased from
+504.36 to 536.76 ms. The second set overlapped diagnostic compilation and
+a separate game launch. The first four alone showed −1.4% and +2.2%
+respectively. These small samples show no consistent overall wall-time
+gain across apps. On the two game sessions below, the elapsed time from
+opening the trace immediately before launch to creating the first Metal
+BMP was about 15.37 vs 15.22 s (filesystem timestamps, one observation
+per build). This includes splash content and excludes staging.

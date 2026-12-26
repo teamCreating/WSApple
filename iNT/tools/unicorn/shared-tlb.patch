@@ -17,3 +17,22 @@
      if (new_size == old_size) {
          if (window_expired) {
              tlb_window_reset(desc, now, desc->n_used_entries);
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -733,10 +733,14 @@
+     struct uc_struct *uc = cpu->uc;
+     CPUArchState *env;
+
+-    int mmu_idx;
++    /* The dirty bit is set before a mode receives a mapping and cleared
++     * on a full flush of that mode. Empty main and victim tables cannot
++     * contain a writable alias of a freshly translated code page. */
++    uint16_t modes;
+
+     env = cpu->env_ptr;
+-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++    for (modes = env_tlb(env)->c.dirty; modes; modes &= modes - 1) {
++        int mmu_idx = ctz32(modes);
+         unsigned int i;
+         /* The main TLB is direct mapped. Visit only the slots for
+          * pages covered by the new TB, including a possible second page.

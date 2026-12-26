@@ -2715,3 +2715,11 @@ Use a host-only pool of up to five D3D11 NT textures on the Vulkan adapter. The 
 Verified the x64 host and release DLL, all seven GPU tests, module boundaries, GPU worker and hidden window integration. Pixel checks covered invalid handles and dimensions, interleaved snapshots, source release and twelve alternating fused clears. The system panel switched between GPU and CPU frames and returned to D3D12. The existing Vulkan color conversion precision warning was present and pixel checks passed.
 
 Recorded 16 trials in docs/ios-d3d12-24C69.csv. Against the 948c444 DLL on the same host, the 390 × 844 translated clear benchmark rose from 387.93 to 731.89 guest commits per second and from 373.30 to 681.03 window paints per second. All 4,464 new-path paints reported D3D12 and zero CPU upload. A separate run of the final default executable reported 522 of 522 D3D12 paints. No game FPS or physical refresh rate was measured.
+
+## 2026-12-27 02:30:01 UTC+08:00 · Reduce shared Unicorn return misses and x64 block entry overhead
+
+Expanded the A64 word-indexed jump cache with proportional PC folding and retained page-range invalidation. This costs 256 KiB per x64 CPU. Limit code-page write-protection checks to populated MMU modes including their victim entries. Shorten x64 budget and exit checks by two bytes per block with accumulator ADD and TEST. Phase 5A and 5B use one engine.
+
+Separate dispatch profiles showed RET fallback counts down 9.5% in Calculator and 12.9% in FileManager. Eight pairs on logical processors 10 and 11 showed median visible time down 1.2% in Calculator and up 1.0% in FileManager. The latter split four wins and four losses. Recorded all trials and limitations in docs/ios-startup.md and docs/ios-dispatch-948c444.csv.
+
+Passed x64 budget, 14,000 comparison cases, shared TLB, exit tests, Kernel runtime and cache, arm64e threads, Shared, Phase5Infra, Phase5A-iOS and Phase5B-iOS including 18 Rust tests and real Calculator and FileManager scenarios.

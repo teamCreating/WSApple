@@ -303,7 +303,7 @@ diff --git a/qemu/include/hw/core/cpu.h b/qemu/include/hw/core/cpu.h
 -#define TB_JMP_CACHE_BITS 12
 +/* UIKit and SwiftUI switch frequently between shared-cache images.
 + * Keep more page groups in the per-CPU translation fast path. */
-+#define TB_JMP_CACHE_BITS 15
++#define TB_JMP_CACHE_BITS 16
  #define TB_JMP_CACHE_SIZE (1 << TB_JMP_CACHE_BITS)
 diff --git a/qemu/include/exec/tb-hash.h b/qemu/include/exec/tb-hash.h
 --- a/qemu/include/exec/tb-hash.h
@@ -328,7 +328,7 @@ diff --git a/qemu/include/exec/tb-hash.h b/qemu/include/exec/tb-hash.h
 -    target_ulong tmp;
 -    tmp = pc ^ (pc >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS));
 -    return (tmp >> (TARGET_PAGE_BITS - TB_JMP_PAGE_BITS)) & TB_JMP_PAGE_MASK;
-+    return ((pc >> 2) ^ (pc >> 17) ^ (pc >> 32)) & (TB_JMP_CACHE_SIZE - 1);
++    return ((pc >> 2) ^ (pc >> (2 + TB_JMP_CACHE_BITS)) ^ (pc >> (2 + 2 * TB_JMP_CACHE_BITS))) & (TB_JMP_CACHE_SIZE - 1);
  }
 
 -static inline unsigned int tb_jmp_cache_hash_func(struct uc_struct *uc, target_ulong pc)
