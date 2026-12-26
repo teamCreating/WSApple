@@ -540,6 +540,10 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         if (graphics) guest.systemChildren->graphics = graphics->channel;
         guest.cancelled = desktop.cancelled;
         bool captured = false;
+        // Optional diagnostic capture after the SpringBoard fade-in. The
+        // default still captures the first frame with any visible variation.
+        const char* threshold = std::getenv("IUWP_GPU_CAPTURE_MIN_RGB");
+        const long captureMin = threshold ? std::clamp(std::strtol(threshold, nullptr, 10), 0L, 255L) : 0;
         std::exception_ptr failure;
         std::atomic<bool> stop = false;
         std::thread reader([&] {
@@ -572,7 +576,13 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             stamp.pid, stamp.sequence, static_cast<unsigned long long>(ticket),
                             static_cast<unsigned long long>(frame.adapterLuid));
                         const auto& pixels = ticket ? readback : frame;
-                        if (capture && !captured && (!window || pixels.variedBootRGB())) {
+                        if (capture && !captured && (!window || pixels.variedBootRGB()) &&
+                            (!ticket || !window || !captureMin || [&] {
+                                for (size_t i = 0; i < pixels.bgra.size(); i += 4)
+                                    if (std::max({pixels.bgra[i], pixels.bgra[i+1], pixels.bgra[i+2]}) >= captureMin)
+                                        return true;
+                                return false;
+                            }())) {
                             saveFrame(capture, pixels, true);
                             frame.capturedVariedRGB = ticket && window;
                             if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "

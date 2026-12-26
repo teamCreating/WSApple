@@ -1363,3 +1363,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - current-s 连续创建 94×48 和 4×40 离屏纹理并完成多条管线编译，具体中断点是 IUWPGPUTexture makeAliasable。
 - 缓冲区与纹理允许提前交还堆范围，编码期间仍引用原堆。用范围节点身份和堆锁防止重复归还。arm64e 探针两次请求释放同一范围，复用后再销毁旧对象，验证新分配仍计入 usedSize；测试通过。
+
+### 2026-12-26 16:02:01 UTC+08:00 · 首批 GPU 直显帧与淡入后采集
+
+- current-t 的 backboardd（PID 18）在 RTX 3050 上完成 op=12、批量 18 个 draw、命令缓冲区 status=4。sequence/ticket 1 和 2 均已由窗口获取并通过 DComp 提交（upload=0），1170×2532 截图与首帧经 phase5a.json 核对。画面还在淡入，随后缓冲区 setPurgeableState: 缺失导致合成器异常。首帧 verified 不足以判定主屏可用。
+- 为自有缓冲区实现易失状态、清空和暂存失效；借用内存和堆不做单独清空。固件加载探针已验证读回和状态转换。增加可选宿主环境变量 IUWP_GPU_CAPTURE_MIN_RGB，窗口采集可等待任一 RGB 通道达到指定值，不影响默认模式或无截图路径。current-u 采用 192。

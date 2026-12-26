@@ -188,6 +188,7 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
     uint32_t stageHandle;
     UInt stageLength;
     uint64_t stageEpoch;
+    UInt purgeState;
     _Bool borrowed;
     _Atomic _Bool aliasable;
     BufferDeallocator dispose;
@@ -198,6 +199,20 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
 @end
 @implementation IUWPGPUBuffer
 TRACE_MISSING_SELECTOR
+- (UInt)setPurgeableState:(UInt)state {
+    os_unfair_lock_lock(&lock);
+    UInt previous = purgeState ? purgeState : 2;
+    // Only discard owned bytes. Never overwrite imported or aliased memory.
+    if (!borrowed && !_heap && state >= 2 && state <= 4) {
+        if (state == 4 && previous != 4) {
+            memset(storage, 0, _length);
+            stageEpoch = 0;
+        }
+        purgeState = state;
+    }
+    os_unfair_lock_unlock(&lock);
+    return previous;
+}
 - (UInt)storageMode { return (_resourceOptions >> 4) & 15; }
 - (UInt)cpuCacheMode { return _resourceOptions & 15; }
 - (UInt)hazardTrackingMode { return (_resourceOptions >> 8) & 3; }

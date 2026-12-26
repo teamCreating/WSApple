@@ -109,7 +109,16 @@ static int checkHeapTexture(void *device) {
     objc_release(second);
     return ok;
 }
+extern void *allocateBuffer(void *, void *, unsigned long, unsigned long) __asm__("_objc_msgSend");
 static int checkBufferView(void *device) {
+    void *owned = allocateBuffer(device, sel_registerName("newBufferWithLength:options:"), 64, 0);
+    unsigned char *contents = objc_msgSend(owned, sel_registerName("contents"));
+    void *purge = sel_registerName("setPurgeableState:");
+    if (!contents) return 0;
+    contents[63] = 1;
+    if (alignment(owned, purge, 3) != 2 || !contents[63] ||
+        alignment(owned, purge, 4) != 3 || contents[63] || alignment(owned, purge, 2) != 4) return 0;
+    objc_release(owned);
     // Exercise copying a caller-owned stack block, as in IconServices.
     struct Block {
         void *isa;
