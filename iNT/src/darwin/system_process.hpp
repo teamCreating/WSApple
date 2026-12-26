@@ -1110,13 +1110,17 @@ public:
         environment += system;
         environment.push_back(0);
 
-        // Forward only the host profiler switch to traced boot workers.
+        // Forward only the host profiler switches to traced boot workers.
         // This is the Windows helper environment, not the guest's envp.
-        wchar_t timing[2]{};
-        if (trace && !application &&
-            GetEnvironmentVariableW(L"IUWP_PROFILE_TRANSLATION", timing, 2) == 1 && timing[0] == L'1') {
-            environment += L"IUWP_PROFILE_TRANSLATION=1";
-            environment.push_back(0);
+        if (trace && !application) {
+            for (auto name : {L"IUWP_PROFILE_TRANSLATION", L"IUWP_PROFILE_GUEST"}) {
+                wchar_t value[2]{};
+                if (GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1') {
+                    environment += name;
+                    environment += L"=1";
+                    environment.push_back(0);
+                }
+            }
         }
 
         STARTUPINFOEXW startup{};

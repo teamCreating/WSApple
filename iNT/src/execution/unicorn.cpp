@@ -444,8 +444,18 @@ class Engine final : public Memory {
         auto number = int32_t(reg(UC_ARM64_REG_X16));
         Args args{};
         // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
-        if (number != -3 && number != -4)
-            for (int i = 0; i < int(args.size()); ++i) args[i] = reg(UC_ARM64_REG_X0 + i);
+        if (number != -3 && number != -4) {
+            // Read the entire Darwin argument bank in one Unicorn API call.
+            // Some multiplexed traps consume more than the trace table lists.
+            static constexpr int bank[] = {
+                UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7
+            };
+            static_assert(std::size(bank) == std::tuple_size_v<Args>);
+            void* values[std::size(bank)];
+            for (size_t i = 0; i < args.size(); ++i) values[i] = &args[i];
+            check(uc_reg_read_batch(uc, bank, values, int(args.size())));
+        }
         if (cpuTiming.start) recordPhase(number, args);
         auto result = process.invoke(pc, number, args);
         setResult(result);
