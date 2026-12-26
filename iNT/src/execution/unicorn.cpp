@@ -120,16 +120,18 @@ class Engine final : public Memory {
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
         auto reason = std::exchange(action, Switch::none);
-        // With no other ready thread the current CPU stays at the head
-        // through collect(). Only starting fresh work can displace it.
-        const bool keepCpu = reason == Switch::rotate && ready.empty();
+        // Give the selected unfair-lock waiter a turn before the unlocker
+        // can reacquire the word. Never jump past already runnable threads.
+        const bool alone = reason == Switch::rotate && ready.empty();
+        const bool handoff = alone && process.lockHandoff();
+        const bool keepCpu = alone && !handoff;
         if (reason == Switch::park) {
             if (!current) throw std::runtime_error("cannot park main thread");
             idle.push_front(current);
         } else if (reason != Switch::retire) {
             if (!keepCpu) contexts[current].save(uc);
             contexts[current].synchronization = process.synchronization();
-            if (reason != Switch::wait) ready.push_back(current);
+            if (reason != Switch::wait && !handoff) ready.push_back(current);
         }
         auto collect = [&] {
             return process.pollWaits([&](size_t thread, Result result) {
@@ -142,6 +144,7 @@ class Engine final : public Memory {
         };
         bool service = process.awaitingService();
         auto next = collect();
+        if (handoff) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
             if (!idle.empty()) {

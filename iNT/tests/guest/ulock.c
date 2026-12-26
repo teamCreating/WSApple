@@ -67,6 +67,9 @@ static int check_wait(unsigned op, word owner) {
     if (op == compare64) wide = 0;
     else narrow = 0;
     if (call(wake_op, op, address, 0, 0, 0, 0)) return 2;
+    // With no other runnable thread, the selected unfair-lock waiter gets
+    // a turn before this owner can immediately contend on the same word.
+    if (op == unfair && phase != 2) return 4;
     for (unsigned i = 0; i < 100000 && phase == 1; ++i) { }
     if (phase != 2 || result != 0) return 3;
     return 0;

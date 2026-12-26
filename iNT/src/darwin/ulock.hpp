@@ -58,7 +58,7 @@ class Ulocks {
         return now + guestDelay(now, value);
     }
 public:
-    struct Completion { size_t thread; Result result; };
+    struct Completion { size_t thread; Result result; bool handoff = false; };
     std::deque<Completion> completed;
     bool blocking = false;
 
@@ -276,7 +276,7 @@ public:
             }
             for (auto& w : waits)
                 if (w.address == address) w.owner = first->port;
-            completed.push_back({first->thread, {count - 1}});
+            completed.push_back({first->thread, {count - 1}, true});
             waits.erase(first);
             return {0};
         }

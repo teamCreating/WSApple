@@ -3034,6 +3034,7 @@ public:
         return {EINVAL_, true};
     }
     bool wakePending() const { return !locks.completed.empty() || ports.receiverReady(); }
+    bool lockHandoff() const { return locks.completed.size() == 1 && locks.completed.front().handoff; }
     bool awaitingService() const { return ports.awaitingService(); }
     std::optional<system_process::CriticalExit> criticalChildExit() const noexcept {
         return children ? children->criticalExit() : std::nullopt;
@@ -3105,9 +3106,9 @@ public:
         if (watchPointer)
             next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(8));
         while (!locks.completed.empty()) {
-            auto [index, result] = locks.completed.front();
+            auto completion = locks.completed.front();
             locks.completed.pop_front();
-            notify(index, result);
+            notify(completion.thread, completion.result);
         }
         for (size_t index = 0; index < threads.size(); ++index) {
             auto& wait = threads[index].childWait;
