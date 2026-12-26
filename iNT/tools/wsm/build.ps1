@@ -30,9 +30,6 @@ try {
     . "$PSScriptRoot/ticks.ps1"
     Enable-WsmTicks $wrapper
     # Use adapted copies, preserving the original modules for repeat builds.
-    Copy-Item "$wsm/src/vm.rs" pages.rs
-    Add-Content -LiteralPath pages.rs -Encoding utf8 -Value 'include!("host_view.rs");'
-    Copy-Item "$wsm/src/commpage.rs","$wsm/src/shared.rs" -Destination $cache
     Copy-Item "$root/../engines/dynarmic/mod.rs" cpu.rs
     # Windows reserves this range and commits it in small steps. With
     # WSM's 64 MiB limit the JIT evicts all translations during UIKit startup.
@@ -41,20 +38,11 @@ try {
     Update-Dependency cpu.rs 'mod arm64e;' 'use crate::arm64e;'
     . "$PSScriptRoot/vectors.ps1"
     Enable-WsmVectorTransfer $wrapper 'cpu.rs'
-    foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs','host_view.rs') {
+    foreach ($file in 'Cargo.lock','Cargo.toml','build.rs','bridge.rs') {
         Copy-Item (Join-Path $PSScriptRoot $file) -Destination $cache
     }
 
-    if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or
-        !(Get-Command cl.exe -ErrorAction SilentlyContinue) -or
-        !(Get-Command cmake.exe -ErrorAction SilentlyContinue) -or
-        !(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
-        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' `
-            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-        if (!$vs) { throw 'Install the MSVC x64 toolset and CMake tools for Windows.' }
-        & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
-    }
-    $env:VSLANG = '1033'
+    Initialize-WsmBuildTools
     if ($CargoHome) { $env:CARGO_HOME = $CargoHome }
     elseif (!$env:CARGO_HOME) { $env:CARGO_HOME = "$cache/cargo-home" }
     if (!$RustBin -and (Test-Path toolchain/bin/rustc.exe)) { $RustBin = "$cache/toolchain/bin" }

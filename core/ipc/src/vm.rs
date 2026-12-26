@@ -4,6 +4,9 @@
 //! allocation granularity and maintains a sparse 16 MiB reserved `page_table` (on-demand
 //! `MEM_COMMIT` per 4 KiB host page) for `x86sim/dynarmic` inline fast-path accesses.
 
+#[cfg(all(feature = "host-view", windows, target_arch = "x86_64"))]
+mod host_view;
+
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::File;

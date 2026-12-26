@@ -1,6 +1,20 @@
 #requires -Version 7.0
 # SPDX-License-Identifier: GPL-3.0-only
 
+function Initialize-WsmBuildTools {
+    if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or
+        !(Get-Command cl.exe -ErrorAction SilentlyContinue) -or
+        !(Get-Command cmake.exe -ErrorAction SilentlyContinue) -or
+        !(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 Microsoft.VisualStudio.Component.VC.CMake.Project `
+            -property installationPath
+        if (!$vs) { throw 'Install Visual Studio with the MSVC x64 and Windows CMake tools.' }
+        & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+    }
+    $env:VSLANG = '1033'
+}
+
 function Invoke-ProbeTool($Program) {
     & $Program @args
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with $LASTEXITCODE" }

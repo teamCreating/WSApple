@@ -3,6 +3,7 @@
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include "pauth.hpp"
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -30,9 +31,10 @@ void probe_start(Guest*, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint6
 int32_t probe_resume(Guest*, uint64_t, Stop*);
 void probe_continue(Guest*, const Stop*);
 uint64_t probe_pc(Guest*, uint64_t);
-void probe_result(Guest*, uint64_t, bool);
+bool probe_result(Guest*, size_t, uint64_t, bool, bool, uint32_t);
+bool probe_thread_state(const Guest*, size_t, Stop*, uint32_t*);
 void probe_tls(Guest*, uint64_t);
-void probe_switch(Guest*, size_t, size_t);
+void probe_switch(Guest*, size_t);
 void probe_worker(Guest*, uint64_t, uint64_t, const uint64_t*);
 }
 
@@ -95,6 +97,21 @@ struct Backend final : Memory {
     bool closing() const { return paths.cancelled && paths.cancelled(); }
     bool hasThreadPointer() const override { return true; }
     bool supportsPthreads() const override { return true; }
+    bool threadState(size_t index, ArmThreadState64& state) override {
+        Stop stop{};
+        if (!probe_thread_state(guest, index, &stop, &state.cpsr)) return false;
+        std::copy_n(stop.x, std::size(state.x), state.x);
+        state.fp = stop.x[29];
+        state.lr = stop.x[30];
+        state.sp = stop.sp;
+        state.pc = stop.pc;
+        state.flags = 0;
+        return true;
+    }
+    void result(size_t index, const Result& value) {
+        if (!probe_result(guest, index, value.value, value.error, value.second.has_value(), value.second.value_or(0)))
+            throw std::runtime_error("missing thread context");
+    }
     bool supportsChildWait() const override { return true; }
     bool canMapGuestCode() const override { return true; }
     bool supportsSharedFiles() const override { return true; }
@@ -132,10 +149,6 @@ struct Backend final : Memory {
     }
 };
 
-struct Saved {
-    uint64_t synchronization = 0;
-    std::optional<Result> reply;
-};
 } // namespace
 
 // Dynarmic owns guest execution. Isolated Unicorn helpers supply missing
@@ -163,15 +176,18 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
     size_t current = 0;
     std::deque<size_t> idle, ready;
     for (size_t i = 1; i < process.workerEnd(); ++i) idle.push_back(i);
-    std::vector<Saved> contexts(process.threadLimit());
+    std::vector<uint64_t> synchronization(process.threadLimit());
     auto select = [&](size_t next) {
-        probe_switch(cpu, current, next);
+        probe_switch(cpu, next);
         current = next;
         process.switchThread(current);
     };
     uint64_t slice = quantum;
+    auto runnable = [&](auto& queue) {
+        return std::find_if(queue.begin(), queue.end(), [&](size_t id) { return !process.suspended(id); });
+    };
     auto schedule = [&](bool syscall) {
-        bool handoff = false;
+        bool requeue = false;
         if (syscall && process.pthreadExited()) {
             // Process already released this pthread's slot.
         } else if (syscall && process.workerReturned()) {
@@ -179,23 +195,27 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
             idle.push_front(current);
         } else {
             // A syscall alone does not yield the thread's remaining quantum.
-            if (slice && !process.waiting() && !process.newPthread() && !process.wakePending() &&
-                (idle.empty() || !process.workPending())) return;
-            contexts[current].synchronization = process.synchronization();
-            handoff = ready.empty() && !process.waiting() && process.lockHandoff();
-            if (!process.waiting() && !handoff) ready.push_back(current);
+            if (slice && !process.waiting() && !process.suspended(current) && !process.newPthread() &&
+                !process.wakePending() && (runnable(idle) == idle.end() || !process.workPending())) return;
+            synchronization[current] = process.synchronization();
+            requeue = !process.waiting();
         }
         slice = quantum;
         for (;;) {
             auto wake = process.pollWaits([&](size_t id, Result result) {
-                contexts.at(id).reply = result;
+                engine.result(id, result);
+                if (image.trace)
+                    std::fprintf(stderr, "woke thread=%zu -> %s%llx\n", id + 1,
+                                 result.error ? "errno " : "", result.value);
                 ready.push_back(id);
             });
-            if (handoff) ready.push_back(current);
+            // Match Unicorn scheduling. Give completed waits priority over the signaller.
+            if (std::exchange(requeue, false)) ready.push_back(current);
             auto pthread = process.newPthread();
-            if (pthread || (!idle.empty() && process.workPending())) {
-                select(pthread ? pthread : idle.front());
-                if (!pthread) idle.pop_front();
+            auto workerSlot = runnable(idle);
+            if (pthread || (workerSlot != idle.end() && process.workPending())) {
+                select(pthread ? pthread : *workerSlot);
+                if (!pthread) idle.erase(workerSlot);
                 auto worker = pthread ? process.startPthread() : process.startWorker();
                 probe_worker(cpu, worker.pc, worker.sp, worker.args.data());
                 if (image.trace && pthread)
@@ -204,21 +224,14 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
                     std::fprintf(stderr, "worker=%zu flags=%llx events=%llu\n", current, worker.args[4], worker.args[5]);
                 return;
             }
-            if (!ready.empty()) {
-                select(ready.front());
-                ready.pop_front();
-                auto& ctx = contexts[current];
-                if (auto reply = std::exchange(ctx.reply, std::nullopt)) {
-                    if (image.trace)
-                        std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", current + 1,
-                                     reply->error ? "errno " : "", reply->value);
-                    probe_result(cpu, reply->value, reply->error);
-                }
-                if (ctx.synchronization != process.synchronization())
+            if (auto it = runnable(ready); it != ready.end()) {
+                select(*it);
+                ready.erase(it);
+                if (synchronization[current] != process.synchronization())
                     probe_pc(cpu, process.restartPC(probe_pc(cpu, 0)));
                 return;
             }
-            if (!idle.empty()) wake = std::min(wake, process.nextTimer());
+            if (workerSlot != idle.end()) wake = std::min(wake, process.nextTimer());
             if (engine.closing()) return;
             process.waitForEvent(wake, engine.deadline, bool(paths.cancelled));
         }
@@ -268,7 +281,7 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
                 std::copy_n(s.x, values.size(), values.begin());
                 auto result = process.invoke(s.pc - 4, int32_t(s.x[16]), values);
                 if (process.exited) break;
-                probe_result(cpu, result.value, result.error);
+                engine.result(current, result);
                 schedule(true);
             } else if (event == 5) throw std::runtime_error("expected Darwin svc #0x80");
             else if (event != 4) throw std::runtime_error("guest stopped unexpectedly");

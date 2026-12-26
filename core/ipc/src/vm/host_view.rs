@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Included in the probe's copy of vm.rs. DevicePage already implements
-// raw (non-slice) access, page-table updates and alias-safe shared writes.
+//! Borrowed Windows views for the iNT execution probe.
+use super::*;
+
 impl VmSpace {
     /// # Safety
     /// The iNT Process owns this view and must keep its address, Windows

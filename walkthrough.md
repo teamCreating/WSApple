@@ -2635,3 +2635,11 @@ Compared cache suffix boundary and alias fixtures in both implementations before
 ## 2026-12-26 20:30:58 UTC+08:00 · Cover ambiguous and expired DNS-SD answers on loopback
 
 The local fixture now emits duplicate TXT or SRV answers on the first query and can expire SRV immediately. Verified that ambiguous answers cause a retry and a zero TTL reports a missing target. All four local DNS tests passed.
+
+## 2026-12-26 20:35:31 UTC+08:00 · Share x64 build setup and reconnect the iOS probe to the shared VM
+
+Both builds now initialize MSVC, CMake and Ninja through the same PowerShell function and retain separate build trees. The probe was copying deleted WSM modules and calling a removed scheduler hook. It now imports wsapple-ipc directly. Only the x64 probe enables borrowed host views. Its scheduler respects suspension and handles completed waits before requeuing the caller.
+
+The 24C69 pthread comparison first exited 251 because the probe did not expose suspended registers. The bridge now reports active and saved registers and applies pending wait results before inspection. Added a regression covering both contexts, uninitialized slots, the second result register and carry.
+
+Verified tool discovery in plain and initialized x64 shells. All ten probe unit tests and the offline Unicorn comparisons passed. On 24C69 the system, Foundation, dispatch, pthread, mutex, condition and timer comparisons passed. TapLamp matched its button callback and every RGB pixel at 360 by 780. The Windows x64 workspace release suite also passed.

@@ -5,10 +5,7 @@ extern crate self as wsm_dynarmic_sys;
 #[path = "local/crates/wsm-dynarmic-sys/src/lib.rs"]
 mod ffi;
 pub use ffi::*;
-#[path = "pages.rs"]
-mod vm;
-mod shared;
-mod commpage;
+use wsapple_ipc::{commpage, vm};
 #[path = "cpu.rs"]
 mod dynarmic;
 
@@ -48,7 +45,8 @@ struct Guest {
     vm: VmSpace,
     clock: HostClock,
     regs: ThreadContext,
-    saved: Vec<ThreadContext>,
+    active: usize,
+    saved: Vec<Option<ThreadContext>>,
     image: Option<std::sync::Arc<MappedFile>>,
 }
 
@@ -57,7 +55,7 @@ impl Guest {
         let mut vm = VmSpace::new();
         let clock = HostClock::new();
         let cpu = DynarmicCpu::new(&mut vm, &clock, 0)?;
-        Ok(Self { cpu, vm, clock, regs: ThreadContext::default(), saved: Vec::new(), image: None })
+        Ok(Self { cpu, vm, clock, regs: ThreadContext::default(), active: 0, saved: Vec::new(), image: None })
     }
     fn run(&mut self) -> StepExit {
         let event = self.cpu.run_slice(&mut self.vm, &self.clock, &mut self.regs);
@@ -179,6 +177,7 @@ extern "C" fn probe_start(g: &mut Guest, pc: u64, sp: u64, lr: u64, argc: u64, a
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct Stop {
     pc: u64, sp: u64, x: [u64; 31], address: u64, ticks: u64,
     instruction: u32, detail: u32,
@@ -193,9 +192,7 @@ unsafe extern "C" {
 extern "C" fn probe_resume(g: &mut Guest, budget: u64, stop: &mut Stop) -> i32 {
     unsafe { iuwp_set_ticks(budget) };
     let event = g.run();
-    stop.x = g.regs.x;
-    stop.sp = g.regs.sp;
-    stop.pc = g.regs.pc;
+    stop.capture(&g.regs);
     stop.ticks = unsafe { iuwp_used_ticks() };
     if stop.pc >> 47 != 0 {
         eprintln!("invalid guest PC {:#x}", stop.pc);
@@ -262,11 +259,35 @@ extern "C" fn probe_tls(g: &mut Guest, value: u64) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn probe_switch(g: &mut Guest, previous: usize, next: usize) {
-    if previous != next { g.cpu.clear_exclusive_state(); }
-    g.saved.resize_with(g.saved.len().max(1 + previous.max(next)), ThreadContext::default);
-    g.saved[previous] = std::mem::take(&mut g.regs);
-    g.regs = std::mem::take(&mut g.saved[next]);
+extern "C" fn probe_switch(g: &mut Guest, next: usize) {
+    if g.active == next { return; }
+    g.cpu.clear_exclusive_state();
+    g.saved.resize_with(g.saved.len().max(1 + g.active.max(next)), || None);
+    g.saved[g.active] = Some(std::mem::take(&mut g.regs));
+    g.regs = g.saved[next].take().unwrap_or_default();
+    g.active = next;
+}
+
+impl Stop {
+    fn capture(&mut self, regs: &ThreadContext) {
+        self.x = regs.x;
+        self.sp = regs.sp;
+        self.pc = regs.pc;
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn probe_thread_state(g: &Guest, index: usize, stop: &mut Stop, cpsr: &mut u32) -> bool {
+    let regs = if index == g.active {
+        &g.regs
+    } else if let Some(Some(saved)) = g.saved.get(index) {
+        saved
+    } else {
+        return false;
+    };
+    stop.capture(regs);
+    *cpsr = regs.nzcv;
+    true
 }
 
 #[unsafe(no_mangle)]
@@ -277,9 +298,41 @@ extern "C" fn probe_worker(g: &mut Guest, pc: u64, sp: u64, args: &[u64; 8]) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn probe_result(g: &mut Guest, value: u64, error: bool) {
-    g.regs.x[0] = value;
-    g.regs.nzcv = (g.regs.nzcv & !(1 << 29)) | ((error as u32) << 29);
+extern "C" fn probe_result(g: &mut Guest, index: usize, value: u64, error: bool,
+                           has_second: bool, second: u32) -> bool {
+    // A woken thread can be inspected before it next runs.
+    let regs = if index == g.active {
+        &mut g.regs
+    } else if let Some(Some(saved)) = g.saved.get_mut(index) {
+        saved
+    } else {
+        return false;
+    };
+    regs.x[0] = value;
+    if has_second { regs.x[1] = second.into(); }
+    regs.nzcv = (regs.nzcv & !(1 << 29)) | ((error as u32) << 29);
+    true
+}
+
+#[test]
+fn suspended_registers_include_wait_results_before_resume() {
+    let mut g = Guest::new().unwrap();
+    g.regs.pc = 0x1234;
+    g.regs.sp = 0x4000;
+    g.regs.nzcv = 1 << 30;
+    probe_switch(&mut g, 2);
+    g.regs.pc = 0x5678;
+    let mut stop = Stop::default();
+    let mut flags = 0;
+    assert!(!probe_thread_state(&g, 1, &mut stop, &mut flags));
+    assert!(probe_result(&mut g, 0, 17, true, true, 42));
+    assert!(probe_thread_state(&g, 0, &mut stop, &mut flags));
+    assert_eq!((stop.pc, stop.sp, flags), (0x1234, 0x4000, 3 << 29));
+    assert_eq!(stop.x[..2], [17, 42]);
+    assert!(probe_thread_state(&g, 2, &mut stop, &mut flags));
+    assert_eq!((stop.pc, stop.x[0], flags), (0x5678, 0, 0));
+    probe_switch(&mut g, 0);
+    assert_eq!(g.regs.x[..2], [17, 42]);
 }
 
 #[test]
