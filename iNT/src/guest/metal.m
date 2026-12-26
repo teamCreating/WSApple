@@ -2,10 +2,23 @@
 // Application-local Metal plug-in. Uncompressed texture storage and blits
 // are independent of the Vulkan BGRA8 clear and presentation paths.
 #include "present.h"
+#include "metallib.h"
+#include "mipmap.h"
+#ifdef IUWP_SYSTEM_GPU
+#include <ptrauth.h>
+#define BLOCK_INVOKE(b) ptrauth_auth_function((b)->invoke, ptrauth_key_asia, (uintptr_t)&(b)->invoke)
+#endif
 #include <stddef.h>
 
 extern int IORegistryEntryGetRegistryEntryID(unsigned, uint64_t *);
 extern id IORegistryEntryCreateCFProperty(unsigned, id, void *, unsigned);
+typedef struct __IOSurface *IOSurfaceRef;
+extern uint32_t IOSurfaceGetID(IOSurfaceRef);
+extern size_t IOSurfaceGetWidth(IOSurfaceRef);
+extern size_t IOSurfaceGetHeight(IOSurfaceRef);
+extern uint32_t IOSurfaceGetPixelFormat(IOSurfaceRef);
+extern const void *CFRetain(const void *);
+extern void CFRelease(const void *);
 extern void *calloc(size_t, size_t);
 extern void free(void *);
 extern void *memcpy(void *, const void *, size_t);
@@ -32,8 +45,9 @@ typedef struct { Origin origin; Size size; } Region;
 typedef struct { UInt size, align; } SizeAndAlign;
 typedef void (^Completion)(id);
 typedef struct { UInt location, length; } ByteRange;
-enum { texture2D = 2, textureArray = 3, textureCube = 5, texture3D = 7 };
-enum { a8 = 1, r8 = 10, r16 = 20, rgba8 = 70, bgra8 = 80, depth32 = 252, depth32Stencil8 = 260 };
+enum { texture1D = 0, texture2D = 2, textureArray = 3, textureCube = 5, texture3D = 7 };
+enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
+       r32Float = 55, rgba8 = 70, bgra8 = 80, rg32Float = 105, rgba16Float = 115, depth32 = 252, depth32Stencil8 = 260 };
 enum { shaderRead = 1, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
 enum { pending = 0, committed = 2, completed = 4, failed = 5 };
 
@@ -49,8 +63,17 @@ __attribute__((objc_root_class))
 - (void)release;
 - (void)dealloc;
 - (_Bool)isKindOfClass:(Class)cls;
+- (void)doesNotRecognizeSelector:(SEL)sel;
 - (_Bool)respondsToSelector:(SEL)sel;
 @end
+extern const char *sel_getName(SEL);
+extern const char *class_getName(Class);
+extern Class object_getClass(id);
+#define TRACE_MISSING_SELECTOR \
+- (void)doesNotRecognizeSelector:(SEL)sel { \
+    GPU_TRACE(4, "unrecognized %s %s\n", class_getName(object_getClass(self)), sel_getName(sel)); \
+    [super doesNotRecognizeSelector:sel]; \
+}
 @interface NSMutableArray : NSObject
 - (void)addObject:(id)value;
 - (id)objectAtIndex:(UInt)index;
@@ -112,6 +135,7 @@ __attribute__((objc_root_class))
 @protocol MTLDevice
 - (id)newCommandQueue;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc;
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(UInt)plane;
 @end
 @protocol MTLDeviceSPI <MTLDevice>
 - (id)initWithAcceleratorPort:(unsigned)port;
@@ -131,12 +155,31 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     uint32_t lock;
     Range *head;
     UInt used;
+    UInt purgeState;
 }
 @property(nonatomic, retain) IUWPGPUDevice *device;
 @property(nonatomic, retain) id label;
-@property(nonatomic) UInt size, resourceOptions;
+@property(nonatomic) UInt size, resourceOptions, responsibleProcess;
 @end
 
+typedef void (^BufferDeallocator)(void *, UInt);
+extern void *_Block_copy(const void *);
+extern void _Block_release(const void *);
+#ifdef IUWP_SYSTEM_GPU
+// LLVM's freestanding block lowering emits a plain BLR. Firmware blocks
+// store an arm64e address-diverse invoke pointer at byte offset 16.
+typedef struct {
+    void *isa;
+    uint32_t flags, reserved;
+    void (*invoke)(void *, void *, UInt);
+} DisposeBlock;
+typedef struct {
+    void *isa;
+    uint32_t flags, reserved;
+    void (*invoke)(void *, id);
+} CommandBlock;
+#endif
+static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt row);
 @interface IUWPGPUBuffer : NSObject {
 @public
     uint32_t lock;
@@ -145,33 +188,79 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     uint32_t stageHandle;
     UInt stageLength;
     uint64_t stageEpoch;
+    UInt purgeState;
+    _Bool borrowed;
+    _Atomic _Bool aliasable;
+    BufferDeallocator dispose;
 }
 @property(nonatomic, retain) IUWPGPUHeap *heap;
 @property(nonatomic, retain) id device, label;
-@property(nonatomic) UInt length, resourceOptions;
+@property(nonatomic) UInt length, resourceOptions, responsibleProcess;
 @end
 @implementation IUWPGPUBuffer
+TRACE_MISSING_SELECTOR
+- (UInt)setPurgeableState:(UInt)state {
+    os_unfair_lock_lock(&lock);
+    UInt previous = purgeState ? purgeState : 2;
+    // Only discard owned bytes. Never overwrite imported or aliased memory.
+    if (!borrowed && !_heap && state >= 2 && state <= 4) {
+        if (state == 4 && previous != 4) {
+            memset(storage, 0, _length);
+            stageEpoch = 0;
+        }
+        purgeState = state;
+    }
+    os_unfair_lock_unlock(&lock);
+    return previous;
+}
 - (UInt)storageMode { return (_resourceOptions >> 4) & 15; }
 - (UInt)cpuCacheMode { return _resourceOptions & 15; }
 - (UInt)hazardTrackingMode { return (_resourceOptions >> 8) & 3; }
 - (UInt)allocatedSize { return allocation.size; }
 - (UInt)heapOffset { return allocation.offset; }
 - (void *)contents { return self.storageMode ? 0 : storage; }
-- (void)dealloc {
-    if (stageHandle) {
-        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=stageHandle});
-        stageHandle = 0;
-    }
-    if (_heap) {
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(UInt)offset bytesPerRow:(UInt)row {
+    return bufferTexture(self, desc, offset, row);
+}
+- (id)newLinearTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(UInt)offset
+                         bytesPerRow:(UInt)row bytesPerImage:(UInt)image {
+    if (!desc || !row || (image && desc.height > image / row)) return 0;
+    id result = bufferTexture(self, desc, offset, row);
+    GPU_TRACE(24, "linear texture %lux%lu format=%lu usage=%lu off=%lu row=%lu image=%lu length=%lu success=%d\n",
+              desc.width, desc.height, desc.pixelFormat, desc.usage, offset, row, image, _length, !!result);
+    return result;
+}
+- (_Bool)isAliasable { return aliasable; }
+- (void)makeAliasable {
+    // Return just the reservation. Encoded operations keep their addresses
+    // and retain the heap until completion, even after this range is reused.
+    if (_heap && !aliasable) {
         os_unfair_lock_lock(&_heap->lock);
         Range **slot = &_heap->head;
         while (*slot && *slot != &allocation) slot = &(*slot)->next;
         if (*slot) {
             *slot = allocation.next;
             _heap->used -= allocation.size;
+            aliasable = 1;
         }
         os_unfair_lock_unlock(&_heap->lock);
+    }
+}
+- (void)dealloc {
+    if (stageHandle) {
+        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=stageHandle});
+        stageHandle = 0;
+    }
+    if (_heap) {
+        [self makeAliasable];
         [_heap release];
+    } else if (borrowed) {
+#ifdef IUWP_SYSTEM_GPU
+        if (dispose) BLOCK_INVOKE((DisposeBlock *)dispose)(dispose, storage, _length);
+#else
+        if (dispose) dispose(storage, _length);
+#endif
+        if (dispose) _Block_release(dispose);
     } else free(storage);
     [_label release];
     [_device release];
@@ -179,9 +268,102 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 }
 @end
 
+// Each slice holds a complete mip chain. For 3D textures the depth shrinks
+// with the other axes, whereas array layers and cube faces never shrink.
+typedef struct {
+    TextureLevel level[15]; // 16384 through 1
+    UInt count, slices, sliceBytes, texel, type, format, storage, usage;
+} TextureLayout;
+static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
+    UInt w = desc.width, h = desc.height, d = desc.depth, layers = desc.arrayLength;
+    l->type = desc.textureType;
+    l->format = desc.pixelFormat;
+    l->storage = desc.storageMode;
+    l->usage = desc.usage;
+    l->count = desc.mipmapLevelCount;
+    if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
+        d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
+        desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
+        (l->usage & ~(UInt)(shaderRead | renderTarget | 0x10 | 0x10000))) return 0; // PixelFormatView and CA allocation hint
+    if (l->type != texture3D && d != 1) return 0;
+    if (l->type != textureArray && layers != 1) return 0;
+    switch (l->type) {
+        case texture1D:
+            if (h != 1 || l->count != 1) return 0;
+            l->slices = 1;
+            break;
+        case texture2D: case texture3D: case textureArray: l->slices = layers; break;
+        case textureCube: if (w != h) return 0; l->slices = 6; break;
+        default: return 0;
+    }
+    switch (l->format) {
+        case a8: case r8: l->texel = 1; break;
+        case r16: case rg8: l->texel = 2; break;
+        case r16Uint: case r16Float: case r32Float: case rg32Float:
+            // Single-level lookup tables used by the compositor.
+            if (l->type != texture1D || (l->usage & renderTarget)) return 0;
+            l->texel = l->format == rg32Float ? 8 : l->format == r32Float ? 4 : 2;
+            break;
+        case rgba16Float:
+            if (l->type != texture2D || l->count != 1 || (l->usage & renderTarget)) return 0;
+            l->texel = 8;
+            break;
+        case rgba8: case bgra8: l->texel = 4; break;
+        case depth32: case depth32Stencil8:
+            if (l->storage != privateStorage) return 0;
+            l->texel = l->format == depth32 ? 4 : 8;
+            break;
+        default: return 0;
+    }
+    UInt budget = IUWP_GPU_MAX_BYTES / l->slices;
+    l->sliceBytes = 0;
+    for (UInt i = 0; i < l->count; ++i) {
+        UInt pitch = w * l->texel, image = pitch * h;
+        if (d > (budget - l->sliceBytes) / image) return 0;
+        l->level[i] = (TextureLevel){w, h, d, l->sliceBytes, pitch, image};
+        l->sliceBytes += image * d;
+        if (w == 1 && h == 1 && d == 1 && i + 1 < l->count) return 0;
+        if (w > 1) w >>= 1;
+        if (h > 1) h >>= 1;
+        if (d > 1) d >>= 1;
+    }
+    return 1;
+}
+
+@interface IUWPGPUTexture : NSObject {
+@public
+    uint8_t *pixels;
+    IUWPGPUBuffer *backing, *heapStorage;
+    void *surface;
+    uint32_t surfaceID;
+    uint32_t lock;
+    TextureLayout layout;
+    uint32_t attachment, resident, dirty, sampleHandle;
+    UInt purgeState;
+    _Bool framebufferOnly;
+}
+@property(nonatomic, retain) id device, label;
+@property(nonatomic) UInt responsibleProcess;
+@property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
+@end
+
+// Reserve a buffer range without exposing it as a linear texture view.
 // Automatic heaps own one allocation. Live buffers retain the heap and
 // contribute their range to its sorted list until the last release.
 @implementation IUWPGPUHeap
+TRACE_MISSING_SELECTOR
+- (UInt)setPurgeableState:(UInt)state {
+    // Volatile heaps remain allocated. Never discard live GPU resources.
+    os_unfair_lock_lock(&lock);
+    UInt previous = purgeState ? purgeState : 2;
+    if (state == 2 || state == 3) purgeState = state;
+    if (state == 4 && !head) {
+        memset(storage, 0, _size);
+        purgeState = state;
+    }
+    os_unfair_lock_unlock(&lock);
+    return previous;
+}
 - (UInt)storageMode { return (_resourceOptions >> 4) & 15; }
 - (UInt)cpuCacheMode { return _resourceOptions & 15; }
 - (UInt)hazardTrackingMode { return (_resourceOptions >> 8) & 3; }
@@ -240,77 +422,54 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     [_label release];
     [super dealloc];
 }
+
+- (UInt)protectionOptions { return 0; }
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
+    TextureLayout l = {0};
+    GPU_TRACE(24, "heap texture %lux%lu format=%lu usage=%lu storage=%lu\n",
+              desc.width, desc.height, desc.pixelFormat, desc.usage, desc.storageMode);
+    if (!desc || !makeLayout(&l, desc) || l.storage != self.storageMode) return 0;
+    IUWPGPUBuffer *range = [self newBufferWithLength:l.sliceBytes * l.slices options:self.resourceOptions];
+    if (!range) return 0;
+    IUWPGPUTexture *t = [IUWPGPUTexture new];
+    if (!t) { [range release]; return 0; }
+    t->layout = l;
+    t->heapStorage = range;
+    t->pixels = range->storage;
+    t.device = self.device;
+    return t;
+}
 @end
 
-// Each slice holds a complete mip chain. For 3D textures the depth shrinks
-// with the other axes, whereas array layers and cube faces never shrink.
-typedef struct { UInt width, height, depth, offset, pitch, image; } TextureLevel;
-typedef struct {
-    TextureLevel level[15]; // 16384 through 1
-    UInt count, slices, sliceBytes, texel, type, format, storage, usage;
-} TextureLayout;
-static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
-    UInt w = desc.width, h = desc.height, d = desc.depth, layers = desc.arrayLength;
-    l->type = desc.textureType;
-    l->format = desc.pixelFormat;
-    l->storage = desc.storageMode;
-    l->usage = desc.usage;
-    l->count = desc.mipmapLevelCount;
-    if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
-        d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
-        desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
-        (l->usage & ~(UInt)(shaderRead | renderTarget))) return 0;
-    if (l->type != texture3D && d != 1) return 0;
-    if (l->type != textureArray && layers != 1) return 0;
-    switch (l->type) {
-        case texture2D: case texture3D: case textureArray: l->slices = layers; break;
-        case textureCube: if (w != h) return 0; l->slices = 6; break;
-        default: return 0;
-    }
-    switch (l->format) {
-        case a8: case r8: l->texel = 1; break;
-        case r16: l->texel = 2; break;
-        case rgba8: case bgra8: l->texel = 4; break;
-        case depth32: case depth32Stencil8:
-            if (l->storage != privateStorage) return 0;
-            l->texel = l->format == depth32 ? 4 : 8;
-            break;
-        default: return 0;
-    }
-    UInt budget = IUWP_GPU_MAX_BYTES / l->slices;
-    l->sliceBytes = 0;
-    for (UInt i = 0; i < l->count; ++i) {
-        UInt pitch = w * l->texel, image = pitch * h;
-        if (d > (budget - l->sliceBytes) / image) return 0;
-        l->level[i] = (TextureLevel){w, h, d, l->sliceBytes, pitch, image};
-        l->sliceBytes += image * d;
-        if (w == 1 && h == 1 && d == 1 && i + 1 < l->count) return 0;
-        if (w > 1) w >>= 1;
-        if (h > 1) h >>= 1;
-        if (d > 1) d >>= 1;
-    }
-    return 1;
+static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt row) {
+    IUWPGPUBuffer *b = buffer;
+    TextureLayout l = {0};
+    if (!desc || !makeLayout(&l, desc) || l.type != texture2D || l.count != 1 ||
+        l.storage || b.storageMode || (l.usage & renderTarget) || (offset | row) % 16 ||
+        offset > b.length || row < l.level[0].pitch ||
+        row > (b.length - offset) / l.level[0].height) return 0;
+    l.level[0].pitch = row;
+    l.sliceBytes = l.level[0].image = row * l.level[0].height;
+    IUWPGPUTexture *t = [IUWPGPUTexture new];
+    if (!t) return 0;
+    t->layout = l;
+    t->backing = [b retain];
+    t->pixels = (uint8_t *)b->storage + offset;
+    t.device = b.device;
+    return t;
 }
-
-@interface IUWPGPUTexture : NSObject {
-@public
-    uint8_t *pixels;
-    uint32_t lock;
-    TextureLayout layout;
-    uint32_t attachment, resident, dirty, sampleHandle;
-    UInt purgeState;
-    _Bool framebufferOnly;
-}
-@property(nonatomic, retain) id device, label;
-@property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
-@end
 
 typedef struct { uint8_t *start; UInt row, image; } TextureSpan;
-static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
+static _Bool textureRegion(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s) {
     if (!t || slice >= t->layout.slices || level >= t->layout.count) return 0;
     const TextureLevel *m = &t->layout.level[level];
     if (!s.width || !s.height || !s.depth || o.x >= m->width || o.y >= m->height || o.z >= m->depth ||
         s.width > m->width - o.x || s.height > m->height - o.y || s.depth > m->depth - o.z) return 0;
+    return 1;
+}
+static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
+    if (!t || t->surface || !textureRegion(t, slice, level, o, s)) return 0;
+    const TextureLevel *m = &t->layout.level[level];
     UInt offset = slice * t->layout.sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * t->layout.texel;
     *span = (TextureSpan){t->pixels + offset, m->pitch, m->image};
     return 1;
@@ -349,12 +508,16 @@ static void invalidateSample(IUWPGPUTexture *t) {
 enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
 static _Bool isResidentColor(IUWPGPUTexture *t) {
     return t && t->layout.type == texture2D && t->layout.count == 1 &&
-           (t.pixelFormat == bgra8 || t.pixelFormat == rgba8);
+           (t->surface ? t.pixelFormat == bgra8 :
+            (t.pixelFormat == bgra8 || t.pixelFormat == rgba8));
 }
 // Call with t->lock held. Keeps single-level 2D color targets GPU-resident
 // across render passes and samples until CPU access or presentation.
 static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
     if (!isResidentColor(t)) return 1;
+    // An IOSurface attachment already owns the live image. The host keeps its
+    // GPU copy coherent with those pages; there is no client-side shadow to upload.
+    if (t->surface) return t->attachment != 0;
     if (upload) {
         if (!t->attachment) {
             uint32_t wh[] = {(uint32_t)t.width, (uint32_t)t.height};
@@ -378,9 +541,91 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
     return 1;
 }
 
+static _Bool readSurfaceColor(IUWPGPUTexture *t, void *pixels) {
+    return pixels && t->attachment && iuwp_gpu_command((IuwpGpuRequest){.op=IuwpReadAspect,
+        .a=t->attachment, .b=0, .width=(uint32_t)t.width, .height=(uint32_t)t.height,
+        .pixels=(uintptr_t)pixels});
+}
+static _Bool writeSurfaceColor(IUWPGPUTexture *t, const void *pixels) {
+    return pixels && t->attachment && iuwp_gpu_command((IuwpGpuRequest){.op=IuwpWriteAspect,
+        .a=t->attachment, .b=0, .width=(uint32_t)t.width, .height=(uint32_t)t.height,
+        .pixels=(uintptr_t)pixels});
+}
+
+// IOSurface-backed textures never keep a persistent CPU mirror. Full tightly
+// packed transfers use the caller's buffer; partial or padded transfers use a
+// bounded one-shot staging buffer and preserve the untouched pixels.
+static void transferSurface(IUWPGPUTexture *t, void *data, UInt row, UInt image, Region region,
+                            UInt level, UInt slice, _Bool upload) {
+    if (!data || !t->surface || !t->attachment || !textureRegion(t, slice, level, region.origin, region.size) ||
+        slice || level || region.size.depth != 1) return;
+    UInt bytes = region.size.width * t->layout.texel;
+    if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
+    _Bool full = !region.origin.x && !region.origin.y && !region.origin.z &&
+                 region.size.width == t.width && region.size.height == t.height;
+    _Bool tight = row == t.width * t->layout.texel;
+    if (!upload && full && tight) {
+        if (!readSurfaceColor(t, data)) {
+            t->dirty |= colorAspect;
+            GPU_TRACE(8, "surface read failed %lux%lu\n", t.width, t.height);
+        } else t->dirty &= ~colorAspect;
+        return;
+    }
+    if (upload && full && tight) {
+        invalidateSample(t);
+        if (!writeSurfaceColor(t, data)) {
+            t->resident &= ~colorAspect;
+            t->dirty |= colorAspect;
+            GPU_TRACE(8, "surface write failed %lux%lu\n", t.width, t.height);
+        } else {
+            t->resident |= colorAspect;
+            t->dirty &= ~colorAspect;
+        }
+        return;
+    }
+    UInt total = t.width * t.height * t->layout.texel;
+    uint8_t *staging = calloc(1, total);
+    if (!staging) return;
+    if (!readSurfaceColor(t, staging)) {
+        t->dirty |= colorAspect;
+        GPU_TRACE(8, "surface staging read failed %lux%lu\n", t.width, t.height);
+        free(staging);
+        return;
+    }
+    if (upload) {
+        for (UInt y = 0; y < region.size.height; ++y) {
+            UInt dst = (region.origin.y + y) * t.width * t->layout.texel +
+                       region.origin.x * t->layout.texel;
+            memcpy(staging + dst, (const uint8_t *)data + y * row, bytes);
+        }
+        invalidateSample(t);
+        if (!writeSurfaceColor(t, staging)) {
+            t->resident &= ~colorAspect;
+            t->dirty |= colorAspect;
+            GPU_TRACE(8, "surface staging write failed %lux%lu\n", t.width, t.height);
+        } else {
+            t->resident |= colorAspect;
+            t->dirty &= ~colorAspect;
+        }
+    } else {
+        for (UInt y = 0; y < region.size.height; ++y) {
+            UInt src = (region.origin.y + y) * t.width * t->layout.texel +
+                       region.origin.x * t->layout.texel;
+            memcpy((uint8_t *)data + y * row, staging + src, bytes);
+        }
+        t->dirty &= ~colorAspect;
+    }
+    free(staging);
+}
+
 @implementation IUWPGPUTexture
+TRACE_MISSING_SELECTOR
 - (UInt)pixelFormat { return layout.format; }
 - (UInt)textureType { return layout.type; }
+- (id)newTextureViewWithPixelFormat:(UInt)format {
+    // Only a same-format full-resource view has identical sample semantics.
+    return format == layout.format ? [self retain] : 0;
+}
 - (UInt)width { return layout.level[0].width; }
 - (UInt)height { return layout.level[0].height; }
 - (UInt)depth { return layout.level[0].depth; }
@@ -393,26 +638,31 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 - (_Bool)isFramebufferOnly { return framebufferOnly; }
 - (_Bool)allowGPUOptimizedContents { return 1; }
 - (_Bool)isSparse { return 0; }
-- (_Bool)isAliasable { return 0; }
+- (_Bool)isAliasable { return [heapStorage isAliasable]; }
+- (void)makeAliasable { [heapStorage makeAliasable]; }
 - (id)rootResource { return 0; }
 - (id)parentTexture { return 0; }
 - (UInt)parentRelativeLevel { return 0; }
 - (UInt)parentRelativeSlice { return 0; }
-- (id)buffer { return 0; }
-- (UInt)bufferOffset { return 0; }
-- (UInt)bufferBytesPerRow { return 0; }
+- (id)buffer { return backing; }
+- (UInt)bufferOffset { return backing ? pixels - (uint8_t *)backing->storage : 0; }
+- (UInt)bufferBytesPerRow { return backing ? layout.level[0].pitch : 0; }
 - (UInt)cpuCacheMode { return 0; }
 - (UInt)hazardTrackingMode { return 0; }
 - (UInt)resourceOptions { return layout.storage << 4; }
-- (void *)iosurface { return 0; }
+- (void *)iosurface { return surface; }
 - (UInt)iosurfacePlane { return 0; }
-// Device-created textures own their allocation, independent of any MTLHeap.
-- (id)heap { return 0; }
-- (UInt)heapOffset { return 0; }
+- (id)heap { return heapStorage.heap; }
+- (UInt)heapOffset { return heapStorage.heapOffset; }
+- (UInt)protectionOptions { return 0; }
 - (UInt)setPurgeableState:(UInt)state {
     enum { keepCurrent = 1, nonVolatile = 2, volatileContents = 3, empty = 4 };
     os_unfair_lock_lock(&lock);
     UInt previous = purgeState ? purgeState : nonVolatile;
+    if (surface || backing) {
+        os_unfair_lock_unlock(&lock);
+        return previous;
+    }
     // Keep volatile contents resident until explicitly discarded. Encoded blits
     // hold addresses in this allocation, so empty it in place.
     if (state > keepCurrent && state <= empty) {
@@ -428,6 +678,14 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 }
 - (void)transfer:(void *)data row:(UInt)row image:(UInt)image region:(Region)region
            level:(UInt)level slice:(UInt)slice upload:(_Bool)upload {
+    if (!data) return;
+    if (surface) {
+        os_unfair_lock_lock(&lock);
+        transferSurface(self, data, row, image, region, level, slice, upload);
+        os_unfair_lock_unlock(&lock);
+        return;
+    }
+    if (layout.type == texture1D && !row) row = layout.level[0].pitch;
     TextureSpan local, external = {data, row, image};
     // Accept replaceRegion uploads into the internal color staging image. The
     // backend consumes this copy at submission. Private reads still require a blit.
@@ -475,18 +733,40 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 - (void)dealloc {
     invalidateSample(self);
     if (attachment) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease,.a=attachment});
-    free(pixels);
+    if (heapStorage) [heapStorage release];
+    else if (backing) [backing release];
+    else free(pixels);
+    if (surface) CFRelease(surface);
     [_label release];
     [_device release];
     [super dealloc];
 }
 @end
 
+#ifdef IUWP_SYSTEM_GPU
+extern void dispatch_async_f(id, void *, void (*)(void *));
+@interface NSURL : NSObject
+- (_Bool)isFileURL;
+@end
+@interface NSData : NSObject
++ (instancetype)dataWithContentsOfURL:(NSURL *)url options:(UInt)options error:(id *)error;
+@property(readonly) const void *bytes;
+@property(readonly) UInt length;
+@end
+#endif
 @interface IUWPGPUQueue : NSObject {
 @public
     uint32_t lock;
 }
 @property(nonatomic, retain) id device, label;
+#ifdef IUWP_SYSTEM_GPU
+// QuartzCore configures these before the first commit. Submission itself
+// stays synchronous because the transport waits for GPU readback.
+@property(nonatomic, retain) id submissionQueue, completionQueue;
+// Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
+@property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
+@property(nonatomic, getter=getBackgroundGPUPriority) UInt backgroundGPUPriority;
+#endif
 @end
 // Encoders record operations in command order. The command buffer owns the
 // encoders, including the resources needed through synchronous submission.
@@ -500,6 +780,10 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
 - (int)executeWithEpoch:(uint64_t)epoch;
 @end
 @implementation IUWPGPUEncoder
+TRACE_MISSING_SELECTOR
+- (void)pushDebugGroup:(id)name { (void)name; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(id)name { (void)name; }
 - (void)endEncoding { ended = 1; }
 - (int)execute { return -1; }
 - (int)executeWithEpoch:(uint64_t)epoch { (void)epoch; return [self execute]; }
@@ -541,6 +825,7 @@ static _Bool syncAspects(IUWPGPUTexture *t, unsigned mask, _Bool upload) {
 // D32S8 uses one float and one stencil byte padded to eight bytes per texel.
 // Updating a single aspect must preserve the other even on a shared attachment.
 static void clearAspects(IUWPGPUTexture *t, _Bool depth, float z, _Bool stencil, uint8_t ref) {
+    if (t->surface) return;
     UInt count = t.width * t.height, stride = t->layout.texel;
     os_unfair_lock_lock(&t->lock);
     unsigned changed = depth | (stencil << 1);
@@ -591,6 +876,7 @@ extern size_t strlen(const char *);
 @property(nonatomic, retain) id device, label;
 @end
 @implementation IUWPGPUObject
+TRACE_MISSING_SELECTOR
 - (void)dealloc {
     if (handle) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=handle});
     [_device release];
@@ -611,6 +897,7 @@ extern size_t strlen(const char *);
 @end
 @interface IndexedConstant : NSObject
 @property(readonly) UInt index, dataType;
+@property(readonly) NSString *name;
 @property(readonly) const void *data;
 @end
 typedef struct { uint32_t index, type; uint8_t bytes[32]; } ConstantRecord;
@@ -626,10 +913,19 @@ static UInt constantSize(UInt type) {
     }
     return 0;
 }
-@interface IUWPGPULibrary : IUWPGPUObject
+@interface FunctionDescriptor : NSObject
+@property(readonly) NSString *name;
+@property(readonly) ConstantValues *constantValues;
+@end
+@interface IUWPGPULibrary : IUWPGPUObject {
+@public
+    uint8_t *metadata;
+    size_t metadataSize;
+}
 @end
 @implementation IUWPGPULibrary
-- (id)newFunction:(NSString *)name indexed:(NSMutableArray *)values {
+- (void)dealloc { free(metadata); [super dealloc]; }
+- (id)newFunction:(NSString *)name indexed:(NSMutableArray *)values named:(NSMutableArray *)named {
     UInt length = [name lengthOfBytesUsingEncoding:4]; // NSUTF8StringEncoding
     if (!length || length > 1024) return 0;
     const char *bytes = name.UTF8String;
@@ -638,22 +934,36 @@ static UInt constantSize(UInt type) {
     if (!f) return 0;
     IuwpGpuRequest request = {.op=IuwpFunction, .a=handle, .data=(uintptr_t)bytes, .length=(uint32_t)length};
     uint8_t *payload = 0;
-    if (values) {
-        UInt count = values.count;
-        if (count > 65536) goto invalid;
+    if (values || named) {
+        UInt indexed = values.count, names = named.count;
+        if (indexed > 65536 || names > 65536 - indexed) goto invalid;
+        UInt count = indexed + names;
+        MetalSpan constants = names ? metalConstants(metadata, metadataSize, bytes, length) : (MetalSpan){0};
+        UInt used = 0;
         request.b = (uint32_t)length;
         request.length = (uint32_t)(length + 1 + count * sizeof(ConstantRecord));
         payload = calloc(1, request.length);
         if (!payload) goto invalid;
         memcpy(payload, bytes, length);
         for (UInt i = 0; i < count; ++i) {
-            IndexedConstant *item = [values objectAtIndex:i];
-            UInt type = item.dataType, index = item.index, size = constantSize(type);
+            IndexedConstant *item = i < indexed ? [values objectAtIndex:i] : [named objectAtIndex:i - indexed];
+            UInt type = item.dataType, size = constantSize(type), index;
+            if (i < indexed) index = item.index;
+            else {
+                NSString *key = item.name;
+                int found = metalConstantIndex(constants, key.UTF8String, [key lengthOfBytesUsingEncoding:4], type);
+                // Metal allows a constant set to be shared across functions.
+                if (found == -1) continue;
+                if (found < 0) goto invalid;
+                index = (UInt)found;
+            }
             if (!size || index > UINT16_MAX || !item.data) goto invalid;
             ConstantRecord record = {.index=(uint32_t)index, .type=(uint32_t)type};
             memcpy(record.bytes, item.data, size);
-            memcpy(payload + length + 1 + i * sizeof record, &record, sizeof record);
+            memcpy(payload + length + 1 + used++ * sizeof record, &record, sizeof record);
         }
+        GPU_TRACE(24, "function %s constants=%lu/%lu\n", bytes, used, count);
+        request.length = (uint32_t)(length + 1 + used * sizeof(ConstantRecord));
         request.data = (uintptr_t)payload;
     }
     f->handle = iuwp_gpu_command(request);
@@ -667,7 +977,7 @@ invalid:
     [f release];
     return 0;
 }
-- (id)newFunctionWithName:(NSString *)name { return [self newFunction:name indexed:0]; }
+- (id)newFunctionWithName:(NSString *)name { return [self newFunction:name indexed:0 named:0]; }
 - (id)newFunctionWithName:(NSString *)name constantValues:(ConstantValues *)values error:(id *)error {
     id f = 0;
     if (!values) f = [self newFunctionWithName:name];
@@ -675,13 +985,16 @@ invalid:
              [values respondsToSelector:@selector(newNamedConstantArray)]) {
         NSMutableArray *indexed = [values newIndexedConstantArray];
         NSMutableArray *named = [values newNamedConstantArray];
-        if (indexed && !named.count) f = [self newFunction:name indexed:indexed];
+        if (indexed || named) f = [self newFunction:name indexed:indexed named:named];
         GPU_TRACE(12, "specialize indexed=%lu named=%lu success=%d\n", indexed.count, named.count, !!f);
         [indexed release];
         [named release];
     }
     if (!f && error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3 userInfo:0];
     return f;
+}
+- (id)newFunctionWithDescriptor:(FunctionDescriptor *)desc error:(id *)error {
+    return [self newFunctionWithName:desc.name constantValues:desc.constantValues error:error];
 }
 @end
 @interface SamplerDescriptor : NSObject
@@ -788,7 +1101,7 @@ typedef struct {
 } DrawState;
 _Static_assert(sizeof(DrawState) == 104, "WSM draw ABI");
 typedef struct {
-    uint32_t handle, reserved, format, index;
+    uint32_t handle, samplerSlot, format, index;
     SamplerState sampler;
 } SampleBinding;
 _Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
@@ -873,6 +1186,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *textures[16];
     IUWPGPUSampler *samplers[16];
+    uint8_t pairedSampler[16]; // one-based, from the combined CA setter
     StageBinding stages[stageCount][stageSlots];
     DrawItem *firstDraw, *lastDraw;
     StageUpload *uploads;
@@ -921,6 +1235,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     }
     if (keep) { [value retain]; [textures[index] release]; }
     textures[index] = value;
+    pairedSampler[index] = 0;
     GPU_TRACE(8, "fragment texture index=%lu format=%lu size=%lux%lu\n", index, value.pixelFormat, value.width, value.height);
 }
 - (void)setFragmentSamplerState:(IUWPGPUSampler *)value atIndex:(UInt)index {
@@ -930,6 +1245,21 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     }
     if (keep) { [value retain]; [samplers[index] release]; }
     samplers[index] = value;
+}
+- (void)setFragmentTexture:(IUWPGPUTexture *)tex atTextureIndex:(UInt)i
+              samplerState:(IUWPGPUSampler *)sampler atSamplerIndex:(UInt)j {
+    [self setFragmentTexture:tex atIndex:i];
+    [self setFragmentSamplerState:sampler atIndex:j];
+    if (!invalid) pairedSampler[i] = j + 1;
+}
+- (void)setVisibilityResultMode:(UInt)mode offset:(UInt)offset {
+    (void)offset;
+    if (ended || mode) invalid = 1;
+}
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    // The pipeline translator only accepts factors independent of blend constants.
+    if (ended || !__builtin_isfinite(r) || !__builtin_isfinite(g) ||
+        !__builtin_isfinite(b) || !__builtin_isfinite(a)) invalid = 1;
 }
 - (void)setRenderPipelineState:(IUWPGPUPipeline *)value {
     if (ended || ![value isKindOfClass:[IUWPGPUPipeline class]] || value.device != device ||
@@ -1032,15 +1362,21 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         // Encoder bindings survive pipeline switches. Check hazards only
         // for texture slots accessed by this compiled fragment function.
         if (!(pipeline->fragmentTextures & (1u << i))) continue;
-        if (!t || !samplers[i] || t == target || t->layout.type != texture2D ||
-            (t.pixelFormat != a8 && t.pixelFormat != rgba8 && t.pixelFormat != bgra8) ||
+        if (!t || t == target || t->layout.type != texture2D ||
+            (t.pixelFormat != a8 && t.pixelFormat != r8 && t.pixelFormat != r16 && t.pixelFormat != rg8 &&
+             t.pixelFormat != rgba8 && t.pixelFormat != bgra8 && t.pixelFormat != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, samples, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
             return;
         }
-        bindings[samples++] = (SampleBinding){0, 0, 0, i, samplers[i]->state};
+        // Texture and sampler slots have independent numbering. A texture
+        // read or a constexpr sampler requires no dynamic sampler command.
+        unsigned j = pairedSampler[i] ? pairedSampler[i] - 1 : i;
+        unsigned slot = samplers[j] ? (j == i ? 0 : j + 1) : 17;
+        SamplerState sampler = samplers[j] ? samplers[j]->state : (SamplerState){0};
+        bindings[samples++] = (SampleBinding){0, slot, 0, i, sampler};
     }
     uint32_t extra = samples * sizeof(SampleBinding);
     DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
@@ -1199,6 +1535,7 @@ static uint32_t drawLength(const DrawItem *item) {
         item->state.sampleBytes + item->raster.indexSize * item->state.count;
 }
 - (int)submitDraws:(DrawItem *)first until:(DrawItem *)stop count:(uint32_t)count bytes:(uint32_t)bytes {
+    if (target->surface) return 1; // Surface targets always use the resident path.
     IUWPGPUTexture *ds = depth ? depth : stencil;
     Raster *r = &first->raster;
     if (ds) {
@@ -1341,6 +1678,17 @@ done:
     if (clearColor || firstDraw) {
         int status = 0;
         _Bool resident = isResidentColor(target);
+        // A buffer view can change through contents between submissions.
+        // Refresh once before resolving handles for this pass, never halfway
+        // through a batch that already references the previous handle.
+        for (DrawItem *item = firstDraw; item; item = item->next)
+            for (unsigned j = 0; j < item->state.sampleBytes / sizeof(SampleBinding); ++j) {
+                IUWPGPUTexture *src = item->sampled[j];
+                if (!src->backing) continue;
+                os_unfair_lock_lock(&src->lock);
+                invalidateSample(src);
+                os_unfair_lock_unlock(&src->lock);
+            }
         if (!resident && clearColor) {
             IuwpClearColor bgra = target.pixelFormat == rgba8
                 ? (IuwpClearColor){color.blue, color.green, color.red, color.alpha} : color;
@@ -1369,7 +1717,10 @@ done:
                 IUWPGPUTexture *src = item->sampled[j];
                 uint32_t handle = 0;
                 os_unfair_lock_lock(&src->lock);
-                if (resident && src->attachment && (src->resident & colorAspect) && isResidentColor(src)) {
+                if (src->surface) {
+                    if (src->attachment && isResidentColor(src)) handle = src->attachment;
+                } else if (resident && src->attachment &&
+                    (src->resident & colorAspect) && isResidentColor(src)) {
                     handle = src->attachment;
                 } else {
                     if ((src->dirty & colorAspect) && !syncColor(src, 0)) {
@@ -1378,13 +1729,25 @@ done:
                     }
                     if (!src->sampleHandle) {
                         uint32_t bytes = src->layout.sliceBytes;
+                        uint8_t *packed = 0;
+                        if (src->backing && src->layout.level[0].pitch != src.width * src->layout.texel) {
+                            UInt pitch = src.width * src->layout.texel;
+                            bytes = pitch * src.height;
+                            packed = calloc(1, bytes);
+                            if (!packed) {
+                                os_unfair_lock_unlock(&src->lock);
+                                return 1;
+                            }
+                            for (UInt y = 0; y < src.height; ++y)
+                                memcpy(packed + y * pitch, src->pixels + y * src->layout.level[0].pitch, pitch);
+                        }
                         for (uint32_t pos = 0; pos < bytes;) {
                             uint32_t chunk = bytes - pos;
                             if (chunk > IUWP_GPU_LIBRARY_LIMIT) chunk = IUWP_GPU_LIBRARY_LIMIT;
                             uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSampleTexture,
                                 .a=pos ? src->sampleHandle : src.width | (src.height << 16),
                                 .b=pos ? (1u << 31) | pos : src.pixelFormat | (src->layout.count << 16),
-                                .data=(uintptr_t)(src->pixels + pos), .length=chunk});
+                                .data=(uintptr_t)((packed ? packed : src->pixels) + pos), .length=chunk});
                             if (!result || (pos && result != src->sampleHandle)) {
                                 invalidateSample(src);
                                 break;
@@ -1392,6 +1755,7 @@ done:
                             src->sampleHandle = result;
                             pos += chunk;
                         }
+                        free(packed);
                         GPU_TRACE(24, "sample upload %lux%lu levels=%lu bytes=%lu success=%d\n",
                             src.width, src.height, src->layout.count, src->layout.sliceBytes, !!src->sampleHandle);
                     }
@@ -1483,6 +1847,7 @@ typedef struct Transfer {
     Size size;
     UInt bytes;
     unsigned char fill, aspect;
+    _Bool mipmaps;
 } Transfer;
 
 static void readAspect(const Transfer *t) {
@@ -1520,6 +1885,15 @@ static void readAspect(const Transfer *t) {
     // Shared resources have a single backing store. Commit serializes all writes.
     if ((![resource isKindOfClass:[IUWPGPUTexture class]] && ![resource isKindOfClass:[IUWPGPUBuffer class]]) ||
         [resource device] != device || [resource storageMode]) invalid = 1;
+}
+- (void)generateMipmapsForTexture:(IUWPGPUTexture *)texture {
+    if (![texture isKindOfClass:[IUWPGPUTexture class]] || texture.device != device ||
+        texture.pixelFormat == depth32 || texture.pixelFormat == depth32Stencil8) {
+        invalid = 1;
+        return;
+    }
+    if (texture->layout.count > 1)
+        [self record:(Transfer){.destination=texture, .dstLock=&texture->lock, .mipmaps=1}];
 }
 - (void)optimizeContentsForGPUAccess:(IUWPGPUTexture *)texture {
     // A placement hint. Blits and the clear backend share the same linear
@@ -1617,7 +1991,14 @@ static void readAspect(const Transfer *t) {
             dst->dirty = 0;
         }
         if (dstBuf) dstBuf->stageEpoch = 0;
-        if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
+        if (t->mipmaps) {
+            const TextureLayout *layout = &dst->layout;
+            for (UInt i = 0; i < layout->slices; ++i)
+                for (UInt level = 1; level < layout->count; ++level)
+                    metalDownsample(dst->pixels + i * layout->sliceBytes,
+                                    layout->level[level - 1], layout->level[level],
+                                    layout->texel, layout->format == r16 ? 2 : 1);
+        } else if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
             if (t->aspect) readAspect(t);
@@ -1645,6 +2026,7 @@ static void readAspect(const Transfer *t) {
 }
 @end
 
+#ifndef IUWP_SYSTEM_GPU
 // QuartzCore still owns layer geometry and device configuration. Only redirect
 // drawable acquisition for layers configured with the application-local device.
 extern void *class_getInstanceMethod(Class, SEL);
@@ -1715,30 +2097,62 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     [texture release];
     return [drawable autorelease];
 }
+#endif
 
 @interface IUWPGPUCommands : NSObject {
     NSMutableArray *encoders, *scheduledHandlers, *handlers;
+#ifndef IUWP_SYSTEM_GPU
     IUWPGPUDrawable *drawable;
+#endif
     _Bool invalidPresentation;
+    _Bool enqueued;
     UInt state;
 }
 @property(nonatomic, retain) IUWPGPUQueue *commandQueue;
 @property(nonatomic, retain) id label;
 @property(nonatomic) _Bool retainedReferences;
 @property(nonatomic) UInt errorOptions;
+@property(nonatomic) UInt protectionOptions;
+- (void)deliverHandlers:(NSMutableArray *)callbacks;
 @end
+#ifdef IUWP_SYSTEM_GPU
+typedef struct { IUWPGPUCommands *commands; NSMutableArray *handlers; } Delivery;
+static void deliverCompletion(void *context) {
+    Delivery *delivery = context;
+    [delivery->commands deliverHandlers:delivery->handlers];
+    [delivery->handlers release];
+    [delivery->commands release];
+    free(delivery);
+}
+#endif
 @implementation IUWPGPUCommands
+TRACE_MISSING_SELECTOR
 - (id)device { return _commandQueue.device; }
+- (void)enqueue {
+    os_unfair_lock_lock(&_commandQueue->lock);
+    if (state == pending) enqueued = 1;
+    os_unfair_lock_unlock(&_commandQueue->lock);
+}
+- (void)setResponsibleTaskIDs:(const void *)tasks count:(UInt)count {
+    // The worker attributes all commands to the submitting guest task.
+    if (count && !tasks) invalidPresentation = 1;
+}
+- (id)error {
+    return [self status] == failed ? [NSError errorWithDomain:@"MTLCommandBufferErrorDomain" code:1 userInfo:0] : 0;
+}
+// The synchronous transport has no hardware timestamp queries.
+- (double)GPUStartTime { return 0; }
+- (double)GPUEndTime { return 0; }
 - (void)storeHandler:(Completion)handler inList:(NSMutableArray **)list {
     if (!handler) return;
-    id block = [handler copy];
+    id block = _Block_copy(handler);
     os_unfair_lock_lock(&_commandQueue->lock);
     if (state == pending) {
         if (!*list) *list = [NSMutableArray new];
         [*list addObject:block];
     }
     os_unfair_lock_unlock(&_commandQueue->lock);
-    [block release];
+    _Block_release(block);
 }
 - (void)addScheduledHandler:(Completion)handler { [self storeHandler:handler inList:&scheduledHandlers]; }
 - (void)addCompletedHandler:(Completion)handler { [self storeHandler:handler inList:&handlers]; }
@@ -1746,7 +2160,11 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     UInt n = [callbacks count];
     for (UInt i = 0; i < n; ++i) {
         Completion callback = [callbacks objectAtIndex:i];
+#ifdef IUWP_SYSTEM_GPU
+        BLOCK_INVOKE((CommandBlock *)callback)(callback, self);
+#else
         callback(self);
+#endif
     }
 }
 - (id)beginEncoder:(Class)type {
@@ -1806,19 +2224,27 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return pass;
 }
 - (id)blitCommandEncoder { return [self beginEncoder:[IUWPGPUBlit class]]; }
+#ifdef IUWP_SYSTEM_GPU
+- (void)presentDrawable:(id)value {
+    (void)value;
+    if (state == pending) invalidPresentation = 1;
+}
+#else
 - (void)presentDrawable:(IUWPGPUDrawable *)value {
     if (state != pending) return;
     if (drawable || ![value isKindOfClass:[IUWPGPUDrawable class]] || value.texture.device != self.device)
         invalidPresentation = 1;
     else drawable = [value retain];
 }
+#endif
 - (void)commit {
     os_unfair_lock_lock(&_commandQueue->lock);
     if (state != pending) {
         os_unfair_lock_unlock(&_commandQueue->lock);
         return;
     }
-    state = invalidPresentation ? failed : committed;
+    // Protected rendering is unavailable on the shared DXGI transport.
+    state = invalidPresentation || _protectionOptions ? failed : committed;
     UInt count = [encoders count];
     for (UInt i = 0; i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
@@ -1836,8 +2262,13 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
             state = failed;
         }
     }
+#ifdef IUWP_SYSTEM_GPU
+    if (state != failed) state = completed;
+    GPU_TRACE(12, "commit encoders=%lu drawable=0 status=%lu\n", count, state);
+#else
     if (state != failed) state = [drawable submit] ? failed : completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=%d status=%lu\n", count, !!drawable, state);
+#endif
     NSMutableArray *scheduled = scheduledHandlers, *callbacks = handlers;
     scheduledHandlers = handlers = 0;
     [self retain];
@@ -1846,21 +2277,33 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     // can safely call user blocks. Preserve notification order on reentry.
     [self deliverHandlers:scheduled];
     [scheduled release];
-    [self deliverHandlers:callbacks];
+#ifdef IUWP_SYSTEM_GPU
+    id targetQueue = _commandQueue.completionQueue;
+    Delivery *delivery = callbacks && targetQueue ? calloc(1, sizeof *delivery) : 0;
+    if (delivery) {
+        *delivery = (Delivery){self, callbacks};
+        dispatch_async_f(targetQueue, delivery, deliverCompletion);
+        return;
+    }
+#endif
+        [self deliverHandlers:callbacks];
     [callbacks release];
     [self release];
 }
 - (UInt)status {
     os_unfair_lock_lock(&_commandQueue->lock);
-    UInt result = state;
+    UInt result = state == pending && enqueued ? 1 : state;
     os_unfair_lock_unlock(&_commandQueue->lock);
     return result;
 }
 - (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
 - (void)waitUntilScheduled { (void)[self status]; }
+- (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (void)dealloc {
     [encoders release];
+#ifndef IUWP_SYSTEM_GPU
     [drawable release];
+#endif
     [_label release];
     [scheduledHandlers release];
     [handlers release];
@@ -1869,6 +2312,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 }
 @end
 @implementation IUWPGPUQueue
+TRACE_MISSING_SELECTOR
 - (id)commandsRetainingResources:(_Bool)retain options:(UInt)options {
     IUWPGPUCommands *commands = [IUWPGPUCommands new];
     commands.commandQueue = self;
@@ -1882,6 +2326,10 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return desc ? [self commandsRetainingResources:desc.retainedReferences options:desc.errorOptions] : 0;
 }
 - (void)dealloc {
+#ifdef IUWP_SYSTEM_GPU
+    [_submissionQueue release];
+    [_completionQueue release];
+#endif
     [_label release];
     [_device release];
     [super dealloc];
@@ -1891,6 +2339,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 #include "metalcompiler.h"
 
 @implementation IUWPGPUDevice
+TRACE_MISSING_SELECTOR
 - (id)newDepthStencilStateWithDescriptor:(DepthDescriptor *)d {
     if (!d || d.depthCompareFunction > 7) return 0;
     DepthState value = {.compare=d.depthCompareFunction, .write=[d isDepthWriteEnabled]};
@@ -1925,16 +2374,22 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return sampler;
 }
 + (void)load {
+#ifdef IUWP_SYSTEM_GPU
+    const char *value = getenv("IUWP_GPU_TRACE");
+#else
     const char *value = getenv("IUWP_TRACE");
+#endif
     tracing = value && value[0] == '1' && !value[1];
+#ifndef IUWP_SYSTEM_GPU
     void *method = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
     if (method) systemDrawable = method_setImplementation(method, acquireDrawable);
+#endif
 }
 - (id)initWithAcceleratorPort:(unsigned)port {
     self = [super init];
     if (!self) return 0;
     uint32_t pixel = 0;
-    if (!port || IORegistryEntryGetRegistryEntryID(port, &registry) || !registry ||
+    if (!port || IORegistryEntryGetRegistryEntryID(port, &registry) || !registry || iuwp_gpu_connect(port) ||
         iuwp_gpu_clear(&pixel, 1, 1, (IuwpClearColor){1, 0, 0, 1}) || pixel != 0xffff0000) {
         [self release];
         return 0;
@@ -1955,25 +2410,60 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     GPU_TRACE(12, "library source units=%lu options=%d success=%d\n", source.length, !!options, !!result);
     return result;
 }
-- (id)newLibraryWithData:(id)data error:(id *)error {
+- (id)newLibraryWithBytes:(const void *)bytes length:(size_t)length error:(id *)error {
     IUWPGPULibrary *result = 0;
-    const void *bytes = 0;
-    size_t length = 0;
-    if (data && dispatch_data_get_size(data) <= IUWP_GPU_LIBRARY_LIMIT) {
-        id mapped = dispatch_data_create_map(data, &bytes, &length);
-        if (mapped && bytes && length && length <= IUWP_GPU_LIBRARY_LIMIT) {
-            result = [IUWPGPULibrary new];
-            if (result) {
-                result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpLibrary,
-                    .data=(uintptr_t)bytes, .length=(uint32_t)length});
-                if (result->handle) result.device = self;
-                else { [result release]; result = 0; }
+    bytes = metalLibrarySlice(bytes, &length);
+    if (bytes && length && length <= IUWP_GPU_LIBRARY_LIMIT) {
+        result = [IUWPGPULibrary new];
+        if (result) {
+            result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpLibrary,
+                .data=(uintptr_t)bytes, .length=(uint32_t)length});
+            if (result->handle) {
+                result.device = self;
+                size_t n = metalMetadataSize(bytes, length);
+                if (n && (result->metadata = calloc(1, n))) {
+                    memcpy(result->metadata, bytes, n);
+                    result->metadataSize = n;
+                }
             }
+            else { [result release]; result = 0; }
         }
-        [mapped release];
     }
     if (!result && error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:2 userInfo:0];
     GPU_TRACE(12, "library data success=%d\n", !!result);
+    return result;
+}
+#ifdef IUWP_SYSTEM_GPU
+- (UInt)minimumLinearTextureAlignmentForPixelFormat:(UInt)format {
+    // All supported linear formats fit the same 16-byte buffer allocation unit.
+    switch (format) {
+        case a8: case r8: case r16: case rg8: case rgba16Float: case rgba8: case bgra8: return 16;
+        default: return 0;
+    }
+}
+- (UInt)minimumTextureBufferAlignmentForPixelFormat:(UInt)format {
+    return [self minimumLinearTextureAlignmentForPixelFormat:format];
+}
+- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(id *)error {
+    // Apple GPU pipeline archives cannot be consumed by the Vulkan worker.
+    (void)descriptor;
+    if (error) *error = [NSError errorWithDomain:@"MTLBinaryArchiveErrorDomain" code:2 userInfo:0];
+    return 0;
+}
+- (id)newLibraryWithURL:(NSURL *)url error:(id *)error {
+    if (![url isFileURL]) return [self newLibraryWithBytes:0 length:0 error:error];
+    NSData *data = [NSData dataWithContentsOfURL:url options:1 error:error]; // mapped if safe
+    if (!data) return 0;
+    return [self newLibraryWithBytes:data.bytes length:data.length error:error];
+}
+#endif
+- (id)newLibraryWithData:(id)data error:(id *)error {
+    const void *bytes = 0;
+    size_t length = 0;
+    id mapped = data && dispatch_data_get_size(data) <= IUWP_GPU_LIBRARY_LIMIT ?
+        dispatch_data_create_map(data, &bytes, &length) : 0;
+    id result = [self newLibraryWithBytes:mapped ? bytes : 0 length:length error:error];
+    [mapped release];
     return result;
 }
 - (id)newRenderPipelineStateWithDescriptor:(PipelineDescriptor *)descriptor error:(id *)error {
@@ -2007,6 +2497,15 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     }
     GPU_TRACE(8, "render pipeline success=%d\n", !!result);
     return result;
+}
+- (id)newRenderPipelineStateWithDescriptor:(PipelineDescriptor *)descriptor options:(UInt)options
+                                reflection:(id *)reflection error:(id *)error {
+    if (reflection) *reflection = 0;
+    if (options) {
+        if (error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
+        return 0;
+    }
+    return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 }
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc {
     UInt size = desc.size, options = desc.resourceOptions;
@@ -2049,6 +2548,21 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     if (buffer) memcpy(buffer->storage, bytes, length);
     return buffer;
 }
+- (id)newBufferWithBytesNoCopy:(void *)bytes length:(UInt)length options:(UInt)options
+                    deallocator:(BufferDeallocator)dispose {
+    if (!bytes || (options & 0xf0) || ![self heapBufferSizeAndAlignWithLength:length options:options].size ||
+        length > SIZE_MAX - (uintptr_t)bytes) return 0;
+    IUWPGPUBuffer *buffer = [IUWPGPUBuffer new];
+    if (!buffer) return 0;
+    buffer->storage = bytes;
+    buffer->allocation.size = length;
+    buffer->borrowed = 1;
+    if (dispose) buffer->dispose = _Block_copy(dispose);
+    buffer.device = self;
+    buffer.length = length;
+    buffer.resourceOptions = options;
+    return buffer;
+}
 - (id)newCommandQueue {
     IUWPGPUQueue *queue = [IUWPGPUQueue new];
     queue.device = self;
@@ -2074,6 +2588,44 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     texture->layout = layout;
     texture->pixels = calloc(layout.slices, layout.sliceBytes);
     if (!texture->pixels) { [texture release]; return 0; }
+    texture.device = self;
+    return texture;
+}
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)desc iosurface:(IOSurfaceRef)surface plane:(UInt)plane {
+    if (!desc || !surface || plane) return 0;
+    size_t surfaceWidth = IOSurfaceGetWidth(surface);
+    size_t surfaceHeight = IOSurfaceGetHeight(surface);
+    uint32_t surfaceFormat = IOSurfaceGetPixelFormat(surface);
+    uint32_t localID = IOSurfaceGetID(surface);
+    GPU_TRACE(16, "surface %lux%lu format=%u id=%u descriptor=%lux%lu type=%lu format=%lu levels=%lu samples=%lu\n",
+              surfaceWidth, surfaceHeight, surfaceFormat, localID, desc.width, desc.height,
+              desc.textureType, desc.pixelFormat, desc.mipmapLevelCount, desc.sampleCount);
+    // IOSurface uses a FourCC, while the Metal descriptor uses MTLPixelFormat.
+    if (!surfaceWidth || !surfaceHeight || !localID || surfaceFormat != 0x42475241u ||
+        surfaceWidth != desc.width || surfaceHeight != desc.height || desc.textureType != texture2D ||
+        desc.pixelFormat != bgra8 || desc.mipmapLevelCount != 1 || desc.sampleCount != 1)
+        return 0;
+    TextureLayout layout = {0};
+    if (!makeLayout(&layout, desc) || layout.type != texture2D || layout.format != bgra8 ||
+        layout.count != 1 || layout.slices != 1) return 0;
+    CFRetain(surface);
+    IUWPGPUTexture *texture = [IUWPGPUTexture new];
+    if (!texture) {
+        CFRelease(surface);
+        return 0;
+    }
+    texture->layout = layout;
+    texture->surface = (void *)surface;
+    texture->surfaceID = localID;
+    texture->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpSurfaceAttachment,
+        .a=localID, .b=0, .width=(uint32_t)surfaceWidth, .height=(uint32_t)surfaceHeight});
+    if (!texture->attachment) {
+        GPU_TRACE(8, "surface attachment rejected id=%u\n", localID);
+        [texture release];
+        return 0;
+    }
+    // The surface itself is the live CPU-visible image; no shadow is allocated.
+    texture->resident = colorAspect;
     texture.device = self;
     return texture;
 }

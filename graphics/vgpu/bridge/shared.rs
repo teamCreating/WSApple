@@ -1,0 +1,112 @@
+//! Direct3D 11 shared-texture import for the resident draw client.
+use super::*;
+use crate::draw::Client;
+use reims_vgpu_vulkan::core::platform::resource::{D3d11PlaneDesc, Texture};
+use std::os::windows::io::{BorrowedHandle, RawHandle};
+
+const BGRA8_UNORM: u64 = 80;
+const SHADER_READ_RENDER_TARGET: u64 = 5;
+const D3D11_BIND_SHADER_RESOURCE: u32 = 0x8;
+const D3D11_BIND_RENDER_TARGET: u32 = 0x20;
+
+/// Import a D3D11 BGRA8 render-target texture by its NT shared handle.
+///
+/// The texture is opened without a keyed mutex. Direct3D must have finished
+/// writing before this call, and the caller may close the handle immediately
+/// after it returns; the imported Vulkan image keeps its memory binding.
+pub(super) fn import_texture(
+    handle: BorrowedHandle<'_>,
+    width: u32,
+    height: u32,
+) -> Option<RtObj<RtTexture>> {
+    reims_vgpu_vulkan::core::logging::init();
+    let device = PLATFORM
+        .get_or_init(RtPlatform::new)
+        .system_default_device()?;
+    let plane = D3d11PlaneDesc {
+        handle,
+        image_format: BGRA8_UNORM,
+        pixel_format: BGRA8_UNORM,
+        width: width.into(),
+        height: height.into(),
+        usage: SHADER_READ_RENDER_TARGET,
+        bind_flags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+    };
+    let imported = match device.import_d3d11_surface(OnFault::Return, &[plane]) {
+        Ok(Some(imported)) => imported,
+        Ok(None) => {
+            eprintln!("reims-vgpu refused D3D11 shared texture import {width}x{height}");
+            return None;
+        }
+        Err(error) => {
+            eprintln!("reims-vgpu D3D11 shared texture import failed: {error:?}");
+            return None;
+        }
+    };
+    let mut planes = imported.planes;
+    if planes.len() != 1 {
+        return None;
+    }
+    let image = planes.pop()?;
+    // Imported planes are not assigned a shader resource index themselves;
+    // a same-format view allocates one for sampling while sharing the image.
+    image.new_texture_view(BGRA8_UNORM).ok()?
+}
+
+/// Return the DXGI adapter LUID used by the bridge's Vulkan device.
+///
+/// The returned value is the little-endian `LUID` value (low part in the low
+/// 32 bits), or zero when no Vulkan device or valid LUID is available.
+#[unsafe(no_mangle)]
+pub extern "C" fn wsm_reims_adapter_luid_v1() -> u64 {
+    std::panic::catch_unwind(|| {
+        let device = PLATFORM
+            .get_or_init(RtPlatform::new)
+            .system_default_device()?;
+        device
+            .host_gpu()
+            .luid
+            .map(|luid| u64::from_le_bytes(luid))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+/// Import a D3D11 shared BGRA8 texture into a resident draw client.
+///
+/// Returns a nonzero object name on success. The handle is borrowed and may
+/// be closed after this call; the object name remains valid until released
+/// through the normal command interface.
+/// # Safety
+/// `client` must be a live client pointer from `wsm_reims_client_v1`, and
+/// `handle` must be a valid D3D11 NT shared texture handle during this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wsm_reims_import_shared_v1(
+    client: *mut Mutex<Client>,
+    handle: RawHandle,
+    width: u32,
+    height: u32,
+) -> u32 {
+    if client.is_null()
+        || handle.is_null()
+        || handle as isize == -1
+        || !(1..=16384).contains(&width)
+        || !(1..=16384).contains(&height)
+        || u64::from(width) * u64::from(height) > 16 * 1024 * 1024
+    {
+        return 0;
+    }
+    // SAFETY: validated above and guaranteed by this ABI's caller contract.
+    let handle = unsafe { BorrowedHandle::borrow_raw(handle) };
+    std::panic::catch_unwind(|| {
+        // SAFETY: the caller guarantees the client pointer is live.
+        unsafe { client.as_ref() }?
+            .lock()
+            .ok()?
+            .register_shared(handle, width, height)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}

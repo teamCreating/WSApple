@@ -130,6 +130,7 @@ struct Mounts {
     std::filesystem::path installation; // The installer lease is independent of the writable home.
     std::filesystem::path sysroot;
     std::filesystem::path runtime;
+    std::filesystem::path metalBundle;
     std::vector<std::string_view> runtimeLibraries;
     bool localInfo = false;
     bool localPasteboard = false, isolatedPasteboard = false;
@@ -151,6 +152,7 @@ struct Mounts {
     std::function<bool(bool wheelOnly)> inputWaiting;
     PickDocument pickDocument;
     std::vector<std::string> environment;
+    std::vector<std::string> systemEnvironment;
     std::function<bool()> cancelled;
     bool interactive = false;
     bool supervised = false;

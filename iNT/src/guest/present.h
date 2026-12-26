@@ -32,7 +32,7 @@
 #define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
-       IuwpFragmentTextures, IuwpDrawResident };
+       IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment };
 typedef struct {
     uint64_t data, pixels;
     uint32_t op, a, b, length, width, height;
@@ -145,6 +145,7 @@ int iuwp_submit_metal_resident(uint32_t handle, uint32_t width, uint32_t height)
 // Interleaved float stereo. Return accepted frames, free frames for a query
 // (NULL, 0, rate), or -1 on error. Release the stream with (NULL, 0, 0).
 int iuwp_audio_output(const float *stereo, uint32_t frames, uint32_t rate);
+int iuwp_gpu_connect(uint32_t accelerator);
 // Synchronous render pass and tightly packed BGRA8Unorm readback.
 int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color);
 // Consecutive screen-sized, tightly packed textures, back to front.

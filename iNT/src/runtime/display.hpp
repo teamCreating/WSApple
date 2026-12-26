@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +26,10 @@ struct Frame {
     IuwpList list{};
     std::vector<uint8_t> edges{};
     std::optional<IuwpImeCaret> imeCaret;
+    std::function<bool(uint8_t*, size_t)> copyScanout;
+    std::shared_ptr<void> sharedTexture{}; // Host-owned DXGI NT handle, never a guest address.
+    uint64_t adapterLuid = 0, gpuTicket = 0;
+    bool empty() const { return bgra.empty() && !sharedTexture; }
 
     // Host-only partial edge texture. Positive rows are above the list,
     // negative rows below. Zero preserves UIKit's two-band wire format.
@@ -35,6 +40,7 @@ struct Frame {
     std::vector<uint8_t> listTexture{};
     BootFrameStamp boot{};
     bool metalDrawable = false;
+    bool capturedVariedRGB = false; // Verified on a copy of the same GPU ticket.
 
     bool variedBootRGB() const {
         if (!boot.sequence || !boot.surface || !width || !height || width > 16384 || height > 16384 ||
@@ -54,7 +60,8 @@ struct Frame {
     // Reuse only displayable pixels from the last confirmed frame, never
     // another preview. A changed overlay disables list geometry at submit.
     void recoverListRows(const Frame& previous) {
-        if (!edges.empty() || width != previous.width || height != previous.height ||
+        if (sharedTexture || previous.sharedTexture || !edges.empty() ||
+            width != previous.width || height != previous.height ||
             !(list.up || list.down) || !(previous.list.up || previous.list.down)) return;
         int dy = listShiftFrom(previous);
         if (!dy) return;
@@ -92,7 +99,7 @@ struct Frame {
     // ioswine layer_scene.h texture draws with unit opacity and full UVs.
     // Keep the original stack until a CPU consumer actually needs pixels.
     void flatten() {
-        if (layers == 1) return;
+        if (sharedTexture || layers == 1) return;
         size_t bytes = size_t(width) * height * 4;
         for (size_t offset = bytes; offset < bgra.size(); offset += bytes) {
             for (size_t i = 0; i < bytes; i += 4) {

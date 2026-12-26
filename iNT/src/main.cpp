@@ -11,6 +11,7 @@
 #include "security/codesign.hpp"
 #include "darwin/system_process.hpp"
 #include "darwin/boot_touch_test.hpp"
+#include "windows/gpu_process.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -33,6 +34,25 @@
 #endif
 
 namespace iuwp {
+
+static std::filesystem::path systemMetalBundle() {
+    std::wstring host(32768, 0);
+    auto n = GetModuleFileNameW(nullptr, host.data(), DWORD(host.size()));
+    if (!n || n >= host.size()) return {};
+    host.resize(n);
+    auto path = std::filesystem::path(host).parent_path() / L"Runtime" / L"System" / L"iUWPGPU.bundle";
+    if (!std::filesystem::is_regular_file(path / L"Info.plist") ||
+        !std::filesystem::is_regular_file(path / L"iUWPGPU")) return {};
+    return path;
+}
+
+static void selectMetalBundle(Mounts& paths) {
+    paths.metalBundle.clear();
+    if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
+        paths.systemBootstrap && (paths.systemService || paths.systemApplication) &&
+        !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+        paths.metalBundle = systemMetalBundle();
+}
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
                             const inbox::Entry* pinned = nullptr) {
@@ -73,6 +93,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             }
         }
     }
+    selectMetalBundle(paths);
     prepareSystem(image, file, paths);
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
@@ -134,6 +155,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             return {8, true};
         }
         target.environment = std::move(request.env);
+        target.systemEnvironment = paths.systemEnvironment;
+        system_process::mergeSystemEnvironment(target.environment, target.systemEnvironment);
         target.systemFiles = std::move(request.files);
         target.systemSignalMask = request.signalMask;
         target.systemGroup = request.group;
@@ -155,6 +178,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             target.systemBootstrap = std::move(endpoint);
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
+        selectMetalBundle(target);
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
         pending.emplace(std::move(next));
@@ -248,7 +272,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
         if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
-            state.arguments > maxStrings || state.environment > maxStrings ||
+            state.arguments > maxStrings || state.environment > maxStrings || state.systemEnvironment > maxStrings ||
+            (state.applicationChild && state.systemEnvironment) ||
             state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
@@ -294,6 +319,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             BOOL inJob = FALSE;
             if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 125;
             paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)));
+            if (state.graphics[0]) {
+                if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
+                paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);
+            }
             if (state.panelMapping) {
                 if (!state.systemService || state.parent != 1) return 125;
                 Handle mapping(reinterpret_cast<HANDLE>(state.panelMapping));
@@ -367,6 +396,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         std::vector<std::string> arguments;
         for (uint32_t n = 0; n < state.arguments; ++n) arguments.push_back(next());
         for (uint32_t n = 0; n < state.environment; ++n) paths.environment.push_back(next());
+        for (uint32_t n = 0; n < state.systemEnvironment; ++n) paths.systemEnvironment.push_back(next());
         if (!input.empty()) return 125;
         view.reset();
         data.reset();
@@ -528,6 +558,19 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     }
     auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
+    std::unique_ptr<iuwp::gpu::Worker> graphics;
+    if (GetEnvironmentVariableW(L"WSM_REIMS_DLL", nullptr, 0)) {
+        try {
+            if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/System/iUWPGPU.bundle");
+            graphics = std::make_unique<iuwp::gpu::Worker>();
+            auto& box = graphics->channel->box();
+            box.scanout = window && !test;
+            if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
+                                    box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
+        }
+    }
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
@@ -543,8 +586,13 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         auto limit = guest.bootProcessLimit ? guest.bootProcessLimit : Table::defaultProcessLimit;
         guest.systemChildren = std::make_shared<Table>(Handle{}, limit);
         guest.systemChildren->panel = panel;
+        if (graphics) guest.systemChildren->graphics = graphics->channel;
         guest.cancelled = desktop.cancelled;
         bool captured = false;
+        // Optional diagnostic capture after the SpringBoard fade-in. The
+        // default still captures the first frame with any visible variation.
+        const char* threshold = std::getenv("IUWP_GPU_CAPTURE_MIN_RGB");
+        const long captureMin = threshold ? std::clamp(std::strtol(threshold, nullptr, 10), 0L, 255L) : 0;
         std::exception_ptr failure;
         std::atomic<bool> stop = false;
         std::thread reader([&] {
@@ -564,16 +612,36 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                     }
                     iuwp::Frame frame{};
                     if (panel->take(frame, stamp)) {
-                        if (capture && !captured && (!window || frame.variedBootRGB())) {
-                            saveFrame(capture, frame, true);
+                        const auto ticket = frame.gpuTicket;
+                        iuwp::Frame readback{};
+                        if (ticket && (!graphics || !graphics->take(frame, (capture && !captured) || !extra.empty() ? &readback : nullptr))) {
+                            if (trace) std::fprintf(stderr, "system-gpu dropped ticket=%llu\n",
+                                                   static_cast<unsigned long long>(frame.gpuTicket));
+                            if (last) break;
+                            continue;
+                        }
+                        if (ticket && trace) std::fprintf(stderr,
+                            "system-gpu acquired pid=%u sequence=%u ticket=%llu luid=%llx\n",
+                            stamp.pid, stamp.sequence, static_cast<unsigned long long>(ticket),
+                            static_cast<unsigned long long>(frame.adapterLuid));
+                        const auto& pixels = ticket ? readback : frame;
+                        if (capture && !captured && (!window || pixels.variedBootRGB()) &&
+                            (!ticket || !window || !captureMin || [&] {
+                                for (size_t i = 0; i < pixels.bgra.size(); i += 4)
+                                    if (std::max({pixels.bgra[i], pixels.bgra[i+1], pixels.bgra[i+2]}) >= captureMin)
+                                        return true;
+                                return false;
+                            }())) {
+                            saveFrame(capture, pixels, true);
+                            frame.capturedVariedRGB = ticket && window;
                             if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                                 frame.width, frame.height, stamp.sequence);
                             captured = true;
                             if (!window) return;
                         }
-                        if (!extra.empty() && bootCaptureHasContrast(frame)) {
-                            saveFrame(extra, frame, true);
+                        if (!extra.empty() && bootCaptureHasContrast(pixels)) {
+                            saveFrame(extra, pixels, true);
                             std::fprintf(stderr, "\nboot-contrast pid=%u version=%u token=%u surface=%u sequence=%u\n",
                                          stamp.pid, stamp.version, stamp.token, stamp.surface, stamp.sequence);
                             extra.clear();
@@ -665,6 +733,7 @@ int wmain(int argc, wchar_t** argv) {
     // A guest write(2) to a pipe must be visible before its next blocking
     // read, including when the host is running as a background service.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--gpu-worker") return iuwp::gpu::runWorker(argc, argv);
     if (argc == 3 && std::wstring_view(argv[1]) == L"--check-system") return inspectSystem(argv[2]);
 #ifndef IUWP_NATIVE_BACKEND
     if (argc > 1 && std::wstring_view(argv[1]) == L"--trust-worker") return iuwp::runTrust(argc, argv);
@@ -692,6 +761,7 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::filesystem::path> pickedFiles;
     bool cancelPicker = false;
     std::vector<std::string> environment;
+    std::vector<std::string> systemEnvironment;
     const wchar_t* runtime = nullptr;
     struct FrameStep {
         iuwp::PointerPosition point{};
@@ -760,7 +830,9 @@ int wmain(int argc, wchar_t** argv) {
             first += 2;
             continue;
         }
-        if (arg == L"--guest-env" && first + 1 < argc) {
+        if ((arg == L"--guest-env" || arg == L"--system-env") && first + 1 < argc) {
+            bool bootWide = arg == L"--system-env";
+            auto& targetEnv = bootWide ? systemEnvironment : environment;
             std::string entry;
             try { entry = utf8(argv[first + 1]); }
             catch (const std::runtime_error& error) {
@@ -771,13 +843,15 @@ int wmain(int argc, wchar_t** argv) {
             auto key = entry.substr(0, pos);
             if (!pos || pos == std::string::npos || key == "HOME" || key == "CFFIXED_USER_HOME" ||
                 key == "TMPDIR" || key.starts_with("DYLD_") ||
+                (bootWide && (key.starts_with("LD_") || key.starts_with("__XPC"))) ||
                 key == "FEATUREFLAGS_ENABLED" || key == "FEATUREFLAGS_DISABLED" || key == "IUWP_TRACE" ||
                 key == "IUWP_INTERACTIVE" ||
-                std::any_of(environment.begin(), environment.end(), [&](auto& e) { return e.starts_with(key + "="); })) {
-                std::fprintf(stderr, "expected --guest-env NAME=VALUE with a unique, non-reserved name\n");
+                std::any_of(targetEnv.begin(), targetEnv.end(), [&](auto& e) { return e.starts_with(key + "="); })) {
+                std::fprintf(stderr, "expected %s NAME=VALUE with a unique, non-reserved name\n",
+                             bootWide ? "--system-env" : "--guest-env");
                 return 2;
             }
-            environment.push_back(std::move(entry));
+            targetEnv.push_back(std::move(entry));
             first += 2;
             continue;
         }
@@ -965,10 +1039,14 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
     }
+    if (!systemEnvironment.empty() && !boot) {
+        std::fprintf(stderr, "--system-env requires --boot\n");
+        return 2;
+    }
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -1026,6 +1104,8 @@ int wmain(int argc, wchar_t** argv) {
         paths.environment = std::move(environment);
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {
+            paths.systemEnvironment = std::move(systemEnvironment);
+            iuwp::system_process::mergeSystemEnvironment(paths.environment, paths.systemEnvironment);
             if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
             if (trace && bootClockDivisor > 1)
                 std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);

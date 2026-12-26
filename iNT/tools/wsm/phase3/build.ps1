@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 #requires -Version 7.3
 param([switch]$RuntimeOnly, [switch]$Interop, [switch]$UpstreamTests, [string]$OutputDirectory,
-      [string]$ExportSource, [string]$RustBin, [string]$CargoHome)
+      [string]$ExportSource, [string]$RustBin, [string]$CargoHome, [switch]$BootArm64)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($BootArm64) {
+    if ($Interop -or $UpstreamTests) { throw 'The interoperability and upstream tests require x64.' }
+    $RuntimeOnly = $true
+}
 $source = $PSScriptRoot
 if ($OutputDirectory) { $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory, $PWD.Path) }
 if ($ExportSource) {
@@ -16,7 +20,13 @@ $probe = "$root/.cache/wsm-probe"
 $workspace = Split-Path -Parent $root
 if (!$RuntimeOnly -and !$Interop -and !(Test-Path "$probe/target/release/iuwp_wsm.dll.lib")) { throw 'Build tools/wsm/build.ps1 first.' }
 New-Item -Force -ItemType Directory $dir | Out-Null
-if ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or !(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
+if ($BootArm64) {
+    $component = 'ARM64'
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires "Microsoft.VisualStudio.Component.VC.Tools.$component" -property installationPath
+    if (!$vs) { throw "Missing Visual Studio MSVC tools for $component" }
+    $arch = 'arm64'
+    & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch $arch -HostArch amd64 -SkipAutomaticLocation | Out-Null
+} elseif ($env:VSCMD_ARG_TGT_ARCH -notin 'x64','amd64' -or !(Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
     & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
 }
@@ -49,7 +59,7 @@ if ($ExportSource) {
     }
     Copy-Item -LiteralPath "$workspace/wsm/LICENSE", "$source/README.md", "$source/build.ps1" -Destination "$ExportSource/origins"
     $files = [ordered]@{}
-    Get-ChildItem "$ExportSource/core", "$ExportSource/wsm", "$ExportSource/phase3" -Recurse -File |
+    Get-ChildItem "$ExportSource/core", "$ExportSource/graphics", "$ExportSource/phase3" -Recurse -File |
         Sort-Object FullName | ForEach-Object {
             $name = [IO.Path]::GetRelativePath($ExportSource, $_.FullName).Replace('\', '/')
             $files[$name] = (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()
@@ -60,6 +70,23 @@ if ($ExportSource) {
 }
 $env:CARGO_TARGET_DIR = "$workspace/core/ipc/target"
 Set-Location -LiteralPath $source
+if ($BootArm64) {
+    # System Boot uses a local kernel and inherited pipes, not the x64 session daemon.
+    $target = 'aarch64-pc-windows-msvc'
+    $oldFlags = $env:CARGO_ENCODED_RUSTFLAGS
+    try {
+        $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static',
+            "--remap-path-prefix=$env:CARGO_HOME=wsm-cargo", "--remap-path-prefix=$dir=wsm-phase3") -join [char]31
+        cargo build --locked --release --lib --target $target
+    } finally {
+        $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
+    }
+    if ($OutputDirectory) {
+        New-Item -Force -ItemType Directory $OutputDirectory | Out-Null
+        Copy-Item "$env:CARGO_TARGET_DIR/$target/release/iuwp_phase3.dll" $OutputDirectory
+    }
+    return
+}
 cargo test --locked --release --lib --manifest-path "$workspace/core/ipc/Cargo.toml" -p wsapple-ipc
 # Run the entire bridge library, including the private boot and send-once tests.
 cargo test --locked --release --lib

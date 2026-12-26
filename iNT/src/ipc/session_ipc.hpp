@@ -127,7 +127,7 @@ class SessionIpc {
     // A private dispatcher may need to detach after its parent task object
     // closes. Retain one DLL reference until this Windows process exits.
     static HMODULE bootBridge() {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)
         static HMODULE bridge = loadBridge();
         return bridge;
 #else

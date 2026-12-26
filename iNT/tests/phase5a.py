@@ -1921,8 +1921,9 @@ def application_attempt(applications, jobs, number, line):
             elif field in ("app-container=home-mismatch", "app-container=rejected"):
                 attempt["failure"] = field
     else:
-        if ([f for f in fields if f.startswith(("app-container=", "system-application-image-category="))]
-                != ["app-container=matched", "system-application-image-category=14"]):
+        tags = [f for f in fields if f.startswith(("app-container=", "system-application-image-category="))]
+        if tags not in (["app-container=matched", "system-application-image-category=14"],
+                        ["app-container=none", "system-application-image-category=14"]):
             return
         attempt.update(pid=int(spawn[4]), imageVerified=False)
     app = applications.setdefault(bundle, {"path": spawn[1], "attempts": []})
@@ -2120,6 +2121,8 @@ def main(argv=None):
                              "to the Home Screen with 8-bit BGRA framebuffer")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
+    parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
+                        help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
     if args.host_model == "" or args.guest_model == "":
         parser.error("model labels cannot be blank")
@@ -2149,6 +2152,8 @@ def main(argv=None):
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.boot_clock_divisor:
         command.extend(["--boot-clock-divisor", str(divisor)])
+    for entry in args.system_env:
+        command.extend(["--system-env", entry])
     if args.display:
         command.extend(["--display", args.display])
         if args.window:
@@ -2162,6 +2167,7 @@ def main(argv=None):
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "systemEnv": list(args.system_env),
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
@@ -2215,17 +2221,43 @@ def main(argv=None):
                     "CAEnableDeepFramebuffer": False,
                 },
             }
+            system_version = root / "System/Library/CoreServices/SystemVersion.plist"
+            if system_version.is_file():
+                with system_version.open("rb") as stream:
+                    build_version = plistlib.load(stream).get("ProductBuildVersion")
+                if isinstance(build_version, str) and build_version:
+                    prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
+                        "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
+                        "DMUserDataDisposition": {
+                            "EraseIsRapidReturnToService": False,
+                            "SyntheticDidUpgrade": False,
+                            "buildVersion": build_version,
+                        },
+                        "LastSystemVersion": build_version,
+                    }
             for relative, payload in prefs.items():
                 destination = data / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            feature_flags = {
+                "preferences/FeatureFlags/Domain/IconServices.plist": {
+                    "EnhancedGlass": {"Enabled": False},
+                    "debug_placeholder_icons": {"Enabled": False},
+                    "interior_debug_content": {"Enabled": False},
+                }
+            }
+            for relative, payload in feature_flags.items():
+                destination = data / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
             report["preparedHomePrefs"] = True
             note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
-                    "SBDisallowGlassTime, and CAEnableDeepFramebuffer=false.")
+                    "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
             report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
         if args.disable_missing_jobs:
-            report["limitation"] = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
-                                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                    "are disabled in this run's new /var. Job dependencies and timing may change.")
+            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             report["disabledJobs"] = disable_missing_jobs(root, data)
         with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
             try:

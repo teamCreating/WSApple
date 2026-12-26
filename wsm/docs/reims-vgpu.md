@@ -69,6 +69,12 @@ libdispatch 需要以事件管理线程身份处理唤醒，才能注册登录�
 
 `Window::present` 接收紧密排列的 BGRA8 帧。调用方须先去除行尾填充，持有帧租约到调用返回。窗口线程将像素上传至 DXGI 交换链的当前后缓冲，等待 D3D12 队列栅栏，再调用 `Present`。Win32 光标独立于帧，支持左上角热点、最大 256×256 的 BGRA8 图像和空图像隐藏。输入回调在窗口线程执行，应避免等待呈现线程持有的锁。
 
+## Windows 外部纹理能力审计
+
+固定的 `reims-vgpu` revision `85d71eb0220e3e71d7670c792057a36fe324b54c` 在 `reims-vgpu-vulkan` 中已包含 Windows 外部表面接口。`GpuDevice::import_d3d11_surface` 可把调用方提供的 D3D11 NT 共享句柄导入为 Vulkan 表面；`GpuDevice::new_exported_surface` 则会尝试创建 Vulkan 表面，并用 opaque Win32 handle 导出其分配。导入 API 的文档规定外部 D3D11 写入完成后由 Vulkan 侧 acquire；导出 API 则定义 Vulkan 与外部 API 之间的队列族交接和完成等待。
+
+WSM 的 `bridge/lib.rs` 目前只导出同步 `wsm_reims_bgra_v1`：每帧 CPU upload 到私有 Vulkan 纹理，再 CPU readback。桥接库没有暴露上述外部表面接口；`display.rs` 仍复制 IOSurface 到 `Vec`，`wsm-display` 再复制到 D3D12 上传缓冲。所以上游库具备可继续集成的共享纹理原语，不代表当前 WSM 已有 IOSurface → Vulkan → DXGI 共享资源链路。要完成直呈，还需暴露有所有权的 Win32 句柄、验证 D3D11/D3D12 消费兼容性、把 IOSurface 生命周期绑定到 GPU 表面，并定义可验证的 Vulkan/Direct3D fence 交接；当前测试没有覆盖这些行为。
+
 ## 本地结果与范围
 
 2026-12-19 在 AMD Radeon RX 6750 GRE 10GB、驱动 26.11.2、Vulkan 1.4.315 上运行上述七项测试，全部通过。测试使用合成像素和隐藏窗口，无需固件。

@@ -151,7 +151,7 @@ struct Desktop {
     RECT viewport() const {
         RECT client{};
         GetClientRect(window, &client);
-        if (!client.right || !client.bottom || image.bgra.empty()) return {};
+        if (!client.right || !client.bottom || !image.width || !image.height) return {};
         auto scale = std::min(double(client.right) / image.width, double(client.bottom) / image.height);
         LONG w = std::max(1L, std::lround(image.width * scale));
         LONG h = std::max(1L, std::lround(image.height * scale));
@@ -403,6 +403,7 @@ struct Desktop {
     }
 
     bool drawClient(HDC dc, const RECT& area) {
+        if (image.sharedTexture || (image.gpuTicket && !image.sharedTexture)) return false;
         Frame flattened;
         if (composition.enabled && image.layers > 1) {
             // The paint/print fallback cannot consume the retained visual tree.
@@ -410,7 +411,7 @@ struct Desktop {
             flattened.flatten();
         } else compositor.flatten(image);
         const auto& frame = flattened.bgra.empty() ? image : flattened;
-        if (image.bgra.empty()) {
+        if (image.empty()) {
             // A cold dyld launch can take several seconds. Keep the client
             // responsive and show activity until the first guest frame.
             RECT client{};
@@ -475,18 +476,21 @@ struct Desktop {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window, &ps);
         const auto bounds = viewport();
-        bool composed = dc && composition.paint(window, bounds, image, shift, trace);
+        const bool gpuOnly = bool(image.sharedTexture) && image.bgra.empty();
+        bool composed = dc && !(image.gpuTicket && !image.sharedTexture) &&
+                        composition.paint(window, bounds, image, shift, trace);
         if (asyncList) composedPan.painted(currentPress, image, shift,
             composed && coveredMove && (!layerServer || composition.listAttached()));
         if (!composed) composition.hide(trace);
-        bool hardware = !composed && dc && compositor.paint(window, dc, bounds, image, shift);
+        bool hardware = !gpuOnly && !composed && dc && compositor.paint(window, dc, bounds, image, shift);
         if (trace && shift) {
             std::fprintf(stderr, "desktop list preview shift=%d\n", shift);
             if (composed) tracePreview();
         }
-        if (trace && !image.bgra.empty())
+        if (trace && !image.empty())
             std::fprintf(stderr, "desktop paint %ux%u layers=%u backend=%s upload=%zu\n",
-                         image.width, image.height, image.layers, composed ? "dcomp" : hardware ? "d2d" : "cpu",
+                         image.width, image.height, image.layers,
+                         composed ? "dcomp" : hardware ? "d2d" : gpuOnly ? "shared" : "cpu",
                          composed ? composition.uploadBytes() : hardware ? compositor.uploadBytes() : 0);
         if (trace && image.retainedFrame)
             std::fprintf(stderr, "desktop retained frame=%u base=%u changed=%llx\n",
@@ -494,7 +498,7 @@ struct Desktop {
                          static_cast<unsigned long long>(image.changedLayers));
         bool drawn = composed || hardware;
         if (composed) FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-        else if (dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
+        else if (!gpuOnly && dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
         RECT painted{};
         if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
             !IsIconic(window) && IsWindowVisible(window)) {
@@ -503,12 +507,17 @@ struct Desktop {
                 paintedAt = GetTickCount64();
             }
             if (trace && stamp.sequence && stamp.sequence != paintedBoot.sequence) {
+                if (composed && image.sharedTexture)
+                    std::fprintf(stderr, "\nsystem-gpu painted pid=%u sequence=%u surface=%u "
+                        "luid=%llx backend=dcomp upload=%zu\n", stamp.pid, stamp.sequence,
+                        stamp.surface, static_cast<unsigned long long>(image.adapterLuid), composition.uploadBytes());
                 std::fprintf(stderr, "\nwindow-scanout pid=%u version=%u token=%u surface=%u "
                              "sequence=%u tick=%llu\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                              stamp.sequence, static_cast<unsigned long long>(GetTickCount64()));
             }
             paintedBoot = stamp;
-            if (trace && !reportedBootPaint && image.variedBootRGB()) {
+            if (trace && !reportedBootPaint &&
+                (image.sharedTexture ? composed && image.capturedVariedRGB : image.variedBootRGB())) {
                 std::fprintf(stderr, "\nsystem-paint pid=%u version=%u token=%u surface=%u "
                              "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                              image.width, image.height, stamp.sequence);
@@ -528,7 +537,7 @@ struct Desktop {
         RECT client{};
         if (!dc || !GetClientRect(window, &client)) return;
         int saved = SaveDC(dc);
-        if (saved) {
+        if (saved && !image.sharedTexture && !(image.gpuTicket && !image.sharedTexture)) {
             drawClient(dc, client);
             RestoreDC(dc, saved);
         }
@@ -545,7 +554,7 @@ struct Desktop {
     }
 
     void wheel(WPARAM buttons, LPARAM location) {
-        if (!usesUIKit || finished || closing || image.bgra.empty() ||
+        if (!usesUIKit || finished || closing || image.empty() || image.sharedTexture ||
             (GET_KEYSTATE_WPARAM(buttons) & (MK_CONTROL | MK_SHIFT | MK_LBUTTON))) return;
         const auto& list = image.list;
         POINT pos{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
@@ -607,7 +616,7 @@ struct Desktop {
 
     void pointer(UINT message, WPARAM flags, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || closing || image.bgra.empty()) return;
+        if (finished || closing || image.empty() || (!boot && image.sharedTexture)) return;
         auto r = viewport();
         POINT origin{};
         if (!ClientToScreen(window, &origin)) return cancelContact();
@@ -615,13 +624,13 @@ struct Desktop {
         if (auto change = windowPointer(pointers, r, message, flags, location, GetPointerInfoHistory)) {
             highSurrogate = 0;
             if (change->phase == IUWP_POINTER_CANCEL || pointers.activeContacts().size() > 1) endPreview();
-            else preview(change->phase, change->point);
+            else if (!boot) preview(change->phase, change->point);
         }
     }
 
     void mouse(UINT message, WPARAM buttons, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || image.bgra.empty()) return;
+        if (finished || image.empty() || (!boot && image.sharedTexture)) return;
         bool press = message == WM_LBUTTONDOWN;
         if (press ? pointers.contact().has_value() : !pointers.hasContact(1)) return;
         highSurrogate = 0;
@@ -637,13 +646,13 @@ struct Desktop {
         }
         auto phase = press ? IUWP_POINTER_DOWN : message == WM_LBUTTONUP ? IUWP_POINTER_UP : IUWP_POINTER_MOVE;
         bool accepted = pointers.push(phase, 1, *p);
-        if (accepted) preview(phase, *p);
+        if (accepted && !boot) preview(phase, *p);
         if (!accepted || phase == IUWP_POINTER_UP) ReleaseCapture();
     }
 
     bool composing = false;
     bool shortcut(WPARAM vk, LPARAM flags) {
-        if (finished || image.bgra.empty() || GetFocus() != window) return false;
+        if (finished || image.empty() || image.sharedTexture || GetFocus() != window) return false;
         auto down = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
         auto key = clipboard::shortcutKey(vk, down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT), localPasteboard);
         if (!key) return false;
@@ -686,7 +695,7 @@ struct Desktop {
 
     void character(UINT message, WPARAM value, LPARAM flags) {
         auto high = std::exchange(highSurrogate, char16_t{});
-        if (finished || image.bgra.empty()) return;
+        if (finished || image.empty() || image.sharedTexture) return;
         uint32_t key = IUWP_KEY_TEXT;
         char16_t units[2]{};
         size_t length = 0;
@@ -736,7 +745,7 @@ struct Desktop {
                 }
                 if (w == 2) self->endPreview();
                 if (w == 3 && self->wheelFallback) self->advanceWheel();
-                if (self->image.bgra.empty()) InvalidateRect(hwnd, nullptr, FALSE);
+                if (self->image.empty()) InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             case WM_PAINT: self->paint(); return 0;
             case WM_PRINTCLIENT:
@@ -791,7 +800,7 @@ struct Desktop {
                 return 0;
             case WM_CLOSE:
                 if (!self->key.empty()) RemovePropW(hwnd, self->key.c_str());
-                if (self->usesUIKit && !self->image.bgra.empty() && !self->finished) {
+                if (self->usesUIKit && !self->image.empty() && !self->finished) {
                     // The window goes away immediately. Give UIKit a bounded
                     // interval to deliver scene callbacks and finish saving.
                     self->closeDeadline = GetTickCount64() + SceneVisibility::closeTimeoutMs;
@@ -976,7 +985,15 @@ struct Desktop {
     void submit(Frame frame) {
         uint64_t pixels = uint64_t(frame.width) * frame.height;
         if (!pixels || !frame.layers || frame.layers > IUWP_MAX_LAYERS ||
-            pixels > UINT32_MAX / 4 / frame.layers || frame.bgra.size() != pixels * 4 * frame.layers)
+            pixels > UINT32_MAX / 4 / frame.layers ||
+            ((frame.gpuTicket && !frame.sharedTexture) ||
+             (frame.sharedTexture ? (frame.layers != 1 || !frame.bgra.empty() || !frame.adapterLuid ||
+                                     frame.gpuTicket || frame.list.top || frame.list.bottom ||
+                                     frame.list.up || frame.list.down || !frame.listTexture.empty() ||
+                                     !frame.edges.empty() || frame.retainedFrame || frame.retainedBase ||
+                                     frame.retainedStamp || frame.retainedBaseStamp || frame.changedLayers ||
+                                     frame.recoveredRows)
+                                  : frame.bgra.size() != pixels * 4 * frame.layers)))
             throw std::runtime_error("invalid desktop frame");
         prepareListTexture(frame, layerServer, trace);
         {
@@ -1068,10 +1085,10 @@ struct Desktop {
                     drag = pendingDrag;
                     picker = request;
                 }
-                if (!next.bgra.empty() &&
-                    !(image.metalDrawable && !next.metalDrawable && isBlankFrame(next))) {
+                if (!next.empty() &&
+                    !(!next.sharedTexture && image.metalDrawable && !next.metalDrawable && isBlankFrame(next))) {
                     composedPan.reset();
-                    if (image.bgra.empty()) KillTimer(window, 1);
+                    if (image.empty()) KillTimer(window, 1);
                     // UIKit can send smaller animation frames. Pointer positions
                     // are normalized to the viewport, which only changes shape
                     // when the aspect ratio changes.
@@ -1111,7 +1128,7 @@ struct Desktop {
                 }
                 if (done) {
                     cancelContact();
-                    if (guestError || status || image.bgra.empty()) break;
+                    if (guestError || status || image.empty()) break;
                 }
             }
             MSG msg;
@@ -1209,7 +1226,7 @@ int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mo
     desktop.trace = trace;
     desktop.layerServer = std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_LAYER_SERVER=1") != paths.environment.end();
-    desktop.composition.enabled = desktop.layerServer || std::find(paths.environment.begin(), paths.environment.end(),
+    desktop.composition.enabled = boot || desktop.layerServer || std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_DIRECT_COMPOSITION=1") != paths.environment.end();
     desktop.create(title, paths.display, paths.runtime.empty() ? std::filesystem::path{} : paths.home);
     return desktop.run(std::move(paths), std::move(runGuest));

@@ -1,5 +1,13 @@
 # Walkthrough
 
+## 2026-12-26 00:03:49 UTC+08:00 · WSApple Phase 5B GPU 边界审计
+
+复核 `wsm/src/ipc/kernel/display.rs`、`wsm/crates/wsm-vgpu/bridge/lib.rs`、`wsm/crates/wsm-display/src/gpu.rs` 与固定版本的 `target/reims-vgpu`。当前帧仍从共享 IOSurface 复制到宿主 `Vec`，经 `wsm_reims_bgra_v1` 做 CPU upload → Vulkan 私有纹理 blit → CPU readback，再复制进 DXGI upload heap；bridge 和 Direct3D 呈现都是同步等待。该结果确认 Phase 5B 不是 Metal 端到端执行或零 CPU 回读呈现。
+
+新增 `wsm/docs/reims-vgpu.md` 的 Windows 外部纹理能力审计：固定上游版本提供 `GpuDevice::import_d3d11_surface` 与 `GpuDevice::new_exported_surface`，涉及 D3D11 NT 共享句柄及外部队列交接；WSM bridge 尚未暴露这些接口，也未建立 IOSurface 资源生命周期、Direct3D 消费及 Vulkan/Direct3D fence 协议。构建脚本把 pinned 上游取到了 `wsm/target`，但构建在环境缺少 `cargo` 命令时停止，故本次结论来自源码而非新编译或 GPU 运行测试。
+
+工作树另有 `iNT/src/darwin/process.hpp`、`iNT/src/ipc/ports.hpp`、`iNT/src/ipc/ports_session.inc`、`iNT/src/vfs/files.hpp`、`iNT/tests/guest/bootipc.c` 的既存未提交改动，本次未触碰。
+
 ## 2026-12-19T17:23:50+08:00 Import iNT under /iNT
 
 Import A-BenLi06/iNT at f1da472727e4a0c861e0e11670fee032a949e8e9 from codex/ios27-userspace. Keep the original Git tree intact under iNT and retain the source commit as the second parent so its history remains available. The existing root readme.md stays unchanged.
@@ -2419,3 +2427,171 @@ Verified locally on x64: `pwsh -NoProfile -File wsm/scripts/build-vgpu.ps1` succ
 Merged origin/perf/wsapple-ios-system-boot at 84f97ff into the runtime tree at b61ca80. Moved the former WSM patches into core/ipc, including buffered pipes, batched port queries, wake events and transactional send staging. Included vouchers and port arrays in the snapshot and preserved HID and stashed rights. The Unicorn scheduler keeps awakened threads ahead of their signaller and skips a context round trip only when the same thread continues.
 
 Passed the x64 host test build (including 67 cache and system-root tests), 36 IPC and 35 bridge tests in debug and release, the boot-status and service-bootstrap probes, and the staged whitespace check. Full firmware boot timing was not remeasured.
+
+## 2026-12-25 23:08:23 +08:00 · WSApple iOS system scanout GPU path
+
+在新分支 `perf/wsapple-ios-system-gpu` 中，让 Phase 5A system-mode 窗口默认尝试 D3D11 DirectComposition。启动面板纹理使用 `DXGI_ALPHA_MODE_IGNORE`，保留 iOS framebuffer 的不透明像素语义；设备或合成失败时沿用已有 D2D/GDI 回退。SwapEnd 现在先校验 IOSurface，再在持有 surface 锁期间按源行距直接写进 BootPanel 共享缓冲，省去临时整帧 vector 和一次 12 MB 级复制；stamp 仍在完整写入后发布。更新 `trust_ports` 让同步 sink 检查直写像素。
+
+验证：`trust_ports` 编译并运行通过；Windows x64 宿主 `iuwp-gpu.exe` 编译通过。编译输出包含已有聚合初始化及 Windows 头文件顺序警告。该改动只加速宿主窗口扫描输出并减少一次 CPU 搬运；来宾 `IOAcceleratorES` / Metal 仍未实现，因此不代表 QuartzCore 来宾渲染已 GPU 加速。
+## 2026-12-25 23:10:42 UTC+08:00 · Phase 5A · 放行已验证 cfprefsd 对移动偏好文件的读取沙箱查询
+
+`build/phase5a-home-12-20261225-2158`（已通过 `touch_helper.py stop` 干净退出，`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`）中，`mobileactivationd`（pid 38）已真实达到 `Activation State: Activated`（`should_hactivate: true`、`is_prodfused_demoted: true`、无 `-BrickState`），但 `Setup.app` 仍启动并停在无 `Connect to Mac or PC`、无列表、点击 `(1050,200)`/`(585,2322)`/`(585,2170)` 均无响应的 `Wi-Fi Network` 界面（同时 `com.apple.purplebuddy.budd` pid 42 在 `CoreUtils+0x11acc4` 触发 `SIGTRAP`）。
+
+排查 `workers/29.stderr.log`（`cfprefsd`）发现其已打开并读取 `com.apple.purplebuddy.plist` 与 `Managed Preferences/mobile/` 下的预置 plist，但 `iNT/src/darwin/process.hpp` 的 `queryPolicy` / `preferenceWrite`（承自 `ab875c7`）仅处理了 `filter=1` + `file-write-data`，导致 `user-preference-read`（20,612 次）、`managed-preference-read`（7,004 次）和 `file-read-data`（4,413 次）全部返回 `ENOSYS`（`errno 4e`），`cfprefsd` 视作拒绝并返回 `proc_info` 拒绝记录，使 `SpringBoard` 未能拿到 `SetupDone`/`ForceNoBuddy`/`SBDontLockEver`/`SBDisallowGlassTime`。
+
+最小修复沿用 `ab875c7` 的校验边界：在 `iNT/src/darwin/system_process.hpp` 的 `PreferenceWrite` 中新增 `managedPlist`、`domainPath`（映射 `Apple Global Domain` / `kCFPreferencesAnyApplication` 到 `.GlobalPreferences` 并拒绝路径穿越）、`readable`，同时在 `plist` 中显式拒绝 `..`；在 `iNT/src/darwin/process.hpp` 中将 `preferenceWrite` 泛化为 `preferenceAccess`，对已验证系统 `cfprefsd` 及在线移动平台客户端放行 `filter=1` 的 `file-read-data` 与 `filter=0x1c` 的 `user-preference-read` / `managed-preference-read`（按文件读权限位判定，不发放任务权限）。`iNT/tests/codesign.cpp` 补充相应单测。`iNT/build/codesign-prefread.exe build/signed-probe` 通过（13 个 SHA-256 槽位及全部断言通过），`iNT/build/iuwp-home2.exe` 编译通过（仅保留既有 4 条 `-Wmissing-field-initializers` 警告）。
+
+## 2026-12-25 23:11:06 UTC+08:00 · Phase 5A · 在 --prepare-home-prefs 中预置 com.apple.migration.plist 并保留 limitation 说明
+
+对照 `.cache/iDroid/tools/fwprep/data.go` 的 `markMigrated()`，在 `iNT/tests/phase5a.py` 的 `--prepare-home-prefs` 中补充读取 `System/Library/CoreServices/SystemVersion.plist` 的 `ProductBuildVersion`，存在非空值时写入 `mobile/Library/Preferences/com.apple.migration.plist`（含 `DMLastMigrationResults`、`DMUserDataDisposition` 与 `LastSystemVersion`），避免首次启动进入迁移/Setup 流程；同时修复 `--disable-missing-jobs` 覆盖已有 `report["limitation"]` 的问题，改为追加说明。更新 `iNT/tests/test_phase5a.py` 中 `test_prepare_home_prefs_is_opt_in_and_writes_binary_plists` 以覆盖 `com.apple.migration.plist` 与双标志 limitation 保留，53/53 单测通过。
+
+## 2026-12-25 23:51:44 UTC+08:00 · Phase 5A · 实现启动会话级 POSIX 命名信号量以消除 purplebuddy.sentinel 误判
+
+在 `build/phase5a-home2-12-20261225-2311`（`runtimeExitCode=125`、`budget-timeout`，`targetImagesVerified=true`）中，已确认 `mobileactivationd`（pid 38）达到 `Activation State: Activated`，`cfprefsd`（pid 29）以 `denied=0` 放行 `SpringBoard`（pid 18）读取 `com.apple.purplebuddy.plist`（0x130 字节）和 `Managed Preferences/mobile/com.apple.springboard.plist`（`SBDontLockEver=True` 生效，未出现 CoverSheet 锁屏页），且 `preferencesInFinalIconState` 已记录 `DesiredIconState.plist`（`pageIndex0=0, iconIndex0=17`）。
+
+反汇编 `24C69` `SetupAssistant.framework` 中的 `_BYSetupAssistantNeedsToRun`（`0x1cd45ac18`）及哨兵函数（`0x1cd45aeb4`），并对照 `workers/18.stderr.log` 的 `18:L25166`/`L25169`，确认 `Setup.app` 仍被拉起的根因是 `iNT` 未实现 `B_sem_open`/`B_sem_close`/`B_sem_unlink`：`sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1)` 返回 `ENOSYS`（`errno 4e`），后续 `sem_open("purplebuddy.sentinel", 0)` 失败后返回 `!0 = YES`。
+
+在 `iNT/src/vfs/boot_memory.hpp` 中新增启动会话私有的 `BootMemory::Semaphore` 表与 `BootSemaphores`（`open`/`unlink`/`tryWait`/`post`，校验名称长度、`O_CREAT`/`O_EXCL`、`SEM_VALUE_MAX`、属主/组/模式读位与 `unlink` 权限，支持槽位复用）；在 `iNT/src/darwin/process.hpp` 中接入 `B_sem_open`、`B_sem_close`、`B_sem_unlink`、`B_sem_trywait`、`B_sem_post` 并维护进程局部非零句柄表 `openSemaphores`；在 `iNT/tests/codesign.cpp` 中新增 `checkBootSemaphores()` 单测。`iNT/build/codesign-sem.exe build/signed-probe` 通过，`iNT/build/iuwp-home3.exe` 编译通过（仅保留既有 4 条 `-Wmissing-field-initializers` 警告）。
+
+## 2026-12-26 00:12:14 UTC+08:00 · Phase 5A · 首次跳过 Setup 直达 iOS 27.3 主屏幕与 Dock，并定位 Settings 崩溃与壁纸缺口
+
+`build/phase5a-home3-12-20261225-2352`（`iuwp-home3.exe`，`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`）：
+- **跳过 Setup 直达主屏幕**：`SpringBoard`（pid 17）调用 `sem_open("purplebuddy.sentinel", O_CREAT, 0444, 1) -> 1`、`sem_close(1) -> 0`，后续重开 `-> 2/3/4` 均成功；`backboardd`（pid 18）`sem_open("backboardd.firstboot_check", O_CREAT, 0400, 0) -> 1`、`sem_close(1) -> 0`。`Setup.app` 未再启动。
+- **主屏幕与 Dock 实拍验证**：`home_first.png`（`sequence=2`）显示 `3:53` 状态栏、电池图标、`Settings` 标签、`Q Search` 与底部 Dock 中的绿色 `Phone` 图标；`DesiredIconState.plist`（2,959B）已生成（当前 sysroot 仅提取了 `Preferences` 与 `MobilePhone`）。
+- **Settings 启动与崩溃定位**：点击 `Settings` 位置 `(178, 306)`（`request=4`, `phase=1/3`）后，`Preferences`（pid 47）成功拉起并推进至 `sequence=4/5`，`frame_5.png` 可见主屏幕启动缩放变暗过渡；随后 `Preferences`（pid 47，1.55 MB / 22,055 行）在 `SwiftUICore+0x24e1a4`（`0x1886521a4`, `LR 0x18865211c`, `instruction 0xd4200020`）触发 `SIGTRAP` 退出（`frame_7.png` 退回主屏幕）。崩溃前刚查询 `com.apple.SFSymbolsFramework.plist`，且当前 sysroot 缺失 `System/Library/CoreServices/CoreGlyphs.bundle`。
+- **壁纸与 Settings 图标缺口**：主屏幕壁纸为黑色，`startup.stderr.log` 记录 `SpringBoard` 与 `iconservicesagent` 多次 `failed lookup: name = com.apple.posterboardservices.services`，当前 sysroot 缺失 `Applications/PosterBoard.app`、`System/Library/LaunchAngels/com.apple.PosterBoard.plist` 与 `usr/libexec/dasd`；`Settings` 图标位图未绘制（`Assets.car` 与 `Settings60x60@2x.png` 均存在，`MobilePhone` 图标正常绘制）。
+
+
+## 2026-12-26 02:39:25 UTC+08:00 · Phase 5A · 修复 dasd 崩溃循环、补充 DATA_PROTECT_FLAGS 与 IconServices 配置并实现 --system-env
+
+- **固件提取与清单更新（`iNT/tools/firmware/phase5a.paths`）**：新增 11 条已验证的 `24C69` IPSW 路径并增量提取至 `build/phase5a-home4-root-24C69`（共 132 个独立常规文件，`st_nlink == 1`，无硬链接）：`usr/libexec/freezer_app_ranking_model.mlmodelc`（及其 `analytics`）、`usr/libexec/DuetActivityScheduler.momd`、`System/Library/DuetActivityScheduler/Scheduler/{BackgroundProcessingConfigurations.bundle,DuetActivitySchedulerDaemon.bundle,DuetActivitySchedulerDaemon.bundle/DuetActivityScheduler.momd,Resources}`、3 份 `System/Library/Trial/NamespaceDescriptors/*`（`COREOS_DRM_APRS`、`COREOS_POWER_EXPERIENCE_POWER_TUNING`、`252.dasd`）与 `System/Library/CoreServices/IconsetResources.bundle`。
+- **`ATTR_CMN_DATA_PROTECT_FLAGS`（`iNT/src/darwin/process.hpp`）**：在 `pathAttributes`（`getattrlist`/`getattrlistbulk`）补齐 `0x40000000`，在 `fullPath` 之后返回保护类别 `4`（与 `F_GETPROTECTIONCLASS` 一致），解决 `PosterBoard` 校验数据存储保护类别时缺失该字段的问题。保留原有 `capturePages`/`fileTail` 未提交改动。
+- **启动级环境变量 `--system-env`（`iNT/src/runtime/mounts.hpp`、`iNT/src/darwin/system_process.hpp`、`iNT/src/main.cpp`、`iNT/src/darwin/process.hpp`）**：新增 `--system-env NAME=VALUE`（仅限 `--boot`，拒绝 `HOME`/`TMPDIR`/`CFFIXED_USER_HOME`/`DYLD_*`/`LD_*`/`__XPC*`/`FEATUREFLAGS_*`/`IUWP_*` 与重复键），通过 `Startup::systemEnvironment` 与 `mergeSystemEnvironment` 传播至 `launchd`、`posix_spawn` 子进程与 `xpcproxy -> exec`/`execve` 替换映像，不修改任何来宾固件或共享缓存。
+- **诊断开关与单测（`iNT/tests/phase5a.py`、`iNT/tests/test_phase5a.py`）**：新增 `--system-env` 透传与报告字段 `systemEnv`；在 `--prepare-home-prefs` 下按 VFS 映射写入 `preferences/FeatureFlags/Domain/IconServices.plist`（XML 格式，`EnhancedGlass.Enabled = false`）。
+- **构建与验证**：`iNT/build/iuwp-home4.exe` 编译通过（仅既有 4 条 `-Wmissing-field-initializers` 警告）；`iNT/tests/test_phase5a.py` **54/54** 通过；无 `--boot` 执行 `--system-env RB_DISABLE_GPU=1` 返回退出码 `2` 并提示 `--system-env requires --boot`。`iNT/tests/modules.py` 存在既有 `['loader', 'vfs', 'loader']` 循环依赖（未改动）。
+- **`build/phase5a-home5-12-20261226-0219` 实测（`--boot-touch-test --boot-clock-divisor 12 --boot-process-limit 64 --prepare-log-dirs --prepare-user-dirs --prepare-home-prefs --disable-missing-jobs --system-env RB_DISABLE_GPU=1`）**：
+  - 干净退出：`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`、`systemEnv=["RB_DISABLE_GPU=1"]`、`preparedHomePrefs=true`。
+  - **`dasd`（pid 21）零崩溃**：54,503 行，`crashes=0`，成功加载 `DuetActivityScheduler-v3.omo` 与 `freezer_app_ranking_model.mlmodelc/{coremldata.bin,analytics/coremldata.bin,_B0000.DAT}`（修复了 `home4` 的 10 次 `SIGTRAP` 崩溃循环）。
+  - **`PosterBoard`（pid 37）与壁纸**：11,186 行，`crashes=0`，成功以 `attrs=c0079e0d/0/5/1/0` 访问并创建 `var/mobile/Library/Application Support/PRBPosterExtensionDataStore/59/{Extensions,GalleryCache}`，但两个子目录仍为空、未拉起海报 `.appex`；`chmod` 目录返回 `errno 2d`（`ENOTSUP`），壁纸仍为黑色。
+  - **`iconservicesagent`（pid 36）与图标**：28,624 行，`crashes=0`，已成功打开 `IconsetResources.bundle/Assets.car` 与 `/Library/Preferences/FeatureFlags/Domain/IconServices.plist`（fd=3）。`IconsCache` 中 5 个 `.isdata` 全部非零（含 147,504 B 的 `32F6A5C5`，139,361/147,456 非零字节），`SBIconLocal-64x64s3r16p64.ZOtGqR` 前 6 槽位均非零。但 `home5_frame1.png`（`seq=3`，`nonzero=8,443/2,962,440`）仅显示 `6:20`、电池、`Settings` 标签与 `Q Search`，不仅壁纸与 `Settings` 图标缺失，连 Dock `Phone` 图标在 `seq=3` 时也尚未出现。
+  - **`Preferences`（pid 49）与黑屏**：点击 `(178, 306)` 成功拉起 `Preferences`（pid 49，45,301 行，`crashes=0`），提交 46 次 `memory-entry`、`id=9c43 size=584`（较 `home4` 的 `376` 更大）及 `9d10`/`9d11`，`backboardd`（pid 17）于 `seq=6` 扫描输出，但 `home5_settings.png` 与 15 秒后的 `home5_settings2.png`（均 `seq=6`）仍为 100% 黑色（`nonzero=0/2,962,440`）。后续需继续排查 `RB_DISABLE_GPU=1` 下 `Preferences` / `backboardd` 合成黑屏原因、`PRBPosterExtensionDataStore` 为空与无 Metal 壁纸渲染链路、以及 `SpringBoard` 图标绘制/显示时机。
+
+## 2026-12-26 02:53:58 UTC+08:00 · Phase 5A · Windows ARM64 原生组件预览包
+
+- 从已提交的 c2e1112 独立构建，避免夹带其他工作树中的 GPU 实验。按无需转译的要求仅发布原生组件测试，不含 Unicorn、x64 程序、Apple 固件或运行数据。原生后端尚不支持 ARM64e/PAC、dyld 与共享缓存启动、工作队列及延迟等待，因此本次不含完整系统启动、主屏或 Settings 真机验收。
+- 放开 SessionIpc::bootBridge 的 Windows ARM64 限制；WSM phase3 的 -BootArm64 单独应用共享映射补丁，用 Rust 1.90.0 与静态 CRT 编译进程内桥，不改变 x64 应用会话流程。独立提供带锁定依赖和许可证的桥源码 ZIP，已离线重编通过。
+- 新增 iNT/tools/phase5a-arm64 的 Zig 0.14.1 构建、白名单打包与 PowerShell 7 测试脚本。解压后执行 pwsh -NoProfile -File ./test.ps1，检查内存、TLS、场景、触控、IPC 与 8 个 Mach-O；可加 -Sysroot 执行 4 项文件预检。每项限时 60 秒并写入独立 results-*/report.json；触控测试允许正常诊断日志。
+- 验证：Phase 5A 单测 54/54，WSM x64 筛选测试 36 项通过。x64 对照运行脚本无固件 16/16、24C69 为 20/20，空目录的 4 项预检如期失败且退出 1；最终 8 个去调试信息的来宾亦通过 x64 对照。ZIP 校验通过，9 个 EXE 与 1 个 DLL 均为 AA64、8 个 Mach-O 均为 ARM64。未在 ARM64 硬件上执行。
+- 预发布标签 phase5a-arm64-native-preview.1；主包 WSApple-Phase5A-native-win-arm64-preview.1.zip 的 SHA-256 为 6d12c52cb16d87540452549c453c5e452b70c25df3b67511574ccb5dfdc5d3c3。
+
+## 2026-12-26 03:23:50 UTC+08:00 · Phase 5A · 引入 iOS Phase 5B Metal 桥和独立的系统 GPU 进程
+
+- 更正此前 WSM/macOS 调研：真正的 iOS Phase 5B 在 origin/codex/ios-runtime-infra 的 3d87b36，包含 66f1bb7、fe4b7f5、dc5e2d3。它复用常驻目标及暂存缓冲，但跳过 System Mode，直呈末端仍有 IuwpReadAspect。仅移植客体 Metal 驱动、指令和 reims 翻译，不合并会覆盖 Phase 5A 的整条分支，也不接管系统 CAMetalLayer。
+- 在已发布的系统任务中暴露 IOAcceleratorES 和独立 GPU Mach 服务，保持 backboardd 面板权限不变。独立 Worker 持有 Vulkan 和 D3D11 设备；按 Vulkan LUID 选择同一块显卡。任务资源表独立，BGRA8 IOSurface 通过宿主共享头绑定同一 NT 纹理，显式 CPU 访问才同步脏数据。窗口 SwapEnd 使用有界 GPU 快照、fence 和单次票据，DComp 做 GPU 拷贝；截图和触控诊断保留 CPU 路径。不是物理零拷贝，Vulkan 提交仍有同步等待。
+- 构建：wsm/scripts/build-vgpu.ps1，iNT/build.ps1 -SystemGpu；将宿主 WSM_REIMS_DLL 设为 wsm/target/wsm-vgpu/release/wsm_reims.dll 的绝对路径，再启动 --boot --window。未配置时默认 CPU。主机与 trust_ports 编译通过，trust_ports 退出 0；system_gpu.cpp 实测独立进程、双客户端交叉读写、错误输入、过期票据与快照像素均通过。RTX 3050 与 Intel 混合显卡上 Vulkan/D3D11 比色通过。
+- 24C69 真实窗口试跑 build/phase5a-gpu-a：RTX 3050 Worker 就绪，backboardd 打开插件，尚未证实 dyld 成功加载或系统上屏。后续需验证 arm64e ABI、合成器兼容性和资源生命周期；此提交不是全链路验收。
+
+## 2026-12-26 03:38:38 UTC+08:00 · Phase 5A · IOSurface 到 DirectComposition 集成验证
+
+- 把 system_gpu_panel.cpp 加入 -SystemGpu -Test。用两个独立任务的不同本地 ID 绑定同一 IOSurface，核对初始上传、双向写入、跨任务锁、只读解锁、种子和脏页按需下载；验证后续绘制不影响在途票据，BootPanel 不携带像素。
+- 隐藏 HWND 上执行真实 DirectComposition 提交；8×4 的 GPU、CPU、再 GPU 三帧上传量分别为 0、128、0 字节，D3D11 暂存读回核对快照颜色（仅测试使用）。Zig 编译无警告，连续两次运行成功。24C69 第一次整机启动 180 秒超时，尚无系统绘制结果。
+
+## 2026-12-26 03:41:58 UTC+08:00 · Phase 5A · 24C69 arm64e Metal 插件装载
+
+- 真实 backboardd 是 arm64e，普通 arm64 插件在只读检查后即被卸载。arm64e 的传统绑定格式又在 dlopen 报 bad bind opcode。改用带 PAC 的 Clang arm64e 对象，按 arm64e.py 的模式转换 LLD 生成的链式修复，给类、父类、只读元数据和方法列表添加 Darwin ABI 所需的认证重定位，最后生成本插件的 ad-hoc 签名。未关闭宿主验证，也未改动系统固件。
+- 新增 tests/gpu/load.c，以 --sysroot 和 --host 运行 tests/gpu_bundle.py 时在临时目录调用固件 dyld 并检查 IUWPGPUDevice 注册，成功后再部署。24C69 实测 arm64e Metal plug-in loaded；codesign.exe 验证 169856 字节共 42 页，拒绝损坏副本。
+- build/phase5a-gpu-b 的传统绑定只完成可执行映射，随后被卸载；build/phase5a-gpu-c 中 backboardd 已执行到设备初始化，但查询 org.iuwp.gpu 时在 libxpc 触发 SIGTRAP，后续直接复用 IOAcceleratorES 端口。
+
+## 2026-12-26 11:29:17 UTC+08:00 · Phase 5A · 只读 memory-entry 切片快照与 com.apple.cts.plugin（home6 达成主屏图标与 Settings UI）
+
+- **根因 1 修复（`iNT/src/darwin/process.hpp` `Process::capturePages`）**：对 `permission=0x500001`（`dataShare=true`、`access=1`）的已映射只读页（非零文件偏移切片如 `SBIconLocal` 槽位，或从 `iconservicesagent` 导入的只读 `SectionRelease` 租约），若偏移 0 `fileReader`/`fileTail` 路径未命中且全部源页均为只读且无 `purgeState`，则快照进全新的 `ports.readerMapping`（`promotePages` 跳过已有 `view` 的源页，不覆盖发送方映射；保留偏移 0 `fileReader` 快速路径）。修复了 `SpringBoard(18)` 向 `backboardd(17)` 提交 CoreAnimation 帧时的 `MACH_SEND_INVALID_MEMORY`（`kr=0x1000000c`）。
+- **固件清单与提取（`iNT/tools/firmware/phase5a.paths`）**：新增并提取 `System/Library/UserEventPlugins/com.apple.cts.plugin` 与 `_CodeSignature` 至 `build/phase5a-home4-root-24C69`（`Info.plist` 826 B、`com.apple.cts` 137888 B、`CodeResources` 2467 B；均 `st_nlink == 1`）。
+- **构建与测试**：`iNT/build/iuwp-home5.exe` x64 编译零警告（`BUILD_EXIT=0`）；`iNT/tests/test_phase5a.py` 通过 54/54；`cache.SystemRoot.test_boot_inherits_bootstrap_file_reader` 针对 `iuwp-home5.exe` 通过（1.546s）。
+- **整机启动验证（`build/phase5a-home6-12-20261226-1103`）**：`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`、`systemEnv=["RB_DISABLE_GPU=1"]`、`preparedHomePrefs=true`。
+  - 全进程 `kr=1000000c` 为 0，`invalid shared`/`failed to import` 为 0，无任何崩溃信号。`backboardd(17)` 成功接收 `SpringBoard(18)` 的两笔 294,912 B（`0x48000`）`SBIconLocal` 与一笔 98,304 B 图标提交。
+  - 主屏截图 `home6_seq2.png`（`seq=2`，`nonzero=77,963/2,962,440` = 2.63%，高于 `home5` 的 0.29%）：清晰彩色 iOS 27.3 Settings 齿轮图标（左上）、绿色 Phone Dock 图标、状态栏 `3:04` 与电量、`Q Search`。
+  - 触控点击 Settings 图标 `(180, 290)` px（`phase=1`/`phase=3`）拉起 `splashboardd(49)` 与 `Preferences(50)`（45,541 行，46 个 `memory-entry`）。截图 `home6_settings.png`（`seq=8`，`nonzero=2,919,714/2,962,440` = 98.56%）及 15s 后 `home6_settings2.png` 均视觉核验为真实渲染的 iOS 27.3 Settings 界面（`Settings`、`Apple Account`、`Airplane Mode`、`General`..`Wallpaper`）。
+  - `UserEventAgent(11)` 成功加载 `com.apple.cts.plugin`（7,164 行，较 `home5` 的 2,012 行）并与 `dasd(21)`（94,404 行）建立 IPC 通信。
+- **剩余阻塞定位**：壁纸仍为黑色（`PRBPosterExtensionDataStore/59/{Extensions,GalleryCache}` 为空）。`lsd(31)` 日志显示 5 个 Poster `.appex` 与 6 个系统应用均因缺少 `_CodeSignature/CodeResources`（`iuwp-firmware -paths` 非递归）报 `MIInstallerErrorDomain 13`。
+
+## 2026-12-26 11:36:41 UTC+08:00 · Phase 5A · system mode 复用 IOAcceleratorES 并完善文件共享尾页
+
+- **GPU 端口路径**：移除 system-mode 对 `org.iuwp.gpu` bootstrap 服务的依赖。Metal 插件从 IOKit 枚举得到的 `IOAcceleratorES` send right 由 `iuwp_gpu_connect()` 持有到任务结束，`iuwp_gpu_command`/`iuwp_gpu_clear` 直接复用该端口；宿主仅在 `gpuService` 上接受这两类命令，并保留 GPU worker 的 trace。这样避免 backboardd 在 libxpc bootstrap lookup 阶段触发失败，同时不改变显示服务的 bootstrap 语义。
+- **Mach/VFS 共享**：`Process::capturePages` 现在能识别跨页连续文件映射、只读快照和精确的 padded EOF page；`entryFileTail` 在 system session 中作为第二个只读 descriptor 传输，`Files::ReadTail` 缓存独立 transport，避免把文件尾页误当作可写 live alias。`bootipc.c` 新增完整文件与非整页 EOF 的回归覆盖。
+- **固件清单**：在 CTS 插件之外补充 InputUI、MobilePhone、PosterBoard、Preferences、Spotlight、SpringBoard 及五个 Poster extension 的 `_CodeSignature` 目录，供后续安装器/PosterBoard 查询 `CodeResources`。
+- **验证**：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1 -SystemGpu` 成功；GPU worker/IOSurface/DirectComposition 集成测试成功；`trust_ports-gpu.exe` 成功；`iNT/tests/test_phase5a.py` **54/54** 通过。真实 24C69 system-mode 试跑确认各 system task 获得 `NVIDIA GeForce RTX 3050 Laptop GPU` channel，但在当前 90 秒/100 亿指令预算内仍为 `runtimeExitCode=125`、首帧与主屏 `unverified`，因此未把它宣称为全链路 UI 验收。`-SystemGpu -Test` 的额外失败仍是仓库既有 `tests/modules.py` 模块边界断言（`services` 依赖 `windows`），与本次改动无关。
+
+## 2026-12-26 14:08:52 UTC+08:00 · Phase 5A · 24C69 system Metal 初始化与 QuartzCore 着色器库
+
+- 接续上次未提交的 GPU 工作。给 arm64e 插件的每个 32 字节 CFConstantString 补认证 isa，避免设备名和 IOKit 属性键在 CoreFoundation 读取时崩溃。Mach 测试通过 IOKit 枚举 IOAcceleratorES，覆盖引用寿命、清屏回写、错误端口、命令回复及无效参数。
+- 从 backboardd 异常栈定位 QuartzCore 对队列的调用。插件保留提交队列与完成队列，完成回调投递到指定队列。GPU 提交仍同步等待回读，前后台优先级暂仅保存提示值。Apple GPU 二进制归档不适用于 Vulkan，显式返回 NSError。
+- 通过文件 URL 加载 metallib。24C69 的 QuartzCore.framework/default.metallib 是 10,333,152 字节的通用容器，直接传给只接收 MTLB 的 worker 会得到 op=1 result=0（build/phase5a-gpu-current-d）。在传输前校验架构表、偏移、长度和魔数，选择 AIR64 切片，同时兼容单一 MTLB。current-e 通过加载，随后定位并补齐 setGPUPriority:。
+- 验证通过：固件 dyld 加载探针（设备名、队列、优先级、归档错误和通用库截断测试）、trust_ports-gpu-current.exe、Phase 5A 55/55 和 SystemRoot.test_boot_inherits_bootstrap_file_reader。额外尝试不定义 IUWP_SYSTEM_GPU 的独立语法检查，在 HEAD 与工作区均因两个 iuwp_submit_metal 系列函数未声明而失败。
+- 使用已构建的 gpu-verify 宿主与独立插件目录。启动和 VFS 相关六个文件在上次对话开始前已修改，未纳入本次提交。
+- current-f 在 QuartzCore 复制纹理后调用 generateMipmapsForTexture:。将降采样作为 blit 操作录制，在提交时按顺序执行并同步纹理，逐层处理数组、立方体、3D 和奇数边长。当前 UNorm 盒式滤波在 guest CPU 上执行。固件探针额外核对 RGBA8、3×1×2 单通道和 16 位舍入结果。
+- current-g 越过 mipmap 调用，随后 CoreAnimation 在初始化 HDRProcessor 时中止。根据 ENOENT 从本地 iPhone14,7 24C69 IPSW 取出 HDRProcessing.framework 的 Info.plist（1,010 字节）和 default.metallib（3,182,152 字节），同时更新 phase5a.paths。current-h 的 backboardd 已找到并打开资源，未复现该中止。145 秒启动预算耗尽退出 125，targetImagesVerified=true，尚无 system-paint。
+
+### 2026-12-26 14:33:06 UTC+08:00 · RenderBox 与整机复测
+
+- current-i 开启窗口采集（scanout=0，360 秒），current-j 使用普通窗口（scanout=1，540 秒），均未记录首帧。根据 iconservicesagent 真实调用修正 getGPUPriority/getBackgroundGPUPriority 选择器。current-j 已越过此处，随后因找不到 RenderBox 的 default.metallib 中止。将 RenderBox.framework 加入清单，从同一 IPSW 补齐 Info.plist 和两个 metallib。
+- current-k（420 秒，未设置 RB_DISABLE_GPU）中，backboardd 和 iconservicesagent 均在 RTX 3050 通道完成 1×1 清屏。后者打开 RenderBox.framework/default.metallib 并发送 mig=22，随后在 minimumTextureBufferAlignmentForPixelFormat: 处中止。backboardd 未见此前的中止。SpringBoard 创建 SBIconLocal 文件，但没有 system-paint 或可确认的 GPU 绘制。退出 125（budget-timeout），主屏、交互和 CPU 降幅未验证。IOSurface 5、9、20、27 的错误在此前 home6 CPU 模式成功运行中同样存在。
+- 最后按当前线性缓冲区 16 字节分配单位补齐两种对齐查询，未支持格式返回 0。最新插件位于 iNT/build/gpu-verified/Runtime，配套宿主复制自 gpu-verify。固件加载探针覆盖两个实际优先级读取接口和对齐查询，最终 55 项 Phase 5A 测试通过。本次最后的对齐改动仅在探针中验证，current-k 为该改动前的整机证据。
+
+### 2026-12-26 15:29:52 UTC+08:00 · Phase 5A 系统 Metal 渲染与共享帧验证
+
+- current-p 实际启动已走到 QuartzCore 的两条固定渲染管线。修正 IOSurface 格式识别，解析 MTLB 中函数各自的具名常量，补齐 arm64e block 生命周期与完成通知、线性缓冲区视图、堆纹理和合成器调用的接口。仅在跟踪时保留重定向的短行 GPU 诊断。
+- 主屏需要 256×1 RGBA16Float 查找表。为 R8、R16、RG8、RGBA16Float 按实际字节宽度传到 Vulkan，避免转为 8 位颜色。增加堆分配回收和双层 mip 长度检查。arm64e 固件探针通过；RTX 3050 上新链接的 release/deps/wsm_reims.dll 通过 system_gpu 的七种格式测试。整机进程占用旧 DLL，退出后再完成 Cargo 输出同步。
+- 截图模式保留共享纹理直显，按需读取快照以核验画面，打点关联 GPU 票据、帧和窗口提交，鼠标和触控接受共享纹理帧。system_gpu_panel 验证 DComp 上传 0 → CPU 回退 128 → GPU 0 字节，Phase 5A 单元测试 55 项通过。以上不等同主屏验收，current-q 正在跑堆纹理版。
+
+### 2026-12-26 15:35:53 UTC+08:00 · 合成器堆和独立采样器槽位
+
+- current-q 确认 256×1 半浮点表可创建，随后在 slot=3 无同号采样器、usage=65541 和堆 setPurgeableState: 处遇阻。允许该用途位，支持可回收状态切换，保留在用分配。固件探针覆盖状态切换和复用 0x10005 纹理。
+- QuartzCore 合并设置接口分别传纹理和采样器编号。句柄记录用原保留字传递独立槽位，0 保持旧协议，17 表示只绑纹理。移除强制同槽和虚构采样器的需要。新版插件探针与 release/deps 下已链接 DLL 的 system_gpu、system_gpu_panel 通过。current-r 使用改动前的同槽默认采样器版本，正式输出待释放占用后同步。
+
+### 2026-12-26 15:41:16 UTC+08:00 · 资源归属与缺失方法诊断
+
+- current-r 已越过 558×224 私有堆纹理创建，随后 Objective-C 转发失败，最后一个 QuartzCore 栈帧属于间接调用。按合成器的资源归属接口给缓冲区、堆和纹理保留 responsibleProcess 元数据，不改变宿主的任务隔离；编码器接收调试分组。
+- GPU 跟踪开启时输出缺失方法的类名和选择器，随后继续进入系统异常处理。Cargo 正式 release 输出已同步，arm64e 加载探针通过。current-s 首次同时使用新版独立采样器桥和插件。
+
+### 2026-12-26 15:49:58 UTC+08:00 · 合成器临时纹理复用
+
+- current-s 连续创建 94×48 和 4×40 离屏纹理并完成多条管线编译，具体中断点是 IUWPGPUTexture makeAliasable。
+- 缓冲区与纹理允许提前交还堆范围，编码期间仍引用原堆。用范围节点身份和堆锁防止重复归还。arm64e 探针两次请求释放同一范围，复用后再销毁旧对象，验证新分配仍计入 usedSize；测试通过。
+
+### 2026-12-26 16:02:01 UTC+08:00 · 首批 GPU 直显帧与淡入后采集
+
+- current-t 的 backboardd（PID 18）在 RTX 3050 上完成 op=12、批量 18 个 draw、命令缓冲区 status=4。sequence/ticket 1 和 2 均已由窗口获取并通过 DComp 提交（upload=0），1170×2532 截图与首帧经 phase5a.json 核对。画面还在淡入，随后缓冲区 setPurgeableState: 缺失导致合成器异常。首帧 verified 不足以判定主屏可用。
+- 为自有缓冲区实现易失状态、清空和暂存失效；借用内存和堆不做单独清空。固件加载探针已验证读回和状态转换。增加可选宿主环境变量 IUWP_GPU_CAPTURE_MIN_RGB，窗口采集可等待任一 RGB 通道达到指定值，不影响默认模式或无截图路径。current-u 采用 192。
+
+### 2026-12-26 16:21:37 UTC+08:00 · Luna 独立验收主屏 GPU 直显通过
+
+- 代码 848a48b，24C69，390×844@3，iNT/build/gpu-u，使用 WSM_REIMS_DLL 指向 wsm/target/wsm-vgpu/release/wsm_reims.dll，宿主 IUWP_GPU_CAPTURE_MIN_RGB=192、客体 IUWP_GPU_TRACE=1。证据 build/phase5a-gpu-current-u/{phase5a.json,panel.bmp,startup.stderr.log,workers/17.stderr.log}。截图 SHA-256 b9904a693c0d8d41320f6bf2957440ac48006545916238cfa6caa5c45666a9f7。
+- Luna 核对截图中的状态栏、Settings、Search 和 Dock，以及 backboardd PID 17 的 op=12 成功、批绘制 status=0、commit status=4、sequence=2 ticket=2 surface=3 的 1170×2532 截图与 DComp 窗口提交。RTX 3050，LUID 11753，scanout=1。三帧均为 backend=dcomp upload=0，窗口共享纹理不需 CPU 上传；诊断截图仍需读回。正常关窗退出 0，未见本次合成器崩溃或丢票据。
+- 范围仅为主屏硬件绘制及直显。图标仍为占位图。自动报告 windowPaint、panelOutput 通过，homeScreen、interaction、phase5A 仍为 unverified。未测交互、帧率和 CPU 降幅。
+
+## 2026-12-26 16:40:30 UTC+08:00 · Phase 5A · xattr ENOATTR、ATTR_CMN_USERACCESS 与无容器系统应用启动（home9 达成 PosterBoard DataStore 61 与 Settings 恢复）
+
+- **VFS / Darwin 系统调用修复**：
+  - `iNT/src/vfs/files.hpp` 新增 `validateExtendedAttributeFile(fd)`，`iNT/src/darwin/process.hpp` 实现 `B_fgetxattr`（`235`）并完善 `B_getxattr`（`234`）：支持 `XATTR_SHOWCOMPRESSION`（`0x20`）、校验路径/文件描述符，非 MobileBackup 缺失属性返回 `ENOATTR`（`93`）而非 `ENOSYS`/`ENOTSUP`（保留 `listxattr`/`setxattr`/`removexattr` 原语义）。消除 `MIInstallerErrorDomain 13: 0x0000c04e` 及 `lsd` 的 12 次 `com.apple.installd.placeholder` 报错，5 个 Poster `.appex` 全部注册进入 `csstore`（`0 -> 7`）并生成 `PluginKitPlugin` 容器。
+  - `iNT/src/darwin/process.hpp` `pathAttributes()` 支持 `ATTR_CMN_USERACCESS`（`0x00200000`，掩码更新至 `0xca279e2f`），按 `accessFile()` 语义返回 `R_OK|W_OK|X_OK`，打通 `PosterBoard` 的 `NSURLIsReadableKey` 校验。
+  - `iNT/src/darwin/process.hpp`、`iNT/src/darwin/system_process.hpp` 与 `iNT/tests/phase5a.py` 支持真实签名的无容器（`no-container`/`no-sandbox`，`mac.size == 0`）系统应用启动（仍严格限定于 `systemApplications[]` 白名单且校验 `HOME=/var/mobile` 或 `/private/var/mobile`，记录 `app-container=none`），恢复完整签名核验后的 `Preferences.app` 启动。
+- **测试与来宾覆盖**：
+  - `iNT/tests/guest/boot.c` 更新 `getattrlist` 属性掩码断言（`0xca279e2f`）并补充 `B_fgetxattr`、`B_getxattr` 与 `ATTR_CMN_USERACCESS | ATTR_CMN_DATA_PROTECT_FLAGS` 校验；`iNT/tests/test_phase5a.py` 新增 `test_uikit_no_container_launch_is_tracked`。
+  - 验证结果（`iNT/build/iuwp-home7.exe` 与 `iNT/build/boot`）：`test_phase5a.py` 55/55 通过，`cache.SystemRoot.test_boot_system_data` 与 `test_boot_inherits_bootstrap_file_reader` 通过，`iNT/build/filepolicy` 通过（`rc=0`）；本次提交前复跑 `test_phase5a.py` 55/55 通过（247.899s）。
+- **24C69 整机启动验证（`build/phase5a-home8-12-20261226-1159`、`build/phase5a-home9-12-20261226-1243`，CPU 路径 `RB_DISABLE_GPU=1`）**：
+  - `home9`：`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`、0 崩溃、0 `kr=1000000c`。
+  - 视觉核验主屏（`home9_home1.png`：状态栏 `4:44`、Settings 齿轮图标、`Q Search`、Dock Phone 图标）及 Settings 界面（`home9_settings.png`：`Preferences(50)` 真实渲染 UI，非黑像素 98.56%）。
+  - `PosterBoard(38)` 完成 `PRBPosterExtensionDataStore/59 -> 60 -> 61` 迁移、生成 `PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3`、写入 `DataStoreReadyMarker = 24C69|61`，并连接 `com.apple.lsd.mapdb` 与 `com.apple.lsd.xpc`。
+  - 剩余壁纸阻塞已定位（尚未修改）：`lsd` 缺少 `/System/Library/ExtensionKit/ExtensionPointDefinitions.sysexpt` 导致 `csstore` 的 `ExtensionPoint` 表为空，且 `proc_info_extended_id[545]` 返回 `ENOSYS`。
+
+## 2026-12-26 18:59:35 UTC+08:00 · Integrate system GPU work and consolidate remote branches
+
+Merged perf/wsapple-ios-system-gpu at 51dcc47 on top of the boot merge 1fc4c59. Kept the refactored graphics and IPC modules, application audio and presentation, shared semaphore lifetimes and both GPU paths. System Metal uses Runtime/System/iUWPGPU.bundle so it can coexist with the application bundle. The compositor now advertises its registered accelerator even with scanout enabled. Standalone applications can still clear a frame through the display endpoint before creating a Metal device. Added a regression for accelerator discovery with scanout.
+
+Built the vGPU DLL and adapted the Windows ARM64 boot bridge and component kit to use the workspace sources. The ARM64 workflow now follows main and checks the two shared-texture exports. The x64 test build, Quick suite, 67 cache/system-root tests, 59 Phase 5A tests, 36 IPC and 35 bridge tests, three Unicorn probes, six application GPU tests, arm64e plug-in load, system GPU process and DirectComposition tests passed. Rechecked the boot-status and service-bootstrap probes. The ARM64 kit cross-build, PE checks and exported locked Cargo metadata passed. Native ARM64 execution and full firmware boot were not repeated.
+
+The default branch main at f353b5e is an ancestor of the integration tree. There were no open pull requests. Verified the following annotated tags on origin before retiring the corresponding merged branches. The intended update fast-forwards main and removes only these exact tips in one atomic push.
+
+- codex/ios-runtime-infra at b61ca80 via archive/codex-ios-runtime-infra-20261226
+- perf/wsapple-ios-system-boot at 84f97ff via archive/perf-wsapple-ios-system-boot-20261226
+- perf/wsapple-ios-system-gpu at 51dcc47 via archive/perf-wsapple-ios-system-gpu-20261226

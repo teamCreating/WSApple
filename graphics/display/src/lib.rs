@@ -1,5 +1,5 @@
 //! A Win32 window and flip-model D3D12 swap chain on one dedicated thread.
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 mod gpu;
 mod input;
 

@@ -140,6 +140,25 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(set(report["services"]), set(phase5a.SERVICES))
         self.assertFalse(report["targetImagesVerified"])
 
+    def test_uikit_no_container_launch_is_tracked(self):
+        path, bundle, spawn, job, worker = uikit_launch("Preferences")
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "38.stderr.log").write_text(worker, encoding="utf-8")
+        first = len(STARTUP.splitlines()) + 1
+        none_spawn = spawn.replace("app-container=matched", "app-container=none")
+        (self.folder / "startup.stderr.log").write_text(STARTUP + none_spawn + job, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"].get(bundle, {}).get("attempts", []), [{
+            "spawnLine": first, "pid": 38, "launchdLine": first + 1, "imageVerified": True,
+            "worker": "workers/38.stderr.log", "version": 61, "imageLine": 1, "dyldLine": 2}])
+        mismatch = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                    "app-container=home-mismatch -> errno d\n")
+        (self.folder / "startup.stderr.log").write_text(STARTUP + mismatch, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"].get(bundle, {}).get("attempts", []), [{
+            "spawnLine": first, "errno": 13, "failure": "app-container=home-mismatch"}])
+
     def test_uikit_direct_launch_needs_matching_job_and_worker(self):
         path, bundle, spawn, job, worker = uikit_launch("Setup")
         workers = self.folder / "workers"
@@ -1142,6 +1161,13 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
     def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
+        sys_ver = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        sys_ver.parent.mkdir(parents=True, exist_ok=True)
+        sys_ver.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}, fmt=plistlib.FMT_XML))
+        launchd_cfg = self.root / "System/Library/xpc/launchd.plist"
+        launchd_cfg.parent.mkdir(parents=True, exist_ok=True)
+        launchd_cfg.write_bytes(plistlib.dumps({"LaunchDaemons": {}}, fmt=plistlib.FMT_XML))
+
         default_dir = self.folder / "default-home-prefs"
         self.args[-1] = str(default_dir)
         self.evidence = default_dir
@@ -1152,6 +1178,8 @@ class BootEvidence(unittest.TestCase):
             "mobile/Library/Preferences/com.apple.purplebuddy.plist",
             "Managed Preferences/mobile/com.apple.springboard.plist",
             "Managed Preferences/mobile/.GlobalPreferences.plist",
+            "mobile/Library/Preferences/com.apple.migration.plist",
+            "preferences/FeatureFlags/Domain/IconServices.plist",
         )
         for rel in expected_paths:
             self.assertFalse((default_dir / "var" / rel).exists())
@@ -1159,10 +1187,12 @@ class BootEvidence(unittest.TestCase):
         seeded_dir = self.folder / "seeded-home-prefs"
         self.args[-1] = str(seeded_dir)
         self.evidence = seeded_dir
-        code, seeded_report = self.run_collector("--prepare-home-prefs")
+        code, seeded_report = self.run_collector("--prepare-home-prefs", "--disable-missing-jobs")
         self.assertEqual(code, 0)
         self.assertTrue(seeded_report["preparedHomePrefs"])
         self.assertIn("purplebuddy", seeded_report["limitation"])
+        self.assertIn("EnhancedGlass=false", seeded_report["limitation"])
+        self.assertIn("Diagnostic subset.", seeded_report["limitation"])
         buddy = plistlib.loads((seeded_dir / "var" / expected_paths[0]).read_bytes(), fmt=plistlib.FMT_BINARY)
         self.assertTrue(buddy["SetupDone"])
         self.assertTrue(buddy["SetupFinishedAllSteps"])
@@ -1173,6 +1203,32 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(sb, {"SBDontLockEver": True, "SBDisallowGlassTime": True})
         gp = plistlib.loads((seeded_dir / "var" / expected_paths[2]).read_bytes(), fmt=plistlib.FMT_BINARY)
         self.assertEqual(gp, {"CAEnableDeepFramebuffer": False})
+        migration = plistlib.loads((seeded_dir / "var" / expected_paths[3]).read_bytes(), fmt=plistlib.FMT_BINARY)
+        self.assertEqual(migration, {
+            "DMLastMigrationResults": {"buildVersion": "24C69", "success": True},
+            "DMUserDataDisposition": {
+                "EraseIsRapidReturnToService": False,
+                "SyntheticDidUpgrade": False,
+                "buildVersion": "24C69",
+            },
+            "LastSystemVersion": "24C69",
+        })
+        icon_flags = plistlib.loads((seeded_dir / "var" / expected_paths[4]).read_bytes(), fmt=plistlib.FMT_XML)
+        self.assertEqual(icon_flags, {
+            "EnhancedGlass": {"Enabled": False},
+            "debug_placeholder_icons": {"Enabled": False},
+            "interior_debug_content": {"Enabled": False},
+        })
+
+    def test_system_env_is_forwarded_and_recorded(self):
+        env_dir = self.folder / "system-env"
+        self.args[-1] = str(env_dir)
+        self.evidence = env_dir
+        code, report = self.run_collector("--system-env", "RB_DISABLE_GPU=1")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["systemEnv"], ["RB_DISABLE_GPU=1"])
+        idx = report["command"].index("--system-env")
+        self.assertEqual(report["command"][idx + 1], "RB_DISABLE_GPU=1")
 
     def test_window_wake_does_not_prove_display_or_delivery(self):
         code, report = self.run_collector("--window", "--display", "393x852@3")

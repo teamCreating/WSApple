@@ -65,7 +65,7 @@ const _: () = assert!(size_of::<State>() == 104);
 
 struct Sample {
     texture: Arc<RtObj<RtTexture>>,
-    sampler: RtObj<RtSampler>,
+    sampler: Option<(u64, RtObj<RtSampler>)>,
     index: u64,
 }
 
@@ -97,9 +97,28 @@ impl Sample {
             hi,
             bias,
         ]: [u32; 20] = std::array::from_fn(|_| words.next().unwrap());
+        if index >= 16 {
+            return None;
+        }
+        // Inline images use height. Handle bindings reuse that word for the
+        // independent sampler slot, with zero retaining the original ABI.
+        let (texture, slot) = if format == 0 && pixels.is_empty() {
+            let texture = match objects.get(&width)? {
+                Object::Sampled(texture) | Object::ColorTarget(texture) => Arc::clone(texture),
+                _ => return None,
+            };
+            let slot = match height {
+                0 => index,
+                1..=16 => height - 1,
+                17 => return Some(Self { texture, sampler: None, index: index.into() }),
+                _ => return None,
+            };
+            (texture, slot)
+        } else {
+            (Arc::new(Self::upload(width, height, format, 1, pixels)?), index)
+        };
         let (lo, hi, bias) = (f32::from_bits(lo), f32::from_bits(hi), f32::from_bits(bias));
-        if index >= 16
-            || min > 1
+        if min > 1
             || mag > 1
             || mip > 2
             || s > 5
@@ -139,27 +158,26 @@ impl Sample {
                 ..Default::default()
             })
             .ok()??;
-        // Original draws carry a one-level image. A zero format denotes an
-        // immutable uploaded texture handle, independently of sampler state.
-        let texture = if format == 0 && height == 0 && pixels.is_empty() {
-            match objects.get(&width)? {
-                Object::Sampled(texture) | Object::ColorTarget(texture) => Arc::clone(texture),
-                _ => return None,
-            }
-        } else {
-            Arc::new(Self::upload(width, height, format, 1, pixels)?)
-        };
         Some(Self {
             texture,
-            sampler,
+            sampler: Some((slot.into(), sampler)),
             index: index.into(),
         })
     }
 
+    fn texel_size(format: u32) -> Option<usize> {
+        match format {
+            1 | 10 => Some(1),       // A8, R8
+            20 | 30 => Some(2),      // R16, RG8
+            70 | 80 => Some(4),      // RGBA8, BGRA8
+            115 => Some(8),          // RGBA16Float compositor lookup tables
+            _ => None,
+        }
+    }
+
     fn byte_count(width: u32, height: u32, format: u32, levels: u32) -> Option<usize> {
         layout(width, height, width.checked_mul(4)?)?;
-        if !matches!(format, 1 | 70 | 80) || !(1..=width.max(height).ilog2() + 1).contains(&levels)
-        {
+        if !(1..=width.max(height).ilog2() + 1).contains(&levels) {
             return None;
         }
         let dimensions = |l: u32| ((width >> l).max(1), (height >> l).max(1));
@@ -169,7 +187,7 @@ impl Sample {
                 (w * h) as usize
             })
             .sum();
-        let bytes = texels * if format == 1 { 1 } else { 4 };
+        let bytes = texels.checked_mul(Self::texel_size(format)?)?;
         (bytes <= 64 * 1024 * 1024).then_some(bytes)
     }
 
@@ -208,10 +226,11 @@ impl Sample {
             ..Default::default()
         });
         let texture = device.new_texture(OnFault::Return, &desc).ok()??;
+        let stride = Self::texel_size(format)?;
         let mut remaining = pixels;
         for l in 0..levels {
             let (w, h) = dimensions(l);
-            let (level, rest) = remaining.split_at_checked((w * h * 4) as usize)?;
+            let (level, rest) = remaining.split_at_checked((w * h) as usize * stride)?;
             remaining = rest;
             let region = MtlRegion::new(
                 MtlOrigin::default(),
@@ -227,7 +246,7 @@ impl Sample {
                     l.into(),
                     0,
                     HostRange::of_slice(level),
-                    u64::from(w) * 4,
+                    u64::from(w) * stride as u64,
                     0,
                 )
                 .ok()?;
@@ -364,7 +383,9 @@ impl Draw<'_> {
     pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 16] {
         let mut slots = [None; 16];
         for s in &self.samples {
-            slots[s.index as usize] = Some(&s.sampler);
+            if let Some((slot, sampler)) = &s.sampler {
+                slots[*slot as usize] = Some(sampler);
+            }
         }
         slots
     }
@@ -425,17 +446,15 @@ impl Draw<'_> {
                     index: *index,
                 }),
         )
-        .chain(self.samples.iter().flat_map(move |s| {
-            [
-                SetFragmentTexture {
-                    texture: Some(s.texture.as_ref()),
-                    index: s.index,
-                },
-                SetFragmentSamplerStates {
-                    samplers: std::slice::from_ref(&samplers[s.index as usize]),
-                    range: NsRange::new(s.index, 1),
-                },
-            ]
+        .chain(self.samples.iter().map(|s| SetFragmentTexture {
+            texture: Some(s.texture.as_ref()),
+            index: s.index,
+        }))
+        .chain(samplers.iter().enumerate().filter_map(|(i, sampler)| {
+            sampler.map(|_| SetFragmentSamplerStates {
+                samplers: std::slice::from_ref(sampler),
+                range: NsRange::new(i as u64, 1),
+            })
         }))
         .chain(
             [
@@ -609,6 +628,22 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
 }
 
 impl Client {
+    pub(super) fn register_shared(
+        &mut self,
+        handle: std::os::windows::io::BorrowedHandle<'_>,
+        width: u32,
+        height: u32,
+    ) -> Option<u32> {
+        if self.objects.len() >= 4096 || self.serial >= (1 << 28) - 1 {
+            return None;
+        }
+        let texture = shared::import_texture(handle, width, height)?;
+        self.serial += 1;
+        let name = self.serial;
+        self.objects.insert(name, Object::ColorTarget(Arc::new(texture)));
+        Some(name)
+    }
+
     fn command(
         &mut self,
         op: u32,

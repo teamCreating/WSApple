@@ -1,6 +1,6 @@
 //! Host end of WSM's optional reims-vgpu bridge. The bridge has a separate
 //! toolchain and dependency graph. See scripts/build-vgpu.ps1.
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use std::{os::windows::ffi::OsStrExt, path::Path, sync::OnceLock};
 use windows_sys::Win32::{

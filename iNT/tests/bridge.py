@@ -50,9 +50,9 @@ def build_pasteboard(*, worker_only=False, **tools):
 def build_metal():
     name = "iUWPGPU"
     folder = BUILD / "Runtime" / (name + ".bundle")
-    frameworks = ("libSystem", "Foundation", "objc", "CoreFoundation", "Metal", "IOKit", "QuartzCore")
+    frameworks = ("libSystem", "Foundation", "objc", "CoreFoundation", "Metal", "IOKit", "QuartzCore", "IOSurface")
     build_library(name, ["src/guest/metal.m"],
-                  ["build/submit.o", *(f"tests/system/{n}.tbd" for n in frameworks)],
+                  ["build/submit.o", *(f"tests/gpu/{n}.tbd" for n in frameworks)],
                   ["-Wall", "-Wextra", "-Werror"], bundle=True, output_directory=folder)
     info = dict(CFBundleExecutable=name, CFBundleIdentifier="org.iuwp.gpu", CFBundleName=name,
                 CFBundlePackageType="BNDL", CFBundleSupportedPlatforms=["iPhoneOS"],

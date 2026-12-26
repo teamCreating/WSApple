@@ -93,7 +93,13 @@ class Files {
         std::shared_ptr<void> source;
         size_t valid = 0;
         alignas(64) std::array<uint8_t, idroid::vm::kPage> bytes{};
-        void refresh() { std::memcpy(bytes.data(), source.get(), valid); }
+        // Allocate a session page only when the file is exported. Keep the
+        // zero padding private to the page, even after a later file write.
+        std::shared_ptr<void> transport;
+        void refresh() {
+            std::memcpy(bytes.data(), source.get(), valid);
+            if (transport) std::memcpy(transport.get(), bytes.data(), valid);
+        }
     };
     std::vector<std::weak_ptr<ReadTail>> readTails;
 
@@ -644,6 +650,12 @@ public:
                 base = mounts.runtime;
                 path = Mounts::localPlist;
             }
+        } else if (!mounts.metalBundle.empty() && within(path, Mounts::metalRoot)) {
+            if (writable || (flags & O_CREAT_)) return {EROFS_, true};
+            readOnlyMount = true;
+            base = mounts.metalBundle;
+            path.remove_prefix(std::min(path.size(), Mounts::metalRoot.size() + 1));
+            if (!path.empty() && path != "Info.plist" && path != "iUWPGPU") return {ENOENT_, true};
         } else if (mounts.metalPlugin && within(path, Mounts::metalRoot)) {
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};
             readOnlyMount = true;
@@ -969,6 +981,7 @@ public:
         std::shared_ptr<void> handle;
         void* base;
         uint64_t length;
+        std::weak_ptr<ReadTail> tail{};
         void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
     };
 
@@ -1030,6 +1043,7 @@ public:
             std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
             readTails.push_back(page);
             tail = {page, page->bytes.data()};
+            if (auto reader = std::get_deleter<FileReader>(out)) reader->tail = page;
         }
         return status;
     }
@@ -1149,13 +1163,19 @@ public:
         return {uint32_t(error), error != 0};
     }
 
-    Result listExtendedAttributes(uint64_t fd) const {
+    Result validateExtendedAttributeFile(uint64_t fd) const {
         using namespace idroid::darwin;
         auto it = files.find(fd);
         if (it == files.end()) return {EBADF_, true};
         const auto& description = *it->second.description;
         if (description.socket || description.necp || description.queue || description.pipeEnd != PipeEnd::none)
             return {EINVAL_, true};
+        return {0};
+    }
+
+    Result listExtendedAttributes(uint64_t fd) const {
+        using namespace idroid::darwin;
+        if (auto valid = validateExtendedAttributeFile(fd); valid.error) return valid;
         // NT streams and metadata are outside the guest VFS.
         return {ENOTSUP_, true};
     }

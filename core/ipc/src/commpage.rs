@@ -54,7 +54,7 @@ impl HostClock {
         }
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub(crate) fn epoch(&self) -> (u64, u64, u64) {
         (self.freq, self.start_qpc, self.boot_usec)
     }

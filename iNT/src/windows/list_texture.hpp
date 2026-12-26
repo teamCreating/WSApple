@@ -7,6 +7,11 @@ namespace iuwp {
 // Called once on the producer thread, before making the frame visible.
 // Preserve the ordinary edge bands for printing and software fallback.
 inline void prepareListTexture(Frame& frame, bool layerServer, bool trace) {
+    if (frame.sharedTexture) {
+        if (frame.list.up || frame.list.down || !frame.listTexture.empty() || !frame.edges.empty())
+            throw std::runtime_error("invalid GPU list frame");
+        return;
+    }
     const auto list = frame.list;
     if (!list.up && !list.down && frame.listTexture.empty()) return;
     if (list.top >= list.bottom || list.bottom > frame.height ||

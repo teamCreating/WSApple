@@ -1,0 +1,539 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include "../src/ipc/io_surface_store.hpp"
+#include "../src/darwin/boot_panel.hpp"
+#include "../src/windows/gpu_process.hpp"
+#include "../src/windows/composition_layers.hpp"
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <span>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+namespace gpu = iuwp::gpu;
+
+constexpr uint32_t width = 8;
+constexpr uint32_t height = 4;
+constexpr uint32_t stride = width * 4;
+constexpr uint32_t allocation = stride * height;
+constexpr size_t pixelBytes = allocation;
+constexpr uint64_t seedOutA = 0x100;
+constexpr uint64_t seedOutB = 0x108;
+
+#define CHECK(expr) do { \
+    if (!(expr)) { \
+        std::fprintf(stderr, "system_gpu_panel: check failed at line %d: %s\n", __LINE__, #expr); \
+        return false; \
+    } \
+} while (false)
+
+struct Color {
+    double red, green, blue, alpha;
+};
+
+constexpr Color redColor{0.25, 0.50, 0.75, 1.00};
+constexpr Color greenColor{0.75, 0.25, 0.50, 1.00};
+constexpr Color magentaColor{0.50, 0.75, 0.25, 1.00};
+
+using Pattern = std::array<uint8_t, pixelBytes>;
+
+Pattern initialPattern() {
+    Pattern result{};
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t i = (size_t(y) * width + x) * 4;
+            result[i] = uint8_t(0x10 + x * 0x20);
+            result[i + 1] = uint8_t(0x20 + y * 0x40);
+            result[i + 2] = uint8_t(0x30 + (x ^ y) * 0x10);
+            result[i + 3] = 0xff;
+        }
+    }
+    return result;
+}
+
+Pattern cpuPattern() {
+    Pattern result{};
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t i = (size_t(y) * width + x) * 4;
+            result[i] = uint8_t(0x08 + y * 0x20);
+            result[i + 1] = uint8_t(0x18 + x * 0x10);
+            result[i + 2] = uint8_t(0x88 + (x + y) * 0x04);
+            result[i + 3] = 0xff;
+        }
+    }
+    return result;
+}
+
+std::array<uint8_t, 32> clearData(Color color) {
+    const std::array<double, 4> values{color.red, color.green, color.blue, color.alpha};
+    return std::bit_cast<std::array<uint8_t, 32>>(values);
+}
+
+std::array<uint8_t, 4> expectedBgra(Color color) {
+    const auto channel = [](double value) {
+        return static_cast<uint8_t>(std::lround(value * 255.0));
+    };
+    return {channel(color.blue), channel(color.green), channel(color.red), channel(color.alpha)};
+}
+
+bool bytesMatch(std::span<const uint8_t> pixels, std::span<const uint8_t> expected) {
+    if (pixels.size() != expected.size()) return false;
+    for (size_t i = 0; i < pixels.size(); ++i) {
+        if (pixels[i] != expected[i]) {
+            std::fprintf(stderr,
+                         "system_gpu_panel: pixel byte %zu is 0x%02x, expected 0x%02x\n",
+                         i, pixels[i], expected[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool pixelsMatch(std::span<const uint8_t> pixels, Color color) {
+    if (pixels.size() != pixelBytes) return false;
+    const auto expected = expectedBgra(color);
+    for (size_t offset = 0; offset < pixels.size(); offset += 4) {
+        for (size_t component = 0; component < expected.size(); ++component) {
+            if (std::abs(int(pixels[offset + component]) - int(expected[component])) > 2) {
+                std::fprintf(stderr,
+                             "system_gpu_panel: pixel %zu BGRA=(%u,%u,%u,%u), expected=(%u,%u,%u,%u)\n",
+                             offset / 4, pixels[offset], pixels[offset + 1], pixels[offset + 2],
+                             pixels[offset + 3], expected[0], expected[1], expected[2], expected[3]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool backingMatches(const uint8_t* pixels, Color color) {
+    const auto expected = expectedBgra(color);
+    for (size_t offset = 0; offset < pixelBytes; offset += 4) {
+        for (size_t component = 0; component < expected.size(); ++component) {
+            if (std::abs(int(pixels[offset + component]) - int(expected[component])) > 1) {
+                std::fprintf(stderr,
+                             "system_gpu_panel: backing pixel %zu BGRA=(%u,%u,%u,%u), expected=(%u,%u,%u,%u)\n",
+                             offset / 4, pixels[offset], pixels[offset + 1], pixels[offset + 2],
+                             pixels[offset + 3], expected[0], expected[1], expected[2], expected[3]);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> surfaceDictionary() {
+    std::vector<uint32_t> words{0xd3, 0x81000006};
+    const auto key = [&](std::string_view name) {
+        const uint32_t length = uint32_t(name.size() + 1);
+        words.push_back(0x08000000u | length);
+        const size_t start = words.size();
+        words.resize(start + (length + 3) / 4, 0);
+        std::memcpy(words.data() + start, name.data(), name.size());
+    };
+    const auto value = [&](uint32_t number, bool last = false) {
+        words.push_back((last ? 0x84000000u : 0x04000000u) | 32);
+        words.push_back(number);
+        words.push_back(0);
+    };
+    key("IOSurfaceWidth"); value(width);
+    key("IOSurfaceHeight"); value(height);
+    key("IOSurfaceBytesPerRow"); value(stride);
+    key("IOSurfacePixelFormat"); value(iuwp::surfaceBGRA);
+    key("IOSurfaceAllocSize"); value(allocation);
+    key("IOSurfaceBytesPerElement"); value(4, true);
+    std::vector<uint8_t> bytes(words.size() * sizeof(uint32_t));
+    std::memcpy(bytes.data(), words.data(), bytes.size());
+    return bytes;
+}
+
+// Supplies the mapping and copyout surface used by IOSurfaceStore. Shared
+// storage itself is allocated by the real store; this only records guest views.
+struct Guest {
+    struct Mapping {
+        uint32_t length;
+        std::shared_ptr<void> owner;
+    };
+    std::map<uint64_t, Mapping> mappings;
+    std::vector<std::shared_ptr<void>> backings;
+    std::array<uint8_t, 0x1000> memory{};
+    uint64_t nextAddress = 0x100000000ull;
+
+    static void release(void* p) { VirtualFree(p, 0, MEM_RELEASE); }
+
+    std::shared_ptr<void> sharedSurface(uint64_t& address, uint32_t length) {
+        void* p = VirtualAlloc(nullptr, length, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) return {};
+        auto view = std::shared_ptr<void>(p, release);
+        backings.push_back(view);
+        address = uintptr_t(p);
+        return view;
+    }
+
+    uint32_t mapSessionView(uint64_t& address, uint32_t length, std::shared_ptr<void> owner) {
+        if (!length || !owner || mappings.size() >= 32) return 3;
+        if (!address) {
+            address = nextAddress;
+            nextAddress += (uint64_t(length) + 0x3fff) & ~0x3fffull;
+        }
+        auto [_, inserted] = mappings.emplace(address, Mapping{length, std::move(owner)});
+        return inserted ? 0 : 3;
+    }
+
+    void unmapSessionView(uint64_t address, uint32_t length, const std::shared_ptr<void>& owner) {
+        auto it = mappings.find(address);
+        if (it == mappings.end() || it->second.length != length ||
+            it->second.owner.get() != owner.get() || it->second.owner.owner_before(owner) ||
+            owner.owner_before(it->second.owner)) std::abort();
+        mappings.erase(it);
+    }
+
+    bool copyOut(uint64_t at, const void* data, size_t length) {
+        if (at > memory.size() || length > memory.size() - at) return false;
+        std::memcpy(memory.data() + at, data, length);
+        return true;
+    }
+
+    uint8_t* mappedPixels(uint64_t address) {
+        auto it = mappings.find(address);
+        return it == mappings.end() ? nullptr : static_cast<uint8_t*>(it->second.owner.get());
+    }
+
+    uint32_t seed(uint64_t address) const {
+        uint32_t value = 0;
+        if (address + sizeof value > memory.size()) return 0;
+        std::memcpy(&value, memory.data() + address, sizeof value);
+        return value;
+    }
+};
+
+uint64_t descriptorAddress(const iuwp::IOSurfaceStore::Output& output) {
+    uint64_t value = 0;
+    std::memcpy(&value, output.data(), sizeof value);
+    return value;
+}
+
+bool readResident(iuwp::IOSurfaceStore& store, uint32_t object, std::vector<uint8_t>& pixels) {
+    pixels.assign(pixelBytes, 0xa5);
+    const auto result = store.gpuCommand(IuwpReadAspect, object, 0, {}, width, height, pixels);
+    if (result != 1) {
+        std::fprintf(stderr, "system_gpu_panel: resident readback returned %u\n", result);
+        return false;
+    }
+    return true;
+}
+
+bool clearResident(iuwp::IOSurfaceStore& store, uint32_t object, Color color) {
+    const auto data = clearData(color);
+    const auto result = store.gpuCommand(IuwpDrawResident, object, 2, data, 0, 0, {});
+    if (result != 1) {
+        std::fprintf(stderr, "system_gpu_panel: resident clear returned %u\n", result);
+        return false;
+    }
+    return true;
+}
+
+bool readSharedD3D11(const iuwp::Frame& frame, std::vector<uint8_t>& pixels) {
+    CHECK(frame.sharedTexture != nullptr);
+    CHECK(frame.adapterLuid != 0);
+
+    gpu::ComPtr<ID3D11Device> device;
+    gpu::ComPtr<ID3D11DeviceContext> context;
+    HRESULT hr = iuwp::createAdapterDevice(frame.adapterLuid, device.GetAddressOf(), context.GetAddressOf());
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu_panel: createAdapterDevice failed: 0x%08lx\n", hr);
+        return false;
+    }
+    gpu::ComPtr<ID3D11Device1> device1;
+    hr = device.As(&device1);
+    if (FAILED(hr)) return false;
+    gpu::ComPtr<ID3D11Texture2D> shared;
+    hr = device1->OpenSharedResource1(reinterpret_cast<HANDLE>(frame.sharedTexture.get()),
+                                      IID_PPV_ARGS(shared.GetAddressOf()));
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "system_gpu_panel: OpenSharedResource1 failed: 0x%08lx\n", hr);
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC source{};
+    shared->GetDesc(&source);
+    CHECK(source.Width == frame.width);
+    CHECK(source.Height == frame.height);
+    CHECK(source.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
+    D3D11_TEXTURE2D_DESC staging = source;
+    staging.Usage = D3D11_USAGE_STAGING;
+    staging.BindFlags = 0;
+    staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    staging.MiscFlags = 0;
+    gpu::ComPtr<ID3D11Texture2D> copy;
+    hr = device->CreateTexture2D(&staging, nullptr, copy.GetAddressOf());
+    if (FAILED(hr)) return false;
+    context->CopyResource(copy.Get(), shared.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    hr = context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) return false;
+    const bool valid = mapped.pData && mapped.RowPitch >= stride;
+    if (valid) {
+        pixels.resize(pixelBytes);
+        for (uint32_t y = 0; y < height; ++y)
+            std::memcpy(pixels.data() + size_t(y) * stride,
+                        static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch,
+                        stride);
+    }
+    context->Unmap(copy.Get(), 0);
+    CHECK(valid);
+    return true;
+}
+
+struct HiddenWindow {
+    static constexpr wchar_t className[] = L"iUWP.SystemGpuPanel.DCompTest";
+    HINSTANCE instance = GetModuleHandleW(nullptr);
+    ATOM registration = 0;
+    HWND handle = nullptr;
+
+    HiddenWindow() {
+        WNDCLASSW type{};
+        type.lpfnWndProc = DefWindowProcW;
+        type.hInstance = instance;
+        type.lpszClassName = className;
+        registration = RegisterClassW(&type);
+        if (!registration) return;
+        handle = CreateWindowExW(0, className, L"iUWP GPU panel test", WS_POPUP,
+                                 0, 0, width, height, nullptr, nullptr, instance, nullptr);
+    }
+
+    ~HiddenWindow() {
+        if (handle) DestroyWindow(handle);
+        if (registration) UnregisterClassW(className, instance);
+    }
+};
+
+bool paintComposition(iuwp::CompositionLayers& layers, HWND window, const iuwp::Frame& frame) {
+    const RECT bounds{0, 0, width, height};
+    return layers.paint(window, bounds, frame, 0, false);
+}
+
+bool runTest() {
+    gpu::Worker worker;
+    CHECK(worker.channel->box().luid != 0);
+    worker.channel->box().scanout = true;
+
+    auto firstClient = std::make_shared<gpu::Client>(worker.channel);
+    auto secondClient = std::make_shared<gpu::Client>(worker.channel);
+    CHECK(firstClient->id != 0);
+    CHECK(secondClient->id != 0);
+    CHECK(firstClient->id != secondClient->id);
+
+    Guest firstGuest, secondGuest;
+    iuwp::IOSurfaceStore firstStore, secondStore;
+    firstStore.enableMetal(firstClient);
+    secondStore.enableMetal(secondClient);
+
+    const auto dictionary = surfaceDictionary();
+    iuwp::IOSurfaceStore::Output firstDescriptor{}, secondDescriptor{}, dummyDescriptor{};
+    CHECK(firstStore.create(firstGuest, dictionary, firstDescriptor) == 0);
+    const uint32_t firstId = iuwp::IOSurfaceStore::id(firstDescriptor);
+    CHECK(firstId != 0);
+
+    // Give the second task a different local ID for the same shared backing.
+    CHECK(secondStore.create(secondGuest, dictionary, dummyDescriptor) == 0);
+    const uint32_t dummyId = iuwp::IOSurfaceStore::id(dummyDescriptor);
+    CHECK(dummyId != 0);
+    CHECK(secondStore.fromPort(secondGuest, firstStore.share(firstId), secondDescriptor) == 0);
+    const uint32_t secondId = iuwp::IOSurfaceStore::id(secondDescriptor);
+    CHECK(secondId != 0);
+    CHECK(secondId != firstId);
+    CHECK(secondStore.trap(secondGuest, 5, dummyId, 0, 0) == 0);
+    CHECK(!secondStore.view(dummyId));
+
+    auto firstBacking = firstStore.share(firstId);
+    auto secondBacking = secondStore.share(secondId);
+    CHECK(firstBacking && secondBacking);
+    CHECK(firstBacking->view.get() == secondBacking->view.get());
+    CHECK(firstBacking->length == secondBacking->length);
+    CHECK(descriptorAddress(firstDescriptor) != descriptorAddress(secondDescriptor));
+
+    auto* firstPixels = firstGuest.mappedPixels(descriptorAddress(firstDescriptor));
+    CHECK(firstPixels != nullptr);
+    const auto initial = initialPattern();
+    std::memcpy(firstPixels, initial.data(), initial.size());
+    const auto initialView = firstStore.view(firstId);
+    CHECK(initialView && initialView->displayable);
+    CHECK(bytesMatch({initialView->backing.get() + initialView->layout.offset, pixelBytes}, initial));
+
+    // Each task attaches its own local ID; both names target one broker surface.
+    const uint32_t firstObject = firstStore.gpuCommand(
+        IuwpSurfaceAttachment, firstId, 0, {}, width, height, {});
+    const uint32_t secondObject = secondStore.gpuCommand(
+        IuwpSurfaceAttachment, secondId, 0, {}, width, height, {});
+    CHECK(firstObject != 0);
+    CHECK(secondObject != 0);
+    std::vector<uint8_t> gpuPixels;
+    CHECK(readResident(secondStore, secondObject, gpuPixels));
+    CHECK(bytesMatch(gpuPixels, initial));
+
+    // A resident clear dirties the shared backing without immediately changing
+    // the CPU mapping. Explicit Lock downloads through the real store trap.
+    CHECK(clearResident(firstStore, firstObject, redColor));
+    CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, initial));
+    CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
+    CHECK(firstGuest.seed(seedOutA) == 1);
+    CHECK(backingMatches(firstPixels, redColor));
+    CHECK(!firstStore.view(firstId)->displayable);
+    CHECK(!secondStore.view(secondId)->displayable);
+    CHECK(secondStore.trap(secondGuest, 2, secondId, 0, seedOutB) == iuwp::IOSurfaceStore::busy);
+    CHECK(secondStore.trap(secondGuest, 3, secondId, 0, seedOutB) == iuwp::IOSurfaceStore::bad);
+    uint64_t lockedTicket = 0x55aa;
+    CHECK(!firstStore.scanoutTicket(firstId, lockedTicket) && lockedTicket == 0x55aa);
+    CHECK(secondStore.gpuCommand(IuwpReadAspect, secondObject, 0, {}, width, height, gpuPixels) == 0);
+
+    // CPU edits are visible after Unlock uploads them, then the other task reads
+    // the same backing through its independently bound local object name.
+    const auto cpu = cpuPattern();
+    std::memcpy(firstPixels, cpu.data(), cpu.size());
+    CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
+    CHECK(firstGuest.seed(seedOutB) == 2);
+    CHECK(firstStore.view(firstId)->displayable);
+    CHECK(readResident(secondStore, secondObject, gpuPixels));
+    CHECK(bytesMatch(gpuPixels, cpu));
+    CHECK(readResident(firstStore, firstObject, gpuPixels));
+    CHECK(bytesMatch(gpuPixels, cpu));
+
+    // A write through the second client dirties the same backing. The first
+    // task explicitly locks it, downloads the GPU result, and leaves it intact.
+    CHECK(clearResident(secondStore, secondObject, greenColor));
+    CHECK(bytesMatch({firstStore.view(firstId)->backing.get(), pixelBytes}, cpu));
+    CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
+    CHECK(firstGuest.seed(seedOutA) == 2);
+    CHECK(backingMatches(firstPixels, greenColor));
+    CHECK(firstStore.trap(firstGuest, 3, firstId, 1, seedOutB) == 0);
+    CHECK(firstGuest.seed(seedOutB) == 2); // Option bit 1 skips upload and seed advance.
+
+    // scanoutTicket is an immutable GPU snapshot. The live backing is changed
+    // after ticket creation, while BootPanel carries and Worker.take redeems it.
+    uint64_t ticket = 0;
+    CHECK(firstStore.scanoutTicket(firstId, ticket));
+    CHECK(ticket != 0);
+    CHECK(clearResident(firstStore, firstObject, magentaColor));
+    CHECK(backingMatches(firstPixels, greenColor));
+
+    const iuwp::Display display{width, height, 1};
+    iuwp::system_process::BootPanel panel(display, nullptr, iuwp::system_process::BootPanel::Input::test);
+    iuwp::system_process::BootPanel producer(display, panel.handle(), iuwp::system_process::BootPanel::Input::test);
+    iuwp::system_process::BootPanel::Stamp stamp{13, 23, 1, firstId, 0}, shown{};
+    iuwp::Frame submitted{};
+    submitted.width = width;
+    submitted.height = height;
+    submitted.gpuTicket = ticket;
+    CHECK(producer.publish(submitted, stamp));
+    CHECK(stamp.sequence == 1);
+    CHECK(stamp.epoch == 1);
+
+    iuwp::Frame taken{};
+    CHECK(panel.take(taken, shown));
+    CHECK(taken.width == width);
+    CHECK(taken.height == height);
+    CHECK(taken.bgra.empty());
+    CHECK(taken.gpuTicket == ticket);
+    CHECK(taken.boot.pid == 13 && taken.boot.version == 23);
+    CHECK(taken.boot.token == 1 && taken.boot.surface == firstId);
+    CHECK(taken.boot.sequence == 1 && taken.boot.epoch == 1);
+    CHECK(shown.sequence == 1 && shown.epoch == 1);
+    CHECK(!panel.take(taken, shown));
+
+    iuwp::Frame evidence{};
+    CHECK(worker.take(taken, &evidence));
+    CHECK(taken.bgra.empty() && evidence.boot.sequence == shown.sequence);
+    CHECK(pixelsMatch(evidence.bgra, greenColor));
+    CHECK(!evidence.variedBootRGB());
+    CHECK(taken.gpuTicket == 0);
+    CHECK(taken.adapterLuid == worker.channel->box().luid);
+    std::vector<uint8_t> staged;
+    CHECK(readSharedD3D11(taken, staged));
+    CHECK(pixelsMatch(staged, greenColor));
+
+    // Exercise the real DirectComposition consumer on a hidden HWND. The GPU
+    // ticket is copied on the selected adapter without touching CPU pixels.
+    iuwp::Frame gpuFrame = taken;
+    HiddenWindow testWindow;
+    CHECK(testWindow.handle != nullptr);
+    CHECK(!IsWindowVisible(testWindow.handle));
+    RECT client{};
+    CHECK(GetClientRect(testWindow.handle, &client));
+    CHECK(client.right == width && client.bottom == height);
+    iuwp::CompositionLayers layers;
+    layers.enabled = true;
+    CHECK(paintComposition(layers, testWindow.handle, gpuFrame));
+    CHECK(layers.committedFrame());
+    CHECK(layers.uploadBytes() == 0);
+    std::fprintf(stderr, "system_gpu_panel: DComp GPU commit upload=%zu\n", layers.uploadBytes());
+
+    // A CPU fallback frame reuses the window's composition target and uploads
+    // through the normal BGRA path before a new ticket switches it back.
+    iuwp::Frame cpuFrame{};
+    cpuFrame.width = width;
+    cpuFrame.height = height;
+    cpuFrame.bgra.assign(cpu.begin(), cpu.end());
+    layers.replace(gpuFrame, cpuFrame);
+    CHECK(paintComposition(layers, testWindow.handle, cpuFrame));
+    CHECK(layers.committedFrame());
+    CHECK(layers.uploadBytes() == pixelBytes);
+    std::fprintf(stderr, "system_gpu_panel: DComp CPU fallback commit upload=%zu\n", layers.uploadBytes());
+
+    uint64_t returnTicket = 0;
+    CHECK(clearResident(firstStore, firstObject, redColor));
+    CHECK(firstStore.scanoutTicket(firstId, returnTicket));
+    CHECK(returnTicket != 0);
+    iuwp::Frame returned{};
+    returned.width = width;
+    returned.height = height;
+    returned.gpuTicket = returnTicket;
+    CHECK(worker.take(returned));
+    CHECK(returned.gpuTicket == 0);
+    CHECK(returned.adapterLuid == worker.channel->box().luid);
+    iuwp::Frame returnedFrame = returned;
+    layers.replace(cpuFrame, returnedFrame);
+    CHECK(paintComposition(layers, testWindow.handle, returnedFrame));
+    CHECK(layers.committedFrame());
+    CHECK(layers.uploadBytes() == 0);
+    std::fprintf(stderr, "system_gpu_panel: DComp return-to-GPU commit upload=%zu\n", layers.uploadBytes());
+    std::vector<uint8_t> returnedPixels;
+    CHECK(readSharedD3D11(returned, returnedPixels));
+    CHECK(pixelsMatch(returnedPixels, redColor));
+
+    // The backing advanced through the return ticket without altering the
+    // first redeemed snapshot. A final explicit CPU lock/upload reconciles the
+    // live backing and seed.
+    CHECK(firstStore.trap(firstGuest, 2, firstId, 0, seedOutA) == 0);
+    CHECK(firstGuest.seed(seedOutA) == 2);
+    CHECK(backingMatches(firstPixels, redColor));
+    CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
+    CHECK(firstGuest.seed(seedOutB) == 3);
+    CHECK(readResident(secondStore, secondObject, gpuPixels));
+    CHECK(pixelsMatch(gpuPixels, redColor));
+    return true;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc > 1 && std::wstring_view(argv[1]) == L"--gpu-worker")
+        return iuwp::gpu::runWorker(argc, argv);
+    try {
+        if (!runTest()) return 1;
+        std::puts("system_gpu_panel: GPU IOSurface/BootPanel/DirectComposition integration passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "system_gpu_panel: %s\n", error.what());
+        return 125;
+    }
+}

@@ -10,7 +10,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::shared::SharedMapping;
 
 pub use wsapple_abi::{
@@ -208,7 +208,7 @@ pub enum PageBacking {
     /// Worker-local RAM owned by the device, including aliases of its BAR.
     Device(DevicePage),
     /// A page in a cross-process OOL section. Retain it until the last alias is gone.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     Shared {
         mapping: Arc<SharedMapping>,
         offset: usize,
@@ -298,7 +298,7 @@ impl PageEntry {
             PageBacking::LazyZero => None,
             PageBacking::Anon(p) => Some((p.as_ptr(), GUEST_PAGE_SIZE as usize)),
             PageBacking::Device(p) => Some((p.ptr.as_ptr(), GUEST_PAGE_SIZE as usize)),
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             PageBacking::Shared { mapping, offset } => {
                 Some((mapping.page_ptr(*offset), GUEST_PAGE_SIZE as usize))
             }
@@ -321,7 +321,7 @@ impl PageEntry {
         match &self.backing {
             PageBacking::Anon(p) => p.as_mut_ptr(),
             PageBacking::Device(p) => p.ptr.as_ptr(),
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             PageBacking::Shared { mapping, offset } => mapping.page_ptr(*offset),
             _ => unreachable!("page has no writable backing"),
         }
@@ -1079,7 +1079,7 @@ impl VmSpace {
             PageBacking::LazyZero => AlignedPage16K::new_zeroed(),
             PageBacking::Anon(_) if !entry.cow => return,
             PageBacking::Device(_) => return,
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             PageBacking::Shared { .. } => return,
             PageBacking::Anon(p) => AlignedPage16K::from_slice(p.as_slice()),
             PageBacking::FileView {
@@ -1215,7 +1215,7 @@ impl VmSpace {
 
     /// Preflight a kernel result before writing its first byte. A bad user
     /// pointer must not partially update a structure or raise a CPU fault.
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
     pub fn copyout(&mut self, addr: u64, bytes: &[u8]) -> bool {
         if bytes.is_empty() {
             return true;
@@ -1329,7 +1329,7 @@ impl VmSpace {
             if !self.pages.contains_key(&vpn) {
                 return false;
             }
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
             if matches!(&self.pages[&vpn].backing, PageBacking::Shared { mapping, .. }
                 if mapping.is_read_only_file())
             {
@@ -1426,7 +1426,7 @@ impl VmSpace {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 impl VmSpace {
     /// Intersect current permissions across a page-aligned memory entry.
     /// Unlike a region query, a hole must not advance to the next mapping.

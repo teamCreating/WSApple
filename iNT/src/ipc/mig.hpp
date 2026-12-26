@@ -319,10 +319,15 @@ public:
             height != std::round(double(display.height) * display.scale) ||
             word(0xec) || word(0xf0) || word(0x14c) || word(0x150) ||
             word(0x154) != width || word(0x158) != height) return Store::unsupported;
+        if (auto error = surfaces.validateScanout(id, width, height, size_t(width) * 4)) return error;
         Frame frame{};
         frame.width = width;
         frame.height = height;
-        if (auto error = surfaces.snapshot(id, width, height, frame.bgra)) return error;
+        frame.boot.surface = id;
+        if (!surfaces.scanoutTicket(id, frame.gpuTicket)) return Store::busy;
+        frame.copyScanout = [&surfaces, id, width, height](uint8_t* pixels, size_t stride) {
+            return surfaces.copyTo(id, width, height, pixels, stride) == 0;
+        };
         if (!scanout(std::move(frame), token, id)) return 0xe00002bc; // kIOReturnError
         blackSwap = replace || black ? token : 0;
         primaryVisible = true;
@@ -745,7 +750,7 @@ public:
                           match->provider == "AppleDiagnosticDataAccessReadOnly";
             // The scanout-only panel cannot hot-plug a GPU. A successful empty
             // enumeration makes QuartzCore wait for one for 30 guest seconds.
-            if (scanout && display.available() && match->provider == "IOAcceleratorES" &&
+            if (!gpuService && scanout && display.available() && match->provider == "IOAcceleratorES" &&
                 m.id == idroid::gen::MIG_io_service_get_matching_services_bin)
                 return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
@@ -786,10 +791,7 @@ public:
     // The display bridge is local to this task. Never expose a guest
     // pointer to the UI thread, or copy the unused end of a padded row.
     template<class Read, class Write>
-    std::vector<uint8_t> submit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write,
-                                const std::function<uint32_t(bool)>& boardInstance = {}) {
-        // GPU and audio may run between a user input event and its one-shot UI reply.
-        // Consume no clipboard, document or caret state on this path.
+    std::vector<uint8_t> gpuSubmit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write) {
         if (m.id == IUWP_GPU_COMMAND) {
             if (!gpuCommand) return response(m, badId);
             static_assert(sizeof(IuwpGpuRequest) == 40);
@@ -799,15 +801,20 @@ public:
             const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect;
             const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect;
             const bool usesPixels = inputPixels || outputPixels;
+            const bool surface = q.op == IuwpSurfaceAttachment;
             const size_t size = size_t(q.width) * q.height * 4;
-            if (q.op < IuwpLibrary || q.op > IuwpDrawResident || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+            if (q.op < IuwpLibrary || q.op > IuwpSurfaceAttachment || q.length > IUWP_GPU_LIBRARY_LIMIT ||
                 bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
-                size > IUWP_GPU_MAX_BYTES || usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
-                q.pixels > UINT64_MAX - size) return response(m, invalidArgument);
+                size > IUWP_GPU_MAX_BYTES ||
+                (surface ? (!q.a || q.b || !q.width || !q.height || q.data || q.length || q.pixels)
+                         : (usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
+                            q.pixels > UINT64_MAX - size)))
+                return response(m, invalidArgument);
             gpuData.resize(q.length);
             if (q.length && !read(q.data, gpuData.data(), gpuData.size())) return response(m, 1);
-            gpuPixels.resize(size);
+            gpuPixels.clear();
+            if (usesPixels) gpuPixels.resize(size);
             if (inputPixels && !read(q.pixels, gpuPixels.data(), size)) return response(m, 1);
             const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, gpuData, q.width, q.height, gpuPixels)};
             if (outputPixels && result[0] && !write(q.pixels, gpuPixels.data(), size)) return response(m, 1);
@@ -831,6 +838,16 @@ public:
             if (!clearTexture(w, h, color, gpuPixels)) return response(m, 5);
             return response(m, write(address, gpuPixels.data(), size) ? 0 : 1);
         }
+        return response(m, badId);
+    }
+
+    template<class Read, class Write>
+    std::vector<uint8_t> submit(const idroid::ipc::MsgArgs& m, Bytes request, Read read, Write write,
+                                const std::function<uint32_t(bool)>& boardInstance = {}) {
+        // GPU and audio may run between a user input event and its one-shot UI reply.
+        // Consume no clipboard, document or caret state on this path.
+        if (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR)
+            return gpuSubmit(m, request, read, write);
         if (m.id == IUWP_AUDIO_OUTPUT) {
             if (!playAudio) return response(m, badId);
             if (request.size() != 48 || field<uint32_t>(request.data() + 24) != 0 ||

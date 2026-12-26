@@ -8,6 +8,17 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 脚本先执行 `wsapple-ipc` 和桥接库的全部单元测试，包括启动身份、镜像、服务端口和一次性发送权，再构建 DLL 与守护进程。已有 x64 宿主和 `wsm-sessiond.exe` 时，使用 `-Interop` 验证两端互操作。`-ExportSource` 导出的剪贴板源码包包含 `core/abi` 的 Rust、C++ 和常量定义，以便单独重建 VM 与 commpage。
 
+### Windows ARM64 系统启动桥
+
+在 x64 构建机安装 MSVC ARM64 工具和同版本 Rust 的 `aarch64-pc-windows-msvc` 标准库后，从 `iNT` 目录执行：
+
+```powershell
+rustup target add aarch64-pc-windows-msvc
+pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -BootArm64 -OutputDirectory build/arm64
+```
+
+将输出的 `iuwp_phase3.dll` 放到对应 ARM64 宿主旁边。此命令使用静态 CRT，仅构建启动桥，不运行 ARM64 客体测试。系统启动通过进程内内核及继承管道通信，不依赖 x64 会话守护程序。该 DLL 不提供 CPU 执行后端，也不说明已通过 ARM64 真机验收。导出匹配源码时同样传入 `-BootArm64` 和 `-ExportSource`。
+
 ### 多服务目录与显式客户端授权
 
 调试协调器可以用 `phase3-sessiond.exe --catalog PATH` 启动目录模式。JSON 中的 `services` 是 `{name, arguments}` 条目数组，`arguments` 是同目录原生 iNT 宿主的参数列表，包含固件、私有数据目录、来宾可执行文件及其参数。目录由可信 Windows 协调器编写。`clients` 是 `{id, services}` 条目数组，为每个客户端入口明确列出可以查询的名称。目录限 16 项服务和 32 个客户端入口。支持空查询授权、多个客户端入口共享同一服务和一个入口查询多个服务。

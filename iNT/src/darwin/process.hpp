@@ -129,6 +129,7 @@ class Process {
     uint32_t childTimeout = 0;
       bool supervised = false;
     bool childInteractive = false;
+    std::vector<std::string> systemEnvironment;
     std::function<Result(Mounts::Exec)> replaceImage;
     std::filesystem::path systemData;
     struct ThreadState {
@@ -1035,6 +1036,10 @@ class Process {
         namespace abi = spawn_abi;
         constexpr size_t offset = (abi::Descriptor::extensionCount - abi::Descriptor::macIndex) * 8;
         auto pointer = input.subspan(input.size() - offset, 8);
+        if (!block.size) {
+            if (block.pointer || field<uint64_t>(pointer.data())) return {EINVAL_, true};
+            return {0};
+        }
         if (!block.valid() || block.size < sizeof(abi::MacHeader) || block.size > kPage ||
             block.pointer > UINT64_MAX - block.size || field<uint64_t>(pointer.data()) != block.pointer)
             return {EINVAL_, true};
@@ -1075,7 +1080,22 @@ class Process {
     // Its on-disk UUID is not the UUID field in the metadata dictionary.
     Result checkApplicationContainer(const spawn_abi::Policy& policy, const std::vector<std::string>& env) {
         using namespace idroid::darwin;
-        if (!files.hasSystemData() || !spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
+        if (!files.hasSystemData()) return {EINVAL_, true};
+        if (policy.container.empty()) {
+            bool home = false;
+            for (std::string_view entry : env) {
+                if (!entry.starts_with("HOME=")) continue;
+                entry.remove_prefix(5);
+                if (home || (entry != "/var/mobile" && entry != "/private/var/mobile")) {
+                    if (ports.trace) std::fprintf(stderr, " app-container=home-mismatch");
+                    return {EACCES_, true};
+                }
+                home = true;
+            }
+            if (ports.trace) std::fprintf(stderr, " app-container=none home=%d", home);
+            return {0};
+        }
+        if (!spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
         bool home = false;
         for (std::string_view entry : env) {
             if (!entry.starts_with("HOME=")) continue;
@@ -1572,7 +1592,7 @@ class Process {
                                       [&](BootAudit audit) { return ports.markForeground(audit); },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
-                                      policy, ports.trace, registered);
+                                      policy, ports.trace, registered, systemEnvironment);
         if (child.error) return child;
         const auto pid = uint32_t(child.value);
         for (auto name : watchPorts) ports.watch(name, pid);
@@ -1921,22 +1941,47 @@ class Process {
     Result pathExtendedAttribute(const Args& a, bool set, bool remove) {
         using namespace idroid::darwin;
         if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
-        constexpr uint32_t noFollow = 1, create = 2, replace = 4;
+        constexpr uint32_t noFollow = 1, create = 2, replace = 4, showCompression = 0x20;
+        const bool getting = !set && !remove;
         auto flags = uint32_t(remove ? a[2] : a[5]);
-        if ((!remove && uint32_t(a[4])) || (flags & ~(noFollow | (set ? create | replace : 0))) ||
+        if ((!remove && uint32_t(a[4])) ||
+            (flags & ~(noFollow | (set ? create | replace : 0) | (getting ? showCompression : 0))) ||
             ((flags & create) && (flags & replace))) return {EINVAL_, true};
         std::string name;
         auto read = copyPath(a[1], name, 128, false);
         if (read.error) return read;
+        if (name.empty()) return {EINVAL_, true};
         unsigned index;
-        if (name == "com.apple.metadata:com_apple_backup_excludeItem") index = 0;
-        else if (name == "com.apple.MobileBackup") index = 1;
-        else return {ENOTSUP_, true};
+        bool backup = false;
+        if (name == "com.apple.metadata:com_apple_backup_excludeItem") { index = 0; backup = true; }
+        else if (name == "com.apple.MobileBackup") { index = 1; backup = true; }
+        else if (!getting) return {ENOTSUP_, true};
         auto fd = openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true);
         if (fd.error) return fd;
-        auto result = backupAttribute(fd.value, index, a, set, remove);
+        auto result = backup ? backupAttribute(fd.value, index, a, set, remove) : Result{ENOATTR_, true};
         files.close(fd.value);
         return result;
+    }
+
+    Result fileGetExtendedAttribute(const Args& a) {
+        using namespace idroid::darwin;
+        // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY, RESOLVE_BENEATH,
+        // and write-only CREATE/REPLACE flags on fgetxattr; only XATTR_SHOWCOMPRESSION (0x20) is valid.
+        if (uint32_t(a[4]) || (uint32_t(a[5]) & ~uint32_t(0x20))) return {EINVAL_, true};
+        std::string name;
+        auto read = copyPath(a[1], name, 128, false);
+        if (read.error) return read;
+        if (name.empty()) return {EINVAL_, true};
+        if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
+        if (children && credentials && files.systemMode()) {
+            if (name == "com.apple.metadata:com_apple_backup_excludeItem")
+                return backupAttribute(a[0], 0, a, false, false);
+            if (name == "com.apple.MobileBackup")
+                return backupAttribute(a[0], 1, a, false, false);
+        }
+        // Absent extended attributes on regular files/directories report ENOATTR (93),
+        // matching APFS (e.g. Security checking "com.apple.root.installed" on Mach-O fds).
+        return {ENOATTR_, true};
     }
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
@@ -1959,11 +2004,12 @@ class Process {
         constexpr uint32_t name = 1, device = 2, fsid = 4, type = 8, object = 0x20;
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
         constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, flags = 0x40000;
+        constexpr uint32_t userAccess = 0x00200000;
         constexpr uint32_t fileID = 0x02000000;
-        constexpr uint32_t fullPath = 0x08000000, returned = 0x80000000;
+        constexpr uint32_t fullPath = 0x08000000, dataProtect = 0x40000000, returned = 0x80000000;
         constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
-                                   accessed | owner | group | mode | flags | fileID | fullPath | returned;
+                                   accessed | owner | group | mode | flags | userAccess | fileID | fullPath | dataProtect | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
         struct Attributes {
             uint16_t count, reserved;
@@ -2100,7 +2146,7 @@ class Process {
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 3;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 1 + 2 + 2 + 1 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
@@ -2136,12 +2182,22 @@ class Process {
             if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
             if (attrs.common & flags) words[next++] = info.flags;
+            if (attrs.common & userAccess) {
+                // Effective R_OK (4) | W_OK (2) | X_OK (1), matching accessFile().
+                const bool sealed = files.readOnlyMount(fd.value);
+                const bool owned = !sealed && !files.device(fd.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
+                uint32_t permission = (uint32_t(info.mode) >> (owned ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0)) & 7u;
+                if (sealed) permission &= ~2u;
+                words[next++] = permission;
+            }
             if (attrs.common & fileID) {
                 words[next++] = uint32_t(info.ino);
                 words[next++] = uint32_t(info.ino >> 32);
             }
             size_t pathRef = next;
             if (attrs.common & fullPath) next += 2;
+            // DATA_PROTECT_FLAGS: class D (4), matching F_GETPROTECTIONCLASS.
+            if (attrs.common & dataProtect) words[next++] = 4;
             // Mixed requests are common during URL traversal. Only mark the
             // applicable group as returned, even when reserving invalid slots.
             auto dirs = options & packInvalid ? attrs.directory : dirBits;
@@ -2281,6 +2337,13 @@ class Process {
         while (done < length) {
             size_t count = std::min<uint64_t>(sizeof chunk, length - done);
             if (writing) memory.read(addr + done, chunk, count);
+            // launchd often redirects worker stderr to /dev/null. Preserve the
+            // bounded, single-line Metal diagnostics in the per-task trace.
+            if (!console && writing && fd == 2 && ports.trace && children && !done &&
+                count == length && count >= 9 && count < 256 && !std::memcmp(chunk, "iUWPGPU ", 8) &&
+                chunk[count - 1] == '\n' && std::all_of(chunk, chunk + count - 1,
+                    [](uint8_t ch) { return ch >= 32 && ch < 127; }))
+                std::fprintf(stderr, " %.*s", int(count - 1), reinterpret_cast<const char*>(chunk));
             Result result{};
             if (console) {
                 result.value = std::fwrite(chunk, 1, count, files.standardOutput(fd) ? stdout : stderr);
@@ -2607,11 +2670,12 @@ class Process {
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
                           uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
-                          std::shared_ptr<void>* fileTransport = nullptr,
+                          std::shared_ptr<void>* fileTransport = nullptr, std::shared_ptr<void>* fileTail = nullptr,
                           std::vector<uint8_t>* filePages = nullptr) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
+        bool readOnly = true;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p)) return krAddress;
             const auto& page = pages.at(p);
@@ -2629,6 +2693,7 @@ class Process {
                 if (filePages->empty()) filePages->resize(size / kPage);
                 (*filePages)[(p - source) / kPage] = 1;
             }
+            if ((page.prot & 2) || page.purgeState) readOnly = false;
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
@@ -2645,34 +2710,60 @@ class Process {
             // A section must cover the same contiguous backing at every
             // address. Only a complete, unchanged session view can be reused.
             const auto& first = pages.at(source);
-            bool contiguous = bool(first.view);
-            for (auto p = source + kPage; contiguous && p < source + size; p += kPage) {
-                const auto& page = pages.at(p);
-                contiguous = page.purgeState == first.purgeState && sameViewAt(first.view, page.view, p - source);
+            uint64_t contiguous = first.view ? kPage : 0;
+            for (; contiguous && contiguous < size; contiguous += kPage) {
+                const auto& page = pages.at(source + contiguous);
+                if (page.purgeState != first.purgeState || !sameViewAt(first.view, page.view, contiguous)) break;
             }
-            if (contiguous) {
-                *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
-                // A regular file can provide an independent, read-only section
-                // bounded to the requested prefix. Never copy it into RAM.
-                if (!*sessionAddress && fileTransport && dataShare && !dataOffset && access == 1) {
-                    auto file = std::get_deleter<Files::FileReader>(first.view);
-                    if (file && file->base == first.view.get() && size <= file->length)
-                        *fileTransport = ports.fileReader(*sessionAddress, uint32_t(size), file->handle.get());
+            if (contiguous == size) *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
+            // Map complete pages from the file itself. A split final page
+            // must be the exact padded EOF page of this same VFS view.
+            if (!*sessionAddress && fileTransport && dataShare && !dataOffset && access == 1) {
+                auto file = std::get_deleter<Files::FileReader>(first.view);
+                if (file && file->base == first.view.get() && contiguous <= file->length) {
+                    if (fileTail && contiguous == file->length && size == contiguous + kPage) {
+                        const auto& last = pages.at(source + contiguous).view;
+                        auto page = file->tail.lock();
+                        if (page && last.get() == page->bytes.data() && !last.owner_before(page) &&
+                            !page.owner_before(last)) {
+                            if (!page->transport) {
+                                uint64_t address = 0;
+                                page->transport = ports.readerMapping(address, kPage, 0);
+                                if (!page->transport) return krSpace;
+                                std::memcpy(page->transport.get(), page->bytes.data(), kPage);
+                            }
+                            *fileTail = page->transport;
+                        }
+                    }
+                    if (contiguous == size || (fileTail && *fileTail))
+                        *fileTransport = ports.fileReader(*sessionAddress, uint32_t(contiguous), file->handle.get());
                 }
+            }
+            // QuartzCore also creates read-only data-address entries for non-zero
+            // slices of mapped files (e.g. SBIconLocal slots) or imported read-only
+            // leases (e.g. iconservicesagent -> SpringBoard -> backboardd). Snapshot
+            // immutable read-only pages into a fresh session reader mapping without
+            // replacing the source's live views (promotePages skips pages with views).
+            if (!*sessionAddress && dataShare && access == 1 && readOnly) {
+                transport = ports.readerMapping(*sessionAddress, uint32_t(size), dataOffset);
+                if (transport && filePages) filePages->clear();
             }
         }
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);
         for (auto p = source; p < source + size; p += kPage) {
             const auto& page = pages.at(p);
-            if (page.view) backing.push_back(page.view);
-            else if (transport || (section && *section)) {
-                auto& view = transport ? transport : (*section)->view;
-                auto data = static_cast<uint8_t*>(view.get()) + (p - source);
+            if (transport) {
+                auto data = static_cast<uint8_t*>(transport.get()) + (p - source);
+                if (page.view) std::memcpy(data, page.view.get(), kPage);
+                else memory.read(p, data, kPage);
+                backing.emplace_back(transport, data);
+            } else if (page.view) backing.push_back(page.view);
+            else if (section && *section) {
+                auto data = static_cast<uint8_t*>((*section)->view.get()) + (p - source);
                 memory.read(p, data, kPage);
-                backing.emplace_back(view, data);
-            }
-            else {
+                backing.emplace_back((*section)->view, data);
+            } else {
                 auto storage = std::make_shared<Storage>();
                 memory.read(p, storage->bytes, kPage);
                 backing.emplace_back(storage, storage->bytes);
@@ -3404,6 +3495,7 @@ public:
             childTimeout = paths.timeoutMs;
             supervised = paths.supervised;
             childInteractive = paths.interactive;
+            systemEnvironment = paths.systemEnvironment;
         }
         if (paths.systemPid) ports.selfPid = paths.systemPid;
         if (paths.notificationService) {
@@ -3467,6 +3559,9 @@ public:
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                    if (!paths.metalBundle.empty() && children && ports.enableMetal(children->graphics) && ports.trace)
+                        std::fprintf(stderr, "system-gpu pid=%u path=%s adapter=%s\n", ports.selfPid,
+                                     executablePath.c_str(), ports.kernel.gpuName.c_str());
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
@@ -3498,6 +3593,9 @@ public:
                             if (log) std::fprintf(stderr, "\nsystem-scanout pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", pid, version, token, surface,
                                 frame.width, frame.height, stamp.sequence);
+                            if (log && frame.gpuTicket) std::fprintf(stderr,
+                                "system-gpu scanout pid=%u sequence=%u ticket=%llu\n", pid, stamp.sequence,
+                                static_cast<unsigned long long>(frame.gpuTicket));
                             return true;
                         };
                     }
@@ -4207,6 +4305,7 @@ public:
         case B_fstat64: return statFile(a[0], a[1], false);
         case B_getxattr: case B_setxattr: case B_removexattr:
             return pathExtendedAttribute(a, number == B_setxattr, number == B_removexattr);
+        case B_fgetxattr: return fileGetExtendedAttribute(a);
         case B_flistxattr: {
             // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
             constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;

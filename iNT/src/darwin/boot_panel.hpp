@@ -42,6 +42,7 @@ private:
         Contacts contacts;
         Button button;
         uint32_t offToken;
+        uint64_t gpuTicket;
     };
     struct Lock {
         Header* owner = nullptr;
@@ -294,6 +295,7 @@ public:
         shared->contacts = {};
         generation = 0;
         std::fill_n(reinterpret_cast<uint32_t*>(shared + 1), bytes / 4, 0xff000000u);
+        shared->gpuTicket = 0;
         shared->stamp = {pid, audit, token, 0, shared->stamp.sequence + 1};
         shared->offToken = 0;
         resetButton();
@@ -302,8 +304,7 @@ public:
 
     bool publish(const Frame& frame, Stamp& next) {
         if (section || next.pid <= 1 || next.version <= 1 || !next.token || !next.surface ||
-            frame.width != width || frame.height != height || frame.layers != 1 ||
-            frame.bgra.size() != bytes) return false;
+            frame.width != width || frame.height != height || frame.layers != 1) return false;
         Lock lock(shared);
         if (!lock.owner || shared->stamp.sequence == UINT32_MAX) return false;
         const bool takeover = !owns(next.pid, next.version);
@@ -317,7 +318,12 @@ public:
         }
         next.sequence = shared->stamp.sequence + 1;
         next.epoch = start ? next.sequence : shared->stamp.epoch;
-        std::memcpy(shared + 1, frame.bgra.data(), bytes);
+        if (!frame.gpuTicket) {
+            if (frame.bgra.size() == bytes) std::memcpy(shared + 1, frame.bgra.data(), bytes);
+            else if (!frame.copyScanout || !frame.copyScanout(reinterpret_cast<uint8_t*>(shared + 1), size_t(width) * 4))
+                return false;
+        }
+        shared->gpuTicket = frame.gpuTicket;
         shared->stamp = next;
         if (start) {
             shared->offToken = 0;
@@ -334,8 +340,11 @@ public:
         frame = {};
         frame.width = width;
         frame.height = height;
-        frame.bgra.resize(bytes);
-        std::memcpy(frame.bgra.data(), shared + 1, bytes);
+        frame.gpuTicket = shared->gpuTicket;
+        if (!frame.gpuTicket) {
+            frame.bgra.resize(bytes);
+            std::memcpy(frame.bgra.data(), shared + 1, bytes);
+        }
         stamp = shared->stamp;
         frame.boot = stamp;
         consumed = stamp;

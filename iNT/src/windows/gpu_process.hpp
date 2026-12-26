@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "gpu.hpp"
+
+namespace iuwp::gpu {
+inline int runWorker(int argc, wchar_t** argv) {
+    if (argc != 6) return 125;
+    try {
+        Handles handles{};
+        for (size_t i = 0; i < handles.size(); ++i) {
+            wchar_t* end = nullptr;
+            handles[i] = std::wcstoull(argv[2 + i], &end, 10);
+            if (!handles[i] || *end) return 125;
+        }
+        Channel channel(handles);
+        auto& box = channel.box();
+        std::wstring path(32768, 0);
+        auto n = GetEnvironmentVariableW(L"WSM_REIMS_DLL", path.data(), DWORD(path.size()));
+        if (!n || n >= path.size()) return 125;
+        path.resize(n);
+        Broker broker(path, box);
+        if (!SetEvent(channel.replyEvent())) return 125;
+        while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
+            bool quit = box.request.op == stop;
+            box.reply = quit ? Reply{1} : broker.dispatch(box);
+            if (!SetEvent(channel.replyEvent())) return 125;
+            if (quit) return 0;
+        }
+    } catch (const std::exception& e) { std::fprintf(stderr, "gpu-host: %s\n", e.what()); }
+    return 125;
+}
+
+class Worker {
+    Handle job{CreateJobObjectW(nullptr, nullptr)}, process;
+    static void check(bool ok) { if (!ok) throw std::runtime_error("cannot start GPU worker"); }
+public:
+    std::shared_ptr<Channel> channel = std::make_shared<Channel>();
+    Worker() {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(job && SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof limits));
+        Handles inherited{};
+        auto copies = channel->inherit(inherited);
+        SIZE_T size = 0;
+        InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+        std::vector<uint8_t> storage(size);
+        auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+        check(InitializeProcThreadAttributeList(list, 2, 0, &size));
+        std::unique_ptr<std::remove_pointer_t<decltype(list)>, decltype(&DeleteProcThreadAttributeList)>
+            cleanup(list, DeleteProcThreadAttributeList);
+        HANDLE owner = job.get();
+        check(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited.data(),
+                                        sizeof inherited, nullptr, nullptr));
+        check(UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, &owner, sizeof owner, nullptr, nullptr));
+        std::wstring host(32768, 0), cmd = L"iuwp --gpu-worker";
+        auto n = GetModuleFileNameW(nullptr, host.data(), DWORD(host.size()));
+        check(n && n < host.size());
+        host.resize(n);
+        for (auto h : inherited) cmd += L" " + std::to_wstring(h);
+        STARTUPINFOEXW startup{};
+        startup.StartupInfo.cb = sizeof startup;
+        startup.lpAttributeList = list;
+        PROCESS_INFORMATION pi{};
+        check(CreateProcessW(host.c_str(), cmd.data(), nullptr, nullptr, TRUE,
+                             EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr, nullptr, &startup.StartupInfo, &pi));
+        Handle thread(pi.hThread);
+        process.reset(pi.hProcess);
+        HANDLE wait[] = {channel->replyEvent(), pi.hProcess};
+        check(WaitForMultipleObjects(2, wait, FALSE, 30000) == WAIT_OBJECT_0 && channel->box().luid);
+    }
+    bool take(Frame& frame, Frame* capture = nullptr) {
+        Request request{acquire};
+        request.key = frame.gpuTicket;
+        if (capture) {
+            request.width = frame.width;
+            request.height = frame.height;
+            if (!request.valid() || !request.bytes()) return false;
+            capture->width = request.width;
+            capture->height = request.height;
+            capture->boot = frame.boot;
+            capture->bgra.resize(request.bytes());
+        }
+        auto h = channel->call(request, {}, capture ? std::span(capture->bgra) : std::span<uint8_t>{}).value;
+        HANDLE local = nullptr;
+        if (!h || !DuplicateHandle(process.get(), reinterpret_cast<HANDLE>(h), GetCurrentProcess(),
+                                    &local, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+        frame.sharedTexture.reset(local, Close{});
+        frame.adapterLuid = channel->box().luid;
+        frame.gpuTicket = 0;
+        return true;
+    }
+    ~Worker() {
+        if (WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT && channel->call({stop}).result)
+            WaitForSingleObject(process.get(), 3000);
+    }
+};
+} // namespace iuwp::gpu

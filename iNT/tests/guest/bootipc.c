@@ -63,31 +63,44 @@ static int queue_receive(unsigned m[32], unsigned port, unsigned id, unsigned si
            queue_message(m, port, id, size, pid, version);
 }
 
-// Export two pages from the start of a larger read-only file mapping.
-// Keep only an independently opened writable view for the later update.
+enum { partial_file_bytes = 16384 + 0xc73 };
+
+static int check_file_reader(const volatile unsigned *pixels, unsigned child, unsigned expected) {
+    if (pixels[0] != expected) return 0;
+    if (child == 2) return pixels[last_word] == ~expected;
+    const volatile unsigned char *bytes = (const volatile unsigned char*)pixels;
+    if (bytes[partial_file_bytes - 1] != 'T') return 0;
+    for (unsigned i = partial_file_bytes; i < reader_bytes; ++i)
+        if (bytes[i]) return 0;
+    return 1;
+}
+
+// Child 2 exports a prefix of a larger mapping. Child 3 ends partway through
+// page two and keeps only the complete first page mapped for writable updates.
 static int send_file_reader(unsigned task, unsigned reply, unsigned target, unsigned pid) {
     const word path = (word)(pid == 2 ? "/var/layer-a" : "/var/layer-b");
-    const unsigned size = 3 * 16384;
+    const unsigned size = pid == 2 ? 3 * 16384 : partial_file_bytes;
     long writer = call(5, path, 0xa02, 0600, 0, 0, 0);
     if (writer < 0 || call(201, writer, size, 0, 0, 0, 0)) return 172;
+    if (pid != 2 && call(154, writer, (word)"T", 1, size - 1, 0, 0) != 1) return 172;
     long reader = call(5, path, 0, 0, 0, 0, 0);
     if (reader < 0) return 173;
     long source = call(197, 0, size, 1, 0x40001, reader, 0);
-    long edit = call(197, 0, size, 3, 0x40001, writer, 0);
+    long edit = call(197, 0, pid == 2 ? size : 16384, 3, 0x40001, writer, 0);
     if (source <= 0 || source % 16384 || edit <= 0 || call(6, reader, 0, 0, 0, 0, 0) ||
         call(6, writer, 0, 0, 0, 0, 0)) return 174;
     volatile unsigned *pixels = (volatile unsigned*)edit;
     pixels[0] = pid;
-    pixels[last_word] = ~pid;
+    if (pid == 2) pixels[last_word] = ~pid;
     unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                         reader_bytes - 1,0,(unsigned)source,(unsigned)(source >> 32),0x500001};
+                         pid == 2 ? reader_bytes - 1 : size,0,(unsigned)source,(unsigned)(source >> 32),0x500001};
     if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) || make[1] != 56 || !make[7] ||
         make[12] != reader_bytes || make[13] || call(73, source, size, 0, 0, 0, 0)) return 175;
     unsigned offer[32] = {0x80001513,40,target,reply,0,794,1,make[7],0,19u<<16};
     if (call(-31, (word)offer, 0x103, 40, sizeof offer, reply, 3000) || offer[5] != 795 ||
         call(-18, task, make[7], 0, 0, 0, 0)) return 176;
     pixels[0] = pid + 1;
-    pixels[last_word] = ~(pid + 1);
+    if (pid == 2) pixels[last_word] = ~(pid + 1);
     unsigned written[32] = {0x1513,24,target,reply,0,796};
     if (call(-31, (word)written, 0x103, 24, sizeof written, reply, 3000) || written[5] != 797)
         return 177;
@@ -115,7 +128,8 @@ static int receive_file_reader(unsigned task, unsigned reply, unsigned port, uns
         }
         if (map[1] != 44 || map[8]) return 182;
         word address = map[9] | ((word)map[10] << 32);
-        if (!address || address % 16384 || call(74, address, reader_bytes, 3, 0, 0, 0) != -13)
+        if (!address || address % 16384 || call(74, address, reader_bytes, 3, 0, 0, 0) != -13 ||
+            call(74, address + 16384, 16384, 3, 0, 0, 0) != -13)
             return 183;
         unsigned char states[2];
         if (call(78, address, reader_bytes, (word)states, 0, 0, 0) ||
@@ -124,10 +138,10 @@ static int receive_file_reader(unsigned task, unsigned reply, unsigned port, uns
     }
     const volatile unsigned *pixels = *result;
     unsigned ready[] = {18,24,request[2],0,0,795};
-    if (call(-18, task, request[7], 0, 0, 0, 0) || pixels[0] != child || pixels[last_word] != ~child ||
+    if (call(-18, task, request[7], 0, 0, 0, 0) || !check_file_reader(pixels, child, child) ||
         call(-31, (word)ready, 1, sizeof ready, 0, 0, 0)) return 184;
     if (!queue_receive(request, port, 796, 24, child, version) || !request[2] ||
-        pixels[0] != child + 1 || pixels[last_word] != ~(child + 1)) return 185;
+        !check_file_reader(pixels, child, child + 1)) return 185;
     unsigned done[] = {18,24,request[2],0,0,797};
     return call(-31, (word)done, 1, sizeof done, 0, 0, 0) ? 186 : 0;
 }
@@ -1020,7 +1034,7 @@ int main(int argc, char **args, char **env) {
         }
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child ||
             status != (37 << 8) || call(7, child, (word)&status, 1, 0, 0, 0) != -10) return 9;
-        if (file_view && (file_view[0] != child + 1 || file_view[last_word] != ~(child + 1) ||
+        if (file_view && (!check_file_reader(file_view, child, child + 1) ||
             call(73, (word)file_view, reader_bytes, 0, 0, 0, 0))) return 187;
         if (consumer) {
             unsigned mode = 2;

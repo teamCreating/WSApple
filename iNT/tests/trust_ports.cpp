@@ -485,6 +485,69 @@ static int digitizerRPC() {
     return 0;
 }
 
+static int metalRPC() {
+    Guest guest;
+    iuwp::Ports app(123);
+    app.enableIOKit();
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), host = trap(M_host_self_trap), reply = trap(M_mach_reply_port);
+    auto& msg = guest.words;
+    auto rpc = [&](uint32_t dest, uint32_t id, std::span<const uint32_t> body = {}) {
+        uint32_t size = uint32_t(24 + body.size_bytes());
+        uint32_t head[]{0x1513, size, dest, reply, 0, id};
+        std::memcpy(msg, head, sizeof head);
+        std::ranges::copy(body, msg + 6);
+        return trap(M_mach_msg_trap, {0, 0x103, size, 208, reply, 1000});
+    };
+    CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
+    auto main = msg[7];
+    uint32_t match[15]{0, 1, 48, 0xd3, 0x81000001, 0x08000010};
+    std::memcpy(match + 6, "IOProviderClass", 16);
+    match[10] = 0x8900000f;
+    std::memcpy(match + 11, "IOAcceleratorES", 15);
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && !msg[7]);
+    // Only the device and worker are synthetic. Acquire the actual send right
+    // through IOKit and keep one reference after Metal releases its own.
+    // The compositor has both scanout and an accelerator on a GPU boot.
+    app.setDisplay({393, 852, 3});
+    app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
+    app.kernel.gpuService = 0x800003;
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, match) && msg[1] == 40 && msg[7]);
+    auto iterator = msg[7];
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7] == app.kernel.gpuService);
+    auto gpu = msg[7];
+    CHECK(!rpc(gpu, MIG_io_registry_entry_get_registry_entry_id) && !msg[8] && msg[9] == gpu && msg[10] == 1);
+    CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, gpu, 0, 1}));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, gpu}));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, iterator}));
+    unsigned calls = 0;
+    app.kernel.clearTexture = [&](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> pixels) {
+        ++calls;
+        if (w != 1 || h != 1 || c.red != 1 || c.green || c.blue || c.alpha != 1 || pixels.size() != 4) return false;
+        pixels[2] = pixels[3] = 255;
+        return true;
+    };
+    uint32_t clear[14]{0, 1, 256, 0, 1, 1};
+    IuwpClearColor red{1, 0, 0, 1};
+    std::memcpy(clear + 6, &red, sizeof red);
+    CHECK(!rpc(main, IUWP_GPU_CLEAR, clear) && int32_t(msg[8]) == -303 && !calls);
+    CHECK(!rpc(gpu, IUWP_GPU_CLEAR, clear) && msg[1] == 36 && msg[5] == IUWP_GPU_CLEAR + 100 &&
+          !msg[8] && msg[64] == 0xffff0000 && calls == 1);
+    app.kernel.gpuCommand = [&](uint32_t op, uint32_t a, uint32_t b, auto data, uint32_t w, uint32_t h, auto pixels) {
+        ++calls;
+        return op == IuwpSurfaceAttachment && a == 42 && !b && data.empty() && w == 8 && h == 4 && pixels.empty()
+            ? 123u : 0u;
+    };
+    uint32_t command[12]{0, 1, 0, 0, 0, 0, IuwpSurfaceAttachment, 42, 0, 0, 8, 4};
+    CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && msg[1] == 40 && msg[5] == IUWP_GPU_COMMAND + 100 &&
+          !msg[8] && msg[9] == 123 && calls == 2);
+    command[4] = 256; // IOSurface attachment must not carry a guest pixel pointer.
+    CHECK(!rpc(gpu, IUWP_GPU_COMMAND, command) && msg[8] == 4 && calls == 2);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, gpu}));
+    CHECK(rpc(gpu, IUWP_GPU_CLEAR, clear) == idroid::ipc::MACH_SEND_INVALID_DEST && calls == 2);
+    return 0;
+}
+
 static int keyStoreQueries() {
     Guest guest;
     iuwp::Ports app(123);
@@ -1211,7 +1274,10 @@ static int mobileFramebuffer() {
         if (++attempts == 1 || surface != source || token != wait[4]) return false;
         BootPanel::Stamp stamp{13, 23, token, surface, 0};
         if (!producer.publish(frame, stamp)) return false;
-        captured = std::move(frame);
+        captured.width = frame.width;
+        captured.height = frame.height;
+        captured.bgra.resize(size_t(frame.width) * frame.height * 4);
+        if (!frame.copyScanout || !frame.copyScanout(captured.bgra.data(), size_t(frame.width) * 4)) return false;
         return true;
     };
     // A compositor's initial power-off clears three empty layers. No
@@ -3509,6 +3575,7 @@ int main(int argc, char **argv) {
     CHECK(!ioNotifications(false));
     CHECK(!ioNotifications(true));
     CHECK(!digitizerRPC());
+    CHECK(!metalRPC());
     CHECK(!keyStoreQueries());
     CHECK(!systemPower());
     CHECK(!deviceTreeButtons(false));

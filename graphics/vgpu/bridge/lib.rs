@@ -2,6 +2,7 @@
 //! this DLL, including all allocations owned by the Rust 1.98.1 toolchain.
 mod control;
 mod draw;
+mod shared;
 
 use reims_vgpu_vulkan::{
     RtPlatform,
