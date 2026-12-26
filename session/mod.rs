@@ -190,22 +190,17 @@ impl Session<'_> {
         let mut command = Command::new(host);
         // A caller might itself be a worker. Do not join its session or
         // inherit its service permissions when starting another environment.
-        for name in [
-            "WSM_SESSION",
-            "WSM_SESSION_JOB",
-            "WSM_DATA_DIR",
-            "WSM_PHASE5",
-            "WSM_GRAPHICS_PROBE",
-            "WSM_LAUNCHSERVICES_PROBE",
-            "IUWP_BOOT_SESSION",
-            "IUWP_BOOT_TRACE_DIR",
-            "IUWP_BOOT_IPC_TRACE",
-            "IUWP_SUPERVISED",
-            "IUWP_IPC_SERVICE",
-            "IUWP_IPC_SERVICES",
-            "IUWP_PRIVATE_APP_GROUP",
-            "IUWP_KEEP_SERVICE",
-        ] {
+        for name in include_str!("../iNT/tools/session-variables.txt")
+            .lines()
+            .chain([
+                "WSM_SESSION_JOB",
+                "WSM_DATA_DIR",
+                "WSM_PHASE5",
+                "WSM_GRAPHICS_PROBE",
+                "WSM_LAUNCHSERVICES_PROBE",
+                "IUWP_PRIVATE_APP_GROUP",
+            ])
+        {
             command.env_remove(name);
         }
         command

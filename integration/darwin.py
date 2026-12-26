@@ -81,6 +81,8 @@ def run_matrix(iuwp, wsm, launcher=None):
         (runtime / "cache").mkdir()
         binaries = runtime / "rootfs" / "bin"
         binaries.mkdir(parents=True)
+        home = runtime / "home"
+        home.mkdir()
         image = executable()
         # Keep the payload identical, but mark the second image as x86_64.
         foreign = image[:4] + struct.pack("<I", 0x01000007) + image[8:]
@@ -88,13 +90,13 @@ def run_matrix(iuwp, wsm, launcher=None):
             path = binaries / name
             path.write_bytes(payload)
             for platform, host, args in (
-                ("ios", iuwp, [path]),
+                ("ios", iuwp, ["--home", home, "--bundle-id", "com.example.Probe", path]),
                 ("macos", wsm, ["run", "--runtime", runtime, "--", f"/bin/{name}"]),
             ):
                 yield check(platform, "direct", [host.resolve(), *args], runtime, env, name, payload)
                 if launcher:
                     # The launcher must remove inherited private session state.
-                    inherited = dict(env, WSM_SESSION="invalid-test-session", WSM_PHASE5="1")
+                    inherited = dict(env, WSM_SESSION="invalid-test-session", WSM_PHASE5="1", IUWP_SUPERVISED="1")
                     command = ["pwsh", "-NoProfile", "-File", launcher.resolve(), platform, *args]
                     yield check(platform, "launcher", command, runtime, inherited, name, payload)
 

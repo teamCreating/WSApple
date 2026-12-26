@@ -45,8 +45,7 @@ HOSTS = {0x8664: "iuwp.exe", 0xAA64: "iuwp-arm64.exe"}  # IMAGE_FILE_MACHINE_AMD
 NETWORK_MODES = ("off", "loopback", "client")
 PASTEBOARD_MODES = ("off", "local", "isolated")
 PRIVATE_PASTEBOARD = "org.iuwp.private-pasted"
-SESSION_ENVIRONMENT = ("WSM_SESSION", "IUWP_IPC_SERVICE", "IUWP_IPC_SERVICES", "IUWP_KEEP_SERVICE",
-                       "IUWP_SUPERVISED", "IUWP_BOOT_SESSION", "IUWP_BOOT_TRACE_DIR", "IUWP_BOOT_IPC_TRACE")
+SESSION_ENVIRONMENT = tuple(Path(__file__).with_name("session-variables.txt").read_text(encoding="ascii").splitlines())
 PASTEBOARD_TRANSFER_KEYS = ("export-pasteboard", "import-pasteboard")
 
 

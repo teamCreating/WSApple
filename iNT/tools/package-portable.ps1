@@ -138,7 +138,7 @@ try {
     foreach ($relative in $nativeHost, 'Runtime/iUWPUIKit.dylib', 'Runtime/iUWPPasteboard.dylib') {
         Copy-PayloadFile "$runtime/$relative" "build/$relative"
     }
-    foreach ($relative in 'tools/ipa.py', 'tools/ipa_icons.py', 'tools/container.paths',
+    foreach ($relative in 'tools/ipa.py', 'tools/ipa_icons.py', 'tools/container.paths', 'tools/session-variables.txt',
                           'third_party/idroid/scripts/ipa_preflight.py') {
         Copy-PayloadFile "$root/$relative" $relative
     }

@@ -2611,3 +2611,7 @@ A 24C69 system run verified launchd and the target images, including SpringBoard
 Reviewed origin/main at 9a7d022. Compared all 830 tracked blobs and scanned 622 source files for matching blocks and similar function bodies. Followed callers across the two runtimes, tools and tests. Recorded evidence, ownership boundaries and regression suggestions in [the duplicate implementation review](docs/duplicate-implementations.md). Kept the review separate from changes to runtime behavior.
 
 The independent iOS launcher retained IUWP_SUPERVISED and changed the firmware-free sample's exit from 37 to 125. WSM writev skipped the last byte of a first vector larger than 16 MiB and wrote the next vector. Both observations were repeated locally on Windows x64. The existing Darwin matrix passed. APFS root selection differs in source and still needs a volume fixture to check its effect. The WSM release build passed after restoring the local CMake install prefix to the Cargo output directory. Verified all 65 links in the review. Local scan tables and probes remain under .local/audit-9a7d022.
+
+## 2026-12-26 20:14:55 UTC+08:00 · Clear inherited supervision on independent launches
+
+Shared the independent session variable list between the root, workspace and IPA launchers and included it in both iNT kits. Kept workspace-only data and launch options separate. The firmware-free launcher probe failed with exit 125 before the fix and returned 37 afterward. The Darwin matrix, Quick and both Phase 1 workspace probes passed.

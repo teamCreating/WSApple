@@ -28,8 +28,8 @@ if (!(Test-Path -LiteralPath $start.FileName -PathType Leaf)) {
 
 # The two session protocols share an environment variable name, but their
 # capabilities cannot be reused across independent launches.
-foreach ($key in 'WSM_SESSION', 'WSM_SESSION_JOB', 'WSM_PHASE5', 'IUWP_IPC_SERVICE',
-                  'IUWP_IPC_SERVICES', 'IUWP_PRIVATE_APP_GROUP', 'IUWP_KEEP_SERVICE') {
+$private = Get-Content -LiteralPath "$PSScriptRoot/iNT/tools/session-variables.txt"
+foreach ($key in $private + @('WSM_SESSION_JOB', 'WSM_PHASE5', 'IUWP_PRIVATE_APP_GROUP')) {
     [void]$start.Environment.Remove($key)
 }
 for ($index = 1; $index -lt $args.Count; ++$index) { $start.ArgumentList.Add($args[$index]) }

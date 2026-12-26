@@ -126,7 +126,7 @@ def package():
              BUILD / "pac-template", BUILD / "libadd.dylib",
              ROOT / "tests/network.py", BUILD / "internet", BUILD / "netcheck", BUILD / "socketpair",
              BUILD / "necp", BUILD / "dnssd", BUILD / "kqread",
-             ROOT / "tools/ipa.py", ROOT / "tools/container.paths",
+             ROOT / "tools/ipa.py", ROOT / "tools/container.paths", ROOT / "tools/session-variables.txt",
              ROOT / "third_party/idroid/scripts/ipa_preflight.py"]
     files.extend(BUILD / guest for guest, _, _ in TRANSLATED_CASES)
     for project in ("idroid", "ioswine", "x86sim"):
