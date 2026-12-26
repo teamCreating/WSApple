@@ -1307,3 +1307,15 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 真实 backboardd 是 arm64e，普通 arm64 插件在只读检查后即被卸载。arm64e 的传统绑定格式又在 dlopen 报 bad bind opcode。改用带 PAC 的 Clang arm64e 对象，按 arm64e.py 的模式转换 LLD 生成的链式修复，给类、父类、只读元数据和方法列表添加 Darwin ABI 所需的认证重定位，最后生成本插件的 ad-hoc 签名。未关闭宿主验证，也未改动系统固件。
 - 新增 tests/gpu/load.c，以 --sysroot 和 --host 运行 tests/gpu_bundle.py 时在临时目录调用固件 dyld 并检查 IUWPGPUDevice 注册，成功后再部署。24C69 实测 arm64e Metal plug-in loaded；codesign.exe 验证 169856 字节共 42 页，拒绝损坏副本。
 - build/phase5a-gpu-b 的传统绑定只完成可执行映射，随后被卸载；build/phase5a-gpu-c 中 backboardd 已执行到设备初始化，但查询 org.iuwp.gpu 时在 libxpc 触发 SIGTRAP，后续直接复用 IOAcceleratorES 端口。
+
+## 2026-12-26 11:29:17 UTC+08:00 · Phase 5A · 只读 memory-entry 切片快照与 com.apple.cts.plugin（home6 达成主屏图标与 Settings UI）
+
+- **根因 1 修复（`iNT/src/darwin/process.hpp` `Process::capturePages`）**：对 `permission=0x500001`（`dataShare=true`、`access=1`）的已映射只读页（非零文件偏移切片如 `SBIconLocal` 槽位，或从 `iconservicesagent` 导入的只读 `SectionRelease` 租约），若偏移 0 `fileReader`/`fileTail` 路径未命中且全部源页均为只读且无 `purgeState`，则快照进全新的 `ports.readerMapping`（`promotePages` 跳过已有 `view` 的源页，不覆盖发送方映射；保留偏移 0 `fileReader` 快速路径）。修复了 `SpringBoard(18)` 向 `backboardd(17)` 提交 CoreAnimation 帧时的 `MACH_SEND_INVALID_MEMORY`（`kr=0x1000000c`）。
+- **固件清单与提取（`iNT/tools/firmware/phase5a.paths`）**：新增并提取 `System/Library/UserEventPlugins/com.apple.cts.plugin` 与 `_CodeSignature` 至 `build/phase5a-home4-root-24C69`（`Info.plist` 826 B、`com.apple.cts` 137888 B、`CodeResources` 2467 B；均 `st_nlink == 1`）。
+- **构建与测试**：`iNT/build/iuwp-home5.exe` x64 编译零警告（`BUILD_EXIT=0`）；`iNT/tests/test_phase5a.py` 通过 54/54；`cache.SystemRoot.test_boot_inherits_bootstrap_file_reader` 针对 `iuwp-home5.exe` 通过（1.546s）。
+- **整机启动验证（`build/phase5a-home6-12-20261226-1103`）**：`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`、`systemEnv=["RB_DISABLE_GPU=1"]`、`preparedHomePrefs=true`。
+  - 全进程 `kr=1000000c` 为 0，`invalid shared`/`failed to import` 为 0，无任何崩溃信号。`backboardd(17)` 成功接收 `SpringBoard(18)` 的两笔 294,912 B（`0x48000`）`SBIconLocal` 与一笔 98,304 B 图标提交。
+  - 主屏截图 `home6_seq2.png`（`seq=2`，`nonzero=77,963/2,962,440` = 2.63%，高于 `home5` 的 0.29%）：清晰彩色 iOS 27.3 Settings 齿轮图标（左上）、绿色 Phone Dock 图标、状态栏 `3:04` 与电量、`Q Search`。
+  - 触控点击 Settings 图标 `(180, 290)` px（`phase=1`/`phase=3`）拉起 `splashboardd(49)` 与 `Preferences(50)`（45,541 行，46 个 `memory-entry`）。截图 `home6_settings.png`（`seq=8`，`nonzero=2,919,714/2,962,440` = 98.56%）及 15s 后 `home6_settings2.png` 均视觉核验为真实渲染的 iOS 27.3 Settings 界面（`Settings`、`Apple Account`、`Airplane Mode`、`General`..`Wallpaper`）。
+  - `UserEventAgent(11)` 成功加载 `com.apple.cts.plugin`（7,164 行，较 `home5` 的 2,012 行）并与 `dasd(21)`（94,404 行）建立 IPC 通信。
+- **剩余阻塞定位**：壁纸仍为黑色（`PRBPosterExtensionDataStore/59/{Extensions,GalleryCache}` 为空）。`lsd(31)` 日志显示 5 个 Poster `.appex` 与 6 个系统应用均因缺少 `_CodeSignature/CodeResources`（`iuwp-firmware -paths` 非递归）报 `MIInstallerErrorDomain 13`。

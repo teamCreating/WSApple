@@ -2541,6 +2541,7 @@ class Process {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
+        bool readOnly = true;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p)) return krAddress;
             const auto& page = pages.at(p);
@@ -2558,6 +2559,7 @@ class Process {
                 if (filePages->empty()) filePages->resize(size / kPage);
                 (*filePages)[(p - source) / kPage] = 1;
             }
+            if ((page.prot & 2) || page.purgeState) readOnly = false;
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
@@ -2591,19 +2593,31 @@ class Process {
                         *fileTransport = ports.fileReader(*sessionAddress, uint32_t(size), file->handle.get());
                 }
             }
+            // QuartzCore also creates read-only data-address entries for non-zero
+            // slices of mapped files (e.g. SBIconLocal slots) or imported read-only
+            // leases (e.g. iconservicesagent -> SpringBoard -> backboardd). Snapshot
+            // immutable read-only pages into a fresh session reader mapping without
+            // replacing the source's live views (promotePages skips pages with views).
+            if (!*sessionAddress && dataShare && access == 1 && readOnly) {
+                transport = ports.readerMapping(*sessionAddress, uint32_t(size), dataOffset);
+                if (transport && filePages) filePages->clear();
+            }
         }
         struct alignas(64) Storage { uint8_t bytes[kPage]; };
         backing.reserve(size / kPage);
         for (auto p = source; p < source + size; p += kPage) {
             const auto& page = pages.at(p);
-            if (page.view) backing.push_back(page.view);
-            else if (transport || (section && *section)) {
-                auto& view = transport ? transport : (*section)->view;
-                auto data = static_cast<uint8_t*>(view.get()) + (p - source);
+            if (transport) {
+                auto data = static_cast<uint8_t*>(transport.get()) + (p - source);
+                if (page.view) std::memcpy(data, page.view.get(), kPage);
+                else memory.read(p, data, kPage);
+                backing.emplace_back(transport, data);
+            } else if (page.view) backing.push_back(page.view);
+            else if (section && *section) {
+                auto data = static_cast<uint8_t*>((*section)->view.get()) + (p - source);
                 memory.read(p, data, kPage);
-                backing.emplace_back(view, data);
-            }
-            else {
+                backing.emplace_back((*section)->view, data);
+            } else {
                 auto storage = std::make_shared<Storage>();
                 memory.read(p, storage->bytes, kPage);
                 backing.emplace_back(storage, storage->bytes);

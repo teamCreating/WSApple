@@ -198,3 +198,5 @@ System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.COREOS_DRM_APRS.pl
 System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.COREOS_POWER_EXPERIENCE_POWER_TUNING.plist
 System/Library/Trial/NamespaceDescriptors/com.apple.Trial.NamespaceDescriptor.252.dasd.plist
 System/Library/CoreServices/IconsetResources.bundle
+System/Library/UserEventPlugins/com.apple.cts.plugin
+System/Library/UserEventPlugins/com.apple.cts.plugin/_CodeSignature
