@@ -3510,14 +3510,6 @@ public:
                 pointers.push_back(push(diagnostics, sizeof diagnostics));
             }
         }
-        // This branch exposes scanout without a Metal device. Let the
-        // verified compositor select RenderBox software rendering up front.
-        if (ports.kernel.scanout && !std::ranges::any_of(paths.environment, [](const auto& entry) {
-                return entry.starts_with("RB_DISABLE_GPU=");
-            })) {
-            constexpr char software[] = "RB_DISABLE_GPU=1";
-            pointers.push_back(push(software, sizeof software));
-        }
         for (const auto& entry : paths.environment)
             pointers.push_back(push(entry.c_str(), entry.size() + 1));
         pointers.push_back(0);

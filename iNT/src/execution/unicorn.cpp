@@ -5,7 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
-#include <unordered_map>
+#include <memory>
 
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -77,8 +77,19 @@ class Engine final : public Memory {
     // The cache's physical pages live in a dense pool inside its reserved
     // address range. Guest accesses go through Unicorn's virtual TLB. The
     // physical slots are never exposed as guest mappings by identity.
-    // Hash page numbers, not addresses with identical low alignment bits.
-    std::unordered_map<uint64_t, uint64_t> slots;
+    // Index the validated dyld range in 16 MiB chunks. Each populated
+    // chunk costs 4 KiB. Zero denotes a hole, not the first physical slot.
+    static constexpr size_t chunkPages = 1024;
+    using SlotChunk = std::array<uint32_t, chunkPages>;
+    std::vector<std::unique_ptr<SlotChunk>> slots;
+    size_t slotCount = 0;
+    uint64_t slotAddress(uint64_t page) const {
+        const auto index = page / kPage - cache->base() / kPage;
+        const auto& chunk = slots.at(index / chunkPages);
+        const auto slot = chunk ? (*chunk)[index % chunkPages] : 0;
+        if (!slot) throw std::runtime_error("unmapped shared cache slot");
+        return cache->base() + uint64_t(slot - 1) * kPage;
+    }
     SharedCache* cache = nullptr;
     uint64_t physicalEnd = 0;
     uint64_t remainingInstructions = 100'000'000;
@@ -297,7 +308,7 @@ class Engine final : public Memory {
     }
 
     void mapCache(uint64_t base, uint64_t length, Bytes data) {
-        auto next = cache->base() + slots.size() * kPage;
+        auto next = cache->base() + slotCount * kPage;
         if (next + length > physicalEnd) {
             // Keep physical regions few even when hundreds of unrelated
             // framework pages are faulted in during the same launch.
@@ -306,8 +317,14 @@ class Engine final : public Memory {
             check(uc_mem_map(uc, physicalEnd, end - physicalEnd, UC_PROT_ALL));
             physicalEnd = end;
         }
-        for (uint64_t off = 0; off < length; off += kPage)
-            slots.emplace((base + off) / kPage, next + off);
+        for (uint64_t off = 0; off < length; off += kPage) {
+            auto index = (base + off) / kPage - cache->base() / kPage;
+            auto& chunk = slots.at(index / chunkPages);
+            if (!chunk) chunk = std::make_unique<SlotChunk>();
+            auto& slot = (*chunk)[index % chunkPages];
+            if (slot || slotCount >= UINT32_MAX) throw std::runtime_error("invalid shared cache slot");
+            slot = uint32_t(++slotCount);
+        }
         if (!data.empty()) check(uc_mem_write(uc, next, data.data(), data.size()));
     }
 
@@ -318,7 +335,7 @@ class Engine final : public Memory {
             auto page = round_down(base + i);
             auto offset = base + i - page;
             auto count = std::min<size_t>(kPage - offset, length - i);
-            auto address = cache->overlaps(page, kPage) ? slots.at(page / kPage) : page;
+            auto address = cache->overlaps(page, kPage) ? slotAddress(page) : page;
             transfer(address + offset, i, count);
             i += count;
         }
@@ -462,7 +479,7 @@ class Engine final : public Memory {
             if (!(*permissions & prot))
                 check(type == UC_MEM_WRITE ? UC_ERR_WRITE_PROT :
                       type == UC_MEM_FETCH ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT);
-            entry->paddr = shared ? self->slots.at(page / kPage) + address - page : address;
+            entry->paddr = shared ? self->slotAddress(page) + address - page : address;
             // A refill replaces the previous entry. Keep all current rights
             // so a store on the stack does not evict its read translation.
             entry->perms = uc_prot(tagged ? *permissions & ~UC_PROT_EXEC : *permissions);
@@ -544,6 +561,8 @@ public:
         uc_hook fill;
         if (cache) {
             physicalEnd = cache->base();
+            const auto lastPage = (cache->end() - 1) / kPage;
+            slots.resize((lastPage - cache->base() / kPage) / chunkPages + 1);
             check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
             check(uc_hook_add(uc, &fill, UC_HOOK_TLB_FILL, reinterpret_cast<void*>(onFill),
                               this, 1, 0));
@@ -622,7 +641,7 @@ public:
                 if (timed) cpuTiming.scheduler += ns() - begin;
             }
             if (trace && system) std::fprintf(stderr, "cache_pages=%zu instructions_left=%llu\n",
-                slots.size(), (unsigned long long)remainingInstructions);
+                slotCount, (unsigned long long)remainingInstructions);
             if (process.exited) {
                 if (paths.execBudget) *paths.execBudget = {deadline, remainingInstructions};
                 return process.status;

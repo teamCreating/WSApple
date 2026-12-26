@@ -1298,3 +1298,10 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 旧 1405 日志显示 backboardd 从约第 39 秒开始，4130 次枚举 IOAcceleratorES 得到不支持。此分支只提供软件送显，给实际获得 scanout 的已验证合成进程默认传入 RB_DISABLE_GPU=1，已有同名设置优先。未修改主工作树的 GPU 路径，也未预填用户激活或迁移状态。
 - SpringBoard 的 sem_open 返回 ENOSYS。移植 a2bd388 的启动会话内命名信号量及定向用例，增加跨进程引用计数，避免 unlink 后仍持有的句柄误用新对象。关闭或正常销毁进程对象时归还引用。强制终止宿主可能让槽位留到本次会话结束。只覆盖 open、close、unlink、trywait 和 post。
 - 将调用头与至多 8 个十六进制参数合并为一次 stderr 输出，保留阻塞前可见性。x64 构建成功，既有 imeCaret 初始化警告仍在。GPT-6 Luna 子代理重新编译并执行 codesign 测试通过，包含未关闭句柄隔离和最后关闭后复用。整机跟踪另记。
+
+## 2026-12-26 15:01:05 UTC+08:00 · WSApple · dyld 地址转换采用分块索引
+
+- GPT-6 Luna 跟踪 c77a71d，证据 build/phase5a-perf-20261226-0654Z。与 gpu-live 并行，24C69 新数据卷，时钟除数 4。backboardd.firstboot_check 和 keyboard-flush.boot 已创建成功。SpringBoard 在约 129.7 秒到达 17408 页，Setup 首条时钟约 167.4 秒，最终 180 秒预算超时退出 125，首帧与主屏均未验证。
+- MIG 2881 的不支持回复仍为 4086 次，旧样本 4130 次。撤掉自动添加的 RB_DISABLE_GPU 设置，保留原来的客体环境和软件送显路径。
+- 将 Unicorn 共享缓存页号到物理槽位的哈希表换成两级索引。顶层按已验证的地址范围分配，每个有驻留页的 16 MiB 区间按需分配 4 KiB 槽位表。零值表示缺页。客体权限、物理页顺序、驻留计费和缺页加载逻辑保持不变。
+- x64 宿主编译成功，既有 imeCaret 初始化警告仍在。Luna 执行 cache.py 的重映射、分支目标撤权、读取与 slide、权限、动态区复制、跨 256 MiB 稀疏映射延迟保护和永久覆盖共 7 项通过。
