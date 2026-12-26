@@ -18,6 +18,7 @@
 #include <bcrypt.h>
 #include <array>
 #include <cstdio>
+#include <charconv>
 #include <map>
 #include <set>
 #include <string>
@@ -100,6 +101,16 @@ class Process {
         std::array<char, 32> name{}; // THREAD_GROUP_MAXNAME
     };
     std::map<uint64_t, Coalition> coalitions;
+    struct OpenSemaphore {
+        std::shared_ptr<BootMemory> pool;
+        BootMemory::Semaphore* semaphore;
+        OpenSemaphore(std::shared_ptr<BootMemory> owner, BootMemory::Semaphore* sem)
+            : pool(std::move(owner)), semaphore(sem) {}
+        OpenSemaphore(const OpenSemaphore&) = delete;
+        ~OpenSemaphore() { BootSemaphores::close(*semaphore); }
+    };
+    std::map<uint64_t, OpenSemaphore> openSemaphores;
+    uint64_t nextSemaphore = 1;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
     uint32_t launchPersona = 0;
@@ -3499,6 +3510,14 @@ public:
                 pointers.push_back(push(diagnostics, sizeof diagnostics));
             }
         }
+        // This branch exposes scanout without a Metal device. Let the
+        // verified compositor select RenderBox software rendering up front.
+        if (ports.kernel.scanout && !std::ranges::any_of(paths.environment, [](const auto& entry) {
+                return entry.starts_with("RB_DISABLE_GPU=");
+            })) {
+            constexpr char software[] = "RB_DISABLE_GPU=1";
+            pointers.push_back(push(software, sizeof software));
+        }
         for (const auto& entry : paths.environment)
             pointers.push_back(push(entry.c_str(), entry.size() + 1));
         pointers.push_back(0);
@@ -3557,10 +3576,16 @@ public:
             auto table = number < 0 ? std::span<const TrapName>(kMach) : std::span<const TrapName>(kBsd);
             auto index = number < 0 ? uint64_t(-int64_t(number)) : uint64_t(number);
             auto entry = index < table.size() ? table[index] : TrapName{};
-            std::fprintf(stderr, "pc=%llx %s[%d]", (unsigned long long)pc,
-                         entry.name ? entry.name : "trap", number);
-            for (size_t i = 0; i < std::min<size_t>(args.size(), entry.nargs); ++i)
-                std::fprintf(stderr, " %llx", (unsigned long long)args[i]);
+            // One stderr write for the header and all arguments. Keep the
+            // prefix visible before dispatch, including on a blocking call.
+            char fields[8 * 17];
+            auto end = fields;
+            for (size_t i = 0; i < std::min<size_t>(args.size(), entry.nargs); ++i) {
+                *end++ = ' ';
+                end = std::to_chars(end, fields + sizeof fields, args[i], 16).ptr;
+            }
+            std::fprintf(stderr, "pc=%llx %s[%d]%.*s", (unsigned long long)pc,
+                         entry.name ? entry.name : "trap", number, int(end - fields), fields);
         }
         const auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
         auto result = syscall(number, args);
@@ -4018,6 +4043,50 @@ public:
             if (result.error) return result;
             return files.sharedObject(children->sharedMemory(), name, number == B_shm_unlink,
                                       uint32_t(a[1]), uint32_t(a[2]), *credentials);
+        }
+        case B_sem_open: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            if (openSemaphores.size() >= 128) return {EMFILE_, true};
+            auto pool = children->sharedMemory();
+            BootMemory::Semaphore* sem = nullptr;
+            int error = BootSemaphores::open(*pool, name, uint32_t(a[1]), uint32_t(a[2]), a[3],
+                                             credentials->uid, credentials->groups.data(),
+                                             credentials->groupCount, sem);
+            if (error) return {uint64_t(error), true};
+            uint64_t handle = nextSemaphore++;
+            while (!handle || openSemaphores.contains(handle)) {
+                handle = nextSemaphore++;
+                if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            }
+            if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            openSemaphores.try_emplace(handle, std::move(pool), sem);
+            return {handle};
+        }
+        case B_sem_close: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            openSemaphores.erase(it);
+            return {0};
+        }
+        case B_sem_unlink: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            int error = BootSemaphores::unlink(*children->sharedMemory(), name, credentials->uid);
+            return error ? Result{uint64_t(error), true} : Result{0};
+        }
+        case B_sem_trywait: case B_sem_post: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            int error = number == B_sem_trywait ? BootSemaphores::tryWait(*it->second.semaphore)
+                                                : BootSemaphores::post(*it->second.semaphore);
+            return error ? Result{uint64_t(error), true} : Result{0};
         }
         case B_ftruncate: {
             auto result = files.truncate(a[0], a[1]);

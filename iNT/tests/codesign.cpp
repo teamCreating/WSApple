@@ -2,6 +2,7 @@
 #include "../src/security/lwcr.hpp"
 #include "../src/darwin/system_process.hpp"
 #include "../src/darwin/spawn_abi.hpp"
+#include "../src/vfs/boot_memory.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -619,6 +620,52 @@ static bool checkFixedProxyRoles() {
     return !ok();
 }
 
+static bool checkBootSemaphores() {
+    using namespace iuwp;
+    auto pool = std::make_unique<BootMemory>();
+    BootMemory::Semaphore* sem = nullptr;
+    BootMemory::Semaphore* reopened = nullptr;
+    const uint32_t g501[] = {501}, g502[] = {502}, g0[] = {0};
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", 0, 0, 0, 501, g501, 1, sem) != BootSemaphores::errNoEnt)
+        return false;
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", BootSemaphores::oCreat, 0444,
+                             BootSemaphores::maxValue + 1, 501, g501, 1, sem) != BootSemaphores::errInval)
+        return false;
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", BootSemaphores::oCreat, 0444, 1,
+                             501, g501, 1, sem) != 0 || !sem)
+        return false;
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", 0, 0, 0, 501, g501, 1, reopened) != 0 || reopened != sem)
+        return false;
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", 0, 0, 0, 502, g502, 1, reopened) != 0 || reopened != sem)
+        return false;
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", BootSemaphores::oCreat | BootSemaphores::oExcl, 0444, 1,
+                             501, g501, 1, reopened) != BootSemaphores::errExist)
+        return false;
+    if (BootSemaphores::tryWait(*sem) != 0 || BootSemaphores::tryWait(*sem) != BootSemaphores::errAgain ||
+        BootSemaphores::post(*sem) != 0 || BootSemaphores::tryWait(*sem) != 0)
+        return false;
+    auto old = sem;
+    BootSemaphores::close(*old);
+    BootSemaphores::close(*old);
+    if (BootSemaphores::open(*pool, "priv.sentinel", BootSemaphores::oCreat, 0400, 0, 501, g501, 1, sem) != 0 ||
+        BootSemaphores::open(*pool, "priv.sentinel", 0, 0, 0, 502, g502, 1, reopened) != BootSemaphores::errAccess ||
+        BootSemaphores::open(*pool, "priv.sentinel", 0, 0, 0, 0, g0, 1, reopened) != 0 || reopened != sem)
+        return false;
+    if (BootSemaphores::unlink(*pool, "purplebuddy.sentinel", 502) != BootSemaphores::errAccess ||
+        BootSemaphores::unlink(*pool, "purplebuddy.sentinel", 501) != 0 ||
+        BootSemaphores::open(*pool, "purplebuddy.sentinel", 0, 0, 0, 501, g501, 1, reopened) != BootSemaphores::errNoEnt)
+        return false;
+    if (BootSemaphores::open(*pool, "reused.sentinel", BootSemaphores::oCreat, 0444, 1, 501, g501, 1, reopened) != 0 ||
+        reopened == old || BootSemaphores::tryWait(*old) != BootSemaphores::errAgain ||
+        BootSemaphores::tryWait(*reopened) != 0)
+        return false;
+    BootSemaphores::close(*old);
+    if (BootSemaphores::open(*pool, "purplebuddy.sentinel", BootSemaphores::oCreat, 0444, 1, 501, g501, 1, reopened) != 0 ||
+        reopened != old || pool->semCount != 3)
+        return false;
+    return true;
+}
+
 static bool checkPreferenceWrite() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -913,6 +960,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPreferenceWrite()) return 40;
+    if (!checkBootSemaphores()) return 41;
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;
