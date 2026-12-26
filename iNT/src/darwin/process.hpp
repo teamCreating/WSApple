@@ -369,6 +369,40 @@ class Process {
         return cache->permissions(base, page.prot, page.maximum);
     }
 
+    // Non-cache reservations, including cold media and PROT_NONE. Keep
+    // adjacent spans together regardless of permissions. The entire dyld
+    // region is excluded separately, so paging it in needs no index update.
+    std::map<uint64_t, uint64_t> occupied;
+    void occupy(uint64_t base, uint64_t end) {
+        if (base == end) return;
+        auto next = occupied.lower_bound(base);
+        if (next != occupied.end() && next->first == end) {
+            end = next->second;
+            next = occupied.erase(next);
+        }
+        if (next != occupied.begin() && std::prev(next)->second == base)
+            std::prev(next)->second = end;
+        else occupied.emplace_hint(next, base, end);
+    }
+    void vacate(uint64_t base, uint64_t end) {
+        auto it = occupied.lower_bound(base);
+        if (it != occupied.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > base) {
+                auto tail = std::exchange(prev->second, base);
+                if (tail > end) {
+                    occupied.emplace_hint(it, end, tail);
+                    return;
+                }
+            }
+        }
+        while (it != occupied.end() && it->first < end) {
+            auto tail = it->second;
+            it = occupied.erase(it);
+            if (tail > end) occupied.emplace_hint(it, end, tail);
+        }
+    }
+
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
                  std::shared_ptr<void> view = {}, bool fileBacked = false) {
@@ -386,8 +420,9 @@ class Process {
             page.setRegion(base, size);
             // A subsequent remap can start in the middle of a file view.
             if (view) page.view = {view, static_cast<uint8_t*>(view.get()) + (p - base)};
-            pages.emplace(p, std::move(page));
+            pages.emplace_hint(next, p, std::move(page));
         }
+        occupy(base, base + size);
         if (media) mediaPages += size / kPage;
     }
 
@@ -2285,15 +2320,19 @@ class Process {
         if (hint < lo || hint >= hi) hint = heap ? lo : kAllocHint;
         auto align = [alignment](uint64_t v) { return (v + alignment - 1) & ~(alignment - 1); };
         auto search = [&](uint64_t start) -> uint64_t {
+            if (size > hi - lo) return 0;
             auto base = align(start);
+            auto it = occupied.lower_bound(base);
+            if (it != occupied.begin()) base = std::max(base, align(std::prev(it)->second));
             while (base <= hi - size) {
                 if (cache && cache->overlaps(base, size)) {
                     base = align(cache->end());
                     continue;
                 }
-                auto it = pages.lower_bound(base);
-                if (it == pages.end() || it->first >= base + size) return base;
-                base = align(it->first + kPage);
+                while (it != occupied.end() && it->second <= base) ++it;
+                if (it == occupied.end() || it->first >= base + size) return base;
+                base = align(it->second);
+                ++it;
             }
             return 0;
         };
@@ -2799,6 +2838,7 @@ class Process {
             --mediaPages;
             if (!it->second.source) --loadedMediaPages;
         }
+        if (first != last) vacate(base, end);
         pages.erase(first, last);
         return krSuccess;
     }
