@@ -151,6 +151,8 @@ System/Library/PrivateFrameworks/ContainerManagerSystem.framework
 System/Library/PrivateFrameworks/MobileContainerManager.framework
 System/Library/PrivateFrameworks/GraphicsServices.framework
 System/Library/Frameworks/QuartzCore.framework
+System/Library/PrivateFrameworks/HDRProcessing.framework
+System/Library/PrivateFrameworks/RenderBox.framework
 System/Library/FeatureFlags/Domain
 Applications/Preferences.app/en.lproj
 System/Library/PrivateFrameworks/SpringBoardHome.framework/en.lproj

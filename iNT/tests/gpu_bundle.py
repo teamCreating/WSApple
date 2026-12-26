@@ -24,6 +24,13 @@ def objc_fixups(image, segments, sections, fixups):
         return raw & ((1 << 36) - 1)
 
     auth = {}
+    # Each 64-bit CFConstantString starts with the same authenticated isa
+    # as a class object. CoreFoundation checks it even for a property key.
+    strings, size = sections.get(b"__cfstring", (0, 0))
+    if size % 32:
+        raise ValueError("unexpected constant string size")
+    for slot in range(strings, strings + size, 32):
+        auth[slot] = (2, 0x6AE1)
     data, length = sections[b"__objc_data"]
     if length % 40:
         raise ValueError("unexpected Objective-C class size")
@@ -148,7 +155,8 @@ def build_metal(*, output_directory=BUILD / "Runtime", zig=ZIG, darwin_linker=No
             test = Path(tmp) / "gpu-load"
             subprocess.run([*link, "-arch", "arm64", "-platform_version", "ios", "17.0", "17.0",
                             "-fixup_chains", "-adhoc_codesign", "-e", "_main", "-o", test,
-                            compile_unit("tests/gpu/load.c"), ROOT / "tests/gpu/libSystem.tbd", ROOT / "tests/gpu/objc.tbd"],
+                            compile_unit("tests/gpu/load.c"), ROOT / "tests/gpu/libSystem.tbd",
+                            ROOT / "tests/gpu/objc.tbd", ROOT / "tests/gpu/CoreFoundation.tbd"],
                            cwd=ROOT, check=True)
             finish_arm64e(test, 2)
             test.replace(folder.parent / test.name)

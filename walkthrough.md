@@ -1326,3 +1326,19 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - **Mach/VFS 共享**：`Process::capturePages` 现在能识别跨页连续文件映射、只读快照和精确的 padded EOF page；`entryFileTail` 在 system session 中作为第二个只读 descriptor 传输，`Files::ReadTail` 缓存独立 transport，避免把文件尾页误当作可写 live alias。`bootipc.c` 新增完整文件与非整页 EOF 的回归覆盖。
 - **固件清单**：在 CTS 插件之外补充 InputUI、MobilePhone、PosterBoard、Preferences、Spotlight、SpringBoard 及五个 Poster extension 的 `_CodeSignature` 目录，供后续安装器/PosterBoard 查询 `CodeResources`。
 - **验证**：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1 -SystemGpu` 成功；GPU worker/IOSurface/DirectComposition 集成测试成功；`trust_ports-gpu.exe` 成功；`iNT/tests/test_phase5a.py` **54/54** 通过。真实 24C69 system-mode 试跑确认各 system task 获得 `NVIDIA GeForce RTX 3050 Laptop GPU` channel，但在当前 90 秒/100 亿指令预算内仍为 `runtimeExitCode=125`、首帧与主屏 `unverified`，因此未把它宣称为全链路 UI 验收。`-SystemGpu -Test` 的额外失败仍是仓库既有 `tests/modules.py` 模块边界断言（`services` 依赖 `windows`），与本次改动无关。
+
+## 2026-12-26 14:08:52 UTC+08:00 · Phase 5A · 24C69 system Metal 初始化与 QuartzCore 着色器库
+
+- 接续上次未提交的 GPU 工作。给 arm64e 插件的每个 32 字节 CFConstantString 补认证 isa，避免设备名和 IOKit 属性键在 CoreFoundation 读取时崩溃。Mach 测试通过 IOKit 枚举 IOAcceleratorES，覆盖引用寿命、清屏回写、错误端口、命令回复及无效参数。
+- 从 backboardd 异常栈定位 QuartzCore 对队列的调用。插件保留提交队列与完成队列，完成回调投递到指定队列。GPU 提交仍同步等待回读，前后台优先级暂仅保存提示值。Apple GPU 二进制归档不适用于 Vulkan，显式返回 NSError。
+- 通过文件 URL 加载 metallib。24C69 的 QuartzCore.framework/default.metallib 是 10,333,152 字节的通用容器，直接传给只接收 MTLB 的 worker 会得到 op=1 result=0（build/phase5a-gpu-current-d）。在传输前校验架构表、偏移、长度和魔数，选择 AIR64 切片，同时兼容单一 MTLB。current-e 通过加载，随后定位并补齐 setGPUPriority:。
+- 验证通过：固件 dyld 加载探针（设备名、队列、优先级、归档错误和通用库截断测试）、trust_ports-gpu-current.exe、Phase 5A 55/55 和 SystemRoot.test_boot_inherits_bootstrap_file_reader。额外尝试不定义 IUWP_SYSTEM_GPU 的独立语法检查，在 HEAD 与工作区均因两个 iuwp_submit_metal 系列函数未声明而失败。
+- 使用已构建的 gpu-verify 宿主与独立插件目录。启动和 VFS 相关六个文件在上次对话开始前已修改，未纳入本次提交。
+- current-f 在 QuartzCore 复制纹理后调用 generateMipmapsForTexture:。将降采样作为 blit 操作录制，在提交时按顺序执行并同步纹理，逐层处理数组、立方体、3D 和奇数边长。当前 UNorm 盒式滤波在 guest CPU 上执行。固件探针额外核对 RGBA8、3×1×2 单通道和 16 位舍入结果。
+- current-g 越过 mipmap 调用，随后 CoreAnimation 在初始化 HDRProcessor 时中止。根据 ENOENT 从本地 iPhone14,7 24C69 IPSW 取出 HDRProcessing.framework 的 Info.plist（1,010 字节）和 default.metallib（3,182,152 字节），同时更新 phase5a.paths。current-h 的 backboardd 已找到并打开资源，未复现该中止。145 秒启动预算耗尽退出 125，targetImagesVerified=true，尚无 system-paint。
+
+### 2026-12-26 14:33:06 UTC+08:00 · RenderBox 与整机复测
+
+- current-i 开启窗口采集（scanout=0，360 秒），current-j 使用普通窗口（scanout=1，540 秒），均未记录首帧。根据 iconservicesagent 真实调用修正 getGPUPriority/getBackgroundGPUPriority 选择器。current-j 已越过此处，随后因找不到 RenderBox 的 default.metallib 中止。将 RenderBox.framework 加入清单，从同一 IPSW 补齐 Info.plist 和两个 metallib。
+- current-k（420 秒，未设置 RB_DISABLE_GPU）中，backboardd 和 iconservicesagent 均在 RTX 3050 通道完成 1×1 清屏。后者打开 RenderBox.framework/default.metallib 并发送 mig=22，随后在 minimumTextureBufferAlignmentForPixelFormat: 处中止。backboardd 未见此前的中止。SpringBoard 创建 SBIconLocal 文件，但没有 system-paint 或可确认的 GPU 绘制。退出 125（budget-timeout），主屏、交互和 CPU 降幅未验证。IOSurface 5、9、20、27 的错误在此前 home6 CPU 模式成功运行中同样存在。
+- 最后按当前线性缓冲区 16 字节分配单位补齐两种对齐查询，未支持格式返回 0。最新插件位于 iNT/build/gpu-verified/Runtime，配套宿主复制自 gpu-verify。固件加载探针覆盖两个实际优先级读取接口和对齐查询，最终 55 项 Phase 5A 测试通过。本次最后的对齐改动仅在探针中验证，current-k 为该改动前的整机证据。

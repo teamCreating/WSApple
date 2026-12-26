@@ -2,6 +2,8 @@
 // Application-local Metal plug-in. Uncompressed texture storage and blits
 // are independent of the Vulkan BGRA8 clear and presentation paths.
 #include "present.h"
+#include "metallib.h"
+#include "mipmap.h"
 #include <stddef.h>
 
 extern int IORegistryEntryGetRegistryEntryID(unsigned, uint64_t *);
@@ -252,7 +254,6 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 
 // Each slice holds a complete mip chain. For 3D textures the depth shrinks
 // with the other axes, whereas array layers and cube faces never shrink.
-typedef struct { UInt width, height, depth, offset, pitch, image; } TextureLevel;
 typedef struct {
     TextureLevel level[15]; // 16384 through 1
     UInt count, slices, sliceBytes, texel, type, format, storage, usage;
@@ -590,11 +591,30 @@ static void transferSurface(IUWPGPUTexture *t, void *data, UInt row, UInt image,
 }
 @end
 
+#ifdef IUWP_SYSTEM_GPU
+extern void dispatch_async(id, void (^)(void));
+@interface NSURL : NSObject
+- (_Bool)isFileURL;
+@end
+@interface NSData : NSObject
++ (instancetype)dataWithContentsOfURL:(NSURL *)url options:(UInt)options error:(id *)error;
+@property(readonly) const void *bytes;
+@property(readonly) UInt length;
+@end
+#endif
 @interface IUWPGPUQueue : NSObject {
 @public
     uint32_t lock;
 }
 @property(nonatomic, retain) id device, label;
+#ifdef IUWP_SYSTEM_GPU
+// QuartzCore configures these before the first commit. Submission itself
+// stays synchronous because the transport waits for GPU readback.
+@property(nonatomic, retain) id submissionQueue, completionQueue;
+// Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
+@property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
+@property(nonatomic, getter=getBackgroundGPUPriority) UInt backgroundGPUPriority;
+#endif
 @end
 // Encoders record operations in command order. The command buffer owns the
 // encoders, including the resources needed through synchronous submission.
@@ -1596,6 +1616,7 @@ typedef struct Transfer {
     Size size;
     UInt bytes;
     unsigned char fill, aspect;
+    _Bool mipmaps;
 } Transfer;
 
 static void readAspect(const Transfer *t) {
@@ -1633,6 +1654,15 @@ static void readAspect(const Transfer *t) {
     // Shared resources have a single backing store. Commit serializes all writes.
     if ((![resource isKindOfClass:[IUWPGPUTexture class]] && ![resource isKindOfClass:[IUWPGPUBuffer class]]) ||
         [resource device] != device || [resource storageMode]) invalid = 1;
+}
+- (void)generateMipmapsForTexture:(IUWPGPUTexture *)texture {
+    if (![texture isKindOfClass:[IUWPGPUTexture class]] || texture.device != device ||
+        texture.pixelFormat == depth32 || texture.pixelFormat == depth32Stencil8) {
+        invalid = 1;
+        return;
+    }
+    if (texture->layout.count > 1)
+        [self record:(Transfer){.destination=texture, .dstLock=&texture->lock, .mipmaps=1}];
 }
 - (void)optimizeContentsForGPUAccess:(IUWPGPUTexture *)texture {
     // A placement hint. Blits and the clear backend share the same linear
@@ -1730,7 +1760,14 @@ static void readAspect(const Transfer *t) {
             dst->dirty = 0;
         }
         if (dstBuf) dstBuf->stageEpoch = 0;
-        if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
+        if (t->mipmaps) {
+            const TextureLayout *layout = &dst->layout;
+            for (UInt i = 0; i < layout->slices; ++i)
+                for (UInt level = 1; level < layout->count; ++level)
+                    metalDownsample(dst->pixels + i * layout->sliceBytes,
+                                    layout->level[level - 1], layout->level[level],
+                                    layout->texel, layout->format == r16 ? 2 : 1);
+        } else if (!t->src.start) memset(t->dst.start, t->fill, t->bytes);
         else {
             _Bool reverse = t->source == t->destination && t->dst.start > t->src.start;
             if (t->aspect) readAspect(t);
@@ -1975,7 +2012,13 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     // can safely call user blocks. Preserve notification order on reentry.
     [self deliverHandlers:scheduled];
     [scheduled release];
-    [self deliverHandlers:callbacks];
+#ifdef IUWP_SYSTEM_GPU
+    id targetQueue = _commandQueue.completionQueue;
+    if (callbacks && targetQueue)
+        dispatch_async(targetQueue, ^{ [self deliverHandlers:callbacks]; });
+    else
+#endif
+        [self deliverHandlers:callbacks];
     [callbacks release];
     [self release];
 }
@@ -2013,6 +2056,10 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     return desc ? [self commandsRetainingResources:desc.retainedReferences options:desc.errorOptions] : 0;
 }
 - (void)dealloc {
+#ifdef IUWP_SYSTEM_GPU
+    [_submissionQueue release];
+    [_completionQueue release];
+#endif
     [_label release];
     [_device release];
     [super dealloc];
@@ -2088,25 +2135,53 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     GPU_TRACE(12, "library source units=%lu options=%d success=%d\n", source.length, !!options, !!result);
     return result;
 }
-- (id)newLibraryWithData:(id)data error:(id *)error {
+- (id)newLibraryWithBytes:(const void *)bytes length:(size_t)length error:(id *)error {
     IUWPGPULibrary *result = 0;
-    const void *bytes = 0;
-    size_t length = 0;
-    if (data && dispatch_data_get_size(data) <= IUWP_GPU_LIBRARY_LIMIT) {
-        id mapped = dispatch_data_create_map(data, &bytes, &length);
-        if (mapped && bytes && length && length <= IUWP_GPU_LIBRARY_LIMIT) {
-            result = [IUWPGPULibrary new];
-            if (result) {
-                result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpLibrary,
-                    .data=(uintptr_t)bytes, .length=(uint32_t)length});
-                if (result->handle) result.device = self;
-                else { [result release]; result = 0; }
-            }
+    bytes = metalLibrarySlice(bytes, &length);
+    if (bytes && length && length <= IUWP_GPU_LIBRARY_LIMIT) {
+        result = [IUWPGPULibrary new];
+        if (result) {
+            result->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpLibrary,
+                .data=(uintptr_t)bytes, .length=(uint32_t)length});
+            if (result->handle) result.device = self;
+            else { [result release]; result = 0; }
         }
-        [mapped release];
     }
     if (!result && error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:2 userInfo:0];
     GPU_TRACE(12, "library data success=%d\n", !!result);
+    return result;
+}
+#ifdef IUWP_SYSTEM_GPU
+- (UInt)minimumLinearTextureAlignmentForPixelFormat:(UInt)format {
+    // All supported linear formats fit the same 16-byte buffer allocation unit.
+    switch (format) {
+        case a8: case r8: case r16: case rgba8: case bgra8: return 16;
+        default: return 0;
+    }
+}
+- (UInt)minimumTextureBufferAlignmentForPixelFormat:(UInt)format {
+    return [self minimumLinearTextureAlignmentForPixelFormat:format];
+}
+- (id)newBinaryArchiveWithDescriptor:(id)descriptor error:(id *)error {
+    // Apple GPU pipeline archives cannot be consumed by the Vulkan worker.
+    (void)descriptor;
+    if (error) *error = [NSError errorWithDomain:@"MTLBinaryArchiveErrorDomain" code:2 userInfo:0];
+    return 0;
+}
+- (id)newLibraryWithURL:(NSURL *)url error:(id *)error {
+    if (![url isFileURL]) return [self newLibraryWithBytes:0 length:0 error:error];
+    NSData *data = [NSData dataWithContentsOfURL:url options:1 error:error]; // mapped if safe
+    if (!data) return 0;
+    return [self newLibraryWithBytes:data.bytes length:data.length error:error];
+}
+#endif
+- (id)newLibraryWithData:(id)data error:(id *)error {
+    const void *bytes = 0;
+    size_t length = 0;
+    id mapped = data && dispatch_data_get_size(data) <= IUWP_GPU_LIBRARY_LIMIT ?
+        dispatch_data_create_map(data, &bytes, &length) : 0;
+    id result = [self newLibraryWithBytes:mapped ? bytes : 0 length:length error:error];
+    [mapped release];
     return result;
 }
 - (id)newRenderPipelineStateWithDescriptor:(PipelineDescriptor *)descriptor error:(id *)error {
