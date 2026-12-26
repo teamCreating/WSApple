@@ -275,9 +275,27 @@ class Ports {
     bool readyQueue(const Port& port) const {
         return !port.queue.empty() || (port.pendingMessages && canPollQueue(port));
     }
+    // A workqueue probes the same names on almost every syscall. Map
+    // nodes are stable across insertion. Cache only the node, never its
+    // current receive right, queue state, or membership in a port set.
+    using PortNode = decltype(ports)::value_type;
+    mutable std::array<const PortNode*, 512> receiveNodes{};
+    const PortNode*& receiveSlot(uint32_t name) const {
+        // newName advances by 256; the low byte alone cannot select a slot.
+        return receiveNodes[(name >> 8) % receiveNodes.size()];
+    }
+    const Port* receivePort(uint32_t name) const {
+        auto& node = receiveSlot(name);
+        if (!node || node->first != name) {
+            auto it = ports.find(name);
+            if (it == ports.end()) return nullptr;
+            node = &*it;
+        }
+        return &node->second;
+    }
     uint32_t readyMember(const std::vector<uint32_t>& members) const {
         for (auto member : members)
-            if (readyQueue(ports.at(member))) return member;
+            if (auto port = receivePort(member); port && readyQueue(*port)) return member;
         return 0;
     }
     uint32_t readyPort(uint32_t name) const {
@@ -288,9 +306,9 @@ class Ports {
     enum class ReceiveState { invalid, empty, ready };
     ReceiveState receiveState(uint64_t name) const {
         if (name > UINT32_MAX) return ReceiveState::invalid;
-        if (auto it = ports.find(uint32_t(name)); it != ports.end()) {
-            if (it->second.transit) return ReceiveState::invalid;
-            return readyQueue(it->second) ? ReceiveState::ready : ReceiveState::empty;
+        if (auto port = receivePort(uint32_t(name))) {
+            if (port->transit) return ReceiveState::invalid;
+            return readyQueue(*port) ? ReceiveState::ready : ReceiveState::empty;
         }
         auto set = sets.find(uint32_t(name));
         if (set == sets.end()) return ReceiveState::invalid;
@@ -1053,6 +1071,8 @@ class Ports {
             }
             // Detach before discarding messages. Releasing a send-once right
             // can itself enqueue a notification addressed to this port.
+            auto& node = receiveSlot(it->first);
+            if (node == &*it) node = nullptr;
             auto detached = ports.extract(it);
             auto dying = detached.key();
             if (digitizer.wake == dying) digitizer.unsubscribe([](uint32_t) {});

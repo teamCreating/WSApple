@@ -1311,3 +1311,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - GPT-6 Luna 在 build/phase5a-perf-20261226-0700Z 运行相同的 24C69 新数据卷、禁网、时钟除数 4、窗口跟踪和缺失作业禁用配置。镜像验证成功，180 秒预算到期退出 125。panelPower=true，DesiredIconState 已写入 2959 字节，未进入 Setup，未见 system-paint 或 panel.bmp，三分钟首帧、主屏及交互均未通过。
 - 以启动日志首个 trap[-3] 对齐，按 24 MHz 和时钟除数 4 换算。SpringBoard 到 4096、13312、17408、18432 页分别约 36.1、113.5、152.7、179.9 秒，上一轮为 46.2、98.6、129.7、161.2 秒。早段提前，后段落后。backboardd 仍有 4390 次 MIG 2881 不支持。命名信号量 firstboot_check 和 keyboard-flush.boot 成功创建。
 - 测试开始约 15 秒后主工作树的 gpu-n 启动，收尾时另有 36 个 iuwp 进程。两轮都存在并发，不能据此判断独占机器时的速度或分块索引的净收益。保留原始证据，未改动并行实验。
+
+## 2026-12-26 16:49:26 UTC+08:00 · WSApple · 复用 Mach 接收端口表节点
+
+- 工作队列和阻塞接收在系统调用后反复查询一批固定 Mach 名字。按名字去掉低 8 位后的索引保留 512 个节点指针，每个 x64 任务增加 4 KiB。槽位冲突回退有序表查找，不缓存缺失名字、消息深度、集合顺序或接收权。端口集合仍按当前成员次序扫描，端口销毁在 extract 前失效对应节点，接收权转交时仍检查实时 transit。
+- x64 宿主编译通过，已有 imeCaret 警告仍在。确认 GPU 宿主与实验脚本退出后，GPT-6 Luna 重建 trust_ports，默认、--boot-statuses、--service-bootstrap 均退出 0，覆盖接收权转交、端口销毁后就绪检查、消息顺序与回压。测试构建另有 winsock2.h 包含顺序警告。
