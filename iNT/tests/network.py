@@ -103,7 +103,7 @@ def json_server(*, session=False, ipv6=False, named=False):
 
 @contextmanager
 def dnssd_provider(regtype="_int_probe._tcp", *, withdraw=True, publish=True, require_txt=False,
-                   target_name="localhost", publish_srv=True, srv_port=None):
+                   target_name="localhost", publish_srv=True, srv_port=None, srv_ttl=5, duplicate_first=None):
     """Authoritative DNS-SD data for a disposable TCP listener on loopback."""
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dns, socket.create_server(("127.0.0.1", 0)) as endpoint:
         dns.bind(("127.0.0.1", 0))
@@ -121,7 +121,7 @@ def dnssd_provider(regtype="_int_probe._tcp", *, withdraw=True, publish=True, re
         full_name = bytes([len(label)]) + label + owner
         host = b"".join(bytes([len(part)]) + part.encode("ascii") for part in target_name.split(".")) + b"\0"
         srv_data = struct.pack("!HHH", 0, 0, srv_port or endpoint.getsockname()[1]) + host
-        srv = full_name + struct.pack("!HHIH", 33, 1, 5, len(srv_data)) + srv_data
+        srv = full_name + struct.pack("!HHIH", 33, 1, srv_ttl, len(srv_data)) + srv_data
         srv_question = full_name + struct.pack("!HH", 33, 1)
         txt_question = full_name + struct.pack("!HH", 16, 1)
         txt = full_name + struct.pack("!HHIH", 16, 1, 5, len(txt_data)) + txt_data
@@ -159,6 +159,9 @@ def dnssd_provider(regtype="_int_probe._tcp", *, withdraw=True, publish=True, re
                         counts = (int(publish_srv), 0, 0)
                     else:
                         raise AssertionError(f"unexpected DNS question {data[12:]!r}")
+                    if key[1] == duplicate_first and requests[key] == 1:
+                        records *= 2
+                        counts = (2, 0, 0)
                     dns.sendto(data[:2] + struct.pack("!HHHHH", 0x8400, 1, *counts)
                                + data[12:] + records, peer)
                 except (OSError, AssertionError) as error:
@@ -290,6 +293,7 @@ class Network(unittest.TestCase):
         for options, expected, kinds in (
             (dict(publish=False), "missing", [12]),
             (dict(publish_srv=False), "missing", [12, 16, 33]),
+            (dict(srv_ttl=0), "missing", [12, 16, 33]),
             (dict(target_name="outside.example"), "outside", [12, 16, 33]),
         ):
             with self.subTest(options=options), dnssd_provider(withdraw=False, **options) as (provider, requests):
@@ -298,6 +302,18 @@ class Network(unittest.TestCase):
                 self.assertEqual(p.stdout, b"dnssd ok\n")
                 self.assertNotIn(b"dns=windows", p.stderr)
                 self.assertEqual(sorted(kind for _, kind in requests), kinds)
+
+    def test_local_dns_retries_ambiguous_answers(self):
+        with socket.create_server(("127.0.0.1", 0)) as endpoint:
+            port = endpoint.getsockname()[1]
+            for kind in (16, 33):
+                with self.subTest(kind=kind), dnssd_provider(
+                    withdraw=False, srv_port=port, duplicate_first=kind
+                ) as (provider, requests):
+                    env = dict(os.environ, INT_DNSSD_LOOPBACK_PORT=provider)
+                    result = self.guest("dnssd", "--resolve", str(port), env=env)
+                    self.assertEqual(result.stdout, b"dnssd ok\n")
+                    self.assertGreaterEqual(sum(n for (_, k), n in requests.items() if k == kind), 2)
 
     def machine_name(self):
         # No public DNS dependency. Compare the local computer's A records

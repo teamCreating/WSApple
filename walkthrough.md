@@ -2631,3 +2631,7 @@ Both APFS consumers now resolve the same volume index and load attributes throug
 ## 2026-12-26 20:25:12 UTC+08:00 · Reuse Darwin suffix validation, app paths and VM execution helpers
 
 Compared cache suffix boundary and alias fixtures in both implementations before switching the workspace to the existing ABI predicate. Activation and launch now share isolated roots and home paths without creating data during lookup. Internal and guest reads share one page fragment copier while protection checks remain at the caller. Dynarmic binds execution state once for both run and step. Workspace, ABI, IPC, Phase 1, execution, loader, Phase 3 IPC, Phase 4 files and VM suites passed, including partial file tails, zero filling, cross-page protection faults and internal reads.
+
+## 2026-12-26 20:30:58 UTC+08:00 · Cover ambiguous and expired DNS-SD answers on loopback
+
+The local fixture now emits duplicate TXT or SRV answers on the first query and can expire SRV immediately. Verified that ambiguous answers cause a retry and a zero TTL reports a missing target. All four local DNS tests passed.
