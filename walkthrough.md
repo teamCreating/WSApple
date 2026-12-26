@@ -2619,3 +2619,7 @@ Shared the independent session variable list between the root, workspace and IPA
 ## 2026-12-26 20:15:26 UTC+08:00 · Stop vector I/O at the first short transfer in WSM
 
 Unified vector traversal for reads and writes while retaining the per-operation error handling and guarded dispatch. The new first-vector regression failed on the old loop. All ten phase4_files cases now pass, including an ordered retry of the two remaining bytes. The standalone ARM64 probe also confirmed both the small control and the short 16 MiB prefix.
+
+## 2026-12-26 20:21:23 UTC+08:00 · Share iOS worker checks, DNS answers, boot rows and Metal batch encoding
+
+Kept the Windows handle and slot together through worker operations, shared plist leaf checks and DNS answer selection, and unified the two boot result writers. Metal now packs item headers in one function while retaining the separate resident prefix and lock order. Shared GPU test color helpers and removed four byte-identical stubs after redirecting both Metal builds to the system copies. The x64 test build with SystemGpu and Bridge passed, including worker, preference, IPC, GPU process and DirectComposition checks. The arm64e bundle load, six GPU cases on 24C69 and three local DNS cases passed. The build retained existing conditional skips.

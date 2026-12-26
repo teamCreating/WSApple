@@ -207,18 +207,26 @@ public:
         return unexpired;
     }
 
+    // No value means a malformed reply. A null pointer is a valid negative answer.
+    static std::optional<PDNS_RECORDA> singleAnswer(PDNS_RECORDA entries, std::string_view owner, WORD type) {
+        PDNS_RECORDA record = nullptr;
+        for (auto entry = entries; entry; entry = entry->pNext) {
+            if (entry->wType != type || entry->Flags.S.Section != DnsSectionAnswer)
+                continue;
+            if (record || !entry->pName || dnsKey(entry->pName) != owner) return std::nullopt;
+            record = entry;
+        }
+        return record;
+    }
+
     // Outer optional distinguishes no new reply from an authoritative
     // negative response, which clears any previous TXT record.
     std::optional<std::optional<Txt>> txt() {
         std::optional<std::optional<Txt>> answer;
         poll([&](auto entries, const auto& owner, auto now, auto wire, int count) {
-            PDNS_RECORDA record = nullptr;
-            for (auto entry = entries; entry; entry = entry->pNext) {
-                if (entry->wType != DNS_TYPE_TEXT || entry->Flags.S.Section != DnsSectionAnswer)
-                    continue;
-                if (record || !entry->pName || dnsKey(entry->pName) != owner) return false;
-                record = entry;
-            }
+            auto result = singleAnswer(entries, owner, DNS_TYPE_TEXT);
+            if (!result) return false;
+            auto record = *result;
             if (!record || !record->dwTtl) {
                 answer.emplace();
                 return true;
@@ -235,13 +243,9 @@ public:
     std::optional<std::optional<Service>> srv() {
         std::optional<std::optional<Service>> answer;
         poll([&](auto entries, const auto& owner, auto now, auto, auto) {
-            PDNS_RECORDA record = nullptr;
-            for (auto entry = entries; entry; entry = entry->pNext) {
-                if (entry->wType != DNS_TYPE_SRV || entry->Flags.S.Section != DnsSectionAnswer)
-                    continue;
-                if (record || !entry->pName || dnsKey(entry->pName) != owner) return false;
-                record = entry;
-            }
+            auto result = singleAnswer(entries, owner, DNS_TYPE_SRV);
+            if (!result) return false;
+            auto record = *result;
             if (!record || !record->dwTtl || !record->Data.SRV.wPort ||
                 !record->Data.SRV.pNameTarget || dnsKey(record->Data.SRV.pNameTarget).empty()) {
                 answer.emplace();

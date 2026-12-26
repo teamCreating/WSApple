@@ -3,7 +3,7 @@
 #define NOMINMAX
 #include "../src/windows/gpu_process.hpp"
 #include <array>
-#include <bit>
+#include "gpu_color.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -28,27 +28,13 @@ constexpr size_t pixelBytes = rowBytes * height;
     } \
 } while (false)
 
-struct Color {
-    double red, green, blue, alpha;
-};
+using gpu_test::Color;
 
 constexpr Color firstColor{0.25, 0.50, 0.75, 1.00};
 constexpr Color secondColor{0.75, 0.25, 0.50, 1.00};
 constexpr Color thirdColor{0.50, 0.75, 0.25, 1.00};
 constexpr Color fourthColor{0.75, 0.50, 0.25, 1.00};
 constexpr Color fifthColor{0.25, 0.75, 0.50, 1.00};
-
-std::array<uint8_t, 32> clearData(Color color) {
-    const std::array<double, 4> values{color.red, color.green, color.blue, color.alpha};
-    return std::bit_cast<std::array<uint8_t, 32>>(values);
-}
-
-std::array<uint8_t, 4> expectedBgra(Color color) {
-    const auto channel = [](double value) {
-        return static_cast<uint8_t>(std::lround(value * 255.0));
-    };
-    return {channel(color.blue), channel(color.green), channel(color.red), channel(color.alpha)};
-}
 
 bool pixelsMatch(std::span<const uint8_t> pixels, Color color) {
     if (pixels.size() != pixelBytes) return false;

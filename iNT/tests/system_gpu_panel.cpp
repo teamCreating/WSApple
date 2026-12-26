@@ -6,7 +6,7 @@
 #include "../src/windows/gpu_process.hpp"
 #include "../src/windows/composition_layers.hpp"
 #include <array>
-#include <bit>
+#include "gpu_color.hpp"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -35,9 +35,7 @@ constexpr uint64_t seedOutB = 0x108;
     } \
 } while (false)
 
-struct Color {
-    double red, green, blue, alpha;
-};
+using gpu_test::Color;
 
 constexpr Color redColor{0.25, 0.50, 0.75, 1.00};
 constexpr Color greenColor{0.75, 0.25, 0.50, 1.00};
@@ -71,18 +69,6 @@ Pattern cpuPattern() {
         }
     }
     return result;
-}
-
-std::array<uint8_t, 32> clearData(Color color) {
-    const std::array<double, 4> values{color.red, color.green, color.blue, color.alpha};
-    return std::bit_cast<std::array<uint8_t, 32>>(values);
-}
-
-std::array<uint8_t, 4> expectedBgra(Color color) {
-    const auto channel = [](double value) {
-        return static_cast<uint8_t>(std::lround(value * 255.0));
-    };
-    return {channel(color.blue), channel(color.green), channel(color.red), channel(color.alpha)};
 }
 
 bool bytesMatch(std::span<const uint8_t> pixels, std::span<const uint8_t> expected) {

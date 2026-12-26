@@ -246,21 +246,18 @@ struct PreferenceWrite {
                PeerImage::decode(liveImage, audit.pid, audit.version, SigningQuery::status, image) &&
                (image.flags & required) == required;
     }
-    static bool plist(std::string_view path) {
+    static bool plistUnder(std::string_view path, std::string_view root) {
         if (path.starts_with("/private/")) path.remove_prefix(8);
-        constexpr std::string_view root = "/var/mobile/Library/Preferences/";
         if (!path.starts_with(root)) return false;
         path.remove_prefix(root.size());
         return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
                path.find("..") == path.npos;
     }
+    static bool plist(std::string_view path) {
+        return plistUnder(path, "/var/mobile/Library/Preferences/");
+    }
     static bool managedPlist(std::string_view path) {
-        if (path.starts_with("/private/")) path.remove_prefix(8);
-        constexpr std::string_view root = "/var/Managed Preferences/mobile/";
-        if (!path.starts_with(root)) return false;
-        path.remove_prefix(root.size());
-        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
-               path.find("..") == path.npos;
+        return plistUnder(path, "/var/Managed Preferences/mobile/");
     }
     static bool domainPath(std::string_view domain, bool managed, std::string& path) {
         if (domain.empty() || domain.size() > 255 || domain == "." || domain == ".." ||
@@ -515,75 +512,58 @@ struct BootWorkers {
         }
         return nullptr;
     }
-    std::shared_ptr<void> open(uint32_t pid) {
+    struct LiveWorker {
+        Handle handle;
+        size_t slot;
+    };
+    std::optional<LiveWorker> lookup(uint32_t pid, DWORD access = 0) {
         if (pid <= 1) return {};
-        for (auto& slot : bindings) {
-            auto value = std::atomic_ref(slot);
+        for (size_t i = 0; i < capacity; ++i) {
+            auto value = std::atomic_ref(bindings[i]);
             auto binding = value.load();
             if (binding >> 32 != pid) continue;
-            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
+            Handle worker(OpenProcess(access | SYNCHRONIZE, FALSE, DWORD(binding)));
             // A concurrent reap can recycle the Windows PID. Discard a
             // handle opened across a slot change, even if it is signalled.
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {};
-            return std::shared_ptr<void>(std::move(worker));
+            return LiveWorker{std::move(worker), i};
         }
         return {};
     }
+    std::shared_ptr<void> open(uint32_t pid) {
+        auto worker = lookup(pid);
+        if (!worker) return {};
+        return std::shared_ptr<void>(std::move(worker->handle));
+    }
     Result suspend(uint32_t pid) {
         using namespace idroid::darwin;
-        if (pid <= 1) return {ESRCH_, true};
-        for (size_t i = 0; i < capacity; ++i) {
-            auto value = std::atomic_ref(bindings[i]);
-            auto binding = value.load();
-            if (binding >> 32 != pid) continue;
-            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
-            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
-                return {ESRCH_, true};
-            auto count = std::atomic_ref(suspendCount[i]);
-            LONG cur = count.load();
-            for (;;) {
-                if (cur >= INT32_MAX - 1) return {EINVAL_, true};
-                if (count.compare_exchange_weak(cur, cur + 1)) return {0};
-            }
+        auto worker = lookup(pid);
+        if (!worker) return {ESRCH_, true};
+        auto count = std::atomic_ref(suspendCount[worker->slot]);
+        LONG cur = count.load();
+        for (;;) {
+            if (cur >= INT32_MAX - 1) return {EINVAL_, true};
+            if (count.compare_exchange_weak(cur, cur + 1)) return {0};
         }
-        return {ESRCH_, true};
     }
     Result resume(uint32_t pid) {
         using namespace idroid::darwin;
-        if (pid <= 1) return {ESRCH_, true};
-        for (size_t i = 0; i < capacity; ++i) {
-            auto value = std::atomic_ref(bindings[i]);
-            auto binding = value.load();
-            if (binding >> 32 != pid) continue;
-            Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
-            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
-                return {ESRCH_, true};
-            auto count = std::atomic_ref(suspendCount[i]);
-            LONG cur = count.load();
-            for (;;) {
-                if (cur <= 0) return {0};
-                if (count.compare_exchange_weak(cur, cur - 1)) return {0};
-            }
-        }
-        return {ESRCH_, true};
+        auto worker = lookup(pid);
+        if (!worker) return {ESRCH_, true};
+        auto count = std::atomic_ref(suspendCount[worker->slot]);
+        LONG cur = count.load();
+        while (cur > 0 && !count.compare_exchange_weak(cur, cur - 1)) {}
+        return {0};
     }
     Result terminate(uint32_t pid) {
         using namespace idroid::darwin;
-        if (pid <= 1) return {ESRCH_, true};
-        for (size_t i = 0; i < capacity; ++i) {
-            auto value = std::atomic_ref(bindings[i]);
-            auto binding = value.load();
-            if (binding >> 32 != pid) continue;
-            Handle worker(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(binding)));
-            if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
-                return {ESRCH_, true};
-            std::atomic_ref(suspendCount[i]).store(0);
-            if (!TerminateProcess(worker.get(), guestSignalTag | DWORD(GuestSignal::kill)))
-                return {ESRCH_, true};
-            return {0};
-        }
-        return {ESRCH_, true};
+        auto worker = lookup(pid, PROCESS_TERMINATE);
+        if (!worker) return {ESRCH_, true};
+        std::atomic_ref(suspendCount[worker->slot]).store(0);
+        if (!TerminateProcess(worker->handle.get(), guestSignalTag | DWORD(GuestSignal::kill)))
+            return {ESRCH_, true};
+        return {0};
     }
 };
 

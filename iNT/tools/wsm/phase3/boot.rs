@@ -297,6 +297,16 @@ pub extern "C" fn phase3_boot_service_port_v1(
     task.0.boot_service_port(action, port, listener)
 }
 
+/// # Safety
+/// The caller supplies an aligned output for two u32 values per requested row.
+unsafe fn copy_status_rows(rows: Result<Vec<[u32; 2]>, u32>, count: usize, out: *mut u32) -> u32 {
+    let Ok(rows) = rows else { return super::INVALID };
+    if rows.len() != count { return super::INVALID; }
+    let words = rows.as_flattened();
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), out, words.len()); }
+    0
+}
+
 /// Read [queued messages, has senders] for each task-local receive name.
 /// A failed batch writes nothing, allowing the host to retry individual probes.
 ///
@@ -312,12 +322,8 @@ pub unsafe extern "C" fn phase3_boot_statuses(
         return super::INVALID;
     }
     let names = unsafe { std::slice::from_raw_parts(ports, len as usize) };
-    let rows = match unsafe { &mut *task }.0.boot_statuses(names) {
-        Ok(rows) if rows.len() == names.len() => rows,
-        _ => return super::INVALID,
-    };
-    unsafe { std::ptr::copy_nonoverlapping(rows.as_flattened().as_ptr(), counts, rows.len() * 2); }
-    0
+    let rows = unsafe { &mut *task }.0.boot_statuses(names);
+    unsafe { copy_status_rows(rows, names.len(), counts) }
 }
 
 /// Snapshot task-local rights without receiving a message. Each flag selects
@@ -336,12 +342,8 @@ pub unsafe extern "C" fn phase3_boot_poll(
     }
     let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
     let flags = unsafe { std::slice::from_raw_parts(flags, count as usize) };
-    let rows = match unsafe { &mut *task }.0.boot_poll(names, flags) {
-        Ok(rows) if rows.len() == names.len() => rows,
-        _ => return super::INVALID,
-    };
-    unsafe { std::ptr::copy_nonoverlapping(rows.as_flattened().as_ptr(), results, rows.len() * 2); }
-    0
+    let rows = unsafe { &mut *task }.0.boot_poll(names, flags);
+    unsafe { copy_status_rows(rows, names.len(), results) }
 }
 
 /// Publish an opaque snapshot for the current verified platform image.

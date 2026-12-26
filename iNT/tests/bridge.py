@@ -52,7 +52,9 @@ METAL_FLAGS = ("-Wall", "-Wextra", "-Werror")
 
 
 def metal_inputs():
-    return sorted((ROOT / "tests/gpu").glob("*.tbd"))
+    shared = ("Foundation", "IOKit", "Metal", "QuartzCore")
+    return sorted([*(ROOT / "tests/gpu").glob("*.tbd"),
+                   *(ROOT / "tests/system" / f"{name}.tbd" for name in shared)])
 
 
 def write_metal_info(folder):

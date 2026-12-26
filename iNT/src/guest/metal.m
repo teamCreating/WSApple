@@ -1534,6 +1534,20 @@ static uint32_t drawLength(const DrawItem *item) {
     return sizeof(DrawState) + sizeof(Raster) + item->state.vertexBytes + item->state.fragmentBytes +
         item->state.sampleBytes + item->raster.indexSize * item->state.count;
 }
+static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const Raster *r) {
+    for (DrawItem *item = first; item != stop; item = item->next) {
+        if (r && item != first) {
+            item->raster.handle = r->handle;
+            item->raster.format = r->format;
+            item->raster.aspects = r->aspects;
+        }
+        uint32_t header[] = {item->pipeline->handle, drawLength(item)};
+        memcpy(out, header, sizeof header);
+        out += sizeof header;
+        memcpy(out, &item->state, header[1]);
+        out += header[1];
+    }
+}
 - (int)submitDraws:(DrawItem *)first until:(DrawItem *)stop count:(uint32_t)count bytes:(uint32_t)bytes {
     if (target->surface) return 1; // Surface targets always use the resident path.
     IUWPGPUTexture *ds = depth ? depth : stencil;
@@ -1565,19 +1579,7 @@ static uint32_t drawLength(const DrawItem *item) {
             if (ds) os_unfair_lock_unlock(&ds->lock);
             return 1;
         }
-        uint8_t *out = batch;
-        for (DrawItem *item = first; item != stop; item = item->next) {
-            if (ds && item != first) {
-                item->raster.handle = r->handle;
-                item->raster.format = r->format;
-                item->raster.aspects = r->aspects;
-            }
-            uint32_t header[] = {item->pipeline->handle, drawLength(item)};
-            memcpy(out, header, sizeof header);
-            out += sizeof header;
-            memcpy(out, &item->state, header[1]);
-            out += header[1];
-        }
+        writeDrawItems(batch, first, stop, ds ? r : 0);
     } else bytes = drawLength(first);
     os_unfair_lock_lock(&target->lock);
     invalidateSample(target);
@@ -1640,19 +1642,7 @@ static uint32_t drawLength(const DrawItem *item) {
     payload = calloc(1, bytes);
     if (!payload) goto done;
     if (load == loadClear) memcpy(payload, &color, sizeof color);
-    uint8_t *out = payload + sizeof color;
-    for (DrawItem *item = first; item != stop; item = item->next) {
-        if (ds && item != first) {
-            item->raster.handle = r->handle;
-            item->raster.format = r->format;
-            item->raster.aspects = r->aspects;
-        }
-        uint32_t header[] = {item->pipeline->handle, drawLength(item)};
-        memcpy(out, header, sizeof header);
-        out += sizeof header;
-        memcpy(out, &item->state, header[1]);
-        out += header[1];
-    }
+    writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
     status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawResident,
         .a=target->attachment, .b=(count << 8) | load,
         .data=(uintptr_t)payload, .length=bytes});
