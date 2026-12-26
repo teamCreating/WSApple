@@ -295,6 +295,13 @@ class Process {
     std::shared_ptr<SharedCache> cache;
     uint64_t stackBottom = 0;
     std::map<uint64_t, Page> pages;
+    // TLB refills revisit the same map nodes. Inserts keep their addresses
+    // stable. Invalidate before erasing and never cache permission bits.
+    using PageNode = decltype(pages)::value_type;
+    std::array<PageNode*, 4096> recentPages{};
+    PageNode*& recentPage(uint64_t base) {
+        return recentPages[(base / kPage) % recentPages.size()];
+    }
     // Framework pages faulted in from dyld have their own bounded backing
     // store. Loading a framework must not consume the application's heap
     // allowance. Cache mappings are non-releasable for this process.
@@ -2774,6 +2781,8 @@ class Process {
             if (!it->second.releasable) return krProtection;
         residentRuns(base, end, [&](uint64_t start, uint64_t length, unsigned) { memory.unmap(start, length); });
         for (auto it = first; it != last; ++it) {
+            auto& recent = recentPage(it->first);
+            if (recent == &*it) recent = nullptr;
             if (it->second.charged) --chargedPages;
             if (!it->second.media) continue;
             --mediaPages;
@@ -3211,8 +3220,14 @@ public:
                 {self, port, state.stack, list, flags, events.size()}};
     }
     std::optional<unsigned> pageProtection(uint64_t addr, bool reading = false, bool writing = false) {
-        auto it = pages.find(round_down(addr));
-        if (it == pages.end()) return {};
+        auto base = round_down(addr);
+        auto& recent = recentPage(base);
+        if (!recent || recent->first != base) {
+            auto found = pages.find(base);
+            if (found == pages.end()) return {};
+            recent = &*found;
+        }
+        auto* it = recent;
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
             if (writing) chargePrivate(it->first, it->second);
