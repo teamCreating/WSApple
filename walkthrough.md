@@ -1358,3 +1358,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - Luna 使用独立 x64 宿主，确认 GPU、其他 iuwp 和构建空闲，可用内存约 8.55 GB，CPU 12%。沿用 0900Z 配置，开启 IUWP_PROFILE_TRANSLATION，关闭客体采样，仅跑一次。build/phase5a-perf-20261226-0952Z 在 180 秒预算退出 125，未启动 Setup、没有 system-paint 或面板截图。不能据此确认新补丁提速。
 - SpringBoard 约第 164 秒达到 8192 页，末个进程样本 elapsed 147.436 秒，CPU 26.984 秒，模拟 45.065 秒，调度 102.339 秒（含等待 87.900 秒）。较快的 0900Z 末样本等待 41.493 秒。墙钟跨度和进度都不同，不能做单变量比较。
 - 配对 workers/18.stderr.log 的 waiting thread=1 与 resumed thread=1，按回复的 audit-pid、audit-version 对照 system-image；以两端之前最近一次 trap[-3] 时钟差除以 6000000 估算。16173–16452 行等 profiled（41）约 30.5 秒，13427–14397 行等 mobileactivationd（38）约 25.1 秒，3055–3106 行等 backboardd（17）约 10.3 秒。0900Z 的 workers/17.stderr.log 同样三段约 12.1、8.8、3.9 秒。合计差约 41 秒，含其他线程、调度和时钟取样误差。下一步优先检查多个服务共用的冷启动成本，保持真实服务应答。
+
+## 2026-12-26 18:06:18 UTC+08:00 · WSApple · 提前扩容活跃的 16 KiB 软件 TLB
+
+- 对照 0900Z 与 0952Z，profiled 的 open 为 701/695 次、openat 均 379 次，mobileactivationd 的 open 均 358 次，但 CPU 和墙钟时间不同。0931Z 的 profiled、lsd 样本密集在多镜像客体访问。Unicorn 初始 TLB 为 256 槽，仅刷新时调整容量，即使随后有长时间遍历也可能维持小表。
+- x64 仅对本地停止、存在共享缓存且页大小 16 KiB 的引擎，在已有刷新点将达到过 128 个活跃条目的 MMU 表扩至至少 4096 槽，保留后续增长、分配失败回退、失效和权限语义。代价是活跃表占用和整表刷新工作量增加。启动采样增加累计 tlb_fills，统计虚拟地址回填回调次数。
+- Luna 用同一指针遍历程序验证 1024 页、128 轮，6f6b6bc 库回填 131072 次，新库 1024 次，两者都正确完成链式读取并在解除映射后报告读故障。随后把预期回填量写成断言。新库 unicorn_store_exit 通过，x64 宿主构建成功，已有初始化警告仍在。这是特定访存模式的回填对照，不能换算为整机加速比。

@@ -23,7 +23,7 @@ class Engine final : public Memory {
         uint64_t translation[3]{};
         uint64_t start = 0, emuStart = 0, emu = 0;
         uint64_t interruptStart = 0, interrupts = 0;
-        uint64_t scheduler = 0, waits = 0;
+        uint64_t scheduler = 0, waits = 0, tlbFills = 0;
         uint64_t dispatch[15]{};
         bool profileDispatch = false;
     } cpuTiming;
@@ -45,12 +45,12 @@ class Engine final : public Memory {
         const auto now = ns();
         const auto& t = cpuTiming;
         std::fprintf(stderr, "\niUWPBootCpu host=%lu elapsed_ms=%llu process_cpu_ms=%llu emu_ms=%llu "
-                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu\n",
+                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu\n",
                     GetCurrentProcessId(), ms(now - t.start),
                     (unsigned long long)((ticks(kernel) + ticks(user)) / 10000),
                     ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
                     ms(t.interrupts), ms(t.scheduler), ms(t.waits),
-                    (unsigned long long)t.translation[1], slotCount);
+                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
     }
 
     // Use just the controlled UIKit marker names. Keep guest text, addresses
@@ -487,6 +487,7 @@ class Engine final : public Memory {
     static bool onFill(uc_engine* uc, uint64_t address, uc_mem_type type, uc_tlb_entry* entry, void* data) noexcept {
         auto self = static_cast<Engine*>(data);
         try {
+            if (self->cpuTiming.start) ++self->cpuTiming.tlbFills;
             // UC_TLB_VIRTUAL replaces the ARM stage-1 walker. Reproduce
             // TBI0 for data in the lower address range, never for fetches.
             bool tagged = type != UC_MEM_FETCH && !(address & (1ull << 55)) && (address >> 56);

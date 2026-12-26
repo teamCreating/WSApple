@@ -34,6 +34,8 @@ $key += " $((Get-FileHash -LiteralPath $localStoreExit).Hash)"
 if ($Architecture -eq 'x64') {
     $localLoadExit = "$PSScriptRoot/unicorn/local-load-exit.patch"
     $key += " $((Get-FileHash -LiteralPath $localLoadExit).Hash)"
+    $sharedTlb = "$PSScriptRoot/unicorn/shared-tlb.patch"
+    $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -115,6 +117,9 @@ try {
         (Get-Content -LiteralPath $localLoadExit -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn local load exit check' }
+        (Get-Content -LiteralPath $sharedTlb -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn shared-cache TLB sizing' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions

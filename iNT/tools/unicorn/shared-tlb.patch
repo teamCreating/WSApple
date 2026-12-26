@@ -1,0 +1,19 @@
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -164,6 +164,16 @@
+         new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+     }
+
++    /* A busy dyld worker often follows a burst of protection changes with
++     * a long read-only traversal. Resize only at an existing flush: waiting
++     * for several more flushes leaves a small direct-mapped TLB throughout
++     * that traversal. Keep the floor only for MMU modes that reached it. */
++    if (uc->iuwp_local_stop && uc->iuwp_cache_end > uc->iuwp_cache_base &&
++        TARGET_PAGE_BITS == 14 &&
++        (desc->window_max_entries >= 128 || old_size >= 4096)) {
++        new_size = MAX(new_size, 4096);
++    }
++
+     if (new_size == old_size) {
+         if (window_expired) {
+             tlb_window_reset(desc, now, desc->n_used_entries);
