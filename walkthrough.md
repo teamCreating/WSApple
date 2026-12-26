@@ -1353,3 +1353,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - current-q 确认 256×1 半浮点表可创建，随后在 slot=3 无同号采样器、usage=65541 和堆 setPurgeableState: 处遇阻。允许该用途位，支持可回收状态切换，保留在用分配。固件探针覆盖状态切换和复用 0x10005 纹理。
 - QuartzCore 合并设置接口分别传纹理和采样器编号。句柄记录用原保留字传递独立槽位，0 保持旧协议，17 表示只绑纹理。移除强制同槽和虚构采样器的需要。新版插件探针与 release/deps 下已链接 DLL 的 system_gpu、system_gpu_panel 通过。current-r 使用改动前的同槽默认采样器版本，正式输出待释放占用后同步。
+
+### 2026-12-26 15:41:16 UTC+08:00 · 资源归属与缺失方法诊断
+
+- current-r 已越过 558×224 私有堆纹理创建，随后 Objective-C 转发失败，最后一个 QuartzCore 栈帧属于间接调用。按合成器的资源归属接口给缓冲区、堆和纹理保留 responsibleProcess 元数据，不改变宿主的任务隔离；编码器接收调试分组。
+- GPU 跟踪开启时输出缺失方法的类名和选择器，随后继续进入系统异常处理。Cargo 正式 release 输出已同步，arm64e 加载探针通过。current-s 首次同时使用新版独立采样器桥和插件。

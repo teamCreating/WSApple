@@ -63,8 +63,17 @@ __attribute__((objc_root_class))
 - (void)release;
 - (void)dealloc;
 - (_Bool)isKindOfClass:(Class)cls;
+- (void)doesNotRecognizeSelector:(SEL)sel;
 - (_Bool)respondsToSelector:(SEL)sel;
 @end
+extern const char *sel_getName(SEL);
+extern const char *class_getName(Class);
+extern Class object_getClass(id);
+#define TRACE_MISSING_SELECTOR \
+- (void)doesNotRecognizeSelector:(SEL)sel { \
+    GPU_TRACE(4, "unrecognized %s %s\n", class_getName(object_getClass(self)), sel_getName(sel)); \
+    [super doesNotRecognizeSelector:sel]; \
+}
 @interface NSMutableArray : NSObject
 - (void)addObject:(id)value;
 - (id)objectAtIndex:(UInt)index;
@@ -150,7 +159,7 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
 }
 @property(nonatomic, retain) IUWPGPUDevice *device;
 @property(nonatomic, retain) id label;
-@property(nonatomic) UInt size, resourceOptions;
+@property(nonatomic) UInt size, resourceOptions, responsibleProcess;
 @end
 
 typedef void (^BufferDeallocator)(void *, UInt);
@@ -184,9 +193,10 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
 }
 @property(nonatomic, retain) IUWPGPUHeap *heap;
 @property(nonatomic, retain) id device, label;
-@property(nonatomic) UInt length, resourceOptions;
+@property(nonatomic) UInt length, resourceOptions, responsibleProcess;
 @end
 @implementation IUWPGPUBuffer
+TRACE_MISSING_SELECTOR
 - (UInt)storageMode { return (_resourceOptions >> 4) & 15; }
 - (UInt)cpuCacheMode { return _resourceOptions & 15; }
 - (UInt)hazardTrackingMode { return (_resourceOptions >> 8) & 3; }
@@ -308,6 +318,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     _Bool framebufferOnly;
 }
 @property(nonatomic, retain) id device, label;
+@property(nonatomic) UInt responsibleProcess;
 @property(readonly) UInt width, height, depth, pixelFormat, storageMode, usage;
 @end
 
@@ -315,6 +326,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
 // Automatic heaps own one allocation. Live buffers retain the heap and
 // contribute their range to its sorted list until the last release.
 @implementation IUWPGPUHeap
+TRACE_MISSING_SELECTOR
 - (UInt)setPurgeableState:(UInt)state {
     // Volatile heaps remain allocated. Never discard live GPU resources.
     os_unfair_lock_lock(&lock);
@@ -582,6 +594,7 @@ static void transferSurface(IUWPGPUTexture *t, void *data, UInt row, UInt image,
 }
 
 @implementation IUWPGPUTexture
+TRACE_MISSING_SELECTOR
 - (UInt)pixelFormat { return layout.format; }
 - (UInt)textureType { return layout.type; }
 - (id)newTextureViewWithPixelFormat:(UInt)format {
@@ -741,6 +754,10 @@ extern void dispatch_async_f(id, void *, void (*)(void *));
 - (int)executeWithEpoch:(uint64_t)epoch;
 @end
 @implementation IUWPGPUEncoder
+TRACE_MISSING_SELECTOR
+- (void)pushDebugGroup:(id)name { (void)name; }
+- (void)popDebugGroup {}
+- (void)insertDebugSignpost:(id)name { (void)name; }
 - (void)endEncoding { ended = 1; }
 - (int)execute { return -1; }
 - (int)executeWithEpoch:(uint64_t)epoch { (void)epoch; return [self execute]; }
@@ -833,6 +850,7 @@ extern size_t strlen(const char *);
 @property(nonatomic, retain) id device, label;
 @end
 @implementation IUWPGPUObject
+TRACE_MISSING_SELECTOR
 - (void)dealloc {
     if (handle) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=handle});
     [_device release];
@@ -2082,6 +2100,7 @@ static void deliverCompletion(void *context) {
 }
 #endif
 @implementation IUWPGPUCommands
+TRACE_MISSING_SELECTOR
 - (id)device { return _commandQueue.device; }
 - (void)enqueue {
     os_unfair_lock_lock(&_commandQueue->lock);
@@ -2267,6 +2286,7 @@ static void deliverCompletion(void *context) {
 }
 @end
 @implementation IUWPGPUQueue
+TRACE_MISSING_SELECTOR
 - (id)commandsRetainingResources:(_Bool)retain options:(UInt)options {
     IUWPGPUCommands *commands = [IUWPGPUCommands new];
     commands.commandQueue = self;
@@ -2293,6 +2313,7 @@ static void deliverCompletion(void *context) {
 #include "metalcompiler.h"
 
 @implementation IUWPGPUDevice
+TRACE_MISSING_SELECTOR
 - (id)newDepthStencilStateWithDescriptor:(DepthDescriptor *)d {
     if (!d || d.depthCompareFunction > 7) return 0;
     DepthState value = {.compare=d.depthCompareFunction, .write=[d isDepthWriteEnabled]};
