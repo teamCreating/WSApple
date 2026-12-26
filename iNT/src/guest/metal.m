@@ -189,6 +189,7 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
     UInt stageLength;
     uint64_t stageEpoch;
     _Bool borrowed;
+    _Atomic _Bool aliasable;
     BufferDeallocator dispose;
 }
 @property(nonatomic, retain) IUWPGPUHeap *heap;
@@ -214,20 +215,29 @@ TRACE_MISSING_SELECTOR
               desc.width, desc.height, desc.pixelFormat, desc.usage, offset, row, image, _length, !!result);
     return result;
 }
-- (void)dealloc {
-    if (stageHandle) {
-        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=stageHandle});
-        stageHandle = 0;
-    }
-    if (_heap) {
+- (_Bool)isAliasable { return aliasable; }
+- (void)makeAliasable {
+    // Return just the reservation. Encoded operations keep their addresses
+    // and retain the heap until completion, even after this range is reused.
+    if (_heap && !aliasable) {
         os_unfair_lock_lock(&_heap->lock);
         Range **slot = &_heap->head;
         while (*slot && *slot != &allocation) slot = &(*slot)->next;
         if (*slot) {
             *slot = allocation.next;
             _heap->used -= allocation.size;
+            aliasable = 1;
         }
         os_unfair_lock_unlock(&_heap->lock);
+    }
+}
+- (void)dealloc {
+    if (stageHandle) {
+        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=stageHandle});
+        stageHandle = 0;
+    }
+    if (_heap) {
+        [self makeAliasable];
         [_heap release];
     } else if (borrowed) {
 #ifdef IUWP_SYSTEM_GPU
@@ -613,7 +623,8 @@ TRACE_MISSING_SELECTOR
 - (_Bool)isFramebufferOnly { return framebufferOnly; }
 - (_Bool)allowGPUOptimizedContents { return 1; }
 - (_Bool)isSparse { return 0; }
-- (_Bool)isAliasable { return 0; }
+- (_Bool)isAliasable { return [heapStorage isAliasable]; }
+- (void)makeAliasable { [heapStorage makeAliasable]; }
 - (id)rootResource { return 0; }
 - (id)parentTexture { return 0; }
 - (UInt)parentRelativeLevel { return 0; }

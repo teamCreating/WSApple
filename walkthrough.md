@@ -1358,3 +1358,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - current-r 已越过 558×224 私有堆纹理创建，随后 Objective-C 转发失败，最后一个 QuartzCore 栈帧属于间接调用。按合成器的资源归属接口给缓冲区、堆和纹理保留 responsibleProcess 元数据，不改变宿主的任务隔离；编码器接收调试分组。
 - GPU 跟踪开启时输出缺失方法的类名和选择器，随后继续进入系统异常处理。Cargo 正式 release 输出已同步，arm64e 加载探针通过。current-s 首次同时使用新版独立采样器桥和插件。
+
+### 2026-12-26 15:49:58 UTC+08:00 · 合成器临时纹理复用
+
+- current-s 连续创建 94×48 和 4×40 离屏纹理并完成多条管线编译，具体中断点是 IUWPGPUTexture makeAliasable。
+- 缓冲区与纹理允许提前交还堆范围，编码期间仍引用原堆。用范围节点身份和堆锁防止重复归还。arm64e 探针两次请求释放同一范围，复用后再销毁旧对象，验证新分配仍计入 usedSize；测试通过。

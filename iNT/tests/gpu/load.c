@@ -91,11 +91,16 @@ static int checkHeapTexture(void *device) {
         objc_msgSend(first, sel_registerName("heap")) != heap ||
         objc_msgSend(first, sel_registerName("buffer")) ||
         priority(second, sel_registerName("heapOffset")) != 2048) return 0;
-    objc_release(first);
+    void *old = first;
+    objc_msgSend(old, sel_registerName("makeAliasable"));
+    objc_msgSend(old, sel_registerName("makeAliasable"));
+    if (!priority(old, sel_registerName("isAliasable")) ||
+        priority(heap, sel_registerName("usedSize")) != 2048) return 0;
     setPriority(desc, sel_registerName("setPixelFormat:"), 80);
     setPriority(desc, sel_registerName("setWidth:"), 512);
     setPriority(desc, sel_registerName("setUsage:"), 0x10005);
     first = newTexture(heap, allocate, desc);
+    objc_release(old);
     objc_release(desc);
     objc_release(heap);
     int ok = first && !priority(first, sel_registerName("heapOffset")) &&
