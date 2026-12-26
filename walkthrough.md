@@ -2245,3 +2245,177 @@ Fix the `graphics/vgpu/bridge/Cargo.toml` dependency paths left stale by commit 
 Added `.github/workflows/build-vgpu-arm64.yml` targeting `windows-11-arm` to build `wsm_reims.dll` natively on ARM64 with Rust `1.98.1-aarch64-pc-windows-msvc`, verify PE machine `0xAA64` and all 5 exported `wsm_reims_*_v1` symbols, publish checksummed workflow artifacts, and optionally upload to a GitHub release tag.
 
 Verified locally on x64: `pwsh -NoProfile -File wsm/scripts/build-vgpu.ps1` succeeded with `--locked` (0.21 s), and `iNT/tests/gpu.py` passed **6/6 OK** (6.242 s).
+
+## 2026-12-25 22:53:58 UTC+08:00 · WSApple · 缩短 iOS System Mode 启动等待
+
+- 根据 D27AP 24C69 的既有诊断日志 `phase5a-pkd2-12-20261225-2008`，开启跟踪、离线且时钟除数为 12 时，从首条计时陷入至首次 `system-scanout` 约 796 秒。backboardd 在此期间为 IOAcceleratorES 重试 300 次，单次等待 100 毫秒客体时间，合计约 363 秒宿主时间。这个样本不是默认配置的交互耗时。
+- 静态核对 QuartzCore 查询分支：成功但为空的迭代器会引发重试。只对可送显且面板就绪的进程、仅按 IOProviderClass 批量枚举 IOAcceleratorES 时报告不支持。保留单项查找、通知、其他匹配及原版软件送显路径；不改客体时钟、超时或固件。
+- 在 WSM 私有桥增加可选 `phase3_boot_poll`，合并队列深度和死名监视，只有真正检查 NO_SENDERS 时才请求发送权状态。旧 DLL 回退到既有查询。指定端口收件直接查表，不再遍历所有端口。launchd 的子进程退出探测遵守已有 4 毫秒间隔。
+- 减少已驻留页的重复查表。Unicorn 用页号索引共享缓存物理槽，非共享取指继续由物理映射检查执行权限。未修改调度量子或 Windows 全局定时器。
+- 离线验证：4 项 Rust 定向测试、配套 Release DLL 的 `trust_ports.exe` 与 `--boot-statuses` 均通过。按要求未启动 iOS，未验证 180 秒目标；复测需记录真实窗口绘制及可交互时间，不能从旧样本直接扣减等待推算达标。
+
+## 2026-12-25 23:50:50 UTC+08:00 · WSApple · 诊断通知与连续共享映射
+
+- 24C69 的 MobileGestalt 在只读诊断设备缺失时会注册匹配通知，再等待 5 秒客体时间。仅 D27AP 对单一 IOProviderClass 的 AppleDiagnosticDataAccessReadOnly、IOServiceMatched 64 位通知返回不支持。保持消息和接收权校验，不持有唤醒权，不影响其他通知或设备。
+- 共享内存提升和接收时，按相同所有权、宿主地址连续的区间向 Unicorn 注册，源端按权限切分，减少大块图层每 16 KiB 重复刷新 TLB。保留逐页文件来源、别名、区域和清除状态。跨进程挂起计数改用无锁 atomic_ref，轮询只读，不更改检查频率。
+- x64 构建、trust_ports（含两种设备配置、错误端口、近似名称、其他事件和 NO_SENDERS 计数）、--boot-statuses、ARM64 mementry 和 remap 均通过。
+- 一次 180 秒离线启动（build/phase5a-perf-20261225-2346，D27AP 24C69，新数据卷，时钟除数 4，禁用缺失作业，带跟踪和窗口）已验证目标系统镜像。workers/17.stderr.log:7589 和 33.stderr.log:4360 确认两处查询返回不支持。宿主约 180 秒后以 125 退出，日志标记 instruction-budget，没有有效绘制或交互证据，未达到三分钟目标。
+
+## 2026-12-26 02:25:48 UTC+08:00 · WSApple · 减少偏好访问和时钟陷入开销
+
+- 上一轮 workers/29.stderr.log 中，SpringBoard 与 backboardd 的偏好读取检查共 959 次返回 ENOSYS。复用项目提交 a7c6a7d 的 cfprefsd 读取检查及 codesign 断言，保留调用方身份、在线客户端、文件类型及权限位验证。没有预填激活或迁移状态。
+- 使用已校验的固定挂载根句柄复用系统数据卷宿主前缀，以及固件的 System/Library/FeatureFlags 目录。重新挂载即释放；不缓存可变目录、最终文件或负结果。扩展 inbox 测试覆盖目录替换、缺失文件创建及根句柄释放。
+- 旧日志中约四成调用为无参数时钟陷入，先读取 X16，-3/-4 不读取 X0 至 X7；保留定时器、预算、调度和诊断路径。
+- x64 宿主编译成功，inbox.exe 与 codesign.exe（signed-probe）通过。未重复启动整机，本批耗时收益待实测。
+
+## 2026-12-26 02:43:13 UTC+08:00 · WSApple · 按消息暂存 Mach 权利
+
+- WSM 发送路径原本持全局锁复制发送者整张端口表。现在仅复制目的、回复和端口描述符使用的名字；先全部取样再依次校验，避免同一名字重复移动时重用已消费的权利。队列等待后重新取样，验证及环路检查成功后只提交实际移动过的名字，保留其他通知和预留名。
+- 构建脚本从固定版本重新应用补丁。离线 Release 构建和 39 项 Rust 测试通过，新增用例覆盖重复移动、失败及队列满不扣权、成功消费与无关名字保留。新版 DLL 的 trust_ports --boot-statuses 通过。未重启 iOS，未测整机收益。
+
+## 2026-12-26 02:50:18 UTC+08:00 · WSApple · 减少同线程轮转和关键子进程重复扫描
+
+- 就绪队列为空时，轮转先保留当前 CPU，照常收集等待结果和工作队列；如需启动新线程再保存上下文。再次选中当前线程时不做保存、恢复往返，仍更新线程端口、同步代次、返回值和调度量子。
+- 连续执行客体代码时，关键子进程的退出扫描每毫秒至多一次，预算、暂停、取消检查保持原频率。系统调用、等待和返回调度器时仍立即检查退出。
+- x64 构建成功。ulock 和 workqueue 通过；exclusive 初次漏传系统根，按 firmware.py 指定 --sysroot 24C69 后退出码为 0，标准输出与错误为空。未做额外整机启动。
+
+## 2026-12-26 02:56:44 UTC+08:00 · WSApple · 批量读取 dyld 镜像索引与 slide 起点
+
+- 24C69 共享缓存有 4822 个镜像项。一次读取已限长的记录数组，64 KiB 窗口复用邻近安装路径，保留 1024 字节名称限制、终止符、地址与别名校验。按本机固件实际偏移模拟，记录及路径从 9644 次读取降为 1 + 6 次，不含头部和 trie，不代表整机耗时。
+- 每个映射按需缓存最多 4 KiB 的 slide 起点，文件范围仍受已校验的表长限制，实际页读取、重定位链校验和指针认证仍在缺页时进行。
+- x64 构建成功。初次复用现成 cache、cacheprotect 夹具因额外依赖 libSystem 导致 5 项加载失败；按 ld64.py 重新链接独立夹具后 8 项定向测试通过，含新增跨窗口、乱序及文件末尾无终止符用例。未重复启动 iOS。
+
+## 2026-12-26 03:20:38 UTC+08:00 · WSApple · 空闲系统任务按 Mach 消息入队唤醒
+
+- 上一版 0bbd224 的 180 秒实机验收（build/phase5a-perf-20261226-0259，24C69，禁网，时钟除数 4，新数据卷）镜像验证通过，budget-timeout 退出 125，未获有效首帧或响应。与 20261225-2346 同阶段对齐，SpringBoard 的 cache_pages=13312 从约 175 秒提前到 116 秒；只是中间进度，不能推算总耗时。
+- 为缩短多轮跨进程请求等待，WSM 让队列从空到非空时通知接收者，接收权转移时解绑并随交付重新绑定。仅本地 supervisor 可为对应 PID 和审计版本注册，子进程仅继承 SYNCHRONIZE，exec 复用。空闲时与子进程退出一起等待，信号只提前已有检查，保留 3 ms 轮询、旧 DLL 回退和原有预算。
+- 初次构建发现补丁上下文重叠，合并后从固定源码包离线重建通过。40 项 Rust 测试、x64 宿主编译和 trust_ports --boot-statuses 通过，含事件复位和接收权转移。未重复整机启动，本次改动的端到端收益待测。
+
+## 2026-12-26 11:29:00 UTC+08:00 · WSApple · 让选中的不公平锁等待者先运行
+
+- 旧 SpringBoard 日志短时间内密集出现 ulock_wait2。单 CPU 调度器会先把解锁者排回队首，再收集已唤醒的等待者，解锁者可能立即重新抢锁。仅在无其他就绪线程、只有一条单唤醒不公平锁交接记录时，先收集再排入解锁者；保留原有 QoS 选择、广播、超时及已就绪线程顺序。Unicorn 与 WSM 探针采用相同顺序。
+- 在 ARM64 ulock 用例里检查解锁调用返回时等待者已运行。上轮旧宿主复现，新 x64 宿主执行 ulock（含两名等待者、超时及普通比较）和 workqueue 均退出 0。修正 WSM 探针 pauth.hpp 的头文件相对路径，使用构建脚本现有的 src 搜索路径编译对象通过。未运行完整 WSM 或再次启动 iOS，整机耗时未验证。
+
+## 2026-12-26 11:43:16 UTC+08:00 · WSApple · 保留 Mach 突发消息的就绪状态
+
+- WSM 只在队列从空变成非空时发信号。旧宿主取一条便清除整个深度快照，已排队的后续消息或转交前的积压消息可能多等一轮 3 ms 轮询。现在每次成功取出只扣一条，失败清掉旧提示，接收权交付后立即安排复查。仍由真实接收操作取出队首，保留小缓冲区重试、队列容量和断开处理。
+- 合并工作队列与阻塞接收对同一 Mach 名字的权限、端口存在性及消息检查，区分已失效、空和就绪。普通端口一次查表；端口集合仍按原次序选择，实际接收后才轮转。
+- x64 宿主与 trust_ports 编译通过。trust_ports 默认、--boot-statuses、--service-bootstrap 均退出 0，含接收权转交前排入两条消息、短缓冲区保留、无额外轮询按序收取、审计身份和端口集合失效检查。ARM64 machwait、portset、machevent、workqueue、ulock 均退出 0。检测到其他整机实验并行运行，本批未启动 iOS，未宣称三分钟达标。
+
+## 2026-12-26 14:03:42 UTC+08:00 · WSApple · 缩短 Unicorn 地址转换的页表查询路径
+
+- TLB 回填时，pageProtection 原先每次都从有序映射查找客体页。增加 4096 个按页号索引的节点指针槽（x64 每个进程 32 KiB），命中时直接读取节点，碰撞时回退原查找。只保存有效节点，页表插入不移动节点，删除前逐页清掉匹配指针。权限、延迟加载和私有内存计费仍按当前状态执行。
+- x64 宿主使用现有 Unicorn 静态库编译成功，mig.hpp 的 imeCaret 聚合初始化仍有警告。合成共享缓存的执行重映射、分支目标撤权、读取与 slide、权限、动态区复制、延迟保护和永久页覆盖共 7 项通过。重映射夹具复用主工作树的 cache-remap。整机收益另行验证。
+
+## 2026-12-26 14:08:24 UTC+08:00 · WSApple · eae9b72 限时启动结果
+
+- build/phase5a-perf-20261226-1405 在 24C69 上沿用新数据卷、禁网、禁用缺失作业、时钟除数 4、窗口和跟踪。镜像验证通过，180 秒 budget-timeout 退出 125，未捕获首帧，未验证主屏或交互。
+- 按启动日志首个时钟与 SpringBoard 各节点前最近的时钟差折算，13312 页从约 116.4 秒提前到 98.0 秒，17408 页从 159.9 秒提前到 129.0 秒，结束前已达 18432 页。期间主工作树另启 gpu-next，且两轮之间有多项提交，不能单独归因。
+- backboardd 的 workers/17.stderr.log 有 4130 次 MIG 2881 返回 0xe00002c7，末段反复伴随定时器和日志写入。尚无证据表明该调用阻塞首帧。按少测要求未追加第二轮整机测试。
+
+## 2026-12-26 14:54:01 UTC+08:00 · WSApple · 软件合成、命名信号量和系统调用跟踪
+
+- 旧 1405 日志显示 backboardd 从约第 39 秒开始，4130 次枚举 IOAcceleratorES 得到不支持。此分支只提供软件送显，给实际获得 scanout 的已验证合成进程默认传入 RB_DISABLE_GPU=1，已有同名设置优先。未修改主工作树的 GPU 路径，也未预填用户激活或迁移状态。
+- SpringBoard 的 sem_open 返回 ENOSYS。移植 a2bd388 的启动会话内命名信号量及定向用例，增加跨进程引用计数，避免 unlink 后仍持有的句柄误用新对象。关闭或正常销毁进程对象时归还引用。强制终止宿主可能让槽位留到本次会话结束。只覆盖 open、close、unlink、trywait 和 post。
+- 将调用头与至多 8 个十六进制参数合并为一次 stderr 输出，保留阻塞前可见性。x64 构建成功，既有 imeCaret 初始化警告仍在。GPT-6 Luna 子代理重新编译并执行 codesign 测试通过，包含未关闭句柄隔离和最后关闭后复用。整机跟踪另记。
+
+## 2026-12-26 15:01:05 UTC+08:00 · WSApple · dyld 地址转换采用分块索引
+
+- GPT-6 Luna 跟踪 c77a71d，证据 build/phase5a-perf-20261226-0654Z。与 gpu-live 并行，24C69 新数据卷，时钟除数 4。backboardd.firstboot_check 和 keyboard-flush.boot 已创建成功。SpringBoard 在约 129.7 秒到达 17408 页，Setup 首条时钟约 167.4 秒，最终 180 秒预算超时退出 125，首帧与主屏均未验证。
+- MIG 2881 的不支持回复仍为 4086 次，旧样本 4130 次。撤掉自动添加的 RB_DISABLE_GPU 设置，保留原来的客体环境和软件送显路径。
+- 将 Unicorn 共享缓存页号到物理槽位的哈希表换成两级索引。顶层按已验证的地址范围分配，每个有驻留页的 16 MiB 区间按需分配 4 KiB 槽位表。零值表示缺页。客体权限、物理页顺序、驻留计费和缺页加载逻辑保持不变。
+- x64 宿主编译成功，既有 imeCaret 初始化警告仍在。Luna 执行 cache.py 的重映射、分支目标撤权、读取与 slide、权限、动态区复制、跨 256 MiB 稀疏映射延迟保护和永久覆盖共 7 项通过。
+
+## 2026-12-26 15:04:34 UTC+08:00 · WSApple · 74776a2 的 180 秒验收
+
+- GPT-6 Luna 在 build/phase5a-perf-20261226-0700Z 运行相同的 24C69 新数据卷、禁网、时钟除数 4、窗口跟踪和缺失作业禁用配置。镜像验证成功，180 秒预算到期退出 125。panelPower=true，DesiredIconState 已写入 2959 字节，未进入 Setup，未见 system-paint 或 panel.bmp，三分钟首帧、主屏及交互均未通过。
+- 以启动日志首个 trap[-3] 对齐，按 24 MHz 和时钟除数 4 换算。SpringBoard 到 4096、13312、17408、18432 页分别约 36.1、113.5、152.7、179.9 秒，上一轮为 46.2、98.6、129.7、161.2 秒。早段提前，后段落后。backboardd 仍有 4390 次 MIG 2881 不支持。命名信号量 firstboot_check 和 keyboard-flush.boot 成功创建。
+- 测试开始约 15 秒后主工作树的 gpu-n 启动，收尾时另有 36 个 iuwp 进程。两轮都存在并发，不能据此判断独占机器时的速度或分块索引的净收益。保留原始证据，未改动并行实验。
+
+## 2026-12-26 16:49:26 UTC+08:00 · WSApple · 复用 Mach 接收端口表节点
+
+- 工作队列和阻塞接收在系统调用后反复查询一批固定 Mach 名字。按名字去掉低 8 位后的索引保留 512 个节点指针，每个 x64 任务增加 4 KiB。槽位冲突回退有序表查找，不缓存缺失名字、消息深度、集合顺序或接收权。端口集合仍按当前成员次序扫描，端口销毁在 extract 前失效对应节点，接收权转交时仍检查实时 transit。
+- x64 宿主编译通过，已有 imeCaret 警告仍在。确认 GPU 宿主与实验脚本退出后，GPT-6 Luna 重建 trust_ports，默认、--boot-statuses、--service-bootstrap 均退出 0，覆盖接收权转交、端口销毁后就绪检查、消息顺序与回压。测试构建另有 winsock2.h 包含顺序警告。
+
+## 2026-12-26 16:58:31 UTC+08:00 · WSApple · 独占验收与虚拟内存首次适配
+
+- 30f3e11 的独占测试 build/phase5a-perf-20261226-0849Z 由 GPT-6 Luna 运行，未发现并行 GPU 实验或其他 iuwp。开跑前 CPU 占用 75%、可用内存 6349 MB，约 82 秒时为 100% 和 2157 MB。SpringBoard 约 49.9 秒至 4096 页，101.6 秒至 8192 页，155.8 秒至 17408 页。180 秒时宿主返回 125，未拉起 Setup 或绘制有效帧。backboardd 收到 4006 条 MIG 2881 不支持，尚不能据此确认是关键路径。
+- 原 freeRange 对每个已占用页重复执行 lower_bound。维护连续占用区间，首次适配按对齐要求跳过整段地址，保留提示地址回绕、空洞复用、冷文件页和 PROT_NONE。dyld 整段按原方式排除。连续插入页表时复用插入位置。
+- 新夹具首次将跨空洞释放交给 BSD munmap，返回 19。查明其要求范围全覆盖后改为同时断言 BSD 返回 ENOMEM 及 Mach 可以跨空洞释放。x64 编译成功，Luna 在独立工作树验证 memory 正常、写保护和解除映射三条路径全部通过。
+
+## 2026-12-26 17:02:11 UTC+08:00 · WSApple · 为独占启动增加分进程耗时采样
+
+- 将既有 IUWP_PROFILE_TRANSLATION=1 诊断开关传给开启跟踪的系统宿主子进程，仅在 Windows helper 环境中传入这一固定值。客体 envp、非跟踪启动和普通应用不变。复用已有的关键子进程检查，在客体执行期间每约 5 秒输出 iUWPBootCpu，不引入定时线程。
+- process_cpu_ms 是 Windows 进程自创建以来的内核及用户 CPU 时间。其他累计时间从本次映像执行起算，emu_ms 含 translation_ms 与 interrupt_ms，scheduler_ms 含 wait_ms，不能直接相加。墙钟可能包含抢占，空闲期没有新块时不会强行唤醒采样。
+- x64 构建成功。Luna 已补验 395bfae 的 mementry、remap 和 7 个 cache 用例，连同 3 条 memory 路径共 12 项通过。新计时开关由 Luna 在独占启动 build/phase5a-perf-20261226-0900Z 中启用，确认 launchd、SpringBoard、backboardd、lsd 均有计时记录。
+
+## 2026-12-26 17:10:05 UTC+08:00 · WSApple · 降低具备入队唤醒事件时的空队列轮询负担
+
+- 3261b08 的独占计时测试 build/phase5a-perf-20261226-0900Z 由 GPT-6 Luna 执行。SpringBoard 本轮为 PID 17，约 123.5 秒到达 17408 页，Setup 约 165.5 秒开始执行，最终 180 秒 budget-timeout，退出 125，无有效首帧。最后一个 SpringBoard 样本为映像执行 160.0 秒、进程 CPU 101.0 秒、模拟执行 103.8 秒（含翻译 14.3 秒及中断 12.4 秒）、调度 56.2 秒（含空闲等待 41.5 秒）。部分长时间空闲的后台服务在等待以外也累计了约 10 秒调度墙钟，不能将这部分全算作 CPU。
+- 对有 WSM 唤醒事件和队列深度接口的安静接收端，将保底轮询间隔从 3 ms 调整为 12 ms。空闲时仍由事件即时唤醒，忙时每 3 ms 检查一次事件，唤醒后重新查询真实队列。对死亡通知、NO_SENDERS、积压或暂时无法接收、同步服务等待及旧接口保留快速轮询。未修改客体时钟或计时器期限。
+- x64 编译通过，Luna 重编 trust_ports，默认、--boot-statuses、--service-bootstrap 均退出 0。已有 imeCaret 与 winsock2.h 警告仍在。整机净收益尚未验证。
+
+## 2026-12-26 17:17:32 UTC+08:00 · WSApple · 撤回延长空队列保底轮询间隔的实验
+
+- Luna 对 5951e96 做独占验收，build/phase5a-perf-20261226-0911Z。启动前 CPU 约 29%–34%、可用内存约 9 GiB，未发现并行 GPU 实验。第 180 秒仍未见首帧。SpringBoard 到 13312 页约 172.1 秒，上一轮 89.6 秒。最后样本中调度减去等待约 19.6 秒，累计等待约 86.2 秒。启动全程负载不恒定，这个差异不能单独归因于轮询间隔。
+- workers/18.stderr.log 第 15763 行附近，约第 103.3 至 122.2 秒之间没有新的时钟陷入，下一笔接收来自 followupd（PID 43）。还没有证据证明整个间隔都由该服务导致。鉴于未见净收益且延长保底间隔有额外延迟风险，恢复 3261b08 的事件唤醒和 3 ms 轮询。保留独立验证的端口节点、虚拟地址首次适配和诊断采样改动。
+
+## 2026-12-26 17:31:39 UTC+08:00 · WSApple · 批量读取系统调用参数并定位客体热点
+
+- Unicorn 非时钟陷入将 X0 至 X7 合并为一次 uc_reg_read_batch，保留 X16 分派、SVC 指令校验和时钟陷入不读参数的路径。仍读取完整八个寄存器，避免复用跟踪表的参数个数而漏掉多路复用调用的参数。
+- 将现有 IUWP_PROFILE_GUEST=1 作为可选宿主开关传到开启跟踪的系统子进程，用于按共享缓存镜像和客体地址定位块入口热点。仅转发值为 1 的两个固定诊断开关，不修改客体环境和未启用采样时的预算检查。
+- x64 宿主构建成功，既有 imeCaret 初始化警告仍在。GPT-6 Luna 独立验证 memory、mementry、remap、workqueue、machwait、portset、machevent 和 ulock 共 8 项通过。下一次带客体采样的启动用于诊断，采样本身增加跟踪开销。
+
+## 2026-12-26 17:52:14 UTC+08:00 · WSApple · x64 本地停止模式下精简客体读取路径
+
+- Luna 的 0931Z 客体采样启动耗时 180.67 秒，预算退出 125，未进入 Setup、未见首帧。SpringBoard 到 17408 页约 170.07 秒。13312 至 17408 页间主要是 libobjc、CoreFoundation 和分配器，末段 4469 个样本中 1608 个位于 vImage。客体采样有开销，不能直接与无采样运行比速度。
+- 为这些共享的访存路径增加 x64 专用补丁，纳入构建指纹。仅在停止请求限于执行线程、前一条 IR 是读取且同步全局寄存器后机器码位置仍等于读取返回地址时，将停止判断移至慢路径。直接命中无需回调；慢路径按原读取地址恢复 PC。其他情况保留原检查，未改时钟、预算和固件。
+- 独立 x64 库与宿主构建成功，既有初始化警告仍在。Luna 用新旧两库验证同步读写停止、正常跨页读取、独立单页读取权限故障和公共引擎异步超时，均通过。新宿主 memory、remap、ulock、mementry 通过。
+- 已知限制：最初组合测试先跨页读，再撤销第二页读权限并重读，新旧库均返回 UC_ERR_OK，未得到预期的 UC_ERR_READ_PROT。现有独立用例不覆盖这个组合，本次未修复或宣称组合通过。
+
+## 2026-12-26 17:58:12 UTC+08:00 · WSApple · 6f6b6bc 独占启动与主线程等待归因
+
+- Luna 使用独立 x64 宿主，确认 GPU、其他 iuwp 和构建空闲，可用内存约 8.55 GB，CPU 12%。沿用 0900Z 配置，开启 IUWP_PROFILE_TRANSLATION，关闭客体采样，仅跑一次。build/phase5a-perf-20261226-0952Z 在 180 秒预算退出 125，未启动 Setup、没有 system-paint 或面板截图。不能据此确认新补丁提速。
+- SpringBoard 约第 164 秒达到 8192 页，末个进程样本 elapsed 147.436 秒，CPU 26.984 秒，模拟 45.065 秒，调度 102.339 秒（含等待 87.900 秒）。较快的 0900Z 末样本等待 41.493 秒。墙钟跨度和进度都不同，不能做单变量比较。
+- 配对 workers/18.stderr.log 的 waiting thread=1 与 resumed thread=1，按回复的 audit-pid、audit-version 对照 system-image；以两端之前最近一次 trap[-3] 时钟差除以 6000000 估算。16173–16452 行等 profiled（41）约 30.5 秒，13427–14397 行等 mobileactivationd（38）约 25.1 秒，3055–3106 行等 backboardd（17）约 10.3 秒。0900Z 的 workers/17.stderr.log 同样三段约 12.1、8.8、3.9 秒。合计差约 41 秒，含其他线程、调度和时钟取样误差。下一步优先检查多个服务共用的冷启动成本，保持真实服务应答。
+
+## 2026-12-26 18:06:18 UTC+08:00 · WSApple · 提前扩容活跃的 16 KiB 软件 TLB
+
+- 对照 0900Z 与 0952Z，profiled 的 open 为 701/695 次、openat 均 379 次，mobileactivationd 的 open 均 358 次，但 CPU 和墙钟时间不同。0931Z 的 profiled、lsd 样本密集在多镜像客体访问。Unicorn 初始 TLB 为 256 槽，仅刷新时调整容量，即使随后有长时间遍历也可能维持小表。
+- x64 仅对本地停止、存在共享缓存且页大小 16 KiB 的引擎，在已有刷新点将达到过 128 个活跃条目的 MMU 表扩至至少 4096 槽，保留后续增长、分配失败回退、失效和权限语义。代价是活跃表占用和整表刷新工作量增加。启动采样增加累计 tlb_fills，统计虚拟地址回填回调次数。
+- Luna 用同一指针遍历程序验证 1024 页、128 轮，6f6b6bc 库回填 131072 次，新库 1024 次，两者都正确完成链式读取并在解除映射后报告读故障。随后把预期回填量写成断言。新库 unicorn_store_exit 通过，x64 宿主构建成功，已有初始化警告仍在。这是特定访存模式的回填对照，不能换算为整机加速比。
+
+## 2026-12-26 18:14:03 UTC+08:00 · WSApple · 28d3255 整机启动到 Setup 的时间线
+
+- Luna 对最终指针链回填断言和 7 项缓存回归验证通过。build/phase5a-perf-20261226-1007Z 使用相同 24C69 系统根、时钟除数 4 和全新数据，保留 CPU 统计、未开客体 PC 采样。预检及运行采样未见外部 GPU、其他 iuwp 或构建竞争。
+- 相对启动初始时钟，SpringBoard 约 22.8 秒开始，125.7 秒到 17408 页，154.4 秒到 18432 页。Setup（PID 48）约 159.5 秒开始，166.9 秒到 8192 页。较 0900Z 的 Setup 提前约 6 秒，单次不能确认因果。末次 SpringBoard 样本 CPU 94.093 秒，模拟 100.927 秒，等待 42.676 秒，回填 1783530 次。Setup 末次样本运行 20.144 秒，CPU 15.015 秒，翻译 4.087 秒，等待 2.994 秒，11680 页、301283 次回填。
+- phase5a.json 证实 Setup 已启动并恢复，与 backboardd 有 QuartzCore 消息交换，但 warmupReady=false、screenState=no-frame，既没有 system-paint 也没有 panel.bmp。180 秒预算退出 125，仍未达到三分钟目标。
+
+## 2026-12-26 18:19:00 UTC+08:00 · WSApple · 减少 WSM 私有管道轮询读写开销
+
+- 私有管道两端各保留 4 KiB 输入缓冲。长度仍由同一个 8 MiB 上限检查，完整短消息直接从缓冲解析，分段或大型消息仍按声明长度读完。复用序列化缓冲，超过 64 KiB 的容量用后释放。沿用原 JSON、长度前缀、同步应答、撤销检查和 3 ms 保底轮询；普通 TCP 连接不启用预读。
+- Luna 在独立树构建 release，Rust 42 项通过，0 失败，3 项未选。包含新增的分段、连续帧、截断、非法长度和损坏正文，以及两种传输上的混合轮询。
+- 旧新新旧对照，每次对一条本地私有管道发送 10000 次空队列轮询。4 个接收端耗时 0.5476/0.4810/0.4620/0.4823 秒，64 个接收端 0.7556/0.6200/0.5814/0.6316 秒。样本较小，仅说明此路径开销有下降迹象，不推算整机收益。
+
+## 2026-12-26 18:23:28 UTC+08:00 · WSApple · A64 寄存器比较紧接条件跳转
+
+- 对 0931Z 的 SpringBoard 40797 个客体 PC 样本，沿每个入口最多读取 32 条指令到首个分支。紧接寄存器比较的 b.eq 和 b.ne 分别有 2489、1735 个样本，lsd 与 profiled 也常见。这是样本所处代码形态，不能等同于执行时间占比。
+- x64 的 iUWP 翻译器把已有的 CMP 立即数分支处理扩展到无移位的寄存器 CMP。仅同一个翻译块内紧邻的受支持条件、分支指令没有代码钩子且两个操作数都不是零寄存器时，按原宽度直接比较，完整生成 NZCV。保留零寄存器、移位、其他标志条件和不相邻指令的原路径。
+- Luna 将 unicorn_compare.c 分别链接 28d3255 和新库，32/64 位 × 5 种形式 × 14 种条件 × 100 对输入，每库 14000 例，跳转结果与 NZCV 均符合独立计算。宿主已重新链接，SHA-256 前缀 C809BCBE。
+
+## 2026-12-26 18:31:08 UTC+08:00 · WSApple · 首帧淡入核验与补充截图
+
+- Luna 1023Z 独占整机记录中，运行前可用内存约 9.9 GB、CPU 10%，未观察到 GPU 或其他宿主并发。Setup 约 141 秒启动，163.2 秒到 12288 页，完成预热。启动日志第 59278 行 system-panel 首次取得图像，第 59318 行 system-paint 夹在约 165.98 和 167.21 秒之间。phase5a.json 首帧、面板与窗口均 verified，screenState 为 welcome-coversheet，背板与窗口后续序列到 71，最终 180 秒预算退出 125。
+- 原始 panel.bmp 虽为非均匀的 1170×2532 图像，RGB 仅 0–1，肉眼几乎全黑。为避免只凭淡入第一帧宣称欢迎页已清晰可见，在 --window、--trace 和已有截图参数下增加宿主选项 IUWP_BOOT_CAPTURE_CONTRAST=1。原始首帧记录不变，同时用新文件另存至少 512 个暗像素和 512 个亮像素的首张候选图，记录帧身份和窗口启动计时基准，便于与 window-scanout 的 tick 核对。阈值仅用于选择补充截图，仍需目视检查。未启用时不扫描其他帧。宿主已重新编译。
+
+## 2026-12-26 18:37:15 UTC+08:00 · WSApple · 三分钟内可见首次启动欢迎界面
+
+- f205161，Luna 独占验证目录 build/phase5a-perf-20261226-1031Z-contrast。启动前 CPU 4%、可用内存约 9.4 GB，未观察到其他 GPU 实验、iuwp 或编译。独立 24C69 数据卷，系统根 phase5a-pkd2-root-24C69-2007，关闭网络，390×844@3，时钟除数 4，进程上限 64，指令限额 600000000000，180000 ms 墙钟预算。启用 CPU 统计及补充截图，不预写主屏偏好。宿主和 WSM 哈希分别与 phase5a.json 的 0e563a7e…、791415be… 一致。
+- startup.stderr.log 第 2 行窗口计时基准 950744718 ms。序列 1 在 950913890 ms 绘制，耗时 169.172 秒。第 61877 行补充截图与第 61880 行窗口实际绘制对应到 workers/17.stderr.log 第 165730 行同一 backboardd 提交，PID 17、version 31、token 2、surface 5、sequence 2。窗口 tick 950916359，差值 171641 ms。独立核对宿主日志文件创建到补充 BMP 写完为 172.676 秒。
+- 目视核验 panel.bmp.contrast.bmp（1170×2532，SHA-256 769bc79c2a128dd0dff3564331b369a79fc56026a891e01f892740392aea638f），状态栏、Swipe up to open、信息图标和手势条清晰可见。原始 panel.bmp 单独保留。phase5a.json 的 firstFrame、windowPaint、panelOutput 通过，screenState=welcome-coversheet，Setup PID 48 的 warmupReady=true。到 180 秒测试预算结束，退出 125。该次到达欢迎界面在三分钟内，未验证上滑交互、主屏或完整 Phase 5A，不代表所有负载下稳定达标。
+
+## 2026-12-26 18:50:52 UTC+08:00 · Integrate the system boot branch
+
+Merged origin/perf/wsapple-ios-system-boot at 84f97ff into the runtime tree at b61ca80. Moved the former WSM patches into core/ipc, including buffered pipes, batched port queries, wake events and transactional send staging. Included vouchers and port arrays in the snapshot and preserved HID and stashed rights. The Unicorn scheduler keeps awakened threads ahead of their signaller and skips a context round trip only when the same thread continues.
+
+Passed the x64 host test build (including 67 cache and system-root tests), 36 IPC and 35 bridge tests in debug and release, the boot-status and service-bootstrap probes, and the staged whitespace check. Full firmware boot timing was not remeasured.

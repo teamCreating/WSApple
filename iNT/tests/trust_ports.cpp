@@ -88,21 +88,42 @@ static std::array<uint32_t, 45> hidFirstMatch(uint32_t wake) {
     return data;
 }
 
-static int ioNotifications() {
+static int ioNotifications(bool d27ap) {
     Guest guest;
     iuwp::Ports app(123);
-    app.enableIOKit();
+    app.enableIOKit(d27ap);
     auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
     auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
     auto reply = trap(M_mach_reply_port), wake = trap(M_mach_reply_port), notify = trap(M_mach_reply_port);
     auto& msg = guest.words;
     auto rpc = [&](uint32_t dest, uint32_t id, uint32_t size = 24, bool wait = true) {
-        uint32_t head[]{size == 204 ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
+        uint32_t head[]{id == 2884 ? 0x80001513u : 0x1513u, size, dest, reply, 0, id};
         std::memcpy(msg, head, sizeof head);
         return trap(M_mach_msg_trap, {0, wait ? 3u : 1u, size, sizeof msg, reply});
     };
     CHECK(!rpc(host, MIG_host_get_io_main) && msg[1] == 40 && msg[7]);
     auto main = msg[7];
+    auto diagnostic = [&](uint32_t port, const char* event, bool exact = true) {
+        std::array<uint32_t, 38> body{1, port, 0, 20 << 16, 0, 1, 0, 17};
+        std::memcpy(body.data() + 8, event, 17);
+        body[13] = 68;
+        auto q = body.data() + 14;
+        q[0] = 0xd3; q[1] = 0x81000001;
+        q[2] = 0x08000010; std::memcpy(q + 3, "IOProviderClass", 16);
+        q[7] = 0x89000021; std::memcpy(q + 8, "AppleDiagnosticDataAccessReadOnly", 33);
+        if (!exact) q[8] ^= 1;
+        body[31] = 3;
+        std::ranges::copy(body, msg + 6);
+        return rpc(main, 2884, 176);
+    };
+    CHECK(!diagnostic(task, "IOServiceMatched") && msg[1] == 36 && msg[8] == 17);
+    auto other = trap(M_mach_reply_port);
+    CHECK(!diagnostic(other, "IOServicePublish") && msg[1] == 40 && msg[7]);
+    CHECK(!diagnostic(other, "IOServiceMatched", false) && msg[1] == 40 && msg[7]);
+    // The NO_SENDERS count below must exclude the rejected registration.
+    CHECK(!diagnostic(d27ap ? wake : other, "IOServiceMatched"));
+    if (d27ap) CHECK(msg[1] == 36 && msg[8] == 0xe00002c7);
+    else CHECK(msg[1] == 40 && msg[7]);
     auto build = [&] { std::ranges::copy(hidFirstMatch(wake), msg + 6); };
     {
         build();
@@ -754,6 +775,23 @@ static int mobileFramebuffer() {
     CHECK(!rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
 
     app.setDisplay({393, 852, 3});
+    {
+        uint32_t gpu[15]{0, 1, 48, 0xd3, 0x81000001, 0x08000010};
+        std::memcpy(gpu + 6, "IOProviderClass", 16);
+        gpu[10] = 0x8900000f;
+        std::memcpy(gpu + 11, "IOAcceleratorES", 15);
+        auto enumerateEmpty = [&] {
+            return !rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 40 && msg[7] &&
+                   !rpc(msg[7], MIG_io_iterator_next) && msg[1] == 40 && !msg[7];
+        };
+        CHECK(enumerateEmpty());
+        app.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return false; };
+        CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, gpu) && msg[1] == 36 && msg[8] == 0xe00002c7);
+        CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, gpu) && msg[1] == 40 && !msg[7]);
+        gpu[11] ^= 1;
+        CHECK(enumerateEmpty());
+        app.kernel.scanout = {};
+    }
     {
         // CoreBrightness looks up one property, then checks the service class.
         uint32_t query[18]{0, 1, 60, 0xd3, 0x81000001, 0x08000010};
@@ -1422,6 +1460,9 @@ static int localPortReferences() {
     CHECK(!trap(M__kernelrpc_mach_port_allocate_trap, {task, 3, 0}));
     const auto set = guest.words[0];
     CHECK(refs(set, 3, 1) && refs(set, 1, 0));
+    CHECK(!app.messageReady(set, true));
+    CHECK(!trap(M__kernelrpc_mach_port_insert_member_trap, {task, port, set}));
+    CHECK(!app.messageReady(port, true) && !app.messageReady(set, true));
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 20}));
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 19}));
     CHECK(refs(port, 0, 2) && refs(port, 1, 1) && refs(port, 4, 0));
@@ -1430,11 +1471,13 @@ static int localPortReferences() {
     std::memcpy(guest.words, packet, sizeof packet);
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}));
     CHECK(refs(port, 0, 2) && refs(reply, 2, 0));
+    CHECK(app.messageReady(port) && app.messageReady(set));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, port}) && !app.blocking);
     const auto once = guest.words[2];
     CHECK(once && refs(once, 2, 1) && refs(once, 0, 0));
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, port, 1, UINT32_MAX}));
     CHECK(refs(port, 4, 2) && refs(port, 0, 0) && refs(port, 1, 0));
+    CHECK(!app.messageReady(port) && app.messageReady(port, true) && !app.messageReady(set, true));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 1));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 0, 15));
     return 0;
@@ -1723,6 +1766,8 @@ static int bootStatuses() {
         std::vector<uint8_t> bytes(sizeof message), aux;
         std::memcpy(bytes.data(), message, sizeof message);
         CHECK(!task->send(bytes, aux, 0));
+        CHECK(task->wakeEvent() && WaitForSingleObject(task->wakeEvent(), 0) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(task->wakeEvent(), 0) == WAIT_TIMEOUT);
         const uint32_t ports[]{empty, active, 0, active};
         uint32_t counts[8]{};
         CHECK(!task->bootStatuses(ports, counts, 0) &&
@@ -1730,6 +1775,10 @@ static int bootStatuses() {
         CHECK(task->bootStatuses(ports, counts, 4));
         const uint32_t expected[]{0, 0, 1, 1, 0, 0, 1, 1};
         CHECK(std::ranges::equal(counts, expected));
+        const uint32_t fields[]{SessionIpc::rightType, SessionIpc::queueDepth,
+                                SessionIpc::queueDepth, SessionIpc::queueAndSenders};
+        const uint32_t mixed[]{task->call(SessionIpc::type, empty), 0, 1, 0, 0, 0, 1, 1};
+        CHECK(task->bootPoll(ports, fields, counts, 4) && std::ranges::equal(counts, mixed));
         bytes.resize(256);
         CHECK(!task->poll(active, bytes, aux) && !std::memcmp(bytes.data() + 20, message + 5, 4));
         CHECK(task->bootStatuses(ports, counts, 4) && !counts[2] && counts[3] && !counts[6] && counts[7]);
@@ -2048,15 +2097,26 @@ static int bootTaskNames() {
         auto child = supervisor.copyBootstrap(mailbox, {21, 501, 501, 3});
         SessionIpc sender;
         CHECK(child.name && sender.bootChild(child) && sender.publishImage(3, {4, 5, 6}));
+        // Queue both messages before transferring the receiver. Neither
+        // delivery can rely on another wake event or a periodic poll.
+        const uint32_t first[]{19, 24, child.name, 0, 0, 44};
+        const uint32_t second[]{19, 24, child.name, 0, 0, 45};
+        CHECK(!send(sender, first) && !send(sender, second));
         const uint32_t transfer[]{0x80000012, 40, destination, 0, 0, 43, 1, mailbox, 0, 16 << 16};
         CHECK(!send(supervisor, transfer) && !receive(reply));
         auto inbox = guest.words[7];
         CHECK(inbox && app.canReceive(inbox));
-        const uint32_t message[]{19, 24, child.name, 0, 0, 44};
-        CHECK(!send(sender, message));
+        CHECK(app.nextTimer() <= std::chrono::steady_clock::now());
+        app.fireTimers();
+        CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
+        CHECK(trap(M_mach_msg_trap, {0, 0x106, 0, 8, inbox}) == idroid::ipc::MACH_RCV_TOO_LARGE);
+        CHECK(guest.words[1] == 24 && app.messageSize(inbox) == 24);
         // Being queued does not constitute delivery of the sender's identity.
         CHECK(trap(M_task_name_for_pid, {task, 21, 512}) == 5 && !guest.words[128]);
-        CHECK(!receive(inbox) && guest.words[5] == 44);
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}) && guest.words[5] == 44);
+        CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}) && guest.words[5] == 45);
+        CHECK(!app.messageReady(inbox));
         CHECK(!trap(M_task_name_for_pid, {task, 21, 512}));
         peerName = guest.words[128];
         CHECK(peerName && peerName != task);
@@ -3446,7 +3506,8 @@ int main(int argc, char **argv) {
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
-    CHECK(!ioNotifications());
+    CHECK(!ioNotifications(false));
+    CHECK(!ioNotifications(true));
     CHECK(!digitizerRPC());
     CHECK(!keyStoreQueries());
     CHECK(!systemPower());

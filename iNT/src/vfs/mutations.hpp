@@ -91,15 +91,15 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
     return 0;
 }
 
-// A read-only mount can keep its validated host ancestry pinned for
-// the lifetime of this process. Only mount paths are keys, never names
+// A fixed mount can keep its validated host ancestry pinned until remount.
+// Only mount paths are keys, never names
 // supplied by guest code. Failed root opens release their partial chains.
 class MountRoots {
     struct Root {
         std::deque<inbox::Entry> chain;
         // Only these fixed firmware directories can become submounts.
         // Do not pin individual frameworks, app resources or failed lookups.
-        inbox::Entry system, library, frameworks, privateFrameworks, cryptexes;
+        inbox::Entry system, library, frameworks, privateFrameworks, featureFlags, cryptexes;
         inbox::Entry os, osSystem, osLibrary;
     };
     std::map<std::filesystem::path, Root> roots;
@@ -137,6 +137,7 @@ public:
         if (int e = descend(root.library, L"Library")) return e;
         if (path.starts_with("PrivateFrameworks/")) return descend(root.privateFrameworks, L"PrivateFrameworks");
         if (path.starts_with("Frameworks/")) return descend(root.frameworks, L"Frameworks");
+        if (path.starts_with("FeatureFlags/")) return descend(root.featureFlags, L"FeatureFlags");
         return 0;
     }
     void clear() { roots.clear(); }

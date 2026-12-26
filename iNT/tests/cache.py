@@ -1095,6 +1095,18 @@ class CachedLibrary(unittest.TestCase):
         self.assertEqual(self.launch(), b"")
         self.assertEqual(self.launch(), b"")
 
+    def test_name_read_window(self):
+        self.index(0, b"/usr/lib/first.dylib", self.address)
+        self.index(1, self.name, self.address)
+        self.index(2, b"/usr/lib/earlier.dylib", self.address)
+        # The second name crosses the first window and the third points back.
+        offset = 0x900 + 65536 - 4
+        struct.pack_into("<I", self.main, 0x800 + 32 + 24, offset)
+        self.main.extend(bytes(offset - len(self.main)) + self.name + b"\0")
+        self.assertEqual(self.launch(), b"")
+        self.main.pop()
+        self.assertIn(b"invalid shared cache image entry", self.launch(125))
+
     def test_exception_identifies_cached_image(self):
         # An actual BRK in the compiled library still terminates the guest.
         struct.pack_into("<I", self.sub, PAGE + self.code_offset, 0xd4200020)

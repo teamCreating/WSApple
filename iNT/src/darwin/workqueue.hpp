@@ -477,12 +477,10 @@ private:
     // Ordinary requests remain runnable while the callback processes its list.
     template<class P>
     static bool active(Note& n, P& p) {
-        if (n.event.filter == proc && n.enabled && !n.deleting && !n.active) {
+        if (n.event.filter == proc && n.enabled && !n.deleting && !n.active && Clock::now() >= n.deadline) {
             if (n.peerExit) {
-                if (Clock::now() >= n.deadline) {
-                    if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
-                    else n.deadline = Clock::now() + std::chrono::milliseconds(16);
-                }
+                if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
+                else n.deadline = Clock::now() + std::chrono::milliseconds(16);
             } else if (auto status = p.childStatus(uint32_t(n.event.ident))) n.exited(*status);
             else n.deadline = Clock::now() + std::chrono::milliseconds(4);
         }
@@ -516,8 +514,7 @@ private:
             return !inspectQueue(p, n.event, owned) && !owned;
         }
         return n.enabled && (n.active || n.deleting || (n.event.filter == -7 && n.deadline <= Clock::now()) ||
-               (n.event.filter == -8 && (p.ports.messageReady(n.event.ident) ||
-               ((n.event.flags & vanished) && !p.ports.receivable(n.event.ident)))));
+               (n.event.filter == -8 && p.ports.messageReady(n.event.ident, n.event.flags & vanished)));
     }
     struct Bucket { uint32_t priority; uint64_t loop; };
     bool available(const Note& n) const {

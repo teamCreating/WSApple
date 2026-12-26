@@ -191,7 +191,9 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 `services["com.apple.mobile.keybagd"].directLaunches` 记录 launchd 直接启动、未匹配作业标签的 root 镜像。只列出 PID、版本、启动与 dyld 行号，以及有明确记录时的退出码和行号。它和 `attempts` 下的用户域作业分开。stockflow-084347 中，前者的 PID 6 以 71 退出，用户域的 PID 12 仍可完成镜像登记。分别检查原版 `keybagd`、`applekeystored` 和 MobileKeyBag、AppleKeyStore 的框架资源。仅有作业和镜像登记不足以证明数据保护服务已初始化。
 
-在没有 IOAcceleratorES 的虚拟设备上，24C69 的 QuartzCore 曾在 backboardd 中重试 300 次，每次等待 100 毫秒。可核对重复的服务查询及 `__semwait_signal`。这段等待约占 30 秒客体时间，在 8 倍时钟下就需要约 4 分钟宿主时间。设置启动预算时需另计后续初始化和窗口操作耗时。
+在没有 IOAcceleratorES 的虚拟设备上，24C69 的 QuartzCore 曾在 backboardd 中重试 300 次，每次等待 100 毫秒。过去返回成功的空迭代器，30 秒客体等待在时钟除数 12 下约为 6 分钟宿主时间。现在仅对持有送显能力且面板可用的进程，按单一 IOProviderClass 枚举 IOAcceleratorES 时返回 `kIOReturnUnsupported`。用 `trust_ports.exe` 核对匹配范围，复测时确认不再出现连续 300 次查询和 `__semwait_signal`，并确认后续原版显示提交仍然成功。
+
+按宿主墙钟从启动进程计至首次有效面板绘制，另记首次可交互时间。比较时固定固件、数据卷初始状态、显示参数、时钟除数及跟踪开关。诊断日志的 `system-scanout` 仅表示客体送帧，不代表窗口已经绘制或可以交互。三分钟目标需由真实冷启动验证。
 
 在 24C69 上，CoreBrightness 会在 backboardd 中查找内置屏的背光服务。采集器在已核验进程的 `milestones.backlightReads` 下按顺序记录同一服务成功返回的属性，`parametersLine` 对应亮度范围，`calibrationLine` 对应面板校准值，`curveLine` 对应亮度曲线。缺少后续读取时仅保留已完成的步骤。三次读取都完成后，仍需检查原版显示模式切换回调和 SpringBoard 是否继续运行。虚拟面板提供的数值只用于来宾显示模型，不控制 Windows 显示器。
 

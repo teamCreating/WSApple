@@ -1,0 +1,69 @@
+--- a/qemu/target/arm/translate.h
++++ b/qemu/target/arm/translate.h
+@@ -15,6 +15,7 @@
+     target_ulong pc_curr;
+     int iuwp_cmp_next;
+     unsigned iuwp_cmp_rn;
++    int iuwp_cmp_rm; /* -1 for immediate */
+     bool iuwp_cmp_sf;
+     uint32_t iuwp_cmp_imm;
+     target_ulong page_start;
+--- a/qemu/target/arm/translate-a64.c
++++ b/qemu/target/arm/translate-a64.c
+@@ -1389,8 +1389,8 @@
+     if (cond < 0x0e) {
+         /* genuinely conditional branches */
+         TCGLabel *label_match = gen_new_label(tcg_ctx);
+-        /* CMP immediate leaves Rn intact. For the very next instruction
+-         * in this block, compare Rn directly instead of reconstructing
++        /* CMP leaves both operands intact. For the very next instruction
++         * in this block, compare directly instead of reconstructing
+          * signed relations from NZCV. Keep the flag writes for both exits. */
+         if (s->iuwp_cmp_next == s->base.num_insns &&
+             (cond < 4 || cond >= 8) &&
+@@ -1402,7 +1402,20 @@
+             };
+             TCGCond rel = relations[cond < 4 ? cond : cond - 4];
+             TCGv_i64 rn = cpu_reg_sp(s, s->iuwp_cmp_rn);
+-            if (s->iuwp_cmp_sf) {
++            if (s->iuwp_cmp_rm >= 0) {
++                TCGv_i64 rm = cpu_reg_sp(s, s->iuwp_cmp_rm);
++                if (s->iuwp_cmp_sf) {
++                    tcg_gen_brcond_i64(tcg_ctx, rel, rn, rm, label_match);
++                } else {
++                    TCGv_i32 a = tcg_temp_new_i32(tcg_ctx);
++                    TCGv_i32 b = tcg_temp_new_i32(tcg_ctx);
++                    tcg_gen_extrl_i64_i32(tcg_ctx, a, rn);
++                    tcg_gen_extrl_i64_i32(tcg_ctx, b, rm);
++                    tcg_gen_brcond_i32(tcg_ctx, rel, a, b, label_match);
++                    tcg_temp_free_i32(tcg_ctx, b);
++                    tcg_temp_free_i32(tcg_ctx, a);
++                }
++            } else if (s->iuwp_cmp_sf) {
+                 tcg_gen_brcondi_i64(tcg_ctx, rel, rn, s->iuwp_cmp_imm, label_match);
+             } else {
+                 TCGv_i32 w = tcg_temp_new_i32(tcg_ctx);
+@@ -4000,6 +4013,7 @@
+         s->iuwp_cmp_next = s->base.num_insns + 1;
+         s->iuwp_cmp_rn = rn;
+         s->iuwp_cmp_sf = is_64bit;
++        s->iuwp_cmp_rm = -1;
+         s->iuwp_cmp_imm = imm;
+     }
+     if (!setflags) {
+@@ -4693,6 +4707,15 @@
+     shift_reg_imm(tcg_ctx, tcg_rm, tcg_rm, sf, shift_type, imm6);
+
+     tcg_result = tcg_temp_new_i64(tcg_ctx);
++    /* Unshifted CMP register. Exclude both zero-register encodings since
++     * the immediate branch path uses cpu_reg_sp for Rn. */
++    if (s->uc->iuwp_budget && setflags && sub_op && rd == 31 &&
++        rn != 31 && rm != 31 && imm6 == 0) {
++        s->iuwp_cmp_next = s->base.num_insns + 1;
++        s->iuwp_cmp_rn = rn;
++        s->iuwp_cmp_rm = rm;
++        s->iuwp_cmp_sf = sf;
++    }
+
+     if (!setflags) {
+         if (sub_op) {

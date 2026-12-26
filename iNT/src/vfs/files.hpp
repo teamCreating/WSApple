@@ -81,7 +81,7 @@ class Files {
         return within(path, Mounts::systemDataRoot) ? 2 : 1;
     }
     std::string cwd = "/";
-    mutations::MountRoots readOnlyRoots;
+    mutations::MountRoots mountRoots;
     FileLocks fileLocks;
     using FileId = std::pair<uint32_t, uint64_t>;
     std::map<FileId, std::string> known;
@@ -165,7 +165,7 @@ public:
     Files& operator=(const Files&) = delete;
     ~Files() { while (!files.empty()) close(files.begin()->first); }
     void mount(const Mounts& paths) {
-        readOnlyRoots.clear();
+        mountRoots.clear();
         mounts = paths;
         cwd = hasHome() ? "/Data" : "/";
         if (paths.systemParent) {
@@ -703,8 +703,9 @@ public:
             mutations::Path item(hasSystemData() && !readOnlyMount && within(name, dataRoot()));
             // Only the host prefix and fixed firmware roots are pinned.
             // Reopen and inspect the final handle on every stat/open.
-            auto roots = readOnlyMount && (base == mounts.bundle || base == mounts.runtime ||
-                                          base == mounts.sysroot) ? &readOnlyRoots : nullptr;
+            const bool fixedRoot = readOnlyMount ? base == mounts.bundle || base == mounts.runtime ||
+                                                   base == mounts.sysroot : item.systemData && base == mounts.systemData;
+            auto roots = fixedRoot ? &mountRoots : nullptr;
             if (int e = item.resolve(base, path, roots, firmware)) return {uint32_t(e), true};
             ULONG disposition = !(flags & O_CREAT_) ? FILE_OPEN : flags & O_EXCL_ ? FILE_CREATE : FILE_OPEN_IF;
             // Darwin permits an existing directory to be opened O_RDONLY

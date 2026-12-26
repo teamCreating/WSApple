@@ -18,6 +18,7 @@
 #include <bcrypt.h>
 #include <array>
 #include <cstdio>
+#include <charconv>
 #include <map>
 #include <set>
 #include <string>
@@ -100,6 +101,16 @@ class Process {
         std::array<char, 32> name{}; // THREAD_GROUP_MAXNAME
     };
     std::map<uint64_t, Coalition> coalitions;
+    struct OpenSemaphore {
+        std::shared_ptr<BootMemory> pool;
+        BootMemory::Semaphore* semaphore;
+        OpenSemaphore(std::shared_ptr<BootMemory> owner, BootMemory::Semaphore* sem)
+            : pool(std::move(owner)), semaphore(sem) {}
+        OpenSemaphore(const OpenSemaphore&) = delete;
+        ~OpenSemaphore() { BootSemaphores::close(*semaphore); }
+    };
+    std::map<uint64_t, OpenSemaphore> openSemaphores;
+    uint64_t nextSemaphore = 1;
     Mounts::Membership membership{};
     std::optional<Mounts::Credentials> credentials;
     uint32_t launchPersona = 0;
@@ -297,6 +308,13 @@ class Process {
     std::shared_ptr<SharedCache> cache;
     uint64_t stackBottom = 0;
     std::map<uint64_t, Page> pages;
+    // TLB refills revisit the same map nodes. Inserts keep their addresses
+    // stable. Invalidate before erasing and never cache permission bits.
+    using PageNode = decltype(pages)::value_type;
+    std::array<PageNode*, 4096> recentPages{};
+    PageNode*& recentPage(uint64_t base) {
+        return recentPages[(base / kPage) % recentPages.size()];
+    }
     // Framework pages faulted in from dyld have their own bounded backing
     // store. Loading a framework must not consume the application's heap
     // allowance. Cache mappings are non-releasable for this process.
@@ -353,6 +371,40 @@ class Process {
         return cache->permissions(base, page.prot, page.maximum);
     }
 
+    // Non-cache reservations, including cold media and PROT_NONE. Keep
+    // adjacent spans together regardless of permissions. The entire dyld
+    // region is excluded separately, so paging it in needs no index update.
+    std::map<uint64_t, uint64_t> occupied;
+    void occupy(uint64_t base, uint64_t end) {
+        if (base == end) return;
+        auto next = occupied.lower_bound(base);
+        if (next != occupied.end() && next->first == end) {
+            end = next->second;
+            next = occupied.erase(next);
+        }
+        if (next != occupied.begin() && std::prev(next)->second == base)
+            std::prev(next)->second = end;
+        else occupied.emplace_hint(next, base, end);
+    }
+    void vacate(uint64_t base, uint64_t end) {
+        auto it = occupied.lower_bound(base);
+        if (it != occupied.begin()) {
+            auto prev = std::prev(it);
+            if (prev->second > base) {
+                auto tail = std::exchange(prev->second, base);
+                if (tail > end) {
+                    occupied.emplace_hint(it, end, tail);
+                    return;
+                }
+            }
+        }
+        while (it != occupied.end() && it->first < end) {
+            auto tail = it->second;
+            it = occupied.erase(it);
+            if (tail > end) occupied.emplace_hint(it, end, tail);
+        }
+    }
+
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
                  std::shared_ptr<void> view = {}, bool fileBacked = false) {
@@ -371,8 +423,9 @@ class Process {
             page.setRegion(base, size);
             // A subsequent remap can start in the middle of a file view.
             if (view) page.view = {view, static_cast<uint8_t*>(view.get()) + (p - base)};
-            pages.emplace(p, std::move(page));
+            pages.emplace_hint(next, p, std::move(page));
         }
+        occupy(base, base + size);
         if (media) mediaPages += size / kPage;
     }
 
@@ -417,8 +470,8 @@ class Process {
         if (!releasable && memory.onStack(addr, length)) return true;
         if (addr >= guest_hi() || length > guest_hi() - addr) return false;
         for (auto p = round_down(addr); p < addr + length; p += kPage) {
-            if (cache && !releasable && !pages.contains(p) && !pageIn(p, prot)) return false;
             auto it = pages.find(p);
+            if (it == pages.end() && cache && !releasable && pageIn(p, prot)) it = pages.find(p);
             if (it == pages.end() || (it->second.prot & prot) != prot ||
                 (releasable && !it->second.releasable && !(allowPermanent && it->second.permanent))) return false;
             if ((prot & 1) && it->second.source) loadMedia(p, it->second);
@@ -513,7 +566,7 @@ class Process {
         return copyOut(q.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
     }
 
-    Result preferenceWrite(uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
+    Result preferenceAccess(uint64_t type, uint64_t pid, uint64_t operation, uint64_t argument, uint64_t output) {
         using namespace idroid::darwin;
         using system_process::PreferenceWrite;
         if (pid <= 1 || pid > INT32_MAX || !files.systemMode() || !files.hasSystemData() ||
@@ -525,16 +578,39 @@ class Process {
         std::string op, path;
         auto result = copyPath(operation, op, 80, false);
         if (result.error) return result;
-        if (op != "file-write-data") return {ENOSYS_, true};
-        result = copyPath(argument, path, idroid::path::kMax, false);
-        if (result.error) return result;
-        if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+        bool isWrite = false;
+        if (type == 1) {
+            if (op == "file-write-data") {
+                result = copyPath(argument, path, idroid::path::kMax, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::plist(path)) return {ENOSYS_, true};
+                isWrite = true;
+            } else if (op == "file-read-data") {
+                result = copyPath(argument, path, idroid::path::kMax, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::plist(path) && !PreferenceWrite::managedPlist(path)) return {ENOSYS_, true};
+            } else {
+                return {ENOSYS_, true};
+            }
+        } else if (type == 0x1c) {
+            if (op == "managed-preference-read" || op == "user-preference-read") {
+                std::string domain;
+                result = copyPath(argument, domain, 256, false);
+                if (result.error) return result;
+                if (!PreferenceWrite::domainPath(domain, op == "managed-preference-read", path)) return {ENOSYS_, true};
+            } else {
+                return {ENOSYS_, true};
+            }
+        } else {
+            return {ENOSYS_, true};
+        }
         auto file = files.open(path, 0, true);
         uint64_t denied = 1;
         if (!file.error) {
             stat64_ info{};
             result = fileStatus(file.value, info, &*client);
-            if (!result.error && files.systemDataFile(file.value)) denied = !PreferenceWrite::writable(*client, info);
+            if (!result.error && files.systemDataFile(file.value))
+                denied = isWrite ? !PreferenceWrite::writable(*client, info) : !PreferenceWrite::readable(*client, info);
             files.close(file.value);
             if (result.error) return result;
         }
@@ -621,9 +697,10 @@ class Process {
                 uint64_t denied = !(flags & codesign::bootStatusPlatform);
                 return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
             }
-            if (check.type != 0x41 && check.type != 1) return {ENOSYS_, true};
-            if (check.type == 1 && uint32_t(check.pid) != ports.selfPid)
-                return preferenceWrite(check.pid, check.operation, check.argument, check.result);
+            if (check.type != 0x41 && check.type != 1 && check.type != 0x1c) return {ENOSYS_, true};
+            if ((check.type == 1 || check.type == 0x1c) && uint32_t(check.pid) != ports.selfPid)
+                return preferenceAccess(check.type, check.pid, check.operation, check.argument, check.result);
+            if (check.type == 0x1c) return {ENOSYS_, true};
             if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
             std::string op;
             auto result = copyPath(check.operation, op);
@@ -2260,15 +2337,19 @@ class Process {
         if (hint < lo || hint >= hi) hint = heap ? lo : kAllocHint;
         auto align = [alignment](uint64_t v) { return (v + alignment - 1) & ~(alignment - 1); };
         auto search = [&](uint64_t start) -> uint64_t {
+            if (size > hi - lo) return 0;
             auto base = align(start);
+            auto it = occupied.lower_bound(base);
+            if (it != occupied.begin()) base = std::max(base, align(std::prev(it)->second));
             while (base <= hi - size) {
                 if (cache && cache->overlaps(base, size)) {
                     base = align(cache->end());
                     continue;
                 }
-                auto it = pages.lower_bound(base);
-                if (it == pages.end() || it->first >= base + size) return base;
-                base = align(it->first + kPage);
+                while (it != occupied.end() && it->second <= base) ++it;
+                if (it == occupied.end() || it->first >= base + size) return base;
+                base = align(it->second);
+                ++it;
             }
             return 0;
         };
@@ -2517,6 +2598,12 @@ class Process {
     // of either virtual address. Promote ordinary data pages to the same
     // pointer-backed mappings used for MAP_SHARED, once per source page.
     using SharedPages = std::vector<std::shared_ptr<void>>;
+    static bool sameViewAt(const std::shared_ptr<void>& first, const std::shared_ptr<void>& next,
+                           uint64_t offset) {
+        // Adjacent allocations with unrelated lifetimes must remain separate mappings.
+        return first && next && !first.owner_before(next) && !next.owner_before(first) &&
+               reinterpret_cast<uintptr_t>(next.get()) == reinterpret_cast<uintptr_t>(first.get()) + offset;
+    }
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
                           uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
@@ -2561,9 +2648,7 @@ class Process {
             bool contiguous = bool(first.view);
             for (auto p = source + kPage; contiguous && p < source + size; p += kPage) {
                 const auto& page = pages.at(p);
-                contiguous = page.purgeState == first.purgeState && !page.view.owner_before(first.view) &&
-                    !first.view.owner_before(page.view) &&
-                    page.view.get() == static_cast<uint8_t*>(first.view.get()) + (p - source);
+                contiguous = page.purgeState == first.purgeState && sameViewAt(first.view, page.view, p - source);
             }
             if (contiguous) {
                 *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
@@ -2608,10 +2693,17 @@ class Process {
                 ++first;
             } while (first != last && first->first == end && !first->second.view);
             memory.unmap(start, end - start);
-            for (; it != first; ++it) {
-                auto& page = it->second;
-                page.view = backing[(it->first - source) / kPage];
-                memory.mapShared(it->first, kPage, page.prot, page.view.get());
+            // Each Unicorn map flushes the TLB. Map one run per protection and view.
+            while (it != first) {
+                auto run = it;
+                auto i = (it->first - source) / kPage;
+                do {
+                    it->second.view = backing[i++];
+                    ++it;
+                } while (it != first && it->second.prot == run->second.prot &&
+                         sameViewAt(run->second.view, backing[i], it->first - run->first));
+                memory.mapShared(run->first, source + i * kPage - run->first,
+                                 run->second.prot, run->second.view.get());
             }
         }
     }
@@ -2621,12 +2713,18 @@ class Process {
                       const std::shared_ptr<PurgeState>& purge = {}) {
         if (auto error = prepareMapping(address, size, mask, flags)) return error;
         if (source) promotePages(source, size, backing);
-        for (size_t i = 0; i < backing.size(); ++i) {
-            auto p = address + i * kPage;
-            reserve(p, kPage, prot, {}, true, maximum, {}, backing[i], !filePages.empty() && filePages[i]);
-            auto& page = pages.at(p);
-            page.setRegion(address, size);
-            if (purge) page.purgeState = purge;
+        for (size_t i = 0; i < backing.size();) {
+            auto start = i++;
+            while (i < backing.size() && sameViewAt(backing[start], backing[i], (i - start) * kPage)) ++i;
+            auto p = address + start * kPage;
+            reserve(p, (i - start) * kPage, prot, {}, true, maximum, {}, backing[start]);
+            auto it = pages.find(p);
+            for (auto j = start; j < i; ++j, ++it) {
+                auto& page = it->second;
+                page.fileBacked = !filePages.empty() && filePages[j];
+                page.setRegion(address, size);
+                if (purge) page.purgeState = purge;
+            }
         }
         return krSuccess;
     }
@@ -2754,11 +2852,14 @@ class Process {
             if (!it->second.releasable) return krProtection;
         residentRuns(base, end, [&](uint64_t start, uint64_t length, unsigned) { memory.unmap(start, length); });
         for (auto it = first; it != last; ++it) {
+            auto& recent = recentPage(it->first);
+            if (recent == &*it) recent = nullptr;
             if (it->second.charged) --chargedPages;
             if (!it->second.media) continue;
             --mediaPages;
             if (!it->second.source) --loadedMediaPages;
         }
+        if (first != last) vacate(base, end);
         pages.erase(first, last);
         return krSuccess;
     }
@@ -3038,7 +3139,7 @@ public:
             std::to_string(ports.selfPid) + " (" + std::to_string(count) + " entries)");
     }
     bool isSuspended() const noexcept {
-        return suspendCounter && InterlockedCompareExchange(suspendCounter, 0, 0) > 0;
+        return suspendCounter && std::atomic_ref(*suspendCounter).load() > 0;
     }
     // Only idle CPUs sleep here. A service reply may arrive sooner than
     // either the next guest timer or the process execution deadline.
@@ -3060,11 +3161,20 @@ public:
         auto wake = std::min(next, deadline);
         if (cancellable) wake = std::min(wake, now + milliseconds(25));
         if (wake <= now) return;
-        if (awaitingService()) ports.waitForService(wake);
-        else if (children && (awaitingCritical ||
-            std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); })))
-            children->idleUntil(wake);
-        else std::this_thread::sleep_until(wake);
+        if (awaitingService()) return ports.waitForService(wake);
+        // A wake hint only advances the next poll. Queue ownership, guest
+        // timeouts and notifications are still resolved by pollWaits().
+        auto message = ports.messageEvent();
+        if (children && (awaitingCritical ||
+            std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
+            if (children->idleUntil(wake, message)) ports.messageSignalled();
+        } else if (message) {
+            auto remaining = ceil<milliseconds>(wake - steady_clock::now()).count();
+            if (remaining <= 0) return;
+            auto result = WaitForSingleObject(message, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+            if (result == WAIT_OBJECT_0) ports.messageSignalled();
+            else if (result == WAIT_FAILED) std::this_thread::sleep_until(wake);
+        } else std::this_thread::sleep_until(wake);
     }
     template<class Notify>
     auto pollWaits(Notify notify) {
@@ -3084,9 +3194,9 @@ public:
         if (watchPointer)
             next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(8));
         while (!locks.completed.empty()) {
-            auto [index, result] = locks.completed.front();
+            auto completion = locks.completed.front();
             locks.completed.pop_front();
-            notify(index, result);
+            notify(completion.thread, completion.result);
         }
         for (size_t index = 0; index < threads.size(); ++index) {
             auto& wait = threads[index].childWait;
@@ -3214,8 +3324,14 @@ public:
                 {self, port, state.stack, list, flags, events.size()}};
     }
     std::optional<unsigned> pageProtection(uint64_t addr, bool reading = false, bool writing = false) {
-        auto it = pages.find(round_down(addr));
-        if (it == pages.end()) return {};
+        auto base = round_down(addr);
+        auto& recent = recentPage(base);
+        if (!recent || recent->first != base) {
+            auto found = pages.find(base);
+            if (found == pages.end()) return {};
+            recent = &*found;
+        }
+        auto* it = recent;
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
             if (writing) chargePrivate(it->first, it->second);
@@ -3567,10 +3683,16 @@ public:
             auto table = number < 0 ? std::span<const TrapName>(kMach) : std::span<const TrapName>(kBsd);
             auto index = number < 0 ? uint64_t(-int64_t(number)) : uint64_t(number);
             auto entry = index < table.size() ? table[index] : TrapName{};
-            std::fprintf(stderr, "pc=%llx %s[%d]", (unsigned long long)pc,
-                         entry.name ? entry.name : "trap", number);
-            for (size_t i = 0; i < std::min<size_t>(args.size(), entry.nargs); ++i)
-                std::fprintf(stderr, " %llx", (unsigned long long)args[i]);
+            // One stderr write for the header and all arguments. Keep the
+            // prefix visible before dispatch, including on a blocking call.
+            char fields[8 * 17];
+            auto end = fields;
+            for (size_t i = 0; i < std::min<size_t>(args.size(), entry.nargs); ++i) {
+                *end++ = ' ';
+                end = std::to_chars(end, fields + sizeof fields, args[i], 16).ptr;
+            }
+            std::fprintf(stderr, "pc=%llx %s[%d]%.*s", (unsigned long long)pc,
+                         entry.name ? entry.name : "trap", number, int(end - fields), fields);
         }
         const auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
         auto result = syscall(number, args);
@@ -4029,6 +4151,50 @@ public:
             if (result.error) return result;
             return files.sharedObject(children->sharedMemory(), name, number == B_shm_unlink,
                                       uint32_t(a[1]), uint32_t(a[2]), *credentials);
+        }
+        case B_sem_open: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            if (openSemaphores.size() >= 128) return {EMFILE_, true};
+            auto pool = children->sharedMemory();
+            BootMemory::Semaphore* sem = nullptr;
+            int error = BootSemaphores::open(*pool, name, uint32_t(a[1]), uint32_t(a[2]), a[3],
+                                             credentials->uid, credentials->groups.data(),
+                                             credentials->groupCount, sem);
+            if (error) return {uint64_t(error), true};
+            uint64_t handle = nextSemaphore++;
+            while (!handle || openSemaphores.contains(handle)) {
+                handle = nextSemaphore++;
+                if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            }
+            if (nextSemaphore > 0x7fffffff) nextSemaphore = 1;
+            openSemaphores.try_emplace(handle, std::move(pool), sem);
+            return {handle};
+        }
+        case B_sem_close: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            openSemaphores.erase(it);
+            return {0};
+        }
+        case B_sem_unlink: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            std::string name;
+            auto result = copyPath(a[0], name, sizeof(BootMemory::Semaphore::name));
+            if (result.error) return result;
+            int error = BootSemaphores::unlink(*children->sharedMemory(), name, credentials->uid);
+            return error ? Result{uint64_t(error), true} : Result{0};
+        }
+        case B_sem_trywait: case B_sem_post: {
+            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            auto it = openSemaphores.find(a[0]);
+            if (it == openSemaphores.end()) return {EINVAL_, true};
+            int error = number == B_sem_trywait ? BootSemaphores::tryWait(*it->second.semaphore)
+                                                : BootSemaphores::post(*it->second.semaphore);
+            return error ? Result{uint64_t(error), true} : Result{0};
         }
         case B_ftruncate: {
             auto result = files.truncate(a[0], a[1]);

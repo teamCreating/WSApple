@@ -44,6 +44,25 @@ static void stop_first_write(uc_engine *uc, uc_mem_type type, uint64_t address,
     checked(uc_emu_stop(uc));
 }
 
+static void stop_first_read(uc_engine *uc, uc_mem_type type, uint64_t address,
+                            int size, int64_t value, void *context) {
+    (void)value;
+    if (++*(int *)context != 1 || type != UC_MEM_READ || address != DATA || size != 8) {
+        fprintf(stderr, "Unexpected read before synchronous stop\n");
+        exit(5);
+    }
+    checked(uc_emu_stop(uc));
+}
+
+static uc_engine *prepare_load(uint64_t addr) {
+    const uint32_t load = 0xf9400001; /* ldr x1, [x0] */
+    uc_engine *uc = prepare();
+    checked(uc_mem_write(uc, CODE, &load, sizeof(load)));
+    checked(uc_reg_write(uc, UC_ARM64_REG_X0, &addr));
+    iuwp_attach_budget(uc, 0, 0, 0, true);
+    return uc;
+}
+
 int main(void) {
     uc_engine *uc = prepare();
     iuwp_attach_budget(uc, 0, 0, 0, true);
@@ -61,6 +80,41 @@ int main(void) {
            (unsigned long long)values[0], (unsigned long long)values[1]);
     if (hits != 1 || pc != CODE || values[0] != 123 || values[1] != 0) {
         return 3;
+    }
+    checked(uc_close(uc));
+
+    uc = prepare_load(DATA);
+    hits = 0;
+    checked(uc_hook_add(uc, &hook, UC_HOOK_MEM_READ, stop_first_read,
+                        &hits, DATA, DATA + 15));
+    checked(uc_emu_start(uc, CODE, CODE + 8, 0, 0));
+    checked(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    checked(uc_mem_read(uc, DATA, values, sizeof(values)));
+    printf("read stop: callbacks=%d pc=%llx\n", hits, (unsigned long long)pc);
+    if (hits != 1 || pc != CODE || values[1] != 0) {
+        return 6;
+    }
+    checked(uc_close(uc));
+
+    const uint64_t split = DATA + 0xffc, expected = UINT64_C(0x123456789abcdef0);
+    uc = prepare_load(split);
+    checked(uc_mem_map(uc, DATA + 0x1000, 0x1000, UC_PROT_ALL));
+    checked(uc_mem_write(uc, split, &expected, sizeof(expected)));
+    uint64_t actual = 0;
+    checked(uc_emu_start(uc, CODE, CODE + 4, 0, 0));
+    checked(uc_reg_read(uc, UC_ARM64_REG_X1, &actual));
+    if (actual != expected) {
+        return 7;
+    }
+    checked(uc_close(uc));
+
+    uc = prepare_load(DATA);
+    checked(uc_mem_protect(uc, DATA, 0x1000, UC_PROT_WRITE));
+    uc_err status = uc_emu_start(uc, CODE, CODE + 8, 0, 0);
+    checked(uc_reg_read(uc, UC_ARM64_REG_PC, &pc));
+    printf("protected read: %s pc=%llx\n", uc_strerror(status), (unsigned long long)pc);
+    if (status != UC_ERR_READ_PROT || pc != CODE) {
+        return 8;
     }
     checked(uc_close(uc));
 

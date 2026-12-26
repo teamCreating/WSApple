@@ -129,10 +129,35 @@ impl Kernel {
         Ok((child, name, alias))
     }
 
+    // Only the local supervisor can register a wakeup, before the first
+    // receive right is allocated. No handles cross the request protocol.
+    pub fn boot_wake(&self, root: Id, pid: u32, version: u32,
+                            event: std::os::windows::io::OwnedHandle) -> Kr<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.stopped || !state.tasks.get(&root).is_some_and(|task|
+            task.boot_system && task.boot_audit.is_some_and(|a| a.pid == 1)) {
+            return Err(INVALID_RIGHT);
+        }
+        let target = state.tasks.values_mut().find(|task| task.boot_system &&
+            task.boot_audit.is_some_and(|a| (a.pid, a.version) == (pid, version)))
+            .ok_or(INVALID_RIGHT)?;
+        if target.wake.is_some() || target.space.names.values().any(|r| r.receiver().is_ok()) {
+            return Err(INVALID_RIGHT);
+        }
+        target.wake = Some(Arc::new(event));
+        Ok(())
+    }
+
     // Read status words 4 and 6 for a batch of local receive names under a
     // single lock. Include the same send sources as Request::Status.
     pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
-        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) {
+        let flags = [1; BOOT_STATUS_LIMIT];
+        self.boot_poll(t, names, flags.get(..names.len()).ok_or(INVALID_VALUE)?)
+    }
+
+    pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
+        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
+            flags.iter().any(|&f| f > 2) {
             return Err(INVALID_VALUE);
         }
         let state = self.state.lock().unwrap();
@@ -142,15 +167,28 @@ impl Kernel {
         if state.stopped {
             return Err(INVALID_RIGHT);
         }
+        let mut rows = vec![[0, 0]; names.len()];
         let mut no_senders = BTreeSet::new();
-        let objects: Vec<_> = names.iter().map(|&name| {
-            let right = task.space.get(name).ok()?;
-            let id = right.receiver().ok()?;
-            if right.counts()[0] == 0 && !state.hid.notifies(id) {
-                no_senders.insert(id);
+        let mut pending = Vec::new();
+        for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
+            let Ok(right) = task.space.get(name) else { continue };
+            if flag == 2 {
+                rows[i][0] = right.type_bits();
+                continue;
             }
-            Some(id)
-        }).collect();
+            let Ok(id) = right.receiver() else { continue };
+            rows[i][0] = state.ports[&id].queue.len() as u32;
+            if flag == 1 {
+                if right.counts()[0] != 0 || state.hid.notifies(id) {
+                    rows[i][1] = 1;
+                } else {
+                    no_senders.insert(id);
+                    pending.push((i, id));
+                }
+            }
+        }
+        // Type and queue-only batches never walk other tasks' namespaces.
+        if pending.is_empty() { return Ok(rows); }
         for task in state.tasks.values() {
             if no_senders.is_empty() {
                 break;
@@ -164,10 +202,10 @@ impl Kernel {
                 }
             }
         }
-        Ok(objects.into_iter().map(|object| match object {
-            Some(id) => [state.ports[&id].queue.len() as u32, u32::from(!no_senders.contains(&id))],
-            None => [0, 0],
-        }).collect())
+        for (i, id) in pending {
+            rows[i][1] = u32::from(!no_senders.contains(&id));
+        }
+        Ok(rows)
     }
 }
 
@@ -194,6 +232,7 @@ fn public_dispatch_rejects_private_boot_requests() {
         Request::BootPublishImage(2, vec![1]),
         Request::BootPeerImage(2, 2),
         Request::BootStatuses(vec![connection]),
+        Request::BootPoll(vec![connection], vec![0]),
         Request::BootExec(3),
     ] {
         assert!(matches!(kernel.dispatch(child, request), Reply::Value(Err(INVALID_RIGHT))));

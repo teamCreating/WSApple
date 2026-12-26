@@ -458,7 +458,7 @@ impl State {
             let mut bytes = vec![0; 24];
             message::put(&mut bytes, 0, 17 << 8);
             message::put(&mut bytes, 4, 24);
-            port.queue.push_back(Message {
+            port.enqueue(Message {
                 sender: Sender::default(),
                 packet: Packet {
                     bytes,

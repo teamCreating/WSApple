@@ -71,7 +71,7 @@ impl State {
             put(&mut bytes, 4, 24);
             put(&mut bytes, 20, 71);
             port.boot.used();
-            port.queue.push_back(Message {
+            port.enqueue(Message {
                 sender: Sender::default(),
                 packet: Packet {
                     bytes,
@@ -253,7 +253,40 @@ impl Kernel {
             {
                 return Err(0x10000007); // MACH_SEND_INTERRUPTED
             }
-            let mut space = state.tasks.get(&t).ok_or(INVALID_DEST)?.space.clone();
+            let original = &state.tasks.get(&t).ok_or(INVALID_DEST)?.space;
+            let mut space = Space::default();
+            let mut moves = Vec::new();
+            // Snapshot before the first take: a repeated name must never
+            // reload a right already consumed by an earlier descriptor.
+            let mut stage = |name, disposition| {
+                if let Some(right) = original.names.get(&name) {
+                    space.names.entry(name).or_insert_with(|| right.clone());
+                    if (16..=18).contains(&disposition) {
+                        moves.push(name);
+                    }
+                }
+            };
+            stage(dst, remote);
+            if reply != 0 {
+                stage(reply, local);
+            }
+            if voucher != 0 {
+                stage(voucher, voucher_disp);
+            }
+            let mut array = packet.ports.iter().copied();
+            for &off in &descriptors {
+                if b[off + 11] == 2 {
+                    for name in array.by_ref().take(word(b, off + 12) as usize) {
+                        stage(name, b[off + 10] as u32);
+                    }
+                }
+                if b[off + 11] == 0 {
+                    let name = word(b, off);
+                    if name != 0 && name != u32::MAX {
+                        stage(name, b[off + 10] as u32);
+                    }
+                }
+            }
             let dest = space.take(dst, remote).map_err(|_| INVALID_DEST)?;
             let port = state.ports.get(&dest.id).ok_or(INVALID_DEST)?;
             if port.kernel_owner.is_some()
@@ -387,6 +420,7 @@ impl Kernel {
                 // Context is a pointer in the sender's address space. An
                 // ordinary MOVE_RECEIVE never conveys the sender's guard.
                 let port = state.ports.get_mut(&id).unwrap();
+                port.wake = Default::default();
                 port.transit = Some(dest.id);
                 port.context = 0;
                 port.guarded = false;
@@ -396,8 +430,19 @@ impl Kernel {
                 let port = state.ports.get_mut(&id).unwrap();
                 port.make_send_count = port.make_send_count.wrapping_add(1);
             }
-            state.tasks.get_mut(&t).unwrap().space = space;
-            state.ports.get_mut(&dest.id).unwrap().queue.push_back(msg);
+            // Only MOVE_* mutates a right. Keep reservations and cancel
+            // notifications only when the last right actually disappears.
+            moves.sort_unstable();
+            moves.dedup();
+            let target = &mut state.tasks.get_mut(&t).unwrap().space;
+            for name in moves {
+                if let Some(right) = space.names.remove(&name) {
+                    target.names.insert(name, right);
+                } else {
+                    target.remove(name);
+                }
+            }
+            state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
             state.notify_no_senders();
             return Ok(0);
         }
@@ -484,10 +529,12 @@ impl Kernel {
             }
         }
         put(&mut packet.bytes, 12, member);
+        let wake = state.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
         for (offset, right) in transfers {
             let name = if let Some(p) = state.ports.get_mut(&right.id) {
                 if right.kind == 16 {
-                    p.transit = None
+                    p.transit = None;
+                    p.wake = wake.clone();
                 }
                 let task = state.tasks.get_mut(&t).unwrap();
                 let name = task.space.grant(right);

@@ -58,6 +58,22 @@ class SharedCache {
         ioswine::dsc::MapSlide table;
         File* file;
         ioswine::dsc::Slide5 slide{};
+        mutable std::vector<uint16_t> starts{};
+        mutable uint64_t firstStart = 0;
+
+        uint16_t slideStart(uint64_t index) const {
+            // Keep the read bounded even for a large sparse mapping. The
+            // chain itself is still interpreted only on first page access.
+            constexpr uint64_t entries = 2048;
+            if (index < firstStart || index - firstStart >= starts.size()) {
+                auto begin = index / entries * entries;
+                std::vector<uint16_t> block(std::min(entries, slide.count - begin));
+                file->read(table.slideOffset + sizeof(slide) + begin * 2, block.data(), block.size() * 2);
+                starts = std::move(block);
+                firstStart = begin;
+            }
+            return starts[index - firstStart];
+        }
     };
     std::deque<File> files;
     std::map<uint64_t, Mapping> mappings;
@@ -108,7 +124,7 @@ class SharedCache {
             auto next = mappings.lower_bound(m.address);
             if ((next != mappings.end() && next->first < m.address + m.size) || find(m.address))
                 throw std::runtime_error("overlapping cache mappings");
-            mappings.emplace(m.address, entry);
+            mappings.emplace(m.address, std::move(entry));
         }
     }
 
@@ -140,17 +156,26 @@ class SharedCache {
         auto offset = main.get<uint32_t>(imagesOffset);
         auto count = main.get<uint32_t>(imagesCount);
         if (count > 65536) throw std::runtime_error("excessive cache image count");
-        main.bounds(offset, count * sizeof(ImageInfo));
-        for (size_t i = 0; i < count; ++i) {
-            auto entry = main.get<ImageInfo>(offset + i * sizeof(ImageInfo));
+        std::vector<ImageInfo> entries(count);
+        main.read(offset, entries.data(), entries.size() * sizeof(ImageInfo));
+        headers.reserve(count);
+        // Install names normally occupy a contiguous string pool, but their
+        // offsets need not be sorted and a name can straddle a read window.
+        std::vector<char> paths(64 * 1024);
+        uint64_t begin = 0, limit = 0;
+        for (const auto& entry : entries) {
             main.bounds(entry.pathOffset, 1);
-            std::array<char, 1024> buf;
-            size_t n = std::min<uint64_t>(buf.size(), main.length - entry.pathOffset);
-            main.read(entry.pathOffset, buf.data(), n);
-            auto end = std::find(buf.begin(), buf.begin() + n, char{});
-            if (end == buf.begin() + n || buf.front() != '/' || !find(entry.address))
+            size_t n = std::min<uint64_t>(1024, main.length - entry.pathOffset);
+            if (entry.pathOffset < begin || uint64_t(entry.pathOffset) + n > limit) {
+                begin = entry.pathOffset;
+                limit = begin + std::min<uint64_t>(paths.size(), main.length - begin);
+                main.read(begin, paths.data(), limit - begin);
+            }
+            auto name = paths.data() + (entry.pathOffset - begin);
+            auto end = std::find(name, name + n, char{});
+            if (end == name + n || *name != '/' || !find(entry.address))
                 throw std::runtime_error("invalid shared cache image entry");
-            auto [it, inserted] = names.emplace(std::string(buf.begin(), end), entry.address);
+            auto [it, inserted] = names.emplace(std::string(name, end), entry.address);
             if (!inserted && it->second != entry.address)
                 throw std::runtime_error("ambiguous cache install name");
             headers.push_back(entry.address);
@@ -304,7 +329,7 @@ public:
         mapping->file->read(m.fileOffset + relative, page.data(), page.size());
         auto index = relative / kPage;
         if (index < mapping->slide.count) {
-            auto start = mapping->file->get<uint16_t>(m.slideOffset + sizeof(mapping->slide) + index * 2);
+            auto start = mapping->slideStart(index);
             ioswine::dsc::rebase(page, start, mapping->slide.valueAdd, address,
                 [&](uint64_t target, unsigned key, uint64_t disc) {
                     if (!auth) throw std::runtime_error("cache requires ARM64e PAC");

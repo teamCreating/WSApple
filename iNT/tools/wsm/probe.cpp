@@ -171,6 +171,7 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
     };
     uint64_t slice = quantum;
     auto schedule = [&](bool syscall) {
+        bool handoff = false;
         if (syscall && process.pthreadExited()) {
             // Process already released this pthread's slot.
         } else if (syscall && process.workerReturned()) {
@@ -181,7 +182,8 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
             if (slice && !process.waiting() && !process.newPthread() && !process.wakePending() &&
                 (idle.empty() || !process.workPending())) return;
             contexts[current].synchronization = process.synchronization();
-            if (!process.waiting()) ready.push_back(current);
+            handoff = ready.empty() && !process.waiting() && process.lockHandoff();
+            if (!process.waiting() && !handoff) ready.push_back(current);
         }
         slice = quantum;
         for (;;) {
@@ -189,6 +191,7 @@ int run(const Image& image, Bytes file, std::span<const std::string> args, const
                 contexts.at(id).reply = result;
                 ready.push_back(id);
             });
+            if (handoff) ready.push_back(current);
             auto pthread = process.newPthread();
             if (pthread || (!idle.empty() && process.workPending())) {
                 select(pthread ? pthread : idle.front());

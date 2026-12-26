@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <memory>
 
 extern "C" void iuwp_clrex(uc_engine*);
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
@@ -22,7 +23,7 @@ class Engine final : public Memory {
         uint64_t translation[3]{};
         uint64_t start = 0, emuStart = 0, emu = 0;
         uint64_t interruptStart = 0, interrupts = 0;
-        uint64_t scheduler = 0, waits = 0;
+        uint64_t scheduler = 0, waits = 0, tlbFills = 0;
         uint64_t dispatch[15]{};
         bool profileDispatch = false;
     } cpuTiming;
@@ -30,6 +31,26 @@ class Engine final : public Memory {
     static uint64_t ns() {
         using namespace std::chrono;
         return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+    }
+
+    // Sample from the existing child liveness check, without another
+    // timer thread. Wall times can include host preemption. Scheduler
+    // time includes waits and emulation includes interrupts and translation.
+    std::chrono::steady_clock::time_point nextBootSample = std::chrono::steady_clock::time_point::max();
+    void recordBootSample() const noexcept {
+        FILETIME created{}, exited{}, kernel{}, user{};
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
+        auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        auto ms = [](uint64_t nanos) { return (unsigned long long)(nanos / 1'000'000); };
+        const auto now = ns();
+        const auto& t = cpuTiming;
+        std::fprintf(stderr, "\niUWPBootCpu host=%lu elapsed_ms=%llu process_cpu_ms=%llu emu_ms=%llu "
+                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu\n",
+                    GetCurrentProcessId(), ms(now - t.start),
+                    (unsigned long long)((ticks(kernel) + ticks(user)) / 10000),
+                    ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
+                    ms(t.interrupts), ms(t.scheduler), ms(t.waits),
+                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
     }
 
     // Use just the controlled UIKit marker names. Keep guest text, addresses
@@ -76,12 +97,25 @@ class Engine final : public Memory {
     // The cache's physical pages live in a dense pool inside its reserved
     // address range. Guest accesses go through Unicorn's virtual TLB. The
     // physical slots are never exposed as guest mappings by identity.
-    std::map<uint64_t, uint64_t> slots;
+    // Index the validated dyld range in 16 MiB chunks. Each populated
+    // chunk costs 4 KiB. Zero denotes a hole, not the first physical slot.
+    static constexpr size_t chunkPages = 1024;
+    using SlotChunk = std::array<uint32_t, chunkPages>;
+    std::vector<std::unique_ptr<SlotChunk>> slots;
+    size_t slotCount = 0;
+    uint64_t slotAddress(uint64_t page) const {
+        const auto index = page / kPage - cache->base() / kPage;
+        const auto& chunk = slots.at(index / chunkPages);
+        const auto slot = chunk ? (*chunk)[index % chunkPages] : 0;
+        if (!slot) throw std::runtime_error("unmapped shared cache slot");
+        return cache->base() + uint64_t(slot - 1) * kPage;
+    }
     SharedCache* cache = nullptr;
     uint64_t physicalEnd = 0;
     uint64_t remainingInstructions = 100'000'000;
     std::chrono::steady_clock::time_point deadline;
     uint32_t blocksUntilClockCheck = 0;
+    std::chrono::steady_clock::time_point nextChildCheck{};
     std::function<bool()> cancelled;
     bool closing() const { return cancelled && cancelled(); }
     // A single emulated CPU shares the address space and the process budget.
@@ -123,11 +157,13 @@ class Engine final : public Memory {
         using Clock = std::chrono::steady_clock;
         auto reason = std::exchange(action, Switch::none);
         bool requeue = false;
+        // Defer the save until we know whether another runnable thread won.
+        const bool live = reason == Switch::rotate;
         if (reason == Switch::park) {
             if (!current) throw std::runtime_error("cannot park main thread");
             idle.push_front(current);
         } else if (reason != Switch::retire) {
-            contexts[current].save(uc);
+            if (!live) contexts[current].save(uc);
             contexts[current].synchronization = process.synchronization();
             requeue = reason != Switch::wait;
         }
@@ -154,13 +190,17 @@ class Engine final : public Memory {
                 // Sampling sockets and vnode watches advances their deadlines.
                 next = std::min(next, process.nextTimer());
             }
-            if (auto it = runnable(ready); it != ready.end()) return resume(next, it);
+            if (auto it = runnable(ready); it != ready.end()) {
+                if (live && *it != current) contexts[current].save(uc);
+                return resume(next, it, live && *it == current);
+            }
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
             process.waitForEvent(next, deadline, bool(cancelled));
             if (waitStart) cpuTiming.waits += ns() - waitStart;
             next = collect();
         }
+        if (live) contexts[current].save(uc);
         auto pthread = process.newPthread();
         if (pthread) current = pthread;
         else {
@@ -181,13 +221,13 @@ class Engine final : public Memory {
         return call.pc;
     }
 
-    uint64_t resume(std::chrono::steady_clock::time_point next, std::deque<size_t>::iterator it) {
+    uint64_t resume(std::chrono::steady_clock::time_point next, std::deque<size_t>::iterator it, bool keepCpu) {
         using Clock = std::chrono::steady_clock;
         bool switched = current != *it;
         current = *it;
         ready.erase(it);
         auto& saved = contexts[current];
-        check(uc_context_restore(uc, saved.cpu.get()));
+        if (!keepCpu) check(uc_context_restore(uc, saved.cpu.get()));
         // A writer can restore the old value while the owner is asleep.
         // Drop its saved exclusive reservation before it can issue STLXR.
         if (switched) iuwp_clrex(uc);
@@ -257,9 +297,22 @@ class Engine final : public Memory {
         // Reuse the mandatory block hook across all guest thread switches.
         if (!engine.blocksUntilClockCheck) {
             auto now = std::chrono::steady_clock::now();
-            if (engine.closing() || now >= engine.deadline || engine.process.criticalChildExit()) {
+            if (engine.closing() || now >= engine.deadline) {
                 uc_emu_stop(uc);
                 return;
+            }
+            // Only coalesce scans inside long stretches of guest code.
+            // Syscalls and returns to the scheduler still check unconditionally.
+            if (now >= engine.nextChildCheck) {
+                if (engine.process.criticalChildExit()) {
+                    uc_emu_stop(uc);
+                    return;
+                }
+                engine.nextChildCheck = now + std::chrono::milliseconds(1);
+                if (now >= engine.nextBootSample) {
+                    engine.nextBootSample = now + std::chrono::seconds(5);
+                    engine.recordBootSample();
+                }
             }
             if (engine.process.isSuspended()) {
                 // A peer can resume us before uc_emu_start returns.
@@ -292,7 +345,7 @@ class Engine final : public Memory {
     }
 
     void mapCache(uint64_t base, uint64_t length, Bytes data) {
-        auto next = cache->base() + slots.size() * kPage;
+        auto next = cache->base() + slotCount * kPage;
         if (next + length > physicalEnd) {
             // Keep physical regions few even when hundreds of unrelated
             // framework pages are faulted in during the same launch.
@@ -301,8 +354,14 @@ class Engine final : public Memory {
             check(uc_mem_map(uc, physicalEnd, end - physicalEnd, UC_PROT_ALL));
             physicalEnd = end;
         }
-        for (uint64_t off = 0; off < length; off += kPage)
-            slots.emplace(base + off, next + off);
+        for (uint64_t off = 0; off < length; off += kPage) {
+            auto index = (base + off) / kPage - cache->base() / kPage;
+            auto& chunk = slots.at(index / chunkPages);
+            if (!chunk) chunk = std::make_unique<SlotChunk>();
+            auto& slot = (*chunk)[index % chunkPages];
+            if (slot || slotCount >= UINT32_MAX) throw std::runtime_error("invalid shared cache slot");
+            slot = uint32_t(++slotCount);
+        }
         if (!data.empty()) check(uc_mem_write(uc, next, data.data(), data.size()));
     }
 
@@ -313,7 +372,7 @@ class Engine final : public Memory {
             auto page = round_down(base + i);
             auto offset = base + i - page;
             auto count = std::min<size_t>(kPage - offset, length - i);
-            auto address = cache->overlaps(page, kPage) ? slots.at(page) : page;
+            auto address = cache->overlaps(page, kPage) ? slotAddress(page) : page;
             transfer(address + offset, i, count);
             i += count;
         }
@@ -395,9 +454,21 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
         if (instruction != wsapple::abi::svc_instruction) throw std::runtime_error("expected Darwin svc #0x80");
-        Args args;
-        for (int i = 0; i < int(args.size()); ++i) args[i] = reg(UC_ARM64_REG_X0 + i);
         auto number = int32_t(reg(UC_ARM64_REG_X16));
+        Args args{};
+        // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
+        if (number != -3 && number != -4) {
+            // Read the entire Darwin argument bank in one Unicorn API call.
+            // Some multiplexed traps consume more than the trace table lists.
+            static constexpr int bank[] = {
+                UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_X3,
+                UC_ARM64_REG_X4, UC_ARM64_REG_X5, UC_ARM64_REG_X6, UC_ARM64_REG_X7
+            };
+            static_assert(std::size(bank) == std::tuple_size_v<Args>);
+            void* values[std::size(bank)];
+            for (size_t i = 0; i < args.size(); ++i) values[i] = &args[i];
+            check(uc_reg_read_batch(uc, bank, values, int(args.size())));
+        }
         if (cpuTiming.start) recordPhase(number, args);
         auto result = process.invoke(pc, number, args);
         setResult(result);
@@ -430,6 +501,7 @@ class Engine final : public Memory {
     static bool onFill(uc_engine* uc, uint64_t address, uc_mem_type type, uc_tlb_entry* entry, void* data) noexcept {
         auto self = static_cast<Engine*>(data);
         try {
+            if (self->cpuTiming.start) ++self->cpuTiming.tlbFills;
             // UC_TLB_VIRTUAL replaces the ARM stage-1 walker. Reproduce
             // TBI0 for data in the lower address range, never for fetches.
             bool tagged = type != UC_MEM_FETCH && !(address & (1ull << 55)) && (address >> 56);
@@ -437,12 +509,13 @@ class Engine final : public Memory {
                 address &= 0x00ffffffffffffffull;
             auto prot = type == UC_MEM_WRITE ? UC_PROT_WRITE : type == UC_MEM_FETCH ? UC_PROT_EXEC : UC_PROT_READ;
             auto page = round_down(address);
-            auto permissions = self->process.pageProtection(page, type == UC_MEM_READ, type == UC_MEM_WRITE);
             bool shared = self->cache->overlaps(page, kPage);
             // Unicorn invalidates code via get_page_addr_code even on data
             // being unmapped. Identity fetches (including the end PC) use
             // the physical mapping's own execute protection.
-            if (!shared && (type == UC_MEM_FETCH || !permissions)) {
+            auto permissions = !shared && type == UC_MEM_FETCH ? std::nullopt :
+                self->process.pageProtection(page, type == UC_MEM_READ, type == UC_MEM_WRITE);
+            if (!shared && !permissions) {
                 entry->paddr = address;
                 entry->perms = prot;
                 return true;
@@ -455,7 +528,7 @@ class Engine final : public Memory {
             if (!(*permissions & prot))
                 check(type == UC_MEM_WRITE ? UC_ERR_WRITE_PROT :
                       type == UC_MEM_FETCH ? UC_ERR_FETCH_PROT : UC_ERR_READ_PROT);
-            entry->paddr = shared ? self->slots.at(page) + address - page : address;
+            entry->paddr = shared ? self->slotAddress(page) + address - page : address;
             // A refill replaces the previous entry. Keep all current rights
             // so a store on the stack does not evict its read translation.
             entry->perms = uc_prot(tagged ? *permissions & ~UC_PROT_EXEC : *permissions);
@@ -556,6 +629,8 @@ public:
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
         const bool timed = cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
+        if (timed && trace && (paths.init || paths.systemPid))
+            nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Set the translation granule before Unicorn initializes its CPU.
         // Each mapping, cache slot and protection boundary is a Darwin page.
         if (image.cache) check(uc_ctl_set_page_size(uc, uint32_t(kPage)));
@@ -564,6 +639,8 @@ public:
         uc_hook fill;
         if (cache) {
             physicalEnd = cache->base();
+            const auto lastPage = (cache->end() - 1) / kPage;
+            slots.resize((lastPage - cache->base() / kPage) / chunkPages + 1);
             check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));
             check(uc_hook_add(uc, &fill, UC_HOOK_TLB_FILL, reinterpret_cast<void*>(onFill),
                               this, 1, 0));
@@ -643,7 +720,7 @@ public:
                 if (timed) cpuTiming.scheduler += ns() - begin;
             }
             if (trace && system) std::fprintf(stderr, "cache_pages=%zu instructions_left=%llu\n",
-                slots.size(), (unsigned long long)remainingInstructions);
+                slotCount, (unsigned long long)remainingInstructions);
             if (process.exited) {
                 if (paths.execBudget) *paths.execBudget = {deadline, remainingInstructions};
                 return process.status;

@@ -22,6 +22,21 @@ int main(int argc, char **argv) {
     if (call(73, base, page * 2, 0, 0, 0, 0)) return 10;
     if (output(1, (const char *)base, 1) != -14) return 11;
     if (argc > 1 && argv[1][0] == 'u') return data[0];
+    // Split a contiguous run twice. A two-page request must skip the
+    // first hole, then a single page must reuse it. Release across a gap.
+    long block = call(197, 0, 8 * page, 3, 0x1002, -1, 0);
+    if (block != base) return 14;
+    if (call(73, block + page, page, 0, 0, 0, 0) ||
+        call(73, block + 4 * page, 2 * page, 0, 0, 0, 0)) return 15;
+    if (call(197, 0, 2 * page, 3, 0x1002, -1, 0) != block + 4 * page) return 16;
+    if (call(197, 0, page, 3, 0x1002, -1, 0) != block + page) return 18;
+    // BSD munmap requires full coverage. Mach deallocation accepts holes.
+    long task = call(-28, 0, 0, 0, 0, 0, 0);
+    if (call(73, block + 3 * page, page, 0, 0, 0, 0) ||
+        call(73, block + page, 6 * page, 0, 0, 0, 0) != -12 ||
+        call(-12, task, block + page, 6 * page, 0, 0, 0)) return 19;
+    if (call(197, 0, 6 * page, 3, 0x1002, -1, 0) != block + page) return 20;
+    if (call(73, block, 8 * page, 0, 0, 0, 0)) return 21;
     if (output(2, "ok\n", 3) != 3) return 12;
     call(1, 17, 0, 0, 0, 0, 0);
     return 13;

@@ -61,6 +61,7 @@ struct Task {
     boot_audit: Option<BootAudit>,
     boot_proxy: bool,
     boot_system: bool,
+    wake: Option<Arc<std::os::windows::io::OwnedHandle>>,
     boot_image: boot_image::BootImage,
     deny_attach: bool,
     terminated: Option<u32>,
@@ -176,6 +177,17 @@ struct Port {
     queue: VecDeque<Message>,
     // A receive right in transit is owned by its destination queue.
     transit: Option<Id>,
+    wake: std::sync::Weak<std::os::windows::io::OwnedHandle>,
+}
+impl Port {
+    fn enqueue(&mut self, message: Message) {
+        use std::os::windows::io::AsRawHandle;
+        self.queue.push_back(message);
+        // Events are hints, never substitutes for queue or rights checks.
+        if self.queue.len() == 1 && let Some(event) = self.wake.upgrade() {
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
+        }
+    }
 }
 struct Semaphore {
     count: u32,
@@ -210,6 +222,10 @@ struct Transfer {
     kind: u8,
 }
 impl Right {
+    fn type_bits(&self) -> u32 {
+        self.counts().iter().enumerate()
+            .fold(0, |v, (i, &c)| v | (((c > 0) as u32) << (16 + i)))
+    }
     fn counts(&self) -> [u32; 5] {
         match self {
             Self::Port { sends, receive, .. } => [(*sends).into(), (*receive).into(), 0, 0, 0],
@@ -549,7 +565,7 @@ impl State {
                 let sequence = self.serial();
                 if let Some(dest) = self.ports.get_mut(&target) {
                     dest.boot.used();
-                    dest.queue.push_back(Message::dead_name(sequence, n));
+                    dest.enqueue(Message::dead_name(sequence, n));
                 }
             }
         }
@@ -1199,7 +1215,8 @@ impl State {
                 } else {
                     BootPort::Ordinary
                 };
-                let id = self.port(Port { boot, ..Port::default() });
+                let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
+                let id = self.port(Port { boot, wake, ..Port::default() });
                 Ok(self.space(t).grant(Transfer { id, kind: 16 }))
             }
             Request::Allocate(3) => Ok(s.add(Right::Set)),
@@ -1238,12 +1255,7 @@ impl State {
                 Ok(0)
             }
             Request::Member(n, set, op) => s.member(n, set, op),
-            Request::Type(n) => Ok(s
-                .get(n)?
-                .counts()
-                .iter()
-                .enumerate()
-                .fold(0, |v, (i, &c)| v | (((c > 0) as u32) << (16 + i)))),
+            Request::Type(n) => Ok(s.get(n)?.type_bits()),
             Request::Refs(n, r) => s
                 .get(n)?
                 .counts()
@@ -1299,7 +1311,7 @@ impl State {
                     let seq = self.serial();
                     let port = self.ports.get_mut(&id).unwrap();
                     port.boot.used();
-                    port.queue.push_back(Message::dead_name(seq, n));
+                    port.enqueue(Message::dead_name(seq, n));
                     return Ok(0);
                 }
                 let kind = if possible {
@@ -1544,7 +1556,7 @@ impl Kernel {
             | Request::BootServicePort(..)
             | Request::BootPublishImage(..)
             | Request::BootPeerImage(..)
-            | Request::BootStatuses(_)
+            | Request::BootStatuses(_) | Request::BootPoll(..)
             | Request::BootEnableTaskNameBroker | Request::BootForegroundTask(_)
             | Request::BootEnableForegroundReceiver | Request::BootValidForegroundReply(..) => return Reply::Value(Err(INVALID_RIGHT)),
             Request::MapInto(task, entry, range) => {

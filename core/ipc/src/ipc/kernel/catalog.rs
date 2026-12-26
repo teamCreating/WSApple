@@ -166,7 +166,7 @@ impl State {
                     dead.extend(message.receivers());
                     discarded.push(message);
                 } else {
-                    port.queue.push_back(message);
+                    port.enqueue(message);
                 }
             }
             if full && !port.full() {

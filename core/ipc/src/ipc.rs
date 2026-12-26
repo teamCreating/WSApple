@@ -281,6 +281,7 @@ pub(crate) enum Request {
     BootPublishImage(u32, Vec<u8>),
     BootPeerImage(u32, u32),
     BootStatuses(Vec<u32>),
+    BootPoll(Vec<u32>, Vec<u32>),
     BootEnableTaskNameBroker,
     BootForegroundTask(u32),
     BootEnableForegroundReceiver,
@@ -738,6 +739,21 @@ impl Client {
         match self.call(Request::BootForegroundTask(pid)) {
             Reply::BootForegroundTask(id, audit) if id != 0 && audit.pid == pid => Ok((id, audit)),
             Reply::Value(Err(e)) => Err(e),
+            _ => Err(INVALID_RIGHT),
+        }
+    }
+    pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
+        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
+            flags.iter().any(|&f| f > 2) {
+            return Err(INVALID_VALUE);
+        }
+        match &self.service {
+            Service::Local(kernel, task) => kernel.boot_poll(*task, names, flags),
+            Service::Private(_) => match self.call(Request::BootPoll(names.to_vec(), flags.to_vec())) {
+                Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
+                Reply::Value(Err(e)) => Err(e),
+                _ => Err(INVALID_RIGHT),
+            },
             _ => Err(INVALID_RIGHT),
         }
     }

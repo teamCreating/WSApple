@@ -25,23 +25,33 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 pub(crate) fn write_frame(stream: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
-    let mut frame = vec![0u8; 4];
-    serde_json::to_writer(&mut frame, value)?;
+    write_frame_into(stream, value, &mut Vec::new())
+}
+
+pub(crate) fn write_frame_into(stream: &mut impl Write, value: &impl Serialize, frame: &mut Vec<u8>) -> io::Result<()> {
+    frame.clear();
+    frame.resize(4, 0);
+    serde_json::to_writer(&mut *frame, value)?;
     let size = frame.len() - 4;
     if size > MAX_FRAME {
         return Err(io::Error::other("oversized session frame"));
     }
     frame[..4].copy_from_slice(&(size as u32).to_le_bytes());
-    stream.write_all(&frame)
+    stream.write_all(frame)
 }
 
-pub(crate) fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+pub(crate) fn read_size(stream: &mut impl Read) -> io::Result<usize> {
     let mut size = [0u8; 4];
     stream.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
     if size > MAX_FRAME {
         return Err(io::Error::other("oversized session frame"));
     }
+    Ok(size)
+}
+
+pub(crate) fn read_frame<T: DeserializeOwned>(stream: &mut impl Read) -> io::Result<T> {
+    let size = read_size(stream)?;
     let mut bytes = vec![0u8; size];
     stream.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)

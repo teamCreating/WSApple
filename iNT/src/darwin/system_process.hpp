@@ -88,6 +88,7 @@ struct Startup {
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
+    uint64_t bootstrapWake = 0;
 };
 inline constexpr size_t maxText = 128 * 1024, maxStrings = 1024;
 inline constexpr auto childIdentity = UINT32_MAX;
@@ -236,10 +237,35 @@ struct PreferenceWrite {
         constexpr std::string_view root = "/var/mobile/Library/Preferences/";
         if (!path.starts_with(root)) return false;
         path.remove_prefix(root.size());
-        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos;
+        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
+               path.find("..") == path.npos;
+    }
+    static bool managedPlist(std::string_view path) {
+        if (path.starts_with("/private/")) path.remove_prefix(8);
+        constexpr std::string_view root = "/var/Managed Preferences/mobile/";
+        if (!path.starts_with(root)) return false;
+        path.remove_prefix(root.size());
+        return path.size() > 6 && path.ends_with(".plist") && path.find_first_of("/\\:") == path.npos &&
+               path.find("..") == path.npos;
+    }
+    static bool domainPath(std::string_view domain, bool managed, std::string& path) {
+        if (domain.empty() || domain.size() > 255 || domain == "." || domain == ".." ||
+            domain.find("..") != domain.npos || domain.find_first_of("/\\:") != domain.npos)
+            return false;
+        const std::string_view mapped =
+            (domain == "Apple Global Domain" || domain == "kCFPreferencesAnyApplication")
+                ? std::string_view(".GlobalPreferences")
+                : domain;
+        path = std::string(managed ? "/var/Managed Preferences/mobile/" : "/var/mobile/Library/Preferences/") +
+               std::string(mapped) + ".plist";
+        return managed ? managedPlist(path) : plist(path);
     }
     static bool writable(BootAudit client, const idroid::darwin::stat64_& info) {
         const auto bit = client.uid == info.uid ? 0200 : client.gid == info.gid ? 0020 : 0002;
+        return (info.mode & 0170000) == 0100000 && (info.mode & bit);
+    }
+    static bool readable(BootAudit client, const idroid::darwin::stat64_& info) {
+        const auto bit = client.uid == info.uid ? 0400 : client.gid == info.gid ? 0040 : 0004;
         return (info.mode & 0170000) == 0100000 && (info.mode & bit);
     }
 };
@@ -427,13 +453,14 @@ struct BootWorkers {
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
+    static_assert(std::atomic_ref<LONG>::is_always_lock_free);
 
     bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
         if (pid <= 1 || !worker) return false;
         for (size_t i = 0; i < capacity; ++i) {
             uint64_t empty = 0;
             if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
-                InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
             }
@@ -444,7 +471,7 @@ struct BootWorkers {
         for (size_t i = 0; i < capacity; ++i) {
             auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
-                InterlockedExchange(&suspendCount[i], 0);
+                std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store(0);
                 value.store(0);
                 return;
@@ -499,10 +526,11 @@ struct BootWorkers {
             Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
+            auto count = std::atomic_ref(suspendCount[i]);
+            LONG cur = count.load();
             for (;;) {
-                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
                 if (cur >= INT32_MAX - 1) return {EINVAL_, true};
-                if (InterlockedCompareExchange(&suspendCount[i], cur + 1, cur) == cur) return {0};
+                if (count.compare_exchange_weak(cur, cur + 1)) return {0};
             }
         }
         return {ESRCH_, true};
@@ -517,10 +545,11 @@ struct BootWorkers {
             Handle worker(OpenProcess(SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
+            auto count = std::atomic_ref(suspendCount[i]);
+            LONG cur = count.load();
             for (;;) {
-                LONG cur = InterlockedCompareExchange(&suspendCount[i], 0, 0);
                 if (cur <= 0) return {0};
-                if (InterlockedCompareExchange(&suspendCount[i], cur - 1, cur) == cur) return {0};
+                if (count.compare_exchange_weak(cur, cur - 1)) return {0};
             }
         }
         return {ESRCH_, true};
@@ -535,7 +564,7 @@ struct BootWorkers {
             Handle worker(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, DWORD(binding)));
             if (!worker || value.load() != binding || WaitForSingleObject(worker.get(), 0) != WAIT_TIMEOUT)
                 return {ESRCH_, true};
-            InterlockedExchange(&suspendCount[i], 0);
+            std::atomic_ref(suspendCount[i]).store(0);
             if (!TerminateProcess(worker.get(), guestSignalTag | DWORD(GuestSignal::kill)))
                 return {ESRCH_, true};
             return {0};
@@ -796,17 +825,21 @@ public:
                    WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT;
         });
     }
-    void idleUntil(std::chrono::steady_clock::time_point when) const {
+    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message) const {
         using namespace std::chrono;
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles;
         DWORD count = 0;
         for (auto& child : children)
             if (WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT)
                 handles[count++] = child.process.get();
-        if (!count) return;
+        if (!count) return false;
+        const auto messageIndex = count;
+        if (message && count < handles.size()) handles[count++] = message;
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
-        if (remaining > 0)
-            WaitForMultipleObjects(count, handles.data(), FALSE, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+        if (remaining <= 0) return false;
+        auto result = WaitForMultipleObjects(count, handles.data(), FALSE,
+                                             DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+        return messageIndex < count && result == WAIT_OBJECT_0 + messageIndex;
     }
 
     template<class Write>
@@ -999,6 +1032,13 @@ public:
         state.secondaryBootstrap = endpoint.second;
         state.bootstrapInput = uintptr_t(bootstrapInput.get());
         state.bootstrapOutput = uintptr_t(bootstrapOutput.get());
+        Handle bootstrapWake;
+        HANDLE reader = nullptr;
+        if (endpoint.wake && DuplicateHandle(GetCurrentProcess(), endpoint.wake.get(), GetCurrentProcess(),
+                                             &reader, SYNCHRONIZE, TRUE, 0)) {
+            bootstrapWake.reset(reader);
+            state.bootstrapWake = uintptr_t(reader);
+        }
         state.descriptorCount = uint32_t(descriptors.size());
         auto bytes = DWORD(sizeof state + descriptors.size_bytes() + strings.size());
         Handle memory(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr));
@@ -1037,6 +1077,7 @@ public:
         if (bootstrapInput && bootstrapOutput) {
             inherited.push_back(bootstrapInput.get());
             inherited.push_back(bootstrapOutput.get());
+            if (bootstrapWake) inherited.push_back(bootstrapWake.get());
         }
         SIZE_T attrBytes = 0;
         // Descendants automatically join their parent's Windows Job. Only
@@ -1068,6 +1109,19 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
+
+        // Forward only the host profiler switches to traced boot workers.
+        // This is the Windows helper environment, not the guest's envp.
+        if (trace && !application) {
+            for (auto name : {L"IUWP_PROFILE_TRANSLATION", L"IUWP_PROFILE_GUEST"}) {
+                wchar_t value[2]{};
+                if (GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1') {
+                    environment += name;
+                    environment += L"=1";
+                    environment.push_back(0);
+                }
+            }
+        }
 
         STARTUPINFOEXW startup{};
         startup.StartupInfo.cb = sizeof startup;

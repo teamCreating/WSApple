@@ -65,6 +65,22 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
     Box::into_raw(Box::new(Task(client, vm)))
 }
 
+/// Optional auto-reset event for a newly created system task. The supervisor
+/// owns the returned handle and grants only SYNCHRONIZE to the worker.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_wake_v1(root: &mut Task, pid: u32, version: u32) -> RawHandle {
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    let Some((kernel, parent)) = root.0.local_task() else { return null_mut() };
+    let raw = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if raw.is_null() { return null_mut(); }
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let Ok(writer) = event.try_clone() else { return null_mut() };
+    if kernel.boot_wake(parent, pid, version, writer).is_err() { return null_mut(); }
+    event.into_raw_handle()
+}
+
 /// # Safety
 /// Root is the exclusive task returned by phase3_boot_root_v3. Two distinct,
 /// valid pipe handles are consumed even on failure.
@@ -304,6 +320,30 @@ pub unsafe extern "C" fn phase3_boot_statuses(
     0
 }
 
+/// Snapshot task-local rights without receiving a message. Each flag selects
+/// [queue, 0] (0), [queue, has_sender] (1) or [type, 0] (2). Errors write nothing.
+///
+/// # Safety
+/// The host owns the task exclusively. Names and flags each point to count
+/// aligned readable u32 values, and results to 2 * count writable u32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
+    if task.is_null() || names.is_null() || flags.is_null() || results.is_null() ||
+        !(1..=BOOT_STATUS_LIMIT).contains(&(count as usize)) {
+        return super::INVALID;
+    }
+    let names = unsafe { std::slice::from_raw_parts(names, count as usize) };
+    let flags = unsafe { std::slice::from_raw_parts(flags, count as usize) };
+    let rows = match unsafe { &mut *task }.0.boot_poll(names, flags) {
+        Ok(rows) if rows.len() == names.len() => rows,
+        _ => return super::INVALID,
+    };
+    unsafe { std::ptr::copy_nonoverlapping(rows.as_flattened().as_ptr(), results, rows.len() * 2); }
+    0
+}
+
 /// Publish an opaque snapshot for the current verified platform image.
 ///
 /// # Safety
@@ -385,6 +425,44 @@ mod tests {
     include!("send_once_tests.rs");
     include!("boot_status_tests.rs");
     include!("dead_copy_tests.rs");
+
+    #[test]
+    fn boot_bootstrap_send_commits_each_moved_name_once_after_validation() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+        let (mut child, dst) = worker(&mut root, service, 2);
+        let port = child.0.allocate(1).unwrap();
+        let other = child.0.allocate(1).unwrap();
+        assert_eq!(child.0.insert(port, port, 20), 0);
+        // Move a send right as both reply and descriptor. One uref is insufficient.
+        let send = |task: &mut Task| {
+            let words = [0x80001113, 40, dst, port, 0, 77, 1, port, 0, 17 << 16];
+            for (i, word) in words.into_iter().enumerate() {
+                assert!(task.1.guest_write_bytes(BUF + 4 * i as u64, &word.to_le_bytes()));
+            }
+            task.0.mach_msg(&mut task.1, BUF, 40, 0, 0, 0, 0x11, 0)
+        };
+        assert_eq!(send(&mut child), 0x1000000a);
+        assert_eq!(child.0.refs(port, 0), Ok(1));
+        empty_queue(&mut root, service);
+        assert_eq!(child.0.modify(port, 0, 1), 0);
+        assert_eq!(root.0.set_qlimit(service, 0), 0);
+        assert_eq!(send(&mut child), 0x10000004);
+        assert_eq!(child.0.refs(port, 0), Ok(2));
+        assert_eq!(root.0.set_qlimit(service, 5), 0);
+        assert_eq!(send(&mut child), 0);
+        assert_eq!(child.0.refs(port, 0), Ok(0));
+        assert_eq!(child.0.refs(port, 1), Ok(1));
+        assert_eq!(child.0.refs(other, 1), Ok(1));
+        let got = received_right(&mut root, service);
+        assert_eq!(root.1.read_u32(BUF + 8), Some(got));
+        assert_eq!(root.0.refs(got, 0), Ok(2));
+        assert_eq!(send_right(&mut root, got, got, 17, 78), 0);
+        assert_eq!(root.0.refs(got, 0), Ok(1));
+        assert_eq!(send_right(&mut root, got, got, 17, 79), 0);
+        assert!(root.0.port_type(got).is_err());
+    }
 
     #[test]
     fn boot_bootstrap_service_connection_survives_both_receive_transfers() {

@@ -1,6 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string_view>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -13,6 +15,11 @@ struct BootMemory {
         char name[32];
         uint32_t uid, gid, mode, offset;
         LONG length;
+    };
+    struct Semaphore {
+        char name[32];
+        uint32_t uid, gid, mode;
+        LONG value, references;
     };
     // Boot-local data volume overrides. Keep the full Windows file ID
     // and creation time so renames retain ownership and reused names do not.
@@ -42,6 +49,8 @@ struct BootMemory {
     LONG busy;
     uint32_t used, count;
     Object objects[128];
+    uint32_t semCount;
+    Semaphore semaphores[128];
     alignas(64) uint8_t data[capacity];
 
     struct Lock {
@@ -54,5 +63,94 @@ struct BootMemory {
         }
         ~Lock() { if (owner) InterlockedExchange(&owner->busy, 0); }
     };
+};
+
+// Boot-local POSIX named semaphores matching idroid::darwin flag/errno values.
+struct BootSemaphores {
+    static constexpr uint32_t oCreat = 0x200;
+    static constexpr uint32_t oExcl = 0x800;
+    static constexpr uint32_t maxValue = 32767;
+    static constexpr int errNoEnt = 2;
+    static constexpr int errAccess = 13;
+    static constexpr int errExist = 17;
+    static constexpr int errInval = 22;
+    static constexpr int errNoSpc = 28;
+    static constexpr int errAgain = 35;
+    static constexpr int errNameTooLong = 63;
+    static constexpr int errOverflow = 84;
+
+    static int open(BootMemory& pool, std::string_view name, uint32_t flags, uint32_t mode, uint64_t value,
+                    uint32_t uid, const uint32_t* groups, size_t groupCount, BootMemory::Semaphore*& out) {
+        if (name.empty()) return errInval;
+        if (name.size() >= sizeof(BootMemory::Semaphore::name)) return errNameTooLong;
+        if (flags & ~(oCreat | oExcl)) return errInval;
+        if ((flags & oCreat) && value > maxValue) return errInval;
+        BootMemory::Lock lock(pool);
+        if (!lock.owner) return errAgain;
+        auto end = pool.semaphores + pool.semCount;
+        auto found = std::find_if(pool.semaphores, end, [&](const auto& item) {
+            return item.name[0] && name == item.name;
+        });
+        if (found == end) {
+            if (!(flags & oCreat)) return errNoEnt;
+            // Unlink removes the name, but existing handles must retain
+            // their own counter until the last close, even across processes.
+            auto slot = std::find_if(pool.semaphores, end, [](auto& item) {
+                return !item.name[0] && !InterlockedCompareExchange(&item.references, 0, 0);
+            });
+            if (slot == end) {
+                if (pool.semCount == std::size(pool.semaphores)) return errNoSpc;
+                slot = pool.semaphores + pool.semCount++;
+            }
+            std::memcpy(slot->name, name.data(), name.size());
+            slot->name[name.size()] = 0;
+            slot->uid = uid;
+            slot->gid = groupCount ? groups[0] : 0;
+            slot->mode = mode & 0777;
+            slot->value = LONG(value);
+            found = slot;
+        } else {
+            if ((flags & oCreat) && (flags & oExcl)) return errExist;
+            unsigned shift = uid == found->uid ? 6 :
+                (std::find(groups, groups + groupCount, found->gid) != groups + groupCount ? 3 : 0);
+            if (uid && !((found->mode >> shift) & 4u)) return errAccess;
+        }
+        InterlockedIncrement(&found->references);
+        out = found;
+        return 0;
+    }
+
+    static void close(BootMemory::Semaphore& sem) { InterlockedDecrement(&sem.references); }
+
+    static int unlink(BootMemory& pool, std::string_view name, uint32_t uid) {
+        if (name.empty()) return errInval;
+        if (name.size() >= sizeof(BootMemory::Semaphore::name)) return errNameTooLong;
+        BootMemory::Lock lock(pool);
+        if (!lock.owner) return errAgain;
+        auto end = pool.semaphores + pool.semCount;
+        auto found = std::find_if(pool.semaphores, end, [&](const auto& item) {
+            return item.name[0] && name == item.name;
+        });
+        if (found == end) return errNoEnt;
+        if (uid && uid != found->uid) return errAccess;
+        found->name[0] = 0;
+        return 0;
+    }
+
+    static int tryWait(BootMemory::Semaphore& sem) {
+        for (;;) {
+            LONG cur = InterlockedCompareExchange(&sem.value, 0, 0);
+            if (cur <= 0) return errAgain;
+            if (InterlockedCompareExchange(&sem.value, cur - 1, cur) == cur) return 0;
+        }
+    }
+
+    static int post(BootMemory::Semaphore& sem) {
+        for (;;) {
+            LONG cur = InterlockedCompareExchange(&sem.value, 0, 0);
+            if (cur >= LONG(maxValue)) return errOverflow;
+            if (InterlockedCompareExchange(&sem.value, cur + 1, cur) == cur) return 0;
+        }
+    }
 };
 }
