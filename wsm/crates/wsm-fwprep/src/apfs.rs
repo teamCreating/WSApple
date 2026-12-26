@@ -167,6 +167,14 @@ struct RawXattr {
     data: RawXattrData,
 }
 
+struct VolumeIndex {
+    volume_name: String,
+    inodes: BTreeMap<u64, RawInode>,
+    children_by_parent: HashMap<u64, Vec<(String, u64)>>,
+    extents: BTreeMap<u64, Vec<RawExtent>>,
+    xattrs: BTreeMap<u64, Vec<RawXattr>>,
+}
+
 /// Read-only APFS container parser.
 pub struct ApfsContainer<'a, B: BlockReader> {
     reader: &'a mut B,
@@ -365,12 +373,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         Ok(())
     }
 
-    /// Stream every file, directory, symlink, and xattr in volume `index` directly into `out_root`
-    /// without keeping all file payloads in memory at once.
-    ///
-    /// `guest_prefix` is prepended to each path (e.g. `""` for SystemOS or `"/System/Cryptexes/OS"`
-    /// for Cryptex1,SystemOS). Returns the `FsMetaEntry` metadata list (contents already written to disk).
-    #[allow(clippy::too_many_arguments)]
+    /// Stream volume metadata and file writers without retaining all payloads.
     pub fn stream_volume_to_rootfs<F>(&mut self, index: usize, on_node: F) -> Result<String>
     where
         F: FnMut(ApfsNodeMeta, Option<&mut dyn FnMut(&mut dyn Write) -> Result<u64>>) -> Result<()>,
@@ -389,6 +392,14 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
     where
         F: FnMut(ApfsNodeMeta, Option<&mut dyn FnMut(&mut dyn Write) -> Result<u64>>) -> Result<()>,
     {
+        let tree = self.volume_index(index)?;
+        self.stream_tree(ROOT_DIR_INO_NUM, "/", &tree, visit, &mut on_node)?;
+        Ok(tree.volume_name)
+    }
+
+    // Both consumers use the volume XID first, then retry an unavailable
+    // root against the latest object map. Payloads remain lazy.
+    fn volume_index(&mut self, index: usize) -> Result<VolumeIndex> {
         let vol_oid = *self
             .fs_oids
             .get(index)
@@ -437,10 +448,6 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         let mut extents: BTreeMap<u64, Vec<RawExtent>> = BTreeMap::new();
         let mut xattrs: BTreeMap<u64, Vec<RawXattr>> = BTreeMap::new();
 
-        // Non-empty omap: check why block 63148 failed on Cryptex!
-        // Wait: in Cryptex1,SystemOS, root_tree_oid is 1959, and omap maps 1959 -> 63148?
-        // In APFS, `apfs_root_tree_oid` is mapped through `vol_omap`, OR if `APFS_FS_UNENCRYPTED` /
-        // snapshot? Let's log what `vol_omap.get(&root_tree_oid)` is!
         self.walk_fs_btree(
             root_tree_oid,
             &vol_omap,
@@ -471,61 +478,49 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                 .push((d.name, d.child_ino));
         }
 
-        self.stream_tree(
-            ROOT_DIR_INO_NUM,
-            "/",
-            &inodes,
-            &children_by_parent,
-            &extents,
-            &xattrs,
-            visit,
-            &mut on_node,
-        )?;
-
-        Ok(volume_name)
+        Ok(VolumeIndex {
+            volume_name,
+            inodes,
+            children_by_parent,
+            extents,
+            xattrs,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    fn node_xattrs(&mut self, tree: &VolumeIndex, ino: u64) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut values = BTreeMap::new();
+        if let Some(attrs) = tree.xattrs.get(&ino) {
+            for xa in attrs {
+                let bytes = match &xa.data {
+                    RawXattrData::Embedded(b) => b.clone(),
+                    RawXattrData::Stream { xattr_obj_id, size } => {
+                        self.read_extents(*xattr_obj_id, *size as usize, &tree.extents)?
+                    }
+                };
+                values.insert(xa.name.clone(), bytes);
+            }
+        }
+        Ok(values)
+    }
+
     fn stream_tree<F>(
         &mut self,
         ino: u64,
         path: &str,
-        inodes: &BTreeMap<u64, RawInode>,
-        children_by_parent: &HashMap<u64, Vec<(String, u64)>>,
-        extents: &BTreeMap<u64, Vec<RawExtent>>,
-        xattrs_map: &BTreeMap<u64, Vec<RawXattr>>,
+        tree: &VolumeIndex,
         visit: fn(&str) -> bool,
         on_node: &mut F,
     ) -> Result<()>
     where
         F: FnMut(ApfsNodeMeta, Option<&mut dyn FnMut(&mut dyn Write) -> Result<u64>>) -> Result<()>,
     {
-        let Some(inode) = inodes.get(&ino) else {
+        let Some(inode) = tree.inodes.get(&ino) else {
             return Ok(());
         };
 
-        let mut xattrs = BTreeMap::new();
-        let mut decmpfs_hdr: Option<Vec<u8>> = None;
-        let mut rsrc_fork: Option<Vec<u8>> = None;
-
-        if let Some(raw_list) = xattrs_map.get(&ino) {
-            for xa in raw_list {
-                let bytes = match &xa.data {
-                    RawXattrData::Embedded(b) => b.clone(),
-                    RawXattrData::Stream { xattr_obj_id, size } => {
-                        self.read_extents(*xattr_obj_id, *size as usize, extents)?
-                    }
-                };
-                if xa.name == "com.apple.decmpfs" {
-                    decmpfs_hdr = Some(bytes.clone());
-                } else if xa.name == "com.apple.ResourceFork" {
-                    rsrc_fork = Some(bytes.clone());
-                }
-                if xa.name != "com.apple.ResourceFork" {
-                    xattrs.insert(xa.name.clone(), bytes);
-                }
-            }
-        }
+        let mut xattrs = self.node_xattrs(tree, ino)?;
+        // The materializer consumes the fork for decompression only.
+        let rsrc_fork = xattrs.remove("com.apple.ResourceFork");
 
         let mut symlink_target = None;
         let is_reg = (inode.mode & S_IFMT) == S_IFREG;
@@ -551,9 +546,9 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         };
 
         if is_reg {
-            let compressed = (inode.bsd_flags & UF_COMPRESSED) != 0 && decmpfs_hdr.is_some();
-            if compressed {
-                let hdr = decmpfs_hdr.as_deref().unwrap();
+            if (inode.bsd_flags & UF_COMPRESSED) != 0
+                && let Some(hdr) = meta.xattrs.get("com.apple.decmpfs")
+            {
                 let rsrc = rsrc_fork.as_deref();
                 let data = decompress_decmpfs(hdr, rsrc)?;
                 meta.size = data.len() as u64;
@@ -572,7 +567,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                         block_size,
                         private_id,
                         expected_size,
-                        extents,
+                        &tree.extents,
                         w,
                     )
                 };
@@ -583,7 +578,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         }
 
         if (inode.mode & S_IFMT) == S_IFDIR
-            && let Some(children) = children_by_parent.get(&ino)
+            && let Some(children) = tree.children_by_parent.get(&ino)
         {
             for (name, child_ino) in children {
                 let child_path = if path == "/" {
@@ -594,16 +589,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                 if !visit(&child_path) {
                     continue;
                 }
-                self.stream_tree(
-                    *child_ino,
-                    &child_path,
-                    inodes,
-                    children_by_parent,
-                    extents,
-                    xattrs_map,
-                    visit,
-                    on_node,
-                )?;
+                self.stream_tree(*child_ino, &child_path, tree, visit, on_node)?;
             }
         }
         Ok(())
@@ -612,93 +598,13 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
     /// Extract all files, directories, symlinks, xattrs, and decompressed `decmpfs` payloads
     /// from the first (or named) APFS volume in this container.
     pub fn extract_volume(&mut self, index: usize) -> Result<ApfsVolumeDump> {
-        let vol_oid = *self
-            .fs_oids
-            .get(index)
-            .ok_or_else(|| FwprepError::NotFound(format!("APFS volume index {index}")))?;
-        let vol_paddr = *self
-            .container_omap
-            .get(&vol_oid)
-            .ok_or_else(|| FwprepError::NotFound(format!("APFS volume OID {vol_oid} in omap")))?;
-
-        let sb = self.read_block(vol_paddr)?;
-        if &sb[32..36] != APFS_MAGIC {
-            return Err(FwprepError::invalid(
-                "apfs",
-                "missing APSB magic in volume superblock",
-            ));
-        }
-
-        // apfs_omap_oid at offset 128, apfs_root_tree_oid at offset 136
-        let vol_omap_oid = u64::from_le_bytes(sb[128..136].try_into().unwrap());
-        let root_tree_oid = u64::from_le_bytes(sb[136..144].try_into().unwrap());
-
-        // apfs_volname is a 256-byte NUL-terminated string at offset 704
-        let volume_name = if sb.len() >= 960 {
-            let raw = &sb[704..960];
-            let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-            String::from_utf8_lossy(&raw[..end]).to_string()
-        } else {
-            "APFS".to_string()
-        };
-
-        let vol_xid = u64::from_le_bytes(sb[16..24].try_into().unwrap());
-        let vol_omap = self.read_omap(vol_omap_oid, vol_xid)?;
-
-        // Check if this volume has a sealed root snapshot (apfs_snap_meta_tree_oid / root_to_xid).
-        // For sealed macOS system volumes, root_tree_oid is the live FS tree.
-        let mut inodes: BTreeMap<u64, RawInode> = BTreeMap::new();
-        let mut drecs: Vec<RawDrec> = Vec::new();
-        let mut extents: BTreeMap<u64, Vec<RawExtent>> = BTreeMap::new();
-        let mut xattrs: BTreeMap<u64, Vec<RawXattr>> = BTreeMap::new();
-
-        // Non-empty omap: check why block 63148 failed on Cryptex!
-        // Wait: in Cryptex1,SystemOS, root_tree_oid is 1959, and omap maps 1959 -> 63148?
-        // In APFS, `apfs_root_tree_oid` is mapped through `vol_omap`, OR if `APFS_FS_UNENCRYPTED` /
-        // snapshot? Let's log what `vol_omap.get(&root_tree_oid)` is!
-        self.walk_fs_btree(
-            root_tree_oid,
-            &vol_omap,
-            &mut inodes,
-            &mut drecs,
-            &mut extents,
-            &mut xattrs,
-        )?;
-
-        // Sealed APFS volumes (e.g. Cryptex1,SystemOS) store file extents in a separate
-        // physical B-tree (`apfs_fext_tree_oid` at APSB offset 1032).
-        if sb.len() >= 1044 {
-            let fext_tree_oid = u64::from_le_bytes(sb[1032..1040].try_into().unwrap());
-            if fext_tree_oid != 0 {
-                let fext_paddr = vol_omap
-                    .get(&fext_tree_oid)
-                    .copied()
-                    .unwrap_or(fext_tree_oid);
-                self.walk_fext_btree(fext_paddr, &mut extents)?;
-            }
-        }
-
-        // Build directory hierarchy starting at ROOT_DIR_INO_NUM (2)
-        let mut children_by_parent: BTreeMap<u64, Vec<(String, u64)>> = BTreeMap::new();
-        for d in drecs {
-            children_by_parent
-                .entry(d.parent_ino)
-                .or_default()
-                .push((d.name, d.child_ino));
-        }
-
+        let tree = self.volume_index(index)?;
         let mut nodes = Vec::new();
-        self.collect_tree(
-            ROOT_DIR_INO_NUM,
-            "/",
-            &inodes,
-            &children_by_parent,
-            &extents,
-            &xattrs,
-            &mut nodes,
-        )?;
-
-        Ok(ApfsVolumeDump { volume_name, nodes })
+        self.collect_tree(ROOT_DIR_INO_NUM, "/", &tree, &mut nodes)?;
+        Ok(ApfsVolumeDump {
+            volume_name: tree.volume_name,
+            nodes,
+        })
     }
 
     fn walk_fext_btree(
@@ -894,33 +800,18 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_tree(
         &mut self,
         ino: u64,
         path: &str,
-        inodes: &BTreeMap<u64, RawInode>,
-        children_by_parent: &BTreeMap<u64, Vec<(String, u64)>>,
-        extents: &BTreeMap<u64, Vec<RawExtent>>,
-        xattrs_map: &BTreeMap<u64, Vec<RawXattr>>,
+        tree: &VolumeIndex,
         out: &mut Vec<ApfsNode>,
     ) -> Result<()> {
-        let Some(inode) = inodes.get(&ino) else {
+        let Some(inode) = tree.inodes.get(&ino) else {
             return Ok(());
         };
 
-        let mut xattrs = BTreeMap::new();
-        if let Some(raw_list) = xattrs_map.get(&ino) {
-            for xa in raw_list {
-                let bytes = match &xa.data {
-                    RawXattrData::Embedded(b) => b.clone(),
-                    RawXattrData::Stream { xattr_obj_id, size } => {
-                        self.read_extents(*xattr_obj_id, *size as usize, extents)?
-                    }
-                };
-                xattrs.insert(xa.name.clone(), bytes);
-            }
-        }
+        let xattrs = self.node_xattrs(tree, ino)?;
 
         let mut symlink_target = None;
         let mut data = Vec::new();
@@ -939,8 +830,11 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                 data = decompress_decmpfs(decmpfs_hdr, rsrc_fork)?;
                 final_size = data.len() as u64;
             } else {
-                data =
-                    self.read_extents(inode.private_id, inode.uncompressed_size as usize, extents)?;
+                data = self.read_extents(
+                    inode.private_id,
+                    inode.uncompressed_size as usize,
+                    &tree.extents,
+                )?;
                 final_size = data.len() as u64;
             }
         }
@@ -959,7 +853,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
         });
 
         if (inode.mode & S_IFMT) == S_IFDIR
-            && let Some(children) = children_by_parent.get(&ino)
+            && let Some(children) = tree.children_by_parent.get(&ino)
         {
             for (name, child_ino) in children {
                 let child_path = if path == "/" {
@@ -967,15 +861,7 @@ impl<'a, B: BlockReader> ApfsContainer<'a, B> {
                 } else {
                     format!("{path}/{name}")
                 };
-                self.collect_tree(
-                    *child_ino,
-                    &child_path,
-                    inodes,
-                    children_by_parent,
-                    extents,
-                    xattrs_map,
-                    out,
-                )?;
+                self.collect_tree(*child_ino, &child_path, tree, out)?;
             }
         }
 

@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
+use std::io::{Cursor, Read};
 
 use base64::Engine as _;
 use p256::SecretKey;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 
 use wsm_fwprep::aea::{
-    AEA_COMP_LZFSE, AEA_COMP_LZVN, AEA_COMP_NONE, AEA_COMP_ZLIB, AeaKeySource,
+    AEA_COMP_LZFSE, AEA_COMP_LZVN, AEA_COMP_NONE, AEA_COMP_ZLIB, AeaKeySource, AeaRandomReader,
     decrypt_aea_to_writer, encrypt_aea_profile1, hpke_p256_seal_base, parse_aea_key_str,
 };
 use wsm_fwprep::codec::lzfse::{
@@ -79,6 +80,29 @@ fn aea_symmetric_and_hpke_fcs_roundtrip_and_tamper_detection() {
         .expect("decrypt AEA with symmetric key");
         assert_eq!(hdr.raw_size as usize, payload.len());
         assert_eq!(out_sym, payload);
+
+        let source = AeaKeySource::SymmetricKey(sym_key);
+        let mut random = AeaRandomReader::open(Cursor::new(&aea_bytes), &source).unwrap();
+        assert_eq!(random.root.raw_size, hdr.raw_size);
+        assert_eq!(random.root.container_size, hdr.container_size);
+        assert_eq!(random.root.segment_size, hdr.segment_size);
+        assert_eq!(random.root.segments_per_cluster, hdr.segments_per_cluster);
+        assert_eq!(random.root.compression_algorithm, hdr.compression_algorithm);
+        assert_eq!(random.root.checksum_algorithm, hdr.checksum_algorithm);
+        let mut decoded = Vec::new();
+        random.read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, out_sym);
+
+        let mut damaged = aea_bytes.clone();
+        let header = wsm_fwprep::aea::parse_aea_prologue(&damaged)
+            .unwrap()
+            .header_end_offset;
+        damaged[header + 32] ^= 1;
+        let sequential = decrypt_aea_to_writer(&damaged, &source, &mut Vec::new()).unwrap_err();
+        let indexed = AeaRandomReader::open(Cursor::new(&damaged), &source)
+            .err()
+            .unwrap();
+        assert_eq!(sequential.to_string(), indexed.to_string());
 
         // 2. Decrypt via HPKE P-256 FCS key unwrapping
         let mut out_hpke = Vec::new();

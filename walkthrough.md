@@ -2623,3 +2623,7 @@ Unified vector traversal for reads and writes while retaining the per-operation 
 ## 2026-12-26 20:21:23 UTC+08:00 · Share iOS worker checks, DNS answers, boot rows and Metal batch encoding
 
 Kept the Windows handle and slot together through worker operations, shared plist leaf checks and DNS answer selection, and unified the two boot result writers. Metal now packs item headers in one function while retaining the separate resident prefix and lock order. Shared GPU test color helpers and removed four byte-identical stubs after redirecting both Metal builds to the system copies. The x64 test build with SystemGpu and Bridge passed, including worker, preference, IPC, GPU process and DirectComposition checks. The arm64e bundle load, six GPU cases on 24C69 and three local DNS cases passed. The build retained existing conditional skips.
+
+## 2026-12-26 20:22:31 UTC+08:00 · Unify APFS volume selection and firmware decoding paths
+
+Both APFS consumers now resolve the same volume index and load attributes through one reader. They preserve separate subtree filtering, payload and resource fork policies. The new test first reproduced a failed in-memory read when the old root was superseded. It now matches streaming on regular and superseded volumes. Also shared the V3/V5 slide loop, literal and value FSE transitions and AEA root verification. Compared both AEA APIs on four formats before and after the change. All 20 runnable firmware tests passed, including last-word and empty-page slides. The external Cryptex inspection remained ignored.

@@ -392,40 +392,29 @@ fn derive_segment_keys(
     Ok((hmac_key, enc_key, iv))
 }
 
-/// Decrypt an AEA1 container (Profile 1 Symmetric AES-256-CTR + HMAC-SHA256) and stream the
-/// decompressed inner payload (e.g. Cryptex `.dmg`) into `writer`.
-pub fn decrypt_aea_to_writer<W: Write>(
-    aea_bytes: &[u8],
-    key_source: &AeaKeySource,
-    writer: &mut W,
-) -> Result<AeaRootHeader> {
-    let prologue = parse_aea_prologue(aea_bytes)?;
-    let sym_key = resolve_symmetric_key(&prologue, key_source)?;
+struct VerifiedRoot {
+    root: AeaRootHeader,
+    main_key: [u8; 32],
+    seg_hdr_stride: usize,
+    expected_cluster_hmac: [u8; 32],
+}
 
-    let mut pos = prologue.header_end_offset;
-    // Salt (32 bytes)
-    if pos + 32 > aea_bytes.len() {
-        return Err(FwprepError::invalid("aea", "truncated main key salt"));
-    }
-    let salt = &aea_bytes[pos..pos + 32];
-    pos += 32;
-
-    // Derive Main Key = HKDF(sym_key, salt, "AEA_AMK" || profile_le4)
+fn verify_root(
+    prologue: &AeaPrologue,
+    sym_key: &[u8; 32],
+    salt: &[u8],
+    root_block: &[u8; 112],
+) -> Result<VerifiedRoot> {
     let mut amk_info = Vec::with_capacity(11);
     amk_info.extend_from_slice(b"AEA_AMK");
     amk_info.extend_from_slice(&prologue.profile_id.to_le_bytes());
-    let main_key_vec = hkdf_derive(&sym_key, salt, &amk_info, 32)?;
+    let main_key_vec = hkdf_derive(sym_key, salt, &amk_info, 32)?;
     let mut main_key = [0u8; 32];
     main_key.copy_from_slice(&main_key_vec);
 
-    // Root Header: 32-byte HMAC + 48-byte encrypted root header + 32-byte first cluster header HMAC
-    if pos + 32 + 48 + 32 > aea_bytes.len() {
-        return Err(FwprepError::invalid("aea", "truncated root header"));
-    }
-    let root_hmac_expected = &aea_bytes[pos..pos + 32];
-    let root_enc = &aea_bytes[pos + 32..pos + 80];
-    let cluster0_hmac_expected = &aea_bytes[pos + 80..pos + 112];
-    pos += 112;
+    let root_hmac_expected = &root_block[0..32];
+    let root_enc = &root_block[32..80];
+    let cluster0_hmac_expected = &root_block[80..112];
 
     let (root_hmac_key, root_enc_key, root_iv) = derive_root_keys(&main_key)?;
     let root_hmac_actual = compute_aea_hmac(
@@ -462,9 +451,43 @@ pub fn decrypt_aea_to_writer<W: Write>(
 
     let checksum_size = segment_checksum_size(root.checksum_algorithm)?;
     let seg_hdr_stride = 8 + checksum_size;
+    Ok(VerifiedRoot {
+        root,
+        main_key,
+        seg_hdr_stride,
+        expected_cluster_hmac: cluster0_hmac_expected.try_into().unwrap(),
+    })
+}
 
-    let mut expected_cluster_hmac = [0u8; 32];
-    expected_cluster_hmac.copy_from_slice(cluster0_hmac_expected);
+/// Decrypt an AEA1 container (Profile 1 Symmetric AES-256-CTR + HMAC-SHA256) and stream the
+/// decompressed inner payload (e.g. Cryptex `.dmg`) into `writer`.
+pub fn decrypt_aea_to_writer<W: Write>(
+    aea_bytes: &[u8],
+    key_source: &AeaKeySource,
+    writer: &mut W,
+) -> Result<AeaRootHeader> {
+    let prologue = parse_aea_prologue(aea_bytes)?;
+    let sym_key = resolve_symmetric_key(&prologue, key_source)?;
+
+    let mut pos = prologue.header_end_offset;
+    // Salt (32 bytes)
+    if pos + 32 > aea_bytes.len() {
+        return Err(FwprepError::invalid("aea", "truncated main key salt"));
+    }
+    let salt = &aea_bytes[pos..pos + 32];
+    pos += 32;
+
+    let block = aea_bytes
+        .get(pos..pos + 112)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| FwprepError::invalid("aea", "truncated root header"))?;
+    let VerifiedRoot {
+        root,
+        main_key,
+        seg_hdr_stride,
+        mut expected_cluster_hmac,
+    } = verify_root(&prologue, &sym_key, salt, block)?;
+    pos += 112;
 
     let mut total_written = 0u64;
     let mut cluster_idx = 0u32;
@@ -847,59 +870,16 @@ impl<R: Read + Seek> AeaRandomReader<R> {
         reader.read_exact(&mut root_block)?;
         pos += 32 + 112;
 
-        let mut amk_info = Vec::with_capacity(11);
-        amk_info.extend_from_slice(b"AEA_AMK");
-        amk_info.extend_from_slice(&prologue.profile_id.to_le_bytes());
-        let main_key_vec = hkdf_derive(&sym_key, &salt, &amk_info, 32)?;
-        let mut main_key = [0u8; 32];
-        main_key.copy_from_slice(&main_key_vec);
-
-        let root_hmac_expected = &root_block[0..32];
-        let root_enc = &root_block[32..80];
-        let cluster0_hmac_expected = &root_block[80..112];
-
-        let (root_hmac_key, root_enc_key, root_iv) = derive_root_keys(&main_key)?;
-        let root_hmac_actual = compute_aea_hmac(
-            &root_hmac_key,
-            &[cluster0_hmac_expected, &prologue.auth_data],
-            root_enc,
-        )?;
-        if root_hmac_actual.as_slice() != root_hmac_expected {
-            return Err(FwprepError::integrity(
-                "aea",
-                "Root Header HMAC-SHA256 verification failed (wrong key or corrupted container)",
-            ));
-        }
-
-        let mut root_plain = root_enc.to_vec();
-        let mut cipher = Aes256Ctr::new(&root_enc_key.into(), &root_iv.into());
-        cipher.apply_keystream(&mut root_plain);
-
-        let root = AeaRootHeader {
-            raw_size: u64::from_le_bytes(root_plain[0..8].try_into().unwrap()),
-            container_size: u64::from_le_bytes(root_plain[8..16].try_into().unwrap()),
-            segment_size: u32::from_le_bytes(root_plain[16..20].try_into().unwrap()),
-            segments_per_cluster: u32::from_le_bytes(root_plain[20..24].try_into().unwrap()),
-            compression_algorithm: root_plain[24],
-            checksum_algorithm: root_plain[25],
-        };
-
-        if root.segments_per_cluster == 0 || root.segment_size == 0 {
-            return Err(FwprepError::invalid(
-                "aea",
-                "invalid segment_size or segments_per_cluster == 0",
-            ));
-        }
-
-        let checksum_size = segment_checksum_size(root.checksum_algorithm)?;
-        let seg_hdr_stride = 8 + checksum_size;
+        let VerifiedRoot {
+            root,
+            main_key,
+            seg_hdr_stride,
+            mut expected_cluster_hmac,
+        } = verify_root(&prologue, &sym_key, &salt, &root_block)?;
         let spc = root.segments_per_cluster as usize;
         let seg_headers_len = spc * seg_hdr_stride;
         let macs_len = 32 + spc * 32;
         let cluster_hdr_total = seg_headers_len + macs_len;
-
-        let mut expected_cluster_hmac = [0u8; 32];
-        expected_cluster_hmac.copy_from_slice(cluster0_hmac_expected);
 
         let mut cluster_keys = Vec::new();
         let mut segments = Vec::new();

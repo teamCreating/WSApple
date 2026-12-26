@@ -587,53 +587,60 @@ struct FseValueDecoderEntry {
     vbase: i32,
 }
 
+fn fse_build_table<T>(
+    nstates: usize,
+    freq: &[u16],
+    table: &mut [T],
+    kind: &str,
+    entry: impl Fn(usize, u8, i16) -> T,
+) -> Result<()> {
+    let sum: usize = freq.iter().map(|&f| usize::from(f)).sum();
+    if sum != nstates {
+        return Err(FwprepError::invalid(
+            "lzfse",
+            format!("FSE {kind} frequency sum {sum} != {nstates}"),
+        ));
+    }
+    if nstates > table.len() {
+        return Err(FwprepError::invalid(
+            "lzfse",
+            format!("FSE {kind} table overflow"),
+        ));
+    }
+
+    let mut idx = 0;
+    for (sym, &frequency) in freq.iter().enumerate() {
+        let f = usize::from(frequency);
+        if f == 0 {
+            continue;
+        }
+        let k = f.leading_zeros() - nstates.leading_zeros();
+        let j0 = ((2 * nstates) >> k) - f;
+        for j in 0..f {
+            let (bits, delta) = if j < j0 {
+                (k, ((f + j) << k) - nstates)
+            } else {
+                (k - 1, (j - j0) << (k - 1))
+            };
+            table[idx] = entry(sym, bits as u8, delta as i16);
+            idx += 1;
+        }
+    }
+    Ok(())
+}
+
 fn fse_init_decoder_table(
     nstates: usize,
     freq: &[u16],
     table: &mut [FseDecoderEntry],
 ) -> Result<()> {
-    let mut sum: usize = 0;
-    for &f in freq {
-        sum += f as usize;
-    }
-    if sum != nstates {
-        return Err(FwprepError::invalid(
-            "lzfse",
-            format!("FSE literal frequency sum {sum} != {nstates}"),
-        ));
-    }
-
-    let n_clz = (nstates as u32).leading_zeros();
-    let mut idx = 0usize;
-    for (sym, &f_u16) in freq.iter().enumerate() {
-        let f = f_u16 as usize;
-        if f == 0 {
-            continue;
+    fse_build_table(nstates, freq, table, "literal", |sym, bits, delta| {
+        FseDecoderEntry {
+            k: bits as i8,
+            symbol: sym as u8,
+            delta,
         }
-        let k = (f as u32).leading_zeros() as i32 - n_clz as i32;
-        let j0 = ((2 * nstates) >> k) - f;
-        for j in 0..f {
-            let entry = if j < j0 {
-                FseDecoderEntry {
-                    k: k as i8,
-                    symbol: sym as u8,
-                    delta: (((f + j) << k) as i32 - nstates as i32) as i16,
-                }
-            } else {
-                FseDecoderEntry {
-                    k: (k - 1) as i8,
-                    symbol: sym as u8,
-                    delta: ((j - j0) << (k - 1)) as i16,
-                }
-            };
-            if idx >= table.len() {
-                return Err(FwprepError::invalid("lzfse", "FSE table overflow"));
-            }
-            table[idx] = entry;
-            idx += 1;
-        }
-    }
-    Ok(())
+    })
 }
 
 fn fse_init_value_decoder_table(
@@ -643,52 +650,33 @@ fn fse_init_value_decoder_table(
     vbase: &[i32],
     table: &mut [FseValueDecoderEntry],
 ) -> Result<()> {
-    let mut sum: usize = 0;
-    for &f in freq {
-        sum += f as usize;
-    }
-    if sum != nstates {
-        return Err(FwprepError::invalid(
-            "lzfse",
-            format!("FSE value frequency sum {sum} != {nstates}"),
-        ));
-    }
+    fse_build_table(nstates, freq, table, "value", |sym, bits, delta| {
+        FseValueDecoderEntry {
+            total_bits: bits + vbits[sym],
+            value_bits: vbits[sym],
+            delta,
+            vbase: vbase[sym],
+        }
+    })
+}
 
-    let n_clz = (nstates as u32).leading_zeros();
-    let mut idx = 0usize;
-    for (sym, &f_u16) in freq.iter().enumerate() {
-        let f = f_u16 as usize;
-        if f == 0 {
-            continue;
-        }
-        let k = (f as u32).leading_zeros() as i32 - n_clz as i32;
-        let j0 = ((2 * nstates) >> k) - f;
-        let vb = vbits[sym];
-        let base = vbase[sym];
-        for j in 0..f {
-            let entry = if j < j0 {
-                FseValueDecoderEntry {
-                    total_bits: (k as u8) + vb,
-                    value_bits: vb,
-                    delta: (((f + j) << k) as i32 - nstates as i32) as i16,
-                    vbase: base,
-                }
-            } else {
-                FseValueDecoderEntry {
-                    total_bits: ((k - 1) as u8) + vb,
-                    value_bits: vb,
-                    delta: ((j - j0) << (k - 1)) as i16,
-                    vbase: base,
-                }
-            };
-            if idx >= table.len() {
-                return Err(FwprepError::invalid("lzfse", "FSE value table overflow"));
-            }
-            table[idx] = entry;
-            idx += 1;
-        }
-    }
-    Ok(())
+#[test]
+fn literal_and_value_tables_share_state_transitions() {
+    let mut literals = [FseDecoderEntry::default(); 4];
+    let mut values = [FseValueDecoderEntry::default(); 4];
+    let freq = [3, 0, 1];
+    fse_init_decoder_table(4, &freq, &mut literals).unwrap();
+    fse_init_value_decoder_table(4, &freq, &[1, 0, 2], &[7, 8, 9], &mut values).unwrap();
+    assert_eq!(
+        literals.map(|e| (e.symbol, e.k, e.delta)),
+        [(0, 1, 2), (0, 0, 0), (0, 0, 1), (2, 2, 0)]
+    );
+    assert_eq!(
+        values.map(|e| (e.vbase, e.total_bits, e.delta)),
+        [(7, 2, 2), (7, 1, 0), (7, 1, 1), (9, 4, 0)]
+    );
+    assert!(fse_init_decoder_table(4, &[1], &mut literals).is_err());
+    assert!(fse_init_decoder_table(4, &freq, &mut literals[..3]).is_err());
 }
 
 struct FseInStream<'a> {

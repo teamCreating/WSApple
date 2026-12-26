@@ -166,6 +166,52 @@ fn build_synthetic_apfs_container() -> Vec<u8> {
     img
 }
 
+#[test]
+fn streaming_and_collected_volumes_resolve_the_same_root() {
+    use wsm_fwprep::{apfs::ApfsContainer, dmg::SliceBlockReader};
+
+    for superseded in [false, true] {
+        let mut image = build_synthetic_apfs_container();
+        if superseded {
+            // XID 1 refers to an unavailable root. XID 2 points at the live tree.
+            let sb = &mut image[3 * BLK..4 * BLK];
+            sb[16..24].copy_from_slice(&1u64.to_le_bytes());
+            stamp_fletcher64(sb);
+            let map = &mut image[5 * BLK..6 * BLK];
+            write_omap_leaf(map, &[(6, 1000), (6, 6)]);
+            let keys = 56 + 2 * 4;
+            for i in 0..2 {
+                let xid = keys + i * 16 + 8;
+                map[xid..xid + 8].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+            }
+            stamp_fletcher64(map);
+        }
+        let mut reader = SliceBlockReader::new(&image);
+        let mut volume = ApfsContainer::open(&mut reader).unwrap();
+        let mut streamed = Vec::new();
+        let name = volume
+            .stream_volume_to_rootfs(0, |meta, write| {
+                let mut data = Vec::new();
+                if let Some(write) = write {
+                    write(&mut data)?;
+                }
+                streamed.push((meta.path, meta.symlink_target, data));
+                Ok(())
+            })
+            .unwrap();
+        let dump = volume.extract_volume(0).unwrap();
+        assert_eq!(dump.volume_name, name);
+        assert!(streamed.iter().any(|(path, _, _)| path == "/Foo.txt"));
+        assert_eq!(
+            streamed,
+            dump.nodes
+                .into_iter()
+                .map(|n| (n.path, n.symlink_target, n.data))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 fn write_omap_leaf(blk: &mut [u8], entries: &[(u64, u64)]) {
     let flags: u16 = BTNODE_ROOT | BTNODE_LEAF | BTNODE_FIXED_KV_SIZE;
     blk[32..34].copy_from_slice(&flags.to_le_bytes());
