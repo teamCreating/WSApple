@@ -65,7 +65,7 @@ const _: () = assert!(size_of::<State>() == 104);
 
 struct Sample {
     texture: Arc<RtObj<RtTexture>>,
-    sampler: RtObj<RtSampler>,
+    sampler: Option<(u64, RtObj<RtSampler>)>,
     index: u64,
 }
 
@@ -97,9 +97,28 @@ impl Sample {
             hi,
             bias,
         ]: [u32; 20] = std::array::from_fn(|_| words.next().unwrap());
+        if index >= 16 {
+            return None;
+        }
+        // Inline images use height. Handle bindings reuse that word for the
+        // independent sampler slot, with zero retaining the original ABI.
+        let (texture, slot) = if format == 0 && pixels.is_empty() {
+            let texture = match objects.get(&width)? {
+                Object::Sampled(texture) | Object::ColorTarget(texture) => Arc::clone(texture),
+                _ => return None,
+            };
+            let slot = match height {
+                0 => index,
+                1..=16 => height - 1,
+                17 => return Some(Self { texture, sampler: None, index: index.into() }),
+                _ => return None,
+            };
+            (texture, slot)
+        } else {
+            (Arc::new(Self::upload(width, height, format, 1, pixels)?), index)
+        };
         let (lo, hi, bias) = (f32::from_bits(lo), f32::from_bits(hi), f32::from_bits(bias));
-        if index >= 16
-            || min > 1
+        if min > 1
             || mag > 1
             || mip > 2
             || s > 5
@@ -139,19 +158,9 @@ impl Sample {
                 ..Default::default()
             })
             .ok()??;
-        // Original draws carry a one-level image. A zero format denotes an
-        // immutable uploaded texture handle, independently of sampler state.
-        let texture = if format == 0 && height == 0 && pixels.is_empty() {
-            match objects.get(&width)? {
-                Object::Sampled(texture) | Object::ColorTarget(texture) => Arc::clone(texture),
-                _ => return None,
-            }
-        } else {
-            Arc::new(Self::upload(width, height, format, 1, pixels)?)
-        };
         Some(Self {
             texture,
-            sampler,
+            sampler: Some((slot.into(), sampler)),
             index: index.into(),
         })
     }
@@ -374,7 +383,9 @@ impl Draw<'_> {
     pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 16] {
         let mut slots = [None; 16];
         for s in &self.samples {
-            slots[s.index as usize] = Some(&s.sampler);
+            if let Some((slot, sampler)) = &s.sampler {
+                slots[*slot as usize] = Some(sampler);
+            }
         }
         slots
     }
@@ -435,17 +446,15 @@ impl Draw<'_> {
                     index: *index,
                 }),
         )
-        .chain(self.samples.iter().flat_map(move |s| {
-            [
-                SetFragmentTexture {
-                    texture: Some(s.texture.as_ref()),
-                    index: s.index,
-                },
-                SetFragmentSamplerStates {
-                    samplers: std::slice::from_ref(&samplers[s.index as usize]),
-                    range: NsRange::new(s.index, 1),
-                },
-            ]
+        .chain(self.samples.iter().map(|s| SetFragmentTexture {
+            texture: Some(s.texture.as_ref()),
+            index: s.index,
+        }))
+        .chain(samplers.iter().enumerate().filter_map(|(i, sampler)| {
+            sampler.map(|_| SetFragmentSamplerStates {
+                samplers: std::slice::from_ref(sampler),
+                range: NsRange::new(i as u64, 1),
+            })
         }))
         .chain(
             [

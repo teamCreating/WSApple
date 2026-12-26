@@ -146,6 +146,7 @@ typedef struct Range { UInt offset, size; struct Range *next; } Range;
     uint32_t lock;
     Range *head;
     UInt used;
+    UInt purgeState;
 }
 @property(nonatomic, retain) IUWPGPUDevice *device;
 @property(nonatomic, retain) id label;
@@ -248,7 +249,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
         d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
         desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
-        (l->usage & ~(UInt)(shaderRead | renderTarget | 0x10))) return 0; // PixelFormatView
+        (l->usage & ~(UInt)(shaderRead | renderTarget | 0x10 | 0x10000))) return 0; // PixelFormatView and CA allocation hint
     if (l->type != texture3D && d != 1) return 0;
     if (l->type != textureArray && layers != 1) return 0;
     switch (l->type) {
@@ -314,6 +315,18 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
 // Automatic heaps own one allocation. Live buffers retain the heap and
 // contribute their range to its sorted list until the last release.
 @implementation IUWPGPUHeap
+- (UInt)setPurgeableState:(UInt)state {
+    // Volatile heaps remain allocated. Never discard live GPU resources.
+    os_unfair_lock_lock(&lock);
+    UInt previous = purgeState ? purgeState : 2;
+    if (state == 2 || state == 3) purgeState = state;
+    if (state == 4 && !head) {
+        memset(storage, 0, _size);
+        purgeState = state;
+    }
+    os_unfair_lock_unlock(&lock);
+    return previous;
+}
 - (UInt)storageMode { return (_resourceOptions >> 4) & 15; }
 - (UInt)cpuCacheMode { return _resourceOptions & 15; }
 - (UInt)hazardTrackingMode { return (_resourceOptions >> 8) & 3; }
@@ -1044,7 +1057,7 @@ typedef struct {
 } DrawState;
 _Static_assert(sizeof(DrawState) == 104, "WSM draw ABI");
 typedef struct {
-    uint32_t handle, reserved, format, index;
+    uint32_t handle, samplerSlot, format, index;
     SamplerState sampler;
 } SampleBinding;
 _Static_assert(sizeof(SampleBinding) == 80, "WSM sample binding ABI");
@@ -1129,6 +1142,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *textures[16];
     IUWPGPUSampler *samplers[16];
+    uint8_t pairedSampler[16]; // one-based, from the combined CA setter
     StageBinding stages[stageCount][stageSlots];
     DrawItem *firstDraw, *lastDraw;
     StageUpload *uploads;
@@ -1177,6 +1191,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     }
     if (keep) { [value retain]; [textures[index] release]; }
     textures[index] = value;
+    pairedSampler[index] = 0;
     GPU_TRACE(8, "fragment texture index=%lu format=%lu size=%lux%lu\n", index, value.pixelFormat, value.width, value.height);
 }
 - (void)setFragmentSamplerState:(IUWPGPUSampler *)value atIndex:(UInt)index {
@@ -1191,6 +1206,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
               samplerState:(IUWPGPUSampler *)sampler atSamplerIndex:(UInt)j {
     [self setFragmentTexture:tex atIndex:i];
     [self setFragmentSamplerState:sampler atIndex:j];
+    if (!invalid) pairedSampler[i] = j + 1;
 }
 - (void)setVisibilityResultMode:(UInt)mode offset:(UInt)offset {
     (void)offset;
@@ -1302,7 +1318,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         // Encoder bindings survive pipeline switches. Check hazards only
         // for texture slots accessed by this compiled fragment function.
         if (!(pipeline->fragmentTextures & (1u << i))) continue;
-        if (!t || !samplers[i] || t == target || t->layout.type != texture2D ||
+        if (!t || t == target || t->layout.type != texture2D ||
             (t.pixelFormat != a8 && t.pixelFormat != r8 && t.pixelFormat != r16 && t.pixelFormat != rg8 &&
              t.pixelFormat != rgba8 && t.pixelFormat != bgra8 && t.pixelFormat != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
@@ -1311,7 +1327,12 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
             invalid = 1;
             return;
         }
-        bindings[samples++] = (SampleBinding){0, 0, 0, i, samplers[i]->state};
+        // Texture and sampler slots have independent numbering. A texture
+        // read or a constexpr sampler requires no dynamic sampler command.
+        unsigned j = pairedSampler[i] ? pairedSampler[i] - 1 : i;
+        unsigned slot = samplers[j] ? (j == i ? 0 : j + 1) : 17;
+        SamplerState sampler = samplers[j] ? samplers[j]->state : (SamplerState){0};
+        bindings[samples++] = (SampleBinding){0, slot, 0, i, sampler};
     }
     uint32_t extra = samples * sizeof(SampleBinding);
     DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);

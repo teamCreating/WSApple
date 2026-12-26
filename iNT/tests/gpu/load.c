@@ -77,6 +77,8 @@ static int checkHeapTexture(void *device) {
     setPriority(hd, sel_registerName("setSize:"), 4096);
     void *heap = newTexture(device, sel_registerName("newHeapWithDescriptor:"), hd);
     objc_release(hd);
+    void *purge = sel_registerName("setPurgeableState:");
+    if (alignment(heap, purge, 3) != 2 || alignment(heap, purge, 2) != 3) return 0;
     void *desc = objc_msgSend(objc_getClass("MTLTextureDescriptor"), sel_registerName("new"));
     setPriority(desc, sel_registerName("setWidth:"), 256);
     setPriority(desc, sel_registerName("setPixelFormat:"), 115);
@@ -90,6 +92,9 @@ static int checkHeapTexture(void *device) {
         objc_msgSend(first, sel_registerName("buffer")) ||
         priority(second, sel_registerName("heapOffset")) != 2048) return 0;
     objc_release(first);
+    setPriority(desc, sel_registerName("setPixelFormat:"), 80);
+    setPriority(desc, sel_registerName("setWidth:"), 512);
+    setPriority(desc, sel_registerName("setUsage:"), 0x10005);
     first = newTexture(heap, allocate, desc);
     objc_release(desc);
     objc_release(heap);

@@ -1348,3 +1348,8 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - current-p 实际启动已走到 QuartzCore 的两条固定渲染管线。修正 IOSurface 格式识别，解析 MTLB 中函数各自的具名常量，补齐 arm64e block 生命周期与完成通知、线性缓冲区视图、堆纹理和合成器调用的接口。仅在跟踪时保留重定向的短行 GPU 诊断。
 - 主屏需要 256×1 RGBA16Float 查找表。为 R8、R16、RG8、RGBA16Float 按实际字节宽度传到 Vulkan，避免转为 8 位颜色。增加堆分配回收和双层 mip 长度检查。arm64e 固件探针通过；RTX 3050 上新链接的 release/deps/wsm_reims.dll 通过 system_gpu 的七种格式测试。整机进程占用旧 DLL，退出后再完成 Cargo 输出同步。
 - 截图模式保留共享纹理直显，按需读取快照以核验画面，打点关联 GPU 票据、帧和窗口提交，鼠标和触控接受共享纹理帧。system_gpu_panel 验证 DComp 上传 0 → CPU 回退 128 → GPU 0 字节，Phase 5A 单元测试 55 项通过。以上不等同主屏验收，current-q 正在跑堆纹理版。
+
+### 2026-12-26 15:35:53 UTC+08:00 · 合成器堆和独立采样器槽位
+
+- current-q 确认 256×1 半浮点表可创建，随后在 slot=3 无同号采样器、usage=65541 和堆 setPurgeableState: 处遇阻。允许该用途位，支持可回收状态切换，保留在用分配。固件探针覆盖状态切换和复用 0x10005 纹理。
+- QuartzCore 合并设置接口分别传纹理和采样器编号。句柄记录用原保留字传递独立槽位，0 保持旧协议，17 表示只绑纹理。移除强制同槽和虚构采样器的需要。新版插件探针与 release/deps 下已链接 DLL 的 system_gpu、system_gpu_panel 通过。current-r 使用改动前的同槽默认采样器版本，正式输出待释放占用后同步。
