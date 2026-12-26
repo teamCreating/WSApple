@@ -986,6 +986,10 @@ class Process {
         namespace abi = spawn_abi;
         constexpr size_t offset = (abi::Descriptor::extensionCount - abi::Descriptor::macIndex) * 8;
         auto pointer = input.subspan(input.size() - offset, 8);
+        if (!block.size) {
+            if (block.pointer || field<uint64_t>(pointer.data())) return {EINVAL_, true};
+            return {0};
+        }
         if (!block.valid() || block.size < sizeof(abi::MacHeader) || block.size > kPage ||
             block.pointer > UINT64_MAX - block.size || field<uint64_t>(pointer.data()) != block.pointer)
             return {EINVAL_, true};
@@ -1026,7 +1030,22 @@ class Process {
     // Its on-disk UUID is not the UUID field in the metadata dictionary.
     Result checkApplicationContainer(const spawn_abi::Policy& policy, const std::vector<std::string>& env) {
         using namespace idroid::darwin;
-        if (!files.hasSystemData() || !spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
+        if (!files.hasSystemData()) return {EINVAL_, true};
+        if (policy.container.empty()) {
+            bool home = false;
+            for (std::string_view entry : env) {
+                if (!entry.starts_with("HOME=")) continue;
+                entry.remove_prefix(5);
+                if (home || (entry != "/var/mobile" && entry != "/private/var/mobile")) {
+                    if (ports.trace) std::fprintf(stderr, " app-container=home-mismatch");
+                    return {EACCES_, true};
+                }
+                home = true;
+            }
+            if (ports.trace) std::fprintf(stderr, " app-container=none home=%d", home);
+            return {0};
+        }
+        if (!spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
         bool home = false;
         for (std::string_view entry : env) {
             if (!entry.starts_with("HOME=")) continue;
@@ -1858,22 +1877,47 @@ class Process {
     Result pathExtendedAttribute(const Args& a, bool set, bool remove) {
         using namespace idroid::darwin;
         if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
-        constexpr uint32_t noFollow = 1, create = 2, replace = 4;
+        constexpr uint32_t noFollow = 1, create = 2, replace = 4, showCompression = 0x20;
+        const bool getting = !set && !remove;
         auto flags = uint32_t(remove ? a[2] : a[5]);
-        if ((!remove && uint32_t(a[4])) || (flags & ~(noFollow | (set ? create | replace : 0))) ||
+        if ((!remove && uint32_t(a[4])) ||
+            (flags & ~(noFollow | (set ? create | replace : 0) | (getting ? showCompression : 0))) ||
             ((flags & create) && (flags & replace))) return {EINVAL_, true};
         std::string name;
         auto read = copyPath(a[1], name, 128, false);
         if (read.error) return read;
+        if (name.empty()) return {EINVAL_, true};
         unsigned index;
-        if (name == "com.apple.metadata:com_apple_backup_excludeItem") index = 0;
-        else if (name == "com.apple.MobileBackup") index = 1;
-        else return {ENOTSUP_, true};
+        bool backup = false;
+        if (name == "com.apple.metadata:com_apple_backup_excludeItem") { index = 0; backup = true; }
+        else if (name == "com.apple.MobileBackup") { index = 1; backup = true; }
+        else if (!getting) return {ENOTSUP_, true};
         auto fd = openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true);
         if (fd.error) return fd;
-        auto result = backupAttribute(fd.value, index, a, set, remove);
+        auto result = backup ? backupAttribute(fd.value, index, a, set, remove) : Result{ENOATTR_, true};
         files.close(fd.value);
         return result;
+    }
+
+    Result fileGetExtendedAttribute(const Args& a) {
+        using namespace idroid::darwin;
+        // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY, RESOLVE_BENEATH,
+        // and write-only CREATE/REPLACE flags on fgetxattr; only XATTR_SHOWCOMPRESSION (0x20) is valid.
+        if (uint32_t(a[4]) || (uint32_t(a[5]) & ~uint32_t(0x20))) return {EINVAL_, true};
+        std::string name;
+        auto read = copyPath(a[1], name, 128, false);
+        if (read.error) return read;
+        if (name.empty()) return {EINVAL_, true};
+        if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
+        if (children && credentials && files.systemMode()) {
+            if (name == "com.apple.metadata:com_apple_backup_excludeItem")
+                return backupAttribute(a[0], 0, a, false, false);
+            if (name == "com.apple.MobileBackup")
+                return backupAttribute(a[0], 1, a, false, false);
+        }
+        // Absent extended attributes on regular files/directories report ENOATTR (93),
+        // matching APFS (e.g. Security checking "com.apple.root.installed" on Mach-O fds).
+        return {ENOATTR_, true};
     }
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
@@ -1896,11 +1940,12 @@ class Process {
         constexpr uint32_t name = 1, device = 2, fsid = 4, type = 8, object = 0x20;
         constexpr uint32_t created = 0x200, modified = 0x400, changed = 0x800, accessed = 0x1000;
         constexpr uint32_t owner = 0x8000, group = 0x10000, mode = 0x20000, flags = 0x40000;
+        constexpr uint32_t userAccess = 0x00200000;
         constexpr uint32_t fileID = 0x02000000;
         constexpr uint32_t fullPath = 0x08000000, dataProtect = 0x40000000, returned = 0x80000000;
         constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
-                                   accessed | owner | group | mode | flags | fileID | fullPath | dataProtect | returned;
+                                   accessed | owner | group | mode | flags | userAccess | fileID | fullPath | dataProtect | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
         struct Attributes {
             uint16_t count, reserved;
@@ -2037,7 +2082,7 @@ class Process {
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 2 + 2 + 1 + 3;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 1 + 2 + 2 + 1 + 3;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
@@ -2073,6 +2118,14 @@ class Process {
             if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
             if (attrs.common & flags) words[next++] = info.flags;
+            if (attrs.common & userAccess) {
+                // Effective R_OK (4) | W_OK (2) | X_OK (1), matching accessFile().
+                const bool sealed = files.readOnlyMount(fd.value);
+                const bool owned = !sealed && !files.device(fd.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
+                uint32_t permission = (uint32_t(info.mode) >> (owned ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0)) & 7u;
+                if (sealed) permission &= ~2u;
+                words[next++] = permission;
+            }
             if (attrs.common & fileID) {
                 words[next++] = uint32_t(info.ino);
                 words[next++] = uint32_t(info.ino >> 32);
@@ -4083,6 +4136,7 @@ public:
         case B_fstat64: return statFile(a[0], a[1], false);
         case B_getxattr: case B_setxattr: case B_removexattr:
             return pathExtendedAttribute(a, number == B_setxattr, number == B_removexattr);
+        case B_fgetxattr: return fileGetExtendedAttribute(a);
         case B_flistxattr: {
             // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
             constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;

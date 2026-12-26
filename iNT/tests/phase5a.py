@@ -1921,8 +1921,9 @@ def application_attempt(applications, jobs, number, line):
             elif field in ("app-container=home-mismatch", "app-container=rejected"):
                 attempt["failure"] = field
     else:
-        if ([f for f in fields if f.startswith(("app-container=", "system-application-image-category="))]
-                != ["app-container=matched", "system-application-image-category=14"]):
+        tags = [f for f in fields if f.startswith(("app-container=", "system-application-image-category="))]
+        if tags not in (["app-container=matched", "system-application-image-category=14"],
+                        ["app-container=none", "system-application-image-category=14"]):
             return
         attempt.update(pid=int(spawn[4]), imageVerified=False)
     app = applications.setdefault(bundle, {"path": spawn[1], "attempts": []})

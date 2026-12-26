@@ -908,7 +908,8 @@ public:
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
-                 !spawn_abi::mobileGroups(state.credentials) || checked.identity.identifier != policy.signingIdentifier ||
+                 !spawn_abi::mobileGroups(state.credentials) ||
+                 (!policy.signingIdentifier.empty() && checked.identity.identifier != policy.signingIdentifier) ||
                  !checked.allowsSystemApplication(guest, state.parent))) {
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
                 return {EACCES_, true};

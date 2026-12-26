@@ -1155,13 +1155,19 @@ public:
         return {uint32_t(error), error != 0};
     }
 
-    Result listExtendedAttributes(uint64_t fd) const {
+    Result validateExtendedAttributeFile(uint64_t fd) const {
         using namespace idroid::darwin;
         auto it = files.find(fd);
         if (it == files.end()) return {EBADF_, true};
         const auto& description = *it->second.description;
         if (description.socket || description.necp || description.queue || description.pipeEnd != PipeEnd::none)
             return {EINVAL_, true};
+        return {0};
+    }
+
+    Result listExtendedAttributes(uint64_t fd) const {
+        using namespace idroid::darwin;
+        if (auto valid = validateExtendedAttributeFile(fd); valid.error) return valid;
         // NT streams and metadata are outside the guest VFS.
         return {ENOTSUP_, true};
     }

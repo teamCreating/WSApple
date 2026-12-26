@@ -266,7 +266,7 @@ static int boot_volume_attributes(void) {
     // UUID, valid/native attributes and one padded NUL for the missing name.
     const unsigned expected[35] = {
         [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
-        [13] = 2, [17] = 2, [24] = 0x8a079e2f, [25] = 0x407ad001, [26] = 5, [27] = 1
+        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 1
     };
     const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
     for (unsigned i = 0; i < 3; ++i) {
@@ -436,10 +436,50 @@ static int boot_volumes(long executable) {
         if (call(234, file, key, 0, 0, 0, 0) != -93 || call(236, file, key, value, len, 0, 0) ||
             call(238, moved, key, nofollow, 0, 0, 0) || call(238, moved, key, 0, 0, 0, 0) != -93 ||
             call(128, moved, directory, 0, 0, 0, 0) || call(234, directory, key, 0, 0, 0, 0) != -93 ||
-            call(234, file, key, (word)result, len, 0, 0) != len || call(238, file, key, 0, 0, 0, 0) ||
+            call(234, file, key, (word)result, len, 0, 0) != len) return 116;
+        {
+            long fd_f = call(5, file, 0, 0, 0, 0, 0);
+            long fd_s = call(5, sealed, 0, 0, 0, 0, 0);
+            long kq = call(362, 0, 0, 0, 0, 0, 0);
+            const word root_installed = (word)"com.apple.root.installed";
+            if (fd_f < 0 || fd_s < 0 || kq < 0) return 118;
+            if (call(235, fd_f, key, (word)result, len, 0, 0) != len ||
+                call(235, fd_f, key, 0, 0, 1, 0) != -22 ||
+                call(235, fd_f, key, 0, 0, 0, nofollow) != -22 ||
+                call(235, fd_f, root_installed, 0, 0, 0, 0) != -93 ||
+                call(235, fd_s, root_installed, 0, 0, 0, 0) != -93 ||
+                call(235, fd_s, root_installed, 0, 0, 0, 0x20) != -93 ||
+                call(235, fd_s, (word)"", 0, 0, 0, 0) != -22 ||
+                call(235, 999, root_installed, 0, 0, 0, 0) != -9 ||
+                call(235, kq, root_installed, 0, 0, 0, 0) != -22) return 119;
+            call(6, kq, 0, 0, 0, 0, 0);
+            call(6, fd_s, 0, 0, 0, 0, 0);
+            call(6, fd_f, 0, 0, 0, 0, 0);
+        }
+        if (call(238, file, key, 0, 0, 0, 0) ||
             call(234, file, key, 0, 0, 0, 0) != -93) return 116;
         if (call(236, sealed, key, value, len, 0, 0) != -30 ||
             call(238, sealed, key, nofollow, 0, 0, 0) != -30) return 117;
+        // Absent non-backup xattrs via path getxattr report ENOATTR (-93),
+        // matching APFS and fgetxattr; missing paths still report ENOENT (-2).
+        const word placeholder = (word)"com.apple.installd.placeholder";
+        if (call(234, sealed, placeholder, 0, 0, 0, 0) != -93 ||
+            call(234, file, placeholder, 0, 0, 0, 0) != -93 ||
+            call(234, sealed, placeholder, 0, 0, 0, 0x20) != -93 ||
+            call(234, (word)"/var/no-such-file", placeholder, 0, 0, 0, 0) != -2 ||
+            call(234, sealed, (word)"", 0, 0, 0, 0) != -22) return 120;
+        // ATTR_CMN_USERACCESS (0x00200000) + DATA_PROTECT_FLAGS (0x40000000).
+        const unsigned access_attrs[] = {5, 0xc0200000, 0, 0, 0, 0};
+        unsigned access_out[8] = {0};
+        if (call(220, directory, (word)access_attrs, (word)access_out, sizeof access_out, 0, 0) ||
+            access_out[0] != 32 || access_out[1] != 0xc0200000 ||
+            access_out[6] != 7 || access_out[7] != 4) return 121;
+        if (call(220, file, (word)access_attrs, (word)access_out, sizeof access_out, 0, 0) ||
+            access_out[0] != 32 || access_out[1] != 0xc0200000 ||
+            access_out[6] != 6 || access_out[7] != 4) return 122;
+        if (call(220, sealed, (word)access_attrs, (word)access_out, sizeof access_out, 0, 0) ||
+            access_out[0] != 32 || access_out[1] != 0xc0200000 ||
+            access_out[6] != 5 || access_out[7] != 4) return 123;
     }
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);

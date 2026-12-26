@@ -1374,3 +1374,18 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 - 代码 848a48b，24C69，390×844@3，iNT/build/gpu-u，使用 WSM_REIMS_DLL 指向 wsm/target/wsm-vgpu/release/wsm_reims.dll，宿主 IUWP_GPU_CAPTURE_MIN_RGB=192、客体 IUWP_GPU_TRACE=1。证据 build/phase5a-gpu-current-u/{phase5a.json,panel.bmp,startup.stderr.log,workers/17.stderr.log}。截图 SHA-256 b9904a693c0d8d41320f6bf2957440ac48006545916238cfa6caa5c45666a9f7。
 - Luna 核对截图中的状态栏、Settings、Search 和 Dock，以及 backboardd PID 17 的 op=12 成功、批绘制 status=0、commit status=4、sequence=2 ticket=2 surface=3 的 1170×2532 截图与 DComp 窗口提交。RTX 3050，LUID 11753，scanout=1。三帧均为 backend=dcomp upload=0，窗口共享纹理不需 CPU 上传；诊断截图仍需读回。正常关窗退出 0，未见本次合成器崩溃或丢票据。
 - 范围仅为主屏硬件绘制及直显。图标仍为占位图。自动报告 windowPaint、panelOutput 通过，homeScreen、interaction、phase5A 仍为 unverified。未测交互、帧率和 CPU 降幅。
+
+## 2026-12-26 16:40:30 UTC+08:00 · Phase 5A · xattr ENOATTR、ATTR_CMN_USERACCESS 与无容器系统应用启动（home9 达成 PosterBoard DataStore 61 与 Settings 恢复）
+
+- **VFS / Darwin 系统调用修复**：
+  - `iNT/src/vfs/files.hpp` 新增 `validateExtendedAttributeFile(fd)`，`iNT/src/darwin/process.hpp` 实现 `B_fgetxattr`（`235`）并完善 `B_getxattr`（`234`）：支持 `XATTR_SHOWCOMPRESSION`（`0x20`）、校验路径/文件描述符，非 MobileBackup 缺失属性返回 `ENOATTR`（`93`）而非 `ENOSYS`/`ENOTSUP`（保留 `listxattr`/`setxattr`/`removexattr` 原语义）。消除 `MIInstallerErrorDomain 13: 0x0000c04e` 及 `lsd` 的 12 次 `com.apple.installd.placeholder` 报错，5 个 Poster `.appex` 全部注册进入 `csstore`（`0 -> 7`）并生成 `PluginKitPlugin` 容器。
+  - `iNT/src/darwin/process.hpp` `pathAttributes()` 支持 `ATTR_CMN_USERACCESS`（`0x00200000`，掩码更新至 `0xca279e2f`），按 `accessFile()` 语义返回 `R_OK|W_OK|X_OK`，打通 `PosterBoard` 的 `NSURLIsReadableKey` 校验。
+  - `iNT/src/darwin/process.hpp`、`iNT/src/darwin/system_process.hpp` 与 `iNT/tests/phase5a.py` 支持真实签名的无容器（`no-container`/`no-sandbox`，`mac.size == 0`）系统应用启动（仍严格限定于 `systemApplications[]` 白名单且校验 `HOME=/var/mobile` 或 `/private/var/mobile`，记录 `app-container=none`），恢复完整签名核验后的 `Preferences.app` 启动。
+- **测试与来宾覆盖**：
+  - `iNT/tests/guest/boot.c` 更新 `getattrlist` 属性掩码断言（`0xca279e2f`）并补充 `B_fgetxattr`、`B_getxattr` 与 `ATTR_CMN_USERACCESS | ATTR_CMN_DATA_PROTECT_FLAGS` 校验；`iNT/tests/test_phase5a.py` 新增 `test_uikit_no_container_launch_is_tracked`。
+  - 验证结果（`iNT/build/iuwp-home7.exe` 与 `iNT/build/boot`）：`test_phase5a.py` 55/55 通过，`cache.SystemRoot.test_boot_system_data` 与 `test_boot_inherits_bootstrap_file_reader` 通过，`iNT/build/filepolicy` 通过（`rc=0`）；本次提交前复跑 `test_phase5a.py` 55/55 通过（247.899s）。
+- **24C69 整机启动验证（`build/phase5a-home8-12-20261226-1159`、`build/phase5a-home9-12-20261226-1243`，CPU 路径 `RB_DISABLE_GPU=1`）**：
+  - `home9`：`runtimeExitCode=0`、`exitClassification.category="test-stop"`、`targetImagesVerified=true`、0 崩溃、0 `kr=1000000c`。
+  - 视觉核验主屏（`home9_home1.png`：状态栏 `4:44`、Settings 齿轮图标、`Q Search`、Dock Phone 图标）及 Settings 界面（`home9_settings.png`：`Preferences(50)` 真实渲染 UI，非黑像素 98.56%）。
+  - `PosterBoard(38)` 完成 `PRBPosterExtensionDataStore/59 -> 60 -> 61` 迁移、生成 `PBFPosterExtensionDataStoreSQLiteDatabase.sqlite3`、写入 `DataStoreReadyMarker = 24C69|61`，并连接 `com.apple.lsd.mapdb` 与 `com.apple.lsd.xpc`。
+  - 剩余壁纸阻塞已定位（尚未修改）：`lsd` 缺少 `/System/Library/ExtensionKit/ExtensionPointDefinitions.sysexpt` 导致 `csstore` 的 `ExtensionPoint` 表为空，且 `proc_info_extended_id[545]` 返回 `ENOSYS`。

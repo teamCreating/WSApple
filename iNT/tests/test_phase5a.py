@@ -140,6 +140,25 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(set(report["services"]), set(phase5a.SERVICES))
         self.assertFalse(report["targetImagesVerified"])
 
+    def test_uikit_no_container_launch_is_tracked(self):
+        path, bundle, spawn, job, worker = uikit_launch("Preferences")
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "38.stderr.log").write_text(worker, encoding="utf-8")
+        first = len(STARTUP.splitlines()) + 1
+        none_spawn = spawn.replace("app-container=matched", "app-container=none")
+        (self.folder / "startup.stderr.log").write_text(STARTUP + none_spawn + job, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"].get(bundle, {}).get("attempts", []), [{
+            "spawnLine": first, "pid": 38, "launchdLine": first + 1, "imageVerified": True,
+            "worker": "workers/38.stderr.log", "version": 61, "imageLine": 1, "dyldLine": 2}])
+        mismatch = (f"pc=23fd900f8 posix_spawn[244] 1 2 3 4 5 path={path} spawn-launch=3 "
+                    "app-container=home-mismatch -> errno d\n")
+        (self.folder / "startup.stderr.log").write_text(STARTUP + mismatch, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["applications"].get(bundle, {}).get("attempts", []), [{
+            "spawnLine": first, "errno": 13, "failure": "app-container=home-mismatch"}])
+
     def test_uikit_direct_launch_needs_matching_job_and_worker(self):
         path, bundle, spawn, job, worker = uikit_launch("Setup")
         workers = self.folder / "workers"
