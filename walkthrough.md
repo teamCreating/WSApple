@@ -2675,3 +2675,11 @@ Read contiguous dyld metadata from a bounded prefix and batch the validated memb
 The 69 cache tests include a cross-boundary table and truncated mapping. All 39 runtime tests, both thread checks, the shared launcher, seven Phase5Infra groups, six SystemBoot groups and real Calculator and FileManager scenarios passed. Checked window and data isolation, concurrent cleanup, restored editing, cancel and UTF-8 save.
 
 Recorded 70 measurements in docs/ios-startup-24C69.csv and recomputed the tables in docs/ios-startup.md. Native system discovery fell from 101.0 to 93.2 ms. One 5A pair reached both verified images in 24.72 and 19.68 seconds before budget exits. Default scheduling gave +17.5 percent for Calculator and -7.5 percent for FileManager. The four affinity-controlled pairs had median changes of -0.8 and +1.9 percent. These results do not establish a consistent first-frame gain, a faster translator or complete SpringBoard startup.
+
+## 2026-12-27 00:06:18 UTC+08:00 · Reuse WSM desktop buffers across synchronous presentations
+
+Copy active BGRA rows directly from the validated IOSurface into private storage, using one contiguous copy when the stride matches. Guest aliases remain writable. Keep cursor storage separate. Move the Vulkan output to the window thread and return the same allocation after DXGI presentation for statistics, capture and reuse. This saves two full-frame CPU copies per packed desktop frame. The presenter retains two frame buffers between submissions (about 15.8 MiB at 1920 × 1080). Vulkan submission, readback and the D3D12 fence remain synchronous.
+
+All 37 IPC and 6 display library tests passed in debug and release with WSM_REIMS_DLL, including Vulkan-to-DXGI readback. Added coverage for offsets, padding, guest mutation, buffer identity and invalid frame length.
+
+A temporary release microbenchmark compared the old mapping copy plus row packing with snapshot_bgra on a prefilled 1920 × 1080 packed surface. One warmup and five measured ABBA rounds used 20 snapshots per batch with black_box on the inputs and outputs. Median batch time per frame across ten batches per version fell from 5.295 to 0.363 ms. This isolates CPU snapshot preparation and excludes the window handoff, GPU work and end-to-end frame pacing.

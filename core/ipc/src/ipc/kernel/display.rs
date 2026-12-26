@@ -44,6 +44,43 @@ struct Image {
 }
 
 impl Entry {
+    fn snapshot_bgra(
+        &self,
+        packed: &mut Vec<u8>,
+        cursor: bool,
+    ) -> Result<crate::surface::Plane, String> {
+        if self.desc.format != crate::surface::BGRA {
+            return Err(format!(
+                "unsupported scanout format {:#010x}",
+                self.desc.format
+            ));
+        }
+        let plane = self.desc.planes[0];
+        if cursor && (plane.width > MAX_CURSOR_EDGE || plane.height > MAX_CURSOR_EDGE) {
+            return Err("cursor exceeds 256x256".into());
+        }
+        let pitch = plane.width as usize * 4;
+        let stride = plane.stride as usize;
+        let len = pitch * plane.height as usize;
+        if packed.len() != len {
+            *packed = vec![0; len];
+        }
+        // Guest aliases remain writable. Copy only active bytes into private
+        // storage. Entry creation validates offset + stride * height against
+        // the mapping and guarantees stride >= pitch for BGRA.
+        unsafe {
+            let src = self.mapping.page_ptr(0).add(plane.offset as usize);
+            if stride == pitch {
+                std::ptr::copy_nonoverlapping(src, packed.as_mut_ptr(), len);
+            } else {
+                for (y, row) in packed.chunks_exact_mut(pitch).enumerate() {
+                    std::ptr::copy_nonoverlapping(src.add(y * stride), row.as_mut_ptr(), pitch);
+                }
+            }
+        }
+        Ok(plane)
+    }
+
     fn seed(&self) -> &AtomicU32 {
         // Offset 12 is the aligned generation field in the shared state page.
         unsafe { AtomicU32::from_ptr(self.state.page_ptr(0).add(12).cast()) }
@@ -344,6 +381,8 @@ impl Kernel {
 pub(super) struct Presenter {
     window: Option<(u32, u32, wsapple_display::Window)>,
     gpu: Option<wsapple_vgpu::Reims>,
+    packed: Vec<u8>,
+    rendered: Vec<u8>,
     completed: u64,
     nonuniform: bool,
     nonuniform_count: u64,
@@ -435,33 +474,19 @@ impl Presenter {
     fn submit(
         &mut self,
         kernel: &Arc<Kernel>,
-        desc: &SurfaceDesc,
-        pixels: &[u8],
+        plane: crate::surface::Plane,
+        packed: Vec<u8>,
         cursor: bool,
     ) -> Result<(), String> {
-        let plane = desc.planes[0];
         let (w, h) = (plane.width, plane.height);
-        if desc.format != crate::surface::BGRA {
-            return Err(format!("unsupported scanout format {:#010x}", desc.format));
-        }
-        let pitch = w as usize * 4;
-        let mut packed = vec![0; pitch * h as usize];
-        for (dst, src) in packed
-            .chunks_exact_mut(pitch)
-            .zip(pixels[plane.offset as usize..].chunks_exact(plane.stride as usize))
-        {
-            dst.copy_from_slice(&src[..pitch]);
-        }
         if cursor {
-            if w > MAX_CURSOR_EDGE || h > MAX_CURSOR_EDGE {
-                return Err("cursor exceeds 256x256".into());
-            }
             if let Some((_, _, window)) = &mut self.window {
                 window.cursor(w, h, &packed)?;
             }
             self.cursor = Some((w, h, packed));
             return Ok(());
         }
+        self.packed = packed;
         if self.gpu.is_none() {
             self.gpu = wsapple_vgpu::Reims::from_env()?;
         }
@@ -469,8 +494,11 @@ impl Presenter {
             .gpu
             .as_mut()
             .ok_or("set WSM_REIMS_DLL for Phase 5 display")?;
-        let mut rendered = vec![0; packed.len()];
-        gpu.blit(w, h, w * 4, &packed, &mut rendered)?;
+        let mut rendered = std::mem::take(&mut self.rendered);
+        if rendered.len() != self.packed.len() {
+            rendered = vec![0; self.packed.len()];
+        }
+        gpu.blit(w, h, w * 4, &self.packed, &mut rendered)?;
         if !matches!(self.window,Some((a,b,_)) if (a,b)==(w,h)) {
             let weak = Arc::downgrade(kernel);
             let mut window = wsapple_display::Window::open(w, h, move |event| {
@@ -483,7 +511,7 @@ impl Presenter {
             }
             self.window = Some((w, h, window));
         }
-        self.window.as_mut().unwrap().2.present(&rendered)?;
+        let rendered = self.window.as_mut().unwrap().2.present_owned(rendered)?;
         self.record_desktop(w, &rendered);
         if self.completed == 1 {
             self.capture_dir = std::env::var_os("WSM_CAPTURE_FRAMES_DIR")
@@ -500,6 +528,7 @@ impl Presenter {
             );
             self.capture_dir = None;
         }
+        self.rendered = rendered;
         Ok(())
     }
 }
@@ -525,7 +554,7 @@ impl Kernel {
                 .record_cursor(task, 0, destination);
             return Ok(());
         }
-        let (desc, pixels, image) = {
+        let (plane, packed, image) = {
             let mut state = self.state.lock().unwrap();
             let image = state
                 .tasks
@@ -539,19 +568,19 @@ impl Kernel {
             if entry.pending || entry.writer.is_some() {
                 return Err(TIMED_OUT);
             }
+            let mut packed = if cursor {
+                Vec::new()
+            } else {
+                std::mem::take(&mut presenter.packed)
+            };
+            let plane = entry.snapshot_bgra(&mut packed, cursor).map_err(|e| {
+                eprintln!("[wsm] display pid={task} IOSurfaceID={id} failed: {e}");
+                5u32
+            })?;
             entry.pending = true;
-            let mut pixels = vec![0u8; entry.mapping.len()];
-            // The guest retains writable aliases. Only present the snapshot.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    entry.mapping.page_ptr(0),
-                    pixels.as_mut_ptr(),
-                    pixels.len(),
-                );
-            }
-            (entry.desc.clone(), pixels, image)
+            (plane, packed, image)
         };
-        let result = presenter.submit(self, &desc, &pixels, cursor);
+        let result = presenter.submit(self, plane, packed, cursor);
         let mut state = self.state.lock().unwrap();
         // Pending keeps the backing alive even on simultaneous disconnect.
         let entry = state.display.surfaces.get_mut(&id).unwrap();
@@ -565,7 +594,6 @@ impl Kernel {
                 if cursor {
                     state.display.record_cursor(task, id, destination);
                 } else {
-                    let plane = desc.planes[0];
                     state.display.last = Some(crate::surface::Presentation {
                         serial: presenter.completed,
                         producer_pid: task as u32,
@@ -582,7 +610,7 @@ impl Kernel {
                 if !cursor && presenter.completed == 1 {
                     eprintln!(
                         "[wsm] reims-vgpu -> DXGI Present frame=1 pid={task} image={image} IOSurfaceID={id} {}x{}",
-                        desc.planes[0].width, desc.planes[0].height
+                        plane.width, plane.height
                     );
                 }
                 Ok(())
@@ -598,6 +626,33 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_skips_padding_and_reuses_private_pixels() {
+        let mut display = DisplayState::default();
+        let mut packed = Vec::new();
+        for stride in [8, 13] {
+            let mut desc = SurfaceDesc::bgra(2, 2);
+            desc.planes[0].offset = 5;
+            desc.planes[0].stride = stride;
+            desc.alloc_size = Some(48);
+            display.create(1, desc).unwrap();
+            let entry = &display.surfaces[&display.next_id];
+            let base = entry.mapping.page_ptr(0);
+            unsafe {
+                base.write_bytes(0xff, 48);
+                base.add(5).write_bytes(1, 8);
+                base.add(5 + stride as usize).write_bytes(2, 8);
+            }
+            entry.snapshot_bgra(&mut packed, false).unwrap();
+            let storage = packed.as_ptr();
+            unsafe { base.write_bytes(3, 48) };
+            assert_eq!(packed, [[1; 8], [2; 8]].concat());
+            entry.snapshot_bgra(&mut packed, false).unwrap();
+            assert_eq!(packed.as_ptr(), storage);
+            assert_eq!(packed, [3; 16]);
+        }
+    }
 
     #[test]
     fn color_variation_ignores_alpha_and_excludes_a_cursor_covering_either_corner() {

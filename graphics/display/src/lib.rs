@@ -274,7 +274,7 @@ enum Job {
     Frame(Vec<u8>),
     Cursor(u32, u32, Vec<u8>),
 }
-type Reply = mpsc::Sender<Result<(), String>>;
+type Reply = mpsc::Sender<Result<Vec<u8>, String>>;
 type Request = (Job, Reply);
 const RUN_JOB: u32 = WM_APP + 1;
 const CLOSED: &str = "WSM display window closed";
@@ -341,9 +341,9 @@ impl Window {
                     if msg.hwnd == native.hwnd && msg.message == RUN_JOB {
                         if let Ok((job, reply)) = rx.try_recv() {
                             let result = match job {
-                                Job::Frame(bytes) => {
-                                    presenter.present(&bytes, width as usize * 4, None)
-                                }
+                                Job::Frame(bytes) => presenter
+                                    .present(&bytes, width as usize * 4, None)
+                                    .map(|()| bytes),
                                 Job::Cursor(w, h, bytes) => {
                                     let next = if w == 0 {
                                         Ok(None)
@@ -367,6 +367,7 @@ impl Window {
                                             }
                                         }
                                         cursor = next;
+                                        bytes
                                     })
                                 }
                             };
@@ -397,7 +398,7 @@ impl Window {
         })
     }
 
-    fn request(&mut self, job: Job) -> Result<(), String> {
+    fn request(&mut self, job: Job) -> Result<Vec<u8>, String> {
         let (tx, rx) = mpsc::channel();
         self.tx.send((job, tx)).map_err(|_| CLOSED)?;
         unsafe {
@@ -412,7 +413,16 @@ impl Window {
         if bgra.len() != self.size {
             return Err("incorrect BGRA8 frame length".into());
         }
-        self.request(Job::Frame(bgra.to_vec()))
+        self.present_owned(bgra.to_vec()).map(drop)
+    }
+
+    /// Transfer a packed BGRA8 frame to the window thread and recover the
+    /// same allocation after synchronous presentation.
+    pub fn present_owned(&mut self, bgra: Vec<u8>) -> Result<Vec<u8>, String> {
+        if bgra.len() != self.size {
+            return Err("incorrect BGRA8 frame length".into());
+        }
+        self.request(Job::Frame(bgra))
     }
 
     /// Top-left hotspot. Passing an empty 0x0 image hides the cursor.
@@ -425,6 +435,7 @@ impl Window {
             return Err("invalid BGRA8 cursor".into());
         }
         self.request(Job::Cursor(width, height, bgra.to_vec()))
+            .map(drop)
     }
 }
 
@@ -504,7 +515,9 @@ mod tests {
     #[ignore = "requires WSM_REIMS_DLL and a Vulkan GPU"]
     fn reims_to_dxgi() {
         let (w, h) = (321, 241);
-        let mut gpu = wsapple_vgpu::Reims::from_env().unwrap().expect("WSM_REIMS_DLL");
+        let mut gpu = wsapple_vgpu::Reims::from_env()
+            .unwrap()
+            .expect("WSM_REIMS_DLL");
         let native = Native::new(w, h).unwrap();
         let mut presenter = gpu::Presenter::new(native.hwnd, w, h).unwrap();
         let mut rendered = vec![0; (w * h * 4) as usize];
@@ -532,6 +545,15 @@ mod tests {
         )
         .unwrap();
         assert!(window.present(&[]).is_err());
+        assert!(window.present_owned(Vec::new()).is_err());
+        let mut frame = vec![0; 320 * 240 * 4];
+        let storage = frame.as_ptr();
+        for color in [0xab, 0xcd] {
+            frame.fill(color);
+            frame = window.present_owned(frame).unwrap();
+            assert_eq!(frame.as_ptr(), storage);
+            assert!(frame.iter().all(|&byte| byte == color));
+        }
         assert!(window.cursor(0, 1, &[]).is_err());
         assert!(window.cursor(256, 256, &[0]).is_err());
         window.cursor(24, 24, &[255; 24 * 24 * 4]).unwrap();
