@@ -2615,3 +2615,7 @@ The independent iOS launcher retained IUWP_SUPERVISED and changed the firmware-f
 ## 2026-12-26 20:14:55 UTC+08:00 · Clear inherited supervision on independent launches
 
 Shared the independent session variable list between the root, workspace and IPA launchers and included it in both iNT kits. Kept workspace-only data and launch options separate. The firmware-free launcher probe failed with exit 125 before the fix and returned 37 afterward. The Darwin matrix, Quick and both Phase 1 workspace probes passed.
+
+## 2026-12-26 20:15:26 UTC+08:00 · Stop vector I/O at the first short transfer in WSM
+
+Unified vector traversal for reads and writes while retaining the per-operation error handling and guarded dispatch. The new first-vector regression failed on the old loop. All ten phase4_files cases now pass, including an ordered retry of the two remaining bytes. The standalone ARM64 probe also confirmed both the small control and the short 16 MiB prefix.

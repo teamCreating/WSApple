@@ -17,6 +17,32 @@ fn call(p: &mut DarwinProcess, number: i32, args: &[u64]) -> Result<u64, i32> {
 }
 
 #[test]
+fn writev_returns_an_ordered_prefix_on_a_short_first_transfer() {
+    let fixture = Fixture::new();
+    let mut p = fixture.spawn("/").unwrap();
+    p.capture_stdio = true;
+    let limit = 16 * 1024 * 1024;
+    let data = p.vm.map_anon(0, limit + 0x4000, 3, false).unwrap();
+    let iov = p.loaded.initial_sp - 2048;
+    let mut input = vec![b'A'; limit as usize];
+    input.extend_from_slice(b"ZB");
+    assert!(p.vm.guest_write_bytes(data, &input));
+    assert!(p.vm.write_u64(iov, data));
+    assert!(p.vm.write_u64(iov + 8, limit + 1));
+    assert!(p.vm.write_u64(iov + 16, data + limit + 1));
+    assert!(p.vm.write_u64(iov + 24, 1));
+    let written = call(&mut p, 121, &[1, iov, 2]).unwrap() as usize;
+    assert_eq!(p.stdout_buf.len(), written);
+    assert!(input.starts_with(&p.stdout_buf));
+    assert_eq!(written, limit as usize);
+    // Resume at the first unwritten byte, including the next vector.
+    assert!(p.vm.write_u64(iov, data + written as u64));
+    assert!(p.vm.write_u64(iov + 8, 1));
+    assert_eq!(call(&mut p, 412, &[1, iov, 2]), Ok(2));
+    assert!(p.stdout_buf == input);
+}
+
+#[test]
 fn guarded_writes_preserve_offset_for_positioned_io() {
     let fixture = Fixture::new();
     let mut p = fixture.spawn("/").unwrap();

@@ -1609,6 +1609,14 @@ impl DarwinProcess {
     }
 
     fn sys_readv(&mut self, fd: i32, iov_va: u64, iovcnt: usize) {
+        self.transfer_vector(fd, iov_va, iovcnt, false);
+    }
+
+    fn sys_writev(&mut self, fd: i32, iov_va: u64, iovcnt: usize) {
+        self.transfer_vector(fd, iov_va, iovcnt, true);
+    }
+
+    fn transfer_vector(&mut self, fd: i32, iov_va: u64, iovcnt: usize, writing: bool) {
         let mut total = 0usize;
         for i in 0..iovcnt.min(1024) {
             let base = self.vm.read_u64(iov_va + (i * 16) as u64).unwrap_or(0);
@@ -1616,35 +1624,24 @@ impl DarwinProcess {
             if len == 0 {
                 continue;
             }
-            self.sys_read(fd, base, len);
+            if writing {
+                self.sys_write(fd, base, len);
+            } else {
+                self.sys_read(fd, base, len);
+            }
             if (self.ctx.nzcv & (1 << 29)) != 0 {
-                if total > 0 {
+                // Preserve the read path's partial result and the write path's errno.
+                if !writing && total > 0 {
                     self.set_bsd_ok(total as u64);
                 }
                 return;
             }
             let got = self.ctx.x[0] as usize;
             total += got;
+            // A vector transfer must always consume an ordered prefix.
             if got < len {
                 break;
             }
-        }
-        self.set_bsd_ok(total as u64);
-    }
-
-    fn sys_writev(&mut self, fd: i32, iov_va: u64, iovcnt: usize) {
-        let mut total = 0usize;
-        for i in 0..iovcnt.min(1024) {
-            let base = self.vm.read_u64(iov_va + (i * 16) as u64).unwrap_or(0);
-            let len = self.vm.read_u64(iov_va + (i * 16 + 8) as u64).unwrap_or(0) as usize;
-            if len == 0 {
-                continue;
-            }
-            self.sys_write(fd, base, len);
-            if (self.ctx.nzcv & (1 << 29)) != 0 {
-                return;
-            }
-            total += self.ctx.x[0] as usize;
         }
         self.set_bsd_ok(total as u64);
     }
