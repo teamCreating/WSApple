@@ -36,6 +36,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $localLoadExit).Hash)"
     $sharedTlb = "$PSScriptRoot/unicorn/shared-tlb.patch"
     $key += " $((Get-FileHash -LiteralPath $sharedTlb).Hash)"
+    $compareRegister = "$PSScriptRoot/unicorn/compare-register.patch"
+    $key += " $((Get-FileHash -LiteralPath $compareRegister).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -120,6 +122,9 @@ try {
         (Get-Content -LiteralPath $sharedTlb -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn shared-cache TLB sizing' }
+        (Get-Content -LiteralPath $compareRegister -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot adapt Unicorn A64 register comparisons' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions
