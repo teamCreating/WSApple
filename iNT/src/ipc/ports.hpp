@@ -193,6 +193,7 @@ class Ports {
         uint64_t sessionAddress = 0;
         uint32_t dataOffset = 0;
         std::shared_ptr<void> fileTransport{};
+        std::shared_ptr<void> fileTail{};
         std::shared_ptr<PurgeState> purge{};
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
@@ -354,7 +355,7 @@ class Ports {
             if (length > (64u << 20) - entryBytes) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
-                                                dataShare, entry.dataOffset, &entry.fileTransport,
+                                                dataShare, entry.dataOffset, &entry.fileTransport, &entry.fileTail,
                                                 &entry.filePages))
                 return error;
         } else {
@@ -1525,7 +1526,7 @@ class Ports {
             m.bits &= ~0xff0000u;
         }
         bool localDisplay = false;
-        if ((trace || kernel.display.available() || kernel.gpuPort) && m.remote == kernel.bootstrapPort &&
+        if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
             ports.contains(m.remote) && ports.at(m.remote).shared && ports.at(m.remote).sends) {
             std::vector<uint8_t> body(m.send_size - sizeof(Header));
@@ -1534,8 +1535,7 @@ class Ports {
             if (trace && name) std::fprintf(stderr, " boot-lookup=%.*s pid=%u ", int(name->size()), name->data(), selfPid);
             // In a system boot the display and render services belong to
             // backboardd. A configured screen size cannot replace its listener.
-            if (name && ((kernel.gpuPort && *name == IUWP_GPU_SERVICE) ||
-                (!systemTransport() && kernel.display.available() && kernel.displayService(*name)))) {
+            if (!systemTransport() && kernel.display.available() && name && kernel.displayService(*name)) {
                 localDisplay = true;
                 m.remote = kernel.bootstrap;
             }
@@ -1732,7 +1732,8 @@ class Ports {
                                                                     kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
                 (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
-                kernel.gpuPort && m.remote == kernel.gpuPort ? kernel.gpuSubmit(m, request, read, write) :
+                kernel.gpuService && m.remote == kernel.gpuService &&
+                    (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR) ? kernel.gpuSubmit(m, request, read, write) :
                 m.remote == kernel.presentPort ? kernel.submit(m, request, read, write,
                 [this](bool live) { return pasteboardListener(live); }) :
                 kernel.reply(m, request, outOfLine, [&](uint32_t count, uint32_t policy) {
@@ -2683,16 +2684,17 @@ public:
     explicit Ports(uint32_t pid) : selfPid(pid) {}
     KernelMessages kernel;
     bool enableMetal(const std::shared_ptr<gpu::Channel>& channel) {
-        if (!channel || kernel.gpuPort || !publishedImage || !systemTransport()) return false;
+        if (!channel || kernel.gpuService || !publishedImage || !systemTransport()) return false;
         auto client = std::make_shared<gpu::Client>(channel);
         if (!client->id) return false;
         surfaces.enableMetal(client);
         kernel.gpuName = channel->box().name;
-        kernel.gpuPort = newName();
         kernel.gpuService = newName();
-        kernel.clearTexture = [client](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) {
-            return client->command({gpu::clear, 0, 0, w, h},
+        kernel.clearTexture = [this, client](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) {
+            bool ok = client->command({gpu::clear, 0, 0, w, h},
                 {reinterpret_cast<const uint8_t*>(&c), sizeof c}, out).result != 0;
+            if (trace) std::fprintf(stderr, " system-gpu pid=%u clear=%ux%u result=%d", selfPid, w, h, int(ok));
+            return ok;
         };
         kernel.gpuCommand = [this](uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
                                     uint32_t w, uint32_t h, std::span<uint8_t> out) {

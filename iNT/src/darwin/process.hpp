@@ -2536,7 +2536,7 @@ class Process {
     uint32_t capturePages(uint64_t source, uint64_t size, SharedPages& backing,
                           uint32_t& access, bool masked, std::shared_ptr<SharedEntry>* section = nullptr,
                           uint64_t* sessionAddress = nullptr, bool dataShare = false, uint32_t dataOffset = 0,
-                          std::shared_ptr<void>* fileTransport = nullptr,
+                          std::shared_ptr<void>* fileTransport = nullptr, std::shared_ptr<void>* fileTail = nullptr,
                           std::vector<uint8_t>* filePages = nullptr) {
         if (!memory.supportsSharedFiles()) return krUnsupported;
         if (!range_in_guest(source, size)) return krAddress;
@@ -2576,21 +2576,35 @@ class Process {
             // A section must cover the same contiguous backing at every
             // address. Only a complete, unchanged session view can be reused.
             const auto& first = pages.at(source);
-            bool contiguous = bool(first.view);
-            for (auto p = source + kPage; contiguous && p < source + size; p += kPage) {
-                const auto& page = pages.at(p);
-                contiguous = page.purgeState == first.purgeState && !page.view.owner_before(first.view) &&
-                    !first.view.owner_before(page.view) &&
-                    page.view.get() == static_cast<uint8_t*>(first.view.get()) + (p - source);
+            uint64_t contiguous = first.view ? kPage : 0;
+            for (; contiguous && contiguous < size; contiguous += kPage) {
+                const auto& page = pages.at(source + contiguous);
+                if (page.purgeState != first.purgeState || page.view.owner_before(first.view) ||
+                    first.view.owner_before(page.view) ||
+                    page.view.get() != static_cast<uint8_t*>(first.view.get()) + contiguous) break;
             }
-            if (contiguous) {
-                *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
-                // A regular file can provide an independent, read-only section
-                // bounded to the requested prefix. Never copy it into RAM.
-                if (!*sessionAddress && fileTransport && dataShare && !dataOffset && access == 1) {
-                    auto file = std::get_deleter<Files::FileReader>(first.view);
-                    if (file && file->base == first.view.get() && size <= file->length)
-                        *fileTransport = ports.fileReader(*sessionAddress, uint32_t(size), file->handle.get());
+            if (contiguous == size) *sessionAddress = ports.readerAddress(first.view, size, dataOffset);
+            // Map complete pages from the file itself. A split final page
+            // must be the exact padded EOF page of this same VFS view.
+            if (!*sessionAddress && fileTransport && dataShare && !dataOffset && access == 1) {
+                auto file = std::get_deleter<Files::FileReader>(first.view);
+                if (file && file->base == first.view.get() && contiguous <= file->length) {
+                    if (fileTail && contiguous == file->length && size == contiguous + kPage) {
+                        const auto& last = pages.at(source + contiguous).view;
+                        auto page = file->tail.lock();
+                        if (page && last.get() == page->bytes.data() && !last.owner_before(page) &&
+                            !page.owner_before(last)) {
+                            if (!page->transport) {
+                                uint64_t address = 0;
+                                page->transport = ports.readerMapping(address, kPage, 0);
+                                if (!page->transport) return krSpace;
+                                std::memcpy(page->transport.get(), page->bytes.data(), kPage);
+                            }
+                            *fileTail = page->transport;
+                        }
+                    }
+                    if (contiguous == size || (fileTail && *fileTail))
+                        *fileTransport = ports.fileReader(*sessionAddress, uint32_t(contiguous), file->handle.get());
                 }
             }
             // QuartzCore also creates read-only data-address entries for non-zero

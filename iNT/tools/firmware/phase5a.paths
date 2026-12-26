@@ -200,3 +200,15 @@ System/Library/Trial/NamespaceDescriptors/com.apple.Trial.NamespaceDescriptor.25
 System/Library/CoreServices/IconsetResources.bundle
 System/Library/UserEventPlugins/com.apple.cts.plugin
 System/Library/UserEventPlugins/com.apple.cts.plugin/_CodeSignature
+Applications/InputUI.app/_CodeSignature
+Applications/MobilePhone.app/_CodeSignature
+Applications/PosterBoard.app/_CodeSignature
+Applications/PosterBoard.app/XPCServices/PosterPlatformSupportBundleService.xpc/_CodeSignature
+Applications/Preferences.app/_CodeSignature
+Applications/Spotlight.app/_CodeSignature
+System/Library/CoreServices/SpringBoard.app/_CodeSignature
+System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/_CodeSignature
+System/Library/ExtensionKit/Extensions/LegacyPoster.appex/_CodeSignature
+System/Library/ExtensionKit/Extensions/LoadingPoster.appex/_CodeSignature
+System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/_CodeSignature
+System/Library/ExtensionKit/Extensions/NullPoster.appex/_CodeSignature

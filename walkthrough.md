@@ -1319,3 +1319,10 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
   - 触控点击 Settings 图标 `(180, 290)` px（`phase=1`/`phase=3`）拉起 `splashboardd(49)` 与 `Preferences(50)`（45,541 行，46 个 `memory-entry`）。截图 `home6_settings.png`（`seq=8`，`nonzero=2,919,714/2,962,440` = 98.56%）及 15s 后 `home6_settings2.png` 均视觉核验为真实渲染的 iOS 27.3 Settings 界面（`Settings`、`Apple Account`、`Airplane Mode`、`General`..`Wallpaper`）。
   - `UserEventAgent(11)` 成功加载 `com.apple.cts.plugin`（7,164 行，较 `home5` 的 2,012 行）并与 `dasd(21)`（94,404 行）建立 IPC 通信。
 - **剩余阻塞定位**：壁纸仍为黑色（`PRBPosterExtensionDataStore/59/{Extensions,GalleryCache}` 为空）。`lsd(31)` 日志显示 5 个 Poster `.appex` 与 6 个系统应用均因缺少 `_CodeSignature/CodeResources`（`iuwp-firmware -paths` 非递归）报 `MIInstallerErrorDomain 13`。
+
+## 2026-12-26 11:36:41 UTC+08:00 · Phase 5A · system mode 复用 IOAcceleratorES 并完善文件共享尾页
+
+- **GPU 端口路径**：移除 system-mode 对 `org.iuwp.gpu` bootstrap 服务的依赖。Metal 插件从 IOKit 枚举得到的 `IOAcceleratorES` send right 由 `iuwp_gpu_connect()` 持有到任务结束，`iuwp_gpu_command`/`iuwp_gpu_clear` 直接复用该端口；宿主仅在 `gpuService` 上接受这两类命令，并保留 GPU worker 的 trace。这样避免 backboardd 在 libxpc bootstrap lookup 阶段触发失败，同时不改变显示服务的 bootstrap 语义。
+- **Mach/VFS 共享**：`Process::capturePages` 现在能识别跨页连续文件映射、只读快照和精确的 padded EOF page；`entryFileTail` 在 system session 中作为第二个只读 descriptor 传输，`Files::ReadTail` 缓存独立 transport，避免把文件尾页误当作可写 live alias。`bootipc.c` 新增完整文件与非整页 EOF 的回归覆盖。
+- **固件清单**：在 CTS 插件之外补充 InputUI、MobilePhone、PosterBoard、Preferences、Spotlight、SpringBoard 及五个 Poster extension 的 `_CodeSignature` 目录，供后续安装器/PosterBoard 查询 `CodeResources`。
+- **验证**：`pwsh -NoProfile -ExecutionPolicy Bypass -File .\iNT\build.ps1 -SystemGpu` 成功；GPU worker/IOSurface/DirectComposition 集成测试成功；`trust_ports-gpu.exe` 成功；`iNT/tests/test_phase5a.py` **54/54** 通过。真实 24C69 system-mode 试跑确认各 system task 获得 `NVIDIA GeForce RTX 3050 Laptop GPU` channel，但在当前 90 秒/100 亿指令预算内仍为 `runtimeExitCode=125`、首帧与主屏 `unverified`，因此未把它宣称为全链路 UI 验收。`-SystemGpu -Test` 的额外失败仍是仓库既有 `tests/modules.py` 模块边界断言（`services` 依赖 `windows`），与本次改动无关。

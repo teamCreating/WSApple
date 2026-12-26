@@ -86,17 +86,31 @@ enum {
     send_msg = 1, receive_msg = 2, receive_timeout = 0x100
 };
 
+// Metal lends us its IOAcceleratorES send right. Keep one reference for the
+// lifetime of this task, independent of the registry iterator and the device.
+static uint32_t gpu;
+int iuwp_gpu_connect(uint32_t accelerator) {
+    if (!accelerator || !mach_task_self_) return -1;
+    uint32_t prior = __atomic_load_n(&gpu, __ATOMIC_ACQUIRE);
+    if (prior) return prior == accelerator ? 0 : -1;
+    if (mach_port_mod_refs(mach_task_self_, accelerator, 0, 1)) return -1;
+    if (__atomic_compare_exchange_n(&gpu, &prior, accelerator, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    mach_port_deallocate(mach_task_self_, accelerator);
+    return prior == accelerator ? 0 : -1;
+}
+
 static int exchange(Message *message, uint32_t id, uint32_t send_size, uint32_t reply_size) {
-    if (!bootstrap_port || !mach_task_self_) return -1;
+    if (!mach_task_self_) return -1;
     // The host reserves this kernel service for the lifetime of the task.
     // Retain one send right across COPY_SENDs, including idle input polls.
     // Leave failures uncached and release any competing first lookup.
-    static uint32_t display, gpu;
+    static uint32_t display;
     const int graphics = id == IUWP_GPU_COMMAND || id == IUWP_GPU_CLEAR;
     uint32_t *cached = graphics ? &gpu : &display;
     uint32_t server = __atomic_load_n(cached, __ATOMIC_ACQUIRE);
     if (!server) {
-        int lookup = bootstrap_look_up(bootstrap_port, graphics ? IUWP_GPU_SERVICE : IUWP_DISPLAY_SERVICE, &server);
+        if (graphics || !bootstrap_port) return -1;
+        int lookup = bootstrap_look_up(bootstrap_port, IUWP_DISPLAY_SERVICE, &server);
         if (lookup) return lookup;
         if (!server) return -1;
         uint32_t expected = 0;

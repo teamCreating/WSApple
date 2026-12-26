@@ -2067,7 +2067,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     self = [super init];
     if (!self) return 0;
     uint32_t pixel = 0;
-    if (!port || IORegistryEntryGetRegistryEntryID(port, &registry) || !registry ||
+    if (!port || IORegistryEntryGetRegistryEntryID(port, &registry) || !registry || iuwp_gpu_connect(port) ||
         iuwp_gpu_clear(&pixel, 1, 1, (IuwpClearColor){1, 0, 0, 1}) || pixel != 0xffff0000) {
         [self release];
         return 0;

@@ -19,6 +19,7 @@ static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot h
 static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page then read-only data
 static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
 static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
+static constexpr uint8_t entryFileTail = 0x51; // padded EOF page following entryFileReader
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -643,7 +644,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 const bool named = entry.purge && entry.purge->prefix;
                 auto length = uint32_t(entry.size() + (named || entry.dataOffset ? kPage : 0));
                 if (length > maxSessionPayload - total ||
-                    snapshots.size() >= maxSessionSections) return sendTooLarge;
+                    snapshots.size() + (entry.fileTail ? 2 : 1) > maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
                 if (entry.surface) {
                     temporary = entry.surface->address;
@@ -657,6 +658,28 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     snapshots.push_back(std::move(view));
                 }
                 total += length;
+                if (entry.fileTail) {
+                    if (bytes.size() > 65536 - 16) return sendTooLarge;
+                    auto tailAddress = readerAddress(entry.fileTail, kPage, 0);
+                    if (!tailAddress || !entry.fileTransport || length <= kPage) return sendInvalidMemory;
+                    length -= kPage;
+                    snapshots.push_back(entry.fileTail);
+                    bytes.insert(bytes.begin() + offset + 16, 16, 0);
+                    d = bytes.data() + offset;
+                    auto extra = d + 16;
+                    const uint32_t page = kPage;
+                    std::memcpy(extra, &tailAddress, 8);
+                    extra[9] = 1;
+                    extra[10] = entryFileTail;
+                    extra[11] = 1;
+                    std::memcpy(extra + 12, &page, 4);
+                    rest = std::span(bytes).subspan(offset + 32);
+                    ++i;
+                    ++n;
+                    auto size = uint32_t(bytes.size());
+                    std::memcpy(bytes.data() + 24, &n, 4);
+                    std::memcpy(bytes.data() + 4, &size, 4);
+                }
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
@@ -1106,6 +1129,25 @@ void pollShared(uint32_t requested = 0) {
                         }
                         if (d[10]) {
                             if (named || displaced) length -= kPage;
+                            const auto prefixLength = length;
+                            std::shared_ptr<void> tail;
+                            if (fileReader && i + 1 < n && rest.size() >= 16 && rest[10] == entryFileTail) {
+                                auto tailAddress = field<uint64_t>(rest.data());
+                                if (!tailAddress || rest[8] != 1 || rest[9] != 1 || rest[11] != 1 ||
+                                    field<uint32_t>(rest.data() + 12) != kPage ||
+                                    kPage > maxSessionPayload - total || ++sections > maxSessionSections)
+                                    throw std::runtime_error("invalid shared file tail");
+                                tail = session.mapping(tailAddress, kPage);
+                                if (!tail) throw std::runtime_error("failed to import shared file tail");
+                                total += kPage;
+                                length += kPage;
+                                // restorePort will shrink the prefix descriptor and reset rest.
+                                auto end = size_t(d - e.bytes.data()) + 16;
+                                e.bytes.erase(e.bytes.begin() + end, e.bytes.begin() + end + 16);
+                                size -= 16;
+                                --n;
+                                std::memcpy(e.bytes.data() + 24, &n, 4);
+                            }
                             if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
                                 throw std::runtime_error("shared memory entry quota exceeded");
                             auto alias = newName();
@@ -1122,8 +1164,9 @@ void pollShared(uint32_t requested = 0) {
                                         throw std::runtime_error("invalid shared entry data offset");
                                     data += kPage;
                                 }
-                                for (size_t p = 0; p < length; p += kPage)
+                                for (size_t p = 0; p < prefixLength; p += kPage)
                                     imported.shared.emplace_back(view, data + p);
+                                if (tail) imported.shared.push_back(std::move(tail));
                             } else {
                                 imported.bytes.resize(length);
                                 std::memcpy(imported.bytes.data(), view.get(), length);

@@ -46,7 +46,6 @@ class KernelMessages {
         if (name && *name == "com.apple.trustd") port = trustPort;
         if (name && *name == "com.apple.securityd") port = keychainPort;
         if (name && *name == IUWP_DISPLAY_SERVICE) port = presentPort;
-        if (name && *name == IUWP_GPU_SERVICE) port = gpuPort;
         auto body = port ? ioswine::xpc::reply(0, true, pid, 1) : ioswine::xpc::reply(name ? 124 : 22);
         uint32_t size = uint32_t(body.size()) + (port ? 40u : 24u);
         uint32_t header[] = {(18u << 8) | (port ? 0x80000000u : 0u), size, 0, m.local, 0, 0x20000000,
@@ -747,7 +746,7 @@ public:
         return kr ? response(m, kr) : portReply(m, name);
     }
     std::function<bool(Bytes)> trustedCodeHash;
-    uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0, gpuPort = 0;
+    uint32_t displayPort = 0, renderPort = 0, frontBoardPort = 0, hidPort = 0, presentPort = 0;
     uint32_t trustPort = 0, keychainPort = 0;
     bool serviceEndpoint(uint32_t name) const {
         return name && (name == frontBoardPort || name == hidPort || name == trustPort || name == keychainPort);

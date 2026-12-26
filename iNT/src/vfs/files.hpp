@@ -93,7 +93,13 @@ class Files {
         std::shared_ptr<void> source;
         size_t valid = 0;
         alignas(64) std::array<uint8_t, idroid::vm::kPage> bytes{};
-        void refresh() { std::memcpy(bytes.data(), source.get(), valid); }
+        // Allocate a session page only when the file is exported. Keep the
+        // zero padding private to the page, even after a later file write.
+        std::shared_ptr<void> transport;
+        void refresh() {
+            std::memcpy(bytes.data(), source.get(), valid);
+            if (transport) std::memcpy(transport.get(), bytes.data(), valid);
+        }
     };
     std::vector<std::weak_ptr<ReadTail>> readTails;
 
@@ -967,6 +973,7 @@ public:
         std::shared_ptr<void> handle;
         void* base;
         uint64_t length;
+        std::weak_ptr<ReadTail> tail{};
         void operator()(void* view) const noexcept { UnmapViewOfFile(view); }
     };
 
@@ -1028,6 +1035,7 @@ public:
             std::erase_if(readTails, [](const auto& weak) { return weak.expired(); });
             readTails.push_back(page);
             tail = {page, page->bytes.data()};
+            if (auto reader = std::get_deleter<FileReader>(out)) reader->tail = page;
         }
         return status;
     }

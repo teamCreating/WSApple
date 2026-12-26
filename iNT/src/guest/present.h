@@ -4,7 +4,6 @@
 #include "../../third_party/ioswine/layer_scene.h"
 
 #define IUWP_DISPLAY_SERVICE "org.iuwp.display"
-#define IUWP_GPU_SERVICE "org.iuwp.gpu"
 #define IUWP_PRESENT_FRAME 1u
 #define IUWP_POLL_POINTER 2u
 #define IUWP_POLL_INPUT 3u
@@ -137,6 +136,7 @@ extern "C" {
 // Keep the buffer readable and unchanged until this call returns. Zero means success.
 int iuwp_submit_frame(const void *bgra, unsigned width, unsigned height, unsigned stride);
 uint32_t iuwp_gpu_command(IuwpGpuRequest request);
+int iuwp_gpu_connect(uint32_t accelerator);
 int iuwp_gpu_clear(void *bgra, uint32_t width, uint32_t height, IuwpClearColor color);
 // Consecutive screen-sized, tightly packed textures, back to front.
 int iuwp_submit_retained(const void *bgra, IuwpList list, const void *edges,
