@@ -2627,3 +2627,7 @@ Kept the Windows handle and slot together through worker operations, shared plis
 ## 2026-12-26 20:22:31 UTC+08:00 · Unify APFS volume selection and firmware decoding paths
 
 Both APFS consumers now resolve the same volume index and load attributes through one reader. They preserve separate subtree filtering, payload and resource fork policies. The new test first reproduced a failed in-memory read when the old root was superseded. It now matches streaming on regular and superseded volumes. Also shared the V3/V5 slide loop, literal and value FSE transitions and AEA root verification. Compared both AEA APIs on four formats before and after the change. All 20 runnable firmware tests passed, including last-word and empty-page slides. The external Cryptex inspection remained ignored.
+
+## 2026-12-26 20:25:12 UTC+08:00 · Reuse Darwin suffix validation, app paths and VM execution helpers
+
+Compared cache suffix boundary and alias fixtures in both implementations before switching the workspace to the existing ABI predicate. Activation and launch now share isolated roots and home paths without creating data during lookup. Internal and guest reads share one page fragment copier while protection checks remain at the caller. Dynarmic binds execution state once for both run and step. Workspace, ABI, IPC, Phase 1, execution, loader, Phase 3 IPC, Phase 4 files and VM suites passed, including partial file tails, zero filling, cross-page protection faults and internal reads.

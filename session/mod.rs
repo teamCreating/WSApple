@@ -90,9 +90,13 @@ pub(crate) fn initialize_default(fw: &Firmware, environments: &Path) -> Result<P
     volume(fw, &environments.join("default"))
 }
 
-fn ios_home(data: &Path, identifier: &str) -> Result<PathBuf> {
+fn home_path(data: &Path, identifier: &str) -> PathBuf {
     // Use the same bundle key and container layout as iNT/tools/ipa.py.
-    let home = data.join(key(identifier)).join("data");
+    data.join(key(identifier)).join("data")
+}
+
+fn ios_home(data: &Path, identifier: &str) -> Result<PathBuf> {
+    let home = home_path(data, identifier);
     for relative in include_str!("../iNT/tools/container.paths").lines() {
         create_dir(&home.join(relative))?;
     }
@@ -100,6 +104,11 @@ fn ios_home(data: &Path, identifier: &str) -> Result<PathBuf> {
 }
 
 impl Workspace {
+    fn isolated_root(&self, name: &str) -> Result<PathBuf> {
+        ensure!(!name.trim().is_empty(), "empty environment name");
+        Ok(self.environments.join("isolated").join(key(name)))
+    }
+
     /// Look up an existing application home without provisioning a volume.
     pub fn activation_home(dir: &Path, env: &Environment, app: &str) -> Result<Option<PathBuf>> {
         if matches!(env, Environment::Temporary) {
@@ -109,16 +118,10 @@ impl Workspace {
         ws.ios_installation(app)?;
         let data = match env {
             Environment::Default => ws.default_data,
-            Environment::Isolated(name) => {
-                ensure!(!name.trim().is_empty(), "empty environment name");
-                ws.environments
-                    .join("isolated")
-                    .join(key(name))
-                    .join("Data")
-            }
+            Environment::Isolated(name) => ws.isolated_root(name)?.join("Data"),
             Environment::Temporary => return Ok(None),
         };
-        let home = data.join(key(app)).join("data");
+        let home = home_path(&data, app);
         if !home.try_exists()? {
             return Ok(None);
         }
@@ -160,10 +163,7 @@ impl Workspace {
         let mut temporary = None;
         let root = match &environment {
             Environment::Default => self.environments.join("default"),
-            Environment::Isolated(name) => {
-                ensure!(!name.trim().is_empty(), "empty environment name");
-                self.environments.join("isolated").join(key(name))
-            }
+            Environment::Isolated(name) => self.isolated_root(name)?,
             Environment::Temporary => {
                 let base = self.environments.join("temporary");
                 create_dir(&base)?;

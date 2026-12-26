@@ -1111,6 +1111,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "windows-sys",
+ "wsapple-abi",
  "wsapple-ipc",
  "wsm-fwprep",
  "zip",

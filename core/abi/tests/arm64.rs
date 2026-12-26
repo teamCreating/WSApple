@@ -69,6 +69,9 @@ fn page_bounds_and_cache_protections() {
     assert!(!mapped(page + 1, PROT_READ));
     assert!(!mapped(u64::MAX - page + 1, PROT_READ));
     assert!(valid_suffix(".01.data"));
+    assert!(valid_suffix(".a"));
+    assert!(valid_suffix(".123456789012345678901234567890"));
+    assert!(!valid_suffix(".1234567890123456789012345678901"));
     for invalid in ["", ".", "..", "../bin", ".01.", ".a\0b", ".a:b"] {
         assert!(!valid_suffix(invalid));
     }

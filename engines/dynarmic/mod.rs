@@ -217,13 +217,7 @@ impl DynarmicCpu {
         unsafe { ffi::wsm_dynarmic_clear_exclusive_state(self.jit) }
     }
 
-    /// Return Halted(0) on quantum expiration so a task can rotate guest threads.
-    pub(crate) fn run_slice(
-        &mut self,
-        vm: &mut VmSpace,
-        clock: &HostClock,
-        ctx: &mut ThreadContext,
-    ) -> StepExit {
+    fn prepare_execution(&mut self, vm: &mut VmSpace, clock: &HostClock, ctx: &ThreadContext) {
         // Re-bind live pointers in case caller moved VmSpace/HostClock on the stack.
         self.bridge.vm = vm as *mut VmSpace;
         self.bridge.clock = clock as *const HostClock;
@@ -235,7 +229,7 @@ impl DynarmicCpu {
         }
 
         self.load_context(ctx);
-        let reason = unsafe {
+        unsafe {
             ffi::wsm_dynarmic_clear_halt(
                 self.jit,
                 ffi::HALT_STEP
@@ -243,6 +237,18 @@ impl DynarmicCpu {
                     | ffi::HALT_USER_DEFINED_1
                     | ffi::HALT_USER_DEFINED_2,
             );
+        }
+    }
+
+    /// Return Halted(0) on quantum expiration so a task can rotate guest threads.
+    pub(crate) fn run_slice(
+        &mut self,
+        vm: &mut VmSpace,
+        clock: &HostClock,
+        ctx: &mut ThreadContext,
+    ) -> StepExit {
+        self.prepare_execution(vm, clock, ctx);
+        let reason = unsafe {
             // Dynarmic services IC IVAU/IALLU before returning. Resume at the
             // saved PC only for a pure invalidation, never swallow another event.
             loop {
@@ -265,26 +271,8 @@ impl DynarmicCpu {
         clock: &HostClock,
         ctx: &mut ThreadContext,
     ) -> StepExit {
-        self.bridge.vm = vm as *mut VmSpace;
-        self.bridge.clock = clock as *const HostClock;
-        self.bridge.pending_exit = None;
-        vm.last_fault = None;
-
-        for (base, size) in vm.take_icache_invalidations() {
-            self.invalidate_cache_range(base, size);
-        }
-
-        self.load_context(ctx);
-        let reason = unsafe {
-            ffi::wsm_dynarmic_clear_halt(
-                self.jit,
-                ffi::HALT_STEP
-                    | ffi::HALT_MEMORY_ABORT
-                    | ffi::HALT_USER_DEFINED_1
-                    | ffi::HALT_USER_DEFINED_2,
-            );
-            ffi::wsm_dynarmic_step(self.jit)
-        };
+        self.prepare_execution(vm, clock, ctx);
+        let reason = unsafe { ffi::wsm_dynarmic_step(self.jit) };
         self.finish(vm, ctx, reason, true)
     }
 

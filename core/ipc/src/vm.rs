@@ -316,6 +316,24 @@ impl PageEntry {
         }
     }
 
+    // Protection and fault handling belong to the caller. Bytes beyond
+    // the end of a file-backed page read as zero, as do lazy zero pages.
+    #[inline]
+    fn copy_fragment(&self, offset: usize, dst: &mut [u8]) {
+        debug_assert!(offset + dst.len() <= GUEST_PAGE_SIZE as usize);
+        if let Some((ptr, valid_len)) = self.read_ptr() {
+            let copied = valid_len.saturating_sub(offset).min(dst.len());
+            if copied > 0 {
+                // SAFETY: read_ptr covers valid_len bytes and the destination
+                // is a separate caller-owned buffer.
+                unsafe { std::ptr::copy_nonoverlapping(ptr.add(offset), dst.as_mut_ptr(), copied) };
+                dst[copied..].fill(0);
+                return;
+            }
+        }
+        dst.fill(0);
+    }
+
     /// Used after materialization. The caller must handle protection checks.
     fn writable_ptr(&self) -> *mut u8 {
         match &self.backing {
@@ -1188,25 +1206,7 @@ impl VmSpace {
                 });
                 return false;
             }
-            if let Some((ptr, valid_len)) = entry.read_ptr() {
-                if off < valid_len {
-                    let avail = (valid_len - off).min(step);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ptr.add(off),
-                            dst.as_mut_ptr().add(pos),
-                            avail,
-                        );
-                    }
-                    if avail < step {
-                        dst[pos + avail..pos + step].fill(0);
-                    }
-                } else {
-                    dst[pos..pos + step].fill(0);
-                }
-            } else {
-                dst[pos..pos + step].fill(0);
-            }
+            entry.copy_fragment(off, &mut dst[pos..pos + step]);
             cur += step as u64;
             pos += step;
         }
@@ -1292,25 +1292,7 @@ impl VmSpace {
             let Some(entry) = self.pages.get(&vpn) else {
                 return false;
             };
-            if let Some((ptr, valid_len)) = entry.read_ptr() {
-                if off < valid_len {
-                    let avail = (valid_len - off).min(step);
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            ptr.add(off),
-                            dst.as_mut_ptr().add(pos),
-                            avail,
-                        );
-                    }
-                    if avail < step {
-                        dst[pos + avail..pos + step].fill(0);
-                    }
-                } else {
-                    dst[pos..pos + step].fill(0);
-                }
-            } else {
-                dst[pos..pos + step].fill(0);
-            }
+            entry.copy_fragment(off, &mut dst[pos..pos + step]);
             cur += step as u64;
             pos += step;
         }

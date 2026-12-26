@@ -8,6 +8,31 @@ const RX: u32 = PROT_READ | PROT_EXEC;
 const ALL: u32 = RW | PROT_EXEC;
 const ALIAS: u64 = BASE + 128 * PAGE;
 
+#[cfg(windows)]
+#[test]
+fn partial_file_reads_zero_fill_across_pages_and_keep_guest_faults() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial");
+    let mut bytes = vec![0; PAGE as usize + 2];
+    bytes[PAGE as usize - 1..].copy_from_slice(b"abc");
+    std::fs::write(&path, bytes).unwrap();
+    let file = wsm::vm::MappedFile::open_readonly(&path).unwrap();
+    let mut vm = VmSpace::new();
+    vm.map_file_fixed(BASE, 3 * PAGE, file, 0, PROT_READ, RW, true).unwrap();
+    let start = BASE + PAGE - 1;
+    let mut dst = [0xff; 5];
+    assert!(vm.guest_read_bytes(start, &mut dst));
+    assert_eq!(&dst, b"abc\0\0");
+    dst.fill(0xff);
+    assert!(vm.read_bytes(BASE + 2 * PAGE - 2, &mut dst));
+    assert_eq!(dst, [0; 5]);
+    vm.protect(BASE + PAGE, PAGE, PROT_NONE).unwrap();
+    assert!(!vm.guest_read_bytes(start, &mut dst));
+    assert_eq!(vm.last_fault.as_ref().unwrap().addr, BASE + PAGE);
+    assert!(vm.read_bytes(start, &mut dst));
+    assert_eq!(&dst, b"abc\0\0");
+}
+
 #[test]
 fn high_xzm_reservation_splits_on_replace_and_unmap() {
     let mut vm = VmSpace::new();

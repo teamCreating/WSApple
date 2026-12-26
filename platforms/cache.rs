@@ -47,12 +47,7 @@ fn read_members(main: &Path) -> Result<Vec<(PathBuf, String)>> {
     for entry in parse_subcache_entries(&bytes, &header)? {
         let suffix = entry.file_suffix;
         ensure!(
-            (2..=31).contains(&suffix.len())
-                && suffix.starts_with('.')
-                && !suffix.ends_with('.')
-                && suffix
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')),
+            wsapple_abi::valid_suffix(&suffix),
             "invalid subcache suffix {suffix:?}"
         );
         ensure!(
@@ -81,6 +76,12 @@ mod tests {
         data[0x188..0x18c].copy_from_slice(&0x200u32.to_le_bytes());
         data[0x18c..0x190].copy_from_slice(&2u32.to_le_bytes());
         data[0x218..0x220].copy_from_slice(b".01.data");
+        for suffix in [".a", ".123456789012345678901234567890"] {
+            let mut good = data;
+            good[0x250..0x250 + suffix.len()].copy_from_slice(suffix.as_bytes());
+            fs::write(&path, good)?;
+            assert_eq!(members(&path)?.len(), 2);
+        }
         for suffix in [
             ".01.DATA",
             ".01.",
