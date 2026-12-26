@@ -1460,6 +1460,9 @@ static int localPortReferences() {
     CHECK(!trap(M__kernelrpc_mach_port_allocate_trap, {task, 3, 0}));
     const auto set = guest.words[0];
     CHECK(refs(set, 3, 1) && refs(set, 1, 0));
+    CHECK(!app.messageReady(set, true));
+    CHECK(!trap(M__kernelrpc_mach_port_insert_member_trap, {task, port, set}));
+    CHECK(!app.messageReady(port, true) && !app.messageReady(set, true));
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 20}));
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, port, port, 19}));
     CHECK(refs(port, 0, 2) && refs(port, 1, 1) && refs(port, 4, 0));
@@ -1468,11 +1471,13 @@ static int localPortReferences() {
     std::memcpy(guest.words, packet, sizeof packet);
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}));
     CHECK(refs(port, 0, 2) && refs(reply, 2, 0));
+    CHECK(app.messageReady(port) && app.messageReady(set));
     CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, port}) && !app.blocking);
     const auto once = guest.words[2];
     CHECK(once && refs(once, 2, 1) && refs(once, 0, 0));
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, port, 1, UINT32_MAX}));
     CHECK(refs(port, 4, 2) && refs(port, 0, 0) && refs(port, 1, 0));
+    CHECK(!app.messageReady(port) && app.messageReady(port, true) && !app.messageReady(set, true));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 1));
     CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, port}) && refs(port, 4, 0, 15));
     return 0;
@@ -2089,15 +2094,26 @@ static int bootTaskNames() {
         auto child = supervisor.copyBootstrap(mailbox, {21, 501, 501, 3});
         SessionIpc sender;
         CHECK(child.name && sender.bootChild(child) && sender.publishImage(3, {4, 5, 6}));
+        // Queue both messages before transferring the receiver. Neither
+        // delivery can rely on another wake event or a periodic poll.
+        const uint32_t first[]{19, 24, child.name, 0, 0, 44};
+        const uint32_t second[]{19, 24, child.name, 0, 0, 45};
+        CHECK(!send(sender, first) && !send(sender, second));
         const uint32_t transfer[]{0x80000012, 40, destination, 0, 0, 43, 1, mailbox, 0, 16 << 16};
         CHECK(!send(supervisor, transfer) && !receive(reply));
         auto inbox = guest.words[7];
         CHECK(inbox && app.canReceive(inbox));
-        const uint32_t message[]{19, 24, child.name, 0, 0, 44};
-        CHECK(!send(sender, message));
+        CHECK(app.nextTimer() <= std::chrono::steady_clock::now());
+        app.fireTimers();
+        CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
+        CHECK(trap(M_mach_msg_trap, {0, 0x106, 0, 8, inbox}) == idroid::ipc::MACH_RCV_TOO_LARGE);
+        CHECK(guest.words[1] == 24 && app.messageSize(inbox) == 24);
         // Being queued does not constitute delivery of the sender's identity.
         CHECK(trap(M_task_name_for_pid, {task, 21, 512}) == 5 && !guest.words[128]);
-        CHECK(!receive(inbox) && guest.words[5] == 44);
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}) && guest.words[5] == 44);
+        CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}) && guest.words[5] == 45);
+        CHECK(!app.messageReady(inbox));
         CHECK(!trap(M_task_name_for_pid, {task, 21, 512}));
         peerName = guest.words[128];
         CHECK(peerName && peerName != task);

@@ -970,7 +970,7 @@ void pollShared(uint32_t requested = 0) {
             watch(name, port);
             continue;
         }
-        port.pendingMessages = 0;
+        const auto pending = std::exchange(port.pendingMessages, 0u);
         bytes.resize(65536);
         auto kr = session.poll(port.shared, bytes, aux);
         if (kr == idroid::ipc::MACH_RCV_TIMED_OUT) {
@@ -1181,6 +1181,9 @@ void pollShared(uint32_t requested = 0) {
         pendingSessionBytes += e.sectionBytes;
         queued += size + e.aux.size() + e.portNames.size() * 4;
         port.queue.push_back(std::move(e));
+        // Only an empty-to-nonempty transition signals the receiver. Keep
+        // the rest of a known burst ready without pulling it out of WSM.
+        if (pending > 1) port.pendingMessages = pending - 1;
     }
     if (count) checkBootQueues(std::span(batch).first(count), dead);
     if (session.lost()) {

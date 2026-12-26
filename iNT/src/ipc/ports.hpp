@@ -272,12 +272,33 @@ class Ports {
         list.push_back(member);
         return success;
     }
+    bool readyQueue(const Port& port) const {
+        return !port.queue.empty() || (port.pendingMessages && canPollQueue(port));
+    }
+    uint32_t readyMember(const std::vector<uint32_t>& members) const {
+        for (auto member : members)
+            if (readyQueue(ports.at(member))) return member;
+        return 0;
+    }
     uint32_t readyPort(uint32_t name) const {
         auto it = sets.find(name);
-        if (it == sets.end()) return canReceive(name) ? name : 0;
-        for (auto member : it->second)
-            if (!ports.at(member).queue.empty() || ports.at(member).pendingMessages) return member;
-        return 0;
+        if (it != sets.end()) return readyMember(it->second);
+        return canReceive(name) ? name : 0;
+    }
+    enum class ReceiveState { invalid, empty, ready };
+    ReceiveState receiveState(uint64_t name) const {
+        if (name > UINT32_MAX) return ReceiveState::invalid;
+        if (auto it = ports.find(uint32_t(name)); it != ports.end()) {
+            if (it->second.transit) return ReceiveState::invalid;
+            return readyQueue(it->second) ? ReceiveState::ready : ReceiveState::empty;
+        }
+        auto set = sets.find(uint32_t(name));
+        if (set == sets.end()) return ReceiveState::invalid;
+        return readyMember(set->second) ? ReceiveState::ready : ReceiveState::empty;
+    }
+    void fetchSharedHead(uint32_t member) {
+        const auto& port = ports.at(member);
+        if (port.pendingMessages && port.queue.empty()) pollShared(member);
     }
 
     uint32_t copySendRight(uint32_t name) {
@@ -1156,6 +1177,8 @@ class Ports {
                 if (drop) destroy(name);
                 else {
                     it->second.transit = 0;
+                    // A queue transferred while nonempty will not get a new wake edge.
+                    if (it->second.shared && systemTransport()) sessionPoll = Clock::now();
                     // Only a port-destroyed notification to its creator
                     // reestablishes the service port's original strict guard.
                     if (envelope.backupNotification && it->second.launchGuard && selfPid == 1) {
@@ -1933,7 +1956,7 @@ class Ports {
         using namespace idroid::ipc;
         auto member = readyPort(m.rcv_name);
         if (!member) return sets.contains(m.rcv_name) ? MACH_RCV_TIMED_OUT : MACH_RCV_INVALID_NAME;
-        if (ports.at(member).pendingMessages) pollShared(member);
+        fetchSharedHead(member);
         auto it = ports.find(member);
         auto& q = it->second.queue;
         if (q.empty()) return MACH_RCV_TIMED_OUT;
@@ -2254,7 +2277,7 @@ public:
             if (w.signalled || !semaphores.contains(w.name) || w.deadline <= Clock::now()) return true;
         for (auto& w : receivers) {
             auto name = w.message.rcv_name;
-            if (!receivable(name) || messageReady(name) || (w.sharedReply && sessionDisconnected) ||
+            if (receiveState(name) != ReceiveState::empty || (w.sharedReply && sessionDisconnected) ||
                 w.deadline <= Clock::now()) return true;
         }
         return false;
@@ -2280,8 +2303,9 @@ public:
         for (auto it = receivers.begin(); it != receivers.end();) {
             auto name = it->message.rcv_name;
             uint32_t result;
-            if (!receivable(name)) result = MACH_RCV_PORT_DIED;
-            else if (messageReady(name)) result = receive(guest, it->message, it->auxBuffer, it->auxCapacity);
+            auto state = receiveState(name);
+            if (state == ReceiveState::invalid) result = MACH_RCV_PORT_DIED;
+            else if (state == ReceiveState::ready) result = receive(guest, it->message, it->auxBuffer, it->auxCapacity);
             else if (it->sharedReply && sessionDisconnected) {
                 // Losing the transport also loses the outbound send-once right.
                 // Deliver its notification on the still-valid local receive right.
@@ -2318,9 +2342,9 @@ public:
         auto& messages = ports.at(member).queue;
         return messages.empty() ? 0 : messages.front().bytes.size();
     }
-    bool messageReady(uint64_t name) const {
-        auto member = name <= UINT32_MAX ? readyPort(uint32_t(name)) : 0;
-        return member && (!ports.at(member).queue.empty() || ports.at(member).pendingMessages);
+    bool messageReady(uint64_t name, bool includeVanished = false) const {
+        auto state = receiveState(name);
+        return state == ReceiveState::ready || (includeVanished && state == ReceiveState::invalid);
     }
     template<class Guest, class Event>
     void deliver(Guest& guest, Event& e, uint64_t& top, uint64_t& bottom, bool downward = true) {
@@ -2331,7 +2355,7 @@ public:
             e.fflags = 0;
             return;
         }
-        if (member && ports.at(member).pendingMessages) pollShared(member);
+        if (member) fetchSharedHead(member);
         auto size = member && !ports.at(member).queue.empty() ? ports.at(member).queue.front().bytes.size() : 0;
         auto aux = size ? ports.at(member).queue.front().aux.size() : 0;
         auto total = size + trailerSize(e.fflags) + aux;
