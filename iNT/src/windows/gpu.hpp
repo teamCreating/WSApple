@@ -49,6 +49,9 @@ public:
         destroy = lookup<Close>("wsm_reims_close_v1");
         submit = lookup<Submit>("wsm_reims_command_v1");
     }
+    using CopyShared = uint32_t (*)(void*, uint32_t, void*, uint32_t, uint32_t, uint32_t,
+                                    uint32_t, const uint8_t*, uint32_t);
+    CopyShared copyShared() const { return lookup<CopyShared>("wsm_reims_scanout_v1"); }
     using Submit = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, const uint8_t*, uint32_t,
                                 uint32_t, uint32_t, uint8_t*);
     using Clear = int (*)(uint32_t, uint32_t, uint32_t, double, double, double, double, uint8_t*);

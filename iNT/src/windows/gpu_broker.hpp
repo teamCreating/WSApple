@@ -21,6 +21,24 @@ struct ScanoutBridge : Bridge {
     uint64_t luid = required<uint64_t(*)()>("wsm_reims_adapter_luid_v1")();
 };
 
+inline bool makeSharedTexture(ID3D11Device* device, ComPtr<ID3D11Texture2D>& image,
+                              Handle& handle, uint32_t w, uint32_t h) {
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w;
+    d.Height = h;
+    d.ArraySize = d.MipLevels = d.SampleDesc.Count = 1;
+    d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+    d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+    ComPtr<IDXGIResource1> resource;
+    HANDLE hnd = nullptr;
+    if (FAILED(device->CreateTexture2D(&d, nullptr, image.GetAddressOf())) || FAILED(image.As(&resource)) ||
+        FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
+                                            nullptr, &hnd))) return false;
+    handle.reset(hnd);
+    return true;
+}
+
 class Broker {
     struct Texture {
         ComPtr<ID3D11Texture2D> image;
@@ -40,20 +58,9 @@ class Broker {
     uint64_t serial = 0, sequence = 0, allocated = 0;
 
     bool make(Texture& t, uint32_t w, uint32_t h) {
-        D3D11_TEXTURE2D_DESC d{};
-        d.Width = t.width = w;
-        d.Height = t.height = h;
-        d.ArraySize = d.MipLevels = d.SampleDesc.Count = 1;
-        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        d.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
-        ComPtr<IDXGIResource1> resource;
-        HANDLE hnd = nullptr;
-        if (FAILED(device->CreateTexture2D(&d, nullptr, t.image.GetAddressOf())) || FAILED(t.image.As(&resource)) ||
-            FAILED(resource->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-                                                nullptr, &hnd))) return false;
-        t.handle.reset(hnd);
-        return true;
+        t.width = w;
+        t.height = h;
+        return makeSharedTexture(device.Get(), t.image, t.handle, w, h);
     }
     bool ready(uint64_t ticket) {
         if (!ticket) return true;

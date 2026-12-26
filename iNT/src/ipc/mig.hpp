@@ -780,6 +780,7 @@ public:
     PlayAudio playAudio;
     ClearTexture clearTexture;
     GpuCommand gpuCommand;
+    GpuScanout gpuScanout;
     std::vector<uint8_t> gpuData;
     std::vector<uint8_t> gpuPixels;
     std::vector<float> audioSamples;
@@ -994,9 +995,14 @@ public:
             if (address || !handle || format != IUWP_BGRA_PREMULTIPLIED || !width || !height ||
                 width > maxSide || height > maxSide || uint64_t(width) * height > maxBytes / 4)
                 return response(m, invalidArgument);
-            Frame frame{width, height, std::vector<uint8_t>(size_t(width) * height * 4), 1};
-            if (!gpuCommand(IuwpReadAspect, handle, 0, {}, width, height, frame.bgra))
-                return response(m, 5);
+            Frame frame{};
+            frame.width = width;
+            frame.height = height;
+            if (!gpuScanout || !gpuScanout(handle, frame)) {
+                frame.bgra.resize(size_t(width) * height * 4);
+                if (!gpuCommand(IuwpReadAspect, handle, 0, {}, width, height, frame.bgra))
+                    return response(m, 5);
+            }
             retained = {};
             frame.imeCaret = caret;
             frame.metalDrawable = true;

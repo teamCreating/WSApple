@@ -116,3 +116,49 @@ the same x64 host and guest test binary. Medians across eight runs per variant w
 The faster guest leaves less time for the window to paint each submission.
 This clear-only workload isolates drawable presentation. It cannot establish
 performance in shader-heavy games, UIKit scrolling or SpringBoard.
+
+### GPU-resident iOS window presentation
+
+Rebuild both the bridge DLL and the iOS host using the GPU checks above.
+Windowed Metal applications automatically use the shared path when the DLL
+exports `wsm_reims_scanout_v1` and the adapter supports it. The system GPU
+broker can also feed its existing shared IOSurface tickets to the D3D12 presenter.
+No application identifier or shader-specific rule selects this path.
+
+The pinned Vulkan runtime imports D3D11 NT textures. The host allocates these
+on the Vulkan adapter by LUID and opens the same allocations in D3D12.
+The guest can address its render target but cannot name the host pool's
+textures. For a newly created BGRA drawable with a final-pass hint, Vulkan
+records the immutable snapshot copy in the render command buffer. Other
+resident BGRA drawables use a separate GPU copy at presentation.
+
+The producer waits for Vulkan completion before publishing a handle.
+D3D12 copies the texture into a two-buffer DXGI flip chain attached to the
+window's DirectComposition visual. The producer can reuse a pool slot only
+after the window and pending frame let go and the queue fence retires the
+copy. The pool holds at most five textures. This removes CPU pixel readback
+and re-upload during supported presentation. GPU copies and a synchronous
+Vulkan completion wait remain.
+
+With tracing enabled, look for `backend=d3d12 upload=0`. The benchmark reports
+`d3d12_paints` alongside total paints. On a D3D12 failure the existing D3D11
+surface can display the shared frame. The application stops recycling slots
+when the consumer cannot guarantee their retirement. Unavailable sharing,
+legacy DLLs and explicit CPU captures use readback. CPU-backed UIKit
+content keeps its original presentation path.
+
+[16 alternating runs on 24C69](ios-d3d12-24C69.csv) used the same x64 host,
+runtime, ARM64 guest and 390 × 844 clear workload. The baseline DLL was
+rebuilt from 948c444. Each variant ran eight times in ABBA and BAAB order
+repeated twice. These are medians with tracing enabled.
+
+| Metric | Readback | Shared D3D12 |
+| --- | ---: | ---: |
+| Guest commits per second | 387.93 | 731.89 |
+| Window paints per second | 373.30 | 681.03 |
+| Time for 600 guest frames | 1.548 s | 0.820 s |
+
+All 4,464 measured paints on the shared path reported zero upload bytes.
+Paint counts include updates on an isolated desktop and can differ from
+the number of guest submissions. These results do not measure monitor
+refresh, input latency, game FPS or full system boot performance.

@@ -144,6 +144,7 @@ struct Mounts {
     PlayAudio playAudio;
     ClearTexture clearTexture;
     GpuCommand gpuCommand;
+    GpuScanout gpuScanout;
     bool metalPlugin = false;
     std::string gpuName;
     SceneVisibility* visibility = nullptr;

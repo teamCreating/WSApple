@@ -1331,7 +1331,8 @@ int wmain(int argc, wchar_t** argv) {
             iuwp::AudioOutput audio(trace);
             auto application = mounts;
             std::function<std::string()> gpuName;
-            application.clearTexture = iuwp::gpuClear(trace, gpuName, application.gpuCommand);
+            application.clearTexture = iuwp::gpuClear(trace, gpuName, application.gpuCommand,
+                                                       window ? &application.gpuScanout : nullptr);
             if (application.clearTexture && !mounts.runtime.empty()) {
                 std::wstring plugin, info;
                 if (iuwp::Mounts::resolve(mounts.runtime, "iUWPGPU.bundle/iUWPGPU", plugin) ||

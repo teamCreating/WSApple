@@ -2,6 +2,7 @@
 #pragma once
 #include "../runtime/display.hpp"
 #include "gpu_adapter.hpp"
+#include "metal_swapchain.hpp"
 #include "texture_damage.hpp"
 #include <d3d11.h>
 #include <d3d11_1.h>
@@ -21,6 +22,7 @@ class CompositionLayers {
         ComPtr<IDCompositionVisual> visual;
         ComPtr<IDCompositionSurface> surface;
         std::shared_ptr<void> shared;
+        std::unique_ptr<MetalSwapChain> chain;
         uint64_t sharedLuid = 0;
         TextureBands dirty{};
         TextureScroll copy{};
@@ -60,6 +62,7 @@ class CompositionLayers {
     ComPtr<IDCompositionDevice> device;
     ComPtr<IDCompositionTarget> target;
     ComPtr<IDCompositionVisual> root;
+    bool disableSwapChain = false;
     bool visible = false, initialized = false, unavailable = false;
     HWND targetWindow = nullptr;
     uint64_t adapterLuid = 0;
@@ -83,6 +86,7 @@ class CompositionLayers {
         gpu.Reset();
         targetWindow = nullptr;
         adapterLuid = 0;
+        disableSwapChain = false;
     }
 
     bool fail(const char* operation, bool trace) {
@@ -389,6 +393,7 @@ public:
     }
 
     bool enabled = false;
+    bool usingD3D12() const { return visible && count && bool(layers[0].chain); }
     bool listAttached() const { return enabled && visible && list.texture; }
     bool canAnimateList(const Frame& frame, int targetShift) const {
         return listAttached() && !list.dirty && list.bounds == listBounds(frame, targetShift);
@@ -444,7 +449,7 @@ public:
                unsigned animationMs = 0, bool drag = false) {
         uploaded = 0;
         committed = false;
-        if (!enabled || frame.empty() || IsRectEmpty(&bounds)) return false;
+        if ((!enabled && !frame.sharedTexture) || frame.empty() || IsRectEmpty(&bounds)) return false;
         if (frame.sharedTexture &&
             (frame.layers != 1 || !frame.bgra.empty() || !frame.adapterLuid || frame.gpuTicket ||
              shift || !frame.listTexture.empty() || !frame.edges.empty()))
@@ -464,7 +469,8 @@ public:
         }
         if (!prepare(window, frame.sharedTexture ? frame.adapterLuid : 0, trace)) return false;
         bool changed = !visible;
-        if (width != frame.width || height != frame.height) {
+        if (width != frame.width || height != frame.height ||
+            (frame.sharedTexture && (list.texture || scroll.attached))) {
             if (FAILED(root->RemoveAllVisuals())) return fail("reset visual size", trace);
             scroll = {};
             list = {};
@@ -501,7 +507,23 @@ public:
                     !frame.sharedTexture.owner_before(layer.shared) &&
                     layer.sharedLuid == frame.adapterLuid;
                 if (!same) {
-                    if (!copyShared(layer.surface.Get(), frame)) return fail("copy shared texture", trace);
+                    if (!disableSwapChain) {
+                        if (!layer.chain) {
+                            auto chain = std::make_unique<MetalSwapChain>();
+                            if (chain->create(gpu.Get(), width, height, frame.boot.sequence != 0) &&
+                                SUCCEEDED(layer.visual->SetContent(chain->content())))
+                                layer.chain = std::move(chain);
+                        }
+                        if (!layer.chain || !layer.chain->present(frame)) {
+                            if (trace) std::fputs("desktop D3D12 unavailable, using shared D3D11 surface\n", stderr);
+                            disableSwapChain = true;
+                            if (FAILED(layer.visual->SetContent(layer.surface.Get()))) return fail("restore surface", trace);
+                            layer.chain.reset();
+                        }
+                    }
+                    if (!layer.chain && frame.allowSharedReuse) frame.allowSharedReuse->store(false);
+                    if (!layer.chain && !copyShared(layer.surface.Get(), frame))
+                        return fail("copy shared texture", trace);
                     layer.shared = frame.sharedTexture;
                     layer.sharedLuid = frame.adapterLuid;
                     layer.copy = {};
@@ -511,6 +533,9 @@ public:
                 continue;
             }
             if (layer.shared) {
+                if (layer.chain && FAILED(layer.visual->SetContent(layer.surface.Get())))
+                    return fail("restore CPU surface", trace);
+                layer.chain.reset();
                 layer.shared.reset();
                 layer.sharedLuid = 0;
                 damageWhole(layer);

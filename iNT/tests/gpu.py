@@ -253,12 +253,14 @@ def benchmark_drawable(args):
         if not start or not result or b"resident=1 status=0" not in trace:
             raise AssertionError(f"Missing resident Metal timing. Trace tail {trace[-900:]!r}")
         frames, elapsed = map(int, result.groups())
-        paints = body[:result.start()].count(b"desktop paint ")
+        interval = body[:result.start()]
+        paints = interval.count(b"desktop paint ")
+        shared = interval.count(b"backend=d3d12 upload=0")
         if not paints or not elapsed:
             raise AssertionError("missing window paints or elapsed time")
         seconds = elapsed / 1e9
         print(f"frames={frames} paints={paints} elapsed_ns={elapsed} "
-              f"guest_fps={frames / seconds:.2f} paints_per_second={paints / seconds:.2f}")
+              f"d3d12_paints={shared} guest_fps={frames / seconds:.2f} paints_per_second={paints / seconds:.2f}")
 
 
 if __name__ == "__main__":

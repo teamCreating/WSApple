@@ -481,7 +481,13 @@ struct Desktop {
                         composition.paint(window, bounds, image, shift, trace);
         if (asyncList) composedPan.painted(currentPress, image, shift,
             composed && coveredMove && (!layerServer || composition.listAttached()));
-        if (!composed) composition.hide(trace);
+        if (!composed) {
+            composition.hide(trace);
+            // A failed composition device cannot display a handle-only frame.
+            // Request CPU frames from the application on subsequent presents.
+            if (dc && !IsRectEmpty(&bounds) && image.allowSharedReuse)
+                image.allowSharedReuse->store(false);
+        }
         bool hardware = !gpuOnly && !composed && dc && compositor.paint(window, dc, bounds, image, shift);
         if (trace && shift) {
             std::fprintf(stderr, "desktop list preview shift=%d\n", shift);
@@ -490,7 +496,7 @@ struct Desktop {
         if (trace && !image.empty())
             std::fprintf(stderr, "desktop paint %ux%u layers=%u backend=%s upload=%zu\n",
                          image.width, image.height, image.layers,
-                         composed ? "dcomp" : hardware ? "d2d" : gpuOnly ? "shared" : "cpu",
+                         composed ? (composition.usingD3D12() ? "d3d12" : "dcomp") : hardware ? "d2d" : gpuOnly ? "shared" : "cpu",
                          composed ? composition.uploadBytes() : hardware ? compositor.uploadBytes() : 0);
         if (trace && image.retainedFrame)
             std::fprintf(stderr, "desktop retained frame=%u base=%u changed=%llx\n",
@@ -509,8 +515,9 @@ struct Desktop {
             if (trace && stamp.sequence && stamp.sequence != paintedBoot.sequence) {
                 if (composed && image.sharedTexture)
                     std::fprintf(stderr, "\nsystem-gpu painted pid=%u sequence=%u surface=%u "
-                        "luid=%llx backend=dcomp upload=%zu\n", stamp.pid, stamp.sequence,
-                        stamp.surface, static_cast<unsigned long long>(image.adapterLuid), composition.uploadBytes());
+                        "luid=%llx backend=%s upload=%zu\n", stamp.pid, stamp.sequence,
+                        stamp.surface, static_cast<unsigned long long>(image.adapterLuid),
+                        composition.usingD3D12() ? "d3d12" : "dcomp", composition.uploadBytes());
                 std::fprintf(stderr, "\nwindow-scanout pid=%u version=%u token=%u surface=%u "
                              "sequence=%u tick=%llu\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                              stamp.sequence, static_cast<unsigned long long>(GetTickCount64()));

@@ -110,3 +110,40 @@ pub unsafe extern "C" fn wsm_reims_import_shared_v1(
     .flatten()
     .unwrap_or(0)
 }
+
+/// Snapshot a private BGRA drawable into a host-only shared texture. An
+/// optional resident draw payload batches the copy with the final render.
+/// # Safety
+/// Both clients must remain live. The host exclusively owns the destination
+/// during submission and must supply len readable bytes for a non-null draw.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wsm_reims_scanout_v1(
+    client: *mut Mutex<Client>,
+    source: u32,
+    pool: *mut Mutex<Client>,
+    target: u32,
+    width: u32,
+    height: u32,
+    flags: u32,
+    draw: *const u8,
+    len: u32,
+) -> u32 {
+    if client == pool || len > 16 * 1024 * 1024 || draw.is_null() != (len == 0) {
+        return 0;
+    }
+    std::panic::catch_unwind(|| {
+        let dst = unsafe { pool.as_ref() }?
+            .lock().ok()?.scanout_texture(target, width, height)?;
+        let mut renderer = unsafe { client.as_ref() }?.lock().ok()?;
+        if draw.is_null() {
+            renderer.copy_scanout(source, dst.as_ref(), width, height)?;
+            return Some(1);
+        }
+        renderer.scanout_texture(source, width, height)?;
+        let data = unsafe { std::slice::from_raw_parts(draw, len as usize) };
+        renderer.command(12, source, flags, data, None, Some(dst.as_ref()))
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}

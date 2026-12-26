@@ -28,6 +28,8 @@ struct Frame {
     std::optional<IuwpImeCaret> imeCaret;
     std::function<bool(uint8_t*, size_t)> copyScanout;
     std::shared_ptr<void> sharedTexture{}; // Host-owned DXGI NT handle, never a guest address.
+    // The consumer can veto recycling when it cannot fence a shared copy.
+    std::shared_ptr<std::atomic_bool> allowSharedReuse{};
     uint64_t adapterLuid = 0, gpuTicket = 0;
     bool empty() const { return bgra.empty() && !sharedTexture; }
 
@@ -120,6 +122,7 @@ struct Frame {
 using Present = std::function<void(Frame)>;
 using PlayAudio = std::function<int(uint32_t, std::span<const float>)>;
 using ClearTexture = std::function<bool(uint32_t, uint32_t, IuwpClearColor, std::span<uint8_t>)>;
+using GpuScanout = std::function<bool(uint32_t, Frame&)>;
 using GpuCommand = std::function<uint32_t(uint32_t, uint32_t, uint32_t, std::span<const uint8_t>,
                                           uint32_t, uint32_t, std::span<uint8_t>)>;
 

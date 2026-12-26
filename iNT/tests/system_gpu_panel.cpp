@@ -4,6 +4,7 @@
 #include "../src/ipc/io_surface_store.hpp"
 #include "../src/darwin/boot_panel.hpp"
 #include "../src/windows/gpu_process.hpp"
+#include "../src/windows/gpu_app.hpp"
 #include "../src/windows/composition_layers.hpp"
 #include <array>
 #include "gpu_color.hpp"
@@ -308,7 +309,79 @@ bool paintComposition(iuwp::CompositionLayers& layers, HWND window, const iuwp::
     return layers.paint(window, bounds, frame, 0, false);
 }
 
+// Read only in this diagnostic. Production window frames carry an NT handle.
+bool testDrawable() {
+    std::function<std::string()> name;
+    iuwp::GpuCommand command;
+    iuwp::GpuScanout snapshot;
+    CHECK(iuwp::gpuClear(true, name, command, &snapshot));
+    CHECK(command && snapshot);
+    std::array<uint32_t, 2> dimensions{width, height};
+    auto target = command(IuwpAttachment, 80, 1,
+        {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
+    CHECK(target);
+    auto pattern = initialPattern();
+    CHECK(command(IuwpWriteAspect, target, 0, {}, width, height, pattern));
+    iuwp::Frame first{};
+    first.width = width;
+    first.height = height;
+    CHECK(!snapshot(0, first));
+    ++first.width;
+    CHECK(!snapshot(target, first));
+    --first.width;
+    CHECK(snapshot(target, first));
+    CHECK(first.bgra.empty() && first.sharedTexture);
+    auto changed = pattern;
+    for (auto& value : changed) value ^= 0x33;
+    CHECK(command(IuwpWriteAspect, target, 0, {}, width, height, changed));
+    iuwp::Frame second{};
+    second.width = width;
+    second.height = height;
+    CHECK(snapshot(target, second));
+    CHECK(first.sharedTexture.get() != second.sharedTexture.get());
+    std::vector<uint8_t> pixels;
+    CHECK(readSharedD3D11(first, pixels));
+    CHECK(bytesMatch(pixels, pattern));
+    CHECK(readSharedD3D11(second, pixels));
+    CHECK(bytesMatch(pixels, changed));
+    HiddenWindow window;
+    iuwp::CompositionLayers layers;
+    CHECK(paintComposition(layers, window.handle, first));
+    CHECK(layers.uploadBytes() == 0);
+    CHECK(paintComposition(layers, window.handle, second));
+    CHECK(layers.uploadBytes() == 0);
+    std::fprintf(stderr, "system_gpu_panel: application drawable backend=%s\n",
+                 layers.usingD3D12() ? "d3d12" : "d3d11");
+    CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
+    CHECK(!snapshot(target, first));
+
+    // Exercise fused render/copy, immutable leases and slot reuse across
+    // more frames than the pool and the two DXGI back buffers combined.
+    if (layers.usingD3D12()) {
+        first = {};
+        second = {};
+        for (unsigned i = 0; i < 12; ++i) {
+            auto color = (i & 1) ? greenColor : redColor;
+            auto draw = gpu_test::clearData(color);
+            target = command(IuwpAttachment, 80, 1,
+                {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
+            CHECK(target && command(IuwpDrawResident, target, 2, draw, 0, 0, {}));
+            iuwp::Frame frame{};
+            frame.width = width;
+            frame.height = height;
+            CHECK(snapshot(target, frame) && frame.sharedTexture && frame.bgra.empty());
+            CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
+            CHECK(readSharedD3D11(frame, pixels));
+            CHECK(pixelsMatch(pixels, color));
+            CHECK(paintComposition(layers, window.handle, frame));
+            CHECK(layers.usingD3D12() && layers.uploadBytes() == 0);
+        }
+    }
+    return true;
+}
+
 bool runTest() {
+    CHECK(testDrawable());
     gpu::Worker worker;
     CHECK(worker.channel->box().luid != 0);
     worker.channel->box().scanout = true;
@@ -461,7 +534,7 @@ bool runTest() {
     CHECK(paintComposition(layers, testWindow.handle, gpuFrame));
     CHECK(layers.committedFrame());
     CHECK(layers.uploadBytes() == 0);
-    std::fprintf(stderr, "system_gpu_panel: DComp GPU commit upload=%zu\n", layers.uploadBytes());
+    std::fprintf(stderr, "system_gpu_panel: DComp GPU commit upload=%zu backend=%s\n", layers.uploadBytes(), layers.usingD3D12() ? "d3d12" : "d3d11");
 
     // A CPU fallback frame reuses the window's composition target and uploads
     // through the normal BGRA path before a new ticket switches it back.

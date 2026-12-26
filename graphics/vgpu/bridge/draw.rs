@@ -633,6 +633,63 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
 }
 
 impl Client {
+    pub(super) fn scanout_texture(&self, id: u32, w: u32, h: u32) -> Option<Arc<RtObj<RtTexture>>> {
+        let Object::ColorTarget(texture) = self.objects.get(&id)? else {
+            return None;
+        };
+        (texture.pixel_format() == 80
+            && texture.width() == u64::from(w)
+            && texture.height() == u64::from(h))
+        .then(|| Arc::clone(texture))
+    }
+
+    pub(super) fn copy_scanout(
+        &mut self,
+        id: u32,
+        destination: &RtObj<RtTexture>,
+        w: u32,
+        h: u32,
+    ) -> Option<()> {
+        let source = self.scanout_texture(id, w, h)?;
+        let on = OnFault::Return;
+        if self.queue.is_none() {
+            self.queue = Some(PLATFORM.get()?.system_default_device()?.new_command_queue()?);
+        }
+        let cb = self.queue.as_ref()?.command_buffer(on).ok()??;
+        Self::encode_scanout(&cb, source.as_ref(), destination, w, h)?;
+        cb.commit(on).ok()?;
+        cb.wait_until_completed(on).ok()?;
+        (cb.status() == CommandBufferStatus::COMPLETED).then_some(())
+    }
+
+    fn encode_scanout(
+        cb: &RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>,
+        source: &RtObj<RtTexture>,
+        destination: &RtObj<RtTexture>,
+        w: u32,
+        h: u32,
+    ) -> Option<()> {
+        let on = OnFault::Return;
+        let enc = cb.blit_encoder(on).ok()??;
+        let copy = BlitCmd::CopyTextureRegion {
+            source_texture: source,
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::default(),
+            source_size: MtlSize::new(w.into(), h.into(), 1),
+            destination_texture: destination,
+            destination_slice: 0,
+            destination_level: 0,
+            destination_origin: MtlOrigin::default(),
+        };
+        for cmd in [copy, BlitCmd::EndEncoding] {
+            if !enc.encode(on, cmd).ok()?.recorded() {
+                return None;
+            }
+        }
+        Some(())
+    }
+
     pub(super) fn register_shared(
         &mut self,
         handle: std::os::windows::io::BorrowedHandle<'_>,
@@ -649,13 +706,14 @@ impl Client {
         Some(name)
     }
 
-    fn command(
+    pub(super) fn command(
         &mut self,
         op: u32,
         a: u32,
         b: u32,
         data: &[u8],
         output: Option<(u32, u32, &mut [u8])>,
+        scanout: Option<&RtObj<RtTexture>>,
     ) -> Option<u32> {
         if matches!(op, 5 | 8 | 12) && self.staged_color == Some(a) {
             self.staged_color = None;
@@ -1244,6 +1302,9 @@ impl Client {
                     return None;
                 }
                 if draws.is_empty() && clear.is_none() {
+                    if let Some(dst) = scanout {
+                        self.copy_scanout(a, dst, target_w, target_h)?;
+                    }
                     return Some(1);
                 }
                 let queue = queue_of(&device, &mut self.queue)?;
@@ -1299,7 +1360,10 @@ impl Client {
                         }
                     }
                 }
-                let prefetch = self.next_drawable == Some(a);
+                if let Some(dst) = scanout {
+                    Self::encode_scanout(&cb, target.as_ref(), dst, target_w, target_h)?;
+                }
+                let prefetch = scanout.is_none() && self.next_drawable == Some(a);
                 if prefetch {
                     self.next_drawable = None;
                     self.staged_color = None;
@@ -1423,7 +1487,7 @@ pub unsafe extern "C" fn wsm_reims_command_v1(
         unsafe { client.as_ref() }?
             .lock()
             .ok()?
-            .command(op, a, b, data, output)
+            .command(op, a, b, data, output, None)
     })
     .ok()
     .flatten()
