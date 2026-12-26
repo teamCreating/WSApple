@@ -2649,3 +2649,9 @@ Verified tool discovery in plain and initialized x64 shells. All ten probe unit 
 The real 24C69 data-volume regression returned 12 after fstatat reported a cache address as the inode and fsgetpath could not find it. A synthetic cache indexing the on-disk loader reproduced the same failure, while the unindexed control passed. Record the first normalized path under the reported device and inode when stat returns cache metadata. This survives the temporary descriptor closing and leaves ordinary file lookup unchanged.
 
 The focused pair, the full 68-case cache suite and the 24C69 data test passed. The full suite needs the freestanding fixtures linked by tests/ld64.py as in the test build. An intermediate plain build had overwritten those fixtures with libSystem imports. The 26C62 macOS data-volume and storage grant tests also passed. Both iOS engines passed the sysroot probe and again matched every TapLamp RGB pixel.
+
+## 2026-12-26 20:42:19 UTC+08:00 · Record resolutions and regression evidence for all 17 audit items
+
+Mapped each finding to its implementation commit and checks. Pinned the original review links to 9a7d022 and verified each referenced source path and line against that tree. Retained five intentional boundaries between layers and roles.
+
+The release workspace passed 319 top-level Rust tests plus ten opt-in tests, with nine opt-in cases left unrun. Rechecked the shared Darwin launcher matrix, 102 Phase5Infra tests, all six SystemBoot groups and the 24C69 Calculator and FileManager scenarios after the VFS change. Full SpringBoard startup, macOS desktop login, audio playback and native Windows ARM64 remain outside the verified scope.
