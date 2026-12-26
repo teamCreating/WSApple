@@ -22,14 +22,34 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def first_submit(lines):
+def process_cpu_ms(handle):
+    """Kernel and user time of the benchmark child at the observation point."""
+    import ctypes as ct
+    times = [ct.c_uint64() for _ in range(4)]
+    query = ct.WinDLL("kernel32", use_last_error=True).GetProcessTimes
+    if not query(ct.c_void_p(handle), *(ct.byref(t) for t in times)):
+        raise ct.WinError(ct.get_last_error())
+    return (times[2].value + times[3].value) / 10000
+
+
+def first_submit(lines, *, dispatch=False):
     for line in lines:
         if line.startswith(b"iNTCpuPhase submitted "):
-            total, emu, translate, intr, sched, waits, blocks, unwound = map(int, line.split()[2:10])
-            if not (0 < total and 0 <= translate <= emu <= total and 0 <= waits <= sched <= total):
+            fields = tuple(map(int, line.split()[2:]))
+            if len(fields) != (23 if dispatch else 8) or min(fields) < 0:
+                raise ValueError("unexpected CPU phase counters")
+            total, emu, translate, intr, sched, waits, blocks, unwound = fields[:8]
+            if not (0 < total and translate + intr <= emu <= total and waits <= sched <= total):
                 raise ValueError("invalid CPU phase counters")
-            return dict(guest_ms=total / 1e6, translation_ms=translate / 1e6,
-                        interrupt_ms=intr / 1e6, scheduler_ms=sched / 1e6, blocks=blocks)
+            row = dict(guest_ms=total / 1e6, translation_ms=translate / 1e6,
+                       execution_ms=(emu - translate - intr) / 1e6, interrupt_ms=intr / 1e6,
+                       scheduler_ms=sched / 1e6, wait_ms=waits / 1e6, blocks=blocks, unwound=unwound)
+            if dispatch:
+                row["dispatch"] = {
+                    branch: dict(zip(("fast", "fallback", "exit"), fields[start:start + 3]))
+                    for branch, start in zip(("generic", "br", "blr", "ret"), range(8, 20, 3))}
+                row["dispatch"].update(zip(("lookups", "misses", "links"), fields[20:]))
+            return row
     raise ValueError("missing guest submission")
 
 
@@ -45,6 +65,7 @@ def verify(args):
 
 
 def application(args, root, label, identifier, expected):
+    from aidoku_benchmark import peak_commit_mib
     from parallel_apps import desktop_window, installed_command, visible
     cmd = installed_command(args, root, label, identifier, getattr(args, label), expected)
     cmd.remove("--trace")
@@ -57,10 +78,13 @@ def application(args, root, label, identifier, expected):
             window.wait(lambda: b"iNTCpuPhase submitted " in trace.read_bytes(),
                         "first guest frame", timeout=60, poll_ms=20)
             # The native loading indicator alone also passes the contrast check.
+            cpu = process_cpu_ms(window.process.handle)
+            peak = peak_commit_mib(window.process.handle)
             window.wait(lambda: visible(window), "visible content after submit", timeout=10)
             elapsed = (time.perf_counter_ns() - start) / 1e6
             window.close()
-            return dict(visible_ms=elapsed, **first_submit(trace.read_bytes().splitlines()))
+            return dict(visible_ms=elapsed, process_cpu_ms=cpu, peak_commit_mib=peak,
+                        **first_submit(trace.read_bytes().splitlines(), dispatch=args.profile_dispatch))
 
 
 def check_boot(report, observed, targets):
@@ -126,7 +150,10 @@ def run(args, report):
     if "app" in args.groups:
         from parallel_apps import verified_releases
         os.environ["IUWP_PROFILE_TRANSLATION"] = "1"
-        os.environ.pop("IUWP_PROFILE_DISPATCH", None)
+        if args.profile_dispatch:
+            os.environ["IUWP_PROFILE_DISPATCH"] = "1"
+        else:
+            os.environ.pop("IUWP_PROFILE_DISPATCH", None)
         args.sysroot = Path(json.loads((args.workspace / "workspace.json").read_text("utf8"))["firmware"]["system"])
         for fixture in verified_releases("calculator", "filemanager"):
             cases[fixture[0]] = lambda root, spec=fixture: application(args, root, *spec)
@@ -162,11 +189,15 @@ def main():
     parser.add_argument("--groups", nargs="+", choices=["boot", "app", "verify"], default=["verify", "app", "boot"])
     parser.add_argument("--repeat", type=int, choices=range(1, 65), default=3)
     parser.add_argument("--boot-ms", type=int, default=60000)
+    parser.add_argument("--profile-dispatch", action="store_true",
+                        help="instrument indirect branches in a separate application diagnostic run")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--max-regression-pct", type=float)
     args = parser.parse_args()
     if args.max_regression_pct is not None and (not args.baseline or args.max_regression_pct < 0):
         parser.error("a regression limit needs a baseline and a nonnegative percentage")
+    if args.profile_dispatch and "app" not in args.groups:
+        parser.error("--profile-dispatch requires the app group")
     if args.boot_ms <= 0:
         parser.error("--boot-ms must be positive")
     report = dict(at=datetime.now(timezone.utc).isoformat(), windows=platform.platform(),
@@ -177,7 +208,7 @@ def main():
                             manifest=digest(args.workspace / "workspace.json"),
                             boot_root=str(args.boot_root), harness=digest(Path(__file__)))
     if "app" in args.groups:
-        report["inputs"].update(calculator=digest(args.calculator), filemanager=digest(args.filemanager),
+        report["inputs"].update(profile_dispatch=args.profile_dispatch, calculator=digest(args.calculator), filemanager=digest(args.filemanager),
                                 bridge=digest(ROOT / "iNT/build/Runtime/iUWPUIKit.dylib"))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with args.output.open("x", encoding="utf8") as output:

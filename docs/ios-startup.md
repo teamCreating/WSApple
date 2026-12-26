@@ -34,6 +34,20 @@ Run the offline parser and comparison tests with
   included in guest time. **visible_ms** starts before native process creation
   and also waits for a nonuniform client after submission. Neither metric includes
   installation, desktop setup, shell activation or firmware verification.
+- **execution_ms** is emulation time less translation and interrupt time. It
+  includes dispatch, generated code, helpers and time preempted in that interval.
+  **wait_ms** is part of scheduler time.
+- **process_cpu_ms** includes kernel and user time from host process creation
+  to observation of the marker. **peak_commit_mib** records peak process
+  commit at that observation. The observer polls every 20 ms and can be delayed
+  under load. These process counters have a different start and end from the
+  guest clock.
+
+For diagnostic runs, add `--groups app --profile-dispatch`. Each sample then
+reports direct cache hits, fallback hits and exits for each kind of indirect
+branch, plus outer-loop lookups, misses and link attempts. Diagnostic blocks
+execute different helpers. The comparison rejects a baseline collected with a
+different dispatch setting.
 
 Each trial starts a new process and a fresh data directory. The Windows file
 cache is left intact. Keep the machine idle, record background workload and

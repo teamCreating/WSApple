@@ -2683,3 +2683,9 @@ Copy active BGRA rows directly from the validated IOSurface into private storage
 All 37 IPC and 6 display library tests passed in debug and release with WSM_REIMS_DLL, including Vulkan-to-DXGI readback. Added coverage for offsets, padding, guest mutation, buffer identity and invalid frame length.
 
 A temporary release microbenchmark compared the old mapping copy plus row packing with snapshot_bgra on a prefilled 1920 × 1080 packed surface. One warmup and five measured ABBA rounds used 20 snapshots per batch with black_box on the inputs and outputs. Median batch time per frame across ten batches per version fell from 5.295 to 0.363 ms. This isolates CPU snapshot preparation and excludes the window handoff, GPU work and end-to-end frame pacing.
+
+## 2026-12-27 00:13:46 UTC+08:00 · Separate Unicorn dispatch diagnostics from iOS startup timing
+
+Record the residual emulation interval, waits, process CPU and peak commit when the benchmark first observes a real UIKit submission. Separate diagnostic dispatch runs by input identity and validate the complete counter shape. Sampling Windows process counters beside the guest clock makes host scheduling effects more visible. The process counters include creation and observer delay.
+
+Five offline parser and comparison tests passed. A diagnostic baseline on 24C69 observed roughly 14.7 million indirect branch lookups before Calculator submitted and 32.6 million before FileManager submitted. Both runs reported zero unwound translations. These instrumented runs are separate from the latency comparison.
