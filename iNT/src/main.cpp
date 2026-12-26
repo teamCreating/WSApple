@@ -1192,6 +1192,13 @@ int wmain(int argc, wchar_t** argv) {
         // A standalone guest may consume a single tap and exit without redrawing.
         const bool requireFinalFrame = runtime || steps.size() > 1 ||
             (!steps.empty() && (steps.front().wait || steps.front().destination));
+        // Use the capture clock throughout. The first audio write after
+        // delivery can contain unrelated audio, including queued music.
+        auto captureMicros = [] {
+            return static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        };
+        uint64_t inputSequence = 0, pendingTap = 0, pendingAudio = 0;
         if (framePath) {
             auto queue = std::make_shared<iuwp::PointerQueue>();
             // Captures never touch the Windows clipboard. Preserve the private
@@ -1199,7 +1206,8 @@ int wmain(int argc, wchar_t** argv) {
             auto local = std::make_shared<std::optional<std::u16string>>();
             paths.present = [framePath, queue, &steps, next = size_t{0}, local,
                              &done, requirePicker, &pickerReplies, closeAfterFrame,
-                             &scene, &closeDeadline, trace, metalFramesOnly, submitted = uint64_t{0}](iuwp::Frame frame) mutable {
+                             &scene, &closeDeadline, trace, metalFramesOnly, captureMicros,
+                             &inputSequence, &pendingTap, submitted = uint64_t{0}](iuwp::Frame frame) mutable {
                 if (done && closeAfterFrame) return; // Preserve the requested foreground frame.
                 if (metalFramesOnly && !frame.metalDrawable) return;
                 ++submitted;
@@ -1207,8 +1215,7 @@ int wmain(int argc, wchar_t** argv) {
                 saveFrame(framePath, frame);
                 if (trace && metalFramesOnly)
                     std::fprintf(stderr, "capture Metal drawable=%llu size=%ux%u capture_us=%lld\n", submitted,
-                        frame.width, frame.height, static_cast<long long>(std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count()));
+                        frame.width, frame.height, captureMicros());
                 if (!queue->empty()) return;
                 if (next < steps.size()) {
                     // Leave input idle until the guest submits N more frames.
@@ -1253,6 +1260,11 @@ int wmain(int argc, wchar_t** argv) {
                             throw std::runtime_error("cannot enqueue swipe");
                         return;
                     }
+                    if (trace && metalFramesOnly) {
+                        pendingTap = ++inputSequence;
+                        std::fprintf(stderr, "capture tap=%llu drawable=%llu enqueue_us=%lld\n",
+                                     inputSequence, submitted, captureMicros());
+                    }
                     queue->push(IUWP_POINTER_DOWN, 1, step.point);
                     queue->push(IUWP_POINTER_UP, 1, step.point);
                 } else if (!requirePicker || pickerReplies) {
@@ -1263,8 +1275,22 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             };
-            paths.pollPointer = [queue] { return queue->poll(); };
-            paths.pollInput = [queue] { return queue->pollInput(); };
+            auto delivered = [trace, metalFramesOnly, captureMicros, &pendingTap, &pendingAudio](auto phase) {
+                if (trace && metalFramesOnly && pendingTap && phase == IUWP_POINTER_DOWN) {
+                    pendingAudio = std::exchange(pendingTap, 0);
+                    std::fprintf(stderr, "capture tap=%llu poll_us=%lld\n", pendingAudio, captureMicros());
+                }
+            };
+            paths.pollPointer = [queue, delivered] {
+                auto event = queue->poll();
+                if (event) delivered(event->phase);
+                return event;
+            };
+            paths.pollInput = [queue, delivered] {
+                auto event = queue->pollInput();
+                if (event) delivered(event->pointer.phase);
+                return event;
+            };
             // Opt-in captures use the same FrontBoard transition as WM_CLOSE.
             // A timeout cannot stand in for a successful scripted shutdown.
             if (closeAfterFrame) {
@@ -1351,7 +1377,13 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
             application.playAudio = [&](uint32_t rate, std::span<const float> samples) {
-                return audio.transfer(rate, samples);
+                const int result = audio.transfer(rate, samples);
+                if (pendingAudio && !samples.empty() && result > 0) {
+                    std::fprintf(stderr, "capture tap=%llu audio_write_us=%lld rate=%u\n",
+                                 pendingAudio, captureMicros(), rate);
+                    pendingAudio = 0;
+                }
+                return result;
             };
             return iuwp::run(image, bytes, args, application);
         };

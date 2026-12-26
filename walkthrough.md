@@ -2723,3 +2723,11 @@ Expanded the A64 word-indexed jump cache with proportional PC folding and retain
 Separate dispatch profiles showed RET fallback counts down 9.5% in Calculator and 12.9% in FileManager. Eight pairs on logical processors 10 and 11 showed median visible time down 1.2% in Calculator and up 1.0% in FileManager. The latter split four wins and four losses. Recorded all trials and limitations in docs/ios-startup.md and docs/ios-dispatch-948c444.csv.
 
 Passed x64 budget, 14,000 comparison cases, shared TLB, exit tests, Kernel runtime and cache, arm64e threads, Shared, Phase5Infra, Phase5A-iOS and Phase5B-iOS including 18 Rust tests and real Calculator and FileManager scenarios.
+
+## 2026-12-27 02:35:24 UTC+08:00 · Trace Metal tap delivery and record Phigros chart and audio controls
+
+Timestamp queued taps, guest delivery, subsequent Metal capture and first accepted mixed write on one monotonic clock. Add repeatable tap scheduling and account for queue backpressure while verifying delivery. The rebuilt x64 host passed a real Phigros smoke capture with an extra drawable while input drained. All five Metal evidence tests and the full Phase5Infra suite passed.
+
+Played Bonus Time EZ 3 in isolated Phigros homes on both Unicorn builds. Across 61 approximate note pairs the median captured effect changed from 66.04 to 61.31 ms and score feedback from 129.87 to 125.38 ms. The guest poll and visible effect bound judgement. Detailed methodology and selection limits are in docs/ios-startup.md.
+
+Compared against a no-input chart and repeated with in-game music reduced and hitsounds enabled at maximum. All 82 reduced-music windows matched scaled control peaks within 0.0000255. No separate hit onset was identifiable. Preserve the distinction between endpoint transport and actual sound. Only numerical measurements are committed.

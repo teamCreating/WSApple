@@ -245,3 +245,104 @@ gain across apps. On the two game sessions below, the elapsed time from
 opening the trace immediately before launch to creating the first Metal
 BMP was about 15.37 vs 15.22 s (filesystem timestamps, one observation
 per build). This includes splash content and excludes staging.
+
+## Real chart input on 24C69
+
+Phigros 4.2.0 build 5 ran offline with a fresh private copy of the same
+home per trial, Legacy Chapters → Bonus Time → EZ Lv.3. The x64 diagnostic
+hosts shared the 948c444 frontend and GPU library. Only the Unicorn archive
+changed. Capture used 720 × 1280 display settings, 1280 × 720 landscape
+Metal readback, trace and shared WASAPI. These costs are included. This
+experiment does not measure the later DXGI window path, physical touch
+hardware, scanout or speaker propagation.
+
+A local harness observed downscaled 640 × 360 captures, located notes near
+the judgement line and queued down/up events through PointerQueue on the
+next submitted drawable. Time zero precedes queue insertion, excluding
+image analysis. The test did not inject scores or change game logic. The
+guest poll is the first delivery to the input bridge. A successful judgement
+must have happened between that poll and the first captured hit effect
+for a correctly attributed tap. No timestamp inside the game's scoring code
+was available. The score display can lag the effect. For example B input 4
+on drawable 981 produced a gold ring on 982 and a score of 4673 on 983.
+
+[Per-hit data](ios-phigros-948c444.csv) includes 74 A and 71 B candidates.
+Require a gain of over 150 gold pixels near contact on the very next frame
+and over 60 changed score pixels within three frames, before another tap
+and within 400 ms. At 640 × 360 the score mask is red > 185 in
+[540,630) × [10,30), and the contact mask spans ±55 by ±54 pixels with
+R > 140, R − B > 32, G − B > 22. This selects prompt, visually confirmed
+responses. Slow, missed, overlapping and non-gold notes can be excluded,
+so these tails cannot represent all touches. Each build ran once and
+observations within a session are correlated.
+
+Match each A candidate to the nearest B by the first audio block written
+after delivery relative to track onset (256 frames per block at 48 kHz).
+Accept at most 22 blocks and 10 horizontal pixels of separation, without
+reusing B. These are approximate note matches. Blank pair IDs are excluded.
+The 61 pairs give the following milliseconds from enqueue, median / p95.
+
+| Observation | A | B |
+| --- | ---: | ---: |
+| Guest input poll | 2.77 / 3.75 | 2.78 / 3.98 |
+| Captured hit effect | 66.04 / 80.11 | 61.31 / 79.70 |
+| Captured score change | 129.87 / 148.98 | 125.38 / 149.42 |
+| First successful mixed write after poll | 4.39 / 6.01 | 4.16 / 5.58 |
+| Queue duration before that write | 122.00 / 130.00 | 126.67 / 130.67 |
+
+Queue duration is padding in frames divided by sample rate, independent
+of the origin of the samples. Neither audio row identifies a hit sound.
+
+The in-game settings showed hitsound enabled, chart offset 0 ms and
+DSP buffer 256. The diagnostic build reduced each stereo buffer to the
+maximum absolute sample rounded to five decimal places. From music onset
+A and B had identical peaks for the first 19,002 blocks (101.34 s).
+A third run with zero gameplay inputs and zero score matched the first
+12,739 blocks exactly. After an eight-block discontinuity and two
+transition blocks in that run, its peaks again matched through block
+19,001 (zero-based). The control ran alongside other diagnostics, so only
+its signal content was compared. Equal peaks do not prove equal samples.
+No hit-specific onset can be inferred from these default-mix traces.
+
+The standard host now reports indexed tap enqueue, guest poll and the
+next nonempty accepted audio write during traced Metal-only capture.
+`integration/ios_metal_audio.py` also pairs the first subsequent captured
+drawable. These are transport observations. The local diagnostic hosts
+add per-frame image sampling, interactive test input and per-buffer peak
+logging. No private game data, captures or audio are included in the CSV.
+
+### Reduced music control
+
+In a separate private home we moved Music Volume to its low end in the
+game UI with Hitsound Volume at maximum and hitsounds enabled. A used
+a copy of those preferences. The Windows endpoint volume was unchanged.
+These runs overlapped other work and test signal content only.
+
+For each visually confirmed tap, take the first 60 accepted blocks after
+guest poll (320 ms of stream time). Search ±160 blocks around the same
+track position in the no-input run. Fit one gain by least squares for
+each offset and select the lowest mean absolute residual. The
+[control measurements](ios-phigros-control-948c444.csv) give that offset
+and the maximum absolute residual per window in full-scale units.
+
+All 40 A and 42 B windows fit with gain 0.0257266–0.0257331.
+Maximum absolute peak residual was 0.0000255. Offsets were +1 block
+for A and +1 or +17 for B. Even with the music attenuated, these peaks
+do not resolve a separate hit. A per-source timestamp or an identifiable
+sound in a synchronized endpoint capture would be needed to report
+hit-audio latency. A physical touch-to-sound test also requires an
+external synchronized input and acoustic reference. Do not substitute
+the next mixed buffer or synthesize a host sound for this measurement.
+
+### Replaying capture timings
+
+On an isolated test installation, add `--frames 43 --tap-at 31 0.48,0.49`
+to the existing Metal audio evidence command to exercise a single tap.
+Repeat `--tap-at` in increasing order for more inputs. Adjust
+`--timeout-ms` for long runs. These indices count Metal drawables while
+the input queue is empty. The host can render additional frames before
+the guest drains a tap. Inspect the actual drawable in each reported row.
+The final host smoke run delivered the tap at 3.527 ms, wrote the next
+mixed buffer at 6.867 ms and captured the next drawable at 113.657 ms.
+It finished at drawable 45. This smoke run checks the transport only.
+Use a disposable home since scripted taps can change application state.
