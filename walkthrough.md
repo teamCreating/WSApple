@@ -1368,3 +1368,9 @@ workers/46.stderr.log:83837 至 83840 显示 Setup 查询 com.apple.pluginkit.pk
 
 - current-t 的 backboardd（PID 18）在 RTX 3050 上完成 op=12、批量 18 个 draw、命令缓冲区 status=4。sequence/ticket 1 和 2 均已由窗口获取并通过 DComp 提交（upload=0），1170×2532 截图与首帧经 phase5a.json 核对。画面还在淡入，随后缓冲区 setPurgeableState: 缺失导致合成器异常。首帧 verified 不足以判定主屏可用。
 - 为自有缓冲区实现易失状态、清空和暂存失效；借用内存和堆不做单独清空。固件加载探针已验证读回和状态转换。增加可选宿主环境变量 IUWP_GPU_CAPTURE_MIN_RGB，窗口采集可等待任一 RGB 通道达到指定值，不影响默认模式或无截图路径。current-u 采用 192。
+
+### 2026-12-26 16:21:37 UTC+08:00 · Luna 独立验收主屏 GPU 直显通过
+
+- 代码 848a48b，24C69，390×844@3，iNT/build/gpu-u，使用 WSM_REIMS_DLL 指向 wsm/target/wsm-vgpu/release/wsm_reims.dll，宿主 IUWP_GPU_CAPTURE_MIN_RGB=192、客体 IUWP_GPU_TRACE=1。证据 build/phase5a-gpu-current-u/{phase5a.json,panel.bmp,startup.stderr.log,workers/17.stderr.log}。截图 SHA-256 b9904a693c0d8d41320f6bf2957440ac48006545916238cfa6caa5c45666a9f7。
+- Luna 核对截图中的状态栏、Settings、Search 和 Dock，以及 backboardd PID 17 的 op=12 成功、批绘制 status=0、commit status=4、sequence=2 ticket=2 surface=3 的 1170×2532 截图与 DComp 窗口提交。RTX 3050，LUID 11753，scanout=1。三帧均为 backend=dcomp upload=0，窗口共享纹理不需 CPU 上传；诊断截图仍需读回。正常关窗退出 0，未见本次合成器崩溃或丢票据。
+- 范围仅为主屏硬件绘制及直显。图标仍为占位图。自动报告 windowPaint、panelOutput 通过，homeScreen、interaction、phase5A 仍为 unverified。未测交互、帧率和 CPU 降幅。
