@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -469,11 +470,34 @@ static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
     if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
 }
 
+// The first nonuniform scanout can still be the first step of a fade
+// from black. Keep that original capture and independently sample a later
+// frame for visual inspection. Never change or gate desktop presentation.
+static bool bootCaptureHasContrast(const iuwp::Frame& frame) {
+    if (!frame.variedBootRGB()) return false;
+    unsigned dark = 0, bright = 0;
+    for (size_t n = 0; n < frame.bgra.size(); n += 4) {
+        const auto level = std::max({frame.bgra[n], frame.bgra[n + 1], frame.bgra[n + 2]});
+        dark += level <= 64;
+        bright += level >= 160;
+        if (dark >= 512 && bright >= 512) return true;
+    }
+    return false;
+}
+
 static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, bool window,
                         const wchar_t* touchDirectory) {
     using namespace iuwp::system_process;
     if (capture && (!*capture || std::filesystem::exists(capture)))
         throw std::runtime_error("boot frame requires a new output file");
+    const char* contrast = std::getenv("IUWP_BOOT_CAPTURE_CONTRAST");
+    std::filesystem::path extra;
+    if (capture && trace && window && contrast && std::string_view(contrast) == "1") {
+        extra = capture;
+        extra += L".contrast.bmp";
+        if (std::filesystem::exists(extra)) throw std::runtime_error("boot contrast frame already exists");
+        std::fprintf(stderr, "boot-window-start tick=%llu\n", (unsigned long long)GetTickCount64());
+    }
     std::optional<BootTouchTest> test;
     std::atomic<bool> cancelled = false;
     if (touchDirectory) {
@@ -525,6 +549,12 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                                 frame.width, frame.height, stamp.sequence);
                             captured = true;
                             if (!window) return;
+                        }
+                        if (!extra.empty() && bootCaptureHasContrast(frame)) {
+                            saveFrame(extra, frame, true);
+                            std::fprintf(stderr, "\nboot-contrast pid=%u version=%u token=%u surface=%u sequence=%u\n",
+                                         stamp.pid, stamp.version, stamp.token, stamp.surface, stamp.sequence);
+                            extra.clear();
                         }
                         if (desktop.present) desktop.present(std::move(frame));
                     }
