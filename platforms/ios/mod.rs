@@ -101,7 +101,7 @@ pub fn inspect(dir: &Path) -> Result<Firmware> {
     let members = cache::members(&main)?;
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(4)
+        .min(8)
         .min(members.len());
     // Keep results in manifest order even when a later hash finishes first.
     let next = std::sync::atomic::AtomicUsize::new(0);

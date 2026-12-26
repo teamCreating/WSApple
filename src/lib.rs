@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use wsm_fwprep::cache::dsc::{
-    format_uuid, parse_cache_header, parse_mappings_with_slide, sha256_file,
+    format_uuid, parse_cache_header, parse_mappings_with_slide, sha256_reader,
 };
 
 #[path = "../platforms/cache.rs"]
@@ -85,10 +85,12 @@ fn normal_dir(path: &Path) -> Result<()> {
 fn cache_file(path: &Path) -> Result<Cache> {
     normal_file(path)?;
     let inspect = || -> Result<Cache> {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let size = file.metadata()?.len();
-        let mut bytes = Vec::new();
-        file.take(4 * 1024 * 1024).read_to_end(&mut bytes)?;
+        // Read the header and common mapping tables. Retain the
+        // original metadata bound and hash those same bytes before the tail.
+        let mut bytes = vec![0; size.min(4096) as usize];
+        file.read_exact(&mut bytes)?;
         let header = parse_cache_header(&bytes)?;
         ensure!(
             matches!(
@@ -100,7 +102,17 @@ fn cache_file(path: &Path) -> Result<Cache> {
         ensure!(header.uuid != [0; 16], "missing dyld UUID");
         // Initial registration has no trusted previous size. Check the mapped
         // extents before accepting a truncated file as the baseline.
-        let mappings = parse_mappings_with_slide(&bytes, &header)?;
+        let mappings = match parse_mappings_with_slide(&bytes, &header) {
+            Ok(mappings) => mappings,
+            Err(_) if size > bytes.len() as u64 => {
+                // Unusual tables can extend beyond the first host page.
+                let prefix = bytes.len();
+                bytes.resize(size.min(4 * 1024 * 1024) as usize, 0);
+                file.read_exact(&mut bytes[prefix..])?;
+                parse_mappings_with_slide(&bytes, &header)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         ensure!(!mappings.is_empty(), "missing dyld mappings");
         let fits = |start: u64, len: u64| start <= size && len <= size - start;
         for mapping in mappings {
@@ -116,7 +128,7 @@ fn cache_file(path: &Path) -> Result<Cache> {
             path: std::path::absolute(path)?,
             uuid: format_uuid(&header.uuid),
             size,
-            sha256: sha256_file(path)?,
+            sha256: sha256_reader(bytes.as_slice().chain(file))?,
         })
     };
     inspect().with_context(|| format!("checking {}", path.display()))

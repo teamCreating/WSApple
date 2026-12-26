@@ -80,3 +80,26 @@ fn ios_honors_int_cache_search_order_and_fallbacks() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn verification_hashes_every_byte_even_when_table_crosses_the_prefix() -> Result<()> {
+    use wsm_fwprep::cache::dsc::sha256_file;
+
+    let tmp = tempfile::tempdir()?;
+    fixture(tmp.path())?;
+    let sub = inspect(tmp.path())?.caches[1].path.clone();
+    let mut bytes = fs::read(&sub)?;
+    bytes.resize(5 * 1024 * 1024, 0);
+    bytes.copy_within(0x400..0x438, 4090);
+    bytes[0x138..0x13c].copy_from_slice(&4090u32.to_le_bytes());
+    fs::write(&sub, &bytes)?;
+    let before = cache_file(&sub)?;
+    assert_eq!(before.sha256, sha256_file(&sub)?);
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&sub, &bytes)?;
+    let after = cache_file(&sub)?;
+    assert_ne!(before.sha256, after.sha256);
+    assert_eq!(after.sha256, sha256_file(&sub)?);
+    assert_eq!((before.size, before.uuid), (after.size, after.uuid));
+    Ok(())
+}

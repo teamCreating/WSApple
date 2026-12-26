@@ -775,7 +775,11 @@ fn read_header_prefix(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn sha256_file(path: impl AsRef<Path>) -> Result<String> {
-    let mut f = File::open(path)?;
+    sha256_reader(File::open(path)?)
+}
+
+/// Also accepts a previously inspected prefix chained to the remaining file.
+pub fn sha256_reader(mut f: impl Read) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     loop {
