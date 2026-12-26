@@ -2235,3 +2235,13 @@ Moved the reusable IPC implementation from wsm/src into core/ipc/src, and moved 
 Updated the vGPU build script and Phase 3 source exporter to use the module directories. Refreshed the Phase 3 lockfile and portable source manifest checks for the new package names and paths. Updated ARCHITECTURE.md to describe the moved modules and shared implementation scope.
 
 Validation passed with cargo check --locked -p wsm, cargo test --locked -p wsapple-ipc --lib --no-run, cargo metadata --locked --no-deps --format-version 1, exported Phase 3 source generation plus locked metadata validation, and git diff --check. The IPC build reports two existing deprecation warnings for Atomic::fetch_update.
+
+## 2026-12-26T12:34:07.0624171+08:00 — Phase 5B ARM64 wsm_reims.dll build support and CI workflow
+
+Host LENOVO 21RK00A5CD, Intel Core Ultra 5 225H, Windows 11 Pro x64 build 26300, Intel Arc 130T driver 32.0.101.8991.
+
+Fix the `graphics/vgpu/bridge/Cargo.toml` dependency paths left stale by commit `266354a` (`../../../target/...` → `../../../wsm/target/...`) and update `wsm/scripts/build-vgpu.ps1` to accept `-Toolchain` / `-Jobs`, auto-select `1.98.1-aarch64-pc-windows-msvc` on ARM64 hosts (or `1.98.1-x86_64-pc-windows-msvc` on x64), and discover both `ninja.exe` and `cmake.exe` via `vswhere` when missing from `PATH`.
+
+Added `.github/workflows/build-vgpu-arm64.yml` targeting `windows-11-arm` to build `wsm_reims.dll` natively on ARM64 with Rust `1.98.1-aarch64-pc-windows-msvc`, verify PE machine `0xAA64` and all 5 exported `wsm_reims_*_v1` symbols, publish checksummed workflow artifacts, and optionally upload to a GitHub release tag.
+
+Verified locally on x64: `pwsh -NoProfile -File wsm/scripts/build-vgpu.ps1` succeeded with `--locked` (0.21 s), and `iNT/tests/gpu.py` passed **6/6 OK** (6.242 s).

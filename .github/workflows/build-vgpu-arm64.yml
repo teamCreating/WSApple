@@ -1,0 +1,114 @@
+name: Build ARM64 wsm_reims.dll
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional GitHub release tag to upload wsm_reims-arm64.dll to
+        required: false
+        type: string
+        default: ''
+  push:
+    branches:
+      - codex/ios-runtime-infra
+    paths:
+      - '.github/workflows/build-vgpu-arm64.yml'
+      - 'wsm/scripts/build-vgpu.ps1'
+      - 'graphics/vgpu/bridge/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build-vgpu-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1 (aarch64-pc-windows-msvc)
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1-aarch64-pc-windows-msvc --profile minimal
+          rustc +1.98.1-aarch64-pc-windows-msvc --version
+
+      - name: Setup MSVC ARM64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: arm64
+
+      - name: Ensure Ninja and CMake are available
+        shell: pwsh
+        run: |
+          $missing = @()
+          if (!(Get-Command ninja.exe -ErrorAction SilentlyContinue)) { $missing += 'ninja' }
+          if (!(Get-Command cmake.exe -ErrorAction SilentlyContinue)) { $missing += 'cmake' }
+          if ($missing.Count -gt 0) {
+            choco install @missing -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install failed: $missing" }
+          }
+          ninja --version
+          cmake --version
+
+      - name: Build wsm_reims.dll (ARM64)
+        shell: pwsh
+        run: pwsh -NoProfile -File wsm/scripts/build-vgpu.ps1 -Toolchain 1.98.1-aarch64-pc-windows-msvc -Jobs 4
+
+      - name: Verify PE machine and exports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = (Resolve-Path 'wsm/target/wsm-vgpu/release/wsm_reims.dll').Path
+          $bytes = [IO.File]::ReadAllBytes($dll)
+          $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+          $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+          Write-Host ("PE machine: 0x{0:X4}" -f $machine)
+          if ($machine -ne 0xAA64) {
+            throw ("Expected ARM64 PE machine 0xAA64, got 0x{0:X4}" -f $machine)
+          }
+          $exports = dumpbin /nologo /exports $dll
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+          foreach ($sym in @(
+            'wsm_reims_clear_bgra_v1',
+            'wsm_reims_client_v1',
+            'wsm_reims_close_v1',
+            'wsm_reims_command_v1',
+            'wsm_reims_device_name_v1'
+          )) {
+            if (!($exports -match "\b$sym\b")) {
+              throw "Missing export: $sym"
+            }
+          }
+          Write-Host 'All required wsm_reims exports verified.'
+
+      - name: Stage artifact and checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item 'wsm/target/wsm-vgpu/release/wsm_reims.dll' 'dist/wsm_reims-arm64.dll' -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath 'dist/wsm_reims-arm64.dll').Hash.ToLower()
+          Set-Content -Path 'dist/wsm_reims-arm64.dll.sha256' -Value "$hash  wsm_reims-arm64.dll" -Encoding ASCII
+          Get-Item 'dist/wsm_reims-arm64.dll', 'dist/wsm_reims-arm64.dll.sha256'
+          Get-Content 'dist/wsm_reims-arm64.dll.sha256'
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wsm-reims-arm64
+          path: |
+            dist/wsm_reims-arm64.dll
+            dist/wsm_reims-arm64.dll.sha256
+          if-no-files-found: error
+
+      - name: Upload to GitHub release (optional)
+        if: ${{ inputs.release_tag != '' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" `
+            dist/wsm_reims-arm64.dll `
+            dist/wsm_reims-arm64.dll.sha256 `
+            --clobber

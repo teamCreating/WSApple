@@ -1,7 +1,18 @@
 # Build reims-vgpu's Vulkan platform and stage its guest Metal bundle.
 [CmdletBinding()]
-param()
+param(
+    [string]$Toolchain,
+    [ValidateRange(1, 32)][int]$Jobs = 4
+)
 $ErrorActionPreference = 'Stop'
+if (!$Toolchain) {
+    $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    $Toolchain = if ($osArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
+        '1.98.1-aarch64-pc-windows-msvc'
+    } else {
+        '1.98.1-x86_64-pc-windows-msvc'
+    }
+}
 $reims = '85d71eb0220e3e71d7670c792057a36fe324b54c'
 $metal = '1d75f200c12d139ebdf0ed71e0e1db5debbe4f61'
 
@@ -78,16 +89,24 @@ try {
     }
     if ($actual -ne $patched) { throw 'Unexpected reims-vgpu Cargo.toml' }
     $env:CARGO_HOME = Join-Path $PWD 'target/vgpu-cargo'
-    # SDL's native build needs Ninja when CMake cannot discover VS 2026.
-    if (!(Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+    # SDL's native build needs Ninja and CMake when CMake cannot discover VS 2026.
+    $needNinja = !(Get-Command ninja.exe -ErrorAction SilentlyContinue)
+    $needCmake = !(Get-Command cmake.exe -ErrorAction SilentlyContinue)
+    if ($needNinja -or $needCmake) {
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
         $studio = & $vswhere -products '*' -latest -requires Microsoft.VisualStudio.Component.VC.CMake.Project -property installationPath
-        if (!$studio) { throw 'Install Ninja or Visual Studio C++ CMake tools.' }
-        $ninja = Join-Path $studio 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
-        $env:PATH += ";$ninja"
+        if (!$studio) { throw 'Install Ninja/CMake or Visual Studio C++ CMake tools.' }
+        if ($needNinja) {
+            $ninja = Join-Path $studio 'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja'
+            $env:PATH += ";$ninja"
+        }
+        if ($needCmake) {
+            $cmake = Join-Path $studio 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin'
+            $env:PATH += ";$cmake"
+        }
     }
     $env:CMAKE_GENERATOR = 'Ninja'
-    cargo +1.98.1-x86_64-pc-windows-msvc build --locked --manifest-path ../graphics/vgpu/bridge/Cargo.toml --target-dir target/wsm-vgpu --release -j 4
+    cargo "+$Toolchain" build --locked --manifest-path ../graphics/vgpu/bridge/Cargo.toml --target-dir target/wsm-vgpu --release -j $Jobs
     if ($LASTEXITCODE) { throw 'Failed to build the WSM reims-vgpu bridge' }
     Export-ReimsGuestBundle
     (Resolve-Path 'target/wsm-vgpu/release/wsm_reims.dll').Path

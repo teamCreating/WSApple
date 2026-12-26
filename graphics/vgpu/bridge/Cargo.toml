@@ -13,8 +13,8 @@ crate-type = ["cdylib"]
 path = "lib.rs"
 
 [dependencies]
-metal2vulkan = { path = "../../../target/metal2vulkan/crates/metal2vulkan" }
-reims-vgpu-vulkan = { path = "../../../target/reims-vgpu/crates/reims-vgpu-vulkan" }
-reims-vgpu-graphics = { path = "../../../target/reims-vgpu/crates/reims-vgpu-graphics" }
-reims-vgpu = { path = "../../../target/reims-vgpu/crates/reims-vgpu", default-features = false }
+metal2vulkan = { path = "../../../wsm/target/metal2vulkan/crates/metal2vulkan" }
+reims-vgpu-vulkan = { path = "../../../wsm/target/reims-vgpu/crates/reims-vgpu-vulkan" }
+reims-vgpu-graphics = { path = "../../../wsm/target/reims-vgpu/crates/reims-vgpu-graphics" }
+reims-vgpu = { path = "../../../wsm/target/reims-vgpu/crates/reims-vgpu", default-features = false }
 zerocopy = "0.8"
