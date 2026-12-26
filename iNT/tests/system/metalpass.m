@@ -1017,10 +1017,59 @@ static int stageReuse(id device, id queue, id library) {
     return 0;
 }
 
+extern const char *getenv(const char *);
+extern uint64_t mach_absolute_time(void);
+extern int mach_timebase_info(uint32_t *);
+extern int snprintf(char *, UInt, const char *, ...);
+
+// Time complete translated Metal frames, excluding launch and pipeline warmup.
+static int measureDrawable(id device) {
+    id queue = [device newCommandQueueWithMaxCommandBufferCount:3];
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.pixelFormat = 80;
+    layer.framebufferOnly = 1;
+    layer.drawableSize = (LayerSize){390, 844};
+    uint32_t scale[2];
+    if (!queue || mach_timebase_info(scale) || !scale[1]) return 30;
+    enum { warmup = 20, frames = 600 };
+    uint64_t start = 0;
+    for (unsigned i = 0; i < warmup + frames; ++i) {
+        if (i == warmup) {
+            if (write(2, "Metal start\n", 12) != 12) return 33;
+            start = mach_absolute_time();
+        }
+        @autoreleasepool {
+            id drawable = [layer nextDrawable];
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            ColorAttachment *attachment = [[pass colorAttachments] objectAtIndexedSubscript:0];
+            attachment.texture = [drawable texture];
+            attachment.loadAction = 2;
+            attachment.storeAction = 1;
+            attachment.clearColor = (Color){(i % 256) / 255., .25, .5, 1};
+            id commands = [queue commandBuffer];
+            id encoder = [commands renderCommandEncoderWithDescriptor:pass];
+            if (!drawable || !encoder) return 31;
+            [encoder endEncoding];
+            [commands presentDrawable:drawable];
+            [commands commit];
+            [commands waitUntilCompleted];
+            if ([commands status] != 4) return 32;
+        }
+    }
+    uint64_t ns = (mach_absolute_time() - start) * scale[0] / scale[1];
+    char line[128];
+    int n = snprintf(line, sizeof line, "Metal frames=%u elapsed_ns=%llu\n", frames, (unsigned long long)ns);
+    if (n <= 0 || (UInt)n >= sizeof line || write(2, line, n) != n) return 33;
+    [queue release];
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id device = MTLCreateSystemDefaultDevice();
         if (!device || ![device registryID]) return 1;
+        if (getenv("IUWP_BENCH_DRAWABLE")) return measureDrawable(device);
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];

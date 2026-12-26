@@ -2,7 +2,9 @@
 import argparse
 import ctypes
 import os
+import re
 import shutil
+import struct
 from pathlib import Path
 import subprocess
 import tempfile
@@ -44,6 +46,43 @@ class GPU(unittest.TestCase):
         self.assertTrue(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
         self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
         self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
+
+    def test_drawable_readback_order(self):
+        client, command = self.client()
+        for width in (37, 64):
+            height = 5
+            size = width * height * 4
+            wh = struct.pack("<II", width, height)
+
+            def draw(red):
+                target = command(client, 6, 80, 1, wh, len(wh), 0, 0, None)
+                self.assertTrue(target)
+                clear = struct.pack("<4d", red, 0, 0, 1)
+                self.assertTrue(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
+                return target
+
+            def read(target, pixel):
+                out = ctypes.create_string_buffer(size)
+                self.assertTrue(command(client, 7, target, 0, None, 0, width, height, out))
+                self.assertEqual(out.raw, pixel * (width * height))
+
+            red, black = bytes.fromhex("0000ffff"), bytes.fromhex("000000ff")
+            first = draw(1)
+            read(first, red)
+            read(first, red)
+            second = draw(0)
+            read(first, red)
+            read(second, black)
+            third = draw(1)
+            pixels = black * (width * height)
+            self.assertTrue(command(client, 8, third, 0, None, 0, width, height, pixels))
+            read(third, black)
+            fourth = draw(1)
+            clear = struct.pack("<4d", 0, 0, 0, 1)
+            self.assertTrue(command(client, 12, fourth, 2, clear, len(clear), 0, 0, None))
+            read(fourth, black)
+            for target in (first, second, third, fourth):
+                self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
 
     def test_invalid_stage_buffer_updates(self):
         client, command = self.client()
@@ -184,10 +223,55 @@ class GPU(unittest.TestCase):
                 self.assertEqual(image.getcolors(1), [(321 * 241, (51, 102, 153))])
 
 
+def benchmark_drawable(args):
+    """Compare complete guest commits with host paints, excluding cold launch."""
+    from unittest.mock import patch
+    from lifecycle import desktop_window
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        app, home = root / "App", root / "home"
+        app.mkdir()
+        home.mkdir()
+        shutil.copyfile(BUILD / "metalpass", app / "metalpass")
+        command = [args.host.resolve(), "--sysroot", args.sysroot.resolve(), "--home", home,
+                   "--bundle-id", "org.iuwp.metal", "--uikit-runtime", args.runtime.resolve(),
+                   "--display", "390x844", "--window", "--trace", "--guest-env",
+                   "IUWP_BENCH_DRAWABLE=1", app / "metalpass"]
+        with patch.dict(os.environ, WSM_REIMS_DLL=str(args.dll.resolve(strict=True))):
+            with desktop_window(command, root) as window:
+                trace = bytearray()
+
+                def finished():
+                    trace.extend(window.trace.read())
+                    return b"Metal frames=" in trace and b"exit[1]" in trace[-4096:]
+
+                window.wait(finished, "Metal guest completion", timeout=60)
+                window.close()
+        _, start, body = trace.partition(b"Metal start")
+        result = re.search(rb"Metal frames=(\d+) elapsed_ns=(\d+)", body)
+        if not start or not result or b"resident=1 status=0" not in trace:
+            raise AssertionError(f"Missing resident Metal timing. Trace tail {trace[-900:]!r}")
+        frames, elapsed = map(int, result.groups())
+        paints = body[:result.start()].count(b"desktop paint ")
+        if not paints or not elapsed:
+            raise AssertionError("missing window paints or elapsed time")
+        seconds = elapsed / 1e9
+        print(f"frames={frames} paints={paints} elapsed_ns={elapsed} "
+              f"guest_fps={frames / seconds:.2f} paints_per_second={paints / seconds:.2f}")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("dll", type=Path)
     parser.add_argument("--host", type=Path, default=HOST)
+    parser.add_argument("--drawable-benchmark", action="store_true")
+    parser.add_argument("--runtime", type=Path, default=BUILD / "Runtime")
     args, rest = parser.parse_known_args()
+    if args.drawable_benchmark:
+        if rest:
+            parser.error(f"unexpected benchmark arguments: {rest}")
+        benchmark_drawable(args)
+        raise SystemExit
     unittest.main(argv=[__file__, *rest])

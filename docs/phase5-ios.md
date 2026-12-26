@@ -84,3 +84,35 @@ worker and DirectComposition checks against an absolute DLL path. The
 application bundle is built by `-Test`. For system rendering keep the DLL
 configured in the boot process. For application Metal staging also set
 `IUWP_METAL=1` in the application launcher environment.
+
+### iOS Metal drawable timing
+
+After building the application bundle, the ARM64 metalpass test and the Vulkan DLL,
+run the following command with the same firmware and DLL paths as above.
+
+```powershell
+./iNT/.venv/Scripts/python.exe -B iNT/tests/gpu.py $ios $env:WSM_REIMS_DLL --drawable-benchmark
+```
+
+Use `--runtime` to select an application runtime containing the matching
+`iUWPGPU.bundle` and `--host` to pin the same host executable across trials.
+The guest clears a new 390 × 844 BGRA drawable to a changing color, presents it
+and waits for completion. Timing covers 600 frames after 20 warmup frames.
+The Windows trace counts paint calls between the guest markers on an isolated
+desktop. Windows can coalesce submissions. These rates measure throughput
+with tracing enabled and do not measure physical refresh or unique visible frames.
+
+[16 trials on 24C69](ios-metal-24C69.csv) alternated the original and updated
+application bundle and DLL in ABBA and BAAB order, repeated twice. Both used
+the same x64 host and guest test binary. Medians across eight runs per variant were
+
+| Metric | Original | Updated | Change |
+| --- | ---: | ---: | ---: |
+| Guest frames per second | 463.74 | 561.64 | +21.1% |
+| Host paints per second | 457.56 | 504.54 | +10.3% |
+| Elapsed time for 600 frames | 1.294 s | 1.068 s | −17.4% |
+| Paint calls per 600 submissions | 593 | 539 | −9.1% |
+
+The faster guest leaves less time for the window to paint each submission.
+This clear-only workload isolates drawable presentation. It cannot establish
+performance in shader-heavy games, UIKit scrolling or SpringBoard.

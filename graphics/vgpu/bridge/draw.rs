@@ -45,6 +45,11 @@ pub struct Client {
     queue: Option<RtObj<RtQueue>>,
     upload: Option<(RtObj<RtBuffer>, usize)>,
     readback: Option<(RtObj<RtBuffer>, usize)>,
+    // One-shot hint for a newly allocated, private BGRA drawable. Missing
+    // the hint only costs an ordinary readback. Shared imports never set it.
+    next_drawable: Option<u32>,
+    // Only the last completed private drawable copy can own the staging bytes.
+    staged_color: Option<u32>,
 }
 
 const RESIDENT_CLEAR_HEADER: usize = 32;
@@ -652,7 +657,13 @@ impl Client {
         data: &[u8],
         output: Option<(u32, u32, &mut [u8])>,
     ) -> Option<u32> {
+        if matches!(op, 5 | 8 | 12) && self.staged_color == Some(a) {
+            self.staged_color = None;
+        }
         if op == 5 {
+            if self.next_drawable == Some(a) {
+                self.next_drawable = None;
+            }
             self.objects.remove(&a)?;
             return Some(1);
         }
@@ -738,6 +749,26 @@ impl Client {
             };
             Some(buf)
         };
+        fn unpack_readback(
+            buf: &RtObj<RtBuffer>,
+            len: usize,
+            pitch: usize,
+            row: usize,
+            bytes: &mut [u8],
+        ) {
+            // SAFETY: both callers hold the client lock and checked completion
+            // of the copy into this staging allocation of at least len bytes.
+            let src = unsafe { std::slice::from_raw_parts(buf.contents().as_ptr::<u8>(), len) };
+            let used = len / pitch * row;
+            if pitch == row {
+                bytes[..used].copy_from_slice(src);
+            } else {
+                for (s, d) in src.chunks_exact(pitch).zip(bytes.chunks_exact_mut(row)) {
+                    d.copy_from_slice(&s[..row]);
+                }
+            }
+            bytes[used..].fill(0);
+        }
         fn staging<'a>(
             device: &<RtPlatform as Platform>::Device,
             slot: &'a mut Option<(RtObj<RtBuffer>, usize)>,
@@ -1023,6 +1054,14 @@ impl Client {
                 let row = w as usize * if b == 2 { 1 } else { 4 };
                 let pitch = row.next_multiple_of(256);
                 let len = pitch * h as usize;
+                if op == 7 && self.staged_color.take() == Some(a) {
+                    let (buf, capacity) = self.readback.as_ref()?;
+                    if !is_color || *capacity < len {
+                        return None;
+                    }
+                    unpack_readback(buf, len, pitch, row, bytes);
+                    return Some(1);
+                }
                 let buf = staging(
                     &device,
                     if op == 8 {
@@ -1111,15 +1150,7 @@ impl Client {
                     return None;
                 }
                 if op == 7 {
-                    // SAFETY: submission is complete and the staging buffer remains owned here.
-                    let src =
-                        unsafe { std::slice::from_raw_parts(buf.contents().as_ptr::<u8>(), len) };
-                    if b == 2 {
-                        bytes[row * h as usize..].fill(0);
-                    }
-                    for (s, d) in src.chunks_exact(pitch).zip(bytes.chunks_exact_mut(row)) {
-                        d.copy_from_slice(&s[..row]);
-                    }
+                    unpack_readback(buf, len, pitch, row, bytes);
                 }
                 return Some(1);
             }
@@ -1268,6 +1299,31 @@ impl Client {
                         }
                     }
                 }
+                let prefetch = self.next_drawable == Some(a);
+                if prefetch {
+                    self.next_drawable = None;
+                    self.staged_color = None;
+                    let pitch = (target_w as usize * 4).next_multiple_of(256);
+                    let len = pitch * target_h as usize;
+                    let buf = staging(&device, &mut self.readback, len)?;
+                    let enc = cb.blit_encoder(on).ok()??;
+                    let copy = BlitCmd::CopyTextureToBuffer {
+                        source_texture: target.as_ref(),
+                        source_slice: 0,
+                        source_level: 0,
+                        source_origin: MtlOrigin::default(),
+                        source_size: MtlSize::new(target_w.into(), target_h.into(), 1),
+                        destination_buffer: buf,
+                        destination_offset: 0,
+                        destination_bytes_per_row: pitch as u64,
+                        destination_bytes_per_image: len as u64,
+                    };
+                    for cmd in [copy, BlitCmd::EndEncoding] {
+                        if !enc.encode(on, cmd).ok()?.recorded() {
+                            return None;
+                        }
+                    }
+                }
                 cb.commit(on).ok()?;
                 cb.wait_until_completed(on).ok()?;
                 let status = cb.status();
@@ -1277,6 +1333,9 @@ impl Client {
                     eprintln!("reims-vgpu resident command buffer error {error:?}");
                     self.queue = None;
                     return None;
+                }
+                if prefetch {
+                    self.staged_color = Some(a);
                 }
                 return Some(1);
             }
@@ -1303,6 +1362,10 @@ impl Client {
         }
         self.serial += 1;
         let name = (stage << 28) | self.serial;
+        // IuwpAttachment.b is an optional hint, ignored by older bridges.
+        if op == 6 && a == 80 && b == 1 {
+            self.next_drawable = Some(name);
+        }
         self.objects.insert(name, object);
         Some(name)
     }

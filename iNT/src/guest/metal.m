@@ -773,6 +773,7 @@ extern void dispatch_async_f(id, void *, void (*)(void *));
 @interface IUWPGPUEncoder : NSObject {
 @public
     _Bool ended, invalid, keep;
+    IUWPGPUTexture *presentTarget; // Borrowed during synchronous execution only.
     id device;
 }
 @property(nonatomic, retain) id label;
@@ -1635,7 +1636,8 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (!target->attachment) {
         uint32_t wh[] = {(uint32_t)target.width, (uint32_t)target.height};
         target->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
-            .a=(uint32_t)target.pixelFormat, .data=(uintptr_t)wh, .length=sizeof wh});
+            .a=(uint32_t)target.pixelFormat, .b=(target == presentTarget && !stop),
+            .data=(uintptr_t)wh, .length=sizeof wh});
     }
     if (!target->attachment || (load == 1 && !syncColor(target, 1))) goto done;
     invalidateSample(target);
@@ -2247,7 +2249,12 @@ TRACE_MISSING_SELECTOR
     uint64_t epoch = __atomic_add_fetch(&stageEpochCounter, 1, __ATOMIC_RELAXED);
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
-        if ([encoder executeWithEpoch:epoch]) {
+#ifndef IUWP_SYSTEM_GPU
+        if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
+#endif
+        int result = [encoder executeWithEpoch:epoch];
+        encoder->presentTarget = 0;
+        if (result) {
             GPU_TRACE(12, "execution failed index=%lu/%lu\n", i, count);
             state = failed;
         }
