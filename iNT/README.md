@@ -785,7 +785,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 在仓库根目录执行 `./iNT/build.ps1 -NativeArm64` 可单独构建 `iNT/build/iuwp-native-arm64.exe` 和 `Runtime`，无需下载或链接 Unicorn。也可在 x64 开发机上交叉构建。ARM64 Windows 上的 Phase 5B iOS 套件使用该独立宿主，并检查每个新窗口的 `backend=native` 日志。手动启动时给 `run` 指定 `--host build/iuwp-native-arm64.exe`（相对于 iNT 目录）。
 
-原生宿主复用 Mach-O、dyld、共享缓存和 Darwin 兼容层。Windows ARM64 直接执行普通指令，异常处理器分派 Darwin 系统调用、线程寄存器和需要软件处理的 ARM64e 操作。指针认证使用每个进程独立的密钥和 HMAC-SHA256 模型，仅保证本进程内加载器和客体指令的签名一致性，不与 Apple 硬件 PAC 签名互通。原生后端参考 [Megler 的 ARM64 异常分派](https://github.com/Computershik73/megler-w10m/blob/ad2bdf224ae2675acd364f791052a5f4926804bd/core/src/arm64/mg_patch_arm64.c)。仅运行可信程序，客体与宿主共用地址空间。线程在系统调用边界协作调度，纯计算忙等可能阻止其他线程运行。暂不支持系统启动、联网和指令或时间限额。
+原生宿主复用 Mach-O、dyld、共享缓存和 Darwin 兼容层。Windows ARM64 直接执行普通指令，异常处理器分派 Darwin 系统调用、线程寄存器和需要软件处理的 ARM64e 操作。指针认证使用每个进程独立的密钥和 HMAC-SHA256 模型，仅保证本进程内加载器和客体指令的签名一致性，不与 Apple 硬件 PAC 签名互通。原生后端参考 [Megler 的 ARM64 异常分派](https://github.com/Computershik73/megler-w10m/blob/ad2bdf224ae2675acd364f791052a5f4926804bd/core/src/arm64/mg_patch_arm64.c)。仅运行可信程序，客体与宿主共用地址空间。线程在系统调用边界切换。有其他就绪线程且当前线程持续占用处理器时，宿主通过一次性页面保护触发调度，允许忙等循环中的其他线程继续运行。暂不支持系统启动、联网和指令或时间限额。
 
 加载器和客体 ABI 复用 [iDroid 源码及测试](third_party/idroid/README.md)。两种架构的动态翻译引擎由[同一脚本](tools/build-unicorn.ps1)构建，仓库不提交二进制文件。
 

@@ -5,6 +5,7 @@
 #include "execution/native_auth.hpp"
 #include "execution/pauth.hpp"
 #include <exception>
+#include <atomic>
 
 namespace iuwp {
 namespace {
@@ -13,6 +14,10 @@ namespace {
 struct Native {
     WindowsMemory memory;
     Process process;
+    const Image& initialImage;
+    Bytes initialFile;
+    std::span<const std::string> arguments;
+    const Mounts& mounts;
     uint64_t entry;
     bool viaDyld;
     NativeAuth* auth;
@@ -24,10 +29,13 @@ struct Native {
     static thread_local Native* current;
 
     Native(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths)
-        : memory(image), process(memory), entry(image.entry), viaDyld(image.viaDyld),
+        : memory(image), process(memory), initialImage(image), initialFile(file), arguments(args), mounts(paths),
+          entry(image.entry), viaDyld(image.viaDyld),
           auth(dynamic_cast<NativeAuth*>(image.auth.get())), initializers(image.initializers),
           argc(args.size()), cancelled(paths.cancelled), stackSize(image.stack), trace(image.trace) {
-        process.load(image, file, args, paths);
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageMask = ~(uint64_t(info.dwPageSize) - 1);
     }
 
     // NT faults on tagged data addresses. Replay one base-relative A64
@@ -82,8 +90,22 @@ struct Native {
             self->resume = 0;
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        if (ctx.Pc < idroid::vm::kGuestLo || ctx.Pc >= idroid::vm::guest_hi()) return EXCEPTION_CONTINUE_SEARCH;
+        bool guest = idroid::vm::in_guest(ctx.Pc);
         try {
+            if (fault.ExceptionCode == EXCEPTION_GUARD_PAGE) {
+                // A guard belongs to a host page. ARM64 may resume at a
+                // different instruction or read the page as literal data.
+                auto page = self->guarded.load();
+                auto address = fault.NumberParameters >= 2 ? fault.ExceptionInformation[1] : ctx.Pc;
+                if (!page || (address & self->pageMask) != page) return EXCEPTION_CONTINUE_SEARCH;
+                self->guarded.store(0);
+                if (!guest) return EXCEPTION_CONTINUE_EXECUTION;
+                self->memory.stacks[self->active].low = ctx.Sp;
+                self->action = Action::resume;
+                self->switchOut(ctx);
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            if (!guest) return EXCEPTION_CONTINUE_SEARCH;
             if (fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault.NumberParameters >= 2) {
                 const auto access = fault.ExceptionInformation[0];
                 const auto address = fault.ExceptionInformation[1];
@@ -123,11 +145,13 @@ struct Native {
             Args args{};
             std::copy_n(ctx.X, args.size(), args.begin());
             self->memory.stacks[self->active].low = ctx.Sp;
+            self->memory.stacks[self->active].context = &ctx;
             auto result = self->process.invoke(ctx.Pc, int32_t(ctx.X16), args);
             if (!self->process.exited) {
                 setResult(ctx, result);
                 ctx.Pc += 4;
                 self->yield(ctx);
+                self->memory.stacks[self->active].context = nullptr;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         } catch (...) {
@@ -175,11 +199,45 @@ struct Native {
                 process.nextTimer() > std::chrono::steady_clock::now()) return;
             action = Action::resume;
         }
+        switchOut(ctx);
+    }
+
+    void switchOut(CONTEXT& ctx) {
         auto& fiber = threads.at(active);
+        memory.stacks[active].context = &ctx;
         fiber.context = &ctx;
         fiber.synchronization = process.synchronization();
         SwitchToFiber(scheduler);
         fiber.context = nullptr;
+        memory.stacks[active].context = nullptr;
+    }
+
+    uint64_t pageMask = 0, observed = 0;
+    std::atomic<uint64_t> quantum{0};
+    std::atomic<uint64_t> guarded{0};
+
+    // The host waiter periodically samples only our own execution thread.
+    // A one-shot instruction fetch fault transfers control on its current
+    // fiber. The resumed instruction retains its original PC and NZCV.
+    void requestSlice(HANDLE thread) noexcept {
+        auto currentQuantum = quantum.load(std::memory_order_relaxed);
+        bool stalled = currentQuantum && currentQuantum == observed;
+        observed = currentQuantum;
+        if (!stalled || guarded.load()) return;
+        CONTEXT sample{};
+        sample.ContextFlags = CONTEXT_CONTROL;
+        if (SuspendThread(thread) == DWORD(-1)) return;
+        // No allocation or application locks while the execution thread is stopped.
+        if (GetThreadContext(thread, &sample) && idroid::vm::in_guest(sample.Pc)) {
+            auto pc = reinterpret_cast<void*>(sample.Pc);
+            MEMORY_BASIC_INFORMATION region{};
+            DWORD prior;
+            if (VirtualQuery(pc, &region, sizeof region) && region.Type == MEM_PRIVATE &&
+                region.Protect == PAGE_EXECUTE_READ &&
+                VirtualProtect(pc, 4, PAGE_EXECUTE_READ | PAGE_GUARD, &prior))
+                guarded.store(sample.Pc & pageMask);
+        }
+        ResumeThread(thread);
     }
 
     void schedule() {
@@ -201,6 +259,8 @@ struct Native {
                 auto& blocked = threads.at(index);
                 if (!blocked.context) throw std::runtime_error("completion without guest wait");
                 setResult(*blocked.context, result);
+                if (trace) std::fprintf(stderr, "resumed thread=%zu -> %s%llx\n", index + 1,
+                    result.error ? "errno " : "", result.value);
                 ready.push_back(index);
             });
             if (requeue) ready.push_back(active);
@@ -215,8 +275,9 @@ struct Native {
                 }
                 process.switchThread(active);
                 call = pthread ? process.startPthread() : process.startWorker();
-                if (trace) std::fprintf(stderr, "native %s=%zu pc=%llx\n",
-                    pthread ? "pthread" : "worker", active, call.pc);
+                if (trace && pthread) std::fprintf(stderr, "pthread=%zu port=%llx\n", active, call.args[1]);
+                if (trace && !pthread) std::fprintf(stderr, "worker=%zu flags=%llx events=%llu\n",
+                    active, call.args[4], call.args[5]);
                 createFiber();
                 return;
             }
@@ -237,7 +298,12 @@ struct Native {
 
     void createFiber() {
         auto& fiber = threads.at(active);
-        fiber.handle = CreateFiberEx(0, stackSize + 256 * 1024, FIBER_FLAG_FLOAT_SWITCH, enter, this);
+        // Darwin does not use the Windows stack probe ABI. A large frame
+        // may skip the NT guard page entirely. Commit the guest stack up
+        // front and retain extra space for host exception dispatch.
+        constexpr size_t handlerSpace = 256 * 1024;
+        auto committed = stackSize + handlerSpace;
+        fiber.handle = CreateFiberEx(committed, committed + handlerSpace, FIBER_FLAG_FLOAT_SWITCH, enter, this);
         winCheck(fiber.handle != nullptr, "create Darwin thread fiber");
     }
 
@@ -251,8 +317,10 @@ struct Native {
             n.memory.stacks.resize(n.threads.size());
             for (size_t i = 1; i < n.process.workerEnd(); ++i) n.idle.push_back(i);
             n.createFiber();
+            uint64_t turn = 0;
             while (!n.finished) {
                 auto& fiber = n.threads.at(n.active);
+                n.quantum.store(n.ready.empty() ? 0 : ++turn, std::memory_order_relaxed);
                 SwitchToFiber(fiber.handle);
                 if (!n.finished) n.schedule();
             }
@@ -271,6 +339,14 @@ struct Native {
             auto args = n.call.args;
             reinterpret_cast<Start>(n.call.pc)(args[0], args[1], args[2], args[3], args[4], args[5]);
             n.failure = std::make_exception_ptr(std::runtime_error("guest upcall returned"));
+            n.finished = true;
+            SwitchToFiber(n.scheduler);
+            return;
+        }
+        try {
+            n.process.load(n.initialImage, n.initialFile, n.arguments, n.mounts, n.memory.stacks[0].high);
+        } catch (...) {
+            n.failure = std::current_exception();
             n.finished = true;
             SwitchToFiber(n.scheduler);
             return;
@@ -329,7 +405,9 @@ int runNative(const Image& image, Bytes file, std::span<const std::string> args,
         RemoveVectoredExceptionHandler(handler);
         throw std::system_error(int(error), std::system_category(), "create guest thread");
     }
-    auto done = WaitForSingleObject(thread, INFINITE);
+    DWORD done;
+    while ((done = WaitForSingleObject(thread, image.viaDyld ? 10 : INFINITE)) == WAIT_TIMEOUT)
+        native.requestSlice(thread);
     DWORD status = 0;
     auto ok = GetExitCodeThread(thread, &status);
     CloseHandle(thread);

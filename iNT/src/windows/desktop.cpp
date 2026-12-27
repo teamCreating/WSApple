@@ -102,6 +102,7 @@ struct Desktop {
     bool resetImeWhenPlaced = false;
     char16_t highSurrogate = 0;
     bool trace = false;
+    bool firstPaint = true;
     WindowCompositor compositor;
     CompositionLayers composition;
     Frame image{};
@@ -509,6 +510,13 @@ struct Desktop {
         else if (!gpuOnly && dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
         RECT painted{};
         const bool ended = EndPaint(window, &ps);
+        if (trace && firstPaint && ended && drawn && !image.empty() &&
+            IntersectRect(&painted, &bounds, &ps.rcPaint) && !IsIconic(window) && IsWindowVisible(window)) {
+            LARGE_INTEGER stamp{};
+            QueryPerformanceCounter(&stamp);
+            std::fprintf(stderr, "\niUWP first-paint-qpc=%lld\n", stamp.QuadPart);
+            firstPaint = false;
+        }
         if (image.profileSequence && ended && drawn) {
             using namespace std::chrono;
             const auto now = steady_clock::now();

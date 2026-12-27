@@ -131,7 +131,7 @@ class Shortcut:
     @contextmanager
     def open(self):
         previous = windows(self.desktop)
-        with self.start() as (log, output, _), log.open("rb") as trace:
+        with self.start() as (log, output, timing), log.open("rb") as trace:
             end = time.monotonic() + 40
             while not (added := windows(self.desktop).keys() - previous.keys()):
                 if time.monotonic() > end:
@@ -153,6 +153,12 @@ class Shortcut:
                         backend = next((line.strip() for line in startup if line.startswith(b"backend=")), None)
                     if backend != b"backend=native":
                         raise AssertionError(f"{self.name} expected native execution, got {backend!r}")
+                    app.wait(lambda: b"iUWP first-paint-qpc=" in log.read_bytes(),
+                             "native first paint", timeout=15)
+                    start = int(timing.read_text(encoding="ascii"))
+                    host_ms, shell_ms = startup_times(log.read_bytes(), start)
+                    print(f"{self.name} PID {pid} first paint host_ms={host_ms:.2f} "
+                          f"shortcut_ms={shell_ms:.2f}", flush=True)
                 with log.open("rb") as header:
                     identity = next(line.split(b"desktop app-id=")[1].strip().decode()
                                     for line in header if b"desktop app-id=" in line)
@@ -485,6 +491,16 @@ def trace_ticks(trace, prefix, count):
     if len(records) != 1 or not re.fullmatch(rb"[0-9]+(?:,[0-9]+){%d}" % (count - 1), records[0]):
         raise ValueError(f"invalid {prefix.decode()} timing record")
     return tuple(map(int, records[0].split(b",")))
+
+
+def startup_times(trace, shell_start=None):
+    entry, frequency = trace_ticks(trace, b"iUWP startup-qpc=", 2)
+    paint, = trace_ticks(trace, b"iUWP first-paint-qpc=", 1)
+    if not frequency or paint is None or paint < entry or (shell_start is not None and shell_start > entry):
+        raise ValueError("missing or inconsistent startup timestamps")
+    host_ms = (paint - entry) * 1000 / frequency
+    shell_ms = (paint - shell_start) * 1000 / frequency if shell_start is not None else None
+    return host_ms, shell_ms
 
 
 def activation_trace_times(trace, start, frequency):

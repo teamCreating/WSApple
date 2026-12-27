@@ -89,6 +89,39 @@ $guestModel = 'iPhone14,7 (d27ap)'  # Change this to match your firmware.
 
 For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. Windows x64 uses the translated `iuwp.exe`. Windows ARM64 uses `iuwp-native-arm64.exe` and checks for `backend=native` in each new window trace. Build the standalone ARM64 host and UIKit runtime with `./iNT/build.ps1 -NativeArm64` on either machine. This path has no Unicorn build or runtime dependency. When cross-building, copy the executable and the adjacent `Runtime` directory together. Run only trusted applications because the native host shares its address space with the guest. The optional online train query requires network support that the standalone native host does not implement. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
 
+### Native startup and thread regression on 2026-12-27
+
+**Apple M2 · 4 GB · Windows 11 26H2 · Parallels Desktop**. The VM reported Windows 11 Pro ARM64 build 26300. Guest firmware was iPhone14,7 (d27ap) iOS 27.3 build 24C69. All measurements used the same standalone native host with tracing enabled, SHA-256 `0b8f38590fe08fa7385add57f4d0e4468dd334f329d0af9dc245eb8a8639114f`.
+
+The host interval starts at `wmain` and ends after the first successful `EndPaint` of a nonempty guest frame into a visible, non-minimized client area. The shortcut interval starts immediately before shell link activation and includes the host interval. Both use QueryPerformanceCounter. The runs used new processes without clearing Windows file caches. They do not measure physical scanout or readiness for input.
+
+| Application and environment | Display | Host to paint (s) | Shortcut to paint (s) |
+| --- | --- | ---: | ---: |
+| Calculator, default | 390 × 844 | 46.78 | 61.58 |
+| Calculator, isolated | 390 × 844 | 48.15 | 60.88 |
+| Calculator, temporary 1 | 390 × 844 | 47.21 | 60.44 |
+| Calculator, temporary 2 | 390 × 844 | 48.41 | 63.31 |
+| FileManager, default | 390 × 844 | 95.58 | 109.20 |
+| Phigros 4.2.0 (5), direct | 720 × 1280 | 118.23 | — |
+
+Calculator 1.1.1 and FileManager 1.3.3 ran through the Phase 5B shortcut suite. All five windows reported native execution. Three shortcut restores retained their process and window IDs. History isolation, independent cleanup, cancel and UTF-8 save passed. The four calculator environments are separate launches with different isolation and concurrency conditions. The pthread fixture passed 20 consecutive runs with a median wall time of 0.956 s, including host startup. The firmware tests verified 42 distinct thread ports, joins and condition waiting.
+
+Phigros ran separately with a fresh home using `integration/ios_native_startup.py`. The first paint was black. Sampling the window once per second first captured the publisher logos at 120.46 s. A later capture showed the Touch to start title screen. The log included a resource provider exception and FMOD sound errors. The run did not test gameplay. The VM had no working default Vulkan device. This run used [ARM64 Mesa Lavapipe 26.3.3](https://github.com/mmozeiko/build-mesa/releases/tag/26.3.3) through a process-local Vulkan ICD, with the ARM64 reims bridge and software readback. The game ran offline with `IUWP_METAL=1` and the guest's uncapped, pipelined, compressed texture and batch pass options enabled.
+
+
+For a trusted extracted bundle with the ARM64 reims DLL and the Vulkan driver configured in the launching process, use a new output directory for each run.
+
+```powershell
+$env:IUWP_METAL = '1'
+python -B integration/ios_native_startup.py --host iNT/build/iuwp-native-arm64.exe `
+  --bundle $bundle --sysroot $sysroot --display 720x1280 --output $output `
+  --guest-env IUWP_UNCAPPED=1 --guest-env IUWP_PIPELINED=1 `
+  --guest-env IUWP_COMPRESSED_TEXTURES=1 --guest-env IUWP_BATCH_PASSES=1 `
+  --timeout 450 --observe 110
+```
+
+The output contains `startup.json`, trace logs and window captures. The first nonuniform sample can include any visible content. Inspect the images to identify the application state.
+
 ### Native Windows ARM64 run on 2026-12-27
 
 The Calculator and FileManager acceptance pair passed on Windows 11 Pro ARM64 build 26300 in Parallels on Apple Silicon, using iPhone14,7 (d27ap) iOS 27.3 build 24C69. The Python window suite ran with `--require-native` and exited with code 0. Five new windows reported native execution. Three restore operations retained both PID and HWND. The primary calculator recorded `2 + 3 = 5`, the isolated history stayed empty and two temporary homes were released independently. FileManager retained the pending edit across restoration, preserved `Start` on cancel and saved `Start中文测试` in UTF-8.

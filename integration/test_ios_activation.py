@@ -13,11 +13,23 @@ from PIL import Image
 
 from ios_evidence import experiment_metadata
 from ios_windows import (activation_metrics, activation_trace_times, parse_options,
-                         query_train, window_size_restore_time, write_activation_report)
+                         query_train, startup_times, window_size_restore_time, write_activation_report)
 
 
 class ExperimentEvidence(unittest.TestCase):
     args = ["--tool", "tool.exe", "--host", "host.exe", "--sysroot", "firmware", "--routing", "routing.ipa"]
+
+    def test_first_paint_clocks(self):
+        entry = b"iUWP startup-qpc=150,2000\n"
+        paint = b"iUWP first-paint-qpc=270\n"
+        self.assertEqual(startup_times(entry + paint, 100), (60, 85))
+        self.assertEqual(startup_times(entry + paint), (60, None))
+        for trace in (entry, paint, entry + paint * 2, entry + paint.replace(b"270", b"100"),
+                      entry.replace(b"2000", b"0") + paint):
+            with self.subTest(trace=trace), self.assertRaises(ValueError):
+                startup_times(trace)
+        with self.assertRaises(ValueError):
+            startup_times(entry + paint, 151)
 
     def test_saved_evidence_requires_guest_model(self):
         for extra in ([], ["--guest-model", "  "]):

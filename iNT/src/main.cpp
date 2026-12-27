@@ -730,6 +730,8 @@ static int inspectSystem(const wchar_t* directory) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    LARGE_INTEGER entry{};
+    QueryPerformanceCounter(&entry);
     // A guest write(2) to a pipe must be visible before its next blocking
     // read, including when the host is running as a background service.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1177,6 +1179,11 @@ int wmain(int argc, wchar_t** argv) {
                     (home || cache) ? iuwp::LoadMode::embedded : iuwp::LoadMode::direct;
         auto image = iuwp::parse(bytes, mode);
         image.trace = trace;
+        if (trace && window) {
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            std::fprintf(stderr, "iUWP startup-qpc=%lld,%lld\n", entry.QuadPart, frequency.QuadPart);
+        }
         if (runtime) {
             if (!sysroot || !home || bundleIdentifier.empty() || (!window && !framePath && !localPasteboard))
                 throw std::runtime_error("runtime requires an installed app, a sysroot and a window, frame or local pasteboard");

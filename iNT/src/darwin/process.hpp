@@ -3492,7 +3492,8 @@ public:
     int status = 0;
     uint64_t sp = 0, argv = 0, envp = 0, apple = 0;
 
-    void load(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths = {}) {
+    void load(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths = {},
+              uint64_t mainStackTop = 0) {
         files.mount(paths);
         replaceImage = paths.replaceImage;
         network.canDefer = memory.supportsPthreads();
@@ -3789,7 +3790,10 @@ public:
             };
             uint64_t entropy[4];
             if (!randomBytes(entropy, sizeof entropy)) throw std::runtime_error("cannot initialize guest entropy");
-            add("main_stack", {guest_hi(), image.stack, bottom, 0});
+            // Native dyld consumes the argument vector on a Windows fiber.
+            // Stack walkers need the bounds of that execution stack.
+            auto top = mainStackTop ? mainStackTop : guest_hi();
+            add("main_stack", {top, image.stack, top - image.stack, 0});
             add("ptr_munge", {entropy[0]});
             add("stack_guard", {entropy[1] & ~uint64_t(255)});
             add("malloc_entropy", {entropy[2], entropy[3]});

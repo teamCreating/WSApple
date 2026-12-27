@@ -19,7 +19,7 @@ inline void winCheck(bool ok, const char* operation) {
 class WindowsMemory : public Memory {
     uint64_t granularity;
     std::set<uint64_t> reservations;
-    uint64_t cacheLow = 0, cacheHigh = 0;
+    std::map<uint64_t, uint64_t> cacheRegions;
     std::vector<Image::Code> instructions;
     std::shared_ptr<SharedCache> cache;
     std::map<uint64_t, std::string_view> images;
@@ -127,9 +127,31 @@ public:
     }
     std::map<uint64_t, uint32_t> authSites;
     std::map<uint64_t, uint32_t> supervisorCalls;
-    struct Stack { uint64_t low = 0, high = 0; };
+    struct Stack {
+        uint64_t low = 0, high = 0;
+        const CONTEXT* context = nullptr;
+    };
     std::vector<Stack> stacks;
 
+    bool threadState(size_t index, ArmThreadState64& state) override {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        auto ctx = stacks.at(index).context;
+        if (!ctx) return false;
+        std::copy_n(ctx->X, 29, state.x);
+        state.x[18] = 0; // The host TEB is not part of the Darwin thread state.
+        state.fp = ctx->Fp;
+        state.lr = ctx->Lr;
+        state.sp = ctx->Sp;
+        state.pc = ctx->Pc;
+        state.cpsr = ctx->Cpsr & 0xf0000000u;
+        state.flags = 0;
+        return true;
+#else
+        (void)index;
+        (void)state;
+        return false;
+#endif
+    }
     bool hasThreadPointer() const override { return true; }
     void threadPointer(uint64_t value) override { tsd = value; }
     bool supportsPthreads() const override { return dynamic; }
@@ -153,20 +175,34 @@ public:
         granularity = info.dwAllocationGranularity;
         if (kPage % info.dwPageSize || !codeAt(image.entry))
             throw std::runtime_error("unsupported page size or missing native code section");
-        // Cache pages are faulted in lazily. Reserve the entire address range
-        // before NT allocates the guest thread and fiber stacks in its holes.
+        // Reserve free cache extents before creating fiber stacks. NT may
+        // already occupy a hole in the shared region. Never commit over it.
         if (cache) {
-            cacheLow = cache->base() - cache->base() % granularity;
-            cacheHigh = (cache->end() + granularity - 1) / granularity * granularity;
-            auto ptr = reinterpret_cast<void*>(cacheLow);
-            winCheck(VirtualAlloc(ptr, cacheHigh - cacheLow, MEM_RESERVE, PAGE_NOACCESS) == ptr,
-                     "reserve dyld shared region");
+            auto start = cache->base() - cache->base() % granularity;
+            auto end = (cache->end() + granularity - 1) / granularity * granularity;
+            while (start < end) {
+                MEMORY_BASIC_INFORMATION region{};
+                winCheck(VirtualQuery(reinterpret_cast<void*>(start), &region, sizeof region) != 0,
+                         "query dyld shared region");
+                auto next = reinterpret_cast<uint64_t>(region.BaseAddress) + region.RegionSize;
+                auto limit = std::min(end, next - next % granularity);
+                if (region.State == MEM_FREE && limit > start) cacheRegions.emplace(start, limit);
+                start = (next + granularity - 1) / granularity * granularity;
+            }
+            for (auto it = cacheRegions.begin(); it != cacheRegions.end(); ++it) {
+                auto ptr = reinterpret_cast<void*>(it->first);
+                if (VirtualAlloc(ptr, it->second - it->first, MEM_RESERVE, PAGE_NOACCESS) == ptr) continue;
+                auto error = GetLastError();
+                for (auto prev = cacheRegions.begin(); prev != it; ++prev)
+                    VirtualFree(reinterpret_cast<void*>(prev->first), 0, MEM_RELEASE);
+                throw std::system_error(int(error), std::system_category(), "reserve dyld shared region");
+            }
         }
     }
     WindowsMemory(const WindowsMemory&) = delete;
     WindowsMemory& operator=(const WindowsMemory&) = delete;
     ~WindowsMemory() override {
-        if (cacheLow) VirtualFree(reinterpret_cast<void*>(cacheLow), 0, MEM_RELEASE);
+        for (auto region : cacheRegions) VirtualFree(reinterpret_cast<void*>(region.first), 0, MEM_RELEASE);
         for (auto base : reservations) VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
     }
 
@@ -184,9 +220,16 @@ public:
         // NT reserves address space in larger units than it commits. Multiple
         // adjacent Mach-O segments can occupy one reservation.
         for (auto block = base - base % granularity; block < base + length; block += granularity) {
-            if ((block >= cacheLow && block < cacheHigh) || reservations.contains(block)) continue;
+            auto next = cacheRegions.upper_bound(block);
+            if (next != cacheRegions.begin() && block < std::prev(next)->second) continue;
+            if (reservations.contains(block)) continue;
             auto ptr = reinterpret_cast<void*>(block);
-            winCheck(VirtualAlloc(ptr, granularity, MEM_RESERVE, PAGE_NOACCESS) == ptr, "reserve");
+            if (VirtualAlloc(ptr, granularity, MEM_RESERVE, PAGE_NOACCESS) != ptr) {
+                auto error = GetLastError();
+                char where[96];
+                std::snprintf(where, sizeof where, "reserve guest address 0x%llx (Win32 %lu)", block, error);
+                throw std::system_error(int(error), std::system_category(), where);
+            }
             reservations.insert(block);
         }
         auto ptr = reinterpret_cast<void*>(base);
