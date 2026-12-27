@@ -1,4 +1,4 @@
-//! Synchronous BGRA8 drawing with per-client, typed Metal object names.
+//! Ordered drawing with per-client typed Metal objects and bounded pass groups.
 use super::*;
 use metal2vulkan::library::FunctionStage;
 use reims_vgpu_vulkan::{
@@ -18,8 +18,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 // The runtime resolves Vulkan timestamps before its completion callbacks.
-// Report only measured spans. These synchronous submissions finish before
-// the host writes its frame marker, including for a fused render and blit.
+// A queued combined submission can finish after its host frame marker.
+// The host tags that worker interval for the frame profiler.
 fn profile_gpu(cb: &RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>, kind: &'static str) {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if *ENABLED.get_or_init(|| std::env::var("IUWP_PROFILE_FRAMES").as_deref() == Ok("1")) {
@@ -52,8 +52,23 @@ enum Object {
     Sampled(Arc<RtObj<RtTexture>>),
 }
 
+type RenderBuffer = RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>;
+
+// Bit 31 of the resident draw flags. The guest ends a group with an
+// ordinary resident pass or an empty, zero-target barrier.
+const CONTINUE_PASS: u32 = 1 << 31;
+
+struct PassGroup {
+    buffer: RenderBuffer,
+    bytes: usize,
+    passes: usize,
+    // Identity only. Release always drains this group before dropping a handle.
+    stage_reads: std::collections::BTreeSet<usize>,
+}
+
 #[derive(Default)]
 pub struct Client {
+    group: Option<PassGroup>,
     objects: BTreeMap<u32, Object>,
     serial: u32,
     queue: Option<RtObj<RtQueue>>,
@@ -722,6 +737,26 @@ impl Client {
         .then(|| Arc::clone(texture))
     }
 
+    fn finish_render(&mut self, cb: RenderBuffer, kind: &'static str) -> Option<()> {
+        let on = OnFault::Return;
+        profile_gpu(&cb, kind);
+        cb.commit(on).ok()?;
+        cb.wait_until_completed(on).ok()?;
+        if cb.status() != CommandBufferStatus::COMPLETED {
+            eprintln!("reims-vgpu resident command buffer error {:?}", cb.error());
+            self.queue = None;
+            return None;
+        }
+        Some(())
+    }
+
+    fn flush_group(&mut self) -> Option<()> {
+        if let Some(group) = self.group.take() {
+            self.finish_render(group.buffer, "render")?;
+        }
+        Some(())
+    }
+
     pub(super) fn copy_scanout(
         &mut self,
         id: u32,
@@ -729,6 +764,7 @@ impl Client {
         w: u32,
         h: u32,
     ) -> Option<()> {
+        self.flush_group()?;
         let source = self.scanout_texture(id, w, h)?;
         let on = OnFault::Return;
         if self.queue.is_none() {
@@ -795,6 +831,22 @@ impl Client {
         output: Option<(u32, u32, &mut [u8])>,
         scanout: Option<&RtObj<RtTexture>>,
     ) -> Option<u32> {
+        // Encoders in a group share one command buffer. Never let a CPU
+        // mutation or readback race recorded work. Allocating a fresh object
+        // does not change any previously bound resource.
+        if let Some(group) = &self.group {
+            let update = op == 10 && a != 0 && matches!(self.objects.get(&a),
+                Some(Object::StageBuffer(buf, _)) if group.stage_reads.contains(&(Arc::as_ptr(buf) as usize)));
+            if matches!(op, 4 | 5 | 7 | 8) || update || group.passes >= 32
+                || group.bytes + data.len() > SAMPLE_CHUNK
+            {
+                self.flush_group()?;
+            }
+        }
+        if op == 12 && a == 0 && b == CONTINUE_PASS && data.is_empty() && scanout.is_none() {
+            self.flush_group()?;
+            return Some(1);
+        }
         if matches!(op, 5 | 8 | 12) && self.staged_color == Some(a) {
             self.staged_color = None;
         }
@@ -858,8 +910,8 @@ impl Client {
             if offset.checked_add(data.len())? > *cap {
                 return None;
             }
-            // SAFETY: draws execute synchronously before returning, so the GPU
-            // is idle when updating an existing StageBuffer in place.
+            // SAFETY: the group barrier above completed all reads of this
+            // buffer. The client lock serializes updates and submissions.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     data.as_ptr(),
@@ -1337,7 +1389,8 @@ impl Client {
             }
             12 => {
                 let load_action = b & 0xff;
-                let draw_count = b >> 8;
+                let append = b & CONTINUE_PASS != 0;
+                let draw_count = (b & !CONTINUE_PASS) >> 8;
                 if load_action > 2 || draw_count > 128 {
                     return None;
                 }
@@ -1384,11 +1437,21 @@ impl Client {
                 if draws.is_empty() && clear.is_none() {
                     if let Some(dst) = scanout {
                         self.copy_scanout(a, dst, target_w, target_h)?;
+                    } else if !append {
+                        self.flush_group()?;
                     }
                     return Some(1);
                 }
-                let queue = queue_of(&device, &mut self.queue)?;
-                let cb = queue.command_buffer(on).ok()??;
+                let mut group = match self.group.take() {
+                    Some(group) => group,
+                    None => PassGroup {
+                        buffer: queue_of(&device, &mut self.queue)?.command_buffer(on).ok()??,
+                        passes: 0,
+                        stage_reads: Default::default(),
+                        bytes: 0,
+                    },
+                };
+                let cb = &group.buffer;
                 let platform = PLATFORM.get()?;
                 if draws.is_empty() {
                     let pass = platform.new_render_pass_descriptor();
@@ -1412,10 +1475,10 @@ impl Client {
                         return None;
                     }
                 } else {
-                    encode_passes(&cb, target.as_ref(), &draws, load_action.into(), clear).ok()?;
+                    encode_passes(cb, target.as_ref(), &draws, load_action.into(), clear).ok()?;
                 }
                 if let Some(dst) = scanout {
-                    Self::encode_scanout(&cb, target.as_ref(), dst, target_w, target_h)?;
+                    Self::encode_scanout(cb, target.as_ref(), dst, target_w, target_h)?;
                 }
                 let prefetch = scanout.is_none() && self.next_drawable == Some(a);
                 if prefetch {
@@ -1442,17 +1505,18 @@ impl Client {
                         }
                     }
                 }
-                profile_gpu(&cb, if scanout.is_some() { "combined" } else { "render" });
-                cb.commit(on).ok()?;
-                cb.wait_until_completed(on).ok()?;
-                let status = cb.status();
-                let error = (status != CommandBufferStatus::COMPLETED).then(|| cb.error());
-                drop(cb);
-                if let Some(error) = error {
-                    eprintln!("reims-vgpu resident command buffer error {error:?}");
-                    self.queue = None;
-                    return None;
+                if append && scanout.is_none() && !prefetch {
+                    for draw in &draws {
+                        for (_, buf, _) in draw.vertex.iter().chain(&draw.fragment) {
+                            group.stage_reads.insert(Arc::as_ptr(buf) as usize);
+                        }
+                    }
+                    group.bytes += data.len();
+                    group.passes += 1;
+                    self.group = Some(group);
+                    return Some(1);
                 }
+                self.finish_render(group.buffer, if scanout.is_some() { "combined" } else { "render" })?;
                 if prefetch {
                     self.staged_color = Some(a);
                 }

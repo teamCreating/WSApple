@@ -34,6 +34,9 @@ class DrawablePool {
     // Handles for successfully created resources, never guest-provided
     // guesses. A release can retire one immediately from this namespace.
     std::set<uint32_t> resources;
+    // A layer can have several writes before its final pass. Retain the
+    // validated allocation dimensions independently of the last snapshot.
+    std::map<uint32_t, std::array<uint32_t, 2>> colorSizes;
     std::vector<uint32_t> deferred;
     void drain(void* client) {
         if (!flight.valid()) return;
@@ -67,6 +70,7 @@ public:
         }
         // Defer physical destruction until the next bridge access. The client
         // owns any remaining resources at shutdown. Limit idle retention.
+        if (op == IuwpRelease) colorSizes.erase(a);
         if (op == IuwpRelease && resources.erase(a) && flight.valid() && deferred.size() < 32) {
             if (a == drawable) {
                 prepared = {};
@@ -79,9 +83,18 @@ public:
         // subsequent access, while allowing guest CPU work during scanout.
         drain(client);
         const bool queue = op == IuwpDrawQueued;
-        if (queue) op = IuwpDrawResident;
+        if (queue) {
+            op = IuwpDrawResident;
+            if (auto it = colorSizes.find(a); enabled() && it != colorSizes.end()) {
+                prepared = {};
+                drawable = a;
+                prepared.width = it->second[0];
+                prepared.height = it->second[1];
+            }
+        }
         if (drawable && a == drawable && (op == IuwpRelease || op == IuwpWriteAspect || op == IuwpDrawResident)) {
-            if (op == IuwpDrawResident && !prepared.sharedTexture && !data.empty()) {
+            if (op == IuwpDrawResident && !(b & IUWP_GPU_CONTINUE_PASS) &&
+                !prepared.sharedTexture && !data.empty()) {
                 if (auto slot = reserve(prepared.width, prepared.height)) {
                     // The final render and shared copy use one Vulkan submission.
                     // Never replay the draw if it failed after submission.
@@ -123,11 +136,15 @@ public:
         auto result = bridge.submit(client, op, a, hint ? 0 : b, data.data(), uint32_t(data.size()), w, h, out.data());
         if (result && (op == IuwpAttachment || op == IuwpStageBuffer || op == IuwpSampleTexture))
             resources.insert(result);
-        if (hint && result) {
-            drawable = result;
-            prepared = {};
-            std::memcpy(&prepared.width, data.data(), 4);
-            std::memcpy(&prepared.height, data.data() + 4, 4);
+        if (result && op == IuwpAttachment && a == 80 && data.size() == 8) {
+            auto& size = colorSizes[result];
+            std::memcpy(size.data(), data.data(), 8);
+            if (hint) {
+                drawable = result;
+                prepared = {};
+                prepared.width = size[0];
+                prepared.height = size[1];
+            }
         }
         return result;
     }

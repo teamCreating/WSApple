@@ -30,6 +30,9 @@
 #define IUWP_PRESENT_METAL 23u
 #define IUWP_PRESENT_METAL_RESIDENT 24u
 #define IUWP_GPU_LIBRARY_LIMIT (16u * 1024u * 1024u)
+// IuwpDrawResident.b reserves bit 31 for intermediate encoders. With
+// target zero and no payload this flag finishes outstanding resident work.
+#define IUWP_GPU_CONTINUE_PASS (1u << 31)
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
        IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment,

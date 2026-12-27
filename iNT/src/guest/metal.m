@@ -28,7 +28,7 @@ extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
 extern char *getenv(const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern long write(int, const void *, size_t);
-static _Bool tracing, compressedTextures;
+static _Bool tracing, compressedTextures, batchPasses;
 #ifndef IUWP_SYSTEM_GPU
 static _Bool pipelineDrawables;
 #endif
@@ -846,7 +846,7 @@ extern int usleep(unsigned);
 @interface IUWPGPUEncoder : NSObject {
 @public
     _Bool ended, invalid, keep;
-    _Bool queueLast;
+    _Bool queueLast, intermediate, appended;
     uint32_t drawToken;
     IUWPGPUTexture *presentTarget; // Borrowed during synchronous execution only.
     id device;
@@ -1744,10 +1744,14 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (load == loadClear && !zeroLoad) memcpy(payload, &color, sizeof color);
     writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
     _Bool queued = queueLast && !stop && target->layerDrawable;
+    // An intermediate write to the drawable need not produce a snapshot.
+    // Keep IOSurface publication synchronous across the shared GPU service.
+    _Bool append = batchPasses && (intermediate || stop) && !target->surface;
     uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=queued ? IuwpDrawQueued : IuwpDrawResident,
-        .a=target->attachment, .b=(count << 8) | load,
+        .a=target->attachment, .b=(count << 8) | load | (append ? IUWP_GPU_CONTINUE_PASS : 0),
         .data=(uintptr_t)payload, .length=bytes});
     if (queued && result > 1) drawToken = result;
+    if (append && result) appended = 1;
     status = !result;
     if (!status) {
         target->resident |= colorAspect;
@@ -2361,6 +2365,7 @@ TRACE_MISSING_SELECTOR
             break;
         }
     }
+    _Bool grouped = 0;
     uint64_t epoch = __atomic_add_fetch(&stageEpochCounter, 1, __ATOMIC_RELAXED);
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
@@ -2368,7 +2373,9 @@ TRACE_MISSING_SELECTOR
         encoder->queueLast = pipelineDrawables && i + 1 == count && (!handlers || _commandQueue.completionQueue);
         if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
 #endif
+        encoder->intermediate = i + 1 < count;
         int result = [encoder executeWithEpoch:epoch];
+        grouped |= encoder->appended;
         encoder->presentTarget = 0;
         completionToken = encoder->drawToken;
         if (result) {
@@ -2376,6 +2383,10 @@ TRACE_MISSING_SELECTOR
             state = failed;
         }
     }
+    // Empty, failed and blit-only tails may not issue a terminal render.
+    // A queued final pass already owns the group until its ticket resolves.
+    if (grouped && !completionToken && !iuwp_gpu_command((IuwpGpuRequest){
+            .op=IuwpDrawResident, .b=IUWP_GPU_CONTINUE_PASS})) state = failed;
 #ifdef IUWP_SYSTEM_GPU
     if (state != failed) state = completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=0 status=%lu\n", count, state);
@@ -2502,6 +2513,8 @@ TRACE_MISSING_SELECTOR
     pipelineDrawables = mode && mode[0] == '1' && !mode[1];
     const char *value = getenv("IUWP_TRACE");
 #endif
+    const char *batch = getenv("IUWP_BATCH_PASSES");
+    batchPasses = batch && batch[0] == '1' && !batch[1];
     const char *textures = getenv("IUWP_COMPRESSED_TEXTURES");
     compressedTextures = textures && textures[0] == '1' && !textures[1];
     tracing = value && value[0] == '1' && !value[1];

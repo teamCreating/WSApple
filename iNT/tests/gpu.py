@@ -65,6 +65,37 @@ class GPU(unittest.TestCase):
         self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
         self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
 
+    def test_resident_pass_groups(self):
+        client, command = self.client()
+        wh = struct.pack("<II", 7, 3)
+        first, second = [command(client, 6, 80, 0, wh, 8, 0, 0, None) for _ in range(2)]
+        self.assertTrue(first and second)
+        more = 1 << 31
+
+        def draw(target, red, flags=more):
+            data = struct.pack("<4d", red, 0, 0, 1)
+            self.assertTrue(command(client, 12, target, flags | 2, data, len(data), 0, 0, None))
+
+        def read(target, red):
+            out = ctypes.create_string_buffer(84)
+            self.assertTrue(command(client, 7, target, 0, None, 0, 7, 3, out))
+            self.assertEqual(out.raw, bytes((0, 0, red, 255)) * 21)
+
+        draw(first, 0)
+        draw(second, 1)
+        draw(first, 1, 0)
+        read(first, 255)
+        read(second, 255)
+        draw(first, 0)
+        read(first, 0)
+        for i in range(34):
+            draw(second, i % 2)
+        self.assertTrue(command(client, 12, 0, more, None, 0, 0, 0, None))
+        read(second, 255)
+        draw(first, 1)
+        self.assertTrue(command(client, 5, first, 0, None, 0, 0, 0, None))
+        self.assertFalse(command(client, 12, first, more | 2, bytes(32), 32, 0, 0, None))
+
     def test_drawable_readback_order(self):
         client, command = self.client()
         for width in (37, 64):
@@ -218,6 +249,14 @@ class GPU(unittest.TestCase):
                 # Earlier offscreen passes were solid red and solid cyan.
                 expected = Image.new("RGB", image.size, (255, 0, 0))
                 expected.paste((0, 255, 255), (3, 5, 10, 9))
+                self.assertEqual(image.tobytes(), expected.tobytes())
+            grouped = root / "grouped.bmp"
+            grouped_result = launch("metalpass", 0, frame=grouped, extra=(
+                "--guest-env", "IUWP_COMPRESSED_TEXTURES=1",
+                "--guest-env", "IUWP_BATCH_PASSES=1", "--wait-frames", "1"))
+            self.assertNotIn(b"iUWPGPU execution failed", grouped_result.stderr)
+            with Image.open(grouped, formats=["BMP"]) as image:
+                self.assertEqual(image.size, expected.size)
                 self.assertEqual(image.tobytes(), expected.tobytes())
             image = plugin / "iUWPGPU"
             data = bytearray(image.read_bytes())

@@ -405,3 +405,88 @@ had an 81.51 ms paint interval, a 74.98 ms submit-to-paint delay and
 a 3.21 ms Vulkan span. Identifying the source of that delay requires
 timing the worker and desktop waits separately. Throughput above 60
 cannot imply more than 60 physical refreshes per second on this panel.
+
+## Native-resolution menu and transition measurements
+
+[Stage results](ios-menu-df36bdb.csv) cover Phigros 4.2.0b5 on iOS 24C69.
+All variants use the Intel Arc 130T, AC power, an isolated desktop, the same
+copied profile, network off, host frame profiling, `--display 1200x1920`,
+`--guest-env IUWP_UNCAPPED=1` and `--guest-env IUWP_PIPELINED=1`.
+The landscape drawable was 1920 × 1200 throughout each measured interval.
+
+Two additional guest switches are opt-in. Rebuild both the Metal plug-in
+and Vulkan bridge before using them. A pass group also needs the updated
+window host to keep intermediate writes out of the presentation path.
+
+- `--guest-env IUWP_COMPRESSED_TEXTURES=1` enables the compatibility
+  profile used for family-based texture selection. It reports Apple1 and
+  Apple2 and their initial iOS feature sets. This is a partial compatibility
+  profile and does not implement every feature of those GPU families.
+  The shared guest layout handles 2D ASTC LDR and PVRTC1 blocks, including
+  the sRGB variants. It keeps PVRTC mip transfers whole, disallows render
+  targets and compressed mip generation, and rejects unsupported formats
+  such as ASTC HDR. The Windows bridge decodes to BGRA on first sample
+  and retains the sampled texture until invalidated. Vulkan handles sRGB.
+- `--guest-env IUWP_BATCH_PASSES=1` records ordered intermediate resident
+  passes into the same Vulkan command buffer. Bit 31 in the resident flags
+  requests continuation. Passing that flag with no target or bytes drains
+  the group. A terminal pass, readback, resource release, update of a bound
+  buffer, 32 passes or 16 MiB of group payload forces a boundary.
+  A final queued drawable includes the copy in its submission. IOSurface
+  writes still complete synchronously. DrawResident counts are bridge calls.
+  Multiple calls can contribute to one GPU timestamp span.
+
+### Procedure
+
+Tap the title, the chapter and the play control in order. Use the last
+35 completed submission IDs at each tap for the corresponding menu.
+Use the rest of the route between those windows for transition outliers.
+Each chart window covers 18 seconds of 光 HD 7 with no note input.
+The profiler records D3D12 paint completion separately from Metal
+submission. Paint FPS uses elapsed time between paints including the
+preceding paint when present. This measures host throughput, not scanout.
+The first stable signature column measures time from the last frame at a
+tap to the first of 45 frames with 39 stage-buffer commands, 48 with five,
+or 30 with three respectively. These are workload markers, not timing
+of user-visible controls. The frame with the longest submission interval
+has separate execution, other trap and Metal columns. The warnings column
+counts Unity texture decompression messages over the entire run.
+
+The first series used a 696 × 1113 client with letterboxing and a three
+second dwell after recognizing chapters or selection. Control used the
+df36bdb Metal plug-in with the new decoder inactive. Codec enabled host
+texture decoding alone. Group added the initial pass grouping. Menus
+added stage-buffer dependency checks and tracked BGRA dimensions through
+multiple drawable writes. The second series ran with a 1920 × 1200 client
+and five second dwell, testing the final plug-in first (fullnew) and
+the df36bdb plug-in second (fullold) on the same updated host and DLL.
+Clocks and thermal state were uncontrolled. Each row is a single sample.
+
+### Results in the 1920 × 1200 client
+
+| Window | Control paints/s | Both changes paints/s | Control P95 ms | Both P95 ms | Mean Metal ms before → after |
+|---|---:|---:|---:|---:|---:|
+| Title | 29.98 | 55.23 | 37.05 | 24.23 | 16.20 → 1.18 |
+| Chapters | 14.55 | 17.32 | 73.74 | 61.35 | 13.48 → 2.34 |
+| Song selection | 24.18 | 32.71 | 43.47 | 49.45 | 20.14 → 3.01 |
+| Chart | 90.97 | 88.27 | 13.52 | 14.36 | 0.68 → 0.78 |
+
+| Transition | Time to signature in seconds before → after | Longest paint gap in seconds before → after | Submissions over 100 ms before → after |
+|---|---:|---:|---:|
+| Title to chapters | 10.15 → 7.75 | 8.74 → 6.35 | 23 → 6 |
+| Chapters to selection | 11.45 → 5.56 | 2.13 → 1.38 | 15 → 5 |
+| Selection to chart | 8.78 → 8.24 | 3.08 → 2.30 | 3 → 3 |
+
+Unity decompression warnings fell from 370 to zero. Chapters still
+averaged 50.00 ms of guest execution per frame. The longest submission
+interval entering chapters included 3064 ms of emulated CPU execution,
+3087 ms of other traps and 21 ms of Metal calls. Attribute the other
+traps separately before choosing a filesystem or IPC optimization.
+
+Stable 60 FPS in menus remains unmet. Song selection throughput rose
+but its P95 paint gap increased. In the letterboxed series title and
+selection improved from 25.91 and 24.35 to 51.80 and 36.84 paints/s,
+while chapters fell from 14.70 to 13.79. Chart throughput fell from
+84.46 to 73.65 in that series and by 3% in the full-size pair.
+These samples cannot isolate the effect of power or clock variation.
+Leave both switches opt-in while investigating the regressions.

@@ -2799,3 +2799,11 @@ Passed nine profile cases, seven GPU cases, the 600-frame queued wait benchmark,
 Store ASTC LDR and PVRTC1 mip chains as compressed blocks through guest transfers and blits. Decode on first sample in the common host path, preserve sRGB sampling and crop padded PVRTC mips. Keep the limited Apple1/Apple2 texture compatibility profile opt-in through IUWP_COMPRESSED_TEXTURES=1 because family queries also cover capabilities beyond texture sampling. This does not implement all features of those GPUs.
 
 Two Rust color and edge tests and eight GPU bridge cases passed. Phigros reached the same 光 HD 7 chart at 1920 x 1200 with no Unity texture decompression warnings. The worst interval entering chapters was still 5694 ms. The menu continued to wait on intermediate passes.
+
+## 2026-12-27 15:14:42 UTC+08:00 · Group dependent Metal passes and preserve final drawable snapshots
+
+Record bounded resident pass groups in the shared Vulkan client. Flush on visibility boundaries and writes to bound buffers. Track BGRA dimensions independently of early snapshots, so repeated writes to one drawable can share the final queued copy. Enable grouping with IUWP_BATCH_PASSES=1. Keep this and compressed texture compatibility opt-in.
+
+Nine GPU tests passed including grouped pixel equivalence, explicit drains and readback ordering. The updated D3D12 panel passed intermediate and unhinted drawables. Rebuilt the system GPU bundle and passed the GPU worker, Phase5A-iOS, Phase5B-iOS Calculator and FileManager, Kernel, Shared and Phase5Infra. Existing device precision and host initializer warnings remain.
+
+Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapter and selection throughput changed from 29.98/14.55/24.18 to 55.23/17.32/32.71 FPS. Chart throughput fell from 90.97 to 88.27 and selection P95 worsened. Stable 60 FPS in menus remains open. See docs/ios-frame-profile.md and docs/ios-menu-df36bdb.csv for the transition markers, alternative window results and CPU costs.

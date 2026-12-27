@@ -363,8 +363,12 @@ bool testDrawable() {
         for (unsigned i = 0; i < 12; ++i) {
             auto color = (i & 1) ? greenColor : redColor;
             auto draw = gpu_test::clearData(color);
-            target = command(IuwpAttachment, 80, 1,
+            target = command(IuwpAttachment, 80, i == 7 ? 0 : 1,
                 {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
+            if (i == 6) {
+                auto initial = gpu_test::clearData(greenColor);
+                CHECK(command(IuwpDrawResident, target, IUWP_GPU_CONTINUE_PASS | 2, initial, 0, 0, {}));
+            }
             bool queued = i >= 2;
             auto token = command(queued ? IuwpDrawQueued : IuwpDrawResident, target, 2, draw, 0, 0, {});
             CHECK(target && (queued ? token > 1 : token == 1));
