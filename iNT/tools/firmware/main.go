@@ -275,6 +275,7 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 }
 
 func run() error {
+	models := flag.Bool("framework-models", false, "list Core Data resources relative to a framework collection")
 	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified StaticTrustCache IM4P to -out")
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
 	files := flag.Bool("files", false, "copy regular files directly in the specified directory to -out")
@@ -285,6 +286,9 @@ func run() error {
 	component := flag.String("volume", "OS", "BuildManifest component, e.g. Cryptex1,SystemOS")
 	output := flag.String("out", "", "output file, or directory with -files, -paths or -cache-set")
 	flag.Parse()
+	if *models && (*trust || *files || *caches || *paths || *output != "") {
+		return fmt.Errorf("-framework-models only lists paths")
+	}
 	if *available && !*paths {
 		return fmt.Errorf("-available-paths requires -paths")
 	}
@@ -325,6 +329,9 @@ func run() error {
 	reader, err := openVolume(volume)
 	if err != nil {
 		return err
+	}
+	if *models {
+		return listModels(reader, flag.Arg(1), os.Stdout)
 	}
 	if *paths {
 		if *available {

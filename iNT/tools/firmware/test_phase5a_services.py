@@ -1,10 +1,21 @@
 import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
-                              location, programs, resources, supporting_files)
+                              framework_models, location, programs, resources, supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_compiled_models_and_version_metadata(self):
+        base = "System/Library/Frameworks"
+        paths = ["FinanceKit.framework/Finance.momd/VersionInfo.plist",
+                 "FinanceKit.framework/Finance.momd/21B-205.mom", "Foo.framework/Data.omo",
+                 "Foo.framework/Migrate.cdm"]
+        self.assertEqual(list(framework_models(base, paths)), [f"/{base}/{path}" for path in paths])
+        for invalid in ("A.framework/../data.mom", "A.framework/Info.plist", "A.bundle/X.mom",
+                        "A.framework/X.momd/../test", "A.framework/X.momd/sub/file", "A.framework//file.mom"):
+            with self.assertRaises(ValueError):
+                list(framework_models(base, [invalid]))
+
     def test_framework_metadata_includes_weak_dependencies(self):
         base = "System/Library/Frameworks"
         names = ["PushKit.framework", "Other.bundle", "Helper.appex"]

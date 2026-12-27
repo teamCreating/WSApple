@@ -24,9 +24,9 @@ def driver_plists(names):
         yield path
 
 
-def os_listing(args, directory):
+def os_listing(args, directory, *options):
     listing = subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
-                              "OS", str(args.ipsw), directory], capture_output=True, text=True,
+                              "OS", *options, str(args.ipsw), directory], capture_output=True, text=True,
                              encoding="utf-8", check=True)
     return listing.stdout.splitlines()
 
@@ -68,6 +68,18 @@ def framework_metadata(base, names):
         yield from resources(path)
 
 
+def framework_models(base, paths):
+    for relative in paths:
+        path = f"/{base}/{relative}"
+        location(path)
+        parts = relative.split("/")
+        if not (parts[0].endswith(".framework") and parts[0] != ".framework" and (
+                (len(parts) == 2 and parts[1].endswith((".mom", ".omo", ".cdm"))) or
+                (len(parts) == 3 and parts[1].endswith(".momd") and parts[1] != ".momd"))):
+            raise ValueError(f"Unexpected framework model: {relative!r}")
+        yield path
+
+
 def driver_executable(name, info):
     executable = info.get("CFBundleExecutable")
     if not isinstance(executable, str) or not executable or "/" in executable:
@@ -86,9 +98,7 @@ def service_directories():
     for name in ("AppProtection", "CoreDuet", "CoreDuetContext", "NetworkRelay"):
         yield f"{private}/{name}.framework"
         yield f"{private}/{name}.framework/_CodeSignature"
-    yield f"{private}/AppProtection.framework/AppProtection.momd"
-    for subdir in ("CDInteractionDataModel.momd", "_DKDataModel.momd", "Policies"):
-        yield f"{private}/CoreDuet.framework/{subdir}"
+    yield f"{private}/CoreDuet.framework/Policies"
 
 
 def service_resources(args):
@@ -258,6 +268,9 @@ def populate(args):
         for group in ("Frameworks", "PrivateFrameworks"):
             base = f"System/Library/{group}"
             metadata.update(framework_metadata(base, os_listing(args, base)))
+            models = set(framework_models(base, os_listing(args, base, "-framework-models")))
+            print(f"{group} model resources: {len(models)}")
+            metadata.update(models)
         metadata.update(driver_resources(args))
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
