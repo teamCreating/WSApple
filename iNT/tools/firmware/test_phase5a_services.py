@@ -1,10 +1,20 @@
 import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
-                              framework_models, location, programs, resources, supporting_files)
+                              framework_models, location, programs, resources, service_tree_files, supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_service_trees_preserve_nested_paths(self):
+        paths = ["System/Library/SyncBundles/Apps.syncBundle/Apps",
+                 "System/Library/UserEventPlugins/Event.plugin/_CodeSignature/CodeResources",
+                 "System/Library/Accounts/Notification/A.bundle/Info.plist"]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        for invalid in ("System/Library/SyncBundlesBackup/A", "System/Library/SyncBundles/../A",
+                        "/System/Library/Accounts/file", "System/Library/SyncBundles/Apps.syncBundle/APPS"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files(paths + [invalid]))
+
     def test_compiled_models_and_version_metadata(self):
         base = "System/Library/Frameworks"
         paths = ["FinanceKit.framework/Finance.momd/VersionInfo.plist",

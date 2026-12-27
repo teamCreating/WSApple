@@ -16,6 +16,27 @@ type modelVolume struct {
 
 func (v modelVolume) ReadDirID(id uint64) ([]apfs.Entry, error) { return v.dirs[id], nil }
 
+func TestServiceBundleTree(t *testing.T) {
+	dir := uint16(types.DT_DIR)
+	v := modelVolume{dirs: map[uint64][]apfs.Entry{
+		1: {{Name: "A.plugin", Type: dir, ID: 2}, {Name: "Alias", Type: uint16(types.DT_LNK)}},
+		2: {regular("A", 4), {Name: "_CodeSignature", Type: dir, ID: 3}},
+		3: {regular("CodeResources", 5)},
+	}}
+	var out bytes.Buffer
+	if err := listFilesBelow(v, "Library/Plugins", &out); err != nil ||
+		out.String() != "Library/Plugins/A.plugin/A\nLibrary/Plugins/A.plugin/_CodeSignature/CodeResources\n" {
+		t.Fatal(err, out.String())
+	}
+	if listFilesBelow(v, "../Plugins", &out) == nil {
+		t.Fatal("accepted unsafe base")
+	}
+	v.dirs[3] = []apfs.Entry{{Name: "cycle", Type: dir, ID: 1}}
+	if listFilesBelow(v, "Plugins", &out) == nil {
+		t.Fatal("accepted directory cycle")
+	}
+}
+
 func TestModelInventory(t *testing.T) {
 	dir := uint16(types.DT_DIR)
 	v := modelVolume{dirs: map[uint64][]apfs.Entry{

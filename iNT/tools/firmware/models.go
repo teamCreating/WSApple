@@ -13,34 +13,52 @@ import (
 // Scan one APFS volume once per collection. Only descend into frameworks
 // and compiled model directories, never aliases or unrelated resources.
 func listModels(r volumeReader, base string, out io.Writer) error {
+	return listTree(r, base, out, "", func(depth int, name string, dir bool) bool {
+		ext := path.Ext(name)
+		if dir {
+			return depth == 0 && ext == ".framework" || depth == 1 && ext == ".momd"
+		}
+		return depth == 2 || depth == 1 && (ext == ".mom" || ext == ".omo" || ext == ".cdm")
+	})
+}
+
+func listFilesBelow(r volumeReader, base string, out io.Writer) error {
+	for _, name := range strings.Split(base, "/") {
+		if !validFilename(name) {
+			return fmt.Errorf("unsafe directory %q", base)
+		}
+	}
+	return listTree(r, base, out, base+"/", nil)
+}
+
+func listTree(r volumeReader, base string, out io.Writer, prefix string, include func(int, string, bool) bool) error {
 	root, err := r.Lookup(base)
 	if err != nil {
 		return err
 	}
 	if root.Type != uint16(types.DT_DIR) {
-		return fmt.Errorf("expected framework collection: %s", base)
+		return fmt.Errorf("expected APFS directory: %s", base)
 	}
+	visited := make(map[uint64]bool)
 	var walk func(uint64, string, int) error
 	walk = func(id uint64, prefix string, depth int) error {
+		if depth > 32 || visited[id] {
+			return fmt.Errorf("deep or repeated directory %q", prefix)
+		}
+		visited[id] = true
 		entries, err := r.ReadDirID(id)
 		if err != nil {
 			return err
 		}
 		seen := make(map[string]bool)
 		for _, e := range entries {
-			ext := path.Ext(e.Name)
 			dir := e.Type == uint16(types.DT_DIR)
-			if dir {
-				if !(depth == 0 && ext == ".framework" || depth == 1 && ext == ".momd") {
-					continue
-				}
-			} else if e.Type != uint16(types.DT_REG) || depth == 0 ||
-				(depth == 1 && ext != ".mom" && ext != ".omo" && ext != ".cdm") {
+			if !dir && e.Type != uint16(types.DT_REG) || include != nil && !include(depth, e.Name, dir) {
 				continue
 			}
 			key := strings.ToUpper(e.Name)
-			if !validFilename(e.Name) || seen[key] || dir && ext == e.Name {
-				return fmt.Errorf("unsafe or duplicate model path %q", prefix+e.Name)
+			if !validFilename(e.Name) || seen[key] || include != nil && dir && path.Ext(e.Name) == e.Name {
+				return fmt.Errorf("unsafe or duplicate path %q", prefix+e.Name)
 			}
 			seen[key] = true
 			if dir {
@@ -53,5 +71,5 @@ func listModels(r volumeReader, base string, out io.Writer) error {
 		}
 		return nil
 	}
-	return walk(root.ID, "", 0)
+	return walk(root.ID, prefix, 0)
 }

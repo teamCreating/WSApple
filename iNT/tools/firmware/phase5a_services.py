@@ -11,6 +11,10 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 DRIVERS = "System/Library/DriverExtensions"
+SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
+    "Accounts", "HIDPlugins", "MediaStreamPlugins", "PairedSyncServices", "PreferencesSyncBundles",
+    "SpringBoardPlugins", "StreamingExtractorPlugins", "SyncBundles", "UserEventPlugins",
+))
 
 
 def driver_plists(names):
@@ -25,10 +29,23 @@ def driver_plists(names):
 
 
 def os_listing(args, directory, *options):
+    directories = [directory] if isinstance(directory, str) else directory
     listing = subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
-                              "OS", *options, str(args.ipsw), directory], capture_output=True, text=True,
+                              "OS", *options, str(args.ipsw), *directories], capture_output=True, text=True,
                              encoding="utf-8", check=True)
     return listing.stdout.splitlines()
+
+
+def service_tree_files(paths, roots=SERVICE_TREES):
+    prefixes = tuple(root + "/" for root in roots)
+    seen = set()
+    for relative in paths:
+        path = "/" + relative
+        location(path)
+        if not relative.startswith(prefixes) or relative.casefold() in seen:
+            raise ValueError(f"Unexpected service resource: {relative!r}")
+        seen.add(relative.casefold())
+        yield path
 
 
 def driver_jobs(args):
@@ -272,6 +289,9 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
+        plugins = set(service_tree_files(os_listing(args, SERVICE_TREES, "-list-files")))
+        print(f"Service plug-in and sync resources: {len(plugins)}")
+        metadata.update(plugins)
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
                          "/System/Library/DarwinDirectory/system/recordStore.data",

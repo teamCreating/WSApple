@@ -276,6 +276,7 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 
 func run() error {
 	models := flag.Bool("framework-models", false, "list Core Data resources relative to a framework collection")
+	listFiles := flag.Bool("list-files", false, "list regular files below the requested APFS directories")
 	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified StaticTrustCache IM4P to -out")
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
 	files := flag.Bool("files", false, "copy regular files directly in the specified directory to -out")
@@ -286,6 +287,9 @@ func run() error {
 	component := flag.String("volume", "OS", "BuildManifest component, e.g. Cryptex1,SystemOS")
 	output := flag.String("out", "", "output file, or directory with -files, -paths or -cache-set")
 	flag.Parse()
+	if *listFiles && (*models || *trust || *files || *caches || *paths || *output != "") {
+		return fmt.Errorf("-list-files only lists paths")
+	}
 	if *models && (*trust || *files || *caches || *paths || *output != "") {
 		return fmt.Errorf("-framework-models only lists paths")
 	}
@@ -296,7 +300,7 @@ func run() error {
 		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths || *component != "OS" {
 			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-device class] -out file <local IPSW or Apple URL>")
 		}
-	} else if flag.NArg() < 2 || (!*paths && flag.NArg() != 2) {
+	} else if flag.NArg() < 2 || (!*paths && !*listFiles && flag.NArg() != 2) {
 		return fmt.Errorf("usage: iuwp-firmware [options] <local IPSW or Apple URL> <path in volume> [more paths with -paths]")
 	}
 	if (*files && *caches) || (*paths && (*caches || *files)) {
@@ -329,6 +333,14 @@ func run() error {
 	reader, err := openVolume(volume)
 	if err != nil {
 		return err
+	}
+	if *listFiles {
+		for _, dir := range flag.Args()[1:] {
+			if err := listFilesBelow(reader, dir, os.Stdout); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if *models {
 		return listModels(reader, flag.Arg(1), os.Stdout)
