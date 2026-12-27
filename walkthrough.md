@@ -2775,3 +2775,9 @@ Matched 80 s Phigros 光 HD 7 windows measured 31.38 to 58.27 FPS and 37.22 to 1
 Keep the opt-in emulator trace bounded and write it at frame boundaries. Capture thread cycle readings, write time and processor snapshots. Keep missing and nonconsecutive measurements blank in HTML and CSV. Rebuilt the host and passed eight profiler tests, Phase5Infra, Shared, Kernel, display-link and paging probes and seven GPU tests.
 
 A third Phigros 光 HD 7 idle window measured 58.00 FPS over 80 s. Of 61 intervals longer than 25 ms, 38 had a GPU span over 4 ms. Buffered worker writes averaged 0.028 ms in this group. Processor changes were common in both fast and slow intervals. No CPU affinity or power changes were justified. See docs/ios-worker-b9d3f29.csv for actual coverage and docs/ios-frame-profile.md for limits.
+
+## 2026-12-27 14:17:51 UTC+08:00 · Allow full-rate application display links to run without a software cap
+
+Set IUWP_UNCAPPED=1 using the existing --guest-env option to schedule full-rate application links on the next event-loop turn. Keep monotonic media timestamps, the physical refresh duration, lower rate requests, background suspension and UIKit scroll pacing. Preserve default behavior without the option. Run the display link test under both modes and reschedule the slow client relative to its actual first callback. Both probes passed.
+
+The initial uncapped 80 s Phigros 光 HD 7 sample still measured 48.73 FPS with zero scheduler wait. Performance was limited by execution and the render path. The display reported 60 Hz. No system settings were changed.

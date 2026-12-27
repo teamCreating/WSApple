@@ -21,7 +21,7 @@ extern NSString *const NSDefaultRunLoopMode;
 @end
 @interface ProbeSceneDelegate : UIResponder <UIWindowSceneDelegate> {
     CADisplayLink *driver, *client;
-    unsigned ticks, frames;
+    unsigned ticks, frames, resumeAt;
     double last;
     BOOL failed;
 }
@@ -31,8 +31,10 @@ extern NSString *const NSDefaultRunLoopMode;
 - (void)advance {
     ++ticks;
     if (ticks == 3) client.paused = NO;
-    if (ticks == 9) [client addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
-    if (ticks == 18) {
+    if (ticks == resumeAt) [client addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+    // A full-rate link can run many turns before the 30 Hz client fires.
+    // Allow that client to finish even when the driver has no rate limit.
+    if (ticks >= 18 && frames >= 2) {
         [driver invalidate];
         if (frames == 2 && !failed) {
             self.window.rootViewController.view.backgroundColor = [UIColor greenColor];
@@ -46,9 +48,11 @@ extern NSString *const NSDefaultRunLoopMode;
     if (link != client || link.timestamp <= last || !(link.duration > 0) ||
         !(span > .032 && span < .035) || ticks < 3) failed = 1;
     last = link.timestamp;
-    if (++frames == 1) [link removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
-    else {
-        if (ticks < 9 || frames != 2) failed = 1;
+    if (++frames == 1) {
+        [link removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
+        resumeAt = ticks + 6;
+    } else {
+        if (ticks < resumeAt || frames != 2) failed = 1;
         [link invalidate];
     }
 }

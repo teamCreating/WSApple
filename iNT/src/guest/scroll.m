@@ -19,6 +19,7 @@ extern int snprintf(char *, unsigned long, const char *, ...);
 extern id objc_getAssociatedObject(id, const void *);
 extern void objc_setAssociatedObject(id, const void *, id, unsigned long);
 extern double CACurrentMediaTime(void);
+extern char *getenv(const char *);
 extern void iuwp_scroll_step(void);
 extern _Bool iuwp_in_background(void);
 
@@ -45,7 +46,7 @@ __attribute__((objc_root_class))
 
 static const double period = 1. / 60;
 static char key;
-static _Bool diagnostics;
+static _Bool diagnostics, uncapped;
 
 @interface IUWPDisplayClock : NSObject {
 @public
@@ -90,11 +91,15 @@ static void deliver(IUWPDisplayClock *clock, CADisplayLink *link) {
     long fps = [link preferredFramesPerSecond];
     double interval = fps > 0 && fps < 60 ? 1. / fps : period;
     double now = CACurrentMediaTime();
-    if (clock->calls && now - clock->time < interval - period / 2) return;
+    // Opt in only for application links running at the full display rate.
+    // Keep media time real and leave explicit lower rates and scrolls alone.
+    _Bool immediate = uncapped && interval == period;
+    if (clock->calls && (now <= clock->time ||
+        (!immediate && now - clock->time < interval - period / 2))) return;
     // Anchor full-rate links to a monotonic refresh grid. Coalesce stale
     // pulses after a long callback, pause or mode switch instead of replaying
     // a backlog. Lower preferred rates still use the regular timer gate.
-    if (interval == period) {
+    if (!immediate && interval == period) {
         if (!clock->nextPulse || now - clock->nextPulse >= period)
             clock->nextPulse = now;
         clock->nextPulse += period;
@@ -109,11 +114,11 @@ static void deliver(IUWPDisplayClock *clock, CADisplayLink *link) {
     else
         ((void (*)(id, SEL))callback)(clock->target, clock->action);
     clock->delivering = 0;
-    if (clock->nextPulse && CFRunLoopTimerIsValid(clock->timer)) {
+    if ((immediate || clock->nextPulse) && CFRunLoopTimerIsValid(clock->timer)) {
         // A repeating CF timer normally skips the tick crossed during a
         // callback. Keep one pending pulse, serviced on the next run-loop
         // turn. Never invoke a callback recursively or adjust guest time.
-        double remaining = clock->nextPulse - CACurrentMediaTime();
+        double remaining = immediate ? 0 : clock->nextPulse - CACurrentMediaTime();
         CFRunLoopTimerSetNextFireDate(clock->timer, CFAbsoluteTimeGetCurrent() +
                                      (remaining > 0 ? remaining : 0));
     }
@@ -224,6 +229,8 @@ static void invalidate(id link, SEL cmd) {
 
 void iuwp_install_display_clock(_Bool trace) {
     diagnostics = trace;
+    const char *mode = getenv("IUWP_UNCAPPED");
+    uncapped = mode && mode[0] == '1' && !mode[1];
     Class cls = objc_getClass("CADisplayLink");
     if (!cls || makeLink) return;
     void *factory = class_getClassMethod(cls, @selector(displayLinkWithDisplay:target:selector:));

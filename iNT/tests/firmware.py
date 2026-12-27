@@ -502,6 +502,12 @@ class Firmware(unittest.TestCase):
             return p.stdout.splitlines()
 
     def test_application_display_link(self):
+        self.check_display_link([])
+
+    def test_uncapped_display_link(self):
+        self.check_display_link(["--guest-env", "IUWP_UNCAPPED=1"])
+
+    def check_display_link(self, options):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             exe, identifier = build_scene_probe(folder, "displaylink")
@@ -510,7 +516,7 @@ class Firmware(unittest.TestCase):
             launcher.stage_uikit(exe.parent, runtime)
             p = subprocess.run([HOST, "--sysroot", SYSROOT, "--home", launcher.prepare_data(folder),
                                 "--uikit-runtime", runtime, "--bundle-id", identifier,
-                                "--display", "320x480", "--frame", frame, "--wait-frames", "3", exe],
+                                "--display", "320x480", "--frame", frame, "--wait-frames", "3", *options, exe],
                                capture_output=True, timeout=45)
             self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1000:]))
             self.assertEqual(p.stdout.splitlines(), [b"display link completed"])
