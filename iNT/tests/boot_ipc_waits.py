@@ -349,7 +349,9 @@ def rpc_progress(routes):
     counts = defaultdict(Counter)
     by_serial = {r["sequence"]: r for r in routes}
     for request in routes:
-        if request.get("replyTo") or "size" not in request:
+        # The selected legacy response (+100) can also be logged without
+        # a direct grant. Its missing serial does not make it a new RPC.
+        if request.get("replyTo") or "size" not in request or request["id"] == "5b91d9":
             continue
         if "discard" in request:
             stage = "discarded"
@@ -364,6 +366,34 @@ def rpc_progress(routes):
         request["progress"] = stage
         counts[request["senderPid"]][stage] += 1
     return {pid: dict(row) for pid, row in counts.items()}
+
+
+def rpc_peers(routes, processes):
+    """Use the actual reader when known, keeping enqueue-only owners separate."""
+    def endpoint(pid, version):
+        proc = processes.get(pid)
+        return dict(pid=pid, version=version,
+                    image=proc.name if proc and proc.version == version else None)
+
+    groups = {}
+    for request in routes:
+        if "progress" not in request:
+            continue
+        observed = next((key for key in ("dequeue", "discard", "enqueue") if key in request), None)
+        if not observed:
+            continue
+        owner = request[observed]
+        caller = request["senderPid"], request["senderVersion"]
+        peer = owner["pid"], owner["version"]
+        key = caller, peer, observed, owner["inTransit"]
+        if key not in groups:
+            groups[key] = dict(caller=endpoint(*caller), peer=endpoint(*peer), observedAt=observed,
+                               inTransit=owner["inTransit"], counts=Counter(), incomplete=[])
+        group = groups[key]
+        group["counts"][request["progress"]] += 1
+        if request["progress"] != "replyDequeued":
+            group["incomplete"].append(request["sequence"])
+    return list(groups.values())
 
 
 def analyze(root, reference=None):
@@ -402,8 +432,9 @@ def analyze(root, reference=None):
                       for (version, port, mid), counts in proc.history.items() if version == proc.version]
             board.append(dict(pid=pid, exchanges=groups))
     routes = kernel_routes(root)
+    progress = rpc_progress(routes)
     report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
-                  kernelRoutes=routes, rpcProgress=rpc_progress(routes),
+                  kernelRoutes=routes, rpcProgress=progress, rpcPeers=rpc_peers(routes, processes),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",

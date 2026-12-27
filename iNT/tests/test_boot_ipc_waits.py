@@ -51,6 +51,27 @@ class WaitTests(unittest.TestCase):
             self.assertEqual(ipc.rpc_progress(routes)[58],
                              dict(dequeuedWithoutObservedReply=1, replyDequeued=1))
 
+    def test_rpc_peers_separate_transit_actual_reader_and_stale_audit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            (root / "workers/58.stderr.log").write_text("\n".join(identity(58, "backboardd", 132, 4)))
+            (root / "workers/99.stderr.log").write_text("\n".join(identity(99, "new-image", 181, 5)))
+            def row(n, stage, dest, mid="40000000"):
+                return (f"iUWPBootRoute stage={stage} seq={n} id={mid} from=58/132 to={dest} "
+                        f"transit={int(dest == '0/0')} size=444 reply_to=0\n")
+            (root / "boot-routes.log").write_text(
+                row(1, "enqueue", "1/1") + row(1, "dequeue", "99/180") +
+                row(2, "enqueue", "0/0") + row(3, "enqueue", "99/181", "5b91d9"))
+            actual, transit = ipc.analyze(root)["rpcPeers"]
+            self.assertEqual(actual["caller"]["image"], "backboardd")
+            self.assertEqual(actual["peer"], dict(pid=99, version=180, image=None))
+            self.assertEqual(actual["counts"], {"dequeuedWithoutObservedReply": 1})
+            self.assertEqual(actual["incomplete"], [1])
+            self.assertTrue(transit["inTransit"])
+            self.assertEqual(transit["incomplete"], [2])
+            self.assertIsNone(transit["peer"]["pid"])
+
     def test_kernel_routes_use_sequence_not_order_or_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
