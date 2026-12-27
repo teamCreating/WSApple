@@ -3325,9 +3325,9 @@ static int bootConnectionBinding() {
         CHECK(supervisor.servicePort(Role::matches, imported, service) == bound);
         CHECK(!supervisor.call(SessionIpc::destroy, imported));
     }
-    // 24C69 wINt. libxpc constructs the two strict, guarded endpoints
+    // 24C69 wINt and w00t. libxpc constructs the two strict, guarded endpoints
     // before it knows the service, then moves only the first receive right.
-    constexpr uint32_t wint = 0x77494e74, magic = 0x42133742, anonymous = 0xfffffffe;
+    constexpr uint32_t wint = 0x77494e74, w00t = 0x77303074, magic = 0x42133742, anonymous = 0xfffffffe;
     auto properties = dictionary([](Writer& w) { w.text("lp", "fixture"); w.boolean("mx", false); });
     std::memcpy(properties.data(), &magic, sizeof magic);
     CHECK(properties.size() == 52 && ioswine::xpc::decode(properties, magic));
@@ -3347,6 +3347,7 @@ static int bootConnectionBinding() {
     CHECK(plainPort && plainPort == plain.kernel.bootstrapPort);
 
     enum SampleKind { make, copy, ordinaryFirst, ordinarySecond, movableCallback, differentContext, wrongID, notService };
+    for (auto messageId : {wint, w00t})
     for (auto sample : {make, copy, ordinaryFirst, ordinarySecond, movableCallback, differentContext, wrongID, notService}) {
         auto& sender = sample == notService ? plain : app;
         auto senderTask = sample == notService ? plainTask : task;
@@ -3364,20 +3365,21 @@ static int bootConnectionBinding() {
         CHECK(callback && connection && callback != connection);
         if (sample == copy)
             CHECK(!invoke(M__kernelrpc_mach_port_insert_right_trap, {senderTask, callback, callback, 20}));
-        const auto id = sample == wrongID ? wint + 1 : wint;
-        uint32_t packet[26]{0x80000013, 104, dest, 0, 0, id, 2, connection, 0, 16u << 16,
+        const auto id = sample == wrongID ? (messageId == wint ? w00t : wint) : messageId;
+        const uint32_t size = messageId == wint ? 104 : 52;
+        uint32_t packet[26]{0x80000013, size, dest, 0, 0, id, 2, connection, 0, 16u << 16,
                             callback, 0, (sample == copy ? 19u : 20u) << 16};
         std::memcpy(packet + 13, properties.data(), properties.size());
-        std::memcpy(guest.words, packet, sizeof packet);
-        CHECK(!invoke(M_mach_msg_trap, {0, 1, sizeof packet}) && !sender.blocking);
+        std::memcpy(guest.words, packet, size);
+        CHECK(!invoke(M_mach_msg_trap, {0, 1, size}) && !sender.blocking);
         CHECK(!sender.canReceive(connection) && sender.canReceive(callback));
         std::vector<uint8_t> bytes(512), aux;
         CHECK(!supervisor.poll(listener, bytes, aux));
         uint32_t received[13];
         std::memcpy(received, bytes.data(), sizeof received);
-        CHECK(received[1] == 104 && received[5] == id && received[6] == 2 &&
+        CHECK(received[1] == size && received[5] == id && received[6] == 2 &&
               received[9] == (16u << 16) && received[12] == (17u << 16) &&
-              !std::memcmp(bytes.data() + 52, properties.data(), properties.size()));
+              (messageId != wint || !std::memcmp(bytes.data() + 52, properties.data(), properties.size())));
         auto moved = received[7], sent = received[10];
         CHECK(moved && sent && moved != sent && supervisor.call(SessionIpc::type, moved) == idroid::ipc::TYPE_RECEIVE &&
               supervisor.call(SessionIpc::type, sent) == idroid::ipc::TYPE_SEND);
@@ -3427,7 +3429,7 @@ static int bootConnectionBinding() {
     // The second declared listener has no WSM send right yet. A local
     // MAKE_SEND must support the same handoff as an inherited send.
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, secondListener, secondListener, 20}));
-    for (auto dest : {port, secondListener, unregistered}) {
+    for (auto messageId : {wint, w00t}) for (auto dest : {port, secondListener, unregistered}) {
         auto endpoint = [&](uint32_t flags) {
             const uint32_t options[]{flags, 6, anonymous, 0};
             std::memcpy(guest.words, options, sizeof options);
@@ -3435,15 +3437,16 @@ static int bootConnectionBinding() {
         };
         auto callback = endpoint(0x28ab), connection = endpoint(0x283f);
         CHECK(callback && connection && callback != connection && match(connection, dest, 5));
-        uint32_t packet[26]{0x80000013, 104, dest, 0, 0, wint, 2, connection, 0, 16u << 16,
+        const uint32_t size = messageId == wint ? 104 : 52;
+        uint32_t packet[26]{0x80000013, size, dest, 0, 0, messageId, 2, connection, 0, 16u << 16,
                             callback, 0, 20u << 16};
         std::memcpy(packet + 13, properties.data(), properties.size());
-        std::memcpy(guest.words, packet, sizeof packet);
-        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}) && !app.blocking);
+        std::memcpy(guest.words, packet, size);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, size}) && !app.blocking);
         CHECK(!app.canReceive(connection) && app.canReceive(callback) && match(connection, dest, 5));
         CHECK(portRefs(app, guest, task, reply, connection, 1, 0));
         CHECK(portRefs(app, guest, task, reply, connection, 0, 1));
-        CHECK(receive(dest) && guest.words[1] == 104 && guest.words[3] == dest && guest.words[5] == wint &&
+        CHECK(receive(dest) && guest.words[1] == size && guest.words[3] == dest && guest.words[5] == messageId &&
               guest.words[6] == 2 && guest.words[7] == connection && guest.words[9] == (16u << 16) &&
               guest.words[10] == callback && guest.words[12] == (17u << 16));
         CHECK(app.canReceive(connection) && app.canReceive(callback));

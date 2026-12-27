@@ -372,8 +372,11 @@ uint32_t anonymousHandoff(const idroid::ipc::MsgArgs& m, Bytes bytes) const {
     // from the message body. WSM verifies the destination send right and
     // the service object declared by PID 1. A failed send drops the export.
     uint32_t anonymousPeer = 0;
+    // w00t ends after the two descriptors. wINt appends connection properties.
+    const bool handshake = (m.id == 0x77303074 && bytes.size() == 52) ||
+                           (m.id == 0x77494e74 && bytes.size() == 104);
     if (systemTransport() && (m.bits & 0xffff) == copySend && (m.bits & complexMessage) &&
-        m.id == 0x77494e74 && bytes.size() == 104 && field<uint32_t>(bytes.data() + 24) == 2 &&
+        handshake && field<uint32_t>(bytes.data() + 24) == 2 &&
         bytes[38] == moveReceive && !bytes[39] &&
         (bytes[50] == makeSend || bytes[50] == copySend) && !bytes[51]) {
         auto peerName = field<uint32_t>(bytes.data() + 28);
