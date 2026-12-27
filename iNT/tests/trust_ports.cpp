@@ -2175,6 +2175,41 @@ static int bootSendWait() {
         app.fireTimers();
         app.pollReceivers(guest, [&](size_t thread, uint32_t kr) { completed.emplace_back(thread, kr); });
     };
+    // A lookup can race the creator's copyout of MACH_NOTIFY_PORT_DESTROYED.
+    // Only an existing send can cross the session during that interval.
+    for (bool keepSend : {false, true}) {
+        const auto listener = trap(M_mach_reply_port);
+        const auto backup = trap(M_mach_reply_port);
+        if (keepSend)
+            CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, listener, listener, 20}));
+        CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap, {task, listener, 69, 0, backup, 21, 256}));
+        CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, listener, 1, UINT32_MAX}));
+        CHECK(!app.canReceive(listener));
+        auto transfer = [&](uint32_t disposition) {
+            const uint32_t packet[]{0x80000013, 40, port, 0, 0, 94, 1, listener, 0, disposition << 16};
+            std::memcpy(guest.words, packet, sizeof packet);
+            return trap(M_mach_msg_trap, {0, 1, sizeof packet});
+        };
+        CHECK(transfer(20) == MACH_SEND_INVALID_RIGHT);
+        CHECK(transfer(16) == MACH_SEND_INVALID_RIGHT);
+        if (keepSend) {
+            CHECK(!transfer(19) && take(94) && word(7));
+            const uint32_t ping[]{19, 24, word(7), 0, 0, 95};
+            wire.resize(sizeof ping);
+            std::memcpy(wire.data(), ping, sizeof ping);
+            aux.clear();
+            CHECK(!supervisor.send(wire, aux, 0));
+            poll();
+            CHECK(!app.canReceive(listener) && !app.messageReady(listener));
+        } else CHECK(transfer(19) == MACH_SEND_INVALID_RIGHT);
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, backup}));
+        CHECK(guest.words[5] == 69 && guest.words[7] == listener && app.canReceive(listener));
+        if (keepSend) {
+            poll();
+            CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, listener}));
+            CHECK(guest.words[5] == 95 && portRefs(app, guest, task, reply, listener, 0, 1));
+        }
+    }
     // libdispatch retries a full listener with MACH_SEND_NOTIFY after
     // requesting a delayed notification on its own task-local send name.
     uint32_t field = SessionIpc::sendReadiness, readiness[2]{};

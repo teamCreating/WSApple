@@ -467,9 +467,22 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     // Allocate counterparts only for explicitly transferred receive rights
     // and callbacks. Keep changes private until WSM accepts the message.
     auto& exports = packet->exports;
-    auto exportPort = [&](uint32_t name) -> uint32_t {
-        if (!canReceive(name) || name == m.remote) return 0;
+    auto exportPort = [&](uint32_t name, bool copyExisting = false) -> uint32_t {
+        if (name == m.remote || !ports.contains(name)) return 0;
         auto& port = ports.at(name);
+        if (!canReceive(name)) {
+            // A local port-destroyed notification holds the receive right
+            // until copyout. Existing sends survive that interval. Do not
+            // expose the receiver or manufacture rights from its name.
+            if (!copyExisting || !systemTransport() || !port.sends ||
+                !port.transit || port.transit == UINT32_MAX) return 0;
+            const auto carrier = ports.find(port.transit);
+            if (carrier == ports.end() || !std::ranges::any_of(carrier->second.queue,
+                [name](const Envelope& e) {
+                    return e.backupNotification && e.bytes.size() == 40 &&
+                           field<uint32_t>(e.bytes.data() + 28) == name;
+                })) return 0;
+        }
         packet->sources[name] = {port.shared, port.transit, port.sends};
         if (port.shared) return port.shared;
         if (timers.contains(name) || port.published || port.connectionFor ||
@@ -744,7 +757,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (port.sends <= used[name]) return rejected("send-refs");
                 if (d[10] == moveSend) ++used[name];
                 d[10] = copySend;
-                if (!raw) raw = exportPort(name);
+                if (!raw) raw = exportPort(name, disposition == copySend);
             } else return rejected("disposition");
             if (!raw) return rejected("export");
             // While a local queue holds the receiver, its existing send
