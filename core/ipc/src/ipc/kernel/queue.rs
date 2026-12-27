@@ -9,6 +9,8 @@ const BAD_RECEIVER: u32 = 0x10004002;
 // and never perform console I/O under the shared kernel lock.
 struct BootRoute {
     sequence: Id,
+    size: usize,
+    reply_to: Id,
     sender: BootAudit,
     receiver: Option<BootAudit>,
     message: u32,
@@ -23,33 +25,63 @@ impl BootRoute {
         let selected = (*SELECTED.get_or_init(|| {
             u32::from_str_radix(&std::env::var("IUWP_BOOT_ROUTE_ID").ok()?, 16).ok()
         }))?;
-        if message != selected && message != selected.wrapping_add(100) {
+        let legacy = message == selected || message == selected.wrapping_add(100);
+        let request = matches!(message, 0x40000000 | 0x5b8d92) &&
+            msg.transfers.iter().any(|(slot, right)|
+                matches!(slot, TransferSlot::Inline(8)) && right.kind == 18);
+        if !legacy && !request && msg.sender.reply_to == 0 {
             return None;
         }
-        let transit = state.ports.get(&dest)?.transit.is_some();
+        let port = state.ports.get(&dest)?;
+        let transit = port.transit.is_some();
         let owner = match receiver {
             Some(task) => state.tasks.get(&task),
             None if transit => None,
-            None => state.tasks.values().find(|task| {
+            // Private boot tasks have distinct event handles. Avoid a scan
+            // of all port rights for each XPC message.
+            None if port.wake.strong_count() != 0 => state.tasks.values().find(|task| {
+                task.wake.as_ref().is_some_and(|event| Arc::as_ptr(event) == port.wake.as_ptr())
+            }),
+            None if legacy => state.tasks.values().find(|task| {
                 task.space.names.values().any(|right| right.receiver() == Ok(dest))
             }),
+            None => None,
         };
-        Some(Self { sequence: msg.sequence, sender, receiver: owner.and_then(|t| t.boot_audit),
+        Some(Self { sequence: msg.sequence, size: msg.packet.bytes.len(), reply_to: msg.sender.reply_to,
+                    sender, receiver: owner.and_then(|t| t.boot_audit),
                     message, transit })
     }
 
     fn emit(self, stage: &str) {
         use std::io::Write;
         let (pid, version) = self.receiver.map_or((0, 0), |r| (r.pid, r.version));
-        let _ = writeln!(std::io::stderr().lock(),
-            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={}",
+        let line = format!(
+            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={}\n",
             stage, self.sequence, self.message, self.sender.pid, self.sender.version,
-            pid, version, u8::from(self.transit));
+            pid, version, u8::from(self.transit), self.size, self.reply_to);
+        let _ = std::io::stderr().lock().write_all(line.as_bytes());
     }
 }
 
 fn deadline(ms: Option<u32>) -> Option<Instant> {
     ms.map(|n| Instant::now() + Duration::from_millis(n as u64))
+}
+
+#[test]
+fn reply_serial_belongs_to_one_grant_not_the_receive_port() {
+    let mut space = Space { next: 0x103, ..Space::default() };
+    let transfer = Transfer { id: 42, kind: 18 };
+    let first = space.grant_with_serial(transfer, 7);
+    let second = space.grant_with_serial(transfer, 8);
+    let plain = space.grant(transfer);
+    assert_ne!(first, second);
+    assert!(matches!(space.get(first), Ok(Right::Once(42, 7))));
+    assert!(matches!(space.get(second), Ok(Right::Once(42, 8))));
+    assert!(matches!(space.get(plain), Ok(Right::Once(42, 0))));
+    assert!(space.take(first, 19).is_err());
+    assert_eq!(space.take(first, 18).unwrap().id, 42);
+    assert!(space.get(first).is_err());
+    assert!(matches!(space.get(second), Ok(Right::Once(42, 8))));
 }
 
 impl Message {
@@ -337,6 +369,10 @@ impl Kernel {
                     }
                 }
             }
+            let reply_to = match space.names.get(&dst) {
+                Some(Right::Once(_, serial)) if remote == 18 => *serial,
+                _ => 0,
+            };
             let dest = space.take(dst, remote).map_err(|_| INVALID_DEST)?;
             let port = state.ports.get(&dest.id).ok_or(INVALID_DEST)?;
             if port.kernel_owner.is_some()
@@ -443,6 +479,7 @@ impl Kernel {
                 // exit while the message is queued.
                 sender: Sender {
                     task: t,
+                    reply_to,
                     pid: if state.init == Some(t) { 1 } else { t as u32 },
                     credentials: state.tasks[&t].credentials,
                     boot_audit: state.tasks[&t].boot_audit,
@@ -568,6 +605,7 @@ impl Kernel {
                     pid: sender_pid,
                     credentials,
                     boot_audit,
+                    ..
                 },
             mut packet,
             transfers,
@@ -598,7 +636,12 @@ impl Kernel {
                     }
                 }
                 let task = state.tasks.get_mut(&t).unwrap();
-                let name = task.space.grant(right);
+                // A header reply grant is unique even when its destination
+                // port is reused. Never infer replies from descriptor rights.
+                let serial = if matches!(offset, TransferSlot::Inline(8)) {
+                    route.as_ref().map_or(0, |r| r.sequence)
+                } else { 0 };
+                let name = task.space.grant_with_serial(right, serial);
                 let kind = match right.kind {
                     16 => 1,
                     17 => 0,

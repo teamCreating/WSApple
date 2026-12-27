@@ -310,7 +310,7 @@ def add_reference(report, processes, reference):
 
 
 ROUTE = re.compile(rb"iUWPBootRoute stage=(enqueue|dequeue|discard) seq=(\d+) id=([0-9a-f]+) "
-                   rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])")
+                   rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])(?: size=(\d+) reply_to=(\d+))?")
 
 
 def kernel_routes(root):
@@ -329,9 +329,39 @@ def kernel_routes(root):
             key = (int(m[2]), m[3].decode(), int(m[4]), int(m[5]))
             route = routes.setdefault(key, dict(sequence=key[0], id=key[1], senderPid=key[2],
                                                 senderVersion=key[3]))
+            if m[9]:
+                route["size"] = int(m[9])
+                route["replyTo"] = int(m[10]) or None
             route[stage] = dict(pid=int(m[6]) or None, version=int(m[7]) or None,
                                 inTransit=m[8] == b"1")
-    return [routes[key] for key in sorted(routes)]
+    ordered = [routes[key] for key in sorted(routes)]
+    by_serial = {r["sequence"]: r for r in ordered}
+    for response in ordered:
+        if request := by_serial.get(response.get("replyTo")):
+            request.setdefault("replySequences", []).append(response["sequence"])
+    return ordered
+
+
+def rpc_progress(routes):
+    """Summarize only explicit header reply grants, including truncated traces."""
+    counts = defaultdict(Counter)
+    by_serial = {r["sequence"]: r for r in routes}
+    for request in routes:
+        if request.get("replyTo") or "size" not in request:
+            continue
+        if "discard" in request:
+            stage = "discarded"
+        elif request.get("replySequences"):
+            reply = by_serial[request["replySequences"][0]]
+            stage = ("replyDiscarded" if "discard" in reply else
+                     "replyDequeued" if "dequeue" in reply else "replyEnqueued")
+        elif "dequeue" in request:
+            stage = "dequeuedWithoutObservedReply"
+        else:
+            stage = "enqueueOnly"
+        request["progress"] = stage
+        counts[request["senderPid"]][stage] += 1
+    return {pid: dict(row) for pid, row in counts.items()}
 
 
 def analyze(root, reference=None):
@@ -369,12 +399,14 @@ def analyze(root, reference=None):
                            firstResponses=proc.samples[version, port, mid])
                       for (version, port, mid), counts in proc.history.items() if version == proc.version]
             board.append(dict(pid=pid, exchanges=groups))
+    routes = kernel_routes(root)
     report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
-                  kernelRoutes=kernel_routes(root),
+                  kernelRoutes=routes, rpcProgress=rpc_progress(routes),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
                     "Dequeue does not prove guest delivery. A reply ID alone cannot identify the original request.",
+                    "replyTo comes from a direct send-once grant. Forwarding and missing trace lines can hide replies.",
                     "Trace cut-off, not proof of deadlock. Chains join process-level waits, not causal threads.",
                     "Ports are local hex names. Sender is a session task, audit-pid a guest PID. Lines are per file.",
                     "A peer is inferred from prior audited reply-port traffic and/or caller PID, version, ID and size.",

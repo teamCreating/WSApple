@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+ROUTED_IPC = {
+    "iuwp_phase3.dll": "6484a98d2af6c6b7dcecd856962fd903fe637b32275262d12f2aa1da4d2453b7",
+    "phase3-sessiond.exe": "8fd8fa2b1481af57a538d3952d1caa8c96efaa4eaab25f13ea76bec12fb89bd1",
+}
 STAGING_IPC = {
     "iuwp_phase3.dll": "46dd056e448a08bb3a51c42fc56e73019b7b08875cc095e6dd0d08e08d88667a",
     "phase3-sessiond.exe": "5fdc653297280bf1aabb7157350b09e9de6148d61c7644c9a7c17d4d8205e475",
@@ -173,10 +177,12 @@ def main():
                         help="wake on queued receive-right handoff and trace display request routing")
     parser.add_argument("--compact-staging", action="store_true",
                         help="use handoff wakeups with CPU-free IPC staging buffers")
+    parser.add_argument("--rpc-routes", action="store_true",
+                        help="trace direct send-once reply serials in the compact staging bridge")
     args = parser.parse_args()
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
-    variants = (args.short_scans, args.handoff_wake, args.compact_staging)
+    variants = (args.short_scans, args.handoff_wake, args.compact_staging, args.rpc_routes)
     if any(variants):
         if (not args.expanded_services or sum(variants) != 1 or args.indexed_notifications
                 or args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports):
@@ -217,6 +223,8 @@ def main():
         ipc = HANDOFF_IPC
     if args.compact_staging:
         ipc = STAGING_IPC
+    if args.rpc_routes:
+        ipc = ROUTED_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
@@ -228,7 +236,7 @@ def main():
         parser.error("Baseline firmware changed")
     env = os.environ.copy()
     env.pop("IUWP_BOOT_ROUTE_ID", None)
-    if args.handoff_wake or args.compact_staging:
+    if args.handoff_wake or args.compact_staging or args.rpc_routes:
         env["IUWP_BOOT_ROUTE_ID"] = "5b9175"
     env.pop("IUWP_GPU_TRACE", None)
     env.update(WSM_REIMS_DLL=str(runtime / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",

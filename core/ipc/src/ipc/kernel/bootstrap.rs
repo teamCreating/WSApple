@@ -208,7 +208,7 @@ fn make_send_in_place_keeps_receive_and_checks_reservations() {
     let mut space = Space::default();
     let name = 0x103;
     assert_eq!(space.insert(name, name, 20), Err(INVALID_NAME));
-    space.names.insert(name, Right::Once(11));
+    space.names.insert(name, Right::Once(11, 0));
     assert_eq!(space.insert(name, name, 20), Err(INVALID_RIGHT));
     space.names.insert(name, Right::Port {
         object: 11, receive: true, sends: u16::MAX - 1, sets: Default::default(),

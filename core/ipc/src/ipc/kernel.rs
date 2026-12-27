@@ -141,7 +141,8 @@ enum Right {
         sends: u16,
         sets: BTreeSet<u32>,
     },
-    Once(Id),
+    // The second word is a host-only request serial, zero for untraced rights.
+    Once(Id, Id),
     Set,
     Dead(u16),
 }
@@ -212,6 +213,7 @@ enum TransferSlot {
 #[derive(Default)]
 struct Sender {
     task: Id,
+    reply_to: Id,
     pid: u32,
     credentials: Credentials,
     boot_audit: Option<BootAudit>,
@@ -237,14 +239,14 @@ impl Right {
     fn counts(&self) -> [u32; 5] {
         match self {
             Self::Port { sends, receive, .. } => [(*sends).into(), (*receive).into(), 0, 0, 0],
-            Self::Once(_) => [0, 0, 1, 0, 0],
+            Self::Once(..) => [0, 0, 1, 0, 0],
             Self::Set => [0, 0, 0, 1, 0],
             Self::Dead(n) => [0, 0, 0, 0, (*n).into()],
         }
     }
     fn object(&self) -> Option<Id> {
         match self {
-            Self::Port { object, .. } | Self::Once(object) => Some(*object),
+            Self::Port { object, .. } | Self::Once(object, _) => Some(*object),
             _ => None,
         }
     }
@@ -304,8 +306,11 @@ impl Space {
         }
     }
     fn grant(&mut self, t: Transfer) -> u32 {
+        self.grant_with_serial(t, 0)
+    }
+    fn grant_with_serial(&mut self, t: Transfer, serial: Id) -> u32 {
         if t.kind == 18 {
-            return self.add(Right::Once(t.id));
+            return self.add(Right::Once(t.id, serial));
         }
         for (&n, r) in &mut self.names {
             if let Right::Port {
@@ -352,7 +357,7 @@ impl Space {
                 }
                 17
             }
-            (18, Right::Once(_)) => {
+            (18, Right::Once(..)) => {
                 self.remove(n);
                 18
             }
@@ -412,7 +417,7 @@ impl Space {
                 return Err(13);
             }
             let r = if t.kind == 18 {
-                Right::Once(t.id)
+                Right::Once(t.id, 0)
             } else {
                 Right::Port {
                     object: t.id,
@@ -463,7 +468,7 @@ impl Space {
         Ok(0)
     }
     fn notify(&mut self, n: u32, notify: u32, d: u32, kind: NotificationKind) -> Kr<u32> {
-        if !matches!(self.get(n)?, Right::Port { .. } | Right::Once(_)) {
+        if !matches!(self.get(n)?, Right::Port { .. } | Right::Once(..)) {
             return Err(INVALID_RIGHT);
         }
         let old = if notify == 0 {
@@ -632,7 +637,7 @@ impl State {
                     }
                 }
             }
-            (2, Right::Once(id)) => {
+            (2, Right::Once(id, _)) => {
                 let id = *id;
                 s.remove(n);
                 self.abandoned_reply(id);
@@ -1245,7 +1250,7 @@ impl State {
             Request::Allocate(4) => Ok(s.add(Right::Dead(1))),
             Request::Modify(n, r, d) => self.modify(t, n, r, d),
             Request::Destroy(n) => {
-                if matches!(s.get(n)?, Right::Once(_)) {
+                if matches!(s.get(n)?, Right::Once(..)) {
                     return self.modify(t, n, 2, -1);
                 }
                 if matches!(s.get(n)?, Right::Set) {
@@ -1261,7 +1266,7 @@ impl State {
                     return Ok(0);
                 }
                 let r = match s.get(n)? {
-                    Right::Once(_) => 2,
+                    Right::Once(..) => 2,
                     Right::Dead(_) => 4,
                     _ => 0,
                 };
@@ -1349,7 +1354,7 @@ impl State {
                 if possible && immediate && target != 0 {
                     let right = self.tasks[&t].space.get(n)?;
                     let id = right.object().ok_or(INVALID_RIGHT)?;
-                    let once = matches!(right, Right::Once(_));
+                    let once = matches!(right, Right::Once(..));
                     let port = &self.ports[&id];
                     if once || port.kernel_owner.is_some() || !port.full() {
                         let request = self.space(t).notifications.remove(&n).unwrap();
@@ -1556,7 +1561,7 @@ impl Kernel {
             state.park_service(&task.access, &mut dead);
             state.kill(dead);
             for right in task.space.names.values() {
-                if let Right::Once(id) = right {
+                if let Right::Once(id, _) = right {
                     state.abandoned_reply(*id);
                 }
             }

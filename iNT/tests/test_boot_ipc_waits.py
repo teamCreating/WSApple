@@ -35,6 +35,22 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_serial_distinguishes_identical_requests_and_reverse_reply_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def row(stage, seq, reply):
+                src, dest = ("101/185", "58/132") if reply else ("58/132", "101/185")
+                return (f"iUWPBootRoute stage={stage} seq={seq} id=40000000 from={src} to={dest} "
+                        f"transit=0 size=444 reply_to={reply}\n")
+            (root / "startup.stderr.log").write_text(
+                row("dequeue", 3, 2) + row("enqueue", 1, 0) + row("dequeue", 1, 0)
+                + row("enqueue", 2, 0) + row("dequeue", 2, 0) + row("enqueue", 3, 2))
+            routes = ipc.kernel_routes(root)
+            self.assertNotIn("replySequences", routes[0])
+            self.assertEqual(routes[1]["replySequences"], [3])
+            self.assertEqual(ipc.rpc_progress(routes)[58],
+                             dict(dequeuedWithoutObservedReply=1, replyDequeued=1))
+
     def test_kernel_routes_use_sequence_not_order_or_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
