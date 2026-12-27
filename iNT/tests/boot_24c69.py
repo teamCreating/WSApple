@@ -14,6 +14,15 @@ BUILD = Path(__file__).resolve().parents[2] / "build"
 RUNTIME = BUILD / "regression-2ba20eb-capture"
 ROOT = BUILD / "phase5a-home4-root-24C69"
 ROOT_HASH = "d0d7b4cd8d33a742ff517d0f8f840349200e7f6dc8c0d90279e1ce8e407354b8"
+BATTERY_SERVICES = ("com.apple.powerd", "com.apple.batteryintelligenced")
+BASELINES = {
+    "battery": (
+        BUILD / "regression-24C69-battery06", BUILD / "regression-24C69-background",
+        "7af444cc68fb1bf118ef230ffb4d51c25ec0b1e21fafefe39fcd991cc722357f",
+        "564aee0d14d31fb7e3dd971778cdc99df90a73203f6e244d2b72998e3da4bb29",
+        BATTERY_SERVICES,
+    ),
+}
 FILES = {
     "iuwp.exe": "35c6fae8a136514608bdf06216e0d9ebab798f4e43471aa8d91be110d768191e",
     "iuwp_phase3.dll": "50a36297cbfde87de5b899cc0b42755eb2e26c077f3cb32df1100e1b2e87415a",
@@ -80,6 +89,8 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="new evidence directory")
+    parser.add_argument("--baseline", choices=BASELINES,
+                        help="replay a pinned service root, runtime and required daemon set")
     parser.add_argument("--candidate", type=Path, help="separate root with additional services")
     parser.add_argument("--require-daemon", action="append", default=[], metavar="LABEL",
                         help="require the collector to verify this daemon's target image (repeatable)")
@@ -88,22 +99,30 @@ def main():
     parser.add_argument("--expanded-services", action="store_true",
                         help="test expanded IPC, 104 processes and the firmware job policy without overrides")
     args = parser.parse_args()
+    if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
+        parser.error("A pinned baseline cannot take candidate overrides")
     if args.expanded_services and not (args.candidate_runtime and args.candidate):
         parser.error("Expanded services require a separate runtime and candidate firmware")
     runtime = args.candidate_runtime.resolve() if args.candidate_runtime else RUNTIME
+    root = args.candidate.resolve() if args.candidate else ROOT
+    expected_root, expected_host = ROOT_HASH, FILES["iuwp.exe"]
+    if args.baseline:
+        root, runtime, expected_root, expected_host, required = BASELINES[args.baseline]
+        args.require_daemon.extend(required)
     if args.candidate_runtime and runtime == RUNTIME:
         parser.error("Use a separate candidate runtime")
     host = runtime / "iuwp.exe"
     tested_host = digest(host).hex()
+    if not args.candidate_runtime and tested_host != expected_host:
+        parser.error("Baseline host changed")
     files = FILES | SERVICE_IPC if args.expanded_services else FILES
     for name, expected in files.items():
-        if args.candidate_runtime and name == "iuwp.exe":
+        if name == "iuwp.exe":
             continue
         if digest(runtime / name).hex() != expected:
             parser.error(f"Runtime changed: {name}")
-    root = args.candidate.resolve() if args.candidate else ROOT
     identity = root_hash(root)
-    if not args.candidate and identity != ROOT_HASH:
+    if not args.candidate and identity != expected_root:
         parser.error("Baseline firmware changed")
     env = os.environ.copy()
     env.pop("IUWP_GPU_TRACE", None)

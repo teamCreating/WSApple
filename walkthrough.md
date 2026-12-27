@@ -2915,3 +2915,7 @@ build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryi
 ## 2026-12-27 19:36:04 +08:00 | 解析系统服务的 Jetsam 重启行为提示并保留双状态内存限制
 
 第 08 轮 audiomxd 九次在 0x8018 的额外启动属性被拒。对照本机 XNU spawn_internal.h 中的 POSIX_SPAWN_JETSAM_RELAUNCH_BEHAVIOR_MASK 0x30，仅为设置 Jetsam 的系统服务提取并记录提示，独立验证原有内存、调用者和其它标志。未实现硬件内存压力策略。三个提示值、未设置标志、未知标志及应用路径反例随 codesign 测试通过。第 09 轮扩展注册 2238 条 fchown 中 2233 次成功，5 次权限失败，日志无 ENOSPC，但超时前尚未写出 csstore，也未出图。
+
+## 2026-12-27 19:48:26 +08:00 | 锁定电池回归的宿主、系统目录和必需服务
+
+新增 --baseline battery，按第 06 轮通过记录锁定系统内容及宿主 SHA-256，沿用原有 GPU 和 IPC 文件哈希。拒绝混用候选参数，自动要求 powerd 与 batteryintelligenced 映像，避免遗漏检查。8 项启动回归测试通过，覆盖篡改、混用与有效重放路径。

@@ -1,16 +1,45 @@
 import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from boot_24c69 import record, service_options
+from boot_24c69 import BASELINES, FILES, main, record, service_options
 
 from boot_regression import scanout
 
 
 class ScanoutTests(unittest.TestCase):
+    def test_pinned_replay(self):
+        for profile, (root, runtime, identity, host, required) in BASELINES.items():
+            with self.subTest(profile=profile), tempfile.TemporaryDirectory() as tmp, \
+                    contextlib.redirect_stderr(io.StringIO()), patch("boot_24c69.subprocess.run") as run, \
+                    patch("boot_24c69.digest") as digest, patch("boot_24c69.root_hash") as scan, \
+                    patch("boot_24c69.record", return_value=0) as record_result:
+                evidence = Path(tmp) / "run"
+                argv = ["boot", str(evidence), "--baseline", profile]
+                with patch("sys.argv", argv + ["--candidate", tmp]), self.assertRaises(SystemExit):
+                    main()
+                with patch("sys.argv", argv):
+                    digest.return_value = bytes(32)
+                    with self.assertRaises(SystemExit):
+                        main()
+                    scan.assert_not_called()
+                    files = FILES | {"iuwp.exe": host}
+                    digest.side_effect = lambda p: bytes.fromhex(files[p.relative_to(runtime).as_posix()])
+                    scan.return_value = "changed"
+                    with self.assertRaises(SystemExit):
+                        main()
+                    run.assert_not_called()
+                    scan.return_value = identity
+                    run.side_effect = lambda *a, **kw: evidence.mkdir() or run.return_value
+                    self.assertEqual(main(), 0)
+                    self.assertIn(root, run.call_args.args[0])
+                    self.assertEqual(tuple(record_result.call_args.kwargs["required"]), required)
+                    self.assertFalse(record_result.call_args.args[2])
+
     def test_expanded_services_retain_firmware_job_policy(self):
         for expanded, limit in ((False, "64"), (True, "104")):
             options = service_options(expanded)
