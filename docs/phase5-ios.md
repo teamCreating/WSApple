@@ -176,11 +176,31 @@ the following from the repository root in PowerShell 7.
 ```
 
 The tool compares SystemVersion.plist and launchd.plist byte for byte before
-adding missing executables. It checks LaunchDaemons, AppExtensions and
-AppRemovalServices, including AppOS and SystemOS overlays. A nonzero exit
-with an absent-path list leaves extracted files available for inspection.
-On D27AP 24C69, 8 out of 1,577 distinct program paths were absent across the
-three volumes. A Mach-O header check does not verify signatures, dependencies,
+adding missing executables. Full extraction checks OS, AppOS and SystemOS.
+It keeps the launchd database and original launch policies intact. A nonzero
+exit with an absent-path list leaves extracted files available for inspection.
+
+| D27AP 24C69 source | Registered entries | Programs present / distinct paths |
+| --- | ---: | ---: |
+| LaunchDaemons | 738 | 717 / 725 |
+| AppExtensions and AppRemovalServices | 852 | 852 / 852 |
+| SystemLibraryTreeState framework XPC bundles | 327 | 327 / 327 |
+| Direct early boot helpers available on the OS volume | 11 | 11 / 11 |
+| Combined, deduplicated by executable path | 1,928 | 1,906 / 1,914 |
+
+One framework service shares a path with another group. The original
+738 launch plists, extension point registry and foreground endpoint list
+are installed. The direct helpers include tzinit, which needs the OS
+timezone dataset, ICU metadata and a fresh data volume. The runtime models
+its system fallback links in boot-local memory. It does not install time
+zone updates. Two other observed direct commands, `/bin/sh` and
+`/usr/libexec/HorizonSetup`, were absent from all three volumes and are
+outside the table.
+
+Eight registered program paths are missing across the three volumes.
+For example, `dietapplecamerad` exists in `/usr/libexec` but the job requests
+`/usr/sbin/dietapplecamerad`. The extractor does not substitute a different
+location. A Mach-O header check does not verify signatures, dependencies,
 service readiness or a rendered frame. Collect boot evidence separately
 without disabling missing jobs. No firmware is committed.
 
@@ -257,6 +277,10 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-daemons-10 | Same daemon root with Jetsam relaunch hints | 105 verified service labels including audiomxd, no frame |
 | phase5a-audio-11 | Battery root plus audiomxd | Four SIGTRAP exits in CoreFoundation, no frame |
 | phase5a-modes-12 | Battery root plus powerexperienced | Three required images verified, no frame |
+| phase5a-modes-13 | Same root with main host and original IPC | Three required images verified, no frame |
+| phase5a-all-15 | All available programs, expanded IPC, 128 slots | tzinit exited 78, no frame |
+| phase5a-all-16 | Full set plus timezone data and launch plists | tzinit could not replace fixed links, exited 78 |
+| phase5a-all-17 | Same root with boot-local timezone links | tzinit exited 0, 102 verified service labels, no frame |
 
 Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
 The trap is at CoreFoundation+0x1c8630. The return address lies inside
@@ -265,6 +289,31 @@ In run 12, PIDs 22 and 34 successfully looked up
 `com.apple.powerexperienced.powermodesservice`. The subsequent waits
 do not establish that the clients received a response. Both runs reached
 the 240-second timeout. Keep the battery profile for regression testing.
+
+Replay the complete installed set using a new evidence directory. The
+collector tracks LaunchDaemons separately from extensions, framework XPC
+services and direct early helpers. Many are demand-driven. The four
+required labels below are checkpoints, not a complete readiness test.
+
+```powershell
+& $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
+    --candidate build/full5a-bundles-24C69 `
+    --candidate-runtime build/regression-24C69-all17-host --expanded-services `
+    --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
+    --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
+```
+
+Run 17 verified powerd and audiomxd. It did not verify batteryintelligenced
+or powerexperienced. Neither had a recorded spawn attempt before timeout.
+Powerd and wcd queried IOPMPowerSource via MIG 2888 and 2889 respectively.
+Both calls returned success. There were no child-table-full events.
+Launchd reported SIGTRAP for 33 distinct PIDs across appprotectiond,
+centaurid, contextstored, driverkitd, mobile.lockdown and terminusd.
+Five apsd instances exited via SIGKILL. No panel appeared in 240 seconds.
+The local firmware root hash is
+`5b6d6adacb1a4567e02eaaa5b9d60d38988620b3b630981c804f8ea55ff46055`.
+The runtime built from the source in `b07e540` has SHA-256
+`cf7de68bbb7f3f3d638ef3c7432b13311b3acab1409d6dae6ec9a465d8000020`.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
