@@ -142,7 +142,12 @@ class Engine final : public Memory {
     // timer thread. Wall times can include host preemption. Scheduler
     // time includes waits and emulation includes interrupts and translation.
     std::chrono::steady_clock::time_point nextBootSample = std::chrono::steady_clock::time_point::max();
-    void recordBootSample() const noexcept {
+    // The PID 1 samples cover completed invokes only. Do not attribute a
+    // later scheduler wait or a reply on another thread to the sending trap.
+    struct TrapCost { uint64_t calls = 0, total = 0, peak = 0; };
+    bool profileInit = false;
+    std::map<int32_t, TrapCost> initTraps;
+    void recordBootSample() noexcept {
         FILETIME created{}, exited{}, kernel{}, user{};
         if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
         auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
@@ -156,6 +161,13 @@ class Engine final : public Memory {
                     ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
                     ms(t.interrupts), ms(t.scheduler), ms(t.waits),
                     (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
+        for (auto& [number, cost] : initTraps) {
+            if (!cost.calls) continue;
+            std::fprintf(stderr, "iUWPInitTrap end_ms=%llu trap=%d calls=%llu total_us=%llu peak_us=%llu\n",
+                         ms(now - t.start), int(number), (unsigned long long)cost.calls,
+                         (unsigned long long)(cost.total / 1000), (unsigned long long)(cost.peak / 1000));
+            cost = {};
+        }
     }
 
     // Use just the controlled UIKit marker names. Keep guest text, addresses
@@ -607,7 +619,16 @@ class Engine final : public Memory {
         }
         if (cpuTiming.start) recordPhase(number, args);
         const auto sequence = frames ? frames->sequence : 0;
+        const auto invokeStart = profileInit ? ns() : 0;
         auto result = process.invoke(pc, number, args);
+        if (profileInit) {
+            const auto elapsed = ns() - invokeStart;
+            // Bound counter storage even if the guest varies unknown traps.
+            auto& cost = initTraps[number >= -256 && number <= 1024 ? number : INT32_MIN];
+            ++cost.calls;
+            cost.total += elapsed;
+            cost.peak = std::max(cost.peak, elapsed);
+        }
         if (frames && sequence == frames->sequence) {
             // A presentation straddles the interval boundary. Exclude those
             // calls from this diagnostic rather than charging a capture twice.
@@ -830,6 +851,7 @@ public:
         const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
+        profileInit = timed && trace && paths.init;
         if (timed && trace && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Hundreds of independent daemon CPUs can retain translated code

@@ -6,6 +6,19 @@ from boot_timing import analyze
 
 
 class TimingTests(unittest.TestCase):
+    def test_init_trap_intervals(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "startup.stderr.log").write_text(
+                "iUWPInitTrap end_ms=5000 trap=-47 calls=6 total_us=800 peak_us=410\n"
+                "iUWPInitTrap end_ms=10000 trap=-47 calls=2 total_us=950 peak_us=920\n"
+                "iUWPInitTrap end_ms=10000 trap=244 calls=1 total_us=100 peak_us=100\n"
+                "iUWPInitTrap end_ms=10000 trap=1 calls=2 total_us=200 peak_us=250\n"
+                "iUWPInitTrap end_ms=15000 trap=-47 calls=3 total_us=")
+            costs = analyze(root)["initTraps"]
+            self.assertEqual(set(costs), {-47, 244})
+            self.assertEqual(costs[-47], dict(calls=8, totalUs=1750, peakUs=920, peakEndMs=10000))
+
     def test_gaps_and_last_sample(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

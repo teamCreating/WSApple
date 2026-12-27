@@ -16,6 +16,8 @@ POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+)
                   rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+))?)?")
 
 
+INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
+                       rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
               "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
 CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS))
@@ -93,12 +95,22 @@ def analyze(folder):
     identities, snapshots, cpu, loads, clears = workers(folder)
     probe = None
     windows = {}
+    init_traps = {}
     previous = anchor = divisor = None
     pending = counts()
     with (folder / "startup.stderr.log").open("rb") as stream:
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
+            elif m := INIT_TRAP.fullmatch(line.rstrip()):
+                end, trap, calls, total, peak = map(int, m.groups())
+                if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:
+                    continue
+                cost = init_traps.setdefault(trap, dict(calls=0, totalUs=0, peakUs=0, peakEndMs=0))
+                cost["calls"] += calls
+                cost["totalUs"] += total
+                if peak > cost["peakUs"]:
+                    cost.update(peakUs=peak, peakEndMs=end)
             elif m := GPU_PROBE.fullmatch(line.rstrip()):
                 probe = dict(result=int(m[1]), elapsedMs=int(m[2]), line=number)
             elif m := DIVISOR.match(line):
@@ -134,6 +146,9 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
+                initTraps=init_traps,
+                initTrapScope="Completed launchd invokes in sampled intervals only. Wall time includes host "
+                              "preemption and trace output. Peak timestamp is the sample end.",
                 spawnPressure=spawn_pressure(folder),
                 pressureScope="Recent launchd spawn errors only. Table exhaustion is counted independently. "
                               "An image may have been verified on a different attempt.",
