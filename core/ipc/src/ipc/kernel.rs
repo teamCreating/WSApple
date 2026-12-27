@@ -27,6 +27,8 @@ pub struct Kernel {
 }
 #[derive(Default)]
 struct State {
+    // One-shot hints, keyed by port object then task. Never pin either endpoint.
+    send_watches: BTreeMap<Id, BTreeMap<Id, u32>>,
     next_asid: u32,
     // A typed session port pins metadata and the first exporter's audit
     // mask while any task, queued message or staged spawn holds a send.
@@ -191,12 +193,15 @@ impl Port {
         }
     }
     fn signal_receiver(&self) {
-        use std::os::windows::io::AsRawHandle;
-        // Events are hints, never substitutes for queue or rights checks.
         if let Some(event) = self.wake.upgrade() {
-            unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
+            signal_boot_event(&event);
         }
     }
+}
+// Events are hints, never substitutes for queue or rights checks.
+fn signal_boot_event(event: &std::os::windows::io::OwnedHandle) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
 }
 struct Semaphore {
     count: u32,
@@ -557,6 +562,7 @@ impl State {
             self.display.drop_port(id);
             self.memory_entries.remove(&id);
             self.timers.remove(&id);
+            self.wake_boot_senders(id);
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
@@ -1528,6 +1534,10 @@ impl Kernel {
     fn detach_task(&self, t: Id, revoked: bool) {
         let mut state = self.state.lock().unwrap();
         if let Some(task) = state.tasks.remove(&t) {
+            state.send_watches.retain(|_, entries| {
+                entries.remove(&t);
+                !entries.is_empty()
+            });
             if task.boot_image.parent.is_some() {
                 state.end_boot_image(t);
             }

@@ -30,6 +30,7 @@ const RCV_INVALID_DATA: u32 = 0x10004008;
 const LIMIT: usize = 64 * 1024;
 pub const BOOT_IMAGE_LIMIT: usize = 100 * 1024;
 pub const BOOT_STATUS_LIMIT: usize = 256;
+const BOOT_SEND_WATCH: u32 = 0x103;
 
 // Darwin packs Mach structs on 4-byte boundaries even for 64-bit tasks.
 pub fn trailer_size(options: u32) -> u32 {
@@ -744,7 +745,7 @@ impl Client {
     }
     pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 3) {
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
             return Err(INVALID_VALUE);
         }
         match &self.service {

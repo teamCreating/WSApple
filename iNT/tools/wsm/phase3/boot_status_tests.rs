@@ -74,7 +74,7 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
             0 => task.0.status(name).map(|s| [s[4], 0]).unwrap_or_default(),
             1 => task.0.status(name).map(|s| [s[4], s[6]]).unwrap_or_default(),
             2 => [task.0.port_type(name).unwrap_or(0), 0],
-            3 => [task.0.port_type(name).unwrap_or(0), row[1]],
+            3 | 0x103 => [task.0.port_type(name).unwrap_or(0), row[1]],
             _ => unreachable!(),
         };
         assert_eq!(row, expected);
@@ -107,7 +107,18 @@ fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     assert_eq!(poll(&parent), WAIT_OBJECT_0);
     assert_eq!(poll(&parent), WAIT_TIMEOUT);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    let watch = phase3_boot_send_watch_v1();
+    assert_eq!(root.0.set_qlimit(service, 1), 0);
+    assert_eq!(read_poll(&mut child, &[dst; 2], &[3, watch]), [[1 << 16, 0], [1 << 16, 2]]);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(root.0.set_qlimit(service, 2), 0);
+    assert_eq!(poll(&worker), WAIT_OBJECT_0);
+    assert_eq!(root.0.set_qlimit(service, 1), 0);
+    assert_eq!(read_poll(&mut child, &[dst; 2], &[watch; 2]), [[1 << 16, 2]; 2]);
     let reply = received_right(&mut root, service);
+    assert_eq!(poll(&worker), WAIT_OBJECT_0);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(read_poll(&mut child, &[dst], &[watch]), [[1 << 16, 1]]);
     assert_eq!(send_right(&mut root, reply, service, 20, 42), 0);
     assert_eq!(poll(&worker), WAIT_OBJECT_0);
     received_right(&mut child, inbox);
@@ -125,6 +136,11 @@ fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     assert_eq!(send_right(&mut root, reply, service, 20, 45), 0);
     assert_eq!(poll(&parent), WAIT_OBJECT_0);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(root.0.set_qlimit(service, 0), 0);
+    assert_eq!(read_poll(&mut child, &[dst], &[watch]), [[1 << 16, 2]]);
+    assert_eq!(root.0.destroy(service), 0);
+    assert_eq!(poll(&worker), WAIT_OBJECT_0);
+    assert_eq!(read_poll(&mut child, &[dst], &[watch]), [[1 << 20, 0]]);
 }
 
 #[test]
@@ -136,6 +152,7 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     let inbox = child.0.allocate(1).unwrap();
     assert_eq!(send_right(&mut child, alias, inbox, 20, 41), 0);
     assert_eq!(root.0.set_qlimit(service, 1), 0);
+    assert_eq!(read_poll(&mut child, &[alias], &[0x103]), [[1 << 16, 0]]);
     assert_eq!(read_poll(&mut child, &[alias, inbox], &[3, 3]), [[1 << 16, 0], [1 << 17, 0]]);
     assert_eq!(read_poll(&mut root, &[service; 3], &[0, 1, 2]), [[1, 0], [1, 1], [3 << 16, 0]]);
     assert_eq!(root.0.deallocate(service), 0);

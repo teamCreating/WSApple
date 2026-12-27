@@ -157,11 +157,12 @@ impl Kernel {
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 3) {
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
             return Err(INVALID_VALUE);
         }
         let mut rows = vec![[0, 0]; names.len()];
-        let state = self.state.lock().unwrap();
+        let mut watches = Vec::new();
+        let mut state = self.state.lock().unwrap();
         let task = state.tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
             .ok_or(INVALID_RIGHT)?;
@@ -176,8 +177,13 @@ impl Kernel {
                 rows[i][0] = right.type_bits();
                 // A send right can observe readiness, never a remote queue
                 // depth, limit, payload, or the identity of the receiver.
-                if flag == 3 && let Right::Port { object, sends: 1.., .. } = right {
-                    rows[i][1] = u32::from(state.ports.get(object).is_some_and(|p| !p.full()));
+                if flag >= 3 && let Right::Port { object, sends: 1.., .. } = right
+                    && let Some(port) = state.ports.get(object) {
+                    if !port.full() {
+                        rows[i][1] = 1;
+                    } else if flag == BOOT_SEND_WATCH && task.wake.is_some() {
+                        watches.push((i, *object, name));
+                    }
                 }
                 continue;
             }
@@ -190,6 +196,18 @@ impl Kernel {
                     no_senders.insert(id);
                     pending.push((i, id));
                 }
+            }
+        }
+        // Register under the snapshot lock so a dequeue cannot race the arm.
+        // At capacity return 0 and let the host keep polling at its fast rate.
+        for (i, object, name) in watches {
+            if state.send_watches.len() >= 4096 && !state.send_watches.contains_key(&object) {
+                continue;
+            }
+            let entries = state.send_watches.entry(object).or_default();
+            if entries.len() < BOOT_STATUS_LIMIT || entries.contains_key(&t) {
+                entries.insert(t, name);
+                rows[i][1] = 2;
             }
         }
         // Type and queue-only batches never walk other tasks' namespaces.

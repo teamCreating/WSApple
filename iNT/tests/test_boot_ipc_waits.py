@@ -42,7 +42,7 @@ class WaitTests(unittest.TestCase):
                 src, dest = ("101/185", "58/132") if reply else ("58/132", "101/185")
                 return (f"iUWPBootRoute stage={stage} seq={seq} id=40000000 from={src} to={dest} "
                         f"transit=0 size=444 reply_to={reply}\n")
-            (root / "startup.stderr.log").write_text(
+            (root / "boot-routes.log").write_text(
                 row("dequeue", 3, 2) + row("enqueue", 1, 0) + row("dequeue", 1, 0)
                 + row("enqueue", 2, 0) + row("dequeue", 2, 0) + row("enqueue", 3, 2))
             routes = ipc.kernel_routes(root)

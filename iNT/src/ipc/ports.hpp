@@ -45,7 +45,7 @@ struct BootQueueCadence {
     Clock::time_point probe{};
     unsigned quiet = 0;
     unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
-    unsigned long long stable = 0, unobserved = 0, backedOff = 0;
+    unsigned long long stable = 0, unobserved = 0, backedOff = 0, registered = 0;
     void reset() { quiet = 0; }
     std::chrono::milliseconds interval(Clock::time_point now, bool idle) {
         probe = now + std::chrono::milliseconds(3);

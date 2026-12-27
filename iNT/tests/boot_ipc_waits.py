@@ -315,7 +315,9 @@ ROUTE = re.compile(rb"iUWPBootRoute stage=(enqueue|dequeue|discard) seq=(\d+) id
 
 def kernel_routes(root):
     """Pair WSM observations by serial, never by a reused local port name."""
-    path = root / "startup.stderr.log"
+    path = root / "boot-routes.log"
+    if not path.is_file():
+        path = root / "startup.stderr.log"
     if not path.is_file():
         return []
     routes = {}

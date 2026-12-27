@@ -13,7 +13,7 @@ FULL = re.compile(rb"\bchild-table-full=(\d+)/(\d+)\b")
 RX = re.compile(rb"ipc=recv port=\w+ id=\w+ size=\d+ kr=0 sender=\d+\s+"
                 rb"audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+)")
 POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+) wakes=(\d+)"
-                  rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+))?")
+                  rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+))?)?")
 
 
 def workers(folder):
@@ -30,7 +30,7 @@ def workers(folder):
                             and match[6] == "1" and match[7] == TARGETS["com.apple.SpringBoard"]):
                         identities.add((int(pid), int(match[5])))
                 elif line.startswith(b"iUWPBootPoll ") and (m := POLL.fullmatch(line.rstrip())):
-                    keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff")
+                    keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered")
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
     return identities, snapshots
 

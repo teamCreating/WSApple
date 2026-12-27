@@ -59,7 +59,17 @@ impl BootRoute {
             "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={}\n",
             stage, self.sequence, self.message, self.sender.pid, self.sender.version,
             pid, version, u8::from(self.transit), self.size, self.reply_to);
-        let _ = std::io::stderr().lock().write_all(line.as_bytes());
+        // C++ emits one launch record across multiple stderr writes. Never
+        // splice a route into a partially written identity in dedicated mode.
+        static LOG: std::sync::OnceLock<Option<std::io::Result<Mutex<std::fs::File>>>> = std::sync::OnceLock::new();
+        match LOG.get_or_init(|| {
+            let path = std::env::var_os("IUWP_BOOT_ROUTE_FILE")?;
+            Some(std::fs::File::create_new(path).map(Mutex::new))
+        }) {
+            Some(Ok(file)) => { let _ = file.lock().unwrap().write_all(line.trim_start().as_bytes()); }
+            Some(Err(_)) => {}
+            None => { let _ = std::io::stderr().lock().write_all(line.as_bytes()); }
+        }
     }
 }
 
@@ -230,10 +240,22 @@ impl State {
         }
     }
 
+    pub(super) fn wake_boot_senders(&mut self, id: Id) {
+        let Some(entries) = self.send_watches.remove(&id) else { return };
+        for (tid, name) in entries {
+            let Some(task) = self.tasks.get(&tid) else { continue };
+            if let Ok(Right::Port { object, sends: 1.., .. }) = task.space.get(name)
+                && *object == id && let Some(event) = &task.wake {
+                signal_boot_event(event);
+            }
+        }
+    }
+
     pub(super) fn wake_senders(&mut self, id: Id) {
         if self.ports[&id].full() {
             return;
         }
+        self.wake_boot_senders(id);
         let mut notices = Vec::new();
         for task in self.tasks.values_mut() {
             let s = &mut task.space;

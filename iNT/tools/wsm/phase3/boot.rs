@@ -421,6 +421,9 @@ pub unsafe extern "C" fn phase3_boot_poll(
     unsafe { copy_status_rows(rows, names.len(), results) }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_send_watch_v1() -> u32 { 0x103 }
+
 /// Publish an opaque snapshot for the current verified platform image.
 ///
 /// # Safety

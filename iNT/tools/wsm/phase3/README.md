@@ -181,3 +181,5 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 动作 1 至 6 在共享页内管理待应用和已应用的客体策略，每张表最多 64 条、7552 字节。动作 4 提交当前快照。实现只校验外层 TLV 格式并保留原始内容，不对流量求值，也不修改 Windows 网络策略。持锁进程异常退出后的恢复尚未实现。
 
 运行 `trust_ports.exe --service-bootstrap` 时，应确认输出含 `Live policy fileport survives transfer and send-right release`，旧桥会跳过这项测试。另用 `native_memory.exe` 验证锁定、关闭、重新导入和拒绝无权限的调用。
+
+第 61 轮候选使用 --expanded-services --send-watch。导出 phase3_boot_send_watch_v1 的桥额外支持字段 0x103。第二个字为 1 表示可写，2 表示队列满且已登记一次性唤醒，0 表示不可写且没有确认登记。字段 3 仍只读。唤醒会触发复查，只有复查可写才尝试投递 66。registered 累计成功登记的查询行数，含重复查询。该组合把路由记录单独写到证据目录 boot-routes.log，避免打断 launchd 的多段启动记录。

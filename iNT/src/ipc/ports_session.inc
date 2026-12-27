@@ -946,7 +946,9 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
         names[i] = port.shared;
         auto request = deathNotices.find(batch[i].name);
         bool armed = request != deathNotices.end() && request->second.armed;
-        fields[i] = port.transit == UINT32_MAX ? (armed ? SessionIpc::sendReadiness : SessionIpc::rightType) :
+        fields[i] = port.transit == UINT32_MAX ? (armed ?
+            (idleBootPolling && session.wakeEvent() && session.supportsSendWatch() ?
+                SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
     }
     const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
@@ -954,11 +956,17 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
     const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
     for (size_t i = 0; i < batch.size(); ++i) {
         auto& port = *batch[i].port;
-        if (fields[i] == SessionIpc::sendReadiness) idle = false;
-        if (fields[i] == SessionIpc::rightType || fields[i] == SessionIpc::sendReadiness) {
+        const bool checkSend = fields[i] == SessionIpc::sendReadiness || fields[i] == SessionIpc::watchSendReadiness;
+        if (checkSend) {
+            // Only an acknowledged watch permits backoff. A wake merely triggers another snapshot.
+            if (mixed && fields[i] == SessionIpc::watchSendReadiness && counts[2*i + 1] == 2)
+                ++queueCadence.registered;
+            else idle = false;
+        }
+        if (fields[i] == SessionIpc::rightType || checkSend) {
             auto type = mixed ? counts[2*i] : session.call(SessionIpc::type, port.shared);
             if (type == idroid::ipc::TYPE_DEAD_NAME) dead.push_back(batch[i].name);
-            else if (mixed && fields[i] == SessionIpc::sendReadiness && counts[2*i + 1])
+            else if (mixed && checkSend && counts[2*i + 1] == 1)
                 writable(batch[i].name);
             continue;
         }
@@ -1308,9 +1316,9 @@ void pollShared(uint32_t requested = 0) {
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         if (trace && cadence.samples % 512 == 0)
             std::fprintf(stderr, "\niUWPBootPoll samples=%llu overdue_idle=%llu poll_us=%llu wakes=%llu "
-                         "stable=%llu unwatched=%llu backed_off=%llu\n",
+                         "stable=%llu unwatched=%llu backed_off=%llu registered=%llu\n",
                          cadence.samples, cadence.overdue, cadence.pollUs, cadence.wakes,
-                         cadence.stable, cadence.unobserved, cadence.backedOff);
+                         cadence.stable, cadence.unobserved, cadence.backedOff, cadence.registered);
     }
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
