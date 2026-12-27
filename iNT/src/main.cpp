@@ -191,6 +191,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     for (;;) {
         paths.replaceImage = replace;
         auto* disposable = paths.systemChildren && paths.systemChildren->limit() > 64 ? &file : nullptr;
+        system_process::workerLoad.run = system_process::WorkerLoadTiming::Clock::now();
         int result = run(image, file, args, paths, disposable);
         paths.replaceImage = {};
         if (!pending) return result;
@@ -264,6 +265,8 @@ static int runApplicationChild(Mounts& paths, bool trace, std::span<const std::s
 static int runSystemChild(int argc, wchar_t** argv) {
     using namespace system_process;
     if (argc != 6 && argc != 7) return 125;
+    const auto profile = std::getenv("IUWP_PROFILE_TRANSLATION");
+    if (profile && std::string_view(profile) == "1") workerLoad.enter();
     View identityView;
     try {
         auto length = std::stoul(argv[3]);
@@ -409,6 +412,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         data.reset();
         bool trace = std::wstring_view(argv[5]) == L"1";
         paths.systemIdentity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
+        workerLoad.prepared = WorkerLoadTiming::Clock::now();
         int status = paths.applicationChild ? runApplicationChild(paths, trace, arguments, program) :
             runSystemProcess(paths, trace, arguments, &program);
         return status >= 0 && status <= 255 ? int(guestExitTag) | status : 0x100;

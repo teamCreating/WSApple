@@ -19,6 +19,37 @@
 #include <type_traits>
 
 namespace iuwp::system_process {
+// Same Windows worker thread through proxy exec. Use QPC-backed durations
+// within the process. Creation age also includes intentional suspension.
+struct WorkerLoadTiming {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point entered{}, prepared{}, run{};
+    uint64_t creationAgeUs = 0;
+    bool initial = true;
+    void enter() {
+        entered = Clock::now();
+        FILETIME created{}, exited{}, kernel{}, user{}, now{};
+        GetSystemTimePreciseAsFileTime(&now);
+        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
+        auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        if (ticks(now) >= ticks(created)) creationAgeUs = (ticks(now) - ticks(created)) / 10;
+    }
+    void report(const Mounts& paths, Clock::time_point engine, Clock::time_point load) {
+        if (!paths.systemPid || entered == Clock::time_point{} || prepared < entered ||
+            run < prepared || engine < run || load < engine) return;
+        auto us = [](Clock::duration d) {
+            return (unsigned long long)std::chrono::duration_cast<std::chrono::microseconds>(d).count();
+        };
+        std::fprintf(stderr, "\niUWPWorkerLoad pid=%u version=%u initial=%d creation_age_us=%llu "
+                     "prepare_us=%llu image_us=%llu engine_us=%llu setup_us=%llu load_us=%llu\n",
+                     paths.systemPid, paths.systemAuditVersion, int(initial),
+                     (unsigned long long)(initial ? creationAgeUs : 0), initial ? us(prepared - entered) : 0,
+                     initial ? us(run - prepared) : 0, us(engine - run), us(load - engine), us(Clock::now() - load));
+        initial = false;
+    }
+};
+inline thread_local WorkerLoadTiming workerLoad;
+
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
 enum class BootRole { ordinary, display, launchd, launchServices, installer };

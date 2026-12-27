@@ -821,6 +821,7 @@ public:
 
     int execute(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
                 std::vector<uint8_t>* disposable) {
+        const auto engineStart = std::chrono::steady_clock::now();
         trace = image.trace;
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
@@ -864,8 +865,10 @@ public:
                               this, 1, 0));
         }
         cancelled = paths.cancelled;
+        const auto loadStart = std::chrono::steady_clock::now();
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
+        if (timed && trace) system_process::workerLoad.report(paths, engineStart, loadStart);
         system_process::BootThreadPriority bootPriority(process.bootRole(), trace);
         // Unicorn copied every segment. Shared cache faults use separate
         // file handles, and a later exec prepares its own replacement.

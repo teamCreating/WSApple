@@ -21,13 +21,18 @@ CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms"
 CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS))
 
 
+LOAD_FIELDS = ("pid", "version", "initial", "creation_age_us", "prepare_us", "image_us",
+               "engine_us", "setup_us", "load_us")
+LOAD = re.compile(b"iUWPWorkerLoad " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in LOAD_FIELDS))
+
+
 def cpu_sample(line):
     match = CPU.fullmatch(line.rstrip())
     return dict(zip(CPU_FIELDS, map(int, match.groups()))) if match else None
 
 
 def workers(folder):
-    identities, snapshots, cpu = set(), {}, {}
+    identities, snapshots, cpu, loads = set(), {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
@@ -46,7 +51,10 @@ def workers(folder):
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
                 elif version and line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                     cpu.setdefault(pid, {})[str(version)] = dict(sample, line=number)
-    return identities, snapshots, cpu
+                elif version and line.startswith(b"iUWPWorkerLoad ") and (m := LOAD.fullmatch(line.rstrip())):
+                    if m[1].decode() == pid and int(m[2]) == version and m[3] in (b"0", b"1"):
+                        loads.setdefault(pid, {})[str(version)] = dict(zip(LOAD_FIELDS, map(int, m.groups())))
+    return identities, snapshots, cpu, loads
 
 
 def counts():
@@ -69,7 +77,7 @@ def spawn_pressure(folder):
 
 
 def analyze(folder):
-    identities, snapshots, cpu = workers(folder)
+    identities, snapshots, cpu, loads = workers(folder)
     windows = {}
     previous = anchor = divisor = None
     pending = counts()
@@ -114,6 +122,8 @@ def analyze(folder):
                 pressureScope="Recent launchd spawn errors only. Table exhaustion is counted independently. "
                               "An image may have been verified on a different attempt.",
                 springboardIdentities=sorted(identities), pollSamples=snapshots,
+                workerLoads=loads, loadScope="Microseconds. Creation age includes suspension. Preparation and "
+                "initial image loading are only measured on the first image, not exec replacements.",
                 cpuSamples=cpu, cpuScope="Last complete sample by PID and image version. Host process CPU "
                 "includes earlier execs. Elapsed and overlapping phase times include preemption and waits.")
 

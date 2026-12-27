@@ -64,6 +64,22 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(cpu["24"]["3"]["process_cpu_ms"], 120)
             self.assertEqual(cpu["24"]["3"]["line"], 6)
 
+    def test_worker_load_requires_matching_pid_and_image_version(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            marker = "system-image pid=24 parent=1 uid=501 gid=501 version=19 platform=1 path=/usr/libexec/lsd\n"
+            sample = ("iUWPWorkerLoad pid=24 version=19 initial=1 creation_age_us=1500 prepare_us=8 "
+                      "image_us=200 engine_us=12 setup_us=9 load_us=23\n")
+            (root / "workers/24.stderr.log").write_text(
+                sample + marker + sample + sample.replace("pid=24", "pid=25") +
+                sample.replace("version=19", "version=20") + sample[:-5])
+            loads = analyze(root)["workerLoads"]
+            self.assertEqual(set(loads), {"24"})
+            self.assertEqual(set(loads["24"]), {"19"})
+            self.assertEqual(loads["24"]["19"]["load_us"], 23)
+
     def test_bad_clock(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
