@@ -35,6 +35,23 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_kernel_routes_use_sequence_not_order_or_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "startup.stderr.log").write_text(
+                "iUWPBootRoute stage=dequeue seq=7 id=5b9175 from=27/28 to=58/70 transit=0\n"
+                "iUWPBootRoute stage=enqueue seq=7 id=5b9175 from=27/28 to=0/0 transit=1\n"
+                "iUWPBootRoute stage=enqueue seq=8 id=5b9175 from=27/28 to=58/70 transit=0\n"
+                "iUWPBootRoute stage=discard seq=8 id=5b9175 from=27/28 to=58/70 transit=0\n"
+                "iUWPBootRoute stage=enqueue seq=9 id=5b9175 from=27/28 to=58/70 transit=0\n"
+                "iUWPBootRoute stage=dequeue seq=9 id=5b9175 from=27/28 to=")
+            first, second, third = ipc.kernel_routes(root)
+            self.assertTrue(first["enqueue"]["inTransit"])
+            self.assertIsNone(first["enqueue"]["pid"])
+            self.assertEqual(first["dequeue"]["pid"], 58)
+            self.assertEqual(second["discard"]["version"], 70)
+            self.assertNotIn("dequeue", third)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

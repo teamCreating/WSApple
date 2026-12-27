@@ -309,6 +309,31 @@ def add_reference(report, processes, reference):
         "not delivery or a verified receiver in this run. Generic XPC envelopes are excluded.")
 
 
+ROUTE = re.compile(rb"iUWPBootRoute stage=(enqueue|dequeue|discard) seq=(\d+) id=([0-9a-f]+) "
+                   rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])")
+
+
+def kernel_routes(root):
+    """Pair WSM observations by serial, never by a reused local port name."""
+    path = root / "startup.stderr.log"
+    if not path.is_file():
+        return []
+    routes = {}
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.startswith(b"iUWPBootRoute "):
+                continue
+            if not (m := ROUTE.fullmatch(line.rstrip())):
+                continue
+            stage = m[1].decode()
+            key = (int(m[2]), m[3].decode(), int(m[4]), int(m[5]))
+            route = routes.setdefault(key, dict(sequence=key[0], id=key[1], senderPid=key[2],
+                                                senderVersion=key[3]))
+            route[stage] = dict(pid=int(m[6]) or None, version=int(m[7]) or None,
+                                inTransit=m[8] == b"1")
+    return [routes[key] for key in sorted(routes)]
+
+
 def analyze(root, reference=None):
     root = Path(root)
     processes, index = read_run(root)
@@ -345,8 +370,11 @@ def analyze(root, reference=None):
                       for (version, port, mid), counts in proc.history.items() if version == proc.version]
             board.append(dict(pid=pid, exchanges=groups))
     report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
+                  kernelRoutes=kernel_routes(root),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
+                    "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
+                    "Dequeue does not prove guest delivery. A reply ID alone cannot identify the original request.",
                     "Trace cut-off, not proof of deadlock. Chains join process-level waits, not causal threads.",
                     "Ports are local hex names. Sender is a session task, audit-pid a guest PID. Lines are per file.",
                     "A peer is inferred from prior audited reply-port traffic and/or caller PID, version, ID and size.",

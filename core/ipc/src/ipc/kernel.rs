@@ -184,10 +184,15 @@ struct Port {
 }
 impl Port {
     fn enqueue(&mut self, message: Message) {
-        use std::os::windows::io::AsRawHandle;
         self.queue.push_back(message);
+        if self.queue.len() == 1 {
+            self.signal_receiver();
+        }
+    }
+    fn signal_receiver(&self) {
+        use std::os::windows::io::AsRawHandle;
         // Events are hints, never substitutes for queue or rights checks.
-        if self.queue.len() == 1 && let Some(event) = self.wake.upgrade() {
+        if let Some(event) = self.wake.upgrade() {
             unsafe { windows_sys::Win32::System::Threading::SetEvent(event.as_raw_handle()); }
         }
     }

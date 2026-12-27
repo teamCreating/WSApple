@@ -115,8 +115,13 @@ fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     assert_eq!(poll(&parent), WAIT_OBJECT_0);
     assert_eq!(send_right(&mut root, reply, service, 20, 44), 0);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(poll(&parent), WAIT_TIMEOUT);
     assert_eq!(received_right(&mut root, service), reply);
+    assert_eq!(poll(&parent), WAIT_OBJECT_0);
+    assert_eq!(poll(&parent), WAIT_TIMEOUT);
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
     received_right(&mut root, reply);
+    assert_eq!(root.1.read_u32(BUF + 20), Some(44));
     assert_eq!(send_right(&mut root, reply, service, 20, 45), 0);
     assert_eq!(poll(&parent), WAIT_OBJECT_0);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);

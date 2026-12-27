@@ -4,6 +4,50 @@ use message::{put, word};
 const INVALID_DEST: u32 = 0x10000003;
 const BAD_HEADER: u32 = 0x10000010;
 const BAD_RECEIVER: u32 = 0x10004002;
+
+// Host-only diagnostics. Keep packet data and object IDs out of the trace,
+// and never perform console I/O under the shared kernel lock.
+struct BootRoute {
+    sequence: Id,
+    sender: BootAudit,
+    receiver: Option<BootAudit>,
+    message: u32,
+    transit: bool,
+}
+
+impl BootRoute {
+    fn snapshot(state: &State, dest: Id, msg: &Message, receiver: Option<Id>) -> Option<Self> {
+        let sender = msg.sender.boot_audit?;
+        let message = u32::from_le_bytes(msg.packet.bytes.get(20..24)?.try_into().ok()?);
+        static SELECTED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let selected = (*SELECTED.get_or_init(|| {
+            u32::from_str_radix(&std::env::var("IUWP_BOOT_ROUTE_ID").ok()?, 16).ok()
+        }))?;
+        if message != selected && message != selected.wrapping_add(100) {
+            return None;
+        }
+        let transit = state.ports.get(&dest)?.transit.is_some();
+        let owner = match receiver {
+            Some(task) => state.tasks.get(&task),
+            None if transit => None,
+            None => state.tasks.values().find(|task| {
+                task.space.names.values().any(|right| right.receiver() == Ok(dest))
+            }),
+        };
+        Some(Self { sequence: msg.sequence, sender, receiver: owner.and_then(|t| t.boot_audit),
+                    message, transit })
+    }
+
+    fn emit(self, stage: &str) {
+        use std::io::Write;
+        let (pid, version) = self.receiver.map_or((0, 0), |r| (r.pid, r.version));
+        let _ = writeln!(std::io::stderr().lock(),
+            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={}",
+            stage, self.sequence, self.message, self.sender.pid, self.sender.version,
+            pid, version, u8::from(self.transit));
+    }
+}
+
 fn deadline(ms: Option<u32>) -> Option<Instant> {
     ms.map(|n| Instant::now() + Duration::from_millis(n as u64))
 }
@@ -448,8 +492,11 @@ impl Kernel {
                     target.remove(name);
                 }
             }
+            let route = BootRoute::snapshot(&state, dest.id, &msg, None);
             state.ports.get_mut(&dest.id).unwrap().enqueue(msg);
             state.notify_no_senders();
+            drop(state);
+            if let Some(route) = route { route.emit("enqueue"); }
             return Ok(0);
         }
     }
@@ -497,6 +544,7 @@ impl Kernel {
         let context = port.context;
         let was_full = q.len() >= port.limit.unwrap_or(5) as usize;
         let msg = q.pop_front().unwrap();
+        let route = BootRoute::snapshot(&state, id, &msg, Some(t));
         // Notify only on dequeue, including a destructive short receive.
         // Empty polls and MACH_RCV_LARGE probes leave all waiters unchanged.
         self.changed.notify_all();
@@ -509,6 +557,8 @@ impl Kernel {
             state.kill(msg.receivers());
             state.notify_no_senders();
             state.collect_fileports();
+            drop(state);
+            if let Some(route) = route { route.emit("discard"); }
             return Err(if denied { RCV_INVALID_DATA } else { 0x10004004 });
         }
         let Message {
@@ -541,6 +591,11 @@ impl Kernel {
                 if right.kind == 16 {
                     p.transit = None;
                     p.wake = wake.clone();
+                    // Messages can arrive while MOVE_RECEIVE has no owner.
+                    // Hand off the readiness edge along with the receive right.
+                    if !p.queue.is_empty() {
+                        p.signal_receiver();
+                    }
                 }
                 let task = state.tasks.get_mut(&t).unwrap();
                 let name = task.space.grant(right);
@@ -566,6 +621,8 @@ impl Kernel {
         if receiver.boot_image.parent.is_some() {
             receiver.boot_image.pending = audit.map(|a| (task, a.version));
         }
+        drop(state);
+        if let Some(route) = route { route.emit("dequeue"); }
         Ok(Reply::Message(packet, trailer, task as u32, audit))
     }
 }
