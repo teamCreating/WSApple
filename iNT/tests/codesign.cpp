@@ -493,7 +493,7 @@ static bool checkPanelButton() {
     return !route() && !other.popButton(14, 24);
 }
 
-static bool checkRestrictMarker() {
+static bool checkEmptyMarkers() {
     using namespace a64;
     constexpr uint64_t base = 0x100000000, next = base + 0x4000;
     using Seg = segment_command_64;
@@ -531,7 +531,23 @@ static bool checkRestrictMarker() {
     if (accepts(bad)) return false;
     bad = commands;
     bad.section.sectname[2] = 'X';
-    return !accepts(bad);
+    if (accepts(bad)) return false;
+    auto filter = commands;
+    std::memcpy(filter.marker.segname, "__INFO_FILTER", sizeof "__INFO_FILTER");
+    if (accepts(filter)) return false;
+    filter.section = {"__disable", "__INFO_FILTER", next, 0, 0x4000, 0, 0, 0, 0, 0, 0, 0};
+    if (!accepts(filter) || accepts(filter, iuwp::LoadMode::direct)) return false;
+    bad = filter;
+    bad.marker = commands.marker;
+    if (accepts(bad)) return false;
+    bad = filter;
+    ++bad.section.offset;
+    if (accepts(bad)) return false;
+    bad = filter;
+    bad.section.size = 1;
+    if (accepts(bad)) return false;
+    filter.marker.flags = 0;
+    return !accepts(filter);
 }
 
 static bool checkFixedProxyRoles() {
@@ -1136,7 +1152,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;
-    if (!checkRestrictMarker()) return 16;
+    if (!checkEmptyMarkers()) return 16;
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;
     if (!checkPanelTestInput()) return 27;

@@ -97,13 +97,18 @@ inline Image parse(Bytes file, LoadMode mode = LoadMode::direct, uint64_t slide 
                 // The system dyld reads this policy marker from the original
                 // load commands. Keep its ordinal but map no pages over the
                 // next segment, which can start at exactly the same address.
-                constexpr char restrictName[16] = "__RESTRICT";
-                a64::section_64 marker{"__restrict", "__RESTRICT", seg.vmaddr, 0, uint32_t(seg.fileoff),
-                                       0, 0, 0, 0, 0, 0, 0};
+                // 24C69 watchdogd also carries __INFO_FILTER,__disable.
+                const a64::section_64 restrictMarker{"__restrict", "__RESTRICT", seg.vmaddr, 0,
+                                                     uint32_t(seg.fileoff), 0, 0, 0, 0, 0, 0, 0};
+                const a64::section_64 filterMarker{"__disable", "__INFO_FILTER", seg.vmaddr, 0,
+                                                   uint32_t(seg.fileoff), 0, 0, 0, 0, 0, 0, 0};
+                auto matches = [&](const a64::section_64& marker) {
+                    return !std::memcmp(seg.segname, marker.segname, sizeof seg.segname) &&
+                           !std::memcmp(p + sizeof seg, &marker, sizeof marker);
+                };
                 if (mode != LoadMode::dynamic || seg.nsects != 1 || seg.flags != 4 ||
                     seg.initprot != 3 || seg.maxprot != 3 || seg.fileoff > UINT32_MAX ||
-                    std::memcmp(seg.segname, restrictName, sizeof restrictName) ||
-                    std::memcmp(p + sizeof seg, &marker, sizeof marker))
+                    (!matches(restrictMarker) && !matches(filterMarker)))
                     throw std::runtime_error("invalid empty segment");
                 return;
             }
