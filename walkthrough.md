@@ -3275,3 +3275,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 04:03:08 +08:00 | 补充线程异常端口查询与本地流套接字无地址收发
 
 searchd反复查询3614得到MIG_BAD_ID后触发断言。新增存活线程检查、请求形状与掩码校验，共用现有空异常端口列表编码；宿主尚不能安装或派发线程异常，不对set或swap报告成功。mDNSResponder多次无地址sendto返回ENOSYS，允许系统进程已连接的纯内存流式对使用无地址sendto和recvfrom，带地址发送与外部网络继续被拒。新旧路径覆盖17项ARM64短测和四组端口回归。
+
+## 2026-12-28 04:03:55 +08:00 | 从同版 launchd 注册表解析 Mach 服务提供者
+
+名称前缀可能与实际服务不同。第63轮中com.apple.coreduetd.context由contextstored提供，后者等待calaccessd。扩展报告按PID及版本汇总查询首末行与次数，按完整MachServices键回查所有声明标签及尝试PID，注册与实际取件进程分开。缺失清单时保留其他证据，不改变启动验收。17项IPC、8项SpringBoard、19项回归测试通过。

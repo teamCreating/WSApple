@@ -1,11 +1,12 @@
 """Summarize WSM Mach waits at the cut-off of one phase5a evidence directory.
 
 Usage: python boot_ipc_waits.py build/phase5a-all-46 [--reference build/phase5a-battery-06]
-Only reads archived stderr logs and optional phase5a.json. No global clock is
+Reads archived logs, optional phase5a.json and optional firmware launchd.plist. No global clock is
 assumed. All port names, message IDs and Mach results are hexadecimal strings.
 """
 import argparse
 import json
+import plistlib
 import re
 from collections import Counter, defaultdict, deque
 from pathlib import Path
@@ -62,6 +63,7 @@ class Process:
         self.staged = defaultdict(deque)
         self.deliveries = 0
         self.orphaned = 0
+        self.lookups = {}
         self.diagnostic = None
         self.last_unsupported = None
 
@@ -97,6 +99,11 @@ class Process:
                     self.staged.clear()
                 if "boot-adopt" in line and (m := TASK.search(line)):
                     self.task = int(m[1])
+                if "boot-lookup=" in line and (match := LOOKUP.search(line)):
+                    name = match[1]
+                    key = self.version, name
+                    row = self.lookups.setdefault(key, dict(version=self.version, service=name, firstLine=n, count=0))
+                    row.update(lastLine=n, count=row["count"] + 1)
                 self.events(n, line)
 
     def note(self, n, kind, port, target=None):
@@ -419,7 +426,32 @@ def rpc_peers(routes, processes):
     return list(groups.values())
 
 
-def analyze(root, reference=None):
+def lookup_providers(processes, sysroot):
+    """Keep registration, attempted launches and observed RPC readers distinct."""
+    with (Path(sysroot) / "System/Library/xpc/launchd.plist").open("rb") as stream:
+        database = plistlib.load(stream)
+    jobs = database.get("LaunchDaemons") if isinstance(database, dict) else None
+    if not isinstance(jobs, dict):
+        raise ValueError("Missing LaunchDaemons dictionary")
+    labels = defaultdict(set)
+    for job in jobs.values():
+        if not isinstance(job, dict) or not isinstance(job.get("MachServices"), dict):
+            continue
+        label = job.get("Label")
+        if isinstance(label, str) and label:
+            for name in job["MachServices"]:
+                labels[name].add(label)
+    attempts = defaultdict(list)
+    for pid, proc in processes.items():
+        for label in proc.roles:
+            attempts[label].append(pid)
+    return [dict(pid=pid, **lookup, providers=[
+                dict(label=label, attemptedPids=sorted(set(attempts[label])))
+                for label in sorted(labels[lookup["service"]])])
+            for pid, proc in processes.items() for lookup in proc.lookups.values()]
+
+
+def analyze(root, reference=None, sysroot=None):
     root = Path(root)
     processes, index = read_run(root)
     pending, summaries, board, targets = [], [], [], Counter()
@@ -479,6 +511,12 @@ def analyze(root, reference=None):
                     "Only pending thread waits paired with mach_msg2 sends are requests. Other waits include idle listeners.",
                     "Wake result 10004004 is MACH_RCV_TOO_LARGE. A staged message need not have reached guest code."
                   ])
+    if sysroot is not None:
+        try:
+            report["firmwareLookups"] = lookup_providers(processes, sysroot)
+            report["limits"].append("MachServices labels and launch attempts do not establish receipt or liveness.")
+        except (OSError, ValueError, plistlib.InvalidFileException) as error:
+            report["firmwareLookupError"] = str(error)
     if reference is not None:
         if root.resolve() == Path(reference).resolve():
             raise ValueError("Reference and current evidence must be different directories")
@@ -520,8 +558,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--reference", type=Path, help="Optional completed baseline run")
+    parser.add_argument("--sysroot", type=Path, help="Matching firmware root for MachServices labels")
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze(args.evidence, args.reference), indent=2))
+        print(json.dumps(analyze(args.evidence, args.reference, args.sysroot), indent=2))
     except (OSError, ValueError) as error:
         parser.error(str(error))

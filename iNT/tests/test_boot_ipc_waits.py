@@ -1,4 +1,5 @@
 import json
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,27 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_firmware_providers_use_exact_mach_service_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            service = "com.apple.coreduetd.context"
+            (root / "workers/73.stderr.log").write_text("\n".join(
+                identity(73, "dasd", 81, 7) + [send(440) + " boot-lookup=" + service] * 2))
+            (root / "workers/55.stderr.log").write_text("\n".join(identity(55, "contextstored", 92, 8)))
+            (root / "phase5a.json").write_text(json.dumps(dict(services={
+                "com.apple.contextstored": dict(attempts=[dict(pid=55)])})))
+            folder = root / "System/Library/xpc"
+            folder.mkdir(parents=True)
+            (folder / "launchd.plist").write_bytes(plistlib.dumps(dict(LaunchDaemons={
+                "one": dict(Label="com.apple.contextstored", MachServices={service: {}}),
+                "two": dict(Label="com.apple.coreduetd", MachServices={service + ".other": True}),
+                "three": dict(Label="other", MachServices={service: True})})))
+            lookup, = ipc.analyze(root, sysroot=root)["firmwareLookups"]
+            self.assertEqual(lookup["count"], 2)
+            self.assertEqual(lookup["providers"], [dict(label="com.apple.contextstored", attemptedPids=[55]),
+                                                    dict(label="other", attemptedPids=[])])
+
     def test_worker_diagnostics_do_not_mix_exec_versions_or_count_guest_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
