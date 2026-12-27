@@ -186,7 +186,13 @@ exit with an absent-path list leaves extracted files available for inspection.
 | AppExtensions and AppRemovalServices | 852 | 852 / 852 |
 | SystemLibraryTreeState framework XPC bundles | 327 | 327 / 327 |
 | Direct early boot helpers available on the OS volume | 11 | 11 / 11 |
-| Combined, deduplicated by executable path | 1,928 | 1,906 / 1,914 |
+| DriverKit extensions | 12 | 12 / 12 |
+| Combined, deduplicated by executable path | 1,940 | 1,918 / 1,926 |
+
+The extractor also found 4,863 of 4,879 supporting files. The SystemOS
+volume supplies a separate 33,898,496-byte DriverKit shared cache with
+66 images. The runtime still needs to load that cache for DriverKit
+processes. The extension count measures installed files only.
 
 One framework service shares a path with another group. The original
 738 launch plists, extension point registry and foreground endpoint list
@@ -197,7 +203,7 @@ zone updates. Two other observed direct commands, `/bin/sh` and
 `/usr/libexec/HorizonSetup`, were absent from all three volumes and are
 outside the table.
 
-Eight registered program paths are missing across the three volumes.
+Nine jobs refer to eight program paths missing across the three volumes.
 For example, `dietapplecamerad` exists in `/usr/libexec` but the job requests
 `/usr/sbin/dietapplecamerad`. The extractor does not substitute a different
 location. A Mach-O header check does not verify signatures, dependencies,
@@ -281,6 +287,9 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-all-15 | All available programs, expanded IPC, 128 slots | tzinit exited 78, no frame |
 | phase5a-all-16 | Full set plus timezone data and launch plists | tzinit could not replace fixed links, exited 78 |
 | phase5a-all-17 | Same root with boot-local timezone links | tzinit exited 0, 102 verified service labels, no frame |
+| phase5a-all-18 | Added service resources and DarwinDirectory records | 102 verified labels, 13 SIGTRAP exits, no frame |
+| phase5a-all-19 | Same root with shared guest permission changes | 106 verified labels, 9 SIGTRAP exits, no frame |
+| phase5a-all-20 | Added DriverKit extensions and cache | 102 verified labels, 8 SIGTRAP exits in the tracked jobs, no frame |
 
 Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
 The trap is at CoreFoundation+0x1c8630. The return address lies inside
@@ -298,7 +307,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all17-host --expanded-services `
+    --candidate-runtime build/regression-24C69-all19-host --expanded-services `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -310,10 +319,39 @@ Both calls returned success. There were no child-table-full events.
 Launchd reported SIGTRAP for 33 distinct PIDs across appprotectiond,
 centaurid, contextstored, driverkitd, mobile.lockdown and terminusd.
 Five apsd instances exited via SIGKILL. No panel appeared in 240 seconds.
-The local firmware root hash is
+The historical run 17 firmware root hash was
 `5b6d6adacb1a4567e02eaaa5b9d60d38988620b3b630981c804f8ea55ff46055`.
 The runtime built from the source in `b07e540` has SHA-256
 `cf7de68bbb7f3f3d638ef3c7432b13311b3acab1409d6dae6ec9a465d8000020`.
+
+Runs 18 and 19 shared firmware root
+`51490a1119a6b8f5fecdec3b44b2215851cc7350fa4cd2b73e05d0dd5520013b`.
+After restoring framework resources, appprotectiond, centaurid and
+contextstored each loaded once without a recorded trap. ThermalMonitor
+read the D27AP device configuration. Run 19 used runtime source `2faf772`
+with executable SHA-256
+`c7163e4e8dcbd4cc6524463c456f0400e99905474f08e72f39f07c9521115bea`.
+All 51 fchmod and 56 fchmodat calls succeeded. Four chmod calls returned
+ENOENT and 14 chmod_extended calls returned ENOSYS. The mobile.lockdown
+job loaded once without a trap. Six driverkitd and three terminusd
+processes trapped. The instruction budget expired before the first frame.
+
+The passing battery run recorded two successful AppleKeyStore lookups
+from SpringBoard and verified the budd image. Run 19 recorded neither.
+The applekeystored job had no spawn attempts in either run. In run 19
+remoted loaded once and looked up its own service 14,712 times. Its
+worker also logged 14,711 unsupported bsdthread_ctl SET_SELF requests
+with the voucher flag. These observations do not establish causation.
+
+The replay command above uses the run 20 root
+`7dd8c138810b1700a1f20c336cc4326aee6c99b51ad5573405e81c420eea7ff6`
+and the run 19 executable. Of 724 tracked services, 102 passed image
+verification, including powerd and audiomxd. Neither batteryintelligenced
+nor powerexperienced had a spawn attempt. Five driverkitd and three
+terminusd processes trapped. No driver extension access was observed.
+The RTX 3050 was selected, but no panel capture matched a zero-upload
+window paint before the 240-second timeout. The powerd and battery
+baseline remains the last passing configuration.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
