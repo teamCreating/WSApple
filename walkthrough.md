@@ -2883,3 +2883,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 19:04:25 +08:00 | 按固件清单单独补齐扩展和应用卸载程序
 
 增加与 --launch-daemon 互斥的 --extensions-only。以通过的 powerd 根为副本，直接提取 24C69 的 AppExtensions 836 项和 AppRemovalServices 16 项，852 个可执行路径均通过 Mach-O 头检查，原副本仅 5 个。配套文件 2188/2190，HeartRhythmAlgorithms 的 Info.plist 和 CodeResources 未在三个卷中的对应路径找到。另核对六个先前未解析的动态库，三卷均无对应独立文件。7 项筛选测试通过。文件就绪不能证明扩展被实际调用。
+
+## 2026-12-27 19:09:19 +08:00 | 隔离测试修改后的宿主并保持 GPU 和 IPC 版本锁定
+
+通过 --candidate-runtime 从单独目录启动变更后的宿主。仍核验原 GPU 插件、WSM 和 IPC 文件的哈希，在报告记录实际测试的宿主哈希，并比对采集结果。保持原基线目录不变。5 项回归单元测试通过。扩展组 build/phase5a-extensions-05 在 240 秒无图，已确认 powerd、SpringBoard 和 backboardd 的映像，尚未通过启动验收。

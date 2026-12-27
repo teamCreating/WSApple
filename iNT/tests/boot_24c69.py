@@ -36,12 +36,16 @@ def root_hash(root):
     return result.hexdigest()
 
 
-def record(folder, identity, candidate, collector_exit):
+def record(folder, identity, candidate, collector_exit, *, tested_host=None):
     try:
         result = check(folder)
     except (KeyError, OSError, ValueError) as error:
         result = dict(withinBudget=False, error=str(error))
     result.update(rootHash=identity, candidate=candidate, collectorExit=collector_exit)
+    if tested_host:
+        result["testedHostSha256"] = tested_host
+        if result.get("hostSha256", tested_host) != tested_host:
+            result.update(withinBudget=False, error="Host changed between preflight and capture")
     output = json.dumps(result, indent=2)
     (folder / "regression.json").write_text(output + "\n", encoding="utf-8")
     print(output)
@@ -53,9 +57,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="new evidence directory")
     parser.add_argument("--candidate", type=Path, help="separate root with additional services")
+    parser.add_argument("--candidate-runtime", type=Path,
+                        help="test a rebuilt host in a separate directory with unchanged GPU and IPC files")
     args = parser.parse_args()
+    runtime = args.candidate_runtime.resolve() if args.candidate_runtime else RUNTIME
+    if args.candidate_runtime and runtime == RUNTIME:
+        parser.error("Use a separate candidate runtime")
+    host = runtime / "iuwp.exe"
+    tested_host = digest(host).hex()
     for name, expected in FILES.items():
-        if digest(RUNTIME / name).hex() != expected:
+        if args.candidate_runtime and name == "iuwp.exe":
+            continue
+        if digest(runtime / name).hex() != expected:
             parser.error(f"Runtime changed: {name}")
     root = args.candidate.resolve() if args.candidate else ROOT
     identity = root_hash(root)
@@ -63,9 +76,9 @@ def main():
         parser.error("Baseline firmware changed")
     env = os.environ.copy()
     env.pop("IUWP_GPU_TRACE", None)
-    env.update(WSM_REIMS_DLL=str(RUNTIME / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",
+    env.update(WSM_REIMS_DLL=str(runtime / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",
                IUWP_GPU_CAPTURE_MIN_RGB="192")
-    command = [sys.executable, Path(__file__).with_name("phase5a.py"), root, "--host", RUNTIME / "iuwp.exe",
+    command = [sys.executable, Path(__file__).with_name("phase5a.py"), root, "--host", host,
                "--evidence-dir", args.evidence, "--window", "--capture-window-frame", "--display", "390x844@3",
                "--boot-clock-divisor", "4", "--boot-process-limit", "64", "--instruction-limit", "600000000000",
                "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
@@ -75,7 +88,8 @@ def main():
     run = subprocess.run(command, env=env)
     if not args.evidence.is_dir():
         parser.error("Collector failed before creating evidence")
-    return record(args.evidence, identity, bool(args.candidate), run.returncode)
+    return record(args.evidence, identity, bool(args.candidate or args.candidate_runtime),
+                  run.returncode, tested_host=tested_host)
 
 
 if __name__ == "__main__":

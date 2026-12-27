@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from boot_24c69 import record
 
@@ -10,6 +11,17 @@ from boot_regression import scanout
 
 
 class ScanoutTests(unittest.TestCase):
+    def test_host_replacement_invalidates_capture(self):
+        observed = dict(hostSha256="different", runtimeExitCode=0, withinBudget=True)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \
+                patch("boot_24c69.check", return_value=observed):
+            folder = Path(tmp)
+            self.assertEqual(record(folder, "test", True, 0, tested_host="expected"), 1)
+            result = json.loads((folder / "regression.json").read_text())
+            self.assertFalse(result["withinBudget"])
+            self.assertTrue(result["candidate"])
+            self.assertEqual(result["testedHostSha256"], "expected")
+
     def test_no_frame_records_failure(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None):
             folder = Path(tmp)
