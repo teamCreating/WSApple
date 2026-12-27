@@ -4,6 +4,21 @@ from phase5a_services import location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_framework_xpc_services_only_in_full_install(self):
+        path = "/Library/F.framework/XPCServices/S.xpc/S"
+        entry = {"_executablePath": path}
+        db = {"LaunchDaemons": {"a": {"Label": "a", "Program": "/bin/a"}},
+              "SystemLibraryTreeState": {"F": {"_serviceBundles": [entry, entry]},
+                                         "G": {"_serviceBundles": []}}}
+        self.assertEqual(list(programs(db)), [("a", "/bin/a"), ("F._serviceBundles[0]", path),
+                                               ("F._serviceBundles[1]", path)])
+        files = supporting_files({path})
+        self.assertIn("/Library/F.framework/XPCServices/S.xpc/_CodeSignature/CodeResources", files)
+        self.assertIn("/Library/F.framework/Info.plist", files)
+        self.assertEqual(list(programs(db, daemons_only=True)), [("a", "/bin/a")])
+        self.assertEqual(list(programs(db, ["a"])), [("a", "/bin/a")])
+        self.assertEqual(list(programs(db, extensions_only=True)), [])
+
     def test_all_daemons_preserve_disabled_and_duplicate_programs(self):
         db = {"LaunchDaemons": {"a": {"Label": "a", "Program": "/bin/a", "Disabled": True},
                                 "b": {"Label": "b", "ProgramArguments": ["/bin/a"]}},

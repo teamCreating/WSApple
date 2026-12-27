@@ -2943,3 +2943,7 @@ powerd 实际按 IOPMPowerSource 匹配，原先只会收到空迭代器。在�
 ## 2026-12-27T12:03:44+00:00 | 汇总 10、12 轮仍缺失的 spawn 目标
 
 只读扫描 phase5a-daemons-10 与 phase5a-modes-12 的 startup.stderr.log 和全部 worker 日志，共 54 条 posix_spawn errno 2 记录、22 个去重路径；逐项检查 build/full5a-bundles-24C69，列出仍不存在的 13 个 guest 绝对路径至 build/phase5a-all15-missing-spawns.txt。未修改系统根或启动客体。
+
+## 2026-12-27 20:04:53 +08:00 | 完整提取系统框架登记的 XPC 服务和配套资源
+
+默认全量模式同时遍历 SystemLibraryTreeState 的 3591 个框架节点和 327 条 _serviceBundles 记录，保留原始注册关系与选择模式。24C69 三个卷合计提取前目录只含 1 个框架 XPC 目标，现有 327 个。共 1917 条登记、1903 个不同路径，1895 个 Mach-O 已验证，3707/3721 个辅助文件可用。8 个缺失程序涉及 9 条登记，提取器仍报告非零退出码。9 项测试通过。

@@ -31,6 +31,11 @@ def programs(database, labels=(), *, extensions_only=False, daemons_only=False):
     if requested or daemons_only:
         return
     yield from extension_programs(database)
+    # Framework-hosted XPC services have no LaunchDaemons entry. Keep
+    # each registration even when several frameworks share an executable.
+    for owner, state in database.get("SystemLibraryTreeState", {}).items():
+        for index, bundle in enumerate(state["_serviceBundles"]):
+            yield f"{owner}._serviceBundles[{index}]", bundle["_executablePath"]
 
 
 def extension_programs(database):
