@@ -626,6 +626,23 @@ static int systemPower() {
     path[3] = 42;
     CHECK(!rpc(main, MIG_io_registry_entry_from_path, path) && msg[1] == 40 && msg[7]);
     auto root = msg[7];
+    uint32_t match[15]{0, 1, 48, 0xd3, 0x81000001, 0x08000010};
+    std::memcpy(match + 6, "IOProviderClass", 16);
+    match[10] = 0x8900000e;
+    std::memcpy(match + 11, "IOPMrootDomain", 14);
+    CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && msg[7] == root);
+    for (auto id : {MIG_io_object_get_class, MIG_io_registry_entry_get_name})
+        CHECK(!rpc(root, id) && !msg[8] && msg[10] == 15 && !std::memcmp(msg + 11, "IOPMrootDomain", 15));
+    CHECK(!rpc(root, MIG_io_registry_entry_get_registry_entry_id) && !msg[8] && msg[9] == 0x2005 && msg[10] == 1);
+    uint32_t conforms[8]{0, 1, 0, 15};
+    std::memcpy(conforms + 4, "IOPMrootDomain", 15);
+    CHECK(!rpc(root, MIG_io_object_conforms_to, conforms) && !msg[8] && msg[9]);
+    conforms[4] ^= 1;
+    CHECK(!rpc(root, MIG_io_object_conforms_to, conforms) && !msg[8] && !msg[9]);
+    uint32_t general[14]{1, wake, 0, 20 << 16, 0, 1, 0, 18};
+    std::memcpy(general + 8, "IOGeneralInterest", 18);
+    CHECK(!rpc(root, 2869, general, true) && msg[1] == 40 && msg[7]);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, msg[7]}));
     uint32_t open[]{2, task, 0, 19 << 16, 0, 0, 1 << 24, 0, 0, 1, 1, 0, 1, 0};
     CHECK(!rpc(root, MIG_io_service_open_extended, open, true) && int32_t(msg[8]) == -304);
     open[10] = 0;

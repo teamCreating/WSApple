@@ -2931,3 +2931,7 @@ build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryi
 ## 2026-12-27 19:57:11 +08:00 | 记录电源模式服务复测和音频崩溃定位
 
 核对第 03 轮失败副本哈希后复用为 regression-24C69-modes12，原额外文件保存在 build/phase5a-03-PerfPowerServices.saved。直接从 IPSW 提取 batteryintelligenced 和 powerexperienced，排除后者后哈希与第 06 轮完全一致。第 12 轮三个服务各一次加载成功，无信号退出，两个查找成功但后续响应未证实，超时未出图。用新解析器复核第 06 轮两个服务无误报，第 11 轮四次 SIGTRAP 均命中。本地共享缓存将返回地址定位在 _CFRetain+0x254，触发异常的私有函数名已隐藏，尚未证实根因。继续保留电池基线。
+
+## 2026-12-27 19:59:44 +08:00 | 补齐电源根域的 IOKit 匹配、对象身份与通用通知注册
+
+按本地 XNU RootDomain.h 和 IOMessage.h，复用已有 IOPower 路径的 IOPMrootDomain 端口，支持单项类名与名称匹配、类继承、名称和稳定注册表 ID 查询。保留电源状态兴趣注册，并支持 IOGeneralInterest。仍保持客体唤醒，不生成虚假电源事件。Windows x64 重编 trust_ports 后全部通过，含路径、匹配同一性、反例和通知权释放。未把这项兼容改动视为第 12 轮挂起的已证实原因。

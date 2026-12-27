@@ -488,8 +488,8 @@ public:
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
-        if (m.remote == powerRoot) return registryInterest(m) || m.id == MIG_io_service_open_extended;
-        if (m.remote == aksService)
+        if (m.remote == powerRoot && registryInterest(m)) return true;
+        if (m.remote == aksService || m.remote == powerRoot)
             return m.id == MIG_io_service_open_extended ||
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
@@ -528,6 +528,7 @@ public:
         const bool button = hid && m.remote == powerButton;
         const bool light = backlight && m.remote == backlight;
         const bool aks = aksService && m.remote == aksService;
+        const bool power = powerRoot && m.remote == powerRoot;
         const bool gpu = gpuService && m.remote == gpuService;
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
@@ -546,6 +547,7 @@ public:
             if (hid) return label("WSAppleTouchScreen");
             if (light) return label("AppleARMBacklight");
             if (aks) return label("AppleKeyStore");
+            if (power) return label("IOPMrootDomain");
             if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
@@ -553,18 +555,19 @@ public:
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if ((aks || gpu) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        if ((aks || gpu || power) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            const uint64_t id = gpu ? 0x100000000ull + gpuService : 0x100002004ull;
+            const uint64_t id = gpu ? 0x100000000ull + gpuService : power ? 0x100002005ull : 0x100002004ull;
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
-        if ((aks || gpu) && m.id == MIG_io_object_conforms_to) {
+        if ((aks || gpu || power) && m.id == MIG_io_object_conforms_to) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             size_t pos = 32;
             auto name = ioString(request, pos, 128);
             if (!name || pos != request.size()) return response(m, badArguments);
-            uint32_t matches = *name == (gpu ? "IOAcceleratorES" : "AppleKeyStore") || *name == "IOService" ||
+            const auto serviceClass = gpu ? "IOAcceleratorES" : power ? "IOPMrootDomain" : "AppleKeyStore";
+            uint32_t matches = *name == serviceClass || *name == "IOService" ||
                                *name == "IORegistryEntry" || *name == "OSObject";
             return response(m, 0, std::span(&matches, 1));
         }
@@ -676,7 +679,7 @@ public:
             auto wake = field<uint32_t>(request.data() + 28);
             size_t pos = 48;
             auto kind = ioString(request, pos, 128);
-            if (!wake || !kind || *kind != (hid || light ? "IOGeneralInterest" : "IOAppPowerStateInterest") ||
+            if (!wake || !kind || (*kind != "IOGeneralInterest" && !(power && *kind == "IOAppPowerStateInterest")) ||
                 pos + 4 > request.size())
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
@@ -755,6 +758,7 @@ public:
                 return response(m, int32_t(0xe00002c7)); // kIOReturnUnsupported
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
+            if (match->provider == "IOPMrootDomain" || match->name == "IOPMrootDomain") service = powerRoot;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             if (match->provider == "IOAcceleratorES") service = gpuService;
             // 24C69 CoreBrightness enumerates the built-in backlight by
