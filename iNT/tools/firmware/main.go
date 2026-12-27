@@ -218,6 +218,10 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 // Resolve the complete list before writing any files. Each path is also used
 // as a Windows destination under dest, so validate it before filepath.Join.
 func extractPaths(r volumeReader, paths []string, dest string) error {
+	return extractAvailable(r, paths, dest, nil)
+}
+
+func extractAvailable(r volumeReader, paths []string, dest string, absent io.Writer) error {
 	if dest == "" || len(paths) == 0 {
 		return fmt.Errorf("expected an output directory and at least one relative path")
 	}
@@ -238,6 +242,12 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 	for i, path := range paths {
 		entry, err := r.Lookup(path)
 		if err != nil {
+			if absent != nil && strings.HasPrefix(err.Error(), "APFS path component missing: ") {
+				if _, err := fmt.Fprintln(absent, path); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("%s: %w", path, err)
 		}
 		if entry.Type != uint16(types.DT_DIR) && entry.Type != uint16(types.DT_REG) {
@@ -246,6 +256,9 @@ func extractPaths(r volumeReader, paths []string, dest string) error {
 		entries[i] = entry
 	}
 	for i, entry := range entries {
+		if entry.Type == 0 {
+			continue
+		}
 		path := paths[i]
 		target := filepath.Join(dest, filepath.FromSlash(path))
 		var err error
@@ -266,11 +279,15 @@ func run() error {
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
 	files := flag.Bool("files", false, "copy regular files directly in the specified directory to -out")
 	paths := flag.Bool("paths", false, "copy files or directory contents under -out, preserving relative paths")
+	available := flag.Bool("available-paths", false, "with -paths, report absent paths on stdout and copy the rest")
 	cache := flag.String("cache", ".cache/ipsw", "directory for HTTP range cache")
 	device := flag.String("device", "", "BuildManifest DeviceClass")
 	component := flag.String("volume", "OS", "BuildManifest component, e.g. Cryptex1,SystemOS")
 	output := flag.String("out", "", "output file, or directory with -files, -paths or -cache-set")
 	flag.Parse()
+	if *available && !*paths {
+		return fmt.Errorf("-available-paths requires -paths")
+	}
 	if *trust {
 		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths || *component != "OS" {
 			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-device class] -out file <local IPSW or Apple URL>")
@@ -310,6 +327,9 @@ func run() error {
 		return err
 	}
 	if *paths {
+		if *available {
+			return extractAvailable(reader, flag.Args()[1:], *output, os.Stdout)
+		}
 		return extractPaths(reader, flag.Args()[1:], *output)
 	}
 	if *caches || *files {

@@ -2,6 +2,8 @@
 package main
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,12 +20,33 @@ type pathSample struct {
 func (s *pathSample) Lookup(path string) (apfs.Entry, error) {
 	s.lookedUp = true
 	switch path {
+	case "missing":
+		return apfs.Entry{}, errors.New("APFS path component missing: missing")
 	case "System/version.plist":
 		return regular("version.plist", 2), nil
 	case "alias":
 		return apfs.Entry{Type: uint16(types.DT_LNK)}, nil
 	}
 	return s.sampleDir.Lookup(path)
+}
+
+func TestAvailablePaths(t *testing.T) {
+	src := new(pathSample)
+	dest := t.TempDir()
+	var absent bytes.Buffer
+	paths := []string{"missing", "System/version.plist"}
+	if extractPaths(src, paths, dest) == nil {
+		t.Fatal("strict extraction accepted a missing path")
+	}
+	if err := extractAvailable(src, paths, dest, &absent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "System/version.plist")); err != nil || absent.String() != "missing\n" {
+		t.Fatal(err, absent.String())
+	}
+	if extractAvailable(src, []string{"alias"}, dest, &absent) == nil {
+		t.Fatal("accepted a symlink")
+	}
 }
 
 func TestExtractPaths(t *testing.T) {

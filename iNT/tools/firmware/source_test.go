@@ -114,7 +114,8 @@ func TestVolume(t *testing.T) {
 	m, _ := z.Create("BuildManifest.plist")
 	io.WriteString(m, `<plist version="1.0"><dict><key>BuildIdentities</key><array>
     <dict><key>Info</key><dict><key>DeviceClass</key><string>x</string></dict><key>Manifest</key><dict><key>OS</key><dict><key>Info</key><dict><key>Path</key><string>a</string></dict></dict></dict></dict>
-    <dict><key>Info</key><dict><key>DeviceClass</key><string>y</string></dict><key>Manifest</key><dict><key>OS</key><dict><key>Info</key><dict><key>Path</key><string>b</string></dict></dict></dict></dict>
+    <dict><key>Info</key><dict><key>DeviceClass</key><string>y</string></dict><key>Manifest</key><dict><key>OS</key><dict><key>Info</key><dict><key>Path</key><string>b</string></dict></dict>
+    <key>Cryptex1,AppOS</key><dict><key>Info</key><dict><key>Path</key><string>b</string></dict></dict></dict></dict>
     </array></dict></plist>`)
 	f, _ := z.CreateHeader(&zip.FileHeader{Name: "a", Method: zip.Store})
 	io.WriteString(f, "disk")
@@ -128,6 +129,14 @@ func TestVolume(t *testing.T) {
 		if _, err := a.volume("OS", key); err == nil {
 			t.Fatal(key)
 		}
+	}
+	app, err := a.volume("Cryptex1,AppOS", "y")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part := make([]byte, 5)
+	if _, err := app.ReadAt(part, 3); err != nil || string(part) != "press" {
+		t.Fatal(string(part), err)
 	}
 	v, err := a.volume("OS", "x")
 	if err != nil {

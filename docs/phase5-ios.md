@@ -162,3 +162,24 @@ All 4,464 measured paints on the shared path reported zero upload bytes.
 Paint counts include updates on an isolated desktop and can differ from
 the number of guest submissions. These results do not measure monitor
 refresh, input latency, game FPS or full system boot performance.
+
+### Populate Phase 5A services from a matching IPSW
+
+Start with a private copy of the boot root described above. Keep it separate
+from the original and from any running guest. Build the extractor and run
+the following from the repository root in PowerShell 7.
+
+```powershell
+./iNT/tools/build-firmware.ps1
+./iNT/.venv/Scripts/python.exe -B iNT/tools/firmware/phase5a_services.py $ipsw $bootRoot `
+    --extractor iNT/build/iuwp-firmware.exe --device d27ap
+```
+
+The tool compares SystemVersion.plist and launchd.plist byte for byte before
+adding missing executables. It checks LaunchDaemons, AppExtensions and
+AppRemovalServices, including AppOS and SystemOS overlays. A nonzero exit
+with an absent-path list leaves extracted files available for inspection.
+On D27AP 24C69, 8 out of 1,577 distinct program paths were absent across the
+three volumes. A Mach-O header check does not verify signatures, dependencies,
+service readiness or a rendered frame. Collect boot evidence separately
+without disabling missing jobs. No firmware is committed.

@@ -2807,3 +2807,9 @@ Record bounded resident pass groups in the shared Vulkan client. Flush on visibi
 Nine GPU tests passed including grouped pixel equivalence, explicit drains and readback ordering. The updated D3D12 panel passed intermediate and unhinted drawables. Rebuilt the system GPU bundle and passed the GPU worker, Phase5A-iOS, Phase5B-iOS Calculator and FileManager, Kernel, Shared and Phase5Infra. Existing device precision and host initializer warnings remain.
 
 Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapter and selection throughput changed from 29.98/14.55/24.18 to 55.23/17.32/32.71 FPS. Chart throughput fell from 90.97 to 88.27 and selection P95 worsened. Stable 60 FPS in menus remains open. See docs/ios-frame-profile.md and docs/ios-menu-df36bdb.csv for the transition markers, alternative window results and CPU costs.
+
+## 2026-12-27 16:43:36 +08:00 | 从 IPSW 补齐 Phase 5A 服务程序
+
+按 24C69 D27AP 的原始 launchd.plist 动态枚举 738 条 LaunchDaemons、836 条 AppExtensions 和 16 条 AppRemovalServices。先比对系统版本与作业数据库，再从 OS、SystemOS、AppOS 补入独立测试根。提取器增加可选的缺失路径报告和有大小限制的 Deflate AppOS 随机读取，保留默认严格行为。未改固件数据库或停用作业。
+
+原根仅 38/725 个守护程序路径存在。新根 build/full5a-24C69 有 717/725 个，全部类型共 1569/1577 个不同路径通过 Mach-O 头检查。另 8 个路径在三卷均未找到，详见 build/full5a-populate.log，提取工具按设计返回非零。Go 固件与 AEA 测试、3 个 Python 路径测试通过。基线 build/full5a-baseline-20261227-163514 运行预算耗尽，退出 125，未确认画面。仍需验证补全后的实际引导。

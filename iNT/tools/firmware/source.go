@@ -281,6 +281,25 @@ func (a *archive) volume(component, device string) (*io.SectionReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Small AppOS images can be deflated. APFS needs random access, so
+	// materialize only this bounded component and read through ZIP's CRC check.
+	if component == "Cryptex1,AppOS" && item.Method == zip.Deflate && item.Flags&1 == 0 &&
+		item.UncompressedSize64 <= 128<<20 && item.CompressedSize64 <= 128<<20 {
+		stream, err := item.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer stream.Close()
+		size := int64(item.UncompressedSize64)
+		data, err := io.ReadAll(io.LimitReader(stream, size+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) != size {
+			return nil, fmt.Errorf("invalid AppOS volume length")
+		}
+		return io.NewSectionReader(bytes.NewReader(data), 0, size), nil
+	}
 	if item.Method != zip.Store || item.Flags&1 != 0 || item.CompressedSize64 != item.UncompressedSize64 {
 		return nil, fmt.Errorf("expected stored, seekable IPSW volume")
 	}
