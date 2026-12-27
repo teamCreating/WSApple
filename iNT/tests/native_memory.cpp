@@ -205,12 +205,18 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
     struct Caller {
         Ports ports{48};
         bool copyIn(uint64_t, void*, size_t) { return false; }
+        bool copyOut(uint64_t, const void*, size_t) { return false; }
     } caller;
     PolicySession storage{std::make_shared<PolicyState>()};
     auto first = Necp::policySession(storage), second = Necp::policySession(storage);
     caller.ports.kernel.auditVersion = 1;
     require(!first->sessionAction(caller, {0, 8}).error);
     require(!second->sessionAction(caller, {0, 8}).error);
+    storage.state->pending.count = 1;
+    require(!first->sessionAction(caller, {0, 4}).error);
+    require(!second->sessionAction(caller, {0, 6}).error);
+    require(!storage.state->pending.count && storage.state->applied.count == 1);
+    require(!second->sessionAction(caller, {0, 4}).error && !storage.state->applied.count);
     caller.ports.kernel.auditVersion = 2;
     require(second->sessionAction(caller, {0, 8}).value == EPERM_);
     caller.ports.kernel.auditVersion = 1;
@@ -254,7 +260,20 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
         require(!process.syscall(B_close, {fd}).error);
         require(process.syscall(B_necp_session_action, {fd, 8}).value == EBADF_);
         require(!process.syscall(B_necp_session_action, {dup.value, 8}).error);
-        require(process.syscall(B_necp_session_action, {dup.value, 1}).value == ENOTSUP_);
+        constexpr uint8_t rule[]{2,4,0,0,0,1,0,0,0, 3,2,0,0,0,0,0, 4,1,0,0,0,1};
+        auto id = address + 128, output = address + 256;
+        memory.write(address, rule, sizeof rule);
+        auto addRule = [&](uint64_t length, uint64_t dest) {
+            return process.syscall(B_necp_session_action, {dup.value, 1, address, length, dest, 4});
+        };
+        require(addRule(sizeof rule - 1, id).value == EINVAL_);
+        require(addRule(sizeof rule, 0).value == EFAULT_);
+        require(!addRule(sizeof rule, id).error && !addRule(sizeof rule, id + 4).error);
+        uint32_t ids[2];
+        memory.read(id, ids, 8);
+        require(ids[0] && ids[0] != ids[1]);
+        require(!process.syscall(B_necp_session_action, {dup.value, 4}).error);
+        require(!process.syscall(B_necp_session_action, {dup.value, 3, id, 4}).error);
         require(process.syscall(B_socket, {2, 1, 0}).error);
         require(process.syscall(B_necp_open, {}).error);
         require(!process.syscall(B_close, {dup.value}).error);
@@ -263,6 +282,19 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
         require(!process.syscall(-M__kernelrpc_mach_port_deallocate_trap, {idroid::ipc::kTaskName, port}).value);
         require(process.syscall(B_fileport_makefd, {port}).error);
         require(!process.syscall(B_necp_session_action, {reopened.value, 8}).error);
+        auto reopenedFd = reopened.value;
+        require(process.syscall(B_necp_session_action, {reopenedFd, 5, 0, 0, output, 8}).value == ERANGE_);
+        require(!process.syscall(B_necp_session_action, {reopenedFd, 5, 0, 0, output, 9}).error);
+        uint8_t result[sizeof rule];
+        memory.read(output, result, 9);
+        require(result[0] == 5 && result[1] == 4 && !std::memcmp(result + 5, ids + 1, 4));
+        require(process.syscall(B_necp_session_action, {reopenedFd, 2, id, 4, output, sizeof rule}).value == ENOENT_);
+        require(!process.syscall(B_necp_session_action, {reopenedFd, 2, id + 4, 4, output, sizeof rule}).error);
+        memory.read(output, result, sizeof result);
+        require(!std::memcmp(result, rule, sizeof rule));
+        require(!process.syscall(B_necp_session_action, {reopenedFd, 6}).error);
+        require(!process.syscall(B_necp_session_action, {reopenedFd, 4}).error);
+        require(!process.syscall(B_necp_session_action, {reopenedFd, 5}).error);
         require(!process.syscall(B_close, {reopened.value}).error);
         require(!process.syscall(B_munmap, {address, kPage}).error);
     }

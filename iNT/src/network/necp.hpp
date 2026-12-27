@@ -180,7 +180,74 @@ public:
         } unlock{busy};
         if (state.ownerPid && (state.ownerPid != p.ports.selfPid ||
             state.ownerVersion != p.ports.kernel.auditVersion)) return {EPERM_, true};
-        switch (uint32_t(a[1])) {
+        auto& table = state.pending;
+        auto action = uint32_t(a[1]);
+        switch (action) {
+        case 1: { // POLICY_ADD
+            if (!a[3] || a[3] > PolicyTable::bytes || a[5] != 4) return {EINVAL_, true};
+            if (!state.nextId || table.count >= PolicyTable::capacity ||
+                table.used > PolicyTable::bytes - a[3]) return {ENOSPC_, true};
+            std::vector<uint8_t> input(a[3]);
+            if (!p.copyIn(a[2], input.data(), input.size())) return {EFAULT_, true};
+            auto length = uint32_t(input.size());
+            if (!validPolicyEnvelope(input.data(), length)) return {EINVAL_, true};
+            auto id = state.nextId;
+            if (!p.copyOut(a[4], &id, 4)) return {EFAULT_, true};
+            std::memcpy(table.payload + table.used, input.data(), length);
+            table.entries[table.count++] = {id, length};
+            table.used += length;
+            ++state.nextId;
+            return {0};
+        }
+        case 2: // POLICY_GET
+        case 3: { // POLICY_DELETE
+            if (a[3] != 4 || (action == 3 && (a[4] || a[5]))) return {EINVAL_, true};
+            uint32_t id;
+            if (!p.copyIn(a[2], &id, 4)) return {EFAULT_, true};
+            uint32_t offset = 0;
+            for (uint32_t i = 0; i < table.count; ++i) {
+                auto entry = table.entries[i];
+                if (entry.id != id) {
+                    offset += entry.length;
+                    continue;
+                }
+                auto data = table.payload + offset;
+                if (action == 2) {
+                    if (a[5] < entry.length) return {ERANGE_, true};
+                    if (!p.copyOut(a[4], data, entry.length)) return {EFAULT_, true};
+                } else {
+                    table.used -= entry.length;
+                    std::memmove(data, data + entry.length, table.used - offset);
+                    --table.count;
+                    for (; i < table.count; ++i) table.entries[i] = table.entries[i + 1];
+                }
+                return {0};
+            }
+            return {ENOENT_, true};
+        }
+        case 4: // POLICY_APPLY_ALL commits the guest snapshot only.
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            state.applied = table;
+            state.appliedPriority = state.priority;
+            return {0};
+        case 5: { // POLICY_LIST_ALL
+            if (a[2] || a[3]) return {EINVAL_, true};
+            if (a[5] < table.count * 9) return {ERANGE_, true};
+            uint8_t ids[PolicyTable::capacity * 9];
+            for (uint32_t i = 0; i < table.count; ++i) {
+                auto tlv = ids + i * 9;
+                tlv[0] = 5;
+                uint32_t length = 4;
+                std::memcpy(tlv + 1, &length, 4);
+                std::memcpy(tlv + 5, &table.entries[i].id, 4);
+            }
+            if (table.count && !p.copyOut(a[4], ids, table.count * 9)) return {EFAULT_, true};
+            return {0};
+        }
+        case 6: // POLICY_DELETE_ALL
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            table.count = table.used = 0;
+            return {0};
         case 7: { // NECP_SESSION_ACTION_SET_SESSION_PRIORITY
             uint32_t priority;
             if (a[3] != sizeof priority || a[4] || a[5]) return {EINVAL_, true};
@@ -195,7 +262,7 @@ public:
             state.ownerVersion = p.ports.kernel.auditVersion;
             return {0};
         default:
-            return {ENOTSUP_, true}; // No policy installation or host routing.
+            return {ENOTSUP_, true};
         }
     }
 

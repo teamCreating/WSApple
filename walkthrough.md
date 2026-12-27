@@ -3031,3 +3031,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 21:41:20 +08:00 | 记录第 26 轮真实策略会话传递及全局崩溃统计
 
 更新完整候选启动命令和共享策略会话的边界。第 26 轮 nehelper 六次导出，三个 terminusd 实例各自导入并成功设置优先级和进程锁，策略添加动作 1 返回 ENOTSUP。第 23 至 26 轮按服务和 PID 去重，每轮 logd 14 次、liveactivitiesd 5 次、terminusd 3 次 SIGTRAP。第 26 轮无 SIGKILL。106/724 个服务验证镜像，350/350 次端口匹配，240 秒内未达到首帧要求。
+
+## 2026-12-27 21:44:14 +08:00 | 为离线 NECP 会话实现策略增删查询与批量应用
+
+依据 XNU 的紧凑 TLV 和第 26 轮 terminusd 请求，动作 1–6 在 16 KiB 共享页中维护待应用和已应用的策略表，每表最多 64 条、7552 字节。只校验外层结构并保存条件与结果原文，不解释流量、不改宿主路由。先写回 ID 再发布记录，测试覆盖截断、写回失败、文件端口重开后的读取删除与快照隔离。Windows native_memory 与 87 项 Python 回归通过，第 27 轮 host SHA256 AE74461FCE79076198C69C93E2E3D51F756AE88DC21E1C0A1B63221DCBA0A002。
