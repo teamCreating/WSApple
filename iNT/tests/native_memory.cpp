@@ -198,6 +198,14 @@ static void checkTimezoneLinks() {
 }
 
 int main() {
+    require(swiftFatalLine("Fatal error: test\n") == "Fatal error: test");
+    auto fatal = std::string("core/Errors.swift:370: Fatal error: ") + std::string(300, 'x');
+    require(swiftFatalLine(fatal + "\n") == fatal);
+    require(swiftFatalLine(fatal).empty());
+    require(swiftFatalLine(fatal + "\nextra\n").empty());
+    require(swiftFatalLine(fatal + "\r\n").empty());
+    require(swiftFatalLine(fatal + std::string(1024, 'x') + "\n").empty());
+    require(swiftFatalLine("regular stderr\n").empty());
     checkTimezoneLinks();
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});

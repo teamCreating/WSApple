@@ -25,6 +25,19 @@
 #include <thread>
 
 namespace iuwp {
+// launchd can redirect fd 2 to /dev/null. Only retain a bounded fatal
+// diagnostic in a worker trace, never arbitrary writes or extra lines.
+inline std::string_view swiftFatalLine(std::string_view text) {
+    if (text.size() > 1024 || !text.ends_with('\n')) return {};
+    text.remove_suffix(1);
+    if (!text.starts_with("Fatal error: ")) {
+        auto marker = text.find(": Fatal error: ");
+        if (marker == text.npos || text.find(".swift:") >= marker) return {};
+    }
+    for (unsigned char c : text) if (c < 32 || c >= 127) return {};
+    return text;
+}
+
 // XNU kern_exec.c hashes a per-boot salt, the NUL-terminated session UUID
 // and the executable's 20-byte CodeDirectory hash. Workers inherit the
 // same session as PID 1, even when running in different host processes.
@@ -2363,6 +2376,11 @@ class Process {
         while (done < length) {
             size_t count = std::min<uint64_t>(sizeof chunk, length - done);
             if (writing) memory.read(addr + done, chunk, count);
+            if (!console && writing && fd == 2 && ports.trace && children && !done &&
+                count == length && !offset && files.guestPath(fd) == "/dev/null") {
+                auto line = swiftFatalLine({reinterpret_cast<const char*>(chunk), count});
+                if (!line.empty()) std::fprintf(stderr, " swift-fatal=%.*s", int(line.size()), line.data());
+            }
             // launchd often redirects worker stderr to /dev/null. Preserve the
             // bounded, single-line Metal diagnostics in the per-task trace.
             if (!console && writing && fd == 2 && ports.trace && children && !done &&
