@@ -2745,3 +2745,9 @@ Added opt-in IUWP_PROFILE_FRAMES instrumentation to the common Unicorn execution
 Ran Phigros on a private desktop with copied data and menu navigation only. The 80.039 s D3D12 sample contained 1,887 intervals, 23.58 FPS and 59 intervals over 67.09 ms. All outliers were in the first 10.76 s. Guest execution contributed about 75% of the mean increase. See docs/ios-frame-profile.md and docs/ios-idle-021bc45.csv. A separate capture verified 光 HD 7 at zero score and sampled the additional long-trap labels. It overlapped tests and is excluded from the window timings. Bridge wall times do not measure physical GPU execution or scanout.
 
 Rebuilt the x64 host and passed Phase5Infra, Kernel, Shared, Phase5A-iOS, desktop input, pointer, IPC input, GPU worker and D3D12 panel checks. The GPU worker required the release bridge DLL environment setting. The panel test retained its known color precision warning. Verified the report selector in a Node DOM stub and reconciled the stage totals for all 1,887 rows.
+
+## 2026-12-27 13:14:06 UTC+08:00 · Defer resident color shadows and reuse Mach transfer storage
+
+P0 removes blank CPU texture uploads by clearing the first load in the render pass. Preserve stored contents and materialize a stable shadow on CPU access. Walk contiguous page permissions in order and reuse bounded Mach transfer buffers while passing only initialized spans. Add a per-process WDDM engine sampler and tests for overlapping engines, resets and missing intervals.
+
+Phigros 光 HD 7, same copied home, 80 s window with no gameplay input on Intel Arc 130T. Baseline e30f4da to P0 measured 21.40 to 31.76 FPS, P95 interval 63.74 to 44.22 ms and median TLB fills 2646 to 247. WriteAspect fell from 3686400 bytes per interval to zero. 3D engine busy time fell from 8.01 to 4.94 ms per interval. Kernel, Shared, Phase5Infra, six profile cases and seven GPU tests passed, including zero load and scissored preservation.

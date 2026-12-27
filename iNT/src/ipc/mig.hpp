@@ -812,12 +812,15 @@ public:
                          : (usesPixels != bool(size) || usesPixels != bool(q.pixels) ||
                             q.pixels > UINT64_MAX - size)))
                 return response(m, invalidArgument);
-            gpuData.resize(q.length);
-            if (q.length && !read(q.data, gpuData.data(), gpuData.size())) return response(m, 1);
-            gpuPixels.clear();
-            if (usesPixels) gpuPixels.resize(size);
+            // Reuse bounded storage across differently sized Mach messages.
+            // Only pass the initialized prefix to the synchronous bridge.
+            if (gpuData.size() < q.length) gpuData.resize(q.length);
+            if (q.length && !read(q.data, gpuData.data(), q.length)) return response(m, 1);
+            if (usesPixels && gpuPixels.size() < size) gpuPixels.resize(size);
             if (inputPixels && !read(q.pixels, gpuPixels.data(), size)) return response(m, 1);
-            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, gpuData, q.width, q.height, gpuPixels)};
+            if (outputPixels && !inputPixels) std::fill_n(gpuPixels.begin(), size, 0);
+            const uint32_t result[] = {gpuCommand(q.op, q.a, q.b, std::span(gpuData).first(q.length),
+                q.width, q.height, std::span(gpuPixels).first(usesPixels ? size : 0))};
             if (outputPixels && result[0] && !write(q.pixels, gpuPixels.data(), size)) return response(m, 1);
             return response(m, 0, result);
         }

@@ -113,3 +113,21 @@ base was not traced. Function names remain unknown. Among calls lasting
 at least 1 ms, mach_msg2_trap accumulated 8,610 ms, VM map 751 ms and
 VM deallocate 599 ms. Message handling includes bridge work. These
 totals overlap Metal and are specific to the slower diagnostic run.
+
+## Hardware engine counters on Windows
+
+Run `python integration/ios_gpu_engines.py engines.jsonl --pid <host-pid> --seconds 80`
+while the target is rendering. For offline analysis omit the PID and use
+the same file. The output path must be new for a live capture. When using a
+separate rendering worker, monitor the process owning the GPU queue.
+For automation, pass a callable returning the latest submitted frame ID
+to `record(pid, path, seconds, frame)`. Each JSON line contains elapsed
+seconds, the optional frame number and raw WDDM running times in 100 ns
+ticks keyed by adapter LUID, physical device and engine.
+
+Match adapter LUIDs against DXGI on the same boot. Use the actual interval
+duration, inspect coverage and compare each engine separately. Missing
+samples and counter resets break continuity. Engines can overlap. The
+counters measure scheduled engine time for the process, including its
+presentation work. They cannot isolate a single render pass, measure
+shader occupancy or give the time a pixel appeared on the display.

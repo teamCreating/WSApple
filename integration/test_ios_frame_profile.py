@@ -2,6 +2,24 @@
 import unittest
 
 from ios_frame_profile import analyze, render_html
+from ios_gpu_engines import summarize
+
+
+class EngineProfile(unittest.TestCase):
+    def test_overlapping_engines_and_variable_intervals(self):
+        stats = summarize([(0, None, {"a": 0, "b": 0}), (1, None, {"a": 10_000_000, "b": 8_000_000}),
+                           (4, None, {"a": 15_000_000, "b": 1})])
+        self.assertEqual(stats["a"]["busy_ms"], 1500)
+        self.assertEqual(stats["a"]["busy_pct"], 37.5)
+        self.assertEqual(stats["a"]["peak_pct"], 100)
+        self.assertEqual(stats["b"]["busy_pct"], 80)
+        self.assertEqual(stats["b"]["intervals"], 1)
+
+    def test_missing_or_invalid_intervals(self):
+        for samples in ([], [(0, None, {}), (1, None, {"a": 0})],
+                        [(0, None, {"a": 1}), (0, None, {"a": 2})]):
+            with self.assertRaises(ValueError):
+                summarize(samples)
 
 
 class FrameProfile(unittest.TestCase):

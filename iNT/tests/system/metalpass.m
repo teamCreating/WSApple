@@ -852,6 +852,30 @@ static int residentColor(id device, id queue, id library) {
         [dst getBytes:out bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
         for (int i = 0; i < 16; ++i) if (out[i] != expectedRed) return 84;
 
+        // A load on a fresh target preserves transparent zero outside the
+        // scissor. A second load must preserve the first rendered column.
+        id fresh = [device newTextureWithDescriptor:td];
+        if (!fresh) return 101;
+        c.texture = fresh;
+        c.loadAction = 1;
+        for (UInt column = 0; column < 2; ++column) {
+            cmd = [queue commandBuffer];
+            enc = [cmd renderCommandEncoderWithDescriptor:pass];
+            [enc setRenderPipelineState:pSample];
+            [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+            [enc setFragmentTexture:offscreen atIndex:0];
+            [enc setFragmentSamplerState:sampler atIndex:0];
+            [enc setScissorRect:(Scissor){column, 0, 1, 4}];
+            [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+            [enc endEncoding];
+            [cmd commit];
+            if ([cmd status] != 4) return 102;
+        }
+        [fresh getBytes:out bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
+        for (int i = 0; i < 16; ++i)
+            if (out[i] != (i % 4 < 2 ? expectedRed : 0)) return 103;
+        [fresh release];
+
         // 3. Feedback hazard on resident target must still be rejected.
         id bad = [queue commandBuffer];
         c.texture = offscreen;

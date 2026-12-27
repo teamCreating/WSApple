@@ -467,11 +467,23 @@ static _Bool textureRegion(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, 
         s.width > m->width - o.x || s.height > m->height - o.y || s.depth > m->depth - o.z) return 0;
     return 1;
 }
+// A single-level resident color texture needs CPU storage only for a
+// transfer or CPU fallback. Once allocated the shadow never moves, since
+// recorded blits retain addresses in it. Caller holds the texture lock or
+// owns a newly created texture.
+static _Bool ensurePixels(IUWPGPUTexture *t) {
+    if (!t->pixels && !t->surface) t->pixels = calloc(t->layout.slices, t->layout.sliceBytes);
+    return t->pixels != 0;
+}
 static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
     if (!t || t->surface || !textureRegion(t, slice, level, o, s)) return 0;
     const TextureLevel *m = &t->layout.level[level];
     UInt offset = slice * t->layout.sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * t->layout.texel;
-    *span = (TextureSpan){t->pixels + offset, m->pitch, m->image};
+    os_unfair_lock_lock(&t->lock);
+    _Bool ready = ensurePixels(t);
+    if (ready) *span = (TextureSpan){t->pixels + offset, m->pitch, m->image};
+    os_unfair_lock_unlock(&t->lock);
+    if (!ready) return 0;
     return 1;
 }
 
@@ -533,6 +545,7 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
         t->dirty &= ~colorAspect;
         return 1;
     }
+    if (!ensurePixels(t)) return 0;
     if (!(t->dirty & colorAspect)) return 1;
     if (!iuwp_gpu_command((IuwpGpuRequest){.op=IuwpReadAspect, .a=t->attachment, .b=0,
         .width=(uint32_t)t.width, .height=(uint32_t)t.height, .pixels=(uintptr_t)t->pixels}))
@@ -668,7 +681,7 @@ TRACE_MISSING_SELECTOR
     if (state > keepCurrent && state <= empty) {
         if (state == empty && previous != empty) {
             invalidateSample(self);
-            memset(pixels, 0, self.allocatedSize);
+            if (pixels) memset(pixels, 0, self.allocatedSize);
             resident = dirty = 0;
         }
         purgeState = state;
@@ -1639,11 +1652,17 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
             .a=(uint32_t)target.pixelFormat, .b=(target == presentTarget && !stop),
             .data=(uintptr_t)wh, .length=sizeof wh});
     }
+    // A first load of an unmaterialized texture must see the same zeroes
+    // as calloc. Clear in the render pass instead of uploading a blank image.
+    // Existing GPU contents and live IOSurfaces always retain load semantics.
+    _Bool zeroLoad = load == 1 && !target->surface && !target->pixels &&
+                     !(target->resident & colorAspect);
+    if (zeroLoad) load = loadClear;
     if (!target->attachment || (load == 1 && !syncColor(target, 1))) goto done;
     invalidateSample(target);
     payload = calloc(1, bytes);
     if (!payload) goto done;
-    if (load == loadClear) memcpy(payload, &color, sizeof color);
+    if (load == loadClear && !zeroLoad) memcpy(payload, &color, sizeof color);
     writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
     status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawResident,
         .a=target->attachment, .b=(count << 8) | load,
@@ -1715,7 +1734,7 @@ done:
                     (src->resident & colorAspect) && isResidentColor(src)) {
                     handle = src->attachment;
                 } else {
-                    if ((src->dirty & colorAspect) && !syncColor(src, 0)) {
+                    if (!syncColor(src, 0)) {
                         os_unfair_lock_unlock(&src->lock);
                         return 1;
                     }
@@ -2583,8 +2602,7 @@ TRACE_MISSING_SELECTOR
     IUWPGPUTexture *texture = [IUWPGPUTexture new];
     if (!texture) return 0;
     texture->layout = layout;
-    texture->pixels = calloc(layout.slices, layout.sliceBytes);
-    if (!texture->pixels) { [texture release]; return 0; }
+    if (!isResidentColor(texture) && !ensurePixels(texture)) { [texture release]; return 0; }
     texture.device = self;
     return texture;
 }
