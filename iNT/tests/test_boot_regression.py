@@ -61,6 +61,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import POLICY_IPC
         self.check_candidate_bridge("--policy-fileports", POLICY_IPC)
 
+    def test_indexed_notifications_require_matched_bridge(self):
+        from boot_24c69 import INDEXED_IPC
+        self.check_candidate_bridge("--indexed-notifications", INDEXED_IPC)
+
     def test_send_possible_requires_matched_bridge(self):
         from boot_24c69 import SEND_POSSIBLE_IPC
         self.check_candidate_bridge("--send-possible", SEND_POSSIBLE_IPC)

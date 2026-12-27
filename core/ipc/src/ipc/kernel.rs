@@ -48,6 +48,9 @@ struct State {
     next_id: Id,
     tasks: BTreeMap<Id, Task>,
     ports: BTreeMap<Id, Port>,
+    // Source object -> (notification target, make-send threshold). Key by
+    // object so the request follows its receive right across task transfers.
+    no_senders: BTreeMap<Id, (Id, u32)>,
     services: BTreeMap<String, Id>,
     // A parked service still owns its receive right and in-flight queue.
     parked: BTreeSet<Id>,
@@ -170,7 +173,6 @@ struct Port {
     // originating service object across task-local port name translations.
     service: Option<Id>,
     make_send_count: u32,
-    no_senders: Option<(Id, u32)>,
     limit: Option<u32>,
     importance_donation: bool,
     kernel_owner: Option<Id>,
@@ -535,6 +537,7 @@ impl State {
             let Some(p) = self.ports.remove(&id) else {
                 continue;
             };
+            self.no_senders.remove(&id);
             self.advance_generation(id);
             self.parked.remove(&id);
             self.services.retain(|_, v| *v != id);
@@ -1265,15 +1268,15 @@ impl State {
                 .ok_or(INVALID_RIGHT),
             Request::NoSenders(n, target, d, sync) => {
                 let id = s.get(n)?.receiver()?;
-                let next = if target == 0 {
-                    None
+                let old = if target == 0 {
+                    self.no_senders.remove(&id)
                 } else {
                     if !matches!(d, 18 | 21) {
                         return Err(INVALID_RIGHT);
                     }
-                    Some((s.take(target, d)?.id, sync))
+                    let target = s.take(target, d)?.id;
+                    self.no_senders.insert(id, (target, sync))
                 };
-                let old = std::mem::replace(&mut self.ports.get_mut(&id).unwrap().no_senders, next);
                 Ok(old.map_or(0, |(old, _)| {
                     self.space(t).grant(Transfer { id: old, kind: 18 })
                 }))
@@ -1988,6 +1991,91 @@ mod queue;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn receive_packet(client: &mut Client, name: u32) -> Packet {
+        let Reply::Message(packet, ..) = client.call(Request::Receive(name, 128, Some(0), 0)) else {
+            panic!("expected queued message");
+        };
+        assert_eq!(client.code(Request::FinishReceive(true)), 0);
+        packet
+    }
+
+    #[test]
+    fn no_senders_replacement_cancel_and_sync() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let source = client.allocate(1).unwrap();
+        let first = client.allocate(1).unwrap();
+        let second = client.allocate(1).unwrap();
+        assert_eq!(client.notify_no_senders(source, first, 21, 1), Ok(0));
+        assert!(client.notify_no_senders(source, second, 19, 1).is_err());
+        let previous = client.notify_no_senders(source, second, 21, 1).unwrap();
+        assert_eq!(client.port_type(previous), Ok(1 << 18));
+        let cancelled = client.notify_no_senders(source, 0, 0, 0).unwrap();
+        assert_eq!(client.port_type(cancelled), Ok(1 << 18));
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+
+        // Rearm using the returned send-once right. The threshold has
+        // not been reached until the first send right is made and dropped.
+        assert_eq!(client.notify_no_senders(source, cancelled, 18, 1), Ok(0));
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert_eq!(client.insert(source, source, 20), 0);
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert_eq!(client.deallocate(source), 0);
+        let notice = receive_packet(&mut client, second);
+        assert_eq!(message::word(&notice.bytes, 20), 70);
+        assert_eq!(message::word(&notice.bytes, 32), 1);
+        assert_eq!(client.status(first).unwrap()[4], 0);
+        assert_eq!(client.status(second).unwrap()[4], 0);
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+    }
+
+    #[test]
+    fn no_senders_waits_for_in_flight_remote_and_registered_rights() {
+        let kernel = Arc::new(Kernel::default());
+        let mut owner = Client::local(kernel.clone());
+        let mut peer = Client::local(kernel);
+        let inbox = peer.check_in("test.no-senders").unwrap();
+        let dest = owner.lookup("test.no-senders").unwrap();
+        let source = owner.allocate(1).unwrap();
+        let target = owner.allocate(1).unwrap();
+        assert_eq!(owner.insert(source, source, 20), 0);
+        assert_eq!(owner.notify_no_senders(source, target, 21, 1), Ok(0));
+        // MOVE_SEND the only send right as the message's reply port.
+        let words = [0x1113, 24, dest, source, 0, 42];
+        let packet = Packet {
+            bytes: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+            ..Default::default()
+        };
+        assert_eq!(owner.code(Request::Send(packet, Some(0), false)), 0);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        let alias = message::word(&receive_packet(&mut peer, inbox).bytes, 8);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        assert_eq!(peer.register_ports([alias, 0, 0]), 0);
+        assert_eq!(peer.deallocate(alias), 0);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+        assert_eq!(peer.register_ports([0; 3]), 0);
+        assert_eq!(message::word(&receive_packet(&mut owner, target).bytes, 20), 70);
+        assert_eq!(owner.status(target).unwrap()[4], 0);
+    }
+
+    #[test]
+    fn no_senders_survives_backup_until_recursive_destruction() {
+        let kernel = Arc::new(Kernel::default());
+        let mut client = Client::local(kernel.clone());
+        let source = client.allocate(1).unwrap();
+        let backup = client.allocate(1).unwrap();
+        let target = client.allocate(1).unwrap();
+        assert_eq!(client.notify_no_senders(source, target, 21, 1), Ok(0));
+        assert_eq!(client.notify_port_destroyed(source, backup, 21, 0), Ok(0));
+        assert_eq!(client.destroy(source), 0);
+        assert_eq!(client.status(backup).unwrap()[4], 1);
+        assert_eq!(kernel.state.lock().unwrap().no_senders.len(), 1);
+        // Destroy the queue holding the transferred receive right.
+        assert_eq!(client.destroy(backup), 0);
+        assert!(kernel.state.lock().unwrap().no_senders.is_empty());
+        assert_eq!(client.status(target).unwrap()[4], 0);
+    }
 
     #[test]
     fn boot_requires_live_init_port_and_init_children() {

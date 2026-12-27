@@ -92,11 +92,11 @@ impl State {
     }
 
     pub(super) fn notify_no_senders(&mut self) {
+        // Called under the kernel lock after each send. Only subscribed
+        // ports can become due, in the same object order as self.ports.
         let mut due = BTreeSet::new();
-        for (&id, port) in &self.ports {
-            if let Some((_, sync)) = port.no_senders
-                && port.make_send_count >= sync
-            {
+        for (&id, &(_, sync)) in &self.no_senders {
+            if self.ports[&id].make_send_count >= sync {
                 due.insert(id);
             }
         }
@@ -130,9 +130,8 @@ impl State {
             }
         }
         for id in due {
-            let source = self.ports.get_mut(&id).unwrap();
-            let (target, _) = source.no_senders.take().unwrap();
-            let count = source.make_send_count;
+            let (target, _) = self.no_senders.remove(&id).unwrap();
+            let count = self.ports[&id].make_send_count;
             let seq = self.serial();
             if let Some(port) = self.ports.get_mut(&target) {
                 port.queue

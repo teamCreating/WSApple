@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+INDEXED_IPC = {
+    "iuwp_phase3.dll": "ea155b34e84e5fe287a424a8f8a59df1ae9e8ab1f5f1b886ddd71770cffbe305",
+    "phase3-sessiond.exe": "995ed39f2dbc9f1005d7cf940869faf47d560046a974c5ae2302d68a4185fbd8",
+}
 DATA_FILE_IPC = {
     "iuwp_phase3.dll": "5f126137192d89a0ec1d4425574928b553b2af921fe396ead47cf16d11967d53",
     "phase3-sessiond.exe": "aa74b4ac1e5b916491c0eeebcb946319b14fcca71aad234e97c0abc6b67f6987",
@@ -147,9 +151,14 @@ def main():
                         help="pin the send-possible bridge with live anonymous data files")
     parser.add_argument("--data-fileports", action="store_true",
                         help="pin the temporary file bridge with live read-only data files")
+    parser.add_argument("--indexed-notifications", action="store_true",
+                        help="pin the data file bridge with indexed no-senders subscriptions")
     args = parser.parse_args()
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
+    if args.indexed_notifications and (not args.expanded_services or args.policy_fileports or
+                                       args.send_possible or args.temp_fileports or args.data_fileports):
+        parser.error("--indexed-notifications requires expanded services and selects its own bridge")
     if (args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports) and not args.expanded_services:
         parser.error("Fileports and send readiness require the expanded service runtime")
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
@@ -175,6 +184,8 @@ def main():
         ipc = TEMP_FILE_IPC
     if args.data_fileports:
         ipc = DATA_FILE_IPC
+    if args.indexed_notifications:
+        ipc = INDEXED_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
