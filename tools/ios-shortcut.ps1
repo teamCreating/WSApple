@@ -34,9 +34,17 @@ if ($PSBoundParameters.ContainsKey('Network')) { $arguments += "--network=$($Net
 
 # Use the same verified selector as a launch. A temporary link has no
 # persistent identity, so it must not create or stamp a default container.
-$details = & $Tool window @arguments --describe
-if ($LASTEXITCODE) { throw "Cannot resolve $App in $workspace" }
-$session = $details | ConvertFrom-Json
+# Rust writes UTF-8 JSON even when the shell inherits an OEM console code page.
+# Decode the path before passing it to Win32 for the directory's file identity.
+$previousEncoding = [Console]::OutputEncoding
+try {
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    $details = & $Tool window @arguments --describe
+    if ($LASTEXITCODE) { throw "Cannot resolve $App in $workspace" }
+    $session = $details | ConvertFrom-Json
+} finally {
+    [Console]::OutputEncoding = $previousEncoding
+}
 $arguments += "--python=$(Convert-Path -LiteralPath $Python)"
 if ($HostPath) { $arguments += "--host=$(Convert-Path -LiteralPath $HostPath)" }
 if ($Display) { $arguments += "--display=$Display" }

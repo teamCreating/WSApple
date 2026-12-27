@@ -15,6 +15,7 @@ if ($Launch) {
     exit $process.ExitCode
 }
 
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $details = & "$PSScriptRoot/../tools/ios-shortcut.ps1" -Output $Link @args
 $folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($Link))
 $identity = $folder.ParseName([IO.Path]::GetFileName($Link)).ExtendedProperty('System.AppUserModel.ID')

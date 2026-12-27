@@ -224,6 +224,7 @@ inline void loadInterpreter(Image& exe, std::vector<uint8_t>& file, Bytes interp
     auto slide = last.base + round_up(last.size) + kPage;
     auto dyld = parse(interpreter, LoadMode::linker, slide);
     exe.interpreterArm64e = dyld.arm64e;
+    exe.instructions.insert(exe.instructions.end(), dyld.instructions.begin(), dyld.instructions.end());
     exe.allImages = dyld.allImages;
     uint64_t total = exe.stack;
     for (auto& s : exe.segments) total += round_up(s.size);

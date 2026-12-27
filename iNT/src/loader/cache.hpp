@@ -271,6 +271,39 @@ public:
         return result;
     }
 
+    std::vector<Image::Code> instructionRanges(uint64_t imageBase) {
+        // Includes the cached dyld, which is not an MH_DYLIB.
+        using namespace idroid::macho;
+        std::array<uint8_t, kHeaderSize> header;
+        read(imageBase, header);
+        auto h = parse_header(header.data());
+        if (h.sizeofcmds > (4ull << 20)) throw std::runtime_error("excessive cached commands");
+        std::vector<uint8_t> commands(h.sizeofcmds);
+        read(imageBase + kHeaderSize, commands);
+        Bytes bytes(commands);
+        std::vector<Image::Code> result;
+        for (uint32_t i = 0; i < h.ncmds; ++i) {
+            if (bytes.size() < 8) throw std::runtime_error("missing cache command");
+            auto size = field<uint32_t>(bytes.data() + 4);
+            if (size < 8 || size > bytes.size()) throw std::runtime_error("bad cache command length");
+            if (field<uint32_t>(bytes.data()) == a64::LC_SEGMENT_64) {
+                using Section = a64::section_64;
+                using Segment = a64::segment_command_64;
+                if (size < sizeof(Segment)) throw std::runtime_error("short cache segment");
+                auto seg = field<Segment>(bytes.data());
+                if (seg.nsects > (size - sizeof seg) / sizeof(Section))
+                    throw std::runtime_error("invalid cache section count");
+                for (uint32_t j = 0; j < seg.nsects; ++j) {
+                    auto sec = field<Section>(bytes.data() + sizeof seg + j * sizeof(Section));
+                    if (sec.flags & (a64::S_ATTR_PURE_INSTRUCTIONS | a64::S_ATTR_SOME_INSTRUCTIONS))
+                        result.push_back({sec.addr, sec.size});
+                }
+            }
+            bytes = bytes.subspan(size);
+        }
+        return result;
+    }
+
     struct CodeLocation { std::string_view name; uint64_t offset; };
     std::optional<CodeLocation> codeLocation(uint64_t address) {
         auto mapping = find(address);

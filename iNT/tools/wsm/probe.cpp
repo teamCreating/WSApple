@@ -2,7 +2,7 @@
 #include "runtime/backend.hpp"
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
-#include "pauth.hpp"
+#include "execution/pauth.hpp"
 #include <algorithm>
 #include <chrono>
 #include <thread>
@@ -81,7 +81,7 @@ public:
     }
 };
 
-struct Backend final : Memory {
+struct ProbeMemory final : Memory {
     Guest* guest = probe_create();
     Bytes file, mapped;
     const Mounts& paths;
@@ -89,11 +89,11 @@ struct Backend final : Memory {
     bool paging;
     size_t cachePages = 0;
 
-    Backend(const Mounts& paths, Bytes file, bool paging) : file(file), paths(paths), paging(paging) {
+    ProbeMemory(const Mounts& paths, Bytes file, bool paging) : file(file), paths(paths), paging(paging) {
         if (!guest) throw std::runtime_error("Dynarmic initialization failed");
     }
-    Backend(const Backend&) = delete;
-    ~Backend() override { probe_destroy(guest); }
+    ProbeMemory(const ProbeMemory&) = delete;
+    ~ProbeMemory() override { probe_destroy(guest); }
     bool closing() const { return paths.cancelled && paths.cancelled(); }
     bool hasThreadPointer() const override { return true; }
     bool supportsPthreads() const override { return true; }
@@ -156,7 +156,7 @@ struct Backend final : Memory {
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
 int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
-    Backend engine(paths, file, bool(image.cache));
+    ProbeMemory engine(paths, file, bool(image.cache));
     auto cpu = engine.guest;
     if (!paths.executable.empty()) engine.open(paths.executable);
     else if (paths.home.empty() && !args.empty())

@@ -57,7 +57,10 @@ if ($IosSysroot) {
     $architecture = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
     $hostImage = switch ($architecture) {
         X64 { 'iuwp.exe' }
-        Arm64 { 'iuwp-arm64.exe' }
+        Arm64 {
+            if ($Suite -in 'Phase5B', 'Phase5B-iOS') { 'iuwp-native-arm64.exe' }
+            else { 'iuwp-arm64.exe' }
+        }
         default { throw "Unsupported Windows host architecture $architecture" }
     }
     $hostPath = Convert-Path -LiteralPath (Join-Path $IosBuild $hostImage)
@@ -122,6 +125,7 @@ if ($Suite -eq 'Phase4') {
         ([bool]$CalculatorIpa -ne [bool]$FileManagerIpa)) {
         throw 'Supply -IosSysroot and either the -CalculatorIpa / -FileManagerIpa pair, -RoutingIpa, or both.'
     }
+    if ($architecture -eq "Arm64") { $options += "--require-native" }
     if ($CalculatorIpa) {
         $options += '--calculator', (Convert-Path -LiteralPath $CalculatorIpa),
                     '--filemanager', (Convert-Path -LiteralPath $FileManagerIpa)

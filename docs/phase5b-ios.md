@@ -87,7 +87,13 @@ $guestModel = 'iPhone14,7 (d27ap)'  # Change this to match your firmware.
   -Evidence .local/phase5b/editor-evidence -ExperimentGuestModel $guestModel
 ```
 
-For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. The suite selects the translated iNT host for the native Windows architecture. Use `iuwp.exe` on x64 and `iuwp-arm64.exe` on ARM64. `./iNT/build.ps1 -Test -Arm64` also builds the ARM64 host on x64 for inspection. Running the IPA suite on Windows ARM64 is a separate check. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
+For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. Windows x64 uses the translated `iuwp.exe`. Windows ARM64 uses `iuwp-native-arm64.exe` and checks for `backend=native` in each new window trace. Build the standalone ARM64 host and UIKit runtime with `./iNT/build.ps1 -NativeArm64` on either machine. This path has no Unicorn build or runtime dependency. When cross-building, copy the executable and the adjacent `Runtime` directory together. Run only trusted applications because the native host shares its address space with the guest. The optional online train query requires network support that the standalone native host does not implement. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
+
+### Native Windows ARM64 run on 2026-12-27
+
+The Calculator and FileManager acceptance pair passed on Windows 11 Pro ARM64 build 26300 in Parallels on Apple Silicon, using iPhone14,7 (d27ap) iOS 27.3 build 24C69. The Python window suite ran with `--require-native` and exited with code 0. Five new windows reported native execution. Three restore operations retained both PID and HWND. The primary calculator recorded `2 + 3 = 5`, the isolated history stayed empty and two temporary homes were released independently. FileManager retained the pending edit across restoration, preserved `Start` on cancel and saved `Start中文测试` in UTF-8.
+
+This check used the standalone ARM64 host compiled with Zig at `-O1`. Its SHA-256 was `302423dc4ffd1e9e62e67c1982f890baabb78cf269ccf4d25d9ef7f0bbeb25e7`. The optional routing and online checks were outside this run.
 
 ### Results on 2026-12-20
 

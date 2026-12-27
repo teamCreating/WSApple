@@ -1,9 +1,12 @@
 #requires -Version 7.0
 [CmdletBinding()]
-param([switch]$Test, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu)
+param([switch]$Test, [switch]$NativeArm64, [switch]$Arm64, [string]$Sysroot, [switch]$Library, [switch]$SystemGpu)
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
+    if ($NativeArm64 -and ($Test -or $Library -or $SystemGpu -or $Sysroot)) {
+        throw "Use -NativeArm64 alone to build the standalone Windows ARM64 host and UIKit runtime."
+    }
     if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') {
         $Arm64 = $true
     }
@@ -34,7 +37,7 @@ try {
         Invoke-BuildTool uv venv --python 3.13 .venv
     }
     Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe ziglang==0.14.1
-    if ($Test -or $Sysroot -or $Library) {
+    if ($Test -or $Sysroot -or $Library -or $NativeArm64) {
         Invoke-BuildTool uv pip install --python .venv/Scripts/python.exe Pillow==13.0.0
     }
     $packages = '.venv/Lib/site-packages'
@@ -65,25 +68,26 @@ try {
             Invoke-BuildTool "./$pollTest"
         }
     }
-    Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe
+    if (!$NativeArm64) { Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe }
     if ($SystemGpu -and $Sysroot) {
         Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py --sysroot $Sysroot
     }
-    if ($Arm64) {
+    if ($Arm64 -or $NativeArm64) {
         Invoke-BuildTool $zig c++ -target aarch64-windows-gnu @desktop -DIUWP_NATIVE_BACKEND -Isrc ../engines/ios/native.cpp -lws2_32 -liphlpapi -lcrypt32 -o build/iuwp-native-arm64.exe
-        Build-TranslatedHost arm64 aarch64-windows-gnu build/iuwp-arm64.exe
+        if (!$NativeArm64) { Build-TranslatedHost arm64 aarch64-windows-gnu build/iuwp-arm64.exe }
     }
-    foreach ($source in Get-ChildItem tests/guest/*.c) {
-        $name = $source.BaseName
-        Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector $source.FullName -o "build/$name.o"
-        Invoke-BuildTool $zig build-exe "build/$name.o" -target aarch64-ios "-L$packages/ziglang/lib/libc/darwin" -fentry=_main -fno-compiler-rt "-femit-bin=build/$name"
-    }
-    if ($Test -or $Sysroot -or $Library) {
+    if ($Test -or $Sysroot -or $Library -or $NativeArm64) {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector src/guest/present.c -o build/submit.o
         foreach ($unit in 'snapshot', 'touch', 'keyboard') {
             Invoke-BuildTool $zig clang -target arm64-apple-ios17.0 -isystem "$packages/ziglang/lib/include" -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector "third_party/ioswine/$unit.m" -o "build/$unit.o"
         }
         Invoke-BuildTool .venv/Scripts/python.exe tests/bridge.py
+    }
+    if ($NativeArm64) { return }
+    foreach ($source in Get-ChildItem tests/guest/*.c) {
+        $name = $source.BaseName
+        Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector $source.FullName -o "build/$name.o"
+        Invoke-BuildTool $zig build-exe "build/$name.o" -target aarch64-ios "-L$packages/ziglang/lib/libc/darwin" -fentry=_main -fno-compiler-rt "-femit-bin=build/$name"
     }
     if ($Test -or $Sysroot) {
         Invoke-BuildTool $zig cc -target aarch64-ios -c -O2 -ffreestanding -mno-red-zone -fno-stack-protector tests/system/guest.c -o build/system.o

@@ -1,6 +1,7 @@
 #define IUWP_NATIVE_BACKEND 1
 #include "darwin/process.hpp"
 #include "execution/windows_memory.hpp"
+#include "execution/native_auth.hpp"
 #include <fstream>
 #include <iterator>
 
@@ -117,10 +118,38 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkDynamicMappings(Image image) {
+    image.viaDyld = true;
+    image.arm64e = true;
+    image.auth = std::make_shared<NativeAuth>(true);
+    WindowsMemory memory(image);
+    constexpr uint64_t base = kGuestLo + 0x1000000;
+    const uint32_t code[] = {0xd53bd063, 0xd503237f, 0xd65f0fff, wsapple::abi::svc_instruction};
+    std::array<uint8_t, sizeof code> original{}, copy{};
+    std::memcpy(original.data(), code, sizeof code);
+    memory.map(base, kPage, 5, original);
+    uint64_t regs[31]{};
+    memory.threadPointer(0x12340);
+    require(memory.readSystemRegister(base, regs) && regs[3] == 0x12340);
+    memory.read(base, copy.data(), copy.size());
+    require(copy == original);
+    memory.map(base + kPage, kPage, 5, copy);
+    memory.unmap(base, kPage);
+    require(!memory.readSystemRegister(base, regs));
+    require(memory.authSites.size() == 2 && memory.authSites.at(base + kPage + 4) == code[1]);
+    require(memory.supervisorCalls.size() == 1 && memory.supervisorCalls.contains(base + kPage + 12));
+    memory.unmap(base + kPage, kPage);
+    require(memory.authSites.empty() && memory.supervisorCalls.empty());
+    memory.stacks = {{100, 150}, {200, 300}};
+    require(memory.onStack(110, 40) && memory.onStack(200, 100));
+    require(!memory.onStack(120, 100) && !memory.onStack(290, UINT64_MAX));
+}
+
 int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkDynamicMappings(image);
     for (bool pageIn : {false, true})
         for (bool dual : {false, true})
             checkMemoryLimits(image, bytes, pageIn, dual);
@@ -128,11 +157,12 @@ int main() {
         WindowsMemory memory(image);
         Process process(memory);
         process.load(image, bytes, {});
-        require(!memory.traps.empty());
-        for (auto pc : memory.traps) {
+        require(!memory.supervisorCalls.empty());
+        for (auto [pc, original] : memory.supervisorCalls) {
             uint32_t inst;
             memory.read(pc, &inst, sizeof inst);
-            require(inst == 0x80);
+            require(inst == original && inst == wsapple::abi::svc_instruction);
+            require(*reinterpret_cast<const uint32_t*>(pc) == 0x80);
             MEMORY_BASIC_INFORMATION region;
             require(VirtualQuery(reinterpret_cast<void*>(pc), &region, sizeof region));
             require(region.Protect == PAGE_EXECUTE_READ);

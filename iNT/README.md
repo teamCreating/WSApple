@@ -418,7 +418,7 @@ Start-Process ./build/ControlProbe.lnk
 
 ## 运行开发原型
 
-已在 Windows x64 通过 Unicorn 执行自编译的 ARM64 iOS Mach-O。构建需要 PowerShell 7、Git 和 uv。首次构建自动在项目虚拟环境中安装 Zig，从 [Unicorn 2.1.4 固定提交](https://github.com/unicorn-engine/unicorn/tree/8028ec436f2d9376525352dd38ed9ed6b9f6be10) 提取头文件和许可证，只编译 ARM64 客体所需的代码。x64 和 ARM64 桌面宿主均静态链接该引擎，无需安装 Python 的 Unicorn 包或复制 DLL。后续构建按架构、工具版本、脚本和产物哈希复用缓存。
+已在 Windows x64 通过 Unicorn 执行自编译的 ARM64 iOS Mach-O。构建需要 PowerShell 7、Git 和 uv。首次构建自动在项目虚拟环境中安装 Zig，从 [Unicorn 2.1.4 固定提交](https://github.com/unicorn-engine/unicorn/tree/8028ec436f2d9376525352dd38ed9ed6b9f6be10) 提取头文件和许可证，只编译 ARM64 客体所需的代码。翻译宿主 `iuwp.exe` 和 `iuwp-arm64.exe` 静态链接该引擎，无需安装 Python 的 Unicorn 包或复制 DLL。后续构建按架构、工具版本、脚本和产物哈希复用缓存。
 
 测试优先使用 PATH 中的 ld64.lld。找不到时从 Rust 1.87.0 官方 Windows x64 归档获取 LLVM 链接器，验证 SHA-256 后仅提取 rust-lld.exe 到 .cache。
 
@@ -783,7 +783,9 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 认证测试在临时目录中生成 ARM64E、ARM64E_USERLAND 和 ARM64E_USERLAND24 三种链式修复样本。加载器完成指针签名，客体认证调用配套的 `libadd.dylib` 并返回。三次预期退出码均为 56。
 
-可用 `run --host build/iuwp-native-arm64.exe` 选择实验性的同架构执行方式。该后端不支持 dyld、共享缓存或 ARM64e，只能在客体调用系统接口时处理关闭请求。原生后端参考 [Megler 的 ARM64 异常分派](https://github.com/Computershik73/megler-w10m/blob/ad2bdf224ae2675acd364f791052a5f4926804bd/core/src/arm64/mg_patch_arm64.c)，仅用于本项目以 `-mno-red-zone` 构建的可信测试客体，共用宿主地址空间，不具备隔离或指令限额。
+在仓库根目录执行 `./iNT/build.ps1 -NativeArm64` 可单独构建 `iNT/build/iuwp-native-arm64.exe` 和 `Runtime`，无需下载或链接 Unicorn。也可在 x64 开发机上交叉构建。ARM64 Windows 上的 Phase 5B iOS 套件使用该独立宿主，并检查每个新窗口的 `backend=native` 日志。手动启动时给 `run` 指定 `--host build/iuwp-native-arm64.exe`（相对于 iNT 目录）。
+
+原生宿主复用 Mach-O、dyld、共享缓存和 Darwin 兼容层。Windows ARM64 直接执行普通指令，异常处理器分派 Darwin 系统调用、线程寄存器和需要软件处理的 ARM64e 操作。指针认证使用每个进程独立的密钥和 HMAC-SHA256 模型，仅保证本进程内加载器和客体指令的签名一致性，不与 Apple 硬件 PAC 签名互通。原生后端参考 [Megler 的 ARM64 异常分派](https://github.com/Computershik73/megler-w10m/blob/ad2bdf224ae2675acd364f791052a5f4926804bd/core/src/arm64/mg_patch_arm64.c)。仅运行可信程序，客体与宿主共用地址空间。线程在系统调用边界协作调度，纯计算忙等可能阻止其他线程运行。暂不支持系统启动、联网和指令或时间限额。
 
 加载器和客体 ABI 复用 [iDroid 源码及测试](third_party/idroid/README.md)。两种架构的动态翻译引擎由[同一脚本](tools/build-unicorn.ps1)构建，仓库不提交二进制文件。
 

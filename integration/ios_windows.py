@@ -66,6 +66,7 @@ def windows(desktop):
 class Shortcut:
     def __init__(self, options, workspace, desktop, name, identifier, *flags):
         self.desktop = desktop
+        self.require_native = getattr(options, "require_native", False)
         self.name = name
         self.link = workspace / (name + ".lnk")
         self.logs = workspace / name
@@ -147,6 +148,11 @@ class Shortcut:
                              output, trace, self.desktop[0])
                 app.marker(b"frame submitted")
                 app.wait(lambda: visible(app), "visible app", timeout=40)
+                if self.require_native:
+                    with log.open("rb") as startup:
+                        backend = next((line.strip() for line in startup if line.startswith(b"backend=")), None)
+                    if backend != b"backend=native":
+                        raise AssertionError(f"{self.name} expected native execution, got {backend!r}")
                 with log.open("rb") as header:
                     identity = next(line.split(b"desktop app-id=")[1].strip().decode()
                                     for line in header if b"desktop app-id=" in line)
@@ -396,6 +402,20 @@ def query_train(shortcut, train, record):
         print(f"Online routing query {train} displayed train and date rows.", flush=True)
 
 
+@contextmanager
+def disposable_workspace():
+    # Shell links need ordinary paths, but saved application state under two
+    # hashed directory names can exceed MAX_PATH during recursive cleanup.
+    root = tempfile.mkdtemp(prefix="WSApple iOS ")
+    try:
+        yield root
+    finally:
+        path = str(Path(root).absolute())
+        if not path.startswith("\\\\?\\"):
+            path = "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+        shutil.rmtree(path)
+
+
 def exercise(options):
     def record(name, image):
         if experiment:
@@ -408,7 +428,7 @@ def exercise(options):
 
     if options.evidence:
         options.evidence.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="WSApple iOS ") as temp, isolated_desktop() as desktop:
+    with disposable_workspace() as temp, isolated_desktop() as desktop:
         workspace = Path(temp) / "工作 区"
         info = json.loads(subprocess.check_output([options.tool, "prepare", "--source",
                                                    options.sysroot, "--out", workspace]))
@@ -561,6 +581,7 @@ def parse_options(args=None):
         parser.add_argument("--" + argument, type=Path, required=True)
     for argument in ("calculator", "filemanager", "routing", "evidence"):
         parser.add_argument("--" + argument, type=Path)
+    parser.add_argument("--require-native", action="store_true", help="verify the native host trace for each window")
     parser.add_argument("--routing-train", help="also query this train number online in a fresh container")
     parser.add_argument("--activation-repeat", type=int, default=0,
                         help="measure this many routing window restores")

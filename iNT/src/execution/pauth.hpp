@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
-#include "execution/unicorn_auth.hpp"
+#include "../darwin/process.hpp"
 
 namespace iuwp {
 // x86sim/dynarmic fa4b9619 lists these encodings in frontend/A64/decoder/a64.inc
 // but leaves them unimplemented. Use the same per-process signer as the loader.
 // The supplied PC is the address of the instruction, including for HINT aliases.
-inline bool executeAuth(UnicornAuth& auth, uint32_t insn, uint64_t* x, uint64_t& sp,
+template<class Signer>
+inline bool executeAuth(Signer& auth, uint32_t insn, uint64_t* x, uint64_t& sp,
                         uint64_t& pc, Process& process, Memory& memory) {
     const unsigned rd = insn & 31, rn = (insn >> 5) & 31;
     auto reg = [&](unsigned r) { return r == 31 ? uint64_t(0) : x[r]; };

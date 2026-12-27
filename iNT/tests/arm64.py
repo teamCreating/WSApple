@@ -27,7 +27,7 @@ CASES = (
     ("notifications", [], (0, b"", b"")),
     ("vectorio", [], (0, b"vector ok\n", b"vector ok\n")),
 )
-# The experimental native host cannot schedule workqueues or deferred waits.
+# The standalone fixtures here do not launch the dyld workqueue runtime.
 TRANSLATED_CASES = CASES + (
     ("workinterval", [], (0, b"", b"")),
     ("vnode", [], (0, b"vnode ok\n", b"")),
@@ -65,8 +65,7 @@ def check_guest(exe):
             if guest == "vectorio" and (Path(home) / "vector.bin").read_bytes() != b"abcdef":
                 raise RuntimeError(f"{exe.name}: unexpected bytes after writev")
             print(f"{exe.name} {guest}: exit={proc.returncode}, output={proc.stdout!r}")
-        if exe != NATIVE:
-            check_authenticated_calls(exe, Path(home))
+        check_authenticated_calls(exe, Path(home))
 
 
 def check_authenticated_calls(exe, root):
@@ -147,7 +146,7 @@ def package():
             out.writestr("README.txt", "iUWP desktop checks for Windows x64 / ARM64\r\n"
                          "Extract the whole archive and run python tests/arm64.py from its root.\r\n"
                          "Only Python 3 and its standard library are needed. No Apple firmware is included.\r\n"
-                         "The translated host also checks three ARM64e authenticated calls.\r\n"
+                         "The hosts also check three ARM64e authenticated calls.\r\n"
                          "Run python tests/network.py for TCP checks using only local loopback servers.\r\n"
                          "Use the bundled test binaries only. The desktop hosts are not sandboxed.\r\n")
         archive.replace(target)
