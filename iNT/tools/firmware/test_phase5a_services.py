@@ -1,9 +1,22 @@
 import unittest
 
-from phase5a_services import early_helpers, launch_plists, location, programs, resources, supporting_files
+from phase5a_services import (driver_executable, driver_plists, early_helpers, launch_plists,
+                              location, programs, resources, supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_driver_bundle_uses_declared_binary(self):
+        info, = driver_plists(["Example.dext"])
+        program = driver_executable(info, {"CFBundleExecutable": "Driver"})
+        self.assertEqual(program, "/System/Library/DriverExtensions/Example.dext/Driver")
+        self.assertEqual(set(resources(program)), {info, program.rsplit("/", 1)[0] + "/_CodeSignature/CodeResources"})
+        for name in ("", "..", "../Other", "foo/bar", "C:driver", "dir\\child", None):
+            with self.assertRaises(ValueError):
+                driver_executable(info, {"CFBundleExecutable": name})
+        for names in (["../Example.dext"], ["A.dext", "a.dext"], ["A.app"]):
+            with self.assertRaises(ValueError):
+                list(driver_plists(names))
+
     def test_launch_plists_follow_selected_entries(self):
         angel = "/System/Library/LaunchAngels/a.plist"
         nano = "/System/Library/NanoLaunchDaemons/b.plist"

@@ -10,6 +10,56 @@ import tempfile
 DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
+DRIVERS = "System/Library/DriverExtensions"
+
+
+def driver_plists(names):
+    seen = set()
+    for name in names:
+        if not name.endswith(".dext") or len(name) == 5 or "/" in name or name.casefold() in seen:
+            raise ValueError(f"Unexpected driver bundle: {name!r}")
+        seen.add(name.casefold())
+        path = f"/{DRIVERS}/{name}/Info.plist"
+        location(path)
+        yield path
+
+
+def os_listing(args, directory):
+    listing = subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
+                              "OS", str(args.ipsw), directory], capture_output=True, text=True,
+                             encoding="utf-8", check=True)
+    return listing.stdout.splitlines()
+
+
+def driver_jobs(args):
+    plists = list(driver_plists(os_listing(args, DRIVERS)))
+    if not plists:
+        raise ValueError("Empty driver extension inventory")
+    with tempfile.TemporaryDirectory() as tmp:
+        extract(args, "OS", tmp, [name[1:] for name in plists], required=True)
+        for name in plists:
+            info = plistlib.loads((Path(tmp) / name[1:]).read_bytes())
+            yield name, driver_executable(name, info)
+
+
+def driver_resources(args):
+    yield f"/{DRIVERS}/com.apple.DriverKit-AppleBCMWLAN.dext/AppleBCMWLANV3Signposts.plist"
+    yield "/System/Cryptexes/OS/System/DriverKit/System/Library/dyld/dyld_shared_cache_arm64e"
+    for group in ("Frameworks", "PrivateFrameworks"):
+        base = f"System/DriverKit/System/Library/{group}"
+        for name in os_listing(args, base):
+            if not name.endswith(".framework") or "/" in name:
+                raise ValueError(f"Unexpected DriverKit framework: {name!r}")
+            yield from resources(f"/{base}/{name}/Info.plist")
+
+
+def driver_executable(name, info):
+    executable = info.get("CFBundleExecutable")
+    if not isinstance(executable, str) or not executable or "/" in executable:
+        raise ValueError(f"Invalid driver executable in {name}")
+    program = name.rsplit("/", 1)[0] + "/" + executable
+    location(program)
+    return program
 
 
 def service_directories():
@@ -104,7 +154,7 @@ def location(program):
 def resources(program):
     """Include enclosing bundles, e.g. a daemon under Framework/Support."""
     for parent in PurePosixPath(program).parents:
-        if parent.suffix in (".app", ".appex", ".framework", ".xpc", ".bundle", ".fs"):
+        if parent.suffix in (".app", ".appex", ".framework", ".xpc", ".bundle", ".fs", ".dext"):
             for name in ("Info.plist", "_CodeSignature/CodeResources"):
                 yield str(parent / name)
 
@@ -183,9 +233,14 @@ def populate(args):
     if full:
         build = plistlib.loads((root / VERSION).read_bytes())["ProductBuildVersion"]
         jobs.extend(("early boot", path) for path in early_helpers(build, args.device))
+        if build == "24C69" and args.device.lower() == "d27ap":
+            drivers = list(driver_jobs(args))
+            print(f"Driver extensions: {len(drivers)}")
+            jobs.extend(drivers)
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths) | launch_plists(database, jobs)
     if full and build == "24C69" and args.device.lower() == "d27ap":
+        metadata.update(driver_resources(args))
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
                          "/System/Library/DarwinDirectory/system/recordStore.data",
