@@ -3003,3 +3003,7 @@ driverkitd 在 Errors.swift 的崩溃路径中向 fd 2 写入 272 字节。跟�
 ## 2026-12-27 21:04:35 +08:00 | 通过 IOKit 注册表根节点提供内核 CPU 架构
 
 第 22 轮 driverkitd 明确报错 Could not determine running architecture。24C69 二进制的配置初始化路径使用 IORegistryGetRootEntry 和两个 CFNumber。新增 MIG 2827 返回稳定的独立根端口，两个 OSKernel CPU 属性与 HOST_BASIC_INFO 共用 arm64e 标志，以 32 位 OSNumber 序列化。trust_ports 默认测试和 --service-bootstrap 均通过，覆盖端口释放、错误请求、未知键、两种 CPU 子类型及缓冲与 OOL 两种回传方式。
+
+## 2026-12-27 21:12:01 +08:00 | 记录全量第 21 至 23 轮端口匹配与驱动枚举结果
+
+三轮保持同一完整固件、RTX 3050、离线和 240 秒限制。Mach 连接匹配检查分别为 362/362、351/351、333/333。第 23 轮 driverkitd 开始访问真实扩展并打开 AppleCentauriAlpha.dext/Info.plist，架构报错和 SIGTRAP 消失，但五个实例均 SIGKILL 后重启。另有 terminusd 三次 SIGTRAP，nehelper 返回前策略会话创建未实现。最新全量 106/724 个服务镜像已验证，未出首帧。三组 Python 测试共 85 项通过，原有 powerd 基线保持不变。

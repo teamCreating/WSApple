@@ -290,6 +290,9 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-all-18 | Added service resources and DarwinDirectory records | 102 verified labels, 13 SIGTRAP exits, no frame |
 | phase5a-all-19 | Same root with shared guest permission changes | 106 verified labels, 9 SIGTRAP exits, no frame |
 | phase5a-all-20 | Added DriverKit extensions and cache | 102 verified labels, 8 SIGTRAP exits in the tracked jobs, no frame |
+| phase5a-all-21 | Bound both XPC handshake formats and local send rights | 106 verified labels, 362/362 port matches, no frame |
+| phase5a-all-22 | Captured redirected Swift fatal diagnostics | 106 verified labels, 351/351 port matches, no frame |
+| phase5a-all-23 | IOKit registry root with kernel CPU type and subtype | 106 verified labels, 333/333 port matches, no frame |
 
 Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
 The trap is at CoreFoundation+0x1c8630. The return address lies inside
@@ -307,7 +310,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all19-host --expanded-services `
+    --candidate-runtime build/regression-24C69-all23-host --expanded-services `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -343,15 +346,43 @@ remoted loaded once and looked up its own service 14,712 times. Its
 worker also logged 14,711 unsupported bsdthread_ctl SET_SELF requests
 with the voucher flag. These observations do not establish causation.
 
-The replay command above uses the run 20 root
+The replay command above uses the firmware root shared by runs 20 through 23,
 `7dd8c138810b1700a1f20c336cc4326aee6c99b51ad5573405e81c420eea7ff6`
-and the run 19 executable. Of 724 tracked services, 102 passed image
+and the run 23 executable. Run 20 used the run 19 executable.
+Of 724 tracked services in run 20, 102 passed image
 verification, including powerd and audiomxd. Neither batteryintelligenced
 nor powerexperienced had a spawn attempt. Five driverkitd and three
 terminusd processes trapped. No driver extension access was observed.
 The RTX 3050 was selected, but no panel capture matched a zero-upload
 window paint before the 240-second timeout. The powerd and battery
 baseline remains the last passing configuration.
+
+Run 21 used `ec6307c` with host SHA-256
+`0888b76c633746475e975c32fa279287affe13de9e420cf60c99699ad450a4da`.
+The worker logs had 55 failed Mach connection checks in run 20 and zero
+in runs 21 and 22. In run 21 remoted looked up its own listener twice
+and both connections bound successfully. Run 22 used `cc04a1e` with host
+SHA-256 `464f70cb80dbb8f2db931cdf0fb5cd08f0721016887a80df88022c18372b4c96`.
+All five driverkitd traps followed the same architecture detection error
+in Errors.swift at line 366. The embedded configuration specifies arm64e.
+Driverkitd reads OSKernelCPUType and OSKernelCPUSubtype as CFNumbers
+from the IOKit registry root. Run 23 adds that interface in `8de2aeb`
+with host SHA-256
+`dc22973ee5fd5ac4eb7483c216f6dd74828dd1dfa547379fa593fc9eb7796ff8`.
+
+Run 23 opened the DriverExtensions directory and read the Info.plist
+inside AppleCentauriAlpha.dext. No driverkitd attempt reported the
+architecture error or SIGTRAP. Launchd recorded five SIGKILL exits
+and throttled restarts. Powerd and audiomxd passed image
+verification. Batteryintelligenced, powerexperienced, budd and
+applekeystored had no spawn attempts. AppleKeyStore readiness remained
+false. The RTX 3050 was detected but no frame appeared in 240 seconds.
+
+Three terminusd workers still trapped. The return address in run 22
+corresponds to the policy session lock assertion in NRDPolicySessionManager.
+Nehelper answered the XPC request, but its necp_session_open syscall
+returned ENOSYS. The boot profile keeps networking off. Any guest policy
+session implementation needs to preserve that isolation.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
