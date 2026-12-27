@@ -499,6 +499,9 @@ int main() {
         require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextTrim, 2'000'102));
         require(Trim::underPressure(5ull << 30, 32ull << 30, 120ull << 20));
+        require(!Trim::underPressure(5ull << 30, 32ull << 30, 120ull << 20, true));
+        require(Trim::underPressure(3ull << 30, 32ull << 30, 120ull << 20, true));
+        require(!Trim::underPressure(3ull << 30, 32ull << 30, 80ull << 20, true));
         require(!Trim::underPressure(5ull << 30, 12ull << 30, 120ull << 20));
         require(!Trim::underPressure(11ull << 30, 64ull << 30, 120ull << 20));
         require(!Trim::underPressure(1ull << 30, 32ull << 30, 80ull << 20));

@@ -3783,8 +3783,6 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
-                if (children && children->limit() > 64 && paths.systemParent == 1 && !foregroundApplication)
-                    ports.enableIdleBootPolling();
                 if ((paths.systemService || paths.systemApplication) && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
@@ -3797,19 +3795,24 @@ public:
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
                         executablePath == "/usr/libexec/runningboardd" && paths.signing.identifier == "com.apple.runningboardd" &&
                         !credentials->uid && !credentials->gid && paths.signing.cdHash == runningBoardHash &&
-                        paths.bootTrust->matchesSystemLaunchProfile())
+                        paths.bootTrust->matchesSystemLaunchProfile()) {
+                        idleWorkingSet.displayService = true;
                         ports.enableTaskNameBroker();
+                    }
                     constexpr codesign::CdHash springBoardHash{
                         0x2b,0x97,0x36,0xf1,0x92,0x8c,0x1b,0x0b,0x37,0x3a,0xde,0x84,0x28,0x79,0x34,0x99,0xa3,0x67,0x3d,0xce};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
                         executablePath == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
                         paths.signing.identifier == "com.apple.springboard" && credentials->uid == 501 &&
                         credentials->gid == 501 && paths.signing.cdHash == springBoardHash &&
-                        paths.bootTrust->matchesSystemLaunchProfile())
+                        paths.bootTrust->matchesSystemLaunchProfile()) {
+                        idleWorkingSet.displayService = true;
                         ports.enableForegroundReceiver();
+                    }
                     if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
+                        idleWorkingSet.displayService = true;
                         ports.kernel.initiallyBlank = [panel = children->panel] { return panel->initiallyBlank(); };
                         ports.kernel.clearScanout = [panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion](uint32_t previous, uint32_t token) {
@@ -3830,6 +3833,9 @@ public:
                         };
                     }
                 }
+                if (children && children->limit() > 64 && paths.systemParent == 1 && !foregroundApplication &&
+                    !idleWorkingSet.displayService)
+                    ports.enableIdleBootPolling();
                 if (ports.trace && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
                         ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,

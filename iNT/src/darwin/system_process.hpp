@@ -27,6 +27,7 @@ struct IdleWorkingSet {
     Clock::time_point nextSample{}, nextTrim{};
     uint64_t previousTicks = 0;
     bool sampled = false;
+    bool displayService = false;
 
     bool idle(Clock::time_point now, uint64_t ticks) {
         const bool quiet = sampled && ticks >= previousTicks && ticks - previousTicks < 2'000'000;
@@ -35,8 +36,12 @@ struct IdleWorkingSet {
         nextSample = now + std::chrono::seconds(2);
         return quiet && now >= nextTrim;
     }
-    static bool underPressure(uint64_t available, uint64_t total, uint64_t resident) {
-        return available < std::min<uint64_t>(total / 3, 11ull << 30) && resident > (80ull << 20);
+    static bool underPressure(uint64_t available, uint64_t total, uint64_t resident, bool display = false) {
+        // A display RPC can arrive throughout startup. Short waits between
+        // requests do not justify evicting these workers' translation caches
+        // while other daemons can yield pages. Retain the low-memory fallback.
+        const auto threshold = (display ? 4ull : 11ull) << 30;
+        return available < std::min<uint64_t>(total / 3, threshold) && resident > (80ull << 20);
     }
     void onWait(Clock::time_point now, bool trace) {
         if (now < nextSample) return;
@@ -50,7 +55,7 @@ struct IdleWorkingSet {
         memory.dwLength = sizeof memory;
         PROCESS_MEMORY_COUNTERS usage{};
         if (!GlobalMemoryStatusEx(&memory) || !GetProcessMemoryInfo(self, &usage, sizeof usage) ||
-            !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize)) return;
+            !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize, displayService)) return;
         nextTrim = now + std::chrono::seconds(30);
         if (SetProcessWorkingSetSize(self, SIZE_T(-1), SIZE_T(-1)) && trace)
             std::fprintf(stderr, "\nboot-idle-trim resident-mib=%llu available-mib=%llu\n",

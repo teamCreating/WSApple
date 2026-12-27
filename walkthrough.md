@@ -3175,3 +3175,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:45:41 +08:00 | Separate reference-inferred IPC peers from observed boot waits
 
 第46轮未见暂存的显示消息无法单凭本轮定位。可选参考证据仅对相同映像、ID、长度及唯一且全部完成的审计回包进行角色映射，排除通用 XPC 消息。自动报告分开列出本轮与参考推断链，参考不完整仍保留本轮信息。33项测试通过。第46轮显示链候选为 SpringBoard→backboardd→launchd，不能由此断言死锁。
+
+## 2026-12-28 01:48:19 +08:00 | Retain active display service working sets until memory pressure rises
+
+第46和47轮 backboardd 各发生3次工作集回收，runningboardd 各2次。对已有身份校验确认的显示和前台协调服务沿用普通轮询，物理余量低于4GiB仍按空闲和驻留大小回收。其余后台进程维持原策略，未提高 Windows 优先级。Windows 原生测试通过，包含阈值和小工作集测试。
