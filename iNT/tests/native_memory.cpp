@@ -306,6 +306,11 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         require(cadence.signalled(now + 3ms, wake.get()));
         require(!cadence.signalled(now + 6ms, wake.get()));
         require(cadence.interval(now + 7ms, false) == 3ms);
+        require(cadence.finish(now, now + 1ms, true) == now + 3ms);
+        require(cadence.finish(now, now + 9ms, true) == now + 12ms);
+        require(SetEvent(wake.get()) && cadence.signalled(now + 9ms, wake.get()));
+        require(cadence.finish(now, now + 9ms, false) == now + 3ms);
+        require(cadence.samples == 3 && cadence.overdue == 1 && cadence.pollUs == 19000);
     }
     using namespace idroid::gen;
     using namespace idroid::darwin;

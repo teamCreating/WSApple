@@ -3183,3 +3183,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:55:08 +08:00 | Record full service boots 42 through 48 and the remaining display waits
 
 记录新固件根 fc031d1b、42至48轮映像、进程表、权限和偏好修复结果及自动报告读法。第46轮验证142个映像，18次 SpringBoard 偏好写入检查允许，PrototypeTools 文件保存146字节。第48轮验证138个映像，显示相关回收由5次减至3次，仍无帧。544字节请求未见接收，runningboardd 到 PerfPowerServices 和 launchd 的候选链未证实因果关系。最终114项 Python 测试通过。
+
+## 2026-12-28 01:59:47 +08:00 | 为超时返回的空闲后台 Mach 轮询留出调度间隔
+
+大规模启动时同步管道调用可能耗尽下一轮的等待。仅对有事件支持且已过期的空闲批量快照，按返回时刻再等 3ms，保留事件抢占、继承通知的检查期限、非空队列和按需接收。每 512 次记录总耗时、空闲过期数及事件唤醒数，供第 49 轮对照。增加快慢快照及事件测试，Windows native_memory 和 trust_ports 四模式均通过。

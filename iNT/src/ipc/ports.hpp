@@ -44,6 +44,7 @@ struct BootQueueCadence {
     using Clock = std::chrono::steady_clock;
     Clock::time_point probe{};
     unsigned quiet = 0;
+    unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
     void reset() { quiet = 0; }
     std::chrono::milliseconds interval(Clock::time_point now, bool idle) {
         probe = now + std::chrono::milliseconds(3);
@@ -51,9 +52,20 @@ struct BootQueueCadence {
         return std::chrono::milliseconds(3u << (quiet < 4 ? 0 : quiet - 4));
     }
     bool signalled(Clock::time_point now, HANDLE event) {
-        if (quiet <= 4 || now < probe || !event) return false;
+        if (!quiet || now < probe || !event) return false;
         probe = now + std::chrono::milliseconds(3);
         return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    }
+    Clock::time_point finish(Clock::time_point start, Clock::time_point end, bool idle) {
+        using namespace std::chrono;
+        ++samples;
+        pollUs += duration_cast<microseconds>(end - start).count();
+        const auto due = start + interval(start, idle);
+        // A stalled pipe can consume the entire interval. Only defer an
+        // empty snapshot, and let an already signalled event preempt it.
+        if (!idle || due > end) return due;
+        ++overdue;
+        return end + milliseconds(3);
     }
 };
 
@@ -2358,7 +2370,7 @@ public:
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
     void enableIdleBootPolling() { idleBootPolling = true; }
-    void messageSignalled() { queueCadence.reset(); sessionPoll = Clock::now(); }
+    void messageSignalled() { ++queueCadence.wakes; queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
         next = std::min(next, sendPoll);

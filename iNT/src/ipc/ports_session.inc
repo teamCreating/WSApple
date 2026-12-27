@@ -981,6 +981,7 @@ void pollShared(uint32_t requested = 0) {
     if (!requested && now < sessionPoll) {
         // A runnable worker may never enter the scheduler's event wait.
         if (!idleBootPolling || !queueCadence.signalled(now, session.wakeEvent())) return;
+        ++queueCadence.wakes;
         queueCadence.reset();
     }
     if (requested) queueCadence.reset();
@@ -1290,8 +1291,15 @@ void pollShared(uint32_t requested = 0) {
         if (pending > 1) port.pendingMessages = pending - 1;
     }
     if (count) idle &= checkBootQueues(std::span(batch).first(count), dead);
-    if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next)
-        sessionPoll = now + queueCadence.interval(now, idle && dead.empty());
+    if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
+        auto& cadence = queueCadence;
+        sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty());
+        if (inheritedNotificationPoll > now)
+            sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
+        if (trace && cadence.samples % 512 == 0)
+            std::fprintf(stderr, "\niUWPBootPoll samples=%llu overdue_idle=%llu poll_us=%llu wakes=%llu\n",
+                         cadence.samples, cadence.overdue, cadence.pollUs, cadence.wakes);
+    }
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
         // rights and queued data, but retire remote aliases exactly once.
