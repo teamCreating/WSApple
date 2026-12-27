@@ -2939,3 +2939,7 @@ build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryi
 ## 2026-12-27 20:02:59 +08:00 | 为 24C69 的 powerd 提供实际电源状态查询
 
 powerd 实际按 IOPMPowerSource 匹配，原先只会收到空迭代器。在已识别的 D27AP 系统中提供电源对象，按每次读取的 Windows 电源状态生成 XNU IOPM.h 属性，支持单项、整个字典、短缓冲回退和 OOL。未知属性不编造；本机接交流电、没有电池，省略容量百分比。只记录查询编号，不记录电源数据，暂不推送电源变化事件。trust_ports 实测通过桌面无电池、充电、未知值、溢出和两种缓冲交付。
+
+## 2026-12-27T12:03:44+00:00 | 汇总 10、12 轮仍缺失的 spawn 目标
+
+只读扫描 phase5a-daemons-10 与 phase5a-modes-12 的 startup.stderr.log 和全部 worker 日志，共 54 条 posix_spawn errno 2 记录、22 个去重路径；逐项检查 build/full5a-bundles-24C69，列出仍不存在的 13 个 guest 绝对路径至 build/phase5a-all15-missing-spawns.txt。未修改系统根或启动客体。
