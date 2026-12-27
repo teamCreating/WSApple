@@ -35,6 +35,23 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_worker_diagnostics_do_not_mix_exec_versions_or_count_guest_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            lines = identity(2, "proxy", 2, 3) + ["pc=ab socketpair[135] 1 1 -> errno 4e"]
+            lines += identity(2, "svc", 5, 3) + ["system child: guest abort profile not found"]
+            (root / "workers/2.stderr.log").write_text("\n".join(lines))
+            (root / "workers/3.stderr.log").write_text(
+                "pc=a1 iopolicysys[322] 2 -> errno 2d\nsystem child: guest abort setiopolicy_np\n")
+            (root / "workers/4.stderr.log").write_text("guest: system child: guest abort\n")
+            groups = ipc.analyze(root)["workerDiagnostics"]
+            self.assertEqual(set(groups), {"missingProfile", "ioPolicyAssertion"})
+            self.assertIsNone(groups["missingProfile"][0]["lastUnsupported"])
+            self.assertEqual(groups["missingProfile"][0]["version"], 5)
+            self.assertEqual(groups["ioPolicyAssertion"][0]["lastUnsupported"],
+                             dict(line=1, syscall="iopolicysys", errno=45))
+
     def test_serial_distinguishes_identical_requests_and_reverse_reply_order(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

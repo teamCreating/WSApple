@@ -62,11 +62,26 @@ class Process:
         self.staged = defaultdict(deque)
         self.deliveries = 0
         self.orphaned = 0
+        self.diagnostic = None
+        self.last_unsupported = None
 
     def parse(self):
         with self.path.open("rb") as stream:
             for n, raw in enumerate(stream, 1):
                 self.lines = n
+                if self.pid != 1:
+                    if raw.startswith(b"system child: "):
+                        kind = next((label for marker, label in (
+                            (b"profile not found", "missingProfile"),
+                            (b"setiopolicy_np", "ioPolicyAssertion"),
+                            (b"UC_ERR_WRITE_UNMAPPED", "unmappedWrite"),
+                            (b"unexpected ARM64 exception 7", "arm64Exception7"),
+                            (b"guest abort", "guestAbort"),
+                        ) if marker in raw), "other")
+                        self.diagnostic = dict(line=n, kind=kind, lastUnsupported=self.last_unsupported)
+                    elif b"-> errno " in raw and (failed := re.match(
+                            rb"pc=[0-9a-f]+ ([a-zA-Z0-9_]+)\[\d+\].* -> errno (4e|2d)\s*$", raw)):
+                        self.last_unsupported = dict(line=n, syscall=failed[1].decode(), errno=int(failed[2], 16))
                 if not (b"ipc=" in raw or b"waiting thread=" in raw or b"resumed thread=" in raw
                         or b"system-image pid=" in raw or (self.split and b"mach_msg2_trap" in raw)):
                     continue
@@ -75,6 +90,7 @@ class Process:
                     # xpcproxy exec resets thread and port namespaces.
                     self.version, self.name = int(m[2]), m[3].rsplit("/", 1)[-1]
                     self.image_path = m[3]
+                    self.diagnostic = self.last_unsupported = None
                     self.split.clear()
                     self.waits.clear()
                     self.deferred.clear()
@@ -439,11 +455,19 @@ def analyze(root, reference=None):
                       for (version, port, mid), counts in proc.history.items() if version == proc.version]
             board.append(dict(pid=pid, exchanges=groups))
     routes = kernel_routes(root)
+    diagnostics = defaultdict(list)
+    for proc in processes.values():
+        if proc.diagnostic:
+            diagnostics[proc.diagnostic["kind"]].append(dict(
+                pid=proc.pid, version=proc.version, image=proc.name, roles=proc.roles,
+                line=proc.diagnostic["line"], lastUnsupported=proc.diagnostic["lastUnsupported"]))
     progress = rpc_progress(routes)
     report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
+                  workerDiagnostics=dict(diagnostics),
                   kernelRoutes=routes, rpcProgress=progress, rpcPeers=rpc_peers(routes, processes),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
+                    "One final worker diagnostic per PID. A prior unsupported syscall need not be its cause.",
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
                     "Carrier owns the outer transfer queue at observation time. It need not receive the RPC.",
                     "Dequeue does not prove guest delivery. A reply ID alone cannot identify the original request.",

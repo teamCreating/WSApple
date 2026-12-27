@@ -3263,3 +3263,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 03:53:35 +08:00 | 补充进程磁盘限速和系统服务本地流式套接字对
 
 第61和62轮共7次内存维护启动在IOPOL_THROTTLE断言失败，mDNSResponder.reloaded反复因socketpair返回ENOSYS退出。按XNU kern_resource.c 的进程默认值实现磁盘策略0、1、3，保留两种exec路径，在同步文件读写期间使用Windows线程后台模式并恢复，无法进入时让出调度；不改低空间写授权。系统模式允许纯内存AF_UNIX流式对和FIONBIO，保持对外socket关闭。native_memory及Cache与两种exec路径共17项短测通过，测试dyld须使用-no_fixup_chains独立链接。第63轮再核验服务。
+
+## 2026-12-28 03:54:23 +08:00 | 按进程汇总系统工作进程退出诊断
+
+第61、62轮有多个服务重复因同一错误退出。复用现有IPC证据扫描，按PID和执行代次记录最后一条宿主诊断与最近的ENOSYS或ENOTSUP调用行，避免跨exec错误归因。仅记录分类和位置，不将附近错误认定为退出原因，保留独立验收。16项离线测试通过。
