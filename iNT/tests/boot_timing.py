@@ -1,0 +1,83 @@
+"""Summarize launchd probe gaps and cumulative background queue counters."""
+import argparse
+import json
+import re
+from pathlib import Path
+
+from phase5a import IMAGE, TARGETS
+
+TICK = re.compile(rb"pc=[0-9a-f]+ trap\[-3\] -> ([0-9a-f]+)")
+DIVISOR = re.compile(rb"boot-clock divisor=(\d+)\b")
+SPAWN = re.compile(rb"pc=[0-9a-f]+ posix_spawn\[244\] ")
+RX = re.compile(rb"ipc=recv port=\w+ id=\w+ size=\d+ kr=0 sender=\d+\s+"
+                rb"audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+)")
+POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+) wakes=(\d+)")
+
+
+def workers(folder):
+    identities, snapshots = set(), {}
+    for path in sorted((folder / "workers").glob("*.stderr.log")):
+        pid = path.name.split(".")[0]
+        if not pid.isdecimal():
+            continue
+        with path.open("rb") as stream:
+            for line in stream:
+                if line.startswith(b"system-image "):
+                    match = IMAGE.fullmatch(line.rstrip().decode(errors="replace"))
+                    if (match and match[1] == pid and match.group(2, 3, 4) == ("1", "501", "501")
+                            and match[6] == "1" and match[7] == TARGETS["com.apple.SpringBoard"]):
+                        identities.add((int(pid), int(match[5])))
+                elif line.startswith(b"iUWPBootPoll ") and (m := POLL.fullmatch(line.rstrip())):
+                    snapshots[pid] = dict(zip(("samples", "overdueIdle", "pollUs", "wakes"), map(int, m.groups())))
+    return identities, snapshots
+
+
+def counts():
+    return dict(spawns=0, receives=0, springboardReceives=0)
+
+
+def analyze(folder):
+    identities, snapshots = workers(folder)
+    windows = {}
+    previous = anchor = divisor = None
+    pending = counts()
+    with (folder / "startup.stderr.log").open("rb") as stream:
+        for line in stream:
+            if m := DIVISOR.match(line):
+                if previous is not None and divisor != int(m[1]):
+                    raise ValueError("clock divisor changed")
+                divisor = int(m[1])
+            elif m := TICK.fullmatch(line.rstrip()):
+                tick = int(m[1], 16)
+                if not divisor or (previous is not None and tick < previous):
+                    raise ValueError("invalid launchd clock")
+                if previous is None:
+                    anchor = previous = tick
+                    continue
+                start = (previous - anchor) * divisor // (24_000_000 * 20) * 20
+                row = windows.setdefault(start, dict(**counts(), ticks=0, spawnWindowTicks=0))
+                row["ticks"] += tick - previous
+                if pending["spawns"]:
+                    row["spawnWindowTicks"] += tick - previous
+                for key, value in pending.items():
+                    row[key] += value
+                previous, pending = tick, counts()
+            elif previous is not None:
+                pending["spawns"] += bool(SPAWN.match(line))
+                if b"ipc=recv " in line:
+                    for pid, version in RX.findall(line):
+                        pending["receives"] += 1
+                        pending["springboardReceives"] += (int(pid), int(version)) in identities
+    for row in windows.values():
+        for key, name in (("ticks", "seconds"), ("spawnWindowTicks", "spawnUpperSeconds")):
+            row[name] = round(row.pop(key) * divisor / 24_000_000, 6)
+    return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
+                      "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
+                divisor=divisor, windows=windows, afterLastProbe=pending,
+                springboardIdentities=sorted(identities), pollSamples=snapshots)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    print(json.dumps(analyze(parser.parse_args().folder), indent=2))

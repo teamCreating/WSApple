@@ -115,10 +115,12 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
 def expanded_reports(folder, reference):
     """Analyze completed traces outside the timed run and its acceptance checks."""
     import boot_ipc_waits
+    import boot_timing
     import springboard_progress
     for name, analyze, inputs in (
         ("ipc-waits.json", boot_ipc_waits.analyze, (folder, reference if reference.is_dir() else None)),
         ("springboard-progress.json", springboard_progress.analyze, (reference, folder)),
+        ("boot-timing.json", boot_timing.analyze, (folder,)),
     ):
         try:
             report = analyze(*inputs)

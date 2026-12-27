@@ -1,0 +1,44 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from boot_timing import analyze
+
+
+class TimingTests(unittest.TestCase):
+    def test_gaps_and_last_sample(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "workers/27.stderr.log").write_text(
+                "system-image pid=27 parent=1 uid=501 gid=501 version=42 platform=1 "
+                "path=/System/Library/CoreServices/SpringBoard.app/SpringBoard\n"
+                "iUWPBootPoll samples=512 overdue_idle=2 poll_us=100 wakes=3\n"
+                "iUWPBootPoll samples=1024 overdue_idle=7 poll_us=260 wakes=4\n"
+                "iUWPBootPoll samples=1536 overdue_idle=")
+            receive = ("ipc=recv port=2 id=3 size=24 kr=0 sender=4 "
+                       "audit-pid=27 audit-uid=501 audit-gid=501 audit-version=")
+            (root / "startup.stderr.log").write_text(
+                "boot-clock divisor=4\npc=1 trap[-3] -> 0\n"
+                "pc=1 posix_spawn[244] a\npc=1 posix_spawn[244] b\n"
+                f"{receive}41\n{receive}42\npc=1 trap[-3] -> {120000000:x}\n"
+                f"guest posix_spawn[244] text\npc=1 trap[-3] -> {126000000:x}\n{receive}42\n")
+            report = analyze(root)
+            self.assertEqual(report["pollSamples"]["27"]["samples"], 1024)
+            self.assertEqual(report["windows"][0], dict(seconds=20, spawnUpperSeconds=20,
+                                                       spawns=2, receives=2, springboardReceives=1))
+            self.assertEqual(report["windows"][20]["spawnUpperSeconds"], 0)
+            self.assertEqual(report["afterLastProbe"]["springboardReceives"], 1)
+
+    def test_bad_clock(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for divisor, ticks in [(0, [1]), (4, [3, 2])]:
+                (root / "startup.stderr.log").write_text(
+                    f"boot-clock divisor={divisor}\n" + "".join(f"pc=1 trap[-3] -> {tick}\n" for tick in ticks))
+                with self.assertRaises(ValueError):
+                    analyze(root)
+
+
+if __name__ == "__main__":
+    unittest.main()
