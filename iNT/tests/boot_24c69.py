@@ -1,0 +1,73 @@
+"""Replay the local 2ba20eb RTX 3050 build. Close the window after contrast capture."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from boot_regression import check
+
+
+BUILD = Path(__file__).resolve().parents[2] / "build"
+RUNTIME = BUILD / "regression-2ba20eb-capture"
+ROOT = BUILD / "phase5a-home4-root-24C69"
+ROOT_HASH = "d0d7b4cd8d33a742ff517d0f8f840349200e7f6dc8c0d90279e1ce8e407354b8"
+FILES = {
+    "iuwp.exe": "35c6fae8a136514608bdf06216e0d9ebab798f4e43471aa8d91be110d768191e",
+    "iuwp_phase3.dll": "50a36297cbfde87de5b899cc0b42755eb2e26c077f3cb32df1100e1b2e87415a",
+    "phase3-sessiond.exe": "e66a21de26317378465e26f632a5f400a29941a82ca39d7701d2daeab009aada",
+    "wsm_reims.dll": "36aac1b43dc1574ac92988e80d024d5513a45b550511a794f4a51e070fbe60e8",
+    "Runtime/System/iUWPGPU.bundle/Info.plist": "5abda96f63bc2ac93f3a8a4ab739b069f4365301f0d48d96413d006fbb2fa99c",
+    "Runtime/System/iUWPGPU.bundle/iUWPGPU": "817fcf437398f3cdcac3492cba7cac44ed89afa6cc4093d93cbd73620d7b527d",
+}
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").digest()
+
+
+def root_hash(root):
+    result = hashlib.sha256()
+    for name in sorted(f.relative_to(root).as_posix() for f in root.rglob("*") if f.is_file()):
+        result.update(name.encode() + b"\0" + digest(root / name))
+    return result.hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("evidence", type=Path, help="new evidence directory")
+    parser.add_argument("--candidate", type=Path, help="separate root with additional services")
+    args = parser.parse_args()
+    for name, expected in FILES.items():
+        if digest(RUNTIME / name).hex() != expected:
+            parser.error(f"Runtime changed: {name}")
+    root = args.candidate.resolve() if args.candidate else ROOT
+    identity = root_hash(root)
+    if not args.candidate and identity != ROOT_HASH:
+        parser.error("Baseline firmware changed")
+    env = os.environ.copy()
+    env.pop("IUWP_GPU_TRACE", None)
+    env.update(WSM_REIMS_DLL=str(RUNTIME / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",
+               IUWP_GPU_CAPTURE_MIN_RGB="192")
+    command = [sys.executable, Path(__file__).with_name("phase5a.py"), root, "--host", RUNTIME / "iuwp.exe",
+               "--evidence-dir", args.evidence, "--window", "--capture-window-frame", "--display", "390x844@3",
+               "--boot-clock-divisor", "4", "--boot-process-limit", "64", "--instruction-limit", "600000000000",
+               "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
+               "--disable-missing-jobs"]
+    if args.evidence.exists():
+        parser.error("Use a fresh evidence directory")
+    run = subprocess.run(command, env=env)
+    result = check(args.evidence)
+    result.update(rootHash=identity, candidate=bool(args.candidate), collectorExit=run.returncode)
+    output = json.dumps(result, indent=2)
+    (args.evidence / "regression.json").write_text(output + "\n", encoding="utf-8")
+    print(output)
+    # The collector also checks unrelated service targets. Preserve its status separately.
+    return int(not result["withinBudget"] or result["runtimeExitCode"] != 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

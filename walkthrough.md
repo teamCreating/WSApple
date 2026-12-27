@@ -2859,3 +2859,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:32:03 +08:00 | 在窗口取帧前保留首次 GPU 诊断截图对应的帧
 
 2ba20eb 使用新 GPU 库与 home4 的首次启动默认模式在 185 秒未出图。仅添加 --prepare-bgra8 后，build/phase5a-regression-2ba20eb-home4-bgra8-run-20261227-102606Z 在约 167 秒获得状态栏与信息按钮，正常关窗退出 0。但首帧 D3D12 初始化期间，单槽队列从序号 1 跳到 15，截图的序号 2 没有对应 window-scanout，因此未通过。改为在待取帧带有 GPU 诊断截图标记时短暂释放锁等待窗口取走，上限两秒，普通帧仍可合并。保留原验收条件。
+
+## 2026-12-27 18:37:44 +08:00 | 固定 24C69 首次启动 RTX 3050 同帧回归基线
+
+本地标签 baseline/24c69-rtx3050-180s 以 2ba20eb 为父，宿主仅叠加 08b3cb7 的窗口队列修复。build/phase5a-regression-2ba20eb-capture-home4-bgra8-run-20261227-103231Z 的主截图与窗口均为 PID 17、version 34、token 8、surface 5、sequence 8。计时 4227312 − 4063921 = 163391 ms。RTX 3050 Laptop GPU，D3D12，upload=0，正常关窗退出 0。辅助截图序号 6 并未上屏，验证器改为严格核对实际主图哈希、同帧身份和原明暗阈值。正例通过，丢帧旧轮拒绝。目视有状态栏、信息键和手势条，无欢迎文案，未验证上滑、主屏或完整服务。仅限断网、缺失任务禁用、BGRA8、新数据卷、64 进程、时钟除数 4。12 个关键服务验证通过，applekeystored 映像未验证。使用 iNT/.venv/Scripts/python.exe iNT/tests/boot_24c69.py build/新目录 复测，出图后正常关窗。脚本锁定本地固件和运行文件哈希，不提交固件或二进制。
