@@ -120,6 +120,7 @@ struct Mounts {
         std::vector<uint8_t> derEntitlements{};
         bool personaManager = false, personaProcInfo = false, personaReadAll = false;
         std::array<uint8_t, 20> cdHash{};
+        bool necpPolicies = false;
     };
     Signing signing;
     std::shared_ptr<const codesign::BootTrust> bootTrust;

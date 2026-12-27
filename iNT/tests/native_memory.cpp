@@ -197,6 +197,50 @@ static void checkTimezoneLinks() {
     fs::remove_all(root);
 }
 
+static void checkPolicySession(const Image& image, Bytes bytes) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    for (bool entitled : {false, true}) {
+        WindowsMemory memory(image);
+        Process process(memory);
+        Mounts paths;
+        paths.systemParent = 1;
+        paths.systemPid = 42;
+        paths.signing.flags = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        paths.signing.necpPolicies = entitled;
+        process.load(image, bytes, {}, paths);
+        auto open = process.syscall(B_necp_session_open, {});
+        if (!entitled) {
+            require(open.error && open.value == EPERM_);
+            continue;
+        }
+        require(!open.error && process.syscall(B_necp_session_open, {1}).error);
+        auto fd = open.value;
+        auto dup = process.syscall(B_dup, {fd});
+        require(!dup.error && dup.value != fd);
+        auto allocation = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!allocation.error);
+        auto address = allocation.value;
+        uint32_t priority = 1;
+        memory.write(address, &priority, sizeof priority);
+        require(process.syscall(B_necp_session_action, {fd, 7, address, 3}).error);
+        require(process.syscall(B_necp_session_action, {fd, 7, 0, 4}).error);
+        require(!process.syscall(B_necp_session_action, {fd, 7, address, 4}).error);
+        priority = 0;
+        memory.write(address, &priority, sizeof priority);
+        require(process.syscall(B_necp_session_action, {fd, 7, address, 4}).error);
+        require(!process.syscall(B_necp_session_action, {fd, 8}).error);
+        require(!process.syscall(B_close, {fd}).error);
+        require(process.syscall(B_necp_session_action, {fd, 8}).value == EBADF_);
+        require(!process.syscall(B_necp_session_action, {dup.value, 8}).error);
+        require(process.syscall(B_necp_session_action, {dup.value, 1}).value == ENOTSUP_);
+        require(process.syscall(B_socket, {2, 1, 0}).error);
+        require(process.syscall(B_necp_open, {}).error);
+        require(!process.syscall(B_close, {dup.value}).error);
+        require(!process.syscall(B_munmap, {address, kPage}).error);
+    }
+}
+
 int main() {
     require(swiftFatalLine("Fatal error: test\n") == "Fatal error: test");
     auto fatal = std::string("core/Errors.swift:370: Fatal error: ") + std::string(300, 'x');
@@ -210,6 +254,7 @@ int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkPolicySession(image, bytes);
     for (bool pageIn : {false, true})
         for (bool dual : {false, true})
             checkMemoryLimits(image, bytes, pageIn, dual);

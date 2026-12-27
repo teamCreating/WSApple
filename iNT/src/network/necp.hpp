@@ -21,6 +21,13 @@ public:
                family == 30 && !std::memcmp(address + 8, loop6, sizeof loop6);
     }
 private:
+    // Policy sessions have their own syscall ABI. Keep the state on the
+    // open file description so dup() cannot shed a process lock.
+    struct Policy {
+        uint32_t priority = 9; // NECP_SESSION_PRIORITY_DEFAULT
+        std::optional<std::pair<uint32_t, uint32_t>> owner;
+    };
+    std::optional<Policy> policy;
     struct Route {
         uint32_t index, flags, mtu;
     };
@@ -155,6 +162,36 @@ private:
         return out;
     }
 public:
+    static std::shared_ptr<Necp> policySession() {
+        auto session = std::make_shared<Necp>();
+        session->policy.emplace();
+        return session;
+    }
+
+    template<class P>
+    Result sessionAction(P& p, const std::array<uint64_t, 8>& a) {
+        using namespace idroid::darwin;
+        if (!policy) return {EINVAL_, true};
+        auto caller = std::pair{p.ports.selfPid, p.ports.kernel.auditVersion};
+        if (policy->owner && *policy->owner != caller) return {EPERM_, true};
+        switch (uint32_t(a[1])) {
+        case 7: { // NECP_SESSION_ACTION_SET_SESSION_PRIORITY
+            uint32_t priority;
+            if (a[3] != sizeof priority || a[4] || a[5]) return {EINVAL_, true};
+            if (!p.copyIn(a[2], &priority, sizeof priority)) return {EFAULT_, true};
+            if (!priority || priority > 10) return {EINVAL_, true};
+            policy->priority = priority;
+            return {0};
+        }
+        case 8: // NECP_SESSION_ACTION_LOCK_SESSION_TO_PROC
+            if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
+            policy->owner = caller;
+            return {0};
+        default:
+            return {ENOTSUP_, true}; // No policy installation or host routing.
+        }
+    }
+
     bool unread() const {
         return std::any_of(clients.begin(), clients.end(), [](auto& item) { return item.second.unread; });
     }
@@ -163,6 +200,7 @@ public:
     template<class P>
     Result action(P& p, const std::array<uint64_t, 8>& a) {
         using namespace idroid::darwin;
+        if (policy) return {EINVAL_, true};
         auto op = uint32_t(a[1]);
         auto address = a[2], length = a[3], buf = a[4], size = a[5];
         if (op == copyInterface) {

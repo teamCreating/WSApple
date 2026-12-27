@@ -4087,6 +4087,21 @@ public:
             exited = true;
             status = int(a[0] & 255);
             return {0};
+        case B_necp_session_open: case B_necp_session_action: {
+            // Guest-only policy metadata. Never open a socket, even when
+            // a trusted service creates a session during an offline boot.
+            constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusValid |
+                                      codesign::bootStatusPlatform;
+            if (!credentials || !processSigning || !processSigning->necpPolicies ||
+                (processSigning->flags & required) != required) return {EPERM_, true};
+            if (number == B_necp_session_open) {
+                if (uint32_t(a[0])) return {EINVAL_, true};
+                return files.addSocket({}, Necp::policySession());
+            }
+            auto session = files.necp(a[0]);
+            if (!session) return {files.contains(a[0]) ? uint32_t(EINVAL_) : uint32_t(EBADF_), true};
+            return session->sessionAction(*this, a);
+        }
         case B_pipe: case B_pipe2: case B_kqueue: case B_kevent: case B_kevent64:
         case B_necp_open: case B_necp_client_action:
         case B_socket: case B_connect: case B_connect_nocancel: case B_connectx:

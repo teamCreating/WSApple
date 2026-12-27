@@ -215,6 +215,7 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
     identity.personaManager = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-mgmt");
     identity.personaProcInfo = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-proc-info");
     identity.personaReadAll = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-read-all");
+    identity.necpPolicies = entry && verifiedBooleanEntitlement(*code, "com.apple.private.necp.policies");
     identity.cdHash = code->hash;
     if (entry) {
         auto der = verifiedSpecialBlob(*code, SpecialSlot::derEntitlements);
