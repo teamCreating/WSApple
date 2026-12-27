@@ -319,6 +319,31 @@ public:
         return data;
     }
     enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
+    bool supportsTempFiles() const {
+        return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_file_worker_v1");
+    }
+    bool bindFileWorker(BootAudit audit, HANDLE process) {
+        using Bind = uint32_t(*)(void*, uint32_t, uint32_t, HANDLE);
+        if (!bootSession() || attached || !process) return false;
+        static auto bindWorker = std::bit_cast<Bind>(GetProcAddress(bootBridge(), "phase3_boot_file_worker_v1"));
+        if (!bindWorker) return true; // Older boot runtimes have no temporary fileports.
+        HANDLE restricted = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &restricted,
+                             PROCESS_DUP_HANDLE, FALSE, 0)) return false;
+        return bindWorker(task, audit.pid, audit.version, restricted) != 0;
+    }
+    uint32_t makeTemp(HANDLE file) {
+        using Make = uint32_t(*)(void*, HANDLE);
+        if (!bootSession() || !attached || !file) return 0;
+        static auto make = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_temp_v1"));
+        return make ? make(task, file) : 0;
+    }
+    IpcHandle openTemp(uint32_t name) {
+        using Open = HANDLE(*)(void*, uint32_t);
+        if (!bootSession() || !attached || !name) return {};
+        static auto open = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_temp_v1"));
+        return IpcHandle(open ? open(task, name) : nullptr);
+    }
     bool supportsPolicyTransfer(uint8_t marker) const {
         using Version = uint32_t(*)();
         static auto version = std::bit_cast<Version>(GetProcAddress(bootBridge(), "phase3_boot_necp_policy_v1"));

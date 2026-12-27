@@ -7,6 +7,44 @@ use std::os::windows::io::RawHandle;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// # Safety
+/// The supervisor transfers a PROCESS_DUP_HANDLE-only reference to its
+/// suspended child. Consume the reference even when binding is rejected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_file_worker_v1(
+    root: &mut Task, pid: u32, version: u32, process: RawHandle,
+) -> u32 {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    if process.is_null() { return 0; }
+    let worker = unsafe { OwnedHandle::from_raw_handle(process) };
+    let Some((kernel, parent)) = root.0.local_task() else { return 0 };
+    u32::from(kernel.bind_boot_file_worker(parent, pid, version, worker).is_ok())
+}
+
+/// # Safety
+/// The host exclusively borrows its task and retains ownership of the
+/// validated unlinked read/write data file for the duration of the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_temp_v1(task: &mut Task, raw: RawHandle) -> u32 {
+    use std::os::windows::io::FromRawHandle;
+    if raw.is_null() { return 0; }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(raw) });
+    let info = crate::ipc::FdSnapshot { path: String::new(), flags: 2, offset: 0 };
+    task.0.make_fileport(info, Some(&file)).unwrap_or(0)
+}
+
+/// The caller owns the returned file. Never reopen a path or seek the
+/// duplicate, which shares its position with the original description.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_open_temp_v1(task: &mut Task, name: u32) -> RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    match task.0.open_fileport(name) {
+        Ok((info, Some(file))) if info.path.is_empty() && info.flags == 2 && info.offset == 0 =>
+            file.into_raw_handle(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
 pub struct ServiceLease {
     kernel: Arc<Kernel>,
     task: u64,

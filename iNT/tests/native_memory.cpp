@@ -189,6 +189,25 @@ static void checkTimezoneLinks() {
         reader.close(reopenedDir.value);
         record.fileId[0] ^= 1;
         require(reader.importDirectory(record).value == ENOENT_);
+        {
+            auto temp = writer.open(".tmp.test", O_RDWR_ | O_CREAT_ | O_EXCL_ | O_CLOEXEC_,
+                                    false, int32_t(folder.value), 0600);
+            require(!temp.error && !writer.exportTemp(temp.value));
+            require(!writer.change(Files::Change::unlink, ".tmp.test", int32_t(folder.value)).error);
+            writer.setGuard(temp.value, 123, 8);
+            require(!writer.exportTemp(temp.value));
+            writer.setGuard(temp.value, 0, 0);
+            auto original = writer.exportTemp(temp.value);
+            HANDLE copy = nullptr;
+            require(original && DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &copy,
+                                                 0, FALSE, DUPLICATE_SAME_ACCESS));
+            writer.close(temp.value);
+            auto imported = reader.importTemp(copy);
+            require(!imported.error && reader.descriptorFlags(imported.value) == 1);
+            require(reader.exportTemp(imported.value) == copy);
+            require(!reader.stat(imported.value, info).error);
+            reader.close(imported.value);
+        }
         require(reader.open("/var/db/owned/b", O_CREAT_ | O_RDWR_).value == EACCES_);
         require(!writer.setDataMode(created.value, 0600).error);
         require(reader.open(file, 0).value == EACCES_);

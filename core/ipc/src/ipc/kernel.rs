@@ -72,6 +72,7 @@ struct Task {
     image: Option<(String, u32, u32)>,
     exec_generation: u32,
     worker: Option<std::os::windows::io::OwnedHandle>,
+    boot_file_worker: Option<std::os::windows::io::OwnedHandle>,
     ports: TaskPorts,
     staged: Option<(SpawnTicket, TaskPorts, Option<Id>)>,
     space: Space,

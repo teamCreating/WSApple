@@ -2980,6 +2980,13 @@ static int bootExplicitTaskNames() {
     CHECK(!supervisor.call(SessionIpc::insert, mailbox));
     const iuwp::BootAudit receiver{12, 501, 501, 2}, sender{21, 501, 501, 3};
     auto grant = supervisor.copyBootstrap(service, receiver);
+    if (supervisor.supportsTempFiles()) {
+        auto stale = receiver;
+        ++stale.version;
+        CHECK(!supervisor.bindFileWorker(stale, GetCurrentProcess()));
+        CHECK(supervisor.bindFileWorker(receiver, GetCurrentProcess()));
+        CHECK(!supervisor.bindFileWorker(receiver, GetCurrentProcess()));
+    }
     Service rx(receiver.pid);
     CHECK(!rx.start(grant, receiver));
     auto& msg = rx.guest.words;
@@ -3002,6 +3009,7 @@ static int bootExplicitTaskNames() {
     };
     {
         auto child = supervisor.copyBootstrap(mailbox, sender);
+        if (supervisor.supportsTempFiles()) CHECK(supervisor.bindFileWorker(sender, GetCurrentProcess()));
         Service tx(sender.pid);
         CHECK(!tx.start(child, sender));
         // Grant send rights before handing the receive right to the observer.
@@ -3075,6 +3083,33 @@ static int bootExplicitTaskNames() {
             CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
             CHECK(!rx.ports.directoryFromPort(received, imported));
             std::puts("directory fileport transfer passed");
+        }
+        if (supervisor.supportsTempFiles()) {
+            wchar_t path[MAX_PATH]{}, tmp[MAX_PATH]{};
+            CHECK(GetTempPathW(MAX_PATH, path) && GetTempFileNameW(path, L"iuw", 0, tmp));
+            iuwp::IpcHandle file(CreateFileW(tmp, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_DELETE, nullptr,
+                                             OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+            CHECK(file.get() != INVALID_HANDLE_VALUE);
+            DWORD bytes = 0;
+            CHECK(WriteFile(file.get(), "ab", 2, &bytes, nullptr) && bytes == 2);
+            auto port = tx.ports.makeTempPort(file.get());
+            CHECK(port && !tx.sendName(port, 17));
+            file.reset();
+            CHECK(!tx.ports.tempFromPort(port) && !receive(inbox));
+            auto received = msg[7];
+            auto first = rx.ports.tempFromPort(received);
+            auto second = rx.ports.tempFromPort(received);
+            CHECK(first && second && !rx.ports.registeredEntry(received));
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
+            CHECK(!rx.ports.tempFromPort(received));
+            CHECK(WriteFile(first.get(), "c", 1, &bytes, nullptr) && bytes == 1);
+            CHECK(SetFilePointerEx(second.get(), {}, nullptr, FILE_BEGIN));
+            char data[3]{};
+            CHECK(ReadFile(first.get(), data, 3, &bytes, nullptr) && bytes == 3 && !std::memcmp(data, "abc", 3));
+            first.reset();
+            second.reset();
+            CHECK(GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES);
+            std::puts("Live temporary fileport retained the queued handle and shared offset");
         }
         // A policy fileport is a capability, not a mappable memory entry.
         // Both endpoints must observe updates after the message is delivered.

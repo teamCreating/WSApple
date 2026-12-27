@@ -1648,6 +1648,7 @@ class Process {
                                               special.has_value(), audit, proxy && canSetSystemSpawnPolicy());
                                       },
                                       [&](BootAudit audit) { return ports.markForeground(audit); },
+                                      [&](BootAudit audit, HANDLE worker) { return ports.bindFileWorker(audit, worker); },
                                       processTrust, application,
                                       suspended, !application && (state.registeredBootstrap || bootstrap),
                                       policy, ports.trace, registered, systemEnvironment);
@@ -4131,12 +4132,18 @@ public:
             if (!credentials || !processSigning ||
                 (processSigning->flags & required) != required) return {EPERM_, true};
             DirectoryPort directory{};
-            if (number == B_fileport_makefd && ports.directoryFromPort(uint32_t(a[0]), directory))
-                return files.importDirectory(directory);
-            const bool exportDir = number == B_fileport_makeport && !files.necp(a[0]);
-            if (exportDir) {
-                auto result = files.exportDirectory(a[0], directory);
-                if (result.error) return result;
+            if (number == B_fileport_makefd) {
+                if (ports.directoryFromPort(uint32_t(a[0]), directory)) return files.importDirectory(directory);
+                if (auto file = ports.tempFromPort(uint32_t(a[0]))) return files.importTemp(file.release());
+            }
+            HANDLE temp = nullptr;
+            const bool exportFile = number == B_fileport_makeport && !files.necp(a[0]);
+            if (exportFile) {
+                temp = files.exportTemp(a[0]);
+                if (!temp) {
+                    auto result = files.exportDirectory(a[0], directory);
+                    if (result.error) return result;
+                }
             } else if (!processSigning->necpPolicies) return {EPERM_, true};
             if (number == B_necp_session_open || number == B_fileport_makefd) {
                 if (number == B_necp_session_open && uint32_t(a[0])) return {EINVAL_, true};
@@ -4146,11 +4153,13 @@ public:
                 return files.addSocket({}, Necp::policySession(std::move(policy)));
             }
             auto session = files.necp(a[0]);
-            if (!session && !exportDir) return {files.contains(a[0]) ? uint32_t(EINVAL_) : uint32_t(EBADF_), true};
+            if (!session && !exportFile) return {files.contains(a[0]) ? uint32_t(EINVAL_) : uint32_t(EBADF_), true};
             if (number == B_fileport_makeport) {
-                if (!exportDir && !session->policyStorage().state) return {ENOTSUP_, true};
+                if (session && !session->policyStorage().state) return {ENOTSUP_, true};
                 if (!accessible(a[1], sizeof(uint32_t), 2)) return {EFAULT_, true};
-                auto name = exportDir ? ports.makeDirectoryPort(directory) : ports.makePolicyPort(session->policyStorage());
+                auto name = session ? ports.makePolicyPort(session->policyStorage()) :
+                            temp ? ports.makeTempPort(temp) : ports.makeDirectoryPort(directory);
+                if (temp && !name) return {ENOTSUP_, true};
                 if (!name) return {ENOMEM_, true};
                 if (!copyOut(a[1], &name, sizeof name)) {
                     ports.trap(*this, M__kernelrpc_mach_port_deallocate_trap, {idroid::ipc::kTaskName, name});

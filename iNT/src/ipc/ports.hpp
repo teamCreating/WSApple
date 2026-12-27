@@ -2536,6 +2536,30 @@ public:
         auto peer = observedPeer(pid);
         return peer ? std::optional{peer->identity} : std::nullopt;
     }
+    bool bindFileWorker(BootAudit audit, HANDLE process) {
+        return selfPid == 1 && !sessionDisconnected && session.bindFileWorker(audit, process);
+    }
+    uint32_t makeTempPort(HANDLE file) {
+        if (!systemTransport() || !publishedImage) return 0;
+        auto raw = session.makeTemp(file);
+        if (!raw) return 0;
+        auto name = create();
+        if (!name) {
+            session.call(SessionIpc::release, raw);
+            return 0;
+        }
+        auto& p = ports.at(name);
+        p.shared = raw;
+        p.transit = UINT32_MAX;
+        p.sends = 1;
+        return name;
+    }
+    IpcHandle tempFromPort(uint32_t name) {
+        if (!systemTransport() || !publishedImage) return {};
+        auto it = ports.find(name);
+        if (it == ports.end() || !it->second.sends || it->second.transit != UINT32_MAX) return {};
+        return session.openTemp(it->second.shared);
+    }
     uint32_t makeDirectoryPort(const DirectoryPort& record) {
         static_assert(sizeof record <= kPage);
         if (memoryEntries.size() >= 256 || kPage > (64u << 20) - entryBytes) return 0;

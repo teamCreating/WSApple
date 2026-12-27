@@ -913,11 +913,12 @@ public:
         return std::nullopt;
     }
 
-    template<class BootstrapGrant, class ForegroundGrant>
+    template<class BootstrapGrant, class ForegroundGrant, class BindWorker>
     Result create(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
                   std::string_view guest, Startup state,
                   const std::vector<std::string>& argv, const std::vector<std::string>& env,
                   std::span<const BootDescriptor> descriptors, BootstrapGrant grantBootstrap, ForegroundGrant grantForeground,
+                  BindWorker bindWorker,
                   const std::shared_ptr<const codesign::BootTrust>& trust, const Mounts* application,
                   bool suspended, bool wantsBootstrap, const spawn_abi::Policy& policy, bool trace,
                   const std::shared_ptr<SharedEntry>& entry,
@@ -1209,7 +1210,8 @@ public:
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
         Handle worker(process.hProcess);
-        if ((publishWorker && !boot->workers.publish(state.pid, process.dwProcessId, state.foregroundApplication != 0)) ||
+        if ((publishWorker && endpoint.name && !bindWorker(audit, worker.get())) ||
+            (publishWorker && !boot->workers.publish(state.pid, process.dwProcessId, state.foregroundApplication != 0)) ||
             (state.systemApplication && !grantForeground(audit)) ||
             (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
             if (publishWorker) boot->workers.retire(state.pid);

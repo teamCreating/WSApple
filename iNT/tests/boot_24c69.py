@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+TEMP_FILE_IPC = {
+    "iuwp_phase3.dll": "4638ce887431c526dc0b5cac348269bb528b41a2470041ca9eb15c4472ba7332",
+    "phase3-sessiond.exe": "fc4a6ebe6cbb5691cb4e69dc1c4f11c79ce0b056a278c28056465dbb9e4d4e03",
+}
 SEND_POSSIBLE_IPC = {
     "iuwp_phase3.dll": "822546409bc4075e05d27524975f8b2a75f1ac04b03fe4d5a2f76fbb8f751205",
     "phase3-sessiond.exe": "1a9a36630cc8372e9f9acbdefa0ee983b85c5bcec3c9cc23b81d350f5bc019ea",
@@ -116,8 +120,10 @@ def main():
                         help="use the pinned bridge with live guest NECP policy sessions")
     parser.add_argument("--send-possible", action="store_true",
                         help="pin the policy bridge with remote listener send readiness")
+    parser.add_argument("--temp-fileports", action="store_true",
+                        help="pin the send-possible bridge with live anonymous data files")
     args = parser.parse_args()
-    if (args.policy_fileports or args.send_possible) and not args.expanded_services:
+    if (args.policy_fileports or args.send_possible or args.temp_fileports) and not args.expanded_services:
         parser.error("Policy fileports require the expanded service runtime")
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
         parser.error("A pinned baseline cannot take candidate overrides")
@@ -138,6 +144,8 @@ def main():
     ipc = POLICY_IPC if args.policy_fileports else SERVICE_IPC
     if args.send_possible:
         ipc = SEND_POSSIBLE_IPC
+    if args.temp_fileports:
+        ipc = TEMP_FILE_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":

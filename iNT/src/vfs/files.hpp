@@ -54,6 +54,7 @@ class Files {
         PipeEnd pipeEnd = PipeEnd::none;
         bool nonblocking = false;
         bool usedOfdLocks = false;
+        bool anonymousTemp = false;
     };
     struct File {
         HANDLE handle;
@@ -1114,6 +1115,7 @@ public:
             return {0};
         }
         case 50: case 102: // F_GETPATH / F_GETPATH_NOFIRMLINK
+            if (f.description->anonymousTemp) return {ENOENT_, true};
             if (f.description->socket || f.description->necp || f.description->queue) return {EBADF_, true};
             if (f.name.size() >= 1024) return {ENAMETOOLONG_, true};
             path = f.name;
@@ -1338,7 +1340,37 @@ public:
 
     bool systemDataFile(uint64_t fd) const {
         const auto& file = files.at(fd);
-        return hasSystemData() && file.handle && !file.readOnlyMount && within(file.name, Mounts::systemDataRoot);
+        return hasSystemData() && file.handle && !file.readOnlyMount &&
+               (file.description->anonymousTemp || within(file.name, Mounts::systemDataRoot));
+    }
+
+    static bool unlinkedRegular(HANDLE h) {
+        FILE_STANDARD_INFO info{};
+        return h && GetFileType(h) == FILE_TYPE_DISK &&
+               GetFileInformationByHandleEx(h, FileStandardInfo, &info, sizeof info) &&
+               !info.Directory && (info.DeletePending || !info.NumberOfLinks);
+    }
+    HANDLE exportTemp(uint64_t fd) const {
+        using namespace idroid::darwin;
+        if (!files.contains(fd) || !systemDataFile(fd)) return nullptr;
+        const auto& f = files.at(fd);
+        if (f.guardFlags || !f.readable || !f.writable || (f.flags & (O_APPEND_ | O_NONBLOCK_)) ||
+            !unlinkedRegular(f.handle)) return nullptr;
+        return f.handle;
+    }
+    // Consume a broker duplicate without opening the former name or seeking.
+    Result importTemp(HANDLE h) {
+        using namespace idroid::darwin;
+        std::unique_ptr<void, decltype(&CloseHandle)> owned(h, CloseHandle);
+        if (!hasSystemData() || !unlinkedRegular(h)) return {EINVAL_, true};
+        if (files.size() >= descriptorLimit) return {EMFILE_, true};
+        uint64_t fd = 0;
+        while (files.contains(fd)) ++fd;
+        File f{h, true, true, false, 0, {}, O_RDWR_ | O_CLOEXEC_};
+        f.description->anonymousTemp = true;
+        files.emplace(fd, std::move(f));
+        owned.release();
+        return {fd};
     }
 
     Result exportDirectory(uint64_t fd, DirectoryPort& out) const {
