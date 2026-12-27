@@ -3135,3 +3135,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:30:42 +08:00 | Pack Darwin file sizes and allocation fields for SpringBoard cache scans
 
 按第39轮 SpringBoard 缓存目录枚举实参 82079e0b/0/0/22d/0、FSOPT_PACK_INVAL，补齐文件数据长度、分配空间、设备及块大小，目录保留无效槽，位图仅标可用字段。合成 ARM64 测试在第40轮宿主复现 ENOTSUP 退出141，第41轮宿主通过 test_boot_system_data 和 test_boot_identity。
+
+## 2026-12-28 00:39:46 +08:00 | Correct supervisor saturation counts and record full boots 39 to 41
+
+更正先前只查 worker 导致的漏报。按 startup.stderr.log 复核第33至39轮表满分别为0、12、9、15、14、18、33次。第40轮外层命令超时，第41轮正式预算超时，均未达到144上限，不能判定扩容收益。第41轮两次壁纸缓存枚举成功，验证92个映像，200次端口匹配，未见 powerd 读取新增参数，无首帧。继续保留 0bae8b4 为回归基线。

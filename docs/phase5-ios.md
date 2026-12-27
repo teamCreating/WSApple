@@ -339,7 +339,8 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all38-host --expanded-services --data-fileports `
+    --candidate-runtime build/regression-24C69-all41-host --expanded-services --data-fileports `
+    --expanded-process-limit 144 `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -542,7 +543,7 @@ Run 34 used the same firmware root and host `9cadc97`, SHA-256
 `7CB7DE577E3487853B9C1C9952C21EF52CF347068ACEA9BD38DEF70C187B01FB`.
 The collector verified 133 of 724 daemon images and 407 of 407 port
 matches. Available physical memory reached 4,465 MB with 181 idle trims.
-There were no child-table-full events. The same two required power
+There were 12 child-table-full events. The same two required power
 services still had no spawn attempts, AppleKeyStore readiness was false
 and neither foreground peer logged a direct receive from the other.
 Biomed exported several directory descriptors successfully. In PIDs
@@ -619,10 +620,65 @@ matches. Powerd, audiomxd and applekeystored loaded. Batteryintelligenced
 and powerexperienced had no spawn attempts. Direct keybagd exited 0,
 but AppleKeyStore readiness remained false and budd was missing.
 SpringBoard and runningboardd loaded without a confirmed direct receive
-from each other. There were no child-table-full events and 159 idle
+from each other. There were 18 child-table-full events and 159 idle
 trims. Available physical memory reached 4,617 MB. The wall-clock budget
 expired (125) without a qualifying frame. The expanded root remains a
 candidate separate from the pinned powerd and battery baseline.
+
+### Expanded boot pressure and power resources
+
+The supervisor records `child-table-full=` in `startup.stderr.log`. Searching
+only worker logs missed these events. The table gives the raw line counts
+and first line numbers. A rejected proxy spawn does not identify a specific
+service without a corresponding launchd record.
+
+| Run | Process budget including launchd | Full table events | First line |
+| --- | ---: | ---: | ---: |
+| 33 | 128 | 0 | — |
+| 34 | 128 | 12 | 89275 |
+| 35 | 128 | 9 | 90280 |
+| 36 | 128 | 15 | 86838 |
+| 37 | 128 | 14 | 76951 |
+| 38 | 128 | 18 | 84558 |
+| 39 | 128 | 33 | 83125 |
+| 40 | 144 | 0 | — |
+| 41 | 144 | 0 | — |
+
+Run 39 used the run 38 root and host `ae6eb2f`, SHA-256
+`CF0206B066117007833ADF0E4986D5ADD1DF3661186292F325D9524AB685EF17`.
+With adaptive idle polling, 135 of 724 daemon images were verified and
+491 of 491 ports matched. Powerd and audiomxd loaded. Appplaceholdersyncd
+trapped once. The supervisor recorded 178 idle trims and 127/127 child
+slots in use at rejected spawns. The guest reached budget-timeout (125).
+
+Runs 40 and 41 used root
+`67f146fb1f956d4b33ac781fa93fe6cc00af498d08253c20fb7836ecb327f326`.
+The D27AP OS volume supplied another 530 files across power frameworks
+and Trial defaults, bringing support coverage to 15,680 of 15,770 paths.
+The 1,940 registrations still reference 1,926 distinct executable paths,
+of which eight were absent. Neither run logged a powerd probe of the
+newly installed OSIntelligence inactivity factors. Both runs used 144
+processes as the limit. Neither reached that limit, so the effect on
+full-table rejections at comparable startup progress remains unknown.
+
+Run 40 used host `4b54d1a`, SHA-256
+`692862F5470664E38A5AD981404A3F080B4FEE7E5962F3792CAFA24A11454A21`.
+The outer command timed out at 250 seconds with 72 verified images,
+one matching port and no recorded guest shutdown.
+
+Run 41 used host `83f3f69`, SHA-256
+`034C6D3D898D69854E7B6B76C3A49A6DA5B65FCE51FAB537582F0A85918DEC19`.
+SpringBoard successfully enumerated MappedImageCache/Wallpaper and
+WallpaperColorBoxesCache with `getattrlistbulk` at worker lines 1107 and
+1123. Both calls previously returned ENOTSUP in run 39. The collector
+verified 92 images and 200 of 200 port matches. Powerd loaded, audiomxd
+reached xpcproxy only, and applekeystored loaded without readiness.
+The guest reached budget-timeout (125) after 89 idle trims.
+
+Runs 39–41 produced no qualifying frame, no confirmed direct receive
+between SpringBoard and runningboardd, and no recorded spawn attempts
+for batteryintelligenced or powerexperienced. Keep the pinned baseline
+separate. The expanded profile still defaults to 128 processes.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
