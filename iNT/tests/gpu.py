@@ -183,7 +183,10 @@ class GPU(unittest.TestCase):
             self.assertNotIn(b"iUWPGPU execution failed", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=2 ", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=128 ", result.stderr)
-            self.assertIn(b"stage requested=1054688 uploaded=8192 status=0", result.stderr)
+            # Slot 27 spans 128 draws at offset 16 and a final draw at 32.
+            # Slot 30 aliases it for 32 draws before switching to inline bytes.
+            requested = 128 * (8192 - 16) + (8192 - 32) + 32 * 8192
+            self.assertIn(f"stage requested={requested} uploaded=8192 status=0".encode(), result.stderr)
             self.assertIn(b"sample upload 2048x2048 levels=2 bytes=20971520 success=1", result.stderr)
             self.assertEqual(result.stderr.count(b"sample upload 2x2 levels=2 bytes=20 success=1"), 2)
             # The guest checks precompiled, specialized, sampled and resident readbacks.

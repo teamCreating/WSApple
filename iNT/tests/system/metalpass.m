@@ -719,8 +719,14 @@ static int draw(id device, id queue, int variant, id library) {
     [enc setScissorRect:(Scissor){2, 3, 9, 8}];
     // Force a 128-record batch followed by one draw. Both scissor regions
     // must survive the boundary and the second draw must see its new offset.
-    for (int i = 0; i < (variant == 4 ? 128 : 1); ++i)
+    for (int i = 0; i < (variant == 4 ? 128 : 1); ++i) {
+        // Change a sparse, unused slot across adjacent draws. The payload
+        // must shrink when unbound and restore the original binding layout.
+        if (variant == 4 && i == 32) [enc setFragmentBuffer:colors offset:0 atIndex:30];
+        if (variant == 4 && i == 64) [enc setFragmentBytes:color length:sizeof color atIndex:30];
+        if (variant == 4 && i == 96) [enc setFragmentBuffer:0 offset:0 atIndex:30];
         [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    }
     color[0] = 0;
     color[1] = 1;
     if (variant == 3 || variant == 5 || variant == 6) {

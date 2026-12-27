@@ -2781,3 +2781,9 @@ A third Phigros 光 HD 7 idle window measured 58.00 FPS over 80 s. Of 61 interva
 Set IUWP_UNCAPPED=1 using the existing --guest-env option to schedule full-rate application links on the next event-loop turn. Keep monotonic media timestamps, the physical refresh duration, lower rate requests, background suspension and UIKit scroll pacing. Preserve default behavior without the option. Run the display link test under both modes and reschedule the slow client relative to its actual first callback. Both probes passed.
 
 The initial uncapped 80 s Phigros 光 HD 7 sample still measured 48.73 FPS with zero scheduler wait. Performance was limited by execution and the render path. The display reported 60 Hz. No system settings were changed.
+
+## 2026-12-27 14:23:59 UTC+08:00 · Group compatible Metal draws and compact guest binding snapshots
+
+Track active stage bindings in sorted bit masks, maintain serialized sizes during binding, and reserve aligned deferred storage per draw. Reuse one Vulkan render encoder for consecutive compatible draws, sharing the code between resident and readback paths. Split at attachment, slot or clear boundaries. Expanded the sparse buffer fixture to cover rebinding, inline replacement and removal. The extra aliases increased requested bytes as expected while the shared upload remained 8192 bytes.
+
+Passed seven GPU cases, the arm64e plugin load, GPU worker and D3D12 panel, Phase5A-iOS, Phase5B-iOS Calculator and FileManager, Phase5Infra, Kernel and Shared. The existing D3D color precision notice and Unity shutdown warning remain. Measured 48.73 to 54.83 FPS in matched uncapped 720p Phigros windows and 62.94 FPS at 360p. Each ran the same chart for 80 seconds without note input. See docs/ios-frame-profile.md and docs/ios-uncapped-a6de08d.csv.

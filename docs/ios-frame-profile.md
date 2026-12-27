@@ -278,3 +278,59 @@ No affinity, priority or machine power settings were changed. The next
 diagnostic should separate queue residence and execution using adapter
 scheduling events around the GPU outliers. The existing timestamp spans
 alone cannot identify which shader or competing workload delayed a frame.
+
+## Uncapped application throughput
+
+Add `--guest-env IUWP_UNCAPPED=1` to the usual UIKit application launch
+before the executable. The IPA runner accepts the same option. Use the
+default when measuring paced playback. A full-rate application display
+link can schedule its next callback on the following run-loop turn.
+The clock keeps real media time and nominal display duration. Explicit
+rates below the nominal refresh rate, system scrolls, suspension and
+pause checks remain in effect. This option can increase power use. It
+does not change the physical display or override a game's own limiter.
+
+[Uncapped samples](ios-uncapped-a6de08d.csv) use the same Phigros 光 HD 7
+profile and Windows host with a 60 Hz display. Every sample covers 80 s
+of actual chart playback without gameplay input. Each starts from a
+private copy of the same app home. Gameplay was verified in the test
+window. The timer is uncapped in both 720p runs, so their difference
+measures the new draw path together with run-to-run variation.
+
+| 1280 × 720 | a · 302a16f | b · optimized |
+|---|---:|---:|
+| Frame range | 833–4730 | 881–5267 |
+| Submissions and observed paints | 3898 | 4387 |
+| Mean submission FPS | 48.73 | 54.83 |
+| One-second median / peak FPS | 51.98 / 58.0 | 58.99 / 66.0 |
+| Best ten consecutive seconds, FPS | 54.1 | 61.1 |
+| Frame P50 / P95 / P99 (ms) | 18.64 / 32.87 / 40.72 | 16.71 / 28.11 / 37.38 |
+| Over 1000/30 ms | 179 | 96 |
+| Guest execution mean (ms) | 12.45 | 10.63 |
+| Median worker cycles (million) | 51.57 | 45.75 |
+| Host Metal mean (ms) | 6.24 | 5.91 |
+| Vulkan span median / mean (ms) | 1.73 / 2.77 | 1.55 / 2.60 |
+| 3D engine busy % | 25.09 | 29.70 |
+
+The shared Metal encoder records active bindings and reserves only the
+deferred buffer slots in use. Adjacent draws can share one encoder if
+their binding indices and attachment state agree and no new clear is
+required. Pixel readback and resident rendering use the same grouping.
+The measurement includes GPU timestamps and CPU sampling. The optimized
+run still had 390 intervals above 25 ms, averaging 7.00 ms of GPU spans
+and 16.64 ms of guest execution. Neither 720p run recorded scheduler waits.
+The earlier paced samples around 58 FPS were taken separately and had
+shorter mean Vulkan spans. This comparison does not prove uncapping alone
+raises average FPS. A submitted or painted frame need not reach scanout.
+
+The separate variant 360 sets `--display 360x640` for a 640 x 360
+landscape drawable with the same uncapped option and optimized build.
+This trades image detail for throughput. Frames 898 through 5932 produced
+5035 submissions and paints, averaging 62.94 FPS. One-second rates peaked
+at 69.1 FPS and the best ten-second window averaged 67.0 FPS. 67 of 80
+one-second samples reached 60 FPS using elapsed durations. P50/P95/P99
+intervals were 15.52/19.26/26.95 ms. There were 13 intervals over 1000/30
+ms, including two over 50 ms. The longest was 70.48 ms. Mean Vulkan span
+fell to 0.62 ms while guest execution still averaged 10.37 ms. WDDM 3D
+busy time averaged 18.06%. All three samples retained the existing Unity
+JobTempAlloc shutdown warning. No physical display or system power settings changed.

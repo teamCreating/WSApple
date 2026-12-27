@@ -148,30 +148,7 @@ impl Target {
             {
                 return Err(8);
             }
-            // Preserve per-draw binding isolation and load/store ordering,
-            // sharing one target upload, queue submission and readback.
-            for draw in draws {
-                let pass = PLATFORM.get().ok_or(2)?.new_render_pass_descriptor();
-                pass.set_color_attachment(
-                    on,
-                    0,
-                    &ColorAttachmentSet {
-                        texture: Some(Some(&self.texture)),
-                        load_action: Some(1),
-                        store_action: Some(1),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|_| 13)?;
-                draw.attach(&pass);
-                let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
-                let samplers = draw.samplers();
-                for command in draw.commands(&samplers) {
-                    if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
-                        return Err(15);
-                    }
-                }
-            }
+            draw::encode_passes(&cb, &self.texture, draws, 1, None)?;
             enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
         }
         let ops = [

@@ -1181,7 +1181,7 @@ typedef struct DrawItem {
     struct DrawItem *next;
     IUWPGPUPipeline *pipeline;
     IUWPGPUTexture *sampled[16];
-    StageBinding deferred[stageCount * stageSlots + 1];
+    StageBinding *deferred;
     unsigned deferredCount;
     DrawState state;
     Raster raster;
@@ -1202,6 +1202,9 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     IUWPGPUSampler *samplers[16];
     uint8_t pairedSampler[16]; // one-based, from the combined CA setter
     StageBinding stages[stageCount][stageSlots];
+    uint32_t active[stageCount];
+    UInt stageBytes[stageCount];
+    unsigned bufferCount;
     DrawItem *firstDraw, *lastDraw;
     StageUpload *uploads;
     Raster raster;
@@ -1284,8 +1287,19 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     if (keep) { [value retain]; [pipeline release]; }
     pipeline = value;
 }
+// The layout survives pipeline changes. Track only slots that have data,
+// in the same ascending order as the serialized draw ABI.
+static UInt bindingSize(StageBinding slot) {
+    return slot.length ? 8 + (sharedStage(slot) ? 8 : slot.length) : 0;
+}
 - (void)bind:(StageBinding)value stage:(unsigned)stage index:(UInt)i {
     StageBinding *slot = &stages[stage][i];
+    stageBytes[stage] -= bindingSize(*slot);
+    stageBytes[stage] += bindingSize(value);
+    if (slot->buffer) --bufferCount;
+    if (value.buffer) ++bufferCount;
+    if (value.length) active[stage] |= 1u << i;
+    else active[stage] &= ~(1u << i);
     if (keep) { [value.buffer retain]; [slot->buffer release]; }
     free(slot->bytes);
     *slot = value;
@@ -1356,13 +1370,7 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     if (!n || !count || !scissor.width || !scissor.height || !viewport.width || !viewport.height) return;
     UInt indexBytes = size * count;
     UInt overhead = sizeof(DrawState) + sizeof(Raster) + indexBytes;
-    UInt sizes[stageCount] = {0};
-    for (unsigned stage = 0; stage < stageCount; ++stage) {
-        for (unsigned i = 0; i < stageSlots; ++i) {
-            StageBinding slot = stages[stage][i];
-            if (slot.length) sizes[stage] += 8 + (sharedStage(slot) ? 8 : slot.length);
-        }
-    }
+    const UInt *sizes = stageBytes;
     if (sizes[0] + sizes[1] + overhead > IUWP_GPU_LIBRARY_LIMIT) {
         GPU_TRACE(8, "rejected buffers bytes=%lu/%lu\n", sizes[0], sizes[1]);
         invalid = 1;
@@ -1371,14 +1379,13 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     uint32_t vs = sizes[0], fs = sizes[1];
     SampleBinding bindings[16];
     unsigned samples = 0;
-    for (unsigned i = 0; i < 16; ++i) {
+    // Bit 16 marks a valid pipeline, not a texture binding.
+    for (uint32_t mask = pipeline->fragmentTextures & 0xffff; mask; mask &= mask - 1) {
+        unsigned i = __builtin_ctz(mask);
         IUWPGPUTexture *t = textures[i];
-        // Encoder bindings survive pipeline switches. Check hazards only
-        // for texture slots accessed by this compiled fragment function.
-        if (!(pipeline->fragmentTextures & (1u << i))) continue;
         if (!t || t == target || t->layout.type != texture2D ||
-            (t.pixelFormat != a8 && t.pixelFormat != r8 && t.pixelFormat != r16 && t.pixelFormat != rg8 &&
-             t.pixelFormat != rgba8 && t.pixelFormat != bgra8 && t.pixelFormat != rgba16Float) ||
+            (t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
+             t->layout.format != rgba8 && t->layout.format != bgra8 && t->layout.format != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
                 i, samples, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
@@ -1393,8 +1400,12 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         bindings[samples++] = (SampleBinding){0, slot, 0, i, sampler};
     }
     uint32_t extra = samples * sizeof(SampleBinding);
-    DrawItem *item = calloc(1, sizeof *item + vs + fs + extra + indexBytes);
+    // Keep the wire payload contiguous and store just the deferred references
+    // used by this draw in an aligned tail beyond the serialized arguments.
+    UInt tail = __builtin_align_up(sizeof(DrawItem) + vs + fs + extra + indexBytes, _Alignof(StageBinding));
+    DrawItem *item = calloc(1, tail + (bufferCount + !!indexBytes) * sizeof(StageBinding));
     if (!item) { invalid = 1; return; }
+    item->deferred = (StageBinding *)((uint8_t *)item + tail);
     item->pipeline = keep ? [pipeline retain] : pipeline;
     for (unsigned j = 0; j < samples; ++j) {
         IUWPGPUTexture *src = textures[bindings[j].index];
@@ -1414,9 +1425,9 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
     if (extra) memcpy(item->arguments + vs + fs, bindings, extra);
     uint8_t *out = item->arguments;
     for (unsigned stage = 0; stage < stageCount; ++stage) {
-        for (unsigned i = 0; i < stageSlots; ++i) {
+        for (uint32_t mask = active[stage]; mask; mask &= mask - 1) {
+            unsigned i = __builtin_ctz(mask);
             StageBinding slot = stages[stage][i];
-            if (!slot.length) continue;
             _Bool shared = sharedStage(slot);
             uint32_t header[] = {i, shared ? 0 : slot.length};
             memcpy(out, header, sizeof header);
@@ -1825,7 +1836,8 @@ done:
 }
 - (void)dealloc {
     for (unsigned stage = 0; stage < stageCount; ++stage) {
-        for (unsigned i = 0; i < stageSlots; ++i) {
+        for (uint32_t mask = active[stage]; mask; mask &= mask - 1) {
+            unsigned i = __builtin_ctz(mask);
             if (keep) [stages[stage][i].buffer release];
             free(stages[stage][i].bytes);
         }

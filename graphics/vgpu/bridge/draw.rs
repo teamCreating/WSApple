@@ -378,7 +378,18 @@ pub(super) struct Draw<'a> {
 }
 
 impl Draw<'_> {
-    pub(super) fn attach(&self, pass: &<RtPlatform as Platform>::RenderPassDescriptor) {
+    // Every draw explicitly sets raster state. Keep a pass open only when
+    // all previously bound slots are overwritten and no new clear is needed.
+    fn compatible(&self, next: &Self) -> bool {
+        self.raster.aspects == next.raster.aspects
+            && self.raster.handle == next.raster.handle
+            && next.raster.clears == 0
+            && self.vertex.iter().map(|v| v.0).eq(next.vertex.iter().map(|v| v.0))
+            && self.fragment.iter().map(|v| v.0).eq(next.fragment.iter().map(|v| v.0))
+            && self.samples.iter().map(Sample::slots).eq(next.samples.iter().map(Sample::slots))
+    }
+
+    fn attach(&self, pass: &<RtPlatform as Platform>::RenderPassDescriptor) {
         let r = self.raster;
         if r.aspects & 1 != 0 {
             pass.set_depth_attachment(&DepthAttachmentSet {
@@ -399,7 +410,7 @@ impl Draw<'_> {
             });
         }
     }
-    pub(super) fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 16] {
+    fn samplers(&self) -> [Option<&RtObj<RtSampler>>; 16] {
         let mut slots = [None; 16];
         for s in &self.samples {
             if let Some((slot, sampler)) = &s.sampler {
@@ -408,7 +419,7 @@ impl Draw<'_> {
         }
         slots
     }
-    pub(super) fn commands<'a>(
+    fn commands<'a>(
         &'a self,
         samplers: &'a [Option<&'a RtObj<RtSampler>>; 16],
     ) -> impl Iterator<Item = RenderCmd<'a, RtPlatform>> {
@@ -475,34 +486,75 @@ impl Draw<'_> {
                 range: NsRange::new(i as u64, 1),
             })
         }))
-        .chain(
-            [
-                Some(if let Some(indices) = &self.indices {
-                    DrawIndexedPrimitivesBase {
-                        primitive_type: s.primitive.into(),
-                        index_count: s.count.into(),
-                        index_type: u64::from(r.index_size == 4),
-                        index_buffer: indices,
-                        index_buffer_offset: 0,
-                        instance_count: r.instances.into(),
-                        base_vertex: r.base_vertex.into(),
-                        base_instance: r.base_instance.into(),
-                    }
-                } else {
-                    DrawPrimitivesBase {
-                        primitive_type: s.primitive.into(),
-                        vertex_start: s.start.into(),
-                        vertex_count: s.count.into(),
-                        instance_count: r.instances.into(),
-                        base_instance: r.base_instance.into(),
-                    }
-                }),
-                Some(EndEncoding),
-            ]
-            .into_iter()
-            .flatten(),
-        )
+        .chain(std::iter::once(if let Some(indices) = &self.indices {
+            DrawIndexedPrimitivesBase {
+                primitive_type: s.primitive.into(),
+                index_count: s.count.into(),
+                index_type: u64::from(r.index_size == 4),
+                index_buffer: indices,
+                index_buffer_offset: 0,
+                instance_count: r.instances.into(),
+                base_vertex: r.base_vertex.into(),
+                base_instance: r.base_instance.into(),
+            }
+        } else {
+            DrawPrimitivesBase {
+                primitive_type: s.primitive.into(),
+                vertex_start: s.start.into(),
+                vertex_count: s.count.into(),
+                instance_count: r.instances.into(),
+                base_instance: r.base_instance.into(),
+            }
+        }))
     }
+}
+
+impl Sample {
+    fn slots(&self) -> (u64, Option<u64>) {
+        (self.index, self.sampler.as_ref().map(|s| s.0))
+    }
+}
+
+// Shared by resident and readback targets. Never reorder draws or carry a
+// stale binding across a pipeline change with a different binding layout.
+pub(super) fn encode_passes(
+    cb: &RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>,
+    target: &RtObj<RtTexture>,
+    draws: &[Draw<'_>],
+    load: u64,
+    clear: Option<ClearColor>,
+) -> Result<(), i32> {
+    let on = OnFault::Return;
+    let platform = PLATFORM.get().ok_or(2)?;
+    for (index, group) in draws.chunk_by(Draw::compatible).enumerate() {
+        let pass = platform.new_render_pass_descriptor();
+        pass.set_color_attachment(
+            on,
+            0,
+            &ColorAttachmentSet {
+                texture: Some(Some(target)),
+                load_action: Some(if index == 0 { load } else { 1 }),
+                store_action: Some(1),
+                clear_color: if index == 0 { clear } else { None },
+                ..Default::default()
+            },
+        )
+        .map_err(|_| 13)?;
+        group[0].attach(&pass);
+        let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
+        for draw in group {
+            let samplers = draw.samplers();
+            for command in draw.commands(&samplers) {
+                if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
+                    return Err(15);
+                }
+            }
+        }
+        if !render.encode(on, RenderCmd::EndEncoding).is_ok_and(|r| r.recorded()) {
+            return Err(15);
+        }
+    }
+    Ok(())
 }
 
 fn decode_constants(data: &[u8]) -> Option<Vec<FunctionConstant>> {
@@ -1347,33 +1399,7 @@ impl Client {
                         return None;
                     }
                 } else {
-                    for (i, draw) in draws.iter().enumerate() {
-                        let pass = platform.new_render_pass_descriptor();
-                        pass.set_color_attachment(
-                            on,
-                            0,
-                            &ColorAttachmentSet {
-                                texture: Some(Some(target.as_ref())),
-                                load_action: Some(if i == 0 {
-                                    u64::from(load_action)
-                                } else {
-                                    1
-                                }),
-                                store_action: Some(1),
-                                clear_color: if i == 0 { clear } else { None },
-                                ..Default::default()
-                            },
-                        )
-                        .ok()?;
-                        draw.attach(&pass);
-                        let render = cb.render_encoder(on, &pass).ok()??;
-                        let samplers = draw.samplers();
-                        for command in draw.commands(&samplers) {
-                            if !render.encode(on, command).is_ok_and(|r| r.recorded()) {
-                                return None;
-                            }
-                        }
-                    }
+                    encode_passes(&cb, target.as_ref(), &draws, load_action.into(), clear).ok()?;
                 }
                 if let Some(dst) = scanout {
                     Self::encode_scanout(&cb, target.as_ref(), dst, target_w, target_h)?;
