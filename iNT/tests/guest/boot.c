@@ -125,6 +125,25 @@ static int boot_owners(void) {
     return 0;
 }
 
+static int boot_creation_modes(void) {
+    unsigned info[36];
+    word folder = (word)"/var/mask-test", name = (word)"item";
+    if (call(60, 010027, 0, 0, 0, 0, 0) != 0022 || call(136, folder, 0777, 0, 0, 0, 0) ||
+        call(338, folder, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0750) return 144;
+    long dir = call(5, folder, 0, 0, 0, 0, 0);
+    long fd = call(463, dir, name, 0xa02, 0666, 0, 0);
+    if (dir < 0 || fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(60, 0777, 0, 0, 0, 0, 0) != 0027) return 145;
+    // O_CREAT on a preexisting file must not change its permissions.
+    fd = call(5, (word)"/var/mask-test/item", 0x202, 0, 0, 0, 0);
+    if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 146;
+    fd = call(216, (word)"/var/mask-test/zero", 0xa02, 4, 0, 0666, 0);
+    if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) ||
+        call(6, fd, 0, 0, 0, 0, 0) || call(60, 0022, 0, 0, 0, 0, 0) != 0777) return 147;
+    return 0;
+}
+
 static int boot_flock(void) {
     long a = call(5, (word)"/var/probe", 0, 0, 0, 0, 0);
     long b = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
@@ -527,6 +546,8 @@ static int boot_volumes(long executable) {
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
     if (fd < 0 || output(fd, "data", 4) != 4) return 66;
+    int modes = boot_creation_modes();
+    if (modes) return modes;
     int locked = boot_flock();
     if (locked) return locked;
     int exchange = boot_swap(fd);

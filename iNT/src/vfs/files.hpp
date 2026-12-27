@@ -22,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace iuwp {
@@ -433,6 +434,13 @@ public:
     }
     static constexpr uint64_t descriptorLimit = Mounts::FileLimits::capacity;
     Mounts::FileLimits limits() const { return mounts.fileLimits; }
+    uint32_t creationMask() const { return mounts.creationMask; }
+    uint32_t setCreationMask(uint32_t value) {
+        return std::exchange(mounts.creationMask, value & 0777u);
+    }
+    uint16_t creationMode(uint32_t requested) const {
+        return uint16_t(requested & 0777u & ~mounts.creationMask);
+    }
     Result setLimits(Mounts::FileLimits next, bool privileged) {
         using namespace idroid::darwin;
         if (!next.valid()) return {EINVAL_, true};
@@ -540,7 +548,8 @@ public:
             return ((owner->privateMode >> shift) & need) == need ? 0 : EACCES_;
         };
     }
-    Result change(Change operation, std::string_view path, int32_t dir) {
+    Result change(Change operation, std::string_view path, int32_t dir,
+                  std::optional<uint16_t> mode = {}) {
         using namespace idroid::darwin;
         if (systemTimezone && bootData && operation == Change::unlink && !mounts.credentials.uid) {
             for (auto zone : zones) {
@@ -572,6 +581,8 @@ public:
             std::memcpy(&key.created, &created.info.ftCreationTime, sizeof key.created);
             key.uid = mounts.credentials.uid;
             key.gid = mounts.credentials.gid;
+            key.modeSet = mode.has_value();
+            key.privateMode = mode.value_or(0);
             bootData->insertOwner(key);
             return {0};
         }
@@ -726,11 +737,11 @@ public:
         std::string name;
         auto result = dataPath(path, dir, name, false);
         if (result.error) return result;
-        if (privateMode && !bootData) return {ENOTSUP_, true};
+        if (privateMode != 0644 && !bootData) return {ENOTSUP_, true};
         return open(name, flags, false, AT_FDCWD_, privateMode);
     }
     Result open(std::string_view path, uint32_t flags, bool metadata = false,
-                int32_t dir = idroid::darwin::AT_FDCWD_, uint16_t privateMode = 0) {
+                int32_t dir = idroid::darwin::AT_FDCWD_, std::optional<uint16_t> privateMode = {}) {
         using namespace idroid::darwin;
         std::string name;
         auto result = normalize(path, dir, name);
@@ -932,7 +943,8 @@ public:
                 if (created && !existing) {
                     key.uid = uid;
                     key.gid = mounts.credentials.gid;
-                    key.privateMode = privateMode;
+                    key.modeSet = privateMode.has_value();
+                    key.privateMode = privateMode.value_or(0);
                     // Capacity was reserved above while holding the same lock.
                     bootData->insertOwner(key);
                 }

@@ -173,6 +173,9 @@ static int registered_memory(long pid, const char *mode) {
     enum { page = 16384, masked_rw = 0x43, vm_share = 0x400000, rpc = 19 | (21 << 8) };
     unsigned task = call(-28, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
     if (pid != 1) {
+        // The initial spawn inherits the parent's umask. Both execve
+        // replacements retain the child's new mask without changing PID 1.
+        if (call(60, 0077, 0, 0, 0, 0, 0) != (same(mode, "SPAWN_MEMORY=1") ? 0027 : 0077)) return 82;
         unsigned lookup[32] = {rpc, 24, task, reply, 0, 3404};
         if (call(-31, (word)lookup, 3, 24, sizeof lookup, reply, 0) || lookup[5] != 3504 ||
             lookup[6] != 3 || lookup[9] != (17 << 16) || lookup[10] || lookup[13]) return 71;
@@ -219,10 +222,12 @@ static int registered_memory(long pid, const char *mode) {
     actions[4] = task;
     if (spawn(&child, "/sbin/spawn-child", desc, args, env) != -45) return 81;
     actions[4] = entry[7];
+    if (call(60, 0027, 0, 0, 0, 0, 0) != 0022) return 82;
     if (spawn(&child, "/sbin/spawn-child", desc, args, env)) return 76;
     if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 77;
     if (status) return status >> 8 ? status >> 8 : 78;
     if (data[1] != 0x87654321) return 79;
+    if (call(60, 0022, 0, 0, 0, 0, 0) != 0027) return 82;
     return 0;
 }
 

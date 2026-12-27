@@ -3147,3 +3147,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:45:51 +08:00 | Install D27AP CoreServices bundles and LaunchServices data from IPSW
 
 列出 OS 卷 CoreServices 全部1031个文件并补入缺失的804个，含 powerd 的断言配置、Trial、LaunchServices 初始数据库和 ReportCrashService。扣除已登记启动目标后，支持文件覆盖16601/16691，仍有8条可执行路径在固件中缺失。93项 Python 测试通过。未构造固件中不存在的 SystemVersion.bundle 或 FeatureFlags 覆盖项。
+
+## 2026-12-28 01:00:53 +08:00 | Honor process umask on boot data creation and preserve it through spawn and exec
+
+第42轮321次 umask 均为 ENOSYS。改为记录每进程低九位并返回前值，普通、相对、受保护和 guarded 创建以及目录创建使用掩码，已存在文件不重置，显式0000与未设置区分。spawn 复制并经 exec 保留。合成 ARM64 客体在42宿主退出144，43宿主通过 system_data、identity、registered_memory、spawns_and_waits_for_child、nested_spawn 和 Windows 原生内存测试。

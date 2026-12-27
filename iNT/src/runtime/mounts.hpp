@@ -40,6 +40,7 @@ struct Mounts {
         bool valid() const { return soft <= hard && hard <= capacity; }
     };
     FileLimits fileLimits{};
+    uint32_t creationMask = 0022;
     struct Membership {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};
@@ -103,6 +104,7 @@ struct Mounts {
         bool systemService = false;
         uint32_t bootstrap = 0, registered = 0;
         FileLimits fileLimits{};
+        uint32_t creationMask = 0022;
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {

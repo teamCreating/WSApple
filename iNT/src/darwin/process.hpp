@@ -1636,6 +1636,7 @@ class Process {
             next.membership = state.membership;
             next.membership.roles = membership.roles;
             next.fileLimits = files.limits();
+            next.creationMask = files.creationMask();
             auto result = replaceImage(std::move(next));
             if (!result.error) exited = true;
             return result;
@@ -1645,6 +1646,7 @@ class Process {
             state.registeredBootstrap = ports.kernel.registered[0] != 0;
         }
         state.fileLimits = files.limits();
+        state.creationMask = files.creationMask();
         auto child = children->create(processRoot, systemData, path, state, args, env, descriptors,
                                       [&](BootAudit audit, bool proxy) {
                                           return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,
@@ -1688,6 +1690,7 @@ class Process {
         next.credentials = *credentials;
         next.membership = membership;
         next.fileLimits = files.limits();
+        next.creationMask = files.creationMask();
         auto result = replaceImage(std::move(next));
         if (!result.error) exited = true;
         return result;
@@ -1866,20 +1869,21 @@ class Process {
     }
 
     Result openFile(uint64_t addr, uint32_t flags, bool metadata = false,
-                    int32_t dir = idroid::darwin::AT_FDCWD_) {
+                    int32_t dir = idroid::darwin::AT_FDCWD_, uint32_t mode = 0) {
         std::string path;
         auto read = copyPath(addr, path);
         if (read.error) return read;
-        auto result = files.open(path, flags, metadata, dir);
+        auto result = files.open(path, flags, metadata, dir, files.creationMode(mode));
         if (!result.error && (flags & idroid::darwin::O_TRUNC_))
             vnodes.fileChanged(files, result.value, VnodeWatch::attributed);
         return result;
     }
 
-    Result changePath(Files::Change operation, uint64_t addr, int32_t dir = idroid::darwin::AT_FDCWD_) {
+    Result changePath(Files::Change operation, uint64_t addr, int32_t dir = idroid::darwin::AT_FDCWD_,
+                      uint32_t mode = 0) {
         std::string path;
         auto read = copyPath(addr, path);
-        return read.error ? read : files.change(operation, path, dir);
+        return read.error ? read : files.change(operation, path, dir, files.creationMode(mode));
     }
 
     Result renamePath(int32_t src, uint64_t from, int32_t dst, uint64_t to, uint32_t flags = 0) {
@@ -4226,7 +4230,8 @@ public:
             if (size && !copyOut(a[base + 1], target.data(), size)) return {EFAULT_, true};
             return {size};
         }
-        case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]));
+        case B_umask: return {files.setCreationMask(uint32_t(a[0]))};
+        case B_open: case B_open_nocancel: return openFile(a[0], uint32_t(a[1]), false, AT_FDCWD_, uint32_t(a[2]));
         case B_open_dprotected_np: case B_openat_dprotected_np: {
             // The isolated, host-backed system volume can model Class D
             // (available regardless of lock state) for new guest data. It
@@ -4246,15 +4251,13 @@ public:
             // The initial descriptor follows the requested access mode.
             // Reopening an existing object never reapplies this argument.
             auto access = flags & O_ACCMODE_;
-            constexpr uint32_t creationMask = 0022;
-            auto mode = uint32_t(a[base + 4]) & 0777u & ~creationMask;
+            auto mode = files.creationMode(uint32_t(a[base + 4]));
             if ((!useDefault && protection != classD) || a[base + 3] || !(flags & O_CREAT_) ||
-                (access != O_WRONLY_ && access != O_RDWR_) ||
-                (mode != 0644 && mode != 0640 && mode != 0600 && mode != 0200)) return {ENOTSUP_, true};
+                (access != O_WRONLY_ && access != O_RDWR_)) return {ENOTSUP_, true};
             std::string path;
             auto result = copyPath(a[base], path);
             if (result.error) return result;
-            auto fd = files.createClassD(path, flags, mode == 0644 ? 0 : uint16_t(mode), dir);
+            auto fd = files.createClassD(path, flags, mode, dir);
             if (!fd.error && (flags & O_TRUNC_)) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
             return fd;
         }
@@ -4273,7 +4276,7 @@ public:
             uint64_t guard;
             if (!copyIn(a[1], &guard, sizeof guard)) return {EFAULT_, true};
             if (!guard) return {EINVAL_, true};
-            auto fd = openFile(a[0], flags | O_CLOFORK_);
+            auto fd = openFile(a[0], flags | O_CLOFORK_, false, AT_FDCWD_, uint32_t(a[4]));
             if (!fd.error) files.setGuard(fd.value, guard, guardFlags);
             return fd;
         }
@@ -4342,9 +4345,10 @@ public:
         case B_faccessat:
             if (a[3] & ~uint64_t(AT_EACCESS_ | AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
             return accessFile(a[1], uint32_t(a[2]), int32_t(a[0]));
-        case B_openat: case B_openat_nocancel: return openFile(a[1], uint32_t(a[2]), false, int32_t(a[0]));
-        case B_mkdir: return changePath(Files::Change::mkdir, a[0]);
-        case B_mkdirat: return changePath(Files::Change::mkdir, a[1], int32_t(a[0]));
+        case B_openat: case B_openat_nocancel:
+            return openFile(a[1], uint32_t(a[2]), false, int32_t(a[0]), uint32_t(a[3]));
+        case B_mkdir: return changePath(Files::Change::mkdir, a[0], AT_FDCWD_, uint32_t(a[1]));
+        case B_mkdirat: return changePath(Files::Change::mkdir, a[1], int32_t(a[0]), uint32_t(a[2]));
         case B_unlink: return changePath(Files::Change::unlink, a[0]);
         case B_rmdir: return changePath(Files::Change::rmdir, a[0]);
         case B_unlinkat:
