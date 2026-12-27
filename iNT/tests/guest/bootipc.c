@@ -33,11 +33,15 @@ static unsigned registered(unsigned task, unsigned reply) {
 enum { audit_trailer = 3u << 24, reader_bytes = 2 * 16384, last_word = reader_bytes / sizeof(unsigned) - 1 };
 enum { icon_pass = 4, icon_bytes = 0xc70, reader_passes = icon_pass + 1 };
 
-static volatile unsigned *map_queue(unsigned task, unsigned reply, unsigned entry) {
+static volatile unsigned *map_shared(unsigned task, unsigned reply, unsigned entry, unsigned length) {
     unsigned map[32] = {0x80001513,100,task,reply,0,4811,1,entry,0,19u<<16,0,1,
-                        0,0,reader_bytes,0,0x3fff,0,1,0,0,0,3,3,2};
+                        0,0,length,0,0x3fff,0,1,0,0,0,3,3,2};
     if (call(-31, (word)map, 3, 100, sizeof map, reply, 0) || map[1] != 44 || map[8]) return 0;
     return (volatile unsigned*)(map[9] | ((word)map[10] << 32));
+}
+
+static volatile unsigned *map_queue(unsigned task, unsigned reply, unsigned entry) {
+    return map_shared(task, reply, entry, reader_bytes);
 }
 
 static int boot_audit(const unsigned *message, unsigned pid, unsigned uid, unsigned gid) {
@@ -697,6 +701,21 @@ int main(int argc, char **args, char **env) {
                         call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode != 2) return 158;
                 }
             }
+            // audiomxd shares a 64 KiB MAP_SHARED anonymous range. Re-export
+            // after releasing the first right must keep both mappings live.
+            long audio = call(197, 0, 65536, 3, 0x41001, -1, 0);
+            if (audio <= 0) return 188;
+            volatile unsigned *samples = (volatile unsigned *)audio;
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                samples[0] = pid + pass;
+                unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
+                                     65536,0,(unsigned)audio,(unsigned)((word)audio >> 32),0x400043};
+                if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) ||
+                    make[1] != 56 || make[12] != 65536 || make[13]) return 189;
+                unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,801,1,make[7],0,19u<<16};
+                if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 802 ||
+                    call(-18, task, make[7], 0, 0, 0, 0) || samples[16383] != ~(pid + pass)) return 190;
+            }
             // Retain the data address across re-export, including a range
             // which crosses the page boundary only because of the offset.
             word buffer = 0;
@@ -973,6 +992,18 @@ int main(int argc, char **args, char **env) {
                 pixels[i][4096] = child + i + 1;
                 unsigned ready[] = {18,24,request[2],0,0,790};
                 if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 155;
+            }
+            volatile unsigned *first_audio = 0;
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                if (!queue_receive(request, target, 801, 40, child, old_version) ||
+                    request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 191;
+                volatile unsigned *audio = map_shared(task, reply, request[7], 65536);
+                if (!audio || audio[0] != child + pass || (pass && first_audio[0] != audio[0]) ||
+                    call(-18, task, request[7], 0, 0, 0, 0)) return 192;
+                if (!pass) first_audio = audio;
+                audio[16383] = ~(child + pass);
+                unsigned ready[] = {18,24,request[2],0,0,802};
+                if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 193;
             }
             unsigned displacement = child == 2 ? 32 : 1;
             for (unsigned i = 0; i < 2; ++i) {

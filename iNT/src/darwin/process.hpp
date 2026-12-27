@@ -2878,6 +2878,7 @@ class Process {
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
         bool readOnly = true;
+        bool anonymous = true;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p)) return krAddress;
             const auto& page = pages.at(p);
@@ -2891,6 +2892,7 @@ class Process {
                 return krUnsupported;
             if (!page.releasable || page.permanent || page.media || (page.maximum & 4))
                 return krUnsupported;
+            if (page.fileBacked || page.purgeState) anonymous = false;
             if (filePages && page.fileBacked) {
                 if (filePages->empty()) filePages->resize(size / kPage);
                 (*filePages)[(p - source) / kPage] = 1;
@@ -2899,7 +2901,12 @@ class Process {
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
-        const bool sessionShare = sessionAddress && (dataShare || (access == 1 && pages.at(source).purgeState));
+        // A plain masked RW share (0x400043) still requires whole pages.
+        // Keep it distinct from data-address and purgeable mappings. It
+        // needs a live section for transport, never a private byte snapshot.
+        const bool maskedWritable = masked && anonymous && access == 3 && !dataShare;
+        const bool sessionShare = sessionAddress &&
+            (dataShare || maskedWritable || (access == 1 && pages.at(source).purgeState));
         if (fresh && sessionShare) {
             transport = ports.readerMapping(*sessionAddress, uint32_t(size), dataOffset);
             if (!transport) return krSpace;
