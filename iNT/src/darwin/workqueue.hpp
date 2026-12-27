@@ -13,8 +13,32 @@
 #include <utility>
 
 namespace iuwp {
+// XNU event_private.h pressure flags. Translate host physical headroom
+// into guest transitions with hysteresis around the two thresholds.
+struct MemoryPressure {
+    static constexpr uint32_t normal = 1, warning = 2, critical = 4;
+    static constexpr uint32_t supported = normal | warning | critical;
+    static uint32_t level(uint64_t free, uint64_t total, uint32_t previous) {
+        if (!total || free > total) return previous;
+        if (free < total / 8 || (previous == critical && free < total / 8 + total / 32))
+            return critical;
+        if (free < total / 4 || (previous != normal && free < total / 4 + total / 32))
+            return warning;
+        return normal;
+    }
+    static uint32_t sample(uint32_t previous) {
+        MEMORYSTATUSEX info{};
+        info.dwLength = sizeof info;
+        return GlobalMemoryStatusEx(&info) ? level(info.ullAvailPhys, info.ullTotalPhys, previous) : previous;
+    }
+};
+
 class Workqueue {
+    static constexpr int16_t memoryStatus = -14;
+    uint32_t (*samplePressure)(uint32_t) = MemoryPressure::sample;
 public:
+    Workqueue() = default;
+    explicit Workqueue(uint32_t (*sample)(uint32_t)) : samplePressure(sample) {}
     struct Event {
         uint64_t ident;
         int16_t filter;
@@ -268,7 +292,7 @@ private:
         auto e = request;
         bool network = e.filter == -1 || e.filter == -2 || e.filter == -13;
         if (e.filter != -10 && e.filter != -8 && e.filter != -17 && e.filter != -7 &&
-            e.filter != -4 && e.filter != proc && !network)
+            e.filter != -4 && e.filter != proc && e.filter != memoryStatus && !network)
             return ENOTSUP_;
         auto it = std::find_if(notes.begin(), notes.end(), [&](const Note& n) {
             return n.loop == loop && n.event.filter == e.filter && n.event.ident == e.ident
@@ -316,6 +340,32 @@ private:
                 return EINPROGRESS_;
             }
             notes.erase(it);
+            return 0;
+        }
+        if (e.filter == memoryStatus) {
+            // Pressure transitions only. MSL, per-process limits and swap
+            // have distinct sources and cannot use host pressure events.
+            if (e.fflags & ~MemoryPressure::supported) return ENOTSUP_;
+            if (it == notes.end() && !(e.flags & add)) return ENOENT_;
+            if (e.flags & add) {
+                if (!e.fflags) return EINVAL_;
+                if ((e.flags & vanished) && (e.flags & dispatch2) != dispatch2) return EINVAL_;
+                if (it == notes.end() && notes.size() >= 4096) return ENOMEM_;
+                bool enabled = !(e.flags & disable) && (it == notes.end() || it->enabled || (e.flags & enable));
+                e.flags = (e.flags & ~(add | enable | disable | receipt)) | clear;
+                if (!qos(e.qos)) e.qos = manager;
+                e.data = 0;
+                for (auto& field : e.ext) field = 0;
+                Note note{e, enabled, false, false, loop};
+                note.observed = it == notes.end() ? MemoryPressure::normal : it->observed;
+                note.deadline = Clock::now();
+                if (it == notes.end()) notes.push_back(note);
+                else *it = note;
+            } else if (e.flags & disable) it->enabled = false;
+            else if (e.flags & enable) {
+                it->enabled = true;
+                it->deadline = Clock::now();
+            }
             return 0;
         }
         if (e.filter == proc && (e.flags & add)) {
@@ -476,7 +526,19 @@ private:
     // Only one worker can service a given workqueue event bucket at a time.
     // Ordinary requests remain runnable while the callback processes its list.
     template<class P>
-    static bool active(Note& n, P& p) {
+    bool active(Note& n, P& p) const {
+        if (n.event.filter == memoryStatus && n.enabled && !n.deleting && !n.active &&
+            Clock::now() >= n.deadline) {
+            const auto level = samplePressure(n.observed);
+            if (level != n.observed) {
+                n.observed = level;
+                n.pending = level & n.event.fflags;
+                n.active = n.pending != 0;
+                if (n.active && p.ports.trace)
+                    std::fprintf(stderr, " memory-pressure=%u", level);
+            }
+            n.deadline = Clock::now() + std::chrono::seconds(1);
+        }
         if (n.event.filter == proc && n.enabled && !n.deleting && !n.active && Clock::now() >= n.deadline) {
             if (n.peerExit) {
                 if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
@@ -564,7 +626,7 @@ public:
     Time nextTimer() const {
         auto next = Time::max();
         if (opened) for (auto& n : notes)
-            if (n.enabled && (n.event.filter == -7 || n.event.filter == proc || n.network() ||
+            if (n.enabled && (n.event.filter == -7 || n.event.filter == proc || n.event.filter == memoryStatus || n.network() ||
                 (n.watch && !n.watch->gone && !n.watch->deleted)) &&
                 n.deadline < next && available(n))
                 next = n.deadline;
@@ -610,7 +672,7 @@ private:
             auto& n = *current;
             if (n.loop != loop || !active(n, p) || (!loop && eventClass(n.event.qos) != c)) continue;
             auto& e = events.emplace_back(n.event);
-            if (e.filter == proc) {
+            if (e.filter == proc || e.filter == memoryStatus) {
                 e.fflags = n.pending;
                 n.pending = 0;
             }

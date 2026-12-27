@@ -119,6 +119,56 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkPressureEvents(Process& process, WindowsMemory& memory, uint64_t base) {
+    using namespace idroid::darwin;
+    using namespace idroid::gen;
+    using Pressure = MemoryPressure;
+    require(Pressure::level(32, 128, 1) == 1 && Pressure::level(31, 128, 1) == 2);
+    require(Pressure::level(33, 128, 2) == 2 && Pressure::level(36, 128, 2) == 1);
+    require(Pressure::level(15, 128, 2) == 4 && Pressure::level(19, 128, 4) == 4);
+    require(Pressure::level(20, 128, 4) == 2 && Pressure::level(0, 0, 4) == 4);
+    static uint32_t level;
+    level = Pressure::normal;
+    Workqueue work([](uint32_t) { return level; });
+    require(!work.syscall(process, B_workq_open, {}).error);
+    auto change = [&](uint16_t flags, uint32_t mask) {
+        Workqueue::Event e{17, -14, flags, 0, 42, mask, 0, 998, {123}};
+        memory.write(base, &e, sizeof e);
+        return work.syscall(process, B_kevent_id, {9, base, 1, 0, 0, 0, 0, 0x402});
+    };
+    auto checkEvent = [&](uint32_t expected) {
+        auto result = work.syscall(process, B_kevent_id, {9, 0, 0, base, 1, 0, 0, 0x401});
+        require(!result.error && result.value == (expected ? 1u : 0u));
+        if (!expected) return;
+        Workqueue::Event e{};
+        memory.read(base, &e, sizeof e);
+        require(e.ident == 17 && e.filter == -14 && (e.flags & 32) && e.udata == 42);
+        require(e.fflags == expected && !e.data && !e.ext[0]);
+    };
+    require(change(1, 0xf0000000).value == ENOTSUP_);
+    require(change(1, 0x18).value == ENOTSUP_);
+    require(!change(1, 3).error);
+    checkEvent(0);
+    require(work.nextTimer() != std::chrono::steady_clock::time_point::max());
+    level = Pressure::warning;
+    require(!change(4, 0).error);
+    checkEvent(2);
+    checkEvent(0);
+    require(!change(8, 0).error);
+    level = Pressure::critical;
+    checkEvent(0);
+    require(!change(4, 0).error);
+    checkEvent(0);
+    level = Pressure::normal;
+    require(!change(4, 0).error);
+    checkEvent(1);
+    require(!change(2, 0).error && change(2, 0).value == ENOENT_);
+    level = Pressure::critical;
+    require(!change(1 | 16, 4).error);
+    checkEvent(4);
+    checkEvent(0);
+}
+
 static void checkTimezoneLinks() {
     namespace fs = std::filesystem;
     using namespace idroid::darwin;
@@ -674,6 +724,7 @@ int main() {
         require(!allocation.error);
         auto base = allocation.value;
         if (!pass) checkHardwareSysctls(process, memory, base);
+        checkPressureEvents(process, memory, base);
         // This backend handles traps synchronously. An empty queue can
         // be queried, but a request to sleep must not report success.
         auto queue = process.syscall(idroid::gen::B_kqueue, {});
