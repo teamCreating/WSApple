@@ -5,6 +5,17 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_service_configuration_trees(self):
+        paths = ["System/Library/replicatord/clientDescriptors/com.apple.placeholdersyncservicesd.client.plist",
+                 "System/Library/PerfPowerTelemetry/MetadataReports/com.apple.powerexperienced.metadata.plist",
+                 "System/Library/RunningBoard/runningboardEntitlementsConfiguration.plist",
+                 "System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.TERMINUS_COMPANION_APL.plist"]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        for invalid in ("System/Library/Trial/Defaults/config", "System/Library/replicatord2/file",
+                        "System/Library/Sandbox/Profiles/../../other"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files([invalid]))
+
     def test_service_trees_preserve_nested_paths(self):
         paths = ["System/Library/SyncBundles/Apps.syncBundle/Apps",
                  "System/Library/UserEventPlugins/Event.plugin/_CodeSignature/CodeResources",

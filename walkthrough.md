@@ -3095,3 +3095,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 23:21:44 +08:00 | 通过启动会话传递已 unlink 的读写临时文件
 
 解决第 34 轮 biomed 创建匿名文件后无法通过 XPC 转交的问题。在恢复受管理的子进程前，监督进程按启动 PID 和审计代次一次性绑定仅含 PROCESS_DUP_HANDLE 权限的工作进程引用。使用现有 WSM 文件端口维持队列引用和共享偏移，不重开旧路径。仅接受已验证平台进程在系统数据卷上无保护、已解除链接的普通读写文件，排除追加和非阻塞方式。新增 --temp-fileports 独立校验桥接库哈希。37 项 IPC、36 项桥接、91 项 Python、native_memory 和 trust_ports 四组测试通过，包括错误代次、重复绑定、排队期间原句柄关闭、共享游标与最终回收。
+
+## 2026-12-27 23:30:53 +08:00 | 从 24C69 扩展提取后台服务配置和同步客户端描述
+
+按 D27AP OS 卷实际清单新增 24 组服务资源，包含 replicatord 8 份客户端配置、PerfPowerTelemetry 34 份元数据、RunningBoard、BackBoard、LifecyclePolicy、Trial、FeatureFlags 等。受限目录共 3317 个文件，支持文件增加 2223 份，达到 15150/15240，复核 1940 项注册和 1926 个程序路径，仍缺 8 个，保留非零退出。AppPlaceholders 下存在 Windows 不支持的星号文件名，未放宽路径校验。92 项 Python 测试通过。第 35 轮已验证临时文件的导出和导入，无 objc-fatal，biomed 随后在 setFileLimitWithError: 的失败分支中断；占位服务在收到容器回复后仍报未提供沙盒令牌，新增描述文件不代表已经解决。

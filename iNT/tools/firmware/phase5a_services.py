@@ -12,8 +12,13 @@ VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 DRIVERS = "System/Library/DriverExtensions"
 SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
-    "Accounts", "HIDPlugins", "MediaStreamPlugins", "PairedSyncServices", "PreferencesSyncBundles",
-    "SpringBoardPlugins", "StreamingExtractorPlugins", "SyncBundles", "UserEventPlugins",
+    "Accounts", "AppRemovalServices", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet",
+    "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
+    "DuetKnowledgeBase", "EventTimingProfiles", "FeatureFlags", "HIDPlugins", "KerberosPlugins",
+    "LifecyclePolicy", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
+    "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
+    "StreamingExtractorPlugins", "SyncBundles", "SystemConfiguration", "SystemStatus",
+    "Trial/NamespaceDescriptors", "UserEventPlugins", "UserManagement", "UserNotifications", "replicatord",
 ))
 
 
@@ -290,16 +295,13 @@ def populate(args):
             metadata.update(models)
         metadata.update(driver_resources(args))
         plugins = set(service_tree_files(os_listing(args, SERVICE_TREES, "-list-files")))
-        print(f"Service plug-in and sync resources: {len(plugins)}")
+        print(f"Service configuration and plug-in resources: {len(plugins)}")
         metadata.update(plugins)
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
                          "/System/Library/DarwinDirectory/system/recordStore.data",
                          "/private/var/db/DarwinDirectory/local/recordStore.data",
-                         "/System/Library/ThermalMonitor/D27AP-Info.plist",
-                         "/System/Library/PowerExceptions/PerfPowerRules.json",
-                         "/System/Library/Sandbox/Profiles/com.apple.doorsd.sb",
-                         "/System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.TERMINUS_COMPANION_APL.plist"))
+                         "/System/Library/ThermalMonitor/D27AP-Info.plist"))
         metadata.update(("/usr/share/icu/icutzformat.txt", "/usr/share/icu/icudt78l.dat",
                          "/System/Library/xpc/extensions.plist", "/System/Library/xpc/extensions.plist.sig",
                          "/System/Library/xpc/foreground_user_endpoints.plist", "/usr/libexec/ThermalModelParameters.plist"))
