@@ -134,6 +134,18 @@ static int boot_creation_modes(void) {
     long fd = call(463, dir, name, 0xa02, 0666, 0, 0);
     if (dir < 0 || fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
         call(6, fd, 0, 0, 0, 0, 0) || call(60, 0777, 0, 0, 0, 0, 0) != 0027) return 145;
+    // Reject malformed or unsupported ACLs without applying a partial chmod.
+    unsigned security[17] = {0};
+    const unsigned none = 0xffffff9b;
+    if (call(282, folder, none, none, 0700, (word)security, 0) != -22) return 148;
+    security[0] = 0x012cc16d;
+    security[9] = 129;
+    if (call(283, dir, none, none, 0700, (word)security, 0) != -22) return 148;
+    security[9] = 1;
+    if (call(282, folder, none, none, 0700, (word)security, 0) != -45 ||
+        call(339, dir, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0750 ||
+        call(283, dir, none, none, 0700, 0, 0) ||
+        call(339, dir, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0700) return 149;
     // O_CREAT on a preexisting file must not change its permissions.
     fd = call(5, (word)"/var/mask-test/item", 0x202, 0, 0, 0, 0);
     if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||

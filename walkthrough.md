@@ -3151,3 +3151,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:00:53 +08:00 | Honor process umask on boot data creation and preserve it through spawn and exec
 
 第42轮321次 umask 均为 ENOSYS。改为记录每进程低九位并返回前值，普通、相对、受保护和 guarded 创建以及目录创建使用掩码，已存在文件不重置，显式0000与未设置区分。spawn 复制并经 exec 保留。合成 ARM64 客体在42宿主退出144，43宿主通过 system_data、identity、registered_memory、spawns_and_waits_for_child、nested_spawn 和 Windows 原生内存测试。
+
+## 2026-12-28 01:14:15 +08:00 | Decode Darwin extended permission requests before changing boot metadata
+
+对比42和43轮，容器根权限0755后设置 ACL 的 chmod_extended 调用未实现，部分子目录创建被拒。按本地 Darwin kauth.h 解析有界 filesec，支持不更改属主且无 ACL 的模式变更。拒绝畸形头及暂未支持的 ACL，不进行部分更新。回归测试在43宿主退出148，在44宿主 system_data 和 identity 均通过。

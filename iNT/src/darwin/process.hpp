@@ -2369,6 +2369,46 @@ class Process {
         return files.setTimes(path, times[0], times[1]);
     }
 
+    Result changeExtendedMode(const Args& a, bool byPath) {
+        using namespace idroid::darwin;
+        // XNU kauth_filesec has a fixed header followed by acl_entrycount
+        // entries. Never apply a mode or ownership change partially.
+        constexpr uint32_t noId = UINT32_MAX - 100;
+        if (a[4]) {
+            struct Header {
+                uint32_t magic;
+                uint8_t owner[16], group[16];
+                uint32_t count, flags;
+            } header{};
+            struct Entry { uint8_t principal[16]; uint32_t flags, rights; };
+            static_assert(sizeof(Header) == 44 && sizeof(Entry) == 24);
+            if (!copyIn(a[4], &header, sizeof header)) return {EFAULT_, true};
+            if (header.magic != 0x012cc16d || (header.count != UINT32_MAX && header.count > 128))
+                return {EINVAL_, true};
+            if (byPath) {
+                std::string path;
+                auto read = copyPath(a[0], path);
+                if (read.error) return read;
+            }
+            if (ports.trace) std::fprintf(stderr, " filesec=%x/%x", header.count, header.flags);
+            if (header.count != UINT32_MAX) {
+                for (uint32_t i = 0; i < header.count; ++i) {
+                    Entry entry{};
+                    if (!copyIn(a[4] + sizeof header + i * sizeof entry, &entry, sizeof entry))
+                        return {EFAULT_, true};
+                    if (ports.trace && i < 8) {
+                        std::fprintf(stderr, " ace=%x/%x/", entry.flags, entry.rights);
+                        for (auto byte : entry.principal) std::fprintf(stderr, "%02x", unsigned(byte));
+                    }
+                }
+            }
+            return {ENOTSUP_, true};
+        }
+        if (uint32_t(a[1]) != noId || uint32_t(a[2]) != noId || uint32_t(a[3]) == UINT32_MAX)
+            return {ENOTSUP_, true};
+        return changeMode(a[0], uint32_t(a[3]), byPath);
+    }
+
     Result changeMode(uint64_t target, uint32_t mode, bool byPath,
                       int32_t dir = idroid::darwin::AT_FDCWD_) {
         using namespace idroid::darwin;
@@ -4338,6 +4378,8 @@ public:
             if (uint32_t(a[4]) & ~uint32_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
             return changeOwner(a[1], uint32_t(a[2]), uint32_t(a[3]), true, int32_t(a[0]));
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
+        case B_chmod_extended: case B_fchmod_extended:
+            return changeExtendedMode(a, number == B_chmod_extended);
         case B_fchmodat:
             if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
             return changeMode(a[1], uint32_t(a[2]), true, int32_t(a[0]));
