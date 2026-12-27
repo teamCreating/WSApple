@@ -999,6 +999,13 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 // Windows process object even when launchd reaps and reuses the slot.
 static bool checkBootWorkers() {
     using namespace iuwp::system_process;
+    static_assert(BootWorkers::capacity > MAXIMUM_WAIT_OBJECTS);
+    BootWorkers full;
+    for (uint32_t i = 0; i < BootWorkers::capacity; ++i)
+        if (!full.publish(i + 2, GetCurrentProcessId())) return false;
+    if (full.publish(999, GetCurrentProcessId())) return false;
+    full.retire(BootWorkers::capacity + 1);
+    if (!full.publish(999, GetCurrentProcessId()) || !full.open(999)) return false;
     BootWorkers workers;
     if (workers.open(1) || workers.open(16) || workers.publish(1, GetCurrentProcessId())) return false;
 

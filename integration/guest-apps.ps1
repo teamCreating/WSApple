@@ -5,7 +5,7 @@ param(
     [string]$RustBin,
     [string]$IosSysroot,
     [string]$IosBuild = "$PSScriptRoot/../iNT/build",
-    [ValidateRange(2, 64)][int]$BootProcessLimit,
+    [ValidateRange(2, 128)][int]$BootProcessLimit,
     [ValidateRange(1, [int]::MaxValue)][int]$BootTimeoutMs,
     [ValidateRange(1, [long]::MaxValue)][long]$BootInstructionLimit,
     [string]$BootDisplay,

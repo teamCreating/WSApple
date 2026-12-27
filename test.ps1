@@ -20,7 +20,7 @@ param(
     [string]$PortableZip,
     [ValidateRange(1, 20)][int]$Repeat = 3,
     [ValidateRange(0, 64)][int]$ActivationRepeat = 0,
-    [ValidateRange(2, 64)][int]$BootProcessLimit,
+    [ValidateRange(2, 128)][int]$BootProcessLimit,
     [string]$RuntimeRoot,
     [string]$RustBin,
     [string]$IosSysroot,

@@ -459,7 +459,7 @@ struct Child {
 // a boot. Keep each binding until wait reaps the process, so its Windows
 // process object stays pinned while another worker opens a wait handle.
 struct BootWorkers {
-    static constexpr uint32_t capacity = 64;
+    static constexpr uint32_t capacity = 128;
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};
@@ -660,9 +660,13 @@ public:
         DWORD count = 0;
         for (const auto& record : children) {
             boot->workers.retire(record.pid);
-            if (record.process && count < handles.size() &&
-                WaitForSingleObject(record.process.get(), 0) == WAIT_TIMEOUT)
+            if (record.process && WaitForSingleObject(record.process.get(), 0) == WAIT_TIMEOUT) {
                 handles[count++] = record.process.get();
+                if (count == handles.size()) {
+                    WaitForMultipleObjects(count, handles.data(), TRUE, 5000);
+                    count = 0;
+                }
+            }
         }
         if (count) WaitForMultipleObjects(count, handles.data(), TRUE, 5000);
         for (size_t i = 0; i < memberCount; ++i)
@@ -824,16 +828,26 @@ public:
         using namespace std::chrono;
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles;
         DWORD count = 0;
-        for (auto& child : children)
-            if (WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT)
+        // Reserve the message slot. For large sessions the caller polls all
+        // child states on each wake, including handles beyond the Win32 limit.
+        const auto slots = handles.size() - (message ? 1u : 0u);
+        bool overflow = false;
+        for (auto& child : children) {
+            if (WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT) {
+                if (count == slots) {
+                    overflow = true;
+                    break;
+                }
                 handles[count++] = child.process.get();
+            }
+        }
         if (!count) return false;
         const auto messageIndex = count;
         if (message && count < handles.size()) handles[count++] = message;
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
         if (remaining <= 0) return false;
         auto result = WaitForMultipleObjects(count, handles.data(), FALSE,
-                                             DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
+                                             DWORD(std::min<int64_t>(remaining, overflow ? 10 : INFINITE - 1)));
         return messageIndex < count && result == WAIT_OBJECT_0 + messageIndex;
     }
 

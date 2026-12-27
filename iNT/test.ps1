@@ -14,7 +14,7 @@ param(
     [string]$BootSysroot,
     [string]$PortableZip,
     [ValidateRange(1, 20)][int]$Repeat = 3,
-    [ValidateRange(2, 64)][int]$BootProcessLimit
+    [ValidateRange(2, 128)][int]$BootProcessLimit
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false

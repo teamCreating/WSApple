@@ -2817,3 +2817,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 16:52:52 +08:00 | 补入服务包元数据与 lockdownd 动态库
 
 在独立的 build/full5a-bundles-24C69 根中补充程序及其上层 bundle 的 Info.plist 和 CodeResources。按首轮完整根的 OS_REASON_DYLD 记录核实 libramrod.dylib 位于 SystemOS 卷，并按实际挂载路径提取。核对 2703/2715 个支持文件，仍有 8 个程序路径缺失，未屏蔽作业。Python 4 项测试通过。待用新根复测。
+
+## 2026-12-27 16:53:12 +08:00 | 扩展 Phase 5A 可选进程预算并分批等待 Windows 句柄
+
+新根实测 child-table-full=63/63 阻碍 logd、notifyd 等服务初次派生。将可选上限设为 128，保留原有默认值及作业对象限制。为消息事件留出等待槽，多余子进程由调度器每 10 ms 内重新轮询，退出时分批等待。验证 59 个 Phase 5A 离线测试及 x64 codesign 测试通过，覆盖 128 个工作槽填满、拒绝超额和回收再用。仍需实机复测，内存用量随工作进程数增加。
