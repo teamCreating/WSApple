@@ -802,8 +802,8 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None, butt
         samples.append({"line": number, "trap": "0" if outcome == "0" else "waiting"})
 
 
-def disable_missing_jobs(sysroot, data):
-    """Only seed the new /var. Leave launchd's signed job database untouched."""
+def daemon_inventory(sysroot):
+    """Group unambiguous firmware labels by executable availability."""
     with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
         config = plistlib.load(source)
     if not isinstance(config, dict) or not isinstance(config.get("LaunchDaemons"), dict):
@@ -820,7 +820,7 @@ def disable_missing_jobs(sysroot, data):
             continue
         if not isinstance(program, str) or programs.setdefault(label, program) != program:
             programs[label] = None
-    missing = {}
+    installed, missing = {}, {}
     for label, program in programs.items():
         if not program:
             continue
@@ -828,8 +828,18 @@ def disable_missing_jobs(sysroot, data):
         if path.root != "/" or ".." in path.parts or any(c in program for c in "\\:\0"):
             continue
         candidate = sysroot.joinpath(*path.parts[1:])
-        if candidate.resolve().is_relative_to(sysroot) and not candidate.exists():
+        if not candidate.resolve().is_relative_to(sysroot):
+            continue
+        if candidate.is_file():
+            installed[label] = program
+        elif not candidate.exists():
             missing[label] = program
+    return installed, missing
+
+
+def disable_missing_jobs(sysroot, data):
+    """Only seed the new /var. Leave launchd's signed job database untouched."""
+    _, missing = daemon_inventory(sysroot)
     output = data / "db/com.apple.xpc.launchd/disabled.plist"
     output.parent.mkdir(parents=True)
     with output.open("xb") as stream:
@@ -1976,9 +1986,12 @@ def direct_keybag_launches(folder, service, spawns, ambiguous):
         service.setdefault("directLaunches", []).append(record)
 
 
-def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False):
+def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False, installed=None):
+    # Firmware labels extend the observation set. Built-in image expectations
+    # and the first-boot readiness criteria must remain independent of it.
+    expected = {**(installed or {}), **SERVICES}
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
-                for name, path in SERVICES.items()}
+                for name, path in expected.items()}
     result = {"services": services, "applications": {}}
     diagnostics = []
     spawns = {}
@@ -2050,7 +2063,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         for attempt in service["attempts"]:
             pid, proxy = attempt["pid"], attempt["viaProxy"]
             program, attempt["spawnLine"] = spawns.get(pid, (None, None))
-            if not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
+            if pid in ambiguous or not result["launchdVerified"] or program != (PROXY if proxy else service["path"]):
                 attempt.update(imageVerified=False, proxyVerified=False,
                                error="Missing matching launchd identity or successful spawn")
                 continue
@@ -2121,6 +2134,8 @@ def main(argv=None):
     parser.add_argument("--prepare-home-prefs", action="store_true",
                         help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
                              "to the Home Screen with 8-bit BGRA framebuffer")
+    parser.add_argument("--track-installed-daemons", action="store_true",
+                        help="correlate installed LaunchDaemons with spawn, worker image and dyld evidence")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
@@ -2281,7 +2296,9 @@ def main(argv=None):
             except subprocess.TimeoutExpired as error:
                 report.update(timedOut=True, error=str(error))
         # Host-managed touch snapshots are not panel captures or window paints.
+        installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
         report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
+                                   installed=installed,
                                    window=args.window,
                                    capture_window=args.capture_window_frame))
         report["exitClassification"] = classify_runtime_exit(report)

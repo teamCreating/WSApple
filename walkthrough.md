@@ -2875,3 +2875,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 18:55:26 +08:00 | 记录 24C69 服务回归边界与最后通过的 powerd 副本
 
 从第一批副本单独补入 PerfPowerServices，build/phase5a-perfpower-03 中确认 powerd 和 PerfPowerServices 均进入目标程序，未观察到反复重启，但仍未见首帧，电源日志的 XPC 服务查询有失败。保留 build/regression-24C69-powerd 为当前通过的开发副本，两组未通过的测试根独立保存，不提升为基线。复核采集器 60 项、回归 4 项和固件服务 6 项测试全部通过。
+
+## 2026-12-27 18:58:28 +08:00 | 按固件服务清单核验实际启动的守护进程
+
+为 24C69 的回归采集器启用 --track-installed-daemons，按 launchd.plist 中无冲突的标签与路径关联启动、代理、目标映像和 dyld 注册。排除 PID 重复的启动记录，保留原始关键服务列表和图像验收条件，避免把已复制但未启动的服务误报为已验证。61 项采集器测试通过，包括仅代理、错误映像、按需未启动及固件路径不能覆盖原始验收目标。

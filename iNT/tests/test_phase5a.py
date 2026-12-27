@@ -1002,6 +1002,21 @@ class BootEvidence(unittest.TestCase):
             with self.subTest(server=bad):
                 self.assertIsNone(inspect(client, bad))
 
+    def test_installed_daemon_requires_worker_exec_and_dyld(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        label, program = "com.apple.powerd", "/System/Library/CoreServices/powerd.bundle/powerd"
+        (self.folder / "startup.stderr.log").write_text(
+            STARTUP.replace("com.apple.backboardd", label), encoding="utf-8")
+        for target, valid in (("", False), (BACK_IMAGE, False), (image(45, program, 57), True)):
+            (workers / "45.stderr.log").write_text(PROXY_IMAGE + target, encoding="utf-8")
+            report = phase5a.inspect_boot(self.folder, [UUID], installed={label: program, "idle": "/bin/idle",
+                                                                        "com.apple.SpringBoard": "/wrong"})
+            self.assertEqual(report["services"][label]["imageVerified"], valid)
+            self.assertFalse(report["services"]["idle"]["imageVerified"])
+            self.assertEqual(report["services"]["com.apple.SpringBoard"]["path"], SPRING)
+            self.assertFalse(report["targetImagesVerified"])
+
     def test_launchd_correlation(self):
         workers = self.folder / "workers"
         workers.mkdir()

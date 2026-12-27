@@ -69,7 +69,7 @@ def main():
                "--evidence-dir", args.evidence, "--window", "--capture-window-frame", "--display", "390x844@3",
                "--boot-clock-divisor", "4", "--boot-process-limit", "64", "--instruction-limit", "600000000000",
                "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
-               "--disable-missing-jobs"]
+               "--disable-missing-jobs", "--track-installed-daemons"]
     if args.evidence.exists():
         parser.error("Use a fresh evidence directory")
     run = subprocess.run(command, env=env)
