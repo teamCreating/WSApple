@@ -766,3 +766,53 @@ The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
 swipe handling, Home Screen readiness or full service compatibility.
 Keep the power logging candidates separate until they pass the same check.
+
+### Expanded boot routing and capacity diagnostics (24C69)
+
+Keep the battery runtime and its 164.281 s RTX 3050 capture pinned. The
+expanded candidate uses the same firmware job policy across process limits.
+The host process limit includes launchd. A limit of 128 therefore permits
+127 children. Runs 49 onward use a separate evidence directory on D:.
+
+* `--indexed-notifications` reproduces the bridge used by run 49.
+* `--short-scans` selects the run 50/51 bridge. Sender and fileport scans
+  return as soon as every candidate has a live holder.
+* `--handoff-wake` selects the run 52 bridge. A transferred receive right
+  with a nonempty queue signals the new owner's event. This option also
+  records host queue activity for message IDs 0x5b9175 and 0x5b91d9.
+
+In `ipc-waits.json`, match kernelRoutes by sequence within one boot.
+An enqueue owner can differ from the eventual receiver. An enqueue with
+no observed dequeue at cutoff leaves delivery unknown. Confirm a reply
+against both worker traces, since the same port can be reused. No host
+queue sequence or owner is added to the guest packet.
+
+`boot-timing.json` groups launchd clock intervals into 20-second windows.
+The time covering a spawn includes unrelated work and host scheduling.
+The report retains the last complete cumulative poll sample per worker.
+The fullTable count and spawnPressure errors measure different things.
+The latter uses the recent errors retained in phase5a.json, including
+services that succeeded on a different attempt. Run the following on an
+existing evidence directory to refresh the analysis without starting a boot.
+
+```powershell
+$run = 'D:/iUWP-build/build/phase5a-all-53'
+iNT/.venv/Scripts/python.exe -B iNT/tests/boot_timing.py $run
+iNT/.venv/Scripts/python.exe -B iNT/tests/boot_ipc_waits.py $run --reference build/phase5a-battery-06
+iNT/.venv/Scripts/python.exe -B iNT/tests/springboard_progress.py build/phase5a-battery-06 $run
+```
+
+Runs 49 and 50 reached eight SpringBoard events. Run 51 was interrupted
+by the commit guard. Runs 52 and 53 at 128 processes reached 41 events,
+including a successful AppleKeyStore lookup and two exchanges with
+backboardd. Run 52 produced phase5a.json before the resource guard
+interrupted collection. In run 53, dmd failed to spawn with error 35
+and SpringBoard requested com.apple.dmd.policy. The host also reached
+127 children. The 32 MiB translation cache limit applied to background
+workers in run 53. Run 54 at 144 processes hit the physical memory guard.
+None of these runs established a panel frame.
+
+In the battery reference, dasd requested the thermalprediction service
+before batteryintelligenced launched. In runs 52 and 53 the last observed
+dasd lookup was com.apple.coreduetd.context. No batteryintelligenced
+spawn attempt was recorded. Check demand separately from spawn failure.
