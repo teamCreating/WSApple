@@ -77,8 +77,16 @@ UIKIT_SPAWN = re.compile(
 APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
                       rf"path=/Applications/({'|'.join(APP_IDS)})\.app/(Info\.plist|\1) -> [0-9a-f]{{1,8}}")
 # Count cold scan progress independently of the small app acceptance set.
-LS_INFO_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
-                          r"path=/Applications/([^/\r\n]{1,251})\.app/Info\.plist -> [0-9a-f]{1,8}")
+LS_BUNDLE_ROOTS = {
+    "Applications": ".app",
+    "System/Library/CoreServices": ".app",
+    "System/Library/Frameworks": ".framework",
+    "System/Library/PrivateFrameworks": ".framework",
+    "System/Library/ExtensionKit/Extensions": ".appex",
+}
+LS_INFO_OPEN = re.compile(
+    r"pc=[0-9a-f]{1,16} (?:open\[5\]|open_nocancel\[398\]) [0-9a-f]{1,16} [0-9a-f]{1,8} 0 "
+    rf"path=/({'|'.join(map(re.escape, LS_BUNDLE_ROOTS))})/([^/\r\n]{{1,255}})/Info\.plist -> [0-9a-f]{{1,8}}")
 LS_TRIM = re.compile(r"boot-idle-trim resident-mib=\d+ available-mib=\d+")
 # 24C69 lsd commits each store by renaming a sibling file in its own container.
 LS_RENAME = re.compile(
@@ -1823,9 +1831,11 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         elif lsd and current and current["dyldLine"] and len(images) == target_index + 1:
             if STOP.fullmatch(line) or " exit[1] " in line:
                 lsd = False
-            elif " open[5] " in line:
+            elif " open[5] " in line or " open_nocancel[398] " in line:
                 if match := LS_INFO_OPEN.fullmatch(line):
-                    scanned.setdefault(match[1], number)
+                    root, bundle = match.groups()
+                    if bundle.endswith(LS_BUNDLE_ROOTS[root]):
+                        scanned.setdefault(root, {}).setdefault(bundle, number)
                 if match := APP_OPEN.fullmatch(line):
                     field = "infoLine" if match[2] == "Info.plist" else "executableLine"
                     opened.setdefault(match[1], {}).setdefault(field, number)
@@ -1905,10 +1915,15 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     if result["imageVerified"] and target["uid"] == target["gid"] == 501:
         # Keep lsd file access separate from strings seen in the final stores.
         if scanned:
-            result["applicationScan"] = {
-                "distinctInfoPlists": len(scanned), "firstLine": min(scanned.values()),
-                "lastNewLine": max(scanned.values()), "idleTrims": trims,
+            result["bundleScans"] = {
+                root: dict(distinctInfoPlists=len(entries), firstLine=min(entries.values()),
+                           lastNewLine=max(entries.values()))
+                for root, entries in scanned.items()
             }
+            if "Applications" in scanned:
+                result["applicationScan"] = dict(result["bundleScans"]["Applications"], idleTrims=trims)
+        if stores:
+            result["cacheRenameLines"] = {scope: pair[0] for scope, pair in stores.items()}
         if opened:
             result["applicationOpens"] = opened
         if path.parent.name == "workers":

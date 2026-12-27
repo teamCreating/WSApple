@@ -860,6 +860,22 @@ class BootEvidence(unittest.TestCase):
                       proxy + service.replace("platform=1", "platform=0") + info):
             self.assertNotIn("applicationScan", inspect(trace))
 
+    def test_launch_services_tracks_system_bundles_after_application_scan(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        trace = image(24, phase5a.PROXY, 37) + image(24, lsd, 38)
+        root = "System/Library/ExtensionKit/Extensions"
+        for bundle in ("Applications/Demo.app", "System/Library/CoreServices/Demo.app",
+                       f"{root}/One.appex", f"{root}/One.appex", f"{root}/Wrong.app",
+                       f"{root}/Nested/Two.appex", f"{root}/Two.appex"):
+            trace += f"pc=abc open_nocancel[398] ab 4 0 path=/{bundle}/Info.plist -> 4\n"
+        path.write_text(trace, encoding="utf-8")
+        report = phase5a.inspect_worker(path, 24, lsd, True)
+        self.assertEqual(report["applicationScan"]["distinctInfoPlists"], 1)
+        self.assertEqual(report["bundleScans"][root], dict(distinctInfoPlists=2, firstLine=7, lastNewLine=11))
+        self.assertEqual(report["bundleScans"]["System/Library/CoreServices"]["firstLine"], 6)
+        self.assertNotIn("cacheRenameLines", report)
+
     def test_launch_services_cache_markers_require_paired_values_in_one_observed_store(self):
         workers = self.folder / "workers"
         workers.mkdir()
