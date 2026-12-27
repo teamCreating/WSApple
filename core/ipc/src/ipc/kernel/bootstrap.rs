@@ -61,7 +61,7 @@ impl Kernel {
     // Host-verified system proxies may drop to an enabled profile, GID first.
     // Enqueue takes a copy of BootAudit under this same lock.
     pub(crate) fn drop_boot_ids(&self, task: Id, uid: u32, gid: u32) -> Kr<u32> {
-        const ENABLED: &[u32] = &[501, 272, 33, 241, 266, 64, 276, 263];
+        const ENABLED: &[u32] = &[501, 272, 33, 241, 266, 64, 276, 263, 25, 65, 278, 300];
         let mut state = self.state.lock().unwrap();
         if state.stopped || !ENABLED.contains(&gid) {
             return Err(INVALID_RIGHT);
