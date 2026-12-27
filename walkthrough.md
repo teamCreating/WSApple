@@ -3043,3 +3043,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 21:57:22 +08:00 | 补齐系统数据卷 fchownat，保留目录模式与客体身份检查
 
 第 26 轮日志显示 root logd_helper 设置 diagnostics 为 0751 后，使用 AT_SYMLINK_NOFOLLOW 移交给 272:272 时收到 ENOSYS。通过现有元数据句柄与所有权表支持绝对和目录相对路径，不改 Windows ACL。新增移交、保留模式、只读拒绝及错误标志测试。原系统数据测试仍假定 fchmodat 改成 0600 不支持，改为 fstat 分别读回 0644、0600 并验证无效请求不会改动。第 28 轮宿主及新编译的 ARM64 客体通过 test_boot_identity 和 test_boot_system_data。
+
+## 2026-12-27 22:04:04 +08:00 | 记录第 27 至 28 轮策略应用和日志目录移交验证
+
+第 27 轮 libxpc 提前异常，隔离复跑 27b 与 28 均确认 terminusd 三条策略添加并提交成功。第 28 轮 logd_helper 五次 fchownat 成功，logd 可收消息，全局仅见 liveactivitiesd 六次 SIGTRAP。108/724 个服务镜像验证、369/369 端口匹配。RTX 3050 被选中，SpringBoard 查询 RunningBoard 仍等待，指令预算耗尽未见首帧。保留原基线及验收条件，更新复跑命令与策略存储说明。

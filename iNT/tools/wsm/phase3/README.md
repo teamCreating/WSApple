@@ -156,6 +156,8 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 启用 `--expanded-services --policy-fileports` 时，回归脚本单独核对配套 DLL 和 sessiond 的哈希。桥导出 `phase3_boot_necp_policy_v1`，用私有标记 0x53 转交一个宿主管理的共享页。旧桥只能使用进程内策略对象。普通客体 OOL 消息的标记在发送时会被清除。
 
-只有签名和信任缓存均已核验、具有 `com.apple.private.necp.policies` 的系统进程才能创建会话和转换文件端口。会话保存优先级、锁定进程 PID 和审计版本。接收者不能把这一页映射到客体地址空间，也不能把导入的会话再次跨任务转发。此接口不修改 Windows 网络策略。策略安装及持锁进程异常退出后的恢复尚未实现。
+只有签名和信任缓存均已核验、具有 `com.apple.private.necp.policies` 的系统进程才能创建会话和转换文件端口。会话保存优先级、锁定进程 PID 和审计版本。接收者不能把这一页映射到客体地址空间，也不能把导入的会话再次跨任务转发。
+
+动作 1 至 6 在共享页内管理待应用和已应用的客体策略，每张表最多 64 条、7552 字节。动作 4 提交当前快照。实现只校验外层 TLV 格式并保留原始内容，不对流量求值，也不修改 Windows 网络策略。持锁进程异常退出后的恢复尚未实现。
 
 运行 `trust_ports.exe --service-bootstrap` 时，应确认输出含 `Live policy fileport survives transfer and send-right release`，旧桥会跳过这项测试。另用 `native_memory.exe` 验证锁定、关闭、重新导入和拒绝无权限的调用。

@@ -318,7 +318,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all26-host --expanded-services --policy-fileports `
+    --candidate-runtime build/regression-24C69-all28-host --expanded-services --policy-fileports `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -426,6 +426,32 @@ RunningBoard. No matching delivery to runningboardd from SpringBoard was
 observed before the 240-second timeout. Powerd and audiomxd loaded,
 batteryintelligenced and powerexperienced had no spawn attempts, and
 AppleKeyStore readiness remained false. No RTX 3050 panel paint passed.
+
+Runs 27 and 27b used host `13a019a`, SHA-256
+`ae74461fce79076198c69c93e2e3d51f756ae88dc21e1c0a1b63221dcba0a002`.
+Run 27 stopped in libxpc.dylib+0x3d02c before terminusd added policies.
+In the isolated replay, terminusd added two 97-byte policies and one
+62-byte policy, then applied the guest snapshot. The session stores the
+payloads without evaluating traffic. The replay timed out with 106 of
+724 daemon images verified and 340 of 340 port matches. The new
+`phase5a.json` field `launchdSignalExits` matched the raw count of 14 logd
+and four atc exits, deduplicated by job label and PID.
+
+Run 28 used the same firmware root and host `74fd1e8`, SHA-256
+`cbbfa240229f73f67660c1fbb3a663d8ba3e7c0992c49c474b6e2ee796c73c7d`.
+Previously logd_helper set the diagnostics directory mode to 0751 but
+fchownat returned ENOSYS. All five fchownat calls succeeded in run 28.
+Logd opened the directory and log file, then received messages from
+PIDs 96 and 98. The only recorded signal exits were six liveactivitiesd
+SIGTRAPs. There were 108 of 724 daemon images verified and 369 of 369
+port matches. Service readiness requires separate checks. Terminusd again
+added three policies and applied the snapshot. SpringBoard and runningboardd
+selected the RTX 3050 Laptop GPU. SpringBoard's RunningBoard lookup was
+still waiting, with no matching audit PID 27 or reply observed in
+runningboardd. Powerd and audiomxd loaded. Neither
+batteryintelligenced nor powerexperienced had a recorded spawn attempt.
+AppleKeyStore readiness remained false. The run exhausted its instruction
+budget without a qualifying first frame.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
