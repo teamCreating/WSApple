@@ -2807,3 +2807,9 @@ Record bounded resident pass groups in the shared Vulkan client. Flush on visibi
 Nine GPU tests passed including grouped pixel equivalence, explicit drains and readback ordering. The updated D3D12 panel passed intermediate and unhinted drawables. Rebuilt the system GPU bundle and passed the GPU worker, Phase5A-iOS, Phase5B-iOS Calculator and FileManager, Kernel, Shared and Phase5Infra. Existing device precision and host initializer warnings remain.
 
 Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapter and selection throughput changed from 29.98/14.55/24.18 to 55.23/17.32/32.71 FPS. Chart throughput fell from 90.97 to 88.27 and selection P95 worsened. Stable 60 FPS in menus remains open. See docs/ios-frame-profile.md and docs/ios-menu-df36bdb.csv for the transition markers, alternative window results and CPU costs.
+
+## 2026-12-27 18:08:19 UTC+08:00 · Compare Phigros readback and shared presentation
+
+Ran four offline iOS sessions in ABBA order with a fixed host, guest plug-in and profile. Isolated the existing readback path by omitting the optional scanout export in a test bridge. Recorded interval statistics and frame counters in docs/ios-frame-profile.md and docs/ios-phigros-scanout-2ba20eb.csv. No shipping code changed.
+
+The 光 HD 7 chart rose from 42.90 to 75.46 host paints/s. All 4,531 sampled shared chart frames used D3D12 with zero readback. Each shared run had one D2D frame with a full read during the selection-to-chart transition. Checked all four logs for queue tickets, readbacks, paint backends and scene signatures.

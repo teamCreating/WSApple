@@ -490,3 +490,73 @@ while chapters fell from 14.70 to 13.79. Chart throughput fell from
 84.46 to 73.65 in that series and by 3% in the full-size pair.
 These samples cannot isolate the effect of power or clock variation.
 Leave both switches opt-in while investigating the regressions.
+
+## Phigros readback versus shared textures on 2026-12-27
+
+[Per-run counters](ios-phigros-scanout-2ba20eb.csv) cover the installed iOS
+Phigros 4.2.0 build 5 on 24C69 and Intel Arc 130T. Four offline runs used
+fresh copies of the same profile on a private Windows desktop. The order
+was readback-2, shared-2, shared-3, readback-3. The suffix identifies the
+pair. Initial launches with a reduced sysroot reported NullGfxDevice and
+produced no usable frames. All four measured runs used the same sysroot
+with Metal.framework.
+
+The baseline isolates the compatibility path in the same host. In a separate
+copy of the bridge at 2ba20eb, rename only the optional exported function
+wsm_reims_scanout_v1 in shared.rs and build in release mode. Point WSM_REIMS_DLL
+at that DLL for Vulkan readback and D2D, and at the regular DLL for shared
+textures and D3D12. This also changes queued draw handling. The difference
+includes synchronization, queuing and desktop rendering together. SHA-256
+prefixes were 1F80F0C5974429D9 (host), B4D0B082539CA091 (Metal plug-in),
+AADC534E92071311 (readback) and D9609FE1D1C2BBCE (shared).
+
+Use the uncapped, pipelined, compressed texture and batch pass switches
+above with IUWP_PROFILE_FRAMES=1. Both modes used a 1920 × 1200 drawable
+and 1920 × 1175 client. Follow the same route to 光 HD Lv.7. Detect title,
+chapters, selection and chart by 45, 35, 48 and 30 consecutive frames with
+3, 39, 5 and 3 stage-buffer calls respectively. Wait three seconds in each
+menu and four on the chart, then sample four seconds per menu and 30 seconds
+of chart playback without note input. Readback mode also captured reference
+screenshots one second before sampling. Exclude loading and transitions
+from timing and check them separately for readback.
+
+Count each submission ID once at its first successful iNTPaint. Include
+the preceding paint for the first interval of each window. Pool intervals
+by scene across the two runs per mode and use nearest-rank percentiles.
+Guest FPS uses iNTFrame timestamps. Paint FPS measures host window throughput.
+Physical refresh, input latency, clocks and background load were uncontrolled.
+
+### Pooled window results
+
+| Scene | D2D FPS | D3D12 FPS | D2D P95 ms | D3D12 P95 ms | D2D P99 ms | D3D12 P99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Title | 23.62 | 36.80 | 73.15 | 47.58 | 94.47 | 136.25 |
+| Chapters | 11.17 | 14.40 | 134.67 | 114.14 | 176.96 | 142.77 |
+| Selection | 21.95 | 33.81 | 69.75 | 47.96 | 88.59 | 61.12 |
+| Chart | 42.90 | 75.46 | 34.31 | 18.80 | 44.45 | 25.78 |
+
+Chart throughput increased 75.9%. Median paint spacing fell from 21.75 to
+13.11 ms. Intervals exceeding 1/30 s fell from 146 of 2,576 to 12 of 4,531.
+There were still 534 intervals over 1/60 s and the worst gap was 72.07 ms.
+The two readback runs varied from 37.33 to 48.47 FPS, while shared runs
+reached 74.30 and 76.62 FPS. This is a small sample of one song. Menu
+windows were short and title P99 worsened despite higher pooled throughput.
+
+### Path verification
+
+For every submission in the four measured scenes on shared textures, the
+profiler recorded a scanout call (op 0), a queue ticket and no ReadAspect
+(op 7) or pixel-returning Draw (op 4). All observed paints in those windows
+used D3D12. This includes all 4,531 chart frames. In the baseline each
+sampled frame read 9,216,000 bytes and paints used D2D. These counters
+measure CPU pixel readback at the bridge. D3D12 still copies the shared
+resource into the DXGI back buffer on the GPU.
+
+Across both full shared sessions there were 8,451 Metal submissions and
+8,445 unique successful paint IDs, including 8,443 D3D12 and two D2D.
+The two D2D frames occurred between selection and chart (shared-2 ID 1500
+and shared-3 ID 1770). Each included one full-size read and write, with
+no scanout attempt or queued ticket. The preceding and following paints
+used D3D12. The trace does not identify the caller of the read or explain
+the entire transition delay. No other ReadAspect or pixel-returning Draw
+was recorded in either shared session.
