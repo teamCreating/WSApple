@@ -34,6 +34,12 @@ struct BootDescriptor {
 inline constexpr size_t maxBootDescriptors = 64;
 
 struct Mounts {
+    struct FileLimits {
+        static constexpr uint64_t capacity = 10240;
+        uint64_t soft = 256, hard = capacity;
+        bool valid() const { return soft <= hard && hard <= capacity; }
+    };
+    FileLimits fileLimits{};
     struct Membership {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};
@@ -96,6 +102,7 @@ struct Mounts {
         Credentials credentials{};
         bool systemService = false;
         uint32_t bootstrap = 0, registered = 0;
+        FileLimits fileLimits{};
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {

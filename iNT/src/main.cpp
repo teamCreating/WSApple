@@ -158,6 +158,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemEnvironment = paths.systemEnvironment;
         system_process::mergeSystemEnvironment(target.environment, target.systemEnvironment);
         target.systemFiles = std::move(request.files);
+        target.fileLimits = request.fileLimits;
         target.systemSignalMask = request.signalMask;
         target.systemGroup = request.group;
         target.systemSession = request.session;
@@ -274,7 +275,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
             state.arguments > maxStrings || state.environment > maxStrings || state.systemEnvironment > maxStrings ||
             (state.applicationChild && state.systemEnvironment) ||
-            state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
+            !state.fileLimits.valid() || state.descriptorCount > maxBootDescriptors || state.textBytes > maxText || !state.executable ||
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
             state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
@@ -369,6 +370,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.nanoAllocator = state.nanoAllocator;
         paths.foregroundApplication = state.foregroundApplication != 0;
         paths.systemPortHardLimit = state.portHardLimit;
+        paths.fileLimits = state.fileLimits;
         if (state.trustMapping)
             paths.bootTrust = codesign::BootTrust::adopt(reinterpret_cast<HANDLE>(state.trustMapping), state.trustBytes);
         paths.systemFiles.resize(state.descriptorCount);

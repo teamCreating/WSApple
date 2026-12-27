@@ -1449,7 +1449,7 @@ class Process {
         return {0};
     }
 
-    static Result applySpawnFileAction(std::map<uint32_t, Files::SpawnFile>& table,
+    Result applySpawnFileAction(std::map<uint32_t, Files::SpawnFile>& table,
                                        const spawn_abi::FileAction& action) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
@@ -1457,6 +1457,7 @@ class Process {
         if (fd >= Files::spawnDescriptorLimit()) return {EBADF_, true};
         auto currentFile = table.find(fd);
         if (action.kind == abi::openFile) {
+            if (fd >= files.limits().soft) return {EBADF_, true};
             auto& open = action.argument.open;
             auto end = std::find(std::begin(open.path), std::end(open.path), '\0');
             if (end == std::end(open.path)) return {ENAMETOOLONG_, true};
@@ -1480,7 +1481,7 @@ class Process {
             currentFile->second.explicitInherit = true;
         } else {
             const auto to = uint32_t(action.argument.destination);
-            if (to >= Files::spawnDescriptorLimit()) return {EBADF_, true};
+            if (to != fd && to >= files.limits().soft) return {EBADF_, true};
             auto existing = table.find(to);
             if (existing != table.end() && existing->second.guarded) return {EPERM_, true};
             auto duplicate = currentFile->second;
@@ -1634,6 +1635,7 @@ class Process {
             next.credentials = *credentials;
             next.membership = state.membership;
             next.membership.roles = membership.roles;
+            next.fileLimits = files.limits();
             auto result = replaceImage(std::move(next));
             if (!result.error) exited = true;
             return result;
@@ -1642,6 +1644,7 @@ class Process {
             if (ports.kernel.registered[1] || ports.kernel.registered[2]) return {ENOTSUP_, true};
             state.registeredBootstrap = ports.kernel.registered[0] != 0;
         }
+        state.fileLimits = files.limits();
         auto child = children->create(processRoot, systemData, path, state, args, env, descriptors,
                                       [&](BootAudit audit, bool proxy) {
                                           return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,
@@ -1684,6 +1687,7 @@ class Process {
         next.keepRegisteredMemory = surviving->registeredMemory;
         next.credentials = *credentials;
         next.membership = membership;
+        next.fileLimits = files.limits();
         auto result = replaceImage(std::move(next));
         if (!result.error) exited = true;
         return result;
@@ -4601,17 +4605,26 @@ public:
             // XNU kern_resource.c retired RLIMIT_WAKEUPS_MONITOR. No argument is read.
             if (uint32_t(a[1]) == 1) return {0};
             return {ENOTSUP_, true};
-        case B_getrlimit: {
+        case B_setrlimit: case B_getrlimit: {
             // Darwin libc asks for the POSIX variant before opening a FILE.
             // As in iDroid, use the guest descriptor table's own ceiling.
             constexpr unsigned posix = 0x1000, stack = 3, nofile = 8;
             auto resource = uint32_t(a[0]) & ~posix;
             if (resource > nofile) return {EINVAL_, true};
+            if (number == B_setrlimit) {
+                if (resource != nofile) return {ENOSYS_, true};
+                Mounts::FileLimits next{};
+                static_assert(sizeof next == 16);
+                if (!copyIn(a[1], &next, sizeof next)) return {EFAULT_, true};
+                if (ports.trace) std::fprintf(stderr, " nofile=%llu/%llu",
+                    (unsigned long long)next.soft, (unsigned long long)next.hard);
+                return files.setLimits(next, credentials && !credentials->uid);
+            }
             if (resource != nofile && resource != stack) return {ENOSYS_, true};
             // libpthread and JavaScriptCore need the main stack's actual mapped range.
-            uint64_t limit = resource == stack ? guest_hi() - stackBottom : Files::descriptorLimit;
-            uint64_t bounds[] = {limit, limit};
-            return copyOut(a[1], bounds, sizeof bounds) ? Result{0} : Result{EFAULT_, true};
+            auto bounds = files.limits();
+            if (resource == stack) bounds.soft = bounds.hard = guest_hi() - stackBottom;
+            return copyOut(a[1], &bounds, sizeof bounds) ? Result{0} : Result{EFAULT_, true};
         }
         case B_gettid: return {ESRCH_, true}; // no identity assumed with settid
         case B___mac_syscall: return queryPolicy(a);

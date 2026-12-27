@@ -115,6 +115,7 @@ struct Startup {
     Mounts::Membership membership{};
     Mounts::Credentials credentials{};
     Mounts::Login login{};
+    Mounts::FileLimits fileLimits{};
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
     uint32_t launchPersona = 0;
     uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0, systemApplication = 0;

@@ -181,6 +181,7 @@ public:
     Files& operator=(const Files&) = delete;
     ~Files() { while (!files.empty()) close(files.begin()->first); }
     void mount(const Mounts& paths) {
+        if (!paths.fileLimits.valid()) throw std::runtime_error("invalid guest file limits");
         mountRoots.clear();
         mounts = paths;
         // Fresh data volumes use tzinit's system dataset until there is
@@ -429,9 +430,26 @@ public:
         close(fd.value);
         return {EINVAL_, true};
     }
-    static constexpr uint64_t descriptorLimit = 256;
+    static constexpr uint64_t descriptorLimit = Mounts::FileLimits::capacity;
+    Mounts::FileLimits limits() const { return mounts.fileLimits; }
+    Result setLimits(Mounts::FileLimits next, bool privileged) {
+        using namespace idroid::darwin;
+        if (!next.valid()) return {EINVAL_, true};
+        if (next.hard > limits().hard && !privileged) return {EPERM_, true};
+        mounts.fileLimits = next;
+        return {0};
+    }
 private:
-    std::array<uint64_t, descriptorLimit> generations{};
+    std::vector<uint64_t> generations = std::vector<uint64_t>(descriptorLimit);
+    // Lowering the soft limit leaves high-numbered descriptors open.
+    uint64_t freeDescriptor() const {
+        uint64_t fd = 0;
+        for (const auto& entry : files) {
+            if (entry.first != fd) break;
+            ++fd;
+        }
+        return fd;
+    }
 public:
     uint64_t generation(uint64_t fd) const { return fd < descriptorLimit ? generations[fd] : 0; }
     enum class Change { mkdir, unlink, rmdir };
@@ -658,7 +676,8 @@ public:
         bool write = (flags & O_ACCMODE_) == O_RDWR_;
         if (!unlink && ((flags & ~(O_RDWR_ | O_CREAT_ | O_EXCL_ | O_CLOEXEC_)) ||
             ((flags & O_ACCMODE_) != O_RDONLY_ && !write))) return {EINVAL_, true};
-        if (!unlink && files.size() >= descriptorLimit) return {EMFILE_, true};
+        auto fd = freeDescriptor();
+        if (!unlink && fd >= limits().soft) return {EMFILE_, true};
         BootMemory::Lock lock(*pool);
         if (!lock.owner) return {EAGAIN_, true};
         auto end = pool->objects + pool->count;
@@ -684,8 +703,6 @@ public:
             auto required = write ? 6u : 4u;
             if (creds.uid && ((object->mode >> shift) & required) != required) return {EACCES_, true};
         }
-        uint64_t fd = 0;
-        while (files.contains(fd)) ++fd;
         File file{nullptr, true, write, false, 0, {}, (flags & O_ACCMODE_) | O_CLOEXEC_};
         file.description->pool = std::move(pool);
         file.description->object = object;
@@ -722,7 +739,8 @@ public:
             name.pop_back();
         }
         path = name;
-        if (files.size() >= descriptorLimit) return {EMFILE_, true};
+        auto fd = freeDescriptor();
+        if (fd >= limits().soft) return {EMFILE_, true};
         const bool requireUnique = flags & uniqueOpen;
         flags &= ~uniqueOpen; // O_UNIQUE applies only to the initial lookup.
         auto mode = flags & O_ACCMODE_;
@@ -740,8 +758,6 @@ public:
             return {EINVAL_, true};
         bool writable = mode != O_RDONLY_, readable = !events && !search && mode != O_WRONLY_;
         if (!writable && (flags & O_TRUNC_)) return {EINVAL_, true};
-        uint64_t fd = 0;
-        while (files.contains(fd)) ++fd;
         bool localHosts = mounts.network != NetworkMode::off && (path == "/etc/hosts" || path == "/private/etc/hosts");
         if (localHosts || (hasHome() && !mounts.sysroot.empty() && (path == "/etc/passwd" || path == "/private/etc/passwd"))) {
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};
@@ -947,9 +963,8 @@ public:
                      std::shared_ptr<LegacyQueue> queue = {}, PipeEnd pipeEnd = PipeEnd::none,
                      uint32_t pipeFlags = 0) {
         using namespace idroid::darwin;
-        if (files.size() >= descriptorLimit) return {EMFILE_, true};
-        uint64_t fd = 0;
-        while (files.contains(fd)) ++fd;
+        auto fd = freeDescriptor();
+        if (fd >= limits().soft) return {EMFILE_, true};
         File file{nullptr, bool(socket), bool(socket), false, 0, {}, O_RDWR_};
         if (pipeEnd != PipeEnd::none) {
             file.readable = pipeEnd == PipeEnd::read;
@@ -1000,8 +1015,8 @@ public:
         using namespace idroid::darwin;
         if (fd < 0 || !files.contains(fd)) return {EBADF_, true};
         auto& original = files.at(fd);
-        if (target && *target >= descriptorLimit) return {EBADF_, true};
         if (target && *target == unsigned(fd)) return {*target};
+        if (target && *target >= limits().soft) return {EBADF_, true};
         if (original.guardFlags & 2) return {EPERM_, true}; // GUARD_DUP
         uint64_t next = 0;
         if (target) {
@@ -1012,8 +1027,8 @@ public:
                 close(next, true);
             }
         } else {
-            if (files.size() >= descriptorLimit) return {EMFILE_, true};
-            while (files.contains(next)) ++next;
+            next = freeDescriptor();
+            if (next >= limits().soft) return {EMFILE_, true};
         }
         auto& copy = files.emplace(next, original).first->second;
         copy.flags &= ~(O_CLOEXEC_ | O_CLOFORK_);
@@ -1363,9 +1378,8 @@ public:
         using namespace idroid::darwin;
         std::unique_ptr<void, decltype(&CloseHandle)> owned(h, CloseHandle);
         if (!hasSystemData() || !unlinkedRegular(h)) return {EINVAL_, true};
-        if (files.size() >= descriptorLimit) return {EMFILE_, true};
-        uint64_t fd = 0;
-        while (files.contains(fd)) ++fd;
+        auto fd = freeDescriptor();
+        if (fd >= limits().soft) return {EMFILE_, true};
         File f{h, true, true, false, 0, {}, O_RDWR_ | O_CLOEXEC_};
         f.description->anonymousTemp = true;
         files.emplace(fd, std::move(f));

@@ -3099,3 +3099,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 23:30:53 +08:00 | 从 24C69 扩展提取后台服务配置和同步客户端描述
 
 按 D27AP OS 卷实际清单新增 24 组服务资源，包含 replicatord 8 份客户端配置、PerfPowerTelemetry 34 份元数据、RunningBoard、BackBoard、LifecyclePolicy、Trial、FeatureFlags 等。受限目录共 3317 个文件，支持文件增加 2223 份，达到 15150/15240，复核 1940 项注册和 1926 个程序路径，仍缺 8 个，保留非零退出。AppPlaceholders 下存在 Windows 不支持的星号文件名，未放宽路径校验。92 项 Python 测试通过。第 35 轮已验证临时文件的导出和导入，无 objc-fatal，biomed 随后在 setFileLimitWithError: 的失败分支中断；占位服务在收到容器回复后仍报未提供沙盒令牌，新增描述文件不代表已经解决。
+
+## 2026-12-27 23:33:18 +08:00 | 实现可继承的 Darwin 文件描述符软硬限额
+
+第 35 轮 biomed 两次在 setrlimit(0x1008) 返回 ENOSYS 后进入 setFileLimitWithError: 失败分支并读未映射内存。为 RLIMIT_NOFILE 实现查询和设置、启动与 exec 继承、硬限额权限校验和分配限制。沿用 256 默认软限额，选用 10240 作为模拟器硬上限，按最小空闲编号判定容量，保留调低前已打开的高编号文件。其他资源的设置仍不支持。native_memory 测试通过，覆盖参数、权限、软限额、调低后重用和高位 dup2，宿主编译成功。

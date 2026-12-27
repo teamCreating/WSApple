@@ -233,6 +233,42 @@ static void checkTimezoneLinks() {
     fs::remove_all(root);
 }
 
+static void checkFileLimits(const Image& image, Bytes bytes) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    WindowsMemory memory(image);
+    Process process(memory);
+    Mounts paths;
+    paths.fileLimits = {4, 512};
+    process.load(image, bytes, {}, paths);
+    auto allocation = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto addr = allocation.value;
+    auto set = [&](uint64_t soft, uint64_t hard) {
+        uint64_t limits[] = {soft, hard};
+        memory.write(addr, limits, sizeof limits);
+        return process.syscall(B_setrlimit, {0x1008, addr});
+    };
+    require(process.syscall(B_setrlimit, {8, 0}).value == EFAULT_);
+    require(process.syscall(B_setrlimit, {0x2008, addr}).value == EINVAL_);
+    require(set(5, 4).value == EINVAL_);
+    require(set(5, 513).value == EPERM_);
+    require(process.syscall(B_dup, {0}).value == 3);
+    require(process.syscall(B_dup, {0}).value == EMFILE_);
+    require(!set(512, 512).error);
+    require(process.syscall(B_dup2, {0, 511}).value == 511);
+    require(!set(4, 4).error);
+    require(set(5, 5).value == EPERM_);
+    require(!process.syscall(B_getrlimit, {8, addr}).error);
+    uint64_t result[2]{};
+    memory.read(addr, result, sizeof result);
+    require(result[0] == 4 && result[1] == 4);
+    require(!process.syscall(B_close, {3}).error);
+    require(process.syscall(B_dup, {511}).value == 3);
+    require(process.syscall(B_dup2, {0, 4}).value == EBADF_);
+    require(!process.syscall(B_close, {511}).error);
+}
+
 static void checkPolicySession(const Image& image, Bytes bytes) {
     using namespace idroid::gen;
     using namespace idroid::darwin;
@@ -368,6 +404,7 @@ int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
     for (bool pageIn : {false, true})
         for (bool dual : {false, true}) {
