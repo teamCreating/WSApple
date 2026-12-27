@@ -897,3 +897,44 @@ SpringBoard's worker sent 264 bytes on the lsd.mapdb connection at
 application bundles at 240.55 s. The reference boot received the mapped
 database and woke SpringBoard's main thread. A successful dmd.policy
 lookup just before the main-thread wait does not identify its owner.
+
+### Expanded 24C69 runs 69–79
+
+The test root still has 76 application bundles. The cold scan column
+counts distinct successful Info.plist opens from the verified lsd worker.
+Neither an open nor a completed scan proves that SpringBoard received a
+database. The powerd reference scanned six bundles. All completed runs
+below ended at 41 SpringBoard events without a frame.
+
+| Run | Process limit | Verified images | Cold scan | Change or observation |
+| --- | ---: | ---: | ---: | --- |
+| 69 | 176 | 172 | 44 | The new data directory was present and securityd created the database. |
+| 70 | 176 | 171 | 41 | LaunchServices ran without an idle working-set trim. |
+| 71 | 176 | 173 | 46 | The lsd translator used a 128 MiB code cache. |
+| 72 | 176 | 170 | 69 | installd started responding sooner. The first app opened at 133.13 s. |
+| 73 | 176 | 171 | 46 | Same executable with CPU profiling. The first app opened at 174.20 s. |
+| 74 | 176 | 175 | 17 | Fresh data and trace files on NVMe. Worker startup slowed. |
+| 75 | 176 | — | — | Physical headroom fell to 2977 MiB. The monitor stopped this run. |
+| 76 | 160 | 170 | 39 | Worker timing recorded 456 initial and replacement images. |
+| 77 | 160 | 171 | 40 | Temporary entry priority. The display list returned at 127.19 s. |
+| 78 | 160 | 171 | 46 | Deferred GPU clients. The 21 exec loads in the 10–10.2 s band fell to zero. |
+| 79 | 160 | 171 | 45 | Host GPU readback and both observed guest clear calls succeeded. |
+
+The data-volume initializer uses the 24C69 service identity 64:64 and
+mode 0700 observed on seven securityd-created directories. The extracted
+OS did not include a factory permissions manifest for that directory.
+Creation is exclusive. An existing directory keeps its owner and mode.
+
+For profiling, set IUWP_PROFILE_TRANSLATION=1 only for the test process.
+In boot-timing.json, process CPU includes earlier execs and the timing
+categories overlap. Exclude explicitly suspended children when comparing
+creation age. For comparable classes, creation age P95 fell from 13.34 s
+in run 76 to 7.58 s in run 77. The wait includes Windows image startup
+and scheduling before the child reaches its host entry point.
+
+Run 79 used host SHA-256
+`53b02fc0be18ddcee25df6bf451acb1268efe8015b5a62fb8f1f8f2d18ed1aa0`.
+The host performed a real red-pixel readback in 15 ms. The independent
+backboardd clear took 0 ms for the lock and 47 ms for the reply.
+No SpringBoard clear or presentation ticket followed. Its 264-byte
+request was still queued at lsd. The accepted reference remains 164.281 s.
