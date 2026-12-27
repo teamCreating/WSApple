@@ -938,3 +938,45 @@ The host performed a real red-pixel readback in 15 ms. The independent
 backboardd clear took 0 ms for the lock and 47 ms for the reply.
 No SpringBoard clear or presentation ticket followed. Its 264-byte
 request was still queued at lsd. The accepted reference remains 164.281 s.
+
+### Extended cold boot diagnostics on D27AP 24C69
+
+These runs used fresh data volumes and longer observation windows. None
+produced a stable panel frame. The 164.281 s powerd reference on the
+RTX 3050 and the standard cold boot acceptance checks remain unchanged.
+Image verification confirms that the requested executable loaded. A
+service can still exit or fail to answer requests after this point.
+
+| Run | Budget (s) | Process limit | Verified images | SpringBoard events | Last observed progress |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 80 | 480 | 160 | 177 | 41 | LaunchServices reached 148 of 340 extensions. |
+| 81 | 1200 | 152 | 171 | 150 | SpringBoard received the database mapping at 586.25 s. The table filled 784 times. |
+| 82 | 1200 | 192 | 195 | 162 | Mapping at 730.66 s, inboxupdaterd reply and GPU clear at 1033.52 s. No full table events. |
+| 84 | 2100 | 192 | 204 | 147 | Mapping at 882.16 s. The final purplebuddy.budd.xpc lookup was pending at cutoff. Nine full table events. |
+
+Run 81 lacked verification of batteryintelligenced. Runs 80, 82 and 84
+verified powerd, batteryintelligenced, powerexperienced and audiomxd.
+For expanded services, the optional `--expanded-process-limit` accepts
+128 through 224. Above 176 the host can trim idle background working sets
+over 40 MiB when free physical memory falls below 8 GiB. Run 84 had at
+least 4046 MiB physical and 7797 MiB commit headroom. The monitor stops
+the run below 3 GiB physical or 6 GiB commit headroom.
+
+Run 84 included workqueue memory pressure notifications and preservation
+of the guest working directory across system exec. During the first
+1200 s, repeat launches fell from 449 in run 82 to 372 in run 84.
+The 85 earlier working-directory failures disappeared. More workers
+stayed alive, with 187 slots occupied at 1200 s compared with 172.
+This did not improve cold indexing time. Both LaunchServices stores were
+renamed successfully at 877.74 and 880.66 s. The 264-byte request was
+dequeued at 881.02 s and SpringBoard woke at 882.51 s. All six
+MobileGestalt lookups completed, including business replies from
+the same helper process. The final pending lookup alone does not
+establish a permanent wait.
+
+Between receipt of the mapping and the first purplebuddy.budd.xpc request,
+the SpringBoard main thread completed 212 waits in both runs, including
+81 replies from PID 1. The interval grew from 247 s in run 82 to 1193 s
+in run 84. In one sample, the pluginkit.pkd request spent roughly 44 s
+waiting for launchd to dequeue it. Investigate delivery and handling time
+separately before attributing the delay to the requested service.
