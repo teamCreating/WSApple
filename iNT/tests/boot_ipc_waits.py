@@ -64,6 +64,7 @@ class Process:
         self.deliveries = 0
         self.orphaned = 0
         self.lookups = {}
+        self.display_lists = {}
         self.diagnostic = None
         self.last_unsupported = None
 
@@ -165,6 +166,16 @@ class Process:
                 self.orphaned += 1
                 continue
             pid, version = int(pid), int(version)
+            if mid == "9d8c":
+                key = self.version, pid, version
+                row = self.display_lists.setdefault(key, dict(version=self.version, senderPid=pid,
+                    senderVersion=version, firstLine=n, sizes=Counter(), returnCodes=Counter()))
+                row["lastLine"] = n
+                row["sizes"][size] += 1
+                if size == 36 and (code := re.match(r" +display-list-kr=(-?\d+)\b", line[m.end():])):
+                    row["returnCodes"][int(code[1])] += 1
+                if size == 56:
+                    row.setdefault("firstLongReplyLine", n)
             event = dict(line=n, port=port, task=task, version=self.version)
             self.received[pid, version, mid, size].append(event)
             self.staged[port, mid, size, task].append(event)
@@ -206,7 +217,7 @@ class Process:
         return dict(pid=self.pid, image=self.name, roles=self.roles, version=self.version,
                     task=self.task, lines=self.lines, wakeResults=dict(self.wakes),
                     notifications=dict(self.notices), notificationWakeSamples=self.notice_wakes,
-                    deliveryEvents=self.deliveries,
+                    displayListReplies=list(self.display_lists.values()), deliveryEvents=self.deliveries,
                     receivesWithoutAuditPid=self.orphaned,
                     otherWaits=[w for w in self.waits.values() if not w["request"]])
 

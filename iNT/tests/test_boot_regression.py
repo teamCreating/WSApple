@@ -48,10 +48,10 @@ class ScanoutTests(unittest.TestCase):
             self.assertEqual("--disable-missing-jobs" in options, not expanded)
 
     def test_expanded_process_budget(self):
-        for limit in (144, 160):
+        for limit in (144, 160, 176):
             self.assertEqual(service_options(True, limit),
                              ["--boot-process-limit", str(limit), "--track-installed-daemons"])
-        for limit, flags in ((144, []), (127, ["--expanded-services"]), (161, ["--expanded-services"])):
+        for limit, flags in ((144, []), (127, ["--expanded-services"]), (177, ["--expanded-services"])):
             argv = ["boot", "run", "--expanded-process-limit", str(limit), *flags]
             with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
                 main()

@@ -1083,6 +1083,12 @@ void pollShared(uint32_t requested = 0) {
         if (trace && audit.pid)
             std::fprintf(stderr, " audit-pid=%u audit-uid=%u audit-gid=%u audit-version=%u ",
                          audit.pid, audit.uid, audit.gid, audit.version);
+        // Only decode the fixed, simple MIG error form of the display-list
+        // reply. A successful receive does not imply that the RPC succeeded.
+        if (trace && audit.pid && id == 0x9d8c && size == 36 &&
+            !(field<uint32_t>(bytes.data()) & complexMessage) &&
+            field<uint32_t>(bytes.data() + 24) == 0 && field<uint32_t>(bytes.data() + 28) == 1)
+            std::fprintf(stderr, " display-list-kr=%d ", field<int32_t>(bytes.data() + 32));
         std::memcpy(bytes.data() + 12, &name, 4);
         if (trace && !aux.empty()) std::fprintf(stderr, " ipc=aux size=%zu ", aux.size());
         Envelope e{std::move(bytes), std::move(aux), 0, true};

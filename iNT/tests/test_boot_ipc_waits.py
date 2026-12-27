@@ -36,6 +36,22 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_display_reply_status_is_distinct_from_receive_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            short = recv("14", 58, 10, 109, "9d8c", 36)
+            lines = identity(114, "chronod", 122, 6) + [
+                short, short + " display-list-kr=-308 ", recv("14", 58, 10, 109, "9d8c", 56),
+                recv("14", 58, 10, 110, "9d8c", 36) + " display-list-kr=4 "]
+            (root / "workers/114.stderr.log").write_text("\n".join(lines))
+            first, second = ipc.analyze(root)["processes"][0]["displayListReplies"]
+            self.assertEqual(first["sizes"], {36: 2, 56: 1})
+            self.assertEqual(first["returnCodes"], {-308: 1})
+            self.assertEqual(first["firstLongReplyLine"], 5)
+            self.assertEqual(second["returnCodes"], {4: 1})
+            self.assertNotIn("firstLongReplyLine", second)
+
     def test_firmware_providers_use_exact_mach_service_names(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

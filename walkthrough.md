@@ -3283,3 +3283,7 @@ searchd反复查询3614得到MIG_BAD_ID后触发断言。新增存活线程检�
 ## 2026-12-28 04:12:12 +08:00 | 从原版固件补齐 locationd 的 LocationBundles 插件
 
 第64轮171个映像、41个SpringBoard事件，无首帧。audiomxd单次启动未见崩溃，mDNSResponder本地sendto共70次全部成功；searchd已过3614，随后3613仍不支持。按实际MachServices核实contextstored等候calaccessd，后者主线程查询locationd.synchronous。原版OS卷49个位置插件覆盖日志中缺少的30个。复制第64轮候选根到独立第65轮目录，提取并逐个SHA-256核验新增253份文件，包括程序、清单、资源和签名。三个卷未见独立CoreGPS.framework，未生成替代文件。130项Python测试通过。
+
+## 2026-12-28 04:19:23 +08:00 | 扩展候选启动容量并记录显示列表查询返回值
+
+第65轮170个映像、41个SpringBoard事件，locationd访问49个插件目录。powerexperienced已查询thermalprediction并触发启动，但进程表159/159时未能分配电池服务PID。第64、65轮物理余量最低7037与6726MB，增加可选上限176，默认和基线不变。对简单36字节、NDR匹配的显示列表短回复记录返回码，报告按双方身份版本汇总，不把传输成功当作RPC成功。131项Python、四种端口、签名及工作进程容量测试通过。
