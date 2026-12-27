@@ -1253,14 +1253,17 @@ class Process {
                 return value;
             };
             auto flags = field<uint16_t>(input.data() + 0x40);
-            if (abi::serviceJetsam(flags, policy.replace, field<int32_t>(input.data() + 0x48),
+            auto relaunch = abi::serviceRelaunchHint(flags, policy.systemService());
+            if (abi::serviceJetsam(flags & ~relaunch, policy.replace, field<int32_t>(input.data() + 0x48),
                                    field<int32_t>(input.data() + 0x4c))) {
                 std::ranges::fill(input.subspan(0x40, 2), 0);
+                limits.jetsamRelaunchHint = relaunch;
                 limits.jetsamPriority = int32_t(take(0x44));
                 auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
                 if (ports.trace) {
                     std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
                     if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
+                    if (relaunch) std::fprintf(stderr, " jetsam-relaunch=%x", unsigned(relaunch));
                 }
                 if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
             }

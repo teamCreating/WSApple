@@ -185,6 +185,14 @@ static bool checkSpawnPolicyLayout() {
 
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
+    for (uint16_t hint : {0x10, 0x20, 0x30}) {
+        uint16_t flags = 0x8008 | hint;
+        auto parsed = serviceRelaunchHint(flags, true);
+        if (parsed != hint || serviceRelaunchHint(flags, false) || serviceRelaunchHint(hint, true) ||
+            !serviceJetsam(flags & ~parsed, true, 200, 65) ||
+            serviceJetsam(flags & ~parsed, false, 200, 65) ||
+            serviceJetsam((flags & ~parsed) | 0x40, true, 200, 65)) return false;
+    }
     std::array<uint8_t, ios27AttributeBytes> attributes{};
     attributes[0xc4] = 40;
     attributes[0xc0] = 1;

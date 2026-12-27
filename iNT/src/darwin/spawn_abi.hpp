@@ -117,6 +117,12 @@ inline bool inheritedServicePersona(const Persona& p) {
            !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
 }
 constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, activeFatal = 4, inactiveFatal = 8;
+// XNU spawn_internal.h: the two relaunch behavior bits are advisory
+// buckets, independent of the active and inactive footprint limits.
+constexpr uint16_t jetsamRelaunchMask = 0x30;
+inline uint16_t serviceRelaunchHint(uint16_t flags, bool service) {
+    return service && (flags & jetsamSet) ? flags & jetsamRelaunchMask : 0;
+}
 inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_t inactive) {
     if (flags == jetsamSet || flags == (jetsamSet | useEffectivePriority)) return true;
     // Both states enforce their own footprint cap. Require explicit limits
