@@ -366,13 +366,22 @@ bool testDrawable() {
             target = command(IuwpAttachment, 80, 1,
                 {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
             CHECK(target && command(IuwpDrawResident, target, 2, draw, 0, 0, {}));
+            // A layer drawable may have been hinted before its final write.
+            // Neither a second pass nor an upload may present the first copy.
+            if (i == 2) {
+                color = greenColor;
+                auto revised = gpu_test::clearData(color);
+                CHECK(command(IuwpDrawResident, target, 2, revised, 0, 0, {}));
+            }
+            if (i == 3)
+                CHECK(command(IuwpWriteAspect, target, 0, {}, width, height, changed));
             iuwp::Frame frame{};
             frame.width = width;
             frame.height = height;
             CHECK(snapshot(target, frame) && frame.sharedTexture && frame.bgra.empty());
             CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
             CHECK(readSharedD3D11(frame, pixels));
-            CHECK(pixelsMatch(pixels, color));
+            CHECK(i == 3 ? bytesMatch(pixels, changed) : pixelsMatch(pixels, color));
             CHECK(paintComposition(layers, window.handle, frame));
             CHECK(layers.usingD3D12() && layers.uploadBytes() == 0);
         }

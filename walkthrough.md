@@ -2763,3 +2763,9 @@ Rebuilt the x64 host, Metal plugin and render fixture. Passed seven GPU cases, a
 ## 2026-12-27 13:55:08 UTC+08:00 · Measure effective scheduler deadlines and Vulkan command spans per frame
 
 Record bounded scheduler requests and separate early wakeups from overruns. Use the existing render and copy completion handlers to read hardware timestamps without another wait. Expose optional spans and wake totals in the frame inspector without double counting host time. Rebuilt the host and release bridge. Verified separate render and copy spans in a Phigros window and passed seven synthetic profiling cases including grouped and combined submissions.
+
+## 2026-12-27 14:01:46 UTC+08:00 · Coalesce overdue display pulses and fuse separate layer presentation with rendering
+
+Keep a monotonic full-rate link schedule and carry at most one pending pulse over a long callback. Retain preferred lower rates and UIKit scrolling behavior. Mark CAMetalLayer textures at acquisition so the common Vulkan path can batch render and copy even if the app presents later. Verify the pool drops a stale prepared image on a second pass and a CPU upload.
+
+Matched 80 s Phigros 光 HD 7 windows measured 31.38 to 58.27 FPS and 37.22 to 19.72 ms P95 with GPU timing on. No sustained 60 FPS yet. See docs/ios-frame-profile.md and docs/ios-idle-309d906.csv. Verified seven GPU cases, the worker and D3D12 panel, three display link and paging cases, arm64e plugin, input checks, Kernel, Shared, Phase5Infra, Phase5A-iOS and Phase5B-iOS Calculator and FileManager. The existing color precision notice and Unity shutdown warning remain.

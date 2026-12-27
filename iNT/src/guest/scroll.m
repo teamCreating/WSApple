@@ -54,7 +54,7 @@ static _Bool diagnostics;
     _Bool takesLink, delivering;
     unsigned calls;
     CFRunLoopTimerRef timer;
-    double time, interval;
+    double time, interval, nextPulse;
 }
 @end
 @implementation IUWPDisplayClock
@@ -91,6 +91,14 @@ static void deliver(IUWPDisplayClock *clock, CADisplayLink *link) {
     double interval = fps > 0 && fps < 60 ? 1. / fps : period;
     double now = CACurrentMediaTime();
     if (clock->calls && now - clock->time < interval - period / 2) return;
+    // Anchor full-rate links to a monotonic refresh grid. Coalesce stale
+    // pulses after a long callback, pause or mode switch instead of replaying
+    // a backlog. Lower preferred rates still use the regular timer gate.
+    if (interval == period) {
+        if (!clock->nextPulse || now - clock->nextPulse >= period)
+            clock->nextPulse = now;
+        clock->nextPulse += period;
+    } else clock->nextPulse = 0;
     clock->time = now;
     clock->interval = interval;
     clock->delivering = 1;
@@ -101,6 +109,14 @@ static void deliver(IUWPDisplayClock *clock, CADisplayLink *link) {
     else
         ((void (*)(id, SEL))callback)(clock->target, clock->action);
     clock->delivering = 0;
+    if (clock->nextPulse && CFRunLoopTimerIsValid(clock->timer)) {
+        // A repeating CF timer normally skips the tick crossed during a
+        // callback. Keep one pending pulse, serviced on the next run-loop
+        // turn. Never invoke a callback recursively or adjust guest time.
+        double remaining = clock->nextPulse - CACurrentMediaTime();
+        CFRunLoopTimerSetNextFireDate(clock->timer, CFAbsoluteTimeGetCurrent() +
+                                     (remaining > 0 ? remaining : 0));
+    }
     if (diagnostics && (clock->calls == 1 || !(clock->calls % 60))) {
         char line[128];
         int n = snprintf(line, sizeof line, "iUWPUIKit display link callbacks=%u time=%.6f\n", clock->calls, now);

@@ -205,3 +205,47 @@ one host per log. Combined work has a single span for the render and blit.
 Missing samples are left blank. The spans exclude work outside those
 command buffers, including D3D12 presentation and separate runtime uploads.
 They overlap host Metal timing and must not be added to the CPU stack.
+
+## Refresh deadlines and shared drawable copies
+
+[Per-second results](ios-idle-309d906.csv) compare 309d906 with the
+485f87b probes against the same instrumentation with both optimizations.
+Each 80 s run used the local Phigros 4.2.0 build 5, 24C69, a fresh copy
+of the same home, 光 HD Lv.7, no note input, and a 1280 × 720 D3D12 window
+on the Arc 130T. Checkpoints used the menu state and captured a selection
+and one live chart image. Ranges follow chart entry, not exact audio time.
+GPU and wake timing covered every interval. The CSV contains one-second
+means except for counts, maxima, interval bounds, FPS and engine busy %.
+
+| Metric | Before | After |
+|---|---:|---:|
+| Frame range | 750–3259 | 868–5529 |
+| Intervals and recorded paints | 2510 | 4662 |
+| Submission FPS | 31.38 | 58.27 |
+| One-second FPS min / median | 29.0 / 30.5 | 54.1 / 58.1 |
+| Interval P50 / P95 / P99 (ms) | 32.96 / 37.22 / 45.71 | 16.88 / 19.72 / 24.56 |
+| Worst interval (ms) | 61.16 | 35.98 |
+| Over 1000/60 ms | 2468 | 2634 |
+| Over 20 / 25 / 1000/30 ms | 2293 / 2252 / 1081 | 183 / 45 / 10 |
+| Mean guest execution (ms) | 12.95 | 10.78 |
+| Mean requested / late wait (ms) | 7.712 / 2.786 | 0.035 / 0.029 |
+| Mean host Metal (ms) | 6.014 | 4.714 |
+| Mean host scanout (ms) | 1.405 | 0.001 |
+| Mean measured Vulkan spans (ms) | 1.765 | 1.641 |
+| WDDM 3D busy / peak one-second busy | 14.53% / 17.99% | 24.14% / 27.78% |
+| WDDM 3D busy ms per frame | 4.630 | 4.143 |
+
+A full-rate application link now retains one pending pulse when the timer
+callback crosses a refresh boundary. Slow links and UIKit's internal scroll
+integrator keep their previous pacing. Layer drawables use the existing
+shared copy path even when presentation follows a separate command buffer.
+The initial GPU spans were 1.624 ms rendering and 0.141 ms copying. A
+single measured span now covers both. The main saving is avoiding another
+submit and wait. The profiler includes the combined cost in DrawResident.
+
+All 45 remaining intervals above 25 ms had zero recorded scheduler wait.
+They averaged 20.03 ms guest execution, 8.33 ms host Metal, and 1.80 ms
+measured Vulkan time. The earlier 48.98 FPS run predates these probes.
+Run-to-run CPU and power-state variation and extra instrumentation limit
+attribution. The two changes were measured together. This test does not
+establish physical display cadence or a sustained 60 FPS floor.

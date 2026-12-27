@@ -340,7 +340,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     TextureLayout layout;
     uint32_t attachment, resident, dirty, sampleHandle;
     UInt purgeState;
-    _Bool framebufferOnly;
+    _Bool framebufferOnly, layerDrawable;
 }
 @property(nonatomic, retain) id device, label;
 @property(nonatomic) UInt responsibleProcess;
@@ -1651,7 +1651,11 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (!target->attachment) {
         uint32_t wh[] = {(uint32_t)target.width, (uint32_t)target.height};
         target->attachment = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpAttachment,
-            .a=(uint32_t)target.pixelFormat, .b=(target == presentTarget && !stop),
+            // A layer can be presented separately after commit. Hint its
+            // first complete pass too. The host discards the prepared copy
+            // on any later write, release or draw to this attachment.
+            .a=(uint32_t)target.pixelFormat,
+            .b=((target == presentTarget || target->layerDrawable) && !stop),
             .data=(uintptr_t)wh, .length=sizeof wh});
     }
     // A first load of an unmaterialized texture must see the same zeroes
@@ -2104,6 +2108,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
     IUWPGPUTexture *texture = [device newTextureWithDescriptor:desc];
     if (!texture) return 0;
     texture->framebufferOnly = fbOnly;
+    texture->layerDrawable = 1;
     IUWPGPUDrawable *drawable = [IUWPGPUDrawable new];
     drawable.layer = layer;
     drawable.texture = texture;
