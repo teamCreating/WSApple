@@ -3131,3 +3131,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:21:32 +08:00 | Extract power and Trial defaults from the matching IPSW
 
 按 powerd 实际读取路径，从 D27AP OS 卷提取 20 个电源相关框架和两组 Trial 静态资源。支持文件由 15150 增至 15680/15770，预测参数文件 12952 字节，不构造运行时 provider 清单。16 项提取测试通过，检查 1940 个注册项，1926 条可执行路径中仍有 8 条固件缺失，提取器按预期返回 1。
+
+## 2026-12-28 00:30:42 +08:00 | Pack Darwin file sizes and allocation fields for SpringBoard cache scans
+
+按第39轮 SpringBoard 缓存目录枚举实参 82079e0b/0/0/22d/0、FSOPT_PACK_INVAL，补齐文件数据长度、分配空间、设备及块大小，目录保留无效槽，位图仅标可用字段。合成 ARM64 测试在第40轮宿主复现 ENOTSUP 退出141，第41轮宿主通过 test_boot_system_data 和 test_boot_identity。

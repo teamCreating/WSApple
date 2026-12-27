@@ -211,11 +211,28 @@ static int boot_snapshots(void) {
     if (found != 1 || call(199, dir, 0, 0, 0, 0, 0) ||
         call(461, dir, (word)attrs, (word)buffer, sizeof buffer, 0x20, 0) != 1 ||
         !equal((const char *)buffer + 36, scene)) return 132;
+    // SpringBoard's wallpaper cache enumeration uses FSOPT_PACK_INVAL.
+    // File attributes reserve seven words even for a directory.
+    unsigned cache_attrs[] = {5, 0x82079e0bu, 0, 0, 0x22d, 0};
+    unsigned record[128];
+    if (call(199, dir, 0, 0, 0, 0, 0) ||
+        call(461, dir, (word)cache_attrs, (word)record, sizeof record, 8, 0) != 1 ||
+        record[1] != cache_attrs[1] || record[4] || record[6] != 132 ||
+        !equal((const char *)&record[39], scene)) return 141;
+    for (unsigned i = 32; i < 39; ++i) if (record[i]) return 141;
     long file = call(463, dir, (word)"sceneID:com.apple.purplebuddy-default/snapshot", 0xa02, 0600, 0, 0);
     char path[1024];
     if (file < 0 || output(file, "scene", 5) != 5 || call(92, file, 50, (word)path, 0, 0, 0) ||
         !equal(path, "/private/var/moved/sceneID:com.apple.purplebuddy-default/snapshot") ||
         call(6, file, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 133;
+    long nested = call(5, (word)"/private/var/moved/sceneID:com.apple.purplebuddy-default", 0, 0, 0, 0, 0);
+    unsigned status[36];
+    if (nested < 0 || call(338, (word)path, (word)status, 0, 0, 0, 0) ||
+        call(461, nested, (word)cache_attrs, (word)record, sizeof record, 8, 0) != 1 ||
+        record[0] != 168 || record[4] != cache_attrs[4] || record[6] != 132 ||
+        record[32] != 1 || record[33] != status[26] * 512 || record[34] ||
+        record[35] != status[28] || record[36] != status[6] || record[37] != 5 || record[38] ||
+        !equal((const char *)&record[39], "snapshot") || call(6, nested, 0, 0, 0, 0, 0)) return 142;
     return 0;
 }
 
@@ -278,7 +295,7 @@ static int boot_volume_attributes(void) {
     // UUID, valid/native attributes and one padded NUL for the missing name.
     const unsigned expected[35] = {
         [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
-        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 1
+        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 0x62f
     };
     const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
     for (unsigned i = 0; i < 3; ++i) {

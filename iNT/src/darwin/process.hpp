@@ -2078,6 +2078,10 @@ class Process {
         constexpr uint32_t fileID = 0x02000000;
         constexpr uint32_t fullPath = 0x08000000, dataProtect = 0x40000000, returned = 0x80000000;
         constexpr uint32_t links = 1, mountStatus = 4; // ATTR_DIR_MOUNTSTATUS
+        constexpr uint32_t totalSize = 2, allocSize = 4, ioBlockSize = 8, deviceType = 0x20;
+        constexpr uint32_t dataLength = 0x200, dataAllocSize = 0x400;
+        constexpr uint32_t knownFile = links | totalSize | allocSize | ioBlockSize | deviceType |
+                                       dataLength | dataAllocSize;
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
                                    accessed | owner | group | mode | flags | userAccess | fileID | fullPath | dataProtect | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
@@ -2170,7 +2174,7 @@ class Process {
                 words[next] = known;
                 words[next + 1] = supported;
                 words[next + 2] = links | mountStatus;
-                words[next + 3] = links;
+                words[next + 3] = knownFile;
                 next += 10;
             }
             size_t typeRef = next;
@@ -2197,11 +2201,11 @@ class Process {
         if ((attrs.common & returned) && !(options & packInvalid)) {
             attrs.common &= known;
             attrs.directory &= links | mountStatus;
-            attrs.file &= links;
+            attrs.file &= knownFile;
             attrs.fork = 0;
         }
         if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
-            (attrs.file & ~links) || attrs.fork) return {ENOTSUP_, true};
+            (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
@@ -2216,7 +2220,7 @@ class Process {
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 1 + 2 + 2 + 1 + 3;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 1 + 2 + 2 + 1 + 2 + 11;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
@@ -2275,6 +2279,20 @@ class Process {
             if (dirs & links) words[next++] = directory ? info.nlink : 0;
             if (dirs & mountStatus) words[next++] = directory && files.mountPoint(fd.value) ? 1 : 0;
             if (regular & links) words[next++] = directory ? 0 : info.nlink;
+            // Our guest files have one data fork. Darwin st_blocks counts
+            // 512-byte units independently of the preferred I/O block size.
+            auto fileSize = [&](uint64_t value) {
+                if (directory) value = 0;
+                words[next++] = uint32_t(value);
+                words[next++] = uint32_t(value >> 32);
+            };
+            const uint64_t allocated = uint64_t(info.blocks) * 512;
+            if (regular & totalSize) fileSize(info.size);
+            if (regular & allocSize) fileSize(allocated);
+            if (regular & ioBlockSize) words[next++] = directory ? 0 : info.blksize;
+            if (regular & deviceType) words[next++] = directory ? 0 : info.rdev;
+            if (regular & dataLength) fileSize(info.size);
+            if (regular & dataAllocSize) fileSize(allocated);
             auto reference = [&](size_t index, std::string_view value) {
                 words[index] = uint32_t((next - index) * 4);
                 words[index + 1] = uint32_t(value.size() + 1);
