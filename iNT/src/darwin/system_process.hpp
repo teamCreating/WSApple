@@ -21,7 +21,19 @@
 namespace iuwp::system_process {
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
-enum class BootRole { ordinary, display, launchd, launchServices };
+enum class BootRole { ordinary, display, launchd, launchServices, installer };
+
+inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signing& signing,
+                                     const Mounts::Credentials& credentials) {
+    if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform) ||
+        credentials.uid != credentials.gid) return BootRole::ordinary;
+    if (path == "/usr/libexec/lsd" && signing.identifier == "com.apple.lsd" && credentials.uid == 501)
+        return BootRole::launchServices;
+    if (path == "/usr/libexec/installd" && signing.identifier == "com.apple.installd" && credentials.uid == 33)
+        return BootRole::installer;
+    return BootRole::ordinary;
+}
+
 class BootThreadPriority {
     bool raised = false;
 public:
@@ -31,7 +43,8 @@ public:
         raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != FALSE;
         if (trace) std::fprintf(stderr, "boot-%s-thread raised=%u\n",
                                 role == BootRole::launchd ? "launchd" :
-                                role == BootRole::launchServices ? "lsd" : "display", unsigned(raised));
+                                role == BootRole::launchServices ? "lsd" :
+                                role == BootRole::installer ? "installd" : "display", unsigned(raised));
     }
     BootThreadPriority(const BootThreadPriority&) = delete;
     BootThreadPriority& operator=(const BootThreadPriority&) = delete;

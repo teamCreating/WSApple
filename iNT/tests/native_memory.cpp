@@ -568,7 +568,7 @@ int main() {
             require(GetThreadPriority(thread) == original);
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
-                          system_process::BootRole::launchServices}) {
+                          system_process::BootRole::launchServices, system_process::BootRole::installer}) {
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&
@@ -577,6 +577,28 @@ int main() {
             require(GetThreadPriority(thread) == expected);
         }
         require(GetThreadPriority(thread) == original);
+    }
+    {
+        using namespace system_process;
+        Mounts::Signing signing{};
+        signing.flags = codesign::bootStatusPlatform;
+        signing.identifier = "com.apple.installd";
+        Mounts::Credentials who{33, 33, 1, {33}};
+        auto role = [&] { return applicationIndexRole("/usr/libexec/installd", signing, who); };
+        require(role() == BootRole::installer);
+        who.gid = 501;
+        require(role() == BootRole::ordinary);
+        who.gid = 33;
+        signing.serviceProxy = true;
+        require(role() == BootRole::ordinary);
+        signing.serviceProxy = false;
+        signing.flags = 0;
+        require(role() == BootRole::ordinary);
+        signing.flags = codesign::bootStatusPlatform;
+        signing.identifier = "com.apple.lsd";
+        who = Mounts::Credentials{501, 501, 1, {501}};
+        require(role() == BootRole::ordinary);
+        require(applicationIndexRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
     }
     {
         using Trim = system_process::IdleWorkingSet;

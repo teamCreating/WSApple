@@ -3819,14 +3819,12 @@ public:
                     if (!paths.metalBundle.empty() && children && ports.enableMetal(children->graphics) && ports.trace)
                         std::fprintf(stderr, "system-gpu pid=%u path=%s adapter=%s\n", ports.selfPid,
                                      executablePath.c_str(), ports.kernel.gpuName.c_str());
-                    // lsd waits for other services while building its map.
-                    // Keep the translator resident across those waits until
-                    // the same low-memory fallback used by display workers.
+                    // lsd waits for installd's inventory before it can
+                    // build the application map requested by SpringBoard.
                     if (paths.systemService && children && children->limit() > 64 &&
-                        hardware == Sysctls::Hardware::d27ap && executablePath == "/usr/libexec/lsd" &&
-                        paths.signing.identifier == "com.apple.lsd" && credentials->uid == 501 &&
-                        credentials->gid == 501)
-                        idleWorkingSet.role = system_process::BootRole::launchServices;
+                        hardware == Sysctls::Hardware::d27ap)
+                        idleWorkingSet.role = system_process::applicationIndexRole(
+                            executablePath, paths.signing, *credentials);
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
