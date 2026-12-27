@@ -2927,3 +2927,7 @@ build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryi
 ## 2026-12-27 19:53:27 +08:00 | 阻止已加载但发生崩溃的必需服务通过启动回归
 
 第 11 轮从 IPSW 单加 audiomxd。三个目标映像都加载，音频服务 PID 32、50、52、53 均在 CoreFoundation+0x1c8630 触发 SIGTRAP，第五次到超时仍在等待。240 秒无图，未提升基线。按启动标签、PID 和先后顺序关联 launchd 致命信号，单次尝试去重，requiredImages 与 requiredCrashes 分别保留。正常 SIGTERM 不列入崩溃。启动证据 62、回归 9、固件 8 项测试全部通过。
+
+## 2026-12-27 19:57:11 +08:00 | 记录电源模式服务复测和音频崩溃定位
+
+核对第 03 轮失败副本哈希后复用为 regression-24C69-modes12，原额外文件保存在 build/phase5a-03-PerfPowerServices.saved。直接从 IPSW 提取 batteryintelligenced 和 powerexperienced，排除后者后哈希与第 06 轮完全一致。第 12 轮三个服务各一次加载成功，无信号退出，两个查找成功但后续响应未证实，超时未出图。用新解析器复核第 06 轮两个服务无误报，第 11 轮四次 SIGTRAP 均命中。本地共享缓存将返回地址定位在 _CFRetain+0x254，触发异常的私有函数名已隐藏，尚未证实根因。继续保留电池基线。

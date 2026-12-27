@@ -256,6 +256,15 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-owners-09 | Extension group with expanded ownership table | No ENOSPC, no frame |
 | phase5a-daemons-10 | Same daemon root with Jetsam relaunch hints | 105 verified service labels including audiomxd, no frame |
 | phase5a-audio-11 | Battery root plus audiomxd | Four SIGTRAP exits in CoreFoundation, no frame |
+| phase5a-modes-12 | Battery root plus powerexperienced | Three required images verified, no frame |
+
+Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
+The trap is at CoreFoundation+0x1c8630. The return address lies inside
+`_CFRetain` at offset 0x254. The fifth worker had no recorded crash.
+In run 12, PIDs 22 and 34 successfully looked up
+`com.apple.powerexperienced.powermodesservice`. The subsequent waits
+do not establish that the clients received a response. Both runs reached
+the 240-second timeout. Keep the battery profile for regression testing.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
