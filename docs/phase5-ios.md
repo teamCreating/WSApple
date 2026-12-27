@@ -211,9 +211,23 @@ clock divisor 4, 64 processes and disables absent jobs. The 180-second
 threshold applies to the captured GPU window paint. Check service startup
 separately in launchd and worker traces before expanding the group.
 
-The last passing local service root is `build/regression-24C69-powerd`.
-It adds only `com.apple.powerd` to the tagged firmware profile. The table
-uses host ticks from window startup to the matching visible GPU paint.
+The last passing local service root is `build/regression-24C69-battery06`.
+It adds `com.apple.batteryintelligenced` to `build/regression-24C69-powerd`.
+The corresponding runtime is the original tag with the two Darwin header
+changes from `f59ec0b`. GPU and IPC binaries retain the reference hashes.
+The service check requires a matching executable and dyld registration for
+each requested label. It does not exercise the service's individual APIs.
+
+```powershell
+& $python -B iNT/tests/boot_24c69.py build/battery-replay-01 `
+    --candidate build/regression-24C69-battery06 `
+    --candidate-runtime build/regression-24C69-background `
+    --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced
+```
+
+Use `--extensions-only` with the firmware extractor to populate AppExtensions
+and AppRemovalServices on a separate copy. It excludes LaunchDaemons.
+The table uses host ticks from window startup to the matching visible GPU paint.
 It excludes the wrapper's preflight SHA-256 scan.
 
 | Local evidence under build/ | Services added to the reference | Result |
@@ -222,8 +236,11 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-powerd-01 | powerd | 163.234 s |
 | phase5a-powerlog-02 | powerd, PerfPowerServices, powerlogHelperd, PerfPowerServicesExtended | No frame |
 | phase5a-perfpower-03 | powerd, PerfPowerServices | No frame |
+| phase5a-energy-04 | powerd and 11 energy services on the original host | No frame |
+| phase5a-extensions-05 | powerd and 852 extension/removal executable paths | No frame |
+| phase5a-battery-06 | powerd, batteryintelligenced on the background-capable host | 164.281 s |
 
-Both passing captures show the status bar, information button and gesture
+The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
 swipe handling, Home Screen readiness or full service compatibility.
 Keep the power logging candidates separate until they pass the same check.

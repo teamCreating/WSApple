@@ -11,6 +11,16 @@ from boot_regression import scanout
 
 
 class ScanoutTests(unittest.TestCase):
+    def test_window_paint_does_not_prove_daemon_exec(self):
+        for verified in (False, True):
+            with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \
+                    patch("boot_24c69.check", return_value=dict(runtimeExitCode=0, withinBudget=True)):
+                folder = Path(tmp)
+                report = {"services": {"powerd": {"imageVerified": True}, "battery": {"imageVerified": verified}}}
+                (folder / "phase5a.json").write_text(json.dumps(report))
+                self.assertEqual(record(folder, "test", True, 0, required=["powerd", "battery"]), int(not verified))
+                self.assertEqual(record(folder, "test", True, 0, required=["absent"]), 1)
+
     def test_host_replacement_invalidates_capture(self):
         observed = dict(hostSha256="different", runtimeExitCode=0, withinBudget=True)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \

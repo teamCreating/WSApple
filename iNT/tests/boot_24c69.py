@@ -36,12 +36,20 @@ def root_hash(root):
     return result.hexdigest()
 
 
-def record(folder, identity, candidate, collector_exit, *, tested_host=None):
+def record(folder, identity, candidate, collector_exit, *, tested_host=None, required=()):
     try:
         result = check(folder)
     except (KeyError, OSError, ValueError) as error:
         result = dict(withinBudget=False, error=str(error))
     result.update(rootHash=identity, candidate=candidate, collectorExit=collector_exit)
+    if required and "error" not in result:
+        report = json.loads((folder / "phase5a.json").read_text(encoding="utf-8"))
+        services = report.get("services", {})
+        result["requiredImages"] = {
+            name: services.get(name, {}).get("imageVerified") is True for name in required
+        }
+    elif required:
+        result["requiredImages"] = dict.fromkeys(required, None)
     if tested_host:
         result["testedHostSha256"] = tested_host
         if result.get("hostSha256", tested_host) != tested_host:
@@ -50,13 +58,16 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None):
     (folder / "regression.json").write_text(output + "\n", encoding="utf-8")
     print(output)
     # The collector also checks unrelated service targets. Preserve its status separately.
-    return int(not result["withinBudget"] or result["runtimeExitCode"] != 0)
+    return int(not result["withinBudget"] or result["runtimeExitCode"] != 0 or
+               not all(result.get("requiredImages", {}).values()))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="new evidence directory")
     parser.add_argument("--candidate", type=Path, help="separate root with additional services")
+    parser.add_argument("--require-daemon", action="append", default=[], metavar="LABEL",
+                        help="require the collector to verify this daemon's target image (repeatable)")
     parser.add_argument("--candidate-runtime", type=Path,
                         help="test a rebuilt host in a separate directory with unchanged GPU and IPC files")
     args = parser.parse_args()
@@ -89,7 +100,7 @@ def main():
     if not args.evidence.is_dir():
         parser.error("Collector failed before creating evidence")
     return record(args.evidence, identity, bool(args.candidate or args.candidate_runtime),
-                  run.returncode, tested_host=tested_host)
+                  run.returncode, tested_host=tested_host, required=args.require_daemon)
 
 
 if __name__ == "__main__":

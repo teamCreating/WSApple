@@ -2891,3 +2891,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 19:10:10 +08:00 | 支持固件后台守护进程的调度类型 0x500
 
 电池和温控组从 24C69 补入 11 个程序，build/phase5a-energy-04 中 batteryintelligenced 有五条明确的 spawn-type=500、spawn-launch=1 被 process-type 拒绝。对照本地 XNU spawn_internal.h 的 DAEMON_BACKGROUND，补入系统服务调度类型，映射为 Windows BELOW_NORMAL_PRIORITY_CLASS，同样要求系统服务启动凭证与引导端口。仍拒绝应用使用该类型及未支持的驱动类型。基于标签宿主仅叠加该修复，隔离构建哈希 564AEE0D14D31FB7E3DD971778CDC99DF90A73203F6E244D2B72998E3DA4BB29。codesign 验证通过，拒绝损坏副本。
+
+## 2026-12-27 19:15:55 +08:00 | 验证 powerd 与电池服务同帧启动并增加指定服务验收
+
+build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryintelligenced。根哈希 7af444cc68fb1bf118ef230ffb4d51c25ec0b1e21fafefe39fcd991cc722357f，宿主为原标签加 f59ec0b 的两个 Darwin 头文件变更。build/phase5a-battery-06 证实 powerd 和 batteryintelligenced 均成功进入目标映像，后者 PID 36，后台类型 0x500 不再被拒绝。RTX 3050 D3D12 零上传 164281 ms，窗口退出 0。截图仅核实状态栏、信息按钮和手势条。增加可重复 --require-daemon 以便后续在画面验收外单独要求指定服务映像。共 74 项 Python 测试通过。未证明电池算法与电源 API 的完整行为。
