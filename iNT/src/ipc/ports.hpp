@@ -1651,6 +1651,8 @@ class Ports {
             if (reply->second.full(true)) return MACH_SEND_TIMED_OUT;
             std::vector<uint8_t> request(m.send_size);
             if (!guest.copyIn(m.buf, request.data(), request.size())) return MACH_SEND_INVALID_DATA;
+            if (trace && kernel.powerSource && m.remote == kernel.powerSource)
+                std::fprintf(stderr, " power-source-rpc=%u", m.id);
             if (trace && kernel.buttons && m.remote == kernel.buttons) {
                 if (auto q = ioPropertyRequest(request, m.id); q && q->key == "home-button-type")
                     std::fprintf(stderr, " buttons-rpc=%u property=home-button-type", m.id);
@@ -2528,6 +2530,14 @@ public:
         kernel.buttons = d27ap ? newName() : 0;
         kernel.product = d27ap ? newName() : 0;
         kernel.chosen = d27ap ? newName() : 0;
+        if (d27ap) {
+            kernel.powerSource = newName();
+            kernel.readPower = [] {
+                SYSTEM_POWER_STATUS status{};
+                if (!GetSystemPowerStatus(&status)) return IOPowerSample{};
+                return IOPowerSample{status.ACLineStatus, status.BatteryFlag, status.BatteryLifePercent};
+            };
+        }
     }
     bool enableDigitizer(std::function<bool(bool)> control, PollPointer source) {
         if (!kernel.ioMain || !kernel.display.available() || kernel.digitizer || !control || !source) return false;

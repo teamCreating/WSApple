@@ -605,7 +605,7 @@ static int keyStoreQueries() {
 static int systemPower() {
     Guest guest;
     iuwp::Ports app(123);
-    app.enableIOKit();
+    app.enableIOKit(true);
     auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
     auto task = trap(M_task_self_trap), host = trap(M_host_self_trap);
     auto reply = trap(M_mach_reply_port), wake = trap(M_mach_reply_port), notify = trap(M_mach_reply_port);
@@ -631,6 +631,38 @@ static int systemPower() {
     match[10] = 0x8900000e;
     std::memcpy(match + 11, "IOPMrootDomain", 14);
     CHECK(!rpc(main, MIG_io_service_get_matching_service_bin, match) && msg[1] == 40 && msg[7] == root);
+    match[10] = 0x8900000f;
+    std::memcpy(match + 11, "IOPMPowerSource", 15);
+    CHECK(!rpc(main, MIG_io_service_get_matching_services_bin, match) && msg[1] == 40 && msg[7]);
+    auto iterator = msg[7];
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && msg[7] && msg[7] != root);
+    auto source = msg[7];
+    CHECK(!rpc(iterator, MIG_io_iterator_next) && msg[1] == 40 && !msg[7]);
+    iuwp::IOPowerSample sample{1, 128, 100};
+    app.kernel.readPower = [&] { return sample; };
+    uint32_t all[]{0, 1, 4096, 0, 512, 0};
+    auto data = msg + 1024;
+    CHECK(!rpc(source, MIG_io_registry_entry_get_properties_bin_buf, all) && msg[1] == 64 && !msg[15]);
+    CHECK(data[0] == 0xd3 && data[1] == 0x81000003 && !std::memcmp(data + 3, "ExternalConnected", 18));
+    CHECK(data[8] == 0x0b000001 && data[msg[13] / 4 - 1] == 0x8b000000);
+    CHECK(sample.serialize("CurrentCapacity").empty());
+    uint32_t single[16]{0, 1, 0, 1, 0, 0, 16};
+    std::memcpy(single + 7, "CurrentCapacity", 16);
+    single[12] = 4096;
+    single[14] = 128;
+    CHECK(!rpc(source, MIG_io_registry_entry_get_property_bin_buf, single) && msg[8] == 0xe00002f0);
+    sample = {1, 8, 57};
+    CHECK(!rpc(source, MIG_io_registry_entry_get_property_bin_buf, single) && msg[13] == 16 && !msg[15]);
+    CHECK(data[0] == 0xd3 && data[1] == 0x84000020 && data[2] == 57 && !data[3]);
+    CHECK(!rpc(source, MIG_io_registry_entry_get_properties_bin_buf, all) && data[1] == 0x81000007);
+    guest.nextMapping = 8192;
+    CHECK(!rpc(source, MIG_io_registry_entry_get_properties_bin) && msg[1] == 56 && msg[10] && msg[10] == msg[13]);
+    CHECK(msg[7] == 8192 && !std::memcmp(data, msg + 2048, msg[10]));
+    all[3] = 0xffffffff;
+    all[2] = 0xffffffff;
+    CHECK(!rpc(source, MIG_io_registry_entry_get_properties_bin_buf, all) && int32_t(msg[8]) == -304);
+    sample = {};
+    CHECK(sample.serialize().empty());
     for (auto id : {MIG_io_object_get_class, MIG_io_registry_entry_get_name})
         CHECK(!rpc(root, id) && !msg[8] && msg[10] == 15 && !std::memcmp(msg + 11, "IOPMrootDomain", 15));
     CHECK(!rpc(root, MIG_io_registry_entry_get_registry_entry_id) && !msg[8] && msg[9] == 0x2005 && msg[10] == 1);

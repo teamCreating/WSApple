@@ -39,6 +39,15 @@ inline std::optional<IOPropertyRequest> ioPropertyRequest(std::span<const uint8_
         std::memcpy(&value, request.data() + offset, 4);
         return value;
     };
+    if (id == 2878 && request.size() == 24) return IOPropertyRequest{};
+    if (id == 2888 && request.size() == 48 && !word(24) && word(28) == 1) {
+        IOPropertyRequest query{};
+        query.buffered = true;
+        std::memcpy(&query.address, request.data() + 32, 8);
+        std::memcpy(&query.capacity, request.data() + 40, 8);
+        if (query.address > UINT64_MAX - query.capacity) return std::nullopt;
+        return query;
+    }
     if ((id != 2879 && id != 2889) || request.size() < 32 || word(24) || word(28) != 1)
         return std::nullopt;
     size_t pos = 32;

@@ -4,6 +4,7 @@
 #include "session_ipc.hpp"
 #include "io_matching.hpp"
 #include "io_registry.hpp"
+#include "io_power_source.hpp"
 #include "io_digitizer.hpp"
 #include "io_data_queue.hpp"
 #include "io_method.hpp"
@@ -166,6 +167,8 @@ public:
     static constexpr uint32_t bootstrap = 0x503;
     static constexpr uint32_t taskVoucher = 0x603;
     uint32_t ioMain = 0, amfiService = 0, amfiClient = 0, powerRoot = 0, aksService = 0;
+    uint32_t powerSource = 0;
+    std::function<IOPowerSample()> readPower;
     uint32_t armIO = 0, displayNode = 0, framebuffer = 0, surfaceRoot = 0;
     uint32_t gpuService = 0;
     std::string gpuName;
@@ -488,6 +491,11 @@ public:
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
             return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
+        if (m.remote == powerSource)
+            return registryInterest(m) || m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
+                   m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id ||
+                   m.id == MIG_io_registry_entry_get_properties_bin || m.id == MIG_io_registry_entry_get_properties_bin_buf ||
+                   m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (m.remote == powerRoot && registryInterest(m)) return true;
         if (m.remote == aksService || m.remote == powerRoot)
             return m.id == MIG_io_service_open_extended ||
@@ -529,6 +537,7 @@ public:
         const bool light = backlight && m.remote == backlight;
         const bool aks = aksService && m.remote == aksService;
         const bool power = powerRoot && m.remote == powerRoot;
+        const bool source = powerSource && m.remote == powerSource;
         const bool gpu = gpuService && m.remote == gpuService;
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
@@ -548,6 +557,7 @@ public:
             if (light) return label("AppleARMBacklight");
             if (aks) return label("AppleKeyStore");
             if (power) return label("IOPMrootDomain");
+            if (source) return label("IOPMPowerSource");
             if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
             if (m.remote == buttons) return label("buttons");
@@ -555,18 +565,20 @@ public:
             if (m.remote == chosen) return label("chosen");
             return m.remote == armIO ? label("arm-io") : label("disp0");
         }
-        if ((aks || gpu || power) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
+        if ((aks || gpu || power || source) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
-            const uint64_t id = gpu ? 0x100000000ull + gpuService : power ? 0x100002005ull : 0x100002004ull;
+            const uint64_t id = gpu ? 0x100000000ull + gpuService :
+                                source ? 0x100002006ull : power ? 0x100002005ull : 0x100002004ull;
             return response(m, 0, std::array<uint32_t, 2>{uint32_t(id), uint32_t(id >> 32)});
         }
-        if ((aks || gpu || power) && m.id == MIG_io_object_conforms_to) {
+        if ((aks || gpu || power || source) && m.id == MIG_io_object_conforms_to) {
             if (request.size() < 36 || field<uint32_t>(request.data() + 24) ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             size_t pos = 32;
             auto name = ioString(request, pos, 128);
             if (!name || pos != request.size()) return response(m, badArguments);
-            const auto serviceClass = gpu ? "IOAcceleratorES" : power ? "IOPMrootDomain" : "AppleKeyStore";
+            const auto serviceClass = gpu ? "IOAcceleratorES" : source ? "IOPMPowerSource" :
+                                      power ? "IOPMrootDomain" : "AppleKeyStore";
             uint32_t matches = *name == serviceClass || *name == "IOService" ||
                                *name == "IORegistryEntry" || *name == "OSObject";
             return response(m, 0, std::span(&matches, 1));
@@ -628,12 +640,17 @@ public:
             if (display.available() && *path == "IODeviceTree:/arm-io/disp0") return portReply(m, displayNode);
             return response(m, notFound);
         }
-        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf) {
+        if (m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf ||
+            (source && (m.id == MIG_io_registry_entry_get_properties_bin || m.id == MIG_io_registry_entry_get_properties_bin_buf))) {
             auto q = ioPropertyRequest(request, m.id);
             if (!q) return response(m, badArguments);
             std::vector<uint8_t> property;
             std::span<const uint8_t> data;
-            if (gpu) {
+            if (source) {
+                if (!readPower || (!q->plane.empty() && q->plane != "IOService")) return response(m, notFound);
+                property = readPower().serialize(q->key);
+                data = property;
+            } else if (gpu) {
                 if (!q->plane.empty() && q->plane != "IOService") return response(m, notFound);
                 std::string_view value;
                 if (q->key == "MetalPluginName") value = "iUWPGPU";
@@ -759,6 +776,7 @@ public:
             if (match->provider == "AppleMobileFileIntegrity") service = amfiService;
             if (match->provider == "AppleKeyStore" || match->name == "AppleKeyStore") service = aksService;
             if (match->provider == "IOPMrootDomain" || match->name == "IOPMrootDomain") service = powerRoot;
+            if (match->provider == "IOPMPowerSource" || match->name == "IOPMPowerSource") service = powerSource;
             if (match->provider == "IOMobileFramebuffer" && display.available()) service = framebuffer;
             if (match->provider == "IOAcceleratorES") service = gpuService;
             // 24C69 CoreBrightness enumerates the built-in backlight by

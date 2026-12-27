@@ -2935,3 +2935,7 @@ build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryi
 ## 2026-12-27 19:59:44 +08:00 | 补齐电源根域的 IOKit 匹配、对象身份与通用通知注册
 
 按本地 XNU RootDomain.h 和 IOMessage.h，复用已有 IOPower 路径的 IOPMrootDomain 端口，支持单项类名与名称匹配、类继承、名称和稳定注册表 ID 查询。保留电源状态兴趣注册，并支持 IOGeneralInterest。仍保持客体唤醒，不生成虚假电源事件。Windows x64 重编 trust_ports 后全部通过，含路径、匹配同一性、反例和通知权释放。未把这项兼容改动视为第 12 轮挂起的已证实原因。
+
+## 2026-12-27 20:02:59 +08:00 | 为 24C69 的 powerd 提供实际电源状态查询
+
+powerd 实际按 IOPMPowerSource 匹配，原先只会收到空迭代器。在已识别的 D27AP 系统中提供电源对象，按每次读取的 Windows 电源状态生成 XNU IOPM.h 属性，支持单项、整个字典、短缓冲回退和 OOL。未知属性不编造；本机接交流电、没有电池，省略容量百分比。只记录查询编号，不记录电源数据，暂不推送电源变化事件。trust_ports 实测通过桌面无电池、充电、未知值、溢出和两种缓冲交付。
