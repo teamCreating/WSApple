@@ -189,8 +189,11 @@ exit with an absent-path list leaves extracted files available for inspection.
 | DriverKit extensions | 12 | 12 / 12 |
 | Combined, deduplicated by executable path | 1,940 | 1,918 / 1,926 |
 
-The extractor also found 10,767 of 10,857 supporting files, including
-top-level public and private framework metadata. Bundle layout varies,
+The extractor also found 11,902 of 11,992 supporting files, including
+top-level public and private framework metadata. The extractor's
+`-framework-models` inventory covers 178 public and 1,014 private framework
+resources including compiled Core Data models, model version metadata and
+migration mappings. It added 1,135 files to the run 30 root. Bundle layout varies,
 so a missing CodeResources path does not imply a missing executable. The SystemOS
 volume supplies a separate 33,898,496-byte DriverKit shared cache with
 66 images. The runtime still needs to load that cache for DriverKit
@@ -469,8 +472,8 @@ The first capture was interrupted by the physical memory guard at
 Its raw traces showed SpringBoard and runningboardd exchanging messages.
 The 30b replay used the same guest, runtime and limits. Under memory
 pressure the monitor requested 80 working-set trims on low-CPU workers
-in this process tree. Available physical memory stayed above 3,932 MB
-or at that level. Timing is not directly comparable with untrimmed runs.
+in this process tree. Available physical memory reached a low of 3,932 MB.
+Timing is not directly comparable with untrimmed runs.
 Runningboardd received six messages from SpringBoard, including the
 handshake. A send-possible notification preceded a successful retry on
 runningboardd's own listener 0x2e03. The collector verified 119 of 724
@@ -480,6 +483,20 @@ powerexperienced spawned. AppleKeyStore readiness remained false.
 The 29 SIGTRAPs included three passd failures initializing a managed
 object model in FinanceKit. Biomed also had a SIGKILL. The run reached
 the instruction budget without a qualifying first frame.
+
+Run 31 used the same host as 30b with the model resources from `b9215fd`.
+The firmware root hash was
+`8fd45adf8bdebcf91fddff5b355dfd0bcb12a57f0f189f8fe9633ab04f721875`.
+Passd opened Finance.momd/VersionInfo.plist and 24B-474.omo. Its previous
+FinanceKit fatal error did not recur. The collector verified 120 of 724
+daemon images and 382 of 382 port matches. Launchd reported three atc
+and two biomed SIGTRAPs with no SIGKILL. Powerd and audiomxd each loaded
+once. Batteryintelligenced and powerexperienced had no spawn attempts.
+Direct keybagd initialization exited 0. AppleKeyStore readiness stayed
+false. Runningboardd dispatched a handshake from SpringBoard, but there
+was no confirmed direct reply in SpringBoard's trace. The monitor requested
+70 working-set trims. The guest exhausted its instruction budget without
+a qualifying frame. Keep the pinned powerd and battery baseline unchanged.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

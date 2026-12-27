@@ -3063,3 +3063,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 22:30:31 +08:00 | 直接从 24C69 框架清单补齐 Core Data 模型和迁移资源
 
 第 30b 轮 passd 三次在 FinanceKit 初始化数据模型时中断。新增 -framework-models 读取 APFS 公共和私有框架顶层编译模型、迁移映射及模型目录中的版本文件，排除链接和不安全路径。替换手列的三个模型目录。Go 两套测试、90 项 Python 测试通过。首次提取网络超时，重试后 178+1014 个模型资源无缺失，支持文件净增 1135 至 11902/11992。核查 1940 条注册、1926 个可执行路径，仍有 8 个路径不在三个固件卷中，保留缺失报告。
+
+## 2026-12-27 22:37:58 +08:00 | 记录第 31 轮 FinanceKit 模型读取和服务回归
+
+补齐完整固件清单和候选根哈希。passd 读取 Finance.momd/VersionInfo.plist 及 24B-474.omo 后持续运行，未再出现 FinanceKit 致命错误。120/724 服务镜像经验证，382/382 端口匹配，atc 三次和 biomed 两次 SIGTRAP。RunningBoard 收到握手但未确认直接回包，仍未出首帧。保持 powerd 电池基线。
