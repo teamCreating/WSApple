@@ -3127,3 +3127,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:20:11 +08:00 | Allow expanded service boots to budget up to 160 processes
 
 第39轮在127个子进程时记录33次表满，135/724通过映像验证，491次端口匹配，仍超时无帧。扩大宿主共享进程表，扩展模式可单独指定128到160，保留原默认值和固定基线，未修改任务策略。93项 Python 测试和含表满、回收复用用例的 codesign 原生测试通过。
+
+## 2026-12-28 00:21:32 +08:00 | Extract power and Trial defaults from the matching IPSW
+
+按 powerd 实际读取路径，从 D27AP OS 卷提取 20 个电源相关框架和两组 Trial 静态资源。支持文件由 15150 增至 15680/15770，预测参数文件 12952 字节，不构造运行时 provider 清单。16 项提取测试通过，检查 1940 个注册项，1926 条可执行路径中仍有 8 条固件缺失，提取器按预期返回 1。

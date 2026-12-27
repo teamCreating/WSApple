@@ -18,7 +18,14 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "LifecyclePolicy", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
     "StreamingExtractorPlugins", "SyncBundles", "SystemConfiguration", "SystemStatus",
-    "Trial/NamespaceDescriptors", "UserEventPlugins", "UserManagement", "UserNotifications", "replicatord",
+    "Trial/AllowedFactorsAndDefaults", "Trial/Defaults", "Trial/NamespaceDescriptors",
+    "UserEventPlugins", "UserManagement", "UserNotifications", "replicatord",
+)) + tuple(f"System/Library/PrivateFrameworks/{name}.framework" for name in (
+    "BatteryAlgorithms", "BatteryCenter", "BatteryDischarge", "BatteryIntelligence", "BatteryKit",
+    "LowPowerMode", "OSIntelligence", "PerfPowerMetricMonitor", "PerfPowerServicesMetadata",
+    "PerfPowerServicesReader", "PowerExperience", "PowerUI", "PowerLog", "PowerlogAccounting",
+    "PowerlogControl", "PowerlogCore", "PowerlogDatabaseReader", "PowerlogFullOperators",
+    "PowerlogHelperdOperators", "PowerlogLiteOperators",
 ))
 
 
