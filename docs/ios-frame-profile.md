@@ -131,3 +131,60 @@ samples and counter resets break continuity. Engines can overlap. The
 counters measure scheduled engine time for the process, including its
 presentation work. They cannot isolate a single render pass, measure
 shader occupancy or give the time a pixel appeared on the display.
+
+## P0 and P1 on Phigros 4.2.0 build 5
+
+[One-second measurements](ios-idle-e30f4da.csv) cover three 80 s runs of
+光 HD Lv.7 on 24C69. Each used a fresh copy of the same local app data,
+network off, the same release bridge, x64 Unicorn and a private Windows
+desktop with a 1280 x 720 Metal drawable. Only menu controls were clicked.
+Time a window of active play with no note input. Baseline and P0 used
+the same frame-based navigation. The faster P1 run needed different
+menu timing. Discarded one chapter-menu recording. Checked the song,
+difficulty and zero score in the P1 window using PrintWindow, which can
+itself perturb individual frames. Start points are approximate, without
+song-clock alignment. This is one run per variant, not a startup test or
+a touch latency measurement.
+
+| Metric | e30f4da | P0 f953982 | P0 + P1 |
+|---|---:|---:|---:|
+| Submitted frames in range | 650–2361 | 649–3189 | 1602–5518 |
+| Consecutive intervals / D3D12 paints | 1712 | 2541 | 3917 |
+| Submission FPS | 21.40 | 31.76 | 48.98 |
+| Interval P50 / P95 / P99 (ms) | 46.76 / 63.74 / 69.55 | 31.46 / 44.22 / 47.01 | 17.20 / 33.37 / 35.41 |
+| Maximum interval (ms) | 106.25 | 51.51 | 47.71 |
+| Over 1000/30 ms | 1511 | 468 | 206 |
+| Over 50 ms | 451 | 2 | 0 |
+| Guest execution mean (ms) | 17.44 | 10.11 | 9.62 |
+| Metal bridge mean (ms) | 9.96 | 5.90 | 5.76 |
+| Other trap mean (ms) | 5.81 | 1.32 | 1.28 |
+| Scheduler wait mean / median (ms) | 13.00 / 14.23 | 13.82 / 13.89 | 3.44 / 0.57 |
+| Median TLB fills | 2646 | 247 | 359 |
+| 3D busy mean / peak one-second interval (%) | 17.15 / 22.82 | 15.67 / 18.30 | 24.61 / 28.89 |
+| 3D busy ms per submitted interval | 8.01 | 4.93 | 5.03 |
+
+DXGI identified the active adapter as Intel Arc 130T (16GB), LUID
+0x00000000_0x0000FA40 on this boot. Only physical device 0, engine 0
+(3D) accumulated running time for the host PID. All 80 intervals per run
+had continuous readings on that engine. Divide total running time by
+frame count to estimate per-frame demand. There is no sign of sustained
+saturation at this sampling rate. Short GPU stalls remain possible.
+
+P0 removed all 3,686,400 bytes of WriteAspect per interval. VM map and
+deallocate disappeared from the list of traps taking at least 1 ms.
+The recorded time per interval in long mach_msg2 calls fell from 9.51 to
+4.00 then 3.94 ms. These times overlap the Metal measurements.
+
+P1's high-resolution scheduler wait is the largest observed change from
+P0. Persistent stage buffers now support uploading a suffix and extending
+it within the same commit. The chart still submitted 8,394,496 bytes across
+three calls per interval in every run. There was no measured bandwidth
+saving for that path. The faster cadence increased TLB fills relative to
+P0. Unity printed a JobTempAlloc warning at shutdown in all three runs.
+
+In the final sample 201 of 206 intervals above 1000/30 ms spent over 10 ms
+waiting. Mean waits were 13.80 ms in this group versus 2.86 ms elsewhere.
+Frame 2151 took 47.71 ms including 18.15 ms waiting, 13.93 ms executing
+and 12.74 ms in Metal. Inspect requested deadlines against actual wakes
+and presentation timing before changing guest pacing. The timer includes
+intentional sleeps. 2593 intervals still exceeded 1000/60 ms.

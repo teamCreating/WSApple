@@ -186,7 +186,7 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
     void *storage;
     Range allocation;
     uint32_t stageHandle;
-    UInt stageLength;
+    UInt stageLength, stageStart;
     uint64_t stageEpoch;
     UInt purgeState;
     _Bool borrowed;
@@ -1497,33 +1497,35 @@ _Static_assert(offsetof(DrawItem, arguments) - offsetof(DrawItem, state) == size
         if (bufLen <= IUWP_GPU_LIBRARY_LIMIT) {
             u->persistent = 1;
             u->uploadOffset = 0;
-            if (u->buffer->stageHandle && u->buffer->stageLength == bufLen &&
-                epoch && u->buffer->stageEpoch == epoch) {
-                u->handle = u->buffer->stageHandle;
-            } else {
-                if (u->buffer->stageHandle && u->buffer->stageLength == bufLen) {
-                    u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
-                        .a=u->buffer->stageHandle, .b=0,
-                        .data=(uintptr_t)u->buffer->storage, .length=(uint32_t)bufLen});
+            IUWPGPUBuffer *buf = u->buffer;
+            if (buf->stageHandle && buf->stageLength == bufLen) {
+                // Bindings can read to the end of the buffer. Within one
+                // commit, extend the valid suffix only towards lower offsets.
+                // A new commit must observe even unannounced contents writes.
+                UInt end = epoch && buf->stageEpoch == epoch ? buf->stageStart : bufLen;
+                if (u->offset >= end) {
+                    u->handle = buf->stageHandle;
                 } else {
-                    if (u->buffer->stageHandle) {
-                        iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=u->buffer->stageHandle});
-                        u->buffer->stageHandle = 0;
-                        u->buffer->stageLength = 0;
-                    }
+                    UInt size = end - u->offset;
                     u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
-                        .a=0, .b=0,
-                        .data=(uintptr_t)u->buffer->storage, .length=(uint32_t)bufLen});
+                        .a=buf->stageHandle, .b=(uint32_t)u->offset,
+                        .data=(uintptr_t)buf->storage + u->offset, .length=(uint32_t)size});
                     if (u->handle) {
-                        u->buffer->stageHandle = u->handle;
-                        u->buffer->stageLength = bufLen;
+                        buf->stageStart = u->offset;
+                        uploaded += size;
                     }
                 }
-                if (u->handle) {
-                    u->buffer->stageEpoch = epoch;
-                    uploaded += bufLen;
-                }
+            } else {
+                if (buf->stageHandle)
+                    iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease, .a=buf->stageHandle});
+                u->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpStageBuffer,
+                    .data=(uintptr_t)buf->storage, .length=(uint32_t)bufLen});
+                buf->stageHandle = u->handle;
+                buf->stageLength = u->handle ? bufLen : 0;
+                buf->stageStart = 0;
+                if (u->handle) uploaded += bufLen;
             }
+            buf->stageEpoch = u->handle ? epoch : 0;
         } else {
             UInt size = bufLen - u->offset;
             u->persistent = 0;

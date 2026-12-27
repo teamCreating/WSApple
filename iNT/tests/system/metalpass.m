@@ -1012,7 +1012,19 @@ static int stageReuse(id device, id queue, id library) {
     // Commit 2: CPU mutates offset 0 to yellow {1, 1, 0, 1} -> 0xff00ffff;
     // in-place stage buffer update must deliver the new color.
     data[0] = 1; data[1] = 1; data[2] = 0; data[3] = 1;
+    // Update the suffix first, then extend it back to zero in the same commit.
+    data[1024 + 2] = 1;
+    id texE = [device newTextureWithDescriptor:td];
+    if (!texE) return 104;
     cmd = [queue commandBuffer];
+    c.texture = texE;
+    enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentBuffer:buf offset:4096 atIndex:27];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+
     c.texture = texD;
     enc = [cmd renderCommandEncoderWithDescriptor:pass];
     [enc setRenderPipelineState:pipeline];
@@ -1032,6 +1044,11 @@ static int stageReuse(id device, id queue, id library) {
             if (out[p] != expected[i]) return 95 + i;
     }
 
+    uint32_t suffix[16] = {0};
+    [texE getBytes:suffix bytesPerRow:16 fromRegion:(Region){0,0,0,4,4,1} mipmapLevel:0];
+    for (int p = 0; p < 16; ++p)
+        if (suffix[p] != 0xffffff00u) return 105;
+    [texE release];
     [buf release];
     [texD release];
     [texC release];

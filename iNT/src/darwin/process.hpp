@@ -66,6 +66,9 @@ class Process {
     friend class LegacyQueue;
     Sysctls sysctls;
     Ports ports;
+    // Per scheduler, never change the host's system-wide timer resolution.
+    system_process::Handle wakeTimer{CreateWaitableTimerExW(nullptr, nullptr,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_MODIFY_STATE | SYNCHRONIZE)};
     uint32_t sessionId = 0, groupId = 0;
     Mounts::Login login{};
     Files files;
@@ -3264,7 +3267,24 @@ public:
         if (children && (awaitingCritical ||
             std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
             if (children->idleUntil(wake, message)) ports.messageSignalled();
-        } else if (message) {
+            return;
+        }
+        // Coarse Sleep/Wait timeouts can cost a whole host tick for a short
+        // guest delay. Rearming replaces any deadline preempted by a message.
+        if (wakeTimer) {
+            using Tick = duration<int64_t, std::ratio<1, 10000000>>;
+            auto ticks = ceil<Tick>(wake - steady_clock::now()).count();
+            if (ticks <= 0) return;
+            LARGE_INTEGER due{};
+            due.QuadPart = -ticks;
+            if (SetWaitableTimer(wakeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+                HANDLE events[] = {wakeTimer.get(), message};
+                auto result = WaitForMultipleObjects(message ? 2 : 1, events, FALSE, INFINITE);
+                if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
+                if (result != WAIT_FAILED) return;
+            }
+        }
+        if (message) {
             auto remaining = ceil<milliseconds>(wake - steady_clock::now()).count();
             if (remaining <= 0) return;
             auto result = WaitForSingleObject(message, DWORD(std::min<int64_t>(remaining, INFINITE - 1)));
