@@ -245,6 +245,49 @@ static void checkTimezoneLinks() {
     fs::remove_all(root);
 }
 
+static void checkKernelEvents(const Image& image, Bytes bytes) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    GuestSocket queue(32);
+    queue.eventFilter = {1, 1, 0};
+    uint32_t event[] = {24, 1, 2, 7, 9, 1};
+    auto packet = std::span(reinterpret_cast<const char*>(event), sizeof event);
+    require(!queue.enqueueEvent(packet) && !queue.ready(5));
+    event[2] = 1;
+    require(queue.enqueueEvent(packet) && queue.ready(5) == 1 && queue.handle == INVALID_SOCKET);
+    std::vector<char> bytesOut(8);
+    bool truncated = false;
+    require(queue.packet(bytesOut, false, true, truncated, nullptr).value == 8 && truncated && queue.ready(1));
+    bytesOut.resize(24);
+    require(queue.packet(bytesOut, false, false, truncated, nullptr).value == 24 && !truncated && !queue.ready(1));
+    require(!std::memcmp(bytesOut.data(), event, sizeof event));
+    WindowsMemory memory(image);
+    Process process(memory);
+    Mounts paths;
+    paths.systemParent = 1;
+    paths.systemPid = 34;
+    process.load(image, bytes, {}, paths);
+    require(process.syscall(B_socket, {2, 2, 0}).error && process.syscall(B_socket, {32, 3, 2}).error);
+    auto socket = process.syscall(B_socket, {32, 3, 1});
+    require(!socket.error);
+    auto fd = socket.value;
+    auto allocation = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto addr = allocation.value;
+    uint32_t input[] = {1, 1, 0, 262144, 4};
+    memory.write(addr, input, sizeof input);
+    require(process.syscall(B_ioctl, {fd, 0x800c6502, 0}).value == EFAULT_);
+    require(!process.syscall(B_ioctl, {fd, 0x800c6502, addr}).error);
+    require(!process.syscall(B_ioctl, {fd, 0x8004667e, addr}).error);
+    require(!process.syscall(B_setsockopt, {fd, 0xffff, 0x1002, addr+12, 4}).error);
+    require(!process.syscall(B_getsockopt, {fd, 0xffff, 0x1002, addr, addr+16}).error);
+    memory.read(addr, input, sizeof input);
+    require(input[0] == 262144);
+    require(process.syscall(B_read, {fd, addr, 32}).value == EAGAIN_);
+    require(process.syscall(B_write, {fd, addr, 32}).error);
+    require(!process.syscall(B_close, {fd}).error);
+}
+
 static void checkFileLimits(const Image& image, Bytes bytes) {
     using namespace idroid::gen;
     using namespace idroid::darwin;
@@ -416,6 +459,7 @@ int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkKernelEvents(image, bytes);
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
     for (bool pageIn : {false, true})

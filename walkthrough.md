@@ -3111,3 +3111,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 23:43:57 +08:00 | 保留系统数据只读文件端口的访问权和打开状态
 
 第 36 轮 biomed 在导出以 0x21000200 打开的流 lock 文件时遇到 ENOTSUP。WSM 保存该只读打开文件和客体名称，接收方保留原始句柄权限和偏移，不通过路径重新打开。排除带保护、仅元数据、追加和非阻塞描述符。--data-fileports 固定新桥哈希，旧桥参数继续可用。37+36 项 Rust、92 项 Python、原生文件测试及 trust_ports 四组均通过，专门验证错误卷路径、写入拒绝、临时文件和只读文件端口类型隔离及释放。
+
+## 2026-12-27 23:52:47 +08:00 | 为离线系统服务提供本地 Darwin 内核事件订阅
+
+第 36 轮 configd 两次调用 AF_SYSTEM/SOCK_RAW/SYSPROTO_EVENT 失败，KernelEventMonitor 的 prime 随后把空队列传给 dispatch。为 System Mode 增加独立的只收事件队列，支持按 vendor/class/subclass 过滤、FIONBIO、接收缓冲区和可读等待，不打开 Winsock，不改变网络策略。离线接口目前静态，不注入虚构变更。native_memory 使用合成消息验证过滤、截断、窥读及取出，并验证离线系统调用读空队列 EAGAIN、禁止写入、其他网络套接字仍被拒绝。

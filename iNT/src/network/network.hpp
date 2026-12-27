@@ -37,6 +37,23 @@ public:
     bool noFallback = false;
     Necp::Uuid client{};
     explicit GuestSocket(uint32_t family) : family(family) {}
+    // AF_SYSTEM / SYSPROTO_EVENT is a guest kernel mailbox. The offline
+    // interface inventory is static, so no host adapter changes enter it.
+    bool kernelEvents() const { return family == 32; }
+    std::array<uint32_t, 3> eventFilter{}; // vendor, class, subclass
+    uint32_t eventCapacity = 65536;
+    bool enqueueEvent(std::span<const char> message) {
+        if (!kernelEvents() || message.size() < 24 || message.size() > eventCapacity ||
+            queued > eventCapacity - message.size() || packets.size() >= 512) return false;
+        uint32_t header[6];
+        std::memcpy(header, message.data(), sizeof header);
+        if (header[0] != message.size()) return false;
+        for (size_t i = 0; i < eventFilter.size(); ++i)
+            if (eventFilter[i] && eventFilter[i] != header[i+1]) return false;
+        packets.emplace_back(message.begin(), message.end());
+        queued += message.size();
+        return true;
+    }
     GuestSocket(const GuestSocket&) = delete;
     ~GuestSocket() { if (handle != INVALID_SOCKET) closesocket(handle); }
 
@@ -97,7 +114,7 @@ public:
             target->packets.push_back(bytes);
             return {bytes.size()};
         }
-        if (packets.empty()) return peer.expired() ? Result{0} : Result{EAGAIN_, true};
+        if (packets.empty()) return !kernelEvents() && peer.expired() ? Result{0} : Result{EAGAIN_, true};
         auto& message = packets.front();
         auto size = std::min(bytes.size(), message.size());
         truncated = size < message.size();
@@ -187,7 +204,7 @@ public:
         if (filter == -1 && (mask & 1)) {
             u_long count = 0;
             if (localStream) data = int64_t(stream.size());
-            else if (family == 1) data = packets.empty() ? 0 : int64_t(packets.front().size());
+            else if (family == 1 || kernelEvents()) data = packets.empty() ? 0 : int64_t(packets.front().size());
             else if (!ioctlsocket(handle, FIONREAD, &count)) data = count;
             if (!eof && (flags & 1) && data < low) return 0;
         } else if (filter == -2 && (mask & 4)) data = 1;
@@ -196,6 +213,7 @@ public:
 
     short ready(short events) {
         constexpr short input = 1 | 0x40, output = 4, failed = 8, hangup = 16;
+        if (kernelEvents()) return packets.empty() ? 0 : events & input;
         if (family == 1) {
             auto target = peer.lock();
             if (dns) dns->poll(stream);
@@ -579,6 +597,7 @@ public:
         }
         auto s = p.files.stream(fd);
         if (!s) return {ENOTSOCK_, true};
+        if (s->kernelEvents() && writing) return {EOPNOTSUPP_, true};
         if (s->udp) {
             if (!s->connected) return {57, true}; // ENOTCONN
             if (writing && total > (s->family == 2 ? 65507u : 65527u)) return {40, true};
@@ -616,7 +635,7 @@ public:
             }
             bool truncated = false;
             int n;
-            if (socket->family == 1) {
+            if (socket->family == 1 || socket->kernelEvents()) {
                 auto result = socket->packet(bytes, writing, flags & peek, truncated, status.get());
                 if (result.error && result.value == EAGAIN_ && !immediate) return {};
                 if (result.error) return result;
@@ -657,7 +676,7 @@ public:
         using namespace idroid::gen;
         using namespace idroid::darwin;
         // Local event queues and descriptor waits need no network access.
-        // Keep socket creation, NECP and all network I/O behind the policy.
+        // Keep network sockets, NECP and all network I/O behind the policy.
         if (number == B_kqueue) return p.files.addSocket({}, {}, std::make_shared<LegacyQueue>());
         if (number == B_kevent || number == B_kevent64) return kevent(p, a, number == B_kevent64);
         if (number == B_poll || number == B_poll_nocancel) return poll(p, a[0], a[1], a[2]);
@@ -669,13 +688,49 @@ public:
             return GuestSocket::pair(p.files, true, flags);
         }
         auto fd = a[0];
-        if (number == B_ioctl && (p.files.pipeEnd(fd) != PipeEnd::none || mode != NetworkMode::off)) {
-            if (!p.files.stream(fd) || uint32_t(a[1]) != 0x8004667e) return {ENOSYS_, true}; // FIONBIO
+        if (number == B_socket && p.files.systemMode() && fd == 32 && a[1] == 3 && a[2] == 1)
+            return p.files.addSocket(std::make_shared<GuestSocket>(32));
+        if (number == B_ioctl && uint32_t(a[1]) == 0x8004667e) { // FIONBIO
+            auto stream = p.files.stream(fd);
+            if (!stream || (!stream->kernelEvents() && stream->pipeEnd == PipeEnd::none && mode == NetworkMode::off))
+                return {ENOSYS_, true};
             int32_t enabled;
             if (!p.copyIn(a[2], &enabled, sizeof enabled)) return {EFAULT_, true};
             std::string path;
             return p.files.control(fd, 4, enabled ? O_NONBLOCK_ : 0, path);
         }
+        if (auto event = p.files.socket(fd); event && event->kernelEvents() &&
+            number != B_socket && number != B_socketpair && number != B_necp_open) {
+            if (number == B_ioctl) {
+                if (uint32_t(a[1]) == 0x800c6502) { // SIOCSKEVFILT
+                    std::array<uint32_t, 3> filter{};
+                    if (!p.copyIn(a[2], filter.data(), sizeof filter)) return {EFAULT_, true};
+                    event->eventFilter = filter;
+                    return {0};
+                }
+            }
+            if ((number == B_setsockopt || number == B_getsockopt) && a[1] == 0xffff) {
+                if (a[2] == 0x1002) { // SO_RCVBUF
+                    if (number == B_getsockopt)
+                        return copyValue(p, a[3], a[4], &event->eventCapacity, sizeof event->eventCapacity);
+                    uint32_t bytes;
+                    if (a[4] != sizeof bytes) return {EINVAL_, true};
+                    if (!p.copyIn(a[3], &bytes, sizeof bytes)) return {EFAULT_, true};
+                    if (!bytes || bytes > (1u << 20)) return {EINVAL_, true};
+                    event->eventCapacity = bytes;
+                    return {0};
+                }
+                if (number == B_getsockopt && a[2] == 0x1008) {
+                    uint32_t raw = 3;
+                    return copyValue(p, a[3], a[4], &raw, sizeof raw);
+                }
+                return {ENOPROTOOPT_, true};
+            }
+            if ((number == B_recvfrom || number == B_recvfrom_nocancel) && !a[4])
+                return transfer(p, fd, {{a[1], a[2]}}, false, a[3]);
+            return {EOPNOTSUPP_, true};
+        }
+        if (number == B_ioctl) return {ENOSYS_, true};
         if (mode == NetworkMode::off) return {ENOSYS_, true};
         if (number == B_necp_open) return p.files.addSocket({}, std::make_shared<Necp>());
         if (number == B_necp_client_action) {
