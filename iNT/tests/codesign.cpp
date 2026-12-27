@@ -178,6 +178,12 @@ static bool checkServiceJetsam() {
     if (takeConclaveLimit(std::span(attributes).first(xnuAttributeBytes)) ||
         takeConclaveLimit(attributes) != 40 || attributes[0xc4] || attributes[0xc0] != 1)
         return false;
+    attributes.fill(0);
+    attributes[0xa8] = systemServiceLaunch;
+    attributes[0xc4] = 5; // Service exec without a new conclave identifier.
+    auto policy = readPolicy(attributes);
+    if (!policy.systemService() || takeConclaveLimit(attributes) != 5 ||
+        !defaultExtensions(attributes, policy)) return false;
     iuwp::Mounts::Membership limits{};
     return serviceJetsam(0x800c, true, 40, 32) && limits.setMemoryLimits(40, 32) &&
            limits.memoryLimitMB == 40 && limits.inactiveMemoryLimitMB == 32 &&

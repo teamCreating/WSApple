@@ -1292,14 +1292,14 @@ class Process {
                     return {EINVAL_, true};
                 if (!copyIn(conclave.pointer, id.data(), id.size())) return {EFAULT_, true};
                 if (std::ranges::find(id, '\0') == id.end()) return {ENAMETOOLONG_, true};
-                // This cap applies only to ExclaveCore allocations. A host
-                // without that hardware allocates no such memory. Keep the
-                // process's ordinary jetsam limits independent.
-                if (policy.systemService() && id[0]) {
-                    auto limit = abi::takeConclaveLimit(input);
-                    if (limit && ports.trace) std::fprintf(stderr, " conclave-limit-mb=%u", limit);
-                }
                 std::ranges::fill(input.subspan(offset), 0);
+            }
+            // XNU sets the task limit independently of the optional ID.
+            // xpcproxy may replace its image with just the scalar limit.
+            // No ExclaveCore memory is allocated on this host.
+            if (policy.systemService()) {
+                auto limit = abi::takeConclaveLimit(input);
+                if (limit && ports.trace) std::fprintf(stderr, " conclave-limit-mb=%u", limit);
             }
         } else if (conclave.size) {
             return {ENOTSUP_, true};

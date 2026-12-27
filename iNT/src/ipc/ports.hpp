@@ -99,6 +99,7 @@ class Ports {
         uint32_t limit = 5;
         uint64_t context = 0;
         std::optional<uint64_t> launchGuard;
+        bool serviceThrottled = false;
         bool guarded = false;
         bool strict = false, importance = false, tempOwner = false, specialReply = false;
         std::deque<Envelope> queue;
@@ -728,10 +729,11 @@ class Ports {
                         uint32_t& count, bool set) {
         // XNU mach_port_get_attributes and mach_port_set_attributes share
         // the live receive queue. They do not truncate short status buffers.
-        constexpr uint32_t limits = 1, status = 2, requests = 3, tempOwner = 4, extended = 7;
+        constexpr uint32_t limits = 1, status = 2, requests = 3, tempOwner = 4, extended = 7,
+                           serviceThrottled = 9;
         constexpr uint32_t failure = 5, invalidValue = 18;
         uint32_t needed;
-        if (flavor == limits || flavor == requests) needed = 1;
+        if (flavor == limits || flavor == requests || (set && flavor == serviceThrottled)) needed = 1;
         else if (set && flavor == tempOwner) needed = 0;
         else if (!set && flavor == status) needed = 10;
         else if (!set && flavor == extended) needed = uint32_t(info.size());
@@ -751,6 +753,14 @@ class Ports {
                 bool full = port.queue.size() >= port.limit;
                 port.limit = info[0];
                 if (full && port.queue.size() < port.limit) writable(name);
+            } else if (flavor == serviceThrottled) {
+                // MACH_PORT_SERVICE_THROTTLED changes a service label, not
+                // queue limits. launchd still owns the retry schedule.
+                if (!port.launchGuard) return 20; // KERN_INVALID_CAPABILITY
+                const bool wasThrottled = port.serviceThrottled;
+                port.serviceThrottled = info[0] != 0;
+                if (trace) std::fprintf(stderr, " service-throttle=%x/%d->%d", name,
+                                        int(wasThrottled), int(port.serviceThrottled));
             } else if (flavor == tempOwner) {
                 // XNU mach_port_set_attributes marks the receive right for
                 // importance donation. Neither guard nor context is changed.

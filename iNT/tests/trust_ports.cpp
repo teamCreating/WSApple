@@ -1506,6 +1506,29 @@ static bool portRefs(iuwp::Ports& app, Guest& guest, uint32_t task, uint32_t rep
            (kr ? out[1] == 36 : out[1] == 40 && out[9] == refs);
 }
 
+static int serviceThrottleAttributes() {
+    Guest guest;
+    iuwp::Ports app(1);
+    auto trap = [&](int number, iuwp::Args args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), reply = trap(M_mach_reply_port);
+    const uint32_t options[]{0x421, 0, 0, 0};
+    std::memcpy(guest.words, options, sizeof options);
+    CHECK(!trap(M__kernelrpc_mach_port_construct_trap, {task, 0, 42, 16}));
+    const auto service = guest.words[4];
+    auto set = [&](uint32_t port, uint32_t value, uint32_t count = 1) {
+        uint32_t request[]{0x1513, 44 + count * 4, task, reply, 0, MIG_mach_port_set_attributes,
+                           0, 1, port, 9, count, value};
+        std::memcpy(guest.words, request, sizeof request);
+        return trap(M_mach_msg_trap, {0, 3, request[1], sizeof guest.words, reply}) ?
+            UINT32_MAX : guest.words[8];
+    };
+    CHECK(set(trap(M_mach_reply_port), 1) == 20);
+    CHECK(set(service, 1, 0) == 5);
+    CHECK(!set(service, 1) && !set(service, 0));
+    CHECK(portRefs(app, guest, task, reply, service, 1, 1));
+    return 0;
+}
+
 static int localPortReferences() {
     Guest guest;
     iuwp::Ports app(123);
@@ -3601,6 +3624,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!bootClockTests());
     CHECK(!bootWorkerLifecycle());
+    CHECK(!serviceThrottleAttributes());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());
     CHECK(!sameNameCopySend());
