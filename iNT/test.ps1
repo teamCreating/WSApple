@@ -77,6 +77,7 @@ try {
         'phase5-startup' = 'test_ios_startup.py'
         'phase5b-activation' = 'test_ios_activation.py'
         'phase5b-metal-audio' = 'test_ios_metal_audio.py'
+        'phase5-frame-profile' = 'test_ios_frame_profile.py'
     }
     foreach ($name in $integrationChecks.Keys) {
         $file = $integrationChecks[$name]

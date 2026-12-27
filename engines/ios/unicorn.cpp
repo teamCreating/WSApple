@@ -34,6 +34,77 @@ class Engine final : public Memory {
         return uint64_t(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
     }
 
+    // The emulator thread owns these counters. A Metal submission is inside
+    // an interrupt, so include its open interval before taking differences.
+    struct FrameProfile {
+        struct Cost { uint64_t calls = 0, nanos = 0, longest = 0, bytes = 0; };
+        std::array<Cost, IuwpSurfaceAttachment + 2> commands{};
+        uint64_t sequence = 0;
+        void charge(unsigned op, uint64_t elapsed, size_t bytes) {
+            if (op >= commands.size()) return;
+            auto& c = commands[op];
+            ++c.calls;
+            c.nanos += elapsed;
+            c.longest = std::max(c.longest, elapsed);
+            c.bytes += bytes;
+        }
+    };
+    std::unique_ptr<FrameProfile> frames;
+
+    void profileFrame(Frame& frame) {
+        auto& p = *frames;
+        const auto& t = cpuTiming;
+        const auto stamp = ns();
+        frame.profileSequence = ++p.sequence;
+        const auto emu = t.emu + (t.emuStart ? stamp - t.emuStart : 0);
+        const auto traps = t.interrupts + (t.interruptStart ? stamp - t.interruptStart : 0);
+        for (size_t op = 0; op < p.commands.size(); ++op) {
+            auto& c = p.commands[op];
+            if (!c.calls) continue;
+            std::fprintf(stderr, "\niNTMetal %llu %zu %llu %llu %llu %llu\n",
+                         p.sequence, op, c.calls, c.nanos, c.longest, c.bytes);
+            c = {};
+        }
+        std::fprintf(stderr, "\niNTFrame %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %u\n",
+                     p.sequence, stamp, emu, t.translation[0], traps, t.scheduler, t.waits,
+                     t.translation[1], t.tlbFills, frame.width, frame.height);
+    }
+
+    void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths) {
+        frames = std::make_unique<FrameProfile>();
+        if (paths.clearTexture) {
+            paths.clearTexture = [this, call = std::move(paths.clearTexture)](uint32_t w, uint32_t h,
+                    IuwpClearColor color, std::span<uint8_t> out) {
+                const auto start = ns();
+                auto result = call(w, h, color, out);
+                frames->charge(IuwpSurfaceAttachment + 1, ns() - start, out.size());
+                return result;
+            };
+        }
+        if (paths.gpuCommand) {
+            paths.gpuCommand = [this, call = std::move(paths.gpuCommand)](uint32_t op, uint32_t a,
+                    uint32_t b, std::span<const uint8_t> data, uint32_t w, uint32_t h, std::span<uint8_t> out) {
+                const auto start = ns();
+                auto result = call(op, a, b, data, w, h, out);
+                frames->charge(op, ns() - start, data.size() + out.size());
+                return result;
+            };
+        }
+        if (paths.gpuScanout) {
+            paths.gpuScanout = [this, call = std::move(paths.gpuScanout)](uint32_t handle, Frame& frame) {
+                const auto start = ns();
+                bool result = call(handle, frame);
+                frames->charge(0, ns() - start, 0);
+                return result;
+            };
+        }
+        paths.present = [this, call = std::move(paths.present)](Frame frame) {
+            if (frame.metalDrawable) profileFrame(frame);
+            call(std::move(frame));
+        };
+        process.load(image, file, args, paths);
+    }
+
     // Sample from the existing child liveness check, without another
     // timer thread. Wall times can include host preemption. Scheduler
     // time includes waits and emulation includes interrupts and translation.
@@ -287,6 +358,13 @@ class Engine final : public Memory {
             auto next = imageStarts.upper_bound(pc);
             name = next == imageStarts.begin() ? "cache" : std::prev(next)->second;
         }
+        if (frames) {
+            // Coarsen to a Darwin page. Keep the original PC trace unchanged.
+            name.remove_prefix(name.rfind('/') + 1);
+            std::fprintf(stderr, "\niNTFramePC %llu %llx %.*s\n", frames->sequence + 1,
+                         (unsigned long long)round_down(pc), int(name.size()), name.data());
+            return;
+        }
         std::fprintf(stderr, "iUWPGuestPC %llx %.*s\n", (unsigned long long)pc,
                      int(name.size()), name.data());
     }
@@ -474,7 +552,18 @@ class Engine final : public Memory {
             check(uc_reg_read_batch(uc, bank, values, int(args.size())));
         }
         if (cpuTiming.start) recordPhase(number, args);
+        const auto sequence = frames ? frames->sequence : 0;
         auto result = process.invoke(pc, number, args);
+        if (frames && sequence == frames->sequence) {
+            // A presentation straddles the interval boundary. Exclude those
+            // calls from this diagnostic rather than charging a capture twice.
+            const auto elapsed = ns() - cpuTiming.interruptStart;
+            if (elapsed >= 1'000'000) {
+                auto entry = Process::trapName(number);
+                std::fprintf(stderr, "\niNTLongTrap %llu %d %s %llu\n", sequence + 1,
+                             number, entry.name ? entry.name : "trap", elapsed);
+            }
+        }
         setResult(result);
         if (process.waiting()) action = Switch::wait;
         else if (process.pthreadExited()) action = Switch::retire;
@@ -631,7 +720,9 @@ public:
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
         cpuTiming.profileDispatch = dispatchSetting && std::string_view(dispatchSetting) == "1";
-        const bool timed = cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
+        const auto frameSetting = std::getenv("IUWP_PROFILE_FRAMES");
+        const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
+        const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
         if (timed && trace && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -650,7 +741,8 @@ public:
                               this, 1, 0));
         }
         cancelled = paths.cancelled;
-        process.load(image, file, args, paths);
+        if (frameTiming) loadProfiled(image, file, args, paths);
+        else process.load(image, file, args, paths);
         uc_hook hook;
         auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
         check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
@@ -662,7 +754,7 @@ public:
         if (timed) iuwp_translation_stats(uc, cpuTiming.translation);
         if (cpuTiming.profileDispatch) iuwp_dispatch_stats(uc, cpuTiming.dispatch);
         auto setting = std::getenv("IUWP_PROFILE_GUEST");
-        bool profile = setting && std::string_view(setting) == "1";
+        bool profile = frameTiming || (setting && std::string_view(setting) == "1");
         if (profile && cache) imageStarts = cache->imageStarts();
         auto callback = profile ? countBlock<true> : countBlock<false>;
         iuwp_bind_poll(uc, callback, this);

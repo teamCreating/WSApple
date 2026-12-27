@@ -473,6 +473,8 @@ struct Desktop {
     }
 
     void paint() {
+        const auto paintStart = image.profileSequence ? std::chrono::steady_clock::now() :
+            std::chrono::steady_clock::time_point{};
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(window, &ps);
         const auto bounds = viewport();
@@ -506,7 +508,16 @@ struct Desktop {
         if (composed) FillRect(dc, &ps.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         else if (!gpuOnly && dc && !hardware) drawn = drawClient(dc, ps.rcPaint);
         RECT painted{};
-        if (EndPaint(window, &ps) && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
+        const bool ended = EndPaint(window, &ps);
+        if (image.profileSequence && ended && drawn) {
+            using namespace std::chrono;
+            const auto now = steady_clock::now();
+            std::fprintf(stderr, "\niNTPaint %llu %lld %lld %s\n", image.profileSequence,
+                         (long long)duration_cast<nanoseconds>(now.time_since_epoch()).count(),
+                         (long long)duration_cast<nanoseconds>(now - paintStart).count(),
+                         composed ? (composition.usingD3D12() ? "d3d12" : "dcomp") : hardware ? "d2d" : "cpu");
+        }
+        if (ended && boot && drawn && IntersectRect(&painted, &bounds, &ps.rcPaint) &&
             !IsIconic(window) && IsWindowVisible(window)) {
             const auto& stamp = image.boot;
             if (paintedBoot.epoch != stamp.epoch || (!stamp.epoch && paintedBoot.sequence != stamp.sequence)) {

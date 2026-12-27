@@ -346,3 +346,5 @@ The final host smoke run delivered the tap at 3.527 ms, wrote the next
 mixed buffer at 6.867 ms and captured the next drawable at 113.657 ms.
 It finished at drawable 45. This smoke run checks the transport only.
 Use a disposable home since scripted taps can change application state.
+
+See the [Metal and guest CPU frame inspector](ios-frame-profile.md) for playback stutter analysis.

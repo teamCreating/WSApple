@@ -2737,3 +2737,11 @@ Compared against a no-input chart and repeated with in-game music reduced and hi
 The Windows event handlers discarded mouse, pointer, wheel, keyboard shortcut and character input whenever an application used a shared GPU texture. Input needs the viewport and guest queue, so accept any nonempty frame while preserving focus, bounds and shutdown checks. Keep GPU display and CPU rendering paths unchanged.
 
 Rebuilt the x64 host and relaunched Phigros in window mode. Added a hidden-window regression for a resident Metal frame with no CPU pixels. It checks letterbox rejection, normalized mouse down, drag and release, keyboard text and shutdown. The desktop input, pointer, input and module checks passed. This restores UIKit input delivery without assigning game-specific keyboard controls.
+
+## 2026-12-27 13:00:16 UTC+08:00 · Correlate Metal bridge costs, guest CPU samples and Windows paints
+
+Added opt-in IUWP_PROFILE_FRAMES instrumentation to the common Unicorn execution path. Correlate Metal submissions with command costs, translation, scheduler waits, traps, TLB fills, guest pages and first successful Windows paint. Reuse the existing poll cadence and Darwin trap names. Keep ordinary startup measurements isolated. Added an offline JSON, CSV and interactive HTML inspector and regression coverage for timing boundaries, skipped frames, repainting and HTML escaping.
+
+Ran Phigros on a private desktop with copied data and menu navigation only. The 80.039 s D3D12 sample contained 1,887 intervals, 23.58 FPS and 59 intervals over 67.09 ms. All outliers were in the first 10.76 s. Guest execution contributed about 75% of the mean increase. See docs/ios-frame-profile.md and docs/ios-idle-021bc45.csv. A separate capture verified 光 HD 7 at zero score and sampled the additional long-trap labels. It overlapped tests and is excluded from the window timings. Bridge wall times do not measure physical GPU execution or scanout.
+
+Rebuilt the x64 host and passed Phase5Infra, Kernel, Shared, Phase5A-iOS, desktop input, pointer, IPC input, GPU worker and D3D12 panel checks. The GPU worker required the release bridge DLL environment setting. The panel test retained its known color precision warning. Verified the report selector in a Node DOM stub and reconciled the stage totals for all 1,887 rows.

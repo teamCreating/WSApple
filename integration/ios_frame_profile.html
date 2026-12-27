@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Metal and guest CPU • Frame inspector</title>
+<style>
+body{background:#101820;color:#ebf4fa;font:16px system-ui;margin:4vw auto;padding:0 4vw;max-width:1180px}
+h1{font-size:clamp(24px,4vw,40px);letter-spacing:-.04em;margin-bottom:8px}
+small,p{color:#bbced9} canvas{width:100%;height:290px;background:#172632;cursor:crosshair}
+section{border-top:1px solid #38515d;margin-top:24px;padding:14px 0}
+button,select{font:inherit;background:#213747;color:inherit;padding:6px 12px;border:1px solid #47616f;border-radius:6px}
+input{width:100%;accent-color:#51d6b0}
+#keys span{display:inline-block;margin:0 18px 12px 0}
+#values{display:grid;grid-template-columns:repeat(auto-fit,minmax(165px,1fr));gap:12px;font-variant-numeric:tabular-nums}
+b{display:block;font-size:21px;overflow-wrap:anywhere}
+</style>
+<main>
+<small>WSApple &nbsp; / &nbsp; PERFORMANCE</small>
+<h1>Metal and guest CPU</h1>
+<div id="summary"></div>
+<section>
+<div id="keys"></div>
+<canvas id="plot"></canvas>
+<input id="position" type="range" min="0" aria-label="Selected frame">
+<button id="prev">Previous</button> <button id="next">Next</button>
+<select id="slow" aria-label="Slow frames"><option value="">Slow frames</option></select>
+<h2 id="title"></h2><div id="values"></div>
+</section>
+<p>Click the timeline or use the slider to inspect a submission. The dashed line marks the slow-frame threshold. Each screen column shows its longest interval. Metal measures synchronous host calls. Paint runs on another thread and is excluded from the stack.</p>
+</main>
+<script>
+const {rows, threshold, fps} = PROFILE_DATA;
+const el=id=>document.getElementById(id);
+const series=[
+ ['execution_ms','Guest execution','#53dfc1'],['translation_ms','Translation','#a7c6ff'],
+ ['metal_ms','Metal','#ffba68'],['other_trap_ms','Other traps','#f58295'],
+ ['scheduler_ms','Scheduler','#c8a7fb'],['wait_ms','Wait','#72b4ff'],['outside_ms','Other','#d1d8db']];
+const fmt=v=>v==null?'—':typeof v==='number'?Number(v.toFixed(3)):v;
+const slow=rows.map((r,i)=>i).filter(i=>rows[i].slow).sort((a,b)=>rows[b].interval_ms-rows[a].interval_ms);
+el('summary').textContent=rows.length+' intervals · '+fps.toFixed(2)+' FPS · '+slow.length+' over '+threshold.toFixed(2)+' ms';
+for(const i of slow)el('slow').add(new Option('#'+rows[i].frame+' · '+fmt(rows[i].interval_ms)+' ms',i));
+for(const [,label,color] of series){
+ const span=document.createElement('span');span.style.color=color;span.textContent='■ '+label;el('keys').append(span);
+}
+const slider=el('position'), plot=el('plot'), ctx=plot.getContext('2d');
+slider.max=rows.length-1;
+const peak=rows.reduce((m,r)=>Math.max(m,r.interval_ms),0);
+function show(index){
+ slider.value=index;
+ const i=Number(slider.value), r=rows[i];
+ const w=plot.width=plot.clientWidth,h=plot.height=290,scale=(h-24)/peak;
+ const bucket=new Map();
+ rows.forEach((row,j)=>{
+  const x=Math.floor(w*j/rows.length);
+  if(!bucket.has(x)||bucket.get(x).interval_ms<row.interval_ms)bucket.set(x,row);
+ });
+ for(const [x,row] of bucket){
+  let y=h;
+  for(const [key,,color] of series){
+   const height=Math.max(0,row[key])*scale;
+   ctx.fillStyle=color;ctx.fillRect(x,y-height,Math.ceil(w/rows.length),height);y-=height;
+  }
+ }
+ ctx.fillStyle='white';ctx.fillText(fmt(peak)+' ms',8,15);
+ ctx.strokeStyle='white';ctx.setLineDash([4,4]);ctx.beginPath();ctx.moveTo(0,h-threshold*scale);ctx.lineTo(w,h-threshold*scale);ctx.stroke();
+ ctx.fillRect(Math.floor(i*w/rows.length),0,1,h);
+ el('title').textContent='Frame '+r.frame+' · '+fmt(r.interval_ms)+' ms';
+ el('values').replaceChildren();
+ for(const [key,label] of [...series,['paint_ms','Window paint'],['largest_op','Leading Metal op'],['largest_op_ms','Op total'],['longest_trap','Longest logged trap'],['longest_trap_ms','Trap duration'],['top_image','Guest image'],['top_page','Guest page'],['samples','PC samples'],['tlb_fills','TLB fills'],['blocks','Translated blocks']]){
+  const cell=document.createElement('div'),value=document.createElement('b');
+  cell.textContent=label;value.textContent=fmt(r[key])+(key.endsWith('_ms')&&r[key]!=null?' ms':'');cell.append(value);el('values').append(cell);
+ }
+}
+slider.oninput=()=>show(slider.value);
+el('prev').onclick=()=>show(+slider.value-1);
+el('next').onclick=()=>show(+slider.value+1);
+el('slow').onchange=e=>{if(e.target.value!=='')show(e.target.value)};
+plot.onclick=e=>show(Math.floor(rows.length*e.offsetX/plot.clientWidth));
+window.onresize=()=>show(slider.value);
+show(slow[0]??0);
+</script>
+</html>

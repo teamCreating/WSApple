@@ -3780,12 +3780,15 @@ public:
         apple = sp + appleIndex * sizeof(uint64_t);
     }
 
+    static idroid::gen::TrapName trapName(int32_t number) {
+        using namespace idroid::gen;
+        auto table = number < 0 ? std::span<const TrapName>(kMach) : std::span<const TrapName>(kBsd);
+        auto index = number < 0 ? uint64_t(-int64_t(number)) : uint64_t(number);
+        return index < table.size() ? table[index] : TrapName{};
+    }
     Result invoke(uint64_t pc, int32_t number, const Args& args) {
         if (ports.trace) {
-            using namespace idroid::gen;
-            auto table = number < 0 ? std::span<const TrapName>(kMach) : std::span<const TrapName>(kBsd);
-            auto index = number < 0 ? uint64_t(-int64_t(number)) : uint64_t(number);
-            auto entry = index < table.size() ? table[index] : TrapName{};
+            auto entry = trapName(number);
             // One stderr write for the header and all arguments. Keep the
             // prefix visible before dispatch, including on a blocking call.
             char fields[8 * 17];

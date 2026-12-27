@@ -42,6 +42,7 @@ struct Frame {
     std::vector<uint8_t> listTexture{};
     BootFrameStamp boot{};
     bool metalDrawable = false;
+    uint64_t profileSequence = 0; // Host-only correlation across the presentation queue.
     bool capturedVariedRGB = false; // Verified on a copy of the same GPU ticket.
 
     bool variedBootRGB() const {

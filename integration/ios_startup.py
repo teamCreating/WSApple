@@ -145,6 +145,7 @@ def run(args, report):
     sys.path.insert(0, str(TESTS))
     cases = {}
     os.environ.pop("IUWP_PROFILE_GUEST", None)
+    os.environ.pop("IUWP_PROFILE_FRAMES", None)
     if "verify" in args.groups:
         cases["verify"] = lambda root: verify(args)
     if "app" in args.groups:
