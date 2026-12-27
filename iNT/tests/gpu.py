@@ -241,6 +241,8 @@ def benchmark_drawable(args):
                    "--bundle-id", "org.iuwp.metal", "--uikit-runtime", args.runtime.resolve(),
                    "--display", "390x844", "--window", "--trace", "--guest-env",
                    "IUWP_BENCH_DRAWABLE=1", app / "metalpass"]
+        if args.pipelined:
+            command[-1:-1] = ["--guest-env", "IUWP_PIPELINED=1"]
         with patch.dict(os.environ, WSM_REIMS_DLL=str(args.dll.resolve(strict=True))):
             with desktop_window(command, root) as window:
                 trace = bytearray()
@@ -272,8 +274,11 @@ if __name__ == "__main__":
     parser.add_argument("dll", type=Path)
     parser.add_argument("--host", type=Path, default=HOST)
     parser.add_argument("--drawable-benchmark", action="store_true")
+    parser.add_argument("--pipelined", action="store_true", help="Queue application drawable benchmark submissions")
     parser.add_argument("--runtime", type=Path, default=BUILD / "Runtime")
     args, rest = parser.parse_known_args()
+    if args.pipelined and not args.drawable_benchmark:
+        parser.error("--pipelined requires --drawable-benchmark")
     if args.drawable_benchmark:
         if rest:
             parser.error(f"unexpected benchmark arguments: {rest}")

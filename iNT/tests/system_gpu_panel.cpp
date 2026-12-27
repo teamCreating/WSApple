@@ -365,7 +365,14 @@ bool testDrawable() {
             auto draw = gpu_test::clearData(color);
             target = command(IuwpAttachment, 80, 1,
                 {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
-            CHECK(target && command(IuwpDrawResident, target, 2, draw, 0, 0, {}));
+            bool queued = i >= 2;
+            auto token = command(queued ? IuwpDrawQueued : IuwpDrawResident, target, 2, draw, 0, 0, {});
+            CHECK(target && (queued ? token > 1 : token == 1));
+            if (queued) {
+                auto status = command(IuwpDrawStatus, token, 0, {}, 0, 0, {});
+                CHECK(status == 1 || status == 2);
+                std::fill(draw.begin(), draw.end(), 0);
+            }
             // A layer drawable may have been hinted before its final write.
             // Neither a second pass nor an upload may present the first copy.
             if (i == 2) {
@@ -379,12 +386,37 @@ bool testDrawable() {
             frame.width = width;
             frame.height = height;
             CHECK(snapshot(target, frame) && frame.sharedTexture && frame.bgra.empty());
+            if (queued) {
+                if (i > 3) CHECK(frame.renderToken == token && frame.renderReady.valid());
+                else CHECK(!frame.renderReady.valid());
+                if (i % 2) CHECK(command(IuwpDrawStatus, token, 1, {}, 0, 0, {}) == 1);
+                CHECK(command(IuwpDrawRetire, token, 0, {}, 0, 0, {}));
+                CHECK(!command(IuwpDrawStatus, token, 0, {}, 0, 0, {}));
+                if (i > 3) CHECK(frame.renderReady.get());
+            }
             CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
+            CHECK(!command(IuwpRelease, target, 0, {}, 0, 0, {}));
             CHECK(readSharedD3D11(frame, pixels));
             CHECK(i == 3 ? bytesMatch(pixels, changed) : pixelsMatch(pixels, color));
             CHECK(paintComposition(layers, window.handle, frame));
             CHECK(layers.usingD3D12() && layers.uploadBytes() == 0);
         }
+
+        // A malformed pass can fail after the guest received its ticket.
+        // Do not expose a previous frame left in a recycled slot.
+        target = command(IuwpAttachment, 80, 1,
+            {reinterpret_cast<const uint8_t*>(dimensions.data()), sizeof dimensions}, 0, 0, {});
+        std::array<uint8_t, 1> truncated{};
+        auto token = command(IuwpDrawQueued, target, 2, truncated, 0, 0, {});
+        CHECK(token > 1);
+        iuwp::Frame rejected{};
+        rejected.width = width;
+        rejected.height = height;
+        CHECK(snapshot(target, rejected) && rejected.renderReady.valid());
+        CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
+        CHECK(!command(IuwpDrawStatus, token, 1, {}, 0, 0, {}));
+        CHECK(command(IuwpDrawRetire, token, 0, {}, 0, 0, {}));
+        CHECK(!rejected.renderReady.get());
     }
     return true;
 }

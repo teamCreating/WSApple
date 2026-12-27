@@ -38,7 +38,7 @@ class Engine final : public Memory {
     // an interrupt, so include its open interval before taking differences.
     struct FrameProfile {
         struct Cost { uint64_t calls = 0, nanos = 0, longest = 0, bytes = 0; };
-        std::array<Cost, IuwpSurfaceAttachment + 2> commands{};
+        std::array<Cost, IuwpDrawRetire + 2> commands{};
         uint64_t sequence = 0;
         uint64_t sleeps = 0, planned = 0, late = 0, early = 0;
         // Keep file I/O out of block sampling. Flush at frame boundaries,
@@ -79,6 +79,7 @@ class Engine final : public Memory {
         const auto& t = cpuTiming;
         const auto stamp = ns();
         frame.profileSequence = ++p.sequence;
+        if (frame.renderToken) p.log("\niNTQueued %llu %u\n", p.sequence, frame.renderToken);
         ULONG64 cycles = 0;
         if (QueryThreadCycleTime(GetCurrentThread(), &cycles))
             p.log("\niNTWorker %llu %llu %llu %lu\n", p.sequence, cycles, p.writeTime,
@@ -109,7 +110,7 @@ class Engine final : public Memory {
                     IuwpClearColor color, std::span<uint8_t> out) {
                 const auto start = ns();
                 auto result = call(w, h, color, out);
-                frames->charge(IuwpSurfaceAttachment + 1, ns() - start, out.size());
+                frames->charge(IuwpDrawRetire + 1, ns() - start, out.size());
                 return result;
             };
         }

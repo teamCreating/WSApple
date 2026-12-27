@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -42,6 +43,8 @@ struct Frame {
     std::vector<uint8_t> listTexture{};
     BootFrameStamp boot{};
     bool metalDrawable = false;
+    std::shared_future<bool> renderReady{};
+    uint32_t renderToken = 0;
     uint64_t profileSequence = 0; // Host-only correlation across the presentation queue.
     bool capturedVariedRGB = false; // Verified on a copy of the same GPU ticket.
 

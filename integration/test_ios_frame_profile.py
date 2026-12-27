@@ -36,6 +36,14 @@ iNTFramePC 3 144000 Some Library
 iNTFrame 3 71000000 66500000 2000000 6000000 3000000 2000000 13 14 1280 720
 """.splitlines()
 
+    def test_queued_gpu_finishes_after_frame(self):
+        lines = self.lines[:5] + ["iNTGpuBegin 22", "iNTQueued 2 22", "iNTWake 2 0 0 0 0",
+                                 self.lines[5], "iNTGpuTime combined 5000000", "iNTGpuEnd 22",
+                                 "iNTGpuTime copy 800000", "iNTWake 3 0 0 0 0"] + self.lines[6:]
+        _, rows = analyze(lines)
+        self.assertEqual(rows[0]["gpu_ms"], 5)
+        self.assertEqual(rows[1]["gpu_ms"], .8)
+
     def test_split_and_join(self):
         report, rows = analyze(self.lines)
         r = rows[0]

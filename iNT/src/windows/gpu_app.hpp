@@ -36,7 +36,8 @@ inline ClearTexture gpuClear(bool trace, std::function<std::string()>& deviceNam
                                    uint32_t w, uint32_t h, std::span<uint8_t> out) -> uint32_t {
             if (data.size() > IUWP_GPU_LIBRARY_LIMIT || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
                 size_t(w) * h * 4 != out.size()) return 0;
-            if (pool) return pool->command(client.get(), op, a, b, data, w, h, out);
+            if (pool) return pool->command(client, op, a, b, data, w, h, out);
+            if (op == IuwpDrawQueued) op = IuwpDrawResident;
             return submit(client.get(), op, a, b, data.data(), uint32_t(data.size()), w, h, out.data());
         };
     }

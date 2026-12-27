@@ -804,7 +804,7 @@ public:
             const bool usesPixels = inputPixels || outputPixels;
             const bool surface = q.op == IuwpSurfaceAttachment;
             const size_t size = size_t(q.width) * q.height * 4;
-            if (q.op < IuwpLibrary || q.op > IuwpSurfaceAttachment || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+            if (q.op < IuwpLibrary || q.op > IuwpDrawRetire || q.length > IUWP_GPU_LIBRARY_LIMIT ||
                 bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
                 size > IUWP_GPU_MAX_BYTES ||

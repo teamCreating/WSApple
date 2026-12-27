@@ -1105,6 +1105,7 @@ struct Desktop {
                     drag = pendingDrag;
                     picker = request;
                 }
+                if (next.renderReady.valid() && !next.renderReady.get()) next = {};
                 if (!next.empty() &&
                     !(!next.sharedTexture && image.metalDrawable && !next.metalDrawable && isBlankFrame(next))) {
                     composedPan.reset();

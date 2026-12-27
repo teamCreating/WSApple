@@ -24,6 +24,8 @@ def parse(lines):
     traps = defaultdict(list)
     details, gpu, workers = {}, Counter(), {}
     names = command_names()
+    active = None
+    queued, spans = {}, defaultdict(Counter)
     for line in lines:
         if not line.startswith("iNT"):
             continue
@@ -39,8 +41,16 @@ def parse(lines):
                 frames[index] = tuple(map(int, values))
                 gpu.clear()
             elif tag == "iNTGpuTime" and number in ("render", "copy", "combined") and len(values) == 1:
-                # Synchronous GPU completions precede the host's wake/frame marker.
-                gpu[number] += int(values[0])
+                # Only one worker can access the bridge at a time. Its
+                # timestamps may arrive on either side of the frame marker.
+                target = spans[active] if active is not None else gpu
+                target[number] += int(values[0])
+            elif tag == "iNTGpuBegin":
+                active = int(number)
+            elif tag == "iNTGpuEnd":
+                active = None
+            elif tag == "iNTQueued" and len(values) == 1:
+                queued[int(number)] = int(values[0])
             elif tag == "iNTWorker" and len(values) == 3:
                 workers[int(number)] = tuple(map(int, values))
             elif tag == "iNTWake" and len(values) == 4:
@@ -63,6 +73,12 @@ def parse(lines):
                 paints.setdefault(int(number), (int(values[0]), int(values[1]), values[2]))
         except ValueError:
             continue  # Truncated or interleaved diagnostics.
+    for i, token in queued.items():
+        info = details.setdefault(i, {})
+        for kind, duration in spans.get(token, {}).items():
+            key = "gpu_" + kind + "_ms"
+            info[key] = info.get(key, 0) + duration/1e6
+            info["gpu_ms"] = (info.get("gpu_ms") or 0) + duration/1e6
     for i, (cycles, writing, cpu) in workers.items():
         info = details.setdefault(i, {})
         info.update(worker_log_ms=writing/1e6, processor=cpu)

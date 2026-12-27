@@ -29,6 +29,9 @@ extern char *getenv(const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern long write(int, const void *, size_t);
 static _Bool tracing;
+#ifndef IUWP_SYSTEM_GPU
+static _Bool pipelineDrawables;
+#endif
 // Bound each event independently so texture traffic cannot hide presentation.
 #define GPU_TRACE(limit, ...) do { \
     static _Atomic unsigned traceCount; \
@@ -49,7 +52,7 @@ enum { texture1D = 0, texture2D = 2, textureArray = 3, textureCube = 5, texture3
 enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
        r32Float = 55, rgba8 = 70, bgra8 = 80, rg32Float = 105, rgba16Float = 115, depth32 = 252, depth32Stencil8 = 260 };
 enum { shaderRead = 1, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
-enum { pending = 0, committed = 2, completed = 4, failed = 5 };
+enum { pending = 0, committed = 2, scheduledState = 3, completed = 4, failed = 5 };
 
 __attribute__((objc_root_class))
 @interface NSObject { Class isa; }
@@ -756,8 +759,11 @@ TRACE_MISSING_SELECTOR
 }
 @end
 
-#ifdef IUWP_SYSTEM_GPU
 extern void dispatch_async_f(id, void *, void (*)(void *));
+#ifndef IUWP_SYSTEM_GPU
+extern id dispatch_queue_create(const char *, void *);
+extern int usleep(unsigned);
+#else
 @interface NSURL : NSObject
 - (_Bool)isFileURL;
 @end
@@ -775,17 +781,20 @@ extern void dispatch_async_f(id, void *, void (*)(void *));
 #ifdef IUWP_SYSTEM_GPU
 // QuartzCore configures these before the first commit. Submission itself
 // stays synchronous because the transport waits for GPU readback.
-@property(nonatomic, retain) id submissionQueue, completionQueue;
+@property(nonatomic, retain) id submissionQueue;
 // Retain QuartzCore's scheduling hints. The worker has one serial GPU queue.
 @property(nonatomic, getter=getGPUPriority) UInt GPUPriority;
 @property(nonatomic, getter=getBackgroundGPUPriority) UInt backgroundGPUPriority;
 #endif
+@property(nonatomic, retain) id completionQueue;
 @end
 // Encoders record operations in command order. The command buffer owns the
 // encoders, including the resources needed through synchronous submission.
 @interface IUWPGPUEncoder : NSObject {
 @public
     _Bool ended, invalid, keep;
+    _Bool queueLast;
+    uint32_t drawToken;
     IUWPGPUTexture *presentTarget; // Borrowed during synchronous execution only.
     id device;
 }
@@ -1681,9 +1690,12 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     if (!payload) goto done;
     if (load == loadClear && !zeroLoad) memcpy(payload, &color, sizeof color);
     writeDrawItems(payload + sizeof color, first, stop, ds ? r : 0);
-    status = !iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawResident,
+    _Bool queued = queueLast && !stop && target->layerDrawable;
+    uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=queued ? IuwpDrawQueued : IuwpDrawResident,
         .a=target->attachment, .b=(count << 8) | load,
         .data=(uintptr_t)payload, .length=bytes});
+    if (queued && result > 1) drawToken = result;
+    status = !result;
     if (!status) {
         target->resident |= colorAspect;
         target->dirty |= colorAspect;
@@ -2134,6 +2146,7 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 #ifndef IUWP_SYSTEM_GPU
     IUWPGPUDrawable *drawable;
 #endif
+    uint32_t completionToken;
     _Bool invalidPresentation;
     _Bool enqueued;
     UInt state;
@@ -2144,17 +2157,22 @@ static id acquireDrawable(CAMetalLayer *layer, SEL action) {
 @property(nonatomic) UInt errorOptions;
 @property(nonatomic) UInt protectionOptions;
 - (void)deliverHandlers:(NSMutableArray *)callbacks;
+- (UInt)status;
+- (void)waitUntilCompleted;
 @end
-#ifdef IUWP_SYSTEM_GPU
 typedef struct { IUWPGPUCommands *commands; NSMutableArray *handlers; } Delivery;
 static void deliverCompletion(void *context) {
     Delivery *delivery = context;
+#ifndef IUWP_SYSTEM_GPU
+    // A blocking GPU trap would stall every emulated thread. Yield between
+    // polls and keep callbacks ordered on the command queue's serial lane.
+    while ([delivery->commands status] == scheduledState) usleep(1000);
+#endif
     [delivery->commands deliverHandlers:delivery->handlers];
     [delivery->handlers release];
     [delivery->commands release];
     free(delivery);
 }
-#endif
 @implementation IUWPGPUCommands
 TRACE_MISSING_SELECTOR
 - (id)device { return _commandQueue.device; }
@@ -2288,10 +2306,12 @@ TRACE_MISSING_SELECTOR
     for (UInt i = 0; state != failed && i < count; ++i) {
         IUWPGPUEncoder *encoder = [encoders objectAtIndex:i];
 #ifndef IUWP_SYSTEM_GPU
+        encoder->queueLast = pipelineDrawables && i + 1 == count && (!handlers || _commandQueue.completionQueue);
         if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
 #endif
         int result = [encoder executeWithEpoch:epoch];
         encoder->presentTarget = 0;
+        completionToken = encoder->drawToken;
         if (result) {
             GPU_TRACE(12, "execution failed index=%lu/%lu\n", i, count);
             state = failed;
@@ -2301,40 +2321,47 @@ TRACE_MISSING_SELECTOR
     if (state != failed) state = completed;
     GPU_TRACE(12, "commit encoders=%lu drawable=0 status=%lu\n", count, state);
 #else
-    if (state != failed) state = [drawable submit] ? failed : completed;
+    if (state != failed) state = [drawable submit] ? failed : (completionToken ? scheduledState : completed);
     GPU_TRACE(12, "commit encoders=%lu drawable=%d status=%lu\n", count, !!drawable, state);
 #endif
     NSMutableArray *scheduled = scheduledHandlers, *callbacks = handlers;
     scheduledHandlers = handlers = 0;
     [self retain];
     os_unfair_lock_unlock(&_commandQueue->lock);
-    // Submission is synchronous, so execution has already finished when we
-    // can safely call user blocks. Preserve notification order on reentry.
+    // User blocks must run outside the command queue lock.
     [self deliverHandlers:scheduled];
     [scheduled release];
-#ifdef IUWP_SYSTEM_GPU
     id targetQueue = _commandQueue.completionQueue;
+#ifndef IUWP_SYSTEM_GPU
+    if (!completionToken) targetQueue = 0;
+#endif
     Delivery *delivery = callbacks && targetQueue ? calloc(1, sizeof *delivery) : 0;
     if (delivery) {
         *delivery = (Delivery){self, callbacks};
         dispatch_async_f(targetQueue, delivery, deliverCompletion);
         return;
     }
-#endif
-        [self deliverHandlers:callbacks];
+    if (callbacks && completionToken) [self waitUntilCompleted];
+    [self deliverHandlers:callbacks];
     [callbacks release];
     [self release];
 }
-- (UInt)status {
+- (UInt)drawStatusWaiting:(_Bool)wait {
     os_unfair_lock_lock(&_commandQueue->lock);
+    if (completionToken && (wait || state == scheduledState)) {
+        uint32_t ready = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawStatus, .a=completionToken, .b=wait});
+        if (ready != 2 && state == scheduledState) state = ready ? completed : failed;
+    }
     UInt result = state == pending && enqueued ? 1 : state;
     os_unfair_lock_unlock(&_commandQueue->lock);
     return result;
 }
-- (void)waitUntilCompleted { (void)[self status]; } // Commit holds the queue until readback completes.
+- (UInt)status { return [self drawStatusWaiting:0]; }
+- (void)waitUntilCompleted { (void)[self drawStatusWaiting:1]; }
 - (void)waitUntilScheduled { (void)[self status]; }
 - (void)commitAndWaitUntilSubmitted { [self commit]; }
 - (void)dealloc {
+    if (completionToken) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpDrawRetire, .a=completionToken});
     [encoders release];
 #ifndef IUWP_SYSTEM_GPU
     [drawable release];
@@ -2363,8 +2390,8 @@ TRACE_MISSING_SELECTOR
 - (void)dealloc {
 #ifdef IUWP_SYSTEM_GPU
     [_submissionQueue release];
-    [_completionQueue release];
 #endif
+    [_completionQueue release];
     [_label release];
     [_device release];
     [super dealloc];
@@ -2412,6 +2439,8 @@ TRACE_MISSING_SELECTOR
 #ifdef IUWP_SYSTEM_GPU
     const char *value = getenv("IUWP_GPU_TRACE");
 #else
+    const char *mode = getenv("IUWP_PIPELINED");
+    pipelineDrawables = mode && mode[0] == '1' && !mode[1];
     const char *value = getenv("IUWP_TRACE");
 #endif
     tracing = value && value[0] == '1' && !value[1];
@@ -2601,6 +2630,10 @@ TRACE_MISSING_SELECTOR
 - (id)newCommandQueue {
     IUWPGPUQueue *queue = [IUWPGPUQueue new];
     queue.device = self;
+#ifndef IUWP_SYSTEM_GPU
+    if (pipelineDrawables)
+        queue.completionQueue = [dispatch_queue_create("org.iuwp.metal.completion", 0) autorelease];
+#endif
     return queue;
 }
 - (id)newCommandQueueWithMaxCommandBufferCount:(UInt)count {

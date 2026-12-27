@@ -334,3 +334,74 @@ ms, including two over 50 ms. The longest was 70.48 ms. Mean Vulkan span
 fell to 0.62 ms while guest execution still averaged 10.37 ms. WDDM 3D
 busy time averaged 18.06%. All three samples retained the existing Unity
 JobTempAlloc shutdown warning. No physical display or system power settings changed.
+
+## Pipelined application drawables at native resolution
+
+Use `--display 1200x1920 --guest-env IUWP_UNCAPPED=1 --guest-env IUWP_PIPELINED=1`
+for the landscape game in a window. The first option sets the portrait boot
+size. Check the last two fields of iNTFrame after rotation. The second
+allows full-rate display links to run without a software cap. The third
+opts into one outstanding shared drawable per application client. Leave
+it unset for synchronous submission. The system GPU worker and readback
+path retain their existing behavior.
+
+The producer copies the last pass payload and retains the client and slot.
+The desktop waits for completion before composition and discards failed
+draws. Polling and waiting use the command buffer's ticket. Queued completion
+handlers run on a serial dispatch queue. Resource releases take effect
+immediately for the guest. The host can postpone up to 32 physical frees
+until the next bridge access. Every subsequent buffer update, redraw or
+readback observes the previous work in order. The host falls back to a
+synchronous draw if there is no reusable slot or the ticket table is full.
+
+With frame profiling enabled, iNTGpuBegin and iNTGpuEnd delimit the worker's
+hardware spans. iNTQueued associates its ticket with the submission even
+if the worker finished later. GPU spans can overlap guest execution.
+Submit-to-paint now includes any outstanding rendering for that frame.
+It cannot measure input latency, physical scanout or a change in either.
+To check explicit waits independently, add `--drawable-benchmark --pipelined`
+to the GPU test invocation.
+
+[Per-second counters](ios-native-070b0a0.csv) cover Phigros 4.2.0b5,
+光 HD 7, with no note input for 80 seconds per run. The host used the
+Intel Arc 130T on battery with a 1920 × 1200, 60 Hz panel. No power plan,
+refresh rate or render scale changed. Each run used the same copied
+profile, frame instrumentation, WDDM counters and uncapped display links.
+The start condition was at least 140 submissions after tapping play and
+30 consecutive frames with three stage-buffer calls. This aligns the
+gameplay phase approximately, without locking the song clock to a frame.
+
+The first three variants use the same letterboxed 696 × 1113 client.
+Before is 070b0a0, queue is an intermediate build with synchronous
+resource destruction, and after includes deferred frees. Panel repeats
+after with the isolated test window set to a borderless 1920 × 1200
+client after tapping play. Client size was checked at both ends. This
+additional run has a different presentation workload. All measured
+Metal drawables were 1920 × 1200. Each frame had a GPU span and a D3D12
+paint. Each paint interval starts at the preceding paint, including the
+one immediately before the measurement window. The CSV groups paints
+by the frame IDs in each one-second sample. Its unprefixed interval
+columns describe submissions.
+
+| Metric | Before | Queue | After | Panel |
+|---|---:|---:|---:|---:|
+| Paints | 3726 | 4603 | 6735 | 6872 |
+| D3D12 paints/s | 46.58 | 57.53 | 84.19 | 85.91 |
+| Lowest sample paints/s | 22.99 | 19.24 | 54.01 | 77.17 |
+| Samples ≥60 paints/s | 0 | 47 | 79 | 80 |
+| Paint interval P95 (ms) | 37.22 | 32.93 | 15.38 | 15.39 |
+| Paint interval P99 (ms) | 50.50 | 46.01 | 23.45 | 19.37 |
+| Paint intervals >1000/60 ms | 3214 | 2347 | 206 | 151 |
+| Paint intervals >1000/30 ms | 287 | 223 | 6 | 4 |
+| WDDM 3D busy (%) | 38.46 | 48.52 | 51.51 | 45.63 |
+| Mean Metal trap time (ms) | 9.10 | 5.23 | 0.85 | 0.85 |
+| Mean Vulkan span (ms) | 5.64 | 6.17 | 4.02 | 3.92 |
+
+Mean release time fell from 3.921 ms in queue to 0.003 ms in after.
+These are single runs on battery. CPU and GPU clocks were uncontrolled.
+The panel run still missed individual frame budgets. Its four longest
+paint intervals ended at frames 1256, 2868, 4979 and 7770. Frame 2868
+had an 81.51 ms paint interval, a 74.98 ms submit-to-paint delay and
+a 3.21 ms Vulkan span. Identifying the source of that delay requires
+timing the worker and desktop waits separately. Throughput above 60
+cannot imply more than 60 physical refreshes per second on this panel.
