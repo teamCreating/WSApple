@@ -318,7 +318,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all28-host --expanded-services --policy-fileports `
+    --candidate-runtime build/regression-24C69-all30-host --expanded-services --send-possible `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -446,12 +446,40 @@ PIDs 96 and 98. The only recorded signal exits were six liveactivitiesd
 SIGTRAPs. There were 108 of 724 daemon images verified and 369 of 369
 port matches. Service readiness requires separate checks. Terminusd again
 added three policies and applied the snapshot. SpringBoard and runningboardd
-selected the RTX 3050 Laptop GPU. SpringBoard's RunningBoard lookup was
-still waiting, with no matching audit PID 27 or reply observed in
-runningboardd. Powerd and audiomxd loaded. Neither
+selected the RTX 3050 Laptop GPU. Launchd replied to SpringBoard on
+the lookup's reply port 0x2f03. The subsequent 52-byte connection
+handshake on listener 0x3f03 timed out twice. Runningboardd did not
+record a message from audit PID 27. Powerd and audiomxd loaded. Neither
 batteryintelligenced nor powerexperienced had a recorded spawn attempt.
 AppleKeyStore readiness remained false. The run exhausted its instruction
 budget without a qualifying first frame.
+
+Run 29 used host `aa2ecef`, SHA-256
+`9812cb1f0973d4ce72515002f104e317bb3303027ef1eedd059e1839a1444289`.
+The liveactivitiesd worker matched AppleKeyStore and registered
+IOGeneralInterest (MIG 2869). It remained alive until the instruction
+budget ran out. Keybagd's direct initializer exited 0, but AppleKeyStore
+readiness was still false. There were 107 of 724 daemon images verified,
+346 of 346 port matches and six atc SIGTRAPs. No frame qualified.
+
+Run 30 used host `49db1cf`, SHA-256
+`94d0a44ac2bd04ae230f402ad8619703f12c0152e0a176759d596932d663475c`.
+The first capture was interrupted by the physical memory guard at
+2,980 MB available. It did not produce complete collector results.
+Its raw traces showed SpringBoard and runningboardd exchanging messages.
+The 30b replay used the same guest, runtime and limits. Under memory
+pressure the monitor requested 80 working-set trims on low-CPU workers
+in this process tree. Available physical memory stayed above 3,932 MB
+or at that level. Timing is not directly comparable with untrimmed runs.
+Runningboardd received six messages from SpringBoard, including the
+handshake. A send-possible notification preceded a successful retry on
+runningboardd's own listener 0x2e03. The collector verified 119 of 724
+daemon images and 582 of 582 port matches. Powerd loaded. Audiomxd
+trapped once and restarted. Neither batteryintelligenced nor
+powerexperienced spawned. AppleKeyStore readiness remained false.
+The 29 SIGTRAPs included three passd failures initializing a managed
+object model in FinanceKit. Biomed also had a SIGKILL. The run reached
+the instruction budget without a qualifying first frame.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

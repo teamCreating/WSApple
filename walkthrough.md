@@ -3055,3 +3055,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 22:14:34 +08:00 | 队列腾出空间后向等待中的客体发送一次 Mach 可写通知
 
 重新关联第 28 轮 SpringBoard 的回复端口 2f03，确认 launchd 已回复查询。连接握手两次超时，第二次带 MACH_SEND_NOTIFY，之前延迟订阅未被激活。区分订阅和启用状态，通过 WSM boot_poll 字段 3 只查询发送权是否可写，恢复时发送消息 66。保留死名称通知并用 --send-possible 单独固定桥组合。新增单槽队列测试，确认普通超时不触发、通知重试在腾出空间后仅触发一次。73 项 Rust 库测试、四组 trust_ports 和 89 项 Python 回归通过。
+
+## 2026-12-27 22:27:56 +08:00 | 记录第 29 和 30 轮真实订阅、握手恢复与内存保护结果
+
+修正第 28 轮的等待阶段归因。第 29 轮 liveactivitiesd 成功订阅并保持运行。第 30 轮触发内存保护，30b 对本轮低 CPU 进程请求 80 次工作集回收后耗尽指令预算。RunningBoard 收到六条 SpringBoard 消息，119/724 个服务镜像获验证，582/582 端口匹配，但仍无首帧，出现 29 次 SIGTRAP 和 1 次 SIGKILL。
