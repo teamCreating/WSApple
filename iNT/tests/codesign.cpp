@@ -846,16 +846,33 @@ static bool checkPeerImage() {
     image.serviceProxy = false;
     image.cdHash.front() = 0x41;
     image.cdHash.back() = 0x12;
+    using namespace idroid::darwin;
+    auto absent = QueryIdentity::from(image, SigningQuery::teamId, 3);
+    if (absent.selectTeamId(7).value != ERANGE_ || absent.selectTeamId(8).value != ENOENT_) return false;
+    absent.teamId.fill('X');
+    if (absent.selectTeamId(128).value != ENOTSUP_) return false;
+    absent.flags &= ~codesign::bootStatusValid;
+    if (absent.selectTeamId(128).value != EINVAL_) return false;
+    std::memcpy(image.teamId.data(), "EXAMPLE123", 10);
     auto bytes = PeerImage::encode(image, 2, 3, 200);
     QueryIdentity result{};
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
         result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
     auto updates = std::make_unique<IdentityUpdates>();
     updates->publish(image, 3, {});
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::teamId, result) ||
+        result.selectTeamId(128).error || result.identifier != "EXAMPLE123" ||
+        result.identifierBytes != 10 || !result.derEntitlements.empty() ||
+        PeerImage::decode(bytes, 2, 4, SigningQuery::teamId, result)) return false;
+    if (updates->read(result, SigningQuery::teamId).value != 1 ||
+        result.selectTeamId(128).error || result.identifier != "EXAMPLE123") return false;
+    image.teamId.fill(0);
     image.cdHash.back() = 0x34;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||
         result.cdHash.back() != 0x12 || result.auditVersion != 3) return false;
     updates->publish(image, 4, {});
+    if (updates->read(result, SigningQuery::teamId).value != 1 ||
+        result.auditVersion != 4 || result.selectTeamId(128).value != ENOENT_) return false;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||
         result.cdHash != image.cdHash || result.auditVersion != 4) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::derEntitlements, result) ||

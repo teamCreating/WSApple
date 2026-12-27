@@ -137,6 +137,10 @@ struct Mounts {
         bool personaManager = false, personaProcInfo = false, personaReadAll = false;
         std::array<uint8_t, 20> cdHash{};
         bool necpPolicies = false;
+        // A full buffer without NUL represents an unsupported length. Never
+        // expose a truncated identifier or substitute the signing identifier.
+        using TeamId = std::array<char, 64>;
+        TeamId teamId{};
     };
     Signing signing;
     std::shared_ptr<const codesign::BootTrust> bootTrust;

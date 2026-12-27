@@ -286,7 +286,7 @@ inline Handle duplicate(HANDLE original) {
     return Handle(copy);
 }
 
-enum class SigningQuery : uint32_t { status = 0, cdHash = 5, identifier = 11, derEntitlements = 16 };
+enum class SigningQuery : uint32_t { status = 0, cdHash = 5, identifier = 11, teamId = 14, derEntitlements = 16 };
 
 // Use the same ARM64 ABI for the process's own answer and the parent's
 // snapshot. The snapshot follows the executable across a successful exec.
@@ -310,12 +310,26 @@ struct QueryIdentity {
     uint32_t launchPersona = 0;
     codesign::CdHash cdHash{};
 
+    Mounts::Signing::TeamId teamId{};
+
+    Result selectTeamId(uint64_t capacity) {
+        using namespace idroid::darwin;
+        if (capacity < 8) return {ERANGE_, true};
+        if (!(flags & codesign::bootStatusValid)) return {EINVAL_, true};
+        auto end = std::find(teamId.begin(), teamId.end(), char{});
+        if (end == teamId.end()) return {ENOTSUP_, true};
+        if (end == teamId.begin()) return {ENOENT_, true};
+        identifier.assign(teamId.begin(), end);
+        identifierBytes = uint32_t(identifier.size());
+        return {0};
+    }
+
     static QueryIdentity from(const Mounts::Signing& signing, SigningQuery query, uint32_t version) {
         return {signing.flags, uint32_t(signing.identifier.size()),
             query == SigningQuery::identifier ? signing.identifier : std::string{},
             signing.derEntitlementsError,
             query == SigningQuery::derEntitlements ? signing.derEntitlements : std::vector<uint8_t>{},
-            version, {}, 0, signing.cdHash};
+            version, {}, 0, signing.cdHash, signing.teamId};
     }
 };
 
@@ -326,6 +340,7 @@ struct PeerImage {
     struct Header {
         uint32_t pid, version, flags, identifierSize, derError, derSize, launchPersona;
         codesign::CdHash cdHash;
+        Mounts::Signing::TeamId teamId;
     };
     static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version,
                                        uint32_t launchPersona = 0) {
@@ -334,7 +349,7 @@ struct PeerImage {
             signing.derEntitlements.size() > Mounts::Signing::maxDerEntitlements) return {};
         Header header{pid, version, signing.flags, uint32_t(signing.identifier.size()),
                       signing.derEntitlementsError, uint32_t(signing.derEntitlements.size()), launchPersona,
-                      signing.cdHash};
+                      signing.cdHash, signing.teamId};
         std::vector<uint8_t> data(sizeof header + header.identifierSize + header.derSize);
         std::memcpy(data.data(), &header, sizeof header);
         auto next = std::ranges::copy(signing.identifier, data.begin() + sizeof header).out;
@@ -352,6 +367,7 @@ struct PeerImage {
         identity = {h.flags, h.identifierSize, {}, h.derError, {}, h.version};
         identity.launchPersona = h.launchPersona;
         identity.cdHash = h.cdHash;
+        if (query == SigningQuery::teamId) identity.teamId = h.teamId;
         if (query == SigningQuery::identifier)
             identity.identifier.assign(reinterpret_cast<const char*>(data.data() + sizeof h), h.identifierSize);
         if (query == SigningQuery::derEntitlements)
@@ -423,6 +439,7 @@ struct IdentityUpdates {
     struct Slot {
         uint32_t flags, length, derError, derLength, auditVersion;
         codesign::CdHash cdHash;
+        Mounts::Signing::TeamId teamId;
         std::array<char, sizeof(ProcShortInfo)> info;
         std::array<char, maxIdentifier> identifier;
         std::array<uint8_t, Mounts::Signing::maxDerEntitlements> derEntitlements;
@@ -457,6 +474,8 @@ struct IdentityUpdates {
         std::atomic_ref(slot.auditVersion).store(version);
         for (size_t i = 0; i < slot.cdHash.size(); ++i)
             std::atomic_ref(slot.cdHash[i]).store(signing.cdHash[i]);
+        for (size_t i = 0; i < slot.teamId.size(); ++i)
+            std::atomic_ref(slot.teamId[i]).store(signing.teamId[i]);
         std::atomic_ref(slot.length).store(uint32_t(size));
         if (size <= slot.identifier.size())
             for (size_t i = 0; i < size; ++i)
@@ -487,6 +506,9 @@ struct IdentityUpdates {
             codesign::CdHash cdHash{};
             if (query == SigningQuery::cdHash)
                 for (size_t i = 0; i < cdHash.size(); ++i) cdHash[i] = load(slot.cdHash[i]);
+            Mounts::Signing::TeamId teamId{};
+            if (query == SigningQuery::teamId)
+                for (size_t i = 0; i < teamId.size(); ++i) teamId[i] = load(slot.teamId[i]);
             const auto size = load(slot.length);
             std::string identifier;
             if (query == SigningQuery::identifier && size <= slot.identifier.size()) {
@@ -510,7 +532,7 @@ struct IdentityUpdates {
             for (size_t i = 0; i < sizeof info; ++i)
                 reinterpret_cast<char*>(&info)[i] = load(slot.info[i]);
             if (load(generation) == current) {
-                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info, 0, cdHash};
+                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info, 0, cdHash, teamId};
                 return {1};
             }
         }

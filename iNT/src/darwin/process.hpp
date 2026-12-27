@@ -4192,7 +4192,7 @@ public:
                     return auditFailure({EPERM_, true}, "untrusted-caller");
                 if (!a[4]) return auditFailure({EINVAL_, true}, "null-token");
                 if (query != SigningQuery::status && query != SigningQuery::identifier && query != SigningQuery::cdHash &&
-                    query != SigningQuery::derEntitlements) return auditFailure({ENOTSUP_, true}, "operation");
+                    query != SigningQuery::teamId && query != SigningQuery::derEntitlements) return auditFailure({ENOTSUP_, true}, "operation");
             }
             if (query == SigningQuery::derEntitlements && !credentials) return {ENOTSUP_, true};
             system_process::QueryIdentity signing;
@@ -4254,7 +4254,10 @@ public:
                 if (ports.trace) std::fprintf(stderr, " der-entitlements-bytes=%zu", blob.size());
                 return {0};
             }
-            if (query != SigningQuery::identifier) return {ENOTSUP_, true};
+            if (query == SigningQuery::teamId) {
+                if (!audited) return {ENOTSUP_, true};
+                if (auto result = signing.selectTeamId(a[3]); result.error) return result;
+            } else if (query != SigningQuery::identifier) return {ENOTSUP_, true};
             if (!signing.identifierBytes) return {ENOENT_, true};
             const auto length = signing.identifierBytes + 9;
             const uint32_t header[] = {0, _byteswap_ulong(length)};

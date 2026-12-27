@@ -3383,3 +3383,7 @@ boot-timing.json 记录宿主读回结果和每个进程镜像版本的首次 1�
 ## 2026-12-28 07:15:18 +08:00 | 复用 LaunchServices 冷扫描的固定固件目录句柄
 
 第 82 轮扩展扫描抽样有 30356 条带 ExtensionKit 路径的调用。复用只读固件 Applications、CoreServices 和 ExtensionKit/Extensions 的已验证父目录句柄，减少重复打开。不缓存 bundle、文件或 ENOENT，维持逐次校验和卸载释放。新增缺失后创建、移动 bundle、父目录锁定及重挂载释放测试。差异检查通过，待第 84 轮结束后运行原生测试并测量实际影响。
+
+## 2026-12-28 07:19:54 +08:00 | 为已核验系统进程实现只读 CS_OPS_TEAMID 审计查询
+
+第 84 轮 containermanagerd 的操作 14 原先返回 ENOTSUP。参照 Apple XNU bsd/sys/codesign.h 和 bsd/kern/kern_proc.c，从已通过静态信任校验的 CodeDirectory 读取 Team ID，随同一进程代次传递，不使用客体提供的值或代码签名标识替代。保留原审计令牌、同代进程、平台权限检查。空值返回 ENOENT，超过 63 字节拒绝而不截断。增加缺失、短缓冲、无效状态、超长、对端版本和 exec 后清除的测试。差异检查通过，原生测试待第 84 轮完成后运行。尚无证据表明该查询导致 appplaceholdersyncd 崩溃。

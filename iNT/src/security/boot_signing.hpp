@@ -217,6 +217,14 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
     identity.personaReadAll = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-read-all");
     identity.necpPolicies = entry && verifiedBooleanEntitlement(*code, "com.apple.private.necp.policies");
     identity.cdHash = code->hash;
+    // verifiedPages checked the versioned header, string bounds and terminator.
+    const auto* directory = code->directory.data();
+    if (entry && be32(directory + 8) >= 0x20200) {
+        if (auto offset = be32(directory + 48)) {
+            const auto* team = reinterpret_cast<const char*>(directory + offset);
+            std::copy_n(team, std::min(std::strlen(team), identity.teamId.size()), identity.teamId.begin());
+        }
+    }
     if (entry) {
         auto der = verifiedSpecialBlob(*code, SpecialSlot::derEntitlements);
         if (!der) {
