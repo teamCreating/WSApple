@@ -53,6 +53,21 @@ def driver_resources(args):
             yield from resources(f"/{base}/{name}/Info.plist")
 
 
+def framework_metadata(base, names):
+    # Cached images still need their bundle identity for CFBundle and
+    # weak framework lookup, even when they do not host an XPC service.
+    seen = set()
+    for name in names:
+        if not name.endswith(".framework"):
+            continue
+        if name == ".framework" or "/" in name or name.casefold() in seen:
+            raise ValueError(f"Unexpected framework bundle: {name!r}")
+        seen.add(name.casefold())
+        path = f"/{base}/{name}/Info.plist"
+        location(path)
+        yield from resources(path)
+
+
 def driver_executable(name, info):
     executable = info.get("CFBundleExecutable")
     if not isinstance(executable, str) or not executable or "/" in executable:
@@ -240,6 +255,9 @@ def populate(args):
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths) | launch_plists(database, jobs)
     if full and build == "24C69" and args.device.lower() == "d27ap":
+        for group in ("Frameworks", "PrivateFrameworks"):
+            base = f"System/Library/{group}"
+            metadata.update(framework_metadata(base, os_listing(args, base)))
         metadata.update(driver_resources(args))
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",

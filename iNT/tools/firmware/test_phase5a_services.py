@@ -1,10 +1,22 @@
 import unittest
 
-from phase5a_services import (driver_executable, driver_plists, early_helpers, launch_plists,
+from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
                               location, programs, resources, supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_framework_metadata_includes_weak_dependencies(self):
+        base = "System/Library/Frameworks"
+        names = ["PushKit.framework", "Other.bundle", "Helper.appex"]
+        self.assertEqual(set(framework_metadata(base, names)), {
+            f"/{base}/PushKit.framework/Info.plist",
+            f"/{base}/PushKit.framework/_CodeSignature/CodeResources",
+        })
+        for invalid in ([".framework"], ["../Bad.framework"], ["C:Bad.framework"],
+                        ["bad\\path.framework"], ["A.framework", "a.framework"]):
+            with self.assertRaises(ValueError):
+                list(framework_metadata(base, invalid))
+
     def test_driver_bundle_uses_declared_binary(self):
         info, = driver_plists(["Example.dext"])
         program = driver_executable(info, {"CFBundleExecutable": "Driver"})
