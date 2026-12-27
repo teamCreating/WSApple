@@ -93,7 +93,7 @@ LS_RENAME = re.compile(
     r"pc=[0-9a-f]{1,16} rename\[128\] [0-9a-f]{1,16} [0-9a-f]{1,16} path=/private/"
     r"(?P<store>var/mobile/Containers/Data/InternalDaemon/[A-F0-9]{8}(?:-[A-F0-9]{4}){3}-[A-F0-9]{12}/"
     r"Library/Caches/(?P<system>SystemDataOnly-)?com\.apple\.LaunchServices-35651616-v2)"
-    r"\([0-9a-f]{8}~\)\.csstore path=/private/(?P=store)\.csstore -> 0")
+    r"\([0-9a-f]{1,8}~\)\.csstore path=/private/(?P=store)\.csstore -> 0")
 
 
 MSG2 = re.compile(r"pc=[0-9a-f]{1,16} mach_msg2_trap\[-47\]((?: [0-9a-f]{1,16}){8})(.*?)"
@@ -348,11 +348,13 @@ def read_observed_file(folder, relative, limit, expected_size=None):
 
 def application_cache_markers(folder, store):
     """Report only paired 24C69 CSStore strings, never a registration or launch claim."""
-    data = read_observed_file(folder, store + ".csstore", 1 << 20)
+    # 24C69 stores with all 340 extensions exceed 3.5 MiB. Only
+    # accept larger stores if both declared ends match the file exactly.
+    data = read_observed_file(folder, store + ".csstore", 4 << 20)
     if not data or len(data) < 20 or not data.startswith(b"bdsl\x02\x00"):
         return
     end, mirror = struct.unpack_from("<II", data, 12)
-    if end != mirror or not 20 <= end <= len(data):
+    if end != mirror or not 20 <= end <= len(data) or (len(data) > 1 << 20 and end != len(data)):
         return
 
     def contains(value):

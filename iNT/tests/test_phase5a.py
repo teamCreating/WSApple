@@ -920,6 +920,15 @@ class BootEvidence(unittest.TestCase):
                         trace.replace("-> 0\n", "-> errno 2\n", 1), trace.replace("csstore -> 0", "csstore -> errno 2"),
                         trace.replace(UUID.upper(), "INVALID", 1), trace.replace(name, "Other", 1)):
             self.assertIsNone(inspect(invalid))
+        large = store(bytes(3500000), setup, buddy)
+        main.write_bytes(large)
+        for suffix in ("75e8049", "b07870ca"):
+            self.assertEqual(inspect(trace.replace("b07870ca", suffix)),
+                             {"main": {"renameLine": 5, "apps": ["Setup"]}})
+        for suffix in ("", "b07870ca1", "b07870cz"):
+            self.assertIsNone(inspect(trace.replace("b07870ca", suffix)))
+        main.write_bytes(store(bytes(4 << 20), setup, buddy))
+        self.assertIsNone(inspect(trace))
         valid = store(setup, buddy)
         for bad in (store(setup, settings), store(prefs, buddy), store(setup, buddy + b".budd"),
                     store(setup + b"Extra/", buddy), store(setup) + store(buddy), b"bad", valid[:-1],
