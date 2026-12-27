@@ -89,6 +89,40 @@ $guestModel = 'iPhone14,7 (d27ap)'  # Change this to match your firmware.
 
 For a workspace registered from an existing sysroot, supply that original sysroot to `-IosSysroot`. Windows x64 uses the translated `iuwp.exe`. Windows ARM64 uses `iuwp-native-arm64.exe` and checks for `backend=native` in each new window trace. Build the standalone ARM64 host and UIKit runtime with `./iNT/build.ps1 -NativeArm64` on either machine. This path has no Unicorn build or runtime dependency. When cross-building, copy the executable and the adjacent `Runtime` directory together. Run only trusted applications because the native host shares its address space with the guest. The optional online train query requires network support that the standalone native host does not implement. To repeat the separate ARM64 guest helper test after building iNT, run `python -B -m unittest discover -s iNT/tests -p ipa.py -k test_installed_app_spawns_own_helper`.
 
+### ARM64 startup optimization and machine handoff on 2026-12-27
+
+**Apple M2 · 4 GB · Windows 11 26H2 · Parallels Desktop**. Windows 11 Pro ARM64 build 26300, iPhone14,7 iOS 27.3 (24C69). Baseline commit `de494ff`. Optimized standalone ARM64 host SHA-256 `94b848b82e3797111e7dc78b7cf5c1e0602fe98720a0f532b1dbcf21c7568b58`. The two machines reported matching host hashes. Same traced launches, displays and renderers as the baseline below. Each row represents one fresh process per build with normal OS caching. Times are seconds to first visible paint, measured from host entry or shortcut activation. Reductions use unrounded host times.
+
+| Application | Host before | Host after | Reduction | Shortcut before | Shortcut after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Calculator, default | 46.78 | 33.87 | 27.6% | 61.58 | 46.33 |
+| Calculator, isolated | 48.15 | 33.65 | 30.1% | 60.88 | 45.22 |
+| Calculator, temporary 1 | 47.21 | 33.12 | 29.8% | 60.44 | 45.76 |
+| Calculator, temporary 2 | 48.41 | 32.93 | 32.0% | 63.31 | 45.24 |
+| FileManager | 95.58 | 62.33 | 34.8% | 109.20 | 75.08 |
+| Phigros | 118.23 | 71.27 | 39.7% | — | — |
+
+The Phase 5B shortcut suite exited 0 with five native windows, history isolation, independent cleanup, three restores, cancel and UTF-8 save. Phigros ran separately using the same offline Lavapipe configuration. The first frame was black. The first sampled logo improved from 120.46 to 72.48 s with identical PNG hashes. The optimized log still reported an asset provider error. The final title capture and Phigros exit code were not verified before the VM became unreachable. These numbers do not measure input readiness.
+
+#### Performance diagnosis
+
+Before optimization the first and last guest clock traps before paint spanned 46.66 s for Calculator, 95.48 s for FileManager and 117.90 s for Phigros. Nearly the entire host interval was spent running guest code and servicing it. Native arithmetic runs on the CPU, but an unsupported instruction can require Windows exception dispatch and context restoration. The shortcuts still added about 12–13 seconds before host entry.
+
+A separate instrumented direct Calculator launch counted exceptions from startup through close. These counts include teardown. The second probe preceded the final instruction lookup cache.
+
+| Handler entries | Baseline | Optimized probe |
+| --- | ---: | ---: |
+| Total including replays | 17,869,357 | 13,057,497 |
+| Pointer operations including strips | 16,905,619 | 13,001,177 |
+| System register reads | 906,888 | 0 |
+| Darwin supervisor calls | 15,653 | 15,212 |
+
+Thread-pointer reads use an allocated and verified Windows TLS slot with a trap fallback. Guest switches update the slot. The plain dyld ABI executes identity transforms inline. Active key B uses a bounded per-signer cache keyed by the full canonical pointer and modifier. Authentication still compares the complete signed value. The final build caches instruction lookups by PC and invalidates them on unmap. Repeated strip and active authentication operations still incur exceptions. The measurements do not separate the savings from each change.
+
+#### Resume on another development machine
+
+Build with PowerShell 7 and `./iNT/build.ps1 -NativeArm64`. Keep the host and adjacent Runtime together. The local firmware, app bundles, reims bridge, Vulkan driver, test evidence and SSH configuration are outside Git. Reuse the VM staging directory if available. Check the existing fast-run.log, fast-status.txt, fast-evidence, fast-verified, fast-game/startup.json, fast-game/later.png, fast-game/stdout.log and fast-game-status.txt before rerunning. The temporary scheduled task is named `WSApple-Phase5B-native-check`. Remove it after confirming completion. Follow the baseline instructions below for reproduction.
+
 ### Native startup and thread regression on 2026-12-27
 
 **Apple M2 · 4 GB · Windows 11 26H2 · Parallels Desktop**. The VM reported Windows 11 Pro ARM64 build 26300. Guest firmware was iPhone14,7 (d27ap) iOS 27.3 build 24C69. All measurements used the same standalone native host with tracing enabled, SHA-256 `0b8f38590fe08fa7385add57f4d0e4468dd334f329d0af9dc245eb8a8639114f`.

@@ -13,6 +13,23 @@ class NativeAuth final : public PointerAuth {
     static constexpr uint64_t tag = 0xff00000000000000ull;
     static constexpr uint64_t extension = 1ull << 55;
 
+    // One signer per guest, shared sequentially by the loader and fibers.
+    // Cache only the signature bits used by data key B. Authentication
+    // still compares the complete signed pointer on every invocation.
+    struct DataSignature {
+        uint64_t plain, modifier, bits;
+        bool valid;
+    };
+    std::array<DataSignature, 4096> dataSignatures{};
+
+    uint64_t dataSignature(uint64_t plain, uint64_t modifier) {
+        auto hash = (plain >> 3) ^ (modifier >> 3) ^ (modifier >> 48) ^ (plain >> 19);
+        auto& entry = dataSignatures[hash % dataSignatures.size()];
+        if (!entry.valid || entry.plain != plain || entry.modifier != modifier)
+            entry = {plain, modifier, mac(3, plain, modifier) & ~(address | tag | extension), true};
+        return entry.bits;
+    }
+
     uint64_t mac(unsigned key, uint64_t value, uint64_t modifier) {
         std::array<uint64_t, 2> input{value, modifier};
         std::array<uint64_t, 4> output{};
@@ -31,7 +48,10 @@ public:
     explicit NativeAuth(bool abi) : arm64e(abi) {
         if (!randomBytes(keys.data(), sizeof keys)) throw std::runtime_error("cannot initialize guest PAC keys");
     }
-    ~NativeAuth() override { SecureZeroMemory(keys.data(), sizeof keys); }
+    ~NativeAuth() override {
+        SecureZeroMemory(dataSignatures.data(), sizeof dataSignatures);
+        SecureZeroMemory(keys.data(), sizeof keys);
+    }
     bool enabled(unsigned key) const {
         if (key > 3) throw std::runtime_error("invalid PAC key");
         // Match the Darwin process ABI selected by prepareSystem.
@@ -41,7 +61,7 @@ public:
         if (!enabled(key)) return value;
         auto plain = canonical(value, key);
         auto keep = address | extension | (key >= 2 ? tag : 0);
-        auto signature = mac(key, plain, modifier);
+        auto signature = key == 3 ? dataSignature(plain, modifier) : mac(key, plain, modifier);
         if (plain != value) signature ^= 1ull << 54;
         return (plain & keep) | (signature & ~keep);
     }

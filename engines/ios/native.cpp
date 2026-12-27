@@ -113,16 +113,15 @@ struct Native {
                     self->process.pageIn(address, access == 8 ? 4 : access == 1 ? 2 : 1))
                     return EXCEPTION_CONTINUE_EXECUTION;
             }
+            if (fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && self->auth) {
+                auto inst = self->memory.authInstruction(ctx.Pc);
+                if (inst && executeAuth(*self->auth, inst, ctx.X, ctx.Sp, ctx.Pc, self->process, self->memory))
+                    return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if (fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
                 self->memory.readSystemRegister(ctx.Pc, ctx.X)) {
                 ctx.Pc += 4;
                 return EXCEPTION_CONTINUE_EXECUTION;
-            }
-            if (fault.ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION && self->auth) {
-                auto site = self->memory.authSites.find(ctx.Pc);
-                if (site != self->memory.authSites.end() &&
-                    executeAuth(*self->auth, site->second, ctx.X, ctx.Sp, ctx.Pc, self->process, self->memory))
-                    return EXCEPTION_CONTINUE_EXECUTION;
             }
             if (fault.ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION || !self->memory.supervisorCalls.contains(ctx.Pc) ||
                 self->memory.supervisorCalls.at(ctx.Pc) != wsapple::abi::svc_instruction) {

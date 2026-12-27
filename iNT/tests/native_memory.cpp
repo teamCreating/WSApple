@@ -118,12 +118,70 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+// Synthetic instructions have no fixed load address. Avoid host mappings
+// that ASLR may place inside the guest address range.
+static uint64_t freeCodeRange() {
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    auto granularity = uint64_t(info.dwAllocationGranularity);
+    auto needed = std::max(granularity, uint64_t(2 * kPage));
+    for (uint64_t base = kGuestLo; base + needed <= idroid::vm::guest_hi();) {
+        MEMORY_BASIC_INFORMATION region{};
+        require(VirtualQuery(reinterpret_cast<void*>(base), &region, sizeof region) != 0);
+        if (region.State == MEM_FREE && region.RegionSize >= needed) return base;
+        base = (base + region.RegionSize + granularity - 1) / granularity * granularity;
+    }
+    throw std::runtime_error("no available synthetic code range");
+}
+
+static void checkNativeTransforms(Image image) {
+    image.viaDyld = true;
+    for (bool abi : {false, true}) {
+        image.arm64e = abi;
+        auto signer = std::make_shared<NativeAuth>(abi);
+        image.auth = signer;
+        WindowsMemory memory(image);
+        auto base = freeCodeRange();
+        std::array<uint32_t, 32> code{};
+        for (unsigned i = 0; i < code.size(); ++i)
+            code[i] = 0xdac10000 | ((i % 16) << 10) | ((i < 16 ? 17 : 31) << 5) | 16;
+        memory.map(base, kPage, 5, {reinterpret_cast<const uint8_t*>(code.data()), sizeof code});
+        auto actual = reinterpret_cast<const uint32_t*>(base);
+        for (unsigned i = 0; i < code.size(); ++i) {
+            bool identity = !abi && i % 4 != 3 && (i < 8 || i >= 16);
+            require(actual[i] == (identity ? 0xd503201fu : 0x82u));
+        }
+        std::array<uint32_t, 32> copy{};
+        memory.read(base, copy.data(), sizeof copy);
+        require(copy == code);
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // Execute the emitted LDR and RET on Windows ARM64. The fallback
+        // trap is tested through readSystemRegister in checkDynamicMappings.
+        const uint32_t readTsd[] = {0xd53bd060, 0xd65f03c0};
+        memory.map(base + kPage, kPage, 5, {reinterpret_cast<const uint8_t*>(readTsd), sizeof readTsd});
+        if (actual[kPage / 4] != 0x81) {
+            auto read = reinterpret_cast<uint64_t(*)()>(base + kPage);
+            for (uint64_t tsd : {0x12340ull, 0xabcde000ull, 0ull}) {
+                memory.threadPointer(tsd);
+                require(read() == tsd);
+            }
+        }
+#endif
+        constexpr uint64_t pointer = 0xab00000100004000ull;
+        for (auto modifier : {0ull, 8ull, 0x8000ull, 0ull}) {
+            auto signedValue = signer->sign(pointer, 3, modifier);
+            require(signer->authenticate(signedValue, 3, modifier) == pointer);
+            require(signer->authenticate(signedValue ^ (1ull << 48), 3, modifier) != pointer);
+        }
+    }
+}
+
 static void checkDynamicMappings(Image image) {
     image.viaDyld = true;
     image.arm64e = true;
     image.auth = std::make_shared<NativeAuth>(true);
     WindowsMemory memory(image);
-    constexpr uint64_t base = kGuestLo + 0x1000000;
+    auto base = freeCodeRange();
     const uint32_t code[] = {0xd53bd063, 0xd503237f, 0xd65f0fff, wsapple::abi::svc_instruction};
     std::array<uint8_t, sizeof code> original{}, copy{};
     std::memcpy(original.data(), code, sizeof code);
@@ -134,7 +192,11 @@ static void checkDynamicMappings(Image image) {
     memory.read(base, copy.data(), copy.size());
     require(copy == original);
     memory.map(base + kPage, kPage, 5, copy);
+    require(memory.authInstruction(base + 4) == code[1]);
+    require(memory.authInstruction(base + 4) == code[1]);
     memory.unmap(base, kPage);
+    require(memory.authInstruction(base + 4) == 0);
+    require(memory.authInstruction(base + kPage + 4) == code[1]);
     require(!memory.readSystemRegister(base, regs));
     require(memory.authSites.size() == 2 && memory.authSites.at(base + kPage + 4) == code[1]);
     require(memory.supervisorCalls.size() == 1 && memory.supervisorCalls.contains(base + kPage + 12));
@@ -149,6 +211,7 @@ int main() {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkNativeTransforms(image);
     checkDynamicMappings(image);
     for (bool pageIn : {false, true})
         for (bool dual : {false, true})

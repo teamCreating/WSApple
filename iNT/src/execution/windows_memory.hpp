@@ -5,6 +5,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <winternl.h>
 #include <set>
 #include <map>
 #include <system_error>
@@ -43,7 +44,12 @@ class WindowsMemory : public Memory {
     bool authenticated;
     bool plainCodePointers;
     uint64_t tsd = 0;
+    DWORD tsdSlot = TLS_OUT_OF_INDEXES;
     std::map<uint64_t, uint32_t> systemReads;
+    // Most authentication traps revisit a small subset of the shared
+    // cache's instruction sites. Keep owned copies, never map iterators.
+    struct AuthSite { uint64_t pc; uint32_t instruction; };
+    std::array<AuthSite, 1024> recentAuth{};
 
     template<class Operation>
     void forEachReservation(uint64_t base, uint64_t length, Operation op) {
@@ -80,9 +86,8 @@ class WindowsMemory : public Memory {
             if (authenticated && isAuthInstruction(inst) && cacheCode(pc)) {
                 authSites.emplace(pc, inst);
                 uint32_t replacement = 0x82;
-                // In the plain arm64 dyld ABI the architectural IA/IB keys
-                // are inactive. Emit the equivalent native branch semantics
-                // directly, keeping all active keys on the checked path.
+                // The plain dyld ABI uses identity transforms for IA, IB
+                // and DA. Preserve invalid encodings and active DB traps.
                 if (plainCodePointers) {
                     if ((inst & 0xfffffbff) == 0xd65f0bff) replacement = 0xd65f03c0; // RET
                     else if ((inst & 0xfedff800) == 0xd61f0800 &&
@@ -90,6 +95,10 @@ class WindowsMemory : public Memory {
                         replacement = 0xd61f0000 | (inst & 0x2003e0); // BR / BLR
                     else if ((inst & 0xfffff01f) == 0xd503201f && ((inst >> 5) & 127) != 7)
                         replacement = 0xd503201f; // architectural HINT
+                    else if ((inst & 0xffffc000) == 0xdac10000 &&
+                             ((inst >> 10) & 3) != 3 &&
+                             (!(inst & (1u << 13)) || ((inst >> 5) & 31) == 31))
+                        replacement = 0xd503201f; // identity PAC/AUT
                 }
                 write(pc, &replacement, sizeof replacement);
                 continue;
@@ -99,8 +108,14 @@ class WindowsMemory : public Memory {
                 if ((!dynamic && !codeAt(pc)) || !cacheCode(pc)) continue;
                 if ((inst & 31) == 18) throw std::runtime_error("guest MRS targets reserved Windows x18");
                 systemReads.emplace(pc, inst);
-                constexpr uint32_t readTrap = 0x81;
-                write(pc, &readTrap, sizeof readTrap);
+                uint32_t replacement = 0x81;
+                if (op == 0xd53bd060 && tsdSlot != TLS_OUT_OF_INDEXES) {
+                    // Windows reserves x18 for the TEB. Load the current
+                    // fiber's Darwin thread pointer without entering VEH.
+                    auto slot = offsetof(TEB, TlsSlots) / sizeof(void*) + tsdSlot;
+                    replacement = 0xf9400000 | (uint32_t(slot) << 10) | (18 << 5) | (inst & 31);
+                }
+                write(pc, &replacement, sizeof replacement);
                 continue;
             }
             if ((inst & 0xffe0001fu) != 0xd4000001u) continue;
@@ -126,6 +141,14 @@ public:
                (inst & 0xfedff800) == 0xd61f0800 || (inst & 0xff200400) == 0xf8200400;
     }
     std::map<uint64_t, uint32_t> authSites;
+    uint32_t authInstruction(uint64_t pc) {
+        auto& site = recentAuth[(pc >> 2) % recentAuth.size()];
+        if (site.pc == pc) return site.instruction;
+        auto it = authSites.find(pc);
+        if (it == authSites.end()) return 0;
+        site = {pc, it->second};
+        return site.instruction;
+    }
     std::map<uint64_t, uint32_t> supervisorCalls;
     struct Stack {
         uint64_t low = 0, high = 0;
@@ -153,7 +176,11 @@ public:
 #endif
     }
     bool hasThreadPointer() const override { return true; }
-    void threadPointer(uint64_t value) override { tsd = value; }
+    void threadPointer(uint64_t value) override {
+        tsd = value;
+        if (tsdSlot != TLS_OUT_OF_INDEXES)
+            winCheck(TlsSetValue(tsdSlot, reinterpret_cast<void*>(value)), "set Darwin thread pointer");
+    }
     bool supportsPthreads() const override { return dynamic; }
     bool canMapGuestCode() const override { return dynamic; }
     bool canPageIn() const override { return dynamic; }
@@ -198,10 +225,25 @@ public:
                 throw std::system_error(int(error), std::system_category(), "reserve dyld shared region");
             }
         }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        // Expansion slots require indirection. Verify the SDK layout against
+        // the running OS before emitting an immediate-offset LDR.
+        if (dynamic) {
+            auto index = TlsAlloc();
+            if (index != TLS_OUT_OF_INDEXES) {
+                if (index < std::size(NtCurrentTeb()->TlsSlots) &&
+                    TlsSetValue(index, this) && NtCurrentTeb()->TlsSlots[index] == this &&
+                    TlsSetValue(index, nullptr))
+                    tsdSlot = index;
+                else TlsFree(index);
+            }
+        }
+#endif
     }
     WindowsMemory(const WindowsMemory&) = delete;
     WindowsMemory& operator=(const WindowsMemory&) = delete;
     ~WindowsMemory() override {
+        if (tsdSlot != TLS_OUT_OF_INDEXES) TlsFree(tsdSlot);
         for (auto region : cacheRegions) VirtualFree(reinterpret_cast<void*>(region.first), 0, MEM_RELEASE);
         for (auto base : reservations) VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE);
     }
@@ -243,7 +285,11 @@ public:
     }
 
     void unmap(uint64_t base, uint64_t length) override {
-        authSites.erase(authSites.lower_bound(base), authSites.lower_bound(base + length));
+        auto first = authSites.lower_bound(base);
+        auto end = authSites.lower_bound(base + length);
+        for (auto it = first; it != end; ++it)
+            recentAuth[(it->first >> 2) % recentAuth.size()] = {};
+        authSites.erase(first, end);
         supervisorCalls.erase(supervisorCalls.lower_bound(base), supervisorCalls.lower_bound(base + length));
         systemReads.erase(systemReads.lower_bound(base), systemReads.lower_bound(base + length));
         forEachReservation(base, length, [](void* address, uint64_t size) {
