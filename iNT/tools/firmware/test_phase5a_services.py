@@ -4,6 +4,18 @@ from phase5a_services import location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_selected_daemon_keeps_all_entries_and_excludes_extensions(self):
+        db = {"LaunchDaemons": {
+            "p": {"Label": "com.apple.powerd", "Program": "/powerd.bundle/powerd"},
+            "q": {"Label": "com.apple.powerd", "ProgramArguments": ["/bin/q"]},
+            "other": {"Label": "other", "Program": "/bin/other"}},
+            "AppExtensions": {"a": {"_executablePath": "/bin/app"}}}
+        jobs = list(programs(db, ["com.apple.powerd"]))
+        self.assertEqual(jobs, [("p", "/powerd.bundle/powerd"), ("q", "/bin/q")])
+        self.assertIn("/powerd.bundle/Info.plist", supporting_files({p for _, p in jobs}))
+        with self.assertRaisesRegex(ValueError, "unknown.service"):
+            list(programs(db, ["com.apple.powerd", "unknown.service"]))
+
     def test_standalone_framework_mounts(self):
         private = "/System/Library/PrivateFrameworks"
         recovery = f"{private}/DeviceRecovery.framework/Support/devicerecoveryd"

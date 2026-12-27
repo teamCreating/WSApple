@@ -183,3 +183,30 @@ On D27AP 24C69, 8 out of 1,577 distinct program paths were absent across the
 three volumes. A Mach-O header check does not verify signatures, dependencies,
 service readiness or a rendered frame. Collect boot evidence separately
 without disabling missing jobs. No firmware is committed.
+
+### Compare one service against the 24C69 GPU baseline
+
+Use the local tag `baseline/24c69-rtx3050-180s` for the runtime source.
+The replay script checks the local runtime in `build/regression-2ba20eb-capture`
+and the original firmware in `build/phase5a-home4-root-24C69` by SHA-256.
+Keep the original unchanged. Use a fresh destination for every copy and run.
+
+```powershell
+$python = './iNT/.venv/Scripts/python.exe'
+& $python -B iNT/tests/boot_24c69.py build/reference-01
+$candidate = 'build/powerd-root-01'
+if (Test-Path $candidate) { throw 'Choose a new directory' }
+Copy-Item -Recurse build/phase5a-home4-root-24C69 $candidate
+& $python -B iNT/tools/firmware/phase5a_services.py $ipsw $candidate `
+    --extractor iNT/build/iuwp-firmware.exe --device d27ap --launch-daemon com.apple.powerd
+if ($LASTEXITCODE) { throw 'Firmware extraction failed' }
+& $python -B iNT/tests/boot_24c69.py build/powerd-01 --candidate $candidate
+```
+
+Repeat `--launch-daemon` for a group. The filter selects firmware labels,
+including every matching entry. It leaves the launchd database unchanged.
+Close each window after the panel capture. Inspect `panel.bmp`, `phase5a.json`
+and `regression.json`. This offline test uses a fresh data volume, BGRA8,
+clock divisor 4, 64 processes and disables absent jobs. The 180-second
+threshold applies to the captured GPU window paint. Check service startup
+separately in launchd and worker traces before expanding the group.

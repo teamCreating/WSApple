@@ -11,10 +11,20 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 
 
-def programs(database):
+def programs(database, labels=()):
+    requested = set(labels)
+    if requested:
+        available = {job.get("Label") for job in database["LaunchDaemons"].values()}
+        unknown = requested - available
+        if unknown:
+            raise ValueError(f"Unknown LaunchDaemon labels: {sorted(unknown)}")
     for key, job in database["LaunchDaemons"].items():
+        if requested and job.get("Label") not in requested:
+            continue
         argv = job.get("ProgramArguments")
         yield key, job.get("Program") or (argv[0] if argv else None)
+    if requested:
+        return
     for section in ("AppExtensions", "AppRemovalServices"):
         for key, job in database.get(section, {}).items():
             yield key, job["_executablePath"]
@@ -103,7 +113,7 @@ def populate(args):
                 raise ValueError(f"Firmware mismatch: {name}")
     database = plistlib.loads((root / DATABASE).read_bytes())
     groups = defaultdict(set)
-    jobs = list(programs(database))
+    jobs = list(programs(database, args.launch_daemon))
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths)
     for path in sorted(paths | metadata):
@@ -143,4 +153,6 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--extractor", type=Path, required=True)
     parser.add_argument("--device", required=True)
+    parser.add_argument("--launch-daemon", action="append", default=[], metavar="LABEL",
+                        help="only populate matching LaunchDaemons and their supporting files (repeatable)")
     populate(parser.parse_args())

@@ -2863,3 +2863,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:37:44 +08:00 | 固定 24C69 首次启动 RTX 3050 同帧回归基线
 
 本地标签 baseline/24c69-rtx3050-180s 以 2ba20eb 为父，宿主仅叠加 08b3cb7 的窗口队列修复。build/phase5a-regression-2ba20eb-capture-home4-bgra8-run-20261227-103231Z 的主截图与窗口均为 PID 17、version 34、token 8、surface 5、sequence 8。计时 4227312 − 4063921 = 163391 ms。RTX 3050 Laptop GPU，D3D12，upload=0，正常关窗退出 0。辅助截图序号 6 并未上屏，验证器改为严格核对实际主图哈希、同帧身份和原明暗阈值。正例通过，丢帧旧轮拒绝。目视有状态栏、信息键和手势条，无欢迎文案，未验证上滑、主屏或完整服务。仅限断网、缺失任务禁用、BGRA8、新数据卷、64 进程、时钟除数 4。12 个关键服务验证通过，applekeystored 映像未验证。使用 iNT/.venv/Scripts/python.exe iNT/tests/boot_24c69.py build/新目录 复测，出图后正常关窗。脚本锁定本地固件和运行文件哈希，不提交固件或二进制。
+
+## 2026-12-27 18:42:59 +08:00 | 按 launchd 标签从 IPSW 分批补入服务并验证 powerd
+
+增加可重复的 --launch-daemon，仅提取对应服务和配套文件，未知标签直接报错。6 项测试通过。以新副本 build/regression-24C69-powerd 加入 com.apple.powerd，另从 24C69 IPSW 执行新筛选器，三个文件哈希均吻合。build/phase5a-powerd-01 中 PID 14 进入 powerd 映像，关窗前仍在事件循环，没有重启。RTX 3050 D3D12 零上传 163234 ms，正常退出 0。包含脚本的运行前固件哈希校验约 188 秒。powerlog、OSIntelligence 等依赖仍有查询失败，尚未验证实际电源管理行为。
