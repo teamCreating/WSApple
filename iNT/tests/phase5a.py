@@ -1730,7 +1730,7 @@ def classify_runtime_exit(report):
         return {"category": "clean-exit", "clean": True, "exitCode": 0, "source": "exit-code"}
     if exit_code is None:
         return {"category": "not-run", "clean": False, "exitCode": None, "source": "exit-code"}
-    if "guest wait exceeds execution budget" in diag:
+    if "guest wait exceeds execution budget" in diag or "guest reached execution deadline" in diag:
         category = "budget-timeout"
     elif "guest exceeded execution budget" in diag:
         category = "instruction-budget"

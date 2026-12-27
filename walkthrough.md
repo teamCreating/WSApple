@@ -3067,3 +3067,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 22:37:58 +08:00 | 记录第 31 轮 FinanceKit 模型读取和服务回归
 
 补齐完整固件清单和候选根哈希。passd 读取 Finance.momd/VersionInfo.plist 及 24B-474.omo 后持续运行，未再出现 FinanceKit 致命错误。120/724 服务镜像经验证，382/382 端口匹配，atc 三次和 biomed 两次 SIGTRAP。RunningBoard 收到握手但未确认直接回包，仍未出首帧。保持 powerd 电池基线。
+
+## 2026-12-27 22:41:15 +08:00 | 区分模拟器执行超时、指令数耗尽和意外停止
+
+第 28、29、30b、31 轮主进程尾部均为 guest exceeded execution budget，缺少指令耗尽时返回调度器的计数记录。旧代码在到达墙钟期限时使用了相同错误，不能凭旧分类判断指令耗尽。保持所有预算不变，新增忙循环分别触发 100 毫秒期限和 1000 条指令上限。新宿主通过三项合成启动测试和 90 项 Python 回归。

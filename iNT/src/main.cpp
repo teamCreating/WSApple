@@ -509,9 +509,9 @@ static void saveFrame(const std::filesystem::path& path, const iuwp::Frame& fram
 }
 
 static const char* classifyBootError(std::string_view message) {
-    if (message == "guest wait exceeds execution budget") return "budget-timeout";
-    if (message == "guest exceeded execution budget" ||
-        message == "guest exceeded execution budget or stopped unexpectedly") return "instruction-budget";
+    if (message == "guest wait exceeds execution budget" ||
+        message == "guest reached execution deadline") return "budget-timeout";
+    if (message == "guest exceeded execution budget") return "instruction-budget";
     if (message == "no system display frame submitted") return "no-frame";
     if (message.starts_with("guest abort (")) return "guest-abort";
     if (message.starts_with("guest boot stopped: required child ")) return "critical-child";

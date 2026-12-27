@@ -399,6 +399,16 @@ class SystemRoot(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertGreater(struct.unpack("<q", p.stdout)[0], 1)
 
+    def test_boot_identity_budget_reasons(self):
+        image = self.install_init()
+        image.write_bytes((BUILD / "traps").read_bytes())  # no arguments runs a busy loop
+        for timeout, limit, reason in ((5000, 1000, "instruction-budget"), (100, 600000000000, "budget-timeout")):
+            with self.subTest(reason=reason):
+                p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--trace", "--timeout-ms", str(timeout),
+                                    "--instruction-limit", str(limit)], capture_output=True, timeout=10)
+                self.assertEqual(p.returncode, 125, p.stderr)
+                self.assertIn(f"boot-shutdown reason={reason} exit=125".encode(), p.stderr)
+
     def test_boot_clock(self):
         image = self.install_init()
         cmd = [HOST, "--boot", "--sysroot", self.root]

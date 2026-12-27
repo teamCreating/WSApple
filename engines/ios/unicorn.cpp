@@ -834,10 +834,10 @@ public:
                 if (closing()) return 0;
                 while (process.isSuspended()) {
                     if (closing()) return 0;
-                    if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                    if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                     std::this_thread::sleep_for(milliseconds(10));
                 }
-                if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (timed) cpuTiming.emuStart = ns();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);
                 if (timed) {
@@ -850,7 +850,7 @@ public:
                 if (failure) std::rethrow_exception(failure);
                 if (auto fatal = process.criticalChildExit()) throw fatal->failure();
                 check(result);
-                if (steady_clock::now() >= deadline) throw std::runtime_error("guest exceeded execution budget");
+                if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (std::exchange(stoppedForSuspend, false) && !process.exited && action == Switch::none) {
                     pc = reg(UC_ARM64_REG_PC);
                     continue;
@@ -867,7 +867,8 @@ public:
                 return process.status;
             }
             if (current || reg(UC_ARM64_REG_PC) != returnPC)
-                throw std::runtime_error("guest exceeded execution budget or stopped unexpectedly");
+                throw std::runtime_error(remainingInstructions ? "guest stopped unexpectedly" :
+                                                                "guest exceeded execution budget");
         }
         return int(reg(UC_ARM64_REG_X0) & 255);
     }

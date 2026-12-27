@@ -2238,6 +2238,7 @@ class BootEvidence(unittest.TestCase):
             ({"runtimeExitCode": None, "timedOut": True}, "collector-timeout", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: no system display frame submitted"}}, "no-frame", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest exceeded execution budget"}}, "instruction-budget", False),
+            ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest reached execution deadline"}}, "budget-timeout", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: guest abort (namespace 7, code 1)"}}, "guest-abort", False),
             ({"runtimeExitCode": 125, "runtimeDiagnostic": {"text": "iuwp: unexpected error"}}, "runtime-error-125", False),
         ]
