@@ -12,9 +12,10 @@ VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 DRIVERS = "System/Library/DriverExtensions"
 SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
-    "Accounts", "AppRemovalServices", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet", "CoreServices",
+    "Accounts", "AppRemovalServices", "Audio/Plug-Ins", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet", "CoreServices",
     "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
     "DuetKnowledgeBase", "EventTimingProfiles", "FeatureFlags", "HIDPlugins", "KerberosPlugins",
+    "PrivateFrameworks/MediaExperience.framework/D27",
     "LifecyclePolicy", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
     "StreamingExtractorPlugins", "SyncBundles", "SystemConfiguration", "SystemStatus",
@@ -301,6 +302,13 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
+        # The framework also contains volume tables for other device families.
+        # Include its shared policies and only the D27 subtree on d27ap.
+        media = "System/Library/PrivateFrameworks/MediaExperience.framework"
+        for entry in os_listing(args, media):
+            if entry.endswith(".plist") and "/" not in entry:
+                location(f"/{media}/{entry}")
+                metadata.add(f"/{media}/{entry}")
         plugins = set(service_tree_files(os_listing(args, SERVICE_TREES, "-list-files")))
         print(f"Service configuration and plug-in resources: {len(plugins)}")
         # CoreServices includes both launch targets and their data. Count

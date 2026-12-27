@@ -27,6 +27,16 @@ class ServicePaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(service_tree_files([invalid]))
 
+    def test_audio_drivers_and_d27_device_tables(self):
+        media = "System/Library/PrivateFrameworks/MediaExperience.framework/"
+        drivers = "System/Library/Audio/Plug-Ins/HAL/OctaviaHalogen.driver/"
+        paths = [media + "D27/ResourceList.plist", drivers + "OctaviaHalogen",
+                 drivers + "_CodeSignature/CodeResources"]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        for path in (media + "D270/ResourceList.plist", drivers + "../other"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files([path]))
+
     def test_service_trees_preserve_nested_paths(self):
         paths = ["System/Library/SyncBundles/Apps.syncBundle/Apps",
                  "System/Library/UserEventPlugins/Event.plugin/_CodeSignature/CodeResources",
