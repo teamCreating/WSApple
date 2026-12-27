@@ -276,6 +276,12 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!view) return 125;
         Startup state;
         std::memcpy(&state, view.get(), sizeof state);
+        if (state.restoreEntryPriority) {
+            if (state.restoreEntryPriority != 1 || !state.systemService || state.parent != 1 ||
+                !restoreEntryPriority()) return 125;
+            if (std::wstring_view(argv[5]) == L"1")
+                std::fprintf(stderr, "boot-entry-thread pid=%u restored=1\n", state.pid);
+        }
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
         if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||

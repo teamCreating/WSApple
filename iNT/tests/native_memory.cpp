@@ -563,6 +563,13 @@ int main() {
     {
         auto thread = GetCurrentThread();
         auto original = GetThreadPriority(thread);
+        if (GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS && original == THREAD_PRIORITY_NORMAL) {
+            require(system_process::raiseEntryPriority(GetCurrentProcess(), thread));
+            require(GetThreadPriority(thread) == THREAD_PRIORITY_ABOVE_NORMAL);
+            require(!system_process::raiseEntryPriority(GetCurrentProcess(), thread));
+            require(system_process::restoreEntryPriority());
+            require(GetThreadPriority(thread) == original);
+        }
         {
             system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
             require(GetThreadPriority(thread) == original);

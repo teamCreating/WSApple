@@ -203,7 +203,19 @@ struct Startup {
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
     uint64_t bootstrapWake = 0;
+    uint32_t restoreEntryPriority = 0;
 };
+
+// The caller owns the suspended thread. Only boost a normal worker until
+// it has entered the host, before any guest code or image loading runs.
+inline bool raiseEntryPriority(HANDLE worker, HANDLE thread) {
+    return GetPriorityClass(worker) == NORMAL_PRIORITY_CLASS &&
+           GetThreadPriority(thread) == THREAD_PRIORITY_NORMAL &&
+           SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
+}
+inline bool restoreEntryPriority() {
+    return SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL) != FALSE;
+}
 inline constexpr size_t maxText = 128 * 1024, maxStrings = 1024;
 inline constexpr auto childIdentity = UINT32_MAX;
 inline constexpr auto maxStartup = sizeof(Startup) + maxBootDescriptors * sizeof(BootDescriptor) + maxText;
@@ -1286,6 +1298,13 @@ public:
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
         Handle thread(process.hThread);
         Handle worker(process.hProcess);
+        if (publishWorker && !suspended && state.systemService && limit() > 64 &&
+            raiseEntryPriority(worker.get(), thread.get())) {
+            // The child has only a read-only handle and cannot read this
+            // field until ResumeThread below publishes the startup data.
+            state.restoreEntryPriority = 1;
+            std::memcpy(writable, &state, sizeof state);
+        }
         if ((publishWorker && endpoint.name && !bindWorker(audit, worker.get())) ||
             (publishWorker && !boot->workers.publish(state.pid, process.dwProcessId, state.foregroundApplication != 0)) ||
             (state.systemApplication && !grantForeground(audit)) ||
