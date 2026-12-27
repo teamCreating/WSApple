@@ -5,12 +5,19 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from boot_24c69 import record
+from boot_24c69 import record, service_options
 
 from boot_regression import scanout
 
 
 class ScanoutTests(unittest.TestCase):
+    def test_expanded_services_retain_firmware_job_policy(self):
+        for expanded, limit in ((False, "64"), (True, "104")):
+            options = service_options(expanded)
+            self.assertEqual(options[options.index("--boot-process-limit") + 1], limit)
+            self.assertIn("--track-installed-daemons", options)
+            self.assertEqual("--disable-missing-jobs" in options, not expanded)
+
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):
             with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \

@@ -22,6 +22,17 @@ FILES = {
     "Runtime/System/iUWPGPU.bundle/Info.plist": "5abda96f63bc2ac93f3a8a4ab739b069f4365301f0d48d96413d006fbb2fa99c",
     "Runtime/System/iUWPGPU.bundle/iUWPGPU": "817fcf437398f3cdcac3492cba7cac44ed89afa6cc4093d93cbd73620d7b527d",
 }
+# Service identity mappings used by the expanded process table build.
+SERVICE_IPC = {
+    "iuwp_phase3.dll": "913a967968b4b9a547cb097cbcfa46d65cea00caf1ecf8f13f0ce9e7e0985f67",
+    "phase3-sessiond.exe": "d63cda3d9577b734892fa246a65842b00e2b1b5d9a450e623a65de3ba6a4ec46",
+}
+
+
+def service_options(expanded):
+    if expanded:
+        return ["--boot-process-limit", "104", "--track-installed-daemons"]
+    return ["--boot-process-limit", "64", "--track-installed-daemons", "--disable-missing-jobs"]
 
 
 def digest(path):
@@ -69,14 +80,19 @@ def main():
     parser.add_argument("--require-daemon", action="append", default=[], metavar="LABEL",
                         help="require the collector to verify this daemon's target image (repeatable)")
     parser.add_argument("--candidate-runtime", type=Path,
-                        help="test a rebuilt host in a separate directory with unchanged GPU and IPC files")
+                        help="test a rebuilt host in a separate directory with pinned GPU and IPC files")
+    parser.add_argument("--expanded-services", action="store_true",
+                        help="test expanded IPC, 104 processes and the firmware job policy without overrides")
     args = parser.parse_args()
+    if args.expanded_services and not (args.candidate_runtime and args.candidate):
+        parser.error("Expanded services require a separate runtime and candidate firmware")
     runtime = args.candidate_runtime.resolve() if args.candidate_runtime else RUNTIME
     if args.candidate_runtime and runtime == RUNTIME:
         parser.error("Use a separate candidate runtime")
     host = runtime / "iuwp.exe"
     tested_host = digest(host).hex()
-    for name, expected in FILES.items():
+    files = FILES | SERVICE_IPC if args.expanded_services else FILES
+    for name, expected in files.items():
         if args.candidate_runtime and name == "iuwp.exe":
             continue
         if digest(runtime / name).hex() != expected:
@@ -91,9 +107,9 @@ def main():
                IUWP_GPU_CAPTURE_MIN_RGB="192")
     command = [sys.executable, Path(__file__).with_name("phase5a.py"), root, "--host", host,
                "--evidence-dir", args.evidence, "--window", "--capture-window-frame", "--display", "390x844@3",
-               "--boot-clock-divisor", "4", "--boot-process-limit", "64", "--instruction-limit", "600000000000",
+               "--boot-clock-divisor", "4", "--instruction-limit", "600000000000",
                "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
-               "--disable-missing-jobs", "--track-installed-daemons"]
+               *service_options(args.expanded_services)]
     if args.evidence.exists():
         parser.error("Use a fresh evidence directory")
     run = subprocess.run(command, env=env)
