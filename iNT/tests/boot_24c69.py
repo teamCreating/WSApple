@@ -36,6 +36,19 @@ def root_hash(root):
     return result.hexdigest()
 
 
+def record(folder, identity, candidate, collector_exit):
+    try:
+        result = check(folder)
+    except (KeyError, OSError, ValueError) as error:
+        result = dict(withinBudget=False, error=str(error))
+    result.update(rootHash=identity, candidate=candidate, collectorExit=collector_exit)
+    output = json.dumps(result, indent=2)
+    (folder / "regression.json").write_text(output + "\n", encoding="utf-8")
+    print(output)
+    # The collector also checks unrelated service targets. Preserve its status separately.
+    return int(not result["withinBudget"] or result["runtimeExitCode"] != 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="new evidence directory")
@@ -60,13 +73,9 @@ def main():
     if args.evidence.exists():
         parser.error("Use a fresh evidence directory")
     run = subprocess.run(command, env=env)
-    result = check(args.evidence)
-    result.update(rootHash=identity, candidate=bool(args.candidate), collectorExit=run.returncode)
-    output = json.dumps(result, indent=2)
-    (args.evidence / "regression.json").write_text(output + "\n", encoding="utf-8")
-    print(output)
-    # The collector also checks unrelated service targets. Preserve its status separately.
-    return int(not result["withinBudget"] or result["runtimeExitCode"] != 0)
+    if not args.evidence.is_dir():
+        parser.error("Collector failed before creating evidence")
+    return record(args.evidence, identity, bool(args.candidate), run.returncode)
 
 
 if __name__ == "__main__":

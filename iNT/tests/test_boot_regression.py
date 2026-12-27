@@ -1,9 +1,26 @@
+import contextlib
+import json
+from pathlib import Path
+import tempfile
 import unittest
+
+from boot_24c69 import record
 
 from boot_regression import scanout
 
 
 class ScanoutTests(unittest.TestCase):
+    def test_no_frame_records_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None):
+            folder = Path(tmp)
+            (folder / "phase5a.json").write_text("{}")
+            (folder / "startup.stderr.log").write_text("")
+            self.assertEqual(record(folder, "example", True, 1), 1)
+            report = json.loads((folder / "regression.json").read_text())
+            self.assertFalse(report["withinBudget"])
+            self.assertEqual(report["collectorExit"], 1)
+            self.assertIn("No timed panel", report["error"])
+
     trace = """boot-window-start tick=1000
 system-gpu adapter=NVIDIA GeForce RTX 3050 Laptop GPU luid=1260a scanout=1
 system-panel pid=17 version=31 token=2 surface=5 size=1170x2532 sequence=2

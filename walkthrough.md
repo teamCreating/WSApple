@@ -2867,3 +2867,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:42:59 +08:00 | 按 launchd 标签从 IPSW 分批补入服务并验证 powerd
 
 增加可重复的 --launch-daemon，仅提取对应服务和配套文件，未知标签直接报错。6 项测试通过。以新副本 build/regression-24C69-powerd 加入 com.apple.powerd，另从 24C69 IPSW 执行新筛选器，三个文件哈希均吻合。build/phase5a-powerd-01 中 PID 14 进入 powerd 映像，关窗前仍在事件循环，没有重启。RTX 3050 D3D12 零上传 163234 ms，正常退出 0。包含脚本的运行前固件哈希校验约 188 秒。powerlog、OSIntelligence 等依赖仍有查询失败，尚未验证实际电源管理行为。
+
+## 2026-12-27 18:49:30 +08:00 | 为无帧回归保留失败报告并隔离电源日志服务组
+
+build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHelperd 和 PerfPowerServicesExtended 后未出图，退出 125。扩展程序五次进入目标映像，前四次退出 0。未见 helper 启动，尚不能断定无帧根因。保留上批通过的副本。为后续测试补上无帧时的 regression.json，记录错误、固件摘要和采集器退出码，仍返回失败。四项回归检查器测试通过。
