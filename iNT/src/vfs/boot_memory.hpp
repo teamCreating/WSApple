@@ -10,6 +10,9 @@
 namespace iuwp {
 // Private to one boot tree. Names are guest bytes, never host object names.
 struct BootMemory {
+    // Only the three fixed tzinit targets are representable. No guest
+    // pointers or host links cross process boundaries.
+    LONG timezoneLinks;
     static constexpr size_t capacity = 16u << 20;
     struct Object {
         char name[32];

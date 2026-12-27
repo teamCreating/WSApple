@@ -117,7 +117,52 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkTimezoneLinks() {
+    namespace fs = std::filesystem;
+    using namespace idroid::darwin;
+    auto root = fs::absolute("build") / ("tz-fixture-" + std::to_string(GetCurrentProcessId()));
+    require(fs::create_directory(root));
+    Mounts paths;
+    paths.init = true;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    fs::create_directories(paths.systemData / "db/timezone");
+    for (auto name : {"usr/share/zoneinfo.default/+VERSION", "usr/share/icu/icutzformat.txt",
+                      "usr/share/zoneinfo.default/America/Los_Angeles"}) {
+        fs::create_directories((root / name).parent_path());
+        require(bool(std::ofstream(root / name) << "fixture"));
+    }
+    {
+        Files writer, reader;
+        writer.mount(paths);
+        reader.mount(paths);
+        auto shared = std::make_shared<BootMemory>();
+        writer.setDataIdentity(shared, {});
+        Mounts::Credentials user{};
+        user.uid = 501;
+        reader.setDataIdentity(shared, user);
+        constexpr auto path = "/var/db/timezone/zoneinfo", target = "/usr/share/zoneinfo.default";
+        require(reader.timezoneLink(target, path).error);
+        require(writer.timezoneLink("/tmp", path).error);
+        require(writer.timezoneLink(target, "/var/db/other").error);
+        require(!writer.timezoneLink(target, path).error);
+        require(writer.timezoneLink(target, path).value == EEXIST_);
+        std::string_view link;
+        require(!reader.readLink(path, AT_FDCWD_, link).error && link == target);
+        stat64_ info{};
+        require(reader.timezoneLinkStatus(path, info) && info.mode == 0120777);
+        auto fd = reader.open("/usr/share/zoneinfo/America/Los_Angeles", 0);
+        require(!fd.error);
+        reader.close(fd.value);
+        require(!fs::exists(paths.systemData / "db/timezone/zoneinfo"));
+        require(!writer.change(Files::Change::unlink, path, AT_FDCWD_).error);
+        require(!reader.timezoneLinkStatus(path, info));
+    }
+    fs::remove_all(root);
+}
+
 int main() {
+    checkTimezoneLinks();
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);

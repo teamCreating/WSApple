@@ -2000,7 +2000,15 @@ class Process {
         return {ENOATTR_, true};
     }
 
-    Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_) {
+    Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_,
+                    bool noFollow = false) {
+        if (byPath && noFollow && files.hasSystemData()) {
+            std::string path;
+            if (auto result = copyPath(source, path); result.error) return result;
+            idroid::darwin::stat64_ link{};
+            if (files.timezoneLinkStatus(path, link))
+                return copyOut(buffer, &link, sizeof link) ? Result{0} : Result{idroid::darwin::EFAULT_, true};
+        }
         auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
@@ -4068,6 +4076,13 @@ public:
         case B_recvfrom: case B_recvfrom_nocancel: case B_sendto: case B_sendto_nocancel:
         case B_recvmsg: case B_recvmsg_nocancel: case B_sendmsg: case B_sendmsg_nocancel:
             return network.syscall(*this, number, a);
+        case B_symlink: {
+            std::string target, path;
+            if (auto result = copyPath(a[0], target); result.error) return result;
+            if (auto result = copyPath(a[1], path); result.error) return result;
+            if (ports.trace) std::fprintf(stderr, " symlink-path=%s", path.c_str());
+            return files.timezoneLink(target, path);
+        }
         case B_readlink: case B_readlinkat: {
             const unsigned base = number == B_readlinkat;
             if (a[base + 2] > INT32_MAX) return {EINVAL_, true};
@@ -4205,7 +4220,7 @@ public:
         case B_rename: return renamePath(AT_FDCWD_, a[0], AT_FDCWD_, a[1]);
         case B_renameat: case B_renameatx_np:
             return renamePath(int32_t(a[0]), a[1], int32_t(a[2]), a[3], number == B_renameatx_np ? uint32_t(a[4]) : 0);
-        case B_fstatat64: return statFile(a[1], a[2], true, int32_t(a[0]));
+        case B_fstatat64: return statFile(a[1], a[2], true, int32_t(a[0]), a[3] & AT_SYMLINK_NOFOLLOW_);
         case B_fsctl: case B_ffsctl: {
             // iOS 27 libSystem queries APFS device status with _IOR('J', 106, uint64_t).
             // A directory-backed system root has no underlying APFS device flags.
@@ -4342,7 +4357,7 @@ public:
             if (!result.error) vnodes.fileChanged(files, a[0], VnodeWatch::attributed);
             return result;
         }
-        case B_stat64: case B_lstat64: return statFile(a[0], a[1], true);
+        case B_stat64: case B_lstat64: return statFile(a[0], a[1], true, AT_FDCWD_, number == B_lstat64);
         case B_getattrlist: return pathAttributes(a[0], a[1], a[2], a[3], a[4]);
         case B_getattrlistbulk: return pathAttributes(a[0], a[1], a[2], a[3], a[4], true);
         case B_fstat64: return statFile(a[0], a[1], false);
@@ -4356,7 +4371,7 @@ public:
             return files.listExtendedAttributes(a[0]);
         }
         case B_stat64_extended: case B_lstat64_extended: case B_fstat64_extended: {
-            auto result = statFile(a[0], a[1], number != B_fstat64_extended);
+            auto result = statFile(a[0], a[1], number != B_fstat64_extended, AT_FDCWD_, number == B_lstat64_extended);
             // XNU reports zero bytes if the vnode has no Darwin filesec.
             // The guest mount provides Unix metadata and no Darwin ACL payload.
             const uint64_t securitySize = 0;

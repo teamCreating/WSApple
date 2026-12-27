@@ -74,6 +74,13 @@ class Files {
     };
     Mounts mounts;
     bool systemTimezone = false;
+    struct ZoneLink { std::string_view path, target, resolved; LONG bit; };
+    static constexpr ZoneLink zones[] = {
+        {"/private/var/db/timezone/zoneinfo", "/usr/share/zoneinfo.default", "/usr/share/zoneinfo.default", 1},
+        {"/private/var/db/timezone/icutz", "/usr/share/icu", "/usr/share/icu", 2},
+        {"/private/var/db/timezone/localtime", "/var/db/timezone/zoneinfo/America/Los_Angeles",
+         "/usr/share/zoneinfo.default/America/Los_Angeles", 4}
+    };
     std::shared_ptr<BootMemory> bootData;
     // A boot can place both guest volumes on the same Windows drive.
     // Use the mount order for st_dev and fsid, reserving zero for devices.
@@ -345,24 +352,25 @@ private:
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
             }
-            if (systemTimezone) {
+            if (systemTimezone && bootData) {
                 // The timezone service reads the literal guest targets as
                 // well as opening their children. Only follow fixed aliases
                 // towards read-only firmware, never a guest-supplied path.
-                struct ZoneLink { std::string_view path, target, resolved; };
-                constexpr ZoneLink zones[] = {
-                    {"/usr/share/zoneinfo", "/var/db/timezone/zoneinfo", "/usr/share/zoneinfo.default"},
-                    {"/private/var/db/timezone/zoneinfo", "/usr/share/zoneinfo.default", "/usr/share/zoneinfo.default"},
-                    {"/private/var/db/timezone/icutz", "/usr/share/icu", "/usr/share/icu"},
-                    {"/private/var/db/timezone/localtime", "/var/db/timezone/zoneinfo/America/Los_Angeles",
-                     "/usr/share/zoneinfo.default/America/Los_Angeles"},
-                    {"/private/etc/localtime", "/var/db/timezone/localtime", "/usr/share/zoneinfo.default/America/Los_Angeles"}
-                };
-                for (auto zone : zones) {
-                    if (!within(name, zone.path)) continue;
-                    if (link && name == zone.path) *link = zone.target;
-                    name.replace(0, zone.path.size(), zone.resolved);
-                    break;
+                if (within(name, "/usr/share/zoneinfo")) {
+                    if (link && name == "/usr/share/zoneinfo") *link = "/var/db/timezone/zoneinfo";
+                    name.replace(0, std::string_view("/usr/share/zoneinfo").size(), zones[0].path);
+                } else if (name == "/private/etc/localtime") {
+                    if (link) *link = "/var/db/timezone/localtime";
+                    name = zones[2].path;
+                }
+                if (within(name, "/private/var/db/timezone")) {
+                    const auto active = InterlockedCompareExchange(&bootData->timezoneLinks, 0, 0);
+                    for (auto zone : zones) {
+                        if (!(active & zone.bit) || !within(name, zone.path)) continue;
+                        if (link && link->empty() && name == zone.path) *link = zone.target;
+                        name.replace(0, zone.path.size(), zone.resolved);
+                        break;
+                    }
                 }
             }
             if (auto image = Mounts::systemImagePath(name); image != name) {
@@ -442,7 +450,42 @@ public:
         return SetFileTime(leaf.handle, nullptr, &accessed, &modified) ? Result{0} : failure();
     }
 
+    bool timezoneLinkStatus(std::string_view path, idroid::darwin::stat64_& out) const {
+        if (!systemTimezone || !bootData) return false;
+        for (auto zone : zones) {
+            if (path != zone.path && path != zone.path.substr(8)) continue;
+            if (!(InterlockedCompareExchange(&bootData->timezoneLinks, 0, 0) & zone.bit)) return false;
+            out.mode = 0120777;
+            out.ino = 0x747a0000u + zone.bit;
+            out.nlink = 1;
+            out.size = zone.target.size();
+            return true;
+        }
+        return false;
+    }
+    Result timezoneLink(std::string_view target, std::string_view path) {
+        using namespace idroid::darwin;
+        if (!systemTimezone || !bootData || mounts.credentials.uid) return {ENOTSUP_, true};
+        for (auto zone : zones) {
+            if (path != zone.path && path != zone.path.substr(8)) continue;
+            if (target != zone.target) return {ENOTSUP_, true};
+            std::wstring host;
+            if (Mounts::resolve(mounts.systemData, "db/timezone", host)) return {EACCES_, true};
+            auto attrs = GetFileAttributesW(host.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES) return {ENOENT_, true};
+            if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {ENOTDIR_, true};
+            if (InterlockedOr(&bootData->timezoneLinks, zone.bit) & zone.bit) return {EEXIST_, true};
+            return {0};
+        }
+        return {ENOTSUP_, true};
+    }
     Result change(Change operation, std::string_view path, int32_t dir) {
+        if (systemTimezone && bootData && operation == Change::unlink && !mounts.credentials.uid) {
+            for (auto zone : zones) {
+                if (path != zone.path && path != zone.path.substr(8)) continue;
+                if (InterlockedAnd(&bootData->timezoneLinks, ~zone.bit) & zone.bit) return {0};
+            }
+        }
         std::string name;
         auto result = dataPath(path, dir, name, operation != Change::unlink);
         if (result.error) return result;
