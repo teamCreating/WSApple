@@ -155,7 +155,8 @@ struct Backend final : Memory {
 // PAC and register-only FP/SIMD operations.
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
-int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+        std::vector<uint8_t>*) {
     Backend engine(paths, file, bool(image.cache));
     auto cpu = engine.guest;
     if (!paths.executable.empty()) engine.open(paths.executable);

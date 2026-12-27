@@ -189,7 +189,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     std::vector<std::string> replacementArgs;
     for (;;) {
         paths.replaceImage = replace;
-        int result = run(image, file, args, paths);
+        auto* disposable = paths.systemChildren && paths.systemChildren->limit() > 64 ? &file : nullptr;
+        int result = run(image, file, args, paths, disposable);
         paths.replaceImage = {};
         if (!pending) return result;
         paths = std::move(pending->mounts);

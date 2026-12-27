@@ -819,7 +819,8 @@ public:
         });
     }
 
-    int execute(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+    int execute(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+                std::vector<uint8_t>* disposable) {
         trace = image.trace;
         const auto timeSetting = std::getenv("IUWP_PROFILE_TRANSLATION");
         const auto dispatchSetting = std::getenv("IUWP_PROFILE_DISPATCH");
@@ -861,6 +862,14 @@ public:
         cancelled = paths.cancelled;
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
+        // Unicorn copied every segment. Shared cache faults use separate
+        // file handles, and a later exec prepares its own replacement.
+        if (disposable && disposable->data() == file.data() && disposable->size() == file.size()) {
+            if (trace) std::fprintf(stderr, "boot-image-release pid=%u bytes=%zu capacity=%zu\n",
+                                    paths.systemPid, file.size(), disposable->capacity());
+            file = {};
+            std::vector<uint8_t>().swap(*disposable);
+        }
         uc_hook hook;
         auto interrupt = timed ? onInterrupt<true> : onInterrupt<false>;
         check(uc_hook_add(uc, &hook, UC_HOOK_INTR, reinterpret_cast<void*>(interrupt), this, 1, 0));
@@ -949,7 +958,8 @@ public:
 
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
-int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
-    return Engine{}.execute(image, file, args, paths);
+int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths,
+        std::vector<uint8_t>* disposable) {
+    return Engine{}.execute(image, file, args, paths, disposable);
 }
 } // namespace iuwp
