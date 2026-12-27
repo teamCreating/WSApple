@@ -219,14 +219,22 @@ The service check requires a matching executable and dyld registration for
 each requested label. It does not exercise the service's individual APIs.
 
 ```powershell
-& $python -B iNT/tests/boot_24c69.py build/battery-replay-01 `
-    --candidate build/regression-24C69-battery06 `
-    --candidate-runtime build/regression-24C69-background `
-    --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced
+& $python -B iNT/tests/boot_24c69.py build/battery-replay-01 --baseline battery
 ```
 
 Use `--extensions-only` with the firmware extractor to populate AppExtensions
-and AppRemovalServices on a separate copy. It excludes LaunchDaemons.
+and AppRemovalServices on a separate copy. Use `--daemons-only` for just the
+LaunchDaemons table. D27AP 24C69 provides 717 of its 725 executable paths
+across OS and both Cryptex overlays. The extractor reports the missing paths
+and returns a failure after checking the available images.
+
+Use `--candidate` and `--candidate-runtime` for an unpinned pair. Repeat
+`--require-daemon LABEL` for all required images, including inherited services.
+The wrapper records these results in `requiredImages` even if no panel appears.
+With both candidate paths specified, `--expanded-services` selects the expanded
+IPC binaries, a 104-process limit and the original firmware job policy.
+The GPU checks and deadline stay the same. Pinned replays reject these
+candidate overrides and check the root and host hashes before launching.
 The table uses host ticks from window startup to the matching visible GPU paint.
 It excludes the wrapper's preflight SHA-256 scan.
 
@@ -239,6 +247,10 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-energy-04 | powerd and 11 energy services on the original host | No frame |
 | phase5a-extensions-05 | powerd and 852 extension/removal executable paths | No frame |
 | phase5a-battery-06 | powerd, batteryintelligenced on the background-capable host | 164.281 s |
+| phase5a-energy-07 | Energy group on the background-capable host | No frame |
+| phase5a-daemons-08 | All available daemon paths, expanded IPC | 104 verified service labels, no frame |
+| phase5a-owners-09 | Extension group with expanded ownership table | No ENOSPC, no frame |
+| phase5a-daemons-10 | Same daemon root with Jetsam relaunch hints | 105 verified service labels including audiomxd, no frame |
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
