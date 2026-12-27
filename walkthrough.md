@@ -2731,3 +2731,9 @@ Timestamp queued taps, guest delivery, subsequent Metal capture and first accept
 Played Bonus Time EZ 3 in isolated Phigros homes on both Unicorn builds. Across 61 approximate note pairs the median captured effect changed from 66.04 to 61.31 ms and score feedback from 129.87 to 125.38 ms. The guest poll and visible effect bound judgement. Detailed methodology and selection limits are in docs/ios-startup.md.
 
 Compared against a no-input chart and repeated with in-game music reduced and hitsounds enabled at maximum. All 82 reduced-music windows matched scaled control peaks within 0.0000255. No separate hit onset was identifiable. Preserve the distinction between endpoint transport and actual sound. Only numerical measurements are committed.
+
+## 2026-12-27 12:44:38 UTC+08:00 · Restore desktop input on shared Metal drawables
+
+The Windows event handlers discarded mouse, pointer, wheel, keyboard shortcut and character input whenever an application used a shared GPU texture. Input needs the viewport and guest queue, so accept any nonempty frame while preserving focus, bounds and shutdown checks. Keep GPU display and CPU rendering paths unchanged.
+
+Rebuilt the x64 host and relaunched Phigros in window mode. Added a hidden-window regression for a resident Metal frame with no CPU pixels. It checks letterbox rejection, normalized mouse down, drag and release, keyboard text and shutdown. The desktop input, pointer, input and module checks passed. This restores UIKit input delivery without assigning game-specific keyboard controls.

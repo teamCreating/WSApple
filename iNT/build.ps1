@@ -118,6 +118,8 @@ try {
         Invoke-BuildTool ./build/clipboard.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/input.cpp -o build/input.exe
         Invoke-BuildTool ./build/input.exe
+        Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/desktop_input.cpp -luser32 -lgdi32 -lbcrypt -lntdll -lole32 -luuid -limm32 -o build/desktop_input.exe
+        Invoke-BuildTool ./build/desktop_input.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/inbox.cpp -lntdll -lbcrypt -o build/inbox.exe
         Invoke-BuildTool ./build/inbox.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/mutations.cpp -lntdll -lbcrypt -o build/mutations.exe

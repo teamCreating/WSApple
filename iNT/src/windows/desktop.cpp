@@ -561,7 +561,7 @@ struct Desktop {
     }
 
     void wheel(WPARAM buttons, LPARAM location) {
-        if (!usesUIKit || finished || closing || image.empty() || image.sharedTexture ||
+        if (!usesUIKit || finished || closing || image.empty() ||
             (GET_KEYSTATE_WPARAM(buttons) & (MK_CONTROL | MK_SHIFT | MK_LBUTTON))) return;
         const auto& list = image.list;
         POINT pos{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
@@ -613,6 +613,8 @@ struct Desktop {
         return now - age;
     }
 
+    // Input uses viewport coordinates and the guest queue, independent of whether
+    // the current drawable lives in CPU memory or a shared GPU texture.
     bool acceptsPointer() {
         if (!boot) return true;
         auto time = bootMessageTime();
@@ -623,7 +625,7 @@ struct Desktop {
 
     void pointer(UINT message, WPARAM flags, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || closing || image.empty() || (!boot && image.sharedTexture)) return;
+        if (finished || closing || image.empty()) return;
         auto r = viewport();
         POINT origin{};
         if (!ClientToScreen(window, &origin)) return cancelContact();
@@ -637,7 +639,7 @@ struct Desktop {
 
     void mouse(UINT message, WPARAM buttons, LPARAM location) {
         if (!acceptsPointer()) return cancelContact();
-        if (finished || image.empty() || (!boot && image.sharedTexture)) return;
+        if (finished || closing || image.empty()) return;
         bool press = message == WM_LBUTTONDOWN;
         if (press ? pointers.contact().has_value() : !pointers.hasContact(1)) return;
         highSurrogate = 0;
@@ -659,7 +661,7 @@ struct Desktop {
 
     bool composing = false;
     bool shortcut(WPARAM vk, LPARAM flags) {
-        if (finished || image.empty() || image.sharedTexture || GetFocus() != window) return false;
+        if (finished || closing || image.empty() || GetFocus() != window) return false;
         auto down = [](int key) { return (GetKeyState(key) & 0x8000) != 0; };
         auto key = clipboard::shortcutKey(vk, down(VK_CONTROL), down(VK_MENU), down(VK_SHIFT), localPasteboard);
         if (!key) return false;
@@ -702,7 +704,7 @@ struct Desktop {
 
     void character(UINT message, WPARAM value, LPARAM flags) {
         auto high = std::exchange(highSurrogate, char16_t{});
-        if (finished || image.empty() || image.sharedTexture) return;
+        if (finished || closing || image.empty()) return;
         uint32_t key = IUWP_KEY_TEXT;
         char16_t units[2]{};
         size_t length = 0;
