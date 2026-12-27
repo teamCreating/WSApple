@@ -107,6 +107,7 @@ class Process {
         bool fileBacked = false;
         bool permanent = false;
         bool charged = false;
+        bool sharedAnonymous = false;
         // Keep allocation boundaries through partial unmaps and protection
         // changes. Untouched dyld mappings get their bounds from the cache.
         uint32_t regionPages = 0;
@@ -2878,7 +2879,7 @@ class Process {
         if (!range_in_guest(source, size)) return krAddress;
         bool fresh = true;
         bool readOnly = true;
-        bool anonymous = true;
+        bool sharedAnonymous = true;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p)) return krAddress;
             const auto& page = pages.at(p);
@@ -2892,7 +2893,7 @@ class Process {
                 return krUnsupported;
             if (!page.releasable || page.permanent || page.media || (page.maximum & 4))
                 return krUnsupported;
-            if (page.fileBacked || page.purgeState) anonymous = false;
+            if (!page.sharedAnonymous || page.fileBacked || page.purgeState) sharedAnonymous = false;
             if (filePages && page.fileBacked) {
                 if (filePages->empty()) filePages->resize(size / kPage);
                 (*filePages)[(p - source) / kPage] = 1;
@@ -2901,10 +2902,10 @@ class Process {
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
-        // A plain masked RW share (0x400043) still requires whole pages.
-        // Keep it distinct from data-address and purgeable mappings. It
-        // needs a live section for transport, never a private byte snapshot.
-        const bool maskedWritable = masked && anonymous && access == 3 && !dataShare;
+        // MAP_SHARED anonymous mappings need a live session view. The same
+        // 0x400043 on mach_vm_allocate must keep the inheritable section
+        // used by spawn's registered memory ports.
+        const bool maskedWritable = masked && sharedAnonymous && access == 3 && !dataShare;
         const bool sessionShare = sessionAddress &&
             (dataShare || maskedWritable || (access == 1 && pages.at(source).purgeState));
         if (fresh && sessionShare) {
@@ -3311,6 +3312,9 @@ class Process {
             for (auto p = base; p < base + size; p += kPage) pages.at(p).setRegion(base, size);
         } else {
             reserve(base, size, unsigned(a[2]), bytes, true, maximum, std::move(media), std::move(view), file);
+        }
+        if (shared && !file) {
+            for (auto p = base; p < base + size; p += kPage) pages.at(p).sharedAnonymous = true;
         }
         if (vmFlags & purgeable) makePurgeable(base, size);
         return {base};
