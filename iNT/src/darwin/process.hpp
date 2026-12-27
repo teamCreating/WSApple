@@ -3399,6 +3399,9 @@ class Process {
 public:
     // One Windows app process hosts one guest. PID 1 is reserved for launchd.
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
+    bool expandedDisplayService() const {
+        return idleWorkingSet.displayService && children && children->limit() > 64;
+    }
     void limitSynchronousWaits(std::chrono::steady_clock::time_point deadline) {
         ports.executionDeadline = files.executionDeadline = deadline;
     }

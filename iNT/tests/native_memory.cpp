@@ -533,6 +533,22 @@ static void checkImmutableRanges() {
 int main() {
     checkImmutableRanges();
     {
+        auto thread = GetCurrentThread();
+        auto original = GetThreadPriority(thread);
+        {
+            system_process::DisplayThreadPriority ordinary(false, false);
+            require(GetThreadPriority(thread) == original);
+        }
+        {
+            system_process::DisplayThreadPriority display(true, false);
+            auto expected = original == THREAD_PRIORITY_NORMAL &&
+                GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS ?
+                THREAD_PRIORITY_ABOVE_NORMAL : original;
+            require(GetThreadPriority(thread) == expected);
+        }
+        require(GetThreadPriority(thread) == original);
+    }
+    {
         using Trim = system_process::IdleWorkingSet;
         Trim worker;
         auto now = Trim::Clock::now();

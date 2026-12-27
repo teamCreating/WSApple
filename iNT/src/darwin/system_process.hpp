@@ -19,6 +19,24 @@
 #include <type_traits>
 
 namespace iuwp::system_process {
+// Keep the emulation thread responsive while a large boot is translating
+// many daemons at once. This scope ends before exec can reuse the thread.
+class DisplayThreadPriority {
+    bool raised = false;
+public:
+    DisplayThreadPriority(bool display, bool trace) {
+        if (!display || GetPriorityClass(GetCurrentProcess()) != NORMAL_PRIORITY_CLASS ||
+            GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_NORMAL) return;
+        raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != FALSE;
+        if (trace) std::fprintf(stderr, "boot-display-thread raised=%u\n", unsigned(raised));
+    }
+    DisplayThreadPriority(const DisplayThreadPriority&) = delete;
+    DisplayThreadPriority& operator=(const DisplayThreadPriority&) = delete;
+    ~DisplayThreadPriority() {
+        if (raised) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+};
+
 // A large boot can have over a hundred separate translators. Let Windows
 // reclaim cold pages from an idle daemon without changing its guest mappings,
 // memory ledger, priority or lifetime. Never act on another process.

@@ -862,6 +862,7 @@ public:
         cancelled = paths.cancelled;
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
+        system_process::DisplayThreadPriority displayPriority(process.expandedDisplayService(), trace);
         // Unicorn copied every segment. Shared cache faults use separate
         // file handles, and a later exec prepares its own replacement.
         if (disposable && disposable->data() == file.data() && disposable->size() == file.size()) {
