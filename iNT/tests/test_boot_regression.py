@@ -49,23 +49,30 @@ class ScanoutTests(unittest.TestCase):
 
     def test_policy_fileports_require_matched_bridge(self):
         from boot_24c69 import POLICY_IPC
+        self.check_candidate_bridge("--policy-fileports", POLICY_IPC)
+
+    def test_send_possible_requires_matched_bridge(self):
+        from boot_24c69 import SEND_POSSIBLE_IPC
+        self.check_candidate_bridge("--send-possible", SEND_POSSIBLE_IPC)
+
+    def check_candidate_bridge(self, option, ipc):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
                 patch("boot_24c69.subprocess.run") as run, patch("boot_24c69.digest") as digest, \
                 patch("boot_24c69.root_hash", return_value="candidate"), \
                 patch("boot_24c69.record", return_value=0):
             runtime = Path(tmp).resolve()
             evidence = runtime / "run"
-            argv = ["boot", str(evidence), "--candidate", tmp, "--candidate-runtime", tmp, "--policy-fileports"]
+            argv = ["boot", str(evidence), "--candidate", tmp, "--candidate-runtime", tmp, option]
             with patch("sys.argv", argv), self.assertRaises(SystemExit):
                 main()
             argv.append("--expanded-services")
-            files = FILES | POLICY_IPC
+            files = FILES | ipc
             digest.side_effect = lambda p: bytes.fromhex(files[p.relative_to(runtime).as_posix()])
-            for name in POLICY_IPC:
+            for name in ipc:
                 files[name] = "00" * 32
                 with patch("sys.argv", argv), self.assertRaises(SystemExit):
                     main()
-                files[name] = POLICY_IPC[name]
+                files[name] = ipc[name]
             run.assert_not_called()
             run.side_effect = lambda *a, **kw: evidence.mkdir() or run.return_value
             with patch("sys.argv", argv):

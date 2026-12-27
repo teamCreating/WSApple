@@ -74,6 +74,7 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
             0 => task.0.status(name).map(|s| [s[4], 0]).unwrap_or_default(),
             1 => task.0.status(name).map(|s| [s[4], s[6]]).unwrap_or_default(),
             2 => [task.0.port_type(name).unwrap_or(0), 0],
+            3 => [task.0.port_type(name).unwrap_or(0), row[1]],
             _ => unreachable!(),
         };
         assert_eq!(row, expected);
@@ -129,10 +130,13 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     let (mut child, alias) = worker(&mut root, service, 2);
     let inbox = child.0.allocate(1).unwrap();
     assert_eq!(send_right(&mut child, alias, inbox, 20, 41), 0);
+    assert_eq!(root.0.set_qlimit(service, 1), 0);
+    assert_eq!(read_poll(&mut child, &[alias, inbox], &[3, 3]), [[1 << 16, 0], [1 << 17, 0]]);
     assert_eq!(read_poll(&mut root, &[service; 3], &[0, 1, 2]), [[1, 0], [1, 1], [3 << 16, 0]]);
     assert_eq!(root.0.deallocate(service), 0);
     assert_eq!(read_poll(&mut root, &[service; 3], &[1, 0, 1]), [[1, 1], [1, 0], [1, 1]]);
     let dest = received_right(&mut root, service);
+    assert_eq!(read_poll(&mut child, &[alias], &[3]), [[1 << 16, 1]]);
     assert_eq!(root.1.read_u32(BUF + 20), Some(41));
     assert_eq!(send_right(&mut root, dest, service, 21, 42), 0);
     assert_eq!(read_poll(&mut child, &[inbox, alias, alias, inbox, 0, u32::MAX], &[0, 2, 1, 1, 2, 0]),
@@ -144,6 +148,7 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     assert_eq!(read_poll(&mut root, &[service], &[1]), [[0, 0]]);
     assert_eq!(child.0.destroy(inbox), 0);
     assert_eq!(read_poll(&mut root, &[dest; 2], &[2, 0]), [[1 << 20, 0], [0, 0]]);
+    assert_eq!(read_poll(&mut root, &[dest], &[3]), [[1 << 20, 0]]);
     assert_eq!(read_poll(&mut child, &[once; BOOT_STATUS_LIMIT], &[2; BOOT_STATUS_LIMIT]),
                [[1 << 18, 0]; BOOT_STATUS_LIMIT]);
 }
@@ -157,14 +162,14 @@ fn boot_bootstrap_poll_rejects_invalid_requests_without_partial_output() {
     let names = [name; 2];
     let mut out = [99; 4];
     assert!(kernel.boot_poll(id, &names, &[0]).is_err());
-    assert!(kernel.boot_poll(id, &names, &[0, 3]).is_err());
+    assert!(kernel.boot_poll(id, &names, &[0, 4]).is_err());
     for len in [0, 257] {
         assert!(kernel.boot_poll(id, &vec![name; len], &vec![0; len]).is_err());
         assert_ne!(unsafe { phase3_boot_poll(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);
     }
     unsafe {
         assert_ne!(phase3_boot_poll(&mut ordinary, &name, &2, out.as_mut_ptr(), 1), 0);
-        assert_ne!(phase3_boot_poll(&mut *root, names.as_ptr(), [2, 3].as_ptr(), out.as_mut_ptr(), 2), 0);
+        assert_ne!(phase3_boot_poll(&mut *root, names.as_ptr(), [2, 4].as_ptr(), out.as_mut_ptr(), 2), 0);
         assert_ne!(phase3_boot_poll(std::ptr::null_mut(), &name, &0, out.as_mut_ptr(), 1), 0);
         assert_ne!(phase3_boot_poll(&mut *root, std::ptr::null(), &0, out.as_mut_ptr(), 1), 0);
         assert_ne!(phase3_boot_poll(&mut *root, &name, std::ptr::null(), out.as_mut_ptr(), 1), 0);

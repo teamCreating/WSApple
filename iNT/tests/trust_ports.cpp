@@ -2175,6 +2175,29 @@ static int bootSendWait() {
         app.fireTimers();
         app.pollReceivers(guest, [&](size_t thread, uint32_t kr) { completed.emplace_back(thread, kr); });
     };
+    // libdispatch retries a full listener with MACH_SEND_NOTIFY after
+    // requesting a delayed notification on its own task-local send name.
+    uint32_t field = SessionIpc::sendReadiness, readiness[2]{};
+    if (supervisor.bootPoll(&service, &field, readiness, 1)) {
+        auto target = trap(M_mach_reply_port);
+        CHECK(target && fill());
+        CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap, {task, port, 66, 0, target, 21, 256}));
+        CHECK(trap(M_mach_msg_trap, {0, 0x11, 24}) == MACH_SEND_TIMED_OUT);
+        CHECK(take(0x1111));
+        poll();
+        CHECK(!app.messageSize(target) && fill());
+        CHECK(trap(M_mach_msg_trap, {0, 0x91, 24}) == MACH_SEND_TIMED_OUT);
+        poll();
+        CHECK(!app.messageSize(target) && take(0x1111));
+        poll();
+        CHECK(app.messageSize(target) == 36);
+        CHECK(!trap(M_mach_msg_trap, {0, 2, 0, sizeof guest.words, target}));
+        CHECK(guest.words[5] == 66 && guest.words[8] == port);
+        poll();
+        CHECK(!app.messageSize(target) && completed.empty());
+        CHECK(fill() && take(0x1111));
+        std::puts("Delayed send-possible notification after remote listener drain passed");
+    }
     CHECK(fill());
     const auto moved = trap(M_mach_reply_port);
     const uint32_t msg[]{0x80000013, 60, port, 0, 0, 0x2d50, 2, moved, 0, 16 << 16,

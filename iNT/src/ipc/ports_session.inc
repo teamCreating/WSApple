@@ -900,6 +900,7 @@ void pollSenders(Guest& guest, Notify& notify) {
         if (trace) std::fprintf(stderr, " ipc=send port=%x id=%x size=%u kr=%x",
                                plan.wait.message.remote, plan.wait.message.id, plan.wait.message.send_size, kr);
         if (!kr) commitShared(packet);
+        else armOnTimeout(plan.wait.message, kr);
         it = senders.erase(it);
         if (kr) notify(plan.wait.thread, kr);
         else if (auto result = finishMessage(guest, plan)) notify(plan.wait.thread, *result);
@@ -937,7 +938,9 @@ void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
         names[i] = port.shared;
-        fields[i] = port.transit == UINT32_MAX ? SessionIpc::rightType :
+        auto request = deathNotices.find(batch[i].name);
+        bool armed = request != deathNotices.end() && request->second.armed;
+        fields[i] = port.transit == UINT32_MAX ? (armed ? SessionIpc::sendReadiness : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
     }
     const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
@@ -945,9 +948,11 @@ void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
     const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
     for (size_t i = 0; i < batch.size(); ++i) {
         auto& port = *batch[i].port;
-        if (fields[i] == SessionIpc::rightType) {
+        if (fields[i] == SessionIpc::rightType || fields[i] == SessionIpc::sendReadiness) {
             auto type = mixed ? counts[2*i] : session.call(SessionIpc::type, port.shared);
             if (type == idroid::ipc::TYPE_DEAD_NAME) dead.push_back(batch[i].name);
+            else if (mixed && fields[i] == SessionIpc::sendReadiness && counts[2*i + 1])
+                writable(batch[i].name);
             continue;
         }
         // An earlier NO_SENDERS in this batch can have filled a local queue.

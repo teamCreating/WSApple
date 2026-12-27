@@ -3051,3 +3051,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 22:07:04 +08:00 | 为 AppleKeyStore 接入 IOKit 通用事件订阅
 
 第 28 轮 liveactivitiesd 在 SessionSyncEngine+0x21728 中断，24C69 缓存中的调用链显示 MKBEventsRegister 查询 AppleKeyStore 后向其注册 IOGeneralInterest。将该设备接入 MIG 2869 复杂消息和既有订阅对象，保留唤醒权直至释放，未生成虚假的状态变更。新增真实匹配、四项引用、释放、截断与电源专用事件拒绝测试。trust_ports 默认、service-bootstrap、boot-statuses、hybrid-notify 均通过。第 29 轮宿主 SHA256 9812CB1F0973D4CE72515002F104E317BB3303027EF1EEDD059E1839A1444289。
+
+## 2026-12-27 22:14:34 +08:00 | 队列腾出空间后向等待中的客体发送一次 Mach 可写通知
+
+重新关联第 28 轮 SpringBoard 的回复端口 2f03，确认 launchd 已回复查询。连接握手两次超时，第二次带 MACH_SEND_NOTIFY，之前延迟订阅未被激活。区分订阅和启用状态，通过 WSM boot_poll 字段 3 只查询发送权是否可写，恢复时发送消息 66。保留死名称通知并用 --send-possible 单独固定桥组合。新增单槽队列测试，确认普通超时不触发、通知重试在腾出空间后仅触发一次。73 项 Rust 库测试、四组 trust_ports 和 89 项 Python 回归通过。

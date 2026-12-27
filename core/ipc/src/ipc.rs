@@ -744,7 +744,7 @@ impl Client {
     }
     pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 2) {
+            flags.iter().any(|&f| f > 3) {
             return Err(INVALID_VALUE);
         }
         match &self.service {

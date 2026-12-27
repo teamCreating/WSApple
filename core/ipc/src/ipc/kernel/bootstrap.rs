@@ -157,7 +157,7 @@ impl Kernel {
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 2) {
+            flags.iter().any(|&f| f > 3) {
             return Err(INVALID_VALUE);
         }
         let state = self.state.lock().unwrap();
@@ -172,8 +172,13 @@ impl Kernel {
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
             let Ok(right) = task.space.get(name) else { continue };
-            if flag == 2 {
+            if flag >= 2 {
                 rows[i][0] = right.type_bits();
+                // A send right can observe readiness, never a remote queue
+                // depth, limit, payload, or the identity of the receiver.
+                if flag == 3 && let Right::Port { object, sends: 1.., .. } = right {
+                    rows[i][1] = u32::from(state.ports.get(object).is_some_and(|p| !p.full()));
+                }
                 continue;
             }
             let Ok(id) = right.receiver() else { continue };

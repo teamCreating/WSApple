@@ -344,7 +344,7 @@ public:
     }
     // Mixed readiness snapshots avoid a pipe round trip per death watch and
     // only need a search for remote senders when NO_SENDERS is armed.
-    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2 };
+    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2, sendReadiness = 3 };
     bool bootPoll(const uint32_t* names, const uint32_t* fields, uint32_t* results, uint32_t count) {
         if (!queuedReceives() || !count || count > maxStatuses) return false;
         using Poll = uint32_t(*)(void*, const uint32_t*, const uint32_t*, uint32_t*, uint32_t);

@@ -327,7 +327,8 @@ pub unsafe extern "C" fn phase3_boot_statuses(
 }
 
 /// Snapshot task-local rights without receiving a message. Each flag selects
-/// [queue, 0] (0), [queue, has_sender] (1) or [type, 0] (2). Errors write nothing.
+/// [queue, 0] (0), [queue, has_sender] (1), [type, 0] (2) or
+/// [type, send_possible] (3). Errors write nothing.
 ///
 /// # Safety
 /// The host owns the task exclusively. Names and flags each point to count

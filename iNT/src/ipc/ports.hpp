@@ -181,7 +181,7 @@ class Ports {
     std::map<uint32_t, std::optional<uint64_t>> timers;
     std::map<uint32_t, uint32_t> sendOnce;
     std::map<uint32_t, uint32_t> deadNames;
-    struct NameRequest { uint32_t target = 0; bool sendPossible = false; };
+    struct NameRequest { uint32_t target = 0; bool sendPossible = false, armed = false; };
     std::map<uint32_t, NameRequest> deathNotices;
     std::map<uint32_t, uint32_t> kernelSends;
     // kernelSends counts visible names only. Queued messages (including the
@@ -654,10 +654,18 @@ class Ports {
     }
     void writable(uint32_t name) {
         auto it = deathNotices.find(name);
-        if (it != deathNotices.end() && it->second.sendPossible) {
-            notify(it->second.target, 66, name);
+        if (it != deathNotices.end() && it->second.armed) {
+            if (!notify(it->second.target, 66, name)) return;
+            if (trace) std::fprintf(stderr, " ipc=send-possible port=%x target=%x", name, it->second.target);
             deathNotices.erase(it);
         }
+    }
+    void armOnTimeout(const idroid::ipc::MsgArgs& m, uint32_t kr) {
+        if (kr != idroid::ipc::MACH_SEND_TIMED_OUT || !(m.options & 0x80)) return;
+        auto it = deathNotices.find(m.remote);
+        if (it == deathNotices.end() || !it->second.sendPossible) return;
+        it->second.armed = true;
+        if (sharedSendTarget(m.remote)) sessionPoll = Clock::now();
     }
 
     // A pending reply and an armed notification also own send-once rights,
@@ -829,8 +837,11 @@ class Ports {
             if (!target) deathNotices.erase(name);
             else if (deadNames.contains(name)) nameGone(name, true);
             else {
-                deathNotices.at(name).sendPossible = kind == 66 && uint32_t(a[3]);
-                if (it == ports.end() || it->second.queue.size() < it->second.limit) writable(name);
+                auto& request = deathNotices.at(name);
+                request.sendPossible = kind == 66;
+                request.armed = request.sendPossible && uint32_t(a[3]);
+                if (request.armed && systemTransport() && sharedSendTarget(name)) sessionPoll = Clock::now();
+                else if (it == ports.end() || it->second.queue.size() < it->second.limit) writable(name);
             }
         }
         guest.copyOut(a[6], &previous, 4);
@@ -2288,7 +2299,10 @@ class Ports {
                 blocking = true;
                 return success;
             }
-            if (*code) return *code;
+            if (*code) {
+                armOnTimeout(m, *code);
+                return *code;
+            }
         }
         if (auto result = finishMessage(guest, plan)) return *result;
         blocking = true;
