@@ -16,6 +16,8 @@ POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+)
                   rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+))?)?")
 
 
+INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_us=(\d{1,20}) "
+                       rb"wakes=(\d{1,20}) watched=(\d{1,20}) batches=(\d{1,20})")
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
@@ -96,12 +98,19 @@ def analyze(folder):
     probe = None
     windows = {}
     init_traps = {}
+    init_poll = None
     previous = anchor = divisor = None
     pending = counts()
     with (folder / "startup.stderr.log").open("rb") as stream:
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
+            elif m := INIT_POLL.fullmatch(line.rstrip()):
+                scans, overdue, micros, wakes, watched, batches = map(int, m.groups())
+                if scans and overdue <= scans and batches <= watched:
+                    init_poll = dict(scans=scans, overdue=overdue, pollUs=micros, wakes=wakes,
+                                     watched=watched, batches=batches, meanUs=round(micros / scans, 2),
+                                     line=number)
             elif m := INIT_TRAP.fullmatch(line.rstrip()):
                 end, trap, calls, total, peak = map(int, m.groups())
                 if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:
@@ -146,7 +155,7 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
-                initTraps=init_traps,
+                initPoll=init_poll, initTraps=init_traps,
                 initTrapScope="Completed launchd invokes in sampled intervals only. Wall time includes host "
                               "preemption and trace output. Peak timestamp is the sample end.",
                 spawnPressure=spawn_pressure(folder),

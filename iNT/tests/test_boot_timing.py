@@ -6,6 +6,16 @@ from boot_timing import analyze
 
 
 class TimingTests(unittest.TestCase):
+    def test_init_poll_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "startup.stderr.log").write_text(
+                "iUWPInitPoll scans=128 overdue=40 poll_us=384000 wakes=5 watched=4096 batches=128\n"
+                "iUWPInitPoll scans=256 overdue=257 poll_us=490000 wakes=7 watched=6120 batches=256\n"
+                "iUWPInitPoll scans=384 overdue=50 poll_us=")
+            self.assertEqual(analyze(root)["initPoll"], dict(scans=128, overdue=40, pollUs=384000,
+                             wakes=5, watched=4096, batches=128, meanUs=3000, line=1))
+
     def test_init_trap_intervals(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

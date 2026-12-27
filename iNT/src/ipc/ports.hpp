@@ -70,6 +70,32 @@ struct BootQueueCadence {
     }
 };
 
+// A large launchd namespace can take longer than the polling period to
+// enumerate. Only a completed, overdue sweep gets a new interval. A real
+// session wake can preempt it, and targeted receives never use this path.
+struct InitQueueCadence {
+    using Clock = std::chrono::steady_clock;
+    bool enabled = false, cooling = false;
+    unsigned long long scans = 0, overdue = 0, pollUs = 0, wakes = 0, watched = 0, batches = 0;
+
+    bool signalled(HANDLE event) {
+        if (!cooling || !event || WaitForSingleObject(event, 0) != WAIT_OBJECT_0) return false;
+        ++wakes;
+        cooling = false;
+        return true;
+    }
+    Clock::time_point finish(Clock::time_point start, Clock::time_point end) {
+        using namespace std::chrono;
+        ++scans;
+        pollUs += duration_cast<microseconds>(end - start).count();
+        const auto due = start + milliseconds(3);
+        cooling = due <= end;
+        if (!cooling) return due;
+        ++overdue;
+        return end + milliseconds(3);
+    }
+};
+
 class Ports {
     enum class Sender { normal, trustd, client, session };
     static constexpr uint32_t trustPid = 2, trustUid = 282;
@@ -2387,6 +2413,7 @@ public:
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
     void enableIdleBootPolling() { idleBootPolling = true; }
+    void enableInitBootPolling() { initCadence.enabled = true; }
     void messageSignalled() { ++queueCadence.wakes; queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;

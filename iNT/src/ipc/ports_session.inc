@@ -30,6 +30,7 @@ struct SessionReply {
 std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 BootQueueCadence queueCadence;
+InitQueueCadence initCadence;
 bool idleBootPolling = false;
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
@@ -953,6 +954,10 @@ struct BootWatch { uint32_t name; Port* port; };
 
 bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable) {
     bool idle = true;
+    if (initCadence.enabled) {
+        ++initCadence.batches;
+        initCadence.watched += batch.size();
+    }
     uint32_t names[SessionIpc::maxStatuses], fields[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
@@ -1005,12 +1010,19 @@ void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
     if (!requested && now < sessionPoll) {
         // A runnable worker may never enter the scheduler's event wait.
-        if (!idleBootPolling || !queueCadence.signalled(now, session.wakeEvent())) return;
-        ++queueCadence.wakes;
-        queueCadence.reset();
+        if (initCadence.enabled) {
+            if (!initCadence.signalled(session.wakeEvent())) return;
+        } else {
+            if (!idleBootPolling || !queueCadence.signalled(now, session.wakeEvent())) return;
+            ++queueCadence.wakes;
+            queueCadence.reset();
+        }
     }
     if (requested) queueCadence.reset();
-    if (!requested) sessionPoll = Clock::time_point::max();
+    if (!requested) {
+        initCadence.cooling = false;
+        sessionPoll = Clock::time_point::max();
+    }
     auto next = now + std::chrono::milliseconds(3);
     std::vector<uint8_t> bytes, aux;
     std::vector<uint32_t> dead;
@@ -1325,7 +1337,16 @@ void pollShared(uint32_t requested = 0) {
         if (pending > 1) port.pendingMessages = pending - 1;
     }
     if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable);
-    if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
+    if (initCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
+        auto& c = initCadence;
+        sessionPoll = c.finish(now, Clock::now());
+        if (inheritedNotificationPoll > now)
+            sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
+        if (trace && c.scans % 128 == 0)
+            std::fprintf(stderr, "\niUWPInitPoll scans=%llu overdue=%llu poll_us=%llu wakes=%llu "
+                         "watched=%llu batches=%llu\n",
+                         c.scans, c.overdue, c.pollUs, c.wakes, c.watched, c.batches);
+    } else if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
         sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty());
         cadence.stable += stable;

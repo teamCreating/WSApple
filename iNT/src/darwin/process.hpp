@@ -3785,8 +3785,10 @@ public:
             };
         }
         if (paths.init || paths.systemParent) {
-            if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher)
+            if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher) {
                 ports.enableServiceLauncher();
+                if (children && children->limit() > 64) ports.enableInitBootPolling();
+            }
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
                 if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials);
