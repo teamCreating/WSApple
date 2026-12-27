@@ -2847,3 +2847,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 17:40:20 +08:00 | 支持独立 Conclave 限额和 launchd 服务端口限流标记
 
 上轮实测 cameracaptured 通过 xpcproxy 换映像时携带 0xc4 标量但没有新标识块。按 XNU kern_exec.c 将服务限额独立读取，保留标识块检查。实现 MACH_PORT_SERVICE_THROTTLED 属性写入，要求现有服务接收权，更新服务标签，保留队列上限和 launchd 的重试调度。补充普通端口拒绝、短参数、设置与取消及发送权交接回归。x64 宿主编译成功，codesign、trust_ports 默认、--service-bootstrap 与 --boot-statuses 全部通过。上一轮 72 进程测试未产出最终报告，不作为启动成功依据。
+
+## 2026-12-27 18:04:30 +08:00 | 校验 Phase 5A 同帧 RTX 3050 窗口直显与三分钟预算
+
+先前 88 进程全服务测试只核实了 13 个目标中的 11 个，104 进程测试也没有出画面。按新的优先级暂停扩大服务范围。历史 f205161 的 171.641 秒欢迎页和 848a48b 的 GPU 主屏是两次不同测试。新增独立检查器，要求开启 IUWP_BOOT_CAPTURE_CONTRAST=1，核对同一 PID、版本、令牌、表面、序号及适配器 LUID 的 GPU 零上传提交和窗口 tick。只接受小于 180000 ms 的记录，仍需目视确认内容。三组单元测试通过，包括超时、缺记录、错帧和 CPU 回退反例。

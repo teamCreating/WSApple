@@ -1,0 +1,30 @@
+import unittest
+
+from boot_regression import scanout
+
+
+class ScanoutTests(unittest.TestCase):
+    trace = """boot-window-start tick=1000
+system-gpu adapter=NVIDIA GeForce RTX 3050 Laptop GPU luid=1260a scanout=1
+boot-contrast pid=17 version=31 token=2 surface=5 sequence=2
+system-gpu painted pid=17 sequence=2 surface=5 luid=1260a backend=dcomp upload=0
+window-scanout pid=17 version=31 token=2 surface=5 sequence=2 tick=172641"""
+
+    def test_time(self):
+        result = scanout(self.trace.splitlines())
+        self.assertEqual(result["elapsedMs"], 171641)
+        self.assertTrue(result["withinBudget"])
+
+    def test_deadline(self):
+        for tick in ("999", "181000", "181001"):
+            self.assertFalse(scanout(self.trace.replace("172641", tick).splitlines())["withinBudget"])
+
+    def test_unrelated_frame_or_cpu_fallback(self):
+        for original in ("boot-window-start", "RTX 3050", "scanout=1", "boot-contrast",
+                         "luid=1260a", "upload=0", "sequence=2", "token=2", "surface=5"):
+            with self.subTest(original=original), self.assertRaises(ValueError):
+                scanout(self.trace.replace(original, "missing", 1).splitlines())
+
+
+if __name__ == "__main__":
+    unittest.main()
