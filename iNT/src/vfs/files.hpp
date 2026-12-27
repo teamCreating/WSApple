@@ -763,6 +763,23 @@ public:
         bootData = std::move(pool);
         mounts.credentials = credentials;
     }
+    Result prepareSystemKeychainDirectory() {
+        using namespace idroid::darwin;
+        if (!mounts.init || !hasSystemData() || !bootData || mounts.credentials.uid)
+            return {EPERM_, true};
+        // The 24C69 data volume starts empty. Reproduce securityd's mkdir
+        // before concurrent clients can create a root-owned directory.
+        // Use a separate VFS context with no inherited descriptors. FILE_CREATE
+        // leaves any existing directory, contents and owner untouched.
+        Mounts volume;
+        volume.init = true;
+        volume.sysroot = mounts.sysroot;
+        volume.systemData = mounts.systemData;
+        Files creator;
+        creator.mount(volume);
+        creator.setDataIdentity(bootData, Mounts::Credentials{64, 64, 1, {64}});
+        return creator.change(Change::mkdir, "/private/var/Keychains", AT_FDCWD_, 0700);
+    }
     void setCacheImageLookup(std::function<uint64_t(std::string_view)> lookup) {
         cacheImageAddress = std::move(lookup);
     }

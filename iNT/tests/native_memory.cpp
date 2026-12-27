@@ -143,6 +143,34 @@ static void checkTimezoneLinks() {
         Mounts::Credentials user{};
         user.uid = 501;
         reader.setDataIdentity(shared, user);
+        {
+            constexpr auto keyDir = "/Library/Keychains";
+            require(reader.prepareSystemKeychainDirectory().value == EPERM_);
+            require(!writer.prepareSystemKeychainDirectory().error);
+            require(writer.change(Files::Change::mkdir, keyDir, AT_FDCWD_, 0755).value == EEXIST_);
+            require(reader.open(keyDir, O_DIRECTORY_).value == EACCES_);
+            Files service;
+            service.mount(paths);
+            service.setDataIdentity(shared, Mounts::Credentials{64, 64, 1, {64}});
+            auto folder = service.open(keyDir, O_DIRECTORY_);
+            stat64_ metadata{};
+            BootMemory::FileOwner key{};
+            require(!folder.error && !service.stat(folder.value, metadata, &key).error);
+            auto owned = [&](unsigned mode) {
+                BootMemory::Lock lock(*shared);
+                auto owner = lock.owner ? shared->findOwner(key) : nullptr;
+                return owner && owner->uid == 64 && owner->gid == 64 && owner->hasMode() &&
+                       owner->privateMode == mode;
+            };
+            require(owned(0700));
+            auto probe = service.open("/var/Keychains/probe", O_CREAT_ | O_RDWR_);
+            require(!probe.error);
+            service.close(probe.value);
+            require(!service.setDataMode(folder.value, 0710).error);
+            require(writer.prepareSystemKeychainDirectory().value == EEXIST_);
+            require(owned(0710));
+            service.close(folder.value);
+        }
         constexpr auto path = "/var/db/timezone/zoneinfo", target = "/usr/share/zoneinfo.default";
         require(reader.timezoneLink(target, path).error);
         require(writer.timezoneLink("/tmp", path).error);

@@ -3785,6 +3785,12 @@ public:
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
                 if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials);
+                if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher &&
+                    hardware == Sysctls::Hardware::d27ap && children && files.hasSystemData()) {
+                    const auto dir = files.prepareSystemKeychainDirectory();
+                    if (dir.error && dir.value != idroid::darwin::EEXIST_)
+                        std::fprintf(stderr, "system-data mkdir Keychains errno=%u\n", unsigned(dir.value));
+                }
                 launchPersona = paths.launchPersona;
                 foregroundApplication = paths.foregroundApplication;
                 ports.kernel.uid = credentials->uid;
