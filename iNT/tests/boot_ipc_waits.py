@@ -310,7 +310,8 @@ def add_reference(report, processes, reference):
 
 
 ROUTE = re.compile(rb"iUWPBootRoute stage=(enqueue|dequeue|discard) seq=(\d+) id=([0-9a-f]+) "
-                   rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])(?: size=(\d+) reply_to=(\d+))?")
+                   rb"from=(\d+)/(\d+) to=(\d+)/(\d+) transit=([01])(?: size=(\d+) reply_to=(\d+))?"
+                   rb"(?: hops=(\d+) carrier=(\d+)/(\d+))?")
 
 
 def kernel_routes(root):
@@ -336,6 +337,9 @@ def kernel_routes(root):
                 route["replyTo"] = int(m[10]) or None
             route[stage] = dict(pid=int(m[6]) or None, version=int(m[7]) or None,
                                 inTransit=m[8] == b"1")
+            if m[11] and m[8] == b"1":
+                route[stage].update(hops=int(m[11]), carrierPid=int(m[12]) or None,
+                                    carrierVersion=int(m[13]) or None)
     ordered = [routes[key] for key in sorted(routes)]
     by_serial = {r["sequence"]: r for r in ordered}
     for response in ordered:
@@ -385,10 +389,13 @@ def rpc_peers(routes, processes):
         owner = request[observed]
         caller = request["senderPid"], request["senderVersion"]
         peer = owner["pid"], owner["version"]
-        key = caller, peer, observed, owner["inTransit"]
+        carrier = owner.get("carrierPid"), owner.get("carrierVersion")
+        key = caller, peer, observed, owner["inTransit"], carrier
         if key not in groups:
             groups[key] = dict(caller=endpoint(*caller), peer=endpoint(*peer), observedAt=observed,
                                inTransit=owner["inTransit"], counts=Counter(), incomplete=[])
+            if carrier[0]:
+                groups[key]["carrier"] = endpoint(*carrier)
         group = groups[key]
         group["counts"][request["progress"]] += 1
         if request["progress"] != "replyDequeued":
@@ -438,6 +445,7 @@ def analyze(root, reference=None):
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
+                    "Carrier owns the outer transfer queue at observation time. It need not receive the RPC.",
                     "Dequeue does not prove guest delivery. A reply ID alone cannot identify the original request.",
                     "replyTo comes from a direct send-once grant. Forwarding and missing trace lines can hide replies.",
                     "Trace cut-off, not proof of deadlock. Chains join process-level waits, not causal threads.",

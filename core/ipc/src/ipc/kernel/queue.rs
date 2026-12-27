@@ -15,6 +15,8 @@ struct BootRoute {
     receiver: Option<BootAudit>,
     message: u32,
     transit: bool,
+    carrier: Option<BootAudit>,
+    hops: usize,
 }
 
 impl BootRoute {
@@ -26,7 +28,7 @@ impl BootRoute {
             u32::from_str_radix(&std::env::var("IUWP_BOOT_ROUTE_ID").ok()?, 16).ok()
         }))?;
         let legacy = message == selected || message == selected.wrapping_add(100);
-        let request = matches!(message, 0x40000000 | 0x5b8d92) &&
+        let request = matches!(message, 0x40000000 | 0x5b8d92 | 0x400002c8) &&
             msg.transfers.iter().any(|(slot, right)|
                 matches!(slot, TransferSlot::Inline(8)) && right.kind == 18);
         if !legacy && !request && msg.sender.reply_to == 0 {
@@ -34,14 +36,25 @@ impl BootRoute {
         }
         let port = state.ports.get(&dest)?;
         let transit = port.transit.is_some();
+        let owner_by_event = |p: &Port| state.tasks.values().find(|task| {
+            task.wake.as_ref().is_some_and(|event| Arc::as_ptr(event) == p.wake.as_ptr())
+        });
+        // A moved receive right is inside a queued message. Its enclosing
+        // queue's current owner may forward it again and is not the reader.
+        let mut hops = 0;
+        let mut outer = port;
+        while let Some(next) = outer.transit {
+            if hops >= state.ports.len() { return None; }
+            outer = state.ports.get(&next)?;
+            hops += 1;
+        }
+        let carrier = if transit { owner_by_event(outer).and_then(|t| t.boot_audit) } else { None };
         let owner = match receiver {
             Some(task) => state.tasks.get(&task),
             None if transit => None,
             // Private boot tasks have distinct event handles. Avoid a scan
             // of all port rights for each XPC message.
-            None if port.wake.strong_count() != 0 => state.tasks.values().find(|task| {
-                task.wake.as_ref().is_some_and(|event| Arc::as_ptr(event) == port.wake.as_ptr())
-            }),
+            None if port.wake.strong_count() != 0 => owner_by_event(port),
             None if legacy => state.tasks.values().find(|task| {
                 task.space.names.values().any(|right| right.receiver() == Ok(dest))
             }),
@@ -49,16 +62,17 @@ impl BootRoute {
         };
         Some(Self { sequence: msg.sequence, size: msg.packet.bytes.len(), reply_to: msg.sender.reply_to,
                     sender, receiver: owner.and_then(|t| t.boot_audit),
-                    message, transit })
+                    message, transit, carrier, hops })
     }
 
     fn emit(self, stage: &str) {
         use std::io::Write;
         let (pid, version) = self.receiver.map_or((0, 0), |r| (r.pid, r.version));
+        let (carrier, generation) = self.carrier.map_or((0, 0), |r| (r.pid, r.version));
         let line = format!(
-            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={}\n",
+            "\niUWPBootRoute stage={} seq={} id={:x} from={}/{} to={}/{} transit={} size={} reply_to={} hops={} carrier={}/{}\n",
             stage, self.sequence, self.message, self.sender.pid, self.sender.version,
-            pid, version, u8::from(self.transit), self.size, self.reply_to);
+            pid, version, u8::from(self.transit), self.size, self.reply_to, self.hops, carrier, generation);
         // C++ emits one launch record across multiple stderr writes. Never
         // splice a route into a partially written identity in dedicated mode.
         static LOG: std::sync::OnceLock<Option<std::io::Result<Mutex<std::fs::File>>>> = std::sync::OnceLock::new();

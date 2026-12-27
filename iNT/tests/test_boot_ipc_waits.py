@@ -62,7 +62,8 @@ class WaitTests(unittest.TestCase):
                         f"transit={int(dest == '0/0')} size=444 reply_to=0\n")
             (root / "boot-routes.log").write_text(
                 row(1, "enqueue", "1/1") + row(1, "dequeue", "99/180") +
-                row(2, "enqueue", "0/0") + row(3, "enqueue", "99/181", "5b91d9"))
+                row(2, "enqueue", "0/0").rstrip() + " hops=2 carrier=99/181\n" +
+                row(3, "enqueue", "99/181", "5b91d9"))
             actual, transit = ipc.analyze(root)["rpcPeers"]
             self.assertEqual(actual["caller"]["image"], "backboardd")
             self.assertEqual(actual["peer"], dict(pid=99, version=180, image=None))
@@ -71,6 +72,7 @@ class WaitTests(unittest.TestCase):
             self.assertTrue(transit["inTransit"])
             self.assertEqual(transit["incomplete"], [2])
             self.assertIsNone(transit["peer"]["pid"])
+        self.assertEqual(transit["carrier"], dict(pid=99, version=181, image="new-image"))
 
     def test_kernel_routes_use_sequence_not_order_or_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
