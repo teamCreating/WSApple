@@ -1652,6 +1652,7 @@ class Process {
             next.membership.roles = membership.roles;
             next.fileLimits = files.limits();
             next.creationMask = files.creationMask();
+            next.throttleDisk = files.diskThrottled();
             auto result = replaceImage(std::move(next));
             if (!result.error) exited = true;
             return result;
@@ -1706,6 +1707,7 @@ class Process {
         next.membership = membership;
         next.fileLimits = files.limits();
         next.creationMask = files.creationMask();
+        next.throttleDisk = files.diskThrottled();
         auto result = replaceImage(std::move(next));
         if (!result.error) exited = true;
         return result;
@@ -4681,6 +4683,19 @@ public:
             constexpr int get = 1, set = 2, processScope = 0, lowSpaceWrites = 9;
             if (!copyIn(a[1], &p, sizeof p)) return {EFAULT_, true};
             if (ports.trace) std::fprintf(stderr, " io-policy=%d/%d/%d", p.type, p.scope, p.value);
+            if (p.type == 0) { // IOPOL_TYPE_DISK
+                constexpr int normal = 1, throttle = 3;
+                if (p.scope != processScope) return {ENOTSUP_, true};
+                if (a[0] == get) {
+                    p.value = files.diskThrottled() ? throttle : normal;
+                    return copyOut(a[1], &p, sizeof p) ? Result{0} : Result{EFAULT_, true};
+                }
+                if (a[0] != set || p.value < 0 || p.value > 5) return {EINVAL_, true};
+                // XNU maps IOPOL_DEFAULT to IOPOL_IMPORTANT at process scope.
+                if (p.value && p.value != normal && p.value != throttle) return {ENOTSUP_, true};
+                files.throttleDisk(p.value == throttle);
+                return {0};
+            }
             if (p.type != lowSpaceWrites) return {ENOTSUP_, true};
             if (p.scope != processScope) return {EINVAL_, true};
             if (a[0] == get) {

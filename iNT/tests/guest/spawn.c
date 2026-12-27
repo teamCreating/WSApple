@@ -373,7 +373,17 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
     // Both execve and SETEXEC must retain the launch credentials.
     if (pid != 2 || call(39, 0, 0, 0, 0, 0, 0) != 1 ||
         call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0)) return 34;
+    int disk[] = {0, 0, 3};
     if (same(envp[0], "EXEC_PROBE=before")) {
+        int pair[2], enabled = 1;
+        char byte;
+        if (call(135, 1, 1, 0, (word)pair, 0, 0) ||
+            call(54, pair[1], 0x8004667e, (word)&enabled, 0, 0, 0) ||
+            call(3, pair[1], (word)&byte, 1, 0, 0, 0) != -35 ||
+            output(pair[0], "x", 1) != 1 || call(3, pair[1], (word)&byte, 1, 0, 0, 0) != 1 || byte != 'x' ||
+            call(6, pair[0], 0, 0, 0, 0, 0) || call(6, pair[1], 0, 0, 0, 0, 0) ||
+            call(97, 2, 1, 0, 0, 0, 0) != -78) return 121;
+        if (call(322, 2, (word)disk, 0, 0, 0, 0)) return 122;
         char *args[] = {"custom argv0", "new argument", 0};
         char *env[] = {"EXEC_PROBE=after", envp[1], 0};
         if (argc != 1 || !same(argv[0], "before") ||
@@ -412,6 +422,11 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
     }
     if (!same(envp[0], "EXEC_PROBE=after") || argc != 2 || !same(argv[0], "custom argv0") ||
         !same(argv[1], "new argument") || !same(*apple, "executable_path=/sbin/replacement")) return 39;
+    disk[2] = 0;
+    if (call(322, 1, (word)disk, 0, 0, 0, 0) || disk[2] != 3) return 123;
+    disk[2] = 0;
+    if (call(322, 2, (word)disk, 0, 0, 0, 0) ||
+        call(322, 1, (word)disk, 0, 0, 0, 0) || disk[2] != 1) return 124;
     if (output(3, "after", 5) != 5 || output(4, "closed", 6) != -9 ||
         call(92, 3, 3, 0, 0, 0, 0) != (1 | append)) return 40;
     if (spawn_exec) {

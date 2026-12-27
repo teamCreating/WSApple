@@ -435,6 +435,8 @@ public:
     }
     static constexpr uint64_t descriptorLimit = Mounts::FileLimits::capacity;
     Mounts::FileLimits limits() const { return mounts.fileLimits; }
+    bool diskThrottled() const { return mounts.throttleDisk; }
+    void throttleDisk(bool enabled) { mounts.throttleDisk = enabled; }
     uint32_t creationMask() const { return mounts.creationMask; }
     uint32_t setCreationMask(uint32_t value) {
         return std::exchange(mounts.creationMask, value & 0777u);
@@ -1647,6 +1649,15 @@ public:
             }
             return {writing ? length : 0};
         }
+        // Use a thread-local hint for synchronous disk I/O. A per-handle
+        // hint could change another process's inherited file description.
+        struct BackgroundIo {
+            bool entered;
+            ~BackgroundIo() {
+                if (entered) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+            }
+        } background{mounts.throttleDisk && SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN)};
+        if (mounts.throttleDisk && !background.entered) SwitchToThread();
         DWORD count = 0;
         bool ok = writing ? WriteFile(h, data, length, &count, nullptr) :
                             ReadFile(h, data, length, &count, nullptr);

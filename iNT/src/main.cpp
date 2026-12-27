@@ -160,6 +160,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemFiles = std::move(request.files);
         target.fileLimits = request.fileLimits;
         target.creationMask = request.creationMask;
+        target.throttleDisk = request.throttleDisk;
         target.systemSignalMask = request.signalMask;
         target.systemGroup = request.group;
         target.systemSession = request.session;

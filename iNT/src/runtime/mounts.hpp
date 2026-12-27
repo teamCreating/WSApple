@@ -91,6 +91,7 @@ struct Mounts {
     system_process::IdentityUpdates* systemIdentity = nullptr;
     using Login = std::array<char, 256>;
     Login systemLogin{};
+    bool throttleDisk = false;
     std::vector<BootDescriptor> systemFiles;
     struct Exec {
         std::string path;
@@ -105,6 +106,7 @@ struct Mounts {
         uint32_t bootstrap = 0, registered = 0;
         FileLimits fileLimits{};
         uint32_t creationMask = 0022;
+        bool throttleDisk = false;
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {

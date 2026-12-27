@@ -3259,3 +3259,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 03:49:27 +08:00 | 追踪移交中接收权的外层队列持有者
 
 第62轮确认launchd线程提升，170个映像通过、41个SpringBoard事件、AKS成功、表满5次，未触发电池智能服务或首帧。PerfPowerServices与dasd等存在移交中请求。选择transfer-routes的候选桥在快照锁内沿接收权转移链查询外层持有者，按版本记录跳数和身份，与实际取件方分开；扩展追踪launchd的400002c8消息。旧版路由和固定哈希保留。Rust 42+37、Python 126和四组端口测试通过。
+
+## 2026-12-28 03:53:35 +08:00 | 补充进程磁盘限速和系统服务本地流式套接字对
+
+第61和62轮共7次内存维护启动在IOPOL_THROTTLE断言失败，mDNSResponder.reloaded反复因socketpair返回ENOSYS退出。按XNU kern_resource.c 的进程默认值实现磁盘策略0、1、3，保留两种exec路径，在同步文件读写期间使用Windows线程后台模式并恢复，无法进入时让出调度；不改低空间写授权。系统模式允许纯内存AF_UNIX流式对和FIONBIO，保持对外socket关闭。native_memory及Cache与两种exec路径共17项短测通过，测试dyld须使用-no_fixup_chains独立链接。第63轮再核验服务。

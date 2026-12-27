@@ -690,9 +690,12 @@ public:
         auto fd = a[0];
         if (number == B_socket && p.files.systemMode() && fd == 32 && a[1] == 3 && a[2] == 1)
             return p.files.addSocket(std::make_shared<GuestSocket>(32));
+        const bool localPair = number == B_socketpair && p.files.systemMode() &&
+                               a[0] == 1 && a[1] == 1 && !a[2];
         if (number == B_ioctl && uint32_t(a[1]) == 0x8004667e) { // FIONBIO
             auto stream = p.files.stream(fd);
-            if (!stream || (!stream->kernelEvents() && stream->pipeEnd == PipeEnd::none && mode == NetworkMode::off))
+            if (!stream || (!stream->kernelEvents() && stream->pipeEnd == PipeEnd::none && mode == NetworkMode::off &&
+                            !(p.files.systemMode() && stream->localStream && stream->connected && !stream->dns)))
                 return {ENOSYS_, true};
             int32_t enabled;
             if (!p.copyIn(a[2], &enabled, sizeof enabled)) return {EFAULT_, true};
@@ -731,7 +734,9 @@ public:
             return {EOPNOTSUPP_, true};
         }
         if (number == B_ioctl) return {ENOSYS_, true};
-        if (mode == NetworkMode::off) return {ENOSYS_, true};
+        // The in-memory AF_UNIX stream pair cannot bind or connect to a
+        // host address. Network creation and NECP remain behind the gate.
+        if (mode == NetworkMode::off && !localPair) return {ENOSYS_, true};
         if (number == B_necp_open) return p.files.addSocket({}, std::make_shared<Necp>());
         if (number == B_necp_client_action) {
             auto session = p.files.necp(a[0]);
