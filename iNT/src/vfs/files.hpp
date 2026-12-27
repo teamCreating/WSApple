@@ -1,4 +1,5 @@
 #pragma once
+#include "directory_port.hpp"
 #include "../runtime/mounts.hpp"
 #include "boot_memory.hpp"
 #include "../runtime/entropy.hpp"
@@ -1338,6 +1339,42 @@ public:
     bool systemDataFile(uint64_t fd) const {
         const auto& file = files.at(fd);
         return hasSystemData() && file.handle && !file.readOnlyMount && within(file.name, Mounts::systemDataRoot);
+    }
+
+    Result exportDirectory(uint64_t fd, DirectoryPort& out) const {
+        using namespace idroid::darwin;
+        if (!files.contains(fd)) return {EBADF_, true};
+        const auto& file = files.at(fd);
+        if (file.guardFlags) return {EPERM_, true};
+        if (!systemDataFile(fd) || !(file.flags & O_DIRECTORY_) || !file.readable || file.writable ||
+            file.name.size() >= sizeof out.path) return {ENOTSUP_, true};
+        FILE_ID_INFO id{};
+        FILE_BASIC_INFO info{};
+        if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &id, sizeof id) ||
+            !GetFileInformationByHandleEx(file.handle, FileBasicInfo, &info, sizeof info)) return failure();
+        if (!(info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+            (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return {ENOTSUP_, true};
+        out = {};
+        out.volume = id.VolumeSerialNumber;
+        std::memcpy(out.fileId, id.FileId.Identifier, sizeof out.fileId);
+        out.created = info.CreationTime.QuadPart;
+        std::memcpy(out.path, file.name.data(), file.name.size());
+        return {0};
+    }
+
+    Result importDirectory(const DirectoryPort& record) {
+        using namespace idroid::darwin;
+        if (!hasSystemData() || record.path[sizeof record.path - 1] ||
+            !within(record.path, Mounts::systemDataRoot)) return {EINVAL_, true};
+        // Replay the receiver's path traversal and permission checks. Reject
+        // stale names and replacements, even if the new path is readable.
+        auto fd = open(record.path, O_DIRECTORY_ | O_NOFOLLOW_ANY_ | O_CLOEXEC_);
+        if (fd.error) return fd;
+        DirectoryPort current{};
+        auto result = exportDirectory(fd.value, current);
+        if (!result.error && !std::memcmp(&record, &current, sizeof current)) return fd;
+        close(fd.value);
+        return result.error ? result : Result{ENOENT_, true};
     }
 
     Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr) {

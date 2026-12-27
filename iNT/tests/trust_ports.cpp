@@ -3062,6 +3062,20 @@ static int bootExplicitTaskNames() {
               !rx.ports.canWatchPeerExit(1) && !rx.ports.canWatchPeerExit(sender.pid + 100));
         CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
 
+        {
+            iuwp::DirectoryPort dir{}, imported{};
+            std::memcpy(dir.path, "/private/var/db", 16);
+            dir.fileId[0] = 42;
+            auto port = tx.ports.makeDirectoryPort(dir);
+            CHECK(port && !tx.sendName(port, 17) && !receive(inbox));
+            const auto received = msg[7];
+            CHECK(!tx.ports.directoryFromPort(port, imported));
+            CHECK(rx.ports.directoryFromPort(received, imported) && !std::memcmp(&dir, &imported, sizeof dir));
+            CHECK(!rx.ports.policyFromPort(received).state && !rx.ports.registeredEntry(received));
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
+            CHECK(!rx.ports.directoryFromPort(received, imported));
+            std::puts("directory fileport transfer passed");
+        }
         // A policy fileport is a capability, not a mappable memory entry.
         // Both endpoints must observe updates after the message is delivered.
         auto policy = tx.ports.createPolicySession();

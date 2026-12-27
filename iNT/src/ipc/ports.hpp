@@ -11,6 +11,7 @@
 #include "../runtime/deadline.hpp"
 #include "session_ipc.hpp"
 #include "../network/policy_session.hpp"
+#include "../vfs/directory_port.hpp"
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -200,6 +201,7 @@ class Ports {
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
         PolicySession policy{};
+        bool directory = false;
         size_t size() const {
             if (policy.state) return kPage;
             if (surface) return surface->length;
@@ -419,7 +421,7 @@ class Ports {
                        uint64_t offset, uint32_t copy, uint32_t inherit) {
         if (!object) return guest.mapAnonymous(address, length, mask, flags, current, maximum);
         auto it = memoryEntries.find(object);
-        if (it == memoryEntries.end() || it->second.surface || it->second.policy.state ||
+        if (it == memoryEntries.end() || it->second.surface || it->second.policy.state || it->second.directory ||
             !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
         constexpr uint32_t returnDataAddress = 0x100000;
@@ -2533,6 +2535,25 @@ public:
     std::optional<BootAudit> observedIdentity(uint32_t pid) const {
         auto peer = observedPeer(pid);
         return peer ? std::optional{peer->identity} : std::nullopt;
+    }
+    uint32_t makeDirectoryPort(const DirectoryPort& record) {
+        static_assert(sizeof record <= kPage);
+        if (memoryEntries.size() >= 256 || kPage > (64u << 20) - entryBytes) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 0};
+        entry.directory = true;
+        entry.bytes.resize(kPage);
+        std::memcpy(entry.bytes.data(), &record, sizeof record);
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += kPage;
+        return copySendRight(name);
+    }
+    bool directoryFromPort(uint32_t name, DirectoryPort& out) const {
+        auto it = memoryEntries.find(name);
+        if (it == memoryEntries.end() || !it->second.directory || !kernelSends.contains(name)) return false;
+        std::memcpy(&out, it->second.bytes.data(), sizeof out);
+        return true;
     }
     PolicySession createPolicySession() {
         if (!systemTransport() || !publishedImage || !session.supportsPolicyTransfer(entryPolicy))

@@ -21,6 +21,7 @@ static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the n
 static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
 static constexpr uint8_t entryFileTail = 0x51; // padded EOF page following entryFileReader
 static constexpr uint8_t entryPolicy = 0x53; // private NECP state, never guest-mappable
+static constexpr uint8_t entryDirectory = 0x55; // immutable directory identity, never guest-mappable
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -652,6 +653,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     continue;
                 }
                 const auto& entry = it->second;
+                if (entry.directory && (!systemTransport() || !publishedImage)) return rejected("directory-fileport");
                 if (entry.policy.state && (!systemTransport() || !publishedImage || !entry.policy.transport))
                     return rejected("policy-fileport");
                 // Transporting a live alias requires a shared section at
@@ -704,7 +706,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
-                d[10] = entry.policy.state ? entryPolicy : entry.surface ? entrySurface : named ? entryNamed :
+                d[10] = entry.directory ? entryDirectory : entry.policy.state ? entryPolicy :
+                        entry.surface ? entrySurface : named ? entryNamed :
                         !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
                         entry.fileTransport ? entryFileReader : entry.dataOffset ? entryDisplacedReader :
                         entry.protection == 3 ? entryReadWrite : entryReader;
@@ -1152,10 +1155,12 @@ void pollShared(uint32_t requested = 0) {
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool policy = d[10] == entryPolicy && length == kPage && d[8] == 1 && d[9] == 1 &&
                                         systemTransport() && session.supportsPolicyTransfer(entryPolicy);
+                    const bool directory = d[10] == entryDirectory && length == kPage && d[8] == 1 && d[9] == 1 &&
+                                           systemTransport();
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
                                         d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
-                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && d[10] != (entrySnapshot | 1) &&
+                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && !directory && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
@@ -1178,7 +1183,7 @@ void pollShared(uint32_t requested = 0) {
                             if (trace) std::fprintf(stderr, " ipc=surface size=%u accepted=%d ", length, int(bool(alias)));
                             continue;
                         }
-                        if (policy && (!publishedImage || !sender || audit.pid <= 1)) {
+                        if ((policy || directory) && (!publishedImage || !sender || audit.pid <= 1)) {
                             restorePort(UINT32_MAX);
                             continue;
                         }
@@ -1227,6 +1232,10 @@ void pollShared(uint32_t requested = 0) {
                                     imported.shared.emplace_back(view, data + p);
                                 if (tail) imported.shared.push_back(std::move(tail));
                             } else {
+                                if (directory) {
+                                    imported.directory = true;
+                                    imported.protection = 0;
+                                }
                                 imported.bytes.resize(length);
                                 std::memcpy(imported.bytes.data(), view.get(), length);
                             }
