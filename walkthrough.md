@@ -3279,3 +3279,7 @@ searchd反复查询3614得到MIG_BAD_ID后触发断言。新增存活线程检�
 ## 2026-12-28 04:03:55 +08:00 | 从同版 launchd 注册表解析 Mach 服务提供者
 
 名称前缀可能与实际服务不同。第63轮中com.apple.coreduetd.context由contextstored提供，后者等待calaccessd。扩展报告按PID及版本汇总查询首末行与次数，按完整MachServices键回查所有声明标签及尝试PID，注册与实际取件进程分开。缺失清单时保留其他证据，不改变启动验收。17项IPC、8项SpringBoard、19项回归测试通过。
+
+## 2026-12-28 04:12:12 +08:00 | 从原版固件补齐 locationd 的 LocationBundles 插件
+
+第64轮171个映像、41个SpringBoard事件，无首帧。audiomxd单次启动未见崩溃，mDNSResponder本地sendto共70次全部成功；searchd已过3614，随后3613仍不支持。按实际MachServices核实contextstored等候calaccessd，后者主线程查询locationd.synchronous。原版OS卷49个位置插件覆盖日志中缺少的30个。复制第64轮候选根到独立第65轮目录，提取并逐个SHA-256核验新增253份文件，包括程序、清单、资源和签名。三个卷未见独立CoreGPS.framework，未生成替代文件。130项Python测试通过。

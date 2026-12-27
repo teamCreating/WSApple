@@ -27,6 +27,15 @@ class ServicePaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(service_tree_files([invalid]))
 
+    def test_location_plugins_include_code_and_resources(self):
+        root = "System/Library/LocationBundles/"
+        paths = [root + name for name in ("MotionCalibration.bundle/MotionCalibration",
+                                          "Emergency SOS.bundle/Info.plist",
+                                          "Routine.bundle/_CodeSignature/CodeResources")]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        with self.assertRaises(ValueError):
+            list(service_tree_files(["System/Library/LocationBundlesOther/Routine.bundle/Info.plist"]))
+
     def test_audio_drivers_and_d27_device_tables(self):
         media = "System/Library/PrivateFrameworks/MediaExperience.framework/"
         drivers = "System/Library/Audio/Plug-Ins/HAL/OctaviaHalogen.driver/"
