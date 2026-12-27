@@ -19,7 +19,9 @@ switch ($Platform) {
         $start.FileName = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
         $start.ArgumentList.Add("$PSScriptRoot/iNT/tools/ipa.py")
     }
-    'macos' { $start.FileName = "$PSScriptRoot/wsm/target/release/wsm.exe" }
+    'macos' {
+        $start.FileName = & "$PSScriptRoot/tools/wsm/host-path.ps1" $PSScriptRoot
+    }
 }
 if (!(Test-Path -LiteralPath $start.FileName -PathType Leaf)) {
     $target = if ($Platform -eq 'macos') { 'WSM' } else { 'iNT' }

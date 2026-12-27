@@ -1,4 +1,4 @@
-#![cfg(all(windows, target_arch = "x86_64"))]
+#![cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 
 use wsm::{Cpu, Engine, Machine, Memory};
 
@@ -12,7 +12,10 @@ fn pair(words: &[u32]) -> [Machine; 2] {
 
 fn compare([slow, fast]: &mut [Machine; 2], budget: u64) -> Result<Option<i32>, String> {
     let expected = slow.run(Engine::Interpreter, budget);
+    #[cfg(target_arch = "x86_64")]
     let actual = fast.run(Engine::Jit, budget);
+    #[cfg(target_arch = "aarch64")]
+    let actual = fast.run(Engine::Native, budget);
     assert_eq!(slow.cpu, fast.cpu);
     assert_eq!(slow.kernel, fast.kernel);
     assert_eq!(slow.memory, fast.memory);
@@ -169,4 +172,77 @@ fn guest_creates_a_port_and_round_trips_an_inline_message() {
         machines[1].memory.read(DATA + 24, 12).unwrap(),
         &[0x34, 0x12, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0]
     );
+}
+
+#[test]
+fn pc_relative_literals_and_move_not() {
+    let mut machines = pair(&[
+        0x9280_0370, // movn x16, #27
+        0x1280_0002, // movn w2, #0
+        0x10ff_ffc1, // adr x1, -8
+        0x1000_0063, // adr x3, +12
+    ]);
+    compare(&mut machines, 4).unwrap();
+    let x = machines[1].cpu.x;
+    assert_eq!((x[16] as i64, x[2]), (-28, u32::MAX as u64));
+    assert_eq!((x[1], x[3]), (ENTRY, ENTRY + 24));
+}
+
+#[test]
+fn guest_reserved_registers_and_sp_are_virtual() {
+    let mut machines = pair(&[
+        0xd280_00f2, // mov x18, #7
+        0x9100_0651, // add x17, x18, #1
+        0x9100_223f, // add sp, x17, #8
+        0x9100_03fe, // mov x30, sp
+        0x9100_07c0, // add x0, x30, #1
+    ]);
+    compare(&mut machines, 5).unwrap();
+    assert_eq!(machines[1].cpu.x[0], 17);
+}
+
+#[test]
+fn return_uses_the_guest_link_register() {
+    let mut machines = pair(&[0xd65f_03c0, 0, 0xd280_00e0]);
+    for machine in &mut machines {
+        machine.cpu.x[30] = ENTRY + 8;
+    }
+    compare(&mut machines, 2).unwrap();
+    assert_eq!(machines[1].cpu.x[0], 7);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn freestanding_main_reads_argv_and_returns_without_an_exit_trap() {
+    // LC_SEGMENT_64 and LC_MAIN, followed by ldr x0,[x1,#8]; ldrb w0,[x0]; ret.
+    let code = [0xf940_0420u32, 0x3940_0000, 0xd65f_03c0];
+    let entry = 32 + 72 + 24;
+    let mut bytes = vec![0u8; entry];
+    for (offset, value) in [
+        (0, 0xfeed_facfu32),
+        (4, 0x0100_000c),
+        (12, 2),
+        (16, 2),
+        (20, 96),
+        (32, 0x19),
+        (36, 72),
+        (64, 16384),
+        (80, entry as u32 + 12),
+        (88, 5),
+        (92, 5),
+        (104, 0x8000_0028),
+        (108, 24),
+        (112, entry as u32),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    bytes[40..46].copy_from_slice(b"__TEXT");
+    bytes[56..64].copy_from_slice(&ENTRY.to_le_bytes());
+    bytes.extend(code.into_iter().flat_map(u32::to_le_bytes));
+    let mut machine =
+        Machine::from_freestanding(&bytes, &["/bin/test".into(), "A".into()], &[]).unwrap();
+    assert_eq!(machine.cpu.x[0], 2);
+    assert_eq!(machine.cpu.sp & 15, 0);
+    assert!(!machine.memory.write(ENTRY, &[1]));
+    assert_eq!(machine.run(Engine::Native, 3).unwrap(), Some(65));
 }

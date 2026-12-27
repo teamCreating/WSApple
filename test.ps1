@@ -112,7 +112,7 @@ if ($Suite -in 'Shared', 'Phase0') {
             'iuwp.exe'
         }
         & $python -B "$PSScriptRoot/integration/darwin.py" "$root/iNT/build/$ios" `
-            "$root/wsm/target/release/wsm.exe" --launcher "$root/wsapple.ps1"
+            (& "$PSScriptRoot/tools/wsm/host-path.ps1" $root) --launcher "$root/wsapple.ps1"
     }
     exit $LASTEXITCODE
 }

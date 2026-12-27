@@ -4,6 +4,8 @@ use crate::Darwin;
 mod arm;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod jit;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod native;
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -18,6 +20,8 @@ pub struct Cpu {
 pub struct Memory {
     base: u64,
     data: Vec<u8>,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    image: Option<(u64, Vec<u8>)>,
 }
 
 impl Memory {
@@ -26,6 +30,8 @@ impl Memory {
         Self {
             base,
             data: vec![0; size],
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            image: None,
         }
     }
 
@@ -36,6 +42,13 @@ impl Memory {
     }
 
     pub fn read(&self, addr: u64, len: usize) -> Option<&[u8]> {
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        if let Some((base, image)) = &self.image
+            && let Some(offset) = addr.checked_sub(*base)
+            && let Some(bytes) = image.get(offset as usize..).and_then(|s| s.get(..len))
+        {
+            return Some(bytes);
+        }
         Some(&self.data[self.range(addr, len)?])
     }
 
@@ -51,6 +64,8 @@ impl Memory {
 #[derive(Clone, Copy, Debug)]
 pub enum Engine {
     Interpreter,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    Native,
     #[cfg(all(windows, target_arch = "x86_64"))]
     Jit,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -63,6 +78,8 @@ pub struct Machine {
     pub memory: Memory,
     text: Box<[u32]>,
     entry: u64,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    native_blocks: std::collections::HashMap<u64, Option<native::Block>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     cache: std::collections::HashMap<u64, jit::Block>,
 }
@@ -90,6 +107,8 @@ impl Machine {
             memory,
             text: words.into(),
             entry,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            native_blocks: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             cache: Default::default(),
         })
@@ -110,12 +129,26 @@ impl Machine {
                 .and_then(|index| self.text.get(index..))
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| format!("invalid instruction fetch at {pc:#x}"))?;
-            let svc = match engine {
-                Engine::Interpreter => {
-                    let op = arm::decode(words[0]).ok_or_else(|| unsupported(pc, words[0]))?;
-                    budget -= 1;
-                    arm::step(&mut self.cpu, &mut self.memory, op)?
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            if matches!(engine, Engine::Native) {
+                if self.native_blocks.len() >= 4096 && !self.native_blocks.contains_key(&pc) {
+                    self.native_blocks.clear();
                 }
+                let block = match self.native_blocks.entry(pc) {
+                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(native::Block::new(words)?)
+                    }
+                };
+                if let Some(block) = block
+                    && block.len <= budget
+                {
+                    block.run(&mut self.cpu);
+                    budget -= block.len;
+                    continue;
+                }
+            }
+            let svc = match engine {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Engine::Jit => {
                     use std::collections::hash_map::Entry;
@@ -141,6 +174,20 @@ impl Machine {
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 Engine::Dynarmic => unreachable!("handled by run_with_dynarmic"),
+                // Interpreter, and native blocks ending at a checked operation or short timeslice.
+                _ => {
+                    let op = arm::decode(words[0]).ok_or_else(|| unsupported(pc, words[0]))?;
+                    budget -= 1;
+                    let result = arm::step(&mut self.cpu, &mut self.memory, op)?;
+                    #[cfg(all(windows, target_arch = "aarch64"))]
+                    if matches!(op, arm::Op::Ret(_))
+                        && self.memory.image.is_some()
+                        && self.cpu.pc == native::RETURN_PC
+                    {
+                        return Ok(Some(self.cpu.x[0] as i32));
+                    }
+                    result
+                }
             };
             if let Some(imm) = svc
                 && let Some(exit) = self.kernel.svc(&mut self.cpu, &mut self.memory, imm)?

@@ -33,7 +33,10 @@ struct BootDescriptor {
 };
 inline constexpr size_t maxBootDescriptors = 64;
 
+enum class Backend { automatic, native, translated };
+
 struct Mounts {
+    Backend backend = Backend::automatic;
     struct Membership {
         std::array<uint64_t, 2> ids{};
         std::array<uint32_t, 2> roles{};

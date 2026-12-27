@@ -53,7 +53,7 @@ impl Block {
                     svc = Some(imm);
                     break;
                 }
-                Op::Branch { .. } | Op::Cond { .. } | Op::Cbz { .. } => break,
+                Op::Branch { .. } | Op::Cond { .. } | Op::Cbz { .. } | Op::Ret(_) => break,
                 _ => (),
             }
         }
@@ -176,6 +176,12 @@ fn emit(entry: u64, ops: &[Op]) -> Result<Vec<u8>, IcedError> {
         let pc = next;
         next += 4;
         match op {
+            Op::Adr { rd, delta } => {
+                if rd != 31 {
+                    a.mov(rax, pc.wrapping_add_signed(delta))?;
+                    a.mov(slot(rd), rax)?;
+                }
+            }
             Op::Mov { rd, value } => {
                 if rd != 31 {
                     a.mov(rax, value)?;
@@ -248,6 +254,10 @@ fn emit(entry: u64, ops: &[Op]) -> Result<Vec<u8>, IcedError> {
                         _ => unreachable!(),
                     }
                 }
+            }
+            Op::Ret(rn) => {
+                branch = true;
+                a.mov(rax, slot(rn))?;
             }
             Op::Branch { delta } => {
                 next = pc.wrapping_add_signed(delta);

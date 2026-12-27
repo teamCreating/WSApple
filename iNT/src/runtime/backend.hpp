@@ -4,6 +4,7 @@
 namespace iuwp {
 struct Image;
 
-// One implementation is linked into each host (Unicorn, native ARM64 or the WSM probe).
+// Dispatch once per loaded image. Never replay a guest after execution starts.
+int runNative(const Image&, Bytes, std::span<const std::string>, const Mounts&);
 int run(const Image&, Bytes, std::span<const std::string>, const Mounts&);
 }

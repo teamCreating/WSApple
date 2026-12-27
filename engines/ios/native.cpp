@@ -1,6 +1,7 @@
 #include "runtime/backend.hpp"
 #include "darwin/process.hpp"
 #include "execution/windows_memory.hpp"
+#include "execution/dispatch.hpp"
 #include <exception>
 
 namespace iuwp {
@@ -72,14 +73,21 @@ struct Native {
 thread_local Native* Native::current = nullptr;
 } // namespace
 
+#ifdef IUWP_NATIVE_BACKEND
 std::shared_ptr<PointerAuth> makeAuth(bool) {
     throw std::runtime_error("ARM64e PAC requires the translated backend");
 }
 
 int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
-    if (image.arm64e || image.auth) throw std::runtime_error("native ARM64e unsupported");
-    if (image.viaDyld || image.cache)
-        throw std::runtime_error("dyld startup and shared caches require the translated backend");
+    if (paths.backend == Backend::translated)
+        throw std::runtime_error("this host only supports native ARM64");
+    return runNative(image, file, args, paths);
+}
+#endif
+
+int runNative(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+    if (auto reason = translationReason(image, paths)) throw std::runtime_error(reason);
+    if (image.trace) std::fprintf(stderr, "backend=native\n");
     Native native(image, file, args, paths);
     auto handler = AddVectoredExceptionHandler(1, Native::onException);
     winCheck(handler != nullptr, "install Darwin trap handler");

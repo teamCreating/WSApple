@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -67,14 +68,28 @@ fn run_demo() -> Result<(), String> {
             native.cpu.x[9], native.cpu.x[11]
         );
     }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    eprintln!("Interpreter only. The JIT backends require Windows x64.");
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    {
+        let native = demo(Engine::Native)?;
+        if native.cpu != reference.cpu
+            || native.kernel != reference.kernel
+            || native.memory != reference.memory
+        {
+            return Err("Native ARM64 and interpreter disagree".into());
+        }
+        println!(
+            "Windows ARM64 native blocks match interpreter. task_self={:#x}, write={}, exit=0",
+            native.cpu.x[9], native.cpu.x[11]
+        );
+    }
+    #[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    eprintln!("Interpreter only.");
     io::stdout()
         .write_all(&reference.kernel.stdout)
         .map_err(|e| e.to_string())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn run_guest_cli(args: &[String]) -> Result<i32, String> {
     let mut phase5 = false;
     let mut runtime_dir: Option<PathBuf> = None;
@@ -116,16 +131,6 @@ fn run_guest_cli(args: &[String]) -> Result<i32, String> {
         .get(i)
         .ok_or("missing <guest_prog> (e.g. /bin/echo)")?
         .clone();
-    if let Some(status) =
-        wsm::session::launch_worker_with_profile(phase5).map_err(|e| e.to_string())?
-    {
-        return Ok(status);
-    }
-    let guest_args = if i + 1 < args.len() {
-        args[i + 1..].to_vec()
-    } else {
-        Vec::new()
-    };
     let envp = vec![
         "PATH=/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
         "HOME=/Users/wsm".to_string(),
@@ -133,17 +138,55 @@ fn run_guest_cli(args: &[String]) -> Result<i32, String> {
         "TERM=dumb".to_string(),
     ];
 
-    let mut proc = wsm::runtime::DarwinProcess::spawn(
-        &runtime_dir,
-        &cwd,
-        &guest_prog,
-        &guest_args,
-        &envp,
-        false,
-        trace_syscalls,
-    )?;
-    proc.trace_exec |= trace_exec;
-    proc.run()
+    #[cfg(target_arch = "aarch64")]
+    {
+        if phase5 || trace_syscalls || trace_exec {
+            return Err(
+                "ARM64 currently supports freestanding executables without phase5 or tracing"
+                    .into(),
+            );
+        }
+        let mut vfs = wsm::vfs::GuestVfs::open(&runtime_dir)?;
+        let file = vfs
+            .stat(&cwd, &guest_prog, true)
+            .map_err(|e| format!("cannot stat guest executable '{guest_prog}': errno {e}"))?
+            .host_path
+            .ok_or("guest executable has no host file")?;
+        let bytes = std::fs::read(file).map_err(|e| e.to_string())?;
+        let mut vm = Machine::from_freestanding(&bytes, &args[i..], &envp)?;
+        let status = vm.run(Engine::Native, 10_000_000)?;
+        io::stdout()
+            .write_all(&vm.kernel.stdout)
+            .map_err(|e| e.to_string())?;
+        io::stderr()
+            .write_all(&vm.kernel.stderr)
+            .map_err(|e| e.to_string())?;
+        status.ok_or_else(|| "guest exceeded the execution budget".into())
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(status) =
+            wsm::session::launch_worker_with_profile(phase5).map_err(|e| e.to_string())?
+        {
+            return Ok(status);
+        }
+        let guest_args = if i + 1 < args.len() {
+            args[i + 1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let mut proc = wsm::runtime::DarwinProcess::spawn(
+            &runtime_dir,
+            &cwd,
+            &guest_prog,
+            &guest_args,
+            &envp,
+            false,
+            trace_syscalls,
+        )?;
+        proc.trace_exec |= trace_exec;
+        proc.run()
+    }
 }
 
 fn main() -> ExitCode {
@@ -169,7 +212,7 @@ fn main() -> ExitCode {
         };
     }
     if args[0] == "run" {
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             return match run_guest_cli(&args[1..]) {
                 Ok(code) => ExitCode::from((code & 0xFF) as u8),
@@ -179,9 +222,9 @@ fn main() -> ExitCode {
                 }
             };
         }
-        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        #[cfg(not(all(windows, any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
-            eprintln!("wsm run requires Windows x86_64");
+            eprintln!("wsm run requires Windows x64 or ARM64");
             return ExitCode::FAILURE;
         }
     }

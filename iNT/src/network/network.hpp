@@ -263,17 +263,11 @@ class Network {
 
     Result defer(size_t thread, Attempt attempt, Clock::time_point deadline = Clock::time_point::max()) {
         if (auto result = attempt()) return *result;
-#ifdef IUWP_NATIVE_BACKEND
-        // The native exception handler returns directly to the guest.
-        // It has no scheduler to resume a deferred syscall.
-        (void)thread;
-        (void)deadline;
-        return {idroid::darwin::ENOTSUP_, true};
-#else
+        // A synchronous native trap has no scheduler to resume it.
+        if (!canDefer) return {idroid::darwin::ENOTSUP_, true};
         waits.emplace(thread, Waiting{std::move(attempt), deadline});
         blocking = true;
         return {0};
-#endif
     }
 
     template<class P>
@@ -538,6 +532,7 @@ class Network {
     static_assert(sizeof(Message) == 48 && offsetof(Message, flags) == 44);
 
 public:
+    bool canDefer = false;
     NetworkMode mode = NetworkMode::off;
     bool blocking = false;
     struct IoVec { uint64_t base, length; };

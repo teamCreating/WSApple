@@ -1,4 +1,5 @@
 #include "runtime/backend.hpp"
+#include "execution/dispatch.hpp"
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
 #include <exception>
@@ -877,6 +878,16 @@ public:
 std::shared_ptr<PointerAuth> makeAuth(bool abi) { return std::make_shared<UnicornAuth>(abi); }
 
 int run(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths) {
+#if defined(__aarch64__) && defined(_WIN32)
+    const char* reason = translationReason(image, paths);
+    if (paths.backend != Backend::translated && !reason)
+        return runNative(image, file, args, paths);
+#else
+    const char* reason = "native execution requires Windows ARM64";
+#endif
+    if (paths.backend == Backend::native) throw std::runtime_error(reason);
+    if (image.trace) std::fprintf(stderr, "backend=translated (%s)\n",
+                                  paths.backend == Backend::translated ? "requested" : reason);
     return Engine{}.execute(image, file, args, paths);
 }
 } // namespace iuwp

@@ -764,7 +764,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 
 ### Windows ARM64
 
-在 Windows x64 构建机上执行 `./build.ps1 -Test -Arm64` 可额外交叉编译两个桌面宿主。默认的 `build/iuwp-arm64.exe` 与 x64 共用 Unicorn 翻译后端，支持相同的系统目录和窗口参数。上游在 Windows 上为按需分配翻译缓存生成 x86 异常回调。构建 ARM64 版时，[补丁](tools/unicorn/veh-arm64.patch)改用 [ARM64 指令](tools/unicorn/veh-arm64.S)传递引擎指针，保留上游的内存分配与释放逻辑。离线检查会核对回调指令，完整执行仍需真机验证。
+在 Windows x64 构建机上执行 `./build.ps1 -Test -Arm64` 可额外交叉编译两个桌面宿主。`build/iuwp-arm64.exe` 默认对可信、独立的普通 ARM64 程序使用原生执行。需要 dyld、共享缓存、ARM64e、窗口、系统服务、网络或执行限额的程序仍走翻译路径。在客体路径前指定 `--backend auto|native|translated` 可选择后端，用 `--trace` 检查实际选择。强制原生时，遇到不支持的启动配置会直接报错。执行开始后不会换后端重跑。上游在 Windows 上为按需分配翻译缓存生成 x86 异常回调。构建 ARM64 版时，[补丁](tools/unicorn/veh-arm64.patch)改用 [ARM64 指令](tools/unicorn/veh-arm64.S)传递引擎指针，保留上游的内存分配与释放逻辑。离线检查会核对回调指令，完整执行仍需真机验证。
 
 ### 双架构离线验证
 
@@ -779,7 +779,7 @@ pwsh -NoProfile -File tools/wsm/phase3/build.ps1 -RuntimeOnly -OutputDirectory b
 | 电脑 | 实际执行的宿主 | 验证状态 |
 | --- | --- | --- |
 | Windows x64 | `iuwp.exe` | 已通过参数、内存、匿名共享映射、Mach 虚拟内存、内存快照、端口、端口通知、向量读写、工作间隔、工作队列及经典事件队列文件监听和三种 ARM64e 认证调用测试。 |
-| Windows ARM64 | `iuwp-arm64.exe` 与 `iuwp-native-arm64.exe` | 已交叉编译并检查 PE，待真机执行。翻译宿主执行和 x64 相同的用例。实验性原生宿主缺少工作队列调度和 PAC，只运行前八项。 |
+| Windows ARM64 | `iuwp-arm64.exe` 与 `iuwp-native-arm64.exe` | Windows 11 ARM64 虚拟机已验证自动选择和独立原生执行。原生用例 7/8 通过，`mementry` 返回 131。强制翻译模式的 `hello` 发生访问冲突。 |
 
 认证测试在临时目录中生成 ARM64E、ARM64E_USERLAND 和 ARM64E_USERLAND24 三种链式修复样本。加载器完成指针签名，客体认证调用配套的 `libadd.dylib` 并返回。三次预期退出码均为 56。
 

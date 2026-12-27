@@ -747,6 +747,7 @@ int wmain(int argc, wchar_t** argv) {
         try { return iuwp::activateDesktop(argv[2]) ? 0 : 1; }
         catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 125; }
     }
+    iuwp::Backend backend = iuwp::Backend::automatic;
     int first = 1;
     bool boot = false;
     std::map<std::string, std::string> spawnHelpers;
@@ -781,6 +782,17 @@ int wmain(int argc, wchar_t** argv) {
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
+        if (arg == L"--backend") {
+            auto mode = ++first < argc ? std::wstring_view(argv[first++]) : std::wstring_view{};
+            if (mode == L"auto") backend = iuwp::Backend::automatic;
+            else if (mode == L"native") backend = iuwp::Backend::native;
+            else if (mode == L"translated") backend = iuwp::Backend::translated;
+            else {
+                std::fprintf(stderr, "expected --backend auto|native|translated\n");
+                return 125;
+            }
+            continue;
+        }
         if (arg == L"--boot" && !boot) { boot = true; ++first; continue; }
         if (arg == L"--trace") { trace = true; ++first; continue; }
         if (arg == L"--isolated-pasteboard") { isolatedPasteboard = true; ++first; continue; }
@@ -1087,7 +1099,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     if ((!boot && argc <= first) || (framePath && !display.available()) || (!steps.empty() && !framePath)) {
-        std::fprintf(stderr, "usage: iuwp [--trace] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
+        std::fprintf(stderr, "usage: iuwp [--backend auto|native|translated] [--trace] [--local-pasteboard] [--network off|loopback|client] [--timeout-ms N] [--instruction-limit N] [--window [--reuse-window|--exclusive-window]] [--display WIDTHxHEIGHT[@SCALE] [--frame FILE.bmp [--close-after-frame] [--tap X,Y | --swipe X1,Y1,X2,Y2 | --wait-frames N | --wait-picker]... [--type-text TEXT] [--key ACTION]... [--pick-file FILE ... | --cancel-picker]]] [--guest-env NAME=VALUE]... [--bundle-id ID] [--sysroot <dir>] [--uikit-runtime <dir>] [--dyld <MH_DYLINKER>] [--cache <dyld_shared_cache>] [--home <dir>] <ARM64 Mach-O> [args...]\n");
         std::fprintf(stderr, "Use --isolated-pasteboard in place of --local-pasteboard for a private WSM service.\n");
         return 125;
     }
@@ -1098,6 +1110,9 @@ int wmain(int argc, wchar_t** argv) {
 #endif
         iuwp::Mounts paths;
         paths.supervised = GetEnvironmentVariableW(L"IUWP_SUPERVISED", nullptr, 0) != 0;
+        paths.backend = backend;
+        if (boot && backend == iuwp::Backend::native)
+            throw std::runtime_error("system boot requires the translated backend");
         paths.localPasteboard = localPasteboard;
         paths.network = network;
         paths.display = display;

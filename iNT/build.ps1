@@ -56,7 +56,9 @@ try {
                  'src/main.cpp', 'src/windows/desktop.cpp', '-luser32', '-lgdi32', '-lbcrypt', '-lntdll', '-lole32', '-luuid', '-limm32')
     function Build-TranslatedHost($architecture, $target, $exe) {
         ./tools/build-unicorn.ps1 -ZigPath $zig -Architecture $architecture
-        Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" -Isrc ../engines/ios/unicorn.cpp "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
+        $engines = @('../engines/ios/unicorn.cpp')
+        if ($architecture -eq 'arm64') { $engines += '../engines/ios/native.cpp' }
+        Invoke-BuildTool $zig c++ -target $target @desktop "-Ibuild/$architecture/include" -Isrc @engines "build/$architecture/unicorn.a" -lws2_32 -liphlpapi -lcrypt32 -lwinmm -o $exe
         if ($Test -and $architecture -eq [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()) {
             $pollTest = "build/$architecture/unicorn_budget.exe"
             Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_budget.c "build/$architecture/unicorn.a" -o $pollTest

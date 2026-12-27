@@ -8,6 +8,10 @@ pub enum Op {
         rd: u8,
         value: u64,
     },
+    Adr {
+        rd: u8,
+        delta: i64,
+    },
     Add {
         rd: u8,
         rn: u8,
@@ -36,6 +40,7 @@ pub enum Op {
         delta: i64,
         cond: u8,
     },
+    Ret(u8),
     Svc(u16),
     Nop,
 }
@@ -52,15 +57,24 @@ pub fn decode(word: u32) -> Option<Op> {
     let imm12 = (word >> 10) & 0xfff;
     let bit22 = word & (1 << 22) != 0;
 
-    if word & 0x7f80_0000 == 0x5280_0000 {
+    if word & 0x9f00_0000 == 0x1000_0000 {
+        let imm = ((word >> 5) & 0x7ffff) << 2 | (word >> 29) & 3;
+        Some(Op::Adr {
+            rd,
+            delta: i64::from(((imm << 11) as i32) >> 11),
+        })
+    } else if word & 0x3f80_0000 == 0x1280_0000 {
         let shift = ((word >> 21) & 3) * 16;
         if !wide && shift >= 32 {
             return None;
         }
-        Some(Op::Mov {
-            rd,
-            value: u64::from((word >> 5) & 0xffff) << shift,
-        })
+        let imm = u64::from((word >> 5) & 0xffff) << shift;
+        let value = if word & (1 << 30) == 0 {
+            !imm & width_mask(wide)
+        } else {
+            imm
+        };
+        Some(Op::Mov { rd, value })
     } else if word & 0x1f80_0000 == 0x1100_0000 {
         Some(Op::Add {
             rd,
@@ -95,6 +109,8 @@ pub fn decode(word: u32) -> Option<Op> {
             delta: displacement(word >> 5, 19),
             cond: (word & 1) as u8,
         })
+    } else if word & 0xffff_fc1f == 0xd65f_0000 && rn != 31 {
+        Some(Op::Ret(rn))
     } else if word & 0xffe0_001f == 0xd400_0001 {
         Some(Op::Svc((word >> 5) as u16))
     } else if word == 0xd503_201f {
@@ -130,6 +146,7 @@ pub fn step(cpu: &mut Cpu, mem: &mut Memory, op: Op) -> Result<Option<u16>, Stri
     let mut svc = None;
     match op {
         Op::Mov { rd, value } => write_reg(cpu, rd, value),
+        Op::Adr { rd, delta } => write_reg(cpu, rd, cpu.pc.wrapping_add_signed(delta)),
         Op::Add {
             rd,
             rn,
@@ -201,6 +218,7 @@ pub fn step(cpu: &mut Cpu, mem: &mut Memory, op: Op) -> Result<Option<u16>, Stri
                 next = cpu.pc.wrapping_add_signed(delta);
             }
         }
+        Op::Ret(rn) => next = cpu.x[rn as usize],
         Op::Svc(imm) => svc = Some(imm),
         Op::Nop => {}
     }

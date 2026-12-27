@@ -80,12 +80,14 @@ inline Image parse(Bytes file, LoadMode mode = LoadMode::direct, uint64_t slide 
 
     Image result;
     uint64_t mapped = 0;
+    bool hasSections = false;
     wsapple::macho::LoadInfo parsed{};
     using wsapple::macho::Source;
     const auto source = cached ? Source::CacheCommands : Source::File;
     auto visit = [&](uint32_t type, uint32_t size, const uint8_t* p, const wsapple::macho::Segment& seg) {
         if (type == a64::LC_SEGMENT_64) {
             Segment s{seg.vmaddr, seg.vmsize, seg.fileoff, seg.filesize, seg.initprot, seg.maxprot};
+            hasSections |= seg.nsects != 0;
             result.byOrdinal.emplace_back();
             if (!linker && !library && !s.base && !s.bytes && !s.protection && s.size <= kGuestLo) return;
             if (s.base > UINT64_MAX - slide) throw std::runtime_error("segment slide overflow");
@@ -203,6 +205,16 @@ inline Image parse(Bytes file, LoadMode mode = LoadMode::direct, uint64_t slide 
     }
     if (!result.header || (linker && result.entry < result.header + kHeaderSize + h.sizeofcmds))
         throw std::runtime_error("missing Mach-O header or invalid linker entry");
+    // A freestanding, sectionless MH_EXECUTE can describe code solely by
+    // LC_MAIN and one RX segment. Never treat the load commands as code.
+    if (!hasSections && !library && !linker && result.segments.size() == 1 &&
+        result.interpreter.empty() && result.dependencies.empty()) {
+        const auto& text = result.segments.front();
+        const auto begin = result.header + kHeaderSize + h.sizeofcmds;
+        if (text.protection == 5 && result.entry >= begin && result.entry % 4 == 0 &&
+            result.entry + 4 <= text.base + text.bytes)
+            result.instructions.push_back({begin, text.base + text.bytes - begin});
+    }
     return result;
 }
 

@@ -56,6 +56,8 @@ def check_guest(exe):
     with tempfile.TemporaryDirectory() as home:
         for guest, args, expected in (CASES if exe == NATIVE else TRANSLATED_CASES):
             options = ["--home", home] if guest in ("vectorio", "vnode", "kqvnode") else []
+            if exe == TRANSLATED:
+                options = ["--backend", "translated", *options]
             proc = subprocess.run([exe, *options, BUILD / guest, *args], capture_output=True, timeout=15)
             actual = proc.returncode, proc.stdout, proc.stderr
             if actual != expected:
@@ -152,6 +154,19 @@ def package():
     print(f"Packaged {target}")
 
 
+def check_dispatch(exe, expected):
+    for mode in ([], ["--backend", expected]):
+        p = subprocess.run([exe, *mode, "--trace", BUILD / "hello", "two words", "123"],
+                           capture_output=True, timeout=15)
+        if (p.returncode, p.stdout) != CASES[0][2][:2] or f"backend={expected}".encode() not in p.stderr:
+            raise RuntimeError(f"unexpected dispatch: {p!r}")
+    p = subprocess.run([exe, "--backend", "native", "--timeout-ms", "1", BUILD / "hello"],
+                       capture_output=True, timeout=15)
+    if p.returncode != 125 or p.stdout or not p.stderr:
+        raise RuntimeError(f"unsupported native request ran the guest: {p!r}")
+    print(f"{exe.name}: automatic and explicit {expected} dispatch passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pack", action="store_true", help="build an offline test kit from this checkout")
@@ -161,9 +176,11 @@ def main():
         check_pe(exe, 0xAA64)
     # Use the launcher's native machine check even under emulated Python.
     if default_host() == TRANSLATED:
+        check_dispatch(TRANSLATED, "native")
         for exe in (TRANSLATED, NATIVE):
             check_guest(exe)
     else:
+        check_dispatch(X64, "translated")
         check_guest(X64)
         print("ARM64 execution skipped on x64.")
     if args.pack:

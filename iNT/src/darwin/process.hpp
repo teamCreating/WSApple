@@ -3495,6 +3495,7 @@ public:
     void load(const Image& image, Bytes file, std::span<const std::string> args, const Mounts& paths = {}) {
         files.mount(paths);
         replaceImage = paths.replaceImage;
+        network.canDefer = memory.supportsPthreads();
         network.mode = paths.network;
         uniqueInfo.uuid = image.uuid;
         uniqueInfo.unique = paths.processUniqueId ? paths.processUniqueId : system_process::makeProcessUniqueId();

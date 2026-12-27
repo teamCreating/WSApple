@@ -504,7 +504,7 @@ pub fn write_kernel_args_to_stack(
     write_initial_stack(vm, Some(exe_mh_addr), argv, envp, apple)
 }
 
-fn write_initial_stack(
+pub(crate) fn write_initial_stack(
     vm: &mut VmSpace,
     dyld_executable_header: Option<u64>,
     argv: &[String],

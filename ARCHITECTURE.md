@@ -27,10 +27,36 @@ flowchart TD
 
 | 范围 | 责任与稳定接口 |
 | --- | --- |
-| [iNT](iNT/docs/ARCHITECTURE.md) | Windows x64 和 ARM64 的 iOS 宿主。应用模式与系统模式共用进程模型、装载器和 Mach IPC。Unicorn 是默认执行器，ARM64 原生执行另有范围限制。 |
-| [WSM](wsm/README.md) | Windows x64 的 macOS 宿主。Rust 工作区管理虚拟内存、系统调用、工作进程、固件预处理和显示后端。 |
+| [iNT](iNT/docs/ARCHITECTURE.md) | Windows x64 和 ARM64 的 iOS 宿主。应用模式与系统模式共用进程模型、装载器和 Mach IPC。Windows x64 使用 Unicorn。Windows ARM64 对符合条件的独立程序优先采用原生执行。 |
+| [WSM](wsm/README.md) | Windows x64 支持系统会话，ARM64 支持有限的独立 Mach-O。Rust 工作区管理虚拟内存、系统调用、工作进程、固件预处理和显示后端。 |
 | [原生依赖](tools/wsm/dynarmic.ps1) | 依据同一份 [版本锁](tools/wsm/sources.lock) 校验源码，应用 Windows x64 与 16 KiB 页适配。iNT 实验执行器和 WSM 分别编译各自的桥及执行预算。 |
 | [共享测试](integration/darwin.py) | 在临时目录中构造无固件 Mach-O，检查两个 CLI 直接执行和经根启动器执行的结果。 |
+
+## Execution by host architecture
+
+```mermaid
+flowchart TD
+    app["iOS or macOS executable"] --> loader["Shared Mach-O parsing and platform loader"]
+    loader --> x64["Windows x64 translation"]
+    loader --> arm["Windows ARM64 native execution"]
+    x64 --> abi["Darwin ABI and platform services"]
+    arm --> abi
+    abi --> nt["Windows NT"]
+```
+
+The [iNT selector](iNT/src/execution/dispatch.hpp) checks the image and requested services before guest initialization. A trusted freestanding ARM64 program runs on a private NT thread. The native memory adapter records Darwin supervisor calls and the exception handler dispatches them to the same iNT process model as Unicorn. The guest shares the host address space. Use only trusted code built for the supported ABI. Automatic selection keeps dyld, shared caches, ARM64e, windows, network services and execution limits on the translated path. An incompatible forced native request fails. Execution errors never trigger a second run.
+
+WSM uses Dynarmic for the x64 macOS runtime. Its [ARM64 engine](engines/reference/native.rs) loads a freestanding LC_MAIN image with one RX segment and prepares the argument stack through the WSM loader. Eligible integer instructions run directly. Checked operations handle memory, PC-relative addresses, control flow, protected host registers and Darwin traps. The current instruction subset and single-task Darwin implementation cannot run macOS dyld or a desktop session. The platforms share ABI definitions and Mach-O parsing and retain separate process models.
+
+Build from the repository root with PowerShell 7 and the ARM64 MSVC Rust target installed. The ARM64 launcher selects WSM from `wsm/target/aarch64-pc-windows-msvc/release`. Cross-building the WSM tests on x64 only compiles them. Run the shared check on the target to verify both direct and launcher routes.
+
+```powershell
+./build.ps1 -Target iNT -Arm64
+./build.ps1 -Target WSM -Arm64 -Test
+./wsapple.ps1 ios --trace ./iNT/build/hello
+./wsapple.ps1 macos
+./test.ps1 -Suite Shared
+```
 
 ## 共享的 Darwin 核心
 
