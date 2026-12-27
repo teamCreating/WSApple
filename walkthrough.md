@@ -2793,3 +2793,9 @@ Passed seven GPU cases, the arm64e plugin load, GPU worker and D3D12 panel, Phas
 Add an opt-in application GPU path that retains one copied pass in flight so guest execution can overlap Vulkan. Keep the shared guest command-buffer code and the system GPU fallback. Join before dependent operations and desktop composition, track completion by ticket and retire released handles before their physical destruction. Correlate hardware timestamps across submission boundaries.
 
 Passed nine profile cases, seven GPU cases, the 600-frame queued wait benchmark, the D3D12 panel including failed draws, system plug-in and worker, four display and paging tests, Phase5A-iOS, Phase5B-iOS Calculator and FileManager, Kernel, Shared and Phase5Infra. The existing device color precision notice remains. Phigros 光 HD 7 ran without note input for 80 seconds per variant. Matched native rendering rose from 46.58 to 84.19 D3D12 paints/s. The separate 1920 × 1200 client reached 85.91 paints/s with four intervals above 33.33 ms. See docs/ios-frame-profile.md and docs/ios-native-070b0a0.csv for scope and limitations.
+
+## 2026-12-27 15:04:30 UTC+08:00 · Decode compressed Metal samples on the shared Vulkan host
+
+Store ASTC LDR and PVRTC1 mip chains as compressed blocks through guest transfers and blits. Decode on first sample in the common host path, preserve sRGB sampling and crop padded PVRTC mips. Keep the limited Apple1/Apple2 texture compatibility profile opt-in through IUWP_COMPRESSED_TEXTURES=1 because family queries also cover capabilities beyond texture sampling. This does not implement all features of those GPUs.
+
+Two Rust color and edge tests and eight GPU bridge cases passed. Phigros reached the same 光 HD 7 chart at 1920 x 1200 with no Unity texture decompression warnings. The worst interval entering chapters was still 5694 ms. The menu continued to wait on intermediate passes.

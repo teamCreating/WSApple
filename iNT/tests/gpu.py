@@ -30,6 +30,24 @@ class GPU(unittest.TestCase):
         self.addCleanup(dll.wsm_reims_close_v1, client)
         return client, command
 
+    def test_compressed_samples(self):
+        client, command = self.client()
+
+        def upload(fmt, w, h, data, levels=1):
+            return command(client, 9, w | h << 16, fmt | levels << 16, data, len(data), 0, 0, None)
+
+        # ASTC constant-color block, cropped edge blocks and one smaller mip.
+        block = bytes.fromhex("fcfdffffffffffff ffff 0000 0000 ffff")
+        for fmt in (190, 208):
+            self.assertTrue(upload(fmt, 7, 5, block * 3, 2))
+            self.assertFalse(upload(fmt, 7, 5, block * 2, 2))
+        for fmt in (191, 209, 226):
+            self.assertFalse(upload(fmt, 6, 6, block))
+        for fmt in range(160, 168):
+            self.assertTrue(upload(fmt, 4, 4, bytes(32)))
+            self.assertFalse(upload(fmt, 4, 4, bytes(8)))
+            self.assertFalse(upload(fmt, 3, 4, bytes(32)))
+
     def test_invalid_resident_draws(self):
         client, command = self.client()
         wh = (4).to_bytes(4, "little") + (4).to_bytes(4, "little")

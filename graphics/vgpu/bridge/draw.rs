@@ -88,6 +88,9 @@ struct Sample {
     index: u64,
 }
 
+#[path = "compressed.rs"]
+mod compressed;
+
 impl Sample {
     fn decode(data: &[u8], objects: &BTreeMap<u32, Object>) -> Option<Self> {
         let (header, pixels) = data.split_at_checked(80)?;
@@ -200,6 +203,13 @@ impl Sample {
             return None;
         }
         let dimensions = |l: u32| ((width >> l).max(1), (height >> l).max(1));
+        if let Some(codec) = compressed::Codec::new(format) {
+            let mut total = 0;
+            for (w, h) in (0..levels).map(dimensions) {
+                total += codec.size(w, h)?;
+            }
+            return (total <= 64 * 1024 * 1024).then_some(total);
+        }
         let texels: usize = (0..levels)
             .map(|l| {
                 let (w, h) = dimensions(l);
@@ -225,7 +235,10 @@ impl Sample {
         // A8Unorm returns (0, 0, 0, a). Expand only on the host so the guest
         // sends one byte per texel even on adapters without native A8 support.
         let expanded;
-        let (format, pixels) = if format == 1 {
+        let (format, pixels) = if let Some(codec) = compressed::Codec::new(format) {
+            expanded = codec.decode(width, height, levels, pixels)?;
+            (codec.output(), expanded.as_slice())
+        } else if format == 1 {
             expanded = pixels
                 .iter()
                 .flat_map(|&a| [0, 0, 0, a])
@@ -245,7 +258,7 @@ impl Sample {
             ..Default::default()
         });
         let texture = device.new_texture(OnFault::Return, &desc).ok()??;
-        let stride = Self::texel_size(format)?;
+        let stride = if format == 81 { 4 } else { Self::texel_size(format)? };
         let mut remaining = pixels;
         for l in 0..levels {
             let (w, h) = dimensions(l);

@@ -28,7 +28,7 @@ extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
 extern char *getenv(const char *);
 extern int snprintf(char *, size_t, const char *, ...);
 extern long write(int, const void *, size_t);
-static _Bool tracing;
+static _Bool tracing, compressedTextures;
 #ifndef IUWP_SYSTEM_GPU
 static _Bool pipelineDrawables;
 #endif
@@ -276,7 +276,46 @@ TRACE_MISSING_SELECTOR
 typedef struct {
     TextureLevel level[15]; // 16384 through 1
     UInt count, slices, sliceBytes, texel, type, format, storage, usage;
+    UInt blockWidth, blockHeight;
+    _Bool pvrtc;
 } TextureLayout;
+
+// Coordinates are texels in the public API and blocks in transfer storage.
+static Size storageSize(const TextureLayout *l, Size s) {
+    if (l->blockWidth) {
+        s.width = (s.width + l->blockWidth - 1) / l->blockWidth;
+        s.height = (s.height + l->blockHeight - 1) / l->blockHeight;
+        if (l->pvrtc) {
+            if (s.width < 2) s.width = 2;
+            if (s.height < 2) s.height = 2;
+        }
+    }
+    return s;
+}
+
+static _Bool compressedLayout(TextureLayout *l, UInt w, UInt h) {
+    if (l->type != texture2D || (l->usage & renderTarget)) return 0;
+    UInt f = l->format;
+    if (f >= 160 && f <= 167) {
+        if ((w & (w-1)) || (h & (h-1))) return 0;
+        l->pvrtc = 1;
+        l->blockWidth = f & 2 ? 4 : 8;
+        l->blockHeight = 4;
+        l->texel = 8;
+        return 1;
+    }
+    // MTLPixelFormat ASTC sRGB and LDR. Index 5 is reserved in each range.
+    static const uint8_t blocks[][2] = {
+        {4,4},{5,4},{5,5},{6,5},{6,6},{0,0},{8,5},{8,6},
+        {8,8},{10,5},{10,6},{10,8},{10,10},{12,10},{12,12}
+    };
+    UInt index = f >= 204 ? f - 204 : f - 186;
+    if (index >= sizeof blocks / sizeof blocks[0] || !blocks[index][0]) return 0;
+    l->blockWidth = blocks[index][0];
+    l->blockHeight = blocks[index][1];
+    l->texel = 16;
+    return 1;
+}
 static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     UInt w = desc.width, h = desc.height, d = desc.depth, layers = desc.arrayLength;
     l->type = desc.textureType;
@@ -316,12 +355,15 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
             if (l->storage != privateStorage) return 0;
             l->texel = l->format == depth32 ? 4 : 8;
             break;
-        default: return 0;
+        default: if (!compressedLayout(l, w, h)) return 0;
     }
+    UInt decoded = 0;
     UInt budget = IUWP_GPU_MAX_BYTES / l->slices;
     l->sliceBytes = 0;
     for (UInt i = 0; i < l->count; ++i) {
-        UInt pitch = w * l->texel, image = pitch * h;
+        Size units = storageSize(l, (Size){w,h,d});
+        if (l->blockWidth && (decoded += w * h * 4) > budget) return 0;
+        UInt pitch = units.width * l->texel, image = pitch * units.height;
         if (d > (budget - l->sliceBytes) / image) return 0;
         l->level[i] = (TextureLevel){w, h, d, l->sliceBytes, pitch, image};
         l->sliceBytes += image * d;
@@ -447,7 +489,7 @@ TRACE_MISSING_SELECTOR
 static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt row) {
     IUWPGPUBuffer *b = buffer;
     TextureLayout l = {0};
-    if (!desc || !makeLayout(&l, desc) || l.type != texture2D || l.count != 1 ||
+    if (!desc || !makeLayout(&l, desc) || l.type != texture2D || l.blockWidth || l.count != 1 ||
         l.storage || b.storageMode || (l.usage & renderTarget) || (offset | row) % 16 ||
         offset > b.length || row < l.level[0].pitch ||
         row > (b.length - offset) / l.level[0].height) return 0;
@@ -481,6 +523,15 @@ static _Bool ensurePixels(IUWPGPUTexture *t) {
 static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
     if (!t || t->surface || !textureRegion(t, slice, level, o, s)) return 0;
     const TextureLevel *m = &t->layout.level[level];
+    const TextureLayout *l = &t->layout;
+    if (l->blockWidth) {
+        if (l->pvrtc && (s.width != m->width || s.height != m->height)) return 0;
+        if (o.x % l->blockWidth || o.y % l->blockHeight ||
+            (s.width % l->blockWidth && o.x + s.width != m->width) ||
+            (s.height % l->blockHeight && o.y + s.height != m->height)) return 0;
+        o.x /= l->blockWidth;
+        o.y /= l->blockHeight;
+    }
     UInt offset = slice * t->layout.sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * t->layout.texel;
     os_unfair_lock_lock(&t->lock);
     _Bool ready = ensurePixels(t);
@@ -707,7 +758,9 @@ TRACE_MISSING_SELECTOR
     // backend consumes this copy at submission. Private reads still require a blit.
     if (layout.storage && (!upload || layout.format == depth32 || layout.format == depth32Stencil8)) return;
     if (!data || !textureSpan(self, slice, level, region.origin, region.size, &local)) return;
+    region.size = storageSize(&layout, region.size);
     UInt bytes = region.size.width * layout.texel;
+    if (!row && layout.pvrtc) external.row = row = bytes;
     if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
     os_unfair_lock_lock(&lock);
     if (upload) {
@@ -1393,7 +1446,7 @@ static UInt bindingSize(StageBinding slot) {
         unsigned i = __builtin_ctz(mask);
         IUWPGPUTexture *t = textures[i];
         if (!t || t == target || t->layout.type != texture2D ||
-            (t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
+            (!t->layout.blockWidth && t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
              t->layout.format != rgba8 && t->layout.format != bgra8 && t->layout.format != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
@@ -1929,7 +1982,7 @@ static void readAspect(const Transfer *t) {
 }
 - (void)generateMipmapsForTexture:(IUWPGPUTexture *)texture {
     if (![texture isKindOfClass:[IUWPGPUTexture class]] || texture.device != device ||
-        texture.pixelFormat == depth32 || texture.pixelFormat == depth32Stencil8) {
+        texture->layout.blockWidth || texture.pixelFormat == depth32 || texture.pixelFormat == depth32Stencil8) {
         invalid = 1;
         return;
     }
@@ -1951,6 +2004,7 @@ static void readAspect(const Transfer *t) {
         invalid = 1;
         return;
     }
+    s = storageSize(&src->layout, s);
     [self record:(Transfer){.source=src, .destination=dst, .srcLock=&src->lock, .dstLock=&dst->lock,
         .src=from, .dst=to, .bytes=s.width * src->layout.texel, .size=s}];
 }
@@ -1960,7 +2014,10 @@ static void readAspect(const Transfer *t) {
     TextureSpan to;
     if (options || ![dst isKindOfClass:[IUWPGPUTexture class]] || dst.device != device ||
         !textureSpan(dst, slice, level, o, s, &to) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
-        src.device != device || offset > src.length || !linearFits(src.length - offset, s.width * dst->layout.texel, s, row, image)) {
+        src.device != device || offset > src.length) { invalid = 1; return; }
+    s = storageSize(&dst->layout, s);
+    if (!row && dst->layout.pvrtc) row = s.width * dst->layout.texel;
+    if (!linearFits(src.length - offset, s.width * dst->layout.texel, s, row, image)) {
         GPU_TRACE(8, "invalid upload %lux%lux%lu slice=%lu level=%lu row=%lu image=%lu options=%lu target=%d\n",
                   s.width, s.height, s.depth, slice, level, row, image, options, !!dst);
         invalid = 1;
@@ -1982,7 +2039,9 @@ static void readAspect(const Transfer *t) {
     if (![src isKindOfClass:[IUWPGPUTexture class]] || src.device != device ||
         !textureSpan(src, slice, level, o, s, &from) || ![dst isKindOfClass:[IUWPGPUBuffer class]] ||
         dst.device != device || offset > dst.length) { invalid = 1; return; }
+    s = storageSize(&src->layout, s);
     UInt stride = src->layout.texel;
+    if (!row && src->layout.pvrtc) row = s.width * stride;
     // A combined depth/stencil texture has no portable packed buffer layout.
     if (src.pixelFormat == depth32Stencil8) {
         if (options == blitDepth) stride = 4;
@@ -2443,6 +2502,8 @@ TRACE_MISSING_SELECTOR
     pipelineDrawables = mode && mode[0] == '1' && !mode[1];
     const char *value = getenv("IUWP_TRACE");
 #endif
+    const char *textures = getenv("IUWP_COMPRESSED_TEXTURES");
+    compressedTextures = textures && textures[0] == '1' && !textures[1];
     tracing = value && value[0] == '1' && !value[1];
 #ifndef IUWP_SYSTEM_GPU
     void *method = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
@@ -2584,8 +2645,10 @@ TRACE_MISSING_SELECTOR
     return heap;
 }
 - (UInt)maxBufferLength { return IUWP_GPU_MAX_BYTES; }
-- (_Bool)supportsFeatureSet:(UInt)set { (void)set; return 0; }
-- (_Bool)supportsFamily:(long)family { (void)family; return 0; }
+// Opt-in compatibility profile for clients selecting texture assets by
+// iOS GPU family. Do not derive this from the Windows adapter name.
+- (_Bool)supportsFeatureSet:(UInt)set { return compressedTextures && (set == 0 || set == 1); }
+- (_Bool)supportsFamily:(long)family { return compressedTextures && (family == 1001 || family == 1002); }
 - (_Bool)supportsTextureSampleCount:(UInt)count { return count == 1; }
 - (SizeAndAlign)heapBufferSizeAndAlignWithLength:(UInt)length options:(UInt)options {
     if (!length || length > IUWP_GPU_MAX_BYTES || (options & ~0x321UL) || (options >> 8) == 3)
