@@ -286,6 +286,9 @@ readiness and live fileports for unlinked temporary files. Its supervisor
 binds the suspended worker once, before resuming it. No native file name
 or handle is passed to guest code. A fileport in a queued message keeps
 the open file description alive, including its shared position.
+The `--data-fileports` bridge also handles named, read-only files from
+the system data volume. Its broker retains the original access and uses
+the guest path only as metadata.
 The GPU checks and deadline stay the same. Pinned replays reject these
 candidate overrides and check the root and host hashes before launching.
 The table uses host ticks from window startup to the matching visible GPU paint.
@@ -336,7 +339,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all36-host --expanded-services --temp-fileports `
+    --candidate-runtime build/regression-24C69-all38-host --expanded-services --data-fileports `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -589,6 +592,37 @@ AppleKeyStore readiness remained false. Neither SpringBoard nor
 runningboardd logged a direct receive from the other. The run reached
 4,433 MB available with 187 idle trims and ended at `budget-timeout`
 (125) without a qualifying frame.
+
+Run 37 kept the run 36 root and used host `3fe9c46`, SHA-256
+`ADC68234DB02183FA6308DA5B9A77C892E1296F1C850359FE4F94768184F52B1`.
+Biomed survived until the deadline without the previous fileport abort.
+Both descriptor limit changes succeeded. Its lock file still had a
+failed flock call (ENOSYS). Configd exited twice with SIGKILL and
+appplaceholdersyncd once with SIGTRAP. The collector verified 132 of
+724 daemon images and 491 of 491 port matches. Neither foreground peer
+recorded a direct receive from the other. Powerd and audiomxd loaded,
+the two remaining required jobs had no spawn attempts and AppleKeyStore
+readiness remained false. With 180 idle trims, available physical memory
+reached 4,581 MB. No frame qualified before `budget-timeout` (125).
+
+Run 38 used the same root and host `8e3f70a`, SHA-256
+`BCA518A6B7C7A79A073AF184A1D9BC3FC44194E03A6C9E8353F10DAC56DD8DEE`.
+Configd opened its AF_SYSTEM event socket (fd 3), set the event filter,
+enabled nonblocking reads and set SO_RCVBUF successfully. Configd and
+biomed stayed alive until the deadline. No unmapped reads or Objective-C
+fatal messages were recorded. The offline event queue has no live host
+interface feed. Its filtering and delivery tests use synthetic messages.
+Both SIGTRAPs came from appplaceholdersyncd (PIDs 159 and 173).
+
+The collector verified 130 of 724 daemon images and 474 of 474 port
+matches. Powerd, audiomxd and applekeystored loaded. Batteryintelligenced
+and powerexperienced had no spawn attempts. Direct keybagd exited 0,
+but AppleKeyStore readiness remained false and budd was missing.
+SpringBoard and runningboardd loaded without a confirmed direct receive
+from each other. There were no child-table-full events and 159 idle
+trims. Available physical memory reached 4,617 MB. The wall-clock budget
+expired (125) without a qualifying frame. The expanded root remains a
+candidate separate from the pinned powerd and battery baseline.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

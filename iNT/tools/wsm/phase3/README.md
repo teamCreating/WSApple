@@ -160,6 +160,10 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 用 `trust_ports.exe --service-bootstrap` 核对输出 `Live temporary fileport retained the queued handle and shared offset`。该用例检查错误代次、重复绑定、原描述符提前关闭、释放发送权和最后一个引用关闭。另用 `native_memory.exe` 验证删除前后与受保护描述符的差异。
 
+### 系统数据卷的只读文件
+
+使用 `--expanded-services --data-fileports` 选择同时支持匿名文件和具名只读文件的桥。具名文件沿用原生只读权限，WSM 保存的客体路径仅供描述符元数据使用。仅元数据、受保护、追加和非阻塞文件不支持这种导出。运行 `trust_ports.exe --service-bootstrap` 核对输出 `Live data reader fileport preserves read-only access`，其中包括写入拒绝和端口类型隔离。
+
 ### 系统数据目录的文件端口
 
 已验证的平台进程可将只读打开且无保护标记的系统数据目录转换为文件端口。桥接使用标记 0x55 的单页快照，仅传递客体路径、卷标识、文件 ID 和创建时间。该端口不能映射为客体内存。接收进程用自己的权限重新打开目录，禁止跟随链接，核对身份后返回设有 CLOEXEC 的新描述符。目录改名或被替换会导致导入失败，目录游标不共享。

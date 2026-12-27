@@ -3115,3 +3115,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 23:52:47 +08:00 | 为离线系统服务提供本地 Darwin 内核事件订阅
 
 第 36 轮 configd 两次调用 AF_SYSTEM/SOCK_RAW/SYSPROTO_EVENT 失败，KernelEventMonitor 的 prime 随后把空队列传给 dispatch。为 System Mode 增加独立的只收事件队列，支持按 vendor/class/subclass 过滤、FIONBIO、接收缓冲区和可读等待，不打开 Winsock，不改变网络策略。离线接口目前静态，不注入虚构变更。native_memory 使用合成消息验证过滤、截断、窥读及取出，并验证离线系统调用读空队列 EAGAIN、禁止写入、其他网络套接字仍被拒绝。
+
+## 2026-12-27 23:58:54 +08:00 | 记录第 37 和 38 轮 biomed 与 configd 存活验证
+
+第 37 轮只读文件端口使 biomed 运行至超时，flock 仍未实现。第 38 轮 configd 取得事件描述符 3，设置过滤器、非阻塞和接收缓冲区全部成功。两服务均持续运行，未见未映射读取或 Objective-C 致命错误，仍有 appplaceholdersyncd 两次 SIGTRAP。验证 130/724 个守护程序镜像与 474/474 条端口匹配，不等同于服务就绪。无首帧，继续沿用原基线。
