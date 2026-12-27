@@ -73,6 +73,7 @@ class Files {
         {2, {nullptr, false, true, false, 2, "/dev/console", idroid::darwin::O_WRONLY_}}
     };
     Mounts mounts;
+    bool systemTimezone = false;
     std::shared_ptr<BootMemory> bootData;
     // A boot can place both guest volumes on the same Windows drive.
     // Use the mount order for st_dev and fsid, reserving zero for devices.
@@ -173,6 +174,26 @@ public:
     void mount(const Mounts& paths) {
         mountRoots.clear();
         mounts = paths;
+        // Fresh data volumes use tzinit's system dataset until there is
+        // an updated timezone asset. Never create host symbolic links.
+        auto regular = [&](std::string_view path) {
+            std::wstring host;
+            if (Mounts::resolve(paths.sysroot, path, host)) return false;
+            auto attrs = GetFileAttributesW(host.c_str());
+            return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+        };
+        auto absent = [&](std::string_view path) {
+            std::wstring host;
+            if (Mounts::resolve(paths.systemData, path, host)) return false;
+            if (GetFileAttributesW(host.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+            const auto error = GetLastError();
+            return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+        };
+        systemTimezone = hasSystemData() && absent("db/timezone/tz_latest") &&
+                         absent("db/timezone/zoneinfo") && absent("db/timezone/icutz") &&
+                         absent("db/timezone/localtime") && regular("usr/share/zoneinfo.default/+VERSION") &&
+                         regular("usr/share/zoneinfo.default/America/Los_Angeles") &&
+                         regular("usr/share/icu/icutzformat.txt");
         cwd = hasHome() ? "/Data" : "/";
         if (paths.systemParent) {
             using namespace idroid::darwin;
@@ -323,6 +344,26 @@ private:
                 if (dest.starts_with("../")) dest.remove_prefix(3);
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
+            }
+            if (systemTimezone) {
+                // The timezone service reads the literal guest targets as
+                // well as opening their children. Only follow fixed aliases
+                // towards read-only firmware, never a guest-supplied path.
+                struct ZoneLink { std::string_view path, target, resolved; };
+                constexpr ZoneLink zones[] = {
+                    {"/usr/share/zoneinfo", "/var/db/timezone/zoneinfo", "/usr/share/zoneinfo.default"},
+                    {"/private/var/db/timezone/zoneinfo", "/usr/share/zoneinfo.default", "/usr/share/zoneinfo.default"},
+                    {"/private/var/db/timezone/icutz", "/usr/share/icu", "/usr/share/icu"},
+                    {"/private/var/db/timezone/localtime", "/var/db/timezone/zoneinfo/America/Los_Angeles",
+                     "/usr/share/zoneinfo.default/America/Los_Angeles"},
+                    {"/private/etc/localtime", "/var/db/timezone/localtime", "/usr/share/zoneinfo.default/America/Los_Angeles"}
+                };
+                for (auto zone : zones) {
+                    if (!within(name, zone.path)) continue;
+                    if (link && name == zone.path) *link = zone.target;
+                    name.replace(0, zone.path.size(), zone.resolved);
+                    break;
+                }
             }
             if (auto image = Mounts::systemImagePath(name); image != name) {
                 if (link) *link = image.substr(image.rfind('/') + 1);

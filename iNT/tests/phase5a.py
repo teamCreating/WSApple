@@ -2219,8 +2219,11 @@ def main(argv=None):
             # mobile cache parent. Let each service create its own children.
             # cfprefsd opens root's preferences directory directly and
             # launchd creates utmpx under run. Neither creates its parent.
-            for directory in ("root/Library/Preferences", "mobile/Library/MobileContainerManager",
-                              "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
+            directories = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
+                           "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
+            if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
+                directories.extend(("db/timezone/tz", "mobile/tmp"))
+            for directory in directories:
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
         report["preparedBGRA8"] = False

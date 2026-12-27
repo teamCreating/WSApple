@@ -9,6 +9,16 @@ import tempfile
 
 DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
+ZONEINFO = "/usr/share/zoneinfo.default"
+
+
+def timezone_directories():
+    # -paths copies the regular files immediately inside each directory.
+    yield ZONEINFO
+    for region in ("Africa", "America", "America/Argentina", "America/Indiana", "America/Kentucky",
+                   "America/North_Dakota", "Antarctica", "Arctic", "Asia", "Atlantic", "Australia",
+                   "Brazil", "Canada", "Chile", "Etc", "Europe", "Indian", "Mexico", "Pacific", "US"):
+        yield f"{ZONEINFO}/{region}"
 
 
 def early_helpers(build, device):
@@ -147,11 +157,25 @@ def populate(args):
     groups = defaultdict(set)
     jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only,
                          daemons_only=args.daemons_only))
-    if not (args.launch_daemon or args.extensions_only or args.daemons_only):
+    full = not (args.launch_daemon or args.extensions_only or args.daemons_only)
+    if full:
         build = plistlib.loads((root / VERSION).read_bytes())["ProductBuildVersion"]
         jobs.extend(("early boot", path) for path in early_helpers(build, args.device))
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths) | launch_plists(database, jobs)
+    if full and build == "24C69" and args.device.lower() == "d27ap":
+        metadata.update(("/usr/share/icu/icutzformat.txt", "/usr/share/icu/icudt78l.dat",
+                         "/System/Library/xpc/extensions.plist", "/System/Library/xpc/extensions.plist.sig",
+                         "/System/Library/xpc/foreground_user_endpoints.plist", "/usr/libexec/ThermalModelParameters.plist"))
+        pending = []
+        for directory in timezone_directories():
+            dest = root / directory[1:]
+            if not dest.resolve().is_relative_to(root):
+                raise ValueError(f"Path outside boot root: {directory}")
+            if not dest.is_dir():
+                pending.append(directory[1:])
+        extract(args, "OS", root, pending, required=True)
+        metadata.update((f"{ZONEINFO}/+VERSION", f"{ZONEINFO}/America/Los_Angeles"))
     for path in sorted(paths | metadata):
         volume, mount, relative = location(path)
         dest = root / mount / relative

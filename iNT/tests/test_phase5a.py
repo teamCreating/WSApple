@@ -1598,6 +1598,17 @@ class BootEvidence(unittest.TestCase):
                 self.assertFalse(report["services"][label]["imageVerified"])
                 self.assertEqual(config.read_bytes(), original)
 
+    def test_timezone_parents_in_fresh_volume(self):
+        version = self.root / "usr/share/zoneinfo.default/+VERSION"
+        version.parent.mkdir(parents=True)
+        version.write_text("2026b")
+        code, report = self.run_collector("--prepare-log-dirs", "--prepare-user-dirs")
+        self.assertEqual(code, 0)
+        for directory in ("db/timezone/tz", "mobile/tmp"):
+            self.assertIn(directory, report["preparedUserDirs"])
+            self.assertTrue((self.evidence / "var" / directory).is_dir())
+        self.assertFalse((self.root / "var").exists())
+
     def test_diagnostic_subset_only_changes_new_volume(self):
         config = self.root / "System/Library/xpc/launchd.plist"
         config.parent.mkdir(parents=True)
