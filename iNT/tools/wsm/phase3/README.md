@@ -152,6 +152,12 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 
 私有通道用 OOL 填充字节 0x45 标记整页共享区。首个 16 KiB 页保存宿主校验的布局和互斥锁，其后是客体状态页和像素页。整个区域上限为 16 MiB，客体只能映射后两部分。接收方不能再跨任务转发，普通内存映射也不能使用此发送权。调用 `build/trust_ports.exe --service-bootstrap` 可验证短接收、跨任务读写和锁、重复查找及释放。异常终止持锁进程后的锁恢复仍未实现。
 
+### 系统数据目录的文件端口
+
+已验证的平台进程可将只读打开且无保护标记的系统数据目录转换为文件端口。桥接使用标记 0x55 的单页快照，仅传递客体路径、卷标识、文件 ID 和创建时间。该端口不能映射为客体内存。接收进程用自己的权限重新打开目录，禁止跟随链接，核对身份后返回设有 CLOEXEC 的新描述符。目录改名或被替换会导致导入失败，目录游标不共享。
+
+运行 `trust_ports.exe --service-bootstrap` 验证 `directory fileport transfer passed`，另用 `native_memory.exe` 验证权限变化、相对路径和文件标识检查。
+
 ### NECP 策略会话的文件端口
 
 第 30 轮起可使用 `--expanded-services --send-possible` 选择带策略会话和远端可写通知的桥。旧版 `--policy-fileports` 仍固定第 26 至 29 轮的文件组合。新桥的 `phase3_boot_poll` 字段 3 返回本任务的权利类型及是否可发送，不返回远端队列长度。发送方以同步值 0 订阅消息 66 后，带 MACH_SEND_NOTIFY 的重试若遇到队满超时，就启用该请求。下一次观察到可写时发出一次通知。可用 `trust_ports.exe --service-bootstrap` 的 `Delayed send-possible notification after remote listener drain passed` 输出核对。

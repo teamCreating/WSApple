@@ -189,8 +189,13 @@ exit with an absent-path list leaves extracted files available for inspection.
 | DriverKit extensions | 12 | 12 / 12 |
 | Combined, deduplicated by executable path | 1,940 | 1,918 / 1,926 |
 
-The extractor also found 11,902 of 11,992 supporting files, including
-top-level public and private framework metadata. The extractor's
+The extractor also found 12,927 of 13,017 supporting files, including
+top-level public and private framework metadata. Nine plugin directories
+contributed 1,025 files, 1,012 of them new to the run 31 inventory.
+All 11 SyncBundles and four SpringBoard plugins had standalone binaries.
+Of 34 UserEventPlugins, 33 had standalone binaries and AppleHDQGasGauge
+appeared in the dyld shared cache. Inventory alone cannot confirm loading.
+The extractor's
 `-framework-models` inventory covers 178 public and 1,014 private framework
 resources including compiled Core Data models, model version metadata and
 migration mappings. It added 1,135 files to the run 30 root. Bundle layout varies,
@@ -321,7 +326,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all30-host --expanded-services --send-possible `
+    --candidate-runtime build/regression-24C69-all34-host --expanded-services --send-possible `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -348,7 +353,7 @@ with executable SHA-256
 All 51 fchmod and 56 fchmodat calls succeeded. Four chmod calls returned
 ENOENT and 14 chmod_extended calls returned ENOSYS. The mobile.lockdown
 job loaded once without a trap. Six driverkitd and three terminusd
-processes trapped. The instruction budget expired before the first frame.
+processes trapped. The execution budget expired before the first frame.
 
 The passing battery run recorded two successful AppleKeyStore lookups
 from SpringBoard and verified the budd image. Run 19 recorded neither.
@@ -454,14 +459,13 @@ the lookup's reply port 0x2f03. The subsequent 52-byte connection
 handshake on listener 0x3f03 timed out twice. Runningboardd did not
 record a message from audit PID 27. Powerd and audiomxd loaded. Neither
 batteryintelligenced nor powerexperienced had a recorded spawn attempt.
-AppleKeyStore readiness remained false. The run exhausted its instruction
-budget without a qualifying first frame.
+AppleKeyStore readiness remained false. No frame qualified before the run ended.
 
 Run 29 used host `aa2ecef`, SHA-256
 `9812cb1f0973d4ce72515002f104e317bb3303027ef1eedd059e1839a1444289`.
 The liveactivitiesd worker matched AppleKeyStore and registered
-IOGeneralInterest (MIG 2869). It remained alive until the instruction
-budget ran out. Keybagd's direct initializer exited 0, but AppleKeyStore
+IOGeneralInterest (MIG 2869). It remained alive until the run ended.
+Keybagd's direct initializer exited 0, but AppleKeyStore
 readiness was still false. There were 107 of 724 daemon images verified,
 346 of 346 port matches and six atc SIGTRAPs. No frame qualified.
 
@@ -481,8 +485,7 @@ daemon images and 582 of 582 port matches. Powerd loaded. Audiomxd
 trapped once and restarted. Neither batteryintelligenced nor
 powerexperienced spawned. AppleKeyStore readiness remained false.
 The 29 SIGTRAPs included three passd failures initializing a managed
-object model in FinanceKit. Biomed also had a SIGKILL. The run reached
-the instruction budget without a qualifying first frame.
+object model in FinanceKit. Biomed also had a SIGKILL. No frame qualified.
 
 Run 31 used the same host as 30b with the model resources from `b9215fd`.
 The firmware root hash was
@@ -495,8 +498,45 @@ once. Batteryintelligenced and powerexperienced had no spawn attempts.
 Direct keybagd initialization exited 0. AppleKeyStore readiness stayed
 false. Runningboardd dispatched a handshake from SpringBoard, but there
 was no confirmed direct reply in SpringBoard's trace. The monitor requested
-70 working-set trims. The guest exhausted its instruction budget without
-a qualifying frame. Keep the pinned powerd and battery baseline unchanged.
+70 working-set trims. No frame qualified.
+
+The hosts for runs 28, 29, 30b and 31 reported `instruction-budget` for
+both wall-clock expiry and instruction exhaustion. Their results cannot
+distinguish these causes. Since `235eeee`, separate tests exercise a 100 ms
+deadline and a 1,000-instruction cap.
+
+Runs 32 and 32b used the plugin inventory from `b2d764c` and host SHA-256
+`0F24A0D649E14A50023FF0AECCD039F302B65DE5394ACF77224F8E68D500AFED`.
+The memory guard interrupted both at 2,026 and 2,595 MB available
+respectively. Neither capture produced complete collector results.
+
+Run 33 used host `4dd9a8d`, SHA-256
+`2D858EA886D3A4BB126B8F0CA95F26EF31BA6F095963613DBF0EF14AF1C31757`,
+with root hash
+`c0d9bfa6f13767c743c514afcc056e66a326bc0457f28bf7ffa571f5edf11203`.
+Idle workers requested 175 working-set trims without external trimming.
+Available physical memory stayed at or above 6,375 MB. The collector
+verified 128 of 724 daemon images and 407 of 407 port matches. Atc verified
+all 11 sync plugins and UserEventAgent verified 33 standalone plugins.
+Powerd, audiomxd and applekeystored loaded. Batteryintelligenced and
+powerexperienced had no spawn attempts. Direct keybagd exited 0 and
+AppleKeyStore readiness remained false. Neither SpringBoard nor runningboardd
+logged a direct receive from the other. All three SIGTRAPs were in biomed
+after `fileport_makeport` returned EPERM on a Biome stream directory.
+The wall-clock deadline expired (`budget-timeout`, exit 125) before a frame qualified.
+
+Run 34 used the same firmware root and host `9cadc97`, SHA-256
+`7CB7DE577E3487853B9C1C9952C21EF52CF347068ACEA9BD38DEF70C187B01FB`.
+The collector verified 133 of 724 daemon images and 407 of 407 port
+matches. Available physical memory reached 4,465 MB with 181 idle trims.
+There were no child-table-full events. The same two required power
+services still had no spawn attempts, AppleKeyStore readiness was false
+and neither foreground peer logged a direct receive from the other.
+Biomed exported several directory descriptors successfully, then
+`xpc_fd_create` reported ENOTSUP in three workers that trapped. A fourth
+received SIGKILL. Appplaceholdersyncd trapped twice. The run ended with
+`budget-timeout` (125) and no frame. Keep the pinned powerd and battery
+baseline unchanged.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
