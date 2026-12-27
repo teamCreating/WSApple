@@ -57,6 +57,7 @@ class Files {
         bool usedOfdLocks = false;
         bool anonymousTemp = false;
         bool metadataOnly = false;
+        bool createdPlaceholder = false;
     };
     struct File {
         HANDLE handle;
@@ -706,8 +707,10 @@ public:
         if (cwd == oldName || cwd.starts_with(prefix))
             cwd.replace(0, oldName.size(), newName);
         for (auto& [fd, file] : files)
-            if (file.name == oldName || file.name.starts_with(prefix))
+            if (file.name == oldName || file.name.starts_with(prefix)) {
+                file.description->createdPlaceholder = false;
                 file.name.replace(0, oldName.size(), newName);
+            }
         return {0};
     }
 
@@ -998,6 +1001,10 @@ public:
             }
             auto& opened = files.emplace(fd, File{h, readable, writable, readOnlyMount, false, name, flags}).first->second;
             opened.description->metadataOnly = metadata;
+            // Only the successful NT create proves this description made
+            // the placeholder. O_CREAT alone can reopen a preexisting file.
+            opened.description->createdPlaceholder = created && lock && !mounts.credentials.uid &&
+                !mounts.credentials.gid && flags == O_CREAT_ && privateMode == 0600;
             return {fd};
         }
         auto h = CreateFileW(base.c_str(), access, sharing, nullptr, OPEN_EXISTING,
@@ -1134,6 +1141,28 @@ public:
         return files.contains(fd) && !(files.at(fd).guardFlags & 4); // GUARD_SOCKET_IPC
     }
     bool contains(uint64_t fd) const { return files.contains(fd); }
+    bool holdsNewPlaceholder(uint64_t probe) const {
+        auto found = files.find(probe);
+        if (found == files.end() || !found->second.description->metadataOnly ||
+            !found->second.handle || !systemDataFile(probe)) return false;
+        const auto& current = found->second;
+        for (const auto& [fd, file] : files) {
+            if (!file.description->createdPlaceholder || file.name != current.name || !file.handle) continue;
+            FILE_ID_INFO a{}, b{};
+            FILE_BASIC_INFO first{}, second{};
+            FILE_STANDARD_INFO state{};
+            if (GetFileInformationByHandleEx(file.handle, FileIdInfo, &a, sizeof a) &&
+                GetFileInformationByHandleEx(current.handle, FileIdInfo, &b, sizeof b) &&
+                !std::memcmp(&a, &b, sizeof a) &&
+                GetFileInformationByHandleEx(file.handle, FileBasicInfo, &first, sizeof first) &&
+                GetFileInformationByHandleEx(current.handle, FileBasicInfo, &second, sizeof second) &&
+                first.CreationTime.QuadPart == second.CreationTime.QuadPart &&
+                GetFileInformationByHandleEx(current.handle, FileStandardInfo, &state, sizeof state) &&
+                !state.EndOfFile.QuadPart && !state.Directory && !state.DeletePending && state.NumberOfLinks == 1)
+                return true;
+        }
+        return false;
+    }
     // Event queues borrow this handle only for the current fd generation.
     HANDLE vnodeHandle(uint64_t fd) const {
         auto it = files.find(fd);

@@ -657,6 +657,21 @@ class Process {
             result = fileStatus(file.value, info, &*client);
             if (!result.error && files.systemDataFile(file.value))
                 denied = isWrite ? !PreferenceWrite::writable(*client, info) : !PreferenceWrite::readable(*client, info);
+            // cfprefsd probes a new domain with a read-only O_CREAT handle
+            // before preparing a mobile-owned replacement. Check creation in
+            // the parent for this live reservation only. Existing files keep
+            // their recorded owner and mode, including empty root plists.
+            if (!result.error && denied && isWrite && !info.uid && !info.gid && info.mode == 0100600 &&
+                files.holdsNewPlaceholder(file.value)) {
+                auto parent = files.open(path.substr(0, path.rfind('/')), O_DIRECTORY_, true);
+                if (!parent.error) {
+                    stat64_ directory{};
+                    auto status = fileStatus(parent.value, directory, &*client);
+                    if (!status.error && files.systemDataFile(parent.value) && PreferenceWrite::canCreate(*client, directory))
+                        denied = 0;
+                    files.close(parent.value);
+                }
+            }
             files.close(file.value);
             if (result.error) return result;
         }

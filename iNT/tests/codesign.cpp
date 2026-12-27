@@ -808,6 +808,11 @@ static bool checkPreferenceWrite() {
     info.uid = 0;
     if (!PreferenceWrite::readable(mobile, info)) return false;
     info.mode = 0040755;
+    if (PreferenceWrite::canCreate(mobile, info)) return false;
+    info.uid = mobile.uid;
+    if (!PreferenceWrite::canCreate(mobile, info)) return false;
+    info.mode = 0040600;
+    if (PreferenceWrite::canCreate(mobile, info)) return false;
     return !PreferenceWrite::writable(mobile, info) && !PreferenceWrite::readable(mobile, info);
 }
 

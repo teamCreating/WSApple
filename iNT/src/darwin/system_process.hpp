@@ -317,6 +317,10 @@ struct PreferenceWrite {
         const auto bit = client.uid == info.uid ? 0200 : client.gid == info.gid ? 0020 : 0002;
         return (info.mode & 0170000) == 0100000 && (info.mode & bit);
     }
+    static bool canCreate(BootAudit client, const idroid::darwin::stat64_& parent) {
+        const auto bits = client.uid == parent.uid ? 0300 : client.gid == parent.gid ? 0030 : 0003;
+        return (parent.mode & 0170000) == 0040000 && (parent.mode & bits) == bits;
+    }
     static bool readable(BootAudit client, const idroid::darwin::stat64_& info) {
         const auto bit = client.uid == info.uid ? 0400 : client.gid == info.gid ? 0040 : 0004;
         return (info.mode & 0170000) == 0100000 && (info.mode & bit);

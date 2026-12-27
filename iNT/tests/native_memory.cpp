@@ -181,6 +181,28 @@ static void checkTimezoneLinks() {
         require(reader.open("/private/var/db/owned", O_DIRECTORY_).value == EACCES_);
         require(reader.change(Files::Change::unlink, file, AT_FDCWD_).value == EACCES_);
         require(!writer.setDataMode(folder.value, 0755).error);
+        {
+            constexpr auto reservation = "/var/db/owned/reserved.plist";
+            auto create = [&] { return writer.open(reservation, O_CREAT_, false, AT_FDCWD_, 0600); };
+            auto first = create();
+            auto metadata = writer.open(reservation, 0, true);
+            require(!first.error && !metadata.error && writer.holdsNewPlaceholder(metadata.value));
+            auto reopen = create();
+            require(!reopen.error);
+            writer.close(first.value, true);
+            require(!writer.holdsNewPlaceholder(metadata.value));
+            writer.close(metadata.value);
+            writer.close(reopen.value, true);
+            require(!writer.change(Files::Change::unlink, reservation, AT_FDCWD_).error);
+            first = create();
+            require(!first.error && !writer.rename(reservation, AT_FDCWD_, "/var/db/owned/moved.plist",
+                                                    AT_FDCWD_, 0).error);
+            metadata = writer.open("/var/db/owned/moved.plist", 0, true);
+            require(!metadata.error && !writer.holdsNewPlaceholder(metadata.value));
+            writer.close(metadata.value);
+            writer.close(first.value, true);
+            require(!writer.change(Files::Change::unlink, "/var/db/owned/moved.plist", AT_FDCWD_).error);
+        }
         // Container roots grant the systemusers group addition, but not
         // removal. Full inherited permissions apply only to new children.
         BootMemory::GroupAcl grant{299, 0x624, 0x3ffe};

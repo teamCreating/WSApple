@@ -3163,3 +3163,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:28:51 +08:00 | Report SpringBoard progress and audited Mach waits after expanded boots
 
 扩展模式验收后生成 springboard-progress.json 和 ipc-waits.json，独立记录 AKS 严格查询、基线首个查询差异、局部端口与 audit PID、候选通信链和通知。缺证据与查询失败分离，不改变计时和验收。离线对照06及43，前四个事件一致，43未观察到下一条 chronoservices；等待链候选为27→103→1，不能仅据截点认定死锁。两组报告及启动回归共28项测试通过。
+
+## 2026-12-28 01:31:50 +08:00 | Check mobile preference creation against the parent of a live reservation
+
+第18到19轮写入检查从45次允许变为352次拒绝。已验证身份的 cfprefsd 对移动客户端的直接偏好文件执行写入探测时，核实本进程仍持有由实际创建返回的新建 O_RDONLY 占位描述，校验同名、全文件ID和创建时间、普通空文件、单链接、root:root 0600及父目录写和搜索权限。保留既有文件与读取判定，不改全局属主。Windows 原生与 codesign 测试通过，覆盖关闭后再打开、改名、父目录只读或不可搜索。
