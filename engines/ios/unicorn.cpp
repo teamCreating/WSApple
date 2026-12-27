@@ -839,8 +839,12 @@ public:
             paths.signing.identifier != "com.apple.springboard" &&
             paths.signing.identifier != "com.apple.backboardd" &&
             paths.signing.identifier != "com.apple.runningboardd") {
-            check(uc_ctl_set_tcg_buffer_size(uc, 32u << 20));
-            if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=32\n", paths.systemPid);
+            // A cold LaunchServices scan visits all application bundles in
+            // one process. Give that translator room for the shared paths
+            // through the bundle parsers without growing every daemon.
+            const unsigned mib = paths.signing.identifier == "com.apple.lsd" ? 128 : 32;
+            check(uc_ctl_set_tcg_buffer_size(uc, mib << 20));
+            if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=%u\n", paths.systemPid, mib);
         }
         // Set the translation granule before Unicorn initializes its CPU.
         // Each mapping, cache slot and protection boundary is a Darwin page.
