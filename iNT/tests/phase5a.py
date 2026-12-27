@@ -2021,6 +2021,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     services = {name: {"path": path, "attempts": [], "launchdErrors": [], "imageVerified": False}
                 for name, path in expected.items()}
     result = {"services": services, "applications": {}}
+    signal_exits = {}
     diagnostics = []
     spawns = {}
     app_jobs, ambiguous = {}, set()
@@ -2064,24 +2065,31 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
             continue
         label, pid, level, message = event.groups()
+        # Count launchd observations even for jobs outside the tracked set.
+        # Proxy and service notices can both refer to the same exit.
+        crash = None
+        if pid and "exited due to SIG" in message:
+            crash = re.fullmatch(r"(?:(?:xpcproxy|service) )?exited due to "
+                                 r"(SIG(?:TRAP|ABRT|BUS|ILL|SEGV|FPE|SYS|KILL))(?:, ran for \d+ms)?", message)
+            if crash:
+                signal_exits.setdefault((label, int(pid)), dict(label=label, pid=int(pid),
+                                                                signal=crash[1], line=number))
         if label not in services:
             continue
         service = services[label]
         if level in ("Error", "Emergency") or "spawn failed" in message:
             service["launchdErrors"].append({"line": number, "text": message[:360]})
             del service["launchdErrors"][:-5]
-        if pid and "exited due to SIG" in message:
-            crash = re.fullmatch(r"(?:(?:xpcproxy|service) )?exited due to "
-                                 r"(SIG(?:TRAP|ABRT|BUS|ILL|SEGV|FPE|SYS))(?:, ran for \d+ms)?", message)
-            if crash:
-                for attempt in reversed(service["attempts"]):
-                    if attempt["pid"] == int(pid):
-                        attempt.setdefault("crashSignal", {"signal": crash[1], "line": number})
-                        break
+        if crash and crash[1] != "SIGKILL":
+            for attempt in reversed(service["attempts"]):
+                if attempt["pid"] == int(pid):
+                    attempt.setdefault("crashSignal", {"signal": crash[1], "line": number})
+                    break
         if pid and message in (f"xpcproxy spawned with pid {pid}", f"service spawned with pid {pid}"):
             service["attempts"].append({"pid": int(pid), "launchdLine": number,
                                         "viaProxy": message.startswith("xpcproxy")})
 
+    result["launchdSignalExits"] = list(signal_exits.values())
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
     task_names = {}

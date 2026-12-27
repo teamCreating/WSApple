@@ -1017,6 +1017,20 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(report["services"]["com.apple.SpringBoard"]["path"], SPRING)
             self.assertFalse(report["targetImagesVerified"])
 
+    def test_signal_exits_include_untracked_jobs_without_duplicate_notices(self):
+        prefix = "com.apple.xpc.launchd| (system/com.apple.untracked [93]) <Notice>: "
+        trap = prefix + "xpcproxy exited due to SIGTRAP\n"
+        duplicate = prefix + "exited due to SIGTRAP, ran for 20ms\n"
+        kill = prefix.replace("[93]", "[94]") + "service exited due to SIGKILL\n"
+        ignored = kill.replace("SIGKILL", "SIGTERM") + trap.replace(" [93]", "")
+        (self.folder / "startup.stderr.log").write_text(trap + duplicate + kill + ignored, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertNotIn("com.apple.untracked", report["services"])
+        self.assertEqual(report["launchdSignalExits"], [
+            dict(label="com.apple.untracked", pid=93, signal="SIGTRAP", line=1),
+            dict(label="com.apple.untracked", pid=94, signal="SIGKILL", line=3),
+        ])
+
     def test_launchd_crash_matches_spawned_service_once(self):
         workers = self.folder / "workers"
         workers.mkdir()
