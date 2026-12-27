@@ -102,6 +102,7 @@ class MountRoots {
         // Do not pin individual frameworks, app resources or failed lookups.
         inbox::Entry system, library, frameworks, privateFrameworks, featureFlags, cryptexes;
         inbox::Entry os, osSystem, osLibrary;
+        inbox::Entry applications, coreServices, extensionKit, extensions;
     };
     std::map<std::filesystem::path, Root> roots;
 public:
@@ -113,7 +114,7 @@ public:
             roots.erase(it);
             return EACCES_;
         }
-        if (!firmware || !path.starts_with("System/")) return 0;
+        if (!firmware) return 0;
         auto descend = [&](inbox::Entry& entry, std::wstring_view name) {
             if (!entry.handle) {
                 BY_HANDLE_FILE_INFORMATION info{};
@@ -124,6 +125,8 @@ public:
             path.remove_prefix(name.size() + 1);
             return 0;
         };
+        if (path.starts_with("Applications/")) return descend(root.applications, L"Applications");
+        if (!path.starts_with("System/")) return 0;
         if (int e = descend(root.system, L"System")) return e;
         if (path.starts_with("Cryptexes/")) {
             if (int e = descend(root.cryptexes, L"Cryptexes")) return e;
@@ -139,6 +142,13 @@ public:
         if (path.starts_with("PrivateFrameworks/")) return descend(root.privateFrameworks, L"PrivateFrameworks");
         if (path.starts_with("Frameworks/")) return descend(root.frameworks, L"Frameworks");
         if (path.starts_with("FeatureFlags/")) return descend(root.featureFlags, L"FeatureFlags");
+        // LaunchServices repeatedly probes each bundle during a cold scan.
+        // Stop at the collection so bundle changes and misses remain visible.
+        if (path.starts_with("CoreServices/")) return descend(root.coreServices, L"CoreServices");
+        if (path.starts_with("ExtensionKit/Extensions/")) {
+            if (int e = descend(root.extensionKit, L"ExtensionKit")) return e;
+            return descend(root.extensions, L"Extensions");
+        }
         return 0;
     }
     void clear() { roots.clear(); }

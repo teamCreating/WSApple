@@ -197,8 +197,28 @@ int main() {
         CHECK(!present.error && !firmware.close(present.value).error);
         CHECK(fs::remove(flags / "Test.plist") && flag().error);
         CHECK(!MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
+        for (std::string collection : {"Applications", "System/Library/CoreServices",
+                                       "System/Library/ExtensionKit/Extensions"}) {
+            auto parent = root / collection;
+            auto bundleDir = parent / "Demo.bundle";
+            auto openInfo = [&] {
+                return firmware.open("/" + collection + "/Demo.bundle/Info.plist", idroid::darwin::O_RDONLY_);
+            };
+            CHECK(openInfo().error);
+            CHECK(fs::create_directories(bundleDir));
+            CHECK(openInfo().error);
+            CHECK(std::ofstream(bundleDir / "Info.plist") << "info");
+            auto opened = openInfo();
+            CHECK(!opened.error && !firmware.close(opened.value).error);
+            CHECK(!MoveFileW(parent.c_str(), (root / "MovedCollection").c_str()));
+            CHECK(MoveFileW(bundleDir.c_str(), (parent / "Old.bundle").c_str()));
+            CHECK(openInfo().error);
+        }
         paths.sysroot = moved;
         firmware.mount(paths);
+        CHECK(MoveFileW((system / "Library/ExtensionKit").c_str(), (root / "MovedKit").c_str()));
+        CHECK(MoveFileW((root / "Applications").c_str(), (root / "MovedApps").c_str()));
+        CHECK(MoveFileW((system / "Library/CoreServices").c_str(), (root / "MovedCore").c_str()));
         CHECK(MoveFileW(flags.c_str(), (root / "MovedFlags").c_str()));
         CHECK(lookup().error);
         CHECK(MoveFileW(alternate.c_str(), (root / "MovedLibrary").c_str()));

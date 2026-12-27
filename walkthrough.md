@@ -3379,3 +3379,7 @@ boot-timing.json 记录宿主读回结果和每个进程镜像版本的首次 1�
 ## 2026-12-28 07:13:54 +08:00 | 识别 24C69 watchdogd 的空 INFO_FILTER 段
 
 第 84 轮 watchdogd 重复返回 ENOEXEC。对照 IPSW 中 152 字节加载命令及紧邻的 LINKEDIT，确认两者共享起始地址。仅在动态加载时接受准确配对的 __INFO_FILTER 和 __disable，保留原始命令与段序号，不映射空页。签名、身份、权限和启动约束均不变。Python 逐字节复核固件通过。新增交叉段名、偏移、大小、标志和直接加载拒绝测试，待串行冷启动结束后编译执行。
+
+## 2026-12-28 07:15:18 +08:00 | 复用 LaunchServices 冷扫描的固定固件目录句柄
+
+第 82 轮扩展扫描抽样有 30356 条带 ExtensionKit 路径的调用。复用只读固件 Applications、CoreServices 和 ExtensionKit/Extensions 的已验证父目录句柄，减少重复打开。不缓存 bundle、文件或 ENOENT，维持逐次校验和卸载释放。新增缺失后创建、移动 bundle、父目录锁定及重挂载释放测试。差异检查通过，待第 84 轮结束后运行原生测试并测量实际影响。
