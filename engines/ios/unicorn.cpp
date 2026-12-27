@@ -772,6 +772,17 @@ public:
         if (timed) cpuTiming.start = ns();
         if (timed && trace && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // Hundreds of independent daemon CPUs can retain translated code
+        // concurrently. Bound the disposable host cache before CPU init.
+        // Keep the baseline, launchd, apps and the display path unchanged.
+        if (paths.systemChildren && paths.systemChildren->limit() > 64 && paths.systemParent == 1 &&
+            paths.systemService && !paths.systemApplication && !paths.foregroundApplication &&
+            paths.signing.identifier != "com.apple.springboard" &&
+            paths.signing.identifier != "com.apple.backboardd" &&
+            paths.signing.identifier != "com.apple.runningboardd") {
+            check(uc_ctl_set_tcg_buffer_size(uc, 32u << 20));
+            if (trace) std::fprintf(stderr, "boot-daemon-tcg pid=%u limit_mib=32\n", paths.systemPid);
+        }
         // Set the translation granule before Unicorn initializes its CPU.
         // Each mapping, cache slot and protection boundary is a Darwin page.
         if (image.cache) check(uc_ctl_set_page_size(uc, uint32_t(kPage)));
