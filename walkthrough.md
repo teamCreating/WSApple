@@ -2895,3 +2895,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 19:15:55 +08:00 | 验证 powerd 与电池服务同帧启动并增加指定服务验收
 
 build/regression-24C69-battery06 仅从原版 IPSW 向 powerd 根增加 batteryintelligenced。根哈希 7af444cc68fb1bf118ef230ffb4d51c25ec0b1e21fafefe39fcd991cc722357f，宿主为原标签加 f59ec0b 的两个 Darwin 头文件变更。build/phase5a-battery-06 证实 powerd 和 batteryintelligenced 均成功进入目标映像，后者 PID 36，后台类型 0x500 不再被拒绝。RTX 3050 D3D12 零上传 164281 ms，窗口退出 0。截图仅核实状态栏、信息按钮和手势条。增加可重复 --require-daemon 以便后续在画面验收外单独要求指定服务映像。共 74 项 Python 测试通过。未证明电池算法与电源 API 的完整行为。
+
+## 2026-12-27 19:17:32 +08:00 | 隔离提取全部 LaunchDaemons 与应用扩展
+
+新增 --daemons-only，保留固件中全部服务项与同一路径的多个标签，不改变 Disabled 等配置。不额外加入扩展，以便隔离之前 lsd 扫描 679 个扩展目录的启动开销。原有默认仍处理三个服务表，按标签和扩展选择保持独立。8 项固件测试通过。

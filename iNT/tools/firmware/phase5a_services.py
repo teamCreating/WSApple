@@ -11,10 +11,10 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 
 
-def programs(database, labels=(), *, extensions_only=False):
+def programs(database, labels=(), *, extensions_only=False, daemons_only=False):
     if extensions_only:
-        if labels:
-            raise ValueError("Extension selection cannot include launch daemon labels")
+        if labels or daemons_only:
+            raise ValueError("Extension selection cannot include launch daemons")
         yield from extension_programs(database)
         return
     requested = set(labels)
@@ -28,7 +28,7 @@ def programs(database, labels=(), *, extensions_only=False):
             continue
         argv = job.get("ProgramArguments")
         yield key, job.get("Program") or (argv[0] if argv else None)
-    if requested:
+    if requested or daemons_only:
         return
     yield from extension_programs(database)
 
@@ -122,7 +122,8 @@ def populate(args):
                 raise ValueError(f"Firmware mismatch: {name}")
     database = plistlib.loads((root / DATABASE).read_bytes())
     groups = defaultdict(set)
-    jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only))
+    jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only,
+                         daemons_only=args.daemons_only))
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths)
     for path in sorted(paths | metadata):
@@ -163,6 +164,8 @@ if __name__ == "__main__":
     parser.add_argument("--extractor", type=Path, required=True)
     parser.add_argument("--device", required=True)
     subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--daemons-only", action="store_true",
+                        help="populate every LaunchDaemon without installing additional app extensions")
     subset.add_argument("--extensions-only", action="store_true",
                         help="populate AppExtensions and AppRemovalServices without adding daemons")
     subset.add_argument("--launch-daemon", action="append", default=[], metavar="LABEL",

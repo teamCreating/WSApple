@@ -4,6 +4,14 @@ from phase5a_services import location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_all_daemons_preserve_disabled_and_duplicate_programs(self):
+        db = {"LaunchDaemons": {"a": {"Label": "a", "Program": "/bin/a", "Disabled": True},
+                                "b": {"Label": "b", "ProgramArguments": ["/bin/a"]}},
+              "AppExtensions": {"x": {"_executablePath": "/other"}}}
+        self.assertEqual(list(programs(db, daemons_only=True)), [("a", "/bin/a"), ("b", "/bin/a")])
+        with self.assertRaises(ValueError):
+            list(programs(db, daemons_only=True, extensions_only=True))
+
     def test_extensions_include_removal_services_without_daemons(self):
         db = {"LaunchDaemons": {"d": {"Program": "/d"}},
               "AppExtensions": {"a": {"_executablePath": "/Photos.appex/Photos"}},
