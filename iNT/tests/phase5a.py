@@ -2116,6 +2116,8 @@ def main(argv=None):
                         help="create empty diagnostics and launchd log directories on the new data volume")
     parser.add_argument("--prepare-user-dirs", action="store_true",
                         help="create empty home and session directories for guest-generated test data")
+    parser.add_argument("--prepare-bgra8", action="store_true",
+                        help="disable deep framebuffer on the new data volume without skipping Setup")
     parser.add_argument("--prepare-home-prefs", action="store_true",
                         help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
                              "to the Home Screen with 8-bit BGRA framebuffer")
@@ -2198,6 +2200,16 @@ def main(argv=None):
                               "mobile/Library/Caches", "boot", "keybags", "run", "tmp"):
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
+        report["preparedBGRA8"] = False
+        if args.prepare_bgra8 or args.prepare_home_prefs:
+            destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("xb") as stream:
+                plistlib.dump({"CAEnableDeepFramebuffer": False}, stream, fmt=plistlib.FMT_BINARY)
+            report["preparedBGRA8"] = True
+            if not args.prepare_home_prefs:
+                note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
         if args.prepare_home_prefs:
             prefs = {
                 "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
@@ -2216,9 +2228,6 @@ def main(argv=None):
                 "Managed Preferences/mobile/com.apple.springboard.plist": {
                     "SBDontLockEver": True,
                     "SBDisallowGlassTime": True,
-                },
-                "Managed Preferences/mobile/.GlobalPreferences.plist": {
-                    "CAEnableDeepFramebuffer": False,
                 },
             }
             system_version = root / "System/Library/CoreServices/SystemVersion.plist"

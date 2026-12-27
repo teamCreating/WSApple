@@ -1160,6 +1160,16 @@ class BootEvidence(unittest.TestCase):
         del report["bootTouchTest"]
         self.assertFalse(phase5a.classify_runtime_exit(report)["clean"])
 
+    def test_bgra8_preserves_first_boot(self):
+        code, report = self.run_collector("--prepare-bgra8")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["preparedBGRA8"])
+        self.assertFalse(report["preparedHomePrefs"])
+        data = self.evidence / "var"
+        pref = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(pref.read_bytes()), {"CAEnableDeepFramebuffer": False})
+        self.assertEqual(list(data.rglob("*.plist")), [pref])
+
     def test_prepare_home_prefs_is_opt_in_and_writes_binary_plists(self):
         sys_ver = self.root / "System/Library/CoreServices/SystemVersion.plist"
         sys_ver.parent.mkdir(parents=True, exist_ok=True)
@@ -1174,6 +1184,7 @@ class BootEvidence(unittest.TestCase):
         code, default_report = self.run_collector()
         self.assertEqual(code, 0)
         self.assertFalse(default_report["preparedHomePrefs"])
+        self.assertFalse(default_report["preparedBGRA8"])
         expected_paths = (
             "mobile/Library/Preferences/com.apple.purplebuddy.plist",
             "Managed Preferences/mobile/com.apple.springboard.plist",

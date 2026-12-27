@@ -2851,3 +2851,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:04:30 +08:00 | 校验 Phase 5A 同帧 RTX 3050 窗口直显与三分钟预算
 
 先前 88 进程全服务测试只核实了 13 个目标中的 11 个，104 进程测试也没有出画面。按新的优先级暂停扩大服务范围。历史 f205161 的 171.641 秒欢迎页和 848a48b 的 GPU 主屏是两次不同测试。新增独立检查器，要求开启 IUWP_BOOT_CAPTURE_CONTRAST=1，核对同一 PID、版本、令牌、表面、序号及适配器 LUID 的 GPU 零上传提交和窗口 tick。只接受小于 180000 ms 的记录，仍需目视确认内容。三组单元测试通过，包括超时、缺记录、错帧和 CPU 回退反例。
+
+## 2026-12-27 18:22:55 +08:00 | 拆分首次启动的 BGRA8 显示偏好与主屏预置
+
+历史 GPU 宿主重放 185 秒无图。隔离编译的 2ba20eb 在 pkd2 根遇到 launchd 中止，换 home4 根后 240 秒仍无图。历史主屏配置会同时设置 CAEnableDeepFramebuffer=false 和跳过 Setup。新增 --prepare-bgra8 只在新数据卷写入该显示偏好，以便单独验证高位深纹理探测与首次启动的关系，保留向导、迁移和系统服务的原状态。原有默认和主屏模式不变。60 项采集器测试通过。原 GPU DLL 已备份到 build/regression-2ba20eb/wsm_reims-gpu-u.dll，配套版本已按锁文件重编。
