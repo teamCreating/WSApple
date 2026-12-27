@@ -11,6 +11,17 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 
 
+def early_helpers(build, device):
+    # Direct launchd spawns observed on D27AP, outside the job tables.
+    # /bin/sh and HorizonSetup are not present on these restore volumes.
+    if build == "24C69" and device.lower() == "d27ap":
+        yield "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Support/auearlyboot"
+        for name in ("aidearlyboot", "finish_demo_restore", "FinishRestoreFromBackup",
+                     "init_exclavekit", "init_featureflags", "MobileAssetEarlyBootTask",
+                     "MSUEarlyBootTask", "prng_seedctl", "sysstatuscheck", "tzinit"):
+            yield "/usr/libexec/" + name
+
+
 def programs(database, labels=(), *, extensions_only=False, daemons_only=False):
     if extensions_only:
         if labels or daemons_only:
@@ -129,6 +140,9 @@ def populate(args):
     groups = defaultdict(set)
     jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only,
                          daemons_only=args.daemons_only))
+    if not (args.launch_daemon or args.extensions_only or args.daemons_only):
+        build = plistlib.loads((root / VERSION).read_bytes())["ProductBuildVersion"]
+        jobs.extend(("early boot", path) for path in early_helpers(build, args.device))
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths)
     for path in sorted(paths | metadata):

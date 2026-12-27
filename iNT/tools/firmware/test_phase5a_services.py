@@ -1,9 +1,18 @@
 import unittest
 
-from phase5a_services import location, programs, resources, supporting_files
+from phase5a_services import early_helpers, location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_early_helpers_match_device_and_build(self):
+        paths = set(early_helpers("24C69", "D27AP"))
+        self.assertEqual(len(paths), 11)
+        self.assertIn("/usr/libexec/init_featureflags", paths)
+        self.assertIn("/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Info.plist",
+                      supporting_files(paths))
+        self.assertEqual(list(early_helpers("other", "d27ap")), [])
+        self.assertEqual(list(early_helpers("24C69", "other")), [])
+
     def test_framework_xpc_services_only_in_full_install(self):
         path = "/Library/F.framework/XPCServices/S.xpc/S"
         entry = {"_executablePath": path}
