@@ -816,3 +816,11 @@ In the battery reference, dasd requested the thermalprediction service
 before batteryintelligenced launched. In runs 52 and 53 the last observed
 dasd lookup was com.apple.coreduetd.context. No batteryintelligenced
 spawn attempt was recorded. Check demand separately from spawn failure.
+
+At 136 processes, run 55 verified 148 service images. Powerd, audiomxd
+and powerexperienced loaded. SpringBoard reached 15 semantic events and
+one successful AppleKeyStore lookup. Dmd still had five recorded launch
+errors and no verified image. The child table reached 135/135. Minimum
+available physical memory was 3816 MiB and minimum commit headroom was
+8257 MiB. The run timed out at 240 seconds without a panel frame.
+The higher image count did not predict further SpringBoard progress.
