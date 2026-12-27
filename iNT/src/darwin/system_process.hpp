@@ -500,7 +500,7 @@ struct Child {
 // a boot. Keep each binding until wait reaps the process, so its Windows
 // process object stays pinned while another worker opens a wait handle.
 struct BootWorkers {
-    static constexpr uint32_t capacity = 128;
+    static constexpr uint32_t capacity = 160;
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};

@@ -2196,8 +2196,8 @@ def main(argv=None):
         parser.error("--boot-touch-test requires --display")
     if args.capture_window_frame and not args.window:
         parser.error("--capture-window-frame requires --window")
-    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 128:
-        parser.error("execution limits must be positive and --boot-process-limit must be 2..128")
+    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 160:
+        parser.error("execution limits must be positive and --boot-process-limit must be 2..160")
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
     if folder.is_relative_to(root):
         parser.error("--evidence-dir must be outside the firmware")

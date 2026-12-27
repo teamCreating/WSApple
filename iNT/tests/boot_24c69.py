@@ -54,9 +54,9 @@ SEND_POSSIBLE_IPC = {
 }
 
 
-def service_options(expanded):
+def service_options(expanded, process_limit=None):
     if expanded:
-        return ["--boot-process-limit", "128", "--track-installed-daemons"]
+        return ["--boot-process-limit", str(process_limit or 128), "--track-installed-daemons"]
     return ["--boot-process-limit", "64", "--track-installed-daemons", "--disable-missing-jobs"]
 
 
@@ -119,7 +119,9 @@ def main():
     parser.add_argument("--candidate-runtime", type=Path,
                         help="test a rebuilt host in a separate directory with pinned GPU and IPC files")
     parser.add_argument("--expanded-services", action="store_true",
-                        help="test expanded IPC, 128 processes and the firmware job policy without overrides")
+                        help="test expanded IPC and the firmware job policy without overrides")
+    parser.add_argument("--expanded-process-limit", type=int, choices=range(128, 161), metavar="128..160",
+                        help="process budget for expanded services, including launchd (default 128)")
     parser.add_argument("--policy-fileports", action="store_true",
                         help="use the pinned bridge with live guest NECP policy sessions")
     parser.add_argument("--send-possible", action="store_true",
@@ -129,6 +131,8 @@ def main():
     parser.add_argument("--data-fileports", action="store_true",
                         help="pin the temporary file bridge with live read-only data files")
     args = parser.parse_args()
+    if args.expanded_process_limit is not None and not args.expanded_services:
+        parser.error("--expanded-process-limit requires --expanded-services")
     if (args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports) and not args.expanded_services:
         parser.error("Fileports and send readiness require the expanded service runtime")
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
@@ -171,7 +175,7 @@ def main():
                "--evidence-dir", args.evidence, "--window", "--capture-window-frame", "--display", "390x844@3",
                "--boot-clock-divisor", "4", "--instruction-limit", "600000000000",
                "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
-               *service_options(args.expanded_services)]
+               *service_options(args.expanded_services, args.expanded_process_limit)]
     if args.evidence.exists():
         parser.error("Use a fresh evidence directory")
     run = subprocess.run(command, env=env)

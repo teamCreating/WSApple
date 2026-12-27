@@ -47,6 +47,16 @@ class ScanoutTests(unittest.TestCase):
             self.assertIn("--track-installed-daemons", options)
             self.assertEqual("--disable-missing-jobs" in options, not expanded)
 
+    def test_expanded_process_budget(self):
+        for limit in (144, 160):
+            self.assertEqual(service_options(True, limit),
+                             ["--boot-process-limit", str(limit), "--track-installed-daemons"])
+        for limit, flags in ((144, []), (127, ["--expanded-services"]), (161, ["--expanded-services"])):
+            argv = ["boot", "run", "--expanded-process-limit", str(limit), *flags]
+            with patch("sys.argv", argv), contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                main()
+            self.assertIn("--expanded-process-limit", err.getvalue())
+
     def test_policy_fileports_require_matched_bridge(self):
         from boot_24c69 import POLICY_IPC
         self.check_candidate_bridge("--policy-fileports", POLICY_IPC)
