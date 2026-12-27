@@ -160,7 +160,7 @@ inline bool supportedAttributeLayout(uint64_t bytes) {
 constexpr uint8_t systemServiceLaunch = 1, applicationLaunch = 3;
 // XNU bsd/sys/spawn.h and bsd/kern/kern_exit.c.
 constexpr uint32_t panicOnCrash = 0x1, panicOnNonzeroExit = 0x2;
-constexpr uint32_t appDefault = 0x100, daemonInteractive = 0x400, daemonAdaptive = 0x600;
+constexpr uint32_t appDefault = 0x100, daemonInteractive = 0x400, daemonBackground = 0x500, daemonAdaptive = 0x600;
 // XNU bsd/sys/resource_private.h.
 // PRIO_DARWIN_ROLE values from bsd/sys/resource_private.h, not Mach task_role_t.
 constexpr uint32_t darwinRole = 6, uiFocal = 1, userInitiatedRole = 7;
@@ -172,6 +172,9 @@ struct Policy {
     std::string signingIdentifier{}, container{};
 
     bool systemService() const { return launchType == systemServiceLaunch; }
+    bool daemonScheduling() const {
+        return processType == daemonInteractive || processType == daemonBackground || processType == daemonAdaptive;
+    }
     bool systemApplication() const {
         return launchType == applicationLaunch && processType == appDefault && !replace &&
                !taskSecurity && !crashBehavior;
@@ -181,8 +184,7 @@ struct Policy {
         if (crashBehavior & ~(panicOnCrash | panicOnNonzeroExit)) return "crash-policy";
         // Interactive early boot helpers execute synchronously with launchd.
         // Mach importance propagation across services is still unsupported.
-        if (processType == appDefault || (systemService() &&
-            (processType == daemonInteractive || processType == daemonAdaptive))) return nullptr;
+        if (processType == appDefault || (systemService() && daemonScheduling())) return nullptr;
         if (processType) return "process-type";
         return nullptr;
     }

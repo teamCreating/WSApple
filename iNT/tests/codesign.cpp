@@ -166,6 +166,19 @@ static bool checkSpawnPolicyLayout() {
     policy.taskSecurity = 1;
     if (policy.systemApplication()) return false;
     policy.taskSecurity = 0;
+    bytes[0x25] = 5;
+    policy = readPolicy(bytes);
+    if (policy.systemApplication() || !policy.unsupportedBehavior()) return false;
+    bytes[0xa8] = systemServiceLaunch;
+    policy = readPolicy(bytes);
+    if (policy.processType != daemonBackground || !policy.daemonScheduling() ||
+        policy.unsupportedBehavior() || !defaultExtensions(bytes, policy)) return false;
+    policy.crashBehavior = 0x80;
+    if (!policy.unsupportedBehavior()) return false;
+    policy.crashBehavior = 0;
+    policy.processType = 0x700;
+    if (!policy.unsupportedBehavior()) return false;
+    policy.launchType = applicationLaunch;
     policy.processType = daemonAdaptive;
     return !policy.systemApplication();
 }

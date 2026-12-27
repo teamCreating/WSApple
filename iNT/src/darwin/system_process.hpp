@@ -952,8 +952,7 @@ public:
         } catch (const std::runtime_error&) {
             return {8, true}; // Darwin ENOEXEC.
         }
-        if ((policy.processType == spawn_abi::daemonInteractive || policy.processType == spawn_abi::daemonAdaptive)
-            && wantsBootstrap && !state.registeredBootstrap)
+        if (policy.daemonScheduling() && wantsBootstrap && !state.registeredBootstrap)
             return {ENOTSUP_, true};
         if (auto unsupported = policy.unsupportedBehavior()) {
             if (trace) std::fprintf(stderr, " unsupported-spawn-policy=%s", unsupported);
@@ -1158,6 +1157,9 @@ public:
         // Leave CPU priority boosts enabled for adaptive workers. Their
         // scheduling remains local to Windows, independent of Mach importance.
         if (policy.processType == spawn_abi::daemonAdaptive) flags |= NORMAL_PRIORITY_CLASS;
+        // xpcproxy changes its guest image in place, so the background
+        // scheduling class stays with the daemon after exec.
+        if (policy.processType == spawn_abi::daemonBackground) flags |= BELOW_NORMAL_PRIORITY_CLASS;
         // Bind the initial audit generation only after successful creation,
         // before either the child or the caller can act on this launch.
         const bool publishWorker = job && !application && state.parent == 1 &&

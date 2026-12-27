@@ -2887,3 +2887,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 19:09:19 +08:00 | 隔离测试修改后的宿主并保持 GPU 和 IPC 版本锁定
 
 通过 --candidate-runtime 从单独目录启动变更后的宿主。仍核验原 GPU 插件、WSM 和 IPC 文件的哈希，在报告记录实际测试的宿主哈希，并比对采集结果。保持原基线目录不变。5 项回归单元测试通过。扩展组 build/phase5a-extensions-05 在 240 秒无图，已确认 powerd、SpringBoard 和 backboardd 的映像，尚未通过启动验收。
+
+## 2026-12-27 19:10:10 +08:00 | 支持固件后台守护进程的调度类型 0x500
+
+电池和温控组从 24C69 补入 11 个程序，build/phase5a-energy-04 中 batteryintelligenced 有五条明确的 spawn-type=500、spawn-launch=1 被 process-type 拒绝。对照本地 XNU spawn_internal.h 的 DAEMON_BACKGROUND，补入系统服务调度类型，映射为 Windows BELOW_NORMAL_PRIORITY_CLASS，同样要求系统服务启动凭证与引导端口。仍拒绝应用使用该类型及未支持的驱动类型。基于标签宿主仅叠加该修复，隔离构建哈希 564AEE0D14D31FB7E3DD971778CDC99DF90A73203F6E244D2B72998E3DA4BB29。codesign 验证通过，拒绝损坏副本。
