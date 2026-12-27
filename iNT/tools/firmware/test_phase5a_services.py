@@ -1,9 +1,15 @@
 import unittest
 
-from phase5a_services import location, programs
+from phase5a_services import location, programs, resources
 
 
 class ServicePaths(unittest.TestCase):
+    def test_bundle_metadata(self):
+        self.assertEqual(list(resources("/usr/libexec/example")), [])
+        self.assertEqual(list(resources("/A.framework/Support/service")),
+                         ["/A.framework/Info.plist", "/A.framework/_CodeSignature/CodeResources"])
+        self.assertEqual(len(list(resources("/A.app/PlugIns/B.appex/B"))), 4)
+
     def test_program_sources(self):
         db = {"LaunchDaemons": {"a": {"Program": "/bin/a", "ProgramArguments": ["a"]},
                                 "b": {"ProgramArguments": ["/bin/b", "-f"]}},

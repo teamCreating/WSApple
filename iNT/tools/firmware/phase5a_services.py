@@ -34,6 +34,14 @@ def location(program):
     return "OS", "", program[1:]
 
 
+def resources(program):
+    """Include enclosing bundles, e.g. a daemon under Framework/Support."""
+    for parent in PurePosixPath(program).parents:
+        if parent.suffix in (".app", ".appex", ".framework", ".xpc", ".bundle", ".fs"):
+            for name in ("Info.plist", "_CodeSignature/CodeResources"):
+                yield str(parent / name)
+
+
 def extract(args, volume, dest, paths, *, required=False):
     command = [str(args.extractor.resolve()), "-device", args.device, "-volume",
                volume, "-paths", "-out", str(dest), str(args.ipsw)]
@@ -73,31 +81,38 @@ def populate(args):
     database = plistlib.loads((root / DATABASE).read_bytes())
     groups = defaultdict(set)
     jobs = list(programs(database))
-    for key, program in jobs:
-        volume, mount, relative = location(program)
+    paths = {program for _, program in jobs}
+    metadata = {path for program in paths for path in resources(program)}
+    # lockdownd loads this standalone image outside the shared dyld cache.
+    if "/usr/libexec/lockdownd" in paths:
+        metadata.add("/System/Cryptexes/OS/usr/lib/libramrod.dylib")
+    for path in sorted(paths | metadata):
+        volume, mount, relative = location(path)
         dest = root / mount / relative
         if not dest.resolve().is_relative_to(root):
-            raise ValueError(f"Path outside boot root: {key}")
+            raise ValueError(f"Path outside boot root: {path}")
         if not dest.is_file():
             groups[volume, mount].add(relative)
-    missing = []
-    for (volume, mount), paths in groups.items():
-        absent = extract(args, volume, root / mount, sorted(paths))
+    missing = set()
+    for (volume, mount), pending in groups.items():
+        absent = extract(args, volume, root / mount, sorted(pending))
         # launchd also uses unprefixed paths for overlaid Cryptex services.
         if volume == "OS":
             for overlay in ("Cryptex1,SystemOS", "Cryptex1,AppOS"):
                 if absent:
                     absent = extract(args, overlay, root, absent)
-        missing.extend((root / mount / p) for p in absent)
+        missing.update("/" + (PurePosixPath(mount) / p).as_posix() for p in absent)
+    print(f"Supporting files available: {len(metadata - missing)}/{len(metadata)}")
+    missing.intersection_update(paths)
     for key, program in jobs:
-        if root / program[1:] in missing:
+        if program in missing:
             print(f"Absent from firmware: {key} -> {program}")
             continue
         with (root / program[1:]).open("rb") as stream:
             if stream.read(4) not in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe",
                                        b"\xca\xfe\xba\xbf"):
                 raise ValueError(f"Expected Mach-O executable for {key}: {program}")
-    print(f"Checked {len(jobs)} entries, {len(set(p for _, p in jobs))} executable paths")
+    print(f"Checked {len(jobs)} entries, {len(paths)} executable paths")
     if missing:
         raise SystemExit(f"{len(missing)} executables absent from firmware")
 

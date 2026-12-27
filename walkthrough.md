@@ -2813,3 +2813,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 按 24C69 D27AP 的原始 launchd.plist 动态枚举 738 条 LaunchDaemons、836 条 AppExtensions 和 16 条 AppRemovalServices。先比对系统版本与作业数据库，再从 OS、SystemOS、AppOS 补入独立测试根。提取器增加可选的缺失路径报告和有大小限制的 Deflate AppOS 随机读取，保留默认严格行为。未改固件数据库或停用作业。
 
 原根仅 38/725 个守护程序路径存在。新根 build/full5a-24C69 有 717/725 个，全部类型共 1569/1577 个不同路径通过 Mach-O 头检查。另 8 个路径在三卷均未找到，详见 build/full5a-populate.log，提取工具按设计返回非零。Go 固件与 AEA 测试、3 个 Python 路径测试通过。基线 build/full5a-baseline-20261227-163514 运行预算耗尽，退出 125，未确认画面。仍需验证补全后的实际引导。
+
+## 2026-12-27 16:52:52 +08:00 | 补入服务包元数据与 lockdownd 动态库
+
+在独立的 build/full5a-bundles-24C69 根中补充程序及其上层 bundle 的 Info.plist 和 CodeResources。按首轮完整根的 OS_REASON_DYLD 记录核实 libramrod.dylib 位于 SystemOS 卷，并按实际挂载路径提取。核对 2703/2715 个支持文件，仍有 8 个程序路径缺失，未屏蔽作业。Python 4 项测试通过。待用新根复测。
