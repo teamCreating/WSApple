@@ -479,8 +479,8 @@ public:
         return service && digitizer && (service == digitizer || service == powerButton);
     }
     bool registryInterest(const idroid::ipc::MsgArgs& m) const {
-        return m.remote && (m.remote == powerRoot || isHidService(m.remote) || m.remote == backlight) &&
-               m.id == ioInterest64;
+        return m.remote && m.id == ioInterest64 &&
+               (m.remote == powerRoot || m.remote == aksService || isHidService(m.remote) || m.remote == backlight);
     }
     bool registryRequest(const idroid::ipc::MsgArgs& m) const {
         using namespace idroid::gen;
@@ -497,9 +497,8 @@ public:
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id ||
                    m.id == MIG_io_registry_entry_get_properties_bin || m.id == MIG_io_registry_entry_get_properties_bin_buf ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
-        if (m.remote == powerRoot && registryInterest(m)) return true;
         if (m.remote == aksService || m.remote == powerRoot)
-            return m.id == MIG_io_service_open_extended ||
+            return registryInterest(m) || m.id == MIG_io_service_open_extended ||
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == buttons || m.remote == product || m.remote == chosen || m.remote == registryRoot)
@@ -719,8 +718,8 @@ public:
                 return response(m, badArguments);
             auto count = field<uint32_t>(request.data() + pos);
             if (count > 8 || request.size() != pos + 4 + count * 8) return response(m, badArguments);
-            // The guest stays awake for this boot. Hold the notification
-            // right until release without generating sleep transitions.
+            // Keep the wake right until release. Registration itself is
+            // neither a power transition nor a change in keybag state.
             auto [kr, name] = create(IOObject{wake, m.remote, false, IOObject::interest});
             return kr ? response(m, kr) : portReply(m, name);
         }

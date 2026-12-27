@@ -3047,3 +3047,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 22:04:04 +08:00 | 记录第 27 至 28 轮策略应用和日志目录移交验证
 
 第 27 轮 libxpc 提前异常，隔离复跑 27b 与 28 均确认 terminusd 三条策略添加并提交成功。第 28 轮 logd_helper 五次 fchownat 成功，logd 可收消息，全局仅见 liveactivitiesd 六次 SIGTRAP。108/724 个服务镜像验证、369/369 端口匹配。RTX 3050 被选中，SpringBoard 查询 RunningBoard 仍等待，指令预算耗尽未见首帧。保留原基线及验收条件，更新复跑命令与策略存储说明。
+
+## 2026-12-27 22:07:04 +08:00 | 为 AppleKeyStore 接入 IOKit 通用事件订阅
+
+第 28 轮 liveactivitiesd 在 SessionSyncEngine+0x21728 中断，24C69 缓存中的调用链显示 MKBEventsRegister 查询 AppleKeyStore 后向其注册 IOGeneralInterest。将该设备接入 MIG 2869 复杂消息和既有订阅对象，保留唤醒权直至释放，未生成虚假的状态变更。新增真实匹配、四项引用、释放、截断与电源专用事件拒绝测试。trust_ports 默认、service-bootstrap、boot-statuses、hybrid-notify 均通过。第 29 轮宿主 SHA256 9812CB1F0973D4CE72515002F104E317BB3303027EF1EEDD059E1839A1444289。
