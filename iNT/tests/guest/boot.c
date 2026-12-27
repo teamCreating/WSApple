@@ -147,6 +147,13 @@ static int boot_creation_modes(void) {
         call(283, dir, none, none, 0700, 0, 0) ||
         call(339, dir, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0700) return 149;
     // O_CREAT on a preexisting file must not change its permissions.
+    unsigned permit[23] = {0x012cc16d, [9] = 2, [11] = 0xabefcdab, 0xcdabefcd, 0xefcdabef, 0x2b010000,
+                           0x161, 0x3ffe, 0xabefcdab, 0xcdabefcd, 0xefcdabef, 0x2b010000, 1, 0x624};
+    unsigned observed[23] = {0};
+    word size = sizeof observed;
+    if (call(282, folder, none, none, ~0u, (word)permit, 0) ||
+        call(343, dir, (word)info, (word)observed, (word)&size, 0, 0) || size != sizeof permit) return 150;
+    for (unsigned i = 0; i < 23; ++i) if (observed[i] != permit[i]) return 150;
     fd = call(5, (word)"/var/mask-test/item", 0x202, 0, 0, 0, 0);
     if (fd < 0 || call(339, fd, (word)info, 0, 0, 0, 0) || (info[1] & 0777) != 0640 ||
         call(6, fd, 0, 0, 0, 0, 0) || call(6, dir, 0, 0, 0, 0, 0)) return 146;

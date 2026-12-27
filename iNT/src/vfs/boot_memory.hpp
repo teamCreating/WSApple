@@ -24,6 +24,16 @@ struct BootMemory {
         uint32_t uid, gid, mode;
         LONG value, references;
     };
+    // A group permit on the directory and an optional inherit-only permit
+    // for newly created children. No guest addresses enter shared memory.
+    struct GroupAcl {
+        uint32_t gid = 0, rights = 0, children = 0;
+        bool inherited = false;
+        enum : uint32_t { read = 2, addFile = 4, search = 8, addDirectory = 32, deleteChild = 64 };
+        GroupAcl child(bool directory) const {
+            return children ? GroupAcl{gid, children, directory ? children : 0, true} : GroupAcl{};
+        }
+    };
     // Boot-local data volume overrides. Keep the full Windows file ID
     // and creation time so renames retain ownership and reused names do not.
     struct FileOwner {
@@ -32,6 +42,7 @@ struct BootMemory {
         uint32_t uid, gid;
         uint16_t privateMode = 0;
         bool modeSet = false; // chmod(0000) differs from an untracked mode.
+        GroupAcl acl{};
         bool hasMode() const { return modeSet || privateMode != 0; }
         // The two backup metadata keys live only in this boot tree.
         struct Attribute {

@@ -1894,7 +1894,8 @@ class Process {
         return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
     }
 
-    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr) {
+    Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
+                      BootMemory::GroupAcl* acl = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
@@ -1909,6 +1910,7 @@ class Process {
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
+                if (acl) *acl = owner->acl;
                 if (owner->hasMode()) data.mode = uint16_t((data.mode & ~0777u) | owner->privateMode);
             }
         }
@@ -2051,7 +2053,7 @@ class Process {
     }
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_,
-                    bool noFollow = false) {
+                    bool noFollow = false, BootMemory::GroupAcl* acl = nullptr) {
         if (byPath && noFollow && files.hasSystemData()) {
             std::string path;
             if (auto result = copyPath(source, path); result.error) return result;
@@ -2062,7 +2064,7 @@ class Process {
         auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
-        auto result = fileStatus(file.value, data);
+        auto result = fileStatus(file.value, data, nullptr, acl);
         if (byPath) files.close(file.value);
         if (result.error) return result;
         if (!copyOut(buffer, &data, sizeof data)) return {idroid::darwin::EFAULT_, true};
@@ -2369,40 +2371,82 @@ class Process {
         return files.setTimes(path, times[0], times[1]);
     }
 
+    struct SecurityHeader {
+        uint32_t magic;
+        uint8_t owner[16], group[16];
+        uint32_t count, flags;
+    };
+    struct SecurityEntry { uint8_t principal[16]; uint32_t flags, rights; };
+    static constexpr uint8_t groupPrefix[12] = {0xab,0xcd,0xef,0xab,0xcd,0xef,0xab,0xcd,0xef,0xab,0xcd,0xef};
+    static_assert(sizeof(SecurityHeader) == 44 && sizeof(SecurityEntry) == 24);
+
+    Result writeFileSecurity(const Args& a, BootMemory::GroupAcl acl) {
+        using namespace idroid::darwin;
+        if (!a[2]) return {0};
+        struct { SecurityHeader header; SecurityEntry entries[2]; } output{};
+        uint64_t size = 0;
+        if (acl.rights || acl.children) {
+            output.header.magic = 0x012cc16d;
+            auto add = [&](uint32_t flags, uint32_t rights) {
+                auto& entry = output.entries[output.header.count++];
+                std::memcpy(entry.principal, groupPrefix, sizeof groupPrefix);
+                for (int i = 0; i < 4; ++i) entry.principal[15 - i] = uint8_t(acl.gid >> (8 * i));
+                entry.flags = flags;
+                entry.rights = rights;
+            };
+            if (acl.inherited) add(acl.children ? 0x71 : 0x11, acl.rights);
+            else {
+                if (acl.children) add(0x161, acl.children);
+                if (acl.rights) add(1, acl.rights);
+            }
+            size = sizeof(SecurityHeader) + output.header.count * sizeof(SecurityEntry);
+            uint64_t capacity;
+            if (!copyIn(a[3], &capacity, sizeof capacity)) return {EFAULT_, true};
+            if (capacity >= size && !copyOut(a[2], &output, size)) return {EFAULT_, true};
+        }
+        return copyOut(a[3], &size, sizeof size) ? Result{0} : Result{EFAULT_, true};
+    }
+
     Result changeExtendedMode(const Args& a, bool byPath) {
         using namespace idroid::darwin;
         // XNU kauth_filesec has a fixed header followed by acl_entrycount
         // entries. Never apply a mode or ownership change partially.
         constexpr uint32_t noId = UINT32_MAX - 100;
         if (a[4]) {
-            struct Header {
-                uint32_t magic;
-                uint8_t owner[16], group[16];
-                uint32_t count, flags;
-            } header{};
-            struct Entry { uint8_t principal[16]; uint32_t flags, rights; };
-            static_assert(sizeof(Header) == 44 && sizeof(Entry) == 24);
+            SecurityHeader header{};
+            BootMemory::GroupAcl acl{};
             if (!copyIn(a[4], &header, sizeof header)) return {EFAULT_, true};
             if (header.magic != 0x012cc16d || (header.count != UINT32_MAX && header.count > 128))
                 return {EINVAL_, true};
-            if (byPath) {
-                std::string path;
-                auto read = copyPath(a[0], path);
-                if (read.error) return read;
-            }
             if (ports.trace) std::fprintf(stderr, " filesec=%x/%x", header.count, header.flags);
+            if (uint32_t(a[1]) != noId || uint32_t(a[2]) != noId || uint32_t(a[3]) != UINT32_MAX ||
+                header.flags || (header.count != UINT32_MAX && header.count > 2)) return {ENOTSUP_, true};
+            // Only the DarwinDirectory group UUID form and grant-only entries
+            // are representable. Reject an entire list if any entry is unknown.
             if (header.count != UINT32_MAX) {
                 for (uint32_t i = 0; i < header.count; ++i) {
-                    Entry entry{};
+                    SecurityEntry entry{};
                     if (!copyIn(a[4] + sizeof header + i * sizeof entry, &entry, sizeof entry))
                         return {EFAULT_, true};
-                    if (ports.trace && i < 8) {
-                        std::fprintf(stderr, " ace=%x/%x/", entry.flags, entry.rights);
-                        for (auto byte : entry.principal) std::fprintf(stderr, "%02x", unsigned(byte));
-                    }
+                    if (std::memcmp(entry.principal, groupPrefix, sizeof groupPrefix) ||
+                        (entry.flags != 1 && entry.flags != 0x161) || !entry.rights ||
+                        (entry.rights & ~0x3ffeu)) return {ENOTSUP_, true};
+                    uint32_t gid = 0;
+                    for (size_t j = 12; j < 16; ++j) gid = (gid << 8) | entry.principal[j];
+                    if (gid > INT32_MAX || (i && gid != acl.gid)) return {ENOTSUP_, true};
+                    acl.gid = gid;
+                    auto& rights = entry.flags == 1 ? acl.rights : acl.children;
+                    if (rights) return {ENOTSUP_, true};
+                    rights = entry.rights;
+                    if (ports.trace) std::fprintf(stderr, " group-ace=%x/%x/%u", entry.flags, rights, gid);
                 }
             }
-            return {ENOTSUP_, true};
+            auto fd = byPath ? openFile(a[0], 0, true) : Result{a[0]};
+            if (fd.error) return fd;
+            auto result = files.setDirectoryAcl(fd.value, acl);
+            if (!result.error) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
+            if (byPath) files.close(fd.value);
+            return result;
         }
         if (uint32_t(a[1]) != noId || uint32_t(a[2]) != noId || uint32_t(a[3]) == UINT32_MAX)
             return {ENOTSUP_, true};
@@ -4552,13 +4596,10 @@ public:
             return files.listExtendedAttributes(a[0]);
         }
         case B_stat64_extended: case B_lstat64_extended: case B_fstat64_extended: {
-            auto result = statFile(a[0], a[1], number != B_fstat64_extended, AT_FDCWD_, number == B_lstat64_extended);
-            // XNU reports zero bytes if the vnode has no Darwin filesec.
-            // The guest mount provides Unix metadata and no Darwin ACL payload.
-            const uint64_t securitySize = 0;
-            if (!result.error && a[2] && !copyOut(a[3], &securitySize, sizeof securitySize))
-                return {EFAULT_, true};
-            return result;
+            BootMemory::GroupAcl acl{};
+            auto result = statFile(a[0], a[1], number != B_fstat64_extended, AT_FDCWD_,
+                                   number == B_lstat64_extended, &acl);
+            return result.error ? result : writeFileSecurity(a, acl);
         }
         case B_write: case B_write_nocancel: return transfer(a[0], a[1], a[2], true);
         case B_writev: case B_writev_nocancel: return transferVector(a[0], a[1], int32_t(a[2]), true);

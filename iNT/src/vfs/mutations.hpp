@@ -257,7 +257,9 @@ inline int dataRmdir(const std::filesystem::path& home, std::string_view path, b
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
                       std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false,
-                      const mutations::DirectoryCheck& check = {}) {
+                      const mutations::DirectoryCheck& check = {},
+                      const mutations::DirectoryCheck& addFile = {},
+                      const mutations::DirectoryCheck& addDirectory = {}) {
     using namespace idroid::darwin;
     mutations::Path oldPath(systemData), newPath(systemData);
     if (int e = oldPath.resolve(home, from, nullptr, false, check)) return e;
@@ -266,7 +268,8 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
-    if (int e = newPath.resolve(home, to, nullptr, false, check)) return e;
+    const auto& add = source.directory() ? addDirectory : addFile;
+    if (int e = newPath.resolve(home, to, nullptr, false, add ? add : check)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
     // Darwin checks for a missing swap target before exchanging names.
@@ -279,6 +282,11 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
                     source.info.nFileIndexLow == target.info.nFileIndexLow;
         if (exclusive && !same) return EEXIST_;
         if (source.directory() != target.directory()) return source.directory() ? ENOTDIR_ : EISDIR_;
+        if (check && add && !same) {
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (!GetFileInformationByHandle(newPath.parent, &info)) return mutations::error();
+            if (int e = check(newPath.parent, info, true)) return e;
+        }
     }
     // The destination is a single leaf relative to a pinned handle. Replace
     // atomically, preserving open descriptors on the old destination.

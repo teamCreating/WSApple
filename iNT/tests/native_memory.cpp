@@ -181,6 +181,32 @@ static void checkTimezoneLinks() {
         require(reader.open("/private/var/db/owned", O_DIRECTORY_).value == EACCES_);
         require(reader.change(Files::Change::unlink, file, AT_FDCWD_).value == EACCES_);
         require(!writer.setDataMode(folder.value, 0755).error);
+        // Container roots grant the systemusers group addition, but not
+        // removal. Full inherited permissions apply only to new children.
+        BootMemory::GroupAcl grant{299, 0x624, 0x3ffe};
+        require(!writer.setDirectoryAcl(folder.value, grant).error);
+        constexpr auto child = "/var/db/owned/Library";
+        require(reader.change(Files::Change::mkdir, child, AT_FDCWD_, 0700).value == EACCES_);
+        user.groups[1] = 299;
+        user.groupCount = 2;
+        reader.setDataIdentity(shared, user);
+        require(!reader.change(Files::Change::mkdir, child, AT_FDCWD_, 0700).error);
+        require(reader.change(Files::Change::unlink, file, AT_FDCWD_).value == EACCES_);
+        auto inheritedFile = writer.open("/var/db/owned/Library/item", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+        require(!inheritedFile.error);
+        writer.close(inheritedFile.value);
+        auto viaGroup = reader.open("/var/db/owned/Library/item", O_RDWR_);
+        require(!viaGroup.error);
+        reader.close(viaGroup.value);
+        auto childFd = reader.open(child, O_DIRECTORY_);
+        require(!childFd.error && reader.setDirectoryAcl(childFd.value, {}).value == EPERM_);
+        reader.close(childFd.value);
+        user.groupCount = 1;
+        reader.setDataIdentity(shared, user);
+        require(reader.open("/var/db/owned/Library/item", O_RDWR_).value == EACCES_);
+        require(!writer.change(Files::Change::unlink, "/var/db/owned/Library/item", AT_FDCWD_).error);
+        require(!writer.change(Files::Change::rmdir, child, AT_FDCWD_).error);
+        require(!writer.setDirectoryAcl(folder.value, {}).error);
         auto reopenedDir = reader.importDirectory(record);
         require(!reopenedDir.error && (reader.descriptorFlags(reopenedDir.value) & 1));
         auto relativeFile = reader.open("a", 0, false, int32_t(reopenedDir.value));

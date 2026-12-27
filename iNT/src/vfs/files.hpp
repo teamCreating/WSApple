@@ -532,9 +532,30 @@ public:
         owner->modeSet = true;
         return {0};
     }
-    mutations::DirectoryCheck directoryCheck(bool mutate) const {
-        if (!bootData || !hasSystemData() || !mounts.credentials.uid) return {};
-        return [this, mutate](HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, bool parent) -> int {
+    using GroupAcl = BootMemory::GroupAcl;
+    Result setDirectoryAcl(uint64_t fd, GroupAcl acl) {
+        using namespace idroid::darwin;
+        if (!files.contains(fd)) return {EBADF_, true};
+        if (readOnlyMount(fd)) return {EROFS_, true};
+        if (!bootData || !systemDataFile(fd)) return {ENOTSUP_, true};
+        if (mounts.credentials.uid) return {EPERM_, true};
+        BootMemory::FileOwner key{};
+        stat64_ info{};
+        if (auto result = stat(fd, info, &key); result.error) return result;
+        if ((info.mode & 0170000) != 0040000) return {ENOTSUP_, true};
+        BootMemory::Lock lock(*bootData);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = bootData->findOwner(key);
+        if (!owner) {
+            owner = bootData->insertOwner(key);
+            if (!owner) return {ENOSPC_, true};
+        }
+        owner->acl = acl;
+        return {0};
+    }
+    mutations::DirectoryCheck directoryCheck(uint32_t mutation, GroupAcl* inherited = nullptr) const {
+        if (!bootData || !hasSystemData() || (!mounts.credentials.uid && !inherited)) return {};
+        return [this, mutation, inherited](HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, bool parent) -> int {
             using namespace idroid::darwin;
             BootMemory::FileOwner key{};
             if (!GetFileInformationByHandleEx(handle, FileIdInfo, &key.id, sizeof key.id)) return mutations::error();
@@ -542,10 +563,15 @@ public:
             BootMemory::Lock lock(*bootData);
             if (!lock.owner) return EAGAIN_;
             auto owner = bootData->findOwner(key);
-            if (!owner || !owner->hasMode()) return 0;
+            if (!owner) return 0;
+            if (parent && inherited) *inherited = owner->acl.child(mutation == GroupAcl::addDirectory);
+            if (!mounts.credentials.uid || !owner->hasMode()) return 0;
             const auto shift = mounts.credentials.uid == owner->uid ? 6 : inDataGroup(owner->gid) ? 3 : 0;
-            const int need = parent && mutate ? 3 : 1;
-            return ((owner->privateMode >> shift) & need) == need ? 0 : EACCES_;
+            auto allowed = owner->privateMode >> shift;
+            auto grants = owner->acl.rights && inDataGroup(owner->acl.gid) ? owner->acl.rights : 0;
+            if (!(allowed & 1) && !(grants & GroupAcl::search)) return EACCES_;
+            if (parent && mutation && !(allowed & 2) && (grants & mutation) != mutation) return EACCES_;
+            return 0;
         };
     }
     Result change(Change operation, std::string_view path, int32_t dir,
@@ -563,11 +589,13 @@ public:
         if (bootData && hasSystemData()) {
             if (operation != Change::mkdir) {
                 auto e = mutations::remove(dataDirectory(), dataRelative(name), operation == Change::rmdir,
-                                           true, directoryCheck(true));
+                                           true, directoryCheck(GroupAcl::deleteChild));
                 return {uint32_t(e), e != 0};
             }
             mutations::Path item(true);
-            if (int e = item.resolve(dataDirectory(), dataRelative(name), nullptr, false, directoryCheck(true)))
+            GroupAcl inherited;
+            if (int e = item.resolve(dataDirectory(), dataRelative(name), nullptr, false,
+                                     directoryCheck(GroupAcl::addDirectory, &inherited)))
                 return {uint32_t(e), true};
             mutations::Item created;
             BootMemory::Lock lock(*bootData);
@@ -582,6 +610,7 @@ public:
             key.uid = mounts.credentials.uid;
             key.gid = mounts.credentials.gid;
             key.modeSet = mode.has_value();
+            key.acl = inherited;
             key.privateMode = mode.value_or(0);
             bootData->insertOwner(key);
             return {0};
@@ -597,7 +626,7 @@ private:
         namespace tx = mutations::txswap;
         mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
-        auto check = directoryCheck(true);
+        auto check = directoryCheck(GroupAcl::deleteChild | GroupAcl::addFile);
         if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName), nullptr, false, check))
             return {uint32_t(e), true};
         if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), nullptr, false, check))
@@ -668,7 +697,8 @@ public:
         if (second.error) return second;
         if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
-                                flags & exclusive, flags & swap, hasSystemData(), directoryCheck(true));
+                                flags & exclusive, flags & swap, hasSystemData(), directoryCheck(GroupAcl::deleteChild),
+                                directoryCheck(GroupAcl::addFile), directoryCheck(GroupAcl::addDirectory));
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -900,7 +930,10 @@ public:
             const bool fixedRoot = readOnlyMount ? base == mounts.bundle || base == mounts.runtime ||
                                                    base == mounts.sysroot : item.systemData && base == mounts.systemData;
             auto roots = fixedRoot ? &mountRoots : nullptr;
-            auto check = item.systemData ? directoryCheck(flags & O_CREAT_) : mutations::DirectoryCheck{};
+            GroupAcl inherited;
+            auto check = item.systemData ? directoryCheck(flags & O_CREAT_ ? GroupAcl::addFile : 0u,
+                                                          flags & O_CREAT_ ? &inherited : nullptr)
+                                         : mutations::DirectoryCheck{};
             if (int e = item.resolve(base, path, roots, firmware, check)) return {uint32_t(e), true};
             ULONG disposition = !(flags & O_CREAT_) ? FILE_OPEN : flags & O_EXCL_ ? FILE_CREATE : FILE_OPEN_IF;
             // Darwin permits an existing directory to be opened O_RDONLY
@@ -935,6 +968,11 @@ public:
                 if (existing && existing->hasMode() && uid) {
                     auto shift = uid == existing->uid ? 6 : inDataGroup(existing->gid) ? 3 : 0;
                     auto allowed = existing->privateMode >> shift;
+                    if (existing->acl.rights && inDataGroup(existing->acl.gid)) {
+                        if (existing->acl.rights & GroupAcl::read) allowed |= 4;
+                        if (existing->acl.rights & GroupAcl::addFile) allowed |= 2;
+                        if (existing->acl.rights & GroupAcl::search) allowed |= 1;
+                    }
                     if ((readable && !(allowed & 4)) || (writable && !(allowed & 2)) || (search && !(allowed & 1))) {
                         CloseHandle(h);
                         return {EACCES_, true};
@@ -944,6 +982,7 @@ public:
                     key.uid = uid;
                     key.gid = mounts.credentials.gid;
                     key.modeSet = privateMode.has_value();
+                    key.acl = inherited;
                     key.privateMode = privateMode.value_or(0);
                     // Capacity was reserved above while holding the same lock.
                     bootData->insertOwner(key);

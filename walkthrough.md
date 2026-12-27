@@ -3155,3 +3155,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:14:15 +08:00 | Decode Darwin extended permission requests before changing boot metadata
 
 对比42和43轮，容器根权限0755后设置 ACL 的 chmod_extended 调用未实现，部分子目录创建被拒。按本地 Darwin kauth.h 解析有界 filesec，支持不更改属主且无 ACL 的模式变更。拒绝畸形头及暂未支持的 ACL，不进行部分更新。回归测试在43宿主退出148，在44宿主 system_data 和 identity 均通过。
+
+## 2026-12-28 01:24:42 +08:00 | Apply container group ACLs to boot volume creation and inheritance
+
+第44轮19个容器提交 group UUID 末尾012b，固件 DarwinDirectory 对应 systemusers GID299。仅支持 root 设置单组许可 ACL，分离目录直接权限和子项继承，检查实际组成员，区分创建文件、创建目录、删除、覆盖并实现扩展 stat 往返。未支持的 ACL 格式继续报错。原生测试覆盖非成员拒绝、继承及删除限制，ARM64 测试在44宿主退出150，45宿主通过 system_data 和 identity。
