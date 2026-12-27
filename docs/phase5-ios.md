@@ -189,9 +189,14 @@ exit with an absent-path list leaves extracted files available for inspection.
 | DriverKit extensions | 12 | 12 / 12 |
 | Combined, deduplicated by executable path | 1,940 | 1,918 / 1,926 |
 
-The extractor also found 12,927 of 13,017 supporting files, including
+The extractor also found 15,150 of 15,240 supporting files, including
 top-level public and private framework metadata. Nine plugin directories
 contributed 1,025 files, 1,012 of them new to the run 31 inventory.
+For run 36, 24 more service directories brought the recursive inventory
+to 3,317 files, adding 2,223 distinct supporting paths. This includes
+eight replicatord client descriptors, 34 PerfPowerTelemetry reports and
+259 Trial namespace descriptors. AppPlaceholders contains wildcard names
+that cannot be extracted as Windows filenames and is outside these counts.
 All 11 SyncBundles and four SpringBoard plugins had standalone binaries.
 Of 34 UserEventPlugins, 33 had standalone binaries and AppleHDQGasGauge
 appeared in the dyld shared cache. Inventory alone cannot confirm loading.
@@ -276,6 +281,11 @@ IPC binaries, a 128-process limit and the original firmware job policy.
 Add `--policy-fileports` to select the pinned bridge and session daemon
 that share NECP policy state across authorized system services. This
 option requires expanded services and leaves guest networking offline.
+Use `--temp-fileports` for the newer pinned bridge with both remote send
+readiness and live fileports for unlinked temporary files. Its supervisor
+binds the suspended worker once, before resuming it. No native file name
+or handle is passed to guest code. A fileport in a queued message keeps
+the open file description alive, including its shared position.
 The GPU checks and deadline stay the same. Pinned replays reject these
 candidate overrides and check the root and host hashes before launching.
 The table uses host ticks from window startup to the matching visible GPU paint.
@@ -326,7 +336,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all34-host --expanded-services --send-possible `
+    --candidate-runtime build/regression-24C69-all36-host --expanded-services --temp-fileports `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -543,6 +553,42 @@ Appplaceholdersyncd trapped twice at `AppPlaceholderSync+0x2bfcc`.
 The run ended with
 `budget-timeout` (125) and no frame. Keep the pinned powerd and battery
 baseline unchanged.
+
+Run 35 used the run 34 firmware root with host `2b48f59`, SHA-256
+`415B18E75B9A727301E2267C055C211E40AC30F6B4AD0632EB15F3CA044C2295`.
+In biomed PID 41, two unlink operations were followed by successful
+fileport exports and imports. No Objective-C fatal messages occurred.
+Biomed PIDs 41 and 147 then encountered an unmapped read in the failure
+path of `setFileLimitWithError:` after `setrlimit(0x1008)` returned ENOSYS.
+Both exited with SIGKILL. Appplaceholdersyncd PID 162 reached the same
+trap as run 34. In all three captures the guest diagnostic at X0 was
+`Sandbox token not sent from container`. Run 34 shows containermanagerd
+replying to both clients before the traps. A reply alone does not establish
+whether the client received the required container access.
+
+The collector verified 132 of 724 daemon images and 471 of 471 port
+matches. Runningboardd received one message from SpringBoard. There was
+no confirmed direct reply. Powerd and audiomxd loaded, batteryintelligenced
+and powerexperienced did not spawn and AppleKeyStore readiness stayed
+false. Available memory reached 4,407 MB with 189 idle trims. No frame
+qualified before `budget-timeout` (125).
+
+Run 36 used host `9fff30c`, SHA-256
+`DCAFBDD53059F3995B41FC4EE36400B87135E3687F87833FB85A1D71D330A2C6`,
+and expanded root
+`dd2337c7de78c05c3db54a86f6e428e7a9bffbbb5f20497d3ef48288e1e67c1c`.
+Biomed set its soft descriptor limit first to 1,280 and then to 3,584
+with the new hard limit of 10,240. Both calls succeeded. Two workers
+subsequently trapped after exporting a linked, read-only Biome lock file
+returned ENOTSUP. Configd read 11 SystemConfiguration bundle manifests,
+then faulted twice at PC `0x1af70bae0`. Appplaceholdersyncd trapped once.
+The collector verified 134 of 724 daemon images and 481 of 481 port
+matches. Powerd and audiomxd loaded. Batteryintelligenced and
+powerexperienced had no spawn attempts. Applekeystored loaded but
+AppleKeyStore readiness remained false. Neither SpringBoard nor
+runningboardd logged a direct receive from the other. The run reached
+4,433 MB available with 187 idle trims and ended at `budget-timeout`
+(125) without a qualifying frame.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
