@@ -3143,3 +3143,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:44:18 +08:00 | Implement Darwin flock for shared guest file descriptions
 
 第39轮 biomed 等三个进程的27次 flock 返回 ENOSYS。复用跨进程区间锁表，以打开的文件描述为所有者，支持只读句柄独占、共享、非阻塞竞争、取消、dup 后最后关闭释放，保留 fcntl 的访问模式校验。原生跨进程测试通过。新 ARM64 客体在41宿主退出143，在42宿主通过 system_data 和 identity 两项测试。
+
+## 2026-12-28 00:45:51 +08:00 | Install D27AP CoreServices bundles and LaunchServices data from IPSW
+
+列出 OS 卷 CoreServices 全部1031个文件并补入缺失的804个，含 powerd 的断言配置、Trial、LaunchServices 初始数据库和 ReportCrashService。扣除已登记启动目标后，支持文件覆盖16601/16691，仍有8条可执行路径在固件中缺失。93项 Python 测试通过。未构造固件中不存在的 SystemVersion.bundle 或 FeatureFlags 覆盖项。

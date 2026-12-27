@@ -12,7 +12,7 @@ VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 DRIVERS = "System/Library/DriverExtensions"
 SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
-    "Accounts", "AppRemovalServices", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet",
+    "Accounts", "AppRemovalServices", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet", "CoreServices",
     "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
     "DuetKnowledgeBase", "EventTimingProfiles", "FeatureFlags", "HIDPlugins", "KerberosPlugins",
     "LifecyclePolicy", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
@@ -303,7 +303,9 @@ def populate(args):
         metadata.update(driver_resources(args))
         plugins = set(service_tree_files(os_listing(args, SERVICE_TREES, "-list-files")))
         print(f"Service configuration and plug-in resources: {len(plugins)}")
-        metadata.update(plugins)
+        # CoreServices includes both launch targets and their data. Count
+        # registered binaries only in the executable inventory.
+        metadata.update(plugins - paths)
         metadata.update(service_resources(args))
         metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
                          "/System/Library/DarwinDirectory/system/recordStore.data",

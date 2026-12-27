@@ -9,6 +9,9 @@ class ServicePaths(unittest.TestCase):
         paths = ["System/Library/replicatord/clientDescriptors/com.apple.placeholdersyncservicesd.client.plist",
                  "System/Library/PerfPowerTelemetry/MetadataReports/com.apple.powerexperienced.metadata.plist",
                  "System/Library/RunningBoard/runningboardEntitlementsConfiguration.plist",
+                 "System/Library/CoreServices/powerd.bundle/com.apple.powerd.assertiontimeouts.plist",
+                 "System/Library/CoreServices/com.apple.launchservices.lsd.csdb",
+                 "System/Library/CoreServices/XPCServices/ReportCrashService.xpc/ReportCrashService",
                  "System/Library/Trial/Defaults/config",
                  "System/Library/Trial/AllowedFactorsAndDefaults/config",
                  "System/Library/PrivateFrameworks/OSIntelligence.framework/"
@@ -18,6 +21,7 @@ class ServicePaths(unittest.TestCase):
         self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
         for invalid in ("System/Library/Trial/DefaultsBackup/config", "System/Library/replicatord2/file",
                         "System/Library/PrivateFrameworks/OSIntelligence.framework.old/file",
+                        "System/Library/CoreServicesBackup/powerd.bundle/Info.plist",
                         "System/Library/PrivateFrameworks/PowerExperience.framework/../other",
                         "System/Library/Sandbox/Profiles/../../other"):
             with self.assertRaises(ValueError):
