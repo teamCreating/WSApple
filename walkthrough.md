@@ -3171,3 +3171,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:39:42 +08:00 | Index live Mach no-senders notifications by kernel port object
 
 将每次发送后的全端口扫描改为遍历已注册 NO_SENDERS 的对象，保留对象顺序、阈值、发送权及在途检查、备份接管和销毁语义。新桥接库用独立哈希选项验证，旧基线不变。Rust IPC 40项和桥接36项通过，四种 trust_ports 模式及29项 Python 测试通过。性能效果需整机复测。
+
+## 2026-12-28 01:45:41 +08:00 | Separate reference-inferred IPC peers from observed boot waits
+
+第46轮未见暂存的显示消息无法单凭本轮定位。可选参考证据仅对相同映像、ID、长度及唯一且全部完成的审计回包进行角色映射，排除通用 XPC 消息。自动报告分开列出本轮与参考推断链，参考不完整仍保留本轮信息。33项测试通过。第46轮显示链候选为 SpringBoard→backboardd→launchd，不能由此断言死锁。

@@ -117,7 +117,7 @@ def expanded_reports(folder, reference):
     import boot_ipc_waits
     import springboard_progress
     for name, analyze, inputs in (
-        ("ipc-waits.json", boot_ipc_waits.analyze, (folder,)),
+        ("ipc-waits.json", boot_ipc_waits.analyze, (folder, reference if reference.is_dir() else None)),
         ("springboard-progress.json", springboard_progress.analyze, (reference, folder)),
     ):
         try:

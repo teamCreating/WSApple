@@ -56,6 +56,7 @@ class SpringBoardProgressTests(unittest.TestCase):
             self.assertEqual(report["comparison"]["first_meaningful_divergence"]["ended"], "run")
             waits = json.loads((candidate / "ipc-waits.json").read_text())
             self.assertEqual(waits["springBoard"][0]["pid"], 27)
+            self.assertEqual(waits["referenceEvidence"], "base")
             missing = progress.analyze(root / "missing", candidate)
             self.assertEqual(missing["comparison"]["first_meaningful_divergence"]["status"], "unavailable")
 

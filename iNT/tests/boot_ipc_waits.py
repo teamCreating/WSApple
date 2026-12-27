@@ -1,6 +1,6 @@
 """Summarize WSM Mach waits at the cut-off of one phase5a evidence directory.
 
-Usage: python boot_ipc_waits.py build/phase5a-all-43
+Usage: python boot_ipc_waits.py build/phase5a-all-46 [--reference build/phase5a-battery-06]
 Only reads archived stderr logs and optional phase5a.json. No global clock is
 assumed. All port names, message IDs and Mach results are hexadecimal strings.
 """
@@ -38,9 +38,12 @@ def packed(line):
 
 
 class Process:
-    def __init__(self, pid, path, roles):
+    def __init__(self, pid, path, roles, reference_keys=()):
         self.pid, self.path, self.roles = pid, path, roles
         self.name = "launchd" if pid == 1 else None
+        self.image_path = None
+        self.reference_keys = reference_keys
+        self.completed = defaultdict(list)
         self.version = 1 if pid == 1 else None
         self.task = None
         self.lines = 0
@@ -71,6 +74,7 @@ class Process:
                 if "system-image" in line and (m := IMAGE.search(line)) and int(m[1]) == self.pid:
                     # xpcproxy exec resets thread and port namespaces.
                     self.version, self.name = int(m[2]), m[3].rsplit("/", 1)[-1]
+                    self.image_path = m[3]
                     self.split.clear()
                     self.waits.clear()
                     self.deferred.clear()
@@ -164,6 +168,10 @@ class Process:
             req, response = wait["request"], wait.get("replyStage")
             if not req or not response or req["reply"] != wait["receive"]:
                 continue
+            if (self.reference_keys and result == "0" and req["sentLine"] and "notification" not in wait
+                    and (self.image_path, req["id"], req["size"]) in self.reference_keys):
+                self.completed[self.version, req["id"], req["size"]].append(
+                    dict(requestLine=req["line"], wakeLine=n, **response))
             key = self.version, req["destination"], req["id"]
             self.history[key][response["auditPid"]] += 1
             samples = self.samples[key]
@@ -211,7 +219,7 @@ def identify(proc, request, processes, index):
     return evidence
 
 
-def analyze(root):
+def read_run(root, reference_keys=()):
     root = Path(root)
     roles = defaultdict(list)
     manifest = root / "phase5a.json"
@@ -229,10 +237,81 @@ def analyze(root):
         raise ValueError("No startup.stderr.log or workers/<pid>.stderr.log found")
     processes, index = {}, defaultdict(list)
     for pid, path in sorted(paths.items()):
-        proc = processes[pid] = Process(pid, path, roles[pid])
+        proc = processes[pid] = Process(pid, path, roles[pid], reference_keys)
         proc.parse()
         for signature, events in proc.received.items():
             index[signature].extend((pid, event) for event in events)
+    return processes, index
+
+
+def reference_peer(reference, source_path, request, current, baseline, index):
+    """Require all reference sends to have consistent, audited receipts and wakes."""
+    mid, size = request["id"], request["size"]
+    senders = [p for p in baseline.values() if p.image_path == source_path]
+    if len(senders) != 1:
+        return
+    sender = senders[0]
+    key = sender.version, mid, size
+    replies = sender.completed.get(key, [])
+    receipts = index.get((sender.pid, *key), [])
+    if not replies or len(replies) != sender.sends[key] or len(replies) != len(receipts):
+        return
+    reply = replies[0]
+    target = baseline.get(reply["auditPid"])
+    if not target or any(r["auditPid"] != target.pid or r["auditVersion"] != target.version
+                         or r["id"] != reply["id"] or (target.task is not None and r["senderTask"] != target.task)
+                         for r in replies):
+        return
+    if any(pid != target.pid or e["version"] != target.version
+           or (sender.task is not None and e["task"] != sender.task) for pid, e in receipts):
+        return
+    # PID 1 is the boot supervisor. Workers must match full executable
+    # paths, plus the launchd label when known. Never translate port names.
+    if target.pid == 1:
+        matches = [current[1]] if 1 in current else []
+        role = "launchd"
+    elif target.image_path and len(target.roles) <= 1:
+        role = target.roles[0] if target.roles else None
+        matches = [p for p in current.values() if p.image_path == target.image_path
+                   and (role is None or p.roles == [role])]
+    else:
+        return
+    if len(matches) != 1:
+        return
+    peer = matches[0]
+    return dict(source="reference_only", confidence="repeated" if len(replies) > 1 else "single_sample",
+                peerPid=peer.pid, role=role or peer.name, peerImage=peer.image_path,
+                signature=dict(senderImage=source_path, id=mid, size=size),
+                reference=dict(evidence=Path(reference).name, senderPid=sender.pid, peerPid=target.pid,
+                               matchedCount=len(replies), firstRequestLine=reply["requestLine"],
+                               firstStageLine=receipts[0][1]["line"], firstReplyLine=reply["line"],
+                               firstWakeLine=reply["wakeLine"], replyId=reply["id"]))
+
+
+def add_reference(report, processes, reference):
+    # Generic XPC envelope IDs cannot identify a service by message size.
+    unknown = [w for w in report["pending"] if w["status"] == "no_audited_reply_observed"
+               and not w["peer"]["candidatePids"] and processes[w["pid"]].image_path
+               and w["request"]["id"] not in ("10000000", "20000000", "40000000", "77303074")]
+    keys = {(processes[w["pid"]].image_path, w["request"]["id"], w["request"]["size"]) for w in unknown}
+    baseline, index = read_run(reference, keys)
+    for wait in unknown:
+        source = processes[wait["pid"]]
+        peer = reference_peer(reference, source.image_path, wait["request"], processes, baseline, index)
+        if peer:
+            wait["referencePeer"] = peer
+    report["referenceEvidence"] = Path(reference).name
+    report["springBoardReferenceChains"] = [
+        chain for chain in candidate_chains(report["springBoard"], report["pending"], True)
+        if chain not in report["springBoardCandidateChains"]]
+    report["limits"].append(
+        "Reference chains include inferred edges. Sample counts describe the reference only, "
+        "not delivery or a verified receiver in this run. Generic XPC envelopes are excluded.")
+
+
+def analyze(root, reference=None):
+    root = Path(root)
+    processes, index = read_run(root)
     pending, summaries, board, targets = [], [], [], Counter()
     for pid, proc in processes.items():
         summaries.append(proc.summary())
@@ -265,13 +344,43 @@ def analyze(root):
                            firstResponses=proc.samples[version, port, mid])
                       for (version, port, mid), counts in proc.history.items() if version == proc.version]
             board.append(dict(pid=pid, exchanges=groups))
+    report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
+                  unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
+                  limits=[
+                    "Trace cut-off, not proof of deadlock. Chains join process-level waits, not causal threads.",
+                    "Ports are local hex names. Sender is a session task, audit-pid a guest PID. Lines are per file.",
+                    "A peer is inferred from prior audited reply-port traffic and/or caller PID, version, ID and size.",
+                    "recv is staging only. deliver is optional. Repeated signatures and queue order can be ambiguous.",
+                    "Only pending thread waits paired with mach_msg2 sends are requests. Other waits include idle listeners.",
+                    "Wake result 10004004 is MACH_RCV_TOO_LARGE. A staged message need not have reached guest code."
+                  ])
+    if reference is not None:
+        if root.resolve() == Path(reference).resolve():
+            raise ValueError("Reference and current evidence must be different directories")
+        try:
+            add_reference(report, processes, reference)
+        except (OSError, ValueError) as error:
+            # A missing or partial reference must not hide current waits.
+            report["referenceError"] = str(error)
+    return report
+
+
+def candidate_chains(board, pending, include_reference=False):
+    edges = defaultdict(set)
+    for wait in pending:
+        if wait["status"] != "no_audited_reply_observed":
+            continue
+        peer = wait["peer"].get("peerPid")
+        if peer is None and include_reference:
+            peer = wait.get("referencePeer", {}).get("peerPid")
+        if peer is not None:
+            edges[wait["pid"]].add(peer)
     chains = []
     for sb in board:
         stack = [[sb["pid"]]]
         while stack:
             chain = stack.pop()
-            peers = {p["peer"]["peerPid"] for p in pending if p["pid"] == chain[-1]
-                     and "peerPid" in p["peer"] and p["status"] == "no_audited_reply_observed"}
+            peers = edges[chain[-1]]
             if not peers and len(chain) > 1:
                 chains.append(chain)
             for peer in sorted(peers):
@@ -279,23 +388,15 @@ def analyze(root):
                     chains.append(chain + [peer])
                 else:
                     stack.append(chain + [peer])
-    return dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
-                unansweredByCandidatePid=dict(targets), springBoardCandidateChains=chains,
-                limits=[
-                    "Trace cut-off, not proof of deadlock. Chains join process-level waits, not causal threads.",
-                    "Ports are local hex names. Sender is a session task, audit-pid a guest PID. Lines are per file.",
-                    "A peer is inferred from prior audited reply-port traffic and/or caller PID, version, ID and size.",
-                    "recv is staging only. deliver is optional. Repeated signatures and queue order can be ambiguous.",
-                    "Only pending thread waits paired with mach_msg2 sends are requests. Other waits include idle listeners.",
-                    "Wake result 10004004 is MACH_RCV_TOO_LARGE. A staged message need not have reached guest code."
-                ])
+    return chains
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path)
+    parser.add_argument("--reference", type=Path, help="Optional completed baseline run")
     args = parser.parse_args()
     try:
-        print(json.dumps(analyze(args.evidence), indent=2))
+        print(json.dumps(analyze(args.evidence, args.reference), indent=2))
     except (OSError, ValueError) as error:
         parser.error(str(error))

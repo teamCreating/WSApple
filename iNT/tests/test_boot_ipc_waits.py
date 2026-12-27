@@ -30,6 +30,10 @@ def recv(port, pid, task, version, mid="40000000", size=328):
             f"audit-pid={pid} audit-uid=0 audit-gid=0 audit-version={version} ")
 
 
+def rpc(mid, size, port="3503"):
+    return send(size, split=False).replace("40000000", mid).replace("3503", port)
+
+
 class WaitTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -116,6 +120,74 @@ class WaitTests(unittest.TestCase):
         report = json.loads(out)
         self.assertEqual(report["pending"], [])
         self.assertEqual(report["springBoard"][0]["pid"], 27)
+
+    def reference_fixture(self):
+        ref = self.root / "reference"
+        (ref / "workers").mkdir(parents=True)
+        self.write(1, ["system-init=verified kernel-parent"])
+        self.write(27, self.sb + [rpc("5b9175", 24)])
+        self.write(58, identity(58, "backboardd", 151, 156) + [rpc("40000191", 168)])
+        for directory, pid in ((self.root, 58), (ref, 19)):
+            info = {"services": {"com.apple.backboardd": {"attempts": [{"pid": pid}]}}}
+            (directory / "phase5a.json").write_text(json.dumps(info), encoding="utf-8")
+        (ref / "startup.stderr.log").write_text(recv("2903", 19, 117, 30, "40000191", 168), encoding="utf-8")
+        sb = identity(18, "SpringBoard", 19, 116) + [
+            rpc("5b9175", 24, "4503"),
+            recv("2303", 19, 117, 30, "5b91d9", 60) + "resumed thread=1 -> 0"] * 2
+        bb = identity(19, "backboardd", 30, 117) + [recv("17703", 18, 116, 19, "5b9175", 24)] * 2 + [
+            rpc("40000191", 168, "1503"),
+            recv("2303", 1, 100, 1, "20000000", 64) + "resumed thread=1 -> 0"]
+        for pid, lines in ((18, sb), (19, bb)):
+            (ref / "workers" / f"{pid}.stderr.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return ref
+
+    def test_reference_maps_role_not_pid_or_port_and_preserves_direct_report(self):
+        ref = self.reference_fixture()
+        direct = ipc.analyze(self.root)
+        out = subprocess.check_output([sys.executable, "-B", ipc.__file__, str(self.root), "--reference", str(ref)])
+        report = json.loads(out)
+        self.assertEqual(report["springBoardCandidateChains"], direct["springBoardCandidateChains"])
+        self.assertEqual(report["springBoardReferenceChains"], [[27, 58, 1]])
+        row = report["pending"][0]
+        self.assertEqual(row["peer"]["candidatePids"], [])
+        self.assertEqual(row["referencePeer"]["peerPid"], 58)
+        self.assertEqual(row["referencePeer"]["reference"]["peerPid"], 19)
+        self.assertEqual(row["referencePeer"]["role"], "com.apple.backboardd")
+        self.assertEqual(row["referencePeer"]["confidence"], "repeated")
+        self.assertEqual(report["pending"][1]["referencePeer"]["confidence"], "single_sample")
+        self.assertNotIn("referenceEvidence", direct)
+
+    def test_reference_does_not_override_current_stage(self):
+        ref = self.reference_fixture()
+        self.write(103, self.cf + [recv("5903", 27, 125, 28, "5b9175", 24)])
+        report = ipc.analyze(self.root, ref)
+        self.assertEqual(report["springBoardCandidateChains"], [[27, 103]])
+        self.assertNotIn("referencePeer", report["pending"][0])
+
+    def test_reference_requires_exact_sender_path_and_unambiguous_peer(self):
+        ref = self.reference_fixture()
+        self.write(27, [s.replace("/usr/bin/", "/other/") for s in self.sb] + [rpc("5b9175", 24)])
+        self.assertEqual(ipc.analyze(self.root, ref)["springBoardReferenceChains"], [])
+        self.write(27, self.sb + [rpc("5b9175", 24)])
+        self.write(59, identity(59, "backboardd", 152, 157))
+        (self.root / "phase5a.json").unlink()
+        (ref / "phase5a.json").unlink()
+        self.assertEqual(ipc.analyze(self.root, ref)["springBoardReferenceChains"], [])
+
+    def test_reference_rejects_nonmatching_stage_and_bad_wake(self):
+        ref = self.reference_fixture()
+        log = ref / "workers/18.stderr.log"
+        original = log.read_text(encoding="utf-8")
+        for text in (original.replace("thread=1 -> 0", "thread=1 -> 10004004", 1),
+                     original.replace("audit-pid=19 ", "audit-pid=18 ", 1),
+                     original.replace("sender=117 ", "sender=999 ", 1)):
+            log.write_text(text, encoding="utf-8")
+            self.assertNotIn("referencePeer", ipc.analyze(self.root, ref)["pending"][0])
+        log.write_text(original, encoding="utf-8")
+        log = ref / "workers/19.stderr.log"
+        log.write_text(log.read_text(encoding="utf-8").replace("audit-version=19", "audit-version=18", 1),
+                       encoding="utf-8")
+        self.assertNotIn("referencePeer", ipc.analyze(self.root, ref)["pending"][0])
 
 
 if __name__ == "__main__":
