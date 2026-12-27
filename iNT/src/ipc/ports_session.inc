@@ -418,6 +418,15 @@ void bindLocalHandoff(uint32_t name, uint32_t destination) {
                             name, destination, bool(peer.shared));
 }
 
+bool canTransferReceiver(const Port& port, uint32_t consumed) const {
+    if (!port.movable || !port.queue.empty()) return false;
+    if (port.inFlight == unsigned(port.watchPid != 0)) return true;
+    // A launch watch and outstanding send copies can coexist. Keep a
+    // backed local alias for those copies after handing off the receiver.
+    return systemTransport() && port.watchPid && port.inFlight > 1 &&
+           port.sends > consumed && !port.reservedReplies && !port.queuedOnce;
+}
+
 template<class Guest>
 std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::optional<uint32_t> count,
                                    std::vector<uint8_t>& aux, const ReceivePlan& plan) {
@@ -706,9 +715,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
             // existing local send-once alias is consumed in commitShared.
             if (d[10] == moveReceive || d[10] == makeSend || (d[10] == 21 && systemTransport())) {
                 if (d[10] == moveReceive) {
-                    // A launch watch retains a send reference until the service
-                    // takes ownership. Other local transfers still pin the port.
-                    if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0)) {
+                    if (!canTransferReceiver(port, 0)) {
                         if (trace) std::fprintf(stderr, " receive-right=%x movable=%d queued=%zu refs=%u watch=%u",
                             name, port.movable, port.queue.size(), port.inFlight, port.watchPid);
                         return MACH_SEND_INVALID_RIGHT;
@@ -736,6 +743,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
     }
     for (auto [_, targetName] : packet->localOnce)
         if (std::ranges::find(moved, targetName) != moved.end()) return MACH_SEND_INVALID_RIGHT;
+    // Later descriptors can consume the last visible send reference.
+    for (auto name : moved)
+        if (used.contains(name) && !canTransferReceiver(ports.at(name), used.at(name)))
+            return MACH_SEND_INVALID_RIGHT;
     // The private WSM kernel snapshots the authenticated task at enqueue.
     // Do not put identity data in the guest-controlled auxiliary vector.
     // A full queue can belong to a service on another thread of this
@@ -852,7 +863,7 @@ uint32_t retryShared(SendWait& packet) {
     }
     for (auto name : packet.moved) {
         auto& port = ports.at(name);
-        if (!port.movable || !port.queue.empty() || port.inFlight != unsigned(port.watchPid != 0))
+        if (!canTransferReceiver(port, packet.used.contains(name) ? packet.used.at(name) : 0))
             return MACH_SEND_INVALID_RIGHT;
     }
     return packet.enqueue(packet.aux, 0, trace);

@@ -1932,6 +1932,38 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    // A watched service can check in while a local queue holds a send copy.
+    {
+        guest.words[0] = 0x18; // MPO_IMPORTANCE_RECEIVER | MPO_INSERT_SEND_RIGHT
+        guest.words[1] = guest.words[2] = guest.words[3] = 0;
+        CHECK(!trap(M__kernelrpc_mach_port_construct_trap, {task, 0, 0, 16}));
+        const auto listener = guest.words[4];
+        const auto carrier = trap(M_mach_reply_port);
+        CHECK(app.canWatch(listener));
+        app.watch(listener, 81);
+        const uint32_t copy[]{0x80000014, 40, carrier, 0, 0, 90, 1, listener, 0, 19 << 16};
+        std::memcpy(guest.words, copy, sizeof copy);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof copy}));
+        const uint32_t both[]{0x80000013, 52, port, 0, 0, 91, 2, listener, 0, 16 << 16,
+                              listener, 0, 17 << 16};
+        std::memcpy(guest.words, both, sizeof both);
+        CHECK(trap(M_mach_msg_trap, {0, 1, sizeof both}) == MACH_SEND_INVALID_RIGHT);
+        CHECK(app.canReceive(listener));
+        const uint32_t move[]{0x80000013, 40, port, 0, 0, 92, 1, listener, 0, 16 << 16};
+        std::memcpy(guest.words, move, sizeof move);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof move}) && take(92));
+        const auto raw = word(7);
+        CHECK(raw && !app.canReceive(listener));
+        app.unwatch(81);
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, carrier}));
+        CHECK(guest.words[7] == listener && portRefs(app, guest, task, reply, listener, 0, 2));
+        const uint32_t ping[]{19, 24, listener, 0, 0, 93};
+        std::memcpy(guest.words, ping, sizeof ping);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof ping}));
+        wire.resize(512);
+        CHECK(!supervisor.poll(raw, wire, aux) && word(5) == 93);
+        CHECK(!supervisor.call(SessionIpc::destroy, raw));
+    }
     // The first export makes a send right only for the peer. A later local
     // MAKE_SEND must be transferable through that same WSM endpoint.
     for (bool localMessage : {false, true}) {
