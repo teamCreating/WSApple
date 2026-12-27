@@ -3662,6 +3662,8 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
+                if (children && children->limit() > 64 && paths.systemParent == 1 && !foregroundApplication)
+                    ports.enableIdleBootPolling();
                 if ((paths.systemService || paths.systemApplication) && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(

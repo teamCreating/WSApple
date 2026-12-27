@@ -38,6 +38,25 @@ struct PurgeState {
     LONG* control() { return prefix ? static_cast<LONG*>(prefix.get()) : &mode; }
 };
 
+// Private boot queues signal an auto-reset event on an empty-to-nonempty
+// transition. Keep polling as a fallback for rights changes without a wake.
+struct BootQueueCadence {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point probe{};
+    unsigned quiet = 0;
+    void reset() { quiet = 0; }
+    std::chrono::milliseconds interval(Clock::time_point now, bool idle) {
+        probe = now + std::chrono::milliseconds(3);
+        quiet = idle ? std::min(quiet + 1, 7u) : 0;
+        return std::chrono::milliseconds(3u << (quiet < 4 ? 0 : quiet - 4));
+    }
+    bool signalled(Clock::time_point now, HANDLE event) {
+        if (quiet <= 4 || now < probe || !event) return false;
+        probe = now + std::chrono::milliseconds(3);
+        return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    }
+};
+
 class Ports {
     enum class Sender { normal, trustd, client, session };
     static constexpr uint32_t trustPid = 2, trustUid = 282;
@@ -2338,7 +2357,8 @@ public:
     HANDLE messageEvent() const {
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
-    void messageSignalled() { sessionPoll = Clock::now(); }
+    void enableIdleBootPolling() { idleBootPolling = true; }
+    void messageSignalled() { queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;
         next = std::min(next, sendPoll);

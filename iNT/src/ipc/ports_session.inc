@@ -29,6 +29,8 @@ struct SessionReply {
 };
 std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
+BootQueueCadence queueCadence;
+bool idleBootPolling = false;
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool taskNameBroker = false;
@@ -936,7 +938,8 @@ bool canPollQueue(const Port& port) const {
 
 struct BootWatch { uint32_t name; Port* port; };
 
-void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
+bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
+    bool idle = true;
     uint32_t names[SessionIpc::maxStatuses], fields[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
@@ -951,6 +954,7 @@ void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
     const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
     for (size_t i = 0; i < batch.size(); ++i) {
         auto& port = *batch[i].port;
+        if (fields[i] == SessionIpc::sendReadiness) idle = false;
         if (fields[i] == SessionIpc::rightType || fields[i] == SessionIpc::sendReadiness) {
             auto type = mixed ? counts[2*i] : session.call(SessionIpc::type, port.shared);
             if (type == idroid::ipc::TYPE_DEAD_NAME) dead.push_back(batch[i].name);
@@ -961,16 +965,25 @@ void checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
         // An earlier NO_SENDERS in this batch can have filled a local queue.
         if (!canPollQueue(port)) continue;
         port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
+        if (port.pendingMessages) idle = false;
         if (!port.pendingMessages && fields[i] == SessionIpc::queueAndSenders &&
             !port.sends && !port.inFlight && port.noSenders &&
-            !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared)))
+            !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared))) {
+            idle = false;
             notify(std::exchange(port.noSenders, 0u), 70, port.makeCount);
+        }
     }
+    return idle && mixed;
 }
 
 void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
-    if (!requested && now < sessionPoll) return;
+    if (!requested && now < sessionPoll) {
+        // A runnable worker may never enter the scheduler's event wait.
+        if (!idleBootPolling || !queueCadence.signalled(now, session.wakeEvent())) return;
+        queueCadence.reset();
+    }
+    if (requested) queueCadence.reset();
     if (!requested) sessionPoll = Clock::time_point::max();
     auto next = now + std::chrono::milliseconds(3);
     std::vector<uint8_t> bytes, aux;
@@ -983,11 +996,12 @@ void pollShared(uint32_t requested = 0) {
         }
     }
     std::array<BootWatch, SessionIpc::maxStatuses> batch;
+    bool idle = sessionOnce.empty() && senders.empty();
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
         if (count == batch.size()) {
-            checkBootQueues(batch, dead);
+            idle &= checkBootQueues(batch, dead);
             count = 0;
         }
     };
@@ -1275,7 +1289,9 @@ void pollShared(uint32_t requested = 0) {
         // the rest of a known burst ready without pulling it out of WSM.
         if (pending > 1) port.pendingMessages = pending - 1;
     }
-    if (count) checkBootQueues(std::span(batch).first(count), dead);
+    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead);
+    if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next)
+        sessionPoll = now + queueCadence.interval(now, idle && dead.empty());
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive
         // rights and queued data, but retire remote aliases exactly once.

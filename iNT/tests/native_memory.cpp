@@ -246,6 +246,19 @@ static void checkTimezoneLinks() {
 }
 
 static void checkKernelEvents(const Image& image, Bytes bytes) {
+    {
+        using namespace std::chrono_literals;
+        BootQueueCadence cadence;
+        auto now = BootQueueCadence::Clock::now();
+        IpcHandle wake(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        require(wake && SetEvent(wake.get()));
+        for (int i = 0; i < 4; ++i) require(cadence.interval(now, true) == 3ms);
+        for (auto delay : {6ms, 12ms, 24ms, 24ms}) require(cadence.interval(now, true) == delay);
+        require(!cadence.signalled(now + 2ms, wake.get()));
+        require(cadence.signalled(now + 3ms, wake.get()));
+        require(!cadence.signalled(now + 6ms, wake.get()));
+        require(cadence.interval(now + 7ms, false) == 3ms);
+    }
     using namespace idroid::gen;
     using namespace idroid::darwin;
     GuestSocket queue(32);

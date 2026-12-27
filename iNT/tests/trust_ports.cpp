@@ -2989,6 +2989,7 @@ static int bootExplicitTaskNames() {
     }
     Service rx(receiver.pid);
     CHECK(!rx.start(grant, receiver));
+    rx.ports.enableIdleBootPolling();
     auto& msg = rx.guest.words;
     auto receive = [&](uint32_t name, uint32_t capacity = sizeof(Guest::words)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
