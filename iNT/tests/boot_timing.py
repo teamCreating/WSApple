@@ -16,23 +16,37 @@ POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+)
                   rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+))?)?")
 
 
+CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
+              "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
+CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS))
+
+
+def cpu_sample(line):
+    match = CPU.fullmatch(line.rstrip())
+    return dict(zip(CPU_FIELDS, map(int, match.groups()))) if match else None
+
+
 def workers(folder):
-    identities, snapshots = set(), {}
+    identities, snapshots, cpu = set(), {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
             continue
+        version = None
         with path.open("rb") as stream:
-            for line in stream:
+            for number, line in enumerate(stream, 1):
                 if line.startswith(b"system-image "):
                     match = IMAGE.fullmatch(line.rstrip().decode(errors="replace"))
+                    version = int(match[5]) if match and match[1] == pid else None
                     if (match and match[1] == pid and match.group(2, 3, 4) == ("1", "501", "501")
                             and match[6] == "1" and match[7] == TARGETS["com.apple.SpringBoard"]):
                         identities.add((int(pid), int(match[5])))
                 elif line.startswith(b"iUWPBootPoll ") and (m := POLL.fullmatch(line.rstrip())):
                     keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered")
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
-    return identities, snapshots
+                elif version and line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
+                    cpu.setdefault(pid, {})[str(version)] = dict(sample, line=number)
+    return identities, snapshots, cpu
 
 
 def counts():
@@ -55,13 +69,15 @@ def spawn_pressure(folder):
 
 
 def analyze(folder):
-    identities, snapshots = workers(folder)
+    identities, snapshots, cpu = workers(folder)
     windows = {}
     previous = anchor = divisor = None
     pending = counts()
     with (folder / "startup.stderr.log").open("rb") as stream:
-        for line in stream:
-            if m := DIVISOR.match(line):
+        for number, line in enumerate(stream, 1):
+            if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
+                cpu["1"] = {"launchd": dict(sample, line=number)}
+            elif m := DIVISOR.match(line):
                 if previous is not None and divisor != int(m[1]):
                     raise ValueError("clock divisor changed")
                 divisor = int(m[1])
@@ -97,7 +113,9 @@ def analyze(folder):
                 spawnPressure=spawn_pressure(folder),
                 pressureScope="Recent launchd spawn errors only. Table exhaustion is counted independently. "
                               "An image may have been verified on a different attempt.",
-                springboardIdentities=sorted(identities), pollSamples=snapshots)
+                springboardIdentities=sorted(identities), pollSamples=snapshots,
+                cpuSamples=cpu, cpuScope="Last complete sample by PID and image version. Host process CPU "
+                "includes earlier execs. Elapsed and overlapping phase times include preemption and waits.")
 
 
 if __name__ == "__main__":

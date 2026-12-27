@@ -45,6 +45,25 @@ class TimingTests(unittest.TestCase):
             report = analyze(root)
             self.assertEqual(report["spawnPressure"], {"com.apple.dmd": dict(errorLines=[4], imageVerified=True)})
 
+    def test_cpu_samples_keep_exec_boundaries_and_skip_partial_records(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            marker = "system-image pid=24 parent=1 uid=501 gid=501 version={} platform=1 path=/usr/libexec/lsd\n"
+            sample = ("iUWPBootCpu host=42 elapsed_ms=5001 process_cpu_ms={} emu_ms=4000 translation_ms=1800 "
+                      "interrupt_ms=500 scheduler_ms=200 wait_ms=100 blocks=777 pages=87 tlb_fills=90\n")
+            (root / "startup.stderr.log").write_text(sample.format(42))
+            (root / "workers/24.stderr.log").write_text(
+                sample.format(1) + marker.format(2) + sample.format(30) + marker.format(3) +
+                sample.format(100) + sample.format(120) + sample.format(200)[:-8] + "\n" +
+                marker.format(4).replace("pid=24", "pid=25") + sample.format(300))
+            cpu = analyze(root)["cpuSamples"]
+            self.assertEqual(cpu["1"]["launchd"]["process_cpu_ms"], 42)
+            self.assertEqual(set(cpu["24"]), {"2", "3"})
+            self.assertEqual(cpu["24"]["2"]["process_cpu_ms"], 30)
+            self.assertEqual(cpu["24"]["3"]["process_cpu_ms"], 120)
+            self.assertEqual(cpu["24"]["3"]["line"], 6)
+
     def test_bad_clock(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
