@@ -80,6 +80,21 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(set(loads["24"]), {"19"})
             self.assertEqual(loads["24"]["19"]["load_us"], 23)
 
+    def test_host_probe_does_not_replace_first_guest_clear(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("boot-gpu-probe clear=1 elapsed_ms=71\n")
+            (root / "workers/58.stderr.log").write_text(
+                "system-image pid=58 parent=1 uid=501 gid=501 version=27 platform=1 path=/usr/libexec/backboardd\n"
+                "pc=a system-gpu pid=59 clear=1x1 result=1 kr=0\n"
+                "pc=b system-gpu pid=58 clear=1x1 result=0 lock-ms=10001 reply-ms=0 status=258 kr=5\n"
+                "pc=c system-gpu pid=58 clear=1x1 result=1 kr=0\n")
+            report = analyze(root)
+            self.assertEqual(report["gpuProbe"], dict(result=1, elapsedMs=71, line=1))
+            self.assertEqual(report["firstWorkerClears"], {"58": {"27": dict(
+                attempts=2, line=3, result=0, lockMs=10001, replyMs=0, status=258)}})
+
     def test_bad_clock(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

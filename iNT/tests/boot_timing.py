@@ -26,13 +26,18 @@ LOAD_FIELDS = ("pid", "version", "initial", "creation_age_us", "prepare_us", "im
 LOAD = re.compile(b"iUWPWorkerLoad " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in LOAD_FIELDS))
 
 
+GPU_PROBE = re.compile(rb"boot-gpu-probe clear=([01]) elapsed_ms=(\d{1,20})")
+GPU_CLEAR = re.compile(rb" system-gpu pid=(\d{1,10}) clear=1x1 result=([01])"
+                       rb"(?: lock-ms=(\d{1,20}) reply-ms=(\d{1,20}) status=(\d{1,10}))?(?= |$)")
+
+
 def cpu_sample(line):
     match = CPU.fullmatch(line.rstrip())
     return dict(zip(CPU_FIELDS, map(int, match.groups()))) if match else None
 
 
 def workers(folder):
-    identities, snapshots, cpu, loads = set(), {}, {}, {}
+    identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
@@ -54,7 +59,15 @@ def workers(folder):
                 elif version and line.startswith(b"iUWPWorkerLoad ") and (m := LOAD.fullmatch(line.rstrip())):
                     if m[1].decode() == pid and int(m[2]) == version and m[3] in (b"0", b"1"):
                         loads.setdefault(pid, {})[str(version)] = dict(zip(LOAD_FIELDS, map(int, m.groups())))
-    return identities, snapshots, cpu, loads
+                elif version and b" system-gpu pid=" in line and (m := GPU_CLEAR.search(line.rstrip())):
+                    if m[1].decode() == pid:
+                        entry = clears.setdefault(pid, {}).setdefault(str(version), {"attempts": 0})
+                        entry["attempts"] += 1
+                        if entry["attempts"] == 1:
+                            entry.update(line=number, result=int(m[2]))
+                            if m[3]:
+                                entry.update(lockMs=int(m[3]), replyMs=int(m[4]), status=int(m[5]))
+    return identities, snapshots, cpu, loads, clears
 
 
 def counts():
@@ -77,7 +90,8 @@ def spawn_pressure(folder):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads = workers(folder)
+    identities, snapshots, cpu, loads, clears = workers(folder)
+    probe = None
     windows = {}
     previous = anchor = divisor = None
     pending = counts()
@@ -85,6 +99,8 @@ def analyze(folder):
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
+            elif m := GPU_PROBE.fullmatch(line.rstrip()):
+                probe = dict(result=int(m[1]), elapsedMs=int(m[2]), line=number)
             elif m := DIVISOR.match(line):
                 if previous is not None and divisor != int(m[1]):
                     raise ValueError("clock divisor changed")
@@ -122,6 +138,8 @@ def analyze(folder):
                 pressureScope="Recent launchd spawn errors only. Table exhaustion is counted independently. "
                               "An image may have been verified on a different attempt.",
                 springboardIdentities=sorted(identities), pollSamples=snapshots,
+                gpuProbe=probe, firstWorkerClears=clears,
+                gpuScope="Host readback and first 1x1 clear per guest image are separate from frame acceptance.",
                 workerLoads=loads, loadScope="Microseconds. Creation age includes suspension. Preparation and "
                 "initial image loading are only measured on the first image, not exec replacements.",
                 cpuSamples=cpu, cpuScope="Last complete sample by PID and image version. Host process CPU "
