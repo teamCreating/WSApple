@@ -2769,3 +2769,9 @@ Record bounded scheduler requests and separate early wakeups from overruns. Use 
 Keep a monotonic full-rate link schedule and carry at most one pending pulse over a long callback. Retain preferred lower rates and UIKit scrolling behavior. Mark CAMetalLayer textures at acquisition so the common Vulkan path can batch render and copy even if the app presents later. Verify the pool drops a stale prepared image on a second pass and a CPU upload.
 
 Matched 80 s Phigros 光 HD 7 windows measured 31.38 to 58.27 FPS and 37.22 to 19.72 ms P95 with GPU timing on. No sustained 60 FPS yet. See docs/ios-frame-profile.md and docs/ios-idle-309d906.csv. Verified seven GPU cases, the worker and D3D12 panel, three display link and paging cases, arm64e plugin, input checks, Kernel, Shared, Phase5Infra, Phase5A-iOS and Phase5B-iOS Calculator and FileManager. The existing color precision notice and Unity shutdown warning remain.
+
+## 2026-12-27 14:05:35 UTC+08:00 · Batch frame diagnostics and correlate worker cycles with GPU outliers
+
+Keep the opt-in emulator trace bounded and write it at frame boundaries. Capture thread cycle readings, write time and processor snapshots. Keep missing and nonconsecutive measurements blank in HTML and CSV. Rebuilt the host and passed eight profiler tests, Phase5Infra, Shared, Kernel, display-link and paging probes and seven GPU tests.
+
+A third Phigros 光 HD 7 idle window measured 58.00 FPS over 80 s. Of 61 intervals longer than 25 ms, 38 had a GPU span over 4 ms. Buffered worker writes averaged 0.028 ms in this group. Processor changes were common in both fast and slow intervals. No CPU affinity or power changes were justified. See docs/ios-worker-b9d3f29.csv for actual coverage and docs/ios-frame-profile.md for limits.

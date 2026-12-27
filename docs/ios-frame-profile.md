@@ -249,3 +249,32 @@ measured Vulkan time. The earlier 48.98 FPS run predates these probes.
 Run-to-run CPU and power-state variation and extra instrumentation limit
 attribution. The two changes were measured together. This test does not
 establish physical display cadence or a sustained 60 FPS floor.
+
+## Worker and GPU tail check
+
+The [third 80 s window](ios-worker-b9d3f29.csv) used the same chart and
+navigation. It also batched host frame diagnostics in an 8 KiB buffer.
+iNTWorker records QueryThreadCycleTime, measured time in buffered worker
+writes since the previous boundary, and the logical processor at submission.
+The analyzer differences only adjacent cycle readings. Cycles are not
+instructions or wall time. Processor snapshots can miss migrations. The
+write metric excludes formatting, independent GPU and paint logs, and
+direct writes on overflow. Profiling is opt-in.
+
+Frames 777 through 5417 produced 4641 submissions and D3D12 paints,
+58.00 FPS, 16.88 / 20.20 / 25.93 ms P50 / P95 / P99 and a 60.22 ms maximum.
+2632 intervals exceeded 1000/60 ms. The 61 over 25 ms averaged 0.009 ms
+scheduler wait, 15.47 ms guest execution and 11.11 ms host Metal. The
+measured Vulkan span averaged 5.49 ms in that group versus 1.76 ms overall.
+38 of 61 had a GPU span above 4 ms, compared with 2 of 45 in the earlier
+optimized run. The GPU tail varied considerably between runs.
+
+Worker writes averaged 0.030 ms overall and 0.028 ms on the 61 long
+intervals. In that group 43 of 61 submissions changed logical processor
+from the prior boundary, versus 2996 of 4390 at or below 20 ms. The
+corresponding median cycle counts were 61.77 and 46.93 million.
+Neither log writes nor these processor samples explain the full tail.
+No affinity, priority or machine power settings were changed. The next
+diagnostic should separate queue residence and execution using adapter
+scheduling events around the GPU outliers. The existing timestamp spans
+alone cannot identify which shader or competing workload delayed a frame.

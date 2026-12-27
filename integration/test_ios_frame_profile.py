@@ -50,6 +50,13 @@ iNTFrame 3 71000000 66500000 2000000 6000000 3000000 2000000 13 14 1280 720
         self.assertEqual(r["longest_trap_ms"], 4.3)
         self.assertEqual(report["paints"], {"d3d12": 1, "unobserved": 1})
 
+    def test_worker_deltas_require_consecutive_markers(self):
+        self.lines[0:0] = ["iNTWorker 1 30000 0 0", "iNTWorker 2 73000 23100 4"]
+        _, (a, b) = analyze(self.lines)
+        self.assertEqual((a["worker_cycles"], a["worker_log_ms"], a["processor"]), (43000, .0231, 4))
+        self.assertIsNone(b["worker_cycles"])
+        self.assertIsNone(b["worker_log_ms"])
+
     def test_wakes_and_synchronous_gpu_spans(self):
         self.lines[1:1] = ["iNTGpuTime render 500000", "iNTGpuTime render 200000",
                            "iNTGpuTime copy 100000", "iNTWake 2 3 1900000 300000 200000"]

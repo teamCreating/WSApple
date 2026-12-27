@@ -22,7 +22,7 @@ def parse(lines):
     frames, paints = {}, {}
     commands, samples = defaultdict(dict), defaultdict(Counter)
     traps = defaultdict(list)
-    details, gpu = {}, Counter()
+    details, gpu, workers = {}, Counter(), {}
     names = command_names()
     for line in lines:
         if not line.startswith("iNT"):
@@ -41,6 +41,8 @@ def parse(lines):
             elif tag == "iNTGpuTime" and number in ("render", "copy", "combined") and len(values) == 1:
                 # Synchronous GPU completions precede the host's wake/frame marker.
                 gpu[number] += int(values[0])
+            elif tag == "iNTWorker" and len(values) == 3:
+                workers[int(number)] = tuple(map(int, values))
             elif tag == "iNTWake" and len(values) == 4:
                 count, planned, late, early = map(int, values)
                 details[int(number)] = dict(wakes=count, requested_ms=planned/1e6,
@@ -61,6 +63,12 @@ def parse(lines):
                 paints.setdefault(int(number), (int(values[0]), int(values[1]), values[2]))
         except ValueError:
             continue  # Truncated or interleaved diagnostics.
+    for i, (cycles, writing, cpu) in workers.items():
+        info = details.setdefault(i, {})
+        info.update(worker_log_ms=writing/1e6, processor=cpu)
+        previous = workers.get(i - 1)
+        if previous and cycles >= previous[0]:
+            info["worker_cycles"] = cycles - previous[0]
     return frames, paints, commands, samples, traps, details
 
 
@@ -121,7 +129,7 @@ def analyze(lines, first=2, last=None, threshold=None):
                          backend=paint[2] if paint else None, paint_ms=paint[1]/1e6 if paint else None,
                          submit_to_paint_ms=(paint[0]-frames[i][0])/1e6 if paint else None))
         extra = details.get(i, {})
-        for k in ("wakes", "requested_ms", "late_ms", "early_ms", "gpu_ms",
+        for k in ("worker_cycles", "worker_log_ms", "processor", "wakes", "requested_ms", "late_ms", "early_ms", "gpu_ms",
                   "gpu_render_ms", "gpu_copy_ms", "gpu_combined_ms"):
             rows[-1][k] = extra.get(k)
     if not rows:

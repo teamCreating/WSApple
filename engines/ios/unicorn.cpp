@@ -41,6 +41,28 @@ class Engine final : public Memory {
         std::array<Cost, IuwpSurfaceAttachment + 2> commands{};
         uint64_t sequence = 0;
         uint64_t sleeps = 0, planned = 0, late = 0, early = 0;
+        // Keep file I/O out of block sampling. Flush at frame boundaries,
+        // with a bounded fallback during long gaps between presentations.
+        std::array<char, 8192> lines{};
+        size_t used = 0;
+        uint64_t writeTime = 0;
+        ~FrameProfile() { flush(); }
+        void flush() noexcept {
+            if (!used) return;
+            auto start = Engine::ns();
+            std::fwrite(lines.data(), 1, used, stderr);
+            writeTime += Engine::ns() - start;
+            used = 0;
+        }
+        template<class... Args>
+        void log(const char* format, Args... args) noexcept {
+            int n = std::snprintf(lines.data() + used, lines.size() - used, format, args...);
+            if (n < 0) return;
+            if (size_t(n) >= lines.size() - used) {
+                flush();
+                std::fprintf(stderr, format, args...);
+            } else used += size_t(n);
+        }
         void charge(unsigned op, uint64_t elapsed, size_t bytes) {
             if (op >= commands.size()) return;
             auto& c = commands[op];
@@ -57,7 +79,12 @@ class Engine final : public Memory {
         const auto& t = cpuTiming;
         const auto stamp = ns();
         frame.profileSequence = ++p.sequence;
-        std::fprintf(stderr, "\niNTWake %llu %llu %llu %llu %llu\n",
+        ULONG64 cycles = 0;
+        if (QueryThreadCycleTime(GetCurrentThread(), &cycles))
+            p.log("\niNTWorker %llu %llu %llu %lu\n", p.sequence, cycles, p.writeTime,
+                  GetCurrentProcessorNumber());
+        p.writeTime = 0;
+        p.log("\niNTWake %llu %llu %llu %llu %llu\n",
                      p.sequence, p.sleeps, p.planned, p.late, p.early);
         p.sleeps = p.planned = p.late = p.early = 0;
         const auto emu = t.emu + (t.emuStart ? stamp - t.emuStart : 0);
@@ -65,13 +92,14 @@ class Engine final : public Memory {
         for (size_t op = 0; op < p.commands.size(); ++op) {
             auto& c = p.commands[op];
             if (!c.calls) continue;
-            std::fprintf(stderr, "\niNTMetal %llu %zu %llu %llu %llu %llu\n",
+            p.log("\niNTMetal %llu %zu %llu %llu %llu %llu\n",
                          p.sequence, op, c.calls, c.nanos, c.longest, c.bytes);
             c = {};
         }
-        std::fprintf(stderr, "\niNTFrame %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %u\n",
+        p.log("\niNTFrame %llu %llu %llu %llu %llu %llu %llu %llu %llu %u %u\n",
                      p.sequence, stamp, emu, t.translation[0], traps, t.scheduler, t.waits,
                      t.translation[1], t.tlbFills, frame.width, frame.height);
+        p.flush();
     }
 
     void loadProfiled(const Image& image, Bytes file, std::span<const std::string> args, Mounts paths) {
@@ -378,7 +406,7 @@ class Engine final : public Memory {
         if (frames) {
             // Coarsen to a Darwin page. Keep the original PC trace unchanged.
             name.remove_prefix(name.rfind('/') + 1);
-            std::fprintf(stderr, "\niNTFramePC %llu %llx %.*s\n", frames->sequence + 1,
+            frames->log("\niNTFramePC %llu %llx %.*s\n", frames->sequence + 1,
                          (unsigned long long)round_down(pc), int(name.size()), name.data());
             return;
         }
@@ -577,7 +605,7 @@ class Engine final : public Memory {
             const auto elapsed = ns() - cpuTiming.interruptStart;
             if (elapsed >= 1'000'000) {
                 auto entry = Process::trapName(number);
-                std::fprintf(stderr, "\niNTLongTrap %llu %d %s %llu\n", sequence + 1,
+                frames->log("\niNTLongTrap %llu %d %s %llu\n", sequence + 1,
                              number, entry.name ? entry.name : "trap", elapsed);
             }
         }
