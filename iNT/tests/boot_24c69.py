@@ -40,7 +40,7 @@ SERVICE_IPC = {
 
 def service_options(expanded):
     if expanded:
-        return ["--boot-process-limit", "104", "--track-installed-daemons"]
+        return ["--boot-process-limit", "128", "--track-installed-daemons"]
     return ["--boot-process-limit", "64", "--track-installed-daemons", "--disable-missing-jobs"]
 
 
@@ -103,7 +103,7 @@ def main():
     parser.add_argument("--candidate-runtime", type=Path,
                         help="test a rebuilt host in a separate directory with pinned GPU and IPC files")
     parser.add_argument("--expanded-services", action="store_true",
-                        help="test expanded IPC, 104 processes and the firmware job policy without overrides")
+                        help="test expanded IPC, 128 processes and the firmware job policy without overrides")
     args = parser.parse_args()
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
         parser.error("A pinned baseline cannot take candidate overrides")

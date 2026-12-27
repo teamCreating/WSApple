@@ -236,7 +236,7 @@ daemon, the wrapper records its PID and startup line in `requiredCrashes`
 and fails the run even if the daemon restarts. Older reports lack this
 check. A successful check alone does not prove that an XPC call completed.
 With both candidate paths specified, `--expanded-services` selects the expanded
-IPC binaries, a 104-process limit and the original firmware job policy.
+IPC binaries, a 128-process limit and the original firmware job policy.
 The GPU checks and deadline stay the same. Pinned replays reject these
 candidate overrides and check the root and host hashes before launching.
 The table uses host ticks from window startup to the matching visible GPU paint.

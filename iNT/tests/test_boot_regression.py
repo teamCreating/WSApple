@@ -41,7 +41,7 @@ class ScanoutTests(unittest.TestCase):
                     self.assertFalse(record_result.call_args.args[2])
 
     def test_expanded_services_retain_firmware_job_policy(self):
-        for expanded, limit in ((False, "64"), (True, "104")):
+        for expanded, limit in ((False, "64"), (True, "128")):
             options = service_options(expanded)
             self.assertEqual(options[options.index("--boot-process-limit") + 1], limit)
             self.assertIn("--track-installed-daemons", options)
