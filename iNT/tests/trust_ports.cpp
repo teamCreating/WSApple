@@ -3021,6 +3021,27 @@ static int bootExplicitTaskNames() {
               !rx.ports.canWatchPeerExit(1) && !rx.ports.canWatchPeerExit(sender.pid + 100));
         CHECK(rx.trap(M_task_name_for_pid, {rx.task, sender.pid, 512}) == 5 && !msg[128]);
 
+        // A policy fileport is a capability, not a mappable memory entry.
+        // Both endpoints must observe updates after the message is delivered.
+        auto policy = tx.ports.createPolicySession();
+        CHECK(policy.state);
+        if (policy.transport) {
+            auto port = tx.ports.makePolicyPort(policy);
+            CHECK(port && !tx.sendName(port, 17) && !receive(inbox));
+            CHECK(!tx.ports.policyFromPort(port).state);
+            const auto received = msg[7];
+            auto imported = rx.ports.policyFromPort(received);
+            CHECK(imported.state && !imported.transport && !rx.ports.registeredEntry(received));
+            CHECK(!rx.ports.policyFromPort(rx.task).state);
+            policy.state->priority = 3;
+            CHECK(imported.state->priority == 3);
+            imported.state->ownerPid = receiver.pid;
+            CHECK(policy.state->ownerPid == receiver.pid);
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
+            CHECK(!rx.ports.policyFromPort(received).state && imported.state->priority == 3);
+            std::puts("Live policy fileport survives transfer and send-right release");
+        }
+
         // COPY_SEND beside a real snapshot and a callback must preserve the inline bytes and trailer.
         const auto callback = tx.trap(M_mach_reply_port);
         constexpr uint32_t payload = 0x12345678;

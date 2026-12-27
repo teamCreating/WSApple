@@ -12,16 +12,22 @@ const BUF: u64 = 0x2_0010_0000;
 const STAGING: u64 = 5 * GUEST_PAGE_SIZE;
 const INVALID: u32 = 4;
 // ports_session.inc clears this byte on ordinary guest OOL descriptors.
-// Only the host's live memory entries and IOSurfaces can preserve a mapping.
+// Only host-tagged live objects can preserve a mapping.
 const ENTRY_READER: u8 = 0x41;
 const ENTRY_NAMED: u8 = 0x43;
 const ENTRY_SURFACE: u8 = 0x45;
 const ENTRY_DISPLACED_READER: u8 = 0x49;
 const ENTRY_READ_WRITE: u8 = 0x4b;
+const ENTRY_NECP_POLICY: u8 = 0x53;
 // File readers use the separate read-only lease path in wsapple_ipc.
 const LIVE_ENTRIES: &[u8] = &[
-    ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE,
+    ENTRY_READER, ENTRY_NAMED, ENTRY_SURFACE, ENTRY_DISPLACED_READER, ENTRY_READ_WRITE, ENTRY_NECP_POLICY,
 ];
+// Older bridges would snapshot a policy, breaking its process lock.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_necp_policy_v1() -> u32 {
+    ENTRY_NECP_POLICY.into()
+}
 const RW: u32 = PROT_READ | PROT_WRITE;
 
 pub struct Task(Client, VmSpace);
@@ -267,11 +273,13 @@ fn only_staged_live_entries_follow_writes_after_send() {
         (ENTRY_SURFACE, false, 17),
         (ENTRY_DISPLACED_READER, false, 17),
         (ENTRY_READ_WRITE, false, 17),
+        (ENTRY_NECP_POLICY, false, 17),
         (ENTRY_READER, true, 42),
         (ENTRY_NAMED, true, 42),
         (ENTRY_SURFACE, true, 42),
         (ENTRY_DISPLACED_READER, true, 42),
         (ENTRY_READ_WRITE, true, 42),
+        (ENTRY_NECP_POLICY, true, 42),
     ] {
         let mut bytes = [0u8; 128];
         let words = [0x80000013, 44, port, 0, 0, 1, 1, base as u32, (base >> 32) as u32,
@@ -293,7 +301,7 @@ fn only_staged_live_entries_follow_writes_after_send() {
         let alias = task.1.read_u64(BUF + 28).unwrap();
         assert!(task.1.guest_write_bytes(base, &[42]));
         assert_eq!(task.1.read_u32(alias), Some(expected));
-        if tag == ENTRY_READ_WRITE {
+        if tag == ENTRY_READ_WRITE || tag == ENTRY_NECP_POLICY {
             assert!(task.1.guest_write_bytes(alias, &[73]));
             assert_eq!(task.1.read_u32(base), Some(if staged { 73 } else { 42 }));
         }

@@ -20,6 +20,7 @@ static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page the
 static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
 static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
 static constexpr uint8_t entryFileTail = 0x51; // padded EOF page following entryFileReader
+static constexpr uint8_t entryPolicy = 0x53; // private NECP state, never guest-mappable
 size_t pendingSessionBytes = 0;
 struct SessionReply {
     uint32_t raw;
@@ -651,6 +652,8 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                     continue;
                 }
                 const auto& entry = it->second;
+                if (entry.policy.state && (!systemTransport() || !publishedImage || !entry.policy.transport))
+                    return rejected("policy-fileport");
                 // Transporting a live alias requires a shared section at
                 // both endpoints. A copied payload would lose coherence.
                 if (!entry.shared.empty() && !entry.sessionAddress) return sendInvalidMemory;
@@ -661,7 +664,10 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 if (length > maxSessionPayload - total ||
                     snapshots.size() + (entry.fileTail ? 2 : 1) > maxSessionSections) return sendTooLarge;
                 uint64_t temporary = entry.sessionAddress;
-                if (entry.surface) {
+                if (entry.policy.state) {
+                    temporary = entry.policy.transport;
+                    snapshots.push_back(entry.policy.state);
+                } else if (entry.surface) {
                     temporary = entry.surface->address;
                     snapshots.push_back(entry.surface->view);
                 } else if (temporary) {
@@ -698,7 +704,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
                 std::memcpy(d, &temporary, 8);
                 d[8] = 0;
                 d[9] = 1;
-                d[10] = entry.surface ? entrySurface : named ? entryNamed :
+                d[10] = entry.policy.state ? entryPolicy : entry.surface ? entrySurface : named ? entryNamed :
                         !entry.sessionAddress ? uint8_t(entrySnapshot | entry.protection) :
                         entry.fileTransport ? entryFileReader : entry.dataOffset ? entryDisplacedReader :
                         entry.protection == 3 ? entryReadWrite : entryReader;
@@ -1139,10 +1145,12 @@ void pollShared(uint32_t requested = 0) {
                     const bool live = (d[10] == entryReader || d[10] == entryReadWrite || displaced || fileReader) &&
                                       d[8] == 1 && d[9] == 1 && systemTransport();
                     const bool surface = d[10] == entrySurface && d[8] == 1 && d[9] == 1 && systemTransport();
+                    const bool policy = d[10] == entryPolicy && length == kPage && d[8] == 1 && d[9] == 1 &&
+                                        systemTransport() && session.supportsPolicyTransfer(entryPolicy);
                     const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
                                         d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
-                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && d[10] != (entrySnapshot | 1) &&
+                    if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && d[10] != (entrySnapshot | 1) &&
                         d[10] != (entrySnapshot | 3) && !live) || !length || length % kPage))
                         throw std::runtime_error("invalid shared memory entry");
                     if (length) {
@@ -1163,6 +1171,10 @@ void pollShared(uint32_t requested = 0) {
                             auto alias = publishedImage && sender && audit.pid > 1 ? queueSurface(shared) : 0;
                             restorePort(alias ? alias : UINT32_MAX);
                             if (trace) std::fprintf(stderr, " ipc=surface size=%u accepted=%d ", length, int(bool(alias)));
+                            continue;
+                        }
+                        if (policy && (!publishedImage || !sender || audit.pid <= 1)) {
+                            restorePort(UINT32_MAX);
                             continue;
                         }
                         if (d[10]) {
@@ -1191,7 +1203,10 @@ void pollShared(uint32_t requested = 0) {
                             auto alias = newName();
                             if (!alias) throw std::runtime_error("shared memory entry name quota exceeded");
                             MemoryEntry imported{{}, d[10] & 3u, 1};
-                            if (named) {
+                            if (policy) {
+                                imported.protection = 0;
+                                imported.policy.state = {view, static_cast<PolicyState*>(view.get())};
+                            } else if (named) {
                                 if (makeNamed(imported, length, std::move(view)))
                                     throw std::runtime_error("shared named entry quota exceeded");
                             } else if (live) {

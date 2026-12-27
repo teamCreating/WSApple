@@ -36,6 +36,10 @@ SERVICE_IPC = {
     "iuwp_phase3.dll": "913a967968b4b9a547cb097cbcfa46d65cea00caf1ecf8f13f0ce9e7e0985f67",
     "phase3-sessiond.exe": "d63cda3d9577b734892fa246a65842b00e2b1b5d9a450e623a65de3ba6a4ec46",
 }
+POLICY_IPC = {
+    "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
+    "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
+}
 
 
 def service_options(expanded):
@@ -104,7 +108,11 @@ def main():
                         help="test a rebuilt host in a separate directory with pinned GPU and IPC files")
     parser.add_argument("--expanded-services", action="store_true",
                         help="test expanded IPC, 128 processes and the firmware job policy without overrides")
+    parser.add_argument("--policy-fileports", action="store_true",
+                        help="use the pinned bridge with live guest NECP policy sessions")
     args = parser.parse_args()
+    if args.policy_fileports and not args.expanded_services:
+        parser.error("Policy fileports require the expanded service runtime")
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
         parser.error("A pinned baseline cannot take candidate overrides")
     if args.expanded_services and not (args.candidate_runtime and args.candidate):
@@ -121,7 +129,8 @@ def main():
     tested_host = digest(host).hex()
     if not args.candidate_runtime and tested_host != expected_host:
         parser.error("Baseline host changed")
-    files = FILES | SERVICE_IPC if args.expanded_services else FILES
+    ipc = POLICY_IPC if args.policy_fileports else SERVICE_IPC
+    files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
             continue

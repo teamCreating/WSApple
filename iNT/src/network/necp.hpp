@@ -4,6 +4,7 @@
 #pragma once
 #include "../vfs/files.hpp"
 #include "dnssd.hpp"
+#include "policy_session.hpp"
 #include <array>
 #include <bcrypt.h>
 #include <winsock2.h>
@@ -23,11 +24,7 @@ public:
 private:
     // Policy sessions have their own syscall ABI. Keep the state on the
     // open file description so dup() cannot shed a process lock.
-    struct Policy {
-        uint32_t priority = 9; // NECP_SESSION_PRIORITY_DEFAULT
-        std::optional<std::pair<uint32_t, uint32_t>> owner;
-    };
-    std::optional<Policy> policy;
+    PolicySession policy;
     struct Route {
         uint32_t index, flags, mtu;
     };
@@ -162,30 +159,40 @@ private:
         return out;
     }
 public:
-    static std::shared_ptr<Necp> policySession() {
+    static std::shared_ptr<Necp> policySession(PolicySession storage) {
         auto session = std::make_shared<Necp>();
-        session->policy.emplace();
+        session->policy = std::move(storage);
         return session;
     }
+    const PolicySession& policyStorage() const { return policy; }
 
     template<class P>
     Result sessionAction(P& p, const std::array<uint64_t, 8>& a) {
         using namespace idroid::darwin;
-        if (!policy) return {EINVAL_, true};
-        auto caller = std::pair{p.ports.selfPid, p.ports.kernel.auditVersion};
-        if (policy->owner && *policy->owner != caller) return {EPERM_, true};
+        if (!policy.state) return {EINVAL_, true};
+        auto& state = *policy.state;
+        std::atomic_ref busy(state.busy);
+        static_assert(decltype(busy)::is_always_lock_free);
+        if (busy.exchange(1)) return {EAGAIN_, true};
+        struct Unlock {
+            std::atomic_ref<uint32_t> lock;
+            ~Unlock() { lock.store(0); }
+        } unlock{busy};
+        if (state.ownerPid && (state.ownerPid != p.ports.selfPid ||
+            state.ownerVersion != p.ports.kernel.auditVersion)) return {EPERM_, true};
         switch (uint32_t(a[1])) {
         case 7: { // NECP_SESSION_ACTION_SET_SESSION_PRIORITY
             uint32_t priority;
             if (a[3] != sizeof priority || a[4] || a[5]) return {EINVAL_, true};
             if (!p.copyIn(a[2], &priority, sizeof priority)) return {EFAULT_, true};
             if (!priority || priority > 10) return {EINVAL_, true};
-            policy->priority = priority;
+            state.priority = priority;
             return {0};
         }
         case 8: // NECP_SESSION_ACTION_LOCK_SESSION_TO_PROC
             if (a[2] || a[3] || a[4] || a[5]) return {EINVAL_, true};
-            policy->owner = caller;
+            state.ownerPid = p.ports.selfPid;
+            state.ownerVersion = p.ports.kernel.auditVersion;
             return {0};
         default:
             return {ENOTSUP_, true}; // No policy installation or host routing.
@@ -200,7 +207,7 @@ public:
     template<class P>
     Result action(P& p, const std::array<uint64_t, 8>& a) {
         using namespace idroid::darwin;
-        if (policy) return {EINVAL_, true};
+        if (policy.state) return {EINVAL_, true};
         auto op = uint32_t(a[1]);
         auto address = a[2], length = a[3], buf = a[4], size = a[5];
         if (op == copyInterface) {

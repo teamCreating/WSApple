@@ -3023,3 +3023,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 21:32:38 +08:00 | 记录第 24 与 25 轮回归并校正驱动退出统计
 
 交叉核对第 23 轮工作进程和启动器记录，纠正 5 个实例全退出为 4 次内存超限、最后 1 个等待 IPC。更新复现命令、框架配套文件计数和两轮固定哈希。第 25 轮 driverkitd 记录 0x8008 和一次 6 MiB 软阈值告警，apsd 找到 PushKit 包；两者各加载一次，无先前重复异常。全量仍无首帧，NECP 会话已创建，尚未传递。
+
+## 2026-12-27 21:34:03 +08:00 | 通过专用 Mach 文件端口传递受限的客体 NECP 策略会话
+
+第 24 轮证实原始服务卡在 fileport_makeport。为有权限的客体策略会话实现文件端口导出与导入，复用 WSM 活跃共享映射与发送权生命周期，拒绝 guest VM 直接映射、非策略对象及跨进程二次转发。共享进程锁按 PID 和审计版本检查，原始网络隔离不变。新桥采用独立 --policy-fileports 哈希配置，旧桥与原回归基线不变。验证 37+36 项 Rust、87 项 Python、native_memory、trust_ports 默认及 service-bootstrap、boot-statuses、hybrid-notify 通过，跨任务验证共享写入和释放。旧桥 service-bootstrap 亦通过。

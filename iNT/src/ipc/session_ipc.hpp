@@ -319,6 +319,11 @@ public:
         return data;
     }
     enum class ServicePort : uint32_t { declare = 1, bindConnection, matches };
+    bool supportsPolicyTransfer(uint8_t marker) const {
+        using Version = uint32_t(*)();
+        static auto version = std::bit_cast<Version>(GetProcAddress(bootBridge(), "phase3_boot_necp_policy_v1"));
+        return version && version() == marker;
+    }
     bool servicePort(ServicePort operation, uint32_t port, uint32_t listener = 0) {
         if (!bootSession() || !port) return false;
         using Access = uint32_t(*)(void*, uint32_t, uint32_t, uint32_t);

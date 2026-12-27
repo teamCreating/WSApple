@@ -10,6 +10,7 @@
 #include "../services/secitem.hpp"
 #include "../runtime/deadline.hpp"
 #include "session_ipc.hpp"
+#include "../network/policy_session.hpp"
 #include <array>
 #include <chrono>
 #include <cstring>
@@ -198,7 +199,9 @@ class Ports {
         std::shared_ptr<PurgeState> purge{};
         // Surface rights share the queue accounting, never mach_vm_map.
         std::shared_ptr<IOSurfaceStore::Shared> surface{};
+        PolicySession policy{};
         size_t size() const {
+            if (policy.state) return kPage;
             if (surface) return surface->length;
             return shared.empty() ? bytes.size() : shared.size() * kPage;
         }
@@ -416,7 +419,8 @@ class Ports {
                        uint64_t offset, uint32_t copy, uint32_t inherit) {
         if (!object) return guest.mapAnonymous(address, length, mask, flags, current, maximum);
         auto it = memoryEntries.find(object);
-        if (it == memoryEntries.end() || it->second.surface || !kernelSends.contains(object)) return invalidArgument;
+        if (it == memoryEntries.end() || it->second.surface || it->second.policy.state ||
+            !kernelSends.contains(object)) return invalidArgument;
         const auto& entry = it->second;
         constexpr uint32_t returnDataAddress = 0x100000;
         const auto displacement = flags & returnDataAddress ? entry.dataOffset : 0;
@@ -2515,6 +2519,30 @@ public:
     std::optional<BootAudit> observedIdentity(uint32_t pid) const {
         auto peer = observedPeer(pid);
         return peer ? std::optional{peer->identity} : std::nullopt;
+    }
+    PolicySession createPolicySession() {
+        if (!systemTransport() || !publishedImage || !session.supportsPolicyTransfer(entryPolicy))
+            return {std::make_shared<PolicyState>()};
+        uint64_t address = 0;
+        auto view = session.mapping(address, kPage);
+        if (!view || !address) return {};
+        auto state = std::construct_at(static_cast<PolicyState*>(view.get()));
+        return {{view, state}, address};
+    }
+    uint32_t makePolicyPort(const PolicySession& policy) {
+        if (!policy.state || memoryEntries.size() >= 256 || kPage > (64u << 20) - entryBytes) return 0;
+        auto name = newName();
+        if (!name) return 0;
+        MemoryEntry entry{{}, 0, 0};
+        entry.policy = policy;
+        memoryEntries.emplace(name, std::move(entry));
+        entryBytes += kPage;
+        return copySendRight(name);
+    }
+    PolicySession policyFromPort(uint32_t name) const {
+        auto it = memoryEntries.find(name);
+        if (it == memoryEntries.end() || !kernelSends.contains(name)) return {};
+        return it->second.policy;
     }
     void enableIOKit(bool d27ap = false) {
         kernel.ioMain = newName();

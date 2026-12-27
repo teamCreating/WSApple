@@ -47,6 +47,31 @@ class ScanoutTests(unittest.TestCase):
             self.assertIn("--track-installed-daemons", options)
             self.assertEqual("--disable-missing-jobs" in options, not expanded)
 
+    def test_policy_fileports_require_matched_bridge(self):
+        from boot_24c69 import POLICY_IPC
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
+                patch("boot_24c69.subprocess.run") as run, patch("boot_24c69.digest") as digest, \
+                patch("boot_24c69.root_hash", return_value="candidate"), \
+                patch("boot_24c69.record", return_value=0):
+            runtime = Path(tmp).resolve()
+            evidence = runtime / "run"
+            argv = ["boot", str(evidence), "--candidate", tmp, "--candidate-runtime", tmp, "--policy-fileports"]
+            with patch("sys.argv", argv), self.assertRaises(SystemExit):
+                main()
+            argv.append("--expanded-services")
+            files = FILES | POLICY_IPC
+            digest.side_effect = lambda p: bytes.fromhex(files[p.relative_to(runtime).as_posix()])
+            for name in POLICY_IPC:
+                files[name] = "00" * 32
+                with patch("sys.argv", argv), self.assertRaises(SystemExit):
+                    main()
+                files[name] = POLICY_IPC[name]
+            run.assert_not_called()
+            run.side_effect = lambda *a, **kw: evidence.mkdir() or run.return_value
+            with patch("sys.argv", argv):
+                self.assertEqual(main(), 0)
+            self.assertNotIn("--disable-missing-jobs", run.call_args.args[0])
+
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):
             with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \

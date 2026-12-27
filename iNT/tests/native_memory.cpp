@@ -202,6 +202,20 @@ static void checkTimezoneLinks() {
 static void checkPolicySession(const Image& image, Bytes bytes) {
     using namespace idroid::gen;
     using namespace idroid::darwin;
+    struct Caller {
+        Ports ports{48};
+        bool copyIn(uint64_t, void*, size_t) { return false; }
+    } caller;
+    PolicySession storage{std::make_shared<PolicyState>()};
+    auto first = Necp::policySession(storage), second = Necp::policySession(storage);
+    caller.ports.kernel.auditVersion = 1;
+    require(!first->sessionAction(caller, {0, 8}).error);
+    require(!second->sessionAction(caller, {0, 8}).error);
+    caller.ports.kernel.auditVersion = 2;
+    require(second->sessionAction(caller, {0, 8}).value == EPERM_);
+    caller.ports.kernel.auditVersion = 1;
+    caller.ports.selfPid = 49;
+    require(second->sessionAction(caller, {0, 8}).value == EPERM_);
     for (bool entitled : {false, true}) {
         WindowsMemory memory(image);
         Process process(memory);
@@ -232,6 +246,11 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
         memory.write(address, &priority, sizeof priority);
         require(process.syscall(B_necp_session_action, {fd, 7, address, 4}).error);
         require(!process.syscall(B_necp_session_action, {fd, 8}).error);
+        require(process.syscall(B_fileport_makeport, {fd, 0}).value == EFAULT_);
+        require(!process.syscall(B_fileport_makeport, {fd, address}).error);
+        uint32_t port;
+        memory.read(address, &port, sizeof port);
+        require(port && process.syscall(B_fileport_makefd, {0}).error);
         require(!process.syscall(B_close, {fd}).error);
         require(process.syscall(B_necp_session_action, {fd, 8}).value == EBADF_);
         require(!process.syscall(B_necp_session_action, {dup.value, 8}).error);
@@ -239,6 +258,12 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
         require(process.syscall(B_socket, {2, 1, 0}).error);
         require(process.syscall(B_necp_open, {}).error);
         require(!process.syscall(B_close, {dup.value}).error);
+        auto reopened = process.syscall(B_fileport_makefd, {port});
+        require(!reopened.error);
+        require(!process.syscall(-M__kernelrpc_mach_port_deallocate_trap, {idroid::ipc::kTaskName, port}).value);
+        require(process.syscall(B_fileport_makefd, {port}).error);
+        require(!process.syscall(B_necp_session_action, {reopened.value, 8}).error);
+        require(!process.syscall(B_close, {reopened.value}).error);
         require(!process.syscall(B_munmap, {address, kPage}).error);
     }
 }

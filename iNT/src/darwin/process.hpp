@@ -4102,6 +4102,7 @@ public:
             exited = true;
             status = int(a[0] & 255);
             return {0};
+        case B_fileport_makeport: case B_fileport_makefd:
         case B_necp_session_open: case B_necp_session_action: {
             // Guest-only policy metadata. Never open a socket, even when
             // a trusted service creates a session during an offline boot.
@@ -4109,12 +4110,26 @@ public:
                                       codesign::bootStatusPlatform;
             if (!credentials || !processSigning || !processSigning->necpPolicies ||
                 (processSigning->flags & required) != required) return {EPERM_, true};
-            if (number == B_necp_session_open) {
-                if (uint32_t(a[0])) return {EINVAL_, true};
-                return files.addSocket({}, Necp::policySession());
+            if (number == B_necp_session_open || number == B_fileport_makefd) {
+                if (number == B_necp_session_open && uint32_t(a[0])) return {EINVAL_, true};
+                auto policy = number == B_necp_session_open ?
+                    ports.createPolicySession() : ports.policyFromPort(uint32_t(a[0]));
+                if (!policy.state) return {uint32_t(number == B_necp_session_open ? ENOMEM_ : EINVAL_), true};
+                return files.addSocket({}, Necp::policySession(std::move(policy)));
             }
             auto session = files.necp(a[0]);
             if (!session) return {files.contains(a[0]) ? uint32_t(EINVAL_) : uint32_t(EBADF_), true};
+            if (number == B_fileport_makeport) {
+                if (!session->policyStorage().state) return {ENOTSUP_, true};
+                if (!accessible(a[1], sizeof(uint32_t), 2)) return {EFAULT_, true};
+                auto name = ports.makePolicyPort(session->policyStorage());
+                if (!name) return {ENOMEM_, true};
+                if (!copyOut(a[1], &name, sizeof name)) {
+                    ports.trap(*this, M__kernelrpc_mach_port_deallocate_trap, {idroid::ipc::kTaskName, name});
+                    return {EFAULT_, true};
+                }
+                return {0};
+            }
             return session->sessionAction(*this, a);
         }
         case B_pipe: case B_pipe2: case B_kqueue: case B_kevent: case B_kevent64:
