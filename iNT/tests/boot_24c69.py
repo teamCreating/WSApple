@@ -108,6 +108,23 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
                bool(result.get("requiredCrashes")) or not all(result.get("requiredImages", {}).values()))
 
 
+def expanded_reports(folder, reference):
+    """Analyze completed traces outside the timed run and its acceptance checks."""
+    import boot_ipc_waits
+    import springboard_progress
+    for name, analyze, inputs in (
+        ("ipc-waits.json", boot_ipc_waits.analyze, (folder,)),
+        ("springboard-progress.json", springboard_progress.analyze, (reference, folder)),
+    ):
+        try:
+            report = analyze(*inputs)
+            with (folder / name).open("x", encoding="utf-8") as stream:
+                json.dump(report, stream, indent=2)
+                stream.write("\n")
+        except (KeyError, OSError, ValueError, TypeError) as error:
+            print(f"{name} unavailable: {error}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("evidence", type=Path, help="new evidence directory")
@@ -181,8 +198,11 @@ def main():
     run = subprocess.run(command, env=env)
     if not args.evidence.is_dir():
         parser.error("Collector failed before creating evidence")
-    return record(args.evidence, identity, bool(args.candidate or args.candidate_runtime),
-                  run.returncode, tested_host=tested_host, required=args.require_daemon)
+    status = record(args.evidence, identity, bool(args.candidate or args.candidate_runtime),
+                    run.returncode, tested_host=tested_host, required=args.require_daemon)
+    if args.expanded_services and (args.evidence / "workers").is_dir():
+        expanded_reports(args.evidence, BUILD / "phase5a-battery-06")
+    return status
 
 
 if __name__ == "__main__":
