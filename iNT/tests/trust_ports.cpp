@@ -3092,16 +3092,16 @@ static int bootExplicitTaskNames() {
             CHECK(file.get() != INVALID_HANDLE_VALUE);
             DWORD bytes = 0;
             CHECK(WriteFile(file.get(), "ab", 2, &bytes, nullptr) && bytes == 2);
-            auto port = tx.ports.makeTempPort(file.get());
+            auto port = tx.ports.makeDataPort(file.get());
             CHECK(port && !tx.sendName(port, 17));
             file.reset();
-            CHECK(!tx.ports.tempFromPort(port) && !receive(inbox));
+            CHECK(!tx.ports.dataFromPort(port) && !receive(inbox));
             auto received = msg[7];
-            auto first = rx.ports.tempFromPort(received);
-            auto second = rx.ports.tempFromPort(received);
+            auto first = rx.ports.dataFromPort(received);
+            auto second = rx.ports.dataFromPort(received);
             CHECK(first && second && !rx.ports.registeredEntry(received));
             CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
-            CHECK(!rx.ports.tempFromPort(received));
+            CHECK(!rx.ports.dataFromPort(received));
             CHECK(WriteFile(first.get(), "c", 1, &bytes, nullptr) && bytes == 1);
             CHECK(SetFilePointerEx(second.get(), {}, nullptr, FILE_BEGIN));
             char data[3]{};
@@ -3110,6 +3110,30 @@ static int bootExplicitTaskNames() {
             second.reset();
             CHECK(GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES);
             std::puts("Live temporary fileport retained the queued handle and shared offset");
+        }
+        if (supervisor.supportsReaderFiles()) {
+            wchar_t path[MAX_PATH]{}, tmp[MAX_PATH]{};
+            CHECK(GetTempPathW(MAX_PATH, path) && GetTempFileNameW(path, L"iuw", 0, tmp));
+            iuwp::IpcHandle file(CreateFileW(tmp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                             OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+            CHECK(file.get() != INVALID_HANDLE_VALUE);
+            CHECK(!tx.ports.makeDataPort(file.get(), "/System/Library/file"));
+            auto port = tx.ports.makeDataPort(file.get(), "/private/var/db/lock");
+            CHECK(port && !tx.sendName(port, 17));
+            file.reset();
+            CHECK(!receive(inbox));
+            auto received = msg[7];
+            CHECK(!rx.ports.dataFromPort(received));
+            std::array<char, 1024> name{};
+            auto reader = rx.ports.dataFromPort(received, &name);
+            CHECK(reader && !std::strcmp(name.data(), "/private/var/db/lock"));
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
+            CHECK(!rx.ports.dataFromPort(received, &name));
+            DWORD bytes = 0;
+            CHECK(!WriteFile(reader.get(), "x", 1, &bytes, nullptr) && GetLastError() == ERROR_ACCESS_DENIED);
+            reader.reset();
+            CHECK(GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES);
+            std::puts("Live data reader fileport preserves read-only access");
         }
         // A policy fileport is a capability, not a mappable memory entry.
         // Both endpoints must observe updates after the message is delivered.

@@ -4138,13 +4138,18 @@ public:
             DirectoryPort directory{};
             if (number == B_fileport_makefd) {
                 if (ports.directoryFromPort(uint32_t(a[0]), directory)) return files.importDirectory(directory);
-                if (auto file = ports.tempFromPort(uint32_t(a[0]))) return files.importTemp(file.release());
+                if (auto file = ports.dataFromPort(uint32_t(a[0]))) return files.importDataFile(file.release());
+                std::array<char, 1024> readerPath{};
+                if (auto file = ports.dataFromPort(uint32_t(a[0]), &readerPath))
+                    return files.importDataFile(file.release(), readerPath.data());
             }
-            HANDLE temp = nullptr;
+            HANDLE dataFile = nullptr;
+            std::string_view readerPath;
             const bool exportFile = number == B_fileport_makeport && !files.necp(a[0]);
             if (exportFile) {
-                temp = files.exportTemp(a[0]);
-                if (!temp) {
+                dataFile = files.exportTemp(a[0]);
+                if (!dataFile && (dataFile = files.exportReader(a[0]))) readerPath = files.guestPath(a[0]);
+                if (!dataFile) {
                     auto result = files.exportDirectory(a[0], directory);
                     if (result.error) return result;
                 }
@@ -4162,8 +4167,8 @@ public:
                 if (session && !session->policyStorage().state) return {ENOTSUP_, true};
                 if (!accessible(a[1], sizeof(uint32_t), 2)) return {EFAULT_, true};
                 auto name = session ? ports.makePolicyPort(session->policyStorage()) :
-                            temp ? ports.makeTempPort(temp) : ports.makeDirectoryPort(directory);
-                if (temp && !name) return {ENOTSUP_, true};
+                            dataFile ? ports.makeDataPort(dataFile, readerPath) : ports.makeDirectoryPort(directory);
+                if (dataFile && !name) return {ENOTSUP_, true};
                 if (!name) return {ENOMEM_, true};
                 if (!copyOut(a[1], &name, sizeof name)) {
                     ports.trap(*this, M__kernelrpc_mach_port_deallocate_trap, {idroid::ipc::kTaskName, name});

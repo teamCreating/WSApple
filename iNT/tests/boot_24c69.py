@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+DATA_FILE_IPC = {
+    "iuwp_phase3.dll": "5f126137192d89a0ec1d4425574928b553b2af921fe396ead47cf16d11967d53",
+    "phase3-sessiond.exe": "aa74b4ac1e5b916491c0eeebcb946319b14fcca71aad234e97c0abc6b67f6987",
+}
 TEMP_FILE_IPC = {
     "iuwp_phase3.dll": "4638ce887431c526dc0b5cac348269bb528b41a2470041ca9eb15c4472ba7332",
     "phase3-sessiond.exe": "fc4a6ebe6cbb5691cb4e69dc1c4f11c79ce0b056a278c28056465dbb9e4d4e03",
@@ -122,9 +126,11 @@ def main():
                         help="pin the policy bridge with remote listener send readiness")
     parser.add_argument("--temp-fileports", action="store_true",
                         help="pin the send-possible bridge with live anonymous data files")
+    parser.add_argument("--data-fileports", action="store_true",
+                        help="pin the temporary file bridge with live read-only data files")
     args = parser.parse_args()
-    if (args.policy_fileports or args.send_possible or args.temp_fileports) and not args.expanded_services:
-        parser.error("Policy fileports require the expanded service runtime")
+    if (args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports) and not args.expanded_services:
+        parser.error("Fileports and send readiness require the expanded service runtime")
     if args.baseline and (args.candidate or args.candidate_runtime or args.expanded_services):
         parser.error("A pinned baseline cannot take candidate overrides")
     if args.expanded_services and not (args.candidate_runtime and args.candidate):
@@ -146,6 +152,8 @@ def main():
         ipc = SEND_POSSIBLE_IPC
     if args.temp_fileports:
         ipc = TEMP_FILE_IPC
+    if args.data_fileports:
+        ipc = DATA_FILE_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":

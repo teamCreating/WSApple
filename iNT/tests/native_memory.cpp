@@ -202,7 +202,7 @@ static void checkTimezoneLinks() {
             require(original && DuplicateHandle(GetCurrentProcess(), original, GetCurrentProcess(), &copy,
                                                  0, FALSE, DUPLICATE_SAME_ACCESS));
             writer.close(temp.value);
-            auto imported = reader.importTemp(copy);
+            auto imported = reader.importDataFile(copy);
             require(!imported.error && reader.descriptorFlags(imported.value) == 1);
             require(reader.exportTemp(imported.value) == copy);
             require(!reader.stat(imported.value, info).error);
@@ -212,11 +212,23 @@ static void checkTimezoneLinks() {
         require(!writer.setDataMode(created.value, 0600).error);
         require(reader.open(file, 0).value == EACCES_);
         auto metadata = reader.open(file, 0, true);
+        require(!metadata.error && !reader.exportReader(metadata.value));
         require(!metadata.error && reader.setDataMode(metadata.value, 0777).value == EPERM_);
         reader.close(metadata.value);
         require(!writer.setDataMode(created.value, 0644).error);
         auto read = reader.open(file, O_RDONLY_);
         require(!read.error);
+        require(!writer.exportReader(created.value) && !writer.exportReader(folder.value));
+        reader.setGuard(read.value, 123, 8);
+        require(!reader.exportReader(read.value));
+        reader.setGuard(read.value, 0, 0);
+        HANDLE borrowed = reader.exportReader(read.value), duplicate = nullptr;
+        require(borrowed && DuplicateHandle(GetCurrentProcess(), borrowed, GetCurrentProcess(), &duplicate,
+                                            0, FALSE, DUPLICATE_SAME_ACCESS));
+        auto received = writer.importDataFile(duplicate, reader.guestPath(read.value));
+        require(!received.error && writer.allowed(received.value, false) && !writer.allowed(received.value, true));
+        require(writer.descriptorFlags(received.value) == 1 && writer.guestPath(received.value) == reader.guestPath(read.value));
+        writer.close(received.value);
         reader.close(read.value);
         require(reader.open(file, O_WRONLY_ | O_TRUNC_).value == EACCES_);
         require(!writer.setDataMode(created.value, 0).error);

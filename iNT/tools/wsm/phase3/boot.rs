@@ -45,6 +45,42 @@ pub extern "C" fn phase3_boot_open_temp_v1(task: &mut Task, name: u32) -> RawHan
     }
 }
 
+/// # Safety
+/// The host borrows a validated read-only system data handle and len
+/// readable bytes of its guest name for this call. No host paths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_reader_v1(
+    task: &mut Task, raw: RawHandle, path: *const u8, len: usize,
+) -> u32 {
+    use std::os::windows::io::FromRawHandle;
+    if raw.is_null() || path.is_null() || !(1..1024).contains(&len) { return 0; }
+    let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path, len) }) else { return 0; };
+    if !path.starts_with("/private/var/") || path.contains('\0') { return 0; }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(raw) });
+    let info = crate::ipc::FdSnapshot { path: path.to_owned(), flags: 0, offset: 0 };
+    task.0.make_fileport(info, Some(&file)).unwrap_or(0)
+}
+
+/// # Safety
+/// The host supplies a 1024-byte output buffer and takes ownership of
+/// the returned handle. The recorded name is metadata only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_open_reader_v1(
+    task: &mut Task, name: u32, path: *mut u8,
+) -> RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    let Ok((info, Some(file))) = task.0.open_fileport(name) else { return std::ptr::null_mut(); };
+    if path.is_null() || info.flags != 0 || info.offset != 0 || info.path.len() >= 1024 ||
+        !info.path.starts_with("/private/var/") || info.path.contains('\0') {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(info.path.as_ptr(), path, info.path.len());
+        *path.add(info.path.len()) = 0;
+    }
+    file.into_raw_handle()
+}
+
 pub struct ServiceLease {
     kernel: Arc<Kernel>,
     task: u64,

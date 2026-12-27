@@ -55,6 +55,7 @@ class Files {
         bool nonblocking = false;
         bool usedOfdLocks = false;
         bool anonymousTemp = false;
+        bool metadataOnly = false;
     };
     struct File {
         HANDLE handle;
@@ -944,7 +945,8 @@ public:
                 CloseHandle(h);
                 return failed;
             }
-            files.emplace(fd, File{h, readable, writable, readOnlyMount, false, name, flags});
+            auto& opened = files.emplace(fd, File{h, readable, writable, readOnlyMount, false, name, flags}).first->second;
+            opened.description->metadataOnly = metadata;
             return {fd};
         }
         auto h = CreateFileW(base.c_str(), access, sharing, nullptr, OPEN_EXISTING,
@@ -1373,15 +1375,36 @@ public:
             !unlinkedRegular(f.handle)) return nullptr;
         return f.handle;
     }
-    // Consume a broker duplicate without opening the former name or seeking.
-    Result importTemp(HANDLE h) {
+    HANDLE exportReader(uint64_t fd) const {
+        using namespace idroid::darwin;
+        if (!files.contains(fd) || !systemDataFile(fd)) return nullptr;
+        const auto& f = files.at(fd);
+        if (f.guardFlags || !f.readable || f.writable || f.description->metadataOnly ||
+            (f.flags & (O_DIRECTORY_ | O_NONBLOCK_ | O_APPEND_)) || f.name.empty() || f.name.size() >= 1024)
+            return nullptr;
+        return f.handle;
+    }
+    // The broker duplicates the original handle with unchanged access.
+    // A recorded guest name is metadata, never used to reopen the file.
+    Result importDataFile(HANDLE h, std::string_view readerPath = {}) {
         using namespace idroid::darwin;
         std::unique_ptr<void, decltype(&CloseHandle)> owned(h, CloseHandle);
-        if (!hasSystemData() || !unlinkedRegular(h)) return {EINVAL_, true};
+        const bool temp = readerPath.empty();
+        if (!hasSystemData()) return {EINVAL_, true};
+        if (temp) {
+            if (!unlinkedRegular(h)) return {EINVAL_, true};
+        } else {
+            FILE_BASIC_INFO info{};
+            if (!within(readerPath, Mounts::systemDataRoot) || readerPath.size() >= 1024 ||
+                GetFileType(h) != FILE_TYPE_DISK ||
+                !GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof info) ||
+                (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                return {EINVAL_, true};
+        }
         auto fd = freeDescriptor();
         if (fd >= limits().soft) return {EMFILE_, true};
-        File f{h, true, true, false, 0, {}, O_RDWR_ | O_CLOEXEC_};
-        f.description->anonymousTemp = true;
+        File f{h, true, temp, false, 0, std::string(readerPath), uint32_t((temp ? O_RDWR_ : O_RDONLY_) | O_CLOEXEC_)};
+        f.description->anonymousTemp = temp;
         files.emplace(fd, std::move(f));
         owned.release();
         return {fd};
