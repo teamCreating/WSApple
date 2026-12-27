@@ -518,6 +518,26 @@ static bool checkFixedProxyRoles() {
         target.identity.identifier = identifier;
         c = {id, id, 1, {id}};
     };
+    role(278, "/usr/libexec/uarpassetmanagerd", "com.apple.uarpassetmanagerd");
+    c = {278, 278, 3, {278, 286, 299}};
+    if (!ok()) return false;
+    request.path = "/usr/libexec/uarpd";
+    if (ok()) return false;
+    target.identity.identifier = "com.apple.uarpd";
+    if (!ok()) return false;
+    c.groups[1] = 250;
+    if (ok()) return false;
+    role(300, "/usr/libexec/aonsensed", "com.apple.aonsensed");
+    if (!ok()) return false;
+    role(65, "/usr/sbin/mDNSResponder", "com.apple.mDNSResponder");
+    if (!ok()) return false;
+    c = {65, 65, 2, {65, 299}};
+    if (ok()) return false;
+    role(25, "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+         "com.apple.coretelephony");
+    if (!ok()) return false;
+    target.identity.identifier = "com.apple.CommCenter";
+    if (ok()) return false;
     role(241, "/usr/sbin/distnoted", "com.apple.distnoted");
     if (!ok()) return false;
     c.gid = 501;

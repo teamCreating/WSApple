@@ -144,6 +144,20 @@ struct ProxyRole {
 // 24C69 launchd jobs, CodeDirectory identifiers and public group membership.
 // Only validate groups actually requested by initgroups. Never add a group.
 inline constexpr ProxyRole proxyRoles[] = {
+    {25,  true,  "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
+                 "com.apple.coretelephony", {250, 299}},
+    {25,  true,  "/System/Library/Frameworks/WirelessInsights.framework/Support/wirelessinsightsd",
+                 "com.apple.wirelessinsightsd", {250, 299}},
+    {25,  true,  "/System/Library/PrivateFrameworks/ABMHelper.framework/Support/abm-helper",
+                 "com.apple.abm-helper", {250, 299}},
+    {65,  true,  "/usr/sbin/mDNSResponder", "com.apple.mDNSResponder", {}},
+    {65,  true,  "/usr/libexec/srp-mdns-proxy", "com.apple.srp-mdns-proxy", {}},
+    {278, true,  "/usr/libexec/uarpd", "com.apple.uarpd", {286, 299}},
+    {278, true,  "/usr/libexec/uarphidd", "com.apple.uarphidd", {286, 299}},
+    {278, true,  "/usr/libexec/uarpassetmanagerd", "com.apple.uarpassetmanagerd", {286, 299}},
+    {278, true,  "/System/Library/PrivateFrameworks/MobileAccessoryUpdater.framework/Support/accessoryupdaterd",
+                 "com.apple.accessoryupdaterd", {286, 299}},
+    {300, true,  "/usr/libexec/aonsensed", "com.apple.aonsensed", {250, 299}},
     {33,  true,  "/usr/libexec/installd",  "com.apple.installd",  {299}},
     {241, true,  "/usr/sbin/distnoted",    "com.apple.distnoted", {}},
     {266, true,  "/usr/libexec/timed",     "com.apple.timed",     {250, 281, 299}},
@@ -155,8 +169,18 @@ inline constexpr ProxyRole proxyRoles[] = {
     {282, false, "/usr/libexec/trustd",    "com.apple.trustd",    {299}},
 };
 
-inline constexpr const ProxyRole* proxyRole(uint32_t id) {
-    for (const auto& role : proxyRoles) if (role.id == id) return &role;
+// Before exec, services sharing an account must have identical group policy.
+static_assert([] {
+    for (const auto& a : proxyRoles)
+        for (const auto& b : proxyRoles)
+            if (a.id == b.id && (a.enabled != b.enabled || a.supplementary != b.supplementary))
+                return false;
+    return true;
+}());
+
+inline constexpr const ProxyRole* proxyRole(uint32_t id, std::string_view path = {}) {
+    for (const auto& role : proxyRoles)
+        if (role.id == id && (path.empty() || path == role.executable)) return &role;
     return nullptr;
 }
 
@@ -165,8 +189,8 @@ inline constexpr const ProxyRole* proxyRole(uint32_t id) {
 inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
     if (!source.signing.serviceProxy) return true;
     const auto& c = request.credentials;
-    const auto* role = proxyRole(c.uid);
-    if (!role && !proxyRole(c.gid)) return true;
+    if (!proxyRole(c.uid) && !proxyRole(c.gid)) return true;
+    const auto* role = proxyRole(c.uid, request.path);
     return role && role->allowsGroups(c) && source.systemService && source.systemParent == 1 &&
         source.executableName == "/usr/libexec/xpcproxy" && source.signing.identifier == "com.apple.xpc.proxy" &&
         request.systemService && request.path == role->executable && target.identity.identifier == role->identifier &&
