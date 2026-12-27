@@ -22,6 +22,7 @@ def parse(lines):
     frames, paints = {}, {}
     commands, samples = defaultdict(dict), defaultdict(Counter)
     traps = defaultdict(list)
+    details, gpu = {}, Counter()
     names = command_names()
     for line in lines:
         if not line.startswith("iNT"):
@@ -36,6 +37,17 @@ def parse(lines):
                 if index in frames:
                     raise RuntimeError("Duplicate submission. Use one host run per trace.")
                 frames[index] = tuple(map(int, values))
+                gpu.clear()
+            elif tag == "iNTGpuTime" and number in ("render", "copy", "combined") and len(values) == 1:
+                # Synchronous GPU completions precede the host's wake/frame marker.
+                gpu[number] += int(values[0])
+            elif tag == "iNTWake" and len(values) == 4:
+                count, planned, late, early = map(int, values)
+                details[int(number)] = dict(wakes=count, requested_ms=planned/1e6,
+                                             late_ms=late/1e6, early_ms=early/1e6,
+                                             gpu_ms=sum(gpu.values())/1e6 if gpu else None,
+                                             **{"gpu_"+k+"_ms": v/1e6 for k, v in gpu.items()})
+                gpu.clear()
             elif tag == "iNTMetal" and len(values) == 5:
                 op, calls, ns, peak, size = map(int, values)
                 name = names[op] if 0 <= op < len(names) else str(op)
@@ -49,7 +61,7 @@ def parse(lines):
                 paints.setdefault(int(number), (int(values[0]), int(values[1]), values[2]))
         except ValueError:
             continue  # Truncated or interleaved diagnostics.
-    return frames, paints, commands, samples, traps
+    return frames, paints, commands, samples, traps, details
 
 
 def percentiles(values):
@@ -73,7 +85,7 @@ def hotspots(pages):
 
 
 def analyze(lines, first=2, last=None, threshold=None):
-    frames, paints, commands, samples, slow_calls = parse(lines)
+    frames, paints, commands, samples, slow_calls, details = parse(lines)
     rows = []
     totals = defaultdict(Counter)
     all_samples = Counter()
@@ -108,6 +120,10 @@ def analyze(lines, first=2, last=None, threshold=None):
                          top_page=hex(top[0][0][1]) if top else None,
                          backend=paint[2] if paint else None, paint_ms=paint[1]/1e6 if paint else None,
                          submit_to_paint_ms=(paint[0]-frames[i][0])/1e6 if paint else None))
+        extra = details.get(i, {})
+        for k in ("wakes", "requested_ms", "late_ms", "early_ms", "gpu_ms",
+                  "gpu_render_ms", "gpu_copy_ms", "gpu_combined_ms"):
+            rows[-1][k] = extra.get(k)
     if not rows:
         raise ValueError("No consecutive Metal submissions in the requested range")
     if threshold is None:

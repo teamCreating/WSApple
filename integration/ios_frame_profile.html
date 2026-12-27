@@ -66,7 +66,8 @@ function show(index){
  ctx.fillRect(Math.floor(i*w/rows.length),0,1,h);
  el('title').textContent='Frame '+r.frame+' · '+fmt(r.interval_ms)+' ms';
  el('values').replaceChildren();
- for(const [key,label] of [...series,['paint_ms','Window paint'],['largest_op','Leading Metal op'],['largest_op_ms','Op total'],['longest_trap','Longest logged trap'],['longest_trap_ms','Trap duration'],['top_image','Guest image'],['top_page','Guest page'],['samples','PC samples'],['tlb_fills','TLB fills'],['blocks','Translated blocks']]){
+ for(const [key,label] of [...series,['paint_ms','Window paint'],['wakes','Wake calls'],['requested_ms','Requested wait'],['late_ms','Late wake'],['early_ms','Early wake'],
+ ['gpu_ms','GPU spans'],['gpu_render_ms','GPU render'],['gpu_copy_ms','GPU copy'],['gpu_combined_ms','GPU render + copy'],['largest_op','Leading Metal op'],['largest_op_ms','Op total'],['longest_trap','Longest logged trap'],['longest_trap_ms','Trap duration'],['top_image','Guest image'],['top_page','Guest page'],['samples','PC samples'],['tlb_fills','TLB fills'],['blocks','Translated blocks']]){
   const cell=document.createElement('div'),value=document.createElement('b');
   cell.textContent=label;value.textContent=fmt(r[key])+(key.endsWith('_ms')&&r[key]!=null?' ms':'');cell.append(value);el('values').append(cell);
  }

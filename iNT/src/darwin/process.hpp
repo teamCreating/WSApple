@@ -3243,7 +3243,8 @@ public:
     // Only idle CPUs sleep here. A service reply may arrive sooner than
     // either the next guest timer or the process execution deadline.
     void waitForEvent(std::chrono::steady_clock::time_point next,
-                      std::chrono::steady_clock::time_point deadline, bool cancellable) {
+                      std::chrono::steady_clock::time_point deadline, bool cancellable,
+                      std::chrono::steady_clock::time_point* requested = nullptr) {
         using namespace std::chrono;
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
@@ -3259,6 +3260,7 @@ public:
             throw std::runtime_error("guest wait exceeds execution budget");
         auto wake = std::min(next, deadline);
         if (cancellable) wake = std::min(wake, now + milliseconds(25));
+        if (requested) *requested = wake;
         if (wake <= now) return;
         if (awaitingService()) return ports.waitForService(wake);
         // A wake hint only advances the next poll. Queue ownership, guest

@@ -40,6 +40,7 @@ class Engine final : public Memory {
         struct Cost { uint64_t calls = 0, nanos = 0, longest = 0, bytes = 0; };
         std::array<Cost, IuwpSurfaceAttachment + 2> commands{};
         uint64_t sequence = 0;
+        uint64_t sleeps = 0, planned = 0, late = 0, early = 0;
         void charge(unsigned op, uint64_t elapsed, size_t bytes) {
             if (op >= commands.size()) return;
             auto& c = commands[op];
@@ -56,6 +57,9 @@ class Engine final : public Memory {
         const auto& t = cpuTiming;
         const auto stamp = ns();
         frame.profileSequence = ++p.sequence;
+        std::fprintf(stderr, "\niNTWake %llu %llu %llu %llu %llu\n",
+                     p.sequence, p.sleeps, p.planned, p.late, p.early);
+        p.sleeps = p.planned = p.late = p.early = 0;
         const auto emu = t.emu + (t.emuStart ? stamp - t.emuStart : 0);
         const auto traps = t.interrupts + (t.interruptStart ? stamp - t.interruptStart : 0);
         for (size_t op = 0; op < p.commands.size(); ++op) {
@@ -271,8 +275,21 @@ class Engine final : public Memory {
             }
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
-            process.waitForEvent(next, deadline, bool(cancelled));
-            if (waitStart) cpuTiming.waits += ns() - waitStart;
+            Clock::time_point requested{};
+            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr);
+            if (waitStart) {
+                auto end = ns();
+                cpuTiming.waits += end - waitStart;
+                if (frames && requested != Clock::time_point{}) {
+                    auto due = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        requested.time_since_epoch()).count());
+                    due = std::max(due, waitStart);
+                    ++frames->sleeps;
+                    frames->planned += due - waitStart;
+                    if (end >= due) frames->late += end - due;
+                    else frames->early += due - end;
+                }
+            }
             next = collect();
         }
         if (live) contexts[current].save(uc);

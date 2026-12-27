@@ -188,3 +188,20 @@ Frame 2151 took 47.71 ms including 18.15 ms waiting, 13.93 ms executing
 and 12.74 ms in Metal. Inspect requested deadlines against actual wakes
 and presentation timing before changing guest pacing. The timer includes
 intentional sleeps. 2593 intervals still exceeded 1000/60 ms.
+
+## Wake deadlines and Vulkan timings
+
+Rebuild the host and the Vulkan bridge together for the additional
+IUWP_PROFILE_FRAMES=1 fields. iNTWake reports the count and summed
+requested, late and early nanoseconds for deadline waits. Use the effective
+deadline after cancellation bounds. Requested plus late minus early
+reconstructs the measured waits except for separate suspension handling.
+The requested duration includes deliberate application pacing.
+
+iNTGpuTime is emitted from the completion handler of synchronous resident
+draws and shared copies. The runtime supplies Vulkan GPU timestamp spans
+in nanoseconds. The next iNTWake closes the group for that frame. Use
+one host per log. Combined work has a single span for the render and blit.
+Missing samples are left blank. The spans exclude work outside those
+command buffers, including D3D12 presentation and separate runtime uploads.
+They overlap host Metal timing and must not be added to the CPU stack.

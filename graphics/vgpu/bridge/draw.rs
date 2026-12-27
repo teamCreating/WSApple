@@ -17,6 +17,20 @@ use reims_vgpu_vulkan::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+// The runtime resolves Vulkan timestamps before its completion callbacks.
+// Report only measured spans. These synchronous submissions finish before
+// the host writes its frame marker, including for a fused render and blit.
+fn profile_gpu(cb: &RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>, kind: &'static str) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var("IUWP_PROFILE_FRAMES").as_deref() == Ok("1")) {
+        let _ = cb.add_completed_handler(OnFault::Return, Box::new(move |info| {
+            if let Some((start, end)) = info.gpu_times_ns {
+                eprintln!("\niNTGpuTime {kind} {}", end - start);
+            }
+        }));
+    }
+}
+
 const SAMPLE_CHUNK: usize = 16 * 1024 * 1024;
 const SAMPLE_CONTINUE: u32 = 1 << 31;
 
@@ -657,6 +671,7 @@ impl Client {
         }
         let cb = self.queue.as_ref()?.command_buffer(on).ok()??;
         Self::encode_scanout(&cb, source.as_ref(), destination, w, h)?;
+        profile_gpu(&cb, "copy");
         cb.commit(on).ok()?;
         cb.wait_until_completed(on).ok()?;
         (cb.status() == CommandBufferStatus::COMPLETED).then_some(())
@@ -1388,6 +1403,7 @@ impl Client {
                         }
                     }
                 }
+                profile_gpu(&cb, if scanout.is_some() { "combined" } else { "render" });
                 cb.commit(on).ok()?;
                 cb.wait_until_completed(on).ok()?;
                 let status = cb.status();

@@ -50,6 +50,17 @@ iNTFrame 3 71000000 66500000 2000000 6000000 3000000 2000000 13 14 1280 720
         self.assertEqual(r["longest_trap_ms"], 4.3)
         self.assertEqual(report["paints"], {"d3d12": 1, "unobserved": 1})
 
+    def test_wakes_and_synchronous_gpu_spans(self):
+        self.lines[1:1] = ["iNTGpuTime render 500000", "iNTGpuTime render 200000",
+                           "iNTGpuTime copy 100000", "iNTWake 2 3 1900000 300000 200000"]
+        self.lines[-1:-1] = ["iNTGpuTime combined 600000", "iNTWake 3 0 0 0 0"]
+        _, (a, b) = analyze(self.lines)
+        self.assertAlmostEqual(a["requested_ms"] + a["late_ms"] - a["early_ms"], a["wait_ms"])
+        self.assertEqual((a["wakes"], a["gpu_ms"], a["gpu_render_ms"], a["gpu_copy_ms"]), (3, .8, .7, .1))
+        self.assertEqual(b["gpu_combined_ms"], .6)
+        self.assertIsNone(b["gpu_render_ms"])
+        self.assertIsNone(a["gpu_combined_ms"])
+
     def test_html_escapes_guest_strings(self):
         report, rows = analyze(self.lines)
         rows[0]["top_image"] = "</script><script>"
