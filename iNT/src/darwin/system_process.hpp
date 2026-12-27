@@ -15,9 +15,49 @@
 #include "kernel/commpage.h"
 #include <atomic>
 #include <chrono>
+#include <psapi.h>
 #include <type_traits>
 
 namespace iuwp::system_process {
+// A large boot can have over a hundred separate translators. Let Windows
+// reclaim cold pages from an idle daemon without changing its guest mappings,
+// memory ledger, priority or lifetime. Never act on another process.
+struct IdleWorkingSet {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point nextSample{}, nextTrim{};
+    uint64_t previousTicks = 0;
+    bool sampled = false;
+
+    bool idle(Clock::time_point now, uint64_t ticks) {
+        const bool quiet = sampled && ticks >= previousTicks && ticks - previousTicks < 2'000'000;
+        previousTicks = ticks; // kernel + user CPU in 100 ns units
+        sampled = true;
+        nextSample = now + std::chrono::seconds(2);
+        return quiet && now >= nextTrim;
+    }
+    static bool underPressure(uint64_t available, uint64_t total, uint64_t resident) {
+        return available < std::min<uint64_t>(total / 3, 11ull << 30) && resident > (80ull << 20);
+    }
+    void onWait(Clock::time_point now, bool trace) {
+        if (now < nextSample) return;
+        nextSample = now + std::chrono::seconds(2);
+        FILETIME birth, exit, kernel, user;
+        auto self = GetCurrentProcess();
+        if (!GetProcessTimes(self, &birth, &exit, &kernel, &user)) return;
+        auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        if (!idle(now, ticks(kernel) + ticks(user))) return;
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof memory;
+        PROCESS_MEMORY_COUNTERS usage{};
+        if (!GlobalMemoryStatusEx(&memory) || !GetProcessMemoryInfo(self, &usage, sizeof usage) ||
+            !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize)) return;
+        nextTrim = now + std::chrono::seconds(30);
+        if (SetProcessWorkingSetSize(self, SIZE_T(-1), SIZE_T(-1)) && trace)
+            std::fprintf(stderr, "\nboot-idle-trim resident-mib=%llu available-mib=%llu\n",
+                         (unsigned long long)(usage.WorkingSetSize >> 20), memory.ullAvailPhys >> 20);
+    }
+};
+
 struct CloseHandleOnExit {
     void operator()(HANDLE handle) const { CloseHandle(handle); }
 };

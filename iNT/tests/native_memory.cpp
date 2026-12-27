@@ -301,6 +301,22 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
 }
 
 int main() {
+    {
+        using Trim = system_process::IdleWorkingSet;
+        Trim worker;
+        auto now = Trim::Clock::now();
+        require(!worker.idle(now, 100));
+        now = worker.nextSample;
+        require(!worker.idle(now, 2'000'100));
+        require(worker.idle(worker.nextSample, 2'000'101));
+        worker.nextTrim = now + std::chrono::seconds(30);
+        require(!worker.idle(worker.nextSample, 2'000'101));
+        require(worker.idle(worker.nextTrim, 2'000'102));
+        require(Trim::underPressure(5ull << 30, 32ull << 30, 120ull << 20));
+        require(!Trim::underPressure(5ull << 30, 12ull << 30, 120ull << 20));
+        require(!Trim::underPressure(11ull << 30, 64ull << 30, 120ull << 20));
+        require(!Trim::underPressure(1ull << 30, 32ull << 30, 80ull << 20));
+    }
     require(swiftFatalLine("Fatal error: test\n") == "Fatal error: test");
     auto fatal = std::string("core/Errors.swift:370: Fatal error: ") + std::string(300, 'x');
     require(swiftFatalLine(fatal + "\n") == fatal);
@@ -309,6 +325,11 @@ int main() {
     require(swiftFatalLine(fatal + "\r\n").empty());
     require(swiftFatalLine(fatal + std::string(1024, 'x') + "\n").empty());
     require(swiftFatalLine("regular stderr\n").empty());
+    std::string exception = "*** Terminating app due to uncaught exception 'NSException', reason: 'test'";
+    require(objcFatalLine("objc: " + exception + "\nstack\n") == exception);
+    require(objcFatalLine(exception + "\r\n").empty());
+    require(objcFatalLine(exception + std::string(1024, 'x')).empty());
+    require(objcFatalLine("regular stderr\n").empty());
     checkTimezoneLinks();
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});

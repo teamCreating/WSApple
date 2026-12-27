@@ -38,6 +38,17 @@ inline std::string_view swiftFatalLine(std::string_view text) {
     return text;
 }
 
+inline std::string_view objcFatalLine(std::string_view text) {
+    constexpr std::string_view marker = "*** Terminating app due to uncaught exception '";
+    auto pos = text.find(marker);
+    if (pos == text.npos || pos > 160) return {};
+    auto line = text.substr(pos, 1024);
+    line = line.substr(0, line.find('\n'));
+    if (line.size() == 1024 || line.find("', reason: '") == line.npos) return {};
+    for (unsigned char c : line) if (c < 32 || c >= 127) return {};
+    return line;
+}
+
 // XNU kern_exec.c hashes a per-boot salt, the NUL-terminated session UUID
 // and the executable's 20-byte CodeDirectory hash. Workers inherit the
 // same session as PID 1, even when running in different host processes.
@@ -135,6 +146,7 @@ class Process {
     uint32_t* dirtyStatus = nullptr;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
+    system_process::IdleWorkingSet idleWorkingSet;
     uint64_t nextCoalition = 2; // COALITION_ID_KERNEL is reserved.
     std::filesystem::path processRoot;
     const Mounts* application = nullptr;
@@ -2396,6 +2408,8 @@ class Process {
                 count == length && !offset && files.guestPath(fd) == "/dev/null") {
                 auto line = swiftFatalLine({reinterpret_cast<const char*>(chunk), count});
                 if (!line.empty()) std::fprintf(stderr, " swift-fatal=%.*s", int(line.size()), line.data());
+                auto exception = objcFatalLine({reinterpret_cast<const char*>(chunk), count});
+                if (!exception.empty()) std::fprintf(stderr, " objc-fatal=%.*s", int(exception.size()), exception.data());
             }
             // launchd often redirects worker stderr to /dev/null. Preserve the
             // bounded, single-line Metal diagnostics in the per-task trace.
@@ -3301,6 +3315,11 @@ public:
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
         if (auto fatal = criticalChildExit()) throw fatal->failure();
+        if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
+            !foregroundApplication && now >= idleWorkingSet.nextSample) {
+            idleWorkingSet.onWait(now, ports.trace);
+            now = steady_clock::now();
+        }
         if (isSuspended()) {
             if (now >= deadline) throw std::runtime_error("guest wait exceeds execution budget");
             std::this_thread::sleep_until(std::min(deadline, now + milliseconds(10)));
