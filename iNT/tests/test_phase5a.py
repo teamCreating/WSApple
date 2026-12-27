@@ -837,6 +837,29 @@ class BootEvidence(unittest.TestCase):
                       proxy + service + program.replace("/Spotlight.app/", "/Preferences.app/")):
             self.assertIsNone(inspect(trace))
 
+    def test_launch_services_scan_counts_unique_successes_only_in_verified_worker(self):
+        path = self.folder / "24.stderr.log"
+        lsd = phase5a.SERVICES["com.apple.lsd"]
+        proxy, service = image(24, phase5a.PROXY, 37), image(24, lsd, 38)
+        info = "pc=23fd89790 open[5] 31ed84206 4 0 path=/Applications/Other.app/Info.plist -> 4\n"
+        trim = "boot-idle-trim resident-mib=147 available-mib=8497\n"
+
+        def inspect(trace):
+            path.write_text(trace, encoding="utf-8")
+            return phase5a.inspect_worker(path, 24, lsd, True)
+
+        report = inspect(proxy + trim + service + trim + info * 2 +
+                         info.replace("Other", "Another App") +
+                         info.replace("Other", "Failed").replace("-> 4", "-> errno 2") +
+                         STOP + trim + info.replace("Other", "Late"))
+        self.assertEqual(report["applicationScan"], {
+            "distinctInfoPlists": 2, "firstLine": 7, "lastNewLine": 9, "idleTrims": 1})
+        self.assertNotIn("applicationOpens", report)
+        self.assertNotIn("applicationCacheMarkers", report)
+        for trace in (proxy + info + service, proxy + service + STOP + info,
+                      proxy + service.replace("platform=1", "platform=0") + info):
+            self.assertNotIn("applicationScan", inspect(trace))
+
     def test_launch_services_cache_markers_require_paired_values_in_one_observed_store(self):
         workers = self.folder / "workers"
         workers.mkdir()

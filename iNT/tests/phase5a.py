@@ -76,6 +76,10 @@ UIKIT_SPAWN = re.compile(
     r"pid=([1-9][0-9]{0,9}) host-pid=[1-9][0-9]{0,9} suspended=0 -> 0)")
 APP_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
                       rf"path=/Applications/({'|'.join(APP_IDS)})\.app/(Info\.plist|\1) -> [0-9a-f]{{1,8}}")
+# Count cold scan progress independently of the small app acceptance set.
+LS_INFO_OPEN = re.compile(r"pc=[0-9a-f]{1,16} open\[5\] [0-9a-f]{1,16} (?:0|4|100) 0 "
+                          r"path=/Applications/([^/\r\n]{1,251})\.app/Info\.plist -> [0-9a-f]{1,8}")
+LS_TRIM = re.compile(r"boot-idle-trim resident-mib=\d+ available-mib=\d+")
 # 24C69 lsd commits each store by renaming a sibling file in its own container.
 LS_RENAME = re.compile(
     r"pc=[0-9a-f]{1,16} rename\[128\] [0-9a-f]{1,16} [0-9a-f]{1,16} path=/private/"
@@ -1762,6 +1766,7 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
     track = expected in TARGETS.values() and path.name == f"{pid}.stderr.log"
     lsd = expected == SERVICES["com.apple.lsd"] and path.name == f"{pid}.stderr.log"
     opened, stores = {}, {}
+    scanned, trims = {}, 0
     backboard = track and window and expected == TARGETS["com.apple.backboardd"]
     backlight = BacklightReads() if track and expected == TARGETS["com.apple.backboardd"] else None
     pending_wake = {}
@@ -1818,9 +1823,14 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         elif lsd and current and current["dyldLine"] and len(images) == target_index + 1:
             if STOP.fullmatch(line) or " exit[1] " in line:
                 lsd = False
-            elif match := APP_OPEN.fullmatch(line):
-                field = "infoLine" if match[2] == "Info.plist" else "executableLine"
-                opened.setdefault(match[1], {}).setdefault(field, number)
+            elif " open[5] " in line:
+                if match := LS_INFO_OPEN.fullmatch(line):
+                    scanned.setdefault(match[1], number)
+                if match := APP_OPEN.fullmatch(line):
+                    field = "infoLine" if match[2] == "Info.plist" else "executableLine"
+                    opened.setdefault(match[1], {}).setdefault(field, number)
+            elif LS_TRIM.fullmatch(line):
+                trims += 1
             elif match := LS_RENAME.fullmatch(line):
                 scope = "systemDataOnly" if match["system"] else "main"
                 stores[scope] = number, match["store"]
@@ -1894,6 +1904,11 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         names.register(task_names, images, target)
     if result["imageVerified"] and target["uid"] == target["gid"] == 501:
         # Keep lsd file access separate from strings seen in the final stores.
+        if scanned:
+            result["applicationScan"] = {
+                "distinctInfoPlists": len(scanned), "firstLine": min(scanned.values()),
+                "lastNewLine": max(scanned.values()), "idleTrims": trims,
+            }
         if opened:
             result["applicationOpens"] = opened
         if path.parent.name == "workers":
