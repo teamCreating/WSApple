@@ -532,9 +532,15 @@ matches. Available physical memory reached 4,465 MB with 181 idle trims.
 There were no child-table-full events. The same two required power
 services still had no spawn attempts, AppleKeyStore readiness was false
 and neither foreground peer logged a direct receive from the other.
-Biomed exported several directory descriptors successfully, then
-`xpc_fd_create` reported ENOTSUP in three workers that trapped. A fourth
-received SIGKILL. Appplaceholdersyncd trapped twice. The run ended with
+Biomed exported several directory descriptors successfully. In PIDs
+41, 139 and 188 it then created a read/write `.tmp.*` file (mode 0600),
+unlinked it and successfully called fstat on the still-open descriptor.
+Export returned ENOTSUP and `xpc_fd_create` triggered a trap. These
+files need the live open file description because their names no longer
+resolve. A fourth biomed received SIGKILL. Across all workers 15 of 17
+`fileport_makefd` calls succeeded. Both failures supplied port zero.
+Appplaceholdersyncd trapped twice at `AppPlaceholderSync+0x2bfcc`.
+The run ended with
 `budget-timeout` (125) and no frame. Keep the pinned powerd and battery
 baseline unchanged.
 
