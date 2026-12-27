@@ -101,14 +101,18 @@ struct IdleWorkingSet {
         nextSample = now + std::chrono::seconds(2);
         return quiet && now >= nextTrim;
     }
-    static bool underPressure(uint64_t available, uint64_t total, uint64_t resident, bool critical = false) {
+    static bool underPressure(uint64_t available, uint64_t total, uint64_t resident,
+                              bool critical = false, bool expanded = false) {
         // Display and application database RPCs can arrive throughout startup. Short waits between
         // requests do not justify evicting these workers' translation caches
         // while other daemons can yield pages. Retain the low-memory fallback.
         const auto threshold = (critical ? 4ull : 11ull) << 30;
-        return available < std::min<uint64_t>(total / 3, threshold) && resident > (80ull << 20);
+        // A full service cold boot can have hundreds of small idle
+        // translators. Reclaim those only under sustained host pressure.
+        const auto floor = expanded && !critical && available < (8ull << 30) ? 40ull : 80ull;
+        return available < std::min<uint64_t>(total / 3, threshold) && resident > (floor << 20);
     }
-    void onWait(Clock::time_point now, bool trace) {
+    void onWait(Clock::time_point now, bool trace, bool expanded) {
         if (now < nextSample) return;
         nextSample = now + std::chrono::seconds(2);
         FILETIME birth, exit, kernel, user;
@@ -120,7 +124,8 @@ struct IdleWorkingSet {
         memory.dwLength = sizeof memory;
         PROCESS_MEMORY_COUNTERS usage{};
         if (!GlobalMemoryStatusEx(&memory) || !GetProcessMemoryInfo(self, &usage, sizeof usage) ||
-            !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize, role != BootRole::ordinary)) return;
+            !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize,
+                           role != BootRole::ordinary, expanded)) return;
         nextTrim = now + std::chrono::seconds(30);
         if (SetProcessWorkingSetSize(self, SIZE_T(-1), SIZE_T(-1)) && trace)
             std::fprintf(stderr, "\nboot-idle-trim resident-mib=%llu available-mib=%llu\n",
@@ -587,7 +592,7 @@ struct Child {
 // a boot. Keep each binding until wait reaps the process, so its Windows
 // process object stays pinned while another worker opens a wait handle.
 struct BootWorkers {
-    static constexpr uint32_t capacity = 176;
+    static constexpr uint32_t capacity = 224;
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};

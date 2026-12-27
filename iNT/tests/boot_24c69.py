@@ -167,7 +167,7 @@ def main():
                         help="test a rebuilt host in a separate directory with pinned GPU and IPC files")
     parser.add_argument("--expanded-services", action="store_true",
                         help="test expanded IPC and the firmware job policy without overrides")
-    parser.add_argument("--expanded-process-limit", type=int, choices=range(128, 177), metavar="128..176",
+    parser.add_argument("--expanded-process-limit", type=int, choices=range(128, 225), metavar="128..224",
                         help="process budget for expanded services, including launchd (default 128)")
     parser.add_argument("--policy-fileports", action="store_true",
                         help="use the pinned bridge with live guest NECP policy sessions")

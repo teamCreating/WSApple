@@ -624,6 +624,10 @@ int main() {
         require(!Trim::underPressure(3ull << 30, 32ull << 30, 80ull << 20, true));
         require(!Trim::underPressure(5ull << 30, 12ull << 30, 120ull << 20));
         require(!Trim::underPressure(11ull << 30, 64ull << 30, 120ull << 20));
+        require(!Trim::underPressure(8ull << 30, 32ull << 30, 64ull << 20, false, true));
+        require(Trim::underPressure(7ull << 30, 32ull << 30, 64ull << 20, false, true));
+        require(!Trim::underPressure(7ull << 30, 32ull << 30, 40ull << 20, false, true));
+        require(!Trim::underPressure(3ull << 30, 32ull << 30, 64ull << 20, true, true));
         require(!Trim::underPressure(1ull << 30, 32ull << 30, 80ull << 20));
     }
     require(swiftFatalLine("Fatal error: test\n") == "Fatal error: test");
