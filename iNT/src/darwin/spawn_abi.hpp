@@ -116,9 +116,13 @@ inline bool inheritedServicePersona(const Persona& p) {
     return p.id && p.flags == (credentialUid | credentialGid | credentialGroups) &&
            !p.uid && !p.gid && !p.groupCount && p.membershipUid == noMembershipUid;
 }
-constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, inactiveFatal = 8;
+constexpr uint16_t jetsamSet = 0x8000, useEffectivePriority = 1, activeFatal = 4, inactiveFatal = 8;
 inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_t inactive) {
     if (flags == jetsamSet || flags == (jetsamSet | useEffectivePriority)) return true;
+    // Both states enforce their own footprint cap. Require explicit limits
+    // since there is no device default to substitute for a missing one.
+    if (flags == (jetsamSet | activeFatal | inactiveFatal))
+        return active > 0 && inactive > 0;
     // The same footprint limit applies from the first private page. Keep
     // mixed limits on initial launches unsupported for this flag combination.
     return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
@@ -139,6 +143,15 @@ static_assert(sizeof(Attributes) == 16);
 // size in posix_spawn, and reads those pointers at offsets 0xc8 through 0xf8.
 inline constexpr size_t xnuAttributeBytes = 248, ios27AttributeBytes = 256;
 inline constexpr size_t portSpaceHardLimitOffset = 0x88;
+// On iOS 27 the last scalar before the extension pointers at 0xc8
+// follows the two kqueue workloop limits, just as in XNU spawn_internal.h.
+inline uint32_t takeConclaveLimit(std::span<uint8_t> data) {
+    if (data.size() != ios27AttributeBytes) return 0;
+    uint32_t limit;
+    std::memcpy(&limit, data.data() + 0xc4, sizeof limit);
+    std::ranges::fill(data.subspan(0xc4, sizeof limit), 0);
+    return limit;
+}
 inline bool supportedAttributeLayout(uint64_t bytes) {
     return bytes == xnuAttributeBytes || bytes == ios27AttributeBytes;
 }

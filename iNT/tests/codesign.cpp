@@ -172,8 +172,18 @@ static bool checkSpawnPolicyLayout() {
 
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
+    std::array<uint8_t, ios27AttributeBytes> attributes{};
+    attributes[0xc4] = 40;
+    attributes[0xc0] = 1;
+    if (takeConclaveLimit(std::span(attributes).first(xnuAttributeBytes)) ||
+        takeConclaveLimit(attributes) != 40 || attributes[0xc4] || attributes[0xc0] != 1)
+        return false;
     iuwp::Mounts::Membership limits{};
-    return serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
+    return serviceJetsam(0x800c, true, 40, 32) && limits.setMemoryLimits(40, 32) &&
+           limits.memoryLimitMB == 40 && limits.inactiveMemoryLimitMB == 32 &&
+           serviceJetsam(0x800c, true, 4, 4) && !serviceJetsam(0x800c, true, -1, 32) &&
+           !serviceJetsam(0x800c, true, 40, 0) && !serviceJetsam(0x800d, true, 40, 32) &&
+           serviceJetsam(0x8008, false, 5, 5) && limits.setMemoryLimits(5, 5) &&
            limits.memoryLimitMB == 5 && !limits.inactiveMemoryLimitMB && // one limit for both states
            !serviceJetsam(0x8008, false, 5, 4) && !serviceJetsam(0x8008, false, -1, -1) &&
            !serviceJetsam(0x8009, false, 5, 5) && !serviceJetsam(8, false, 5, 5) &&

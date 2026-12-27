@@ -2835,3 +2835,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 17:04:49 +08:00 | 保留服务交接时尚在本地排队的 Mach 发送引用
 
 两轮新宿主均在交接端口 3603 时遇到两个在途引用和一个服务观察者，随后 libxpc 因 MACH_SEND_INVALID_RIGHT 触发断点。允许受观察的可移交空接收端在仍有可用发送别名时转移，立即发送和重试都检查剩余引用。加入真实桥回归，拒绝一并消耗最后发送引用，核对队列中发送权交付后仍能向新接收方发消息。x64 trust_ports 通过。待复测完整引导。
+
+## 2026-12-27 17:08:16 +08:00 | 处理服务双状态 Jetsam 限制及独立 Conclave 内存字段
+
+原版 routined 和 magicswitchd 在 0x800c 组合下被拒。按 XNU spawn_internal.h 和 kern_exec.c 核实 active/inactive fatal 标志，同时要求两个显式正上限，继续使用已有状态切换账本。对带有已校验非空 Conclave 标识的 iOS 27 系统服务，按 0xb4 后两个崩溃字段、两个 kqueue 限额和最后标量的布局读取 0xc4，记录独立硬件内存限额。宿主没有 ExclaveCore 分配，不挪作服务普通内存额度。x64 codesign 测试通过，包括不同内存上限、无效参数与旧布局。实际服务引导待复测。
