@@ -2879,3 +2879,7 @@ build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHe
 ## 2026-12-27 18:58:28 +08:00 | 按固件服务清单核验实际启动的守护进程
 
 为 24C69 的回归采集器启用 --track-installed-daemons，按 launchd.plist 中无冲突的标签与路径关联启动、代理、目标映像和 dyld 注册。排除 PID 重复的启动记录，保留原始关键服务列表和图像验收条件，避免把已复制但未启动的服务误报为已验证。61 项采集器测试通过，包括仅代理、错误映像、按需未启动及固件路径不能覆盖原始验收目标。
+
+## 2026-12-27 19:04:25 +08:00 | 按固件清单单独补齐扩展和应用卸载程序
+
+增加与 --launch-daemon 互斥的 --extensions-only。以通过的 powerd 根为副本，直接提取 24C69 的 AppExtensions 836 项和 AppRemovalServices 16 项，852 个可执行路径均通过 Mach-O 头检查，原副本仅 5 个。配套文件 2188/2190，HeartRhythmAlgorithms 的 Info.plist 和 CodeResources 未在三个卷中的对应路径找到。另核对六个先前未解析的动态库，三卷均无对应独立文件。7 项筛选测试通过。文件就绪不能证明扩展被实际调用。

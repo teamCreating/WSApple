@@ -11,7 +11,12 @@ DATABASE = "System/Library/xpc/launchd.plist"
 VERSION = "System/Library/CoreServices/SystemVersion.plist"
 
 
-def programs(database, labels=()):
+def programs(database, labels=(), *, extensions_only=False):
+    if extensions_only:
+        if labels:
+            raise ValueError("Extension selection cannot include launch daemon labels")
+        yield from extension_programs(database)
+        return
     requested = set(labels)
     if requested:
         available = {job.get("Label") for job in database["LaunchDaemons"].values()}
@@ -25,6 +30,10 @@ def programs(database, labels=()):
         yield key, job.get("Program") or (argv[0] if argv else None)
     if requested:
         return
+    yield from extension_programs(database)
+
+
+def extension_programs(database):
     for section in ("AppExtensions", "AppRemovalServices"):
         for key, job in database.get(section, {}).items():
             yield key, job["_executablePath"]
@@ -113,7 +122,7 @@ def populate(args):
                 raise ValueError(f"Firmware mismatch: {name}")
     database = plistlib.loads((root / DATABASE).read_bytes())
     groups = defaultdict(set)
-    jobs = list(programs(database, args.launch_daemon))
+    jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only))
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths)
     for path in sorted(paths | metadata):
@@ -153,6 +162,9 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("--extractor", type=Path, required=True)
     parser.add_argument("--device", required=True)
-    parser.add_argument("--launch-daemon", action="append", default=[], metavar="LABEL",
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--extensions-only", action="store_true",
+                        help="populate AppExtensions and AppRemovalServices without adding daemons")
+    subset.add_argument("--launch-daemon", action="append", default=[], metavar="LABEL",
                         help="only populate matching LaunchDaemons and their supporting files (repeatable)")
     populate(parser.parse_args())

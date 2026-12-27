@@ -4,6 +4,15 @@ from phase5a_services import location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_extensions_include_removal_services_without_daemons(self):
+        db = {"LaunchDaemons": {"d": {"Program": "/d"}},
+              "AppExtensions": {"a": {"_executablePath": "/Photos.appex/Photos"}},
+              "AppRemovalServices": {"b": {"_executablePath": "/Remove.xpc/Remove"}}}
+        self.assertEqual(list(programs(db, extensions_only=True)),
+                         [("a", "/Photos.appex/Photos"), ("b", "/Remove.xpc/Remove")])
+        with self.assertRaises(ValueError):
+            list(programs(db, ["d"], extensions_only=True))
+
     def test_selected_daemon_keeps_all_entries_and_excludes_extensions(self):
         db = {"LaunchDaemons": {
             "p": {"Label": "com.apple.powerd", "Program": "/powerd.bundle/powerd"},
