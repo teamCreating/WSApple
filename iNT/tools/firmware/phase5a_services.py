@@ -100,6 +100,13 @@ def supporting_files(paths):
     return metadata
 
 
+def launch_plists(database, jobs):
+    # The packed database also names LaunchAngels, NanoLaunchDaemons
+    # and developer-mode plists outside System/Library/LaunchDaemons.
+    return {key for key, _ in jobs if key in database["LaunchDaemons"]
+            and key.startswith("/System/Library/") and key.endswith(".plist")}
+
+
 def extract(args, volume, dest, paths, *, required=False):
     command = [str(args.extractor.resolve()), "-device", args.device, "-volume",
                volume, "-paths", "-out", str(dest), str(args.ipsw)]
@@ -144,7 +151,7 @@ def populate(args):
         build = plistlib.loads((root / VERSION).read_bytes())["ProductBuildVersion"]
         jobs.extend(("early boot", path) for path in early_helpers(build, args.device))
     paths = {program for _, program in jobs}
-    metadata = supporting_files(paths)
+    metadata = supporting_files(paths) | launch_plists(database, jobs)
     for path in sorted(paths | metadata):
         volume, mount, relative = location(path)
         dest = root / mount / relative
@@ -162,6 +169,8 @@ def populate(args):
                     absent = extract(args, overlay, root, absent)
         missing.update("/" + (PurePosixPath(mount) / p).as_posix() for p in absent)
     print(f"Supporting files available: {len(metadata - missing)}/{len(metadata)}")
+    for path in sorted(metadata & missing):
+        print(f"Missing supporting file: {path}")
     missing.intersection_update(paths)
     for key, program in jobs:
         if program in missing:

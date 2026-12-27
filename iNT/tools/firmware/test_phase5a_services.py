@@ -1,9 +1,20 @@
 import unittest
 
-from phase5a_services import early_helpers, location, programs, resources, supporting_files
+from phase5a_services import early_helpers, launch_plists, location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_launch_plists_follow_selected_entries(self):
+        angel = "/System/Library/LaunchAngels/a.plist"
+        nano = "/System/Library/NanoLaunchDaemons/b.plist"
+        extension = "/System/Library/Other/c.plist"
+        db = {"LaunchDaemons": {angel: {"Label": "a", "Program": "/bin/a"},
+                                nano: {"Label": "b", "Program": "/bin/b"}},
+              "AppExtensions": {extension: {"_executablePath": "/bin/c"}}}
+        self.assertEqual(launch_plists(db, programs(db)), {angel, nano})
+        self.assertEqual(launch_plists(db, programs(db, ["a"])), {angel})
+        self.assertFalse(launch_plists(db, programs(db, extensions_only=True)))
+
     def test_early_helpers_match_device_and_build(self):
         paths = set(early_helpers("24C69", "D27AP"))
         self.assertEqual(len(paths), 11)
