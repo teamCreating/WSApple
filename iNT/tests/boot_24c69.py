@@ -53,14 +53,18 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
     except (KeyError, OSError, ValueError) as error:
         result = dict(withinBudget=False, error=str(error))
     result.update(rootHash=identity, candidate=candidate, collectorExit=collector_exit)
-    if required and "error" not in result:
-        report = json.loads((folder / "phase5a.json").read_text(encoding="utf-8"))
-        services = report.get("services", {})
-        result["requiredImages"] = {
-            name: services.get(name, {}).get("imageVerified") is True for name in required
-        }
-    elif required:
-        result["requiredImages"] = dict.fromkeys(required, None)
+    if required:
+        # A missing window paint must not erase independently confirmed
+        # daemon launches. Unknown evidence is distinct from no matching exec.
+        try:
+            report = json.loads((folder / "phase5a.json").read_text(encoding="utf-8"))
+            services = report["services"]
+        except (KeyError, OSError, ValueError):
+            result["requiredImages"] = dict.fromkeys(required, None)
+        else:
+            result["requiredImages"] = {
+                name: services.get(name, {}).get("imageVerified") is True for name in required
+            }
     if tested_host:
         result["testedHostSha256"] = tested_host
         if result.get("hostSha256", tested_host) != tested_host:

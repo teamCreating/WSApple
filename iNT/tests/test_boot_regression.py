@@ -42,10 +42,11 @@ class ScanoutTests(unittest.TestCase):
     def test_no_frame_records_failure(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None):
             folder = Path(tmp)
-            (folder / "phase5a.json").write_text("{}")
+            (folder / "phase5a.json").write_text(json.dumps({"services": {"powerd": {"imageVerified": True}}}))
             (folder / "startup.stderr.log").write_text("")
-            self.assertEqual(record(folder, "example", True, 1), 1)
+            self.assertEqual(record(folder, "example", True, 1, required=["powerd", "battery"]), 1)
             report = json.loads((folder / "regression.json").read_text())
+            self.assertEqual(report["requiredImages"], {"powerd": True, "battery": False})
             self.assertFalse(report["withinBudget"])
             self.assertEqual(report["collectorExit"], 1)
             self.assertIn("No timed panel", report["error"])
