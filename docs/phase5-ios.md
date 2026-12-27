@@ -231,6 +231,10 @@ and returns a failure after checking the available images.
 Use `--candidate` and `--candidate-runtime` for an unpinned pair. Repeat
 `--require-daemon LABEL` for all required images, including inherited services.
 The wrapper records these results in `requiredImages` even if no panel appears.
+If launchd reports a crash signal for a verified attempt of a required
+daemon, the wrapper records its PID and startup line in `requiredCrashes`
+and fails the run even if the daemon restarts. Older reports lack this
+check. A successful check alone does not prove that an XPC call completed.
 With both candidate paths specified, `--expanded-services` selects the expanded
 IPC binaries, a 104-process limit and the original firmware job policy.
 The GPU checks and deadline stay the same. Pinned replays reject these
@@ -251,6 +255,7 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-daemons-08 | All available daemon paths, expanded IPC | 104 verified service labels, no frame |
 | phase5a-owners-09 | Extension group with expanded ownership table | No ENOSPC, no frame |
 | phase5a-daemons-10 | Same daemon root with Jetsam relaunch hints | 105 verified service labels including audiomxd, no frame |
+| phase5a-audio-11 | Battery root plus audiomxd | Four SIGTRAP exits in CoreFoundation, no frame |
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

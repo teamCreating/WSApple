@@ -2042,6 +2042,14 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if level in ("Error", "Emergency") or "spawn failed" in message:
             service["launchdErrors"].append({"line": number, "text": message[:360]})
             del service["launchdErrors"][:-5]
+        if pid and "exited due to SIG" in message:
+            crash = re.fullmatch(r"(?:(?:xpcproxy|service) )?exited due to "
+                                 r"(SIG(?:TRAP|ABRT|BUS|ILL|SEGV|FPE|SYS))(?:, ran for \d+ms)?", message)
+            if crash:
+                for attempt in reversed(service["attempts"]):
+                    if attempt["pid"] == int(pid):
+                        attempt.setdefault("crashSignal", {"signal": crash[1], "line": number})
+                        break
         if pid and message in (f"xpcproxy spawned with pid {pid}", f"service spawned with pid {pid}"):
             service["attempts"].append({"pid": int(pid), "launchdLine": number,
                                         "viaProxy": message.startswith("xpcproxy")})

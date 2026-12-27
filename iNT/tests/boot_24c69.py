@@ -74,6 +74,12 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
             result["requiredImages"] = {
                 name: services.get(name, {}).get("imageVerified") is True for name in required
             }
+            result["requiredCrashes"] = [
+                dict(label=name, pid=attempt["pid"], **attempt["crashSignal"])
+                for name in dict.fromkeys(required)
+                for attempt in services.get(name, {}).get("attempts", ())
+                if attempt.get("imageVerified") and "crashSignal" in attempt
+            ]
     if tested_host:
         result["testedHostSha256"] = tested_host
         if result.get("hostSha256", tested_host) != tested_host:
@@ -83,7 +89,7 @@ def record(folder, identity, candidate, collector_exit, *, tested_host=None, req
     print(output)
     # The collector also checks unrelated service targets. Preserve its status separately.
     return int(not result["withinBudget"] or result["runtimeExitCode"] != 0 or
-               not all(result.get("requiredImages", {}).values()))
+               bool(result.get("requiredCrashes")) or not all(result.get("requiredImages", {}).values()))
 
 
 def main():

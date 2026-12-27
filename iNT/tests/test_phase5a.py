@@ -1017,6 +1017,24 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(report["services"]["com.apple.SpringBoard"]["path"], SPRING)
             self.assertFalse(report["targetImagesVerified"])
 
+    def test_launchd_crash_matches_spawned_service_once(self):
+        workers = self.folder / "workers"
+        workers.mkdir()
+        (workers / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+        event = "com.apple.xpc.launchd| (user/501/com.apple.backboardd [45]) <Notice>: "
+        trap = event + "xpcproxy exited due to SIGTRAP\n"
+        wrong = trap.replace("[45]", "[46]") + trap.replace("backboardd", "SpringBoard")
+        for suffix, expected in ((wrong, False), (event + "exited due to SIGTERM\n", False),
+                                 (trap + event + "exited due to SIGTRAP, ran for 0ms\n", True)):
+            (self.folder / "startup.stderr.log").write_text(trap + STARTUP + suffix, encoding="utf-8")
+            service = phase5a.inspect_boot(self.folder, [UUID])["services"]["com.apple.backboardd"]
+            attempt, = service["attempts"]
+            self.assertTrue(attempt["imageVerified"])
+            self.assertEqual("crashSignal" in attempt, expected)
+            if expected:
+                self.assertEqual(attempt["crashSignal"]["signal"], "SIGTRAP")
+                self.assertGreater(attempt["crashSignal"]["line"], attempt["launchdLine"])
+
     def test_launchd_correlation(self):
         workers = self.folder / "workers"
         workers.mkdir()

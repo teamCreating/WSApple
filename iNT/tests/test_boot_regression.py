@@ -57,6 +57,19 @@ class ScanoutTests(unittest.TestCase):
                 self.assertEqual(record(folder, "test", True, 0, required=["powerd", "battery"]), int(not verified))
                 self.assertEqual(record(folder, "test", True, 0, required=["absent"]), 1)
 
+    def test_restarted_daemon_cannot_hide_crash(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \
+                patch("boot_24c69.check", return_value=dict(runtimeExitCode=0, withinBudget=True)):
+            folder = Path(tmp)
+            crash = dict(signal="SIGTRAP", line=45)
+            attempts = [dict(pid=32, imageVerified=True, crashSignal=crash), dict(pid=50, imageVerified=True)]
+            services = {"audio": dict(imageVerified=True, attempts=attempts)}
+            (folder / "phase5a.json").write_text(json.dumps(dict(services=services)))
+            self.assertEqual(record(folder, "test", True, 0, required=["audio"]), 1)
+            report = json.loads((folder / "regression.json").read_text())
+            self.assertTrue(report["requiredImages"]["audio"])
+            self.assertEqual(report["requiredCrashes"], [dict(label="audio", pid=32, **crash)])
+
     def test_host_replacement_invalidates_capture(self):
         observed = dict(hostSha256="different", runtimeExitCode=0, withinBudget=True)
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(None), \
