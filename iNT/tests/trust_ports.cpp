@@ -3429,6 +3429,17 @@ static int bootConnectionBinding() {
     // The second declared listener has no WSM send right yet. A local
     // MAKE_SEND must support the same handoff as an inherited send.
     CHECK(!trap(M__kernelrpc_mach_port_insert_right_trap, {task, secondListener, secondListener, 20}));
+    // A daemon may look up its own listener and specify it at construct
+    // time, before sending any handshake. The local send must stay local.
+    for (auto dest : {secondListener, unregistered}) {
+        const uint32_t options[]{0x283f, 6, dest, 0};
+        std::memcpy(guest.words, options, sizeof options);
+        CHECK(!trap(M__kernelrpc_mach_port_construct_trap, {task, 0, 0x5004b9a40ull, 16}));
+        const auto connection = guest.words[4];
+        CHECK(match(connection, dest, dest == secondListener ? 0 : 5));
+        CHECK(match(connection, port, 5));
+        CHECK(portRefs(app, guest, task, reply, dest, 0, 1));
+    }
     for (auto messageId : {wint, w00t}) for (auto dest : {port, secondListener, unregistered}) {
         auto endpoint = [&](uint32_t flags) {
             const uint32_t options[]{flags, 6, anonymous, 0};

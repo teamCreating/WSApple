@@ -394,29 +394,32 @@ uint32_t anonymousHandoff(const idroid::ipc::MsgArgs& m, Bytes bytes) const {
     return anonymousPeer;
 }
 
-// A process can call its own launchd listener. Keep local queue delivery
-// while checking the same WSM service object as a cross-task connection.
-void bindLocalHandoff(uint32_t name, uint32_t destination) {
+// For a process calling its own listener, MAKE_SEND may only exist in
+// the local port table. Mirror one reference for the WSM identity check.
+bool bindServiceConnection(uint32_t raw, const Port& listener) {
     using namespace idroid::ipc;
+    const auto service = listener.shared;
+    if (!service || !listener.sends) return false;
+    if (session.servicePort(SessionIpc::ServicePort::bindConnection, raw, service)) return true;
+    if (listener.transit || session.call(SessionIpc::type, service) != TYPE_RECEIVE ||
+        session.call(SessionIpc::insert, service)) return false;
+    const bool bound = session.servicePort(SessionIpc::ServicePort::bindConnection, raw, service);
+    session.call(SessionIpc::release, service);
+    return bound;
+}
+
+void bindLocalHandoff(uint32_t name, uint32_t destination) {
     auto& listener = ports.at(destination);
     auto& peer = ports.at(name);
     if (!listener.shared || !listener.sends || listener.transit || peer.shared) return;
-    const auto service = listener.shared;
-    auto type = session.call(SessionIpc::type, service);
-    if (!(type & TYPE_RECEIVE)) return;
-    // Local MAKE_SEND rights need not have left the process yet. Publish
-    // one temporarily for the kernel's send-right check.
-    bool temporary = !(type & TYPE_SEND);
-    if (temporary && session.call(SessionIpc::insert, service)) return;
     auto raw = session.call(SessionIpc::allocate);
     if (raw) {
-        if (session.servicePort(SessionIpc::ServicePort::bindConnection, raw, service) &&
+        if (bindServiceConnection(raw, listener) &&
             (!peer.sends || !session.call(SessionIpc::insert, raw)) &&
             !session.call(SessionIpc::limit, raw, peer.limit))
             peer.shared = raw;
         else session.call(SessionIpc::destroy, raw);
     }
-    if (temporary) session.call(SessionIpc::release, service);
     if (trace) std::fprintf(stderr, " ipc=local-connection name=%x listener=%x bound=%d",
                             name, destination, bool(peer.shared));
 }

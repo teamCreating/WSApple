@@ -3109,8 +3109,7 @@ public:
                     // The sender can discard its service send right immediately
                     // after construct. Resolve the binding while it still owns it.
                     auto raw = session.call(SessionIpc::allocate);
-                    if (raw && session.servicePort(SessionIpc::ServicePort::bindConnection,
-                                                   raw, service->second.shared)) {
+                    if (raw && bindServiceConnection(raw, service->second)) {
                         if ((port.sends && session.call(SessionIpc::insert, raw)) ||
                             (port.limit && session.call(SessionIpc::limit, raw, port.limit))) {
                             session.call(SessionIpc::destroy, raw);
