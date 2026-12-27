@@ -3399,8 +3399,13 @@ class Process {
 public:
     // One Windows app process hosts one guest. PID 1 is reserved for launchd.
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
-    bool expandedDisplayService() const {
-        return idleWorkingSet.displayService && children && children->limit() > 64;
+    system_process::BootRole bootRole() const {
+        using Role = system_process::BootRole;
+        if (!children || children->limit() <= 64) return Role::ordinary;
+        // Both launchd request ports share one workloop. Keep its emulation
+        // thread responsive while children contend for host CPU during exec.
+        if (canSetSystemSpawnPolicy() && executablePath == "/sbin/launchd") return Role::launchd;
+        return idleWorkingSet.displayService ? Role::display : Role::ordinary;
     }
     void limitSynchronousWaits(std::chrono::steady_clock::time_point deadline) {
         ports.executionDeadline = files.executionDeadline = deadline;

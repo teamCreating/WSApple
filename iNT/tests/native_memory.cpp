@@ -536,11 +536,12 @@ int main() {
         auto thread = GetCurrentThread();
         auto original = GetThreadPriority(thread);
         {
-            system_process::DisplayThreadPriority ordinary(false, false);
+            system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
             require(GetThreadPriority(thread) == original);
         }
-        {
-            system_process::DisplayThreadPriority display(true, false);
+        for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd}) {
+            require(GetThreadPriority(thread) == original);
+            system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&
                 GetPriorityClass(GetCurrentProcess()) == NORMAL_PRIORITY_CLASS ?
                 THREAD_PRIORITY_ABOVE_NORMAL : original;

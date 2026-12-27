@@ -21,18 +21,20 @@
 namespace iuwp::system_process {
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
-class DisplayThreadPriority {
+enum class BootRole { ordinary, display, launchd };
+class BootThreadPriority {
     bool raised = false;
 public:
-    DisplayThreadPriority(bool display, bool trace) {
-        if (!display || GetPriorityClass(GetCurrentProcess()) != NORMAL_PRIORITY_CLASS ||
+    BootThreadPriority(BootRole role, bool trace) {
+        if (role == BootRole::ordinary || GetPriorityClass(GetCurrentProcess()) != NORMAL_PRIORITY_CLASS ||
             GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_NORMAL) return;
         raised = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != FALSE;
-        if (trace) std::fprintf(stderr, "boot-display-thread raised=%u\n", unsigned(raised));
+        if (trace) std::fprintf(stderr, "boot-%s-thread raised=%u\n",
+                                role == BootRole::launchd ? "launchd" : "display", unsigned(raised));
     }
-    DisplayThreadPriority(const DisplayThreadPriority&) = delete;
-    DisplayThreadPriority& operator=(const DisplayThreadPriority&) = delete;
-    ~DisplayThreadPriority() {
+    BootThreadPriority(const BootThreadPriority&) = delete;
+    BootThreadPriority& operator=(const BootThreadPriority&) = delete;
+    ~BootThreadPriority() {
         if (raised) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     }
 };
