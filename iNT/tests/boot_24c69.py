@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+SHORT_SCAN_IPC = {
+    "iuwp_phase3.dll": "1abb700e2953579af92c8f65b8280ffbd08dcb313391954201a07bb3b5acc0fd",
+    "phase3-sessiond.exe": "7d957716bcd244b6f9e1989209def6d373ff98d9128a2da479624ce64876b09b",
+}
 INDEXED_IPC = {
     "iuwp_phase3.dll": "ea155b34e84e5fe287a424a8f8a59df1ae9e8ab1f5f1b886ddd71770cffbe305",
     "phase3-sessiond.exe": "995ed39f2dbc9f1005d7cf940869faf47d560046a974c5ae2302d68a4185fbd8",
@@ -155,9 +159,14 @@ def main():
                         help="pin the temporary file bridge with live read-only data files")
     parser.add_argument("--indexed-notifications", action="store_true",
                         help="pin the data file bridge with indexed no-senders subscriptions")
+    parser.add_argument("--short-scans", action="store_true",
+                        help="pin the indexed bridge with early completion of rights scans")
     args = parser.parse_args()
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
+    if args.short_scans and (not args.expanded_services or args.indexed_notifications or args.policy_fileports
+                             or args.send_possible or args.temp_fileports or args.data_fileports):
+        parser.error("--short-scans requires expanded services and selects its own bridge")
     if args.indexed_notifications and (not args.expanded_services or args.policy_fileports or
                                        args.send_possible or args.temp_fileports or args.data_fileports):
         parser.error("--indexed-notifications requires expanded services and selects its own bridge")
@@ -188,6 +197,8 @@ def main():
         ipc = DATA_FILE_IPC
     if args.indexed_notifications:
         ipc = INDEXED_IPC
+    if args.short_scans:
+        ipc = SHORT_SCAN_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":

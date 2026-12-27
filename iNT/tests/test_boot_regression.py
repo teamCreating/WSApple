@@ -65,6 +65,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import INDEXED_IPC
         self.check_candidate_bridge("--indexed-notifications", INDEXED_IPC)
 
+    def test_short_scans_require_matched_bridge(self):
+        from boot_24c69 import SHORT_SCAN_IPC
+        self.check_candidate_bridge("--short-scans", SHORT_SCAN_IPC)
+
     def test_send_possible_requires_matched_bridge(self):
         from boot_24c69 import SEND_POSSIBLE_IPC
         self.check_candidate_bridge("--send-possible", SEND_POSSIBLE_IPC)

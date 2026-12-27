@@ -91,6 +91,25 @@ impl State {
         }
     }
 
+    // Task-held rights are common to boot snapshots and notifications.
+    // Only notifications also inspect transfers still in message queues.
+    pub(super) fn exclude_task_senders(&self, candidates: &mut BTreeSet<Id>) {
+        for task in self.tasks.values() {
+            for id in task.stashed() {
+                if candidates.remove(id) && candidates.is_empty() {
+                    return;
+                }
+            }
+            for right in task.space.names.values() {
+                if let Right::Port { object, sends: 1.., .. } = right
+                    && candidates.remove(object) && candidates.is_empty()
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     pub(super) fn notify_no_senders(&mut self) {
         // Called under the kernel lock after each send. Only subscribed
         // ports can become due, in the same object order as self.ports.
@@ -103,21 +122,9 @@ impl State {
         if due.is_empty() {
             return;
         }
-        for task in self.tasks.values() {
-            for id in task.stashed() {
-                due.remove(id);
-            }
-            for right in task.space.names.values() {
-                if let Right::Port {
-                    object, sends: 1.., ..
-                } = right
-                {
-                    due.remove(object);
-                }
-            }
-            if due.is_empty() {
-                return;
-            }
+        self.exclude_task_senders(&mut due);
+        if due.is_empty() {
+            return;
         }
         for msg in self.ports.values().flat_map(|p| &p.queue) {
             for (_, right) in &msg.transfers {

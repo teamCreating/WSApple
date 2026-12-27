@@ -160,6 +160,7 @@ impl Kernel {
             flags.iter().any(|&f| f > 3) {
             return Err(INVALID_VALUE);
         }
+        let mut rows = vec![[0, 0]; names.len()];
         let state = self.state.lock().unwrap();
         let task = state.tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
@@ -167,7 +168,6 @@ impl Kernel {
         if state.stopped {
             return Err(INVALID_RIGHT);
         }
-        let mut rows = vec![[0, 0]; names.len()];
         let mut no_senders = BTreeSet::new();
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
@@ -194,23 +194,33 @@ impl Kernel {
         }
         // Type and queue-only batches never walk other tasks' namespaces.
         if pending.is_empty() { return Ok(rows); }
-        for task in state.tasks.values() {
-            if no_senders.is_empty() {
-                break;
-            }
-            for id in task.stashed() {
-                no_senders.remove(id);
-            }
-            for right in task.space.names.values() {
-                if let Right::Port { object, sends: 1.., .. } = right {
-                    no_senders.remove(object);
-                }
-            }
-        }
+        state.exclude_task_senders(&mut no_senders);
+        drop(state);
         for (i, id) in pending {
             rows[i][1] = u32::from(!no_senders.contains(&id));
         }
         Ok(rows)
+    }
+}
+
+#[test]
+fn make_send_in_place_keeps_receive_and_checks_reservations() {
+    let mut space = Space::default();
+    let name = 0x103;
+    assert_eq!(space.insert(name, name, 20), Err(INVALID_NAME));
+    space.names.insert(name, Right::Once(11));
+    assert_eq!(space.insert(name, name, 20), Err(INVALID_RIGHT));
+    space.names.insert(name, Right::Port {
+        object: 11, receive: true, sends: u16::MAX - 1, sets: Default::default(),
+    });
+    space.reserved.insert(name, 12);
+    assert_eq!(space.insert(name, name, 20), Err(13));
+    assert_eq!(space.get(name).unwrap().counts()[0], 65534);
+    space.reserved.insert(name, 11);
+    for _ in 0..2 {
+        assert_eq!(space.insert(name, name, 20), Ok(0));
+        assert_eq!(space.get(name).unwrap().receiver(), Ok(11));
+        assert_eq!(space.get(name).unwrap().counts()[0], 65535);
     }
 }
 

@@ -370,6 +370,19 @@ impl Space {
         if n == 0 || n == u32::MAX {
             return Err(INVALID_NAME);
         }
+        // MAKE_SEND on the receive name cannot move or rename the right.
+        // Validate first so the common bootstrap case needs no Space clone.
+        if n == source && d == 20 {
+            let right = self.names.get_mut(&n).ok_or(INVALID_NAME)?;
+            let Right::Port { object, receive: true, sends, .. } = right else {
+                return Err(INVALID_RIGHT);
+            };
+            if self.reserved.get(&n).is_some_and(|id| id != object) {
+                return Err(13);
+            }
+            *sends = sends.saturating_add(1);
+            return Ok(0);
+        }
         let mut space = self.clone();
         let t = space.take(source, d)?;
         if space.reserved.contains_key(&n) && space.reserved[&n] != t.id
