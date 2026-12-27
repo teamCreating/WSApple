@@ -3027,3 +3027,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 21:34:03 +08:00 | 通过专用 Mach 文件端口传递受限的客体 NECP 策略会话
 
 第 24 轮证实原始服务卡在 fileport_makeport。为有权限的客体策略会话实现文件端口导出与导入，复用 WSM 活跃共享映射与发送权生命周期，拒绝 guest VM 直接映射、非策略对象及跨进程二次转发。共享进程锁按 PID 和审计版本检查，原始网络隔离不变。新桥采用独立 --policy-fileports 哈希配置，旧桥与原回归基线不变。验证 37+36 项 Rust、87 项 Python、native_memory、trust_ports 默认及 service-bootstrap、boot-statuses、hybrid-notify 通过，跨任务验证共享写入和释放。旧桥 service-bootstrap 亦通过。
+
+## 2026-12-27 21:41:20 +08:00 | 记录第 26 轮真实策略会话传递及全局崩溃统计
+
+更新完整候选启动命令和共享策略会话的边界。第 26 轮 nehelper 六次导出，三个 terminusd 实例各自导入并成功设置优先级和进程锁，策略添加动作 1 返回 ENOTSUP。第 23 至 26 轮按服务和 PID 去重，每轮 logd 14 次、liveactivitiesd 5 次、terminusd 3 次 SIGTRAP。第 26 轮无 SIGKILL。106/724 个服务验证镜像，350/350 次端口匹配，240 秒内未达到首帧要求。

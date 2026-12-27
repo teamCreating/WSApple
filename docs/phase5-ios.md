@@ -265,6 +265,9 @@ and fails the run even if the daemon restarts. Older reports lack this
 check. A successful check alone does not prove that an XPC call completed.
 With both candidate paths specified, `--expanded-services` selects the expanded
 IPC binaries, a 128-process limit and the original firmware job policy.
+Add `--policy-fileports` to select the pinned bridge and session daemon
+that share NECP policy state across authorized system services. This
+option requires expanded services and leaves guest networking offline.
 The GPU checks and deadline stay the same. Pinned replays reject these
 candidate overrides and check the root and host hashes before launching.
 The table uses host ticks from window startup to the matching visible GPU paint.
@@ -297,6 +300,7 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-all-23 | IOKit registry root with kernel CPU type and subtype | 106 verified labels, 333/333 port matches, no frame |
 | phase5a-all-24 | Entitled offline NECP policy sessions | 106 verified labels, 370/370 port matches, no frame |
 | phase5a-all-25 | Framework metadata and Jetsam enforcement flags | 106 verified labels, 376/376 port matches, no frame |
+| phase5a-all-26 | Transferred NECP sessions through Mach fileports | 106 verified labels, 350/350 port matches, no frame |
 
 Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
 The trap is at CoreFoundation+0x1c8630. The return address lies inside
@@ -314,7 +318,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all25-host --expanded-services `
+    --candidate-runtime build/regression-24C69-all26-host --expanded-services --policy-fileports `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -403,6 +407,25 @@ only while inactive. The worker logged a soft limit crossing and continued.
 Apsd found PushKit.framework after bundle metadata extraction. Both jobs
 loaded once without the repeated exits seen in run 24. Terminusd still
 trapped three times. AppleKeyStore readiness remained false.
+
+Run 26 used the run 25 root and host `4f8351f`, SHA-256
+`df3195b327c21c1775a3d2004de9941881af7e9babcfff95fce5855a37738ceb`.
+Nehelper exported six policy fileports. The three terminusd instances
+each imported a session and successfully set its priority and locked it
+to the process. Adding a policy (action 1) returned ENOTSUP. The guest
+does not install policies on the Windows host.
+
+Count all launchd SIGTRAP records by label and PID when comparing boots.
+The six jobs tracked since run 17 cover only part of the failures. Run 26
+had 14 logd, five liveactivitiesd and three terminusd traps. Recounting
+runs 23 through 25 by service and PID gave the same counts in each run.
+All three run 26 terminusd instances requested a 97-byte policy with a
+four-byte output and trapped at NetworkRelay+0x7f6e8. There were
+no recorded SIGKILL exits. SpringBoard sent a bootstrap lookup for
+RunningBoard. No matching delivery to runningboardd from SpringBoard was
+observed before the 240-second timeout. Powerd and audiomxd loaded,
+batteryintelligenced and powerexperienced had no spawn attempts, and
+AppleKeyStore readiness remained false. No RTX 3050 panel paint passed.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

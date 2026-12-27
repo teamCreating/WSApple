@@ -151,3 +151,11 @@ QuartzCore 创建远程上下文时，客户端会显式发送自己的任务名
 已发布映像的 System Mode 工作者可在 IOCoreSurfaceRoot 连接上通过方法 35 取得本地表面的发送权。当前只支持选项 0 和单层线性 BGRA 或 `w30r`，直接送显只接受 BGRA。发送者必须持有该名称，接收方通过方法 34 使用已交付的名称建立本地映射。表面编号只在所属任务内有效。
 
 私有通道用 OOL 填充字节 0x45 标记整页共享区。首个 16 KiB 页保存宿主校验的布局和互斥锁，其后是客体状态页和像素页。整个区域上限为 16 MiB，客体只能映射后两部分。接收方不能再跨任务转发，普通内存映射也不能使用此发送权。调用 `build/trust_ports.exe --service-bootstrap` 可验证短接收、跨任务读写和锁、重复查找及释放。异常终止持锁进程后的锁恢复仍未实现。
+
+### NECP 策略会话的文件端口
+
+启用 `--expanded-services --policy-fileports` 时，回归脚本单独核对配套 DLL 和 sessiond 的哈希。桥导出 `phase3_boot_necp_policy_v1`，用私有标记 0x53 转交一个宿主管理的共享页。旧桥只能使用进程内策略对象。普通客体 OOL 消息的标记在发送时会被清除。
+
+只有签名和信任缓存均已核验、具有 `com.apple.private.necp.policies` 的系统进程才能创建会话和转换文件端口。会话保存优先级、锁定进程 PID 和审计版本。接收者不能把这一页映射到客体地址空间，也不能把导入的会话再次跨任务转发。此接口不修改 Windows 网络策略。策略安装及持锁进程异常退出后的恢复尚未实现。
+
+运行 `trust_ports.exe --service-bootstrap` 时，应确认输出含 `Live policy fileport survives transfer and send-right release`，旧桥会跳过这项测试。另用 `native_memory.exe` 验证锁定、关闭、重新导入和拒绝无权限的调用。
