@@ -12,6 +12,28 @@ VERSION = "System/Library/CoreServices/SystemVersion.plist"
 ZONEINFO = "/usr/share/zoneinfo.default"
 
 
+def service_directories():
+    yield "System/Library/DarwinDirectory/system/users"
+    yield "System/Library/DarwinDirectory/system/groups"
+    yield "System/Library/PerfPowerTelemetry/MetadataReports"
+    yield "System/Library/PPM/BatteryModels/D27"
+    private = "System/Library/PrivateFrameworks"
+    for name in ("AppProtection", "CoreDuet", "CoreDuetContext", "NetworkRelay"):
+        yield f"{private}/{name}.framework"
+        yield f"{private}/{name}.framework/_CodeSignature"
+    yield f"{private}/AppProtection.framework/AppProtection.momd"
+    for subdir in ("CDInteractionDataModel.momd", "_DKDataModel.momd", "Policies"):
+        yield f"{private}/CoreDuet.framework/{subdir}"
+
+
+def service_resources(args):
+    # Inventory regular files on the matching OS volume. Framework
+    # directories may already exist with only Info.plist or a daemon.
+    with tempfile.TemporaryDirectory() as tmp:
+        extract(args, "OS", tmp, list(service_directories()), required=True)
+        return {"/" + p.relative_to(tmp).as_posix() for p in Path(tmp).rglob("*") if p.is_file()}
+
+
 def timezone_directories():
     # -paths copies the regular files immediately inside each directory.
     yield ZONEINFO
@@ -164,6 +186,14 @@ def populate(args):
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths) | launch_plists(database, jobs)
     if full and build == "24C69" and args.device.lower() == "d27ap":
+        metadata.update(service_resources(args))
+        metadata.update(("/System/Library/DarwinDirectory/configuration.plist",
+                         "/System/Library/DarwinDirectory/system/recordStore.data",
+                         "/private/var/db/DarwinDirectory/local/recordStore.data",
+                         "/System/Library/ThermalMonitor/D27AP-Info.plist",
+                         "/System/Library/PowerExceptions/PerfPowerRules.json",
+                         "/System/Library/Sandbox/Profiles/com.apple.doorsd.sb",
+                         "/System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.TERMINUS_COMPANION_APL.plist"))
         metadata.update(("/usr/share/icu/icutzformat.txt", "/usr/share/icu/icudt78l.dat",
                          "/System/Library/xpc/extensions.plist", "/System/Library/xpc/extensions.plist.sig",
                          "/System/Library/xpc/foreground_user_endpoints.plist", "/usr/libexec/ThermalModelParameters.plist"))

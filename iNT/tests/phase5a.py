@@ -802,6 +802,34 @@ def record_milestone(events, number, line, *, window_hid=False, setup=None, butt
         samples.append({"line": number, "trap": "0" if outcome == "0" else "waiting"})
 
 
+def seed_service_data(root, data):
+    # Keep the immutable restore image distinct from the new writable volume.
+    # Never import a previous boot's account store or reuse a host link.
+    relative = Path("db/DarwinDirectory/local/recordStore.data")
+    source = root / "private/var" / relative
+    if not source.is_file():
+        return []
+    if not source.resolve().is_relative_to(root.resolve()) or source.stat().st_nlink != 1:
+        raise ValueError("Invalid DarwinDirectory seed path")
+    version = root / "System/Library/CoreServices/SystemVersion.plist"
+    if not version.is_file() or plistlib.loads(version.read_bytes()).get("ProductBuildVersion") != "24C69":
+        return []
+    if source.stat().st_size != 43016:
+        raise ValueError("Unexpected DarwinDirectory seed size")
+    contents = source.read_bytes()
+    if sha256(contents).hexdigest() != "d8a45ba07476ba9c60ee6eb81cd43365c78ac4ce5df738b901ce05645886629f":
+        raise ValueError("Unexpected D27AP 24C69 DarwinDirectory seed")
+    directories = ["db/DarwinDirectory/local/users", "db/DarwinDirectory/local/groups",
+                   "db/lockdown", "db/lsd", "db/biome", "db/analyticsd", "db/coreml",
+                   "mobile/Library/Application Support", "mobile/Library/Preferences",
+                   "mobile/Library/Logs", "mobile/Media"]
+    for directory in directories:
+        (data / directory).mkdir(parents=True, exist_ok=True)
+    with (data / relative).open("xb") as out:
+        out.write(contents)
+    return directories
+
+
 def daemon_inventory(sysroot):
     """Group unambiguous firmware labels by executable availability."""
     with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
@@ -2226,6 +2254,7 @@ def main(argv=None):
             for directory in directories:
                 (data / directory).mkdir(parents=True)
                 report["preparedUserDirs"].append(directory)
+            report["preparedUserDirs"].extend(seed_service_data(root, data))
         report["preparedBGRA8"] = False
         if args.prepare_bgra8 or args.prepare_home_prefs:
             destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"

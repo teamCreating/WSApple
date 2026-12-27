@@ -1598,6 +1598,19 @@ class BootEvidence(unittest.TestCase):
                 self.assertFalse(report["services"][label]["imageVerified"])
                 self.assertEqual(config.read_bytes(), original)
 
+    def test_service_volume_rejects_changed_account_seed(self):
+        store = self.root / "private/var/db/DarwinDirectory/local/recordStore.data"
+        store.parent.mkdir(parents=True)
+        store.write_bytes(bytes(43016))
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "other"}))
+        self.assertFalse(phase5a.seed_service_data(self.root, self.evidence))
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        with self.assertRaisesRegex(ValueError, "DarwinDirectory seed"):
+            phase5a.seed_service_data(self.root, self.evidence)
+        self.assertFalse((self.evidence / "db").exists())
+
     def test_timezone_parents_in_fresh_volume(self):
         version = self.root / "usr/share/zoneinfo.default/+VERSION"
         version.parent.mkdir(parents=True)
