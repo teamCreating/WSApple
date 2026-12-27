@@ -567,7 +567,8 @@ int main() {
             system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
             require(GetThreadPriority(thread) == original);
         }
-        for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd}) {
+        for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
+                          system_process::BootRole::launchServices}) {
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&

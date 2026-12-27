@@ -3418,7 +3418,7 @@ public:
         // Both launchd request ports share one workloop. Keep its emulation
         // thread responsive while children contend for host CPU during exec.
         if (canSetSystemSpawnPolicy() && executablePath == "/sbin/launchd") return Role::launchd;
-        return idleWorkingSet.displayService ? Role::display : Role::ordinary;
+        return idleWorkingSet.role;
     }
     void limitSynchronousWaits(std::chrono::steady_clock::time_point deadline) {
         ports.executionDeadline = files.executionDeadline = deadline;
@@ -3819,13 +3819,21 @@ public:
                     if (!paths.metalBundle.empty() && children && ports.enableMetal(children->graphics) && ports.trace)
                         std::fprintf(stderr, "system-gpu pid=%u path=%s adapter=%s\n", ports.selfPid,
                                      executablePath.c_str(), ports.kernel.gpuName.c_str());
+                    // lsd waits for other services while building its map.
+                    // Keep the translator resident across those waits until
+                    // the same low-memory fallback used by display workers.
+                    if (paths.systemService && children && children->limit() > 64 &&
+                        hardware == Sysctls::Hardware::d27ap && executablePath == "/usr/libexec/lsd" &&
+                        paths.signing.identifier == "com.apple.lsd" && credentials->uid == 501 &&
+                        credentials->gid == 501)
+                        idleWorkingSet.role = system_process::BootRole::launchServices;
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
                         executablePath == "/usr/libexec/runningboardd" && paths.signing.identifier == "com.apple.runningboardd" &&
                         !credentials->uid && !credentials->gid && paths.signing.cdHash == runningBoardHash &&
                         paths.bootTrust->matchesSystemLaunchProfile()) {
-                        idleWorkingSet.displayService = true;
+                        idleWorkingSet.role = system_process::BootRole::display;
                         ports.enableTaskNameBroker();
                     }
                     constexpr codesign::CdHash springBoardHash{
@@ -3835,13 +3843,13 @@ public:
                         paths.signing.identifier == "com.apple.springboard" && credentials->uid == 501 &&
                         credentials->gid == 501 && paths.signing.cdHash == springBoardHash &&
                         paths.bootTrust->matchesSystemLaunchProfile()) {
-                        idleWorkingSet.displayService = true;
+                        idleWorkingSet.role = system_process::BootRole::display;
                         ports.enableForegroundReceiver();
                     }
                     if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
                         credentials->gid == 501) {
-                        idleWorkingSet.displayService = true;
+                        idleWorkingSet.role = system_process::BootRole::display;
                         ports.kernel.initiallyBlank = [panel = children->panel] { return panel->initiallyBlank(); };
                         ports.kernel.clearScanout = [panel = children->panel, pid = ports.selfPid,
                             version = paths.systemAuditVersion](uint32_t previous, uint32_t token) {
@@ -3863,7 +3871,7 @@ public:
                     }
                 }
                 if (children && children->limit() > 64 && paths.systemParent == 1 && !foregroundApplication &&
-                    !idleWorkingSet.displayService)
+                    idleWorkingSet.role != system_process::BootRole::display)
                     ports.enableIdleBootPolling();
                 if (ports.trace && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
