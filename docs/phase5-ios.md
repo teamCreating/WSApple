@@ -339,7 +339,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all41-host --expanded-services --data-fileports `
+    --candidate-runtime build/regression-24C69-all48-host --expanded-services --indexed-notifications `
     --expanded-process-limit 144 `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
@@ -679,6 +679,88 @@ Runs 39–41 produced no qualifying frame, no confirmed direct receive
 between SpringBoard and runningboardd, and no recorded spawn attempts
 for batteryintelligenced or powerexperienced. Keep the pinned baseline
 separate. The expanded profile still defaults to 128 processes.
+
+### CoreServices and the first preference write
+
+Runs 42–48 used D27AP root
+`fc031d1b5e1a1f356b22af5ffc7fda2d712c935df0605eb7ceaa43adc5be5c8c`
+with the firmware's job policy, 144 processes including launchd, and the
+same 240-second ceiling. CoreServices added 804 files. Counting registered
+targets separately, 16,601 of 16,691 support paths are present. Eight
+distinct executable paths remain absent from the firmware volumes checked.
+The baseline stayed at `baseline/24c69-powerd-battery` (164.281 seconds).
+
+| Run | Change | Verified daemon images / 724 | Full child table events |
+| --- | --- | ---: | ---: |
+| 42 | CoreServices resources and advisory flock | 138 | 0 |
+| 43 | Process creation mask and permission inheritance | 140 | 0 |
+| 44 | Extended permission request decoding | 132 | 0 |
+| 45 | Boot-local group ACLs | 140 | 0 |
+| 46 | cfprefsd creation checks | 142 | 4 |
+| 47 | Indexed Mach no-senders requests | 136 | 0 |
+| 48 | Display service working sets and polling | 138 | 0 |
+
+All seven runs reached budget-timeout (125) without a qualifying panel
+frame. Powerd and audiomxd loaded. Neither batteryintelligenced nor
+powerexperienced had a recorded spawn attempt. Image counts are observations
+at cutoff. Some services launch on demand.
+
+Run 42 recorded 52 successful flock calls. Powerd opened its assertion
+categories, timeouts and OSIntelligence inactivity factors. All key service
+images loaded and direct keybagd initialization exited 0. SpringBoard had
+no recorded successful AppleKeyStore lookup, so readiness remained false.
+In run 43, all 321 umask calls returned the previous mask. Directory write
+failures exposed missing support for the container manager's group ACLs.
+In run 44, 19 staging directories requested direct and inheritable permits
+for the DarwinDirectory systemusers group (299). Run 45 accepted all 22
+extended permission calls and recorded eight EACCES errors, down from 16.
+The group ACL implementation is limited to root-installed, single-group
+permits. Other ACL shapes remain unsupported.
+
+In run 45, cfprefsd created and removed the empty PrototypeTools plist.
+Run 46 retained the 146-byte file. The daemon recorded 18 allowed write
+checks for SpringBoard, and the first 21 preference request and response
+sizes matched the passing capture. The check only covers new, still-open
+reservations held by the verified daemon in the mobile preferences directory.
+The guest writes the replacement file itself.
+
+### Reading expanded boot reports
+
+After recording acceptance, expanded runs write `springboard-progress.json`
+and `ipc-waits.json`. The reference is `build/phase5a-battery-06`. To
+reanalyze archived logs without launching a guest, run these commands from
+the repository root.
+
+```powershell
+$reference = 'build/phase5a-battery-06'
+$candidate = 'build/phase5a-all-46'
+& $python -B iNT/tests/springboard_progress.py $reference $candidate
+& $python -B iNT/tests/boot_ipc_waits.py $candidate --reference $reference
+```
+
+The progress report places the candidate in `runs[1]`. It compares service
+lookup and AppleKeyStore events. A reference-only next event has no
+candidate activity associated with it. Look at pending requests by PID
+and thread for the last wait. Port names are local to a task. A receive
+trace can represent staging before guest delivery. Reference chains use
+completed, audited exchanges with matching images and signatures and are
+reported separately from current-run evidence. Neither establishes deadlock.
+
+Runs 46 and 47 shared the first eight lookup events with the baseline.
+SpringBoard thread 1 had an outstanding 24-byte request with ID
+`0x5b9175`. In the baseline backboardd answered this signature twice.
+In both candidates the receiver could only be inferred. The next baseline
+lookup was CARenderServer. Run 48 shared six events. Backboardd and
+runningboardd trimmed their working sets three times in total, down from
+five in each previous run. Neither tuning change demonstrated a faster boot.
+
+At the run 48 cutoff, SpringBoard PID 27 had sent a 544-byte XPC request
+at worker line 2075. Prior audited replies suggest runningboardd PID 22.
+Its worker log showed 228- and 528-byte messages from PID 27, with no
+matching 544-byte receipt. Runningboardd also had pending requests
+associated with PerfPowerServices PID 78 and launchd. The 412-byte
+request was staged in worker 78 at line 2013. The report does not
+establish that those waits held up the SpringBoard request.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,

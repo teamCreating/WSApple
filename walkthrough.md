@@ -3179,3 +3179,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 01:48:19 +08:00 | Retain active display service working sets until memory pressure rises
 
 第46和47轮 backboardd 各发生3次工作集回收，runningboardd 各2次。对已有身份校验确认的显示和前台协调服务沿用普通轮询，物理余量低于4GiB仍按空闲和驻留大小回收。其余后台进程维持原策略，未提高 Windows 优先级。Windows 原生测试通过，包含阈值和小工作集测试。
+
+## 2026-12-28 01:55:08 +08:00 | Record full service boots 42 through 48 and the remaining display waits
+
+记录新固件根 fc031d1b、42至48轮映像、进程表、权限和偏好修复结果及自动报告读法。第46轮验证142个映像，18次 SpringBoard 偏好写入检查允许，PrototypeTools 文件保存146字节。第48轮验证138个映像，显示相关回收由5次减至3次，仍无帧。544字节请求未见接收，runningboardd 到 PerfPowerServices 和 launchd 的候选链未证实因果关系。最终114项 Python 测试通过。
