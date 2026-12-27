@@ -33,7 +33,7 @@ const RW: u32 = PROT_READ | PROT_WRITE;
 pub struct Task(Client, VmSpace);
 
 fn staging() -> Result<VmSpace, String> {
-    let mut vm = VmSpace::new();
+    let mut vm = VmSpace::new_staging();
     vm.map_anon_fixed(BUF, STAGING, PROT_READ, RW)?;
     vm.protect(BUF, STAGING, RW)?;
     Ok(vm)
@@ -241,6 +241,16 @@ pub unsafe extern "C" fn phase3_release_section(
     } else {
         drop(unsafe { Arc::from_raw(lease) });
     }
+}
+
+#[test]
+fn only_cpu_spaces_commit_a_direct_page_table() {
+    let mut vm = staging().unwrap();
+    assert!(vm.page_table_ptr().is_null());
+    assert!(vm.guest_write_bytes(BUF, &[1, 2, 3, 4]));
+    assert_eq!(vm.read_u32(BUF), Some(0x04030201));
+    #[cfg(windows)]
+    assert!(!VmSpace::new().page_table_ptr().is_null());
 }
 
 #[test]

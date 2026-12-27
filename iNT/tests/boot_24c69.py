@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+STAGING_IPC = {
+    "iuwp_phase3.dll": "46dd056e448a08bb3a51c42fc56e73019b7b08875cc095e6dd0d08e08d88667a",
+    "phase3-sessiond.exe": "5fdc653297280bf1aabb7157350b09e9de6148d61c7644c9a7c17d4d8205e475",
+}
 HANDOFF_IPC = {
     "iuwp_phase3.dll": "6c04450abd2c2a18f1882ca378e95653858a3e2ed4aa29f25a2bf55c20c36194",
     "phase3-sessiond.exe": "86113acf72da6e97a77c623c63adad716a73995b7711b5e159b4d4db64c00a19",
@@ -167,13 +171,16 @@ def main():
                         help="pin the indexed bridge with early completion of rights scans")
     parser.add_argument("--handoff-wake", action="store_true",
                         help="wake on queued receive-right handoff and trace display request routing")
+    parser.add_argument("--compact-staging", action="store_true",
+                        help="use handoff wakeups with CPU-free IPC staging buffers")
     args = parser.parse_args()
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
-    if args.short_scans or args.handoff_wake:
-        if (not args.expanded_services or (args.short_scans and args.handoff_wake) or args.indexed_notifications
+    variants = (args.short_scans, args.handoff_wake, args.compact_staging)
+    if any(variants):
+        if (not args.expanded_services or sum(variants) != 1 or args.indexed_notifications
                 or args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports):
-            parser.error("--short-scans and --handoff-wake require expanded services and select distinct bridges")
+            parser.error("Select one expanded bridge with --expanded-services")
     if args.indexed_notifications and (not args.expanded_services or args.policy_fileports or
                                        args.send_possible or args.temp_fileports or args.data_fileports):
         parser.error("--indexed-notifications requires expanded services and selects its own bridge")
@@ -208,6 +215,8 @@ def main():
         ipc = SHORT_SCAN_IPC
     if args.handoff_wake:
         ipc = HANDOFF_IPC
+    if args.compact_staging:
+        ipc = STAGING_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
@@ -219,7 +228,7 @@ def main():
         parser.error("Baseline firmware changed")
     env = os.environ.copy()
     env.pop("IUWP_BOOT_ROUTE_ID", None)
-    if args.handoff_wake:
+    if args.handoff_wake or args.compact_staging:
         env["IUWP_BOOT_ROUTE_ID"] = "5b9175"
     env.pop("IUWP_GPU_TRACE", None)
     env.update(WSM_REIMS_DLL=str(runtime / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",

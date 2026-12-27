@@ -73,6 +73,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import HANDOFF_IPC
         self.check_candidate_bridge("--handoff-wake", HANDOFF_IPC)
 
+    def test_compact_staging_requires_matched_bridge(self):
+        from boot_24c69 import STAGING_IPC
+        self.check_candidate_bridge("--compact-staging", STAGING_IPC)
+
     def test_send_possible_requires_matched_bridge(self):
         from boot_24c69 import SEND_POSSIBLE_IPC
         self.check_candidate_bridge("--send-possible", SEND_POSSIBLE_IPC)
@@ -101,7 +105,7 @@ class ScanoutTests(unittest.TestCase):
                 self.assertEqual(main(), 0)
             self.assertNotIn("--disable-missing-jobs", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_ID"),
-                             "5b9175" if option == "--handoff-wake" else None)
+                             "5b9175" if option in ("--handoff-wake", "--compact-staging") else None)
 
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):

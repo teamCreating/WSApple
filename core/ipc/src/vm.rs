@@ -397,6 +397,10 @@ impl SparsePageTable {
 
     #[cfg(not(windows))]
     fn new() -> Self {
+        Self::absent()
+    }
+
+    fn absent() -> Self {
         Self {
             base: std::ptr::null_mut(),
             committed_pages: HashMap::new(),
@@ -510,11 +514,21 @@ impl VmSpace {
         // in [0, 32 GiB) without causing a host access violation on uncommitted table pages.
         // Windows backs untouched committed zero pages with the shared OS zero page (~0 physical RAM).
         page_table.commit_all_demand_zero();
+        Self::with_table(page_table)
+    }
+
+    /// Host IPC buffers use the checked page map only. Never pass the null
+    /// page_table_ptr of a staging space to a direct-access CPU backend.
+    pub fn new_staging() -> Self {
+        Self::with_table(SparsePageTable::absent())
+    }
+
+    fn with_table(page_table: SparsePageTable) -> Self {
         Self {
             pages: HashMap::new(),
             guards: Vec::new(),
+            page_table_fully_committed: !page_table.base.is_null(),
             page_table,
-            page_table_fully_committed: true,
             pending_icache_invalidations: Vec::new(),
             last_fault: None,
             next_default_hint: DEFAULT_ALLOC_START,
