@@ -938,7 +938,7 @@ bool canPollQueue(const Port& port) const {
 
 struct BootWatch { uint32_t name; Port* port; };
 
-bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
+bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable) {
     bool idle = true;
     uint32_t names[SessionIpc::maxStatuses], fields[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
     for (size_t i = 0; i < batch.size(); ++i) {
@@ -964,8 +964,12 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead) {
         }
         // An earlier NO_SENDERS in this batch can have filled a local queue.
         if (!canPollQueue(port)) continue;
+        const auto previousDepth = port.pendingMessages;
         port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
-        if (port.pendingMessages) idle = false;
+        // A queued head stays visible to readyQueue even if no guest thread
+        // has elected to receive it yet. fetchSharedHead polls it directly.
+        if (port.pendingMessages != previousDepth) idle = false;
+        else if (port.pendingMessages) stable = true;
         if (!port.pendingMessages && fields[i] == SessionIpc::queueAndSenders &&
             !port.sends && !port.inFlight && port.noSenders &&
             !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared))) {
@@ -989,20 +993,23 @@ void pollShared(uint32_t requested = 0) {
     auto next = now + std::chrono::milliseconds(3);
     std::vector<uint8_t> bytes, aux;
     std::vector<uint32_t> dead;
+    bool watchedOnce = false, stable = false;
     for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
         auto name = (it++)->first;
         if (deathNotices.contains(name)) {
+            watchedOnce = true;
             sessionPoll = next;
             refreshSharedName(name);
         }
     }
     std::array<BootWatch, SessionIpc::maxStatuses> batch;
-    bool idle = sessionOnce.empty() && senders.empty();
+    // Unwatched reply rights are resolved on use, never by this sweep.
+    bool idle = !watchedOnce && senders.empty();
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
         if (count == batch.size()) {
-            idle &= checkBootQueues(batch, dead);
+            idle &= checkBootQueues(batch, dead, stable);
             count = 0;
         }
     };
@@ -1290,15 +1297,20 @@ void pollShared(uint32_t requested = 0) {
         // the rest of a known burst ready without pulling it out of WSM.
         if (pending > 1) port.pendingMessages = pending - 1;
     }
-    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead);
+    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable);
     if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
         sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty());
+        cadence.stable += stable;
+        cadence.unobserved += !watchedOnce && !sessionOnce.empty();
+        cadence.backedOff += cadence.quiet == 7;
         if (inheritedNotificationPoll > now)
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         if (trace && cadence.samples % 512 == 0)
-            std::fprintf(stderr, "\niUWPBootPoll samples=%llu overdue_idle=%llu poll_us=%llu wakes=%llu\n",
-                         cadence.samples, cadence.overdue, cadence.pollUs, cadence.wakes);
+            std::fprintf(stderr, "\niUWPBootPoll samples=%llu overdue_idle=%llu poll_us=%llu wakes=%llu "
+                         "stable=%llu unwatched=%llu backed_off=%llu\n",
+                         cadence.samples, cadence.overdue, cadence.pollUs, cadence.wakes,
+                         cadence.stable, cadence.unobserved, cadence.backedOff);
     }
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive

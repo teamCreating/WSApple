@@ -3043,7 +3043,23 @@ static int bootExplicitTaskNames() {
             const uint32_t hello[]{19, 28, grants[i].name, 0, 0, 44, sender.pid};
             wire.resize(sizeof hello);
             std::memcpy(wire.data(), hello, sizeof hello);
-            CHECK(!other.send(wire, aux, 0) && !receive(inbox) && msg[5] == 44 && msg[6] == sender.pid);
+            CHECK(!other.send(wire, aux, 0));
+            if (!i) {
+                // Leave a real head in WSM through repeated identical snapshots.
+                // A guest receive must still fetch it during the long interval.
+                using namespace std::chrono;
+                rx.ports.messageSignalled();
+                for (unsigned sample = 0; sample < 8; ++sample) {
+                    const auto due = rx.ports.nextTimer();
+                    CHECK(due < steady_clock::now() + seconds(1));
+                    std::this_thread::sleep_until(due);
+                    rx.ports.fireTimers();
+                }
+                CHECK(!rx.trap(M_mach_msg_trap, {0, 0x03000102, 0, sizeof msg, inbox}));
+            } else {
+                CHECK(!receive(inbox));
+            }
+            CHECK(msg[5] == 44 && msg[6] == sender.pid);
             auto seen = rx.ports.observedIdentity(audit.pid);
             CHECK(seen && seen->token() == audit.token());
             CHECK(rx.ports.peerImage(audit.token()).empty() != publish);

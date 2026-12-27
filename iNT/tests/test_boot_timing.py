@@ -14,7 +14,7 @@ class TimingTests(unittest.TestCase):
                 "system-image pid=27 parent=1 uid=501 gid=501 version=42 platform=1 "
                 "path=/System/Library/CoreServices/SpringBoard.app/SpringBoard\n"
                 "iUWPBootPoll samples=512 overdue_idle=2 poll_us=100 wakes=3\n"
-                "iUWPBootPoll samples=1024 overdue_idle=7 poll_us=260 wakes=4\n"
+                "iUWPBootPoll samples=1024 overdue_idle=7 poll_us=260 wakes=4 stable=7 unwatched=6 backed_off=5\n"
                 "iUWPBootPoll samples=1536 overdue_idle=")
             receive = ("ipc=recv port=2 id=3 size=24 kr=0 sender=4 "
                        "audit-pid=27 audit-uid=501 audit-gid=501 audit-version=")
@@ -25,6 +25,7 @@ class TimingTests(unittest.TestCase):
                 f"guest posix_spawn[244] text\npc=1 trap[-3] -> {126000000:x}\n{receive}42\n")
             report = analyze(root)
             self.assertEqual(report["pollSamples"]["27"]["samples"], 1024)
+            self.assertEqual(report["pollSamples"]["27"]["backedOff"], 5)
             self.assertEqual(report["windows"][0], dict(seconds=20, spawnUpperSeconds=20,
                                                        spawns=2, receives=2, springboardReceives=1))
             self.assertEqual(report["windows"][20]["spawnUpperSeconds"], 0)

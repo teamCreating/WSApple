@@ -45,6 +45,7 @@ struct BootQueueCadence {
     Clock::time_point probe{};
     unsigned quiet = 0;
     unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
+    unsigned long long stable = 0, unobserved = 0, backedOff = 0;
     void reset() { quiet = 0; }
     std::chrono::milliseconds interval(Clock::time_point now, bool idle) {
         probe = now + std::chrono::milliseconds(3);
@@ -62,7 +63,7 @@ struct BootQueueCadence {
         pollUs += duration_cast<microseconds>(end - start).count();
         const auto due = start + interval(start, idle);
         // A stalled pipe can consume the entire interval. Only defer an
-        // empty snapshot, and let an already signalled event preempt it.
+        // unchanged snapshot, and let an already signalled event preempt it.
         if (!idle || due > end) return due;
         ++overdue;
         return end + milliseconds(3);
