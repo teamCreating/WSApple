@@ -854,3 +854,46 @@ event count. Powerd, powerexperienced and audiomxd were verified, while
 batteryintelligenced had no recorded launch attempt. All five runs timed
 out without a panel frame. The 164.281 s battery capture remains the
 regression reference.
+
+### Expanded 24C69 runs 60–68
+
+These runs keep the firmware launch policy. Image verification measures
+executable identity. It does not establish service check-in, a reply to a
+specific request, or readiness to present a frame.
+
+| Run | Process limit | Verified images | SpringBoard events | Observation |
+| --- | ---: | ---: | ---: | --- |
+| 60 | 160 | 105 | 8 | Interleaved diagnostics lost records. Offline replay recovered 156 verifications. |
+| 61 | 160 | 172 | 41 | Separate route stream, bounded sender wakes and worker backoff. AKS queried. |
+| 62 | 160 | 170 | 41 | Launchd scheduling change, five table-full events. |
+| 63 | 160 | 170 | 41 | Transfer tracing, thread I/O policy and local socket pairs. |
+| 64 | 160 | 171 | 41 | Added audio resources from the IPSW. |
+| 65 | 160 | 170 | 41 | Added 253 location resources. A successful file open does not prove check-in. |
+| 66 | 176 | 171 | 33 | Four required images verified. Launchd trapped after an AudioSession send-right export failed. |
+| 67 | 176 | — | — | Early launchd_cache_loader spawn failed with ENOTSUP. |
+| 68 | 176 | 175 | 41 | Four required images verified. No panel frame before the time limit. |
+
+Run 68 used host SHA-256
+`2d5c398eda51e4d6f44cfb027f501b7981215c3a7fc0a4d85bd1e6ab3fc8273d`
+and the run 65 root. Free physical and commit headroom reached minima of
+7102 and 11555 MiB. The same memory-entry permission 0x400043 occurs
+both for launchd's registered allocation and for anonymous shared audio
+buffers. Only the latter use the live session view. The registered
+allocation must retain its spawn-inheritable section.
+
+To repeat the expanded checks, pass `--expanded-services`,
+`--expanded-process-limit 176`, `--transfer-routes` and a separate
+`--require-daemon` for each of `com.apple.powerd`,
+`com.apple.powerexperienced`, `com.apple.batteryintelligenced` and
+`com.apple.audiomxd`. Use a new capture directory for each boot.
+Inspect the shutdown reason alongside the exit code. Both a guest trap
+and a budget timeout can return 125. Keep the 164.281 s powerd capture
+as the display regression reference.
+
+The display-list request did receive a long reply at 175.29 s in run
+68, after panel power at 171.02 s. The next wait spans multiple threads.
+SpringBoard's worker sent 264 bytes on the lsd.mapdb connection at
+178.14 s. LaunchServices received the handshake but was still scanning
+application bundles at 240.55 s. The reference boot received the mapped
+database and woke SpringBoard's main thread. A successful dmd.policy
+lookup just before the main-thread wait does not identify its owner.
