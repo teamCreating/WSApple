@@ -285,6 +285,7 @@ bool testWrongClient(gpu::Worker& worker, gpu::Client& firstClient, uint32_t obj
 bool runTest() {
     gpu::Worker worker;
     CHECK(worker.channel->box().luid != 0);
+    CHECK(worker.probeClear());
     CHECK(worker.channel->box().name[0] != '\0');
 
     gpu::Client firstClient(worker.channel);

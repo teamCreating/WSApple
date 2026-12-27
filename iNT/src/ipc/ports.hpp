@@ -2946,9 +2946,14 @@ public:
         kernel.gpuName = channel->box().name;
         kernel.gpuService = newName();
         kernel.clearTexture = [this, client](uint32_t w, uint32_t h, IuwpClearColor c, std::span<uint8_t> out) {
+            gpu::Channel::Timing timing;
             bool ok = client->command({gpu::clear, 0, 0, w, h},
-                {reinterpret_cast<const uint8_t*>(&c), sizeof c}, out).result != 0;
-            if (trace) std::fprintf(stderr, " system-gpu pid=%u clear=%ux%u result=%d", selfPid, w, h, int(ok));
+                {reinterpret_cast<const uint8_t*>(&c), sizeof c}, out, 0, trace ? &timing : nullptr).result != 0;
+            if (trace) {
+                std::fprintf(stderr, " system-gpu pid=%u clear=%ux%u result=%d lock-ms=%llu reply-ms=%llu status=%lu",
+                             selfPid, w, h, int(ok), (unsigned long long)timing.lockMs,
+                             (unsigned long long)timing.replyMs, timing.status);
+            }
             return ok;
         };
         kernel.gpuCommand = [this](uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,

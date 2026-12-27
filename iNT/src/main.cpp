@@ -582,6 +582,12 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
             graphics = std::make_unique<iuwp::gpu::Worker>();
             auto& box = graphics->channel->box();
             box.scanout = window && !test;
+            if (box.scanout && paths.bootProcessLimit > 64) {
+                auto started = GetTickCount64();
+                const bool ok = graphics->probeClear();
+                if (trace) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
+                                        (unsigned long long)(GetTickCount64() - started));
+            }
             if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {

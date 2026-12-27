@@ -47,6 +47,11 @@ class Channel {
     std::array<Handle, 4> handles;
     std::unique_ptr<Mailbox, decltype(&UnmapViewOfFile)> view{nullptr, UnmapViewOfFile};
 public:
+    // Per-call diagnostics, independent of the shared mailbox ABI.
+    struct Timing {
+        uint64_t lockMs = 0, replyMs = 0;
+        DWORD status = 0;
+    };
     explicit Channel(Handles inherited = {}) {
         if (inherited[0]) {
             for (size_t i = 0; i < handles.size(); ++i) handles[i].reset(reinterpret_cast<HANDLE>(inherited[i]));
@@ -74,7 +79,9 @@ public:
     Mailbox& box() { return *view; }
     HANDLE requestEvent() const { return handles[2].get(); }
     HANDLE replyEvent() const { return handles[3].get(); }
-    Reply call(Request q, std::span<const uint8_t> data = {}, std::span<uint8_t> pixels = {}, size_t stride = 0) {
+    Reply call(Request q, std::span<const uint8_t> data = {}, std::span<uint8_t> pixels = {}, size_t stride = 0,
+               Timing* timing = nullptr) {
+        if (timing) *timing = {};
         if (data.size() > IUWP_GPU_LIBRARY_LIMIT) return {};
         q.length = uint32_t(data.size());
         const bool input = q.op == IuwpWriteAspect || q.op == IuwpDraw || q.op == upload;
@@ -84,7 +91,10 @@ public:
         if (!stride) stride = row;
         if (!q.valid() || ((input || output) && (stride < row || stride > pixels.size() / q.height))) return {};
         HANDLE mutex = handles[1].get();
+        const auto started = timing ? GetTickCount64() : 0;
         auto status = WaitForSingleObject(mutex, 10000);
+        const auto acquired = timing ? GetTickCount64() : 0;
+        if (timing) *timing = {acquired - started, 0, status};
         if (status != WAIT_OBJECT_0 && status != WAIT_ABANDONED) return {};
         struct Unlock { HANDLE h; ~Unlock() { ReleaseMutex(h); } } unlock{mutex};
         if (status == WAIT_ABANDONED) InterlockedExchange(&view->dead, 1);
@@ -93,7 +103,9 @@ public:
         if (q.length) std::memcpy(view->data, data.data(), q.length);
         if (input) for (size_t y = 0; y < q.height; ++y)
             std::memcpy(view->pixels + y * row, pixels.data() + y * stride, row);
-        if (!SetEvent(requestEvent()) || WaitForSingleObject(replyEvent(), 30000) != WAIT_OBJECT_0) {
+        status = SetEvent(requestEvent()) ? WaitForSingleObject(replyEvent(), 30000) : WAIT_FAILED;
+        if (timing) *timing = {acquired - started, GetTickCount64() - acquired, status};
+        if (status != WAIT_OBJECT_0) {
             InterlockedExchange(&view->dead, 1);
             return {};
         }
@@ -115,17 +127,18 @@ struct Client {
     Client(const Client&) = delete;
     Client& operator=(const Client&) = delete;
     ~Client() { if (id) command({close}); }
-    Reply command(Request q, std::span<const uint8_t> data = {}, std::span<uint8_t> pixels = {}, size_t pitch = 0) {
+    Reply command(Request q, std::span<const uint8_t> data = {}, std::span<uint8_t> pixels = {}, size_t pitch = 0,
+                  Channel::Timing* timing = nullptr) {
         // Each guest owns one emulation thread. An unused Metal service
         // never takes the broker mutex or allocates a bridge client.
         if (deferred) {
-            auto opened = channel->call({open});
+            auto opened = channel->call({open}, {}, {}, 0, timing);
             if (!opened.result || !opened.value) return {};
             id = opened.value;
             deferred = false;
         }
         q.client = id;
-        return id ? channel->call(q, data, pixels, pitch) : Reply{};
+        return id ? channel->call(q, data, pixels, pitch, timing) : Reply{};
     }
 };
 } // namespace iuwp::gpu
