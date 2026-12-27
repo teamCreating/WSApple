@@ -3816,9 +3816,17 @@ public:
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
-                    if (!paths.metalBundle.empty() && children && ports.enableMetal(children->graphics) && ports.trace)
-                        std::fprintf(stderr, "system-gpu pid=%u path=%s adapter=%s\n", ports.selfPid,
-                                     executablePath.c_str(), ports.kernel.gpuName.c_str());
+                    if (!paths.metalBundle.empty() && children) {
+                        const bool defer = children->limit() > 64 && paths.systemService &&
+                            paths.signing.identifier != "com.apple.springboard" &&
+                            paths.signing.identifier != "com.apple.backboardd" &&
+                            paths.signing.identifier != "com.apple.runningboardd";
+                        auto start = defer ? gpu::Client::Start::firstCommand : gpu::Client::Start::immediate;
+                        if (ports.enableMetal(children->graphics, start) && ports.trace)
+                            std::fprintf(stderr, "%s pid=%u path=%s adapter=%s\n",
+                                         defer ? "system-gpu-deferred" : "system-gpu", ports.selfPid,
+                                         executablePath.c_str(), ports.kernel.gpuName.c_str());
+                    }
                     // lsd waits for installd's inventory before it can
                     // build the application map requested by SpringBoard.
                     if (paths.systemService && children && children->limit() > 64 &&

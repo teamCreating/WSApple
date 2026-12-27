@@ -292,6 +292,17 @@ bool runTest() {
     CHECK(firstClient.id != 0);
     CHECK(secondClient.id != 0);
     CHECK(firstClient.id != secondClient.id);
+    {
+        gpu::Client unused(worker.channel, gpu::Client::Start::firstCommand);
+        gpu::Client demand(worker.channel, gpu::Client::Start::firstCommand);
+        CHECK(!unused.id && !demand.id);
+        gpu::Request request{IuwpSurfaceAttachment, 0, 0, width, height};
+        const auto object = demand.command(request).result;
+        CHECK(object && demand.id && demand.id != firstClient.id && demand.id != secondClient.id);
+        auto id = demand.id;
+        demand.command({IuwpRelease, object});
+        CHECK(id == demand.id && !unused.id);
+    }
     // Two tightly packed mip levels. Reject a short final row for every format.
     for (uint32_t format : {1u, 10u, 20u, 30u, 70u, 80u, 115u}) {
         const size_t stride = format <= 10 ? 1 : format <= 30 ? 2 : format == 115 ? 8 : 4;

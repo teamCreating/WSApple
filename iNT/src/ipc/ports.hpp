@@ -2935,10 +2935,13 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
-    bool enableMetal(const std::shared_ptr<gpu::Channel>& channel) {
+    bool enableMetal(const std::shared_ptr<gpu::Channel>& channel,
+                     gpu::Client::Start start = gpu::Client::Start::immediate) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport()) return false;
-        auto client = std::make_shared<gpu::Client>(channel);
-        if (!client->id) return false;
+        if (start == gpu::Client::Start::firstCommand &&
+            (!channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0))) return false;
+        auto client = std::make_shared<gpu::Client>(channel, start);
+        if (!client->id && !client->deferred) return false;
         surfaces.enableMetal(client);
         kernel.gpuName = channel->box().name;
         kernel.gpuService = newName();

@@ -105,10 +105,25 @@ public:
 
 struct Client {
     std::shared_ptr<Channel> channel;
-    uint64_t id;
-    explicit Client(std::shared_ptr<Channel> c) : channel(std::move(c)), id(channel->call({open}).value) {}
+    enum class Start { immediate, firstCommand };
+    uint64_t id = 0;
+    bool deferred;
+    explicit Client(std::shared_ptr<Channel> c, Start start = Start::immediate)
+        : channel(std::move(c)), deferred(start == Start::firstCommand) {
+        if (!deferred) id = channel->call({open}).value;
+    }
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
     ~Client() { if (id) command({close}); }
     Reply command(Request q, std::span<const uint8_t> data = {}, std::span<uint8_t> pixels = {}, size_t pitch = 0) {
+        // Each guest owns one emulation thread. An unused Metal service
+        // never takes the broker mutex or allocates a bridge client.
+        if (deferred) {
+            auto opened = channel->call({open});
+            if (!opened.result || !opened.value) return {};
+            id = opened.value;
+            deferred = false;
+        }
         q.client = id;
         return id ? channel->call(q, data, pixels, pitch) : Reply{};
     }
