@@ -1439,7 +1439,10 @@ class Process {
                       Files::Transfer transfer) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
-        if (!files.spawnAtDefaultDirectory()) return {ENOTSUP_, true};
+        // An in-process system exec keeps the same VFS roots. A new
+        // process has no directory in its startup block yet.
+        if (!files.spawnAtDefaultDirectory() && (transfer != Files::Transfer::exec || !files.systemMode()))
+            return {ENOTSUP_, true};
         auto table = files.spawnFiles(transfer);
         if (block.size) {
             abi::ActionHeader header{};
@@ -1654,6 +1657,7 @@ class Process {
             next.fileLimits = files.limits();
             next.creationMask = files.creationMask();
             next.throttleDisk = files.diskThrottled();
+            next.cwd = files.currentDirectory();
             auto result = replaceImage(std::move(next));
             if (!result.error) exited = true;
             return result;
@@ -1709,6 +1713,7 @@ class Process {
         next.fileLimits = files.limits();
         next.creationMask = files.creationMask();
         next.throttleDisk = files.diskThrottled();
+        next.cwd = files.currentDirectory();
         auto result = replaceImage(std::move(next));
         if (!result.error) exited = true;
         return result;

@@ -760,7 +760,7 @@ class SystemRoot(unittest.TestCase):
         for options in ([], ["--guest-env", "EXEC_IMPL=spawn"]):
             with self.subTest(options=options):
                 data = self.root.parent / ("setexec-data" if options else "exec-data")
-                data.mkdir()
+                (data / ("tmp" if options else "run")).mkdir(parents=True)
                 p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
                                     "--guest-env", "EXEC_PROBE=parent", *options, "--timeout-ms", "10000"],
                                    capture_output=True, timeout=15)

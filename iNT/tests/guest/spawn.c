@@ -350,7 +350,7 @@ static int read_proc_snapshot(unsigned pid, const char *command, struct proc_sna
 static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple) {
     enum { append = 0x8, cloexec = 0x1000000, clofork = 0x8000000 };
     const int spawn_exec = envp[1] && same(envp[1], "EXEC_IMPL=spawn");
-    const char *record = "/var/exec-proc-identity";
+    const char *record = spawn_exec ? "/tmp/exec-proc-identity" : "/var/run/exec-proc-identity";
     if (envp[1] && (!spawn_exec || envp[2])) return 34;
     if (pid == 1) {
         unsigned child, status;
@@ -410,6 +410,7 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
             call(48, 3, (word)&mask, 0, 0, 0, 0)) return 44;
         if (call(5, (word)"/dev/null", 1 | append | clofork, 0, 0, 0, 0) != 3 ||
             call(5, (word)"/dev/null", 1 | cloexec, 0, 0, 0, 0) != 4) return 36;
+        if (call(12, (word)(spawn_exec ? "/tmp" : "/var/run"), 0, 0, 0, 0, 0)) return 88;
         if (spawn_exec) {
             static unsigned attr[64] = {0x4040}; // SETEXEC | CLOEXEC_DEFAULT.
             static struct {
@@ -452,7 +453,7 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
         call(49, (word)login, sizeof login, 0, 0, 0, 0) || !same(login, "operator") ||
         call(48, 0, 0, (word)&mask, 0, 0, 0) || mask != (1u << 1)) return 45;
     struct proc_snapshot before, after;
-    long fd = call(5, (word)record, 0, 0, 0, 0, 0);
+    long fd = call(5, (word)"exec-proc-identity", 0, 0, 0, 0, 0);
     if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
         !read_proc_snapshot(2, "replacement", &after) ||
         before.identity.unique != after.identity.unique || before.identity.parent != after.identity.parent ||

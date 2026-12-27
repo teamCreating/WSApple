@@ -93,6 +93,7 @@ struct Mounts {
     Login systemLogin{};
     bool throttleDisk = false;
     std::vector<BootDescriptor> systemFiles;
+    std::string systemCwd; // Resolved guest directory for in-process exec only.
     struct Exec {
         std::string path;
         std::vector<std::string> args, env;
@@ -107,6 +108,7 @@ struct Mounts {
         FileLimits fileLimits{};
         uint32_t creationMask = 0022;
         bool throttleDisk = false;
+        std::string cwd{};
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {

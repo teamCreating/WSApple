@@ -208,6 +208,7 @@ public:
                          regular("usr/share/zoneinfo.default/America/Los_Angeles") &&
                          regular("usr/share/icu/icutzformat.txt");
         cwd = hasHome() ? "/Data" : "/";
+        if (paths.systemMode() && !paths.systemCwd.empty()) cwd = paths.systemCwd;
         if (paths.systemParent) {
             using namespace idroid::darwin;
             if (!validBootFiles(paths.systemFiles)) throw std::runtime_error("invalid inherited guest descriptors");
@@ -249,6 +250,7 @@ public:
         }
         return snapshot;
     }
+    const std::string& currentDirectory() const { return cwd; }
     bool spawnAtDefaultDirectory() const { return cwd == (hasHome() ? "/Data" : "/"); }
     static bool validBootFiles(std::span<const BootDescriptor> descriptors) {
         using namespace idroid::darwin;

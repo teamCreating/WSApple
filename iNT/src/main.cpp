@@ -158,6 +158,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemEnvironment = paths.systemEnvironment;
         system_process::mergeSystemEnvironment(target.environment, target.systemEnvironment);
         target.systemFiles = std::move(request.files);
+        target.systemCwd = std::move(request.cwd);
         target.fileLimits = request.fileLimits;
         target.creationMask = request.creationMask;
         target.throttleDisk = request.throttleDisk;
