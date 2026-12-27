@@ -4412,6 +4412,7 @@ public:
             if (a[3]) memory.write(a[3], &base, sizeof base);
             return result;
         }
+        case B_flock: return files.flock(a[0], uint32_t(a[1]));
         case B_fcntl: case B_fcntl_nocancel: {
             if (a[1] == 59 || a[1] == 97 || a[1] == 98) return validateLibrary(a[0], uint32_t(a[1]), a[2]);
             auto command = uint32_t(a[1]);

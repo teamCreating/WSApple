@@ -125,6 +125,20 @@ static int boot_owners(void) {
     return 0;
 }
 
+static int boot_flock(void) {
+    long a = call(5, (word)"/var/probe", 0, 0, 0, 0, 0);
+    long b = call(5, (word)"/private/var/probe", 0, 0, 0, 0, 0);
+    long copy = call(41, a, 0, 0, 0, 0, 0);
+    if (a < 0 || b < 0 || copy < 0 ||
+        call(131, -1, 1, 0, 0, 0, 0) != -9 || call(131, a, 4, 0, 0, 0, 0) != -22 ||
+        call(131, a, 1, 0, 0, 0, 0) || call(131, b, 5, 0, 0, 0, 0) ||
+        call(131, copy, 6, 0, 0, 0, 0) != -35 || call(131, b, 8, 0, 0, 0, 0) ||
+        call(131, a, 2, 0, 0, 0, 0) || call(6, a, 0, 0, 0, 0, 0) ||
+        call(131, b, 5, 0, 0, 0, 0) != -35 || call(6, copy, 0, 0, 0, 0, 0) ||
+        call(131, b, 6, 0, 0, 0, 0) || call(6, b, 0, 0, 0, 0, 0)) return 143;
+    return 0;
+}
+
 static int boot_swap(long writer) {
     const char *a = "/private/var/probe", *b = "/private/var/class-d";
     long reader = call(5, (word)b, 0, 0, 0, 0, 0);
@@ -513,6 +527,8 @@ static int boot_volumes(long executable) {
     // Write through the short alias and read back through the mount point.
     long fd = call(5, (word)"/var/probe", 0x201, 0600, 0, 0, 0);
     if (fd < 0 || output(fd, "data", 4) != 4) return 66;
+    int locked = boot_flock();
+    if (locked) return locked;
     int exchange = boot_swap(fd);
     if (exchange) return exchange;
     if (call(10, (word)"/var/class-d", 0, 0, 0, 0, 0)) return 98;

@@ -232,6 +232,21 @@ public:
         if (it != tables.end() && !release(it->second, uintptr_t(file), last)) tables.erase(it);
     }
 
+    int whole(HANDLE file, uint32_t operation, const std::function<bool()>& cancelled = {}) {
+        using namespace idroid::darwin;
+        constexpr uint32_t shared = 1, exclusive = 2, nonblock = 4, releaseLock = 8;
+        FileLock request{};
+        switch (operation & ~nonblock) {
+        case shared: request.type = readLock; break;
+        case exclusive: request.type = writeLock; break;
+        case releaseLock: request.type = unlock; break;
+        default: return EINVAL_;
+        }
+        // flock is advisory and independent of the open access mode.
+        // Use the open-description owner, including for read-only LOCK_EX.
+        return control(file, true, true, operation & nonblock ? 90 : 91, request, cancelled);
+    }
+
     int control(HANDLE file, bool readable, bool writable, uint32_t cmd, FileLock& fl,
                 const std::function<bool()>& cancelled = {}) {
         using namespace idroid::darwin;

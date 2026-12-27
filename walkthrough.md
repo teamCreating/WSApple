@@ -3139,3 +3139,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 00:39:46 +08:00 | Correct supervisor saturation counts and record full boots 39 to 41
 
 更正先前只查 worker 导致的漏报。按 startup.stderr.log 复核第33至39轮表满分别为0、12、9、15、14、18、33次。第40轮外层命令超时，第41轮正式预算超时，均未达到144上限，不能判定扩容收益。第41轮两次壁纸缓存枚举成功，验证92个映像，200次端口匹配，未见 powerd 读取新增参数，无首帧。继续保留 0bae8b4 为回归基线。
+
+## 2026-12-28 00:44:18 +08:00 | Implement Darwin flock for shared guest file descriptions
+
+第39轮 biomed 等三个进程的27次 flock 返回 ENOSYS。复用跨进程区间锁表，以打开的文件描述为所有者，支持只读句柄独占、共享、非阻塞竞争、取消、dup 后最后关闭释放，保留 fcntl 的访问模式校验。原生跨进程测试通过。新 ARM64 客体在41宿主退出143，在42宿主通过 system_data 和 identity 两项测试。

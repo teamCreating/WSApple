@@ -1088,11 +1088,20 @@ public:
         auto it = files.find(fd);
         return it == files.end() ? nullptr : it->second.handle;
     }
+    bool lockCancelled() const {
+        return std::chrono::steady_clock::now() >= executionDeadline || (mounts.cancelled && mounts.cancelled());
+    }
+    Result flock(uint64_t fd, uint32_t operation) {
+        if (!files.contains(fd)) return {idroid::darwin::EBADF_, true};
+        auto& file = files.at(fd);
+        int error = fileLocks.whole(file.handle, operation, [this] { return lockCancelled(); });
+        if (!error && !(operation & 8)) file.description->usedOfdLocks = true;
+        return {uint32_t(error), error != 0};
+    }
     Result lock(uint64_t fd, uint32_t command, FileLock& request) {
         auto& file = files.at(fd);
-        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request, [this] {
-            return std::chrono::steady_clock::now() >= executionDeadline || (mounts.cancelled && mounts.cancelled());
-        });
+        int error = fileLocks.control(file.handle, file.readable, file.writable, command, request,
+                                      [this] { return lockCancelled(); });
         // OFD lock ownership is keyed by the Windows handle, which must stay stable.
         if (!error && command >= 90 && command != 92) file.description->usedOfdLocks = true;
         return {uint32_t(error), error != 0};
