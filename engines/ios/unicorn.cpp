@@ -207,7 +207,14 @@ class Engine final : public Memory {
     static constexpr size_t chunkPages = 1024;
     using SlotChunk = std::array<uint32_t, chunkPages>;
     std::vector<std::unique_ptr<SlotChunk>> slots;
-    size_t slotCount = 0;
+    size_t slotCount = 0, sharedSlots = 0;
+    struct CacheView {
+        system_process::Handle reader;
+        system_process::View view;
+        uint64_t physical = 0;
+    };
+    std::map<uint64_t, CacheView> cacheViews;
+    uint64_t sharedFloor = 0;
     uint64_t slotAddress(uint64_t page) const {
         const auto index = page / kPage - cache->base() / kPage;
         const auto& chunk = slots.at(index / chunkPages);
@@ -473,11 +480,12 @@ class Engine final : public Memory {
     }
 
     void mapCache(uint64_t base, uint64_t length, Bytes data) {
-        auto next = cache->base() + slotCount * kPage;
+        auto next = cache->base() + (slotCount - sharedSlots) * kPage;
         if (next + length > physicalEnd) {
             // Keep physical regions few even when hundreds of unrelated
             // framework pages are faulted in during the same launch.
-            auto end = std::min(cache->end(), next + std::max<uint64_t>(length, 1 << 20));
+            auto end = std::min(sharedFloor ? sharedFloor : cache->end(),
+                                next + std::max<uint64_t>(length, 1 << 20));
             if (end < next + length) throw std::runtime_error("shared cache slot overflow");
             check(uc_mem_map(uc, physicalEnd, end - physicalEnd, UC_PROT_ALL));
             physicalEnd = end;
@@ -488,7 +496,7 @@ class Engine final : public Memory {
             if (!chunk) chunk = std::make_unique<SlotChunk>();
             auto& slot = (*chunk)[index % chunkPages];
             if (slot || slotCount >= UINT32_MAX) throw std::runtime_error("invalid shared cache slot");
-            slot = uint32_t(++slotCount);
+            slot = uint32_t(++slotCount - sharedSlots);
         }
         if (!data.empty()) check(uc_mem_write(uc, next, data.data(), data.size()));
     }
@@ -722,6 +730,54 @@ public:
         check(uc_mem_map_ptr(uc, base, length, prot, view));
     }
     bool canPageIn() const override { return cache != nullptr; }
+    bool mapImmutableCachePage(uint64_t page) override {
+        if (!sharedFloor) return false;
+        auto range = cache->immutableRange(page);
+        if (!range) return false;
+        auto [it, fresh] = cacheViews.try_emplace(range->address);
+        auto& entry = it->second;
+        if (fresh) {
+            // Keep physical addresses inside the reserved cache interval.
+            // Private slots grow upward, file views grow downward. Leave
+            // enough space for the entire private resident budget.
+            if (range->length > sharedFloor - cache->base() ||
+                sharedFloor - range->length < std::max(physicalEnd, cache->base() + (512ull << 20)))
+                return false;
+            auto reader = ReOpenFile(range->file, GENERIC_READ, FILE_SHARE_READ, 0);
+            if (reader == INVALID_HANDLE_VALUE) return false;
+            system_process::Handle locked(reader);
+            system_process::Handle section(CreateFileMappingW(reader, nullptr, PAGE_READONLY, 0, 0, nullptr));
+            if (!section) return false;
+            SYSTEM_INFO info{};
+            GetSystemInfo(&info);
+            auto adjust = range->offset % info.dwAllocationGranularity;
+            auto offset = range->offset - adjust;
+            auto raw = MapViewOfFile(section.get(), FILE_MAP_READ, DWORD(offset >> 32),
+                                     DWORD(offset), range->length + adjust);
+            system_process::View view(raw);
+            if (!view) return false;
+            auto physical = sharedFloor - range->length;
+            auto bytes = static_cast<uint8_t*>(raw) + adjust;
+            if (uc_mem_map_ptr(uc, physical, range->length, range->protection, bytes) != UC_ERR_OK)
+                return false;
+            entry = {std::move(locked), std::move(view), physical};
+            sharedFloor = physical;
+        }
+        if (!entry.view) return false;
+        // Only faulted virtual pages become accessible. The virtual TLB
+        // still checks the current guest protections on every refill.
+        auto index = (page - cache->base()) / kPage;
+        auto& chunk = slots.at(index / chunkPages);
+        if (!chunk) chunk = std::make_unique<SlotChunk>();
+        auto& slot = (*chunk)[index % chunkPages];
+        if (slot) throw std::runtime_error("duplicate shared cache slot");
+        slot = uint32_t((entry.physical + (page - range->address) - cache->base()) / kPage + 1);
+        ++slotCount;
+        ++sharedSlots;
+        if (trace && (sharedSlots == 1 || sharedSlots % 512 == 0))
+            std::fprintf(stderr, "\nboot-dyld shared_pages=%zu total_pages=%zu\n", sharedSlots, slotCount);
+        return true;
+    }
     void threadPointer(uint64_t value) override { set(UC_ARM64_REG_TPIDRRO_EL0, value); }
 
     void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
@@ -757,6 +813,8 @@ public:
     }
     void write(uint64_t base, const void* data, size_t length) override {
         translate(base, length, [&](uint64_t address, size_t off, size_t count) {
+            if (sharedFloor && address >= sharedFloor && address < cache->end())
+                throw std::runtime_error("write to immutable shared cache");
             check(uc_mem_write(uc, address, static_cast<const uint8_t*>(data) + off, count));
         });
     }
@@ -791,6 +849,9 @@ public:
         uc_hook fill;
         if (cache) {
             physicalEnd = cache->base();
+            if (paths.systemChildren && paths.systemChildren->limit() > 64 && paths.systemParent == 1 &&
+                (cache->end() - cache->base()) / kPage <= UINT32_MAX && !(cache->end() % kPage))
+                sharedFloor = cache->end();
             const auto lastPage = (cache->end() - 1) / kPage;
             slots.resize((lastPage - cache->base() / kPage) / chunkPages + 1);
             check(uc_ctl_tlb_mode(uc, UC_TLB_VIRTUAL));

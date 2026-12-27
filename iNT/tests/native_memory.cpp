@@ -491,7 +491,47 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
     }
 }
 
+static void checkImmutableRanges() {
+    using namespace ioswine::dsc;
+    constexpr uint64_t base = 0x180000000ull;
+    std::vector<uint8_t> bytes(5 * kPage);
+    auto put = [&](size_t offset, auto value) { std::memcpy(bytes.data() + offset, &value, sizeof value); };
+    std::memcpy(bytes.data(), "dyld_v1   arm64", 16);
+    put(mappingOffset, 0x200u);
+    put(regionStart, base);
+    put(regionSize, uint64_t(bytes.size()));
+    put(mapSlideOffset, 0x400u);
+    put(mapSlideCount, 5u);
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned prot = i == 0 ? 5 : i == 2 ? 3 : 1;
+        MapSlide m{base + i * kPage, kPage, i * kPage, 0, 0, 0, i == 3 ? 3u : prot, prot};
+        if (i == 4) {
+            m.slideOffset = 0x800;
+            m.slideSize = sizeof(Slide5) + 2;
+            put(0x800, Slide5{5, kPage, 1, 0, base});
+            put(0x800 + sizeof(Slide5), uint16_t(0xffff));
+        }
+        put(0x400 + i * sizeof(m), m);
+    }
+    wchar_t file[MAX_PATH]{};
+    require(GetTempFileNameW(L"build", L"dsc", 0, file) != 0);
+    {
+        std::ofstream output(std::filesystem::path(file), std::ios::binary);
+        require(bool(output.write(reinterpret_cast<const char*>(bytes.data()), bytes.size())));
+    }
+    {
+        SharedCache cache(file);
+        auto code = cache.immutableRange(base), data = cache.immutableRange(base + kPage);
+        require(code && code->protection == 5 && code->length == kPage);
+        require(data && data->protection == 1 && data->offset == kPage);
+        require(!cache.immutableRange(base + 1));
+        for (unsigned i = 2; i <= 5; ++i) require(!cache.immutableRange(base + i * kPage));
+    }
+    require(DeleteFileW(file));
+}
+
 int main() {
+    checkImmutableRanges();
     {
         using Trim = system_process::IdleWorkingSet;
         Trim worker;

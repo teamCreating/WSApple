@@ -262,6 +262,21 @@ public:
 
     uint64_t base() const { return first; }
     uint64_t end() const { return limit; }
+    struct ImmutableRange {
+        HANDLE file;
+        uint64_t address, length, offset;
+        unsigned protection;
+    };
+    std::optional<ImmutableRange> immutableRange(uint64_t page) const {
+        auto mapping = find(page);
+        if (!mapping || page % kPage) return {};
+        const auto& m = mapping->table;
+        // Never expose a shared view of a rebased or potentially writable
+        // page, including constant data temporarily made writable by dyld.
+        if (m.slideSize || m.protection != m.maxProtection ||
+            (m.protection != 1 && m.protection != 5)) return {};
+        return ImmutableRange{mapping->file->input.get(), m.address, m.size, m.fileOffset, m.protection};
+    }
     // Paths remain owned by the cache's stable name index.
     std::map<uint64_t, std::string_view> imageStarts() {
         if (!indexed) indexNames();

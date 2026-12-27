@@ -3671,8 +3671,10 @@ public:
         if (cachePages >= cachePageLimit)
             throw std::runtime_error("shared cache exceeds resident memory budget (" +
                                      std::to_string(cachePageLimit * kPage / (1u << 20)) + " MiB)");
-        if (!cache->readPage(base, page)) return false;
-        memory.map(base, kPage, rights.prot, page);
+        if ((rights.maximum & 2) || !memory.mapImmutableCachePage(base)) {
+            if (!cache->readPage(base, page)) return false;
+            memory.map(base, kPage, rights.prot, page);
+        }
         rights.fileBacked = true;
         // The TLB fill immediately asks for the live protection. Reuse the
         // insertion position and the same stable node as subsequent refills.
