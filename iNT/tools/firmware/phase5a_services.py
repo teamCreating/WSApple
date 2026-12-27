@@ -42,6 +42,29 @@ def resources(program):
                 yield str(parent / name)
 
 
+def supporting_files(paths):
+    metadata = {path for program in paths for path in resources(program)}
+    # Standalone dependencies found outside the D27AP 24C69 shared cache.
+    # Keep Cryptex files under their actual mounts for dyld's fallback lookup.
+    if "/usr/libexec/lockdownd" in paths:
+        metadata.add("/System/Cryptexes/OS/usr/lib/libramrod.dylib")
+    frameworks = "/System/Library/PrivateFrameworks"
+    extensions = "/System/Library/ExtensionKit/Extensions"
+    for program, name, mount in (
+        (f"{frameworks}/DeviceRecovery.framework/Support/devicerecoveryd",
+         "DeviceRecoveryBrainSupport", "/System/Cryptexes/OS"),
+        (f"{frameworks}/SiriTTSTraining.framework/SiriTTSTrainingAgent", "SiriTTSTraining", ""),
+        (f"{extensions}/KonaSynthesizer.appex/KonaSynthesizer", "TextToSpeechKonaSupport", ""),
+        (f"{extensions}/GenerativePartnerPrototypeExtension.appex/GenerativePartnerPrototypeExtension",
+         "iWorkImport", ""),
+    ):
+        if program in paths:
+            binary = f"{mount}{frameworks}/{name}.framework/{name}"
+            metadata.add(binary)
+            metadata.update(resources(binary))
+    return metadata
+
+
 def extract(args, volume, dest, paths, *, required=False):
     command = [str(args.extractor.resolve()), "-device", args.device, "-volume",
                volume, "-paths", "-out", str(dest), str(args.ipsw)]
@@ -82,10 +105,7 @@ def populate(args):
     groups = defaultdict(set)
     jobs = list(programs(database))
     paths = {program for _, program in jobs}
-    metadata = {path for program in paths for path in resources(program)}
-    # lockdownd loads this standalone image outside the shared dyld cache.
-    if "/usr/libexec/lockdownd" in paths:
-        metadata.add("/System/Cryptexes/OS/usr/lib/libramrod.dylib")
+    metadata = supporting_files(paths)
     for path in sorted(paths | metadata):
         volume, mount, relative = location(path)
         dest = root / mount / relative

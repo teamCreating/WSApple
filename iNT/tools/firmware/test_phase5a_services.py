@@ -1,9 +1,20 @@
 import unittest
 
-from phase5a_services import location, programs, resources
+from phase5a_services import location, programs, resources, supporting_files
 
 
 class ServicePaths(unittest.TestCase):
+    def test_standalone_framework_mounts(self):
+        private = "/System/Library/PrivateFrameworks"
+        recovery = f"{private}/DeviceRecovery.framework/Support/devicerecoveryd"
+        tts = f"{private}/SiriTTSTraining.framework/SiriTTSTrainingAgent"
+        files = supporting_files({recovery, tts})
+        brain = f"{private}/DeviceRecoveryBrainSupport.framework/DeviceRecoveryBrainSupport"
+        self.assertIn("/System/Cryptexes/OS" + brain, files)
+        self.assertNotIn(brain, files)
+        self.assertIn(f"{private}/SiriTTSTraining.framework/SiriTTSTraining", files)
+        self.assertEqual(supporting_files({"/usr/libexec/other"}), set())
+
     def test_bundle_metadata(self):
         self.assertEqual(list(resources("/usr/libexec/example")), [])
         self.assertEqual(list(resources("/A.framework/Support/service")),

@@ -2839,3 +2839,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 17:08:16 +08:00 | 处理服务双状态 Jetsam 限制及独立 Conclave 内存字段
 
 原版 routined 和 magicswitchd 在 0x800c 组合下被拒。按 XNU spawn_internal.h 和 kern_exec.c 核实 active/inactive fatal 标志，同时要求两个显式正上限，继续使用已有状态切换账本。对带有已校验非空 Conclave 标识的 iOS 27 系统服务，按 0xb4 后两个崩溃字段、两个 kqueue 限额和最后标量的布局读取 0xc4，记录独立硬件内存限额。宿主没有 ExclaveCore 分配，不挪作服务普通内存额度。x64 codesign 测试通过，包括不同内存上限、无效参数与旧布局。实际服务引导待复测。
+
+## 2026-12-27 17:38:13 +08:00 | 补齐 24C69 服务和扩展依赖的四个独立框架
+
+核对原版程序的 Mach-O 加载命令与 4822 个共享缓存条目，分别在 OS 和 SystemOS 找到 SiriTTSTraining、TextToSpeechKonaSupport、iWorkImport 与 DeviceRecoveryBrainSupport。按对应程序及挂载位置补充框架和可用元数据。5 项离线测试通过，真实 IPSW 新增 8 个文件，支持文件覆盖 2711/2725。复查仍有 6 个直接依赖在三卷同路径未找到，另有 8 个作业程序缺失，保留真实缺失报告。
