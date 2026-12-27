@@ -824,3 +824,33 @@ errors and no verified image. The child table reached 135/135. Minimum
 available physical memory was 3816 MiB and minimum commit headroom was
 8257 MiB. The run timed out at 240 seconds without a panel frame.
 The higher image count did not predict further SpringBoard progress.
+
+### Expanded worker memory and service admission
+
+`--compact-staging` pins the bridge that uses checked guest pages for IPC
+buffers without allocating the CPU direct-access table. The run 56 host
+also shares immutable, unslid R and RX cache mappings through read-only
+Windows views. Guest page accounting and virtual protection checks still
+apply to each fault. The `boot-dyld` samples count pages seen by individual
+workers. Summing them across exited and replacement workers does not
+measure simultaneous resident memory.
+
+| Run | Process limit | Verified images | Minimum free physical MiB | Minimum commit headroom MiB | SpringBoard events |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 55 | 136 | 148 | 3816 | 8257 | 15 |
+| 56 | 136 | 148 | 4962 | 14650 | 15 |
+| 57 | 144 | 155 | 7595 | 14354 | 8 |
+| 58 | 160 | 157 | 4913 | 13671 | 8 |
+| 59 | 160 | 161 | 4271 | 13198 | 8 |
+
+The run 57 host releases the worker input vector after copying the
+executable and dyld segments and computing the startup hash. Run 58 reused
+that host. Dmd started in runs 57–59. In run 57 it received an audiomxd
+connection and data. In run 58 the display requests reached a launchd
+queue with no observed dequeue. The process table did not fill.
+Run 59 temporarily raised the three display workers' emulation threads
+one level during guest execution. This did not advance SpringBoard's
+event count. Powerd, powerexperienced and audiomxd were verified, while
+batteryintelligenced had no recorded launch attempt. All five runs timed
+out without a panel frame. The 164.281 s battery capture remains the
+regression reference.
