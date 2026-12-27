@@ -441,7 +441,7 @@ public:
         // Keep the verified parent chain open until the timestamp update
         // completes. The leaf must also pass the link and device checks.
         mutations::Path item(hasSystemData());
-        if (int e = item.resolve(dataDirectory(), dataRelative(name)))
+        if (int e = item.resolve(dataDirectory(), dataRelative(name), nullptr, false, directoryCheck(false)))
             return {uint32_t(e), true};
         mutations::Item leaf;
         if (int e = mutations::open(item.parent, item.leaf, FILE_WRITE_ATTRIBUTES, FILE_OPEN, 0,
@@ -479,7 +479,48 @@ public:
         }
         return {ENOTSUP_, true};
     }
+    Result setDataMode(uint64_t fd, uint32_t mode) {
+        using namespace idroid::darwin;
+        if (!files.contains(fd)) return {EBADF_, true};
+        if (readOnlyMount(fd)) return {EROFS_, true};
+        if (!bootData || !systemDataFile(fd) || (mode & 07000)) return {ENOTSUP_, true};
+        BootMemory::FileOwner key{};
+        stat64_ info{};
+        if (auto result = stat(fd, info, &key); result.error) return result;
+        BootMemory::Lock lock(*bootData);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = bootData->findOwner(key);
+        auto uid = mounts.credentials.uid;
+        // Caller-relative stat defaults never confer permission to chmod.
+        if (uid && (!owner || uid != owner->uid)) return {EPERM_, true};
+        if (!owner) {
+            key.uid = uid;
+            key.gid = mounts.credentials.gid;
+            owner = bootData->insertOwner(key);
+            if (!owner) return {ENOSPC_, true};
+        }
+        owner->privateMode = mode & 0777;
+        owner->modeSet = true;
+        return {0};
+    }
+    mutations::DirectoryCheck directoryCheck(bool mutate) const {
+        if (!bootData || !hasSystemData() || !mounts.credentials.uid) return {};
+        return [this, mutate](HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, bool parent) -> int {
+            using namespace idroid::darwin;
+            BootMemory::FileOwner key{};
+            if (!GetFileInformationByHandleEx(handle, FileIdInfo, &key.id, sizeof key.id)) return mutations::error();
+            std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
+            BootMemory::Lock lock(*bootData);
+            if (!lock.owner) return EAGAIN_;
+            auto owner = bootData->findOwner(key);
+            if (!owner || !owner->hasMode()) return 0;
+            const auto shift = mounts.credentials.uid == owner->uid ? 6 : inDataGroup(owner->gid) ? 3 : 0;
+            const int need = parent && mutate ? 3 : 1;
+            return ((owner->privateMode >> shift) & need) == need ? 0 : EACCES_;
+        };
+    }
     Result change(Change operation, std::string_view path, int32_t dir) {
+        using namespace idroid::darwin;
         if (systemTimezone && bootData && operation == Change::unlink && !mounts.credentials.uid) {
             for (auto zone : zones) {
                 if (path != zone.path && path != zone.path.substr(8)) continue;
@@ -489,6 +530,30 @@ public:
         std::string name;
         auto result = dataPath(path, dir, name, operation != Change::unlink);
         if (result.error) return result;
+        if (bootData && hasSystemData()) {
+            if (operation != Change::mkdir) {
+                auto e = mutations::remove(dataDirectory(), dataRelative(name), operation == Change::rmdir,
+                                           true, directoryCheck(true));
+                return {uint32_t(e), e != 0};
+            }
+            mutations::Path item(true);
+            if (int e = item.resolve(dataDirectory(), dataRelative(name), nullptr, false, directoryCheck(true)))
+                return {uint32_t(e), true};
+            mutations::Item created;
+            BootMemory::Lock lock(*bootData);
+            if (!lock.owner) return {EAGAIN_, true};
+            if (bootData->ownerCount == BootMemory::ownerLimit) return {ENOSPC_, true};
+            if (int e = mutations::open(item.parent, item.leaf, FILE_TRAVERSE, FILE_CREATE, FILE_DIRECTORY_FILE,
+                                        FILE_SHARE_READ | FILE_SHARE_WRITE, created.handle, created.info))
+                return {uint32_t(e), true};
+            BootMemory::FileOwner key{};
+            if (!GetFileInformationByHandleEx(created.handle, FileIdInfo, &key.id, sizeof key.id)) return failure();
+            std::memcpy(&key.created, &created.info.ftCreationTime, sizeof key.created);
+            key.uid = mounts.credentials.uid;
+            key.gid = mounts.credentials.gid;
+            bootData->insertOwner(key);
+            return {0};
+        }
         auto action = operation == Change::mkdir ? dataMkdir : operation == Change::rmdir ? dataRmdir : dataUnlink;
         auto error = action(dataDirectory(), dataRelative(name), hasSystemData());
         return {uint32_t(error), error != 0};
@@ -500,8 +565,11 @@ private:
         namespace tx = mutations::txswap;
         mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
-        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName))) return {uint32_t(e), true};
-        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName))) return {uint32_t(e), true};
+        auto check = directoryCheck(true);
+        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName), nullptr, false, check))
+            return {uint32_t(e), true};
+        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), nullptr, false, check))
+            return {uint32_t(e), true};
         BootMemory::Lock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
         for (int i = 0; i < 2; ++i) {
@@ -514,7 +582,7 @@ private:
             std::memcpy(&key.created, &probe.info.ftCreationTime, sizeof key.created);
             auto uid = mounts.credentials.uid;
             auto owner = bootData->findOwner(key);
-            if (owner && owner->privateMode && uid && uid != owner->uid) return {EACCES_, true};
+            if (owner && owner->hasMode() && uid && uid != owner->uid) return {EACCES_, true};
         }
         if (tx::same(probes[0].info, probes[1].info)) return {0};
         if (int e = tx::checkParents(paths[0], paths[1])) return {uint32_t(e), true};
@@ -568,7 +636,7 @@ public:
         if (second.error) return second;
         if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
-                                flags & exclusive, flags & swap, hasSystemData());
+                                flags & exclusive, flags & swap, hasSystemData(), directoryCheck(true));
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
@@ -802,7 +870,8 @@ public:
             const bool fixedRoot = readOnlyMount ? base == mounts.bundle || base == mounts.runtime ||
                                                    base == mounts.sysroot : item.systemData && base == mounts.systemData;
             auto roots = fixedRoot ? &mountRoots : nullptr;
-            if (int e = item.resolve(base, path, roots, firmware)) return {uint32_t(e), true};
+            auto check = item.systemData ? directoryCheck(flags & O_CREAT_) : mutations::DirectoryCheck{};
+            if (int e = item.resolve(base, path, roots, firmware, check)) return {uint32_t(e), true};
             ULONG disposition = !(flags & O_CREAT_) ? FILE_OPEN : flags & O_EXCL_ ? FILE_CREATE : FILE_OPEN_IF;
             // Darwin permits an existing directory to be opened O_RDONLY
             // without O_DIRECTORY. Inspect the pinned handle for its type.
@@ -816,13 +885,14 @@ public:
             if (bootData && !readOnlyMount && !metadata && hasSystemData()) {
                 lock.emplace(*bootData);
                 if (!lock->owner) return {EAGAIN_, true};
-                if (privateMode && bootData->ownerCount >= std::size(bootData->owners)) return {ENOSPC_, true};
+                if ((flags & O_CREAT_) && bootData->ownerCount >= std::size(bootData->owners))
+                    return {ENOSPC_, true};
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
                                        sharing, h, info, &created, requireUnique))
                 return {uint32_t(e), true};
-            if (lock && !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            if (lock) {
                 BootMemory::FileOwner key{};
                 if (!GetFileInformationByHandleEx(h, FileIdInfo, &key.id, sizeof key.id)) {
                     auto failed = failure();
@@ -832,15 +902,15 @@ public:
                 std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
                 auto existing = bootData->findOwner(key);
                 auto uid = mounts.credentials.uid;
-                if (existing && existing->privateMode && uid) {
+                if (existing && existing->hasMode() && uid) {
                     auto shift = uid == existing->uid ? 6 : inDataGroup(existing->gid) ? 3 : 0;
                     auto allowed = existing->privateMode >> shift;
-                    if ((readable && !(allowed & 4)) || (writable && !(allowed & 2))) {
+                    if ((readable && !(allowed & 4)) || (writable && !(allowed & 2)) || (search && !(allowed & 1))) {
                         CloseHandle(h);
                         return {EACCES_, true};
                     }
                 }
-                if (created && privateMode) {
+                if (created && !existing) {
                     key.uid = uid;
                     key.gid = mounts.credentials.gid;
                     key.privateMode = privateMode;

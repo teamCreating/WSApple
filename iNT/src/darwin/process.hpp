@@ -1860,7 +1860,7 @@ class Process {
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
-                if (owner->privateMode) data.mode &= uint16_t(~0777u | owner->privateMode);
+                if (owner->hasMode()) data.mode = uint16_t((data.mode & ~0777u) | owner->privateMode);
             }
         }
         return result;
@@ -2308,14 +2308,16 @@ class Process {
         if (fd.error) return fd;
         stat64_ info{};
         auto result = fileStatus(fd.value, info);
-        // Archive extractors reapply the archived mode after creating an
-        // entry. Accept only an exact match on a guest-owned data file.
-        // Changing mode bits would require persistent guest metadata.
+        // A System Mode data volume has boot-shared ownership records.
+        // Standalone homes still accept only an unchanged archived mode.
         if (!result.error) {
             if (files.readOnlyMount(fd.value)) result = {EROFS_, true};
             else if (files.device(fd.value) || (ports.kernel.uid && info.uid != ports.kernel.uid))
                 result = {EPERM_, true};
-            else if ((info.mode & 07777) != (mode & 07777)) result = {ENOTSUP_, true};
+            else if (files.systemDataFile(fd.value) && children && credentials) {
+                result = files.setDataMode(fd.value, mode);
+                if (!result.error) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
+            } else if ((info.mode & 07777) != (mode & 07777)) result = {ENOTSUP_, true};
         }
         if (byPath) files.close(fd.value);
         return result;

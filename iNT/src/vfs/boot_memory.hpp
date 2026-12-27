@@ -31,6 +31,8 @@ struct BootMemory {
         int64_t created;
         uint32_t uid, gid;
         uint16_t privateMode = 0;
+        bool modeSet = false; // chmod(0000) differs from an untracked mode.
+        bool hasMode() const { return modeSet || privateMode != 0; }
         // The two backup metadata keys live only in this boot tree.
         struct Attribute {
             bool present = false;

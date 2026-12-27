@@ -5,6 +5,7 @@
 #include "kernel/path.h"
 #include <bcrypt.h>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <winioctl.h>
 
@@ -164,6 +165,8 @@ inline bool sceneAlias(std::wstring_view name) {
            stem.find_first_not_of(L"0123456789", tilde + 1) == stem.npos;
 }
 
+using DirectoryCheck = std::function<int(HANDLE, const BY_HANDLE_FILE_INFORMATION&, bool)>;
+
 struct Path {
     std::deque<inbox::Entry> chain;
     HANDLE parent = nullptr;
@@ -173,7 +176,7 @@ struct Path {
     explicit Path(bool systemData = false) : systemData(systemData) {}
 
     int resolve(const std::filesystem::path& home, std::string_view relative,
-                MountRoots* pinned = nullptr, bool firmware = false) {
+                MountRoots* pinned = nullptr, bool firmware = false, const DirectoryCheck& check = {}) {
         if (home.empty() || home.relative_path().empty() || relative.empty()) return EACCES_;
         if (relative.size() >= idroid::path::kMax) return ENAMETOOLONG_;
         if (pinned) {
@@ -202,6 +205,10 @@ struct Path {
             BY_HANDLE_FILE_INFORMATION info{};
             if (int e = open(parent, leaf, FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, child.handle, info)) return e;
+            if (check) {
+                const bool last = relative.find('/', sep + 1) == relative.npos;
+                if (int e = check(child.handle, info, last)) return e;
+            }
             parent = child.handle;
             relative.remove_prefix(sep + 1);
         }
@@ -217,9 +224,10 @@ struct Item : inbox::Entry {
     bool directory() const { return info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY; }
 };
 
-inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData) {
+inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData,
+                  const DirectoryCheck& check = {}) {
     Path p(systemData);
-    if (int e = p.resolve(home, path)) return e;
+    if (int e = p.resolve(home, path, nullptr, false, check)) return e;
     Item item;
     if (int e = item.lookup(p)) return e;
     if (item.directory() != directory) return directory ? ENOTDIR_ : EISDIR_;
@@ -248,16 +256,17 @@ inline int dataRmdir(const std::filesystem::path& home, std::string_view path, b
 }
 
 inline int dataRename(const std::filesystem::path& home, std::string_view from,
-                      std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false) {
+                      std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false,
+                      const mutations::DirectoryCheck& check = {}) {
     using namespace idroid::darwin;
     mutations::Path oldPath(systemData), newPath(systemData);
-    if (int e = oldPath.resolve(home, from)) return e;
+    if (int e = oldPath.resolve(home, from, nullptr, false, check)) return e;
     mutations::Item source, target;
     if (int e = source.lookup(oldPath)) return e;
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
-    if (int e = newPath.resolve(home, to)) return e;
+    if (int e = newPath.resolve(home, to, nullptr, false, check)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
     // Darwin checks for a missing swap target before exchanging names.

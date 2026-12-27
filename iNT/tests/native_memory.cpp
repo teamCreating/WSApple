@@ -157,6 +157,42 @@ static void checkTimezoneLinks() {
         require(!fs::exists(paths.systemData / "db/timezone/zoneinfo"));
         require(!writer.change(Files::Change::unlink, path, AT_FDCWD_).error);
         require(!reader.timezoneLinkStatus(path, info));
+        // The same file IDs and shared mode table are visible to both
+        // processes, including through the /var alias and after rename.
+        constexpr auto dir = "/var/db/owned", file = "/var/db/owned/a";
+        user.gid = user.groups[0] = 501;
+        reader.setDataIdentity(shared, user);
+        require(!writer.change(Files::Change::mkdir, dir, AT_FDCWD_).error);
+        auto folder = writer.open(dir, O_DIRECTORY_);
+        require(!folder.error);
+        auto created = writer.open(file, O_CREAT_ | O_RDWR_);
+        require(!created.error);
+        require(!writer.setDataMode(folder.value, 0700).error);
+        require(reader.open(file, 0).value == EACCES_);
+        require(reader.open("/private/var/db/owned", O_DIRECTORY_).value == EACCES_);
+        require(reader.change(Files::Change::unlink, file, AT_FDCWD_).value == EACCES_);
+        require(!writer.setDataMode(folder.value, 0755).error);
+        require(reader.open("/var/db/owned/b", O_CREAT_ | O_RDWR_).value == EACCES_);
+        require(!writer.setDataMode(created.value, 0600).error);
+        require(reader.open(file, 0).value == EACCES_);
+        auto metadata = reader.open(file, 0, true);
+        require(!metadata.error && reader.setDataMode(metadata.value, 0777).value == EPERM_);
+        reader.close(metadata.value);
+        require(!writer.setDataMode(created.value, 0644).error);
+        auto read = reader.open(file, O_RDONLY_);
+        require(!read.error);
+        reader.close(read.value);
+        require(reader.open(file, O_WRONLY_ | O_TRUNC_).value == EACCES_);
+        require(!writer.setDataMode(created.value, 0).error);
+        require(writer.setDataMode(created.value, 04755).value == ENOTSUP_);
+        writer.close(created.value);
+        writer.close(folder.value);
+        require(!writer.rename(file, AT_FDCWD_, "/var/db/owned/renamed", AT_FDCWD_, 0).error);
+        require(reader.open("/var/db/owned/renamed", 0).value == EACCES_);
+        require(!reader.change(Files::Change::mkdir, "/var/db/user", AT_FDCWD_).error);
+        auto userDir = reader.open("/var/db/user", O_DIRECTORY_);
+        require(!userDir.error && !reader.setDataMode(userDir.value, 0700).error);
+        reader.close(userDir.value);
     }
     fs::remove_all(root);
 }
