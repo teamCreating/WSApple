@@ -736,7 +736,17 @@ public:
         if (number == B_ioctl) return {ENOSYS_, true};
         // The in-memory AF_UNIX stream pair cannot bind or connect to a
         // host address. Network creation and NECP remain behind the gate.
-        if (mode == NetworkMode::off && !localPair) return {ENOSYS_, true};
+        if (mode == NetworkMode::off && !localPair) {
+            const bool send = number == B_sendto || number == B_sendto_nocancel;
+            const bool receive = number == B_recvfrom || number == B_recvfrom_nocancel;
+            if ((send || receive) && !a[4] && !a[5] && p.files.systemMode()) {
+                auto s = p.files.socket(fd);
+                if (s && s->family == 1 && s->localStream && s->connected && !s->dns &&
+                    s->pipeEnd == PipeEnd::none)
+                    return transfer(p, fd, {{a[1], a[2]}}, send, a[3]);
+            }
+            return {ENOSYS_, true};
+        }
         if (number == B_necp_open) return p.files.addSocket({}, std::make_shared<Necp>());
         if (number == B_necp_client_action) {
             auto session = p.files.necp(a[0]);

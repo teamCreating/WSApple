@@ -375,12 +375,24 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
         call(24, 0, 0, 0, 0, 0, 0) || call(47, 0, 0, 0, 0, 0, 0)) return 34;
     int disk[] = {0, 0, 3};
     if (same(envp[0], "EXEC_PROBE=before")) {
+        unsigned thread = call(-27, 0, 0, 0, 0, 0, 0), reply = call(-26, 0, 0, 0, 0, 0, 0);
+        unsigned query[128] = {19 | (21 << 8), 36, thread, reply, 0, 3614, 0, 1, 0x22};
+        if (call(-31, (word)query, 3, 36, sizeof query, reply, 0) ||
+            query[5] != 3714 || query[1] != 424 || query[6] != 32 || query[104] != 1 || query[105])
+            return 125;
+        for (unsigned i = 0; i < 32; ++i)
+            if (query[7 + 3*i] || query[9 + 3*i] != (17 << 16)) return 126;
+        unsigned invalid[128] = {19 | (21 << 8), 36, thread, reply, 0, 3614, 0, 1, 1};
+        if (call(-31, (word)invalid, 3, 36, sizeof invalid, reply, 0) || invalid[8] != 4) return 127;
         int pair[2], enabled = 1;
         char byte;
         if (call(135, 1, 1, 0, (word)pair, 0, 0) ||
             call(54, pair[1], 0x8004667e, (word)&enabled, 0, 0, 0) ||
             call(3, pair[1], (word)&byte, 1, 0, 0, 0) != -35 ||
             output(pair[0], "x", 1) != 1 || call(3, pair[1], (word)&byte, 1, 0, 0, 0) != 1 || byte != 'x' ||
+            call(133, pair[0], (word)"y", 1, 0, (word)&byte, 1) != -78 ||
+            call(133, pair[0], (word)"y", 1, 0, 0, 0) != 1 ||
+            call(29, pair[1], (word)&byte, 1, 0, 0, 0) != 1 || byte != 'y' ||
             call(6, pair[0], 0, 0, 0, 0, 0) || call(6, pair[1], 0, 0, 0, 0, 0) ||
             call(97, 2, 1, 0, 0, 0, 0) != -78) return 121;
         if (call(322, 2, (word)disk, 0, 0, 0, 0)) return 122;

@@ -3271,3 +3271,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-28 04:02:10 +08:00 | 从 D27AP 固件补齐音频驱动及 MediaExperience 策略
 
 第63轮mmaintenanced与mDNSResponder各一个映像核验通过且未见此前断言和提前退出。170个映像通过，41个SpringBoard事件，未出帧。音频服务仍有两次异常退出。按原版24C69目录补入Audio/Plug-Ins及MediaExperience顶层策略和D27子目录，不引入其他机型的音量表。独立D盘候选复制20862文件，另从同版IPSW提取79份音频文件，75份新增，全部逐个SHA-256一致。固件路径17项测试通过。
+
+## 2026-12-28 04:03:08 +08:00 | 补充线程异常端口查询与本地流套接字无地址收发
+
+searchd反复查询3614得到MIG_BAD_ID后触发断言。新增存活线程检查、请求形状与掩码校验，共用现有空异常端口列表编码；宿主尚不能安装或派发线程异常，不对set或swap报告成功。mDNSResponder多次无地址sendto返回ENOSYS，允许系统进程已连接的纯内存流式对使用无地址sendto和recvfrom，带地址发送与外部网络继续被拒。新旧路径覆盖17项ARM64短测和四组端口回归。

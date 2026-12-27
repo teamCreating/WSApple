@@ -86,6 +86,18 @@ class KernelMessages {
     }
 
 public:
+    static std::vector<uint8_t> emptyExceptionPorts(const idroid::ipc::MsgArgs& m) {
+        // As in iDroid, MIG uses a fixed array of null descriptors followed
+        // by NDR and a shared count of zero for the variable-length arrays.
+        constexpr uint32_t count = 32, ndr = 7 + 3 * count;
+        std::array<uint32_t, ndr + 3> words{0x80001200, 0, 0, m.local, 0, m.id + 100, count};
+        words[1] = sizeof words;
+        for (size_t i = 0; i < count; ++i) words[9 + 3 * i] = 17u << 16;
+        words[ndr + 1] = 1;
+        std::vector<uint8_t> bytes(sizeof words);
+        std::memcpy(bytes.data(), words.data(), sizeof words);
+        return bytes;
+    }
     static std::vector<uint8_t> response(const idroid::ipc::MsgArgs& m, int32_t kr,
                                          std::span<const uint32_t> payload = {}) {
         // Delivered send-once reply, NDR for little-endian ARM64, return code.
@@ -1463,16 +1475,7 @@ public:
         if ((m.remote == kHostName && m.id == MIG_host_get_exception_ports) ||
             (m.remote == kTaskName && m.id == MIG_task_get_exception_ports_from_user)) {
             if (request.size() != 36 || request[28] != 1) return response(m, badArguments);
-            // As in iDroid, MIG uses a fixed array of null descriptors followed
-            // by NDR and a shared count of zero for the variable-length arrays.
-            constexpr uint32_t count = 32, ndr = 7 + 3 * count;
-            std::array<uint32_t, ndr + 3> words{0x80001200, 0, 0, m.local, 0, m.id + 100, count};
-            words[1] = sizeof words;
-            for (size_t i = 0; i < count; ++i) words[9 + 3 * i] = 17u << 16;
-            words[ndr + 1] = 1;
-            std::vector<uint8_t> bytes(sizeof words);
-            std::memcpy(bytes.data(), words.data(), sizeof words);
-            return bytes;
+            return emptyExceptionPorts(m);
         }
         if (m.remote == kTaskName && m.id == MIG_mach_ports_lookup) {
             if (request.size() != 24) return response(m, badArguments);

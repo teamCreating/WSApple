@@ -1854,7 +1854,23 @@ class Ports {
                 }
                 return KernelMessages::response(m, -303);
             };
-            auto bytes = m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
+            auto getThreadExceptions = [&]() {
+                if constexpr (requires { guest.threadIndex(m.remote); }) {
+                    if (guest.threadIndex(m.remote)) {
+                        if (request.size() != 36 || (m.bits & complexMessage) || request[28] != 1)
+                            return KernelMessages::response(m, -304);
+                        // Only exception types 1 through 13 have mask bits on this guest.
+                        if (field<uint32_t>(request.data() + 32) & ~0x3ffeu)
+                            return KernelMessages::response(m, invalidArgument);
+                        // No per-thread exception action can currently be installed.
+                        // Do not claim success for set/swap without actual dispatch.
+                        return KernelMessages::emptyExceptionPorts(m);
+                    }
+                }
+                return KernelMessages::response(m, -303);
+            };
+            auto bytes = m.id == idroid::gen::MIG_thread_get_exception_ports_from_user ? getThreadExceptions() :
+                m.id == idroid::gen::MIG_thread_get_state_to_user ? getThreadState() :
                 threadControl ? KernelMessages::response(m, holdThread()) :
                 m.remote == idroid::ipc::kTaskName && m.id == idroid::gen::MIG_mach_port_extract_right ?
                 extractOnce() :
