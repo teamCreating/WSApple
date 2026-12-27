@@ -2855,3 +2855,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:22:55 +08:00 | 拆分首次启动的 BGRA8 显示偏好与主屏预置
 
 历史 GPU 宿主重放 185 秒无图。隔离编译的 2ba20eb 在 pkd2 根遇到 launchd 中止，换 home4 根后 240 秒仍无图。历史主屏配置会同时设置 CAEnableDeepFramebuffer=false 和跳过 Setup。新增 --prepare-bgra8 只在新数据卷写入该显示偏好，以便单独验证高位深纹理探测与首次启动的关系，保留向导、迁移和系统服务的原状态。原有默认和主屏模式不变。60 项采集器测试通过。原 GPU DLL 已备份到 build/regression-2ba20eb/wsm_reims-gpu-u.dll，配套版本已按锁文件重编。
+
+## 2026-12-27 18:32:03 +08:00 | 在窗口取帧前保留首次 GPU 诊断截图对应的帧
+
+2ba20eb 使用新 GPU 库与 home4 的首次启动默认模式在 185 秒未出图。仅添加 --prepare-bgra8 后，build/phase5a-regression-2ba20eb-home4-bgra8-run-20261227-102606Z 在约 167 秒获得状态栏与信息按钮，正常关窗退出 0。但首帧 D3D12 初始化期间，单槽队列从序号 1 跳到 15，截图的序号 2 没有对应 window-scanout，因此未通过。改为在待取帧带有 GPU 诊断截图标记时短暂释放锁等待窗口取走，上限两秒，普通帧仍可合并。保留原验收条件。

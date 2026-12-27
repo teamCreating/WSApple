@@ -107,6 +107,7 @@ struct Desktop {
     Frame image{};
     std::mutex mutex;
     std::condition_variable picked;
+    std::condition_variable captureTaken;
     struct PickerRequest { std::string types; bool multiple; };
     std::optional<PickerRequest> request;
     std::vector<std::filesystem::path> selected;
@@ -1017,7 +1018,14 @@ struct Desktop {
             throw std::runtime_error("invalid desktop frame");
         prepareListTexture(frame, layerServer, trace);
         {
-            std::lock_guard lock(mutex);
+            std::unique_lock lock(mutex);
+            // Initial swapchain setup can span several guest frames. Preserve
+            // the one diagnostic GPU capture until the HWND thread takes it.
+            // Ordinary presents still coalesce. Never block shutdown indefinitely.
+            if (boot && pending.capturedVariedRGB)
+                captureTaken.wait_for(lock, std::chrono::seconds(2), [this] {
+                    return closing.load() || !pending.capturedVariedRGB;
+                });
             std::swap(pending, frame);
             pendingWheels = polledWheels;
             pendingDrag = polledDrag;
@@ -1105,6 +1113,7 @@ struct Desktop {
                     drag = pendingDrag;
                     picker = request;
                 }
+                if (next.capturedVariedRGB) captureTaken.notify_one();
                 if (next.renderReady.valid() && !next.renderReady.get()) next = {};
                 if (!next.empty() &&
                     !(!next.sharedTexture && image.metalDrawable && !next.metalDrawable && isBlankFrame(next))) {
