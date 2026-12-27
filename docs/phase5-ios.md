@@ -189,7 +189,9 @@ exit with an absent-path list leaves extracted files available for inspection.
 | DriverKit extensions | 12 | 12 / 12 |
 | Combined, deduplicated by executable path | 1,940 | 1,918 / 1,926 |
 
-The extractor also found 4,863 of 4,879 supporting files. The SystemOS
+The extractor also found 10,767 of 10,857 supporting files, including
+top-level public and private framework metadata. Bundle layout varies,
+so a missing CodeResources path does not imply a missing executable. The SystemOS
 volume supplies a separate 33,898,496-byte DriverKit shared cache with
 66 images. The runtime still needs to load that cache for DriverKit
 processes. The extension count measures installed files only.
@@ -293,6 +295,8 @@ It excludes the wrapper's preflight SHA-256 scan.
 | phase5a-all-21 | Bound both XPC handshake formats and local send rights | 106 verified labels, 362/362 port matches, no frame |
 | phase5a-all-22 | Captured redirected Swift fatal diagnostics | 106 verified labels, 351/351 port matches, no frame |
 | phase5a-all-23 | IOKit registry root with kernel CPU type and subtype | 106 verified labels, 333/333 port matches, no frame |
+| phase5a-all-24 | Entitled offline NECP policy sessions | 106 verified labels, 370/370 port matches, no frame |
+| phase5a-all-25 | Framework metadata and Jetsam enforcement flags | 106 verified labels, 376/376 port matches, no frame |
 
 Replaying the crash parser on run 11 identifies PIDs 32, 50, 52 and 53.
 The trap is at CoreFoundation+0x1c8630. The return address lies inside
@@ -310,7 +314,7 @@ required labels below are checkpoints, not a complete readiness test.
 ```powershell
 & $python -B iNT/tests/boot_24c69.py build/all-replay-01 `
     --candidate build/full5a-bundles-24C69 `
-    --candidate-runtime build/regression-24C69-all23-host --expanded-services `
+    --candidate-runtime build/regression-24C69-all25-host --expanded-services `
     --require-daemon com.apple.powerd --require-daemon com.apple.batteryintelligenced `
     --require-daemon com.apple.powerexperienced --require-daemon com.apple.audiomxd
 ```
@@ -346,9 +350,9 @@ remoted loaded once and looked up its own service 14,712 times. Its
 worker also logged 14,711 unsupported bsdthread_ctl SET_SELF requests
 with the voucher flag. These observations do not establish causation.
 
-The replay command above uses the firmware root shared by runs 20 through 23,
-`7dd8c138810b1700a1f20c336cc4326aee6c99b51ad5573405e81c420eea7ff6`
-and the run 23 executable. Run 20 used the run 19 executable.
+Runs 20 through 24 used firmware root
+`7dd8c138810b1700a1f20c336cc4326aee6c99b51ad5573405e81c420eea7ff6`.
+Run 20 used the run 19 executable.
 Of 724 tracked services in run 20, 102 passed image
 verification, including powerd and audiomxd. Neither batteryintelligenced
 nor powerexperienced had a spawn attempt. Five driverkitd and three
@@ -372,8 +376,9 @@ with host SHA-256
 
 Run 23 opened the DriverExtensions directory and read the Info.plist
 inside AppleCentauriAlpha.dext. No driverkitd attempt reported the
-architecture error or SIGTRAP. Launchd recorded five SIGKILL exits
-and throttled restarts. Powerd and audiomxd passed image
+architecture error or SIGTRAP. Four workers exceeded their footprint
+limit while reading AppleBCMWLAN. The fifth was waiting on IPC when
+collection ended. Powerd and audiomxd passed image
 verification. Batteryintelligenced, powerexperienced, budd and
 applekeystored had no spawn attempts. AppleKeyStore readiness remained
 false. The RTX 3050 was detected but no frame appeared in 240 seconds.
@@ -383,6 +388,21 @@ corresponds to the policy session lock assertion in NRDPolicySessionManager.
 Nehelper answered the XPC request, but its necp_session_open syscall
 returned ENOSYS. The boot profile keeps networking off. Any guest policy
 session implementation needs to preserve that isolation.
+
+Run 24 used `ed12b5b` with host SHA-256
+`1ab052fa4dce2940ac92e760c00aae5f0b338f1f3199018d801a3063299bb539`.
+Nehelper opened all six requested sessions. All six fileport_makeport
+calls returned ENOSYS, preventing transfer to the requesting process.
+
+Run 25 used firmware root
+`e05cfa06a413513ef4d1a3531cc19092fc478208f0c3607d217c8b9557ae1d92`
+and runtime source `27ea95f` with host SHA-256
+`b63ebaaf08d1b2708ace40ad2c449e73a4688d558f9dbd33519cce291a47106a`.
+Driverkitd's setexec flags were 0x8008. Its 6 MiB threshold is fatal
+only while inactive. The worker logged a soft limit crossing and continued.
+Apsd found PushKit.framework after bundle metadata extraction. Both jobs
+loaded once without the repeated exits seen in run 24. Terminusd still
+trapped three times. AppleKeyStore readiness remained false.
 
 The passing captures show the status bar, information button and gesture
 bar on the first-boot cover sheet. They do not establish welcome text,
