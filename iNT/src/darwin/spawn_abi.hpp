@@ -129,8 +129,8 @@ inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_
     // since there is no device default to substitute for a missing one.
     if (flags == (jetsamSet | activeFatal | inactiveFatal))
         return active > 0 && inactive > 0;
-    // The same footprint limit applies from the first private page. Keep
-    // mixed limits on initial launches unsupported for this flag combination.
+    // Only the inactive limit is fatal. Mixed sizes on initial launches
+    // are not supported for this flag combination.
     return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
 }
 

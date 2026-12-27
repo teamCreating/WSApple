@@ -63,7 +63,7 @@ static void checkHardwareSysctls(Process& process, WindowsMemory& memory, uint64
 
 // Exercise both the reservation budget and the page-in backend's private
 // write accounting without running a privileged launchd or a service proxy.
-static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual) {
+static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool dual, bool softActive = false) {
     struct ProbeMemory : WindowsMemory {
         using WindowsMemory::WindowsMemory;
         bool tracking = false;
@@ -81,7 +81,9 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     require(!limits.setMemoryLimits(-2, -2) && !limits.setMemoryLimits(8, -1));
     limits.jetsamPriority = 100;
     // The hello fixture reserves a 16 MiB main stack before the first mmap.
-    require(limits.setMemoryLimits(32, dual ? 3 : 32));
+    require(limits.setMemoryLimits(softActive ? 3 : 32, dual || softActive ? 3 : 32));
+    limits.activeLimitFatal = !softActive;
+    limits.inactiveLimitFatal = !softActive || dual;
     Process process(memory);
     process.load(image, bytes, {}, paths);
     auto check = [&](bool fits) {
@@ -256,8 +258,11 @@ int main() {
     auto image = parse(bytes);
     checkPolicySession(image, bytes);
     for (bool pageIn : {false, true})
-        for (bool dual : {false, true})
+        for (bool dual : {false, true}) {
             checkMemoryLimits(image, bytes, pageIn, dual);
+            // Equal 3 MiB thresholds can still have separate fatal flags.
+            checkMemoryLimits(image, bytes, pageIn, dual, true);
+        }
     for (int pass = 0; pass < 2; ++pass) {
         WindowsMemory memory(image);
         Process process(memory);

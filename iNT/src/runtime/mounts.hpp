@@ -43,6 +43,9 @@ struct Mounts {
         uint32_t crashCount = 0, throttleSeconds = 0;
         uint32_t portSoftLimit = 0, portHardLimit = 0;
         uint16_t jetsamRelaunchHint = 0;
+        // The active and inactive limits can be equal in size but differ
+        // in enforcement. Explicit host limits default to hard caps.
+        bool activeLimitFatal = true, inactiveLimitFatal = true;
 
         bool setMemoryLimits(int32_t active, int32_t inactive) {
             // Equal defaults keep the existing uncapped behavior. Mixed

@@ -342,23 +342,33 @@ class Process {
     size_t mediaPages = 0, mediaPageLimit = maxMapped / kPage;
     size_t loadedMediaPages = 0;
     size_t chargedPages = 0;
-    uint64_t privateLimitBytes() const {
-        auto limit = membership.memoryLimitMB;
-        if (membership.inactiveMemoryLimitMB) {
+    struct FootprintLimit { uint64_t bytes; bool fatal; };
+    bool reportedSoftLimit = false;
+    FootprintLimit privateLimit() const {
+        bool active = true;
+        if (membership.inactiveMemoryLimitMB || membership.activeLimitFatal != membership.inactiveLimitFatal) {
             // Select the same state reported by memorystatus_control. Keep
             // existing charges across transitions and check each new charge.
             const auto activity = dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0u;
             const auto priority = membership.jetsamPriority < 0 ?
                 MemoryStatusPriority::defaultPriority : membership.jetsamPriority;
-            if (!MemoryStatusPriority::active(priority, activity)) limit = membership.inactiveMemoryLimitMB;
+            active = MemoryStatusPriority::active(priority, activity);
         }
-        return uint64_t(limit) << 20;
+        auto limit = !active && membership.inactiveMemoryLimitMB ?
+            membership.inactiveMemoryLimitMB : membership.memoryLimitMB;
+        return {uint64_t(limit) << 20, active ? membership.activeLimitFatal : membership.inactiveLimitFatal};
     }
     void chargePrivate(uint64_t address, Page& page) {
         if (!membership.memoryLimitMB || page.charged || page.media || page.view ||
             (cache && cache->overlaps(address, kPage))) return;
-        if (chargedPages >= privateLimitBytes() / kPage)
-            throw std::runtime_error("guest exceeded private memory footprint limit");
+        const auto limit = privateLimit();
+        if (chargedPages >= limit.bytes / kPage) {
+            if (limit.fatal) throw std::runtime_error("guest exceeded private memory footprint limit");
+            if (ports.trace && !reportedSoftLimit)
+                std::fprintf(stderr, " jetsam-soft-limit-mb=%llu pid=%u\n",
+                             (unsigned long long)(limit.bytes >> 20), ports.selfPid);
+            reportedSoftLimit = true;
+        }
         page.charged = true;
         ++chargedPages;
     }
@@ -369,8 +379,10 @@ class Process {
         uint64_t budget = ports.kernel.memorySize;
         // With CPU page tracking, charge private writes separately from
         // virtual reservations. Keep the host mapping cap in both modes.
-        if (membership.memoryLimitMB && !memory.canPageIn())
-            budget = std::min(budget, privateLimitBytes());
+        if (membership.memoryLimitMB && !memory.canPageIn()) {
+            const auto limit = privateLimit();
+            if (limit.fatal) budget = std::min(budget, limit.bytes);
+        }
         auto used = (pages.size() - cachePages - mediaPages - replaced) * kPage;
         return used >= budget ? 0 : budget - used;
     }
@@ -1271,12 +1283,15 @@ class Process {
                                    field<int32_t>(input.data() + 0x4c))) {
                 std::ranges::fill(input.subspan(0x40, 2), 0);
                 limits.jetsamRelaunchHint = relaunch;
+                limits.activeLimitFatal = (flags & abi::activeFatal) != 0;
+                limits.inactiveLimitFatal = (flags & abi::inactiveFatal) != 0;
                 limits.jetsamPriority = int32_t(take(0x44));
                 auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
                 if (ports.trace) {
                     std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
                     if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
                     if (relaunch) std::fprintf(stderr, " jetsam-relaunch=%x", unsigned(relaunch));
+                    std::fprintf(stderr, " jetsam-flags=%x", unsigned(flags));
                 }
                 if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
             }
