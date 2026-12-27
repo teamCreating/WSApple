@@ -3039,3 +3039,7 @@ apsd 使用 CUTWeakLinkSymbol 查找 PushKit 的 PKNonMacTokenName 时返回空�
 ## 2026-12-27 21:48:17 +08:00 | 采集 launchd 报告的全局异常退出并按服务与 PID 去重
 
 在筛选已跟踪的服务之前记录 launchdSignalExits，保留首条行号、PID、标签和信号。对重复代理通知去重，单列 SIGKILL，不改变已验证服务的崩溃判定。新增未跟踪标签和重复事件回归，三组 Python 测试共 88 项通过。第 27 轮启动时已加载此前的采集器。
+
+## 2026-12-27 21:57:22 +08:00 | 补齐系统数据卷 fchownat，保留目录模式与客体身份检查
+
+第 26 轮日志显示 root logd_helper 设置 diagnostics 为 0751 后，使用 AT_SYMLINK_NOFOLLOW 移交给 272:272 时收到 ENOSYS。通过现有元数据句柄与所有权表支持绝对和目录相对路径，不改 Windows ACL。新增移交、保留模式、只读拒绝及错误标志测试。原系统数据测试仍假定 fchmodat 改成 0600 不支持，改为 fstat 分别读回 0644、0600 并验证无效请求不会改动。第 28 轮宿主及新编译的 ARM64 客体通过 test_boot_identity 和 test_boot_system_data。

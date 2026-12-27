@@ -1894,10 +1894,11 @@ class Process {
         return result;
     }
 
-    Result changeOwner(uint64_t source, uint32_t uid, uint32_t gid, bool byPath) {
+    Result changeOwner(uint64_t source, uint32_t uid, uint32_t gid, bool byPath,
+                       int32_t dir = idroid::darwin::AT_FDCWD_) {
         using namespace idroid::darwin;
         if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
-        auto file = byPath ? openFile(source, 0, true) : Result{source};
+        auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         auto result = changeFileOwner(file.value, uid, gid);
         if (byPath) files.close(file.value);
@@ -4265,6 +4266,9 @@ public:
         case B_access: return accessFile(a[0], uint32_t(a[1]));
         case B_chown: case B_fchown:
             return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]), number == B_chown);
+        case B_fchownat:
+            if (uint32_t(a[4]) & ~uint32_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};
+            return changeOwner(a[1], uint32_t(a[2]), uint32_t(a[3]), true, int32_t(a[0]));
         case B_chmod: case B_fchmod: return changeMode(a[0], uint32_t(a[1]), number == B_chmod);
         case B_fchmodat:
             if (a[3] & ~uint64_t(AT_SYMLINK_NOFOLLOW_)) return {EINVAL_, true};

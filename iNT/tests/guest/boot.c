@@ -100,6 +100,18 @@ static int boot_owners(void) {
         call(16, (word)"/sbin/launchd", 501, 501, 0, 0, 0) != -30 ||
         call(15, name, 01777, 0, 0, 0, 0) != -45 ||
         call(216, name, 0, 0, 1, 0, 0) != -45) return 137;
+    // logd_helper sets the data directory mode before handing it to _logd.
+    long parent = call(5, (word)"/private/var", 0x100000, 0, 0, 0, 0);
+    if (parent < 0 || call(467, parent, (word)"owner", 0751, 0x20, 0, 0) ||
+        call(468, -2, name, 272, 272, 0x20, 0) ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 272 || info[5] != 272 ||
+        (info[1] & 0777) != 0751 ||
+        call(468, parent, (word)"owner", -1, 20, 0, 0) ||
+        call(468, parent, (word)"owner", 0, 0, 1, 0) != -22 ||
+        call(468, parent, (word)"missing", 0, 0, 0, 0) != -2 ||
+        call(468, -2, (word)"/sbin/launchd", 0, 0, 0x20, 0) != -30 ||
+        call(339, fd, (word)info, 0, 0, 0, 0) || info[4] != 272 || info[5] != 20 ||
+        call(6, parent, 0, 0, 0, 0, 0)) return 138;
     if (call(123, fd, 501, 501, 0, 0, 0) ||
         call(123, fd, -1, 20, 0, 0, 0) || call(123, fd, 502, -1, 0, 0, 0) ||
         call(123, fd, -1, -1, 0, 0, 0) || call(339, fd, (word)info, 0, 0, 0, 0) ||
@@ -495,9 +507,12 @@ static int boot_volumes(long executable) {
         call(92, dir, set_class, 1, 0, 0, 0) != -45 ||
         call(92, dir, set_class, 0x100000004UL, 0, 0, 0) != -45 ||
         call(406, dir, get_class, 0, 0, 0, 0) != class_d) return 106;
+    unsigned probe_stat[36];
     if (call(467, dir, (word)"probe", 0644, 0x20, 0, 0) ||
-        call(467, dir, (word)"probe", 0600, 0, 0, 0) != -45 ||
+        call(339, fd, (word)probe_stat, 0, 0, 0, 0) || (probe_stat[1] & 0777) != 0644 ||
+        call(467, dir, (word)"probe", 0600, 0, 0, 0) ||
         call(467, dir, (word)"probe", 0644, 1, 0, 0) != -22 ||
+        call(339, fd, (word)probe_stat, 0, 0, 0, 0) || (probe_stat[1] & 0777) != 0600 ||
         call(6, dir, 0, 0, 0, 0, 0)) return 93;
     // A private read-only MAP_RESILIENT_CODESIGN data mapping like logd's
     // timesync reader. It cannot be promoted to writable or executable.
