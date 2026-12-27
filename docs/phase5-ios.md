@@ -210,3 +210,20 @@ and `regression.json`. This offline test uses a fresh data volume, BGRA8,
 clock divisor 4, 64 processes and disables absent jobs. The 180-second
 threshold applies to the captured GPU window paint. Check service startup
 separately in launchd and worker traces before expanding the group.
+
+The last passing local service root is `build/regression-24C69-powerd`.
+It adds only `com.apple.powerd` to the tagged firmware profile. The table
+uses host ticks from window startup to the matching visible GPU paint.
+It excludes the wrapper's preflight SHA-256 scan.
+
+| Local evidence under build/ | Services added to the reference | Result |
+| --- | --- | --- |
+| phase5a-regression-2ba20eb-capture-home4-bgra8-run-20261227-103231Z | None | 163.391 s |
+| phase5a-powerd-01 | powerd | 163.234 s |
+| phase5a-powerlog-02 | powerd, PerfPowerServices, powerlogHelperd, PerfPowerServicesExtended | No frame |
+| phase5a-perfpower-03 | powerd, PerfPowerServices | No frame |
+
+Both passing captures show the status bar, information button and gesture
+bar on the first-boot cover sheet. They do not establish welcome text,
+swipe handling, Home Screen readiness or full service compatibility.
+Keep the power logging candidates separate until they pass the same check.

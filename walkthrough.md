@@ -2871,3 +2871,7 @@ Compared six Phigros runs at native drawable size. In the 1:1 pair title, chapte
 ## 2026-12-27 18:49:30 +08:00 | 为无帧回归保留失败报告并隔离电源日志服务组
 
 build/phase5a-powerlog-02 从 powerd 副本另加 PerfPowerServices、powerlogHelperd 和 PerfPowerServicesExtended 后未出图，退出 125。扩展程序五次进入目标映像，前四次退出 0。未见 helper 启动，尚不能断定无帧根因。保留上批通过的副本。为后续测试补上无帧时的 regression.json，记录错误、固件摘要和采集器退出码，仍返回失败。四项回归检查器测试通过。
+
+## 2026-12-27 18:55:26 +08:00 | 记录 24C69 服务回归边界与最后通过的 powerd 副本
+
+从第一批副本单独补入 PerfPowerServices，build/phase5a-perfpower-03 中确认 powerd 和 PerfPowerServices 均进入目标程序，未观察到反复重启，但仍未见首帧，电源日志的 XPC 服务查询有失败。保留 build/regression-24C69-powerd 为当前通过的开发副本，两组未通过的测试根独立保存，不提升为基线。复核采集器 60 项、回归 4 项和固件服务 6 项测试全部通过。
