@@ -620,6 +620,37 @@ static int systemPower() {
     CHECK(!rpc(host, MIG_host_get_io_main) && msg[7]);
     auto main = msg[7];
     uint32_t path[15]{0, 1, 0, 42};
+    CHECK(!rpc(main, MIG_io_registry_get_root_entry, path) && int32_t(msg[8]) == -304);
+    CHECK(!rpc(main, MIG_io_registry_get_root_entry) && msg[1] == 40 && msg[7] && msg[7] != main);
+    const auto registry = msg[7];
+    CHECK(!rpc(main, MIG_io_registry_get_root_entry) && msg[7] == registry);
+    auto kernelNumber = [&](std::string_view key, uint32_t expected) {
+        uint32_t query[20]{0, 1, 0, 1, 0, 0, uint32_t(key.size() + 1)};
+        auto end = 7 + (key.size() + 4) / 4;
+        CHECK(end + 5 <= std::size(query));
+        std::memcpy(query + 7, key.data(), key.size());
+        query[end + 1] = 4096;
+        query[end + 3] = 16;
+        auto body = std::span(query, end + 5);
+        CHECK(!rpc(registry, MIG_io_registry_entry_get_property_bin_buf, body));
+        if (expected == UINT32_MAX) {
+            CHECK(msg[1] == 36 && msg[8] == 0xe00002f0);
+            return 0;
+        }
+        const uint32_t number[]{0xd3, 0x84000020, expected, 0};
+        CHECK(msg[1] == 64 && msg[13] == 16 && !msg[15] && !std::memcmp(msg + 1024, number, 16));
+        guest.nextMapping = 8192;
+        CHECK(!rpc(registry, MIG_io_registry_entry_get_property_bin, body.first(end + 1)) &&
+              msg[1] == 56 && msg[7] == 8192 && msg[10] == 16 && !std::memcmp(msg + 2048, number, 16));
+        return 0;
+    };
+    CHECK(!kernelNumber("OSKernelCPUType", 0x0100000c));
+    CHECK(!kernelNumber("OSKernelCPUSubtype", 0));
+    app.kernel.arm64e = true;
+    CHECK(!kernelNumber("OSKernelCPUSubtype", 2));
+    CHECK(!kernelNumber("UnknownCPUProperty", UINT32_MAX));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, registry}));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, registry}));
     std::memcpy(path + 4, "IOPower:/IOPowerConnection/IOPMrootDomain", 42);
     path[3] = 41;
     CHECK(!rpc(main, MIG_io_registry_entry_from_path, path) && int32_t(msg[8]) == -304);

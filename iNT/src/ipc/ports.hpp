@@ -2530,6 +2530,7 @@ public:
         kernel.buttons = d27ap ? newName() : 0;
         kernel.product = d27ap ? newName() : 0;
         kernel.chosen = d27ap ? newName() : 0;
+        kernel.registryRoot = newName();
         if (d27ap) {
             kernel.powerSource = newName();
             kernel.readPower = [] {

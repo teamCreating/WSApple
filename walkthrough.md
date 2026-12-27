@@ -2999,3 +2999,7 @@ powerd 实际按 IOPMPowerSource 匹配，原先只会收到空迭代器。在�
 ## 2026-12-27 20:58:22 +08:00 | 记录系统工作进程重定向到空设备的 Swift 致命错误
 
 driverkitd 在 Errors.swift 的崩溃路径中向 fd 2 写入 272 字节。跟踪模式下仅在系统子进程向 /dev/null 一次写入完整 Swift Fatal error 行时保留诊断，限制为 1024 字节以内可打印 ASCII，保持客体原有写入与退出语义。Windows native_memory 通过，包括长行、非错误文本、缺换行、多行、控制字符、长度超限检查。
+
+## 2026-12-27 21:04:35 +08:00 | 通过 IOKit 注册表根节点提供内核 CPU 架构
+
+第 22 轮 driverkitd 明确报错 Could not determine running architecture。24C69 二进制的配置初始化路径使用 IORegistryGetRootEntry 和两个 CFNumber。新增 MIG 2827 返回稳定的独立根端口，两个 OSKernel CPU 属性与 HOST_BASIC_INFO 共用 arm64e 标志，以 32 位 OSNumber 序列化。trust_ports 默认测试和 --service-bootstrap 均通过，覆盖端口释放、错误请求、未知键、两种 CPU 子类型及缓冲与 OOL 两种回传方式。

@@ -173,7 +173,7 @@ public:
     uint32_t gpuService = 0;
     std::string gpuName;
     uint32_t digitizer = 0, backlight = 0, powerButton = 0;
-    uint32_t buttons = 0, product = 0, chosen = 0;
+    uint32_t buttons = 0, product = 0, chosen = 0, registryRoot = 0;
     // 24C69 MobileGestalt recognizes these portrait mode tuples at 460 ppi.
     // The dimensions selected by the caller still drive the actual panel.
     bool knownPhonePanel() const {
@@ -490,7 +490,8 @@ public:
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
         if (m.remote == ioMain)
-            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator;
+            return m.id == MIG_io_registry_entry_from_path || m.id == MIG_io_registry_create_iterator ||
+                   (registryRoot && m.id == MIG_io_registry_get_root_entry);
         if (m.remote == powerSource)
             return registryInterest(m) || m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id ||
@@ -501,7 +502,7 @@ public:
             return m.id == MIG_io_service_open_extended ||
                    m.id == MIG_io_object_get_class || m.id == MIG_io_object_conforms_to ||
                    m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_registry_entry_get_registry_entry_id;
-        if (m.remote == buttons || m.remote == product || m.remote == chosen)
+        if (m.remote == buttons || m.remote == product || m.remote == chosen || m.remote == registryRoot)
             return m.id == MIG_io_registry_entry_get_name || m.id == MIG_io_object_get_class ||
                    m.id == MIG_io_registry_entry_get_property_bin || m.id == MIG_io_registry_entry_get_property_bin_buf;
         if (!display.available()) return false;
@@ -539,6 +540,8 @@ public:
         const bool power = powerRoot && m.remote == powerRoot;
         const bool source = powerSource && m.remote == powerSource;
         const bool gpu = gpuService && m.remote == gpuService;
+        if (m.id == MIG_io_registry_get_root_entry)
+            return request.size() == 24 ? portReply(m, registryRoot) : response(m, badArguments);
         if ((hid || light) && m.id == MIG_io_registry_entry_get_registry_entry_id) {
             if (request.size() != 24) return response(m, badArguments);
             auto id = light ? backlightID : button ? powerButtonID : digitizerID;
@@ -560,6 +563,7 @@ public:
             if (source) return label("IOPMPowerSource");
             if (gpu) return m.id == MIG_io_object_get_class ? label("IOAcceleratorES") : label("iUWPGPU");
             if (m.id == MIG_io_object_get_class) return label("IORegistryEntry");
+            if (m.remote == registryRoot) return label("Root");
             if (m.remote == buttons) return label("buttons");
             if (m.remote == product) return label("product");
             if (m.remote == chosen) return label("chosen");
@@ -662,6 +666,20 @@ public:
                 property.resize(sizeof header + ((value.size() + 3) & ~size_t(3)));
                 std::memcpy(property.data(), header, sizeof header);
                 std::memcpy(property.data() + sizeof header, value.data(), value.size());
+                data = property;
+            } else if (registryRoot && m.remote == registryRoot) {
+                // KernelManagement reads CFNumbers from the registry root.
+                // Match HOST_BASIC_INFO, including the virtual CPU subtype.
+                if (!q->plane.empty() && q->plane != "IOService" && q->plane != "IODeviceTree")
+                    return response(m, notFound);
+                uint32_t value;
+                if (q->key == "OSKernelCPUType") value = idroid::macho::kCpuTypeArm64;
+                else if (q->key == "OSKernelCPUSubtype")
+                    value = arm64e ? ioswine::CPU_SUBTYPE_ARM64E : ioswine::CPU_SUBTYPE_ARM64_ALL;
+                else return response(m, notFound);
+                const uint32_t number[]{0xd3, 0x84000020, value, 0};
+                property.resize(sizeof number);
+                std::memcpy(property.data(), number, sizeof number);
                 data = property;
             } else if (chosen && m.remote == chosen) {
                 if (!q->plane.empty() && q->plane != "IODeviceTree") return response(m, notFound);
