@@ -669,6 +669,31 @@ static bool checkFixedProxyRoles() {
     return !ok();
 }
 
+static bool checkBootOwners() {
+    using namespace iuwp;
+    auto pool = std::make_unique<BootMemory>();
+    BootMemory::Lock lock(*pool);
+    if (!lock.owner) return false;
+    BootMemory::FileOwner key{};
+    for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+        key.created = i;
+        key.uid = i + 100;
+        if (pool->findOwner(key) || !pool->insertOwner(key)) return false;
+    }
+    key.created = BootMemory::ownerLimit;
+    if (pool->insertOwner(key)) return false;
+    for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+        key.created = i;
+        auto owner = pool->findOwner(key);
+        if (!owner || owner->uid != i + 100) return false;
+    }
+    key.id.VolumeSerialNumber = 1ull << 32;
+    if (pool->findOwner(key)) return false;
+    key.id.VolumeSerialNumber = 0;
+    key.id.FileId.Identifier[15] = 1;
+    return !pool->findOwner(key);
+}
+
 static bool checkBootSemaphores() {
     using namespace iuwp;
     auto pool = std::make_unique<BootMemory>();
@@ -1094,7 +1119,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;
     if (!checkPreferenceWrite()) return 40;
-    if (!checkBootSemaphores()) return 41;
+    if (!checkBootOwners() || !checkBootSemaphores()) return 41;
     if (!checkPersonas()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;

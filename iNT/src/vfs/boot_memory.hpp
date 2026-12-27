@@ -35,15 +35,35 @@ struct BootMemory {
             uint8_t bytes[64]{};
         } backup[2]{};
     };
+    // Registration of hundreds of extensions creates several temporary
+    // objects per bundle. All workers map this table at different addresses,
+    // so chains use one-based indices, with zero for the end of a chain.
+    static constexpr uint32_t ownerLimit = 8192, bucketCount = 4096;
+    static_assert(ownerLimit <= UINT16_MAX);
     uint32_t ownerCount;
-    FileOwner owners[1024];
+    uint16_t ownerHeads[bucketCount], ownerNext[ownerLimit];
+    FileOwner owners[ownerLimit];
+    static uint32_t ownerBucket(const FileOwner& key) {
+        uint32_t hash = uint32_t(key.created) ^ uint32_t(key.id.VolumeSerialNumber);
+        for (auto byte : key.id.FileId.Identifier) hash = (hash ^ byte) * 16777619u;
+        return hash % bucketCount;
+    }
     FileOwner* findOwner(const FileOwner& key) { // Caller holds Lock.
-        for (uint32_t i = 0; i < ownerCount; ++i) {
-            auto& item = owners[i];
+        for (auto n = ownerHeads[ownerBucket(key)]; n; n = ownerNext[n - 1]) {
+            auto& item = owners[n - 1];
             if (item.created == key.created && item.id.VolumeSerialNumber == key.id.VolumeSerialNumber &&
                 !std::memcmp(&item.id.FileId, &key.id.FileId, sizeof key.id.FileId)) return &item;
         }
         return nullptr;
+    }
+    FileOwner* insertOwner(const FileOwner& key) { // Caller holds Lock and checked absence.
+        if (ownerCount >= ownerLimit) return nullptr;
+        auto& head = ownerHeads[ownerBucket(key)];
+        auto i = ownerCount++;
+        owners[i] = key;
+        ownerNext[i] = head;
+        head = uint16_t(i + 1);
+        return &owners[i];
     }
 
     LONG busy;

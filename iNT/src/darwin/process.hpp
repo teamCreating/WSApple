@@ -1895,9 +1895,8 @@ class Process {
                 return {EPERM_, true};
         }
         if (!owner) {
-            if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
-            owner = &pool->owners[pool->ownerCount++];
-            *owner = key;
+            owner = pool->insertOwner(key);
+            if (!owner) return {ENOSPC_, true};
             owner->uid = credentials->uid;
             owner->gid = credentials->gid;
         }
@@ -1933,9 +1932,8 @@ class Process {
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
             if (present && set && (a[5] & 2)) return {EEXIST_, true};
             if (!owner) {
-                if (pool->ownerCount == std::size(pool->owners)) return {ENOSPC_, true};
-                owner = &pool->owners[pool->ownerCount++];
-                *owner = key;
+                owner = pool->insertOwner(key);
+                if (!owner) return {ENOSPC_, true};
                 owner->uid = credentials->uid;
                 owner->gid = credentials->gid;
             }

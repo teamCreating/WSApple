@@ -760,7 +760,8 @@ public:
                     key.uid = uid;
                     key.gid = mounts.credentials.gid;
                     key.privateMode = privateMode;
-                    bootData->owners[bootData->ownerCount++] = key;
+                    // Capacity was reserved above while holding the same lock.
+                    bootData->insertOwner(key);
                 }
             }
             if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) flags |= O_DIRECTORY_;
