@@ -9,6 +9,7 @@ from phase5a import IMAGE, TARGETS
 TICK = re.compile(rb"pc=[0-9a-f]+ trap\[-3\] -> ([0-9a-f]+)")
 DIVISOR = re.compile(rb"boot-clock divisor=(\d+)\b")
 SPAWN = re.compile(rb"pc=[0-9a-f]+ posix_spawn\[244\] ")
+FULL = re.compile(rb"\bchild-table-full=(\d+)/(\d+)\b")
 RX = re.compile(rb"ipc=recv port=\w+ id=\w+ size=\d+ kr=0 sender=\d+\s+"
                 rb"audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+)")
 POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+) wakes=(\d+)"
@@ -35,7 +36,22 @@ def workers(folder):
 
 
 def counts():
-    return dict(spawns=0, receives=0, springboardReceives=0)
+    return dict(spawns=0, fullTable=0, receives=0, springboardReceives=0)
+
+
+def spawn_pressure(folder):
+    manifest = folder / "phase5a.json"
+    if not manifest.is_file():
+        return None
+    services = json.loads(manifest.read_text(encoding="utf-8-sig")).get("services", {})
+    failures = {}
+    for label, service in services.items():
+        lines = [err["line"] for err in service.get("launchdErrors", [])
+                 if "spawn" in err["text"].lower() and
+                 re.search(r"\b(?:failed|error):?\s+35\b|Resource temporarily unavailable", err["text"], re.I)]
+        if lines:
+            failures[label] = dict(errorLines=lines, imageVerified=service.get("imageVerified", False))
+    return failures
 
 
 def analyze(folder):
@@ -66,6 +82,8 @@ def analyze(folder):
                 previous, pending = tick, counts()
             elif previous is not None:
                 pending["spawns"] += bool(SPAWN.match(line))
+                if b"child-table-full=" in line and line.startswith(b"pc=") and FULL.search(line):
+                    pending["fullTable"] += 1
                 if b"ipc=recv " in line:
                     for pid, version in RX.findall(line):
                         pending["receives"] += 1
@@ -76,6 +94,9 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
+                spawnPressure=spawn_pressure(folder),
+                pressureScope="Recent launchd spawn errors only. Table exhaustion is counted independently. "
+                              "An image may have been verified on a different attempt.",
                 springboardIdentities=sorted(identities), pollSamples=snapshots)
 
 

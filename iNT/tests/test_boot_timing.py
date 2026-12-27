@@ -20,16 +20,29 @@ class TimingTests(unittest.TestCase):
                        "audit-pid=27 audit-uid=501 audit-gid=501 audit-version=")
             (root / "startup.stderr.log").write_text(
                 "boot-clock divisor=4\npc=1 trap[-3] -> 0\n"
-                "pc=1 posix_spawn[244] a\npc=1 posix_spawn[244] b\n"
+                "pc=1 posix_spawn[244] a child-table-full=127/127 -> errno 23\npc=1 posix_spawn[244] b\n"
                 f"{receive}41\n{receive}42\npc=1 trap[-3] -> {120000000:x}\n"
                 f"guest posix_spawn[244] text\npc=1 trap[-3] -> {126000000:x}\n{receive}42\n")
             report = analyze(root)
             self.assertEqual(report["pollSamples"]["27"]["samples"], 1024)
             self.assertEqual(report["pollSamples"]["27"]["backedOff"], 5)
             self.assertEqual(report["windows"][0], dict(seconds=20, spawnUpperSeconds=20,
-                                                       spawns=2, receives=2, springboardReceives=1))
+                                                       spawns=2, fullTable=1, receives=2, springboardReceives=1))
+            self.assertIsNone(report["spawnPressure"])
             self.assertEqual(report["windows"][20]["spawnUpperSeconds"], 0)
             self.assertEqual(report["afterLastProbe"]["springboardReceives"], 1)
+
+    def test_spawn_pressure_preserves_other_attempts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "startup.stderr.log").write_text("")
+            (root / "phase5a.json").write_text(
+                '{"services":{"com.apple.dmd":{"imageVerified":true,"launchdErrors":['
+                '{"line":4,"text":"Deferred spawn of service failed: 35"},'
+                '{"line":5,"text":"spawn failed: 350"},'
+                '{"line":6,"text":"other error: 35"}]}}}')
+            report = analyze(root)
+            self.assertEqual(report["spawnPressure"], {"com.apple.dmd": dict(errorLines=[4], imageVerified=True)})
 
     def test_bad_clock(self):
         with tempfile.TemporaryDirectory() as temp:
