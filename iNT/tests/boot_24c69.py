@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+IPC_WAKE_FIX = {
+    "iuwp_phase3.dll": "f87a1ee27233f6ee8bbc9e115098d22eed9d1e1dafdf6bf1cd22bf94812da001",
+    "phase3-sessiond.exe": "b422d66f90079751be34e1f99b7d2058bdc3d2dc93205d5f773fa4565bbe89f7",
+}
 SYMPTOMSD_IPC = {
     "iuwp_phase3.dll": "e962df950244fe5b5a3c78f1fa73e6c99db3d4105d10025c3c54987fbaab1e8d",
     "phase3-sessiond.exe": "275fc90f6163ab2db4a3e4b40ae92418882da26f03b9522bc5600184035af4ad",
@@ -197,6 +201,8 @@ def main():
                         help="trace direct send-once reply serials in the compact staging bridge")
     parser.add_argument("--send-watch", action="store_true",
                         help="arm sender wakes on full queues and isolate WSM route diagnostics")
+    parser.add_argument("--ipc-wake-fix", action="store_true",
+                        help="use the symptomsd bridge rebuilt with core/ipc wakeup fixes")
     parser.add_argument("--symptomsd-role", action="store_true",
                         help="use the sender-hints bridge with the firmware symptomsd account")
     parser.add_argument("--sender-hints", action="store_true",
@@ -210,7 +216,7 @@ def main():
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
     variants = (args.short_scans, args.handoff_wake, args.compact_staging, args.rpc_routes, args.send_watch,
-                args.transfer_routes, args.sender_hints, args.symptomsd_role)
+                args.transfer_routes, args.sender_hints, args.symptomsd_role, args.ipc_wake_fix)
     if any(variants):
         if (not args.expanded_services or sum(variants) != 1 or args.indexed_notifications
                 or args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports):
@@ -261,6 +267,8 @@ def main():
         ipc = SENDER_HINT_IPC
     if args.symptomsd_role:
         ipc = SYMPTOMSD_IPC
+    if args.ipc_wake_fix:
+        ipc = IPC_WAKE_FIX
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
@@ -273,7 +281,8 @@ def main():
     env = os.environ.copy()
     env.pop("IUWP_BOOT_ROUTE_ID", None)
     env.pop("IUWP_BOOT_ROUTE_FILE", None)
-    trace_routes = args.send_watch or args.transfer_routes or args.sender_hints or args.symptomsd_role
+    trace_routes = (args.send_watch or args.transfer_routes or args.sender_hints
+                    or args.symptomsd_role or args.ipc_wake_fix)
     if trace_routes:
         env["IUWP_BOOT_ROUTE_FILE"] = str(args.evidence.resolve() / "boot-routes.log")
     if args.handoff_wake or args.compact_staging or args.rpc_routes or trace_routes:
