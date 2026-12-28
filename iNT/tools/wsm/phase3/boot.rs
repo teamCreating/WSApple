@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Capability handoff for a freshly created System Mode child.
 use super::{Client, Task, staging};
-use crate::ipc::{BOOT_IMAGE_LIMIT, BOOT_STATUS_LIMIT, BootAudit, Kernel};
+use crate::ipc::{BOOT_IMAGE_LIMIT, BOOT_STATUS_LIMIT, BOOT_POLL_LIMIT, BootAudit, Kernel};
 use crate::private::Pipe;
 use std::os::windows::io::RawHandle;
 use std::sync::Arc;
@@ -411,8 +411,21 @@ pub unsafe extern "C" fn phase3_boot_statuses(
 pub unsafe extern "C" fn phase3_boot_poll(
     task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
 ) -> u32 {
+    // Reject oversize requests before dereferencing any legacy caller buffers.
+    if count as usize > BOOT_STATUS_LIMIT { return super::INVALID; }
+    unsafe { phase3_boot_poll_1024_v1(task, names, flags, results, count) }
+}
+
+/// Mixed readiness snapshot for up to 1024 names on the same boot task.
+///
+/// # Safety
+/// The task and input/output buffers must satisfy phase3_boot_poll's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll_1024_v1(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
     if task.is_null() || names.is_null() || flags.is_null() || results.is_null() ||
-        !(1..=BOOT_STATUS_LIMIT).contains(&(count as usize)) {
+        !(1..=BOOT_POLL_LIMIT).contains(&(count as usize)) {
         return super::INVALID;
     }
     let names = unsafe { std::slice::from_raw_parts(names, count as usize) };

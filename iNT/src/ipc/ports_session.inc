@@ -958,7 +958,7 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
         ++initCadence.batches;
         initCadence.watched += batch.size();
     }
-    uint32_t names[SessionIpc::maxStatuses], fields[SessionIpc::maxStatuses], counts[2 * SessionIpc::maxStatuses];
+    uint32_t names[SessionIpc::maxBootPoll], fields[SessionIpc::maxBootPoll], counts[2 * SessionIpc::maxBootPoll];
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
         names[i] = port.shared;
@@ -1035,14 +1035,18 @@ void pollShared(uint32_t requested = 0) {
             refreshSharedName(name);
         }
     }
-    std::array<BootWatch, SessionIpc::maxStatuses> batch;
+    // Only expanded init has hundreds of watches per sweep. Negotiate the
+    // larger mixed snapshot without changing legacy status calls.
+    std::array<BootWatch, SessionIpc::maxBootPoll> batch;
+    const auto capacity = initCadence.enabled && SessionIpc::wideBootPoll() ?
+                          SessionIpc::maxBootPoll : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
     bool idle = !watchedOnce && senders.empty();
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
-        if (count == batch.size()) {
-            idle &= checkBootQueues(batch, dead, stable);
+        if (count == capacity) {
+            idle &= checkBootQueues(std::span(batch).first(count), dead, stable);
             count = 0;
         }
     };

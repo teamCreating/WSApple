@@ -65,7 +65,8 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
     let audit = task.0.last_boot_audit();
     let sender = task.0.last_sender();
     assert_eq!(unsafe {
-        phase3_boot_poll(task, names.as_ptr(), flags.as_ptr(), rows.as_mut_ptr().cast(), names.len() as u32)
+        let poll = if names.len() > BOOT_STATUS_LIMIT { phase3_boot_poll_1024_v1 } else { phase3_boot_poll };
+        poll(task, names.as_ptr(), flags.as_ptr(), rows.as_mut_ptr().cast(), names.len() as u32)
     }, 0);
     assert_eq!(task.0.last_boot_audit(), audit);
     assert_eq!(task.0.last_sender(), sender);
@@ -173,6 +174,8 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     assert_eq!(read_poll(&mut root, &[dest], &[3]), [[1 << 20, 0]]);
     assert_eq!(read_poll(&mut child, &[once; BOOT_STATUS_LIMIT], &[2; BOOT_STATUS_LIMIT]),
                [[1 << 18, 0]; BOOT_STATUS_LIMIT]);
+    assert_eq!(read_poll(&mut child, &[once; BOOT_POLL_LIMIT], &[2; BOOT_POLL_LIMIT]),
+               [[1 << 18, 0]; BOOT_POLL_LIMIT]);
 }
 
 #[test]
@@ -185,7 +188,9 @@ fn boot_bootstrap_poll_rejects_invalid_requests_without_partial_output() {
     let mut out = [99; 4];
     assert!(kernel.boot_poll(id, &names, &[0]).is_err());
     assert!(kernel.boot_poll(id, &names, &[0, 4]).is_err());
-    for len in [0, 257] {
+    assert_ne!(unsafe { phase3_boot_poll(&mut *root, &name, &0, out.as_mut_ptr(), 257) }, 0);
+    for len in [0, BOOT_POLL_LIMIT + 1] {
+        assert_ne!(unsafe { phase3_boot_poll_1024_v1(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);
         assert!(kernel.boot_poll(id, &vec![name; len], &vec![0; len]).is_err());
         assert_ne!(unsafe { phase3_boot_poll(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);
     }

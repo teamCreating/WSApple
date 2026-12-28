@@ -156,7 +156,7 @@ impl Kernel {
     }
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
-        if !(1..=BOOT_STATUS_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
+        if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
             flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
             return Err(INVALID_VALUE);
         }

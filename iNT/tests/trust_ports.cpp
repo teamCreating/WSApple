@@ -1966,6 +1966,19 @@ static int bootStatuses() {
                                 SessionIpc::queueDepth, SessionIpc::queueAndSenders};
         const uint32_t mixed[]{task->call(SessionIpc::type, empty), 0, 1, 0, 0, 0, 1, 1};
         CHECK(task->bootPoll(ports, fields, counts, 4) && std::ranges::equal(counts, mixed));
+        constexpr auto limit = SessionIpc::maxBootPoll;
+        std::vector<uint32_t> names(limit, active), flags(limit, SessionIpc::queueDepth), rows(2 * limit, 99);
+        CHECK(!task->bootPoll(names.data(), flags.data(), rows.data(), limit + 1));
+        if (SessionIpc::wideBootPoll()) {
+            names[256] = empty;
+            flags.back() = SessionIpc::queueAndSenders;
+            CHECK(task->bootPoll(names.data(), flags.data(), rows.data(), limit));
+            for (size_t i = 0; i < limit; ++i)
+                CHECK(rows[2*i] == (i != 256) && rows[2*i+1] == (i == limit - 1));
+        } else {
+            CHECK(!task->bootPoll(names.data(), flags.data(), rows.data(), limit));
+            CHECK(rows.front() == 99 && rows.back() == 99);
+        }
         bytes.resize(256);
         CHECK(!task->poll(active, bytes, aux) && !std::memcmp(bytes.data() + 20, message + 5, 4));
         CHECK(task->bootStatuses(ports, counts, 4) && !counts[2] && counts[3] && !counts[6] && counts[7]);
