@@ -572,6 +572,17 @@ static bool checkFixedProxyRoles() {
         target.identity.identifier = identifier;
         c = {id, id, 1, {id}};
     };
+    role(24, "/usr/libexec/symptomsd", "com.apple.symptomsd");
+    c = {24, 24, 3, {24, 250, 299}};
+    if (!ok()) return false;
+    c.groups[1] = 286;
+    if (ok()) return false;
+    c.groups[1] = 250;
+    request.path = "/usr/libexec/symptomsd-diag";
+    if (ok()) return false;
+    request.path = "/usr/libexec/symptomsd";
+    target.identity.identifier = "com.apple.other";
+    if (ok()) return false;
     role(278, "/usr/libexec/uarpassetmanagerd", "com.apple.uarpassetmanagerd");
     c = {278, 278, 3, {278, 286, 299}};
     if (!ok()) return false;

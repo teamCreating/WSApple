@@ -144,6 +144,7 @@ struct ProxyRole {
 // 24C69 launchd jobs, CodeDirectory identifiers and public group membership.
 // Only validate groups actually requested by initgroups. Never add a group.
 inline constexpr ProxyRole proxyRoles[] = {
+    {24,  true,  "/usr/libexec/symptomsd", "com.apple.symptomsd", {250, 299}},
     {25,  true,  "/System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter",
                  "com.apple.coretelephony", {250, 299}},
     {25,  true,  "/System/Library/Frameworks/WirelessInsights.framework/Support/wirelessinsightsd",

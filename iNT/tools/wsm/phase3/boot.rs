@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn boot_proxy_network_accessory_and_sensor_audit() {
-        for role in [25, 65, 278, 300] {
+        for role in [24, 25, 65, 278, 300] {
             check_fixed_proxy_role(role);
         }
     }
@@ -787,7 +787,7 @@ mod tests {
                            (role, 501), (role, 272), (501, 501), (272, 272), (0, 0)] {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
         }
-        for other in [33, 241, 266, 64, 276, 263, 282, 25, 65, 278, 300].into_iter().filter(|&id| id != role) {
+        for other in [33, 241, 266, 64, 276, 263, 282, 24, 25, 65, 278, 300].into_iter().filter(|&id| id != role) {
             for (uid, gid) in [(0, other), (other, role), (role, other), (other, other)] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, uid, gid), 0);
             }
@@ -891,7 +891,7 @@ mod tests {
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 64), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 276), 0);
             assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, 263), 0);
-            for role in [25, 65, 278, 300] {
+            for role in [24, 25, 65, 278, 300] {
                 assert_ne!(phase3_boot_drop_ids_v1(&mut child, 0, role), 0);
             }
             let conn = child.0.allocate(1).unwrap();
