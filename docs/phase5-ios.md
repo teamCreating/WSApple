@@ -980,3 +980,41 @@ the SpringBoard main thread completed 212 waits in both runs, including
 in run 84. In one sample, the pluginkit.pkd request spent roughly 44 s
 waiting for launchd to dequeue it. Investigate delivery and handling time
 separately before attributing the delay to the requested service.
+
+### D27AP 24C69 service startup and Setup handoff, runs 85–93
+
+Keep the 164.281 s RTX 3050 powerd run as the reference. Use a fresh
+candidate overlay for every run. The 240 s acceptance runs and the longer
+diagnostics below use different time limits. No run through 92 produced
+a stable system panel. A verified image only confirms the executable.
+A Metal clear alone does not establish that Setup rendered the panel.
+
+| Run | Limit (s) | Verified images | Last useful evidence |
+| --- | ---: | ---: | --- |
+| 85 | 240 | 179 | 37 SpringBoard events |
+| 86 | 240 | 180 | 41 SpringBoard events |
+| 87 | 1200 | 207 | LaunchServices mapping at 751 s, clear at 986 s |
+| 88 | 2100 | 213 | PosterBoard stopped after mkdirat returned EAGAIN |
+| 90 | 2400 | 214 | Setup request at 2016 s, SpringBoard handled it after Setup died |
+| 92 | 2400 | 214 | Setup received 2380 bytes at 1027 s, then waited on profiled |
+
+Runs 85 and 86 did not observe an on-demand batteryintelligenced launch.
+The four required images appeared in each longer run above. Runs 89 and
+91 were intermediate builds. The empty INFO_FILTER load command now lets
+watchdogd load, but the guest still lacks its IOWatchdog device.
+
+After shortening the metadata lock in run 90, PosterBoard completed 399
+directory operations and iconservicesagent answered all five observed
+SpringBoard calls. Run 92 used negotiated batches of up to 2048 names
+and foreground scheduling. SpringBoard obtained two successful AKS
+replies. Its 165 later PurplePPTServer queries were repeats after Setup
+exited. Count them separately from forward progress.
+
+For run 93, follow the 152-byte Setup request, the 2380-byte SpringBoard
+response and the next 532-byte call to profiled. Compare the dequeue and
+reply times with the watchdog deadline. Run 92 spent about 43 s between
+the SpringBoard reply and the profiled call, versus 4.25 s in the reference.
+The receiver dequeued the call but no reply was observed before Setup died.
+Earlier tccd timeouts alone cannot explain that gap. Other profiled calls
+did complete. When looking for the RBS task-name reply, pair requests by
+SpringBoard reply port so unrelated calls on other threads can interleave.
