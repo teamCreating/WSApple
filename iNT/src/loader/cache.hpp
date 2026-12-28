@@ -18,18 +18,37 @@
 
 namespace iuwp {
 class SharedCache {
+public:
+    struct FileIdentity {
+        DWORD volume = 0, indexHigh = 0, indexLow = 0, sizeHigh = 0, sizeLow = 0;
+        FILETIME lastWrite{};
+        bool operator==(const FileIdentity& other) const {
+            return volume == other.volume && indexHigh == other.indexHigh &&
+                   indexLow == other.indexLow && sizeHigh == other.sizeHigh &&
+                   sizeLow == other.sizeLow && !CompareFileTime(&lastWrite, &other.lastWrite);
+        }
+    };
+private:
     struct File {
         std::unique_ptr<void, decltype(&CloseHandle)> input{nullptr, CloseHandle};
         uint64_t length;
-        explicit File(const std::filesystem::path& path) {
+        FileIdentity identity{};
+        bool reparsePoint = false;
+        explicit File(const std::filesystem::path& path, bool rejectReparse = false) {
+            DWORD flags = FILE_ATTRIBUTE_NORMAL | (rejectReparse ? FILE_FLAG_OPEN_REPARSE_POINT : 0);
             auto handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                      nullptr, OPEN_EXISTING, flags, nullptr);
             if (handle == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open dyld shared cache file");
             input.reset(handle);
-            LARGE_INTEGER size{};
-            if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileSizeEx(handle, &size) || size.QuadPart < 0)
+            BY_HANDLE_FILE_INFORMATION info{};
+            if (GetFileType(handle) != FILE_TYPE_DISK || !GetFileInformationByHandle(handle, &info))
                 throw std::runtime_error("cannot open dyld shared cache file");
-            length = uint64_t(size.QuadPart);
+            reparsePoint = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if (rejectReparse && reparsePoint)
+                throw std::runtime_error("unexpected dyld subcache symlink");
+            length = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+            identity = {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                        info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime};
         }
         void bounds(uint64_t pos, uint64_t lengthNeeded) const {
             if (pos > length || lengthNeeded > length - pos)
@@ -92,17 +111,23 @@ class SharedCache {
             return starts[index - firstStart];
         }
     };
-    std::deque<File> files;
-    std::map<uint64_t, Mapping> mappings;
-    std::map<std::string, uint64_t, std::less<>> names;
-    std::vector<uint64_t> headers;
-    std::vector<uint8_t> aliases;
-    bool indexed = false;
-    uint64_t first = 0, limit = 0;
+    struct State {
+        std::deque<File> files;
+        std::map<uint64_t, Mapping> mappings;
+        std::map<std::string, uint64_t, std::less<>> names;
+        std::vector<uint64_t> headers;
+        std::vector<uint8_t> aliases;
+        bool indexed = false;
+        uint64_t first = 0, limit = 0;
+    };
+    std::shared_ptr<State> state = std::make_shared<State>();
+
+    SharedCache(std::shared_ptr<State> shared, uint64_t dynAddr, uint64_t dynSize)
+        : state(std::move(shared)), dynamicAddress(dynAddr), dynamicSize(dynSize) {}
 
     const Mapping* find(uint64_t address) const {
-        auto it = mappings.upper_bound(address);
-        if (it == mappings.begin()) return nullptr;
+        auto it = state->mappings.upper_bound(address);
+        if (it == state->mappings.begin()) return nullptr;
         auto& mapping = std::prev(it)->second;
         return address - mapping.table.address < mapping.table.size ? &mapping : nullptr;
     }
@@ -120,15 +145,15 @@ class SharedCache {
             throw std::runtime_error("dyld subcache UUID mismatch");
         auto offset = header.get<uint32_t>(mapSlideOffset);
         auto count = header.get<uint32_t>(mapSlideCount);
-        if (!count || count > 512 || mappings.size() + count > 4096)
+        if (!count || count > 512 || state->mappings.size() + count > 4096)
             throw std::runtime_error("invalid cache mapping count");
         for (size_t i = 0; i < count; ++i) {
             auto m = header.get<MapSlide>(offset + i * sizeof(MapSlide));
             file.bounds(m.fileOffset, m.size);
             if (!wsapple::abi::valid_cache_mapping(m.address, m.size, m.fileOffset, file.length,
-                                                    first, limit, m.protection, m.maxProtection))
+                                                    state->first, state->limit, m.protection, m.maxProtection))
                 throw std::runtime_error("invalid dyld cache mapping");
-            if (i == 0 && m.address - first != (expected ? expected->offset : 0))
+            if (i == 0 && m.address - state->first != (expected ? expected->offset : 0))
                 throw std::runtime_error("dyld subcache address mismatch");
             Mapping entry{m, &file};
             if (m.slideSize) {
@@ -139,10 +164,10 @@ class SharedCache {
                     slide.count > m.size / kPage || sizeof slide + 2ull * slide.count > m.slideSize)
                     throw std::runtime_error("unsupported or truncated dyld slide table");
             }
-            auto next = mappings.lower_bound(m.address);
-            if ((next != mappings.end() && next->first < m.address + m.size) || find(m.address))
+            auto next = state->mappings.lower_bound(m.address);
+            if ((next != state->mappings.end() && next->first < m.address + m.size) || find(m.address))
                 throw std::runtime_error("overlapping cache mappings");
-            mappings.emplace(m.address, std::move(entry));
+            state->mappings.emplace(m.address, std::move(entry));
         }
     }
 
@@ -170,13 +195,13 @@ class SharedCache {
 
     void indexNames() {
         using namespace ioswine::dsc;
-        auto& main = files.front();
+        auto& main = state->files.front();
         auto offset = main.get<uint32_t>(imagesOffset);
         auto count = main.get<uint32_t>(imagesCount);
         if (count > 65536) throw std::runtime_error("excessive cache image count");
         std::vector<ImageInfo> entries(count);
         main.read(offset, entries.data(), entries.size() * sizeof(ImageInfo));
-        headers.reserve(count);
+        state->headers.reserve(count);
         // Install names normally occupy a contiguous string pool, but their
         // offsets need not be sorted and a name can straddle a read window.
         std::vector<char> paths(64 * 1024);
@@ -193,16 +218,16 @@ class SharedCache {
             auto end = std::find(name, name + n, char{});
             if (end == name + n || *name != '/' || !find(entry.address))
                 throw std::runtime_error("invalid shared cache image entry");
-            auto [it, inserted] = names.emplace(std::string(name, end), entry.address);
+            auto [it, inserted] = state->names.emplace(std::string(name, end), entry.address);
             if (!inserted && it->second != entry.address)
                 throw std::runtime_error("ambiguous cache install name");
-            headers.push_back(entry.address);
+            state->headers.push_back(entry.address);
         }
         auto size = main.get<uint64_t>(trieSize);
         if (size > 16ull << 20) throw std::runtime_error("excessive cache path trie");
-        aliases.resize(size);
-        if (size) read(main.get<uint64_t>(trieAddress), aliases);
-        indexed = true;
+        state->aliases.resize(size);
+        if (size) read(main.get<uint64_t>(trieAddress), state->aliases);
+        state->indexed = true;
     }
 
     Image imageCommands(uint64_t address, uint64_t& budget) {
@@ -222,11 +247,11 @@ public:
     uint64_t dynamicAddress = 0, dynamicSize = 0;
     explicit SharedCache(const std::filesystem::path& path) {
         using namespace ioswine::dsc;
-        Header main(files.emplace_back(path));
-        first = main.get<uint64_t>(regionStart);
+        Header main(state->files.emplace_back(path));
+        state->first = main.get<uint64_t>(regionStart);
         auto size = main.get<uint64_t>(regionSize);
-        if (!size || !range_in_guest(first, size)) throw std::runtime_error("invalid dyld shared region");
-        limit = first + size;
+        if (!size || !range_in_guest(state->first, size)) throw std::runtime_error("invalid dyld shared region");
+        state->limit = state->first + size;
         mapFile(main, nullptr);
         auto start = main.get<uint32_t>(subcacheOffset);
         auto count = main.get<uint32_t>(subcacheCount);
@@ -240,9 +265,9 @@ public:
                 throw std::runtime_error("invalid dyld subcache suffix");
             auto subpath = path;
             subpath += suffix;
-            if (std::filesystem::is_symlink(std::filesystem::symlink_status(subpath)))
-                throw std::runtime_error("unexpected dyld subcache symlink");
-            mapFile(Header(files.emplace_back(subpath)), &sub);
+            // Open with FILE_FLAG_OPEN_REPARSE_POINT and reject reparse points
+            // on the handle itself to avoid a separate symlink_status open.
+            mapFile(Header(state->files.emplace_back(subpath, true)), &sub);
         }
         // dyld_cache_header.dynamicDataOffset / dynamicDataMaxSize
         if (main.get<uint32_t>(mappingOffset) >= 0x200) {
@@ -252,16 +277,42 @@ public:
             if (!length || offset % kPage || offset >= size || length > size - offset ||
                 round_up(length) > size - offset)
                 throw std::runtime_error("invalid dyld dynamic region");
-            dynamicAddress = first + offset;
+            dynamicAddress = state->first + offset;
             dynamicSize = length;
-            auto next = mappings.lower_bound(dynamicAddress);
-            if (find(dynamicAddress) || (next != mappings.end() && next->first < dynamicAddress + round_up(length)))
+            auto next = state->mappings.lower_bound(dynamicAddress);
+            if (find(dynamicAddress) || (next != state->mappings.end() && next->first < dynamicAddress + round_up(length)))
                 throw std::runtime_error("overlapping dyld dynamic region");
         }
     }
 
-    uint64_t base() const { return first; }
-    uint64_t end() const { return limit; }
+    // Clone shares the validated file handles and mapping table with an
+    // independent PointerAuth slot for sequential exec transitions.
+    std::shared_ptr<SharedCache> clone() const {
+        return std::shared_ptr<SharedCache>(new SharedCache(state, dynamicAddress, dynamicSize));
+    }
+
+    // Check whether path still resolves to the exact non-reparse main file
+    // that backs this cache instance.
+    bool matchesMainFile(const std::filesystem::path& path) const {
+        const auto& main = state->files.front();
+        if (main.reparsePoint) return false;
+        auto handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES,
+                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        BY_HANDLE_FILE_INFORMATION info{};
+        const bool ok = GetFileType(handle) == FILE_TYPE_DISK &&
+                        GetFileInformationByHandle(handle, &info) &&
+                        !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT);
+        CloseHandle(handle);
+        if (!ok) return false;
+        FileIdentity actual{info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow,
+                            info.nFileSizeHigh, info.nFileSizeLow, info.ftLastWriteTime};
+        return actual == main.identity;
+    }
+
+    uint64_t base() const { return state->first; }
+    uint64_t end() const { return state->limit; }
     struct ImmutableRange {
         HANDLE file;
         uint64_t address, length, offset;
@@ -279,9 +330,9 @@ public:
     }
     // Paths remain owned by the cache's stable name index.
     std::map<uint64_t, std::string_view> imageStarts() {
-        if (!indexed) indexNames();
+        if (!state->indexed) indexNames();
         std::map<uint64_t, std::string_view> result;
-        for (const auto& [path, address] : names)
+        for (const auto& [path, address] : state->names)
             result.emplace(address, std::string_view(path).substr(path.rfind('/') + 1));
         return result;
     }
@@ -303,13 +354,13 @@ public:
     }
 
     uint64_t addressOf(std::string_view path) {
-        if (!indexed) indexNames();
-        if (auto it = names.find(path); it != names.end()) return it->second;
-        auto terminal = trieEntry(aliases, path);
+        if (!state->indexed) indexNames();
+        if (auto it = state->names.find(path); it != state->names.end()) return it->second;
+        auto terminal = trieEntry(state->aliases, path);
         if (terminal.empty()) return 0;
         auto index = ioswine::leb(terminal);
-        if (index >= headers.size()) throw std::runtime_error("invalid shared cache path alias");
-        return headers[index];
+        if (index >= state->headers.size()) throw std::runtime_error("invalid shared cache path alias");
+        return state->headers[index];
     }
 
     // Cache segments refer to different files. Materialize only the command table,
@@ -337,13 +388,13 @@ public:
         return image;
     }
     bool overlaps(uint64_t address, uint64_t length) const {
-        return address < limit && address + length > first;
+        return address < state->limit && address + length > state->first;
     }
     // A VM query can start in a hole between cache mappings.
     const ioswine::dsc::MapSlide* regionAtOrAfter(uint64_t address) const {
         if (auto mapping = find(address)) return &mapping->table;
-        auto next = mappings.lower_bound(address);
-        return next == mappings.end() ? nullptr : &next->second.table;
+        auto next = state->mappings.lower_bound(address);
+        return next == state->mappings.end() ? nullptr : &next->second.table;
     }
     bool permissions(uint64_t address, unsigned& protection, unsigned& maximum) const {
         auto mapping = find(address);
