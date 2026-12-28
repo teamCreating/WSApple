@@ -1974,6 +1974,31 @@ class BootEvidence(unittest.TestCase):
                                           rx_resumed + rx_72_w6)
         self.assertNotIn("quartzCore9c42", bad_ev or {})
 
+    def check_action_ticks(self, mode, action):
+        path = self.folder / "startup.stderr.log"
+        original = path.read_text(encoding="utf-8")
+        stamp = "window-scanout pid=45 version=57 token=1 surface=42"
+        timed = original.replace("system-paint ", f"{stamp} sequence=1 tick=1500\nsystem-paint ").replace(
+            "window-hid swipe-up sequence=2\n",
+            f"{stamp} sequence=2 tick=1900\nwindow-hid swipe-up sequence=2 tick=2000\n"
+            f"{stamp} sequence=3 tick=2300\n")
+
+        def measure(log):
+            path.write_text(log, encoding="utf-8")
+            timing = {}
+            phase5a.inspect_boot(self.folder, [UUID], "2x2", window=True, timing=timing,
+                                 mode=mode, start_tick=1000, end_tick=3000)
+            return timing
+
+        self.assertEqual(measure(timed), dict(windowClockSource="GetTickCount64", firstWindowPaintMs=500,
+                                              firstInputMs=1000, firstGuestResponseMs=1300,
+                                              action=action, operable=True))
+        for bad in (original, timed.replace("tick=2000", "tick=1800"), timed.replace("tick=2300", "tick=1999"),
+                    timed.replace("tick=2300", "tick=3100"), timed + f"{stamp} sequence=3 tick=2400\n",
+                    timed.replace(f"{stamp} sequence=3", f"{stamp.replace('version=57', 'version=58')} sequence=3")):
+            self.assertNotIn("firstGuestResponseMs", measure(bad))
+        path.write_text(original, encoding="utf-8")
+
     def test_setup_resume_with_inline_foreground_identity(self):
         for pid, version, result, requested, succeeded in (
             (38, 61, "0", True, True), (38, 61, "errno 3", True, False),
@@ -2071,6 +2096,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(fbr_s["screenState"], "setup-onboarding")
         self.assertTrue(fbr_s["setupLifecycle"]["detached9d0b"])
         self.assertTrue(fbr_s["setupLifecycle"]["postSwipeReactivated"])
+        self.check_action_ticks("manual", "setup-swipe")
         self.assertTrue(fbr_s["setupLifecycle"]["suspendSucceeded"])
         self.assertTrue(fbr_s["setupLifecycle"]["resumeSucceeded"])
         setup_bb = rep_setup["applications"]["com.apple.purplebuddy"]["attempts"][0]["backboardd"]
@@ -2159,6 +2185,8 @@ class BootEvidence(unittest.TestCase):
             self.assertTrue(srt["reactivated"])
             self.assertEqual(srt["reactivationKind"], "warm")
             self.assertTrue(srt["roundTripVerified"])
+            self.check_action_ticks("skip-setup", "settings-to-home")
+            self.check_action_ticks("reuse-data", "settings-to-home")
             self.assertFalse(srt["terminatedUnexpectedly"])
             self.assertEqual(srt["verifiedAttemptCount"], 1)
 

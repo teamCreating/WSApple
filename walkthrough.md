@@ -3633,3 +3633,11 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 接手 Antigravity f40313c5-cc88-472e-a450-4abd4201c2b3，基线 a02903d。第 116 轮使用 build/full5a-bundles-24C69、regression-24C69-all113-prio、新建 phase5a-var-116、手动设置、divisor=1、192 进程、断网、390×844@3 可见窗口，未禁用作业或预置主屏。180 秒预算，采集器超时（guestRunMs=191832.945，未取得宿主退出码）。158/724 映像验证，未见有效窗口首帧。build/phase5a-all-116/workers/110.stderr.log 第 24293 行记录 SystemDataOnly 索引替换，未见主索引替换。boot_ipc_waits.py 给出候选链 27 → 22 → 110 → 100，仍需路由核实。
 
 发现独立新卷和复用卷的文件复核仍在证据目录下查找 var。将持锁期间选择的实际数据目录传入 inspect_boot 与 inspect_worker，统一从该卷读取 CSStore 和 SpringBoard 图标状态。保留原有重解析点、硬链接、大小、身份与格式校验，禁止借用其他卷的结果。在 test_phase5a 加入同名文件内容不同及缺文件不回退的用例，73 项测试通过。固件、数据卷、日志仅保存在本机。
+
+## 2026-12-28 23:07:29 UTC+08:00 | Phase 5A 窗口响应计时、GPU 后端与索引进度
+
+桌面宿主为成功提交的 F8 上滑记录 GetTickCount64，采集器在接受请求时读取同一个 Windows 单调时钟。首帧须匹配完整的 backboardd 帧标识。手动设置关联上滑后的 Setup 合成更新、SpringBoard 通信与后续帧，跳过和复用路径使用已验证“设置”往返中的返回主屏操作。保留窗口相对计时供诊断。正式判定要求请求相对的首帧、动作、响应时间有序且响应小于 180 秒，正常时钟与日志匹配，禁止把普通动画或精简作业策略算作达标。测试动作仍需实际触发，人工等待也会计入时间。
+
+boot_acceptance.py 从 phase5a.json 的已核验 lsd 实例读取扫描和两类索引替换行号，单独呈现各 PID。第 114 轮的 /Applications 与 ExtensionKit 直接子目录分别见 76、179 份不同清单，范围小于递归包统计。第 116 轮这两类均为 0，路由 seq=37887 对应 lsd 110/217 到 cfprefsd 100/186 的 360 B 请求，只见入队，不能据此断定死锁。GPU 后端按同帧标识报告。新编 system_gpu_panel.exe 绑定第 113 轮 wsm_reims.dll，应用和系统面板均走 D3D12，系统 GPU 上传 0 B、CPU 回退 128 B、恢复 GPU 0 B。ReIms 提示颜色转换精度差异。第 116 轮完整系统只见探针，尚无真实窗口上屏证明。
+
+验证通过 x64 编译与 --check-system（既有 IME 警告）、test_phase5a 73 项、test_boot* 76 项、Phase5Infra 8/8。Phase5A 首跑 5/6，原有宿主在未开 trace 时将正常清理死槽的日志写到 stderr，下一项修复。新 F8 时序用合成会话覆盖，完整固件尚未到达可触发上滑的阶段。

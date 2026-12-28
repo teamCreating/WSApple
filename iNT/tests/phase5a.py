@@ -110,6 +110,8 @@ STOP = re.compile(r"stop pc=([0-9a-f]{1,16}) lr=[0-9a-f]{1,16} thread=[1-9][0-9]
 FRAME = re.compile(r"frame\[([0-9]+)\]=([1-9a-f][0-9a-f]{0,11})")
 WINDOW_QUEUE = re.compile(r"window-(?:hid|power) queue-(wake|drained) port=((?!ffffffff$)[1-9a-f][0-9a-f]{0,7})")
 WINDOW_CONTACT = re.compile(r"window-hid contact phase=([1-4]) interval-ms=([0-9]{1,15}) lag-ms=([0-9]{1,15})")
+WINDOW_SCANOUT = re.compile(r"window-scanout pid=(\d{1,10}) version=(\d{1,10}) token=(\d{1,10}) "
+                            r"surface=(\d{1,10}) sequence=(\d{1,10}) tick=(\d{1,20})")
 WINDOW_DEVICE = re.compile(r"window-(?:hid|power) pid=([1-9][0-9]{0,9}) version=([1-9][0-9]{0,9}) "
                            r"device=([1-9a-f][0-9a-f]{0,5}03) enabled=1")
 WINDOW_OPEN = re.compile(r" io-connection=([1-9a-f][0-9a-f]{0,5}03) wake=0 service=([0-9a-f]{3,8}) "
@@ -1572,12 +1574,14 @@ def correlate_lifecycle(result, traces, ambiguous):
         backgrounded = bool(c9d0b or suspend_ok or first_setup.get("splashBoardSnapshot"))
         post_swipe_reactivated = False
         if first_swipe_bb_line is not None and not passcode_detected and not _attempt_terminated_unexpectedly(first_setup):
-            post_sync = any(row["receive9d09Line"] > first_swipe_bb_line for row in sync_rows)
-            post_commit = any(row["receiveLine"] > first_swipe_bb_line for row in c9c42_rows)
-            post_scanout = any(line > first_swipe_bb_line for line, _ in bb_scanouts)
+            updates = [row["receive9d09Line"] for row in sync_rows] + [row["receiveLine"] for row in c9c42_rows]
+            update = min((line for line in updates if line > first_swipe_bb_line), default=None)
+            post_scanout = next((seq for line, seq in bb_scanouts if update and line > update), None)
             post_sb_ipc = (touch_line is not None and
                            first_setup.get("springBoardDirectIpc", {}).get("lastLine", 0) > touch_line)
-            post_swipe_reactivated = bool((post_sync or post_commit) and post_scanout and post_sb_ipc)
+            post_swipe_reactivated = bool(post_scanout and post_sb_ipc)
+            if post_swipe_reactivated and not watchdogs:
+                setup_lifecycle["responseSequence"] = post_scanout
         setup_lifecycle.update(
             pid=first_setup["pid"],
             version=first_setup["version"],
@@ -1746,6 +1750,8 @@ def correlate_lifecycle(result, traces, ambiguous):
             watchdogDetected=bool(watchdogs_p),
             terminatedUnexpectedly=unexpected_term,
         )
+        if settings_rt["roundTripVerified"]:
+            settings_rt.update(homeSwipeLine=home_swipe["startupLine"], responseSequence=home_scanout[1])
     elif prefs_all:
         settings_rt["failedAttempts"] = len(prefs_all)
     result["settingsRoundTrip"] = settings_rt
@@ -2073,8 +2079,50 @@ def direct_keybag_launches(folder, service, spawns, ambiguous):
         service.setdefault("directLaunches", []).append(record)
 
 
+def record_window_timing(result, timing, mode, start, end, scans, swipe_ticks):
+    """Join Windows ticks only to verified backboardd frames and a specific F8 action."""
+    paint = result.get("windowPaint", {})
+    if not paint.get("verified") or start is None or end is None:
+        return
+    first = tuple(paint[key] for key in ("pid", "version", "token", "surface", "sequence"))
+    frames = {}
+    for line, stamp, tick in scans:
+        if stamp[:2] != first[:2]:
+            continue
+        if stamp[4] in frames or not start <= tick <= end:
+            return
+        frames[stamp[4]] = (line, stamp, tick)
+    initial = frames.get(first[4])
+    if not initial or initial[1] != first or initial[0] >= paint["startupLine"]:
+        return
+    timing.update(windowClockSource="GetTickCount64", firstWindowPaintMs=initial[2] - start)
+    swipes = result.get("windowSwipes", [])
+    if not swipes:
+        return
+    if mode == "manual":
+        action = swipes[0]
+        response = result["firstBootReadiness"]["setupLifecycle"].get("responseSequence")
+    elif mode in ("skip-setup", "reuse-data"):
+        trip = result["settingsRoundTrip"]
+        action = next((s for s in swipes if s["startupLine"] == trip.get("homeSwipeLine")), None)
+        response = trip.get("responseSequence")
+    else:
+        return
+    if action is None:
+        return
+    sent = swipe_ticks.get(action["startupLine"])
+    source = frames.get(action["sequence"])
+    if (sent is None or not source or source[0] >= action["startupLine"]
+            or not initial[2] <= source[2] <= sent <= end):
+        return
+    timing.update(firstInputMs=sent - start, action="setup-swipe" if mode == "manual" else "settings-to-home")
+    frame = frames.get(response)
+    if frame and frame[0] > action["startupLine"] and response > action["sequence"] and frame[2] >= sent:
+        timing.update(firstGuestResponseMs=frame[2] - start, operable=True)
+
+
 def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False, installed=None,
-                 data_dir=None):
+                 data_dir=None, timing=None, mode=None, start_tick=None, end_tick=None):
     # Firmware labels extend the observation set. Built-in image expectations
     # and the first-boot readiness criteria must remain independent of it.
     expected = {**(installed or {}), **SERVICES}
@@ -2088,11 +2136,17 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     panels = []
     captures = []
     shortcuts = []
+    scans, swipe_ticks = [], {}
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
         if window and len(shortcuts) < 16 and line.startswith("window-hid swipe-up "):
-            if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})", line):
+            if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})(?: tick=(\d{1,20}))?", line):
                 shortcuts.append((number, int(match[1])))
+                if match[2]:
+                    swipe_ticks[number] = int(match[2])
+        if window and timing is not None and line.startswith("window-scanout "):
+            if match := WINDOW_SCANOUT.fullmatch(line):
+                scans.append((number, tuple(map(int, match.groups()[:5])), int(match[6])))
         if window and line.startswith("window-power short-press "):
             if match := WINDOW_POWER_PRESS.fullmatch(line):
                 presses = result.setdefault("windowPowerPresses", [])
@@ -2204,6 +2258,8 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
             else:
                 result["panelOutput"] = {"verified": False, "error": "No unique capture matching first paint"}
     correlate_lifecycle(result, task_names, ambiguous)
+    if window and timing is not None:
+        record_window_timing(result, timing, mode, start_tick, end_tick, scans, swipe_ticks)
     return result
 
 
@@ -2302,7 +2358,17 @@ def _load_system_ipa():
     return system_ipa
 
 
+if os.name == "nt":
+    import ctypes
+    host_tick = ctypes.WinDLL("kernel32").GetTickCount64
+    host_tick.restype = ctypes.c_uint64
+else:
+    def host_tick():
+        return None
+
+
 def main(argv=None):
+    request_tick = host_tick()
     request_start_ns = time.monotonic_ns()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("sysroot", type=Path)
@@ -2570,6 +2636,7 @@ def main(argv=None):
                     except subprocess.TimeoutExpired as error:
                         report.update(timedOut=True, error=str(error))
                 guest_end_ns = time.monotonic_ns()
+                end_tick = host_tick()
                 report["timing"]["guestRunMs"] = round((guest_end_ns - guest_start_ns) / 1_000_000, 3)
             finally:
                 if ipa_mod is not None and ipa_session_id is not None:
@@ -2583,7 +2650,8 @@ def main(argv=None):
             # Host-managed touch snapshots are not panel captures or window paints.
             installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
             report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
-                                       installed=installed, data_dir=data,
+                                       installed=installed, data_dir=data, timing=report["timing"],
+                                       mode=args.boot_mode, start_tick=request_tick, end_tick=end_tick,
                                        window=args.window,
                                        capture_window=args.capture_window_frame))
             report["exitClassification"] = classify_runtime_exit(report)

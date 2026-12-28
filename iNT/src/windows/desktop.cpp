@@ -794,7 +794,8 @@ struct Desktop {
                     else if (w == VK_F8) {
                         if (self->boot->swipeKey(self->pointers, message == WM_KEYDOWN, self->paintedBoot,
                                                 self->paintedAt, *time) && self->trace)
-                            std::fprintf(stderr, "\nwindow-hid swipe-up sequence=%u\n", self->paintedBoot.sequence);
+                            std::fprintf(stderr, "\nwindow-hid swipe-up sequence=%u tick=%llu\n",
+                                         self->paintedBoot.sequence, (unsigned long long)GetTickCount64());
                     } else if (self->boot->buttonKey(message == WM_KEYDOWN, self->paintedBoot,
                                                    self->paintedAt, *time) && self->trace)
                         std::fprintf(stderr, "\nwindow-power short-press sequence=%u\n", self->paintedBoot.sequence);

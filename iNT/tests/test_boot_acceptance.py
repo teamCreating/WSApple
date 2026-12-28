@@ -38,6 +38,7 @@ def _write_run(
 ) -> Path:
     folder = root / name
     folder.mkdir(parents=True)
+    frame = dict(pid=19, version=30, token=8, surface=5, sequence=8)
     report = {
         "bootMode": boot_mode,
         "bootClockDivisor": divisor,
@@ -50,8 +51,8 @@ def _write_run(
         "preparedHomePrefs": False,
         "preparedSkipSetup": boot_mode == "skip-setup",
         "disabledJobs": {},
-        "panelOutput": {"verified": panel_verified, "nonUniformRGB": panel_verified},
-        "windowPaint": {"verified": window_verified},
+        "panelOutput": {**frame, "verified": panel_verified, "nonUniformRGB": panel_verified},
+        "windowPaint": {**frame, "verified": window_verified},
         "settingsRoundTrip": {"roundTripVerified": round_trip_verified, "launched": round_trip_verified},
         "timing": {
             "clockSource": "monotonic_ns",
@@ -144,7 +145,12 @@ class BootAcceptanceTests(unittest.TestCase):
             "window-hid contact phase=1 interval-ms=0 lag-ms=3",
             "window-scanout pid=19 version=30 token=9 surface=5 sequence=9 tick=5100",
         ]
-        parsed = parse_latency_markers(lines, require_zero_upload=True)
+        animated = parse_latency_markers(lines, require_zero_upload=True)
+        self.assertFalse(animated["operable"])
+        self.assertTrue(animated["queuedInputOnly"])
+        self.assertEqual(animated["afterInputScanoutSequence"], 9)
+        parsed = parse_latency_markers(lines, require_zero_upload=True,
+                                       first_boot_readiness={"setupLifecycle": {"postSwipeReactivated": True}})
         self.assertTrue(parsed["operable"])
         self.assertTrue(parsed["gpuZeroUpload"])
         self.assertEqual(parsed["firstWindowPaintTickMs"], 4000.0)
@@ -157,7 +163,8 @@ class BootAcceptanceTests(unittest.TestCase):
             records = []
             for mode in BOOT_MODES:
                 for idx, paint in enumerate((10000.0, 25000.0, 18000.0), start=1):
-                    folder = _write_run(root, f"{mode}-{idx}", boot_mode=mode, paint_ms=paint)
+                    folder = _write_run(root, f"{mode}-{idx}", boot_mode=mode, paint_ms=paint,
+                                        input_ms=paint + 100, response_ms=paint + 500)
                     records.append(load_run_record(folder))
             summary = aggregate_acceptance(records, commit="deadbeef", expected_repeats=3)
             self.assertTrue(summary["overallAccepted"])
@@ -166,6 +173,67 @@ class BootAcceptanceTests(unittest.TestCase):
                 self.assertEqual(entry["runCount"], 3)
                 self.assertEqual(entry["worstCaseTimings"]["firstWindowPaintMs"]["max"], 25000.0)
                 self.assertTrue(entry["passed"])
+
+    def test_response_budget_requires_ordered_request_relative_times(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for idx, (paint, contact, response) in enumerate((
+                (100, 200, 180000), (100, 200, None), (100, None, 300),
+                (None, 200, 300), (100, 200, 199), (201, 200, 300),
+            )):
+                folder = _write_run(Path(tmp), str(idx), paint_ms=paint, input_ms=contact, response_ms=response)
+                record = load_run_record(folder)
+                self.assertTrue(record["singleRunGraphicsPass"])
+                self.assertFalse(record["responseWithinBudget"])
+                self.assertFalse(record["singleRunPass"])
+
+    def test_backend_and_full_boot_evidence_must_match(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_run(Path(tmp), "gpu")
+            self.assertEqual(load_run_record(folder)["gpuBackend"], "d3d12")
+            log = folder / "startup.stderr.log"
+            raw = log.read_text()
+            log.write_text(raw.replace("backend=d3d12", "backend=dcomp"))
+            self.assertEqual(load_run_record(folder)["gpuBackend"], "dcomp")
+            log.write_text(raw.replace("divisor=1", "divisor=4"))
+            self.assertFalse(load_run_record(folder)["singleRunPass"])
+            log.write_text(raw)
+            path = folder / "phase5a.json"
+            report = json.loads(path.read_text())
+            for change in ({"disableMissingJobs": True}, {"disabledJobs": {"x": True}}, {"preparedHomePrefs": True}):
+                path.write_text(json.dumps(report | change))
+                self.assertFalse(load_run_record(folder)["singleRunPass"])
+            report["windowPaint"]["version"] += 1
+            path.write_text(json.dumps(report))
+            record = load_run_record(folder)
+            self.assertFalse(record["gpuZeroUpload"])
+            self.assertIsNone(record["gpuBackend"])
+            self.assertFalse(record["singleRunPass"])
+
+    def test_lsd_progress_is_per_verified_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_run(Path(tmp), "stores")
+            path = folder / "phase5a.json"
+            report = json.loads(path.read_text())
+            attempts = [
+                dict(pid=1, imageVerified=False, cacheRenameLines={"main": 12}),
+                dict(pid=110, imageVerified=True, cacheRenameLines={"systemDataOnly": 24293},
+                     bundleScans={"Applications": {"distinctInfoPlists": 76},
+                                  "System/Library/ExtensionKit/Extensions": {"distinctInfoPlists": 179}}),
+            ]
+            report["services"] = {"com.apple.lsd": {"attempts": attempts}}
+            path.write_text(json.dumps(report))
+            first = load_run_record(folder)["launchServices"]
+            self.assertEqual(first["appOpens"], 76)
+            self.assertFalse(first["storeRenamed"])
+            self.assertEqual(first["attempts"][0]["systemDataOnlyRenameLine"], 24293)
+            attempts.append(dict(pid=111, imageVerified=True, cacheRenameLines={"main": 89}))
+            path.write_text(json.dumps(report))
+            record = load_run_record(folder)
+            self.assertIsNone(record["launchServices"]["storeRenamed"])
+            self.assertEqual(len(record["launchServices"]["attempts"]), 2)
+            md = render_markdown(aggregate_acceptance([record]))
+            self.assertIn("| 110 | 76 | 179 | 24293 | — |", md)
+            self.assertIn("| 111 | 0 | 0 | — | 89 |", md)
 
     def test_rejects_mixing_clock_divisors(self):
         with tempfile.TemporaryDirectory() as tmp:

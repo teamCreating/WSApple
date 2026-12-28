@@ -86,8 +86,7 @@ def parse_latency_markers(
 ) -> dict[str, Any]:
     """Parse real host tick/monotonic/HID markers and compute strict D2 operability.
 
-    Tick deltas (``GetTickCount64`` in ``startup.stderr.log``) are kept separate
-    from ``monotonic_ns`` fields sourced from ``phase5a.json["timing"]``.
+    Keep window-relative log deltas separate from request-relative timings.
     """
     clock_divisor: int | None = None
     window_start_tick: int | None = None
@@ -95,10 +94,9 @@ def parse_latency_markers(
     adapter: dict[str, Any] | None = None
     panel_frame: dict[str, Any] | None = None
     system_paint: dict[str, Any] | None = None
-    last_painted_by_key: dict[tuple[int, int, int, str], dict[str, Any]] = {}
+    pending_paint = None
     matched_scanout: dict[str, Any] | None = None
     first_scanout_tick: int | None = None
-    first_scanout_seq: int | None = None
     hid_contacts: list[dict[str, int]] = []
     hid_swipes: list[int] = []
     shutdown: dict[str, Any] | None = None
@@ -128,8 +126,7 @@ def parse_latency_markers(
                     "sequence": int(m[7]),
                 }
         if m := _GPU_PAINTED_RE.search(line):
-            key = (int(m[1]), int(m[2]), int(m[3]), m[4])
-            last_painted_by_key[key] = {
+            pending_paint = {
                 "pid": int(m[1]),
                 "sequence": int(m[2]),
                 "surface": int(m[3]),
@@ -161,8 +158,11 @@ def parse_latency_markers(
             tick = int(m[6])
             if first_scanout_tick is None:
                 first_scanout_tick = tick
-                first_scanout_seq = seq
-            if saw_input and first_scanout_seq is not None and seq > first_scanout_seq:
+            # The desktop emits one GPU marker immediately before its scanout.
+            # Never carry an unmatched paint into a later surface or process.
+            paint, pending_paint = pending_paint, None
+            if (saw_input and matched_scanout and seq > matched_scanout["sequence"]
+                    and int(m[1]) == matched_scanout["pid"] and int(m[2]) == matched_scanout["version"]):
                 if after_input_scanout_seq is None:
                     after_input_scanout_seq = seq
             if matched_scanout is None and panel_frame is not None:
@@ -176,9 +176,9 @@ def parse_latency_markers(
                 )
                 if stamp == expected:
                     gpu_match = None
-                    if adapter is not None and adapter["scanout"]:
-                        gkey = (expected[0], seq, expected[3], adapter["luid"])
-                        gpu_match = last_painted_by_key.get(gkey)
+                    if (adapter and adapter["scanout"] and paint and paint["luid"] == adapter["luid"]
+                            and (paint["pid"], paint["sequence"], paint["surface"]) == (stamp[0], seq, stamp[3])):
+                        gpu_match = paint
                     elapsed_ms = (
                         tick - window_start_tick
                         if window_start_tick is not None and tick >= window_start_tick
@@ -230,11 +230,13 @@ def parse_latency_markers(
 
     rt = settings_round_trip or {}
     round_trip_verified = bool(rt.get("roundTripVerified"))
+    # Animation can continue after an input is queued. Keep the next scanout
+    # as a diagnostic only, independent of the guest's response to that input.
     guest_response_observed = bool(
         round_trip_verified
-        or (mono_guest_response_ms is not None and mono_guest_response_ms >= 0)
-        or (after_input_scanout_seq is not None)
-        or any(bool(s.get("firstScanoutAfterDrain")) for s in (window_swipes or ()))
+        or (first_boot_readiness or {}).get("setupLifecycle", {}).get("postSwipeReactivated")
+        or (mono_first_input_ms is not None and mono_guest_response_ms is not None
+            and 0 <= mono_first_input_ms <= mono_guest_response_ms)
     )
 
     screen_state = (first_boot_readiness or {}).get("screenState")
@@ -252,7 +254,8 @@ def parse_latency_markers(
         reasons.append("no-zero-upload-gpu-paint")
     if not input_observed:
         reasons.append(
-            "static-welcome-only" if screen_state in ("welcome", "cover-sheet", "first-boot") else "no-input-observed"
+            "static-welcome-only" if screen_state in ("welcome", "cover-sheet", "welcome-coversheet", "first-boot")
+            else "no-input-observed"
         )
     elif not guest_response_observed:
         reasons.append("queued-input-without-guest-response")
@@ -268,7 +271,7 @@ def parse_latency_markers(
     first_paint_ms = mono_window_paint_ms if mono_window_paint_ms is not None else first_paint_tick_ms
 
     return {
-        "clockSource": "monotonic_ns" if mono_window_paint_ms is not None else "GetTickCount64",
+        "clockSource": mono.get("windowClockSource", "monotonic_ns") if mono_window_paint_ms is not None else "GetTickCount64",
         "bootClockDivisor": clock_divisor,
         "windowStartTick": window_start_tick,
         "gpuProbe": gpu_probe,
@@ -409,6 +412,30 @@ def _summarize_ipa_queue(report: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _launch_services(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep verified lsd attempts separate. A rename alone cannot prove a reply."""
+    service = (report.get("services") or {}).get("com.apple.lsd") or {}
+    attempts = []
+    for attempt in service.get("attempts", []):
+        if not attempt.get("imageVerified"):
+            continue
+        scans = attempt.get("bundleScans") or {}
+        renames = attempt.get("cacheRenameLines") or {}
+        attempts.append({
+            "pid": attempt["pid"],
+            "appOpens": (scans.get("Applications") or attempt.get("applicationScan") or {}).get("distinctInfoPlists", 0),
+            "extensionKitOpens": scans.get("System/Library/ExtensionKit/Extensions", {}).get("distinctInfoPlists", 0),
+            "systemDataOnlyRenameLine": renames.get("systemDataOnly"),
+            "mainRenameLine": renames.get("main"),
+        })
+    # Preserve the summary fields only when the worker is unambiguous.
+    return {
+        "attempts": attempts,
+        "appOpens": attempts[0]["appOpens"] if len(attempts) == 1 else None,
+        "storeRenamed": attempts[0]["mainRenameLine"] is not None if len(attempts) == 1 else None,
+    }
+
+
 def load_run_record(
     folder: Path,
     *,
@@ -427,7 +454,6 @@ def load_run_record(
     resolved_pending_ipa_state = _infer_pending_ipa_state(report, pending_ipa_state)
     ipa_queue_summary = _summarize_ipa_queue(report)
     regression = _read_json(folder / "regression.json") or {}
-    boot_timing = _read_json(folder / "boot-timing.json") or {}
 
     stderr_path = folder / "startup.stderr.log"
     if stderr_path.is_file():
@@ -473,15 +499,31 @@ def load_run_record(
         "firstGuestResponseMs": markers["firstGuestResponseMs"],
     }
 
-    graphics_ok = bool(markers["gpuZeroUpload"])
+    scanout = markers["matchedScanout"] or {}
+    gpu_paint = scanout.get("gpuPaint") or {}
+    same_frame = bool(scanout) and all(
+        (report.get(field) or {}).get(key) == scanout[key]
+        for field in ("panelOutput", "windowPaint")
+        for key in ("pid", "version", "token", "surface", "sequence")
+    )
+    graphics_ok = bool(markers["gpuZeroUpload"] and same_frame)
     panel_verified = bool((report.get("panelOutput") or {}).get("verified"))
     window_verified = bool((report.get("windowPaint") or {}).get("verified"))
-    normal_clock = divisor == 1
+    normal_clock = divisor == 1 and markers["bootClockDivisor"] == 1
     single_run_graphics_pass = bool(within_budget and graphics_ok and panel_verified and window_verified and exit_info["clean"])
-    single_run_operable_pass = bool(single_run_graphics_pass and markers["operable"] and normal_clock)
-
-    ls_summary = boot_timing.get("launchServices") or {}
+    # The raw log delta starts at window creation. Only request-relative timestamps
+    # can certify the complete interval through the first guest response.
+    paint, contact, response = (timings["firstWindowPaintMonotonicMs"], timings["firstInputMs"],
+                                timings["firstGuestResponseMs"])
+    response_in_budget = (paint is not None and contact is not None and response is not None
+                          and 0 <= paint <= contact <= response < max_paint_ms)
     disabled_jobs = report.get("disabledJobs") or {}
+    full_policy = not (disabled_jobs or report.get("disableMissingJobs") or report.get("preparedHomePrefs"))
+    action = mono_raw.get("action")
+    expected_action = "setup-swipe" if mode == "manual" else "settings-to-home"
+    single_run_operable_pass = bool(single_run_graphics_pass and markers["operable"] and normal_clock
+                                    and response_in_budget and full_policy and mode in BOOT_MODES
+                                    and (action is None or action == expected_action))
 
     return {
         "runId": folder.name,
@@ -511,6 +553,8 @@ def load_run_record(
         "requiredCrashes": regression.get("requiredCrashes") or [],
         "gpuProbe": markers["gpuProbe"],
         "gpuProbeOnly": markers["gpuProbeOnly"],
+        "gpuBackend": gpu_paint.get("backend") if same_frame else None,
+        "timedAction": action,
         "gpuZeroUpload": graphics_ok,
         "panelVerified": panel_verified,
         "windowPaintVerified": window_verified,
@@ -523,12 +567,10 @@ def load_run_record(
         "clockSource": markers["clockSource"],
         "timings": timings,
         "withinBudget": within_budget,
+        "responseWithinBudget": response_in_budget,
         "singleRunGraphicsPass": single_run_graphics_pass,
         "singleRunPass": single_run_operable_pass,
-        "launchServices": {
-            "appOpens": ls_summary.get("appOpens") if isinstance(ls_summary, Mapping) else None,
-            "storeRenamed": ls_summary.get("storeRenamed") if isinstance(ls_summary, Mapping) else None,
-        },
+        "launchServices": _launch_services(report),
         "appStatuses": _derive_app_statuses(report, app_statuses),
         "rawRegressionWithinBudget": regression.get("withinBudget"),
     }
@@ -644,7 +686,7 @@ def aggregate_acceptance(
             "Keep normal-clock (divisor=1) and scaled-clock runs strictly separated."
         )
     divisor = divisors[0]
-    normal_clock_eligible = divisor == 1
+    normal_clock_eligible = divisor == 1 and all(r["normalClock"] for r in runs)
 
     # Guard against cross-run cherry-picking: a mode passes ONLY when every
     # repeat individually passes as one complete run.
@@ -835,10 +877,24 @@ def render_markdown(summary: Mapping[str, Any]) -> str:
 
     lines.extend([
         "",
+        "## LaunchServices observations by verified worker",
+        "",
+        "| Run | PID | Applications plists | ExtensionKit plists | SystemDataOnly rename line | Main rename line |",
+        "| --- | ---: | ---: | ---: | ---: | ---: |",
+    ])
+    for run in summary["runs"]:
+        for attempt in run["launchServices"]["attempts"]:
+            lines.append(
+                f"| `{run['runId']}` | {attempt['pid']} | {attempt['appOpens']} | {attempt['extensionKitOpens']} "
+                f"| {attempt['systemDataOnlyRenameLine'] or '—'} | {attempt['mainRenameLine'] or '—'} |"
+            )
+
+    lines.extend([
+        "",
         "## Individual Runs",
         "",
-        "| Run | Mode | IPA state | Div | Exit | First paint | GPU zero-upload | Operable | Non-operable reasons |",
-        "| --- | --- | --- | ---: | --- | ---: | --- | --- | --- |",
+        "| Run | Mode | IPA state | Div | Exit | First paint | Backend | GPU zero-upload | Operable | Timely response | Pass | Non-operable reasons |",
+        "| --- | --- | --- | ---: | --- | ---: | --- | --- | --- | --- | --- | --- |",
     ])
     for run in summary["runs"]:
         reasons = ", ".join(run["nonOperableReasons"]) or "—"
@@ -846,7 +902,8 @@ def render_markdown(summary: Mapping[str, Any]) -> str:
             f"| `{run['runId']}` | `{run['bootMode']}` | `{run['pendingIpaState']}` "
             f"| {run['clockDivisor']} | `{run['exitClassification']['category']}` "
             f"| {_fmt_ms(run['timings']['firstWindowPaintMs'])} "
-            f"| `{run['gpuZeroUpload']}` | `{run['operable']}` | {reasons} |"
+            f"| {run['gpuBackend'] or '—'} | `{run['gpuZeroUpload']}` | `{run['operable']}` "
+            f"| `{run['responseWithinBudget']}` | `{run['singleRunPass']}` | {reasons} |"
         )
     lines.append("")
     return "\n".join(lines)
