@@ -154,7 +154,16 @@ System/Library/Frameworks/QuartzCore.framework
 System/Library/PrivateFrameworks/HDRProcessing.framework
 System/Library/PrivateFrameworks/RenderBox.framework
 System/Library/FeatureFlags/Domain
-Applications/Preferences.app/en.lproj
+Applications/Preferences.app/PlugIns/SettingsImportExtension.appex
+Applications/MobilePhone.app/Extensions/PhoneFocus.appex
+Applications/MobilePhone.app/PlugIns/SpotlightIndexExtension.appex
+Applications/MobilePhone.app/PlugIns/VoicemailMessageNotificationExtension.appex
+System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
+System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
+System/Library/PrivateFrameworks/VisualVoicemail.framework/vmd
+System/Library/PrivateFrameworks/CallHistory.framework/Support/callhistoryd
+System/Library/PrivateFrameworks/CallHistory.framework/Support/CallHistorySyncHelper
+System/Library/PrivateFrameworks/CallIntelligence.framework/callintelligenced
 System/Library/PrivateFrameworks/SpringBoardHome.framework/en.lproj
 System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj
 System/Library/PrivateFrameworks/TextInputUI.framework
