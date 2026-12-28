@@ -408,7 +408,7 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         require(SetEvent(wake.get()) && cadence.signalled(now + 9ms, wake.get()));
         require(cadence.finish(now, now + 9ms, false) == now + 3ms);
         require(cadence.samples == 3 && cadence.overdue == 1 && cadence.pollUs == 19000);
-        InitQueueCadence init;
+        ActiveQueueCadence init;
         require(init.finish(now, now + 1ms) == now + 3ms);
         require(SetEvent(wake.get()) && !init.signalled(wake.get()));
         require(init.finish(now, now + 3ms) == now + 6ms);

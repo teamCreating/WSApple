@@ -27,6 +27,21 @@ class TimingTests(unittest.TestCase):
             self.assertEqual((sample["firstUs"], sample["extraUs"], sample["extraFailed"]), (160000, 9000, 1))
             self.assertEqual((sample["senderQueries"], sample["onceQueries"]), (19, 30))
 
+    def test_board_poll_is_bound_to_the_image_generation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            sample = "iUWPSpringBoardPoll scans=128 overdue=7 poll_us=192000 wakes=5 watched=2000 batches=128\n"
+            image = ("system-image pid=27 parent=1 uid=501 gid=501 version=42 platform=1 "
+                     "path=/System/Library/CoreServices/SpringBoard.app/SpringBoard\n")
+            (root / "workers/27.stderr.log").write_text(
+                sample + image + sample + image.replace("42", "43").replace("SpringBoard", "Other") + sample)
+            report = analyze(root)
+            self.assertIsNone(report["initPoll"])
+            self.assertEqual(list(report["springBoardPolls"]["27"]), ["42"])
+            self.assertEqual(report["springBoardPolls"]["27"]["42"]["line"], 3)
+
     def test_init_trap_intervals(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

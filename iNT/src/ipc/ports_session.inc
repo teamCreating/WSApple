@@ -30,7 +30,7 @@ struct SessionReply {
 std::map<uint32_t, SessionReply> sessionOnce;
 Clock::time_point sessionPoll = Clock::time_point::max();
 BootQueueCadence queueCadence;
-InitQueueCadence initCadence;
+ActiveQueueCadence activeCadence;
 bool idleBootPolling = false;
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
@@ -954,9 +954,9 @@ struct BootWatch { uint32_t name; Port* port; };
 
 bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable, bool first) {
     bool idle = true;
-    if (initCadence.enabled) {
-        ++initCadence.batches;
-        initCadence.watched += batch.size();
+    if (activeCadence.enabled) {
+        ++activeCadence.batches;
+        activeCadence.watched += batch.size();
     }
     uint32_t names[SessionIpc::maxBootPoll], fields[SessionIpc::maxBootPoll], counts[2 * SessionIpc::maxBootPoll];
     for (size_t i = 0; i < batch.size(); ++i) {
@@ -969,15 +969,15 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
                 SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
     }
-    const bool timed = trace && initCadence.enabled;
+    const bool timed = trace && activeCadence.enabled;
     const auto start = timed ? Clock::now() : Clock::time_point{};
     const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
     if (timed) {
-        auto& cost = first ? initCadence.first : initCadence.extra;
+        auto& cost = first ? activeCadence.first : activeCadence.extra;
         ++cost.calls;
         cost.elapsedUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
         cost.failed += !mixed;
-        initCadence.senderQueries += std::count(fields, fields + batch.size(), SessionIpc::queueAndSenders);
+        activeCadence.senderQueries += std::count(fields, fields + batch.size(), SessionIpc::queueAndSenders);
     }
     // Older bridges report zero for send-only names. Query their type separately.
     const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
@@ -1019,8 +1019,8 @@ void pollShared(uint32_t requested = 0) {
     const auto now = Clock::now();
     if (!requested && now < sessionPoll) {
         // A runnable worker may never enter the scheduler's event wait.
-        if (initCadence.enabled) {
-            if (!initCadence.signalled(session.wakeEvent())) return;
+        if (activeCadence.enabled) {
+            if (!activeCadence.signalled(session.wakeEvent())) return;
         } else {
             if (!idleBootPolling || !queueCadence.signalled(now, session.wakeEvent())) return;
             ++queueCadence.wakes;
@@ -1029,7 +1029,7 @@ void pollShared(uint32_t requested = 0) {
     }
     if (requested) queueCadence.reset();
     if (!requested) {
-        initCadence.cooling = false;
+        activeCadence.cooling = false;
         sessionPoll = Clock::time_point::max();
     }
     auto next = now + std::chrono::milliseconds(3);
@@ -1040,15 +1040,15 @@ void pollShared(uint32_t requested = 0) {
         auto name = (it++)->first;
         if (deathNotices.contains(name)) {
             watchedOnce = true;
-            if (initCadence.enabled) ++initCadence.onceQueries;
+            if (activeCadence.enabled) ++activeCadence.onceQueries;
             sessionPoll = next;
             refreshSharedName(name);
         }
     }
-    // Only expanded init has hundreds of watches per sweep. Negotiate the
+    // Expanded launchd and SpringBoard can have large watch lists. Negotiate the
     // larger mixed snapshot without changing legacy status calls.
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
-    const auto capacity = initCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
+    const auto capacity = activeCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
     bool idle = !watchedOnce && senders.empty();
     bool firstBatch = true;
@@ -1352,15 +1352,16 @@ void pollShared(uint32_t requested = 0) {
         if (pending > 1) port.pendingMessages = pending - 1;
     }
     if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch);
-    if (initCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
-        auto& c = initCadence;
+    if (activeCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
+        auto& c = activeCadence;
         sessionPoll = c.finish(now, Clock::now());
         if (inheritedNotificationPoll > now)
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         if (trace && c.scans % 128 == 0)
-            std::fprintf(stderr, "\niUWPInitPoll scans=%llu overdue=%llu poll_us=%llu wakes=%llu "
+            std::fprintf(stderr, "\niUWP%sPoll scans=%llu overdue=%llu poll_us=%llu wakes=%llu "
                          "watched=%llu batches=%llu first=%llu first_us=%llu first_failed=%llu "
                          "extra=%llu extra_us=%llu extra_failed=%llu senders=%llu once=%llu\n",
+                         selfPid == 1 ? "Init" : "SpringBoard",
                          c.scans, c.overdue, c.pollUs, c.wakes, c.watched, c.batches,
                          c.first.calls, c.first.elapsedUs, c.first.failed,
                          c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);

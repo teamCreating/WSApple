@@ -70,10 +70,10 @@ struct BootQueueCadence {
     }
 };
 
-// A large launchd namespace can take longer than the polling period to
+// A large launchd or SpringBoard namespace can take longer than the polling period to
 // enumerate. Only a completed, overdue sweep gets a new interval. A real
 // session wake can preempt it, and targeted receives never use this path.
-struct InitQueueCadence {
+struct ActiveQueueCadence {
     using Clock = std::chrono::steady_clock;
     bool enabled = false, cooling = false;
     unsigned long long scans = 0, overdue = 0, pollUs = 0, wakes = 0, watched = 0, batches = 0;
@@ -2417,7 +2417,7 @@ public:
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
     void enableIdleBootPolling() { idleBootPolling = true; }
-    void enableInitBootPolling() { initCadence.enabled = true; }
+    void enableActiveBootPolling() { activeCadence.enabled = true; }
     void messageSignalled() { ++queueCadence.wakes; queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;

@@ -21,6 +21,7 @@ INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_
                        rb"(?: first=(\d{1,20}) first_us=(\d{1,20}) first_failed=(\d{1,20})"
                        rb" extra=(\d{1,20}) extra_us=(\d{1,20}) extra_failed=(\d{1,20})"
                        rb" senders=(\d{1,20}) once=(\d{1,20}))?")
+BOARD_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPSpringBoardPoll"))
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
@@ -43,7 +44,24 @@ def cpu_sample(line):
     return dict(zip(CPU_FIELDS, map(int, match.groups()))) if match else None
 
 
+def active_poll(m, number):
+    sample = None
+    scans, overdue, micros, wakes, watched, batches = map(int, m.groups()[:6])
+    if scans and overdue <= scans and batches <= watched:
+        sample = dict(scans=scans, overdue=overdue, pollUs=micros, wakes=wakes,
+                         watched=watched, batches=batches, meanUs=round(micros / scans, 2),
+                         line=number)
+        if m[7] is not None:
+            first, first_us, failed, extra, extra_us, missed, senders, once = map(int, m.groups()[6:])
+            if first + extra == batches and failed <= first and missed <= extra and senders <= watched:
+                sample.update(first=first, firstUs=first_us, firstFailed=failed,
+                                 extra=extra, extraUs=extra_us, extraFailed=missed,
+                                 senderQueries=senders, onceQueries=once)
+    return sample
+
+
 def workers(folder):
+    board_polls = {}
     identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
@@ -58,6 +76,9 @@ def workers(folder):
                     if (match and match[1] == pid and match.group(2, 3, 4) == ("1", "501", "501")
                             and match[6] == "1" and match[7] == TARGETS["com.apple.SpringBoard"]):
                         identities.add((int(pid), int(match[5])))
+                elif version and line.startswith(b"iUWPSpringBoardPoll ") and (int(pid), version) in identities:
+                    if (m := BOARD_POLL.fullmatch(line.rstrip())) and (sample := active_poll(m, number)):
+                        board_polls.setdefault(pid, {})[str(version)] = sample
                 elif line.startswith(b"iUWPBootPoll ") and (m := POLL.fullmatch(line.rstrip())):
                     keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered")
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
@@ -74,7 +95,7 @@ def workers(folder):
                             entry.update(line=number, result=int(m[2]))
                             if m[3]:
                                 entry.update(lockMs=int(m[3]), replyMs=int(m[4]), status=int(m[5]))
-    return identities, snapshots, cpu, loads, clears
+    return identities, snapshots, cpu, loads, clears, board_polls
 
 
 def counts():
@@ -97,7 +118,7 @@ def spawn_pressure(folder):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads, clears = workers(folder)
+    identities, snapshots, cpu, loads, clears, board_polls = workers(folder)
     probe = None
     windows = {}
     init_traps = {}
@@ -109,17 +130,7 @@ def analyze(folder):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
             elif m := INIT_POLL.fullmatch(line.rstrip()):
-                scans, overdue, micros, wakes, watched, batches = map(int, m.groups()[:6])
-                if scans and overdue <= scans and batches <= watched:
-                    init_poll = dict(scans=scans, overdue=overdue, pollUs=micros, wakes=wakes,
-                                     watched=watched, batches=batches, meanUs=round(micros / scans, 2),
-                                     line=number)
-                    if m[7] is not None:
-                        first, first_us, failed, extra, extra_us, missed, senders, once = map(int, m.groups()[6:])
-                        if first + extra == batches and failed <= first and missed <= extra and senders <= watched:
-                            init_poll.update(first=first, firstUs=first_us, firstFailed=failed,
-                                             extra=extra, extraUs=extra_us, extraFailed=missed,
-                                             senderQueries=senders, onceQueries=once)
+                init_poll = active_poll(m, number) or init_poll
             elif m := INIT_TRAP.fullmatch(line.rstrip()):
                 end, trap, calls, total, peak = map(int, m.groups())
                 if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:
@@ -164,7 +175,7 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
-                initPoll=init_poll, initTraps=init_traps,
+                initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,
                 initTrapScope="Completed launchd invokes in sampled intervals only. Wall time includes host "
                               "preemption and trace output. Peak timestamp is the sample end.",
                 spawnPressure=spawn_pressure(folder),

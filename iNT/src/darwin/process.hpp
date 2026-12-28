@@ -3780,7 +3780,7 @@ public:
         if (paths.init || paths.systemParent) {
             if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher) {
                 ports.enableServiceLauncher();
-                if (children && children->limit() > 64) ports.enableInitBootPolling();
+                if (children && children->limit() > 64) ports.enableActiveBootPolling();
             }
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
@@ -3856,6 +3856,7 @@ public:
                         paths.bootTrust->matchesSystemLaunchProfile()) {
                         idleWorkingSet.role = system_process::BootRole::display;
                         ports.enableForegroundReceiver();
+                        if (children && children->limit() > 64) ports.enableActiveBootPolling();
                     }
                     if (paths.systemService && children && children->panel && executablePath == "/usr/libexec/backboardd" &&
                         paths.signing.identifier == "com.apple.backboardd" && credentials->uid == 501 &&
