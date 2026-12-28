@@ -1048,8 +1048,7 @@ void pollShared(uint32_t requested = 0) {
     // Only expanded init has hundreds of watches per sweep. Negotiate the
     // larger mixed snapshot without changing legacy status calls.
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
-    const auto capacity = initCadence.enabled && SessionIpc::wideBootPoll() ?
-                          SessionIpc::maxBootPoll : SessionIpc::maxStatuses;
+    const auto capacity = initCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
     bool idle = !watchedOnce && senders.empty();
     bool firstBatch = true;

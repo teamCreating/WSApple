@@ -389,17 +389,25 @@ public:
         static const bool supported = GetProcAddress(bootBridge(), "phase3_boot_send_watch_v1") != nullptr;
         return supported;
     }
-    static constexpr uint32_t maxBootPoll = 1024;
+    static constexpr uint32_t maxBootPoll = 2048;
     using BootPollFn = uint32_t(*)(void*, const uint32_t*, const uint32_t*, uint32_t*, uint32_t);
-    static BootPollFn wideBootPoll() {
-        static auto read = std::bit_cast<BootPollFn>(GetProcAddress(bootBridge(), "phase3_boot_poll_1024_v1"));
-        return read;
+    struct BootPollApi { BootPollFn read; uint32_t capacity; };
+    static BootPollApi wideBootPoll() {
+        static const auto api = [] {
+            auto bridge = bootBridge();
+            if (auto read = GetProcAddress(bridge, "phase3_boot_poll_2048_v1"))
+                return BootPollApi{std::bit_cast<BootPollFn>(read), maxBootPoll};
+            if (auto read = GetProcAddress(bridge, "phase3_boot_poll_1024_v1"))
+                return BootPollApi{std::bit_cast<BootPollFn>(read), 1024};
+            return BootPollApi{nullptr, maxStatuses};
+        }();
+        return api;
     }
     bool bootPoll(const uint32_t* names, const uint32_t* fields, uint32_t* results, uint32_t count) {
         if (!queuedReceives() || !count || count > maxBootPoll) return false;
         if (count > maxStatuses) {
             auto wide = wideBootPoll();
-            return wide && !wide(task, names, fields, results, count);
+            return count <= wide.capacity && wide.read && !wide.read(task, names, fields, results, count);
         }
         static auto read = std::bit_cast<BootPollFn>(GetProcAddress(bootBridge(), "phase3_boot_poll"));
         return read && !read(task, names, fields, results, count);

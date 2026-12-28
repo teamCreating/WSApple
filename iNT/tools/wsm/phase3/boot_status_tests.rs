@@ -65,7 +65,11 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
     let audit = task.0.last_boot_audit();
     let sender = task.0.last_sender();
     assert_eq!(unsafe {
-        let poll = if names.len() > BOOT_STATUS_LIMIT { phase3_boot_poll_1024_v1 } else { phase3_boot_poll };
+        let poll = match names.len() {
+            0..=BOOT_STATUS_LIMIT => phase3_boot_poll,
+            257..=1024 => phase3_boot_poll_1024_v1,
+            _ => phase3_boot_poll_2048_v1,
+        };
         poll(task, names.as_ptr(), flags.as_ptr(), rows.as_mut_ptr().cast(), names.len() as u32)
     }, 0);
     assert_eq!(task.0.last_boot_audit(), audit);
@@ -174,6 +178,7 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
     assert_eq!(read_poll(&mut root, &[dest], &[3]), [[1 << 20, 0]]);
     assert_eq!(read_poll(&mut child, &[once; BOOT_STATUS_LIMIT], &[2; BOOT_STATUS_LIMIT]),
                [[1 << 18, 0]; BOOT_STATUS_LIMIT]);
+    assert_eq!(read_poll(&mut child, &[once; 1024], &[2; 1024]), [[1 << 18, 0]; 1024]);
     assert_eq!(read_poll(&mut child, &[once; BOOT_POLL_LIMIT], &[2; BOOT_POLL_LIMIT]),
                [[1 << 18, 0]; BOOT_POLL_LIMIT]);
 }
@@ -189,7 +194,9 @@ fn boot_bootstrap_poll_rejects_invalid_requests_without_partial_output() {
     assert!(kernel.boot_poll(id, &names, &[0]).is_err());
     assert!(kernel.boot_poll(id, &names, &[0, 4]).is_err());
     assert_ne!(unsafe { phase3_boot_poll(&mut *root, &name, &0, out.as_mut_ptr(), 257) }, 0);
+    assert_ne!(unsafe { phase3_boot_poll_1024_v1(&mut *root, &name, &0, out.as_mut_ptr(), 1025) }, 0);
     for len in [0, BOOT_POLL_LIMIT + 1] {
+        assert_ne!(unsafe { phase3_boot_poll_2048_v1(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);
         assert_ne!(unsafe { phase3_boot_poll_1024_v1(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);
         assert!(kernel.boot_poll(id, &vec![name; len], &vec![0; len]).is_err());
         assert_ne!(unsafe { phase3_boot_poll(&mut *root, &name, &0, out.as_mut_ptr(), len as u32) }, 0);

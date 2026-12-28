@@ -32,7 +32,7 @@ pub const BOOT_IMAGE_LIMIT: usize = 100 * 1024;
 pub const BOOT_STATUS_LIMIT: usize = 256;
 // Only mixed boot snapshots have a larger negotiated transport. The
 // legacy status API and per-object send-watch capacity remain unchanged.
-pub const BOOT_POLL_LIMIT: usize = 1024;
+pub const BOOT_POLL_LIMIT: usize = 2048;
 const BOOT_SEND_WATCH: u32 = 0x103;
 
 // Darwin packs Mach structs on 4-byte boundaries even for 64-bit tasks.

@@ -424,6 +424,18 @@ pub unsafe extern "C" fn phase3_boot_poll(
 pub unsafe extern "C" fn phase3_boot_poll_1024_v1(
     task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
 ) -> u32 {
+    if count > 1024 { return super::INVALID; }
+    unsafe { phase3_boot_poll_2048_v1(task, names, flags, results, count) }
+}
+
+/// Mixed readiness snapshot for up to 2048 names on the same boot task.
+///
+/// # Safety
+/// The task and input/output buffers must satisfy phase3_boot_poll's contract.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_poll_2048_v1(
+    task: *mut Task, names: *const u32, flags: *const u32, results: *mut u32, count: u32,
+) -> u32 {
     if task.is_null() || names.is_null() || flags.is_null() || results.is_null() ||
         !(1..=BOOT_POLL_LIMIT).contains(&(count as usize)) {
         return super::INVALID;
