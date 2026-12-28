@@ -91,6 +91,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import IPC_WAKE_FIX
         self.check_candidate_bridge("--ipc-wake-fix", IPC_WAKE_FIX)
 
+    def test_boot_attach_fix_requires_matched_bridge(self):
+        from boot_24c69 import BOOT_ATTACH_FIX
+        self.check_candidate_bridge("--boot-attach-fix", BOOT_ATTACH_FIX)
+
     def test_symptomsd_requires_matched_bridge(self):
         from boot_24c69 import SYMPTOMSD_IPC
         self.check_candidate_bridge("--symptomsd-role", SYMPTOMSD_IPC)
@@ -137,11 +141,13 @@ class ScanoutTests(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_ID"),
                              "5b9175" if option in ("--handoff-wake", "--compact-staging", "--rpc-routes",
                                                         "--send-watch", "--transfer-routes", "--sender-hints",
-                                                        "--symptomsd-role", "--ipc-wake-fix") else None)
+                                                        "--symptomsd-role", "--ipc-wake-fix",
+                                                        "--boot-attach-fix") else None)
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_FILE"),
                              str(evidence / "boot-routes.log") if option in ("--send-watch", "--transfer-routes",
                                                                              "--sender-hints", "--symptomsd-role",
-                                                                             "--ipc-wake-fix") else None)
+                                                                             "--ipc-wake-fix",
+                                                                             "--boot-attach-fix") else None)
 
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):
