@@ -1127,7 +1127,9 @@ class BootEvidence(unittest.TestCase):
             self.assertNotIn("IUWP_BOOT_IPC_TRACE", env)
             self.assertNotIn("IUWP_SUPERVISED", env)
             self.assertEqual(command[command.index("--network") + 1], "off")
-            self.assertEqual(command[command.index("--system-data") + 1], self.evidence / "var")
+            data = (Path(extra[extra.index("--fresh-data-dir") + 1]) if "--fresh-data-dir" in extra
+                    else self.evidence / "var")
+            self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
             self.assertIn("--trace", command)
             self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
@@ -1763,6 +1765,20 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(report["timedOut"])
         self.assertIsNone(report["runtimeExitCode"])
         self.assertTrue(report["targetImagesVerified"])
+
+    def test_fresh_data_volume_is_independent(self):
+        data = self.folder / "guest"
+        with patch.object(subprocess, "run") as run:
+            for invalid in (self.folder, self.root / "guest", self.evidence, self.evidence / "var"):
+                with self.assertRaises(SystemExit):
+                    phase5a.main([*self.args, "--fresh-data-dir", str(invalid)])
+            run.assert_not_called()
+        self.assertFalse(self.evidence.exists())
+        code, report = self.run_collector("--fresh-data-dir", str(data))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["systemData"], str(data))
+        self.assertTrue(data.is_dir())
+        self.assertFalse((self.evidence / "var").exists())
 
     def test_requires_new_directory_outside_firmware(self):
         self.evidence.mkdir()

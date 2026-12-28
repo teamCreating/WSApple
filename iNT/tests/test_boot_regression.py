@@ -47,6 +47,12 @@ class ScanoutTests(unittest.TestCase):
             self.assertIn("--track-installed-daemons", options)
             self.assertEqual("--disable-missing-jobs" in options, not expanded)
 
+    def test_pinned_boot_does_not_relocate_data(self):
+        with patch("sys.argv", ["boot", "run", "--fresh-data-dir", "volume"]), contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                main()
+        self.assertIn("--fresh-data-dir requires --expanded-services", err.getvalue())
+
     def test_expanded_process_budget(self):
         for limit in (144, 160, 176, 192, 224):
             self.assertEqual(service_options(True, limit),

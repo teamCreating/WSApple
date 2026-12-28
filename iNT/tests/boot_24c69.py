@@ -197,7 +197,10 @@ def main():
                         help="revalidate cached Mach sender locations and trace transfer routes")
     parser.add_argument("--transfer-routes", action="store_true",
                         help="trace the outer receiver of in-transit Mach rights")
+    parser.add_argument("--fresh-data-dir", type=Path, help="separate new volume for expanded cold boots")
     args = parser.parse_args()
+    if args.fresh_data_dir and not args.expanded_services:
+        parser.error("--fresh-data-dir requires --expanded-services")
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
     variants = (args.short_scans, args.handoff_wake, args.compact_staging, args.rpc_routes, args.send_watch,
@@ -275,6 +278,8 @@ def main():
                "--boot-clock-divisor", "4", "--instruction-limit", "600000000000",
                "--timeout-ms", "240000", "--prepare-log-dirs", "--prepare-user-dirs", "--prepare-bgra8",
                *service_options(args.expanded_services, args.expanded_process_limit)]
+    if args.fresh_data_dir:
+        command.extend(["--fresh-data-dir", args.fresh_data_dir])
     if args.evidence.exists():
         parser.error("Use a fresh evidence directory")
     run = subprocess.run(command, env=env)

@@ -2209,6 +2209,8 @@ def main(argv=None):
     parser.add_argument("--host", type=Path, default=default_host())
     parser.add_argument("--host-model", type=str.strip, help="Windows machine label for the report")
     parser.add_argument("--guest-model", type=str.strip, help="iOS device and board label for the report")
+    parser.add_argument("--fresh-data-dir", type=Path,
+                        help="create the guest data volume separately from evidence on a new path")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
@@ -2256,6 +2258,11 @@ def main(argv=None):
     if folder.is_relative_to(root):
         parser.error("--evidence-dir must be outside the firmware")
     data, workers = folder / "var", folder / "workers"
+    if args.fresh_data_dir:
+        data = args.fresh_data_dir.resolve()
+        if (data.is_relative_to(root) or data.is_relative_to(folder) or folder.is_relative_to(data)
+                or data.exists() or not data.parent.is_dir()):
+            parser.error("--fresh-data-dir requires a new sibling or separate location outside firmware and evidence")
     try:
         folder.mkdir(parents=True)
         data.mkdir()
