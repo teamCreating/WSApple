@@ -296,16 +296,14 @@ impl State {
             let count = self.ports[&id].make_send_count;
             let seq = self.serial();
             if let Some(port) = self.ports.get_mut(&target) {
-                port.queue
-                    .push_back(Message::name_notification(seq, count, 70));
+                port.enqueue(Message::name_notification(seq, count, 70));
             }
         }
     }
     pub(super) fn send_possible(&mut self, target: Id, name: u32) {
         let seq = self.serial();
         if let Some(dest) = self.ports.get_mut(&target) {
-            dest.queue
-                .push_back(Message::name_notification(seq, name, 66));
+            dest.enqueue(Message::name_notification(seq, name, 66));
         }
     }
 
