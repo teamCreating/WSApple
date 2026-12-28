@@ -22,6 +22,22 @@ class TimingTests(unittest.TestCase):
             self.assertEqual((data["endMs"], data["charged"]), (5000, 1234))
             self.assertEqual(data["traps"][220]["calls"], 60)
 
+    def test_provider_costs_follow_verified_exec_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            image = "system-image pid=14 parent=1 uid=0 gid=0 version=33 platform=1 path=/usr/sbin/cfprefsd\n"
+            row = "iUWPProviderTrap end_ms=5020 trap=95 calls=4 total_us=15200 peak_us=12000\n"
+            (root / "workers/14.stderr.log").write_text(
+                row + image.replace("platform=1", "platform=0") + row + image + row + row +
+                row.replace("12000", "19000") + image.replace("cfprefsd", "other") + row)
+            result = analyze(root)
+            self.assertEqual(result["launchServices"], {})
+            entry = result["indexProviders"]["14"]["33"]
+            self.assertEqual(entry["path"], "/usr/sbin/cfprefsd")
+            self.assertEqual(entry["traps"][95], dict(calls=8, totalUs=30400, peakUs=12000, peakEndMs=5020))
+
     def test_server_lock_windows_are_deltas(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

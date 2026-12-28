@@ -28,6 +28,10 @@ FOREGROUND_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPFo
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 LSD_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPLsdTrap"))
+PROVIDER_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPProviderTrap"))
+PROVIDERS = {SERVICES[label] for label in (
+    "com.apple.cfprefsd.xpc.daemon", "com.apple.mobile.installd", "com.apple.iconservices.iconservicesagent",
+    "com.apple.containermanagerd", "com.apple.containermanagerd.system")}
 LSD_BUDGET = re.compile(rb"iUWPLsdBudget end_ms=(\d{1,20}) charged=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
               "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
@@ -104,26 +108,32 @@ def add_trap(traps, m):
 
 
 def workers(folder):
-    lsd_samples = {}
+    lsd_samples, providers = {}, {}
     board_polls, foreground_polls = {}, {}
     identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
             continue
-        version = app = lsd = None
+        version = app = lsd = provider = None
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
                 if line.startswith(b"system-image "):
                     match = IMAGE.fullmatch(line.rstrip().decode(errors="replace"))
                     version = int(match[5]) if match and match[1] == pid else None
-                    app = lsd = None
+                    app = lsd = provider = None
+                    if version and match[2] == "1" and match[6] == "1" and match[7] in PROVIDERS:
+                        provider = match[7]
                     if version and match[2] == "1" and match[6] == "1" and match[7] == SERVICES["com.apple.lsd"]:
                         lsd = lsd_samples.setdefault(pid, {}).setdefault(str(version), dict(traps={}))
                     if version and match.group(2, 3, 4) == ("1", "501", "501") and match[6] == "1":
                         if match[7] == TARGETS["com.apple.SpringBoard"]:
                             identities.add((int(pid), version))
                         app = APP_PATHS.get(match[7])
+                elif provider and line.startswith(b"iUWPProviderTrap "):
+                    if m := PROVIDER_TRAP.fullmatch(line.rstrip()):
+                        entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))
+                        add_trap(entry["traps"], m)
                 elif lsd is not None and line.startswith(b"iUWPLsd"):
                     if m := LSD_TRAP.fullmatch(line.rstrip()):
                         add_trap(lsd["traps"], m)
@@ -153,7 +163,7 @@ def workers(folder):
                             entry.update(line=number, result=int(m[2]))
                             if m[3]:
                                 entry.update(lockMs=int(m[3]), replyMs=int(m[4]), status=int(m[5]))
-    return identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples
+    return identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples, providers
 
 
 def counts():
@@ -191,7 +201,7 @@ def add_server_poll(server_polls, m):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples = workers(folder)
+    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples, providers = workers(folder)
     probe = None
     windows = {}
     init_traps = {}
@@ -250,7 +260,7 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
-                launchServices=lsd_samples,
+                launchServices=lsd_samples, indexProviders=providers,
                 launchServicesScope="Per image, cumulative instruction charges and sampled trap durations "
                                     "in wall time including preemption. Excludes unsampled tail.",
                 initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,

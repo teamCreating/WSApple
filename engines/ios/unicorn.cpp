@@ -145,7 +145,7 @@ class Engine final : public Memory {
     // The PID 1 samples cover completed invokes only. Do not attribute a
     // later scheduler wait or a reply on another thread to the sending trap.
     struct TrapCost { uint64_t calls = 0, total = 0, peak = 0; };
-    bool profileTraps = false, profileLsd = false;
+    bool profileTraps = false, profileLsd = false, profileProvider = false;
     uint64_t imageBudget = 0;
     std::map<int32_t, TrapCost> bootTraps;
     void recordBootSample() noexcept {
@@ -180,7 +180,8 @@ class Engine final : public Memory {
         for (auto& [number, cost] : bootTraps) {
             if (!cost.calls) continue;
             std::fprintf(stderr, "%s end_ms=%llu trap=%d calls=%llu total_us=%llu peak_us=%llu\n",
-                         profileLsd ? "iUWPLsdTrap" : "iUWPInitTrap", ms(now - t.start), int(number), (unsigned long long)cost.calls,
+                         profileLsd ? "iUWPLsdTrap" : profileProvider ? "iUWPProviderTrap" : "iUWPInitTrap",
+                         ms(now - t.start), int(number), (unsigned long long)cost.calls,
                          (unsigned long long)(cost.total / 1000), (unsigned long long)(cost.peak / 1000));
             cost = {};
         }
@@ -870,7 +871,15 @@ public:
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
         profileLsd = timed && trace && paths.systemService && paths.signing.identifier == "com.apple.lsd";
-        profileTraps = timed && trace && (paths.init || profileLsd);
+        // Time the RPC providers that block the first application map. Keep
+        // the pinned boot profile and uninstrumented launches unchanged.
+        const auto& identifier = paths.signing.identifier;
+        profileProvider = timed && trace && paths.systemService && paths.systemChildren &&
+                          paths.systemChildren->limit() > 64 &&
+                          (identifier == "com.apple.cfprefsd" || identifier == "com.apple.installd" ||
+                           identifier == "com.apple.iconservicesagent" || identifier == "com.apple.containermanagerd" ||
+                           identifier == "com.apple.containermanagerd_system");
+        profileTraps = timed && trace && (paths.init || profileLsd || profileProvider);
         if (timed && trace && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Hundreds of independent daemon CPUs can retain translated code
