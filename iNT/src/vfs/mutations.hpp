@@ -235,9 +235,9 @@ struct Item : inbox::Entry {
 };
 
 inline int remove(const std::filesystem::path& home, std::string_view path, bool directory, bool systemData,
-                  const DirectoryCheck& check = {}) {
+                  const DirectoryCheck& check = {}, MountRoots* roots = nullptr) {
     Path p(systemData);
-    if (int e = p.resolve(home, path, nullptr, false, check)) return e;
+    if (int e = p.resolve(home, path, roots, false, check)) return e;
     Item item;
     if (int e = item.lookup(p)) return e;
     if (item.directory() != directory) return directory ? ENOTDIR_ : EISDIR_;
@@ -269,17 +269,17 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
                       std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false,
                       const mutations::DirectoryCheck& check = {},
                       const mutations::DirectoryCheck& addFile = {},
-                      const mutations::DirectoryCheck& addDirectory = {}) {
+                      const mutations::DirectoryCheck& addDirectory = {}, mutations::MountRoots* roots = nullptr) {
     using namespace idroid::darwin;
     mutations::Path oldPath(systemData), newPath(systemData);
-    if (int e = oldPath.resolve(home, from, nullptr, false, check)) return e;
+    if (int e = oldPath.resolve(home, from, roots, false, check)) return e;
     mutations::Item source, target;
     if (int e = source.lookup(oldPath)) return e;
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
     const auto& add = source.directory() ? addDirectory : addFile;
-    if (int e = newPath.resolve(home, to, nullptr, false, add ? add : check)) return e;
+    if (int e = newPath.resolve(home, to, roots, false, add ? add : check)) return e;
     int probe = target.lookup(newPath, true);
     if (probe && probe != ENOENT_) return probe;
     // Darwin checks for a missing swap target before exchanging names.

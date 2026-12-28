@@ -562,6 +562,9 @@ public:
         if (!bootData || !hasSystemData() || (!mounts.credentials.uid && !inherited)) return {};
         return [this, mutation, inherited](HANDLE handle, const BY_HANDLE_FILE_INFORMATION& info, bool parent) -> int {
             using namespace idroid::darwin;
+            // Root needs only the immediate parent's inheritable ACL. Path
+            // resolution still opens and validates every mutable ancestor.
+            if (!parent && !mounts.credentials.uid) return 0;
             BootMemory::FileOwner key{};
             if (!GetFileInformationByHandleEx(handle, FileIdInfo, &key.id, sizeof key.id)) return mutations::error();
             std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
@@ -594,12 +597,12 @@ public:
         if (bootData && hasSystemData()) {
             if (operation != Change::mkdir) {
                 auto e = mutations::remove(dataDirectory(), dataRelative(name), operation == Change::rmdir,
-                                           true, directoryCheck(GroupAcl::deleteChild));
+                                           true, directoryCheck(GroupAcl::deleteChild), &mountRoots);
                 return {uint32_t(e), e != 0};
             }
             mutations::Path item(true);
             GroupAcl inherited;
-            if (int e = item.resolve(dataDirectory(), dataRelative(name), nullptr, false,
+            if (int e = item.resolve(dataDirectory(), dataRelative(name), &mountRoots, false,
                                      directoryCheck(GroupAcl::addDirectory, &inherited)))
                 return {uint32_t(e), true};
             mutations::Item created;
@@ -632,9 +635,9 @@ private:
         mutations::Path paths[2]{mutations::Path(true), mutations::Path(true)};
         mutations::Item probes[2];
         auto check = directoryCheck(GroupAcl::deleteChild | GroupAcl::addFile);
-        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName), nullptr, false, check))
+        if (int e = paths[0].resolve(dataDirectory(), dataRelative(oldName), &mountRoots, false, check))
             return {uint32_t(e), true};
-        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), nullptr, false, check))
+        if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), &mountRoots, false, check))
             return {uint32_t(e), true};
         BootMemory::FileLock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
@@ -703,7 +706,8 @@ public:
         if ((flags & swap) && bootData && hasSystemData()) return swapBootFiles(oldName, newName);
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
                                 flags & exclusive, flags & swap, hasSystemData(), directoryCheck(GroupAcl::deleteChild),
-                                directoryCheck(GroupAcl::addFile), directoryCheck(GroupAcl::addDirectory));
+                                directoryCheck(GroupAcl::addFile), directoryCheck(GroupAcl::addDirectory),
+                                hasSystemData() ? &mountRoots : nullptr);
         if (error) return {uint32_t(error), true};
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.

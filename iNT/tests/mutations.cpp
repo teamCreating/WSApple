@@ -35,6 +35,20 @@ int main() {
     CHECK(dataMkdir(home, "目录") == EEXIST_);
     CHECK(dataMkdir(home, "目录/sub") == 0);
     CHECK(dataMkdir(home, "missing/sub") == ENOENT_);
+    {
+        mutations::MountRoots roots;
+        int visits = 0;
+        auto check = [&](HANDLE, const BY_HANDLE_FILE_INFORMATION&, bool parent) {
+            ++visits;
+            return parent ? EACCES_ : 0;
+        };
+        CHECK(dataRename(home, "目录/sub", "denied", false, false, true, check, {}, {}, &roots) == EACCES_);
+        CHECK(mutations::remove(home, "目录/sub", true, true, check, &roots) == EACCES_);
+        CHECK(visits == 2);
+        CHECK(dataRename(home, "目录", "moved", false, false, true, {}, {}, {}, &roots) == 0);
+        CHECK(mutations::remove(home, "目录/sub", true, true, {}, &roots) == ENOENT_);
+        CHECK(dataRename(home, "moved", "目录", false, false, true, {}, {}, {}, &roots) == 0);
+    }
     CHECK(dataMkdir(home, "other") == 0);
     CHECK(dataRename(home, "other", "目录") == ENOTEMPTY_);
     CHECK(dataRename(home, "目录", "other") == 0);
