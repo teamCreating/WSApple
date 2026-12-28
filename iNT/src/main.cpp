@@ -55,7 +55,8 @@ static void selectMetalBundle(Mounts& paths) {
 }
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
-                            const inbox::Entry* pinned = nullptr) {
+                            const inbox::Entry* pinned = nullptr,
+                            std::string_view appContainer = {}, std::string_view appSigningId = {}) {
     auto resolved = system_process::executable(paths.sysroot, paths.executableName, paths.executable);
     if (resolved.error) throw std::runtime_error("invalid system executable " + paths.executableName);
     inbox::Entry program;
@@ -71,9 +72,25 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     if (paths.init || paths.systemPid) {
         auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
-        if (paths.systemApplication && (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
-            !checked.allowsSystemApplication(paths.executableName, paths.systemParent)))
-            throw std::runtime_error("invalid system application image");
+        if (paths.systemApplication) {
+            if (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+                (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) ||
+                !checked.allowsSystemApplication(paths.executableName, paths.systemParent, appContainer, appSigningId) ||
+                (!appContainer.empty() && system_process::verifyApplicationContainerMetadata(
+                    paths.systemData, appContainer, checked.identity.identifier).error))
+                throw std::runtime_error("invalid system application image");
+            if (!appContainer.empty()) {
+                const auto shortPath = appContainer.substr(sizeof("/private") - 1);
+                bool seenHome = false;
+                for (std::string_view entry : paths.environment) {
+                    if (!entry.starts_with("HOME=")) continue;
+                    entry.remove_prefix(5);
+                    if (seenHome || (entry != appContainer && entry != shortPath))
+                        throw std::runtime_error("invalid system application image");
+                    seenHome = true;
+                }
+            }
+        }
         paths.signing = std::move(checked.identity);
         if (paths.init) {
             if (image.hasCodeSignature && !(paths.signing.flags & codesign::bootStatusSigned))
@@ -300,9 +317,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
             state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
-            state.systemService > 1 || state.systemApplication > 1 || state.interactive > 1 ||
+            state.systemService > 1 || state.systemApplication > 1 || state.systemApplicationMetadata > 1 ||
+            state.systemApplicationMetadata != state.systemApplication || state.interactive > 1 ||
             (state.systemApplication && (state.systemService || !state.foregroundApplication ||
-                !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+                !state.posixCredentials || !state.launchPersona || !state.bootstrapName || argc != 7 ||
                 state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
                 state.credentials.uid != 501 || state.credentials.gid != 501)) ||
             (state.posixCredentials && !state.credentials.uid) ||
@@ -362,6 +380,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             mountSystemData(paths, argv[6]);
         }
         paths.executableName = next();
+        std::string appContainer, appSigningId;
         if (state.applicationChild) {
             auto path = [&] {
                 auto value = next();
@@ -376,6 +395,11 @@ static int runSystemChild(int argc, wchar_t** argv) {
         } else {
             if (paths.sysroot.empty()) return 125;
             paths.network = NetworkMode(state.networkMode);
+            if (state.systemApplicationMetadata) {
+                appContainer = next();
+                appSigningId = next();
+                if (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) return 125;
+            }
         }
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
@@ -433,7 +457,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.systemIdentity = static_cast<IdentityUpdates*>(const_cast<void*>(identityView.get()));
         workerLoad.prepared = WorkerLoadTiming::Clock::now();
         int status = paths.applicationChild ? runApplicationChild(paths, trace, arguments, program) :
-            runSystemProcess(paths, trace, arguments, &program);
+            runSystemProcess(paths, trace, arguments, &program, appContainer, appSigningId);
         return status >= 0 && status <= 255 ? int(guestExitTag) | status : 0x100;
     } catch (const SignaledExit& error) {
         if (identityView && error.reason)

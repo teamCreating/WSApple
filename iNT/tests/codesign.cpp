@@ -131,24 +131,72 @@ static bool checkApplicationConstraint() {
     return !mobileGroups(user);
 }
 
+static std::vector<uint8_t> makeDerBooleanBlob(std::string_view key, bool value) {
+    const uint8_t flag = value ? 0xff : 0x00;
+    std::vector<uint8_t> pair{0x30, uint8_t(2 + key.size() + 3), 0x0c, uint8_t(key.size())};
+    pair.insert(pair.end(), key.begin(), key.end());
+    pair.insert(pair.end(), {0x01, 0x01, flag});
+    std::vector<uint8_t> der{0x70, uint8_t(3 + 2 + pair.size()), 0x02, 0x01, 0x01, 0xb0, uint8_t(pair.size())};
+    der.insert(der.end(), pair.begin(), pair.end());
+    const uint32_t total = uint32_t(8 + der.size());
+    std::vector<uint8_t> blob{
+        0xfa, 0xde, 0x71, 0x72,
+        uint8_t(total >> 24), uint8_t(total >> 16), uint8_t(total >> 8), uint8_t(total)
+    };
+    blob.insert(blob.end(), der.begin(), der.end());
+    return blob;
+}
+
 static bool checkSystemApplications() {
     using namespace iuwp::codesign;
+    constexpr std::string_view validContainer =
+        "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
+    constexpr std::string_view phonePath = "/Applications/MobilePhone.app/MobilePhone";
+    constexpr std::string_view phoneId = "com.apple.mobilephone";
+    constexpr CdHash phoneHash{0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,
+                               0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a};
     for (const auto& app : systemApplications) {
         BootSigning signedApp{};
         signedApp.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
         signedApp.identity.identifier = app.identifier;
         signedApp.identity.cdHash = app.hash;
         signedApp.identity.derEntitlementsError = 0;
-        signedApp.identity.derEntitlements = {1};
+        signedApp.identity.derEntitlements = app.requiresContainer
+            ? makeDerBooleanBlob(containerRequiredEntitlement, true)
+            : std::vector<uint8_t>{1};
         signedApp.member = StaticTrustEntry{2, 0, 14};
-        auto allowed = [&] { return signedApp.allowsSystemApplication(app.executable, 1); };
+        auto allowed = [&] {
+            return app.requiresContainer
+                ? signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)
+                : signedApp.allowsSystemApplication(app.executable, 1);
+        };
         if (!allowed() || signedApp.allowsSystemService(1) ||
             signedApp.allowsSystemApplication(app.executable, 2) ||
-            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1)) return false;
+            signedApp.allowsSystemApplication(app.executable, 2, validContainer, app.identifier) ||
+            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1) ||
+            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
+                                              validContainer, "com.apple.Spotlight")) return false;
+        if (!app.requiresContainer) {
+            // Setup/Preferences keep existing no-sandbox behavior and still enforce container/id consistency.
+            if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
+                !signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier) ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "com.apple.other") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "com.apple.other")) return false;
+        } else {
+            // Container-required apps fail closed without both a non-empty container and matching signing id.
+            if (signedApp.allowsSystemApplication(app.executable, 1) ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", app.identifier) ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, "com.apple.Preferences") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "")) return false;
+        }
         auto reject = [&](auto change) {
             auto other = signedApp;
             change(other);
-            return !other.allowsSystemApplication(app.executable, 1);
+            return app.requiresContainer
+                ? !other.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)
+                : !other.allowsSystemApplication(app.executable, 1);
         };
         if (!reject([](auto& a) { a.identity.cdHash[0] ^= 1; }) ||
             !reject([](auto& a) { a.identity.identifier += ".other"; }) ||
@@ -161,29 +209,115 @@ static bool checkSystemApplications() {
             !reject([](auto& a) { a.member->flags = 1; }) ||
             !reject([](auto& a) { a.embedded = EmbeddedLaunchPolicy::unsupported; })) return false;
     }
-    // MobilePhone (24C69) requires a data container (com.apple.private.security.container-required=true)
-    // and lacks no-sandbox/system-container; keep it fail-closed until mandatory container enforcement
-    // and telephony dependencies are wired.
+    // Verify explicit requiresContainer flags and DER enforcement for MobilePhone vs Setup/Preferences/Spotlight.
+    const auto* setup = systemApplication("/Applications/Setup.app/Setup");
+    const auto* prefs = systemApplication("/Applications/Preferences.app/Preferences");
+    const auto* phoneEntry = systemApplication(phonePath);
+    if (!setup || setup->requiresContainer || !prefs || prefs->requiresContainer ||
+        !phoneEntry || !phoneEntry->requiresContainer ||
+        systemApplication("/Applications/Spotlight.app/Spotlight") != nullptr) return false;
     {
         BootSigning phone{};
         phone.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
-        phone.identity.identifier = "com.apple.mobilephone";
-        phone.identity.cdHash = {0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,
-                                 0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a};
+        phone.identity.identifier = phoneId;
+        phone.identity.cdHash = phoneHash;
         phone.identity.derEntitlementsError = 0;
-        // DER v1 entitlement dict: {"com.apple.private.security.container-required": true}
-        constexpr std::string_view key = "com.apple.private.security.container-required";
-        std::vector<uint8_t> pair{0x30, uint8_t(2 + key.size() + 3), 0x0c, uint8_t(key.size())};
-        pair.insert(pair.end(), key.begin(), key.end());
-        pair.insert(pair.end(), {0x01, 0x01, 0xff});
-        std::vector<uint8_t> der{0x70, uint8_t(3 + 2 + pair.size()), 0x02, 0x01, 0x01, 0xb0, uint8_t(pair.size())};
-        der.insert(der.end(), pair.begin(), pair.end());
-        phone.identity.derEntitlements = std::move(der);
         phone.member = StaticTrustEntry{2, 0, 14};
-        if (phone.allowsSystemApplication("/Applications/MobilePhone.app/MobilePhone", 1) ||
-            phone.allowsSystemService(1)) return false;
+        auto withDer = [&](std::vector<uint8_t> der) {
+            phone.identity.derEntitlements = std::move(der);
+            return phone.allowsSystemApplication(phonePath, 1, validContainer, phoneId);
+        };
+        // Valid 0xfade7172-framed DER with container-required=true succeeds only with container + signing id.
+        if (!withDer(makeDerBooleanBlob(containerRequiredEntitlement, true))) return false;
+        // Dummy bytes, unframed DER, wrong header length, false value, or missing entitlement key must fail.
+        auto unframed = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        unframed.erase(unframed.begin(), unframed.begin() + 8);
+        auto badLen = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        badLen[7] ^= 1;
+        if (withDer({1}) || withDer(std::move(unframed)) || withDer(std::move(badLen)) ||
+            withDer(makeDerBooleanBlob(containerRequiredEntitlement, false)) ||
+            withDer(makeDerBooleanBlob("com.apple.private.security.no-sandbox", true))) return false;
+    }
+    // Verify Spotlight and arbitrary category-14 images stay strictly rejected even with container-required=true.
+    {
+        BootSigning spotlight{};
+        spotlight.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        spotlight.identity.identifier = "com.apple.Spotlight";
+        spotlight.identity.cdHash = {0x9a,0xfd,0x6a,0xc1,0xce,0x9d,0xfd,0x46,0x03,0xb1,
+                                     0x27,0x35,0xa6,0x07,0x3e,0xa4,0xc3,0xa1,0x87,0x85};
+        spotlight.identity.derEntitlementsError = 0;
+        spotlight.identity.derEntitlements = makeDerBooleanBlob(containerRequiredEntitlement, true);
+        spotlight.member = StaticTrustEntry{2, 0, 14};
+        if (spotlight.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1) ||
+            spotlight.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
+                                              validContainer, "com.apple.Spotlight") ||
+            spotlight.allowsSystemService(1)) return false;
     }
     return true;
+}
+
+static bool checkApplicationContainerMetadataVerification() {
+    using namespace iuwp::system_process;
+    namespace fs = std::filesystem;
+    constexpr std::string_view uuid = "A0123456-1234-ABCD-9876-123456789ABC";
+    const std::string container = std::string(iuwp::spawn_abi::mobileContainers) + std::string(uuid);
+    constexpr std::string_view phoneId = "com.apple.mobilephone";
+    auto makeMetadata = [](std::string_view identifier, uint8_t contentClass) {
+        std::vector<uint8_t> data{'b','p','l','i','s','t','0','0'};
+        std::vector<uint8_t> offsets;
+        auto pushObj = [&](std::initializer_list<uint8_t> bytes) {
+            const auto pos = data.size();
+            offsets.push_back(uint8_t(pos >> 8));
+            offsets.push_back(uint8_t(pos));
+            data.insert(data.end(), bytes);
+            return pos;
+        };
+        auto pushStr = [&](std::string_view value) {
+            const auto pos = pushObj({0x5f, 0x10, uint8_t(value.size())});
+            data.insert(data.end(), value.begin(), value.end());
+            return pos;
+        };
+        pushObj({0xd2, 1, 2, 3, 4});
+        pushStr("MCMMetadataIdentifier");
+        pushStr("MCMMetadataContentClass");
+        pushStr(identifier);
+        pushObj({0x10, contentClass});
+        const auto table = data.size();
+        data.insert(data.end(), offsets.begin(), offsets.end());
+        const auto trailer = data.size();
+        data.resize(trailer + 32);
+        data[trailer + 6] = 2;
+        data[trailer + 7] = 1;
+        data[trailer + 15] = 5;
+        data[trailer + 31] = uint8_t(table);
+        return data;
+    };
+    const auto tempRoot = fs::temp_directory_path() /
+        (L"iuwp-mobilephone-e2-" + std::to_wstring(GetCurrentProcessId()));
+    fs::remove_all(tempRoot);
+    const auto containerDir = tempRoot / "mobile" / "Containers" / "Data" / "Application" / uuid;
+    const auto plistPath = containerDir / ".com.apple.mobile_container_manager.metadata.plist";
+    auto writePlist = [&](const std::vector<uint8_t>& bytes) {
+        fs::create_directories(containerDir);
+        std::ofstream out(plistPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    bool ok = true;
+    // Missing plist -> rejected.
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    // Matching identifier + content class 2 -> accepted.
+    writePlist(makeMetadata(phoneId, 2));
+    ok &= !verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    // Empty container, non-UUID container, empty id, mismatched id -> rejected.
+    ok &= verifyApplicationContainerMetadata(tempRoot, "", phoneId).error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, "/private/var/mobile", phoneId).error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, "").error;
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, "com.apple.Preferences").error;
+    // Wrong content class (3) -> rejected.
+    writePlist(makeMetadata(phoneId, 3));
+    ok &= verifyApplicationContainerMetadata(tempRoot, container, phoneId).error;
+    fs::remove_all(tempRoot);
+    return ok;
 }
 
 static bool checkSpawnPolicyLayout() {
@@ -1309,6 +1443,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkSpawnPolicyLayout()) return 22;
     if (!checkSystemApplications()) return 23;
     if (!checkApplicationContainer()) return 24;
+    if (!checkApplicationContainerMetadataVerification()) return 28;
     if (!checkApplicationConstraint()) return 25;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;

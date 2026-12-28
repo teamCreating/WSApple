@@ -246,6 +246,7 @@ struct Startup {
     uint32_t posixCredentials = 0, foregroundApplication = 0, portHardLimit = 0;
     uint32_t launchPersona = 0;
     uint32_t registeredBootstrap = 0, nanoAllocator = 0, systemService = 0, systemApplication = 0;
+    uint32_t systemApplicationMetadata = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
     uint64_t parentUniqueId = 0;
@@ -317,6 +318,30 @@ inline Result applicationExecutable(const std::filesystem::path& bundle, std::st
                                     std::filesystem::path& target) {
     if (!guest.starts_with(Mounts::app)) return {idroid::darwin::EACCES_, true};
     return mountedExecutable(bundle, guest.substr(Mounts::app.size() - 1), target);
+}
+
+inline Result verifyApplicationContainerMetadata(const std::filesystem::path& dataRoot,
+                                                 std::string_view container,
+                                                 std::string_view identifier) {
+    using namespace idroid::darwin;
+    if (dataRoot.empty() || identifier.empty() || !spawn_abi::applicationContainer(container))
+        return {EINVAL_, true};
+    if (!container.starts_with(Mounts::systemDataRoot) ||
+        container.size() <= Mounts::systemDataRoot.size() ||
+        container[Mounts::systemDataRoot.size()] != '/') return {EINVAL_, true};
+    std::string relative(container.substr(Mounts::systemDataRoot.size()));
+    relative += "/.com.apple.mobile_container_manager.metadata.plist";
+    std::filesystem::path target;
+    if (auto resolved = mountedExecutable(dataRoot, relative, target); resolved.error) return resolved;
+    inbox::Entry input;
+    if (!openMountedImage(target, input)) return {ENOENT_, true};
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(input.handle, &size) || size.QuadPart <= 0 || size.QuadPart > 65536)
+        return {EINVAL_, true};
+    auto bytes = readMountedImage(input);
+    if (bytes.size() != size_t(size.QuadPart) || !matchesApplicationContainer(bytes, identifier))
+        return {EACCES_, true};
+    return {0};
 }
 
 inline bool matchesInstalledImage(Bytes image, std::string_view sha256) {
@@ -1118,8 +1143,10 @@ public:
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
                  !spawn_abi::mobileGroups(state.credentials) ||
-                 (!policy.signingIdentifier.empty() && checked.identity.identifier != policy.signingIdentifier) ||
-                 !checked.allowsSystemApplication(guest, state.parent))) {
+                 (!policy.container.empty() && !spawn_abi::applicationContainer(policy.container)) ||
+                 !checked.allowsSystemApplication(guest, state.parent, policy.container, policy.signingIdentifier) ||
+                 (!policy.container.empty() &&
+                  verifyApplicationContainerMetadata(dataRoot, policy.container, checked.identity.identifier).error))) {
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
                 return {EACCES_, true};
             }
@@ -1180,6 +1207,13 @@ public:
         } else if (state.networkMode > uint32_t(NetworkMode::client) ||
                    (state.networkMode && state.clock.divisor != 1)) {
             return {EINVAL_, true};
+        }
+        state.systemApplicationMetadata = (!application && policy.systemApplication()) ? 1u : 0u;
+        if (state.systemApplicationMetadata) {
+            strings += policy.container;
+            strings.push_back(0);
+            strings += policy.signingIdentifier;
+            strings.push_back(0);
         }
         std::vector<std::string> mergedEnv;
         const auto& effectiveEnv = (!application && !systemEnv.empty()) ? (mergedEnv = env, mergeSystemEnvironment(mergedEnv, systemEnv), mergedEnv) : env;

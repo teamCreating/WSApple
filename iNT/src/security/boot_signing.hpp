@@ -75,19 +75,55 @@ inline constexpr uint32_t bootStatusValid = 0x1, bootStatusAdHoc = 0x2,
 
 enum class EmbeddedLaunchPolicy { none, kernelParent, systemServiceFromInit, unsupported };
 
-// These two original 24C69 applications have a signed application-identifier
-// matching the CodeDirectory and declare system-container and no-sandbox.
+// Setup and Preferences (24C69) have a signed application-identifier matching
+// the CodeDirectory and declare no-sandbox (plus system-container / no-container).
+// MobilePhone (24C69) declares container-required=true and system-application=true
+// without no-sandbox or system-container; it requires a non-empty UUID data
+// container matching MCMMetadataIdentifier and MCMMetadataContentClass=2 plus a
+// matching non-empty AMFI signing-identifier. App groups and private storage
+// grants (CallHistory, MessagesMetaData, Photos, Voicemail) remain tracked as
+// follow-up in docs/phase5a-apps-inventory.md.
 // Do not infer the same policy for other category-14 images (e.g. Spotlight).
 struct SystemApplication {
     std::string_view executable, identifier;
     CdHash hash;
+    bool requiresContainer = false;
 };
+inline constexpr std::string_view containerRequiredEntitlement = "com.apple.private.security.container-required";
 inline constexpr SystemApplication systemApplications[] = {
     {"/Applications/Setup.app/Setup", "com.apple.purplebuddy",
-     {0x02,0xfc,0xcc,0xa0,0x7c,0x14,0x2a,0x27,0x58,0x4d,0xf3,0x21,0x12,0x55,0x8b,0x05,0x29,0x0b,0x25,0x51}},
+     {0x02,0xfc,0xcc,0xa0,0x7c,0x14,0x2a,0x27,0x58,0x4d,0xf3,0x21,0x12,0x55,0x8b,0x05,0x29,0x0b,0x25,0x51}, false},
     {"/Applications/Preferences.app/Preferences", "com.apple.Preferences",
-     {0xe5,0xb6,0xdf,0x2b,0x04,0xac,0x25,0xec,0xcf,0x87,0x40,0xbf,0x0f,0xea,0xe6,0x16,0x37,0x7d,0x3e,0xb8}},
+     {0xe5,0xb6,0xdf,0x2b,0x04,0xac,0x25,0xec,0xcf,0x87,0x40,0xbf,0x0f,0xea,0xe6,0x16,0x37,0x7d,0x3e,0xb8}, false},
+    {"/Applications/MobilePhone.app/MobilePhone", "com.apple.mobilephone",
+     {0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a}, true},
 };
+
+inline constexpr const SystemApplication* systemApplication(std::string_view path) {
+    for (const auto& app : systemApplications)
+        if (path == app.executable) return &app;
+    return nullptr;
+}
+
+inline bool derBooleanEntitlement(Bytes blob, std::string_view name) {
+    if (blob.size() <= 8 || be32(blob.data()) != 0xfade7172u || be32(blob.data() + 4) != blob.size())
+        return false;
+    auto dictionary = coreEntitlementsDictionary(blob.subspan(8));
+    if (!dictionary) return false;
+    std::optional<bool> value;
+    while (!dictionary->empty()) {
+        auto pair = derField(*dictionary, 0x30);
+        if (!pair) return false;
+        auto key = derField(*pair, 0x0c);
+        auto entry = derValue(*pair);
+        if (!key || !entry || !pair->empty()) return false;
+        if (!derKeyIs(*key, name)) continue;
+        if (value || entry->tag != 1 || entry->bytes.size() != 1 ||
+            (entry->bytes[0] != 0 && entry->bytes[0] != 0xff)) return false;
+        value = entry->bytes[0] != 0;
+    }
+    return value.value_or(false);
+}
 
 struct BootSigning {
     Mounts::Signing identity;
@@ -98,15 +134,33 @@ struct BootSigning {
     bool matchesSystemCategory(uint8_t category) const {
         return member && !member->flags && member->constraintCategory == category;
     }
-    bool allowsSystemApplication(std::string_view path, uint32_t parent) const {
+    const SystemApplication* matchedSystemApplication(std::string_view path, uint32_t parent) const {
         constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
         if (parent != 1 || embedded != EmbeddedLaunchPolicy::none || !matchesSystemCategory(14) ||
             member->hashType != 2 || (identity.flags & required) != required || identity.serviceProxy ||
-            identity.derEntitlementsError || identity.derEntitlements.empty()) return false;
-        for (const auto& app : systemApplications)
-            if (path == app.executable && identity.identifier == app.identifier && identity.cdHash == app.hash)
-                return true;
-        return false;
+            identity.derEntitlementsError || identity.derEntitlements.empty()) return nullptr;
+        for (const auto& app : systemApplications) {
+            if (path != app.executable || identity.identifier != app.identifier || identity.cdHash != app.hash)
+                continue;
+            if (app.requiresContainer &&
+                !derBooleanEntitlement(identity.derEntitlements, containerRequiredEntitlement))
+                return nullptr;
+            return &app;
+        }
+        return nullptr;
+    }
+    bool allowsSystemApplication(std::string_view path, uint32_t parent) const {
+        const auto* app = matchedSystemApplication(path, parent);
+        return app && !app->requiresContainer;
+    }
+    bool allowsSystemApplication(std::string_view path, uint32_t parent,
+                                 std::string_view container, std::string_view signingIdentifier) const {
+        const auto* app = matchedSystemApplication(path, parent);
+        if (!app) return false;
+        if (!signingIdentifier.empty() && signingIdentifier != app->identifier) return false;
+        if (app->requiresContainer)
+            return !container.empty() && signingIdentifier == app->identifier;
+        return container.empty() || signingIdentifier == app->identifier;
     }
     bool allowsSystemService(uint32_t parent) const {
         // Code verification and the on-system-volume predicate use the

@@ -1134,9 +1134,20 @@ class Process {
 
     // Resolve the data container through the same guest mount as launchd.
     // Its on-disk UUID is not the UUID field in the metadata dictionary.
-    Result checkApplicationContainer(const spawn_abi::Policy& policy, const std::vector<std::string>& env) {
+    Result checkApplicationContainer(std::string_view path, const spawn_abi::Policy& policy,
+                                     const std::vector<std::string>& env) {
         using namespace idroid::darwin;
         if (!files.hasSystemData()) return {EINVAL_, true};
+        const auto* app = codesign::systemApplication(path);
+        if (!app) {
+            if (ports.trace) std::fprintf(stderr, " app-container=unknown-app");
+            return {EACCES_, true};
+        }
+        if (app->requiresContainer &&
+            (policy.container.empty() || policy.signingIdentifier != app->identifier)) {
+            if (ports.trace) std::fprintf(stderr, " app-container=required-missing");
+            return {EACCES_, true};
+        }
         if (policy.container.empty()) {
             bool home = false;
             for (std::string_view entry : env) {
@@ -1152,6 +1163,10 @@ class Process {
             return {0};
         }
         if (!spawn_abi::applicationContainer(policy.container)) return {EINVAL_, true};
+        if (policy.signingIdentifier.empty() || policy.signingIdentifier != app->identifier) {
+            if (ports.trace) std::fprintf(stderr, " app-container=identifier-mismatch");
+            return {EACCES_, true};
+        }
         bool home = false;
         for (std::string_view entry : env) {
             if (!entry.starts_with("HOME=")) continue;
@@ -1611,7 +1626,7 @@ class Process {
         if (auto result = spawnStrings(a[3], args, remaining); result.error) return result;
         if (auto result = spawnStrings(a[4], env, remaining); result.error) return result;
         if (policy.systemApplication()) {
-            if (auto result = checkApplicationContainer(policy, env); result.error) return result;
+            if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
         if (policy.replace && args.empty()) return {EINVAL_, true};
         if (policy.replace && !policy.systemService()) {
