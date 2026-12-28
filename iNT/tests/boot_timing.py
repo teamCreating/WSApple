@@ -16,6 +16,8 @@ POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+)
                   rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+)(?: extended=(\d+))?)?)?")
 
 
+SERVER_POLL = re.compile(rb"iUWPBootPoll pid=(\d{1,10}) calls=1024 names=(\d{1,10}) pending=(\d{1,10}) "
+                         rb"wait_us=(\d{1,20}) held_us=(\d{1,20}) sender_us=(\d{1,20})")
 INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_us=(\d{1,20}) "
                        rb"wakes=(\d{1,20}) watched=(\d{1,20}) batches=(\d{1,20})"
                        rb"(?: first=(\d{1,20}) first_us=(\d{1,20}) first_failed=(\d{1,20})"
@@ -128,6 +130,7 @@ def analyze(folder):
     probe = None
     windows = {}
     init_traps = {}
+    server_polls = {}
     init_poll = None
     previous = anchor = divisor = None
     pending = counts()
@@ -135,6 +138,19 @@ def analyze(folder):
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
+            elif m := SERVER_POLL.fullmatch(line.rstrip()):
+                pid, names, pending_names, wait, held, sender = map(int, m.groups())
+                if not (0 < pid < 2**31 and 1024 <= names <= 1024 * 2048 and
+                        pending_names <= names and sender <= held and (pending_names or not sender)):
+                    continue
+                row = server_polls.setdefault(str(pid), dict(calls=0, names=0, pendingNames=0,
+                                                            waitUs=0, heldUs=0, senderUs=0))
+                row["calls"] += 1024
+                row["names"] += names
+                row["pendingNames"] += pending_names
+                row["waitUs"] += wait
+                row["heldUs"] += held
+                row["senderUs"] += sender
             elif m := INIT_POLL.fullmatch(line.rstrip()):
                 init_poll = active_poll(m, number) or init_poll
             elif m := INIT_TRAP.fullmatch(line.rstrip()):
@@ -182,7 +198,9 @@ def analyze(folder):
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
                 initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,
-                foregroundPolls=foreground_polls,
+                foregroundPolls=foreground_polls, serverPolls=server_polls,
+                serverPollScope="Complete 1024-call windows by PID across exec. Lock wait and held time "
+                                "exclude pipe transport. Sender checks are included in held time.",
                 initTrapScope="Completed launchd invokes in sampled intervals only. Wall time includes host "
                               "preemption and trace output. Peak timestamp is the sample end.",
                 spawnPressure=spawn_pressure(folder),

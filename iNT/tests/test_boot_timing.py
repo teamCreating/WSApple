@@ -6,6 +6,20 @@ from boot_timing import analyze
 
 
 class TimingTests(unittest.TestCase):
+    def test_server_lock_windows_are_deltas(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            row = ("iUWPBootPoll pid=27 calls=1024 names=42000 pending=96 "
+                   "wait_us=501 held_us=162 sender_us=42\n")
+            (root / "startup.stderr.log").write_text(
+                row * 2 + row.replace("pending=96", "pending=0") +
+                row.replace("held_us=162", "held_us=41") + row.replace("calls=1024", "calls=87") +
+                row.replace("pid=27", "pid=1") + row[:-6])
+            result = analyze(root)["serverPolls"]
+            self.assertEqual(result["27"], dict(calls=2048, names=84000, pendingNames=192,
+                                                 waitUs=1002, heldUs=324, senderUs=84))
+            self.assertEqual(result["1"]["calls"], 1024)
+
     def test_init_poll_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
