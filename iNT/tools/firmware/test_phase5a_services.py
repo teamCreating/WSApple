@@ -12,6 +12,8 @@ class ServicePaths(unittest.TestCase):
                  "System/Library/CoreServices/powerd.bundle/com.apple.powerd.assertiontimeouts.plist",
                  "System/Library/CoreServices/com.apple.launchservices.lsd.csdb",
                  "System/Library/CoreServices/XPCServices/ReportCrashService.xpc/ReportCrashService",
+                 "System/Library/Frameworks/MediaToolbox.framework/D27/AVAssetExportPresets.plist",
+                 "System/Library/Frameworks/MediaToolbox.framework/Default/AVExportBitRate.plist",
                  "System/Library/Trial/Defaults/config",
                  "System/Library/Trial/AllowedFactorsAndDefaults/config",
                  "System/Library/PrivateFrameworks/OSIntelligence.framework/"
@@ -19,7 +21,8 @@ class ServicePaths(unittest.TestCase):
                  "System/Library/PrivateFrameworks/PowerExperience.framework/Info.plist",
                  "System/Library/Trial/NamespaceDescriptors/NamespaceDescriptor.TERMINUS_COMPANION_APL.plist"]
         self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
-        for invalid in ("System/Library/Trial/DefaultsBackup/config", "System/Library/replicatord2/file",
+        for invalid in ("System/Library/Frameworks/MediaToolbox.framework/D270/AVExportBitRate.plist",
+                        "System/Library/Trial/DefaultsBackup/config", "System/Library/replicatord2/file",
                         "System/Library/PrivateFrameworks/OSIntelligence.framework.old/file",
                         "System/Library/CoreServicesBackup/powerd.bundle/Info.plist",
                         "System/Library/PrivateFrameworks/PowerExperience.framework/../other",

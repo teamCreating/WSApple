@@ -15,6 +15,7 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "Accounts", "AppRemovalServices", "Audio/Plug-Ins", "BackBoard", "BulletinDistributor", "CacheDelete", "CoreDuet", "CoreServices",
     "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
     "DuetKnowledgeBase", "EventTimingProfiles", "FeatureFlags", "HIDPlugins", "KerberosPlugins",
+    "Frameworks/MediaToolbox.framework/D27", "Frameworks/MediaToolbox.framework/Default",
     "PrivateFrameworks/MediaExperience.framework/D27",
     "LifecyclePolicy", "LocationBundles", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",

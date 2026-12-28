@@ -3471,3 +3471,7 @@ WSM 批量轮询和 no-senders 通知在同一把锁内遍历任务。每个端�
 ## 2026-12-28 11:19:13 +08:00 | 隔离 WSM 计时输出以保护启动身份记录
 
 94 轮已验证 identityservicesd 通过 IOKit 框架检查点，未见原有崩溃。audiomxd PID119 成功 exec，但新增 Rust 计时输出插到 launchd 分段写入的 posix_spawn 中导致证据不可用。改为独占创建 boot-polls.log，报告优先读独立文件，避免重复统计。更新 sender-hints 候选哈希，保留旧版基线和验收要求。145 项 Python、80 项 Rust 及四类端口测试通过。
+
+## 2026-12-28 11:24:31 +08:00 | 补入 24C69 D27 的 MediaToolbox 配置目录
+
+IOMFB_FDR_Loader 访问 MediaToolbox 的 D27 配置时遇到 ENOENT。按已核对的 24C69 OS 卷为 D27AP 扩展根提取 D27 与 Default 两组共 14 份 plist，未扩大其他设备或基线的提取范围。新增相似目录拒绝用例，19 项固件测试通过。ioctl 和退出原因仍需独立核对。
