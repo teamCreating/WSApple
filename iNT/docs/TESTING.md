@@ -223,3 +223,11 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 - `firstBootReadiness`：列出 13 项首次启动关键服务（含 `SpringBoard`、`backboardd`、`runningboardd`、`lsd`、`containermanagerd`、`usermanagerd`、`keybagd`、`applekeystored`、`configd`、`distnoted`、`profiled`、`budd`）的核验状态、AppleKeyStore 缺失/查找记录、`keybagd` 直接初始化退出码、`lsd` 缓存索引应用，以及基于真实资源与场景事件的界面状态分类（`no-frame`、`welcome-coversheet`、`passcode-gate`、`setup-onboarding`、`app-active-or-home`、`unknown`）。其下的 `setupLifecycle` 分别核对 Setup 的冷启动预热（`warmupReady`）、欢迎层下后台化（`backgroundedUnderLock`、`detached9d0b`、`suspendRequested`/`suspendSucceeded`）、上滑后重返前台（`postSwipeReactivated`，要求无密码页资源加载且具备上滑后的直接 IPC、QuartzCore 同步/提交与新送显）以及 RunningBoard 看门狗 `0x8badf00d` 终止（`watchdogDetected`）。
 - `settingsRoundTrip`：独立追踪“设置”（`com.apple.Preferences`）的往返阶段——前置条件（`lsdIndexed`、`iconStateLocated`，同时识别 `NSIRD_SpringBoard_*` 临时目录原子保存）、启动及首帧 QuartzCore 同步与送显（`launched`、`firstFrameSynced`）、上滑返回主屏与后台化证据（`returnedToHome`），以及再次激活（`reactivated`），并严格区分同 PID/版本恢复的 `warm` 与重新 `posix_spawn` 的 `cold-relaunch`；任一阶段缺失、顺序颠倒、看门狗 `0x8badf00d` 或进程崩溃均判定未通过。
 - `exitClassification`：优先解析宿主在 `--trace` 下输出的结构化 `boot-shutdown reason=... exit=...` 记录，兼容旧日志的 `runtimeExitCode`/`timedOut`/`runtimeDiagnostic`，明确区分正常退出（`window-close`、`guest-exit`、`clean-exit`）与 125 各类原因（`budget-timeout`、`instruction-budget`、`no-frame`、`guest-abort`、`critical-child`、`runtime-error-125`、`collector-timeout`）。
+
+### Phase 5A 低频启动诊断
+
+使用同一份 x64 宿主，在原有 phase5a.py 采集参数后增加 `--boot-metrics`。默认仍采集完整 `--trace`。低频模式仅在宿主环境启用 `IUWP_BOOT_METRICS=1` 和 `IUWP_PROFILE_TRANSLATION=1`，清除额外的逐 PC 和路由采样开关。不会向客体注入这些变量。每次使用独立的新证据目录和新数据卷。
+
+运行 `python iNT/tests/boot_timing.py <证据目录>` 可读取 launchdFirstTick、workerMilestones、workerLoads、cpuSamples 和 launchServices。以 launchdFirstTick 为参考，将客体 tick 差乘时钟除数再除以 24000000 得到宿主秒数。每个映像的首次时钟只说明执行已到达该采样点。创建返回与子进程可以交错，挂起时间也可能计入。清单事件限每个 lsd 映像 2048 条，触顶标记 manifestLimitReached，重开路径按首条去重。不要把缺样计作零，或将清单访问计作索引发布。
+
+此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。

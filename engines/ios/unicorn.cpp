@@ -145,6 +145,7 @@ class Engine final : public Memory {
     // The PID 1 samples cover completed invokes only. Do not attribute a
     // later scheduler wait or a reply on another thread to the sending trap.
     struct TrapCost { uint64_t calls = 0, total = 0, peak = 0; };
+    bool firstBootClock = false;
     bool profileTraps = false, profileLsd = false, profileProvider = false;
     uint64_t imageBudget = 0;
     std::map<int32_t, TrapCost> bootTraps;
@@ -639,6 +640,10 @@ class Engine final : public Memory {
         const auto sequence = frames ? frames->sequence : 0;
         const auto invokeStart = profileTraps ? ns() : 0;
         auto result = process.invoke(pc, number, args);
+        if (firstBootClock && number == -3 && !result.error) {
+            firstBootClock = false;
+            std::fprintf(stderr, "metric-first-clock tick=%llu\n", (unsigned long long)result.value);
+        }
         const auto renameEnd = profileProvider && number == idroid::gen::B_rename && !result.error ? ns() : 0;
         if (system_process::bufferedWorkerTrace) std::fflush(stderr);
         if (profileTraps) {
@@ -877,7 +882,9 @@ public:
         const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
-        profileLsd = timed && trace && paths.systemService && paths.signing.identifier == "com.apple.lsd";
+        const bool metrics = (paths.init || paths.systemPid) && system_process::bootMetrics();
+        firstBootClock = metrics;
+        profileLsd = timed && (trace || metrics) && paths.systemService && paths.signing.identifier == "com.apple.lsd";
         // Time the RPC providers that block the first application map. Keep
         // the pinned boot profile and uninstrumented launches unchanged.
         const auto& identifier = paths.signing.identifier;
@@ -887,7 +894,7 @@ public:
                            identifier == "com.apple.iconservicesagent" || identifier == "com.apple.containermanagerd" ||
                            identifier == "com.apple.containermanagerd_system");
         profileTraps = timed && trace && (paths.init || profileLsd || profileProvider);
-        if (timed && trace && (paths.init || paths.systemPid))
+        if (timed && (trace || metrics) && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Hundreds of independent daemon CPUs can retain translated code
         // concurrently. Bound the disposable host cache before CPU init.
@@ -925,7 +932,7 @@ public:
         const auto loadStart = std::chrono::steady_clock::now();
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
-        if (timed && trace) system_process::workerLoad.report(paths, engineStart, loadStart);
+        if (timed && (trace || metrics)) system_process::workerLoad.report(paths, engineStart, loadStart);
         process.profileRenames(profileProvider);
         system_process::BootThreadPriority bootPriority(process.bootRole(), trace);
         // Unicorn copied every segment. Shared cache faults use separate

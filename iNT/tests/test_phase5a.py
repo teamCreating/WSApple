@@ -1150,7 +1150,16 @@ class BootEvidence(unittest.TestCase):
                 data = self.evidence / "var"
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
-            self.assertIn("--trace", command)
+            if "--boot-metrics" in extra:
+                self.assertNotIn("--trace", command)
+                self.assertEqual(env["IUWP_BOOT_METRICS"], "1")
+                self.assertEqual(env["IUWP_PROFILE_TRANSLATION"], "1")
+                self.assertNotIn("IUWP_PROFILE_GUEST", env)
+                self.assertNotIn("IUWP_BOOT_ROUTE_ID", env)
+                self.assertNotIn("IUWP_BOOT_ROUTE_FILE", env)
+            else:
+                self.assertIn("--trace", command)
+                self.assertNotIn("IUWP_BOOT_METRICS", env)
             self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
@@ -1192,8 +1201,17 @@ class BootEvidence(unittest.TestCase):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
 
+    def test_boot_metrics_is_host_only_and_keeps_full_policy(self):
+        with patch.dict(phase5a.os.environ, IUWP_PROFILE_GUEST="1", IUWP_BOOT_ROUTE_ID="abc",
+                        IUWP_BOOT_ROUTE_FILE="test"):
+            _, report = self.run_collector("--boot-metrics")
+        self.assertEqual(report["evidenceMode"], "metrics")
+        self.assertFalse(report["disableMissingJobs"])
+        self.assertFalse(report["systemEnv"])
+        self.assertEqual(report["bootClockDivisor"], 1)
+
     def test_standalone_capture_ignores_inherited_session_trace_options(self):
-        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_TRACE="1", IUWP_SUPERVISED="1"):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_TRACE="1", IUWP_SUPERVISED="1", IUWP_BOOT_METRICS="1"):
             code, report = self.run_collector()
             self.assertEqual(code, 0)
             self.assertTrue(report["targetImagesVerified"])

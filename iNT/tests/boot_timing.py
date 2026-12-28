@@ -110,7 +110,13 @@ def add_trap(traps, m):
         cost.update(peakUs=peak, peakEndMs=end)
 
 
-def workers(folder):
+FIRST_CLOCK = re.compile(rb"metric-first-clock tick=(\d{1,20})")
+CREATED = re.compile(rb"metric-spawn pid=(\d{1,10}) suspended=([01]) tick=(\d{1,20})")
+MANIFEST = re.compile(rb"metric-plist tick=(\d{1,20}) path=(/Applications/[^/\r\n]+\.app|"
+                      rb"/System/Library/ExtensionKit/[^/\r\n]+\.appex)/Info\.plist")
+
+
+def workers(folder, milestones):
     lsd_samples, providers = {}, {}
     board_polls, foreground_polls = {}, {}
     identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
@@ -133,6 +139,15 @@ def workers(folder):
                         if match[7] == TARGETS["com.apple.SpringBoard"]:
                             identities.add((int(pid), version))
                         app = APP_PATHS.get(match[7])
+                elif version and line.startswith(b"metric-") and line.endswith(b"\n"):
+                    if m := FIRST_CLOCK.fullmatch(line.rstrip(b"\r\n")):
+                        milestones.setdefault(pid, {}).setdefault("firstTicks", {}).setdefault(str(version), int(m[1]))
+                    elif lsd is not None and match.group(3, 4) == ("501", "501"):
+                        if m := MANIFEST.fullmatch(line.rstrip(b"\r\n")):
+                            key = "appTicks" if m[2].startswith(b"/Applications/") else "extensionTicks"
+                            lsd.setdefault(key, {}).setdefault(m[2].decode(errors="replace"), int(m[1]))
+                        elif line.rstrip(b"\r\n") == b"metric-plist limit-reached":
+                            lsd["manifestLimitReached"] = True
                 elif provider and line.startswith(b"iUWPProviderRename "):
                     if m := PROVIDER_RENAME.fullmatch(line.rstrip()):
                         entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))
@@ -214,7 +229,9 @@ def add_server_poll(server_polls, m):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples, providers = workers(folder)
+    milestones = {}
+    first_clock = None
+    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples, providers = workers(folder, milestones)
     probe = None
     windows = {}
     init_traps = {}
@@ -244,6 +261,12 @@ def analyze(folder):
                 if previous is not None and divisor != int(m[1]):
                     raise ValueError("clock divisor changed")
                 divisor = int(m[1])
+            elif line.startswith(b"metric-") and line.endswith(b"\n"):
+                if (m := FIRST_CLOCK.fullmatch(line.rstrip(b"\r\n"))) and first_clock is None:
+                    first_clock = int(m[1])
+                elif m := CREATED.fullmatch(line.rstrip(b"\r\n")):
+                    milestones.setdefault(m[1].decode(), {}).setdefault("spawns", []).append(
+                        dict(tick=int(m[3]), suspended=m[2] == b"1"))
             elif m := TICK.fullmatch(line.rstrip()):
                 tick = int(m[1], 16)
                 if not divisor or (previous is not None and tick < previous):
@@ -273,6 +296,9 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
+                launchdFirstTick=first_clock, workerMilestones=milestones,
+                milestoneScope="Diagnostic guest ticks at 24 MHz. Multiply deltas by divisor for host seconds. "
+                               "Spawns mark successful return, manifests mark opens only. No acceptance inference.",
                 launchServices=lsd_samples, indexProviders=providers,
                 launchServicesScope="Per image, cumulative instruction charges and sampled trap durations "
                                     "in wall time including preemption. Excludes unsampled tail.",

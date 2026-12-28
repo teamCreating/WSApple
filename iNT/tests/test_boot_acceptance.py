@@ -186,6 +186,19 @@ class BootAcceptanceTests(unittest.TestCase):
                 self.assertFalse(record["responseWithinBudget"])
                 self.assertFalse(record["singleRunPass"])
 
+    def test_metrics_cannot_certify_a_boot_even_with_matching_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = _write_run(Path(tmp), "sparse")
+            path = folder / "phase5a.json"
+            report = json.loads(path.read_text())
+            for mode in ("metrics", "unrecognized"):
+                path.write_text(json.dumps(report | {"evidenceMode": mode}))
+                record = load_run_record(folder)
+                self.assertFalse(record["operable"])
+                self.assertFalse(record["singleRunGraphicsPass"])
+                self.assertFalse(record["singleRunPass"])
+                self.assertIn("diagnostic-evidence", record["nonOperableReasons"])
+
     def test_backend_and_full_boot_evidence_must_match(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = _write_run(Path(tmp), "gpu")

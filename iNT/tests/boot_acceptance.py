@@ -510,7 +510,11 @@ def load_run_record(
     panel_verified = bool((report.get("panelOutput") or {}).get("verified"))
     window_verified = bool((report.get("windowPaint") or {}).get("verified"))
     normal_clock = divisor == 1 and markers["bootClockDivisor"] == 1
-    single_run_graphics_pass = bool(within_budget and graphics_ok and panel_verified and window_verified and exit_info["clean"])
+    # Sparse diagnostics intentionally omit per-call identity and input evidence.
+    evidence_mode = report.get("evidenceMode", "trace")
+    admissible = evidence_mode == "trace"
+    single_run_graphics_pass = bool(admissible and within_budget and graphics_ok and panel_verified
+                                    and window_verified and exit_info["clean"])
     # The raw log delta starts at window creation. Only request-relative timestamps
     # can certify the complete interval through the first guest response.
     paint, contact, response = (timings["firstWindowPaintMonotonicMs"], timings["firstInputMs"],
@@ -558,8 +562,9 @@ def load_run_record(
         "gpuZeroUpload": graphics_ok,
         "panelVerified": panel_verified,
         "windowPaintVerified": window_verified,
-        "operable": bool(markers["operable"]),
-        "nonOperableReasons": markers["nonOperableReasons"],
+        "evidenceMode": evidence_mode,
+        "operable": admissible and bool(markers["operable"]),
+        "nonOperableReasons": [*markers["nonOperableReasons"], *([] if admissible else ["diagnostic-evidence"])],
         "staticWelcomeOnly": markers["staticWelcomeOnly"],
         "queuedInputOnly": markers["queuedInputOnly"],
         "inputObserved": markers["inputObserved"],

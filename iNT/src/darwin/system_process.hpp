@@ -50,6 +50,16 @@ struct WorkerLoadTiming {
 };
 inline thread_local WorkerLoadTiming workerLoad;
 
+// Read only the Windows helper environment. A guest --system-env entry
+// never selects host instrumentation or changes the helper's handles.
+inline bool bootMetrics() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        return GetEnvironmentVariableW(L"IUWP_BOOT_METRICS", value, 2) == 1 && value[0] == L'1';
+    }();
+    return enabled;
+}
+
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
 enum class BootRole { ordinary, display, launchd, launchServices, installer, indexProvider, biome };
@@ -1320,7 +1330,7 @@ public:
                              FILE_MAP_READ, TRUE, 0)) return {EAGAIN_, true};
         Handle shared(copy);
         auto out = duplicate(GetStdHandle(STD_OUTPUT_HANDLE)), err = duplicate(GetStdHandle(STD_ERROR_HANDLE));
-        if (trace && !application && state.parent == 1) {
+        if ((trace || bootMetrics()) && !application && state.parent == 1) {
             std::wstring directory(32768, 0);
             auto size = GetEnvironmentVariableW(L"IUWP_BOOT_TRACE_DIR", directory.data(), DWORD(directory.size()));
             if (size && size < directory.size()) {
@@ -1381,10 +1391,14 @@ public:
         environment += system;
         environment.push_back(0);
 
-        // Forward only the host profiler switches to traced boot workers.
-        // This is the Windows helper environment, not the guest's envp.
-        if (trace && !application) {
+        // Keep guest PC sampling out of the low-rate mode.
+        if ((trace || bootMetrics()) && !application) {
+            if (bootMetrics()) {
+                environment += L"IUWP_BOOT_METRICS=1";
+                environment.push_back(0);
+            }
             for (auto name : {L"IUWP_PROFILE_TRANSLATION", L"IUWP_PROFILE_GUEST"}) {
+                if (!trace && std::wstring_view(name) == L"IUWP_PROFILE_GUEST") continue;
                 wchar_t value[2]{};
                 if (GetEnvironmentVariableW(name, value, 2) == 1 && value[0] == L'1') {
                     environment += name;
@@ -1452,6 +1466,9 @@ public:
                          suspended, needsBootstrap ? " bootstrap-pending" : "");
             if (application) std::fprintf(stderr, " app-parent-host-pid=%lu", GetCurrentProcessId());
         }
+        if (state.parent == 1 && bootMetrics())
+            std::fprintf(stderr, "\nmetric-spawn pid=%u suspended=%d tick=%llu\n",
+                         state.pid, int(suspended), (unsigned long long)idroid::commpage::absolute_time());
         return {state.pid};
     }
 };

@@ -2387,6 +2387,8 @@ def main(argv=None):
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
     parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--boot-metrics", action="store_true",
+                        help="diagnostic host timings without per-call trace (not eligible for acceptance)")
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
                         help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
@@ -2459,7 +2461,8 @@ def main(argv=None):
         workers.mkdir()
     except OSError as error:
         parser.error(str(error))
-    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", args.network, "--trace",
+    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", args.network,
+               *([] if args.boot_metrics else ["--trace"]),
                "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.boot_clock_divisor:
@@ -2475,7 +2478,7 @@ def main(argv=None):
         elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
-              "bootMode": args.boot_mode,
+              "bootMode": args.boot_mode, "evidenceMode": "metrics" if args.boot_metrics else "trace",
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
@@ -2630,6 +2633,11 @@ def main(argv=None):
                         env = os.environ.copy()
                         env.pop("IUWP_SUPERVISED", None)
                         env.pop("IUWP_BOOT_IPC_TRACE", None)
+                        env.pop("IUWP_BOOT_METRICS", None)
+                        if args.boot_metrics:
+                            for key in ("IUWP_PROFILE_GUEST", "IUWP_BOOT_ROUTE_ID", "IUWP_BOOT_ROUTE_FILE"):
+                                env.pop(key, None)
+                            env.update(IUWP_BOOT_METRICS="1", IUWP_PROFILE_TRANSLATION="1")
                         env["IUWP_BOOT_TRACE_DIR"] = str(workers)
                         run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
                         report["runtimeExitCode"] = run.returncode

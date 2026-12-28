@@ -573,7 +573,7 @@ static const char* classifyBootError(std::string_view message) {
 }
 
 static void traceBootShutdown(bool trace, const char* reason, int exitCode) {
-    if (trace) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
+    if (trace || iuwp::system_process::bootMetrics()) std::fprintf(stderr, "\nboot-shutdown reason=%s exit=%d\n", reason, exitCode);
 }
 
 // The first nonuniform scanout can still be the first step of a fade
@@ -598,7 +598,8 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         throw std::runtime_error("boot frame requires a new output file");
     const char* contrast = std::getenv("IUWP_BOOT_CAPTURE_CONTRAST");
     std::filesystem::path extra;
-    if (capture && trace && window && contrast && std::string_view(contrast) == "1") {
+    const bool evidence = trace || bootMetrics();
+    if (capture && evidence && window && contrast && std::string_view(contrast) == "1") {
         extra = capture;
         extra += L".contrast.bmp";
         if (std::filesystem::exists(extra)) throw std::runtime_error("boot contrast frame already exists");
@@ -622,10 +623,10 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
             if (box.scanout && paths.bootProcessLimit > 64) {
                 auto started = GetTickCount64();
                 const bool ok = graphics->probeClear();
-                if (trace) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
+                if (evidence) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
                                         (unsigned long long)(GetTickCount64() - started));
             }
-            if (trace) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
+            if (evidence) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {
             std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
@@ -694,7 +695,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                             }())) {
                             saveFrame(capture, pixels, true);
                             frame.capturedVariedRGB = ticket && window;
-                            if (trace) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
+                            if (evidence) std::fprintf(stderr, "\nsystem-panel pid=%u version=%u token=%u surface=%u "
                                 "size=%ux%u sequence=%u\n", stamp.pid, stamp.version, stamp.token, stamp.surface,
                                 frame.width, frame.height, stamp.sequence);
                             captured = true;
@@ -1167,7 +1168,7 @@ int wmain(int argc, wchar_t** argv) {
             paths.systemEnvironment = std::move(systemEnvironment);
             iuwp::system_process::mergeSystemEnvironment(paths.environment, paths.systemEnvironment);
             if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
-            if (trace)
+            if (trace || iuwp::system_process::bootMetrics())
                 std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor ? bootClockDivisor : 1u);
             paths.init = true;
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));

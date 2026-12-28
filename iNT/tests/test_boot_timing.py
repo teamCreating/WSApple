@@ -6,6 +6,27 @@ from boot_timing import analyze
 
 
 class TimingTests(unittest.TestCase):
+    def test_sparse_milestones_do_not_fabricate_trace_windows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text(
+                "boot-clock divisor=1\nmetric-first-clock tick=12\nmetric-spawn pid=7 suspended=0 tick=44\n")
+            image = "system-image pid=7 parent=1 uid=501 gid=501 version=61 platform=1 path=/usr/libexec/lsd\n"
+            app = "metric-plist tick=80 path=/Applications/A.app/Info.plist\n"
+            (root / "workers/7.stderr.log").write_text(
+                app + image + "metric-first-clock tick=55\n" + app + app.replace("80", "81") +
+                app.replace("A.app", "nested/B.app") + "metric-plist limit-reached\n" +
+                image.replace("lsd", "other") + app.replace("A.app", "invalid.app"))
+            data = analyze(root)
+            self.assertEqual(data["windows"], {})
+            self.assertEqual(data["launchdFirstTick"], 12)
+            self.assertEqual(data["workerMilestones"]["7"],
+                             {"spawns": [{"tick": 44, "suspended": False}], "firstTicks": {"61": 55}})
+            sample = data["launchServices"]["7"]["61"]
+            self.assertEqual(sample["appTicks"], {"/Applications/A.app": 80})
+            self.assertTrue(sample["manifestLimitReached"])
+
     def test_lsd_costs_stop_at_exec_and_reject_regression(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
