@@ -108,6 +108,14 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
     let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy, system).ok()?;
     let server = kernel.clone();
     if std::thread::Builder::new().spawn(move || {
+        // Match BootThreadPriority on PID 1's I/O-bound IPC server threads so
+        // ABOVE_NORMAL worker entry threads cannot starve BootAttach/Mach RPCs.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            };
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         pipe.serve_task(&server, child, || {
             matches!(&role, ChildRole::Service(revoked) if revoked.load(Ordering::Acquire))
         });

@@ -52,6 +52,10 @@ SLIM_BRIDGE_FIX = {
     "iuwp_phase3.dll": "849979e555b7c83de4d1bd67dff0149ceec1eb363a8c286b3e3acbc56c516922",
     "phase3-sessiond.exe": "ee8b17c37092a8e063af2ff1daa1381329e597f95cec414e011cab7210220ac2",
 }
+SERVE_PRIO_FIX = {
+    "iuwp_phase3.dll": "751e55a84ec95dc88c770935fd913b7a86b58f2124ab54f3ab48d26cb85fc135",
+    "phase3-sessiond.exe": "c34973f9555ea6d41365408ae6a16dc21c6a14bf7bca6f20952291e0c26fbbd1",
+}
 SYMPTOMSD_IPC = {
     "iuwp_phase3.dll": "e962df950244fe5b5a3c78f1fa73e6c99db3d4105d10025c3c54987fbaab1e8d",
     "phase3-sessiond.exe": "275fc90f6163ab2db4a3e4b40ae92418882da26f03b9522bc5600184035af4ad",
@@ -215,6 +219,8 @@ def main():
                         help="use the ipc-wake-fix bridge with single-RTT BootAttach and no timer sweep on reads")
     parser.add_argument("--slim-bridge-fix", action="store_true",
                         help="use the boot-attach-fix bridge built without desktop vgpu/display static imports")
+    parser.add_argument("--serve-prio-fix", action="store_true",
+                        help="use the slim bridge with ABOVE_NORMAL serve_child IPC server threads")
     parser.add_argument("--symptomsd-role", action="store_true",
                         help="use the sender-hints bridge with the firmware symptomsd account")
     parser.add_argument("--sender-hints", action="store_true",
@@ -229,7 +235,7 @@ def main():
         parser.error("--expanded-process-limit requires --expanded-services")
     variants = (args.short_scans, args.handoff_wake, args.compact_staging, args.rpc_routes, args.send_watch,
                 args.transfer_routes, args.sender_hints, args.symptomsd_role, args.ipc_wake_fix,
-                args.boot_attach_fix, args.slim_bridge_fix)
+                args.boot_attach_fix, args.slim_bridge_fix, args.serve_prio_fix)
     if any(variants):
         if (not args.expanded_services or sum(variants) != 1 or args.indexed_notifications
                 or args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports):
@@ -286,6 +292,8 @@ def main():
         ipc = BOOT_ATTACH_FIX
     if args.slim_bridge_fix:
         ipc = SLIM_BRIDGE_FIX
+    if args.serve_prio_fix:
+        ipc = SERVE_PRIO_FIX
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
@@ -300,7 +308,7 @@ def main():
     env.pop("IUWP_BOOT_ROUTE_FILE", None)
     trace_routes = (args.send_watch or args.transfer_routes or args.sender_hints
                     or args.symptomsd_role or args.ipc_wake_fix or args.boot_attach_fix
-                    or args.slim_bridge_fix)
+                    or args.slim_bridge_fix or args.serve_prio_fix)
     if trace_routes:
         env["IUWP_BOOT_ROUTE_FILE"] = str(args.evidence.resolve() / "boot-routes.log")
     if args.handoff_wake or args.compact_staging or args.rpc_routes or trace_routes:

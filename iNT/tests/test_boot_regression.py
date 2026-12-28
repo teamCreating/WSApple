@@ -99,6 +99,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import SLIM_BRIDGE_FIX
         self.check_candidate_bridge("--slim-bridge-fix", SLIM_BRIDGE_FIX)
 
+    def test_serve_prio_fix_requires_matched_bridge(self):
+        from boot_24c69 import SERVE_PRIO_FIX
+        self.check_candidate_bridge("--serve-prio-fix", SERVE_PRIO_FIX)
+
     def test_symptomsd_requires_matched_bridge(self):
         from boot_24c69 import SYMPTOMSD_IPC
         self.check_candidate_bridge("--symptomsd-role", SYMPTOMSD_IPC)
@@ -146,12 +150,14 @@ class ScanoutTests(unittest.TestCase):
                              "5b9175" if option in ("--handoff-wake", "--compact-staging", "--rpc-routes",
                                                         "--send-watch", "--transfer-routes", "--sender-hints",
                                                         "--symptomsd-role", "--ipc-wake-fix",
-                                                        "--boot-attach-fix", "--slim-bridge-fix") else None)
+                                                        "--boot-attach-fix", "--slim-bridge-fix",
+                                                        "--serve-prio-fix") else None)
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_FILE"),
                              str(evidence / "boot-routes.log") if option in ("--send-watch", "--transfer-routes",
                                                                              "--sender-hints", "--symptomsd-role",
                                                                              "--ipc-wake-fix", "--boot-attach-fix",
-                                                                             "--slim-bridge-fix") else None)
+                                                                             "--slim-bridge-fix",
+                                                                             "--serve-prio-fix") else None)
 
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):
