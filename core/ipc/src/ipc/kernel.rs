@@ -164,6 +164,9 @@ enum NotificationKind {
 
 #[derive(Default)]
 struct Port {
+    // A hint only. None for the name means a stashed right. Neither ID
+    // keeps an object alive, and every hit is checked under the state lock.
+    sender_hint: Option<(Id, Option<u32>)>,
     boot: BootPort,
     // A port-destroyed notification restores the service manager's strict
     // guard. The running service installs its own context in the meantime.

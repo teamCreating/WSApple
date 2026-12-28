@@ -1,6 +1,36 @@
 use super::*;
 use message::{put, word};
 
+#[test]
+fn sender_hint_rechecks_names_stashes_and_task_lifetime() {
+    let mut state = State::default();
+    let a = state.port(Port::default());
+    let b = state.port(Port::default());
+    let right = |object, sends| Right::Port {
+        object, sends, receive: false, sets: BTreeSet::new(),
+    };
+    let absent = |state: &mut State| {
+        let mut ids = BTreeSet::from([a, b]);
+        state.exclude_task_senders(&mut ids);
+        ids
+    };
+    state.tasks.entry(10).or_default().space.names.insert(7, right(a, 1));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    assert_eq!(state.ports[&a].sender_hint, Some((10, Some(7))));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    state.tasks.get_mut(&10).unwrap().space.names.insert(7, right(b, 1));
+    assert_eq!(absent(&mut state), BTreeSet::from([a]));
+    state.tasks.entry(12).or_default().ports.registered[0] = a;
+    assert!(absent(&mut state).is_empty());
+    assert_eq!(state.ports[&a].sender_hint, Some((12, None)));
+    state.tasks.get_mut(&10).unwrap().space.names.insert(7, right(b, 0));
+    assert_eq!(absent(&mut state), BTreeSet::from([b]));
+    state.tasks.get_mut(&12).unwrap().ports.registered[0] = b;
+    assert_eq!(absent(&mut state), BTreeSet::from([a]));
+    state.tasks.remove(&12);
+    assert_eq!(absent(&mut state), BTreeSet::from([a, b]));
+}
+
 const INVALID_DEST: u32 = 0x10000003;
 const BAD_HEADER: u32 = 0x10000010;
 const BAD_RECEIVER: u32 = 0x10004002;
@@ -193,18 +223,43 @@ impl State {
 
     // Task-held rights are common to boot snapshots and notifications.
     // Only notifications also inspect transfers still in message queues.
-    pub(super) fn exclude_task_senders(&self, candidates: &mut BTreeSet<Id>) {
-        for task in self.tasks.values() {
+    pub(super) fn exclude_task_senders(&mut self, candidates: &mut BTreeSet<Id>) {
+        // A repeated poll usually sees the same sender. Never cache absence:
+        // names can be reused and staged ports can move between polls.
+        candidates.retain(|id| {
+            let Some((owner, name)) = self.ports.get(id).and_then(|p| p.sender_hint)
+                else { return true };
+            let Some(task) = self.tasks.get(&owner) else { return true };
+            match name {
+                Some(n) => !matches!(task.space.names.get(&n),
+                    Some(Right::Port { object, sends: 1.., .. }) if object == id),
+                None => !task.stashed().any(|object| object == id),
+            }
+        });
+        if candidates.is_empty() {
+            return;
+        }
+        for (&owner, task) in &self.tasks {
             for id in task.stashed() {
-                if candidates.remove(id) && candidates.is_empty() {
-                    return;
+                if candidates.remove(id) {
+                    if let Some(port) = self.ports.get_mut(id) {
+                        port.sender_hint = Some((owner, None));
+                    }
+                    if candidates.is_empty() {
+                        return;
+                    }
                 }
             }
-            for right in task.space.names.values() {
+            for (&name, right) in &task.space.names {
                 if let Right::Port { object, sends: 1.., .. } = right
-                    && candidates.remove(object) && candidates.is_empty()
+                    && candidates.remove(object)
                 {
-                    return;
+                    if let Some(port) = self.ports.get_mut(object) {
+                        port.sender_hint = Some((owner, Some(name)));
+                    }
+                    if candidates.is_empty() {
+                        return;
+                    }
                 }
             }
         }
