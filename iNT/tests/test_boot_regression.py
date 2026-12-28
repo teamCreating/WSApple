@@ -81,6 +81,10 @@ class ScanoutTests(unittest.TestCase):
         from boot_24c69 import SEND_WATCH_IPC
         self.check_candidate_bridge("--send-watch", SEND_WATCH_IPC)
 
+    def test_sender_hints_require_matched_bridge(self):
+        from boot_24c69 import SENDER_HINT_IPC
+        self.check_candidate_bridge("--sender-hints", SENDER_HINT_IPC)
+
     def test_transfer_routes_require_matched_bridge(self):
         from boot_24c69 import TRANSFER_IPC
         self.check_candidate_bridge("--transfer-routes", TRANSFER_IPC)
@@ -118,9 +122,9 @@ class ScanoutTests(unittest.TestCase):
             self.assertNotIn("--disable-missing-jobs", run.call_args.args[0])
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_ID"),
                              "5b9175" if option in ("--handoff-wake", "--compact-staging", "--rpc-routes",
-                                                        "--send-watch", "--transfer-routes") else None)
+                                                        "--send-watch", "--transfer-routes", "--sender-hints") else None)
             self.assertEqual(run.call_args.kwargs["env"].get("IUWP_BOOT_ROUTE_FILE"),
-                             str(evidence / "boot-routes.log") if option in ("--send-watch", "--transfer-routes") else None)
+                             str(evidence / "boot-routes.log") if option in ("--send-watch", "--transfer-routes", "--sender-hints") else None)
 
     def test_window_paint_does_not_prove_daemon_exec(self):
         for verified in (False, True):

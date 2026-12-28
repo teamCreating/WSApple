@@ -40,6 +40,10 @@ POLICY_IPC = {
     "iuwp_phase3.dll": "d718d31a69f02655dc050db28b1355fee3c7dbf4007c8c89d88948b21246b71f",
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
+SENDER_HINT_IPC = {
+    "iuwp_phase3.dll": "edcf08ddd0d8312bf45ed68344161dfa3f5c61423047e4846ecd197b71d2d739",
+    "phase3-sessiond.exe": "9eb211b03296e81dce982df021b40e9f668493025274f72499ff90ac91f9ec41",
+}
 TRANSFER_IPC = {
     "iuwp_phase3.dll": "b33f5f772a48f756532fc31de1c32cc400026b7f79a3c461a157cf32c1ad57be",
     "phase3-sessiond.exe": "d2cae07f8567a14e95823d8219d61de8698c646393468d655a42134a3eaa1c70",
@@ -189,13 +193,15 @@ def main():
                         help="trace direct send-once reply serials in the compact staging bridge")
     parser.add_argument("--send-watch", action="store_true",
                         help="arm sender wakes on full queues and isolate WSM route diagnostics")
+    parser.add_argument("--sender-hints", action="store_true",
+                        help="revalidate cached Mach sender locations and trace transfer routes")
     parser.add_argument("--transfer-routes", action="store_true",
                         help="trace the outer receiver of in-transit Mach rights")
     args = parser.parse_args()
     if args.expanded_process_limit is not None and not args.expanded_services:
         parser.error("--expanded-process-limit requires --expanded-services")
     variants = (args.short_scans, args.handoff_wake, args.compact_staging, args.rpc_routes, args.send_watch,
-                args.transfer_routes)
+                args.transfer_routes, args.sender_hints)
     if any(variants):
         if (not args.expanded_services or sum(variants) != 1 or args.indexed_notifications
                 or args.policy_fileports or args.send_possible or args.temp_fileports or args.data_fileports):
@@ -242,6 +248,8 @@ def main():
         ipc = SEND_WATCH_IPC
     if args.transfer_routes:
         ipc = TRANSFER_IPC
+    if args.sender_hints:
+        ipc = SENDER_HINT_IPC
     files = FILES | ipc if args.expanded_services else FILES
     for name, expected in files.items():
         if name == "iuwp.exe":
@@ -254,9 +262,10 @@ def main():
     env = os.environ.copy()
     env.pop("IUWP_BOOT_ROUTE_ID", None)
     env.pop("IUWP_BOOT_ROUTE_FILE", None)
-    if args.send_watch or args.transfer_routes:
+    trace_routes = args.send_watch or args.transfer_routes or args.sender_hints
+    if trace_routes:
         env["IUWP_BOOT_ROUTE_FILE"] = str(args.evidence.resolve() / "boot-routes.log")
-    if args.handoff_wake or args.compact_staging or args.rpc_routes or args.send_watch or args.transfer_routes:
+    if args.handoff_wake or args.compact_staging or args.rpc_routes or trace_routes:
         env["IUWP_BOOT_ROUTE_ID"] = "5b9175"
     env.pop("IUWP_GPU_TRACE", None)
     env.update(WSM_REIMS_DLL=str(runtime / "wsm_reims.dll"), IUWP_BOOT_CAPTURE_CONTRAST="1",
