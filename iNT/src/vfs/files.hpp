@@ -87,6 +87,23 @@ class Files {
          "/usr/share/zoneinfo.default/America/Los_Angeles", 4}
     };
     std::shared_ptr<BootMemory> bootData;
+    FILE_ID_INFO systemDataDirId{};
+    bool hasSystemDataDirId = false;
+    void logPersistFailure(const char* reason, DWORD winErr) const {
+        if (!bootData) return;
+        const LONG count = InterlockedIncrement(&bootData->persistErrorCount);
+        if (count <= 5 || (count % 50) == 0) {
+            std::fprintf(stderr, "system-data persistence save failed (#%ld, winerr=%lu): %s\n",
+                         count, static_cast<unsigned long>(winErr), reason ? reason : "unknown");
+            std::fflush(stderr);
+        }
+    }
+    const FILE_ID_INFO* ensureSystemDataDirId() {
+        if (!hasSystemData()) return nullptr;
+        if (!hasSystemDataDirId && BootMemoryPersistence::directoryIdentity(mounts.systemData, systemDataDirId))
+            hasSystemDataDirId = true;
+        return hasSystemDataDirId ? &systemDataDirId : nullptr;
+    }
     // A boot can place both guest volumes on the same Windows drive.
     // Use the mount order for st_dev and fsid, reserving zero for devices.
     uint32_t guestDevice(uint32_t serial, std::string_view path) const {
@@ -187,14 +204,21 @@ public:
         if (bootData && hasSystemData() && mounts.init && !mounts.systemParent &&
             InterlockedCompareExchange(&bootData->persistedDirty, 0, 0)) {
             BootMemory::FileLock lock(*bootData);
-            if (lock.owner && InterlockedCompareExchange(&bootData->persistedDirty, 0, 0))
-                BootMemoryPersistence::save(mounts.systemData, *bootData, true);
+            if (lock.owner && InterlockedCompareExchange(&bootData->persistedDirty, 0, 0)) {
+                const char* err = nullptr;
+                DWORD winErr = 0;
+                if (!BootMemoryPersistence::save(mounts.systemData, *bootData, true, &err,
+                                                 ensureSystemDataDirId(), &winErr))
+                    logPersistFailure(err, winErr);
+            }
         }
     }
     void mount(const Mounts& paths) {
         if (!paths.fileLimits.valid()) throw std::runtime_error("invalid guest file limits");
         mountRoots.clear();
         mounts = paths;
+        systemDataDirId = {};
+        hasSystemDataDirId = false;
         // Fresh data volumes use tzinit's system dataset until there is
         // an updated timezone asset. Never create host symbolic links.
         auto regular = [&](std::string_view path) {
@@ -524,7 +548,7 @@ public:
             BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return {EAGAIN_, true};
             if (InterlockedOr(&bootData->timezoneLinks, zone.bit) & zone.bit) return {EEXIST_, true};
-            persistDataIdentityLocked(true);
+            persistDataIdentityLocked(true, true);
             return {0};
         }
         return {ENOTSUP_, true};
@@ -549,7 +573,9 @@ public:
             owner = bootData->insertOwner(key);
             if (!owner) return {ENOSPC_, true};
         }
-        owner->privateMode = mode & 0777;
+        const uint16_t nextMode = uint16_t(mode & 0777);
+        if (owner->modeSet && owner->privateMode == nextMode) return {0};
+        owner->privateMode = nextMode;
         owner->modeSet = true;
         persistDataIdentityLocked(true);
         return {0};
@@ -568,10 +594,12 @@ public:
         BootMemory::FileLock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
         auto owner = bootData->findOwner(key);
+        const bool inserted = !owner;
         if (!owner) {
             owner = bootData->insertOwner(key);
             if (!owner) return {ENOSPC_, true};
         }
+        if (!inserted && owner->acl == acl) return {0};
         owner->acl = acl;
         persistDataIdentityLocked(true);
         return {0};
@@ -609,7 +637,7 @@ public:
                 BootMemory::FileLock lock(*bootData);
                 if (!lock.owner) return {EAGAIN_, true};
                 if (InterlockedAnd(&bootData->timezoneLinks, ~zone.bit) & zone.bit) {
-                    persistDataIdentityLocked(true);
+                    persistDataIdentityLocked(true, true);
                     return {0};
                 }
             }
@@ -803,12 +831,32 @@ public:
             }
         }
     }
-    // Caller holds BootMemory::FileLock. Commits BootMemory changes atomically
-    // into the mounted --system-data volume (no-op without --system-data).
-    bool persistDataIdentityLocked(bool durable) {
+    // Caller holds BootMemory::FileLock. Coalesces hot-path disk flushes
+    // across all processes in the boot tree while preserving strict no-op
+    // skipping, atomic temp-file replacement, and durable shutdown flushing.
+    bool persistDataIdentityLocked(bool durable, bool force = false) {
         if (!bootData || !hasSystemData()) return true;
-        InterlockedExchange(&bootData->persistedDirty, 1);
-        return BootMemoryPersistence::save(mounts.systemData, *bootData, durable);
+        if (!durable && !force) {
+            InterlockedExchange(&bootData->persistedDirty, 1);
+            return true;
+        }
+        const uint64_t now = GetTickCount64();
+        const LONGLONG lastFlush = InterlockedCompareExchange64(&bootData->persistedLastFlushMs, 0, 0);
+        if (!force && lastFlush != 0 && now - uint64_t(lastFlush) < BootMemoryPersistence::coalesceWindowMs) {
+            if (InterlockedCompareExchange(&bootData->persistedDirty, 0, 0) != 0) return true;
+            if (BootMemoryPersistence::stateMatchesBaseline(mounts.systemData, *bootData, ensureSystemDataDirId()))
+                return true;
+            InterlockedExchange(&bootData->persistedDirty, 1);
+            return true;
+        }
+        const char* err = nullptr;
+        DWORD winErr = 0;
+        if (!BootMemoryPersistence::save(mounts.systemData, *bootData, true, &err,
+                                         ensureSystemDataDirId(), &winErr)) {
+            logPersistFailure(err, winErr);
+            return false;
+        }
+        return true;
     }
     Result prepareSystemKeychainDirectory() {
         using namespace idroid::darwin;

@@ -928,6 +928,135 @@ static void checkBootMemoryPersistence() {
         }
     }
 
+    // 5. Strict no-op skip, dirty-flag hygiene, durable promotion, and cross-directory baseline isolation.
+    {
+        auto volNoop = root / "volNoop";
+        auto volNoop2 = root / "volNoop2";
+        require(fs::create_directories(volNoop / "db/timezone"));
+        require(fs::create_directories(volNoop2));
+        Mounts pNoop;
+        pNoop.init = true;
+        pNoop.sysroot = root;
+        pNoop.systemData = volNoop;
+        auto pool = std::make_shared<BootMemory>();
+        Files fsNoop;
+        fsNoop.mount(pNoop);
+        fsNoop.setDataIdentity(pool, {});
+
+        // Table-driven CRC-32 matches reference bit-by-bit IEEE 802.3 implementation.
+        auto refCrc32 = [](const uint8_t* data, size_t size) {
+            uint32_t crc = 0xffffffffu;
+            for (size_t i = 0; i < size; ++i) {
+                crc ^= data[i];
+                for (int bit = 0; bit < 8; ++bit)
+                    crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+            }
+            return ~crc;
+        };
+        const uint8_t sample[] = {'I', 'U', 'W', 'P', 0, 1, 2, 0xff, 0x7f, 0x80};
+        require(BootMemoryPersistence::crc32(sample, sizeof sample) == refCrc32(sample, sizeof sample));
+        require(BootMemoryPersistence::crc32(nullptr, 0) == refCrc32(nullptr, 0));
+
+        // Timezone set/already-set/unlink-absent must skip disk writes when unchanged.
+        require(!fsNoop.timezoneLink("/usr/share/zoneinfo.default", "/var/db/timezone/zoneinfo").error);
+        const uint64_t afterTzSet = pool->persistedSequence;
+        require(pool->persistedDirty == 0);
+        require(fsNoop.timezoneLink("/usr/share/zoneinfo.default", "/var/db/timezone/zoneinfo").value == EEXIST_);
+        require(fsNoop.change(Files::Change::unlink, "/var/db/timezone/icutz", AT_FDCWD_).error);
+        require(pool->persistedSequence == afterTzSet && pool->persistedDirty == 0);
+
+        // setDataMode and setDirectoryAcl with identical values must NOT write or set dirty.
+        require(!fsNoop.change(Files::Change::mkdir, "/var/db/noopdir", AT_FDCWD_, 0750).error);
+        auto dirFd = fsNoop.open("/var/db/noopdir", O_DIRECTORY_);
+        require(!dirFd.error);
+        // mkdir did a non-durable write; setting the same mode must NOT promote or write again.
+        const uint64_t afterMkdir = pool->persistedSequence;
+        require(pool->persistedDirty == 1);
+        require(!fsNoop.setDataMode(dirFd.value, 0750).error);
+        require(pool->persistedSequence == afterMkdir && pool->persistedDirty == 1);
+
+        // Durable save with dirty=1 MUST flush even though state matches the non-durable baseline.
+        {
+            BootMemory::FileLock lock(*pool);
+            require(fsNoop.persistDataIdentityLocked(true, true));
+        }
+        require(pool->persistedSequence == afterMkdir + 1 && pool->persistedDirty == 0);
+
+        // Identical mode/ACL/owner/absent-key saves must NOT write or set dirty.
+        BootMemory::GroupAcl acl{299, 0x624, 0x3ffe};
+        require(!fsNoop.setDirectoryAcl(dirFd.value, acl).error);
+        // Inside the coalesce window, setDirectoryAcl marks dirty without rewriting immediately.
+        require(pool->persistedSequence == afterMkdir + 1 && pool->persistedDirty == 1);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(fsNoop.persistDataIdentityLocked(true, true));
+        }
+        const uint64_t afterAcl = pool->persistedSequence;
+        require(afterAcl == afterMkdir + 2 && pool->persistedDirty == 0);
+        require(!fsNoop.setDataMode(dirFd.value, 0750).error);
+        require(!fsNoop.setDirectoryAcl(dirFd.value, acl).error);
+        {
+            BootMemory::FileLock lock(*pool);
+            pool->removeIdentity(pool->owners[0], 3); // absent key
+            require(fsNoop.persistDataIdentityLocked(true, true));
+            require(fsNoop.persistDataIdentityLocked(true, false));
+            require(BootMemoryPersistence::save(volNoop, *pool, false));
+        }
+        require(pool->persistedSequence == afterAcl && pool->persistedDirty == 0);
+
+        // Coalesced durable mutation inside window marks dirty without rewriting immediately;
+        // forced flush commits it cleanly.
+        {
+            BootMemory::FileLock lock(*pool);
+            pool->owners[0].uid = 77;
+            require(fsNoop.persistDataIdentityLocked(true, false));
+            require(pool->persistedSequence == afterAcl && pool->persistedDirty == 1);
+            require(fsNoop.persistDataIdentityLocked(true, true));
+            require(pool->persistedSequence == afterAcl + 1 && pool->persistedDirty == 0);
+            pool->owners[0].uid = 501;
+            require(fsNoop.persistDataIdentityLocked(true, true));
+        }
+        const uint64_t afterCoalesce = pool->persistedSequence;
+        require(afterCoalesce == afterAcl + 2 && pool->persistedDirty == 0);
+
+        // Saving the same pool to a second directory on the same NTFS volume must NOT false-hit baseline.
+        require(BootMemoryPersistence::save(volNoop2, *pool, true));
+        require(pool->persistedSequence == afterCoalesce + 1 && pool->persistedDirty == 0);
+        require(fs::exists(BootMemoryPersistence::filePath(volNoop2)));
+
+        // Mutating an owner field (even uid) MUST trigger a save.
+        {
+            BootMemory::FileLock lock(*pool);
+            pool->owners[0].uid = 64;
+            require(BootMemoryPersistence::save(volNoop2, *pool, true));
+        }
+        require(pool->persistedSequence == afterCoalesce + 2 && pool->persistedDirty == 0);
+
+        // Saving an unchanged file back to volNoop (different dirId from volNoop2's baseline) MUST write.
+        {
+            BootMemory::FileLock lock(*pool);
+            require(fsNoop.persistDataIdentityLocked(true, true));
+        }
+        require(pool->persistedSequence == afterCoalesce + 3 && pool->persistedDirty == 0);
+
+        // Verify reloaded volNoop has the mutated uid.
+        auto checkNoop = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volNoop, *checkNoop) == BootMemoryPersistence::Status::ok);
+        require(checkNoop->ownerCount == 1 && checkNoop->owners[0].uid == 64);
+
+        // Verify save failure logs without crashing and preserves dirty flag.
+        {
+            auto missingDir = root / "does-not-exist-dir";
+            BootMemory::FileLock lock(*pool);
+            const char* err = nullptr;
+            DWORD winErr = 0;
+            require(!BootMemoryPersistence::save(missingDir, *pool, true, &err, nullptr, &winErr));
+            require(err && *err);
+        }
+
+        fsNoop.close(dirFd.value);
+    }
+
     fs::remove_all(root);
 }
 

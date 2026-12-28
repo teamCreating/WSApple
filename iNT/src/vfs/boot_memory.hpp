@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -21,7 +22,20 @@ struct BootMemory {
     // Persistence coordination (per-boot, never serialized to disk).
     LONG persistedLoaded;
     LONG persistedDirty;
+    LONG persistedHasBaseline;
+    LONG persistErrorCount;
     uint64_t persistedSequence;
+    LONGLONG persistedLastFlushMs;
+    uint64_t persistedVolumeSerial;
+    uint64_t persistedDirFileIdLo;
+    uint64_t persistedDirFileIdHi;
+    uint32_t persistedPayloadSize;
+    uint32_t persistedChecksum;
+    uint32_t persistedTimezoneLinks;
+    uint32_t persistedOwnerCount;
+    uint32_t persistedIdentityCount;
+    uint64_t persistedHash64;
+    uint64_t persistedAltHash64;
     static constexpr size_t capacity = 16u << 20;
     struct Object {
         char name[32];
@@ -38,6 +52,7 @@ struct BootMemory {
     struct GroupAcl {
         uint32_t gid = 0, rights = 0, children = 0;
         bool inherited = false;
+        bool operator==(const GroupAcl&) const = default;
         enum : uint32_t { read = 2, addFile = 4, search = 8, addDirectory = 32, deleteChild = 64 };
         GroupAcl child(bool directory) const {
             return children ? GroupAcl{gid, children, directory ? children : 0, true} : GroupAcl{};
@@ -254,6 +269,7 @@ struct BootMemoryPersistence {
     static constexpr uint32_t validAclRightsMask = 0x3ffeu;
     static constexpr uint32_t maxOwnerUidGid = uint32_t(INT32_MAX);
     static constexpr size_t maxPersistedBytes = 6u << 20;
+    static constexpr uint64_t coalesceWindowMs = 250;
     static constexpr wchar_t fileName[] = L".iuwp-boot-memory.bin";
     static constexpr wchar_t tempPrefix[] = L".iuwp-boot-memory.bin.tmp.";
     static constexpr std::wstring_view fileNameView = L".iuwp-boot-memory.bin";
@@ -289,14 +305,115 @@ struct BootMemoryPersistence {
         corrupt,
     };
 
-    static uint32_t crc32(const uint8_t* data, size_t size) {
-        uint32_t crc = 0xffffffffu;
-        for (size_t i = 0; i < size; ++i) {
-            crc ^= data[i];
+    struct PayloadHashes {
+        uint32_t crc;
+        uint64_t fnv64;
+        uint64_t alt64;
+    };
+
+    struct Fingerprint {
+        uint64_t volumeSerial;
+        uint64_t dirFileIdLo;
+        uint64_t dirFileIdHi;
+        uint32_t payloadSize;
+        uint32_t checksum;
+        uint32_t timezoneLinks;
+        uint32_t ownerCount;
+        uint32_t identityCount;
+        uint64_t hash64;
+        uint64_t altHash64;
+    };
+
+    static constexpr std::array<uint32_t, 256> makeCrc32Table() {
+        std::array<uint32_t, 256> table{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t c = i;
             for (int bit = 0; bit < 8; ++bit)
-                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+                c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1u)));
+            table[i] = c;
         }
+        return table;
+    }
+
+    static uint32_t crc32(const uint8_t* data, size_t size) {
+        static constexpr auto table = makeCrc32Table();
+        uint32_t crc = 0xffffffffu;
+        for (size_t i = 0; i < size; ++i)
+            crc = (crc >> 8) ^ table[(crc ^ data[i]) & 0xffu];
         return ~crc;
+    }
+
+    static PayloadHashes computePayloadHashes(const uint8_t* data, size_t size) {
+        static constexpr auto table = makeCrc32Table();
+        uint32_t crc = 0xffffffffu;
+        uint64_t fnv = 14695981039346656037ull;
+        uint64_t alt = 0x9e3779b97f4a7c15ull ^ uint64_t(size);
+        for (size_t i = 0; i < size; ++i) {
+            const uint8_t byte = data[i];
+            crc = (crc >> 8) ^ table[(crc ^ byte) & 0xffu];
+            fnv ^= byte;
+            fnv *= 1099511628211ull;
+            alt = (alt ^ byte) * 0xbf58476d1ce4e5b9ull;
+            alt ^= alt >> 29;
+        }
+        return {~crc, fnv, alt};
+    }
+
+    static Fingerprint makeFingerprint(const FILE_ID_INFO& dirId, uint32_t payloadSize,
+                                       const PayloadHashes& hashes, uint32_t timezoneLinks,
+                                       uint32_t ownerCount, uint32_t identityCount) {
+        static_assert(sizeof(dirId.FileId.Identifier) == 16);
+        uint64_t lo = 0, hi = 0;
+        std::memcpy(&lo, dirId.FileId.Identifier, 8);
+        std::memcpy(&hi, dirId.FileId.Identifier + 8, 8);
+        return {dirId.VolumeSerialNumber, lo, hi, payloadSize, hashes.crc,
+                timezoneLinks, ownerCount, identityCount, hashes.fnv64, hashes.alt64};
+    }
+
+    static bool matchesBaseline(const BootMemory& pool, const Fingerprint& fp) {
+        return InterlockedCompareExchange(const_cast<LONG*>(&pool.persistedHasBaseline), 0, 0) != 0 &&
+               pool.persistedVolumeSerial == fp.volumeSerial &&
+               pool.persistedDirFileIdLo == fp.dirFileIdLo &&
+               pool.persistedDirFileIdHi == fp.dirFileIdHi &&
+               pool.persistedPayloadSize == fp.payloadSize &&
+               pool.persistedChecksum == fp.checksum &&
+               pool.persistedTimezoneLinks == fp.timezoneLinks &&
+               pool.persistedOwnerCount == fp.ownerCount &&
+               pool.persistedIdentityCount == fp.identityCount &&
+               pool.persistedHash64 == fp.hash64 &&
+               pool.persistedAltHash64 == fp.altHash64;
+    }
+
+    static void recordBaseline(BootMemory& pool, const Fingerprint& fp, bool durable) {
+        pool.persistedVolumeSerial = fp.volumeSerial;
+        pool.persistedDirFileIdLo = fp.dirFileIdLo;
+        pool.persistedDirFileIdHi = fp.dirFileIdHi;
+        pool.persistedPayloadSize = fp.payloadSize;
+        pool.persistedChecksum = fp.checksum;
+        pool.persistedTimezoneLinks = fp.timezoneLinks;
+        pool.persistedOwnerCount = fp.ownerCount;
+        pool.persistedIdentityCount = fp.identityCount;
+        pool.persistedHash64 = fp.hash64;
+        pool.persistedAltHash64 = fp.altHash64;
+        InterlockedExchange(&pool.persistedHasBaseline, 1);
+        InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(GetTickCount64()));
+        InterlockedExchange(&pool.persistedDirty, durable ? 0 : 1);
+    }
+
+    static void clearBaseline(BootMemory& pool) {
+        InterlockedExchange(&pool.persistedHasBaseline, 0);
+        InterlockedExchange64(&pool.persistedLastFlushMs, 0);
+        pool.persistedVolumeSerial = 0;
+        pool.persistedDirFileIdLo = 0;
+        pool.persistedDirFileIdHi = 0;
+        pool.persistedPayloadSize = 0;
+        pool.persistedChecksum = 0;
+        pool.persistedTimezoneLinks = 0;
+        pool.persistedOwnerCount = 0;
+        pool.persistedIdentityCount = 0;
+        pool.persistedHash64 = 0;
+        pool.persistedAltHash64 = 0;
+        InterlockedExchange(&pool.persistedDirty, 0);
     }
 
     static bool isReservedWide(std::wstring_view leaf) {
@@ -334,7 +451,7 @@ struct BootMemoryPersistence {
         return dataDir / fileName;
     }
 
-    static bool directoryVolumeSerial(const std::filesystem::path& dir, uint64_t& serial) {
+    static bool directoryIdentity(const std::filesystem::path& dir, FILE_ID_INFO& out) {
         HANDLE h = CreateFileW(dir.c_str(), FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
             FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -347,6 +464,13 @@ struct BootMemoryPersistence {
                         GetFileInformationByHandleEx(h, FileIdInfo, &id, sizeof id);
         CloseHandle(h);
         if (!ok) return false;
+        out = id;
+        return true;
+    }
+
+    static bool directoryVolumeSerial(const std::filesystem::path& dir, uint64_t& serial) {
+        FILE_ID_INFO id{};
+        if (!directoryIdentity(dir, id)) return false;
         serial = id.VolumeSerialNumber;
         return true;
     }
@@ -395,21 +519,20 @@ struct BootMemoryPersistence {
         return true;
     }
 
-    // Caller holds BootMemory::FileLock (or owns pool exclusively).
-    static bool save(const std::filesystem::path& dataDir, BootMemory& pool, bool durable,
-                     const char** errorOut = nullptr) {
+    static bool serializeAndFingerprint(const FILE_ID_INFO& dirId, const BootMemory& pool,
+                                        std::vector<uint8_t>& payload, uint32_t& liveIdentities,
+                                        uint32_t& tzLinks, Fingerprint& fp, const char** errorOut) {
         auto fail = [&](const char* reason) {
             if (errorOut) *errorOut = reason;
             return false;
         };
-        if (dataDir.empty()) return fail("empty data directory");
         if (pool.ownerCount > BootMemory::ownerLimit) return fail("owner count exceeds limit");
         if (pool.identityCount > BootMemory::ownerLimit) return fail("identity count exceeds limit");
-        uint64_t volumeSerial = 0;
-        if (!directoryVolumeSerial(dataDir, volumeSerial)) return fail("cannot read data volume serial");
 
-        std::vector<uint8_t> payload;
-        payload.reserve(std::min<size_t>(maxPersistedBytes, 64u + size_t(pool.ownerCount) * 64u + size_t(pool.identityCount) * 64u));
+        payload.clear();
+        const size_t expected = std::min<size_t>(
+            maxPersistedBytes, 64u + size_t(pool.ownerCount) * 48u + size_t(pool.identityCount) * 64u);
+        if (payload.capacity() < expected) payload.reserve(expected);
 
         for (uint32_t i = 0; i < pool.ownerCount; ++i) {
             const auto& owner = pool.owners[i];
@@ -427,59 +550,118 @@ struct BootMemoryPersistence {
             if (owner.acl.inherited) flags |= flagAclInherited;
             if (owner.backup[0].present) flags |= flagBackup0;
             if (owner.backup[1].present) flags |= flagBackup1;
-            uint8_t reserved = 0;
 
-            appendVal(payload, owner.id.VolumeSerialNumber);
-            payload.insert(payload.end(), owner.id.FileId.Identifier,
-                           owner.id.FileId.Identifier + sizeof(owner.id.FileId.Identifier));
-            appendVal(payload, owner.created);
-            appendVal(payload, owner.uid);
-            appendVal(payload, owner.gid);
-            appendVal(payload, owner.privateMode);
-            appendVal(payload, flags);
-            appendVal(payload, reserved);
+            uint8_t rec[44];
+            size_t off = 0;
+            std::memcpy(rec + off, &owner.id.VolumeSerialNumber, 8); off += 8;
+            std::memcpy(rec + off, owner.id.FileId.Identifier, sizeof(owner.id.FileId.Identifier)); off += sizeof(owner.id.FileId.Identifier);
+            std::memcpy(rec + off, &owner.created, 8); off += 8;
+            std::memcpy(rec + off, &owner.uid, 4); off += 4;
+            std::memcpy(rec + off, &owner.gid, 4); off += 4;
+            std::memcpy(rec + off, &owner.privateMode, 2); off += 2;
+            rec[off++] = flags;
+            rec[off++] = 0;
+            payload.insert(payload.end(), rec, rec + off);
             if (hasAcl) {
-                appendVal(payload, owner.acl.gid);
-                appendVal(payload, owner.acl.rights);
-                appendVal(payload, owner.acl.children);
+                uint8_t aclRec[12];
+                std::memcpy(aclRec + 0, &owner.acl.gid, 4);
+                std::memcpy(aclRec + 4, &owner.acl.rights, 4);
+                std::memcpy(aclRec + 8, &owner.acl.children, 4);
+                payload.insert(payload.end(), aclRec, aclRec + sizeof aclRec);
             }
             for (unsigned k = 0; k < 2; ++k) {
                 if (!owner.backup[k].present) continue;
                 const uint8_t len = owner.backup[k].length;
                 if (len > sizeof(owner.backup[k].bytes)) return fail("backup xattr exceeds limit");
-                appendVal(payload, len);
-                if (len) payload.insert(payload.end(), owner.backup[k].bytes, owner.backup[k].bytes + len);
+                uint8_t bRec[1 + sizeof(owner.backup[k].bytes)];
+                bRec[0] = len;
+                if (len) std::memcpy(bRec + 1, owner.backup[k].bytes, len);
+                payload.insert(payload.end(), bRec, bRec + 1 + len);
             }
         }
 
-        uint32_t liveIdentities = 0;
-        for (uint32_t i = 0; i < pool.ownerCount; ++i) {
-            for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
-                const uint16_t slot = pool.identitySlots[i][key];
-                if (!slot) continue;
-                if (slot > BootMemory::ownerLimit) return fail("identity slot out of bounds");
-                const auto& entry = pool.identities[slot - 1];
-                if (!entry.present) continue;
-                if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
-                if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
-                const uint16_t keyIndex = uint16_t(key);
-                appendVal(payload, i);
-                appendVal(payload, keyIndex);
-                appendVal(payload, entry.length);
-                if (entry.length) payload.insert(payload.end(), entry.bytes, entry.bytes + entry.length);
-                ++liveIdentities;
+        liveIdentities = 0;
+        if (pool.identityCount) {
+            for (uint32_t i = 0; i < pool.ownerCount; ++i) {
+                for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                    const uint16_t slot = pool.identitySlots[i][key];
+                    if (!slot) continue;
+                    if (slot > BootMemory::ownerLimit) return fail("identity slot out of bounds");
+                    const auto& entry = pool.identities[slot - 1];
+                    if (!entry.present) continue;
+                    if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
+                    if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
+                    const uint16_t keyIndex = uint16_t(key);
+                    uint8_t idRec[8];
+                    std::memcpy(idRec + 0, &i, 4);
+                    std::memcpy(idRec + 4, &keyIndex, 2);
+                    std::memcpy(idRec + 6, &entry.length, 2);
+                    payload.insert(payload.end(), idRec, idRec + sizeof idRec);
+                    if (entry.length) payload.insert(payload.end(), entry.bytes, entry.bytes + entry.length);
+                    ++liveIdentities;
+                }
             }
         }
 
         if (sizeof(Header) + payload.size() > maxPersistedBytes) return fail("serialized state exceeds limit");
+        tzLinks = uint32_t(InterlockedCompareExchange(const_cast<LONG*>(&pool.timezoneLinks), 0, 0)) & validTimezoneMask;
+        const auto hashes = computePayloadHashes(payload.data(), payload.size());
+        fp = makeFingerprint(dirId, uint32_t(payload.size()), hashes, tzLinks, pool.ownerCount, liveIdentities);
+        return true;
+    }
+
+    // Caller holds BootMemory::FileLock (or owns pool exclusively).
+    // Returns true only when serialized state is verified identical to the last saved baseline.
+    static bool stateMatchesBaseline(const std::filesystem::path& dataDir, BootMemory& pool,
+                                     const FILE_ID_INFO* knownDirId = nullptr) {
+        if (!InterlockedCompareExchange(&pool.persistedHasBaseline, 0, 0)) return false;
+        if (dataDir.empty()) return false;
+        FILE_ID_INFO dirId{};
+        if (knownDirId) dirId = *knownDirId;
+        else if (!directoryIdentity(dataDir, dirId)) return false;
+        thread_local std::vector<uint8_t> payload;
+        uint32_t liveIdentities = 0, tzLinks = 0;
+        Fingerprint fp{};
+        if (!serializeAndFingerprint(dirId, pool, payload, liveIdentities, tzLinks, fp, nullptr)) return false;
+        return matchesBaseline(pool, fp);
+    }
+
+    // Caller holds BootMemory::FileLock (or owns pool exclusively).
+    static bool save(const std::filesystem::path& dataDir, BootMemory& pool, bool durable,
+                     const char** errorOut = nullptr, const FILE_ID_INFO* knownDirId = nullptr,
+                     DWORD* winErrorOut = nullptr) {
+        auto fail = [&](const char* reason, DWORD winErr = 0) {
+            if (errorOut) *errorOut = reason;
+            if (winErrorOut) *winErrorOut = winErr;
+            return false;
+        };
+        if (dataDir.empty()) return fail("empty data directory");
+        FILE_ID_INFO dirId{};
+        if (knownDirId) dirId = *knownDirId;
+        else if (!directoryIdentity(dataDir, dirId)) return fail("cannot read data volume serial", GetLastError());
+        const uint64_t volumeSerial = dirId.VolumeSerialNumber;
+
+        thread_local std::vector<uint8_t> payload;
+        uint32_t liveIdentities = 0, tzLinks = 0;
+        Fingerprint fp{};
+        if (!serializeAndFingerprint(dirId, pool, payload, liveIdentities, tzLinks, fp, errorOut)) {
+            if (winErrorOut) *winErrorOut = 0;
+            return false;
+        }
+        // Strict no-op skip: when serialized state matches the baseline and
+        // either this save is non-durable or the baseline is already durable,
+        // avoid allocating a temp file, flushing, or renaming.
+        if (matchesBaseline(pool, fp) && (!durable || !InterlockedCompareExchange(&pool.persistedDirty, 0, 0)))
+            return true;
+
         Header header{};
         std::memcpy(header.magic, magic, sizeof magic);
         header.version = formatVersion;
         header.headerSize = sizeof(Header);
-        header.payloadSize = uint32_t(payload.size());
-        header.checksum = crc32(payload.data(), payload.size());
+        header.payloadSize = fp.payloadSize;
+        header.checksum = fp.checksum;
         header.volumeSerial = volumeSerial;
-        header.timezoneLinks = uint32_t(InterlockedCompareExchange(&pool.timezoneLinks, 0, 0)) & validTimezoneMask;
+        header.timezoneLinks = tzLinks;
         header.ownerCount = pool.ownerCount;
         header.identityCount = liveIdentities;
         header.reserved = 0;
@@ -489,23 +671,31 @@ struct BootMemoryPersistence {
                                     L"." + std::to_wstring(seq));
         const auto dst = filePath(dataDir);
 
+        auto failWrite = [&](const char* reason, DWORD winErr) {
+            InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(GetTickCount64()));
+            InterlockedExchange(&pool.persistedDirty, 1);
+            return fail(reason, winErr);
+        };
+
         HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return fail("cannot create temp persistence file");
+        if (h == INVALID_HANDLE_VALUE)
+            return failWrite("cannot create temp persistence file", GetLastError());
         bool ok = writeAll(h, &header, sizeof header) &&
                   (payload.empty() || writeAll(h, payload.data(), payload.size())) &&
                   (!durable || FlushFileBuffers(h));
+        const DWORD writeErr = ok ? 0 : GetLastError();
         CloseHandle(h);
         if (!ok) {
             DeleteFileW(tmp.c_str());
-            return fail("cannot write temp persistence file");
+            return failWrite("cannot write temp persistence file", writeErr);
         }
         const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0u);
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), moveFlags)) {
+            const DWORD moveErr = GetLastError();
             DeleteFileW(tmp.c_str());
-            return fail("cannot atomically replace persistence file");
+            return failWrite("cannot atomically replace persistence file", moveErr);
         }
-        if (durable) InterlockedExchange(&pool.persistedDirty, 0);
-        else InterlockedExchange(&pool.persistedDirty, 1);
+        recordBaseline(pool, fp, durable);
         return true;
     }
 
@@ -520,7 +710,7 @@ struct BootMemoryPersistence {
         std::memset(pool.identityNext, 0, sizeof pool.identityNext);
         pool.identityCount = 0;
         pool.freeIdentity = 0;
-        InterlockedExchange(&pool.persistedDirty, 0);
+        clearBaseline(pool);
     }
 
     // Caller holds BootMemory::FileLock (or owns pool exclusively).
@@ -535,9 +725,10 @@ struct BootMemoryPersistence {
         if (dataDir.empty()) return Status::missing;
         cleanupTempFiles(dataDir);
 
-        uint64_t dirSerial = 0;
-        if (!directoryVolumeSerial(dataDir, dirSerial))
+        FILE_ID_INFO dirId{};
+        if (!directoryIdentity(dataDir, dirId))
             return reject(Status::ioError, "cannot read data volume serial");
+        const uint64_t dirSerial = dirId.VolumeSerialNumber;
 
         const auto path = filePath(dataDir);
         HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -604,7 +795,8 @@ struct BootMemoryPersistence {
 
         const uint8_t* payload = raw.data() + sizeof(Header);
         const size_t payloadSize = header.payloadSize;
-        if (crc32(payload, payloadSize) != header.checksum)
+        const auto hashes = computePayloadHashes(payload, payloadSize);
+        if (hashes.crc != header.checksum)
             return reject(Status::corrupt, "checksum mismatch");
 
         struct Staged {
@@ -729,6 +921,9 @@ struct BootMemoryPersistence {
         std::memcpy(pool.identitySlots, staged->identitySlots, sizeof pool.identitySlots);
         pool.identityCount = staged->identityCount;
         pool.freeIdentity = 0;
+        recordBaseline(pool, makeFingerprint(dirId, uint32_t(payloadSize), hashes,
+                                             header.timezoneLinks, header.ownerCount, header.identityCount),
+                       true);
         return Status::ok;
     }
 };
