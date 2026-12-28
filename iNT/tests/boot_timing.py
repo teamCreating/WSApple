@@ -125,12 +125,33 @@ def spawn_pressure(folder):
     return failures
 
 
+def add_server_poll(server_polls, m):
+    pid, names, pending_names, wait, held, sender = map(int, m.groups())
+    if not (0 < pid < 2**31 and 1024 <= names <= 1024 * 2048 and
+            pending_names <= names and sender <= held and (pending_names or not sender)):
+        return
+    row = server_polls.setdefault(str(pid), dict(calls=0, names=0, pendingNames=0,
+                                                waitUs=0, heldUs=0, senderUs=0))
+    row["calls"] += 1024
+    row["names"] += names
+    row["pendingNames"] += pending_names
+    row["waitUs"] += wait
+    row["heldUs"] += held
+    row["senderUs"] += sender
+
+
 def analyze(folder):
     identities, snapshots, cpu, loads, clears, board_polls, foreground_polls = workers(folder)
     probe = None
     windows = {}
     init_traps = {}
     server_polls = {}
+    dedicated = (folder / "boot-polls.log").is_file()
+    if dedicated:
+        with (folder / "boot-polls.log").open("rb") as polls:
+            for line in polls:
+                if m := SERVER_POLL.fullmatch(line.rstrip()):
+                    add_server_poll(server_polls, m)
     init_poll = None
     previous = anchor = divisor = None
     pending = counts()
@@ -138,19 +159,8 @@ def analyze(folder):
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
-            elif m := SERVER_POLL.fullmatch(line.rstrip()):
-                pid, names, pending_names, wait, held, sender = map(int, m.groups())
-                if not (0 < pid < 2**31 and 1024 <= names <= 1024 * 2048 and
-                        pending_names <= names and sender <= held and (pending_names or not sender)):
-                    continue
-                row = server_polls.setdefault(str(pid), dict(calls=0, names=0, pendingNames=0,
-                                                            waitUs=0, heldUs=0, senderUs=0))
-                row["calls"] += 1024
-                row["names"] += names
-                row["pendingNames"] += pending_names
-                row["waitUs"] += wait
-                row["heldUs"] += held
-                row["senderUs"] += sender
+            elif not dedicated and (m := SERVER_POLL.fullmatch(line.rstrip())):
+                add_server_poll(server_polls, m)
             elif m := INIT_POLL.fullmatch(line.rstrip()):
                 init_poll = active_poll(m, number) or init_poll
             elif m := INIT_TRAP.fullmatch(line.rstrip()):

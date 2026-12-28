@@ -41,8 +41,8 @@ POLICY_IPC = {
     "phase3-sessiond.exe": "7a9f8b2b13c746d0ea277d1d3b4752be92bc466f662519cc447a64ed3d218eb8",
 }
 SENDER_HINT_IPC = {
-    "iuwp_phase3.dll": "edcf08ddd0d8312bf45ed68344161dfa3f5c61423047e4846ecd197b71d2d739",
-    "phase3-sessiond.exe": "9eb211b03296e81dce982df021b40e9f668493025274f72499ff90ac91f9ec41",
+    "iuwp_phase3.dll": "f19ff8b0ed4080d803e3f583b0a04bfb5e30151e15c675127a1ad56a93b72844",
+    "phase3-sessiond.exe": "bfde0034bc6043eef5960582a30b66da83664edec7e3e615f8b0c8fe32eaec07",
 }
 TRANSFER_IPC = {
     "iuwp_phase3.dll": "b33f5f772a48f756532fc31de1c32cc400026b7f79a3c461a157cf32c1ad57be",

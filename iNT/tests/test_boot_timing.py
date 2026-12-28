@@ -19,6 +19,10 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(result["27"], dict(calls=2048, names=84000, pendingNames=192,
                                                  waitUs=1002, heldUs=324, senderUs=84))
             self.assertEqual(result["1"]["calls"], 1024)
+            (root / "boot-polls.log").write_text(row)
+            dedicated = analyze(root)["serverPolls"]
+            self.assertEqual(set(dedicated), {"27"})
+            self.assertEqual(dedicated["27"]["calls"], 1024)
 
     def test_init_poll_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:

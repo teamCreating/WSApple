@@ -40,9 +40,17 @@ fn record_poll(pid: u32, names: usize, pending: usize, start: Instant, locked: I
             w.sender_us += (end - checked).as_micros();
         }
         if w.calls == 1024 {
-            let _ = writeln!(std::io::stderr().lock(),
-                "iUWPBootPoll pid={} calls={} names={} pending={} wait_us={} held_us={} sender_us={}",
-                pid, w.calls, w.names, w.pending, w.wait_us, w.held_us, w.sender_us);
+            // Supervisor spawn records span multiple stderr writes. A Rust
+            // stderr lock cannot serialize against the C runtime.
+            static LOG: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+            if let Some(file) = LOG.get_or_init(|| {
+                let route = std::path::PathBuf::from(std::env::var_os("IUWP_BOOT_ROUTE_FILE")?);
+                std::fs::File::create_new(route.with_file_name("boot-polls.log")).ok().map(Mutex::new)
+            }) {
+                let _ = writeln!(file.lock().unwrap(),
+                    "iUWPBootPoll pid={} calls={} names={} pending={} wait_us={} held_us={} sender_us={}",
+                    pid, w.calls, w.names, w.pending, w.wait_us, w.held_us, w.sender_us);
+            }
             *w = PollWindow::default();
         }
     });
