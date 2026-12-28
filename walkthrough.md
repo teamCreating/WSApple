@@ -3543,3 +3543,7 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 ## 2026-12-28 12:38:36 +08:00 | 支持容器标识版本和 UUID 属性的独立读写与回收
 
 核对 D27AP 24C69 缓存中的五个属性名。第 100 轮两个容器进程设置 identity 成功后共 396 次清理 identifier、schema-version、instance-uuid 和 uuid，原先均 ENOTSUP。以文件所有者记录和属性编号索引 8192 个共享槽位，按需分配，删除时清零回收，不存在返回 ENOATTR，池满 ENOSPC。测试覆盖五键互不覆盖、重复删除、跨目录回收及满池。原生内存、签名和 151 项 Python 测试、x64 构建通过，宿主 6325035ECE20064552044B73B6925152FB44819CA0614EF25077E93C5564FDB2。第 101 轮用相同宿主和固件根，仅迁移全新数据卷到 NVMe。11 次 fsync 总用时 4.3982→0.0345 秒，SB 事件 41 从 148.17→129.37 秒，但 180 秒扫描仍为 41。186/724 映像核验，batteryintelligenced 只到代理，AKS 成功，预算超时无系统画面或 Setup。物理 3.52 GiB、提交余量 9.84 GiB，未触发保护。
+
+## 2026-12-28 12:39:24 +08:00 | 按固件目录补齐内存实验和无线服务的关联资源
+
+第 100 轮 mmaintenanced、analyticsd 和 wirelessinsightsd 均已打开提取的默认参数，triald 对 com.apple.coreos.sysperf.KRExperiments.Trial.Default.pb 查询仍失败。核对 24C69 目录后将 KRExperiments.framework、WRM 和 WirelessInsights/TrialAssets 纳入已有服务树验证和提取，覆盖命名空间描述、参数、数据库模型与带宽表，去掉仅接受特定文件名的重复扫描。20 项测试通过，包含相似目录与路径穿越反例。待 102 轮结束后再更新候选根。
