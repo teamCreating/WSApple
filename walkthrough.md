@@ -3594,3 +3594,36 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 - **F1–F4 System Mode IPA 队列（`78edf97`）**：新增 `iNT/tools/system_ipa.py`、`iNT/tests/test_system_ipa.py`、`docs/system-ipa.md` 并在 `wsapple.ps1` 增加 `system-ipa` 入口（保持 `ios`/`ipa`/`macos` 不变）。复用 `ipa.py` 预检、与 `phase5a.py` 一致的数据卷锁及环境 ID 绑定，严格区分热安装/关机导入、显式 LaunchServices 登记确认门禁、4 类失败阶段、中断恢复与幂等重试。本地确认 `Calculator.ipa` 与 `FileManager-unsigned.ipa` 位于 `.cache/roadmap-*` 且通过预检，未见 `交路查询`（`moe.railway.ios`）。
 
 集成验证：`./build.ps1 -Target iNT` 通过（宿主 `7B7F36A702B622BF1EAF633E97E118354149AA024021FC07D50CBEA41BAC6D60`，仅既有 4 条 IME 警告）；`iuwp.exe --check-system build/full5a-bundles-24C69` 退出 0；`./test.ps1 -Suite Phase5Infra` 8/8 通过（`90e21272-b437-4f6f-ab5b-184ca70966d1`）；`./test.ps1 -Suite Phase5A` 6/6 通过（`78cfda0d-4b2f-440e-9cf3-374f49f2b07f`）；148 项 Python 单测（`test_boot_*`、`test_phase5a`、`test_boot_acceptance`、`test_system_ipa`）、`test_system_network.py` 4/4、`ipa.Launcher` 26/26 以及原生 `codesign.exe`、`loader_cache.exe`、`native_memory.exe`（含 26 项损坏拒绝）全部通过。未重跑完整 24C69 冷启动，完整 180 秒交互验收与八款应用联调仍待后续实测。
+
+## 2026-12-28 17:26:46 +08:00 | 第二轮 Swarm 合入、24C69 IPSW 核查及第 107–109 轮冷启动实测
+
+以 `28c5f38` 为基准推进第二轮 Swarm 并全部合入 `main`（当前 `49db707`）：
+
+- **F3 宿主生命周期接入（`b77e4d9`）**：`iNT/tests/phase5a.py` 在数据卷存在 `iUWP/ipa-queue/environment.json` 时自动执行 `recover_queue`、`get_status`、`begin_session` 与 `finally` 中的 `end_session`，并记录 `ipaQueue`（无队列时保持零创建、`hasPendingIpa: false`）；`iNT/tests/boot_acceptance.py` 自动按 `hasPendingIpa` / 待安装数量分离干净冷启动与带待安装项冷启动。
+- **E2 `MobilePhone` 强制容器支持（`64d8127`）**：`boot_signing.hpp`、`process.hpp`、`system_process.hpp`、`main.cpp` 新增 `requiresContainer` 与规范 DER 布尔解析，仅为固定 CDHash（`986b051b1a983c4e5699e80e82c1280835ba016a`）的 `MobilePhone`（类别 14、`container-required=0x01:ff`）启用强约束：拒绝空容器、空/不匹配 `signingIdentifier` 与错误 `MCMMetadataContentClass`，`Spotlight` 与其他未核验类别 14 映像保持拒绝；app-group 与私有存储授权及电话后台守护进程仍列后续。已对真实 24C69 `StaticTrustCache`（3,854 项）与 6,928,032 签名字节完成校验。
+- **B2 `core/ipc` 漏唤醒修复（`6049295`）**：修复 `notify_no_senders`、`send_possible`、`kill` 备份端口 `port_destroyed`、`expire_timers` 的 `push_back` → `enqueue`（补齐 0→1 唤醒信号），修复 `kill` 备份移交清 `port.wake`、`Request::TimerCreate` 绑定 `wake`、`check_in`/`park_service` 更新/清理 `port.wake`；`wsapple-ipc` 48/48 Rust 单测通过（待重编译并固定新 `iuwp_phase3.dll` 哈希后纳入冷启动）。
+- **C1 持久化性能与无符号 Darwin ID 修复（`5e4e1ce`、`49db707`）**：
+  - 增加 160 位状态指纹严格跳过 no-op、跨进程 250ms 合并落盘、目录 ID 缓存与限频 `stderr` 错误日志，500-owner 微基准 `2485.35→40.83 ms`（**60.9×**，突发写入 **916×**）。
+  - 第 108 轮实测捕获真实缺陷：`containermanagerd_system` 调用 `fchown(3, 0xfffffffe, 0xfffffffe)`（`_nobody`）与 `chmod_extended(..., 0xffffff9b, 0xffffff9b, ...)` 触发 `maxOwnerUidGid=INT32_MAX` 拒写并造成 850+ 次重试。在 `49db707` 将上限改为 `UINT32_MAX - 1u`（继续拒绝 `UINT32_MAX` 哨兵）并加入指数退避（1s→30s），`native-memory.exe` 与 `--check-system` 通过。
+- **D1 / E1 本机 24C69 IPSW 直接核查**：通过 `iuwp-firmware.exe` 只读探测 `build\manager-full-ipsw-c4b0b45\iPhone14,7_27.3_24C69_Restore.ipsw`：
+  - `com.apple.tccd.sb` 在 `OS`、`Cryptex1,AppOS`、`Cryptex1,SystemOS` 三卷中**均不存在**，证实 `tccd` 依赖 `__mac_syscall("Sandbox", 0x16)` 内核策略；已更新 `docs/phase5a-d1-tccd-audit.md`。
+  - `MobileSafari.app`（`9448b15e…`）、`Photos.app`（`58498bc5…`）、`MobileNotes.app`（`5afbcc5f…`）均真实存在于 `OS` 的 `private/var/staged_system_apps/`（共 50 款，三款均属约束类别 **`16`**），已只读提取至 `build\staged-apps-24C69`（23.72 MB）并更新 `docs/phase5a-apps-inventory.md`。至此 8 款目标应用中 7 款已在本机核实，仅 `交路查询`（`moe.railway.ios`）缺失。
+- **C 盘空间清理**：按用户确认删除 `build/firmware-preparation-7frnr50j` 及 `.cache/` 下 8 个重复 sysroot/缓存目录，释放 **56.96 GB**（`C:` 可用 `0.55→57.51 GB`）。
+- **集成验证（`5e4e1ce` / `49db707`）**：`./build.ps1 -Target iNT` 通过（`49db707` 宿主 `ADDDC5C37D60FB454EC984F8565DA0EFEDC830755DFB14C8158A3E76DA729DCA`，仅 4 条既有 IME 警告）；`Phase5Infra` 8/8（`17a3103c-b851-466b-a6ca-acb27001501e`）、`Phase5A` 6/6（`a1df877d-665b-434d-8b59-124e33634d86`）、178/178 Python 单测、`wsapple-ipc` 48/48、`native-memory.exe`、`mutations.exe`、`codesign.exe` 全通过。
+
+### 第 106 vs 107 vs 108 vs 109 轮完整冷启动对照（`divisor=4`, `network=off`, `process-limit=192`, 240s 预算）
+
+| 指标 | 106（旧宿主，C:） | 107（28c5f38，C:满盘） | 108（5e4e1ce，D:） | 109（49db707，C: NVMe） |
+| --- | ---: | ---: | ---: | ---: |
+| 退出分类 / 退出码 | `collector-timeout` / None | `collector-timeout` / None | `budget-timeout` / 125 | **`budget-timeout` / 125** |
+| 已核验映像 / 724 | 186 | 162 | 168 | **182** |
+| 四项指定服务 | T/F/T/T | T/F/T/T | T/F/T/T | T/F/T/T（0 崩溃） |
+| 180s 扫描应用 / 第 76 个 | 72 / 未到 | 13 / 未到 | 11 / 未到 | **55 / 未到** |
+| `lsd` elapsed / cpu / wait | 182.0 / 77.7 / 93.1 s | *(未开 profile)* | 147.6 / 21.3 / 100.4 s | 155.5 / 39.9 / **109.9 s** |
+| `workerLoads` initial `image` 合计 / 中位 | 192.2 s / 84.1 ms | *(未开)* | 127.9 s / 48.0 ms | **64.1 s（-66.6%）/ 27.9 ms** |
+| `workerLoads` initial `load` 合计 / 中位 | 314.9 s / 878.1 ms | *(未开)* | 444.9 s / 66.2 ms | **261.4 s / 420.9 ms（-52.1%）** |
+| `cm` / `cm_sys` rename 提交耗时 | 22.88 s / 14.02 s | *(未开)* | 13.90 s / 8.79 s | 27.36 s / 10.51 s（中位 3.2 ms） |
+| `.iuwp-boot-memory.bin` | 无 | 29,566 B（+114.3s 停更） | 11,442 B（+92.2s 停更，850+ 错） | **160,999 B（+241.6s，3,317 owners / 78 ids，0 错，0 `.tmp`）** |
+| SB `com.apple.lsd.mapdb` | `seq=23315` 仅入队 | `seq=23788` 仅入队 | `seq=29191` 仅入队 | `seq=25284` 仅入队 |
+
+注：第 109 轮 `owners=3,317` 已占 `ownerLimit=8,192` 的 40.5%，后续完整应用 `reuse-data` 复测需留意容量余量；`lsd` 70.7% 时间处于等待、`cm`/`cm_sys` 内核重命名合计仍占 37.9 秒，仍未到达 `.csstore`、Setup 与 180 秒交互验收。

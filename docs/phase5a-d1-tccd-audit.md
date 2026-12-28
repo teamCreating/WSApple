@@ -75,7 +75,10 @@ From `docs/phase5-ios.md` ("Expanded D27AP evidence through run 97"):
 
 ## 5. Safe Next Steps (No Policy Weakening)
 
-1. **Do NOT** disable RunningBoard/Setup watchdogs, do **NOT** remove `com.apple.tccd.plist`, and do **NOT** fabricate an allow-all stub for `__mac_syscall("Sandbox", 0x16, ...)` or a permissive `com.apple.tccd.sb`.
-2. Verify against the original 24C69 IPSW (OS, AppOS, SystemOS) whether `com.apple.tccd.sb` exists under `/usr/share/sandbox` or inside a compiled Sandbox profile collection rather than `System/Library/Sandbox/Profiles`.
+1. **Confirmed against local 24C69 IPSW (`build\manager-full-ipsw-c4b0b45\iPhone14,7_27.3_24C69_Restore.ipsw`, probed via `iuwp-firmware.exe`)**:
+   - `OS` (`141-80802-101.dmg.aea`): `System/Library/Sandbox/Profiles/` contains **only** `com.apple.doorsd.sb`; `usr/share/sandbox` does **not** exist; `TCC.framework/Support/` contains **only** `tccd`.
+   - `Cryptex1,AppOS` (`141-82350-110.dmg`) and `Cryptex1,SystemOS` (`141-81792-108.dmg.aea`): contain no `System/Library/Sandbox` or `com.apple.tccd.sb`.
+   - Therefore `com.apple.tccd.sb` is **genuinely absent** from the 24C69 Erase IPSW — extracting `.sb` files cannot resolve `tccd`. On 24C69, `tccd` relies on `__mac_syscall("Sandbox", 0x16, ...)` before falling back to those absent paths.
+2. **Do NOT** disable RunningBoard/Setup watchdogs, do **NOT** remove `com.apple.tccd.plist`, and do **NOT** fabricate an allow-all stub for `__mac_syscall("Sandbox", 0x16, ...)` or a permissive `com.apple.tccd.sb`.
 3. Once a cold boot passes `lsd.mapdb` and reaches Setup → `profiled`, correlate the 532-byte request's reply right across `profiled` worker traces to confirm whether `profiled` is blocked on `tccd`, another daemon, or CPU/scheduling latency.
-4. If `__mac_syscall("Sandbox", 0x16, ...)` is implemented later, derive its exact contract from guest/XNU semantics and enforce real profile/entitlement rules with negative tests.
+4. Implement `__mac_syscall("Sandbox", 0x16, ...)` strictly from guest/XNU semantics and enforce real profile/entitlement rules with negative tests.

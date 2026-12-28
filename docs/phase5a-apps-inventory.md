@@ -106,3 +106,19 @@ Exact technical blockers preventing safe enablement today:
 2. Model/validate the required app-group and private storage container entitlements (or explicitly verify which ones block startup).
 3. Add required telephony daemons/frameworks (`callservicesd`, `vmd`, `callhistoryd`, `CommCenter`, etc.) to `phase5a.paths` and `proxyRoles[]` as verified from 24C69 plists and signatures.
 4. Capture a real `posix_spawn` trace when SpringBoard launches `MobilePhone` after `lsd` completes indexing.
+
+## 7. IPSW `staged_system_apps` Breakthrough (2026-12-28)
+
+Direct read-only probe of local `build\manager-full-ipsw-c4b0b45\iPhone14,7_27.3_24C69_Restore.ipsw` (`OS`, `141-80802-101.dmg.aea`) via `iNT/build/iuwp-firmware.exe` found **50 real app bundles** under `private/var/staged_system_apps/`, including **MobileSafari**, **Photos**, and **MobileNotes** (all three previously thought missing because `full5a-bundles-24C69` only extracted `AppPlaceholders/`). Extracted read-only into `build\staged-apps-24C69` (23.72 MB, gitignored):
+
+| App | Bundle ID | Exe (size, `arm64e`) | Version / Build | CDHash (`ht=2`, `cd_flags=0x2`) | Trust `(ht, fl, cat)` | XML / DER Ents | Extensions | Container / Sandbox |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **MobileSafari** | `com.apple.mobilesafari` | `MobileSafari` (95,632 B) | `27.3` / `8626.1.17.10.7` | `9448b15e1bdf9f158f82128daa880a3e20a2a1cd` | `(2, 0, 16)` | 202 keys / 17,785 B DER | 5 `.appex` + 1 `.xpc` | `container-required=True`, `system-application=True` |
+| **Photos** | `com.apple.mobileslideshow` | `Photos` (589,280 B) | `1.0` / `922.0.105` | `58498bc5294712ae390b3f6007deaa4b3e836aaf` | `(2, 0, 16)` | 205 keys / 18,135 B DER | 4 `.appex` | `no-container=True`, `system-application=True`, `sandbox.profile:embedded='MobileSlideShow'` |
+| **MobileNotes** | `com.apple.mobilenotes` | `MobileNotes` (8,657,952 B) | `2.13` / `3001.60.10` | `5afbcc5fa936e76ec87d71f79514b5fdf32f425c` | `(2, 0, 16)` | 139 keys / 11,518 B DER | 7 `.appex` | `container-required=True`, `system-application=True` |
+
+All three main binaries are **constraint category `16`** (vs `14` for `Setup`/`Preferences`/`MobilePhone`). Therefore **7 of 8** Phase 5A target apps exist locally on disk; only **`交路查询` (`moe.railway.ios`)** IPA is absent locally.
+
+## 8. E2 Status Update (`64d8127`)
+
+Safe `container-required` system-application support for `MobilePhone` (`com.apple.mobilephone`, CDHash `986b051b1a983c4e5699e80e82c1280835ba016a`, category 14, canonical DER `container-required=0x01:ff`) has been implemented across `boot_signing.hpp`, `process.hpp`, `system_process.hpp`, and `main.cpp`. Empty `policy.container`, empty/mismatched `policy.signingIdentifier`, wrong `MCMMetadataContentClass`, `Spotlight`, and unverified category-14 images remain strictly rejected. App-group and private storage grants (`CallHistory`, `MessagesMetaData`, `Photos`, `Voicemail`) and telephony daemons remain tracked follow-ups.
