@@ -952,7 +952,7 @@ bool canPollQueue(const Port& port) const {
 
 struct BootWatch { uint32_t name; Port* port; };
 
-bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable) {
+bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable, bool first) {
     bool idle = true;
     if (initCadence.enabled) {
         ++initCadence.batches;
@@ -969,7 +969,16 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
                 SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
     }
+    const bool timed = trace && initCadence.enabled;
+    const auto start = timed ? Clock::now() : Clock::time_point{};
     const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
+    if (timed) {
+        auto& cost = first ? initCadence.first : initCadence.extra;
+        ++cost.calls;
+        cost.elapsedUs += std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+        cost.failed += !mixed;
+        initCadence.senderQueries += std::count(fields, fields + batch.size(), SessionIpc::queueAndSenders);
+    }
     // Older bridges report zero for send-only names. Query their type separately.
     const bool snapshot = mixed || (batch.size() > 1 && session.bootStatuses(names, counts, uint32_t(batch.size())));
     for (size_t i = 0; i < batch.size(); ++i) {
@@ -1031,6 +1040,7 @@ void pollShared(uint32_t requested = 0) {
         auto name = (it++)->first;
         if (deathNotices.contains(name)) {
             watchedOnce = true;
+            if (initCadence.enabled) ++initCadence.onceQueries;
             sessionPoll = next;
             refreshSharedName(name);
         }
@@ -1042,11 +1052,13 @@ void pollShared(uint32_t requested = 0) {
                           SessionIpc::maxBootPoll : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
     bool idle = !watchedOnce && senders.empty();
+    bool firstBatch = true;
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
         if (count == capacity) {
-            idle &= checkBootQueues(std::span(batch).first(count), dead, stable);
+            idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch);
+            firstBatch = false;
             count = 0;
         }
     };
@@ -1340,7 +1352,7 @@ void pollShared(uint32_t requested = 0) {
         // the rest of a known burst ready without pulling it out of WSM.
         if (pending > 1) port.pendingMessages = pending - 1;
     }
-    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable);
+    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch);
     if (initCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& c = initCadence;
         sessionPoll = c.finish(now, Clock::now());
@@ -1348,8 +1360,11 @@ void pollShared(uint32_t requested = 0) {
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         if (trace && c.scans % 128 == 0)
             std::fprintf(stderr, "\niUWPInitPoll scans=%llu overdue=%llu poll_us=%llu wakes=%llu "
-                         "watched=%llu batches=%llu\n",
-                         c.scans, c.overdue, c.pollUs, c.wakes, c.watched, c.batches);
+                         "watched=%llu batches=%llu first=%llu first_us=%llu first_failed=%llu "
+                         "extra=%llu extra_us=%llu extra_failed=%llu senders=%llu once=%llu\n",
+                         c.scans, c.overdue, c.pollUs, c.wakes, c.watched, c.batches,
+                         c.first.calls, c.first.elapsedUs, c.first.failed,
+                         c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);
     } else if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
         sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty());

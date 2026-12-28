@@ -17,7 +17,10 @@ POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+)
 
 
 INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_us=(\d{1,20}) "
-                       rb"wakes=(\d{1,20}) watched=(\d{1,20}) batches=(\d{1,20})")
+                       rb"wakes=(\d{1,20}) watched=(\d{1,20}) batches=(\d{1,20})"
+                       rb"(?: first=(\d{1,20}) first_us=(\d{1,20}) first_failed=(\d{1,20})"
+                       rb" extra=(\d{1,20}) extra_us=(\d{1,20}) extra_failed=(\d{1,20})"
+                       rb" senders=(\d{1,20}) once=(\d{1,20}))?")
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
@@ -106,11 +109,17 @@ def analyze(folder):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                 cpu["1"] = {"launchd": dict(sample, line=number)}
             elif m := INIT_POLL.fullmatch(line.rstrip()):
-                scans, overdue, micros, wakes, watched, batches = map(int, m.groups())
+                scans, overdue, micros, wakes, watched, batches = map(int, m.groups()[:6])
                 if scans and overdue <= scans and batches <= watched:
                     init_poll = dict(scans=scans, overdue=overdue, pollUs=micros, wakes=wakes,
                                      watched=watched, batches=batches, meanUs=round(micros / scans, 2),
                                      line=number)
+                    if m[7] is not None:
+                        first, first_us, failed, extra, extra_us, missed, senders, once = map(int, m.groups()[6:])
+                        if first + extra == batches and failed <= first and missed <= extra and senders <= watched:
+                            init_poll.update(first=first, firstUs=first_us, firstFailed=failed,
+                                             extra=extra, extraUs=extra_us, extraFailed=missed,
+                                             senderQueries=senders, onceQueries=once)
             elif m := INIT_TRAP.fullmatch(line.rstrip()):
                 end, trap, calls, total, peak = map(int, m.groups())
                 if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:

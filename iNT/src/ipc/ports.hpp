@@ -77,6 +77,10 @@ struct InitQueueCadence {
     using Clock = std::chrono::steady_clock;
     bool enabled = false, cooling = false;
     unsigned long long scans = 0, overdue = 0, pollUs = 0, wakes = 0, watched = 0, batches = 0;
+    struct BatchCost {
+        unsigned long long calls = 0, elapsedUs = 0, failed = 0;
+    } first, extra;
+    unsigned long long senderQueries = 0, onceQueries = 0;
 
     bool signalled(HANDLE event) {
         if (!cooling || !event || WaitForSingleObject(event, 0) != WAIT_OBJECT_0) return false;
