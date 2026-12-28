@@ -1146,6 +1146,7 @@ class ApplicationTrace:
     def __init__(self, program, traces):
         self.program, self.adopts, self.closed, self.invalid = program, [], False, False
         self.pending, self.replies, self.direct = None, {}, {}
+        self.task_requests = {}
         self.sent = AppTransactions() if APP_PATHS.get(program) in (APP_IDS["Setup"], APP_IDS["Preferences"]) else None
         self.received = {}
         self.sync = {} if program == BACK else []
@@ -1297,10 +1298,31 @@ class ApplicationTrace:
             # Never replace an ambiguous first copy or receipt with a later retry.
             if target := re.search(r"ipc=broker-task-(?:copy|received) pid=([0-9]{1,10}) ", line):
                 packet = TASK_COPY if self.program == RBS else TASK_REPLY
-                self.replies.setdefault(target[1], (number, packet.fullmatch(line), self.pending))
+                reply = packet.fullmatch(line)
+                request = self.pending
+                if self.program == BOARD:
+                    request = self.task_requests.pop(reply["rx"], None) if reply else None
+                    if not reply:
+                        self.task_requests.clear()
+                self.replies.setdefault(target[1], (number, reply, request))
             self.pending = None
-        elif " id=40000000 " in line:
-            self.pending = (TASK_IN if self.program == RBS else TASK_REQUEST).fullmatch(line)
+        elif self.program == RBS and " id=40000000 " in line:
+            self.pending = TASK_IN.fullmatch(line)
+        elif self.program == BOARD:
+            # Other SpringBoard threads can send unrelated XPC calls while
+            # the broker is copying a task name. Only the local reply right
+            # links the two records. An overlapping reuse is ambiguous.
+            if " id=40000000 " in line and (request := TASK_REQUEST.fullmatch(line)):
+                rx = request["rx"]
+                self.task_requests[rx] = None if rx in self.task_requests else request
+            elif self.task_requests:
+                if m := re.search(r"ipc=recv port=([0-9a-f]+) ", line):
+                    self.task_requests.pop(m[1], None)
+                if " id=40000000 " in line and "ipc=send " in line:
+                    if m := re.match(CA_TRAP + rf"[0-9a-f]+ [0-9a-f]+ ({CA_PORT})[0-9a-f]{{8}} ", line):
+                        self.task_requests.pop(m[1], None)
+                    elif " size=192 " in line:
+                        self.task_requests.clear()
         if self.program == BOARD and "ipc=recv " in line:
             for pid in re.findall(r" audit-pid=([0-9]{1,10}) ", line):
                 self.direct.setdefault(pid, (number, TASK_DIRECT.fullmatch(line)))

@@ -209,6 +209,12 @@ class BootEvidence(unittest.TestCase):
             return inspect(launch + spawn + job, app)[0].get("firstTaskNameReply")
 
         self.assertEqual(evidence(), {"springBoardLine": 5, "live": True, "firstAppAuditLine": 6})
+        other = send.replace("b7030000", "b8030000").replace("192", "524")
+        self.assertEqual(evidence(board.replace(reply, other + reply)),
+                         {"springBoardLine": 6, "live": True, "firstAppAuditLine": 7})
+        for overlap in (send, other.replace("b8030000", "b7030000"),
+                        " ipc=recv port=b703 id=20000000 size=96 kr=0\n"):
+            self.assertIsNone(evidence(board.replace(reply, overlap + reply)))
         earlier = board.replace("1resumed thread=2", "0pc=23fd88d84 fcntl[92] 7 5a 31ecadc08")
         self.assertEqual(evidence(earlier + send + reply), {"springBoardLine": 5, "live": False, "firstAppAuditLine": 6})
         for invalid in (board.replace("size=336", "size=332") + send + reply, board.replace("sender=136", "sender=135"),
