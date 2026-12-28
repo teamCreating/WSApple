@@ -1066,3 +1066,64 @@ Use ipc-waits.json xpcHandshakes and otherWaits alongside the worker
 trace. A nearby lookup is a candidate association only. AKS succeeded
 twice in that run. A later wait cannot be diagnosed from AKS readiness
 alone.
+
+### Expanded cold boots after run 97
+
+The powerd reference remains at `baseline/24c69-powerd-battery` (0bae8b4).
+Its stable frame at 164.281 s is a separate measurement. For these expanded
+runs the guest receives the firmware job policy, 192 process slots, a fresh
+data volume and the normal 240 s execution budget. Acceptance still requires
+a stable system frame within 180 s and an RTX 3050 system paint with zero
+upload in that run. An adapter selection or a 1x1 probe cannot establish this.
+
+| Run | Verified images / 724 | SpringBoard event 41 (s) | App scans by 180 s | App 76 (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 98 | 185 | 193.85 | 45 | 209.05 |
+| 99b | 188 | 175.21 | 38 | 222.94 |
+| 100 | 187 | 148.17 | 41 | 216.83 |
+| 101 | 186 | 129.37 | 41 | 216.90 |
+| 102 | 184 | 140.26 | 38 | 223.79 |
+| 103 | 186 | 128.74 | 43 | 221.65 |
+
+Run 99 stopped during host counter validation. The repeat used the same
+runtime and firmware. Each verified image denotes a successful exec.
+In 101 through 103 only the proxy for batteryintelligenced appeared before the
+budget expired. A proxy alone cannot establish daemon startup or a crash.
+None of the completed runs above reached Setup or a system paint.
+
+**Reading the wait chain.** Event 41 is the dmd.policy lookup. In 98 its
+reply was delivered. The outstanding 264-byte LaunchServices map request
+had already been sent on another thread. Match the Mach reply right,
+audit identity and route sequence before attributing a main-thread wait
+to the last lookup. A 12-byte descriptor can become 16 bytes in transport.
+In 98 the Biome response was 384 bytes on send and 388 in the queue.
+The 432-byte BackBoard request spent about 43.3 s waiting for reception,
+then about 2.3 s in service. In 100 the whole exchange took at most 38 ms.
+
+**Reproducing the storage comparison.** Use `--fresh-data-dir` on
+`boot_24c69.py --expanded-services` to place the new data volume on a
+different disk. Specify an unused directory with an existing parent.
+Keep evidence separate. Runs 100 and 101 used the same host and firmware.
+Moving just the guest data to NVMe reduced 11 lsd fsync calls from 4.398 s
+to 0.035 s. The time to application 76 was effectively unchanged.
+
+**Interpreting the timing report.** In `boot-timing.json`, `cpuSamples`
+includes the largest interval left after process CPU and explicit waits.
+Page faults include soft faults and process I/O includes non-disk operations.
+The `indexProviders` entries group completed traps by PID and exec version.
+The successful rename breakdown separates source lookup, destination
+lookup, NT submission, cleanup and trace flush. The slowest row is a
+single operation. All durations can include host preemption.
+In 102 ordinary containermanagerd spent 29.80 s in 74 sampled rename
+calls. Across the two container services there were 99 successful identity
+writes, 207 matching reads and 396 removals of absent legacy keys that
+reported ENOATTR. These attributes live only within one boot tree.
+
+In 103 the ordinary container service spent 32.567 s in the NT submission
+stage across 70 successful renames. Source and target lookup together
+took 0.106 s, cleanup 0.125 s and log flushing under 0.002 s. Only 48
+of those commits were inside the measured LaunchServices request windows
+up to application 76. Their combined submission time was 19.384 s.
+A separate 64-directory fixture on the idle NVMe drive took 0.064 s
+in the same submission stage. This does not establish the cause of the
+outliers under load.
