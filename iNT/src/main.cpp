@@ -277,6 +277,13 @@ static int runSystemChild(int argc, wchar_t** argv) {
         if (!view) return 125;
         Startup state;
         std::memcpy(&state, view.get(), sizeof state);
+        if (state.privateWorkerTrace == 1 && state.parent == 1 && !state.applicationChild &&
+            std::wstring_view(argv[5]) == L"1" && GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_DISK) {
+            // Coalesce the header, arguments and result of a traced syscall.
+            // The engine flushes at the end of the call and before sleeping.
+            static char workerTrace[16384];
+            bufferedWorkerTrace = std::setvbuf(stderr, workerTrace, _IOFBF, sizeof workerTrace) == 0;
+        }
         if (state.restoreEntryPriority) {
             if (state.restoreEntryPriority != 1 || !state.systemService || state.parent != 1 ||
                 !restoreEntryPriority()) return 125;

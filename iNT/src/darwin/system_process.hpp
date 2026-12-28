@@ -195,6 +195,8 @@ struct BootSession {
     }
 };
 
+inline thread_local bool bufferedWorkerTrace = false;
+
 struct Startup {
     Display display{};
     idroid::commpage::BootClock clock{};
@@ -219,7 +221,7 @@ struct Startup {
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
     uint64_t bootstrapWake = 0;
-    uint32_t restoreEntryPriority = 0;
+    uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
 // The caller owns the suspended thread. Only boost a normal worker until
@@ -1252,7 +1254,11 @@ public:
                 SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
                 Handle stream(CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &security,
                                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr));
-                if (stream) err = std::move(stream);
+                if (stream) {
+                    err = std::move(stream);
+                    state.privateWorkerTrace = 1;
+                    std::memcpy(writable, &state, sizeof state);
+                }
             }
         }
         std::vector<HANDLE> inherited{shared.get(), executableHandle.get()};

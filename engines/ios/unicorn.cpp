@@ -145,8 +145,9 @@ class Engine final : public Memory {
     // The PID 1 samples cover completed invokes only. Do not attribute a
     // later scheduler wait or a reply on another thread to the sending trap.
     struct TrapCost { uint64_t calls = 0, total = 0, peak = 0; };
-    bool profileInit = false;
-    std::map<int32_t, TrapCost> initTraps;
+    bool profileTraps = false, profileLsd = false;
+    uint64_t imageBudget = 0;
+    std::map<int32_t, TrapCost> bootTraps;
     void recordBootSample() noexcept {
         FILETIME created{}, exited{}, kernel{}, user{};
         if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
@@ -161,10 +162,13 @@ class Engine final : public Memory {
                     ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
                     ms(t.interrupts), ms(t.scheduler), ms(t.waits),
                     (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
-        for (auto& [number, cost] : initTraps) {
+        if (profileLsd)
+            std::fprintf(stderr, "iUWPLsdBudget end_ms=%llu charged=%llu\n", ms(now - t.start),
+                         (unsigned long long)(imageBudget - remainingInstructions));
+        for (auto& [number, cost] : bootTraps) {
             if (!cost.calls) continue;
-            std::fprintf(stderr, "iUWPInitTrap end_ms=%llu trap=%d calls=%llu total_us=%llu peak_us=%llu\n",
-                         ms(now - t.start), int(number), (unsigned long long)cost.calls,
+            std::fprintf(stderr, "%s end_ms=%llu trap=%d calls=%llu total_us=%llu peak_us=%llu\n",
+                         profileLsd ? "iUWPLsdTrap" : "iUWPInitTrap", ms(now - t.start), int(number), (unsigned long long)cost.calls,
                          (unsigned long long)(cost.total / 1000), (unsigned long long)(cost.peak / 1000));
             cost = {};
         }
@@ -324,6 +328,7 @@ class Engine final : public Memory {
             if (closing()) return 0;
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
+            if (system_process::bufferedWorkerTrace) std::fflush(stderr);
             process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr);
             if (waitStart) {
                 auto end = ns();
@@ -619,12 +624,13 @@ class Engine final : public Memory {
         }
         if (cpuTiming.start) recordPhase(number, args);
         const auto sequence = frames ? frames->sequence : 0;
-        const auto invokeStart = profileInit ? ns() : 0;
+        const auto invokeStart = profileTraps ? ns() : 0;
         auto result = process.invoke(pc, number, args);
-        if (profileInit) {
+        if (system_process::bufferedWorkerTrace) std::fflush(stderr);
+        if (profileTraps) {
             const auto elapsed = ns() - invokeStart;
             // Bound counter storage even if the guest varies unknown traps.
-            auto& cost = initTraps[number >= -256 && number <= 1024 ? number : INT32_MIN];
+            auto& cost = bootTraps[number >= -256 && number <= 1024 ? number : INT32_MIN];
             ++cost.calls;
             cost.total += elapsed;
             cost.peak = std::max(cost.peak, elapsed);
@@ -851,7 +857,8 @@ public:
         const bool frameTiming = paths.present && frameSetting && std::string_view(frameSetting) == "1";
         const bool timed = frameTiming || cpuTiming.profileDispatch || (timeSetting && std::string_view(timeSetting) == "1");
         if (timed) cpuTiming.start = ns();
-        profileInit = timed && trace && paths.init;
+        profileLsd = timed && trace && paths.systemService && paths.signing.identifier == "com.apple.lsd";
+        profileTraps = timed && trace && (paths.init || profileLsd);
         if (timed && trace && (paths.init || paths.systemPid))
             nextBootSample = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         // Hundreds of independent daemon CPUs can retain translated code
@@ -929,6 +936,7 @@ public:
             remainingInstructions = paths.execBudget->remaining;
             if (!remainingInstructions) throw std::runtime_error("guest exceeded execution budget");
         }
+        imageBudget = remainingInstructions;
         process.limitSynchronousWaits(deadline);
         for (size_t i = 0; i <= image.initializers.size(); ++i) {
             set(UC_ARM64_REG_SP, process.sp);
