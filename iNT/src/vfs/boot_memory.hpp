@@ -91,13 +91,24 @@ struct BootMemory {
 
     struct Lock {
         BootMemory* owner = nullptr;
-        explicit Lock(BootMemory& pool) {
-            for (int i = 0; i < 100; ++i) {
+        explicit Lock(BootMemory& pool, DWORD waitMs = 0) {
+            if (!InterlockedCompareExchange(&pool.busy, 1, 0)) { owner = &pool; return; }
+            // Metadata publication may span an NT create or transaction.
+            // Use elapsed time for that path, independent of timer resolution.
+            const auto start = waitMs ? GetTickCount64() : 0;
+            for (unsigned i = 1; waitMs ? GetTickCount64() - start < waitMs : i < 100; ++i) {
+                if (waitMs && i <= 4) SwitchToThread();
+                else Sleep(1);
                 if (!InterlockedCompareExchange(&pool.busy, 1, 0)) { owner = &pool; break; }
-                Sleep(1);
             }
         }
+        Lock(const Lock&) = delete;
+        Lock& operator=(const Lock&) = delete;
         ~Lock() { if (owner) InterlockedExchange(&owner->busy, 0); }
+    };
+    struct FileLock : Lock {
+        // Never steal the lock from a delayed or terminated worker.
+        explicit FileLock(BootMemory& pool) : Lock(pool, 4000) {}
     };
 };
 

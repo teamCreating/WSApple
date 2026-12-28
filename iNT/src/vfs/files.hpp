@@ -521,7 +521,7 @@ public:
         BootMemory::FileOwner key{};
         stat64_ info{};
         if (auto result = stat(fd, info, &key); result.error) return result;
-        BootMemory::Lock lock(*bootData);
+        BootMemory::FileLock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
         auto owner = bootData->findOwner(key);
         auto uid = mounts.credentials.uid;
@@ -548,7 +548,7 @@ public:
         stat64_ info{};
         if (auto result = stat(fd, info, &key); result.error) return result;
         if ((info.mode & 0170000) != 0040000) return {ENOTSUP_, true};
-        BootMemory::Lock lock(*bootData);
+        BootMemory::FileLock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
         auto owner = bootData->findOwner(key);
         if (!owner) {
@@ -565,7 +565,7 @@ public:
             BootMemory::FileOwner key{};
             if (!GetFileInformationByHandleEx(handle, FileIdInfo, &key.id, sizeof key.id)) return mutations::error();
             std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
-            BootMemory::Lock lock(*bootData);
+            BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return EAGAIN_;
             auto owner = bootData->findOwner(key);
             if (!owner) return 0;
@@ -603,7 +603,7 @@ public:
                                      directoryCheck(GroupAcl::addDirectory, &inherited)))
                 return {uint32_t(e), true};
             mutations::Item created;
-            BootMemory::Lock lock(*bootData);
+            BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return {EAGAIN_, true};
             if (bootData->ownerCount == BootMemory::ownerLimit) return {ENOSPC_, true};
             if (int e = mutations::open(item.parent, item.leaf, FILE_TRAVERSE, FILE_CREATE, FILE_DIRECTORY_FILE,
@@ -636,7 +636,7 @@ private:
             return {uint32_t(e), true};
         if (int e = paths[1].resolve(dataDirectory(), dataRelative(newName), nullptr, false, check))
             return {uint32_t(e), true};
-        BootMemory::Lock lock(*bootData);
+        BootMemory::FileLock lock(*bootData);
         if (!lock.owner) return {EAGAIN_, true};
         for (int i = 0; i < 2; ++i) {
             // No DELETE on a probe. TxF acquires that access inside the transaction.
@@ -968,18 +968,19 @@ public:
             BY_HANDLE_FILE_INFORMATION info{};
             // Serialize guest data opens with permission publication. Keep the
             // actual NT create result: O_CREAT on an existing file retains its mode.
-            std::optional<BootMemory::Lock> lock;
-            if (bootData && !readOnlyMount && !metadata && hasSystemData()) {
+            const bool checkOwner = bootData && !readOnlyMount && !metadata && hasSystemData();
+            std::optional<BootMemory::FileLock> lock;
+            if (checkOwner && (flags & O_CREAT_)) {
                 lock.emplace(*bootData);
                 if (!lock->owner) return {EAGAIN_, true};
-                if ((flags & O_CREAT_) && bootData->ownerCount >= std::size(bootData->owners))
+                if (bootData->ownerCount >= std::size(bootData->owners))
                     return {ENOSPC_, true};
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
                                        sharing, h, info, &created, requireUnique))
                 return {uint32_t(e), true};
-            if (lock) {
+            if (checkOwner) {
                 BootMemory::FileOwner key{};
                 if (!GetFileInformationByHandleEx(h, FileIdInfo, &key.id, sizeof key.id)) {
                     auto failed = failure();
@@ -987,6 +988,13 @@ public:
                     return failed;
                 }
                 std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
+                // FILE_OPEN pins an existing object without changing it.
+                // Join the creator's publication lock before consulting its
+                // ACL, truncating it or making the handle guest-visible.
+                if (!lock) {
+                    lock.emplace(*bootData);
+                    if (!lock->owner) { CloseHandle(h); return {EAGAIN_, true}; }
+                }
                 auto existing = bootData->findOwner(key);
                 auto uid = mounts.credentials.uid;
                 if (existing && existing->hasMode() && uid) {

@@ -3,6 +3,7 @@
 #include "execution/windows_memory.hpp"
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 using namespace iuwp;
 static void require(bool value) {
@@ -213,6 +214,24 @@ static void checkTimezoneLinks() {
                        owner->privateMode == mode;
             };
             require(owned(0700));
+            // A long metadata publication must not turn an existing directory
+            // into EAGAIN, or let a competing open bypass its permissions.
+            std::atomic<bool> locked{false};
+            std::thread publisher([&] {
+                BootMemory::FileLock hold(*shared);
+                locked.store(true);
+                if (hold.owner) Sleep(1800);
+            });
+            while (!locked.load()) std::this_thread::yield();
+            auto duplicate = writer.change(Files::Change::mkdir, keyDir, AT_FDCWD_, 0755);
+            publisher.join();
+            require(duplicate.error && duplicate.value == EEXIST_ && owned(0700));
+            {
+                BootMemory::FileLock exclusive(*shared);
+                BootMemory::Lock blocked(*shared, 5);
+                require(exclusive.owner && !blocked.owner);
+            }
+            require(reader.open(keyDir, O_DIRECTORY_).value == EACCES_);
             auto probe = service.open("/var/Keychains/probe", O_CREAT_ | O_RDWR_);
             require(!probe.error);
             service.close(probe.value);

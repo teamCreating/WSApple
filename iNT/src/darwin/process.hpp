@@ -1921,7 +1921,7 @@ class Process {
         data.gid = subject ? subject->gid : ports.kernel.gid;
         if (children && credentials && files.systemDataFile(fd)) {
             auto pool = children->sharedMemory();
-            BootMemory::Lock lock(*pool);
+            BootMemory::FileLock lock(*pool);
             if (!lock.owner) return {idroid::darwin::EAGAIN_, true};
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
@@ -1954,7 +1954,7 @@ class Process {
         if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
         if (uid == UINT32_MAX && gid == UINT32_MAX) return {0};
         auto pool = children->sharedMemory();
-        BootMemory::Lock lock(*pool);
+        BootMemory::FileLock lock(*pool);
         if (!lock.owner) return {EAGAIN_, true};
         auto owner = pool->findOwner(key);
         // The caller-relative fallback for unregistered files is not proof
@@ -1993,7 +1993,7 @@ class Process {
         }
         {
             auto pool = children->sharedMemory();
-            BootMemory::Lock lock(*pool);
+            BootMemory::FileLock lock(*pool);
             if (!lock.owner) return {EAGAIN_, true};
             auto owner = pool->findOwner(key);
             // The default uid reported by stat is caller-relative. Do not
