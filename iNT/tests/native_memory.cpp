@@ -1693,7 +1693,8 @@ int main(int argc, char** argv) {
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
                           system_process::BootRole::launchServices, system_process::BootRole::installer,
-                          system_process::BootRole::indexProvider, system_process::BootRole::biome}) {
+                          system_process::BootRole::indexProvider, system_process::BootRole::biome,
+                          system_process::BootRole::ipcProvider}) {
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&
@@ -1751,6 +1752,26 @@ int main(int argc, char** argv) {
             provider.serviceProxy = true;
             require(expandedServiceRole(path, provider, icons) == BootRole::ordinary);
         }
+        for (auto uid : {0u, 272u}) {
+            auto provider = signing;
+            provider.identifier = uid ? "com.apple.logd" : "com.apple.notifyd";
+            auto path = uid ? "/usr/libexec/logd" : "/usr/sbin/notifyd";
+            Mounts::Credentials service{uid, uid, 1, {uid}};
+            auto classify = [&] { return expandedServiceRole(path, provider, service); };
+            require(classify() == BootRole::ordinary);
+            provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
+            require(classify() == BootRole::ipcProvider);
+            require(expandedServiceRole("/tmp/logd", provider, service) == BootRole::ordinary);
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+            service.gid = 501;
+            require(classify() == BootRole::ordinary);
+            service.gid = uid;
+            provider.serviceProxy = true;
+            require(classify() == BootRole::ordinary);
+            provider.serviceProxy = false;
+            provider.identifier = "com.apple.logd_helper";
+            require(classify() == BootRole::ordinary);
+        }
         for (auto name : {"cfprefsd", "containermanagerd", "containermanagerd_system"}) {
             auto provider = signing;
             provider.identifier = std::string("com.apple.") + name;
@@ -1802,6 +1823,9 @@ int main(int argc, char** argv) {
         require(!worker.criticalForSample(10));
         require(worker.criticalForSample(11));
         require(!worker.criticalForSample(11));
+        worker.role = Role::ipcProvider;
+        require(worker.criticalForSample(12));
+        require(!worker.criticalForSample(12));
         worker.role = Role::biome;
         require(!worker.criticalForSample(12));
         worker.role = Role::launchServices;

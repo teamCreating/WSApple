@@ -62,7 +62,7 @@ inline bool bootMetrics() {
 
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
-enum class BootRole { ordinary, display, launchd, launchServices, installer, indexProvider, biome };
+enum class BootRole { ordinary, display, launchd, launchServices, installer, indexProvider, biome, ipcProvider };
 
 // main.cpp has already verified the system application against the firmware
 // profile and the pinned image. Never promote a daemon or a standalone app
@@ -95,6 +95,12 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     // Both indexers synchronously query these services during initial
     // registration. Match the signed image after xpcproxy has exec'd.
     constexpr auto trusted = codesign::bootStatusSigned | codesign::bootStatusValid;
+    // Full notification and logging queues block unrelated services during
+    // boot. Give their verified receivers the existing provider time slice.
+    if ((signing.flags & trusted) == trusted &&
+        ((!credentials.uid && path == "/usr/sbin/notifyd" && signing.identifier == "com.apple.notifyd") ||
+         (credentials.uid == 272 && path == "/usr/libexec/logd" && signing.identifier == "com.apple.logd")))
+        return BootRole::ipcProvider;
     // BackBoard waits for the mobile Biome endpoint before replying to
     // SpringBoard. Keep normal daemon polling and reclamation for this worker.
     if (credentials.uid == 501 && (signing.flags & trusted) == trusted &&
@@ -124,6 +130,7 @@ public:
                                 role == BootRole::launchServices ? "lsd" :
                                 role == BootRole::installer ? "installd" :
                                 role == BootRole::biome ? "biomed" :
+                                role == BootRole::ipcProvider ? "ipc-provider" :
                                 role == BootRole::indexProvider ? "index-provider" : "display", unsigned(raised));
     }
     BootThreadPriority(const BootThreadPriority&) = delete;
@@ -167,7 +174,7 @@ struct IdleWorkingSet {
     uint64_t previousRequests = 0;
     bool criticalForSample(uint64_t requests) {
         auto last = std::exchange(previousRequests, requests);
-        if (role == BootRole::indexProvider) return requests > last;
+        if (role == BootRole::indexProvider || role == BootRole::ipcProvider) return requests > last;
         return role != BootRole::ordinary && role != BootRole::biome;
     }
     void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests) {
