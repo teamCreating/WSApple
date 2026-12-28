@@ -3487,3 +3487,7 @@ IOMFB_FDR_Loader 访问 MediaToolbox 的 D27 配置时遇到 ENOENT。按已核�
 ## 2026-12-28 11:39:55 +08:00 | 为非终端描述符实现 FIODTYPE 和 TIOCGETA 错误语义
 
 第 96 轮确认 IOMFB_FDR_Loader 成功打开 D27/SubServerConfiguration.plist，随后退出 1。参照 XNU bsd/sys/filio.h、ttycom.h 和 bsd/vfs/vfs_vnops.c，现有描述符无 Darwin 设备驱动类型或终端属性，返回 ENOTTY，非法 fd 返回 EBADF，不写回输出缓冲。修正测试子进程继承控制台的前提。原生测试、146 项 Python 和新 x64 宿主编译通过，保留 imeCaret 原有初始化警告。第 96 轮 185 个映像，SB 41 个语义事件，RTX 3050 选中但无首帧。lsd 第 180 秒扫描到第 26 个应用，installd 对 252 字节请求取出前约 42 秒，处理约 1.5 秒。
+
+## 2026-12-28 11:46:53 +08:00 | 记录全服务 93 至 97 轮实测与 Setup 阻塞证据
+
+第 97 轮 240 秒标准验收核验 186 个服务映像，四个指定映像全通过，RTX 3050 已选中但没有系统画面，Setup 尚未启动。最低可用物理 5327 MB、提交 10740 MB，无进程残留。IOMFB 三组 ioctl 返回 0x19，工具仍退出 1。文档汇总冷启动开销和长测 tccd、profiled、Setup 时间线，保留 164.281 秒基线与同轮 180 秒零上传要求。

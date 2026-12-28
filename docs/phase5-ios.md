@@ -1018,3 +1018,51 @@ The receiver dequeued the call but no reply was observed before Setup died.
 Earlier tccd timeouts alone cannot explain that gap. Other profiled calls
 did complete. When looking for the RBS task-name reply, pair requests by
 SpringBoard reply port so unrelated calls on other threads can interleave.
+
+### Expanded D27AP evidence through run 97
+
+Keep the reference tag baseline/24c69-powerd-battery unchanged. For the
+current expanded candidate use --sender-hints, --expanded-services and
+--expanded-process-limit 192. Keep the four --require-daemon arguments.
+Set IUWP_PROFILE_TRANSLATION=1 for the optional counters. Each test uses
+a fresh data volume. Do not import a LaunchServices database.
+
+| Run | Limit (s) | Verified service images | Outcome |
+| --- | ---: | ---: | --- |
+| 93 | 1500 | 214 | Setup 675 reached profiled and died at 1381 s |
+| 94 | 240 | 170 | identityservicesd passed its old fault site. The poll trace split the audiomxd spawn line |
+| 95 | 240 | 180 | Separate poll log. audiomxd verified. No batteryintelligenced attempt |
+| 96 | 240 | 185 | D27 media plist opened. Battery service proxy started near 220 s |
+| 97 | 240 | 186 | All four required images verified. No Setup launch or panel |
+
+In run 97 the adapter was the RTX 3050 Laptop GPU. Zero-upload presentation
+requires a matching system paint in that same run. No run in this table
+satisfies the 180 s requirement. The IOMFB loader still exited 1 after its
+fd probes returned 0x19 (ENOTTY). Neither the plist nor the ioctl change
+by itself resolved that exit.
+
+**Cold-start timing.** In run 96, lsd 109 sent a 252-byte request around
+103 s. installd 174 dequeued it at 145.34 s and replied at 146.84 s.
+Only 26 applications had been visited at 180 s. At the last full sample
+the lsd image had elapsed 186.25 s with 43.48 s of process CPU and 122.70 s
+in scheduler waits. The process CPU includes system calls. Compare
+boot-timing.json launchServices, cpuSamples and serverPolls separately.
+Do not add overlapping timings. Server counters aggregate 1024-call
+windows in boot-polls.log and omit partial windows.
+
+**Setup dependency.** In run 93, profiled 135 looked up com.apple.tccd at
+about 195 s. Its 52-byte handshake on local listener 7103 timed out twice.
+Thread 2 waited on 3003. No later writable notification was observed.
+All 19 tccd launches passed setexec and then failed to locate a sandbox
+profile before check-in. Both ordinary profile paths were absent. The
+Sandbox selector 0x16 returned ENOSYS before those probes. The trace alone
+does not specify the contract for installing or enforcing the profile.
+Preserve the original policy and Mach queue contents.
+
+Setup received its SpringBoard reply, then sent 532 bytes at 1354.716 s.
+A different profiled worker dequeued it at 1354.756 s. The expected 96-byte
+response was absent when RunningBoard terminated Setup at 1381.5 s.
+Use ipc-waits.json xpcHandshakes and otherWaits alongside the worker
+trace. A nearby lookup is a candidate association only. AKS succeeded
+twice in that run. A later wait cannot be diagnosed from AKS readiness
+alone.
