@@ -310,6 +310,9 @@ struct SendWait {
     size_t total = 0;
     Clock::time_point deadline = Clock::time_point::max();
     uint64_t bankGeneration = 0;
+    // An acknowledged private send watch can replace retries until the
+    // next wake. Never move this bound during an intervening queue scan.
+    Clock::time_point retryBy{};
     uint32_t bankVersion = 0;
     struct Source { uint32_t shared, transit, sends; };
     std::map<uint32_t, Source> sources;
@@ -806,6 +809,7 @@ std::optional<uint32_t> sendShared(Guest& guest, idroid::ipc::MsgArgs m, std::op
         }
         packet->aux = std::move(aux);
         sendPoll = std::min(sendPoll, packet->deadline);
+        packet->retryBy = Clock::now() + std::chrono::milliseconds(24);
         senders.push_back(std::move(packet));
         sendPoll = std::min(sendPoll, Clock::now() + std::chrono::milliseconds(3));
         return std::nullopt;
@@ -912,6 +916,7 @@ void pollSenders(Guest& guest, Notify& notify) {
         bool expired = Clock::now() >= packet.deadline;
         auto kr = expired ? idroid::ipc::MACH_SEND_TIMED_OUT : retryShared(packet);
         if (!expired && kr == idroid::ipc::MACH_SEND_TIMED_OUT) {
+            packet.retryBy = Clock::now() + std::chrono::milliseconds(24);
             sendPoll = std::min(sendPoll, packet.deadline);
             ++it;
             continue;
@@ -952,9 +957,13 @@ bool canPollQueue(const Port& port) const {
 }
 
 struct BootWatch { uint32_t name; Port* port; };
+struct ParkedWatch {
+    uint32_t name = 0;
+    bool registered = false, retryNow = false;
+};
 
 bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable,
-                     bool first, bool& wakeOnly) {
+                     bool first, bool& wakeOnly, ParkedWatch& parked) {
     bool idle = true;
     if (activeCadence.enabled) {
         ++activeCadence.batches;
@@ -965,7 +974,8 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
         const auto& port = *batch[i].port;
         names[i] = port.shared;
         auto request = deathNotices.find(batch[i].name);
-        bool armed = request != deathNotices.end() && request->second.armed;
+        bool armed = (request != deathNotices.end() && request->second.armed) ||
+                     (parked.name && batch[i].name == parked.name);
         fields[i] = port.transit == UINT32_MAX ? (armed ?
             (idleBootPolling && session.wakeEvent() && session.supportsSendWatch() ?
                 SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
@@ -988,6 +998,18 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
         const bool checkSend = fields[i] == SessionIpc::sendReadiness || fields[i] == SessionIpc::watchSendReadiness;
         if (fields[i] != SessionIpc::queueDepth && fields[i] != SessionIpc::watchSendReadiness)
             wakeOnly = false;
+        if (checkSend && parked.name && batch[i].name == parked.name && mixed) {
+            parked.registered = fields[i] == SessionIpc::watchSendReadiness && counts[2*i + 1] == 2;
+            // Destruction wakes the same event as a dequeue. Resolve a
+            // revoked destination on this pass, before another timer sleep.
+            parked.retryNow = counts[2*i + 1] == 1 || !(counts[2*i] & idroid::ipc::TYPE_SEND);
+            if (!deathNotices.contains(parked.name) && !port.backup) {
+                // The watch is private. It cannot post a guest SEND_POSSIBLE
+                // notification or consume the send right.
+                idle &= parked.registered;
+                continue;
+            }
+        }
         if (checkSend) {
             // Only an acknowledged watch permits backoff. A wake merely triggers another snapshot.
             if (mixed && fields[i] == SessionIpc::watchSendReadiness && counts[2*i + 1] == 2)
@@ -1054,13 +1076,25 @@ void pollShared(uint32_t requested = 0) {
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
     const auto capacity = activeCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
-    bool idle = !watchedOnce && senders.empty();
+    // Piggyback on the next normal mixed snapshot. Multiple parked sends
+    // still use the original short cadence and preserve their retry order.
+    ParkedWatch parked;
+    if (!requested && idleBootPolling && !activeCadence.enabled && senders.size() == 1 && session.wakeEvent() &&
+        session.queuedReceives() && session.supportsSendWatch()) {
+        const auto& packet = *senders.front();
+        auto remote = packet.plan.wait.message.remote;
+        auto dest = ports.find(remote);
+        if (dest != ports.end() && dest->second.sends && dest->second.transit == UINT32_MAX &&
+            dest->second.shared && dest->second.shared == field<uint32_t>(packet.bytes.data() + 8))
+            parked.name = remote;
+    }
+    bool idle = !watchedOnce && (senders.empty() || parked.name);
     bool firstBatch = true, wakeOnly = true;
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
         if (count == capacity) {
-            idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly);
+            idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly, parked);
             firstBatch = false;
             count = 0;
         }
@@ -1084,7 +1118,7 @@ void pollShared(uint32_t requested = 0) {
         }
         if (port.transit == UINT32_MAX) {
             if (!port.sends && !port.inFlight) dead.push_back(name);
-            else if (port.backup || deathNotices.contains(name)) {
+            else if (port.backup || deathNotices.contains(name) || name == parked.name) {
                 if (readiness) watch(name, port);
                 else if (session.call(SessionIpc::type, port.shared) == idroid::ipc::TYPE_DEAD_NAME)
                     dead.push_back(name);
@@ -1359,7 +1393,18 @@ void pollShared(uint32_t requested = 0) {
         // the rest of a known burst ready without pulling it out of WSM.
         if (pending > 1) port.pendingMessages = pending - 1;
     }
-    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly);
+    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly, parked);
+    if (parked.name) {
+        const auto& packet = *senders.front();
+        if (parked.registered) {
+            // A hint only schedules another readiness check. retryShared()
+            // still validates every source and the absolute timeout.
+            sendPoll = std::min(packet.deadline, packet.retryBy);
+        } else {
+            idle = false;
+            sendPoll = std::min(sendPoll, parked.retryNow ? Clock::now() : next);
+        }
+    }
     if (activeCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& c = activeCadence;
         sessionPoll = c.finish(now, Clock::now());

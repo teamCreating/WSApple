@@ -2314,12 +2314,28 @@ static int bootSendWait() {
     CHECK(guest.words[5] == 71 && guest.words[1] == 24 && guest.words[3] == reply);
 
     // A sibling can drain the queue before the guest's positive timeout.
+    // Earlier cases exercise the legacy fast poll, including a moved right.
+    app.enableIdleBootPolling();
     CHECK(fill());
     const uint32_t timed[]{19, 24, port, 0, 0, 0x1234};
     std::memcpy(guest.words, timed, sizeof timed);
     guest.current = 10;
     CHECK(!trap(M_mach_msg_trap, {0, 0x11, sizeof timed, 0, 0, 5000}) && app.blocking);
-    CHECK(take(0x1111));
+    auto watch = SessionIpc::supportsSendWatch() && grant.wake;
+    auto arm = [&] {
+        if (!watch) return;
+        WaitForSingleObject(grant.wake.get(), 0); // drain any earlier hint
+        app.messageSignalled();
+        app.fireTimers();
+    };
+    auto wake = [&] {
+        if (!watch) return true;
+        if (!app.messageEvent() || WaitForSingleObject(app.messageEvent(), 1000) != WAIT_OBJECT_0) return false;
+        app.messageSignalled();
+        return true;
+    };
+    arm();
+    CHECK(take(0x1111) && wake());
     poll();
     CHECK(completed.size() == 4 && completed.back().first == 10 && !completed.back().second && take(0x1234));
 
@@ -2329,7 +2345,8 @@ static int bootSendWait() {
     const uint32_t transfer[]{0x80000013, 40, port, 0, 0, 0x3333, 1, kept, 0, 16 << 16};
     std::memcpy(guest.words, transfer, sizeof transfer);
     CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof transfer}) && app.blocking);
-    CHECK(!supervisor.call(SessionIpc::destroy, service));
+    arm();
+    CHECK(!supervisor.call(SessionIpc::destroy, service) && wake());
     poll();
     CHECK(completed.size() == 5 && completed.back().second == MACH_SEND_INVALID_DEST && app.canReceive(kept));
     std::puts("Boot queue backpressure, OOL snapshots, reply and cancellation passed");
