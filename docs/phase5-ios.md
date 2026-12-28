@@ -1,5 +1,9 @@
 # iOS system and application infrastructure
 
+See the [Phase 5A status and runs 104–106](phase5a-ios-status.md) for the
+current cold boot results, the limits of earlier home screen tests and
+the matching replay command.
+
 Run the commands below from the repository root in PowerShell 7.3 or newer.
 Use a boot-capable system root for 5A and an application firmware root with
 UIKit resources for 5B. Each run uses its own writable data.
@@ -1022,7 +1026,7 @@ SpringBoard reply port so unrelated calls on other threads can interleave.
 ### Expanded D27AP evidence through run 97
 
 Keep the reference tag baseline/24c69-powerd-battery unchanged. For the
-current expanded candidate use --sender-hints, --expanded-services and
+expanded candidate through run 97 use --sender-hints, --expanded-services and
 --expanded-process-limit 192. Keep the four --require-daemon arguments.
 Set IUWP_PROFILE_TRANSLATION=1 for the optional counters. Each test uses
 a fresh data volume. Do not import a LaunchServices database.

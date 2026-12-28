@@ -98,7 +98,7 @@ iOS 一旦满足同平台的 5A 和 5B，就能开始 iOS 双向切换测试，�
 
 ## Phase 5A　完整用户态与真实交互
 
-**验收进度**　[iOS 进程证据](../iNT/docs/TESTING.md#ios-5a-进程证据)覆盖原版 SpringBoard 和 backboardd 的映像登记、事件队列及远程渲染上下文。主屏画面、输入和应用切换仍需验证。[macOS 上游记录](../wsm/README.md#phase-5-系统服务与图形登录开发中)覆盖登录画面、认证和 Aqua 会话创建。WSApple 仍需验证可操作的桌面和注销流程。
+**验收进度**　[iOS 部分通过](phase5a-ios-status.md)。原版 SpringBoard 和 backboardd 已有[进程证据](../iNT/docs/TESTING.md#ios-5a-进程证据)。预置主屏下曾触控打开“设置”，精简启动另有 GPU 上屏记录。扩展冷启动仍未上屏，返回主屏和再次激活待验证。[macOS 上游记录](../wsm/README.md#phase-5-系统服务与图形登录开发中)覆盖登录画面、认证和 Aqua 会话创建。WSApple 仍需验证可操作的桌面和注销流程。
 
 **可运行成果**　用户能进入 macOS 桌面和 iOS 主屏，并完成基本操作。每个平台单独记录服务就绪、首帧、输入响应、会话进入及退出。
 
