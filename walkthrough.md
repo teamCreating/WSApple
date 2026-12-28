@@ -3511,3 +3511,7 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 ## 2026-12-28 12:09:19 +08:00 | 按数据卷文件身份保存容器元数据并补齐描述符扩展属性操作
 
 第 98 轮容器服务 76 次 fsetxattr 均为 ENOSYS，核对固件指针为 com.apple.containermanager.identity。共用路径和 fd 校验与读写，单独保留每个已登记目录最多 512 字节的启动期原始值，沿用卷号、文件 ID 和创建时间，限签名和 root 身份匹配的两个容器服务。元数据不参与权限判定。补充 fd 创建、替换、删除、改名、只读挂载、非法标志和拒绝非容器进程写入用例。x64 编译通过（既有 4 项 imeCaret 警告），原生内存测试、146 项 Python 和 23 项客体短测通过。第 98 轮 dmd 已回包，SpringBoard 仍等待 lsd 264 字节映射请求，93 轮对应请求约 900.70 秒才收到映射，powerd 基线约 52.45 秒。
+
+## 2026-12-28 12:10:01 +08:00 | 补充 D27AP 内存维护和无线服务的 Trial 参数筛选
+
+第 98 轮 mmaintenanced、triald、analyticsd 和 wirelessinsightsd 查询三个固件目录中的默认参数失败。仅在完整 D27AP 24C69 模式枚举 KRExperiments.framework、WRM 和 WirelessInsights/TrialAssets，从直接子文件选取带命名空间的 default_factors_*.pb 与 *_fbs.bin，保留原有卷和路径检查。20 项固件脚本测试通过，覆盖目录越界、空命名空间、错误后缀和嵌套文件。第 99 轮维持第 98 轮固件根，待计时结束后再提取验证。

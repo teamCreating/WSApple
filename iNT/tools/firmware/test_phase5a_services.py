@@ -1,10 +1,24 @@
 import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
-                              framework_models, location, programs, resources, service_tree_files, supporting_files)
+                              framework_models, location, programs, resources, service_tree_files, supporting_files,
+                              trial_defaults)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_trial_defaults(self):
+        paths = ["System/Library/PrivateFrameworks/KRExperiments.framework/"
+                 "default_factors_COREOS_GMPOWER_VM_TUNING_PAGE_SHORTAGE_THRESHOLDS.pb",
+                 "System/Library/WRM/default_factors_WIRELESS_DATA_ANALYTICS_CELLULAR_PRODUCT_EXPERIMENTATION_INTERNAL_fbs.bin",
+                 "System/Library/WirelessInsights/TrialAssets/default_factors_WIRELESS_DATA_ANALYTICS_ML_ATD_fbs.bin"]
+        ignored = ["System/Library/WRM/" + name for name in
+                   ("default_factors_.pb", "default_factors__fbs.bin", "default_factors_A.pb.old",
+                    "sub/default_factors_A.pb", "other.pb")]
+        self.assertEqual(list(trial_defaults(paths + ignored)), ["/" + path for path in paths])
+        for invalid in ("System/Library/WRM2/default_factors_A.pb", "System/Library/WRM/../default_factors_A.pb"):
+            with self.assertRaises(ValueError):
+                list(trial_defaults([invalid]))
+
     def test_service_configuration_trees(self):
         paths = ["System/Library/replicatord/clientDescriptors/com.apple.placeholdersyncservicesd.client.plist",
                  "System/Library/PerfPowerTelemetry/MetadataReports/com.apple.powerexperienced.metadata.plist",

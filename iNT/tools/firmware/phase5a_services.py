@@ -62,6 +62,23 @@ def service_tree_files(paths, roots=SERVICE_TREES):
         yield path
 
 
+# These namespaces ship their defaults outside Trial/Defaults and the
+# framework model inventory. Do not import unrelated WRM files.
+TRIAL_DIRECTORIES = ("System/Library/PrivateFrameworks/KRExperiments.framework",
+                     "System/Library/WRM", "System/Library/WirelessInsights/TrialAssets")
+
+
+def trial_defaults(paths):
+    for path in service_tree_files(paths, TRIAL_DIRECTORIES):
+        parent, name = path[1:].rsplit("/", 1)
+        if parent not in TRIAL_DIRECTORIES or not name.startswith("default_factors_"):
+            continue
+        for suffix in ("_fbs.bin", ".pb"):
+            if name.endswith(suffix) and len(name) > len("default_factors_") + len(suffix):
+                yield path
+                break
+
+
 def driver_jobs(args):
     plists = list(driver_plists(os_listing(args, DRIVERS)))
     if not plists:
@@ -311,6 +328,7 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
+        metadata.update(trial_defaults(os_listing(args, TRIAL_DIRECTORIES, "-list-files")))
         # The framework also contains volume tables for other device families.
         # Include its shared policies and only the D27 subtree on d27ap.
         media = "System/Library/PrivateFrameworks/MediaExperience.framework"
