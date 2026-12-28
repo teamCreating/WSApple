@@ -3569,3 +3569,16 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 新增 docs/phase5a-ios-status.md，从项目首页、阶段手册和 iOS 实测文档链接。分开记录预置主屏触控、“设置”界面、GPU 直显、精简基线和扩展冷启动，避免将不同配置的单项结果合并为整体验收。第 105 轮的第 41 个事件与另两轮不同，改用 lsd 按应用首次打开 Info.plist 的时刻比较。三轮 180 秒扫描数分别为 40、20、57，映射请求 32435、29330、23315 均仅见入队。第 105、106 轮为采集器超时，未确认宿主退出码。列出后续映射、Setup 与主屏往返的检查顺序。
 
 离线复核本地报告、进程与路由日志、候选运行文件哈希，复算精简基线 164281 ms。22 项启动回归单测通过，文档链接、PowerShell 示例语法及差异检查通过。仅更新文档，未重跑固件冷启动。
+
+## 2026-12-28 15:37:29 +08:00 | 落实阶段 A 计时与启动模式、E3 系统子进程网络传递及 B1/B3/E1/E2 首轮核查
+
+按仓库根目录两份 Phase 5A 清单启动实施，保留完整 System Mode、原版启动策略及权限检查。
+
+- **A3 正常时钟记录**：`iNT/src/main.cpp` 在 `--boot --trace` 下不再仅于除数大于 1 时输出倍率，改为始终打印 `boot-clock divisor=%u`（默认 `1`）；`iNT/tests/test_boot_timing.py` 新增 `divisor=1` 区间解析与运行中切换倍率拒绝测试。
+- **A1/A2/C2 启动用例、数据卷隔离互斥与单调计时**：`iNT/tests/phase5a.py` 新增 `--boot-mode {manual,skip-setup,reuse-data}`、`--data-dir`、`--network {off,loopback,client}`（除数 > 1 仍强制 `off`）。新增跨进程非阻塞排他文件锁（`lock_system_data`，按规范路径哈希到临时目录）拒绝并发写入同一数据卷；`skip-setup` 仅写入 `com.apple.purplebuddy.plist` 必要完成键与 `com.apple.migration.plist`，不覆盖语言、锁屏、`CAEnableDeepFramebuffer` 或 `IconServices` 标志；`reuse-data` 禁止重播初始化参数并保留既有数据。新增 `timing` 单调时钟分段（`prepMs`、`guestRunMs`、`verifyMs`、`totalMs`、`operable: false`）。`iNT/tests/test_phase5a.py` 增加对应单测。
+- **E3 系统子进程网络模式传递**：`iNT/src/darwin/process.hpp`、`iNT/src/darwin/system_process.hpp` 与 `iNT/src/main.cpp` 补齐系统子进程 `state.networkMode` 校验与传递，仍要求合法枚举且在缩放时钟（`divisor != 1`）下拒绝非 `off` 模式。
+- **B1/B3 证据对齐**：第 106 轮 `workers/27.stderr.log` 第 8478 行与 `boot-routes.log` `seq=23315` 显示 SpringBoard 的 264 字节 `com.apple.lsd.mapdb` 请求已入队且 `carrier=121/243`；`lsd`（PID 121）截至 240 秒采集器超时仍停留在 `/System/Library/PrivateFrameworks/Accessory*.framework` 扫描，尚未生成 `.csstore`。其 182.04 秒采样中约 30 秒（33→63 秒）等待 `installd`（PID 182：启动延迟 7.01 秒、加载 2.93 秒、xpcproxy 10.96 秒、主体 16.33 秒），随后与 `containermanagerd`（PID 69）等同步交互。`containermanagerd` 72 次目录改名中 `source_us` 最大 1.0 ms、`target_us` 最大 11.5 ms、`cleanup_us` 最大 4.4 ms，而 `commit_us`（`NtSetInformationFile(FileRenameInformationEx)`）在 D 盘 HDD（第 105 轮 21.51 秒、p90 1086.4 ms）与 C 盘 NVMe（第 106 轮 22.88 秒、p50 6.8 ms、27 次 117–1611 ms）上呈同量级双峰长尾，空闲目录改名中位数为 1.39 ms（最大 5.84 ms）。另记录 263 次初始 `workerLoads` 合计 `creation_age` 1105.9 秒、`image` 192.2 秒、`load` 314.9 秒，以及宿主存在 `HipsMain`（火绒安全，累计 CPU 48019.5 秒）可能参与实时文件监控，未触碰任何安全软件。
+- **E1/E2 应用与签名核查**：`build/full5a-bundles-24C69` 中 `Preferences.app`（`com.apple.Preferences`）、`MobilePhone.app`（`com.apple.mobilephone`）、`Setup.app`（`com.apple.purplebuddy`）具备主程序与清单；`MobileSafari`、`Photos`、`MobileNotes` 仅在 `System/Library/AppPlaceholders/` 存在占位清单与资源，缺少主程序。`StaticTrustCache` 核验三款已存在应用均为 `hashType=2, flags=0, category=14`，其中 `MobilePhone`（CDHash `986b051b1a983c4e5699e80e82c1280835ba016a`）声明 `com.apple.private.security.container-required=true`（不同于 `Setup`/`Preferences` 的无沙盒系统容器），暂不直接加入 `boot_signing.hpp` 白名单。
+- **回归夹具修复**：`iNT/tests/cache.py` 的 `test_boot_rejects_unrecognized_exec_constraint_profile` 补建 `data/run` 目录以匹配既有 `spawn.c` 对 `/var/run/exec-proc-identity` 的写入。
+
+验证：`./build.ps1 -Target iNT` 通过（宿主 `734C0ED8CEDB59DA9FF0E30E4798F7DA4DEC24C9984B5863C0A083C9A1A2403C`，仅保留既有 4 条 IME 警告）；`./test.ps1 -Suite Phase5Infra` 通过；`./test.ps1 -Suite Phase5A` 全 6 项通过（`07537a86-0027-45b3-a774-7d53b1f72e71`）；`test_boot_timing`、`test_boot_ipc_waits`、`test_boot_regression`、`test_phase5a` 共 128 项 Python 单测通过。未重跑完整 24C69 冷启动。

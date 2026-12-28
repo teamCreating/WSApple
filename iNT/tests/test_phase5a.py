@@ -1126,9 +1126,14 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(workers, self.evidence / "workers")
             self.assertNotIn("IUWP_BOOT_IPC_TRACE", env)
             self.assertNotIn("IUWP_SUPERVISED", env)
-            self.assertEqual(command[command.index("--network") + 1], "off")
-            data = (Path(extra[extra.index("--fresh-data-dir") + 1]) if "--fresh-data-dir" in extra
-                    else self.evidence / "var")
+            expected_network = extra[extra.index("--network") + 1] if "--network" in extra else "off"
+            self.assertEqual(command[command.index("--network") + 1], expected_network)
+            if "--fresh-data-dir" in extra:
+                data = Path(extra[extra.index("--fresh-data-dir") + 1])
+            elif "--data-dir" in extra:
+                data = Path(extra[extra.index("--data-dir") + 1])
+            else:
+                data = self.evidence / "var"
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
             self.assertIn("--trace", command)
@@ -2321,6 +2326,102 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(report["exitClassification"]["category"], "instruction-budget")
         self.assertFalse(report["exitClassification"]["clean"])
+
+    def test_boot_modes_isolation_locking_and_timing(self):
+        # 1. manual mode keeps Setup preferences absent and records monotonic timing.
+        manual_ev = self.folder / "ev-manual"
+        self.args[-1] = str(manual_ev)
+        self.evidence = manual_ev
+        code, report = self.run_collector("--boot-mode", "manual")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "manual")
+        self.assertFalse(report["preparedHomePrefs"])
+        self.assertFalse(report["preparedSkipSetup"])
+        self.assertFalse((manual_ev / "var/mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        timing = report["timing"]
+        self.assertEqual(timing["clockSource"], "monotonic_ns")
+        self.assertGreaterEqual(timing["prepMs"], 0)
+        self.assertGreaterEqual(timing["guestRunMs"], 0)
+        self.assertGreaterEqual(timing["verifyMs"], 0)
+        self.assertGreaterEqual(timing["totalMs"], timing["guestRunMs"])
+        self.assertFalse(timing["operable"])
+        self.assertIsNone(timing["firstGuestResponseMs"])
+
+        # 2. skip-setup seeds ONLY Setup completion + migration, never lock screen/display/language overrides.
+        ver_file = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        ver_file.parent.mkdir(parents=True, exist_ok=True)
+        ver_file.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}, fmt=plistlib.FMT_XML))
+        skip_var = self.folder / "skip-var"
+        skip_ev = self.folder / "ev-skip"
+        self.args[-1] = str(skip_ev)
+        self.evidence = skip_ev
+        code, report = self.run_collector("--boot-mode", "skip-setup", "--fresh-data-dir", str(skip_var))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "skip-setup")
+        self.assertTrue(report["preparedSkipSetup"])
+        self.assertFalse(report["preparedHomePrefs"])
+        self.assertFalse(report["preparedBGRA8"])
+        pb = plistlib.loads((skip_var / "mobile/Library/Preferences/com.apple.purplebuddy.plist").read_bytes())
+        self.assertTrue(pb["SetupDone"])
+        self.assertTrue(pb["SetupFinishedAllSteps"])
+        self.assertNotIn("Language", pb)
+        self.assertNotIn("ForceNoBuddy", pb)
+        self.assertFalse((skip_var / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
+        self.assertFalse((skip_var / "Managed Preferences/mobile/.GlobalPreferences.plist").exists())
+        self.assertFalse((skip_var / "preferences/FeatureFlags/Domain/IconServices.plist").exists())
+        mig = plistlib.loads((skip_var / "mobile/Library/Preferences/com.apple.migration.plist").read_bytes())
+        self.assertEqual(mig["LastSystemVersion"], "24C69")
+
+        # 3. reuse-data preserves existing preferences and refuses re-seeding options.
+        sentinel = skip_var / "mobile/Library/Preferences/custom.plist"
+        sentinel.write_bytes(b"keep-me")
+        reuse_ev = self.folder / "ev-reuse"
+        self.args[-1] = str(reuse_ev)
+        self.evidence = reuse_ev
+        code, report = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(skip_var))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "reuse-data")
+        self.assertEqual(report["systemData"], str(skip_var))
+        self.assertEqual(sentinel.read_bytes(), b"keep-me")
+        self.assertFalse(report["preparedSkipSetup"])
+        self.assertFalse(report["preparedHomePrefs"])
+
+        # 4. Concurrent session lock on the same data volume is rejected.
+        locked_ev = self.folder / "ev-locked"
+        self.args[-1] = str(locked_ev)
+        self.evidence = locked_ev
+        with phase5a.lock_system_data(skip_var):
+            code, report = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(skip_var))
+            self.assertEqual(code, 1)
+            self.assertIn("already locked", report["error"])
+
+        # 5. Argument validation: scaled clock rejects network, reuse-data forbids seeding/fresh-data-dir.
+        bad_cases = [
+            ("--boot-clock-divisor", "4", "--network", "client"),
+            ("--boot-mode", "reuse-data"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--prepare-user-dirs"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--prepare-home-prefs"),
+            ("--boot-mode", "reuse-data", "--data-dir", str(skip_var), "--fresh-data-dir", str(self.folder / "x")),
+            ("--boot-mode", "manual", "--prepare-home-prefs"),
+            ("--boot-mode", "skip-setup", "--prepare-home-prefs"),
+            ("--data-dir", str(skip_var)),
+        ]
+        with patch.object(subprocess, "run") as run:
+            for extra in bad_cases:
+                with self.subTest(extra=extra), self.assertRaises(SystemExit) as error:
+                    ev = self.folder / "ev-bad"
+                    phase5a.main([str(self.root), "--host", str(self.host), "--evidence-dir", str(ev), *extra])
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
+    def test_network_mode_passed_to_host(self):
+        ev = self.folder / "ev-net"
+        self.args[-1] = str(ev)
+        self.evidence = ev
+        code, report = self.run_collector("--network", "client")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["network"], "client")
+        self.assertEqual(report["command"][report["command"].index("--network") + 1], "client")
 
 
 if __name__ == "__main__":

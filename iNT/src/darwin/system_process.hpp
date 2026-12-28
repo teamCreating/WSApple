@@ -1177,6 +1177,9 @@ public:
             }
             strings += application->bundleIdentifier;
             strings.push_back(0);
+        } else if (state.networkMode > uint32_t(NetworkMode::client) ||
+                   (state.networkMode && state.clock.divisor != 1)) {
+            return {EINVAL_, true};
         }
         std::vector<std::string> mergedEnv;
         const auto& effectiveEnv = (!application && !systemEnv.empty()) ? (mergedEnv = env, mergeSystemEnvironment(mergedEnv, systemEnv), mergedEnv) : env;

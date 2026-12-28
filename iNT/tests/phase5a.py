@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Collect iOS Phase 5A boot evidence. A verified image does not prove service readiness or UI."""
 import argparse
+from contextlib import contextmanager
 from datetime import datetime
 from hashlib import file_digest, sha256
 import json
@@ -13,6 +14,8 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
+import time
 
 from userspace import default_host, executable_uuids, spawn_diagnostics
 
@@ -2203,14 +2206,102 @@ def boot_clock_divisor(value):
     return int(value)
 
 
+def _volume_lock_path(data):
+    normalized = os.path.normcase(os.path.realpath(data))
+    digest = sha256(normalized.encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"iuwp-data-lock-{digest}.lock"
+
+
+@contextmanager
+def lock_system_data(data):
+    """Hold a non-blocking exclusive OS lock so two sessions cannot write one data volume concurrently."""
+    lock_path = _volume_lock_path(data)
+    handle = lock_path.open("a+b")
+    locked = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as error:
+                raise RuntimeError(f"system data volume is already locked by another session: {data}") from error
+        else:
+            import fcntl
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise RuntimeError(f"system data volume is already locked by another session: {data}") from error
+        locked = True
+        yield lock_path
+    finally:
+        if locked:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
+
+
+def seed_skip_setup_prefs(root, data):
+    """Seed only minimal Setup completion and migration records without altering lock screen, language or rendering."""
+    prefs = {
+        "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
+            "SetupDone": True,
+            "SetupFinishedAllSteps": True,
+            "SetupState": "SetupUsingAssistant",
+            "SetupVersion": 11,
+            "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
+            "setupMigratorVersion": 13,
+        },
+    }
+    system_version = root / "System/Library/CoreServices/SystemVersion.plist"
+    if system_version.is_file():
+        with system_version.open("rb") as stream:
+            build_version = plistlib.load(stream).get("ProductBuildVersion")
+        if isinstance(build_version, str) and build_version:
+            prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
+                "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
+                "DMUserDataDisposition": {
+                    "EraseIsRapidReturnToService": False,
+                    "SyntheticDidUpgrade": False,
+                    "buildVersion": build_version,
+                },
+                "LastSystemVersion": build_version,
+            }
+    for relative, payload in prefs.items():
+        destination = data / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("xb") as stream:
+            plistlib.dump(payload, stream, fmt=plistlib.FMT_BINARY)
+    return sorted(prefs)
+
+
 def main(argv=None):
+    request_start_ns = time.monotonic_ns()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("sysroot", type=Path)
     parser.add_argument("--host", type=Path, default=default_host())
     parser.add_argument("--host-model", type=str.strip, help="Windows machine label for the report")
     parser.add_argument("--guest-model", type=str.strip, help="iOS device and board label for the report")
+    parser.add_argument("--boot-mode", choices=("manual", "skip-setup", "reuse-data"),
+                        help="first-boot manual, minimal first-boot skip-setup, or daily reuse-data cold boot")
+    parser.add_argument("--data-dir", type=Path,
+                        help="existing guest data volume to reuse (required for --boot-mode reuse-data)")
     parser.add_argument("--fresh-data-dir", type=Path,
                         help="create the guest data volume separately from evidence on a new path")
+    parser.add_argument("--network", choices=("off", "loopback", "client"), default="off",
+                        help="guest network mode (default off; scaled clocks require off)")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
@@ -2246,6 +2337,18 @@ def main(argv=None):
     if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
         parser.error("--boot-clock-divisor may only be specified once")
     divisor = args.boot_clock_divisor[0] if args.boot_clock_divisor else 1
+    if divisor > 1 and args.network != "off":
+        parser.error("scaled --boot-clock-divisor requires --network off")
+    if args.boot_mode == "reuse-data":
+        if not args.data_dir or args.fresh_data_dir:
+            parser.error("--boot-mode reuse-data requires --data-dir and forbids --fresh-data-dir")
+        if (args.prepare_log_dirs or args.prepare_user_dirs or args.prepare_bgra8 or
+                args.prepare_home_prefs or args.disable_missing_jobs):
+            parser.error("--boot-mode reuse-data cannot modify or re-seed an existing data volume")
+    elif args.data_dir:
+        parser.error("--data-dir requires --boot-mode reuse-data")
+    if args.boot_mode in ("manual", "skip-setup") and args.prepare_home_prefs:
+        parser.error(f"--boot-mode {args.boot_mode} cannot be combined with diagnostic --prepare-home-prefs")
     if args.window and not args.display:
         parser.error("--window requires --display")
     if args.boot_touch_test and not args.display:
@@ -2257,19 +2360,25 @@ def main(argv=None):
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
     if folder.is_relative_to(root):
         parser.error("--evidence-dir must be outside the firmware")
-    data, workers = folder / "var", folder / "workers"
+    reuse_data = args.boot_mode == "reuse-data"
+    data, workers = (args.data_dir.resolve() if reuse_data else folder / "var"), folder / "workers"
     if args.fresh_data_dir:
         data = args.fresh_data_dir.resolve()
         if (data.is_relative_to(root) or data.is_relative_to(folder) or folder.is_relative_to(data)
                 or data.exists() or not data.parent.is_dir()):
             parser.error("--fresh-data-dir requires a new sibling or separate location outside firmware and evidence")
+    if reuse_data:
+        if (not data.is_dir() or data.is_relative_to(root) or root.is_relative_to(data)
+                or data.is_relative_to(folder) or folder.is_relative_to(data)):
+            parser.error("--data-dir requires an existing directory isolated from firmware and evidence")
     try:
         folder.mkdir(parents=True)
-        data.mkdir()
+        if not reuse_data:
+            data.mkdir()
         workers.mkdir()
     except OSError as error:
         parser.error(str(error))
-    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", "off", "--trace",
+    command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", args.network, "--trace",
                "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.boot_clock_divisor:
@@ -2284,7 +2393,8 @@ def main(argv=None):
             command.extend(["--boot-touch-test", folder / "touch"])
         elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
-    report = {"command": list(map(str, command)), "network": "off", "runtimeExitCode": None,
+    report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
+              "bootMode": args.boot_mode,
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
@@ -2292,129 +2402,143 @@ def main(argv=None):
               "systemEnv": list(args.system_env),
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
+              "preparedSkipSetup": False, "skipSetupPrefs": [],
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
-              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified"}
+              "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified",
+              "timing": {"clockSource": "monotonic_ns", "prepMs": None, "guestRunMs": None, "verifyMs": None,
+                         "totalMs": None, "firstWindowPaintMs": None, "firstInputMs": None,
+                         "firstGuestResponseMs": None, "operable": False}}
     if args.boot_touch_test:
         report.update(bootTouchTest=True, bootTouchTestDir=str(folder / "touch"),
                       bootTouchTestLimitation="Headless diagnostics do not verify a window first frame, "
                                               "the home screen, or interaction.")
     try:
-        report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
-        with host.open("rb") as executable:
-            report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
-        for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
-            binary = host.with_name(name)
-            if binary.is_file():
-                with binary.open("rb") as stream:
-                    report[field] = file_digest(stream, "sha256").hexdigest()
-        if args.prepare_log_dirs:
-            for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
-                (data / directory).mkdir(parents=True)
-                report["preparedLogDirs"].append(directory)
-        if args.prepare_user_dirs:
-            # containermanagerd can start before SpringBoard creates the
-            # mobile cache parent. Let each service create its own children.
-            # cfprefsd opens root's preferences directory directly and
-            # launchd creates utmpx under run. Neither creates its parent.
-            directories = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
-                           "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
-            if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
-                directories.extend(("db/timezone/tz", "mobile/tmp"))
-            for directory in directories:
-                (data / directory).mkdir(parents=True)
-                report["preparedUserDirs"].append(directory)
-            report["preparedUserDirs"].extend(seed_service_data(root, data))
-        report["preparedBGRA8"] = False
-        if args.prepare_bgra8 or args.prepare_home_prefs:
-            destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with destination.open("xb") as stream:
-                plistlib.dump({"CAEnableDeepFramebuffer": False}, stream, fmt=plistlib.FMT_BINARY)
-            report["preparedBGRA8"] = True
-            if not args.prepare_home_prefs:
-                note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
-                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-        if args.prepare_home_prefs:
-            prefs = {
-                "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
-                    "SetupDone": True,
-                    "SetupFinishedAllSteps": True,
-                    "SetupState": "SetupUsingAssistant",
-                    "SetupVersion": 11,
-                    "ForceNoBuddy": True,
-                    "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
-                    "setupMigratorVersion": 13,
-                    "HSA2UpgradeMiniBuddy3Ran": True,
-                    "PaymentMiniBuddy4Ran": True,
-                    "Language": "en-US",
-                    "Locale": "en_US",
-                },
-                "Managed Preferences/mobile/com.apple.springboard.plist": {
-                    "SBDontLockEver": True,
-                    "SBDisallowGlassTime": True,
-                },
-            }
-            system_version = root / "System/Library/CoreServices/SystemVersion.plist"
-            if system_version.is_file():
-                with system_version.open("rb") as stream:
-                    build_version = plistlib.load(stream).get("ProductBuildVersion")
-                if isinstance(build_version, str) and build_version:
-                    prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
-                        "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
-                        "DMUserDataDisposition": {
-                            "EraseIsRapidReturnToService": False,
-                            "SyntheticDidUpgrade": False,
-                            "buildVersion": build_version,
-                        },
-                        "LastSystemVersion": build_version,
-                    }
-            for relative, payload in prefs.items():
-                destination = data / relative
+        with lock_system_data(data):
+            report["launchdUUIDs"] = executable_uuids(root / "sbin/launchd")
+            with host.open("rb") as executable:
+                report["hostSha256"] = file_digest(executable, "sha256").hexdigest()
+            for name, field in (("iuwp_phase3.dll", "bridgeSha256"), ("phase3-sessiond.exe", "sessiondSha256")):
+                binary = host.with_name(name)
+                if binary.is_file():
+                    with binary.open("rb") as stream:
+                        report[field] = file_digest(stream, "sha256").hexdigest()
+            if args.prepare_log_dirs:
+                for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
+                    (data / directory).mkdir(parents=True)
+                    report["preparedLogDirs"].append(directory)
+            if args.prepare_user_dirs:
+                # containermanagerd can start before SpringBoard creates the
+                # mobile cache parent. Let each service create its own children.
+                # cfprefsd opens root's preferences directory directly and
+                # launchd creates utmpx under run. Neither creates its parent.
+                directories = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
+                               "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
+                if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
+                    directories.extend(("db/timezone/tz", "mobile/tmp"))
+                for directory in directories:
+                    (data / directory).mkdir(parents=True)
+                    report["preparedUserDirs"].append(directory)
+                report["preparedUserDirs"].extend(seed_service_data(root, data))
+            report["preparedBGRA8"] = False
+            if args.prepare_bgra8 or args.prepare_home_prefs:
+                destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
-            feature_flags = {
-                "preferences/FeatureFlags/Domain/IconServices.plist": {
-                    "EnhancedGlass": {"Enabled": False},
-                    "debug_placeholder_icons": {"Enabled": False},
-                    "interior_debug_content": {"Enabled": False},
+                with destination.open("xb") as stream:
+                    plistlib.dump({"CAEnableDeepFramebuffer": False}, stream, fmt=plistlib.FMT_BINARY)
+                report["preparedBGRA8"] = True
+                if not args.prepare_home_prefs:
+                    note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
+                    report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            if args.boot_mode == "skip-setup":
+                report["skipSetupPrefs"] = seed_skip_setup_prefs(root, data)
+                report["preparedSkipSetup"] = True
+            if args.prepare_home_prefs:
+                prefs = {
+                    "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
+                        "SetupDone": True,
+                        "SetupFinishedAllSteps": True,
+                        "SetupState": "SetupUsingAssistant",
+                        "SetupVersion": 11,
+                        "ForceNoBuddy": True,
+                        "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
+                        "setupMigratorVersion": 13,
+                        "HSA2UpgradeMiniBuddy3Ran": True,
+                        "PaymentMiniBuddy4Ran": True,
+                        "Language": "en-US",
+                        "Locale": "en_US",
+                    },
+                    "Managed Preferences/mobile/com.apple.springboard.plist": {
+                        "SBDontLockEver": True,
+                        "SBDisallowGlassTime": True,
+                    },
                 }
-            }
-            for relative, payload in feature_flags.items():
-                destination = data / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
-            report["preparedHomePrefs"] = True
-            note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
-                    "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
-            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-        if args.disable_missing_jobs:
-            note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
-                    "are disabled in this run's new /var. Job dependencies and timing may change.")
-            report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-            report["disabledJobs"] = disable_missing_jobs(root, data)
-        with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
-            try:
-                # Standalone capture parses the normal Mach trap and audit records.
-                # Detailed service delivery records change the trap line format.
-                env = os.environ.copy()
-                env.pop("IUWP_SUPERVISED", None)
-                env.pop("IUWP_BOOT_IPC_TRACE", None)
-                env["IUWP_BOOT_TRACE_DIR"] = str(workers)
-                run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
-                report["runtimeExitCode"] = run.returncode
-            except subprocess.TimeoutExpired as error:
-                report.update(timedOut=True, error=str(error))
-        # Host-managed touch snapshots are not panel captures or window paints.
-        installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
-        report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
-                                   installed=installed,
-                                   window=args.window,
-                                   capture_window=args.capture_window_frame))
-        report["exitClassification"] = classify_runtime_exit(report)
-        if args.capture_window_frame and report["panelOutput"]["verified"]:
-            report["firstFrame"] = "verified"
-    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+                system_version = root / "System/Library/CoreServices/SystemVersion.plist"
+                if system_version.is_file():
+                    with system_version.open("rb") as stream:
+                        build_version = plistlib.load(stream).get("ProductBuildVersion")
+                    if isinstance(build_version, str) and build_version:
+                        prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
+                            "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
+                            "DMUserDataDisposition": {
+                                "EraseIsRapidReturnToService": False,
+                                "SyntheticDidUpgrade": False,
+                                "buildVersion": build_version,
+                            },
+                            "LastSystemVersion": build_version,
+                        }
+                for relative, payload in prefs.items():
+                    destination = data / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+                feature_flags = {
+                    "preferences/FeatureFlags/Domain/IconServices.plist": {
+                        "EnhancedGlass": {"Enabled": False},
+                        "debug_placeholder_icons": {"Enabled": False},
+                        "interior_debug_content": {"Enabled": False},
+                    }
+                }
+                for relative, payload in feature_flags.items():
+                    destination = data / relative
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.write_bytes(plistlib.dumps(payload, fmt=plistlib.FMT_XML))
+                report["preparedHomePrefs"] = True
+                note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
+                        "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            if args.disable_missing_jobs:
+                note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "
+                        "are disabled in this run's new /var. Job dependencies and timing may change.")
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+                report["disabledJobs"] = disable_missing_jobs(root, data)
+            guest_start_ns = time.monotonic_ns()
+            report["timing"]["prepMs"] = round((guest_start_ns - request_start_ns) / 1_000_000, 3)
+            with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+                try:
+                    # Standalone capture parses the normal Mach trap and audit records.
+                    # Detailed service delivery records change the trap line format.
+                    env = os.environ.copy()
+                    env.pop("IUWP_SUPERVISED", None)
+                    env.pop("IUWP_BOOT_IPC_TRACE", None)
+                    env["IUWP_BOOT_TRACE_DIR"] = str(workers)
+                    run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                    report["runtimeExitCode"] = run.returncode
+                except subprocess.TimeoutExpired as error:
+                    report.update(timedOut=True, error=str(error))
+            guest_end_ns = time.monotonic_ns()
+            report["timing"]["guestRunMs"] = round((guest_end_ns - guest_start_ns) / 1_000_000, 3)
+            # Host-managed touch snapshots are not panel captures or window paints.
+            installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
+            report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
+                                       installed=installed,
+                                       window=args.window,
+                                       capture_window=args.capture_window_frame))
+            report["exitClassification"] = classify_runtime_exit(report)
+            if args.capture_window_frame and report["panelOutput"]["verified"]:
+                report["firstFrame"] = "verified"
+            report["timing"]["verifyMs"] = round((time.monotonic_ns() - guest_end_ns) / 1_000_000, 3)
+    except (OSError, ValueError, RuntimeError, plistlib.InvalidFileException) as error:
         report["error"] = str(error)
+    report["timing"]["totalMs"] = round((time.monotonic_ns() - request_start_ns) / 1_000_000, 3)
     output = folder / "phase5a.json"
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Target images verified: {report['targetImagesVerified']}. Home screen and interaction unverified.")

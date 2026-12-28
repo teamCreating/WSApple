@@ -239,6 +239,19 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(report["firstWorkerClears"], {"58": {"27": dict(
                 attempts=2, line=3, result=0, lockMs=10001, replyMs=0, status=258)}})
 
+    def test_normal_clock_divisor_one(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "startup.stderr.log").write_text(
+                "boot-clock divisor=1\n"
+                "pc=1 trap[-3] -> 0\n"
+                f"pc=1 trap[-3] -> {24_000_000 * 20:x}\n"
+                f"pc=1 trap[-3] -> {24_000_000 * 25:x}\n")
+            report = analyze(root)
+            self.assertEqual(report["divisor"], 1)
+            self.assertEqual(report["windows"][0]["seconds"], 20.0)
+            self.assertEqual(report["windows"][20]["seconds"], 5.0)
+
     def test_bad_clock(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -247,6 +260,10 @@ class TimingTests(unittest.TestCase):
                     f"boot-clock divisor={divisor}\n" + "".join(f"pc=1 trap[-3] -> {tick}\n" for tick in ticks))
                 with self.assertRaises(ValueError):
                     analyze(root)
+            (root / "startup.stderr.log").write_text(
+                "boot-clock divisor=1\npc=1 trap[-3] -> 1\nboot-clock divisor=4\npc=1 trap[-3] -> 2\n")
+            with self.assertRaises(ValueError):
+                analyze(root)
 
 
 if __name__ == "__main__":

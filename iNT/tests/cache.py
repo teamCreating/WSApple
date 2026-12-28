@@ -829,7 +829,7 @@ class SystemRoot(unittest.TestCase):
         (folder / "replacement").write_bytes(replacement)
         (self.root / "StaticTrustCache").write_bytes(trust)
         data = self.root.parent / "exec-reject-data"
-        data.mkdir()
+        (data / "run").mkdir(parents=True)
         p = subprocess.run([HOST, "--boot", "--sysroot", self.root, "--system-data", data,
                             "--guest-env", "EXEC_PROBE=parent",
                             "--trace", "--timeout-ms", "10000"], capture_output=True, timeout=15)

@@ -1663,6 +1663,7 @@ class Process {
         }
         state.fileLimits = files.limits();
         state.creationMask = files.creationMask();
+        state.networkMode = application ? uint32_t(application->network) : uint32_t(network.mode);
         auto child = children->create(processRoot, systemData, path, state, args, env, descriptors,
                                       [&](BootAudit audit, bool proxy) {
                                           return ports.copyChildBootstrap(state.registeredBootstrap, bootstrap,

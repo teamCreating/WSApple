@@ -313,7 +313,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
                 state.identityMapping || state.credentials.uid || state.auditVersion ||
                 state.networkMode > uint32_t(NetworkMode::client)) return 125;
-        } else if (!state.parent || state.parent >= state.pid || state.networkMode ||
+        } else if (!state.parent || state.parent >= state.pid ||
+                   state.networkMode > uint32_t(NetworkMode::client) ||
+                   (state.networkMode && state.clock.divisor != 1) ||
                    !state.pidMapping || !state.identityMapping ||
                    state.auditVersion <= Table::initAuditVersion || state.auditVersion > INT32_MAX) return 125;
         idroid::commpage::bootClock = state.clock;
@@ -371,7 +373,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             paths.bundleIdentifier = next();
             if (!installedApp(paths.bundle, paths.home, paths.bundleIdentifier)) return 125;
             paths.network = NetworkMode(state.networkMode);
-        } else if (paths.sysroot.empty()) return 125;
+        } else {
+            if (paths.sysroot.empty()) return 125;
+            paths.network = NetworkMode(state.networkMode);
+        }
         paths.systemPid = state.pid;
         paths.systemParent = state.parent;
         paths.systemService = state.systemService != 0;
@@ -1138,8 +1143,8 @@ int wmain(int argc, wchar_t** argv) {
             paths.systemEnvironment = std::move(systemEnvironment);
             iuwp::system_process::mergeSystemEnvironment(paths.environment, paths.systemEnvironment);
             if (bootClockDivisor && !idroid::commpage::startBootClock(bootClockDivisor)) return 125;
-            if (trace && bootClockDivisor > 1)
-                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor);
+            if (trace)
+                std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor ? bootClockDivisor : 1u);
             paths.init = true;
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
