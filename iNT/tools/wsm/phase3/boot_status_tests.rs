@@ -42,7 +42,7 @@ fn boot_bootstrap_statuses_match_local_and_private_without_dequeue() {
 
 #[test]
 fn boot_bootstrap_statuses_reject_bad_bounds_and_non_boot_clients() {
-    let mut ordinary = Task(Client::default(), staging().unwrap());
+    let mut ordinary = Task(Client::default(), staging().unwrap(), None);
     let name = ordinary.0.allocate(1).unwrap();
     let mut out = [99; 2];
     assert_ne!(unsafe { phase3_boot_statuses(&mut ordinary, &name, out.as_mut_ptr(), 1) }, 0);
@@ -186,7 +186,7 @@ fn boot_bootstrap_poll_matches_scalar_queries_on_both_transports() {
 #[test]
 fn boot_bootstrap_poll_rejects_invalid_requests_without_partial_output() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
-    let mut ordinary = Task(Client::default(), staging().unwrap());
+    let mut ordinary = Task(Client::default(), staging().unwrap(), None);
     let (kernel, id) = root.0.local_task().unwrap();
     let name = root.0.allocate(1).unwrap();
     let names = [name; 2];

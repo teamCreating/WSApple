@@ -36,11 +36,11 @@ impl Route {
             let receive = client.allocate(1).ok()?;
             (client, receive, port)
         };
-        Some(Self { task: Task(client, vm), worker, receive, destination, peer: 0 })
+        Some(Self { task: Task(client, vm, None), worker, receive, destination, peer: 0 })
     }
 
     fn exchange(&mut self, body: &[u8], result: &mut [u8]) -> Option<u32> {
-        let Task(client, vm) = &mut self.task;
+        let Task(client, vm, _) = &mut self.task;
         // The server initially has only a receive right. Each accepted
         // request gives it a new send-once right for exactly one response.
         if self.destination != 0 {

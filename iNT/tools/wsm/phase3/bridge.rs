@@ -30,7 +30,7 @@ pub extern "C" fn phase3_boot_necp_policy_v1() -> u32 {
 }
 const RW: u32 = PROT_READ | PROT_WRITE;
 
-pub struct Task(Client, VmSpace);
+pub struct Task(Client, VmSpace, Option<boot::ServerReserve>);
 
 fn staging() -> Result<VmSpace, String> {
     let mut vm = VmSpace::new_staging();
@@ -47,7 +47,7 @@ pub extern "C" fn phase3_open() -> *mut Task {
     let (Ok(client), Ok(vm)) = (Client::connect(conn), staging()) else {
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(Task(client, vm)))
+    Box::into_raw(Box::new(Task(client, vm, None)))
 }
 
 /// # Safety
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn phase3_v3_message(
     let mut aux = Vec::new();
     if !(24..=65536).contains(&len) || ptr.is_null() { return INVALID; }
     let data = unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) };
-    let Task(client, vm) = task;
+    let Task(client, vm, _) = task;
     if port == 0 {
         if !vm.guest_write_bytes(BUF, data) { return INVALID; }
         if *aux_len != 0 {
@@ -270,7 +270,7 @@ fn maximum_protection() {
 
 #[test]
 fn only_staged_live_entries_follow_writes_after_send() {
-    let mut task = Task(Client::default(), staging().unwrap());
+    let mut task = Task(Client::default(), staging().unwrap(), None);
     let port = task.0.allocate(1).unwrap();
     assert_eq!(task.0.insert(port, port, 20), 0);
     let section = Arc::new(SharedMapping::create(GUEST_PAGE_SIZE as usize).unwrap());

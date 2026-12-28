@@ -231,3 +231,7 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 运行 `python iNT/tests/boot_timing.py <证据目录>` 可读取 launchdFirstTick、workerMilestones、workerLoads、cpuSamples 和 launchServices。以 launchdFirstTick 为参考，将客体 tick 差乘时钟除数再除以 24000000 得到宿主秒数。每个映像的首次时钟只说明执行已到达该采样点。创建返回与子进程可以交错，挂起时间也可能计入。清单事件限每个 lsd 映像 2048 条，触顶标记 manifestLimitReached，重开路径按首条去重。不要把缺样计作零，或将清单访问计作索引发布。
 
 此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
+
+### Phase 5A 首次 IPC 连接实验
+
+构建当前 `iuwp_phase3.dll`，在启动采集器的宿主进程环境设置 `IUWP_BOOT_IPC_RESERVE=1`。默认关闭。只在 PID 1 的本地桥保留最多 8 个已完成启动、尚未获分配的线程，每个线程最多承担一条私有管道。空位不足回退直接创建。对照时使用相同二进制、采证级别和独立新卷，关闭实验可将值设为 0。这个开关与低频计时相互独立，不能通过客体 `--system-env` 启用。

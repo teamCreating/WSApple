@@ -94,6 +94,50 @@ impl Drop for ServiceLease {
     }
 }
 
+// A thread advertises itself only after Windows has finished thread startup.
+// No task, audit identity, or handle is assigned until bootstrap_child succeeds.
+// Each thread serves exactly one private pipe. Dropping the root disconnects
+// pending registrations and all unused receivers.
+use std::sync::mpsc::{self, Receiver, Sender};
+type Job = Box<dyn FnOnce() + Send>;
+pub(super) struct ServerReserve {
+    register: Sender<Sender<Job>>,
+    ready: Receiver<Sender<Job>>,
+}
+
+impl ServerReserve {
+    fn new(count: usize) -> Self {
+        let (register, ready) = mpsc::channel();
+        let pool = Self { register, ready };
+        for _ in 0..count {
+            pool.refill();
+        }
+        pool
+    }
+
+    fn refill(&self) {
+        let register = self.register.clone();
+        let _ = std::thread::Builder::new().spawn(move || {
+            let (send, recv) = mpsc::channel();
+            if register.send(send).is_ok() && let Ok(job) = recv.recv() {
+                job();
+            }
+        });
+    }
+
+    fn dispatch(pool: Option<&mut Self>, work: impl FnOnce() + Send + 'static) -> bool {
+        if let Some(pool) = pool && let Ok(thread) = pool.ready.try_recv() {
+            let sent = thread.send(Box::new(work));
+            pool.refill();
+            return match sent {
+                Ok(()) => true,
+                Err(error) => std::thread::Builder::new().spawn(error.0).is_ok(),
+            };
+        }
+        std::thread::Builder::new().spawn(work).is_ok()
+    }
+}
+
 enum ChildRole {
     Ordinary,
     VerifiedProxy,
@@ -107,7 +151,7 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
     let system = !matches!(role, ChildRole::Service(_));
     let (child, granted, extra) = kernel.bootstrap_child(parent, name, second, audit, proxy, system).ok()?;
     let server = kernel.clone();
-    if std::thread::Builder::new().spawn(move || {
+    let serve = move || {
         // Match BootThreadPriority on PID 1's I/O-bound IPC server threads so
         // ABOVE_NORMAL worker entry threads cannot starve BootAttach/Mach RPCs.
         unsafe {
@@ -119,7 +163,8 @@ fn serve_child(root: &mut Task, name: u32, second: u32, pipe: Pipe, audit: BootA
         pipe.serve_task(&server, child, || {
             matches!(&role, ChildRole::Service(revoked) if revoked.load(Ordering::Acquire))
         });
-    }).is_err() {
+    };
+    if !ServerReserve::dispatch(root.2.as_mut(), serve) {
         kernel.detach(child);
         return None;
     }
@@ -144,7 +189,9 @@ pub extern "C" fn phase3_boot_root_v3(pid: u32, uid: u32, gid: u32, version: u32
             return std::ptr::null_mut();
         }
     }
-    Box::into_raw(Box::new(Task(client, vm)))
+    let reserve = (pid == 1 && std::env::var("IUWP_BOOT_IPC_RESERVE").as_deref() == Ok("1"))
+        .then(|| ServerReserve::new(8));
+    Box::into_raw(Box::new(Task(client, vm, reserve)))
 }
 
 /// Optional auto-reset event for a newly created system task. The supervisor
@@ -300,7 +347,7 @@ pub unsafe extern "C" fn phase3_boot_attach(
     let Ok(vm) = staging() else {
         return std::ptr::null_mut();
     };
-    Box::into_raw(Box::new(Task(client, vm)))
+    Box::into_raw(Box::new(Task(client, vm, None)))
 }
 
 /// # Safety
@@ -1182,5 +1229,51 @@ mod tests {
         assert_eq!(client.mach_msg(&mut vm, 0, 0, BUF, 64, receive, 0x102, 0), 0);
         assert_eq!(client.last_sender(), client.pid());
         assert_eq!(client.last_boot_audit(), None);
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::ServerReserve;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn no_worker_falls_back_to_direct_launch() {
+        let mut empty = ServerReserve::new(0);
+        let (tx, rx) = mpsc::channel();
+        assert!(ServerReserve::dispatch(Some(&mut empty), move || tx.send(7).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 7);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn ready_and_disconnected_slots_each_dispatch_once() {
+        let mut pool = ServerReserve::new(0);
+        let (dead, unused) = mpsc::channel();
+        drop(unused);
+        pool.register.send(dead).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let wake = tx.clone();
+        assert!(ServerReserve::dispatch(Some(&mut pool), move || wake.send(1).unwrap()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        // The failed slot was replenished. Wait for readiness without
+        // depending on host scheduling or assigning a task before dispatch.
+        let ready = pool.ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        pool.register.send(ready).unwrap();
+        assert!(ServerReserve::dispatch(Some(&mut pool), move || tx.send(2).unwrap()));
+        drop(pool);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn dropping_root_cancels_idle_jobs() {
+        let pool = ServerReserve::new(0);
+        let (send, recv) = mpsc::channel();
+        pool.register.send(send).unwrap();
+        drop(pool);
+        assert!(matches!(recv.recv_timeout(Duration::from_secs(5)),
+                         Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 }
