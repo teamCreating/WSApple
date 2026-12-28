@@ -12,7 +12,11 @@ flowchart TD
     pkg --> ios
     ios --> darwin["Darwin 进程、VFS、Mach IPC"]
     ios --> desktop["UIKit 客体桥与 Win32 合成"]
-    darwin -->|按需| service["iNT 专用会话桥与工作进程"]
+    darwin -->|应用模式按需依赖| service["iNT 专用会话桥与工作进程"]
+    darwin -->|系统模式| init["PID 1 宿主 · 原版 launchd"]
+    init -->|按固件作业策略| child["独立 Windows 子进程 · 可经 xpcproxy 换入目标映像"]
+    init -->|持有本次引导的内核| ipc
+    child -->|私有管道| ipc
     cli -->|macos| mac["WSM / Rust CLI"]
     mac --> worker["WSM 会话、工作进程与 Darwin 运行时"]
     worker --> vm["16 KiB VM 与 Dynarmic"]
@@ -31,6 +35,12 @@ flowchart TD
 | [WSM](wsm/README.md) | Windows x64 的 macOS 宿主。Rust 工作区管理虚拟内存、系统调用、工作进程、固件预处理和显示后端。 |
 | [原生依赖](tools/wsm/dynarmic.ps1) | 依据同一份 [版本锁](tools/wsm/sources.lock) 校验源码，应用 Windows x64 与 16 KiB 页适配。iNT 实验执行器和 WSM 分别编译各自的桥及执行预算。 |
 | [共享测试](integration/darwin.py) | 在临时目录中构造无固件 Mach-O，检查两个 CLI 直接执行和经根启动器执行的结果。 |
+
+## iOS 系统模式的承载边界
+
+**现状**　Windows 上的 `iuwp.exe` 承载原版 `launchd`。[启动树](iNT/src/darwin/system_process.hpp)按作业请求创建独立的 `--system-child`。[代理换入目标映像](iNT/src/main.cpp)在同一个 Windows 进程内完成，保留客体 PID 并推进审计版本。PID 1 宿主内的 [私有引导桥](iNT/tools/wsm/phase3/boot.rs)为子任务建立管道和服务线程，使用会话内同一个 [Mach 内核](core/ipc/src/ipc/kernel/bootstrap.rs)。因而新增服务既增加本地执行成本，也增加其他服务访问共享资源时可能遇到的等待。
+
+**设计提案**　[Phase 5A 用户态运行成本与架构](docs/phase5a-runtime-design.md)按固件、环境、会话、进程、映像和请求划分状态。优先分离采证与执行，量化启动拥塞和空闲扫描，再决定哪些只读工作值得共享、哪些宿主资源可以延迟到第一次使用。完整系统沿用固件的启动条件与顺序。独立窗口按需补依赖的策略仅适用于应用入口。
 
 ## 共享的 Darwin 核心
 
@@ -51,7 +61,7 @@ WSM 的 Phase 5 对应此处的 **Phase 5A · 完整用户态与真实交互** �
 | WSApple 阶段 | 本次接入的能力 | 验证入口 |
 | --- | --- | --- |
 | 2 · 执行与内存 | Dynarmic 遇到部分未译码的 FP16 SIMD 指令时由运行时模拟，供桌面渲染使用 | [FP16 单测](wsm/src/runtime/fp16.rs) |
-| 3 · Mach IPC | MIG 3215 提取端口权，3218 支持接收端属性，任务终止时中断等待 | [端口测试](wsm/tests/phase5_identity.rs)、[消息队列](wsm/src/ipc/kernel/queue.rs) |
+| 3 · Mach IPC | MIG 3215 提取端口权，3218 支持接收端属性，任务终止时中断等待 | [端口测试](wsm/tests/phase5_identity.rs)、[消息队列](core/ipc/src/ipc/kernel/queue.rs) |
 | 4 · 引导与服务 | 终止目标进程并交付退出状态、审计、图形服务启动范围，以及从系统模板只读映射 PAM 配置 | [子进程](wsm/tests/phase4_spawn.rs)、[审计](wsm/tests/phase5_audit.rs)、[VFS](wsm/src/vfs.rs) |
 | 5A · macOS 图形登录 | 窗口适配 Windows 工作区、光标测量、键鼠输入和 Aqua 会话识别 | [图形测试](wsm/tests/phase5_graphics.rs)、[上游实测边界](wsm/README.md#phase-5-系统服务与图形登录开发中) |
 
