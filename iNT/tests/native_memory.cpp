@@ -1750,25 +1750,28 @@ int main(int argc, char** argv) {
         who = Mounts::Credentials{501, 501, 1, {501}};
         require(role() == BootRole::ordinary);
         require(expandedServiceRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
-        {
+        for (bool systemUser : {false, true}) {
             auto provider = signing;
-            constexpr auto path = "/usr/libexec/MobileGestaltHelper";
-            provider.identifier = "com.apple.MobileGestaltHelper";
-            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+            auto owner = who;
+            if (systemUser) owner.uid = owner.gid = 0;
+            const auto path = systemUser ? "/usr/libexec/usermanagerd" : "/usr/libexec/MobileGestaltHelper";
+            provider.identifier = systemUser ? "com.apple.usermanagerd" : "com.apple.MobileGestaltHelper";
+            auto classify = [&] { return expandedServiceRole(path, provider, owner, true); };
+            require(classify() == BootRole::ordinary);
             provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
-            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
-            require(expandedServiceRole(path, provider, who, true) == BootRole::indexProvider);
-            require(expandedServiceRole("/tmp/MobileGestaltHelper", provider, who, true) == BootRole::ordinary);
-            auto other = who;
-            other.uid = other.gid = 0;
+            require(expandedServiceRole(path, provider, owner) == BootRole::ordinary);
+            require(classify() == BootRole::indexProvider);
+            require(expandedServiceRole(std::string("/tmp") + path, provider, owner, true) == BootRole::ordinary);
+            auto other = owner;
+            other.uid = other.gid = systemUser ? 501 : 0;
             require(expandedServiceRole(path, provider, other, true) == BootRole::ordinary);
-            other.uid = who.uid;
+            other.uid = owner.uid;
             require(expandedServiceRole(path, provider, other, true) == BootRole::ordinary);
             provider.serviceProxy = true;
-            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+            require(classify() == BootRole::ordinary);
             provider.serviceProxy = false;
             provider.identifier = "com.apple.other";
-            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+            require(classify() == BootRole::ordinary);
         }
         {
             auto provider = signing;

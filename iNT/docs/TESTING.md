@@ -232,7 +232,7 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 在 workerMilestones 的每条 spawns 记录里，stages 以宿主壁钟微秒列出成功创建的各阶段。按顺序为路径解析和打开、映像读取及策略检查、身份和 IPC 等启动数据准备、标准流复制及独立日志创建、继承属性及命令行配置、CreateProcessW、绑定及发布。挂起启动不含后续恢复等待。各段含调度等待，不能当成 CPU 用时。旧记录没有 stages，残缺的分段行不参与统计。
 
-可单独使用 `--boot-cpu-headroom` 试验普通服务模拟线程的处理器分配。默认关闭。当前只在无已有亲和性限制的 8 逻辑处理器 x64 宿主上，对扩展 D27AP 启动中 launchd 的普通直属服务模拟线程使用逻辑处理器 1–7。保留 Windows、IPC、代理、前台应用和已验证的建库服务使用全部处理器的能力。受信任的 MobileGestaltHelper 在此模式下按建库服务调度。离开映像时恢复原线程掩码，不改变进程优先级类。报告中的 bootCpuHeadroomRequested 和 bootIpcReserveRequested 只表示请求开关，完整追踪的 boot-cpu-headroom applied=1 才表示该线程实际启用。使用相同构建、新卷和相同采集模式复测，分别比较服务就绪、进程总数及实际界面响应。
+可单独使用 `--boot-cpu-headroom` 试验普通服务模拟线程的处理器分配。默认关闭。当前只在无已有亲和性限制的 8 逻辑处理器 x64 宿主上，对扩展 D27AP 启动中 launchd 的普通直属服务模拟线程使用逻辑处理器 1–7。保留 Windows、IPC、代理、前台应用和已验证的建库服务使用全部处理器的能力。经路径、签名和凭据核验的 MobileGestaltHelper 和 usermanagerd 在此模式下按建库服务调度。离开映像时恢复原线程掩码，不改变进程优先级类。报告中的 bootCpuHeadroomRequested 和 bootIpcReserveRequested 只表示请求开关，完整追踪的 boot-cpu-headroom applied=1 才表示该线程实际启用。使用相同构建、新卷和相同采集模式复测，分别比较服务就绪、进程总数及实际界面响应。
 
 此模式省略逐调用身份和输入证据，phase5a.json 的 evidenceMode 为 metrics。boot_acceptance.py 不接受它作为图形或整机验收。正式测量请移除该选项，以新卷复测。
 

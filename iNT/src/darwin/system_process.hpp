@@ -95,10 +95,12 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     // Both indexers synchronously query these services during initial
     // registration. Match the signed image after xpcproxy has exec'd.
     constexpr auto trusted = codesign::bootStatusSigned | codesign::bootStatusValid;
-    // LaunchServices repeatedly waits for device property replies during
-    // registration. Keep this receiver with the other verified providers.
-    if (headroom && (signing.flags & trusted) == trusted && credentials.uid == 501 &&
-        path == "/usr/libexec/MobileGestaltHelper" && signing.identifier == "com.apple.MobileGestaltHelper")
+    // Registration needs device properties and the active user. Container
+    // and installation lookups also wait for usermanagerd before replying.
+    if (headroom && (signing.flags & trusted) == trusted &&
+        ((credentials.uid == 501 && path == "/usr/libexec/MobileGestaltHelper" &&
+          signing.identifier == "com.apple.MobileGestaltHelper") ||
+         (!credentials.uid && path == "/usr/libexec/usermanagerd" && signing.identifier == "com.apple.usermanagerd")))
         return BootRole::indexProvider;
     // Full notification and logging queues block unrelated services during
     // boot. Give their verified receivers the existing provider time slice.
