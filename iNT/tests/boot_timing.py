@@ -31,7 +31,9 @@ LSD_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPLsdTrap")
 LSD_BUDGET = re.compile(rb"iUWPLsdBudget end_ms=(\d{1,20}) charged=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
               "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
-CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS))
+HOST_FIELDS = ("faults", "resident_kib", "read_bytes", "write_bytes", "other_ops")
+CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS)
+                 + b"(?: " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in HOST_FIELDS) + b")?")
 
 
 LOAD_FIELDS = ("pid", "version", "initial", "creation_age_us", "prepare_us", "image_us",
@@ -46,7 +48,32 @@ GPU_CLEAR = re.compile(rb" system-gpu pid=(\d{1,10}) clear=1x1 result=([01])"
 
 def cpu_sample(line):
     match = CPU.fullmatch(line.rstrip())
-    return dict(zip(CPU_FIELDS, map(int, match.groups()))) if match else None
+    if match:
+        return {key: int(value) for key, value in zip(CPU_FIELDS + HOST_FIELDS, match.groups()) if value is not None}
+
+
+def record_cpu(cpu, pid, version, sample, line):
+    """Keep the largest wall interval left after CPU and explicit waits, per exec."""
+    images = cpu.setdefault(pid, {})
+    old = images.get(version)
+    images[version] = current = dict(sample, line=line)
+    if not old or old["host"] != sample["host"]:
+        return
+    if "largestGap" in old:
+        current["largestGap"] = old["largestGap"]
+    # The remainder can include syscall latency, hard faults or preemption.
+    # Overlapping emulation and translation timers must not be subtracted.
+    keys = ("elapsed_ms", "process_cpu_ms", "wait_ms", "translation_ms", "interrupt_ms", "blocks")
+    if "faults" in sample and "faults" in old:
+        keys += ("faults", "read_bytes", "write_bytes", "other_ops")
+    delta = {key: sample[key] - old[key] for key in keys}
+    if min(delta.values()) < 0:
+        return
+    gap = delta["elapsed_ms"] - delta["process_cpu_ms"] - delta["wait_ms"]
+    if gap > current.get("largestGap", {}).get("unaccounted_ms", 0):
+        current["largestGap"] = dict(delta, unaccounted_ms=gap, startLine=old["line"], endLine=line)
+        if "faults" in delta:
+            current["largestGap"]["resident_change_kib"] = sample["resident_kib"] - old["resident_kib"]
 
 
 def active_poll(m, number):
@@ -114,7 +141,7 @@ def workers(folder):
                     keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered", "extended")
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
                 elif version and line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
-                    cpu.setdefault(pid, {})[str(version)] = dict(sample, line=number)
+                    record_cpu(cpu, pid, str(version), sample, number)
                 elif version and line.startswith(b"iUWPWorkerLoad ") and (m := LOAD.fullmatch(line.rstrip())):
                     if m[1].decode() == pid and int(m[2]) == version and m[3] in (b"0", b"1"):
                         loads.setdefault(pid, {})[str(version)] = dict(zip(LOAD_FIELDS, map(int, m.groups())))
@@ -181,7 +208,7 @@ def analyze(folder):
     with (folder / "startup.stderr.log").open("rb") as stream:
         for number, line in enumerate(stream, 1):
             if line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
-                cpu["1"] = {"launchd": dict(sample, line=number)}
+                record_cpu(cpu, "1", "launchd", sample, number)
             elif not dedicated and (m := SERVER_POLL.fullmatch(line.rstrip())):
                 add_server_poll(server_polls, m)
             elif m := INIT_POLL.fullmatch(line.rstrip()):

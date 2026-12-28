@@ -155,13 +155,25 @@ class Engine final : public Memory {
         auto ms = [](uint64_t nanos) { return (unsigned long long)(nanos / 1'000'000); };
         const auto now = ns();
         const auto& t = cpuTiming;
+        // Process-wide counters include soft faults and non-disk I/O.
+        // Sample only at the existing liveness interval, never per trap.
+        char hostStats[256]{};
+        PROCESS_MEMORY_COUNTERS memory{};
+        IO_COUNTERS io{};
+        if (GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof memory) &&
+            GetProcessIoCounters(GetCurrentProcess(), &io)) {
+            std::snprintf(hostStats, sizeof hostStats,
+                          " faults=%lu resident_kib=%llu read_bytes=%llu write_bytes=%llu other_ops=%llu",
+                          memory.PageFaultCount, (unsigned long long)(memory.WorkingSetSize >> 10),
+                          io.ReadTransferCount, io.WriteTransferCount, io.OtherOperationCount);
+        }
         std::fprintf(stderr, "\niUWPBootCpu host=%lu elapsed_ms=%llu process_cpu_ms=%llu emu_ms=%llu "
-                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu\n",
+                    "translation_ms=%llu interrupt_ms=%llu scheduler_ms=%llu wait_ms=%llu blocks=%llu pages=%zu tlb_fills=%llu%s\n",
                     GetCurrentProcessId(), ms(now - t.start),
                     (unsigned long long)((ticks(kernel) + ticks(user)) / 10000),
                     ms(t.emu + (t.emuStart ? now - t.emuStart : 0)), ms(t.translation[0]),
                     ms(t.interrupts), ms(t.scheduler), ms(t.waits),
-                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills);
+                    (unsigned long long)t.translation[1], slotCount, (unsigned long long)t.tlbFills, hostStats);
         if (profileLsd)
             std::fprintf(stderr, "iUWPLsdBudget end_ms=%llu charged=%llu\n", ms(now - t.start),
                          (unsigned long long)(imageBudget - remainingInstructions));

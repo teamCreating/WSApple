@@ -162,6 +162,22 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(cpu["24"]["3"]["process_cpu_ms"], 120)
             self.assertEqual(cpu["24"]["3"]["line"], 6)
 
+    def test_cpu_gap_excludes_waits_and_preserves_signed_residency(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def row(t, cpu, wait, faults, resident):
+                return (f"iUWPBootCpu host=42 elapsed_ms={t} process_cpu_ms={cpu} emu_ms=4000 translation_ms=1800 "
+                        f"interrupt_ms=500 scheduler_ms=200 wait_ms={wait} blocks=777 pages=87 tlb_fills=90 "
+                        f"faults={faults} resident_kib={resident} read_bytes=200 write_bytes=300 other_ops=400\n")
+            (root / "startup.stderr.log").write_text(
+                row(5000, 100, 400, 100, 500) + row(16000, 900, 600, 121, 400) +
+                row(30000, 1000, 14500, 500, 800) + row(45000, 1200, 15000, 510, 900)[:-8])
+            sample = analyze(root)["cpuSamples"]["1"]["launchd"]
+            self.assertEqual(sample["faults"], 500)
+            gap = sample["largestGap"]
+            self.assertEqual((gap["startLine"], gap["endLine"], gap["unaccounted_ms"]), (1, 2, 10000))
+            self.assertEqual((gap["faults"], gap["resident_change_kib"]), (21, -100))
+
     def test_worker_load_requires_matching_pid_and_image_version(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
