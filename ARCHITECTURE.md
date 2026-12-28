@@ -38,6 +38,8 @@ flowchart TD
 
 ## iOS 系统模式的承载边界
 
+[iOS 总体架构](docs/ios-architecture.md)说明完整系统和独立应用如何复用运行能力，以及哪些资源应由整个系统共享。
+
 **现状**　Windows 上的 `iuwp.exe` 承载原版 `launchd`。[启动树](iNT/src/darwin/system_process.hpp)按作业请求创建独立的 `--system-child`。[代理换入目标映像](iNT/src/main.cpp)在同一个 Windows 进程内完成，保留客体 PID 并推进审计版本。PID 1 宿主内的 [私有引导桥](iNT/tools/wsm/phase3/boot.rs)为子任务建立管道和服务线程，使用会话内同一个 [Mach 内核](core/ipc/src/ipc/kernel/bootstrap.rs)。因而新增服务既增加本地执行成本，也增加其他服务访问共享资源时可能遇到的等待。
 
 **设计提案**　[Phase 5A 用户态运行成本与架构](docs/phase5a-runtime-design.md)按固件、环境、会话、进程、映像和请求划分状态。优先分离采证与执行，量化启动拥塞和空闲扫描，再决定哪些只读工作值得共享、哪些宿主资源可以延迟到第一次使用。完整系统沿用固件的启动条件与顺序。独立窗口按需补依赖的策略仅适用于应用入口。

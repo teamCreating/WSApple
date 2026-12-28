@@ -2,7 +2,7 @@
 
 一个工作区包含两个可独立构建的宿主。**iNT** 负责 iOS 应用、UIKit 窗口和 iOS 系统服务。**WSM** 负责 macOS 命令行、系统会话和图形栈。两者通过同一个入口启动，共用原生依赖准备工具，并用同一份 ARM64 程序检查 Darwin ABI。
 
-[架构总览](docs/architecture.md) · [模块边界](ARCHITECTURE.md) · [Phase 0–6 路线](docs/phases.md) · [iNT 应用与固件](iNT/README.md) · [WSM 构建与系统会话](wsm/README.md) · [变更记录](walkthrough.md)
+[架构总览](docs/architecture.md) · [iOS 总体架构](docs/ios-architecture.md) · [模块边界](ARCHITECTURE.md) · [Phase 0–6 路线](docs/phases.md) · [iNT 应用与固件](iNT/README.md) · [WSM 构建与系统会话](wsm/README.md) · [变更记录](walkthrough.md)
 
 WSApple 面向两个目标。完整的 macOS 与 iOS 用户态由各自的系统会话承载，独立应用可以从 Windows 启动。共享会话、按需服务和同一实例切换的验收条件见开发路线。
 

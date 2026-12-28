@@ -1,18 +1,18 @@
 # WSApple Phase 3 多进程与 Mach IPC
 
-iNT x64 与 WSM 现在依赖同一个 [wsapple-ipc](../core/ipc/Cargo.toml)。[库入口](../wsm/src/transport.rs)只编译通信、工作进程 VM、共享映射、时钟及相关表面接口。构建会话桥不需要 CPU 翻译器或 Apple 固件。
+iNT x64 与 WSM 现在依赖同一个 [wsapple-ipc](../core/ipc/Cargo.toml)。[库入口](../core/ipc/src/lib.rs)只编译通信、工作进程 VM、共享映射、时钟及相关表面接口。构建会话桥不需要 CPU 翻译器或 Apple 固件。
 
 ## 调用路径
 
 - macOS 的 [DarwinProcess](../wsm/src/runtime.rs) 使用 [WSM 重导出的 Client](../wsm/src/lib.rs) 向 `wsm-sessiond.exe` 发送请求。每个会话有自己的进程作业、内核、服务目录和端口空间。工作进程仍负责自己的页表和 CPU。
 - iOS 的 [C++ 客户端](../iNT/src/ipc/session_ipc.hpp) 通过 `phase3_v2_control`、`phase3_v3_message` 及映射租约调用 [Rust 桥](../iNT/tools/wsm/phase3/bridge.rs)。桥也使用上述 Client。独立的 `phase3-sessiond.exe` 入口允许协调器显式选择单服务或目录模式。常规 iNT 本地端口仍走进程内实现。
-- 两个守护程序都进入 [session.rs](../wsm/src/session.rs)。连接建立时分配任务，按服务端授予的角色处理请求。普通服务随接收任务退出而销毁，受管服务和指定重启的服务允许接管。会话凭据不跨实例复用。运行时组件需配套更新。
-- [队列](../wsm/src/ipc/kernel/queue.rs)在接收时暂存映射和新授予的权利。客户端写完客体内存才确认接收。写入失败或任务中途退出会回收临时权利。普通 OOL 是发送时快照，实时共享通过具名内存项显式映射。接收方已取得的独立映射可以保留到最后一次解除映射。
+- 两个守护程序都进入 [session.rs](../core/ipc/src/session.rs)。连接建立时分配任务，按服务端授予的角色处理请求。普通服务随接收任务退出而销毁，受管服务和指定重启的服务允许接管。会话凭据不跨实例复用。运行时组件需配套更新。
+- [队列](../core/ipc/src/ipc/kernel/queue.rs)在接收时暂存映射和新授予的权利。客户端写完客体内存才确认接收。写入失败或任务中途退出会回收临时权利。普通 OOL 是发送时快照，实时共享通过具名内存项显式映射。接收方已取得的独立映射可以保留到最后一次解除映射。
 - iNT 在[发送端](../iNT/src/ipc/ports_session.inc)先清掉普通客体 OOL 描述符中的标记。桥接层只对已经建立的共享项保留实时映射，分别处理只读共享项 `0x41`、命名内存 `0x43` 和 IOSurface `0x45`。普通虚拟复制保留快照语义。
 
 ## iOS 系统引导扩展
 
-模块分支后续的 5 项扩展已迁入公共 IPC 实现。与原来的 11 项一样，不再运行外部补丁。私有启动任务通过[私有管道](../wsm/src/private.rs)传递启动身份、签名映像、服务端口、队列状态和一次性发送权。[映像快照](../wsm/src/ipc/kernel/boot_image.rs)和[端口交付](../wsm/src/ipc/kernel/boot_port.rs)由服务端处理。进程退出、替换映像、端口转交和接收失败分别测试。
+模块分支后续的 5 项扩展已迁入公共 IPC 实现。与原来的 11 项一样，不再运行外部补丁。私有启动任务通过[私有管道](../core/ipc/src/private.rs)传递启动身份、签名映像、服务端口、队列状态和一次性发送权。[映像快照](../core/ipc/src/ipc/kernel/boot_image.rs)和[端口交付](../core/ipc/src/ipc/kernel/boot_port.rs)由服务端处理。进程退出、替换映像、端口转交和接收失败分别测试。
 
 ## 旧桥的 11 项补丁
 
@@ -21,13 +21,13 @@ iNT x64 与 WSM 现在依赖同一个 [wsapple-ipc](../core/ipc/Cargo.toml)。[�
 | 补丁 | 处理方式与原因 |
 | --- | --- |
 | sender | 扩展 WSM 的 Sender 快照。同时保留传输任务号和 Darwin PID，避免用客体消息字段辨认来客。确认成功后才更新最后发送者。 |
-| restart | 在[服务目录](../wsm/src/ipc/kernel/catalog.rs)中保留原子 CheckIn。仅指定服务暂存接收权及队列，最后一个任务离开时清空。 |
-| managed | 保留[按需启动与失败预算](../wsm/src/session/managed.rs)。鉴权后的监听端和客户端使用独立入口，查询只预留目的端口。 |
+| restart | 在[服务目录](../core/ipc/src/ipc/kernel/catalog.rs)中保留原子 CheckIn。仅指定服务暂存接收权及队列，最后一个任务离开时清空。 |
+| managed | 保留[按需启动与失败预算](../core/ipc/src/session/managed.rs)。鉴权后的监听端和客户端使用独立入口，查询只预留目的端口。 |
 | vectors | 在现有 Packet 上增设可选辅助向量，独立校验长度、首部和保留字段。保留当前 OOL 端口数组与虚拟复制快照语义。 |
 | generation | 保留每项服务的代数和在线检查，服务退出、接管与显式撤销不能沿用旧实例授权。 |
-| private | [私有管道](../wsm/src/private.rs)复用有长度限制的会话帧。私有任务不绑定协调器的进程句柄，断开后不重放请求。 |
+| private | [私有管道](../core/ipc/src/private.rs)复用有长度限制的会话帧。私有任务不绑定协调器的进程句柄，断开后不重放请求。 |
 | catalog | 将查询白名单、独占登记及受管端口的转交限制并入现有权利检查。普通会话继续支持原有 Publish。 |
-| boot | 在[引导内核](../wsm/src/ipc/kernel/bootstrap.rs)同一把锁下验证两个发送权，全部有效才创建子任务，沿用 WSM 任务分配。 |
+| boot | 在[引导内核](../core/ipc/src/ipc/kernel/bootstrap.rs)同一把锁下验证两个发送权，全部有效才创建子任务，沿用 WSM 任务分配。 |
 | boot-audit | 将监督器指定的 PID、UID、GID 存入私有任务快照，保留 WSM 原有审计尾部。 |
 | boot-audit-version | 在专属管道上推进已绑定任务的 exec 代数，拒绝重复、倒退和普通 TCP 请求。已入队的消息保留原身份。 |
 | catalog-grant | 单独跟踪每个入口的活动任务。目录连接断开时清除自己的待处理请求，撤销授权时再关闭该授权的所有连接并释放在途权利。其他授权继续使用原服务。 |
@@ -66,7 +66,7 @@ Pop-Location
 | 2 | 2 / 18 / 1 / 2 / 0 | 1 / 9 / 0 / 0 / 0 | 120 / 130 / 120 | 105 |
 | 3 | 2 / 18 / 1 / 2 / 0 | 1 / 9 / 0 / 0 / 0 | 120 / 130 / 120 | 107 |
 
-A 释放回调、回复和通知端口后，两边均回到各自的初始状态，剩余 1 个观察任务、6 个内建端口和 120 个宿主句柄。第二、三轮通过远程映射确认工作进程已进入接收。另一个[受管服务测试](../wsm/src/ipc/kernel/restart_tests.rs)连续三轮撤销一方授权、接管并按原顺序收取其余请求。每轮回到 2 个任务、13 个端口，消息、映射和等待者均为零。全部任务退出后各项为零。
+A 释放回调、回复和通知端口后，两边均回到各自的初始状态，剩余 1 个观察任务、6 个内建端口和 120 个宿主句柄。第二、三轮通过远程映射确认工作进程已进入接收。另一个[受管服务测试](../core/ipc/src/ipc/kernel/restart_tests.rs)连续三轮撤销一方授权、接管并按原顺序收取其余请求。每轮回到 2 个任务、13 个端口，消息、映射和等待者均为零。全部任务退出后各项为零。
 
 另用本机已有的固件和 ioswine 测试 [Foundation 代理](../iNT/tests/named_session.py)。`--keep-service` 保持客户端任务 101，在任务 100 被终止后收到一次连接中断，由任务 102 恢复应答。`--catalog` 验证受限客户端查询第二项失败、两客户端共用第一项、关闭第一项后复用第二个工作进程，以及最后一份授权撤销后的清理。上述固件与测试数据不随仓库分发。
 

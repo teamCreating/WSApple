@@ -4,6 +4,8 @@ Application Mode 默认运行单个 IPA，按需启动依赖服务，由 Windows
 
 宿主与客体的权限边界、现有测试及发行前待验收项见[开发预览权限边界](SECURITY_MODEL.md)。
 
+完整系统与独立应用的分工、资源归属和优化顺序见 [iOS 总体架构](../../docs/ios-architecture.md)。
+
 [System Mode 运行成本与架构提案](../../docs/phase5a-runtime-design.md)说明 PID 1 和独立 worker 的分工、跨进程只读资源的边界，以及从服务启动到可交互画面的验证顺序。本文下表描述当前实现。
 
 [Hybrid 执行与合成实验](HYBRID_EXPERIMENTS.md)记录区域编译、公共代码复用、Windows 图层事务和异步滚动的原型、测量与准入条件。
