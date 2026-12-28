@@ -13,7 +13,7 @@ FULL = re.compile(rb"\bchild-table-full=(\d+)/(\d+)\b")
 RX = re.compile(rb"ipc=recv port=\w+ id=\w+ size=\d+ kr=0 sender=\d+\s+"
                 rb"audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+)")
 POLL = re.compile(rb"iUWPBootPoll samples=(\d+) overdue_idle=(\d+) poll_us=(\d+) wakes=(\d+)"
-                  rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+))?)?")
+                  rb"(?: stable=(\d+) unwatched=(\d+) backed_off=(\d+)(?: registered=(\d+)(?: extended=(\d+))?)?)?")
 
 
 INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_us=(\d{1,20}) "
@@ -86,7 +86,7 @@ def workers(folder):
                     if (m := BOARD_POLL.fullmatch(line.rstrip())) and (sample := active_poll(m, number)):
                         board_polls.setdefault(pid, {})[str(version)] = sample
                 elif line.startswith(b"iUWPBootPoll ") and (m := POLL.fullmatch(line.rstrip())):
-                    keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered")
+                    keys = ("samples", "overdueIdle", "pollUs", "wakes", "stable", "unwatched", "backedOff", "registered", "extended")
                     snapshots[pid] = {key: int(n) for key, n in zip(keys, m.groups()) if n is not None}
                 elif version and line.startswith(b"iUWPBootCpu ") and (sample := cpu_sample(line)):
                     cpu.setdefault(pid, {})[str(version)] = dict(sample, line=number)

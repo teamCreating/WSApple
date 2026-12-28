@@ -408,6 +408,13 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         require(SetEvent(wake.get()) && cadence.signalled(now + 9ms, wake.get()));
         require(cadence.finish(now, now + 9ms, false) == now + 3ms);
         require(cadence.samples == 3 && cadence.overdue == 1 && cadence.pollUs == 19000);
+        for (unsigned i = 0; i < 31; ++i) require(cadence.interval(now, true, true) <= 24ms);
+        require(cadence.interval(now, true, true) == 48ms && cadence.extended == 1);
+        require(SetEvent(wake.get()) && cadence.signalled(now + 3ms, wake.get()));
+        cadence.reset();
+        require(cadence.interval(now, true, true) == 3ms);
+        for (unsigned i = 0; i < 40; ++i) require(cadence.interval(now, true, false) <= 24ms);
+        require(cadence.emptyScans == 0 && cadence.extended == 1);
         ActiveQueueCadence init;
         require(init.finish(now, now + 1ms) == now + 3ms);
         require(SetEvent(wake.get()) && !init.signalled(wake.get()));

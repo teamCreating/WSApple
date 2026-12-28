@@ -952,7 +952,8 @@ bool canPollQueue(const Port& port) const {
 
 struct BootWatch { uint32_t name; Port* port; };
 
-bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable, bool first) {
+bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bool& stable,
+                     bool first, bool& wakeOnly) {
     bool idle = true;
     if (activeCadence.enabled) {
         ++activeCadence.batches;
@@ -984,6 +985,8 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
     for (size_t i = 0; i < batch.size(); ++i) {
         auto& port = *batch[i].port;
         const bool checkSend = fields[i] == SessionIpc::sendReadiness || fields[i] == SessionIpc::watchSendReadiness;
+        if (fields[i] != SessionIpc::queueDepth && fields[i] != SessionIpc::watchSendReadiness)
+            wakeOnly = false;
         if (checkSend) {
             // Only an acknowledged watch permits backoff. A wake merely triggers another snapshot.
             if (mixed && fields[i] == SessionIpc::watchSendReadiness && counts[2*i + 1] == 2)
@@ -1051,12 +1054,12 @@ void pollShared(uint32_t requested = 0) {
     const auto capacity = activeCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
     // Unwatched reply rights are resolved on use, never by this sweep.
     bool idle = !watchedOnce && senders.empty();
-    bool firstBatch = true;
+    bool firstBatch = true, wakeOnly = true;
     size_t count = 0;
     auto watch = [&](uint32_t name, Port& port) {
         batch[count++] = {name, &port};
         if (count == capacity) {
-            idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch);
+            idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly);
             firstBatch = false;
             count = 0;
         }
@@ -1087,7 +1090,10 @@ void pollShared(uint32_t requested = 0) {
             }
             continue;
         }
-        if (!canPollQueue(port)) continue;
+        if (!canPollQueue(port)) {
+            wakeOnly = false;
+            continue;
+        }
         // Readiness must not consume a boot service's first message.
         // The dispatcher transfers its queue together with the receive right.
         if (readiness) {
@@ -1351,7 +1357,7 @@ void pollShared(uint32_t requested = 0) {
         // the rest of a known burst ready without pulling it out of WSM.
         if (pending > 1) port.pendingMessages = pending - 1;
     }
-    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch);
+    if (count) idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly);
     if (activeCadence.enabled && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& c = activeCadence;
         sessionPoll = c.finish(now, Clock::now());
@@ -1367,7 +1373,8 @@ void pollShared(uint32_t requested = 0) {
                          c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);
     } else if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
-        sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty());
+        sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty(),
+                                     wakeOnly && !stable && (count || !firstBatch));
         cadence.stable += stable;
         cadence.unobserved += !watchedOnce && !sessionOnce.empty();
         cadence.backedOff += cadence.quiet == 7;
@@ -1375,9 +1382,9 @@ void pollShared(uint32_t requested = 0) {
             sessionPoll = std::min(sessionPoll, inheritedNotificationPoll);
         if (trace && cadence.samples % 512 == 0)
             std::fprintf(stderr, "\niUWPBootPoll samples=%llu overdue_idle=%llu poll_us=%llu wakes=%llu "
-                         "stable=%llu unwatched=%llu backed_off=%llu registered=%llu\n",
+                         "stable=%llu unwatched=%llu backed_off=%llu registered=%llu extended=%llu\n",
                          cadence.samples, cadence.overdue, cadence.pollUs, cadence.wakes,
-                         cadence.stable, cadence.unobserved, cadence.backedOff, cadence.registered);
+                         cadence.stable, cadence.unobserved, cadence.backedOff, cadence.registered, cadence.extended);
     }
     if (session.lost()) {
         // The task namespace disappeared. Keep locally owned receive

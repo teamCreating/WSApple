@@ -43,13 +43,22 @@ struct PurgeState {
 struct BootQueueCadence {
     using Clock = std::chrono::steady_clock;
     Clock::time_point probe{};
-    unsigned quiet = 0;
+    unsigned quiet = 0, emptyScans = 0;
+    unsigned long long extended = 0;
     unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
     unsigned long long stable = 0, unobserved = 0, backedOff = 0, registered = 0;
-    void reset() { quiet = 0; }
-    std::chrono::milliseconds interval(Clock::time_point now, bool idle) {
+    void reset() { quiet = emptyScans = 0; }
+    std::chrono::milliseconds interval(Clock::time_point now, bool idle, bool wakeOnly = false) {
         probe = now + std::chrono::milliseconds(3);
         quiet = idle ? std::min(quiet + 1, 7u) : 0;
+        // Empty queues have a reliable empty-to-nonempty wake. Leave the
+        // 24 ms ceiling in place for rights changes, stable queued heads,
+        // unacknowledged watches and any snapshot that used a fallback.
+        emptyScans = idle && wakeOnly ? std::min(emptyScans + 1, 32u) : 0;
+        if (emptyScans == 32) {
+            ++extended;
+            return std::chrono::milliseconds(48);
+        }
         return std::chrono::milliseconds(3u << (quiet < 4 ? 0 : quiet - 4));
     }
     bool signalled(Clock::time_point now, HANDLE event) {
@@ -57,11 +66,11 @@ struct BootQueueCadence {
         probe = now + std::chrono::milliseconds(3);
         return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
     }
-    Clock::time_point finish(Clock::time_point start, Clock::time_point end, bool idle) {
+    Clock::time_point finish(Clock::time_point start, Clock::time_point end, bool idle, bool wakeOnly = false) {
         using namespace std::chrono;
         ++samples;
         pollUs += duration_cast<microseconds>(end - start).count();
-        const auto due = start + interval(start, idle);
+        const auto due = start + interval(start, idle, wakeOnly);
         // A stalled pipe can consume the entire interval. Only defer an
         // unchanged snapshot, and let an already signalled event preempt it.
         if (!idle || due > end) return due;
