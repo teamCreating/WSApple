@@ -670,7 +670,8 @@ int main() {
             require(GetThreadPriority(thread) == original);
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
-                          system_process::BootRole::launchServices, system_process::BootRole::installer}) {
+                          system_process::BootRole::launchServices, system_process::BootRole::installer,
+                          system_process::BootRole::indexProvider}) {
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&
@@ -701,6 +702,19 @@ int main() {
         who = Mounts::Credentials{501, 501, 1, {501}};
         require(role() == BootRole::ordinary);
         require(applicationIndexRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
+        for (auto name : {"cfprefsd", "containermanagerd", "containermanagerd_system"}) {
+            auto provider = signing;
+            provider.identifier = std::string("com.apple.") + name;
+            auto path = std::string(std::string_view(name) == "cfprefsd" ? "/usr/sbin/" : "/usr/libexec/") + name;
+            Mounts::Credentials root{0, 0, 1, {0}};
+            require(applicationIndexRole(path, provider, root) == BootRole::ordinary);
+            provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
+            require(applicationIndexRole(path, provider, root) == BootRole::indexProvider);
+            require(applicationIndexRole(path, provider, who) == BootRole::ordinary);
+            require(applicationIndexRole(path + ".other", provider, root) == BootRole::ordinary);
+            provider.serviceProxy = true;
+            require(applicationIndexRole(path, provider, root) == BootRole::ordinary);
+        }
         Mounts app{};
         app.signing = signing;
         app.signing.identifier = "com.apple.purplebuddy";
