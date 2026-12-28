@@ -66,6 +66,32 @@ struct BootMemory {
         uint16_t length;
         uint8_t bytes[512];
     } identities[ownerLimit];
+    // Five independent keys share one bounded pool. A zero slot denotes
+    // absence, including for a directory with other attributes. FileLock
+    // protects both owner indexing and the one-based free list.
+    static constexpr unsigned identityKeys = 5;
+    uint16_t identitySlots[ownerLimit][identityKeys], identityNext[ownerLimit];
+    uint16_t identityCount, freeIdentity;
+    ContainerIdentity* identityFor(const FileOwner& owner, unsigned key, bool create = false) {
+        auto& slot = identitySlots[&owner - owners][key];
+        if (!slot && create) {
+            if (freeIdentity) {
+                slot = freeIdentity;
+                freeIdentity = identityNext[slot - 1];
+            } else if (identityCount < ownerLimit) {
+                slot = ++identityCount;
+            }
+        }
+        return slot ? &identities[slot - 1] : nullptr;
+    }
+    void removeIdentity(const FileOwner& owner, unsigned key) {
+        auto& slot = identitySlots[&owner - owners][key];
+        if (!slot) return;
+        identities[slot - 1] = {};
+        identityNext[slot - 1] = freeIdentity;
+        freeIdentity = slot;
+        slot = 0;
+    }
     static uint32_t ownerBucket(const FileOwner& key) {
         uint32_t hash = uint32_t(key.created) ^ uint32_t(key.id.VolumeSerialNumber);
         for (auto byte : key.id.FileId.Identifier) hash = (hash ^ byte) * 16777619u;
@@ -84,7 +110,6 @@ struct BootMemory {
         auto& head = ownerHeads[ownerBucket(key)];
         auto i = ownerCount++;
         owners[i] = key;
-        identities[i] = {};
         ownerNext[i] = head;
         head = uint16_t(i + 1);
         return &owners[i];

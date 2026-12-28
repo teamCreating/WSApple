@@ -2004,13 +2004,14 @@ class Process {
             // The default uid reported by stat is caller-relative. Do not
             // infer ownership from it or publish metadata on behalf of it.
             if (credentials->uid && (!owner || owner->uid != credentials->uid)) return {EACCES_, true};
-            auto attribute = [&]() -> Value& {
-                if constexpr (identity) return pool->identities[owner - pool->owners];
-                else return owner->backup[index];
+            auto attribute = [&](bool create) -> Value* {
+                if constexpr (identity) return pool->identityFor(*owner, index, create);
+                else return &owner->backup[index];
             };
             // Never create an ownership record as a side effect of MCM metadata.
             if (identity && !owner && set) return {EACCES_, true};
-            bool present = owner && attribute().present;
+            auto existing = owner ? attribute(false) : nullptr;
+            bool present = existing && existing->present;
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
             if (present && set && (a[5] & 2)) return {EEXIST_, true};
             if (!owner) {
@@ -2019,8 +2020,14 @@ class Process {
                 owner->uid = credentials->uid;
                 owner->gid = credentials->gid;
             }
-            if (set || remove) attribute() = value;
-            else value = attribute();
+            if (set) {
+                auto destination = attribute(true);
+                if (!destination) return {ENOSPC_, true};
+                *destination = value;
+            } else if (remove) {
+                if constexpr (identity) pool->removeIdentity(*owner, index);
+                else *existing = {};
+            } else value = *existing;
         }
         if (set || remove) {
             vnodes.fileChanged(files, fd, VnodeWatch::attributed);
@@ -2050,7 +2057,13 @@ class Process {
         if (!byPath) {
             if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
         }
-        const bool identity = name == "com.apple.containermanager.identity";
+        static constexpr std::string_view keys[] = {
+            "com.apple.containermanager.identity", "com.apple.containermanager.identifier",
+            "com.apple.containermanager.schema-version", "com.apple.containermanager.instance-uuid",
+            "com.apple.containermanager.uuid"};
+        static_assert(std::size(keys) == BootMemory::identityKeys);
+        const auto key = std::find(std::begin(keys), std::end(keys), name);
+        const bool identity = key != std::end(keys);
         const bool backup = name == "com.apple.metadata:com_apple_backup_excludeItem" ||
                             name == "com.apple.MobileBackup";
         if (!getting && !backup && !identity) return {ENOTSUP_, true};
@@ -2061,7 +2074,7 @@ class Process {
         auto fd = byPath ? openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
         if (fd.error) return fd;
         Result result{ENOATTR_, true};
-        if (system && identity) result = storedAttribute<true>(fd.value, 0, a, set, remove);
+        if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - keys), a, set, remove);
         if (system && backup)
             result = storedAttribute<false>(fd.value, name == "com.apple.MobileBackup", a, set, remove);
         if (byPath) files.close(fd.value);

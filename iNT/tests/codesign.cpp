@@ -712,6 +712,25 @@ static bool checkBootOwners() {
         auto owner = pool->findOwner(key);
         if (!owner || owner->uid != i + 100) return false;
     }
+    auto& directory = pool->owners[0];
+    for (unsigned i = 0; i < BootMemory::identityKeys; ++i) {
+        auto entry = pool->identityFor(directory, i, true);
+        if (!entry || entry->present) return false;
+        entry->present = true;
+        entry->bytes[0] = uint8_t(i + 1);
+    }
+    for (unsigned i = 1; i < BootMemory::identityKeys; ++i) {
+        if (pool->identityFor(directory, i)->bytes[0] != i + 1) return false;
+        pool->removeIdentity(directory, i);
+        pool->removeIdentity(directory, i);
+        if (pool->identityFor(directory, i)) return false;
+    }
+    for (unsigned i = 1; i < BootMemory::ownerLimit; ++i) {
+        auto entry = pool->identityFor(pool->owners[i], 0, true);
+        if (!entry || entry->present || entry->bytes[0]) return false;
+        entry->present = true;
+    }
+    if (pool->identityFor(directory, 1, true) || pool->identityFor(directory, 0)->bytes[0] != 1) return false;
     key.id.VolumeSerialNumber = 1ull << 32;
     if (pool->findOwner(key)) return false;
     key.id.VolumeSerialNumber = 0;
