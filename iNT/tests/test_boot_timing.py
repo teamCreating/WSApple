@@ -38,6 +38,20 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(entry["path"], "/usr/sbin/cfprefsd")
             self.assertEqual(entry["traps"][95], dict(calls=8, totalUs=30400, peakUs=12000, peakEndMs=5020))
 
+    def test_provider_rename_stages_use_complete_rows(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            image = "system-image pid=14 parent=1 uid=0 gid=0 version=33 platform=1 path=/usr/libexec/containermanagerd\n"
+            row = "iUWPProviderRename source_us=10 target_us=20 commit_us=35 cleanup_us=9 flush_us=1\n"
+            (root / "workers/14.stderr.log").write_text(
+                row + image + row + row.replace("commit_us=35", "commit_us=50") + row[:-3])
+            renames = analyze(root)["indexProviders"]["14"]["33"]["renames"]
+            self.assertEqual(renames["calls"], 2)
+            self.assertEqual(renames["totals"]["commit_us"], 85)
+            self.assertEqual((renames["peak"]["total_us"], renames["peak"]["line"]), (90, 4))
+
     def test_server_lock_windows_are_deltas(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -45,7 +45,9 @@ int main() {
         CHECK(dataRename(home, "目录/sub", "denied", false, false, true, check, {}, {}, &roots) == EACCES_);
         CHECK(mutations::remove(home, "目录/sub", true, true, check, &roots) == EACCES_);
         CHECK(visits == 2);
-        CHECK(dataRename(home, "目录", "moved", false, false, true, {}, {}, {}, &roots) == 0);
+        mutations::RenameTiming timing{};
+        CHECK(dataRename(home, "目录", "moved", false, false, true, {}, {}, {}, &roots, &timing) == 0);
+        CHECK(timing.last != mutations::RenameTiming::Clock::time_point{});
         CHECK(mutations::remove(home, "目录/sub", true, true, {}, &roots) == ENOENT_);
         CHECK(dataRename(home, "moved", "目录", false, false, true, {}, {}, {}, &roots) == 0);
     }

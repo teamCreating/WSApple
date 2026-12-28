@@ -3547,3 +3547,7 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 ## 2026-12-28 12:39:24 +08:00 | 按固件目录补齐内存实验和无线服务的关联资源
 
 第 100 轮 mmaintenanced、analyticsd 和 wirelessinsightsd 均已打开提取的默认参数，triald 对 com.apple.coreos.sysperf.KRExperiments.Trial.Default.pb 查询仍失败。核对 24C69 目录后将 KRExperiments.framework、WRM 和 WirelessInsights/TrialAssets 纳入已有服务树验证和提取，覆盖命名空间描述、参数、数据库模型与带宽表，去掉仅接受特定文件名的重复扫描。20 项测试通过，包含相似目录与路径穿越反例。待 102 轮结束后再更新候选根。
+
+## 2026-12-28 12:48:43 +08:00 | 分解容器目录重命名的路径解析与宿主提交耗时
+
+第 102 轮 99 次写入和 207 次读回成功，四个旧键共 396 次删除正确返回 ENOATTR。184/724 映像核验，AKS 成功，batteryintelligenced 尚在 xpcproxy 阶段，180 秒扫描 38 个应用。SpringBoard 的 264 字节请求未获回复，仍未启动 Setup，未出现系统上屏。预算退出 125，物理余量 3.65 GiB、提交余量 9.79 GiB。普通容器进程 74 次 rename 累计 29.802 秒，故对启用计时的建库服务按成功调用记录源与目标查找、NT 提交、释放句柄和日志刷新，报告统计累计及最慢的完整记录，不记录路径与属性值。新增 IPSW 三棵服务目录 35 文件逐字节核对共 88079 字节，新增 27 份。目录操作原生测试、152 项 Python 测试、x64 构建通过，保留既有四条 IME 警告。

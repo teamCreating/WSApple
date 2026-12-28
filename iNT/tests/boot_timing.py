@@ -28,6 +28,9 @@ FOREGROUND_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPFo
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 LSD_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPLsdTrap"))
+RENAME_FIELDS = ("source_us", "target_us", "commit_us", "cleanup_us", "flush_us")
+PROVIDER_RENAME = re.compile(b"iUWPProviderRename " + b" ".join(
+    name.encode() + rb"=(\d{1,20})" for name in RENAME_FIELDS))
 PROVIDER_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPProviderTrap"))
 PROVIDERS = {SERVICES[label] for label in (
     "com.apple.cfprefsd.xpc.daemon", "com.apple.mobile.installd", "com.apple.iconservices.iconservicesagent",
@@ -130,6 +133,16 @@ def workers(folder):
                         if match[7] == TARGETS["com.apple.SpringBoard"]:
                             identities.add((int(pid), version))
                         app = APP_PATHS.get(match[7])
+                elif provider and line.startswith(b"iUWPProviderRename "):
+                    if m := PROVIDER_RENAME.fullmatch(line.rstrip()):
+                        entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))
+                        timing = entry.setdefault("renames", dict(calls=0, totals={}, peak={}))
+                        timing["calls"] += 1
+                        values = dict(zip(RENAME_FIELDS, map(int, m.groups())))
+                        for key, value in values.items():
+                            timing["totals"][key] = timing["totals"].get(key, 0) + value
+                        if sum(values.values()) > timing["peak"].get("total_us", -1):
+                            timing["peak"] = dict(values, total_us=sum(values.values()), line=number)
                 elif provider and line.startswith(b"iUWPProviderTrap "):
                     if m := PROVIDER_TRAP.fullmatch(line.rstrip()):
                         entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))
@@ -263,6 +276,8 @@ def analyze(folder):
                 launchServices=lsd_samples, indexProviders=providers,
                 launchServicesScope="Per image, cumulative instruction charges and sampled trap durations "
                                     "in wall time including preemption. Excludes unsampled tail.",
+                renameScope="Successful provider rename calls only. Source and target include lookup, commit covers "
+                            "the NT call, cleanup includes handle release, flush covers the trace. Includes preemption.",
                 initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,
                 foregroundPolls=foreground_polls, serverPolls=server_polls,
                 serverPollScope="Complete 1024-call windows by PID across exec. Lock wait and held time "

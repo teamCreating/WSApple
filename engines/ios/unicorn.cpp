@@ -639,10 +639,17 @@ class Engine final : public Memory {
         const auto sequence = frames ? frames->sequence : 0;
         const auto invokeStart = profileTraps ? ns() : 0;
         auto result = process.invoke(pc, number, args);
+        const auto renameEnd = profileProvider && number == idroid::gen::B_rename && !result.error ? ns() : 0;
         if (system_process::bufferedWorkerTrace) std::fflush(stderr);
         if (profileTraps) {
             const auto elapsed = ns() - invokeStart;
             // Bound counter storage even if the guest varies unknown traps.
+            if (renameEnd) {
+                const auto& r = process.renameTiming();
+                std::fprintf(stderr, "\niUWPProviderRename source_us=%llu target_us=%llu commit_us=%llu "
+                                     "cleanup_us=%llu flush_us=%llu\n", r.source, r.target, r.commit, r.cleanup,
+                             (unsigned long long)((invokeStart + elapsed - renameEnd) / 1000));
+            }
             auto& cost = bootTraps[number >= -256 && number <= 1024 ? number : INT32_MIN];
             ++cost.calls;
             cost.total += elapsed;
@@ -919,6 +926,7 @@ public:
         if (frameTiming) loadProfiled(image, file, args, paths);
         else process.load(image, file, args, paths);
         if (timed && trace) system_process::workerLoad.report(paths, engineStart, loadStart);
+        process.profileRenames(profileProvider);
         system_process::BootThreadPriority bootPriority(process.bootRole(), trace);
         // Unicorn copied every segment. Shared cache faults use separate
         // file handles, and a later exec prepares its own replacement.

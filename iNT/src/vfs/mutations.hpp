@@ -4,6 +4,7 @@
 #include "kernel/darwin.h"
 #include "kernel/path.h"
 #include <bcrypt.h>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -177,6 +178,19 @@ inline bool sceneAlias(std::wstring_view name) {
 
 using DirectoryCheck = std::function<int(HANDLE, const BY_HANDLE_FILE_INFORMATION&, bool)>;
 
+// One synchronous file operation on the guest execution thread. The
+// caller owns the record and emits it after the syscall trace is complete.
+struct RenameTiming {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last{};
+    unsigned long long source = 0, target = 0, commit = 0, cleanup = 0;
+    void mark(unsigned long long& stage) {
+        auto now = Clock::now();
+        stage = std::chrono::duration_cast<std::chrono::microseconds>(now - last).count();
+        last = now;
+    }
+};
+
 struct Path {
     std::deque<inbox::Entry> chain;
     HANDLE parent = nullptr;
@@ -269,8 +283,10 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
                       std::string_view to, bool exclusive = false, bool swap = false, bool systemData = false,
                       const mutations::DirectoryCheck& check = {},
                       const mutations::DirectoryCheck& addFile = {},
-                      const mutations::DirectoryCheck& addDirectory = {}, mutations::MountRoots* roots = nullptr) {
+                      const mutations::DirectoryCheck& addDirectory = {}, mutations::MountRoots* roots = nullptr,
+                      mutations::RenameTiming* timing = nullptr) {
     using namespace idroid::darwin;
+    if (timing) timing->last = mutations::RenameTiming::Clock::now();
     mutations::Path oldPath(systemData), newPath(systemData);
     if (int e = oldPath.resolve(home, from, roots, false, check)) return e;
     mutations::Item source, target;
@@ -278,6 +294,7 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
+    if (timing) timing->mark(timing->source);
     const auto& add = source.directory() ? addDirectory : addFile;
     if (int e = newPath.resolve(home, to, roots, false, add ? add : check)) return e;
     int probe = target.lookup(newPath, true);
@@ -310,8 +327,10 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     // The Win32 wrapper rejects a non-null RootDirectory. Pass the
     // directory handle to the NT API and keep the entire lookup relative.
     IO_STATUS_BLOCK status{};
+    if (timing) timing->mark(timing->target);
     auto rc = mutations::setFileInformation(source.handle, &status, rename,
         sizeof(FILE_RENAME_INFO) + rename->FileNameLength, mutations::renameInformationEx);
+    if (timing) timing->mark(timing->commit);
     return NT_SUCCESS(rc) ? 0 : mutations::error(RtlNtStatusToDosError(rc));
 }
 } // namespace iuwp

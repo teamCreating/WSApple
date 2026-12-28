@@ -693,7 +693,8 @@ private:
     }
 
 public:
-    Result rename(std::string_view from, int32_t source, std::string_view to, int32_t target, uint32_t flags) {
+    Result rename(std::string_view from, int32_t source, std::string_view to, int32_t target, uint32_t flags,
+                  mutations::RenameTiming* timing = nullptr) {
         using namespace idroid::darwin;
         constexpr uint32_t swap = 2, exclusive = 4, noFollowAny = 0x10;
         if (flags & ~(swap | exclusive | noFollowAny)) return {ENOTSUP_, true};
@@ -707,8 +708,9 @@ public:
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
                                 flags & exclusive, flags & swap, hasSystemData(), directoryCheck(GroupAcl::deleteChild),
                                 directoryCheck(GroupAcl::addFile), directoryCheck(GroupAcl::addDirectory),
-                                hasSystemData() ? &mountRoots : nullptr);
+                                hasSystemData() ? &mountRoots : nullptr, timing);
         if (error) return {uint32_t(error), true};
+        if (timing) timing->mark(timing->cleanup);
         // Relative operations on a directory descriptor follow that directory
         // after it (or one of its parents) has been renamed.
         auto prefix = oldName + "/";

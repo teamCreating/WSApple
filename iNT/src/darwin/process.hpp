@@ -96,6 +96,8 @@ class Process {
     uint32_t sessionId = 0, groupId = 0;
     Mounts::Login login{};
     Files files;
+    mutations::RenameTiming lastRename{};
+    bool measureRename = false;
     VnodeMonitor vnodes;
     Network network;
     struct Page {
@@ -1907,7 +1909,8 @@ class Process {
         auto first = copyPath(from, oldPath);
         if (first.error) return first;
         auto second = copyPath(to, newPath);
-        return second.error ? second : files.rename(oldPath, src, newPath, dst, flags);
+        if (second.error) return second;
+        return files.rename(oldPath, src, newPath, dst, flags, measureRename && !flags ? &lastRename : nullptr);
     }
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
@@ -3423,6 +3426,8 @@ class Process {
 public:
     // One Windows app process hosts one guest. PID 1 is reserved for launchd.
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
+    void profileRenames(bool enabled) { measureRename = enabled; }
+    const mutations::RenameTiming& renameTiming() const { return lastRename; }
     system_process::BootRole bootRole() const {
         using Role = system_process::BootRole;
         if (!children || children->limit() <= 64) return Role::ordinary;
