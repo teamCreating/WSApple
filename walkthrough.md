@@ -2849,3 +2849,11 @@ Profiled Calculator with temporary counters. Windows handled 17.87 million excep
 Added tests for both ABIs, invalid encodings, remapping, signature checks and ARM64 thread-pointer loads. A fixed synthetic test address collided with a host allocation once on x64. The fixture now selects a free region with VirtualQuery. Native memory tests passed on x64 and ARM64. Shared tests, 13 activation tests, ARM64 pthread create/join and condition tests passed.
 
 Retested on Apple M2, 4 GB, Windows 11 26H2, Parallels Desktop with iOS 27.3 build 24C69 and the standalone native host without Unicorn. Phase 5B returned 0. Calculator improved from 46.78 to 33.87 s and FileManager from 95.58 to 62.33 s. Phigros black first paint improved from 118.23 to 71.27 s. The first matching logo capture improved from 120.46 to 72.48 s. The VM SSH connection timed out at handoff. Final Phigros exit and title capture remain unverified. See docs/phase5b-ios.md for the full comparison and resume steps. Partial local evidence is under .local/arm64-startup/optimized.
+
+## 2026-12-28 22:25:14 UTC+08:00 · Render queued iOS drawables into shared D3D12 resources
+
+Added pinned Vulkan dependency patches for D3D12 image import and Win32 timeline semaphores. Render eligible final passes into a leased resource, detach the guest backing before later writes, preserve LOAD with a GPU copy and signal the shared fence before the window queues its wait. Keep the worker completion path for Metal callbacks, use three DXGI buffers and retain the D3D11 compatibility path. Enable queued presentation with guest IUWP_PIPELINED=1. Added direct GPU timing to the frame analyzer.
+
+Built the Windows x64 host and release bridge. All nine GPU tests and ten frame analysis tests passed. The panel integration test passed with the updated and prior bridges, including retained pixels, LOAD, failed submissions and CPU fallback. Verified both patches against the pinned indexes.
+
+Four Phigros runs yielded 73.16 to 72.85 chart paints/s and 24.14 to 20.64 ms P99. The reduced time to EndPaint does not measure input or screen latency. A separate final build run had 2,088 direct D3D12 chart frames without readback. One transition readback persisted per run. See docs/ios-frame-profile.md and docs/ios-phigros-d3d12-direct.csv.

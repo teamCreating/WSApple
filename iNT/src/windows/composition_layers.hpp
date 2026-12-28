@@ -522,6 +522,8 @@ public:
                         }
                     }
                     if (!layer.chain && frame.allowSharedReuse) frame.allowSharedReuse->store(false);
+                    if (!layer.chain && frame.renderReady.valid() && !frame.renderReady.get())
+                        return fail("shared render", trace);
                     if (!layer.chain && !copyShared(layer.surface.Get(), frame))
                         return fail("copy shared texture", trace);
                     layer.shared = frame.sharedTexture;

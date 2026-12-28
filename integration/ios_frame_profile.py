@@ -40,7 +40,7 @@ def parse(lines):
                     raise RuntimeError("Duplicate submission. Use one host run per trace.")
                 frames[index] = tuple(map(int, values))
                 gpu.clear()
-            elif tag == "iNTGpuTime" and number in ("render", "copy", "combined") and len(values) == 1:
+            elif tag == "iNTGpuTime" and number in ("render", "copy", "combined", "direct") and len(values) == 1:
                 # Only one worker can access the bridge at a time. Its
                 # timestamps may arrive on either side of the frame marker.
                 target = spans[active] if active is not None else gpu
@@ -146,7 +146,7 @@ def analyze(lines, first=2, last=None, threshold=None):
                          submit_to_paint_ms=(paint[0]-frames[i][0])/1e6 if paint else None))
         extra = details.get(i, {})
         for k in ("worker_cycles", "worker_log_ms", "processor", "wakes", "requested_ms", "late_ms", "early_ms", "gpu_ms",
-                  "gpu_render_ms", "gpu_copy_ms", "gpu_combined_ms"):
+                  "gpu_render_ms", "gpu_copy_ms", "gpu_combined_ms", "gpu_direct_ms"):
             rows[-1][k] = extra.get(k)
     if not rows:
         raise ValueError("No consecutive Metal submissions in the requested range")

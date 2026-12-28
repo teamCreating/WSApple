@@ -25,7 +25,7 @@ class MetalSwapChain {
     Ptr<IDXGISwapChain3> chain;
     Ptr<ID3D12GraphicsCommandList> list;
     Ptr<ID3D12Fence> fence;
-    std::array<Flight, 2> flights;
+    std::array<Flight, 3> flights;
     UINT64 serial = 0;
     // Cache only pooled imports. A weak owner distinguishes a recycled NT
     // handle value from the same slot and does not prevent producer reuse.
@@ -133,6 +133,9 @@ public:
         if (FAILED(list->Close())) return false;
         f.lease = image.sharedTexture;
         ID3D12CommandList* commands[]{list.Get()};
+        if (image.signalQueued.valid() && image.signalQueued.get() &&
+            FAILED(queue->Wait(static_cast<ID3D12Fence*>(image.producerFence.get()), image.producerValue)))
+            return false;
         queue->ExecuteCommandLists(1, commands);
         if (FAILED(queue->Signal(fence.Get(), ++serial))) return false;
         f.value = serial;

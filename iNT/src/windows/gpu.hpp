@@ -51,6 +51,13 @@ public:
     }
     using CopyShared = uint32_t (*)(void*, uint32_t, void*, uint32_t, uint32_t, uint32_t,
                                     uint32_t, const uint8_t*, uint32_t);
+    using Bind12 = uint32_t (*)(void*, HANDLE, uint32_t, uint32_t, HANDLE);
+    using Available = uint32_t (*)(void*, uint32_t);
+    using Submit12 = uint32_t (*)(void*, uint32_t, void*, uint32_t, uint32_t, uint32_t,
+        uint32_t, const uint8_t*, uint32_t, void (*)(void*, uint32_t), void*, uint64_t);
+    Bind12 bind12() const { return lookup<Bind12>("wsm_reims_import_d3d12_v1"); }
+    Available available() const { return lookup<Available>("wsm_reims_reusable_v1"); }
+    Submit12 submit12() const { return lookup<Submit12>("wsm_reims_scanout_v2"); }
     CopyShared copyShared() const { return lookup<CopyShared>("wsm_reims_scanout_v1"); }
     using Submit = uint32_t (*)(void*, uint32_t, uint32_t, uint32_t, const uint8_t*, uint32_t,
                                 uint32_t, uint32_t, uint8_t*);

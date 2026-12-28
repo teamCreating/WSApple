@@ -32,7 +32,24 @@ function Get-PinnedSource([string]$Name, [string]$Revision) {
         $head = git -C $dir rev-parse HEAD
     }
     if ($head -ne $Revision) { throw "$dir must be at $Revision" }
-    $changes = git -C $dir status --porcelain -uall
+    # Accept only the pinned tree or the exact DXGI patch output.
+    $patch = Join-Path $PSScriptRoot "$Name-dxgi.patch"
+    $expected = @{}
+    foreach ($line in Get-Content $patch) {
+        if ($line -match '^index [a-f0-9]+\.\.([a-f0-9]+) ') { $blob = $Matches[1] }
+        if ($line -match '^\+\+\+ b/(.+)$') { $expected[$Matches[1]] = $blob }
+    }
+    $modified = git -C $dir status --porcelain -uall -- crates
+    if ($LASTEXITCODE) { throw "Cannot inspect $dir" }
+    if (!$modified) {
+        git -C $dir apply --unidiff-zero $patch
+        if ($LASTEXITCODE) { throw "Cannot apply $patch" }
+    }
+    foreach ($file in $expected.Keys) {
+        if ((git -C $dir hash-object $file) -ne $expected[$file]) { throw "Unexpected $dir/$file" }
+    }
+    $exclude = @($expected.Keys | ForEach-Object { ":(exclude)$_" })
+    $changes = git -C $dir status --porcelain -uall -- . @exclude
     if ($LASTEXITCODE -or ($changes -and !($Name -eq 'reims-vgpu' -and ($changes -join '') -eq ' M Cargo.toml'))) {
         throw "Unexpected changes in $dir"
     }

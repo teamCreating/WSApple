@@ -44,6 +44,15 @@ iNTFrame 3 71000000 66500000 2000000 6000000 3000000 2000000 13 14 1280 720
         self.assertEqual(rows[0]["gpu_ms"], 5)
         self.assertEqual(rows[1]["gpu_ms"], .8)
 
+    def test_direct_render_after_paint(self):
+        lines = self.lines[:5] + ["iNTGpuBegin 23", "iNTQueued 2 23", "iNTGpuSignal 23 direct",
+                                 *self.lines[5:7], "iNTGpuTime direct 4200000", "iNTGpuEnd 23",
+                                 *self.lines[7:]]
+        _, rows = analyze(lines)
+        self.assertEqual(rows[0]["gpu_direct_ms"], 4.2)
+        self.assertEqual(rows[0]["gpu_ms"], 4.2)
+        self.assertIsNone(rows[1]["gpu_direct_ms"])
+
     def test_split_and_join(self):
         report, rows = analyze(self.lines)
         r = rows[0]

@@ -356,7 +356,7 @@ bool testDrawable() {
     CHECK(!snapshot(target, first));
 
     // Exercise fused render/copy, immutable leases and slot reuse across
-    // more frames than the pool and the two DXGI back buffers combined.
+    // more frames than the pool and the three DXGI back buffers combined.
     if (layers.usingD3D12()) {
         first = {};
         second = {};
@@ -393,10 +393,26 @@ bool testDrawable() {
             if (queued) {
                 if (i > 3) CHECK(frame.renderToken == token && frame.renderReady.valid());
                 else CHECK(!frame.renderReady.valid());
+                if (frame.signalQueued.valid()) {
+                    CHECK(frame.signalQueued.get() && frame.producerFence && frame.producerValue == token);
+                    // GPU wait can be enqueued before the worker reports completion.
+                    CHECK(paintComposition(layers, window.handle, frame));
+                    CHECK(layers.usingD3D12());
+                }
                 if (i % 2) CHECK(command(IuwpDrawStatus, token, 1, {}, 0, 0, {}) == 1);
                 CHECK(command(IuwpDrawRetire, token, 0, {}, 0, 0, {}));
                 CHECK(!command(IuwpDrawStatus, token, 0, {}, 0, 0, {}));
                 if (i > 3) CHECK(frame.renderReady.get());
+            }
+            if (i == 9) {
+                // LOAD must preserve the last published pixels. Subsequent
+                // writes to the same guest handle must leave the lease intact.
+                auto load = gpu_test::clearData(redColor);
+                CHECK(command(IuwpDrawResident, target, 1, load, 0, 0, {}));
+                std::vector<uint8_t> restored(pattern.size());
+                CHECK(command(IuwpReadAspect, target, 0, {}, width, height, restored));
+                CHECK(pixelsMatch(restored, color));
+                CHECK(command(IuwpWriteAspect, target, 0, {}, width, height, changed));
             }
             CHECK(command(IuwpRelease, target, 0, {}, 0, 0, {}));
             CHECK(!command(IuwpRelease, target, 0, {}, 0, 0, {}));
@@ -421,6 +437,7 @@ bool testDrawable() {
         CHECK(!command(IuwpDrawStatus, token, 1, {}, 0, 0, {}));
         CHECK(command(IuwpDrawRetire, token, 0, {}, 0, 0, {}));
         CHECK(!rejected.renderReady.get());
+        CHECK(!rejected.signalQueued.valid() || !rejected.signalQueued.get());
     }
     return true;
 }

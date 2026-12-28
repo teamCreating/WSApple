@@ -1,0 +1,101 @@
+diff --git a/crates/metal2vulkan-runtime/src/d3d11.rs b/crates/metal2vulkan-runtime/src/d3d11.rs
+index bf56e2cae0e9ed0b0ff1e2a42a1c911168227c3b..9f258429beb8363e91fa16992b6f0620b9f8dfe4 100644
+--- a/crates/metal2vulkan-runtime/src/d3d11.rs
++++ b/crates/metal2vulkan-runtime/src/d3d11.rs
+@@ -73,3 +72,0 @@ pub(crate) fn bound_usage(bind_flags: u32) -> vk::ImageUsageFlags {
+-/// The handle type every plane imports as.
+-const HANDLE: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+-
+@@ -183,0 +181,9 @@ impl Device {
++        self.import_dxgi(planes, ImportHandle::D3d11Texture)
++    }
++
++    /// Import committed D3D12 resources with equivalent format and usage descriptors.
++    pub fn import_d3d12_surface(&self, planes: &[D3d11Plane<'_>]) -> Result<Surface, Error> {
++        self.import_dxgi(planes, ImportHandle::D3d12Resource)
++    }
++
++    fn import_dxgi(&self, planes: &[D3d11Plane<'_>], handle: ImportHandle) -> Result<Surface, Error> {
+@@ -195 +200,0 @@ impl Device {
+-        let handle = ImportHandle::D3d11Texture;
+@@ -201 +206 @@ impl Device {
+-            .map(|plane| self.d3d11_plane_form(core, plane))
++            .map(|plane| self.d3d11_plane_form(core, plane, handle))
+@@ -207 +212 @@ impl Device {
+-                self.d3d11_plane_texture(plane, usage, list, Arc::clone(&unit))
++                self.d3d11_plane_texture(plane, usage, list, Arc::clone(&unit), handle)
+@@ -219,0 +225 @@ impl Device {
++        handle: ImportHandle,
+@@ -221 +226,0 @@ impl Device {
+-        let handle = ImportHandle::D3d11Texture;
+@@ -280 +285 @@ impl Device {
+-            (import_query(core, format, usage, list)).is_ok_and(|(external, _)| takes(&external))
++            (import_query(handle, core, format, usage, list)).is_ok_and(|(external, _)| takes(handle, &external))
+@@ -312 +317 @@ impl Device {
+-        let (_, made) = (import_query(core, format, usage, &list))
++        let (_, made) = (import_query(handle, core, format, usage, &list))
+@@ -333,0 +339 @@ impl Device {
++        handle: ImportHandle,
+@@ -335 +340,0 @@ impl Device {
+-        let handle = ImportHandle::D3d11Texture;
+@@ -345 +350 @@ impl Device {
+-        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(HANDLE);
++        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle.vk());
+@@ -385 +390 @@ impl Device {
+-            unsafe { win32.get_memory_win32_handle_properties(HANDLE, raw, &mut properties) };
++            unsafe { win32.get_memory_win32_handle_properties(handle.vk(), raw, &mut properties) };
+@@ -404 +409 @@ impl Device {
+-            .handle_type(HANDLE)
++            .handle_type(handle.vk())
+@@ -461 +466 @@ impl Device {
+-fn takes(external: &vk::ExternalMemoryProperties) -> bool {
++fn takes(handle: ImportHandle, external: &vk::ExternalMemoryProperties) -> bool {
+@@ -463 +468 @@ fn takes(external: &vk::ExternalMemoryProperties) -> bool {
+-        && (external.compatible_handle_types).contains(HANDLE)
++        && (external.compatible_handle_types).contains(handle.vk())
+@@ -471,0 +477 @@ pub(crate) fn import_query(
++    handle: ImportHandle,
+@@ -478 +484 @@ pub(crate) fn import_query(
+-    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
++    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle.vk());
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 19eba4ead6062c62d48c1f1a1ee3bbb948f3d2fb..757edf288185e9d9327e3017bc15ee5890ce086f 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -95,0 +96 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
++    ash::khr::external_semaphore_win32::NAME,
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index 5f69e0a1bd5ca75701e9a67a72dc6c9e287d5e9d..7c9fcb17791d77e83dbc0e3ad7a26ed918a9ea3d 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -63,0 +64,2 @@ pub enum ImportHandle {
++    /// A committed Direct3D 12 resource shared by NT handle.
++    D3d12Resource,
+@@ -67 +69 @@ impl ImportHandle {
+-    fn vk(self) -> vk::ExternalMemoryHandleTypeFlags {
++    pub(crate) fn vk(self) -> vk::ExternalMemoryHandleTypeFlags {
+@@ -72,0 +75 @@ impl ImportHandle {
++            ImportHandle::D3d12Resource => vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE,
+diff --git a/crates/metal2vulkan-runtime/src/tests/d3d11.rs b/crates/metal2vulkan-runtime/src/tests/d3d11.rs
+index 0b6922924b66197b5eb9a49e7e9a46aa46416e93..7ae81d7580e651e9ea99393c71713897764d0ce7 100644
+--- a/crates/metal2vulkan-runtime/src/tests/d3d11.rs
++++ b/crates/metal2vulkan-runtime/src/tests/d3d11.rs
+@@ -114 +114 @@ mod on_device {
+-                    (device.d3d11_plane_form(core, &luma)).expect("the luma's form");
++                    (device.d3d11_plane_form(core, &luma, crate::ImportHandle::D3d11Texture)).expect("the luma's form");
+@@ -119 +119 @@ mod on_device {
+-                    (import_query(core, format, usage, &list)).expect("the import query");
++                    (import_query(crate::ImportHandle::D3d11Texture, core, format, usage, &list)).expect("the import query");
+@@ -1454 +1454 @@ mod on_device {
+-                (import_query(core, format, usage, list)).is_ok_and(|(external, _)| {
++                (import_query(crate::ImportHandle::D3d11Texture, core, format, usage, list)).is_ok_and(|(external, _)| {
+@@ -1655 +1655 @@ mod on_device {
+-                            let made = device.d3d11_plane_texture(ours, usage, list.clone(), unit);
++                            let made = device.d3d11_plane_texture(ours, usage, list.clone(), unit, crate::ImportHandle::D3d11Texture);
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 8ec8ebed8a27b7dd76eb066943b9be0500707276..dddf8941abb03f14e4da01ce70fffbb17ff72c36 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -3904 +3904 @@ fn memory_cause(own: Own) -> OverCause {
+-            ImportHandle::D3d11Texture => OverCause::Dedicated,
++            ImportHandle::D3d11Texture | ImportHandle::D3d12Resource => OverCause::Dedicated,

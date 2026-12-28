@@ -560,3 +560,67 @@ no scanout attempt or queued ticket. The preceding and following paints
 used D3D12. The trace does not identify the caller of the read or explain
 the entire transition delay. No other ReadAspect or pixel-returning Draw
 was recorded in either shared session.
+
+## D3D12 shared resource and fence experiment on 2026-12-28
+
+Build the bridge with `./wsm/scripts/build-vgpu.ps1` and the host with
+`./iNT/build.ps1`. The bridge build applies two patches to pinned dependency
+checkouts and verifies the resulting Git blob hashes. Point WSM_REIMS_DLL
+at the release bridge and enable guest IUWP_PIPELINED=1 for queued draws.
+
+On supported Windows adapters the host creates committed BGRA8 D3D12
+resources and a shared fence per slot. The Vulkan runtime imports each
+resource and its fence as a timeline semaphore. Final passes that discard
+or clear the previous contents render into the imported image. A subsequent
+guest write detaches the private backing and LOAD restores the published
+pixels first. A retained guest reference prevents pool reuse. Frames that
+require prior contents can still use the combined render and copy path.
+
+After Vulkan schedules the render, a signal follows on the same locked
+queue. The window can queue its D3D12 wait once that submission succeeds.
+DXGI uses three back buffers. The source lease stays live until the D3D12
+copy fence retires. The worker still waits for GPU completion to deliver
+Metal status, and subsequent bridge accesses can block on the worker.
+D3D12 still copies into the DXGI back buffer. D3D11 remains available for
+adapter selection, composition and compatibility with older bridges.
+
+### Phigros results
+
+[Per-run counters](ios-phigros-d3d12-direct.csv) follow the preceding
+Phigros protocol on the same Intel Arc 130T, profile and 1920 × 1200
+drawable. Order was direct-4, shared-4, shared-5, direct-5. Both paths
+used the updated x64 host (SHA-256 prefix CB0654DA76D67430) and three
+DXGI buffers. The control DLL D9609FE1D1C2BBCE used D3D11 shared textures
+and a combined Vulkan render and copy. The experimental DLL 0B6ADFDA59B22A19
+used D3D12 resource import and GPU waits. The final build adds capability
+and failed-command checks to the experimental build. This comparison
+isolates the bridge paths with triple buffering held constant.
+
+| Chart metric | Previous shared path | Direct |
+|---|---:|---:|
+| Unique window paints | 4,392 | 4,372 |
+| Paint FPS | 73.16 | 72.85 |
+| Median paint interval (ms) | 13.61 | 13.50 |
+| P95 interval (ms) | 18.61 | 16.43 |
+| P99 interval (ms) | 24.14 | 20.64 |
+| Intervals over 1/60 s | 531 (12.09%) | 188 (4.30%) |
+| Median submission to EndPaint (ms) | 7.11 | 1.45 |
+
+Mean throughput was essentially flat with opposite changes in the two
+pairs. Long paint intervals were less frequent in both direct runs.
+EndPaint may now precede GPU completion. The timing change measures host
+waiting and does not establish physical display or input latency.
+
+Join iNTQueued tokens to iNTGpuSignal to distinguish direct and copied
+submissions. All 4,372 experimental chart frames recorded direct signals,
+D3D12 paints and zero ReadAspect or pixel-returning Draw calls. All 123
+experimental chapter frames used the copied path. Each full run had one
+readback and D2D paint during the selection-to-chart transition, including
+IDs 1705 and 1666 in the direct runs. This test covers one song without
+note input. It does not establish frame pacing across games or drivers.
+
+A separate verification run (final-6, excluded from the pooled comparison)
+used the standard x64 build 867A277B23EEB301 and final DLL A0EF8FE0D56E40AA.
+All 2,088 chart paints used direct rendering and D3D12 without readback.
+This run reached 69.57 paints/s with P95 17.06 ms. Frame 1677 during the
+transition still used D2D and one readback.

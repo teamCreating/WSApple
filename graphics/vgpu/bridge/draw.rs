@@ -68,6 +68,9 @@ struct PassGroup {
 
 #[derive(Default)]
 pub struct Client {
+    pub(super) fences: BTreeMap<u32, Arc<shared::Fence>>,
+    // Keep the private backing for copy-on-write after direct presentation.
+    private: BTreeMap<u32, Arc<RtObj<RtTexture>>>,
     group: Option<PassGroup>,
     objects: BTreeMap<u32, Object>,
     serial: u32,
@@ -737,10 +740,20 @@ impl Client {
         .then(|| Arc::clone(texture))
     }
 
-    fn finish_render(&mut self, cb: RenderBuffer, kind: &'static str) -> Option<()> {
+    pub(super) fn reusable(&self, id: u32) -> bool {
+        matches!(self.objects.get(&id), Some(Object::ColorTarget(t)) if Arc::strong_count(t) == 1)
+    }
+
+    fn finish_render(&mut self, cb: RenderBuffer, kind: &'static str, signal: Option<&shared::Signal>) -> Option<()> {
         let on = OnFault::Return;
         profile_gpu(&cb, kind);
         cb.commit(on).ok()?;
+        if let Some(signal) = signal {
+            if cb.rt().wait_until_scheduled().is_ok() && cb.status() != CommandBufferStatus::ERROR {
+                // If queue submission fails the window waits for worker completion.
+                let _ = signal.submit(kind == "direct");
+            }
+        }
         cb.wait_until_completed(on).ok()?;
         if cb.status() != CommandBufferStatus::COMPLETED {
             eprintln!("reims-vgpu resident command buffer error {:?}", cb.error());
@@ -752,7 +765,7 @@ impl Client {
 
     fn flush_group(&mut self) -> Option<()> {
         if let Some(group) = self.group.take() {
-            self.finish_render(group.buffer, "render")?;
+            self.finish_render(group.buffer, "render", None)?;
         }
         Some(())
     }
@@ -811,13 +824,15 @@ impl Client {
         handle: std::os::windows::io::BorrowedHandle<'_>,
         width: u32,
         height: u32,
+        fence: Option<Arc<shared::Fence>>,
     ) -> Option<u32> {
         if self.objects.len() >= 4096 || self.serial >= (1 << 28) - 1 {
             return None;
         }
-        let texture = shared::import_texture(handle, width, height)?;
+        let texture = shared::import_texture(handle, width, height, fence.is_some())?;
         self.serial += 1;
         let name = self.serial;
+        if let Some(fence) = fence { self.fences.insert(name, fence); }
         self.objects.insert(name, Object::ColorTarget(Arc::new(texture)));
         Some(name)
     }
@@ -829,7 +844,7 @@ impl Client {
         b: u32,
         data: &[u8],
         output: Option<(u32, u32, &mut [u8])>,
-        scanout: Option<&RtObj<RtTexture>>,
+        scanout: Option<&shared::Scanout>,
     ) -> Option<u32> {
         // Encoders in a group share one command buffer. Never let a CPU
         // mutation or readback race recorded work. Allocating a fresh object
@@ -854,8 +869,22 @@ impl Client {
             if self.next_drawable == Some(a) {
                 self.next_drawable = None;
             }
+            self.fences.remove(&a);
+            self.private.remove(&a);
             self.objects.remove(&a)?;
             return Some(1);
+        }
+        // A previously published target may still be on the D3D12 queue.
+        // Rebind its private backing before any mutation. Only LOAD needs
+        // the previous pixels. Full uploads and clears overwrite them.
+        if matches!(op, 8 | 12) {
+            if let Some(private) = self.private.get(&a).cloned() {
+                if op == 12 && b & 0xff == 1 {
+                    self.copy_scanout(a, &private, private.width() as u32, private.height() as u32)?;
+                }
+                self.objects.insert(a, Object::ColorTarget(private));
+                self.private.remove(&a);
+            }
         }
         // Only a completed upload can be sampled. Each client owns its handles,
         // so independent queues can interleave chunks without sharing a cursor.
@@ -1436,12 +1465,14 @@ impl Client {
                 }
                 if draws.is_empty() && clear.is_none() {
                     if let Some(dst) = scanout {
-                        self.copy_scanout(a, dst, target_w, target_h)?;
+                        self.copy_scanout(a, &dst.dst, target_w, target_h)?;
                     } else if !append {
                         self.flush_group()?;
                     }
                     return Some(1);
                 }
+                let direct = scanout.filter(|s| load_action != 1 && s.signal.is_some());
+                let target = direct.map_or(target, |s| &s.dst);
                 let mut group = match self.group.take() {
                     Some(group) => group,
                     None => PassGroup {
@@ -1477,8 +1508,8 @@ impl Client {
                 } else {
                     encode_passes(cb, target.as_ref(), &draws, load_action.into(), clear).ok()?;
                 }
-                if let Some(dst) = scanout {
-                    Self::encode_scanout(cb, target.as_ref(), dst, target_w, target_h)?;
+                if let Some(dst) = scanout.filter(|_| direct.is_none()) {
+                    Self::encode_scanout(cb, target.as_ref(), &dst.dst, target_w, target_h)?;
                 }
                 let prefetch = scanout.is_none() && self.next_drawable == Some(a);
                 if prefetch {
@@ -1516,7 +1547,17 @@ impl Client {
                     self.group = Some(group);
                     return Some(1);
                 }
-                self.finish_render(group.buffer, if scanout.is_some() { "combined" } else { "render" })?;
+                let kind = match (direct, scanout) {
+                    (Some(_), _) => "direct",
+                    (_, Some(_)) => "combined",
+                    _ => "render",
+                };
+                self.finish_render(group.buffer, kind, scanout.and_then(|s| s.signal.as_ref()))?;
+                if let Some(dst) = direct {
+                    let old = self.objects.insert(a, Object::ColorTarget(dst.dst.clone()))?;
+                    let Object::ColorTarget(private) = old else { return None; };
+                    self.private.insert(a, private);
+                }
                 if prefetch {
                     self.staged_color = Some(a);
                 }

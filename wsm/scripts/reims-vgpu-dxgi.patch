@@ -1,0 +1,31 @@
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/d3d11_surface.rs b/crates/reims-vgpu-vulkan/src/rt_platform/d3d11_surface.rs
+index 36e574a4ca8c513b1ba940b8995083069e6a806c..129b574e8f2974d7bde3b5c810ffd8c4fff068b0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/d3d11_surface.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/d3d11_surface.rs
+@@ -179 +179,17 @@ pub(super) fn imported_surface(
+-    let sel = "importD3D11Surface (a plane)";
++    import_dxgi(device, planes, false)
++}
++
++/// Import D3D12 committed resources with the supplied plane usages.
++pub fn import_d3d12(
++    device: &RtObj<RtDevice>,
++    planes: &[D3d11PlaneDesc<'_>],
++) -> Option<ImportedSurface<RtPlatform>> {
++    import_dxgi(device, planes, true)
++}
++
++fn import_dxgi(
++    device: &RtObj<RtDevice>,
++    planes: &[D3d11PlaneDesc<'_>],
++    d3d12: bool,
++) -> Option<ImportedSurface<RtPlatform>> {
++    let sel = "importDXGISurface (a plane)";
+@@ -193 +209,6 @@ pub(super) fn imported_surface(
+-    let surface = match device.rt().import_d3d11_surface(&specs) {
++    let result = if d3d12 {
++        device.rt().import_d3d12_surface(&specs)
++    } else {
++        device.rt().import_d3d11_surface(&specs)
++    };
++    let surface = match result {

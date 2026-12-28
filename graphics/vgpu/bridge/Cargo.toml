@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 path = "lib.rs"
 
 [dependencies]
+ash = { version = "0.38", default-features = false }
 metal2vulkan = { path = "../../../wsm/target/metal2vulkan/crates/metal2vulkan" }
 reims-vgpu-vulkan = { path = "../../../wsm/target/reims-vgpu/crates/reims-vgpu-vulkan" }
 reims-vgpu-graphics = { path = "../../../wsm/target/reims-vgpu/crates/reims-vgpu-graphics" }

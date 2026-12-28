@@ -43,6 +43,11 @@ struct Frame {
     std::vector<uint8_t> listTexture{};
     BootFrameStamp boot{};
     bool metalDrawable = false;
+    // Only published after Vulkan has enqueued its signal. A missing signal
+    // requires the ordinary completion wait, including failed submissions.
+    std::shared_future<bool> signalQueued{};
+    std::shared_ptr<void> producerFence{};
+    uint64_t producerValue = 0;
     std::shared_future<bool> renderReady{};
     uint32_t renderToken = 0;
     uint64_t profileSequence = 0; // Host-only correlation across the presentation queue.
