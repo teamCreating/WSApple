@@ -819,14 +819,14 @@ public:
     bool sharedObject(uint64_t fd) const {
         return files.contains(fd) && files.at(fd).description->object;
     }
-    void setDataIdentity(std::shared_ptr<BootMemory> pool, const Mounts::Credentials& credentials) {
+    void setDataIdentity(std::shared_ptr<BootMemory> pool, const Mounts::Credentials& credentials, bool trace = false) {
         bootData = std::move(pool);
         mounts.credentials = credentials;
         if (bootData && hasSystemData() && mounts.init && !mounts.systemParent &&
             !InterlockedCompareExchange(&bootData->persistedLoaded, 0, 0)) {
             BootMemory::FileLock lock(*bootData);
             if (lock.owner && !bootData->persistedLoaded) {
-                BootMemoryPersistence::load(mounts.systemData, *bootData);
+                BootMemoryPersistence::load(mounts.systemData, *bootData, nullptr, true, trace);
                 InterlockedExchange(&bootData->persistedLoaded, 1);
             }
         }

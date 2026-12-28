@@ -3641,3 +3641,11 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 boot_acceptance.py 从 phase5a.json 的已核验 lsd 实例读取扫描和两类索引替换行号，单独呈现各 PID。第 114 轮的 /Applications 与 ExtensionKit 直接子目录分别见 76、179 份不同清单，范围小于递归包统计。第 116 轮这两类均为 0，路由 seq=37887 对应 lsd 110/217 到 cfprefsd 100/186 的 360 B 请求，只见入队，不能据此断定死锁。GPU 后端按同帧标识报告。新编 system_gpu_panel.exe 绑定第 113 轮 wsm_reims.dll，应用和系统面板均走 D3D12，系统 GPU 上传 0 B、CPU 回退 128 B、恢复 GPU 0 B。ReIms 提示颜色转换精度差异。第 116 轮完整系统只见探针，尚无真实窗口上屏证明。
 
 验证通过 x64 编译与 --check-system（既有 IME 警告）、test_phase5a 73 项、test_boot* 76 项、Phase5Infra 8/8。Phase5A 首跑 5/6，原有宿主在未开 trace 时将正常清理死槽的日志写到 stderr，下一项修复。新 F8 时序用合成会话覆盖，完整固件尚未到达可触发上滑的阶段。
+
+## 2026-12-28 23:09:58 UTC+08:00 | BootMemory 清理日志与正常时钟启动证据复核
+
+Phase5A 的 boot-abi 在 test_boot_nested_spawn 进程限制 2 和 12 时失败。前一轮删除标记文件后，下一次挂载正常回收一个归属记录，未开启跟踪也会写 stderr。将 init 的 image.trace 传至 BootMemoryPersistence::load，只在跟踪时报告成功回收的计数。保持清理、压缩、持久化写回与损坏警告逻辑不变。保留原有标准错误为空的断言，并增加 --trace 下仍能观测清理的复用卷测试。
+
+重新编译 x64 宿主与 native-memory.exe，--check-system build/full5a-bundles-24C69 和原生内存测试均退出 0。Phase5A 6/6 通过（959285e9-87d1-40ab-9f55-bab4a2bbee99），Phase5Infra 8/8 通过（d362ee3b-6151-4660-aef1-dfdbbff3a88e）。编译仍有既有初始化警告。
+
+更新 docs/phase5a-ios-status.md，核对第 116 轮 launchd 时钟与 lsd 第 24291、24294 行，SystemDataOnly 索引替换发生在首次采样后 184.109 至 184.457 秒之间。主索引与 SpringBoard 有效映射仍待查。第 116 轮使用改动前宿主，未把单独的 GPU 测试计入整机成绩。

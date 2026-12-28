@@ -921,7 +921,7 @@ struct BootMemoryPersistence {
 
     // Caller holds BootMemory::FileLock (or owns pool exclusively).
     static Status load(const std::filesystem::path& dataDir, BootMemory& pool,
-                       const char** errorOut = nullptr, bool pruneDead = true) {
+                       const char** errorOut = nullptr, bool pruneDead = true, bool trace = false) {
         auto reject = [&](Status status, const char* reason) {
             if (errorOut) *errorOut = reason;
             if (status != Status::missing)
@@ -1159,9 +1159,10 @@ struct BootMemoryPersistence {
                             compacted->identities[newSlot - 1] = staged->identities[oldSlot - 1];
                         }
                     }
-                    std::fprintf(stderr,
-                                 "system-data persistence pruned %u dead owner slot(s) and %u identity slot(s) (%u remaining)\n",
-                                 prunedOwners, prunedIdentities, compacted->ownerCount);
+                    if (trace)
+                        std::fprintf(stderr, "system-data persistence pruned %u dead owner slot(s) "
+                                     "and %u identity slot(s) (%u remaining)\n",
+                                     prunedOwners, prunedIdentities, compacted->ownerCount);
                     staged = std::move(compacted);
                 }
             }

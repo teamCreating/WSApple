@@ -3821,7 +3821,7 @@ public:
             }
             if (!paths.applicationChild) {
                 credentials = paths.credentials;
-                if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials);
+                if (children && files.hasSystemData()) files.setDataIdentity(children->sharedMemory(), *credentials, image.trace);
                 if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher &&
                     hardware == Sysctls::Hardware::d27ap && children && files.hasSystemData()) {
                     const auto dir = files.prepareSystemKeychainDirectory();

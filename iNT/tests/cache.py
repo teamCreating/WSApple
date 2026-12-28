@@ -751,6 +751,16 @@ class SystemRoot(unittest.TestCase):
                 else:
                     self.assertEqual(marker.read_bytes(), struct.pack("<II", 3, 2))
 
+        # Reuse the volume with one deleted file again. The earlier untraced
+        # boots must stay silent, while a traced boot should report compaction.
+        marker.unlink()
+        p = subprocess.run([HOST, "--boot", "--trace", "--sysroot", self.root, "--system-data", data,
+                            "--boot-process-limit", "2", "--guest-env", "SPAWN_TREE=2", "--timeout-ms", "10000"],
+                           capture_output=True, timeout=15)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn(b"system-data persistence pruned 1 dead owner slot(s)", p.stderr)
+        self.assertFalse(marker.exists())
+
     def test_boot_child_execve(self):
         folder = self.root / "sbin"
         folder.mkdir()
