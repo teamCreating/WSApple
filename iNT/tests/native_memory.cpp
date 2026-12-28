@@ -445,6 +445,7 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     Mounts paths;
     paths.systemParent = 1;
     paths.systemPid = 34;
+    paths.systemFiles.push_back({1, O_WRONLY_, 1});
     process.load(image, bytes, {}, paths);
     require(process.syscall(B_socket, {2, 2, 0}).error && process.syscall(B_socket, {32, 3, 2}).error);
     auto socket = process.syscall(B_socket, {32, 3, 1});
@@ -455,6 +456,15 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     auto addr = allocation.value;
     uint32_t input[] = {1, 1, 0, 262144, 4};
     memory.write(addr, input, sizeof input);
+    for (uint64_t command : {0x4004667a, 0x40487413}) {
+        auto console = process.syscall(B_ioctl, {1, command, addr});
+        auto missing = process.syscall(B_ioctl, {UINT64_MAX, command, addr});
+        require(console.error && console.value == ENOTTY_);
+        require(missing.error && missing.value == EBADF_);
+        uint32_t unchanged = 0;
+        memory.read(addr, &unchanged, sizeof unchanged);
+        require(unchanged == input[0]);
+    }
     require(process.syscall(B_ioctl, {fd, 0x800c6502, 0}).value == EFAULT_);
     require(!process.syscall(B_ioctl, {fd, 0x800c6502, addr}).error);
     require(!process.syscall(B_ioctl, {fd, 0x8004667e, addr}).error);

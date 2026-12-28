@@ -692,6 +692,13 @@ public:
             return p.files.addSocket(std::make_shared<GuestSocket>(32));
         const bool localPair = number == B_socketpair && p.files.systemMode() &&
                                a[0] == 1 && a[1] == 1 && !a[2];
+        // XNU filio.h FIODTYPE and ttycom.h TIOCGETA. Guest console
+        // sinks are not terminals and have no Darwin device-switch entry.
+        // Never expose the Windows console or return a stat mode as d_type.
+        if (number == B_ioctl && (a[1] == 0x4004667a || a[1] == 0x40487413)) {
+            if (!p.files.contains(fd)) return {EBADF_, true};
+            return {ENOTTY_, true};
+        }
         if (number == B_ioctl && uint32_t(a[1]) == 0x8004667e) { // FIONBIO
             auto stream = p.files.stream(fd);
             if (!stream || (!stream->kernelEvents() && stream->pipeEnd == PipeEnd::none && mode == NetworkMode::off &&
