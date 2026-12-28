@@ -845,7 +845,7 @@ public:
         return productVersion ? boot->counters.productVersion : boot->counters.releaseType;
     }
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
-    persona::Table& personas() { return boot->personas; } // Protected by BootMemory::Lock.
+    persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool live(uint32_t pid) const {
         auto it = std::ranges::find(children, pid, &Child::pid);

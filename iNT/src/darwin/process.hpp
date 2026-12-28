@@ -937,16 +937,18 @@ class Process {
         if (version != 1 && version != 2) return {EINVAL_, true};
         auto bytes = version == 2 ? sizeof(persona::Info) : offsetof(persona::Info, uid);
         auto& table = children->personas();
-        auto pool = children->sharedMemory();
         if (op == 1 || op == 9) {
             persona::Info info{};
             if (!copyIn(a[2], &info, bytes)) return {EFAULT_, true};
             if (ports.trace) std::fprintf(stderr, " persona-id=%u type=%u uid=%u", info.id, info.type, info.uid);
             if (op == 1) {
                 if (!accessible(a[2], bytes, 2) || !accessible(a[3], 4, 2)) return {EFAULT_, true};
-                BootMemory::Lock lock(*pool);
-                if (!lock.owner) return {EAGAIN_, true};
-                if (auto error = table.insert(info)) return {error, true};
+                {
+                    auto pool = children->sharedMemory();
+                    BootMemory::Lock lock(*pool);
+                    if (!lock.owner) return {EAGAIN_, true};
+                    if (auto error = table.insert(info)) return {error, true};
+                }
                 copyOut(a[2], &info, bytes);
                 copyOut(a[3], &info.id, 4);
                 return {0};
@@ -956,12 +958,8 @@ class Process {
                 return {EINVAL_, true};
             std::array<uint32_t, persona::Table::capacity> ids{};
             uint64_t found = 0;
-            {
-                BootMemory::Lock lock(*pool);
-                if (!lock.owner) return {EAGAIN_, true};
-                for (size_t i = 0; i < table.count; ++i)
-                    if (table.records[i].type == info.type) ids[found++] = table.records[i].id;
-            }
+            for (const auto& record : table.published())
+                if (record.type == info.type) ids[found++] = record.id;
             if (!copyOut(a[4], &found, sizeof found)) return {EFAULT_, true};
             if (!found) return {ESRCH_, true};
             if (count && !copyOut(a[3], ids.data(), std::min(count, found) * 4)) return {EFAULT_, true};
@@ -1000,8 +998,6 @@ class Process {
             if (ports.trace) std::fprintf(stderr, " persona-pid=%u version=%u", token[5], token[7]);
         }
         if (ports.trace) std::fprintf(stderr, " persona-id=%u", id);
-        BootMemory::Lock lock(*pool);
-        if (!lock.owner) return {EAGAIN_, true};
         auto found = table.find(id);
         if (!found) return {ESRCH_, true};
         auto info = *found;
@@ -1077,9 +1073,6 @@ class Process {
         if (!child.valid()) return {EINVAL_, true};
         if (state.posixCredentials &&
             (child.uid != state.credentials.uid || child.gid != state.credentials.gid)) return {EPERM_, true};
-        auto pool = children->sharedMemory();
-        BootMemory::Lock lock(*pool);
-        if (!lock.owner) return {EAGAIN_, true};
         auto persona = children->personas().find(p.id);
         if (!persona) return {ESRCH_, true};
         if (systemApplication && (!state.posixCredentials || !abi::mobileGroups(child) ||

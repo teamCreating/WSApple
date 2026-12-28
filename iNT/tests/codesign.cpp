@@ -8,6 +8,7 @@
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <thread>
 
 static bool checkApplicationContainer() {
     using iuwp::system_process::matchesApplicationContainer;
@@ -886,9 +887,46 @@ static bool checkPeerImage() {
     return !PeerImage::decode(bytes, 2, 3, SigningQuery::status, result);
 }
 
+static bool checkPersonaPublication() {
+    using namespace iuwp::persona;
+    Table table{};
+    std::atomic<bool> done{false};
+    bool inserted = true;
+    std::thread writer([&] {
+        for (uint32_t i = 1; i <= Table::capacity; ++i) {
+            Info info{};
+            info.version = 2;
+            info.id = i;
+            info.uid = 1000 + i;
+            info.type = 6;
+            info.name[0] = char(i);
+            if (table.insert(info)) { inserted = false; break; }
+            std::this_thread::yield();
+        }
+        done.store(true);
+    });
+    bool valid = true;
+    size_t seen = 0;
+    do {
+        auto snapshot = table.published();
+        if (snapshot.size() < seen) valid = false;
+        seen = snapshot.size();
+        for (size_t i = 0; i < seen; ++i) {
+            const auto& entry = snapshot[i];
+            if (entry.id != i + 1 || entry.uid != 1001 + i || entry.name[0] != char(i + 1) ||
+                table.find(entry.id) != &entry) valid = false;
+        }
+    } while (!done.load());
+    writer.join();
+    return inserted && valid && table.published().size() == Table::capacity;
+}
+
 static bool checkPersonas() {
     using namespace iuwp::persona;
     Table table{};
+    // An insertion in progress must be invisible to both read paths.
+    table.records[0].id = 123;
+    if (!table.published().empty() || table.find(123)) return false;
     Info first{};
     first.version = 2;
     first.type = 6;
@@ -897,6 +935,7 @@ static bool checkPersonas() {
     first.name[0] = 'a';
     first.gid = 42;
     if (table.insert(first) || first.gid || !table.find(511) || table.find(511)->uid != 501) return false;
+    auto snapshot = table.published();
     auto second = first;
     second.id = UINT32_MAX;
     if (table.insert(second) != 17) return false;
@@ -913,7 +952,11 @@ static bool checkPersonas() {
         second.id = 0;
         if (table.insert(second) || second.id != 501 + 10 * i) return false;
     }
-    return table.insert(second) == 28 && !table.find(1141);
+    if (table.insert(second) != 28 || table.find(1141) ||
+        table.published().size() != Table::capacity ||
+        snapshot.size() != 1 || snapshot.front().id != 511 || snapshot.front().uid != 501) return false;
+    table.count = Table::capacity + 1;
+    return table.published().empty() && !table.find(511);
 }
 
 static bool checkPeerRequirement() {
@@ -1166,7 +1209,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerImage()) return 12;
     if (!checkPreferenceWrite()) return 40;
     if (!checkBootOwners() || !checkBootSemaphores()) return 41;
-    if (!checkPersonas()) return 13;
+    if (!checkPersonas() || !checkPersonaPublication()) return 13;
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles()) return 15;
     if (!checkEmptyMarkers()) return 16;
