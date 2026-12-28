@@ -3,11 +3,12 @@
 #include "execution/windows_memory.hpp"
 #include <fstream>
 #include <iterator>
+#include <source_location>
 #include <thread>
 
 using namespace iuwp;
-static void require(bool value) {
-    if (!value) throw std::runtime_error("native mapping test failed");
+static void require(bool value, std::source_location loc = std::source_location::current()) {
+    if (!value) throw std::runtime_error("native mapping test failed at line " + std::to_string(loc.line()));
 }
 
 // Exercise the same guest addresses for sysctlbyname, CTL_NAME2OID and
@@ -390,6 +391,546 @@ static void checkTimezoneLinks() {
     fs::remove_all(root);
 }
 
+static void writeRawFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    require(bool(out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()))));
+}
+
+static std::vector<uint8_t> readRawFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    require(bool(in));
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+static void verifyPersistedFixture(const std::filesystem::path& root, const std::filesystem::path& volA,
+                                   const std::filesystem::path& volB,
+                                   const BootMemory::FileOwner& dirKey,
+                                   const BootMemory::FileOwner& zeroModeKey,
+                                   const BootMemory::FileOwner& aclChildKey,
+                                   const BootMemory::FileOwner& untrackedKey,
+                                   const BootMemory::FileOwner& volBKey) {
+    using namespace idroid::darwin;
+    auto makePaths = [&](const std::filesystem::path& data) {
+        Mounts p;
+        p.init = true;
+        p.sysroot = root;
+        p.systemData = data;
+        return p;
+    };
+
+    // Reload volA into a completely fresh BootMemory and verify exact round-trip.
+    auto reloaded = std::make_shared<BootMemory>();
+    Files rootFs, userFs;
+    auto pathsA = makePaths(volA);
+    rootFs.mount(pathsA);
+    userFs.mount(pathsA);
+    rootFs.setDataIdentity(reloaded, {});
+    Mounts::Credentials user{501, 501, 1, {501}};
+    userFs.setDataIdentity(reloaded, user);
+
+    // Ephemeral state must start clean after reload.
+    require(reloaded->count == 0 && reloaded->used == 0 && reloaded->semCount == 0 && reloaded->busy == 0);
+
+    // timezoneLinks: zoneinfo (1) + localtime (4) persisted; icutz (2) was unlinked before reload.
+    require(InterlockedCompareExchange(&reloaded->timezoneLinks, 0, 0) == (1 | 4));
+    stat64_ tzInfo{};
+    require(userFs.timezoneLinkStatus("/var/db/timezone/zoneinfo", tzInfo) && tzInfo.mode == 0120777);
+    require(!userFs.timezoneLinkStatus("/var/db/timezone/icutz", tzInfo));
+    require(userFs.timezoneLinkStatus("/var/db/timezone/localtime", tzInfo));
+    std::string_view linkTarget;
+    require(!userFs.readLink("/var/db/timezone/zoneinfo", AT_FDCWD_, linkTarget).error &&
+            linkTarget == "/usr/share/zoneinfo.default");
+
+    // Verify FileOwner entries directly.
+    {
+        BootMemory::Lock lock(*reloaded);
+        require(lock.owner != nullptr);
+
+        auto* d = reloaded->findOwner(dirKey);
+        require(d && d->uid == 64 && d->gid == 64 && d->modeSet && d->privateMode == 0750);
+        require(d->acl.gid == 299 && d->acl.rights == 0x62c && d->acl.children == 0x3ffe && !d->acl.inherited);
+        // backup[0]: zero-length present attribute.
+        require(d->backup[0].present && d->backup[0].length == 0);
+        // backup[1]: full 64-byte attribute.
+        require(d->backup[1].present && d->backup[1].length == 64);
+        for (uint8_t i = 0; i < 64; ++i) require(d->backup[1].bytes[i] == uint8_t(0xa0u + i));
+
+        // All 5 MCM ContainerIdentity keys round-trip accurately (including 0-byte and 512-byte values).
+        for (unsigned k = 0; k < BootMemory::identityKeys; ++k) {
+            auto* id = reloaded->identityFor(*d, k, false);
+            require(id && id->present);
+            const uint16_t expectedLen = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
+            require(id->length == expectedLen);
+            for (uint16_t b = 0; b < expectedLen; ++b)
+                require(id->bytes[b] == uint8_t((k * 31u + b) & 0xffu));
+        }
+
+        // chmod(0000) keeps modeSet == true and privateMode == 0.
+        auto* z = reloaded->findOwner(zeroModeKey);
+        require(z && z->uid == 0 && z->gid == 0 && z->modeSet && z->privateMode == 0 && z->hasMode());
+
+        // Inherited ACL on child directory preserved.
+        auto* c = reloaded->findOwner(aclChildKey);
+        require(c && c->uid == 501 && c->gid == 501 && c->acl.inherited &&
+                c->acl.gid == 299 && c->acl.rights == 0x3ffe && c->acl.children == 0x3ffe);
+
+        // Untracked mode (modeSet == false, privateMode == 0) preserved distinctly.
+        auto* u = reloaded->findOwner(untrackedKey);
+        require(u && u->uid == 33 && u->gid == 33 && !u->modeSet && u->privateMode == 0 && !u->hasMode());
+
+        // volB entry must NOT exist in volA.
+        require(!reloaded->findOwner(volBKey));
+    }
+
+    // Verify live VFS enforcement after reload (chmod(0), ACL grant, reserved file protection).
+    require(userFs.open("/var/db/persist/zero", O_RDONLY_).value == EACCES_);
+    require(userFs.open("/var/db/persist/dir", O_DIRECTORY_).value == EACCES_);
+    user.groups[1] = 299;
+    user.groupCount = 2;
+    userFs.setDataIdentity(reloaded, user);
+    auto allowedChild = userFs.open("/var/db/persist/dir/child", O_DIRECTORY_);
+    require(!allowedChild.error);
+    userFs.close(allowedChild.value);
+
+    // Guest (even uid 0) must not access or enumerate the persistence file.
+    require(rootFs.open("/private/var/.iuwp-boot-memory.bin", O_RDONLY_).value == EACCES_);
+    require(rootFs.open("/var/.IUWP-BOOT-MEMORY.BIN", O_RDONLY_).value == EACCES_);
+    require(rootFs.open("/var/.iuwp-boot-memory.bin.tmp.1.1", O_RDONLY_).value == EACCES_);
+    require(rootFs.change(Files::Change::unlink, "/var/.iuwp-boot-memory.bin", AT_FDCWD_).value == EACCES_);
+    require(rootFs.rename("/var/db/persist/zero", AT_FDCWD_, "/var/.iuwp-boot-memory.bin", AT_FDCWD_, 0).value == EACCES_);
+    auto varFd = rootFs.open("/private/var", O_DIRECTORY_);
+    require(!varFd.error);
+    std::vector<uint8_t> dirBuf(4096);
+    uint64_t cookie = 0;
+    auto list = rootFs.entries(varFd.value, dirBuf, cookie);
+    require(!list.error);
+    size_t pos = 0;
+    while (pos < list.value) {
+        uint16_t recLen = 0, nameLen = 0;
+        std::memcpy(&recLen, dirBuf.data() + pos + 16, 2);
+        std::memcpy(&nameLen, dirBuf.data() + pos + 18, 2);
+        std::string_view entry(reinterpret_cast<const char*>(dirBuf.data() + pos + 21), nameLen);
+        require(entry.find(".iuwp-boot-memory") == entry.npos);
+        pos += recLen;
+    }
+    rootFs.close(varFd.value);
+
+    // Verify volB isolation.
+    auto reloadedB = std::make_shared<BootMemory>();
+    Files rootB;
+    rootB.mount(makePaths(volB));
+    rootB.setDataIdentity(reloadedB, {});
+    require(InterlockedCompareExchange(&reloadedB->timezoneLinks, 0, 0) == 2);
+    {
+        BootMemory::Lock lock(*reloadedB);
+        require(reloadedB->ownerCount == 1);
+        auto* b = reloadedB->findOwner(volBKey);
+        require(b && b->uid == 501 && b->gid == 501 && b->modeSet && b->privateMode == 0640);
+        require(!reloadedB->findOwner(dirKey));
+        require(!reloadedB->findOwner(zeroModeKey));
+    }
+}
+
+static void checkBootMemoryPersistence() {
+    namespace fs = std::filesystem;
+    using namespace idroid::darwin;
+    auto root = fs::absolute("build") / ("persist-fixture-" + std::to_string(GetCurrentProcessId()));
+    fs::remove_all(root);
+    require(fs::create_directories(root));
+    auto volA = root / "volA";
+    auto volB = root / "volB";
+    auto volBad = root / "volBad";
+    auto volBounds = root / "volBounds";
+    for (auto& d : {volA, volB, volBad, volBounds}) require(fs::create_directories(d));
+    require(fs::create_directories(volA / "db/timezone"));
+    require(fs::create_directories(volB / "db/timezone"));
+    for (auto name : {"usr/share/zoneinfo.default/+VERSION", "usr/share/icu/icutzformat.txt",
+                      "usr/share/zoneinfo.default/America/Los_Angeles"}) {
+        fs::create_directories((root / name).parent_path());
+        require(bool(std::ofstream(root / name) << "fixture"));
+    }
+
+    // 1. No-op when --system-data is not set.
+    {
+        Files noData;
+        Mounts p;
+        p.init = true;
+        p.sysroot = root;
+        noData.mount(p);
+        auto pool = std::make_shared<BootMemory>();
+        noData.setDataIdentity(pool, {});
+        require(noData.persistDataIdentityLocked(true));
+        require(!fs::exists(BootMemoryPersistence::filePath(root)));
+    }
+
+    BootMemory::FileOwner dirKey{}, zeroModeKey{}, aclChildKey{}, untrackedKey{}, volBKey{};
+    {
+        Mounts pathsA;
+        pathsA.init = true;
+        pathsA.sysroot = root;
+        pathsA.systemData = volA;
+        auto poolA = std::make_shared<BootMemory>();
+        Files writer, userWriter;
+        writer.mount(pathsA);
+        userWriter.mount(pathsA);
+        writer.setDataIdentity(poolA, {});
+        Mounts::Credentials user{501, 501, 2, {501, 299}};
+        userWriter.setDataIdentity(poolA, user);
+
+        // Seed ephemeral state that MUST NOT be persisted.
+        {
+            BootMemory::Lock lock(*poolA);
+            require(lock.owner != nullptr);
+            std::memcpy(poolA->objects[0].name, "ephemeral", 10);
+            poolA->count = 1;
+            poolA->used = 4096;
+        }
+        {
+            BootMemory::Semaphore* sem = nullptr;
+            uint32_t g = 0;
+            require(BootSemaphores::open(*poolA, "/eph", BootSemaphores::oCreat, 0600, 1, 0, &g, 1, sem) == 0);
+        }
+
+        // Timezone links: create all 3, unlink icutz.
+        require(!writer.timezoneLink("/usr/share/zoneinfo.default", "/var/db/timezone/zoneinfo").error);
+        require(!writer.timezoneLink("/usr/share/icu", "/var/db/timezone/icutz").error);
+        require(!writer.timezoneLink("/var/db/timezone/zoneinfo/America/Los_Angeles", "/var/db/timezone/localtime").error);
+        require(!writer.change(Files::Change::unlink, "/var/db/timezone/icutz", AT_FDCWD_).error);
+
+        // Create dirs/files with chmod(0), ACLs, inherited ACLs, untracked mode, backup xattrs, and all 5 MCM keys.
+        require(!writer.change(Files::Change::mkdir, "/var/db/persist", AT_FDCWD_, 0755).error);
+        require(!writer.change(Files::Change::mkdir, "/var/db/persist/dir", AT_FDCWD_, 0750).error);
+        auto dirFd = writer.open("/var/db/persist/dir", O_DIRECTORY_);
+        require(!dirFd.error);
+        stat64_ info{};
+        require(!writer.stat(dirFd.value, info, &dirKey).error);
+        require(!writer.setDirectoryAcl(dirFd.value, BootMemory::GroupAcl{299, 0x62c, 0x3ffe}).error);
+        writer.close(dirFd.value);
+
+        require(!userWriter.change(Files::Change::mkdir, "/var/db/persist/dir/child", AT_FDCWD_, 0700).error);
+        auto childFd = userWriter.open("/var/db/persist/dir/child", O_DIRECTORY_);
+        require(!childFd.error);
+        require(!userWriter.stat(childFd.value, info, &aclChildKey).error);
+        userWriter.close(childFd.value);
+
+        auto zeroFd = writer.open("/var/db/persist/zero", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0644);
+        require(!zeroFd.error);
+        require(!writer.stat(zeroFd.value, info, &zeroModeKey).error);
+        require(!writer.setDataMode(zeroFd.value, 0).error);
+        writer.close(zeroFd.value);
+
+        auto untrackedFd = writer.open("/var/db/persist/untracked", O_CREAT_ | O_RDWR_);
+        require(!untrackedFd.error);
+        require(!writer.stat(untrackedFd.value, info, &untrackedKey).error);
+        writer.close(untrackedFd.value);
+
+        // Simulate Process::changeFileOwner + storedAttribute (backup[0..1] and all 5 MCM identity keys).
+        {
+            BootMemory::FileLock lock(*poolA);
+            require(lock.owner != nullptr);
+            auto* d = poolA->findOwner(dirKey);
+            require(d != nullptr);
+            d->uid = 64;
+            d->gid = 64;
+            d->backup[0].present = true;
+            d->backup[0].length = 0;
+            d->backup[1].present = true;
+            d->backup[1].length = 64;
+            for (uint8_t i = 0; i < 64; ++i) d->backup[1].bytes[i] = uint8_t(0xa0u + i);
+            for (unsigned k = 0; k < BootMemory::identityKeys; ++k) {
+                auto* id = poolA->identityFor(*d, k, true);
+                require(id != nullptr);
+                const uint16_t len = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
+                id->present = true;
+                id->length = len;
+                for (uint16_t b = 0; b < len; ++b) id->bytes[b] = uint8_t((k * 31u + b) & 0xffu);
+            }
+            // Exercise free-list reuse by inserting & removing on untrackedKey.
+            auto* u = poolA->findOwner(untrackedKey);
+            require(u != nullptr);
+            u->uid = 33;
+            u->gid = 33;
+            auto* tmpId = poolA->identityFor(*u, 2, true);
+            require(tmpId != nullptr);
+            tmpId->present = true;
+            tmpId->length = 4;
+            poolA->removeIdentity(*u, 2);
+            require(writer.persistDataIdentityLocked(true));
+        }
+
+        // Persist distinct state into volB.
+        Mounts pathsB;
+        pathsB.init = true;
+        pathsB.sysroot = root;
+        pathsB.systemData = volB;
+        auto poolB = std::make_shared<BootMemory>();
+        Files writerB;
+        writerB.mount(pathsB);
+        writerB.setDataIdentity(poolB, user);
+        auto bFd = writerB.open("/var/onlyB", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0640);
+        require(!bFd.error);
+        require(!writerB.stat(bFd.value, info, &volBKey).error);
+        writerB.close(bFd.value);
+        // Set timezone bit 2 on volB via root handle.
+        Files rootB;
+        rootB.mount(pathsB);
+        rootB.setDataIdentity(poolB, {});
+        require(!rootB.timezoneLink("/usr/share/icu", "/var/db/timezone/icutz").error);
+    }
+
+    // Drop a stale temp file beside volA's committed file to confirm cleanup.
+    const auto staleTmp = volA / L".iuwp-boot-memory.bin.tmp.99999.1";
+    writeRawFile(staleTmp, {'j', 'u', 'n', 'k'});
+    verifyPersistedFixture(root, volA, volB, dirKey, zeroModeKey, aclChildKey, untrackedKey, volBKey);
+    require(!fs::exists(staleTmp));
+
+    // Real cross-process round-trip: verify NTFS FILE_ID_INFO + creation time survive process exit.
+    {
+        wchar_t selfPath[MAX_PATH]{};
+        require(GetModuleFileNameW(nullptr, selfPath, MAX_PATH) != 0);
+        std::wstring cmd = L"\"" + std::wstring(selfPath) + L"\" --verify-persist \"" +
+                           root.native() + L"\" \"" + volA.native() + L"\" \"" + volB.native() + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof si;
+        PROCESS_INFORMATION pi{};
+        require(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+        require(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+        DWORD exitCode = 1;
+        require(GetExitCodeProcess(pi.hProcess, &exitCode) && exitCode == 0);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    // Deleting volA's persistence file must not affect volB.
+    const auto validBytes = readRawFile(BootMemoryPersistence::filePath(volA));
+    require(fs::remove(BootMemoryPersistence::filePath(volA)));
+    {
+        auto checkB = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volB, *checkB) == BootMemoryPersistence::Status::ok);
+        require(InterlockedCompareExchange(&checkB->timezoneLinks, 0, 0) == 2 && checkB->ownerCount == 1);
+    }
+
+    // 2. Corrupt / truncated / wrong-version / oversized / invalid-record rejection tests.
+    auto expectReject = [&](const std::vector<uint8_t>& blob) {
+        auto target = BootMemoryPersistence::filePath(volBad);
+        fs::remove_all(target);
+        writeRawFile(target, blob);
+        auto fresh = std::make_shared<BootMemory>();
+        const char* reason = nullptr;
+        auto status = BootMemoryPersistence::load(volBad, *fresh, &reason);
+        require(status == BootMemoryPersistence::Status::corrupt);
+        require(reason && *reason);
+        require(fresh->ownerCount == 0 && fresh->identityCount == 0 &&
+                InterlockedCompareExchange(&fresh->timezoneLinks, 0, 0) == 0);
+    };
+    auto copyHdr = [&](const std::vector<uint8_t>& src) {
+        BootMemoryPersistence::Header h{};
+        std::memcpy(&h, src.data(), sizeof h);
+        return h;
+    };
+    auto applyHdr = [&](std::vector<uint8_t>& dst, const BootMemoryPersistence::Header& h) {
+        std::memcpy(dst.data(), &h, sizeof h);
+    };
+    auto recomputeCrc = [&](std::vector<uint8_t>& dst) {
+        auto h = copyHdr(dst);
+        h.payloadSize = uint32_t(dst.size() - sizeof h);
+        h.checksum = BootMemoryPersistence::crc32(dst.data() + sizeof h, h.payloadSize);
+        applyHdr(dst, h);
+    };
+
+    // Copy volA's valid blob into volBad (different directory, same volume serial).
+    {
+        auto okPool = std::make_shared<BootMemory>();
+        writeRawFile(BootMemoryPersistence::filePath(volBad), validBytes);
+        require(BootMemoryPersistence::load(volBad, *okPool) == BootMemoryPersistence::Status::ok);
+    }
+
+    // Bad magic, version, headerSize, reserved, volumeSerial, timezoneLinks, ownerCount, identityCount.
+    { auto b = validBytes; b[0] ^= 0xff; expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.headerSize = 44; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.reserved = 1; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.volumeSerial ^= 1; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.timezoneLinks = 8; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.ownerCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = validBytes; auto h = copyHdr(b); h.identityCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
+    // Checksum mismatch (single flipped bit in payload).
+    { auto b = validBytes; b.back() ^= 1; expectReject(b); }
+    // Truncated header, truncated payload, trailing byte.
+    { std::vector<uint8_t> b(validBytes.begin(), validBytes.begin() + 16); expectReject(b); }
+    { std::vector<uint8_t> b(validBytes.begin(), validBytes.end() - 1); expectReject(b); }
+    { auto b = validBytes; b.push_back(0); expectReject(b); }
+    { auto b = validBytes; b.push_back(0); recomputeCrc(b); auto h = copyHdr(b); h.payloadSize -= 1; applyHdr(b, h); expectReject(b); }
+    // Oversized file (> maxPersistedBytes).
+    {
+        std::vector<uint8_t> big(BootMemoryPersistence::maxPersistedBytes + 1, 0);
+        expectReject(big);
+    }
+    // Invalid trailing payload byte with matching header payloadSize + CRC.
+    {
+        auto b = validBytes;
+        b.push_back(0x42);
+        recomputeCrc(b);
+        expectReject(b);
+    }
+    // Directory at persistence file path must be rejected cleanly.
+    {
+        auto target = BootMemoryPersistence::filePath(volBad);
+        fs::remove_all(target);
+        require(fs::create_directory(target));
+        auto fresh = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *fresh) == BootMemoryPersistence::Status::corrupt);
+        require(fresh->ownerCount == 0);
+        fs::remove_all(target);
+    }
+
+    // 3. Synthetic payload validation: invalid privateMode, modeSet mismatch, ACL bits, duplicate owner/identity,
+    //    out-of-bounds identity index, invalid backup/identity length.
+    uint64_t badSerial = 0;
+    require(BootMemoryPersistence::directoryVolumeSerial(volBad, badSerial));
+    auto makeSynthetic = [&](uint32_t ownerCount, uint32_t idCount, const std::vector<uint8_t>& payload) {
+        std::vector<uint8_t> blob(sizeof(BootMemoryPersistence::Header) + payload.size());
+        BootMemoryPersistence::Header h{};
+        std::memcpy(h.magic, BootMemoryPersistence::magic, sizeof h.magic);
+        h.version = BootMemoryPersistence::formatVersion;
+        h.headerSize = sizeof h;
+        h.payloadSize = uint32_t(payload.size());
+        h.checksum = BootMemoryPersistence::crc32(payload.data(), payload.size());
+        h.volumeSerial = badSerial;
+        h.ownerCount = ownerCount;
+        h.identityCount = idCount;
+        std::memcpy(blob.data(), &h, sizeof h);
+        if (!payload.empty()) std::memcpy(blob.data() + sizeof h, payload.data(), payload.size());
+        return blob;
+    };
+    auto appendOwner = [&](std::vector<uint8_t>& p, uint8_t idByte, uint32_t uid, uint32_t gid,
+                           uint16_t mode, uint8_t flags, uint32_t aclRights = 0) {
+        BootMemoryPersistence::appendVal(p, badSerial);
+        for (int i = 0; i < 16; ++i) p.push_back(i == 0 ? idByte : 0);
+        int64_t created = 123456;
+        BootMemoryPersistence::appendVal(p, created);
+        BootMemoryPersistence::appendVal(p, uid);
+        BootMemoryPersistence::appendVal(p, gid);
+        BootMemoryPersistence::appendVal(p, mode);
+        BootMemoryPersistence::appendVal(p, flags);
+        uint8_t reserved = 0;
+        BootMemoryPersistence::appendVal(p, reserved);
+        if (flags & BootMemoryPersistence::flagHasAcl) {
+            uint32_t aclGid = 299, aclChildren = 0;
+            BootMemoryPersistence::appendVal(p, aclGid);
+            BootMemoryPersistence::appendVal(p, aclRights);
+            BootMemoryPersistence::appendVal(p, aclChildren);
+        }
+    };
+    { std::vector<uint8_t> p; appendOwner(p, 1, 0, 0, 01777, BootMemoryPersistence::flagModeSet); expectReject(makeSynthetic(1, 0, p)); }
+    { std::vector<uint8_t> p; appendOwner(p, 1, 0, 0, 0644, 0); expectReject(makeSynthetic(1, 0, p)); }
+    { std::vector<uint8_t> p; appendOwner(p, 1, 0, 0, 0, BootMemoryPersistence::flagHasAcl, 1u); expectReject(makeSynthetic(1, 0, p)); }
+    { std::vector<uint8_t> p; appendOwner(p, 1, 0, 0, 0, BootMemoryPersistence::flagAclInherited); expectReject(makeSynthetic(1, 0, p)); }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, BootMemoryPersistence::flagBackup0);
+        p.push_back(65); // > 64 bytes
+        expectReject(makeSynthetic(1, 0, p));
+    }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        appendOwner(p, 1, 0, 0, 0, 0); // duplicate owner
+        expectReject(makeSynthetic(2, 0, p));
+    }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        uint32_t ownerIdx = 1; // out of bounds
+        uint16_t keyIdx = 0, len = 0;
+        BootMemoryPersistence::appendVal(p, ownerIdx);
+        BootMemoryPersistence::appendVal(p, keyIdx);
+        BootMemoryPersistence::appendVal(p, len);
+        expectReject(makeSynthetic(1, 1, p));
+    }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        uint32_t ownerIdx = 0;
+        uint16_t keyIdx = 5, len = 0; // keyIndex >= 5
+        BootMemoryPersistence::appendVal(p, ownerIdx);
+        BootMemoryPersistence::appendVal(p, keyIdx);
+        BootMemoryPersistence::appendVal(p, len);
+        expectReject(makeSynthetic(1, 1, p));
+    }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        uint32_t ownerIdx = 0;
+        uint16_t keyIdx = 0, len = 513; // > 512 bytes
+        BootMemoryPersistence::appendVal(p, ownerIdx);
+        BootMemoryPersistence::appendVal(p, keyIdx);
+        BootMemoryPersistence::appendVal(p, len);
+        expectReject(makeSynthetic(1, 1, p));
+    }
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        for (int dup = 0; dup < 2; ++dup) {
+            uint32_t ownerIdx = 0;
+            uint16_t keyIdx = 1, len = 0;
+            BootMemoryPersistence::appendVal(p, ownerIdx);
+            BootMemoryPersistence::appendVal(p, keyIdx);
+            BootMemoryPersistence::appendVal(p, len);
+        }
+        expectReject(makeSynthetic(1, 2, p));
+    }
+
+    // 4. Full pool-bounds test (exact ownerLimit = 8192 owners and 8192 identities).
+    {
+        uint64_t serial = 0;
+        require(BootMemoryPersistence::directoryVolumeSerial(volBounds, serial));
+        auto full = std::make_shared<BootMemory>();
+        for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+            BootMemory::FileOwner key{};
+            key.id.VolumeSerialNumber = serial;
+            std::memcpy(key.id.FileId.Identifier, &i, sizeof i);
+            key.created = 900000 + int64_t(i);
+            key.uid = 501;
+            key.gid = 501;
+            key.modeSet = (i & 1) != 0;
+            key.privateMode = key.modeSet ? uint16_t(i & 0777u) : 0;
+            auto* inserted = full->insertOwner(key);
+            require(inserted != nullptr);
+            auto* id = full->identityFor(*inserted, i % BootMemory::identityKeys, true);
+            require(id != nullptr);
+            id->present = true;
+            id->length = 4;
+            std::memcpy(id->bytes, &i, 4);
+        }
+        BootMemory::FileOwner extra{};
+        extra.id.VolumeSerialNumber = serial;
+        extra.created = 1;
+        require(!full->insertOwner(extra));
+        require(BootMemoryPersistence::save(volBounds, *full, true));
+
+        auto reloadedFull = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBounds, *reloadedFull) == BootMemoryPersistence::Status::ok);
+        require(reloadedFull->ownerCount == BootMemory::ownerLimit);
+        require(reloadedFull->identityCount == BootMemory::ownerLimit);
+        for (uint32_t i : {0u, 1u, 4095u, BootMemory::ownerLimit - 1}) {
+            BootMemory::FileOwner probe{};
+            probe.id.VolumeSerialNumber = serial;
+            std::memcpy(probe.id.FileId.Identifier, &i, sizeof i);
+            probe.created = 900000 + int64_t(i);
+            auto* found = reloadedFull->findOwner(probe);
+            require(found && found->uid == 501 && found->modeSet == ((i & 1) != 0));
+            auto* id = reloadedFull->identityFor(*found, i % BootMemory::identityKeys, false);
+            uint32_t tag = 0;
+            require(id && id->present && id->length == 4);
+            std::memcpy(&tag, id->bytes, 4);
+            require(tag == i);
+        }
+    }
+
+    fs::remove_all(root);
+}
+
 static void checkKernelEvents(const Image& image, Bytes bytes) {
     {
         using namespace std::chrono_literals;
@@ -653,7 +1194,43 @@ static void checkImmutableRanges() {
     require(DeleteFileW(file));
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 5 && std::string_view(argv[1]) == "--verify-persist") {
+        namespace fs = std::filesystem;
+        using namespace idroid::darwin;
+        Mounts p;
+        p.init = true;
+        p.sysroot = fs::path(argv[2]);
+        p.systemData = fs::path(argv[3]);
+        auto pool = std::make_shared<BootMemory>();
+        Files fsRoot, fsUser;
+        fsRoot.mount(p);
+        fsUser.mount(p);
+        fsRoot.setDataIdentity(pool, {});
+        Mounts::Credentials user{501, 501, 1, {501}};
+        fsUser.setDataIdentity(pool, user);
+        require(InterlockedCompareExchange(&pool->timezoneLinks, 0, 0) == (1 | 4));
+        require(fsUser.open("/var/db/persist/zero", O_RDONLY_).value == EACCES_);
+        require(fsUser.open("/var/db/persist/dir", O_DIRECTORY_).value == EACCES_);
+        auto dirFd = fsRoot.open("/var/db/persist/dir", O_DIRECTORY_);
+        require(!dirFd.error);
+        BootMemory::FileOwner key{};
+        stat64_ info{};
+        require(!fsRoot.stat(dirFd.value, info, &key).error);
+        fsRoot.close(dirFd.value);
+        {
+            BootMemory::Lock lock(*pool);
+            auto* owner = pool->findOwner(key);
+            require(owner && owner->uid == 64 && owner->gid == 64 && owner->modeSet && owner->privateMode == 0750);
+            require(owner->backup[1].present && owner->backup[1].length == 64);
+            auto* id4 = pool->identityFor(*owner, 4, false);
+            require(id4 && id4->present && id4->length == 512 && id4->bytes[511] == uint8_t((4u * 31u + 511u) & 0xffu));
+        }
+        auto poolB = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(fs::path(argv[4]), *poolB) == BootMemoryPersistence::Status::ok);
+        require(InterlockedCompareExchange(&poolB->timezoneLinks, 0, 0) == 2 && poolB->ownerCount == 1);
+        return 0;
+    }
     checkImmutableRanges();
     {
         auto thread = GetCurrentThread();
@@ -810,6 +1387,7 @@ int main() {
     require(objcFatalLine(exception + std::string(1024, 'x')).empty());
     require(objcFatalLine("regular stderr\n").empty());
     checkTimezoneLinks();
+    checkBootMemoryPersistence();
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);

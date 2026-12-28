@@ -1977,6 +1977,7 @@ class Process {
         }
         if (uid != UINT32_MAX) owner->uid = uid;
         if (gid != UINT32_MAX) owner->gid = gid;
+        files.persistDataIdentityLocked(true);
         return {0};
     }
 
@@ -2028,9 +2029,11 @@ class Process {
                 auto destination = attribute(true);
                 if (!destination) return {ENOSPC_, true};
                 *destination = value;
+                files.persistDataIdentityLocked(true);
             } else if (remove) {
                 if constexpr (identity) pool->removeIdentity(*owner, index);
                 else *existing = {};
+                files.persistDataIdentityLocked(true);
             } else value = *existing;
         }
         if (set || remove) {

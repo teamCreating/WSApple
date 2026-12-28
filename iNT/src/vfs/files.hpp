@@ -182,7 +182,15 @@ public:
     Files() = default;
     Files(const Files&) = delete;
     Files& operator=(const Files&) = delete;
-    ~Files() { while (!files.empty()) close(files.begin()->first); }
+    ~Files() {
+        while (!files.empty()) close(files.begin()->first);
+        if (bootData && hasSystemData() && mounts.init && !mounts.systemParent &&
+            InterlockedCompareExchange(&bootData->persistedDirty, 0, 0)) {
+            BootMemory::FileLock lock(*bootData);
+            if (lock.owner && InterlockedCompareExchange(&bootData->persistedDirty, 0, 0))
+                BootMemoryPersistence::save(mounts.systemData, *bootData, true);
+        }
+    }
     void mount(const Mounts& paths) {
         if (!paths.fileLimits.valid()) throw std::runtime_error("invalid guest file limits");
         mountRoots.clear();
@@ -387,6 +395,11 @@ private:
             }
         }
         if (name.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+        if (hasSystemData() && within(name, Mounts::systemDataRoot)) {
+            auto relative = dataRelative(name);
+            auto first = relative.substr(0, relative.find('/'));
+            if (BootMemoryPersistence::isReservedHostName(first)) return {EACCES_, true};
+        }
         if (hasSystemData() && within(name, Mounts::systemDataRoot) && mounts.credentials.uid &&
             mounts.credentials.uid != 64) {
             // Keep the private system daemon's directory out of unrelated
@@ -508,7 +521,10 @@ public:
             auto attrs = GetFileAttributesW(host.c_str());
             if (attrs == INVALID_FILE_ATTRIBUTES) return {ENOENT_, true};
             if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {ENOTDIR_, true};
+            BootMemory::FileLock lock(*bootData);
+            if (!lock.owner) return {EAGAIN_, true};
             if (InterlockedOr(&bootData->timezoneLinks, zone.bit) & zone.bit) return {EEXIST_, true};
+            persistDataIdentityLocked(true);
             return {0};
         }
         return {ENOTSUP_, true};
@@ -535,6 +551,7 @@ public:
         }
         owner->privateMode = mode & 0777;
         owner->modeSet = true;
+        persistDataIdentityLocked(true);
         return {0};
     }
     using GroupAcl = BootMemory::GroupAcl;
@@ -556,6 +573,7 @@ public:
             if (!owner) return {ENOSPC_, true};
         }
         owner->acl = acl;
+        persistDataIdentityLocked(true);
         return {0};
     }
     mutations::DirectoryCheck directoryCheck(uint32_t mutation, GroupAcl* inherited = nullptr) const {
@@ -588,7 +606,12 @@ public:
         if (systemTimezone && bootData && operation == Change::unlink && !mounts.credentials.uid) {
             for (auto zone : zones) {
                 if (path != zone.path && path != zone.path.substr(8)) continue;
-                if (InterlockedAnd(&bootData->timezoneLinks, ~zone.bit) & zone.bit) return {0};
+                BootMemory::FileLock lock(*bootData);
+                if (!lock.owner) return {EAGAIN_, true};
+                if (InterlockedAnd(&bootData->timezoneLinks, ~zone.bit) & zone.bit) {
+                    persistDataIdentityLocked(true);
+                    return {0};
+                }
             }
         }
         std::string name;
@@ -621,6 +644,7 @@ public:
             key.acl = inherited;
             key.privateMode = mode.value_or(0);
             bootData->insertOwner(key);
+            persistDataIdentityLocked(false);
             return {0};
         }
         auto action = operation == Change::mkdir ? dataMkdir : operation == Change::rmdir ? dataRmdir : dataUnlink;
@@ -770,6 +794,21 @@ public:
     void setDataIdentity(std::shared_ptr<BootMemory> pool, const Mounts::Credentials& credentials) {
         bootData = std::move(pool);
         mounts.credentials = credentials;
+        if (bootData && hasSystemData() && mounts.init && !mounts.systemParent &&
+            !InterlockedCompareExchange(&bootData->persistedLoaded, 0, 0)) {
+            BootMemory::FileLock lock(*bootData);
+            if (lock.owner && !bootData->persistedLoaded) {
+                BootMemoryPersistence::load(mounts.systemData, *bootData);
+                InterlockedExchange(&bootData->persistedLoaded, 1);
+            }
+        }
+    }
+    // Caller holds BootMemory::FileLock. Commits BootMemory changes atomically
+    // into the mounted --system-data volume (no-op without --system-data).
+    bool persistDataIdentityLocked(bool durable) {
+        if (!bootData || !hasSystemData()) return true;
+        InterlockedExchange(&bootData->persistedDirty, 1);
+        return BootMemoryPersistence::save(mounts.systemData, *bootData, durable);
     }
     Result prepareSystemKeychainDirectory() {
         using namespace idroid::darwin;
@@ -1024,6 +1063,7 @@ public:
                     key.privateMode = privateMode.value_or(0);
                     // Capacity was reserved above while holding the same lock.
                     bootData->insertOwner(key);
+                    persistDataIdentityLocked(false);
                 }
             }
             if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) flags |= O_DIRECTORY_;
@@ -1794,6 +1834,11 @@ public:
             }
             auto leaf = std::wstring_view(reinterpret_cast<const wchar_t*>(record.data() + header),
                                           entry.FileNameLength / sizeof(wchar_t));
+            if (hasSystemData() && file.name == Mounts::systemDataRoot &&
+                BootMemoryPersistence::isReservedWide(leaf)) {
+                dir.offset += step;
+                continue;
+            }
             std::wstring scene;
             if (systemDataFile(fd) && mutations::sceneName(leaf, mutations::sceneSeparator)) {
                 scene = leaf;
