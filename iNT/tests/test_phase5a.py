@@ -1150,6 +1150,7 @@ class BootEvidence(unittest.TestCase):
                 data = self.evidence / "var"
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
+            self.assertEqual(env.get("IUWP_BOOT_CPU_HEADROOM"), "1" if "--boot-cpu-headroom" in extra else None)
             if "--boot-metrics" in extra:
                 self.assertNotIn("--trace", command)
                 self.assertEqual(env["IUWP_BOOT_METRICS"], "1")
@@ -1201,9 +1202,18 @@ class BootEvidence(unittest.TestCase):
             code = phase5a.main([*self.args, *extra])
         return code, json.loads((self.evidence / "phase5a.json").read_text(encoding="utf-8"))
 
+    def test_cpu_headroom_requires_explicit_host_option(self):
+        with patch.dict(phase5a.os.environ, IUWP_BOOT_IPC_RESERVE="1"):
+            _, report = self.run_collector("--boot-cpu-headroom")
+        self.assertTrue(report["bootCpuHeadroomRequested"])
+        self.assertTrue(report["bootIpcReserveRequested"])
+        self.assertEqual(report["evidenceMode"], "trace")
+        self.assertFalse(report["systemEnv"])
+        self.assertEqual(report["bootClockDivisor"], 1)
+
     def test_boot_metrics_is_host_only_and_keeps_full_policy(self):
         with patch.dict(phase5a.os.environ, IUWP_PROFILE_GUEST="1", IUWP_BOOT_ROUTE_ID="abc",
-                        IUWP_BOOT_ROUTE_FILE="test"):
+                        IUWP_BOOT_ROUTE_FILE="test", IUWP_BOOT_CPU_HEADROOM="1"):
             _, report = self.run_collector("--boot-metrics")
         self.assertEqual(report["evidenceMode"], "metrics")
         self.assertFalse(report["disableMissingJobs"])

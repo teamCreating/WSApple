@@ -934,7 +934,10 @@ public:
         else process.load(image, file, args, paths);
         if (timed && (trace || metrics)) system_process::workerLoad.report(paths, engineStart, loadStart);
         process.profileRenames(profileProvider);
-        system_process::BootThreadPriority bootPriority(process.bootRole(), trace);
+        const auto role = process.bootRole();
+        system_process::BootThreadPriority bootPriority(role, trace);
+        system_process::BootCpuPlacement placement(process.bootCpuHeadroomEnabled(), role,
+                                                   paths.signing.serviceProxy, trace);
         // Unicorn copied every segment. Shared cache faults use separate
         // file handles, and a later exec prepares its own replacement.
         if (disposable && disposable->data() == file.data() && disposable->size() == file.size()) {

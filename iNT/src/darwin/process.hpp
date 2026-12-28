@@ -150,6 +150,7 @@ class Process {
     uint32_t* dirtyStatus = nullptr;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
+    bool cpuHeadroom = false;
     system_process::IdleWorkingSet idleWorkingSet;
     uint64_t nextCoalition = 2; // COALITION_ID_KERNEL is reserved.
     std::filesystem::path processRoot;
@@ -3456,6 +3457,7 @@ public:
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
     void profileRenames(bool enabled) { measureRename = enabled; }
     const mutations::RenameTiming& renameTiming() const { return lastRename; }
+    bool bootCpuHeadroomEnabled() const { return cpuHeadroom; }
     system_process::BootRole bootRole() const {
         using Role = system_process::BootRole;
         if (!children || children->limit() <= 64) return Role::ordinary;
@@ -3883,9 +3885,12 @@ public:
                     }
                     // Dependencies of the display handshake and application map.
                     if (paths.systemService && children && children->limit() > 64 &&
-                        hardware == Sysctls::Hardware::d27ap)
+                        hardware == Sysctls::Hardware::d27ap) {
+                        cpuHeadroom = paths.systemParent == 1 && system_process::bootCpuHeadroom() &&
+                                      system_process::BootCpuPlacement::available();
                         idleWorkingSet.role = system_process::expandedServiceRole(
-                            executablePath, paths.signing, *credentials);
+                            executablePath, paths.signing, *credentials, cpuHeadroom);
+                    }
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&

@@ -2387,6 +2387,8 @@ def main(argv=None):
     parser.add_argument("--timeout-ms", type=int, default=120000)
     parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
     parser.add_argument("--boot-process-limit", type=int, default=24)
+    parser.add_argument("--boot-cpu-headroom", action="store_true",
+                        help="opt in to translator thread placement for expanded eight-CPU x64 boots")
     parser.add_argument("--boot-metrics", action="store_true",
                         help="diagnostic host timings without per-call trace (not eligible for acceptance)")
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
@@ -2478,6 +2480,8 @@ def main(argv=None):
         elif not args.window or args.capture_window_frame:
             command.extend(["--frame", folder / "panel.bmp"])
     report = {"command": list(map(str, command)), "network": args.network, "runtimeExitCode": None,
+              "bootCpuHeadroomRequested": args.boot_cpu_headroom,
+              "bootIpcReserveRequested": os.environ.get("IUWP_BOOT_IPC_RESERVE") == "1",
               "bootMode": args.boot_mode, "evidenceMode": "metrics" if args.boot_metrics else "trace",
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
@@ -2633,6 +2637,9 @@ def main(argv=None):
                         env = os.environ.copy()
                         env.pop("IUWP_SUPERVISED", None)
                         env.pop("IUWP_BOOT_IPC_TRACE", None)
+                        env.pop("IUWP_BOOT_CPU_HEADROOM", None)
+                        if args.boot_cpu_headroom:
+                            env["IUWP_BOOT_CPU_HEADROOM"] = "1"
                         env.pop("IUWP_BOOT_METRICS", None)
                         if args.boot_metrics:
                             for key in ("IUWP_PROFILE_GUEST", "IUWP_BOOT_ROUTE_ID", "IUWP_BOOT_ROUTE_FILE"):

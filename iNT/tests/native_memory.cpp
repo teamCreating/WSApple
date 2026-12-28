@@ -1688,6 +1688,31 @@ int main(int argc, char** argv) {
             require(GetThreadPriority(thread) == original);
         }
         {
+            using namespace system_process;
+            GROUP_AFFINITY initial{};
+            require(GetThreadGroupAffinity(thread, &initial));
+            auto mask = [&] {
+                GROUP_AFFINITY group{};
+                require(GetThreadGroupAffinity(thread, &group));
+                return group.Mask;
+            };
+            const bool supported = BootCpuPlacement::available();
+            {
+                BootCpuPlacement disabled(false, BootRole::ordinary, false, false);
+                BootCpuPlacement proxy(true, BootRole::ordinary, true, false);
+                BootCpuPlacement provider(true, BootRole::indexProvider, false, false);
+                BootCpuPlacement display(true, BootRole::display, false, false);
+                require(mask() == initial.Mask);
+            }
+            {
+                BootCpuPlacement active(true, BootRole::ordinary, false, false);
+                require(mask() == (supported ? 0xfe : initial.Mask));
+                require(!BootCpuPlacement::available());
+                BootCpuPlacement restricted(true, BootRole::ordinary, false, false);
+                require(mask() == (supported ? 0xfe : initial.Mask));
+            }
+            require(mask() == initial.Mask);
+            require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority ordinary(system_process::BootRole::ordinary, false);
             require(GetThreadPriority(thread) == original);
         }
@@ -1725,6 +1750,26 @@ int main(int argc, char** argv) {
         who = Mounts::Credentials{501, 501, 1, {501}};
         require(role() == BootRole::ordinary);
         require(expandedServiceRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
+        {
+            auto provider = signing;
+            constexpr auto path = "/usr/libexec/MobileGestaltHelper";
+            provider.identifier = "com.apple.MobileGestaltHelper";
+            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+            provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+            require(expandedServiceRole(path, provider, who, true) == BootRole::indexProvider);
+            require(expandedServiceRole("/tmp/MobileGestaltHelper", provider, who, true) == BootRole::ordinary);
+            auto other = who;
+            other.uid = other.gid = 0;
+            require(expandedServiceRole(path, provider, other, true) == BootRole::ordinary);
+            other.uid = who.uid;
+            require(expandedServiceRole(path, provider, other, true) == BootRole::ordinary);
+            provider.serviceProxy = true;
+            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+            provider.serviceProxy = false;
+            provider.identifier = "com.apple.other";
+            require(expandedServiceRole(path, provider, who, true) == BootRole::ordinary);
+        }
         {
             auto provider = signing;
             provider.identifier = "com.apple.biomed";

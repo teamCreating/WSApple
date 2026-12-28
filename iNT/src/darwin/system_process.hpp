@@ -85,7 +85,7 @@ inline bool containerManager(std::string_view path, const Mounts::Signing& signi
 }
 
 inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing& signing,
-                                     const Mounts::Credentials& credentials) {
+                                     const Mounts::Credentials& credentials, bool headroom = false) {
     if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform) ||
         credentials.uid != credentials.gid) return BootRole::ordinary;
     if (path == "/usr/libexec/lsd" && signing.identifier == "com.apple.lsd" && credentials.uid == 501)
@@ -95,6 +95,11 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     // Both indexers synchronously query these services during initial
     // registration. Match the signed image after xpcproxy has exec'd.
     constexpr auto trusted = codesign::bootStatusSigned | codesign::bootStatusValid;
+    // LaunchServices repeatedly waits for device property replies during
+    // registration. Keep this receiver with the other verified providers.
+    if (headroom && (signing.flags & trusted) == trusted && credentials.uid == 501 &&
+        path == "/usr/libexec/MobileGestaltHelper" && signing.identifier == "com.apple.MobileGestaltHelper")
+        return BootRole::indexProvider;
     // Full notification and logging queues block unrelated services during
     // boot. Give their verified receivers the existing provider time slice.
     if ((signing.flags & trusted) == trusted &&
@@ -117,6 +122,41 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
         return BootRole::indexProvider;
     return BootRole::ordinary;
 }
+
+// This optional placement was measured on an unrestricted eight-logical-CPU
+// x64 host. Respect a caller's process or thread affinity and other topologies.
+inline bool bootCpuHeadroom() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"IUWP_BOOT_CPU_HEADROOM", value, 2) == 1 && value[0] == L'1';
+}
+
+class BootCpuPlacement {
+    DWORD_PTR saved = 0;
+public:
+    static bool available() {
+#if defined(_M_X64) || defined(__x86_64__)
+        DWORD_PTR process = 0, system = 0;
+        GROUP_AFFINITY thread{};
+        return GetProcessAffinityMask(GetCurrentProcess(), &process, &system) &&
+               GetThreadGroupAffinity(GetCurrentThread(), &thread) &&
+               process == 0xff && system == process && thread.Mask == process && thread.Group == 0;
+#else
+        return false;
+#endif
+    }
+    BootCpuPlacement(bool enabled, BootRole role, bool proxy, bool trace) {
+        if (!enabled || role != BootRole::ordinary || proxy || !available()) return;
+        // Keep one logical CPU available to Windows, IPC and synchronous
+        // providers. Leave the process mask and guest priority policy alone.
+        saved = SetThreadAffinityMask(GetCurrentThread(), 0xfe);
+        if (trace) std::fprintf(stderr, "boot-cpu-headroom applied=%d\n", int(saved != 0));
+    }
+    BootCpuPlacement(const BootCpuPlacement&) = delete;
+    BootCpuPlacement& operator=(const BootCpuPlacement&) = delete;
+    ~BootCpuPlacement() {
+        if (saved) SetThreadAffinityMask(GetCurrentThread(), saved);
+    }
+};
 
 class BootThreadPriority {
     bool raised = false;
@@ -1405,6 +1445,11 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
+
+        if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
+            environment += L"IUWP_BOOT_CPU_HEADROOM=1";
+            environment.push_back(0);
+        }
 
         // Keep guest PC sampling out of the low-rate mode.
         if ((trace || bootMetrics()) && !application) {
