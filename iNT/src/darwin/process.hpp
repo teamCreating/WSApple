@@ -1976,7 +1976,8 @@ class Process {
         return {0};
     }
 
-    Result backupAttribute(uint64_t fd, unsigned index, const Args& a, bool set, bool remove) {
+    template<bool identity>
+    Result storedAttribute(uint64_t fd, unsigned index, const Args& a, bool set, bool remove) {
         using namespace idroid::darwin;
         if (files.readOnlyMount(fd)) return {uint32_t(set || remove ? EROFS_ : ENOTSUP_), true};
         if (!files.systemDataFile(fd)) return {ENOTSUP_, true};
@@ -1984,12 +1985,16 @@ class Process {
         stat64_ data{};
         auto result = files.stat(fd, data, &key);
         if (result.error) return result;
-        BootMemory::FileOwner::Attribute value{};
+        if constexpr (identity) {
+            if ((data.mode & 0170000) != 0040000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
+        }
+        using Value = std::conditional_t<identity, BootMemory::ContainerIdentity, BootMemory::FileOwner::Attribute>;
+        Value value{};
         if (set) {
             if (a[3] > sizeof value.bytes) return {ENOTSUP_, true};
             if (a[3] && !copyIn(a[2], value.bytes, a[3])) return {EFAULT_, true};
             value.present = true;
-            value.length = uint8_t(a[3]);
+            value.length = decltype(value.length)(a[3]);
         }
         {
             auto pool = children->sharedMemory();
@@ -1999,7 +2004,13 @@ class Process {
             // The default uid reported by stat is caller-relative. Do not
             // infer ownership from it or publish metadata on behalf of it.
             if (credentials->uid && (!owner || owner->uid != credentials->uid)) return {EACCES_, true};
-            bool present = owner && owner->backup[index].present;
+            auto attribute = [&]() -> Value& {
+                if constexpr (identity) return pool->identities[owner - pool->owners];
+                else return owner->backup[index];
+            };
+            // Never create an ownership record as a side effect of MCM metadata.
+            if (identity && !owner && set) return {EACCES_, true};
+            bool present = owner && attribute().present;
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
             if (present && set && (a[5] & 2)) return {EEXIST_, true};
             if (!owner) {
@@ -2008,8 +2019,8 @@ class Process {
                 owner->uid = credentials->uid;
                 owner->gid = credentials->gid;
             }
-            if (set || remove) owner->backup[index] = value;
-            else value = owner->backup[index];
+            if (set || remove) attribute() = value;
+            else value = attribute();
         }
         if (set || remove) {
             vnodes.fileChanged(files, fd, VnodeWatch::attributed);
@@ -2022,50 +2033,39 @@ class Process {
         return {value.length};
     }
 
-    Result pathExtendedAttribute(const Args& a, bool set, bool remove) {
+    Result extendedAttribute(const Args& a, bool byPath, bool set, bool remove) {
         using namespace idroid::darwin;
-        if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+        const bool system = children && credentials && files.systemMode();
+        if (!system && (byPath || set || remove)) return {ENOSYS_, true};
         constexpr uint32_t noFollow = 1, create = 2, replace = 4, showCompression = 0x20;
         const bool getting = !set && !remove;
         auto flags = uint32_t(remove ? a[2] : a[5]);
         if ((!remove && uint32_t(a[4])) ||
-            (flags & ~(noFollow | (set ? create | replace : 0) | (getting ? showCompression : 0))) ||
+            (flags & ~((byPath ? noFollow : 0) | (set ? create | replace : 0) | (getting ? showCompression : 0))) ||
             ((flags & create) && (flags & replace))) return {EINVAL_, true};
         std::string name;
         auto read = copyPath(a[1], name, 128, false);
         if (read.error) return read;
         if (name.empty()) return {EINVAL_, true};
-        unsigned index;
-        bool backup = false;
-        if (name == "com.apple.metadata:com_apple_backup_excludeItem") { index = 0; backup = true; }
-        else if (name == "com.apple.MobileBackup") { index = 1; backup = true; }
-        else if (!getting) return {ENOTSUP_, true};
-        auto fd = openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true);
-        if (fd.error) return fd;
-        auto result = backup ? backupAttribute(fd.value, index, a, set, remove) : Result{ENOATTR_, true};
-        files.close(fd.value);
-        return result;
-    }
-
-    Result fileGetExtendedAttribute(const Args& a) {
-        using namespace idroid::darwin;
-        // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY, RESOLVE_BENEATH,
-        // and write-only CREATE/REPLACE flags on fgetxattr; only XATTR_SHOWCOMPRESSION (0x20) is valid.
-        if (uint32_t(a[4]) || (uint32_t(a[5]) & ~uint32_t(0x20))) return {EINVAL_, true};
-        std::string name;
-        auto read = copyPath(a[1], name, 128, false);
-        if (read.error) return read;
-        if (name.empty()) return {EINVAL_, true};
-        if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
-        if (children && credentials && files.systemMode()) {
-            if (name == "com.apple.metadata:com_apple_backup_excludeItem")
-                return backupAttribute(a[0], 0, a, false, false);
-            if (name == "com.apple.MobileBackup")
-                return backupAttribute(a[0], 1, a, false, false);
+        if (!byPath) {
+            if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
         }
-        // Absent extended attributes on regular files/directories report ENOATTR (93),
-        // matching APFS (e.g. Security checking "com.apple.root.installed" on Mach-O fds).
-        return {ENOATTR_, true};
+        const bool identity = name == "com.apple.containermanager.identity";
+        const bool backup = name == "com.apple.metadata:com_apple_backup_excludeItem" ||
+                            name == "com.apple.MobileBackup";
+        if (!getting && !backup && !identity) return {ENOTSUP_, true};
+        if (identity && system) {
+            if (!processSigning || !system_process::containerManager(executablePath, *processSigning, *credentials))
+                return {uint32_t(getting ? ENOATTR_ : EACCES_), true};
+        }
+        auto fd = byPath ? openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
+        if (fd.error) return fd;
+        Result result{ENOATTR_, true};
+        if (system && identity) result = storedAttribute<true>(fd.value, 0, a, set, remove);
+        if (system && backup)
+            result = storedAttribute<false>(fd.value, name == "com.apple.MobileBackup", a, set, remove);
+        if (byPath) files.close(fd.value);
+        return result;
     }
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_,
@@ -4663,8 +4663,9 @@ public:
         case B_getattrlistbulk: return pathAttributes(a[0], a[1], a[2], a[3], a[4], true);
         case B_fstat64: return statFile(a[0], a[1], false);
         case B_getxattr: case B_setxattr: case B_removexattr:
-            return pathExtendedAttribute(a, number == B_setxattr, number == B_removexattr);
-        case B_fgetxattr: return fileGetExtendedAttribute(a);
+            return extendedAttribute(a, true, number == B_setxattr, number == B_removexattr);
+        case B_fgetxattr: case B_fsetxattr: case B_fremovexattr:
+            return extendedAttribute(a, false, number == B_fsetxattr, number == B_fremovexattr);
         case B_flistxattr: {
             // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
             constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;

@@ -65,6 +65,15 @@ inline BootRole applicationBootRole(const Mounts& paths) {
     return BootRole::ordinary;
 }
 
+inline bool containerManager(std::string_view path, const Mounts::Signing& signing,
+                             const Mounts::Credentials& credentials) {
+    constexpr auto trusted = codesign::bootStatusPlatform | codesign::bootStatusSigned | codesign::bootStatusValid;
+    return !credentials.uid && !credentials.gid && !signing.serviceProxy && (signing.flags & trusted) == trusted &&
+           ((path == "/usr/libexec/containermanagerd" && signing.identifier == "com.apple.containermanagerd") ||
+            (path == "/usr/libexec/containermanagerd_system" &&
+             signing.identifier == "com.apple.containermanagerd_system"));
+}
+
 inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signing& signing,
                                      const Mounts::Credentials& credentials) {
     if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform) ||
@@ -76,11 +85,9 @@ inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signin
     // Both indexers synchronously query these services during initial
     // registration. Match the signed image after xpcproxy has exec'd.
     constexpr auto trusted = codesign::bootStatusSigned | codesign::bootStatusValid;
-    if (!credentials.uid && (signing.flags & trusted) == trusted &&
-        ((path == "/usr/sbin/cfprefsd" && signing.identifier == "com.apple.cfprefsd") ||
-         (path == "/usr/libexec/containermanagerd" && signing.identifier == "com.apple.containermanagerd") ||
-         (path == "/usr/libexec/containermanagerd_system" &&
-          signing.identifier == "com.apple.containermanagerd_system")))
+    if (containerManager(path, signing, credentials) ||
+        (!credentials.uid && (signing.flags & trusted) == trusted &&
+         path == "/usr/sbin/cfprefsd" && signing.identifier == "com.apple.cfprefsd"))
         return BootRole::indexProvider;
     return BootRole::ordinary;
 }

@@ -533,6 +533,27 @@ static int boot_volumes(long executable) {
                 call(235, fd_s, (word)"", 0, 0, 0, 0) != -22 ||
                 call(235, 999, root_installed, 0, 0, 0, 0) != -9 ||
                 call(235, kq, root_installed, 0, 0, 0, 0) != -22) return 119;
+            const word identity = (word)"com.apple.containermanager.identity";
+            long dirfd = call(5, directory, 0, 0, 0, 0, 0);
+            if (dirfd < 0 || call(237, dirfd, identity, value, len, 0, 0) != -13 ||
+                call(237, fd_f, key, value, len, 0, create) != -17 ||
+                call(237, fd_f, key, value, len, 0, create | replace) != -22 ||
+                call(237, fd_f, key, value, len, 0, nofollow) != -22 ||
+                call(237, fd_f, key, value, len, 1, 0) != -22 ||
+                call(237, fd_s, key, value, len, 0, 0) != -30 ||
+                call(237, 999, key, value, len, 0, 0) != -9 ||
+                call(237, fd_f, root_installed, value, len, 0, 0) != -45 ||
+                call(237, fd_f, key, value, len - 1, 0, replace) ||
+                call(234, file, key, 0, 0, 0, 0) != len - 1) return 121;
+            if (call(237, dirfd, key, value, len, 0, create) ||
+                call(128, directory, moved, 0, 0, 0, 0) ||
+                call(234, moved, key, 0, 0, 0, 0) != len ||
+                call(239, dirfd, key, nofollow, 0, 0, 0) != -22 ||
+                call(239, dirfd, key, 0, 0, 0, 0) ||
+                call(239, dirfd, key, 0, 0, 0, 0) != -93 ||
+                call(234, moved, key, 0, 0, 0, 0) != -93 ||
+                call(128, moved, directory, 0, 0, 0, 0)) return 122;
+            call(6, dirfd, 0, 0, 0, 0, 0);
             call(6, kq, 0, 0, 0, 0, 0);
             call(6, fd_s, 0, 0, 0, 0, 0);
             call(6, fd_f, 0, 0, 0, 0, 0);

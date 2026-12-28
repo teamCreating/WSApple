@@ -59,6 +59,13 @@ struct BootMemory {
     uint32_t ownerCount;
     uint16_t ownerHeads[bucketCount], ownerNext[ownerLimit];
     FileOwner owners[ownerLimit];
+    // Owner slots are append-only. Keep opaque MCM data out of stat's
+    // FileOwner copies and never interpret it as credentials or an ACL.
+    struct ContainerIdentity {
+        bool present;
+        uint16_t length;
+        uint8_t bytes[512];
+    } identities[ownerLimit];
     static uint32_t ownerBucket(const FileOwner& key) {
         uint32_t hash = uint32_t(key.created) ^ uint32_t(key.id.VolumeSerialNumber);
         for (auto byte : key.id.FileId.Identifier) hash = (hash ^ byte) * 16777619u;
@@ -77,6 +84,7 @@ struct BootMemory {
         auto& head = ownerHeads[ownerBucket(key)];
         auto i = ownerCount++;
         owners[i] = key;
+        identities[i] = {};
         ownerNext[i] = head;
         head = uint16_t(i + 1);
         return &owners[i];
