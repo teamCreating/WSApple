@@ -79,6 +79,16 @@ class ServicePaths(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(framework_metadata(base, invalid))
 
+    def test_versioned_iokit_metadata(self):
+        base = "System/Library/Frameworks"
+        version = f"/{base}/IOKit.framework/Versions/A"
+        self.assertEqual(list(framework_metadata(base, ["IOKit.framework"])), [
+            f"{version}/Resources/Info.plist", f"{version}/_CodeSignature/CodeResources",
+        ])
+        private = "System/Library/PrivateFrameworks"
+        self.assertIn(f"/{private}/IOKit.framework/Info.plist",
+                      framework_metadata(private, ["IOKit.framework"]))
+
     def test_driver_bundle_uses_declared_binary(self):
         info, = driver_plists(["Example.dext"])
         program = driver_executable(info, {"CFBundleExecutable": "Driver"})

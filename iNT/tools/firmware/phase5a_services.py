@@ -93,9 +93,15 @@ def framework_metadata(base, names):
         if name == ".framework" or "/" in name or name.casefold() in seen:
             raise ValueError(f"Unexpected framework bundle: {name!r}")
         seen.add(name.casefold())
-        path = f"/{base}/{name}/Info.plist"
-        location(path)
-        yield from resources(path)
+        bundle = f"/{base}/{name}"
+        location(f"{bundle}/Info.plist")
+        # On D27AP 24C69 the IOKit image is in the shared cache. Its
+        # CFBundle metadata and signature live in the version directory.
+        if bundle == "/System/Library/Frameworks/IOKit.framework":
+            yield f"{bundle}/Versions/A/Resources/Info.plist"
+            yield f"{bundle}/Versions/A/_CodeSignature/CodeResources"
+        else:
+            yield from resources(f"{bundle}/Info.plist")
 
 
 def framework_models(base, paths):
