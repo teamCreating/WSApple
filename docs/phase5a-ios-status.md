@@ -54,3 +54,36 @@ $id = [guid]::NewGuid().ToString()
 ```
 
 基线重放和早期对照见[历次实测](phase5-ios.md#compare-one-service-against-the-24c69-gpu-baseline)。[Windows ARM64 组件包](../iNT/tools/phase5a-arm64/README.md)仅覆盖组件测试。[Phase 5B 独立窗口](phase5b-ios.md)与 Phase 6 的跨窗口移交分别验收。
+
+## 2026-12-28 进展更新（Runs 111–115，`8c66952`）
+
+### System Mode GPU 加速
+
+System Mode 与 Phase 5B 共用同一个 **`wsm_reims.dll`（`WSM_REIMS_DLL`）Metal → Vulkan 后端**，区别仅在宿主侧呈现封装层：
+- Phase 5B：`Runtime/iUWPGPU.bundle` (arm64) → `iNT/src/windows/gpu_app.hpp` → `wsm_reims.dll`（Vulkan）
+- Phase 5A：`Runtime/System/iUWPGPU.bundle` (arm64e) → `iNT/src/windows/gpu_process.hpp` + `iNT/src/windows/gpu_broker.hpp` → 同一个 `wsm_reims.dll` + D3D11/DXGI 共享纹理（`SHARED_NTHANDLE` + `ID3D11Fence`）+ DirectComposition 零上传 scanout
+- 实测日志持续确认：`system-gpu adapter=NVIDIA GeForce RTX 3050 Laptop GPU luid=1260a scanout=1`（Runs 111–113）。
+
+### 关键修复与实测对比（`divisor=4`，`192` 槽位，原生作业策略）
+
+- `9f85205`（`--slim-bridge-fix`）：将 `wsapple-vgpu` / `wsapple-display` 放入 `wsapple-ipc` 默认启用的 `desktop` feature，并在 `iuwp-phase3` 中关闭（不影响 `wsm`/5B）。`iuwp_phase3.dll` 从 `1,953,792` 降至 `1,762,816` bytes，移除 `user32`/`gdi32`/`dxgi`/`d3d12`/`oleaut32` 静态导入。
+- `8c66952`（`--serve-prio-fix`）：将 `iNT/tools/wsm/phase3/boot.rs` 中 `serve_child` IPC 服务线程提升为 `THREAD_PRIORITY_ABOVE_NORMAL`，消除与 `ABOVE_NORMAL` worker entry 线程的优先级反转。
+
+| 轮次 | 配置 | 预算 | Verified/724 | `lsd` 扫描进度 | `dll_ms` p50 | `attach_ms` sum / p90 | `.iuwp-boot-memory.bin` | 退出 |
+| --- | --- | ---: | ---: | --- | ---: | --- | --- | --- |
+| 111 | `boot-attach-fix` (`14fb409`) | 240s | 159 | 4 `.app` | 1,644.7 ms | 444.0s / 10,415.4 ms | v2 103,817 B | `collector-timeout` |
+| 112 | `slim-bridge-fix` (`9f85205`) | 240s | 181 | — | 460.3 ms | 1,418.4s / 17,382.9 ms | v2 160,993 B | `collector-timeout` |
+| 113 | `serve-prio-fix` (`8c66952`) | 240s | 185 | 113 `.app` + 11 `.appex` | 205.7 ms | **3.90s / 1.8 ms** | v2 186,319 B | `125` |
+| 114 | `serve-prio-fix` (`8c66952`) | 420s | **194** | **113 `.app` + 192 `.appex`** | — | — | v2 293,667 B | `125` |
+
+### C1 持久化 `reuse-data` 实测（Run 115）
+
+在 `build/phase5a-var-114`（`v2`、`293,667 B`、`5,528` owners、`289` MCM identities）上执行 `--boot-mode reuse-data`（60s，`divisor=4`，`build/phase5a-reuse-115`）：
+- `system-data persistence pruned 1821 dead owner slot(s) and 0 identity slot(s) (3707 remaining)`
+- 压缩写回 `214,656 B`（`v2`，`3,741` owners，`289/289` MCM identities 完整保留，0 错误、0 忽略）。
+
+### 仍未达标项（继续推进）
+
+1. `full5a-bundles-24C69` 共 `117` `.app` + `836` `.appex`（953 个 bundle）。Run 114 在 420s 内完成 305 个（32%），尚未写出 `.csstore`；Unicorn 解释/单线程翻译吞吐（约 34M instr/s）无法在 `divisor=1` <180s 内完成首次冷扫。
+2. `.csstore` 写出并回复 `SpringBoard` 后，需继续验证 `tccd`（`__mac_syscall("Sandbox", 0x16)`）及 `Setup → profiled` 532B 请求。
+3. 目标应用本地 7/8 就绪，`交路查询`（`moe.railway.ios`）IPA 仍缺失。
