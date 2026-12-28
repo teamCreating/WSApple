@@ -716,6 +716,19 @@ int main() {
             provider.serviceProxy = true;
             require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
         }
+        {
+            auto provider = signing;
+            provider.identifier = "com.apple.iconservicesagent";
+            constexpr auto path = "/System/Library/CoreServices/iconservicesagent";
+            Mounts::Credentials icons{276, 276, 2, {276, 299}};
+            require(expandedServiceRole(path, provider, icons) == BootRole::ordinary);
+            provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
+            require(expandedServiceRole(path, provider, icons) == BootRole::indexProvider);
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+            require(expandedServiceRole("/usr/libexec/iconservicesagent", provider, icons) == BootRole::ordinary);
+            provider.serviceProxy = true;
+            require(expandedServiceRole(path, provider, icons) == BootRole::ordinary);
+        }
         for (auto name : {"cfprefsd", "containermanagerd", "containermanagerd_system"}) {
             auto provider = signing;
             provider.identifier = std::string("com.apple.") + name;

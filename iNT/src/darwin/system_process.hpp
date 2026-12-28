@@ -90,6 +90,11 @@ inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing
     if (credentials.uid == 501 && (signing.flags & trusted) == trusted &&
         path == "/System/Library/PrivateFrameworks/BiomeStreams.framework/Support/biomed" &&
         signing.identifier == "com.apple.biomed") return BootRole::biome;
+    // LaunchServices waits for the icon service to initialize before
+    // asking installd for the application inventory.
+    if (credentials.uid == 276 && (signing.flags & trusted) == trusted &&
+        path == "/System/Library/CoreServices/iconservicesagent" &&
+        signing.identifier == "com.apple.iconservicesagent") return BootRole::indexProvider;
     if (containerManager(path, signing, credentials) ||
         (!credentials.uid && (signing.flags & trusted) == trusted &&
          path == "/usr/sbin/cfprefsd" && signing.identifier == "com.apple.cfprefsd"))
