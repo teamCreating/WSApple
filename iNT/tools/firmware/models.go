@@ -18,7 +18,10 @@ func listModels(r volumeReader, base string, out io.Writer) error {
 		if dir {
 			return depth == 0 && ext == ".framework" || depth == 1 && ext == ".momd"
 		}
-		return depth == 2 || depth == 1 && (ext == ".mom" || ext == ".omo" || ext == ".cdm")
+		// Trial reads per-namespace defaults beside cached framework images.
+		factors := strings.HasPrefix(name, "default_factors_") && strings.HasSuffix(name, "_fbs.bin") &&
+			len(name) > len("default_factors__fbs.bin")
+		return depth == 2 || depth == 1 && (ext == ".mom" || ext == ".omo" || ext == ".cdm" || factors)
 	})
 }
 

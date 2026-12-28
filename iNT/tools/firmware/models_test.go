@@ -42,11 +42,12 @@ func TestModelInventory(t *testing.T) {
 	v := modelVolume{dirs: map[uint64][]apfs.Entry{
 		1: {{Name: "FinanceKit.framework", Type: dir, ID: 2}, regular("Ignore.mom", 4)},
 		2: {{Name: "Finance.momd", Type: dir, ID: 3}, regular("Upgrade.cdm", 5),
-			regular("Icon.png", 6), {Name: "Alias.mom", Type: uint16(types.DT_LNK)}},
+			regular("default_factors_TEST_fbs.bin", 9), regular("default_factors__fbs.bin", 10),
+			regular("other_fbs.bin", 11), regular("Icon.png", 6), {Name: "Alias.mom", Type: uint16(types.DT_LNK)}},
 		3: {regular("Model.mom", 7), regular("VersionInfo.plist", 8)},
 	}}
 	var out bytes.Buffer
-	want := "FinanceKit.framework/Finance.momd/Model.mom\nFinanceKit.framework/Finance.momd/VersionInfo.plist\nFinanceKit.framework/Upgrade.cdm\n"
+	want := "FinanceKit.framework/Finance.momd/Model.mom\nFinanceKit.framework/Finance.momd/VersionInfo.plist\nFinanceKit.framework/Upgrade.cdm\nFinanceKit.framework/default_factors_TEST_fbs.bin\n"
 	if err := listModels(v, "Frameworks", &out); err != nil || out.String() != want {
 		t.Fatal(err, out.String())
 	}

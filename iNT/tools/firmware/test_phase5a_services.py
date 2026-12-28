@@ -63,9 +63,11 @@ class ServicePaths(unittest.TestCase):
         base = "System/Library/Frameworks"
         paths = ["FinanceKit.framework/Finance.momd/VersionInfo.plist",
                  "FinanceKit.framework/Finance.momd/21B-205.mom", "Foo.framework/Data.omo",
-                 "Foo.framework/Migrate.cdm"]
+                 "Foo.framework/Migrate.cdm",
+                 "MapsSuggestions.framework/default_factors_MAPS_SUGGESTIONS_fbs.bin"]
         self.assertEqual(list(framework_models(base, paths)), [f"/{base}/{path}" for path in paths])
-        for invalid in ("A.framework/../data.mom", "A.framework/Info.plist", "A.bundle/X.mom",
+        for invalid in ("A.framework/default_factors__fbs.bin", "A.framework/other_fbs.bin",
+                        "A.framework/default_factors_A_fbs.bin.old", "A.framework/../data.mom", "A.framework/Info.plist", "A.bundle/X.mom",
                         "A.framework/X.momd/../test", "A.framework/X.momd/sub/file", "A.framework//file.mom"):
             with self.assertRaises(ValueError):
                 list(framework_models(base, [invalid]))

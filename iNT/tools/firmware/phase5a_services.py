@@ -111,7 +111,9 @@ def framework_models(base, paths):
         location(path)
         parts = relative.split("/")
         if not (parts[0].endswith(".framework") and parts[0] != ".framework" and (
-                (len(parts) == 2 and parts[1].endswith((".mom", ".omo", ".cdm"))) or
+                (len(parts) == 2 and (parts[1].endswith((".mom", ".omo", ".cdm")) or
+                 (parts[1].startswith("default_factors_") and parts[1].endswith("_fbs.bin") and
+                  len(parts[1]) > len("default_factors__fbs.bin")))) or
                 (len(parts) == 3 and parts[1].endswith(".momd") and parts[1] != ".momd"))):
             raise ValueError(f"Unexpected framework model: {relative!r}")
         yield path

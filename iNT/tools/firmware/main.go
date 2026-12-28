@@ -275,7 +275,7 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 }
 
 func run() error {
-	models := flag.Bool("framework-models", false, "list Core Data resources relative to a framework collection")
+	models := flag.Bool("framework-models", false, "list Core Data resources and Trial defaults relative to a framework collection")
 	listFiles := flag.Bool("list-files", false, "list regular files below the requested APFS directories")
 	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified StaticTrustCache IM4P to -out")
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
