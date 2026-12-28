@@ -349,11 +349,11 @@ def read_observed_file(folder, relative, limit, expected_size=None):
         return
 
 
-def application_cache_markers(folder, store):
+def application_cache_markers(data_dir, store):
     """Report only paired 24C69 CSStore strings, never a registration or launch claim."""
     # 24C69 stores with all 340 extensions exceed 3.5 MiB. Only
     # accept larger stores if both declared ends match the file exactly.
-    data = read_observed_file(folder, store + ".csstore", 4 << 20)
+    data = read_observed_file(data_dir, store.removeprefix("var/") + ".csstore", 4 << 20)
     if not data or len(data) < 20 or not data.startswith(b"bdsl\x02\x00"):
         return
     end, mirror = struct.unpack_from("<II", data, 12)
@@ -371,12 +371,12 @@ def application_cache_markers(folder, store):
             if contains(f"/Applications/{app}.app/") and contains(identifier)]
 
 
-def preferences_location(folder, name, size):
+def preferences_location(data_dir, name, size):
     """Read only the final, bounded binary plist. Its contents can differ from the first save."""
     if name not in ("DesiredIconState.plist", "IconState.plist") or not 40 <= size <= 1 << 20:
         return
     try:
-        data = read_observed_file(folder, f"{ICON_DIR}/{name}", 1 << 20, size)
+        data = read_observed_file(data_dir, f"{ICON_DIR.removeprefix('var/')}/{name}", 1 << 20, size)
         if not data or not data.startswith(b"bplist00"):
             return
         offset, ref, count, root, table = struct.unpack_from(">6xBBQQQ", data, -32)
@@ -1785,7 +1785,7 @@ def classify_runtime_exit(report):
 
 
 def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False, contexts=None, queues=None,
-                   task_names=None, window_input=None):
+                   task_names=None, window_input=None, data_dir=None):
     """Join each dyld registration only to the current image in this PID's file."""
     images, errors, waits = [], [], {}
     result = {"worker": f"workers/{path.name}", "images": images, "proxyVerified": False,
@@ -1954,8 +1954,10 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
         if opened:
             result["applicationOpens"] = opened
         if path.parent.name == "workers":
+            if data_dir is None:
+                data_dir = path.parent.parent / "var"
             for scope, (number, store) in stores.items():
-                if apps := application_cache_markers(path.parent.parent, store):
+                if apps := application_cache_markers(data_dir, store):
                     result.setdefault("applicationCacheMarkers", {})[scope] = {"renameLine": number, "apps": apps}
     if result["imageVerified"] and expected in APP_PATHS and "stop" in milestones:
         result["milestones"] = milestones
@@ -2071,7 +2073,8 @@ def direct_keybag_launches(folder, service, spawns, ambiguous):
         service.setdefault("directLaunches", []).append(record)
 
 
-def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False, installed=None):
+def inspect_boot(folder, identifiers, display=None, *, window=False, capture_window=False, installed=None,
+                 data_dir=None):
     # Firmware labels extend the observation set. Built-in image expectations
     # and the first-boot readiness criteria must remain independent of it.
     expected = {**(installed or {}), **SERVICES}
@@ -2160,6 +2163,10 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         scanout = panels[0][1][0].replace("system-panel ", "system-scanout ", 1)
         if window:
             window_input = WindowInputTrace(panels[0][1], shortcuts)
+    # Read guest files only from this boot's mounted /var. A separate data
+    # volume can be fresh or reused and need not be inside the evidence folder.
+    if data_dir is None:
+        data_dir = folder / "var"
     for service in services.values():
         for attempt in service["attempts"]:
             pid, proxy = attempt["pid"], attempt["viaProxy"]
@@ -2170,7 +2177,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                 continue
             attempt.update(inspect_worker(folder / f"workers/{pid}.stderr.log", pid, service["path"], proxy,
                                           scanout if service is backboard else None, window=window,
-                                          contexts=contexts, queues=queues, task_names=task_names,
+                                          contexts=contexts, queues=queues, task_names=task_names, data_dir=data_dir,
                                           window_input=window_input if window_input and pid == window_input.pid
                                           else None))
             service["imageVerified"] |= attempt["imageVerified"]
@@ -2180,7 +2187,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     correlate_queues(queues)
     for attempt in services["com.apple.SpringBoard"]["attempts"]:
         for name, save in attempt.get("milestones", {}).get("iconStateSaves", {}).items():
-            if position := preferences_location(folder, name, save["last"]["bytes"]):
+            if position := preferences_location(data_dir, name, save["last"]["bytes"]):
                 result.setdefault("preferencesInFinalIconState", {})[name] = position
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display:
@@ -2576,7 +2583,7 @@ def main(argv=None):
             # Host-managed touch snapshots are not panel captures or window paints.
             installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
             report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
-                                       installed=installed,
+                                       installed=installed, data_dir=data,
                                        window=args.window,
                                        capture_window=args.capture_window_frame))
             report["exitClassification"] = classify_runtime_exit(report)

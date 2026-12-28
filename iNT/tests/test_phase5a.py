@@ -773,6 +773,14 @@ class BootEvidence(unittest.TestCase):
                          "fsyncLine": 15, "renameLine": 16})
         self.assertEqual(saves[names[0]]["last"], {"renameLine": 30, "bytes": len(data)})
         self.assertEqual(report["preferencesInFinalIconState"], {names[0]: {"pageIndex0": 1, "iconIndex0": 2}})
+        volume = self.folder / "separate-data"
+        volume.mkdir()
+        self.assertNotIn("preferencesInFinalIconState", phase5a.inspect_boot(self.folder, [UUID], data_dir=volume))
+        alternate = volume / "mobile/Library/SpringBoard"
+        alternate.mkdir(parents=True)
+        (alternate / names[0]).write_bytes(data)
+        self.assertEqual(phase5a.inspect_boot(self.folder, [UUID], data_dir=volume)["preferencesInFinalIconState"],
+                         report["preferencesInFinalIconState"])
         self.assertNotIn("private.bundle", json.dumps(report))
         self.assertNotIn("homeScreen", report)
 
@@ -798,7 +806,7 @@ class BootEvidence(unittest.TestCase):
         path.parent.mkdir(parents=True)
         prefs = "com.apple.Preferences"
         def locate():
-            return phase5a.preferences_location(self.folder, path.name, path.stat().st_size)
+            return phase5a.preferences_location(self.folder / "var", path.name, path.stat().st_size)
 
         for pages in (None, [prefs], [[{"iconLists": [[prefs]]}]], [[prefs, prefs]], [[prefs], None]):
             path.write_bytes(plistlib.dumps({"iconLists": pages}, fmt=plistlib.FMT_BINARY))
@@ -808,7 +816,7 @@ class BootEvidence(unittest.TestCase):
             self.assertIsNone(locate())
         path.write_bytes(plistlib.dumps({"iconLists": [[prefs]]}, fmt=plistlib.FMT_BINARY))
         self.assertEqual(locate(), {"pageIndex0": 0, "iconIndex0": 0})
-        self.assertIsNone(phase5a.preferences_location(self.folder, path.name, path.stat().st_size - 1))
+        self.assertIsNone(phase5a.preferences_location(self.folder / "var", path.name, path.stat().st_size - 1))
         (self.folder / "alias").hardlink_to(path)
         self.assertIsNone(locate())
 
@@ -921,6 +929,12 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(inspect(trace + rename(system.stem)), {
             "main": {"renameLine": 5, "apps": ["Setup"]},
             "systemDataOnly": {"renameLine": 6, "apps": ["Preferences"]}})
+        volume = self.folder / "separate-data"
+        other = volume / main.relative_to(self.folder / "var")
+        other.parent.mkdir(parents=True)
+        other.write_bytes(store(prefs, settings))
+        result = phase5a.inspect_worker(path, 24, lsd, True, data_dir=volume)
+        self.assertEqual(result["applicationCacheMarkers"], {"main": {"renameLine": 5, "apps": ["Preferences"]}})
         for invalid in (proxy + commit + service, proxy + service + STOP + commit,
                         trace.replace("uid=501", "uid=0"), trace.replace("platform=1", "platform=0"),
                         trace.replace("-> 0\n", "-> errno 2\n", 1), trace.replace("csstore -> 0", "csstore -> errno 2"),

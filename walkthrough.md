@@ -3627,3 +3627,9 @@ lsd 和 installd 已提升调度优先级，却同步等待两个 cfprefsd 和�
 | SB `com.apple.lsd.mapdb` | `seq=23315` 仅入队 | `seq=23788` 仅入队 | `seq=29191` 仅入队 | `seq=25284` 仅入队 |
 
 注：第 109 轮 `owners=3,317` 已占 `ownerLimit=8,192` 的 40.5%，后续完整应用 `reuse-data` 复测需留意容量余量；`lsd` 70.7% 时间处于等待、`cm`/`cm_sys` 内核重命名合计仍占 37.9 秒，仍未到达 `.csstore`、Setup 与 180 秒交互验收。
+
+## 2026-12-28 23:01:24 UTC+08:00 | Phase 5A 独立数据卷采证与第 116 轮正常时钟启动
+
+接手 Antigravity f40313c5-cc88-472e-a450-4abd4201c2b3，基线 a02903d。第 116 轮使用 build/full5a-bundles-24C69、regression-24C69-all113-prio、新建 phase5a-var-116、手动设置、divisor=1、192 进程、断网、390×844@3 可见窗口，未禁用作业或预置主屏。180 秒预算，采集器超时（guestRunMs=191832.945，未取得宿主退出码）。158/724 映像验证，未见有效窗口首帧。build/phase5a-all-116/workers/110.stderr.log 第 24293 行记录 SystemDataOnly 索引替换，未见主索引替换。boot_ipc_waits.py 给出候选链 27 → 22 → 110 → 100，仍需路由核实。
+
+发现独立新卷和复用卷的文件复核仍在证据目录下查找 var。将持锁期间选择的实际数据目录传入 inspect_boot 与 inspect_worker，统一从该卷读取 CSStore 和 SpringBoard 图标状态。保留原有重解析点、硬链接、大小、身份与格式校验，禁止借用其他卷的结果。在 test_phase5a 加入同名文件内容不同及缺文件不回退的用例，73 项测试通过。固件、数据卷、日志仅保存在本机。
