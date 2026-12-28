@@ -36,6 +36,26 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_handshake_timeout_and_writable_are_scoped_to_image_and_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            hello = "ipc=send port=7103 id=77303074 size=52 kr="
+            lines = identity(135, "profiled", 151, 7) + [
+                send(164) + " boot-lookup=com.apple.tccd ",
+                "ipc=connection-port name=7303 listener=7103 bound=1",
+                hello + "10000004", "ipc=send-possible port=7803", "ipc=send-possible port=7103",
+                hello + "0", hello.replace("size=52", "size=56") + "0",
+            ] + identity(135, "other", 160, 7) + ["ipc=send-possible port=7103", hello + "0"]
+            (root / "workers/135.stderr.log").write_text("\n".join(lines))
+            first, retry, later = ipc.analyze(root)["processes"][0]["xpcHandshakes"]
+            self.assertEqual(first["nearbyLookup"], dict(line=3, service="com.apple.tccd"))
+            self.assertEqual((first["kr"], first["nextWritableLine"]), ("10000004", 7))
+            self.assertEqual(retry["kr"], "0")
+            self.assertNotIn("nextWritableLine", retry)
+            self.assertNotIn("nearbyLookup", later)
+            self.assertNotIn("bindingLine", later)
+
     def test_display_reply_status_is_distinct_from_receive_status(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

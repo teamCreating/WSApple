@@ -21,6 +21,7 @@ RECV = re.compile(r"ipc=recv port=(\w+) id=(\w+) size=(\d+) kr=0 sender=(\d+)"
                   r"(?: +audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+))?")
 DELIVER = re.compile(r"ipc=deliver port=(\w+) id=(\w+) size=(\d+) sender=(\d+) reply=(\w+)")
 NOTICE = re.compile(r"ipc=(no-senders|send-possible|port-destroyed|reply-abandoned) port=(\w+)(?: target=(\w+))?")
+CONNECTION = re.compile(r"ipc=connection-port name=([0-9a-f]+) listener=([0-9a-f]+) bound=([01])\b")
 LOOKUP = re.compile(r"boot-lookup=(\S+)")
 SYSCALL = re.compile(r"pc=\w+ (\w+)\[")
 # iNT/src/ipc/ports.hpp notify(), finishOnce() and poll().
@@ -64,6 +65,9 @@ class Process:
         self.deliveries = 0
         self.orphaned = 0
         self.lookups = {}
+        self.last_lookup = None
+        self.listeners = {}
+        self.handshakes = []
         self.display_lists = {}
         self.diagnostic = None
         self.last_unsupported = None
@@ -94,6 +98,8 @@ class Process:
                     self.version, self.name = int(m[2]), m[3].rsplit("/", 1)[-1]
                     self.image_path = m[3]
                     self.diagnostic = self.last_unsupported = None
+                    self.last_lookup = None
+                    self.listeners.clear()
                     self.split.clear()
                     self.waits.clear()
                     self.deferred.clear()
@@ -102,12 +108,24 @@ class Process:
                     self.task = int(m[1])
                 if "boot-lookup=" in line and (match := LOOKUP.search(line)):
                     name = match[1]
+                    self.last_lookup = dict(line=n, service=name)
                     key = self.version, name
                     row = self.lookups.setdefault(key, dict(version=self.version, service=name, firstLine=n, count=0))
                     row.update(lastLine=n, count=row["count"] + 1)
+                if "ipc=connection-port " in line and (match := CONNECTION.search(line)):
+                    endpoint, listener, bound = match.groups()
+                    if bound == "1":
+                        self.listeners[listener] = (n, endpoint, self.last_lookup)
+                    else:
+                        self.listeners.pop(listener, None)
                 self.events(n, line)
 
     def note(self, n, kind, port, target=None):
+        if kind == "send-possible":
+            for item in reversed(self.handshakes):
+                if item["version"] == self.version and item["listener"] == port:
+                    item.setdefault("nextWritableLine", n)
+                    break
         self.notices[kind] += 1
         self.last_notices[port] = dict(line=n, kind=kind, port=port, target=target)
         if target:
@@ -125,6 +143,14 @@ class Process:
             kind, port, mid, size, kr, reply = m.groups()
             key = port, mid, int(size)
             if kind == "send":
+                if mid == "77303074" and size == "52" and kr is not None:
+                    item = dict(version=self.version, line=n, listener=port, kr=kr)
+                    if port in self.listeners:
+                        line_no, endpoint, lookup = self.listeners[port]
+                        item.update(bindingLine=line_no, endpoint=endpoint)
+                        if lookup and n - lookup["line"] <= 120:
+                            item["nearbyLookup"] = lookup
+                    self.handshakes.append(item)
                 if kr != "0":
                     if self.deferred.get(key):
                         self.deferred[key].popleft()["sendError"] = kr
@@ -217,6 +243,7 @@ class Process:
         return dict(pid=self.pid, image=self.name, roles=self.roles, version=self.version,
                     task=self.task, lines=self.lines, wakeResults=dict(self.wakes),
                     notifications=dict(self.notices), notificationWakeSamples=self.notice_wakes,
+                    xpcHandshakes=self.handshakes,
                     displayListReplies=list(self.display_lists.values()), deliveryEvents=self.deliveries,
                     receivesWithoutAuditPid=self.orphaned,
                     otherWaits=[w for w in self.waits.values() if not w["request"]])
@@ -510,6 +537,7 @@ def analyze(root, reference=None, sysroot=None):
                   kernelRoutes=routes, rpcProgress=progress, rpcPeers=rpc_peers(routes, processes),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
+                    "XPC handshake results are local sends. A nearby lookup is context only, not proof of service identity.",
                     "One final worker diagnostic per PID. A prior unsupported syscall need not be its cause.",
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
                     "Carrier owns the outer transfer queue at observation time. It need not receive the RPC.",
