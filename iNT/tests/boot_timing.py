@@ -114,8 +114,10 @@ FIRST_CLOCK = re.compile(rb"metric-first-clock tick=(\d{1,20})")
 SPAWN_FIELDS = ("open_us", "check_us", "prepare_us", "streams_us", "configure_us", "create_us", "publish_us")
 CREATED = re.compile(rb"metric-spawn pid=(\d{1,10}) suspended=([01]) tick=(\d{1,20})"
                      + rb"(?: " + b" ".join(k.encode() + rb"=(\d{1,20})" for k in SPAWN_FIELDS) + rb")?")
+# 24C69 places bundles inside Extensions. Keep the direct layout readable
+# without counting embedded plug-ins or arbitrary intermediate directories.
 MANIFEST = re.compile(rb"metric-plist tick=(\d{1,20}) path=(/Applications/[^/\r\n]+\.app|"
-                      rb"/System/Library/ExtensionKit/[^/\r\n]+\.appex)/Info\.plist")
+                      rb"/System/Library/ExtensionKit/(?:Extensions/)?[^/\r\n]+\.appex)/Info\.plist")
 
 
 def workers(folder, milestones):

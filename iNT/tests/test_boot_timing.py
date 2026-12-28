@@ -27,6 +27,29 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(sample["appTicks"], {"/Applications/A.app": 80})
             self.assertTrue(sample["manifestLimitReached"])
 
+    def test_extension_manifest_layouts_and_image_boundaries(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            image = "system-image pid=7 parent=1 uid=501 gid=501 version=61 platform=1 path=/usr/libexec/lsd\n"
+            base = "/System/Library/ExtensionKit/"
+
+            def sample(tick, path):
+                return f"metric-plist tick={tick} path={base}{path}.appex/Info.plist\n"
+
+            (root / "workers/7.stderr.log").write_text(
+                image + sample(41, "Extensions/A") + sample(42, "Extensions/A") + sample(43, "B") +
+                sample(44, "Other/C") + sample(45, "Extensions/A.appex/PlugIns/C") +
+                image.replace("version=61", "version=62").replace("uid=501", "uid=0") +
+                sample(46, "Extensions/C") + image.replace("version=61", "version=63") +
+                sample(47, "Extensions/A") + sample(48, "Extensions/D").rstrip())
+            samples = analyze(root)["launchServices"]["7"]
+            self.assertEqual(samples["61"]["extensionTicks"], {
+                base + "Extensions/A.appex": 41, base + "B.appex": 43})
+            self.assertNotIn("extensionTicks", samples["62"])
+            self.assertEqual(samples["63"]["extensionTicks"], {base + "Extensions/A.appex": 47})
+
     def test_spawn_stages_require_a_complete_record(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

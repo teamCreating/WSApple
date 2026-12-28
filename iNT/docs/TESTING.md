@@ -228,7 +228,7 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 使用同一份 x64 宿主，在原有 phase5a.py 采集参数后增加 `--boot-metrics`。默认仍采集完整 `--trace`。低频模式仅在宿主环境启用 `IUWP_BOOT_METRICS=1` 和 `IUWP_PROFILE_TRANSLATION=1`，清除额外的逐 PC 和路由采样开关。不会向客体注入这些变量。每次使用独立的新证据目录和新数据卷。
 
-运行 `python iNT/tests/boot_timing.py <证据目录>` 可读取 launchdFirstTick、workerMilestones、workerLoads、cpuSamples 和 launchServices。以 launchdFirstTick 为参考，将客体 tick 差乘时钟除数再除以 24000000 得到宿主秒数。每个映像的首次时钟只说明执行已到达该采样点。创建返回与子进程可以交错，挂起时间也可能计入。清单事件限每个 lsd 映像 2048 条，触顶标记 manifestLimitReached，重开路径按首条去重。不要把缺样计作零，或将清单访问计作索引发布。
+运行 `python iNT/tests/boot_timing.py <证据目录>` 可读取 launchdFirstTick、workerMilestones、workerLoads、cpuSamples 和 launchServices。以 launchdFirstTick 为参考，将客体 tick 差乘时钟除数再除以 24000000 得到宿主秒数。每个映像的首次时钟只说明执行已到达该采样点。创建返回与子进程可以交错，挂起时间也可能计入。清单事件限每个 lsd 映像 2048 条，触顶标记 manifestLimitReached，重开路径按首条去重。extensionTicks 同时接受 ExtensionKit 下的直接扩展和 24C69 使用的 ExtensionKit/Extensions 目录中的直接扩展，不统计包内嵌套插件。不要把缺样计作零，或将清单访问计作索引发布。
 
 在 workerMilestones 的每条 spawns 记录里，stages 以宿主壁钟微秒列出成功创建的各阶段。按顺序为路径解析和打开、映像读取及策略检查、身份和 IPC 等启动数据准备、标准流复制及独立日志创建、继承属性及命令行配置、CreateProcessW、绑定及发布。挂起启动不含后续恢复等待。各段含调度等待，不能当成 CPU 用时。旧记录没有 stages，残缺的分段行不参与统计。
 
