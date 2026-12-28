@@ -49,6 +49,41 @@ static bool checkApplicationContainer() {
     if (!matchesApplicationContainer(data, identifier) ||
         matchesApplicationContainer(data, "org.example.nested") ||
         matchesApplicationContainer(data, "")) return false;
+    // Verify a real built-in container-required app identifier (com.apple.mobilephone).
+    {
+        constexpr std::string_view phoneId = "com.apple.mobilephone";
+        std::vector<uint8_t> phone{'b','p','l','i','s','t','0','0'};
+        std::vector<uint8_t> phoneOffsets;
+        auto pushObj = [&](std::initializer_list<uint8_t> bytes) {
+            const auto pos = phone.size();
+            phoneOffsets.push_back(uint8_t(pos >> 8));
+            phoneOffsets.push_back(uint8_t(pos));
+            phone.insert(phone.end(), bytes);
+            return pos;
+        };
+        auto pushStr = [&](std::string_view value) {
+            const auto pos = pushObj({0x5f, 0x10, uint8_t(value.size())});
+            phone.insert(phone.end(), value.begin(), value.end());
+            return pos;
+        };
+        pushObj({0xd2, 1, 2, 3, 4});
+        pushStr("MCMMetadataIdentifier");
+        pushStr("MCMMetadataContentClass");
+        pushStr(phoneId);
+        const auto contentClass = pushObj({0x10, 2});
+        const auto phoneTable = phone.size();
+        phone.insert(phone.end(), phoneOffsets.begin(), phoneOffsets.end());
+        const auto phoneTrailer = phone.size();
+        phone.resize(phoneTrailer + 32);
+        phone[phoneTrailer + 6] = 2;
+        phone[phoneTrailer + 7] = 1;
+        phone[phoneTrailer + 15] = 5;
+        phone[phoneTrailer + 31] = uint8_t(phoneTable);
+        if (!matchesApplicationContainer(phone, phoneId) ||
+            matchesApplicationContainer(phone, "com.apple.Preferences")) return false;
+        phone[contentClass + 1] = 3; // Wrong content class must be rejected.
+        if (matchesApplicationContainer(phone, phoneId)) return false;
+    }
     for (size_t n = 0; n < data.size(); ++n)
         if (matchesApplicationContainer(std::span<const uint8_t>(data).first(n), identifier)) return false;
     auto rejects = [&](size_t pos, uint8_t replacement) {
@@ -125,6 +160,28 @@ static bool checkSystemApplications() {
             !reject([](auto& a) { a.member->constraintCategory = 1; }) ||
             !reject([](auto& a) { a.member->flags = 1; }) ||
             !reject([](auto& a) { a.embedded = EmbeddedLaunchPolicy::unsupported; })) return false;
+    }
+    // MobilePhone (24C69) requires a data container (com.apple.private.security.container-required=true)
+    // and lacks no-sandbox/system-container; keep it fail-closed until mandatory container enforcement
+    // and telephony dependencies are wired.
+    {
+        BootSigning phone{};
+        phone.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+        phone.identity.identifier = "com.apple.mobilephone";
+        phone.identity.cdHash = {0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,
+                                 0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a};
+        phone.identity.derEntitlementsError = 0;
+        // DER v1 entitlement dict: {"com.apple.private.security.container-required": true}
+        constexpr std::string_view key = "com.apple.private.security.container-required";
+        std::vector<uint8_t> pair{0x30, uint8_t(2 + key.size() + 3), 0x0c, uint8_t(key.size())};
+        pair.insert(pair.end(), key.begin(), key.end());
+        pair.insert(pair.end(), {0x01, 0x01, 0xff});
+        std::vector<uint8_t> der{0x70, uint8_t(3 + 2 + pair.size()), 0x02, 0x01, 0x01, 0xb0, uint8_t(pair.size())};
+        der.insert(der.end(), pair.begin(), pair.end());
+        phone.identity.derEntitlements = std::move(der);
+        phone.member = StaticTrustEntry{2, 0, 14};
+        if (phone.allowsSystemApplication("/Applications/MobilePhone.app/MobilePhone", 1) ||
+            phone.allowsSystemService(1)) return false;
     }
     return true;
 }
