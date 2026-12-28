@@ -24,8 +24,10 @@ struct BootMemory {
     LONG persistedDirty;
     LONG persistedHasBaseline;
     LONG persistErrorCount;
+    LONG persistConsecutiveFailures;
     uint64_t persistedSequence;
     LONGLONG persistedLastFlushMs;
+    LONGLONG persistRetryAfterMs;
     uint64_t persistedVolumeSerial;
     uint64_t persistedDirFileIdLo;
     uint64_t persistedDirFileIdHi;
@@ -267,9 +269,14 @@ struct BootMemoryPersistence {
     static constexpr uint32_t formatVersion = 1;
     static constexpr uint32_t validTimezoneMask = 0x7u;
     static constexpr uint32_t validAclRightsMask = 0x3ffeu;
-    static constexpr uint32_t maxOwnerUidGid = uint32_t(INT32_MAX);
+    // Darwin uid_t/gid_t are unsigned 32-bit values; _nobody is -2 (0xfffffffe)
+    // and KAUTH_UID_NONE is -101 (0xffffff9b). UINT32_MAX is reserved as the
+    // "unchanged" sentinel by chown/fchown.
+    static constexpr uint32_t maxOwnerUidGid = UINT32_MAX - 1u;
     static constexpr size_t maxPersistedBytes = 6u << 20;
     static constexpr uint64_t coalesceWindowMs = 250;
+    static constexpr uint64_t errorBackoffBaseMs = 1000;
+    static constexpr uint64_t maxErrorBackoffMs = 30000;
     static constexpr wchar_t fileName[] = L".iuwp-boot-memory.bin";
     static constexpr wchar_t tempPrefix[] = L".iuwp-boot-memory.bin.tmp.";
     static constexpr std::wstring_view fileNameView = L".iuwp-boot-memory.bin";
@@ -397,12 +404,16 @@ struct BootMemoryPersistence {
         pool.persistedAltHash64 = fp.altHash64;
         InterlockedExchange(&pool.persistedHasBaseline, 1);
         InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(GetTickCount64()));
+        InterlockedExchange64(&pool.persistRetryAfterMs, 0);
+        InterlockedExchange(&pool.persistConsecutiveFailures, 0);
         InterlockedExchange(&pool.persistedDirty, durable ? 0 : 1);
     }
 
     static void clearBaseline(BootMemory& pool) {
         InterlockedExchange(&pool.persistedHasBaseline, 0);
         InterlockedExchange64(&pool.persistedLastFlushMs, 0);
+        InterlockedExchange64(&pool.persistRetryAfterMs, 0);
+        InterlockedExchange(&pool.persistConsecutiveFailures, 0);
         pool.persistedVolumeSerial = 0;
         pool.persistedDirFileIdLo = 0;
         pool.persistedDirFileIdHi = 0;
@@ -631,6 +642,13 @@ struct BootMemoryPersistence {
                      const char** errorOut = nullptr, const FILE_ID_INFO* knownDirId = nullptr,
                      DWORD* winErrorOut = nullptr) {
         auto fail = [&](const char* reason, DWORD winErr = 0) {
+            const LONG failures = InterlockedIncrement(&pool.persistConsecutiveFailures);
+            const uint64_t shift = uint64_t(std::min<LONG>(std::max<LONG>(failures - 1, 0), 6));
+            const uint64_t backoffMs = std::min<uint64_t>(maxErrorBackoffMs, errorBackoffBaseMs << shift);
+            const uint64_t now = GetTickCount64();
+            InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(now));
+            InterlockedExchange64(&pool.persistRetryAfterMs, LONGLONG(now + backoffMs));
+            InterlockedExchange(&pool.persistedDirty, 1);
             if (errorOut) *errorOut = reason;
             if (winErrorOut) *winErrorOut = winErr;
             return false;
@@ -644,10 +662,9 @@ struct BootMemoryPersistence {
         thread_local std::vector<uint8_t> payload;
         uint32_t liveIdentities = 0, tzLinks = 0;
         Fingerprint fp{};
-        if (!serializeAndFingerprint(dirId, pool, payload, liveIdentities, tzLinks, fp, errorOut)) {
-            if (winErrorOut) *winErrorOut = 0;
-            return false;
-        }
+        const char* serErr = nullptr;
+        if (!serializeAndFingerprint(dirId, pool, payload, liveIdentities, tzLinks, fp, &serErr))
+            return fail(serErr, 0);
         // Strict no-op skip: when serialized state matches the baseline and
         // either this save is non-durable or the baseline is already durable,
         // avoid allocating a temp file, flushing, or renaming.
@@ -671,15 +688,9 @@ struct BootMemoryPersistence {
                                     L"." + std::to_wstring(seq));
         const auto dst = filePath(dataDir);
 
-        auto failWrite = [&](const char* reason, DWORD winErr) {
-            InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(GetTickCount64()));
-            InterlockedExchange(&pool.persistedDirty, 1);
-            return fail(reason, winErr);
-        };
-
         HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE)
-            return failWrite("cannot create temp persistence file", GetLastError());
+            return fail("cannot create temp persistence file", GetLastError());
         bool ok = writeAll(h, &header, sizeof header) &&
                   (payload.empty() || writeAll(h, payload.data(), payload.size())) &&
                   (!durable || FlushFileBuffers(h));
@@ -687,13 +698,13 @@ struct BootMemoryPersistence {
         CloseHandle(h);
         if (!ok) {
             DeleteFileW(tmp.c_str());
-            return failWrite("cannot write temp persistence file", writeErr);
+            return fail("cannot write temp persistence file", writeErr);
         }
         const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0u);
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), moveFlags)) {
             const DWORD moveErr = GetLastError();
             DeleteFileW(tmp.c_str());
-            return failWrite("cannot atomically replace persistence file", moveErr);
+            return fail("cannot atomically replace persistence file", moveErr);
         }
         recordBaseline(pool, fp, durable);
         return true;

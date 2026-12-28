@@ -1044,7 +1044,7 @@ static void checkBootMemoryPersistence() {
         require(BootMemoryPersistence::load(volNoop, *checkNoop) == BootMemoryPersistence::Status::ok);
         require(checkNoop->ownerCount == 1 && checkNoop->owners[0].uid == 64);
 
-        // Verify save failure logs without crashing and preserves dirty flag.
+        // Verify save failure logs without crashing, preserves dirty flag, and backs off cleanly.
         {
             auto missingDir = root / "does-not-exist-dir";
             BootMemory::FileLock lock(*pool);
@@ -1052,6 +1052,103 @@ static void checkBootMemoryPersistence() {
             DWORD winErr = 0;
             require(!BootMemoryPersistence::save(missingDir, *pool, true, &err, nullptr, &winErr));
             require(err && *err);
+            require(pool->persistedDirty == 1);
+            require(pool->persistConsecutiveFailures == 1);
+            require(pool->persistRetryAfterMs > 0);
+            const LONG errCountBefore = pool->persistErrorCount;
+            const uint64_t seqBefore = pool->persistedSequence;
+            // Subsequent non-forced flush inside the backoff window returns false without retrying.
+            require(!fsNoop.persistDataIdentityLocked(true, false));
+            require(pool->persistErrorCount == errCountBefore && pool->persistedSequence == seqBefore);
+            require(pool->persistedDirty == 1 && pool->persistConsecutiveFailures == 1);
+            // Successful save resets backoff state.
+            require(BootMemoryPersistence::save(volNoop, *pool, true));
+            require(pool->persistConsecutiveFailures == 0 && pool->persistRetryAfterMs == 0 && pool->persistedDirty == 0);
+        }
+
+        // Regression: Darwin unsigned uid/gid values including _nobody (0xfffffffe = -2)
+        // and KAUTH_UID_NONE (0xffffff9b = -101) and GroupAcl::gid = 0xfffffffe must persist
+        // and reload identically, while the chown/fchown sentinel UINT32_MAX (0xffffffff) is rejected.
+        {
+            auto volHighUid = root / "volHighUid";
+            require(fs::create_directories(volHighUid));
+            uint64_t serial = 0;
+            require(BootMemoryPersistence::directoryVolumeSerial(volHighUid, serial));
+            auto highPool = std::make_shared<BootMemory>();
+            BootMemory::FileOwner nobodyKey{};
+            nobodyKey.id.VolumeSerialNumber = serial;
+            nobodyKey.id.FileId.Identifier[0] = 0x11;
+            nobodyKey.created = 500001;
+            nobodyKey.uid = 0xfffffffeu; // _nobody (-2)
+            nobodyKey.gid = 0xfffffffeu;
+            nobodyKey.modeSet = true;
+            nobodyKey.privateMode = 0750;
+            nobodyKey.acl = {0xfffffffeu, BootMemory::GroupAcl::read | BootMemory::GroupAcl::search, 0, false};
+            require(highPool->insertOwner(nobodyKey) != nullptr);
+
+            BootMemory::FileOwner noIdKey{};
+            noIdKey.id.VolumeSerialNumber = serial;
+            noIdKey.id.FileId.Identifier[0] = 0x22;
+            noIdKey.created = 500002;
+            noIdKey.uid = 0xffffff9bu; // KAUTH_UID_NONE (-101)
+            noIdKey.gid = 0xffffff9bu;
+            noIdKey.modeSet = true;
+            noIdKey.privateMode = 0640;
+            require(highPool->insertOwner(noIdKey) != nullptr);
+
+            const char* err = nullptr;
+            require(BootMemoryPersistence::save(volHighUid, *highPool, true, &err));
+
+            auto reloadedHigh = std::make_shared<BootMemory>();
+            require(BootMemoryPersistence::load(volHighUid, *reloadedHigh, &err) == BootMemoryPersistence::Status::ok);
+            require(reloadedHigh->ownerCount == 2);
+            BootMemory::Lock lock(*reloadedHigh);
+            auto* n = reloadedHigh->findOwner(nobodyKey);
+            require(n && n->uid == 0xfffffffeu && n->gid == 0xfffffffeu && n->modeSet && n->privateMode == 0750);
+            require(n->acl.gid == 0xfffffffeu && n->acl.rights == (BootMemory::GroupAcl::read | BootMemory::GroupAcl::search));
+            auto* k = reloadedHigh->findOwner(noIdKey);
+            require(k && k->uid == 0xffffff9bu && k->gid == 0xffffff9bu && k->modeSet && k->privateMode == 0640);
+
+            // UINT32_MAX (0xffffffff) sentinel must still be rejected by both save() and load().
+            BootMemory::FileOwner sentinelKey{};
+            sentinelKey.id.VolumeSerialNumber = serial;
+            sentinelKey.id.FileId.Identifier[0] = 0x33;
+            sentinelKey.created = 500003;
+            sentinelKey.uid = UINT32_MAX;
+            sentinelKey.gid = 0;
+            auto badPool = std::make_shared<BootMemory>();
+            require(badPool->insertOwner(sentinelKey) != nullptr);
+            require(!BootMemoryPersistence::save(volHighUid, *badPool, true, &err));
+            require(badPool->persistConsecutiveFailures == 1 && badPool->persistRetryAfterMs > 0);
+            {
+                std::vector<uint8_t> p;
+                appendOwner(p, 0x33, UINT32_MAX, 0, 0, 0);
+                expectReject(makeSynthetic(1, 0, p));
+            }
+            {
+                std::vector<uint8_t> p;
+                appendOwner(p, 0x33, 0, UINT32_MAX, 0, 0);
+                expectReject(makeSynthetic(1, 0, p));
+            }
+            {
+                std::vector<uint8_t> p;
+                BootMemoryPersistence::appendVal(p, badSerial);
+                for (int i = 0; i < 16; ++i) p.push_back(i == 0 ? 0x44 : 0);
+                int64_t created = 123456;
+                uint32_t uid = 0, gid = 0, aclGid = UINT32_MAX, aclRights = BootMemory::GroupAcl::read, aclChildren = 0;
+                uint16_t mode = 0;
+                uint8_t flags = BootMemoryPersistence::flagHasAcl, reserved = 0;
+                BootMemoryPersistence::appendVal(p, created);
+                BootMemoryPersistence::appendVal(p, uid);
+                BootMemoryPersistence::appendVal(p, gid);
+                BootMemoryPersistence::appendVal(p, mode);
+                BootMemoryPersistence::appendVal(p, flags);
+                BootMemoryPersistence::appendVal(p, reserved);
+                BootMemoryPersistence::appendVal(p, aclGid);
+                BootMemoryPersistence::appendVal(p, aclRights);
+                BootMemoryPersistence::appendVal(p, aclChildren);
+                expectReject(makeSynthetic(1, 0, p));
+            }
         }
 
         fsNoop.close(dirFd.value);

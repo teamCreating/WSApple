@@ -841,6 +841,11 @@ public:
             return true;
         }
         const uint64_t now = GetTickCount64();
+        const LONGLONG retryAfter = InterlockedCompareExchange64(&bootData->persistRetryAfterMs, 0, 0);
+        if (!force && retryAfter != 0 && now < uint64_t(retryAfter)) {
+            InterlockedExchange(&bootData->persistedDirty, 1);
+            return false;
+        }
         const LONGLONG lastFlush = InterlockedCompareExchange64(&bootData->persistedLastFlushMs, 0, 0);
         if (!force && lastFlush != 0 && now - uint64_t(lastFlush) < BootMemoryPersistence::coalesceWindowMs) {
             if (InterlockedCompareExchange(&bootData->persistedDirty, 0, 0) != 0) return true;
