@@ -203,6 +203,17 @@ impl Kernel {
 
     // Read status words 4 and 6 for a batch of local receive names under a
     // single lock. Include the same send sources as Request::Status.
+    pub(crate) fn boot_attach(&self, t: Id, name: u32) -> Kr<(u32, u32)> {
+        let state = self.state.lock().unwrap();
+        if state.stopped {
+            return Err(INVALID_RIGHT);
+        }
+        let task = state.tasks.get(&t).ok_or(INVALID_NAME)?;
+        let pid = if state.init == Some(t) { 1 } else { t as u32 };
+        let kind = task.space.get(name)?.type_bits();
+        Ok((pid, kind))
+    }
+
     pub(crate) fn boot_statuses(&self, t: Id, names: &[u32]) -> Kr<Vec<[u32; 2]>> {
         let flags = [1; BOOT_STATUS_LIMIT];
         self.boot_poll(t, names, flags.get(..names.len()).ok_or(INVALID_VALUE)?)
@@ -329,6 +340,7 @@ fn public_dispatch_rejects_private_boot_requests() {
         Request::BootStatuses(vec![connection]),
         Request::BootPoll(vec![connection], vec![0]),
         Request::BootExec(3),
+        Request::BootAttach(service),
     ] {
         assert!(matches!(kernel.dispatch(child, request), Reply::Value(Err(INVALID_RIGHT))));
     }

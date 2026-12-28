@@ -283,12 +283,15 @@ pub unsafe extern "C" fn phase3_boot_attach(
     name: u32,
 ) -> *mut Task {
     let pipe = unsafe { Pipe::from_handles(input, output) };
-    let (Some(mut client), Ok(vm)) = (Client::private(pipe), staging()) else {
+    let Some((client, kind)) = Client::private_attach(pipe, name) else {
         return std::ptr::null_mut();
     };
-    if client.port_type(name) != Ok(1 << 16) {
+    if kind != 1 << 16 {
         return std::ptr::null_mut();
     }
+    let Ok(vm) = staging() else {
+        return std::ptr::null_mut();
+    };
     Box::into_raw(Box::new(Task(client, vm)))
 }
 
@@ -1075,6 +1078,84 @@ mod tests {
             assert!(Instant::now() < deadline, "dropped child task must release its rights and ports");
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn boot_attach_rejects_invalid_and_receive_names_and_handles_concurrency() {
+        let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+        let service = root.0.allocate(1).unwrap();
+        assert_eq!(root.0.insert(service, service, 20), 0);
+
+        // Invalid alias must be rejected without returning a Task.
+        let (parent_read, child_write) = std::io::pipe().unwrap();
+        let (child_read, parent_write) = std::io::pipe().unwrap();
+        let alias = unsafe {
+            phase3_boot_copy_send_v3(
+                &mut root, service, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                2, 501, 501, 2,
+            )
+        };
+        assert_ne!(alias, 0);
+        let rejected = unsafe {
+            phase3_boot_attach(child_read.into_raw_handle(), child_write.into_raw_handle(), alias + 0x100)
+        };
+        assert!(rejected.is_null(), "boot_attach must reject ungranted port names");
+
+        // Concurrent attach under background boot_poll contention must succeed quickly.
+        let mut bg = Vec::new();
+        let mut root_ports = Vec::with_capacity(64);
+        for _ in 0..64 {
+            root_ports.push(root.0.allocate(1).unwrap());
+        }
+        for i in 0..64u32 {
+            let pid = 10 + i;
+            let (child, _) = worker(&mut root, service, pid);
+            bg.push(child);
+        }
+        let mut pending = Vec::new();
+        for i in 0..16u32 {
+            let pid = 100 + i;
+            let (parent_read, child_write) = std::io::pipe().unwrap();
+            let (child_read, parent_write) = std::io::pipe().unwrap();
+            let granted = unsafe {
+                phase3_boot_copy_send_v3(
+                    &mut root, service, parent_read.into_raw_handle(), parent_write.into_raw_handle(),
+                    pid, 501, 501, pid,
+                )
+            };
+            assert_ne!(granted, 0);
+            pending.push((child_read.into_raw_handle() as usize, child_write.into_raw_handle() as usize, granted));
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = done.clone();
+        let (kernel, root_id) = root.0.local_task().unwrap();
+        let flags = vec![1u32; root_ports.len()];
+        let poller = std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let _ = kernel.boot_poll(root_id, &root_ports, &flags);
+            }
+        });
+        let started = Instant::now();
+        let mut handles = Vec::new();
+        for (r, w, name) in pending {
+            handles.push(std::thread::spawn(move || {
+                let t0 = Instant::now();
+                let task = unsafe { phase3_boot_attach(r as RawHandle, w as RawHandle, name) };
+                assert!(!task.is_null());
+                let dt = t0.elapsed();
+                unsafe { crate::phase3_close(task) };
+                dt
+            }));
+        }
+        let mut max_dt = Duration::ZERO;
+        for h in handles {
+            max_dt = max_dt.max(h.join().unwrap());
+        }
+        let total = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        poller.join().unwrap();
+        assert!(total < Duration::from_secs(5), "concurrent boot_attach took {total:?} (max {max_dt:?})");
+        drop(bg);
     }
 
     #[test]

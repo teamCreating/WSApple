@@ -5,6 +5,7 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -205,16 +206,35 @@ public:
     }
     HANDLE wakeEvent() const { return wake.get(); }
     bool bootChild(BootstrapEndpoint& endpoint) {
+        static const bool profile = [] {
+            char flag[4]{};
+            auto n = GetEnvironmentVariableA("IUWP_PROFILE_TRANSLATION", flag, sizeof flag);
+            return n == 1 && flag[0] == '1';
+        }();
+        LARGE_INTEGER freq{}, t0{}, t1{}, t2{};
+        if (profile) {
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&t0);
+        }
         auto dll = bootBridge();
+        if (profile) QueryPerformanceCounter(&t1);
         if (task || module || hasServices() || !dll) return false;
         auto attach = std::bit_cast<void*(*)(HANDLE, HANDLE, uint32_t)>(GetProcAddress(dll, "phase3_boot_attach"));
         bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
         if (!attach || !bootAudit || !bind(dll)) return false;
         module = std::shared_ptr<void>(dll, [](void*) {});
-        if (!endpoint.attached) {
+        const bool coldAttach = !endpoint.attached;
+        if (coldAttach) {
             auto child = attach(endpoint.input.release(), endpoint.output.release(), endpoint.name);
             if (!child) return false;
             endpoint.attached.reset(child, close);
+        }
+        if (profile && coldAttach && freq.QuadPart > 0) {
+            QueryPerformanceCounter(&t2);
+            auto toUs = [&](LARGE_INTEGER a, LARGE_INTEGER b) {
+                return (unsigned long long)((b.QuadPart - a.QuadPart) * 1'000'000 / freq.QuadPart);
+            };
+            std::fprintf(stderr, "boot-attach dll_us=%llu attach_us=%llu\n", toUs(t0, t1), toUs(t1, t2));
         }
         attached = endpoint.attached;
         wake = endpoint.wake;

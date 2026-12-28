@@ -1591,10 +1591,17 @@ impl Kernel {
         if !state.tasks.contains_key(&t) {
             return Reply::Value(Err(INVALID_NAME));
         }
-        state.expire_timers();
+        // Pure read-only task/namespace lookups never inspect timers or queues.
+        if !matches!(
+            req,
+            Request::Pid | Request::Type(_) | Request::Refs(_, _) | Request::ProcessGeneration(_)
+        ) {
+            state.expire_timers();
+        }
         let result = match req {
             // Only a host-created private pipe can dispatch boot requests.
             Request::BootExec(_)
+            | Request::BootAttach(_)
             | Request::BootDropIds(..)
             | Request::BootServicePort(..)
             | Request::BootPublishImage(..)

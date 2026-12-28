@@ -63,6 +63,10 @@ impl Pipe {
             }
             let reply = match request {
                 Request::BootExec(version) => Reply::Value(kernel.exec_boot_audit(task, version)),
+                Request::BootAttach(name) => kernel
+                    .boot_attach(task, name)
+                    .map(|(pid, kind)| Reply::BootAttach(pid, kind))
+                    .unwrap_or_else(|e| Reply::Value(Err(e))),
                 Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
                 Request::BootServicePort(action @ (2 | 3), port, listener) =>
                     Reply::Value(kernel.boot_service_port(task, action, port, listener)),

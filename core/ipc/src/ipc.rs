@@ -259,6 +259,7 @@ pub(crate) enum Request {
     CheckIn(String),
     ServiceGeneration(bool),
     BootExec(u32),
+    BootAttach(u32),
     Publish(String, u32),
     Lookup(String),
     CreateSemaphore(i32, i32),
@@ -353,6 +354,7 @@ pub(crate) enum Reply {
     BootImage(Vec<u8>),
     BootStatuses(Vec<[u32; 2]>),
     BootForegroundTask(u32, BootAudit),
+    BootAttach(u32, u32),
 }
 
 // Set by the boot supervisor when it creates a private task.
@@ -485,6 +487,25 @@ impl Client {
             last_sender: 0,
             last_boot_audit: None,
         })
+    }
+    pub fn private_attach(mut pipe: crate::private::Pipe, name: u32) -> Option<(Self, u32)> {
+        let Reply::BootAttach(pid, kind) = pipe.call(Request::BootAttach(name)).ok()? else {
+            return None;
+        };
+        Some((
+            Self {
+                service: Service::Private(pipe),
+                pid,
+                endpoint: None,
+                fs_interest: None,
+                termination_epoch: None,
+                last_termination_epoch: 0,
+                terminated: None,
+                last_sender: 0,
+                last_boot_audit: None,
+            },
+            kind,
+        ))
     }
     pub fn local(k: Arc<Kernel>) -> Self {
         let task = k.attach();
