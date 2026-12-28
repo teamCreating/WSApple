@@ -2423,6 +2423,156 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(report["network"], "client")
         self.assertEqual(report["command"][report["command"].index("--network") + 1], "client")
 
+    def _write_synthetic_ipa(self, path: Path, bundle_id: str = "com.example.synth", exe_name: str = "Synth") -> Path:
+        import zipfile
+
+        macho = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0) + b"\x00" * 16
+        info = plistlib.dumps(
+            {
+                "CFBundleIdentifier": bundle_id,
+                "CFBundleExecutable": exe_name,
+                "CFBundleShortVersionString": "1.0",
+                "CFBundleVersion": "1",
+                "MinimumOSVersion": "15.0",
+            },
+            fmt=plistlib.FMT_XML,
+        )
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr(f"Payload/{exe_name}.app/Info.plist", info)
+            archive.writestr(f"Payload/{exe_name}.app/{exe_name}", macho)
+        return path
+
+    def test_ipa_queue_clean_volume_stays_untouched(self):
+        clean_var = self.folder / "clean-var"
+        clean_ev = self.folder / "ev-clean-ipa"
+        self.args[-1] = str(clean_ev)
+        self.evidence = clean_ev
+        code, report = self.run_collector("--boot-mode", "manual", "--fresh-data-dir", str(clean_var))
+        self.assertEqual(code, 0)
+        self.assertFalse((clean_var / "iUWP").exists())
+        self.assertEqual(
+            report["ipaQueue"],
+            {
+                "present": False,
+                "envId": None,
+                "pendingInstallCount": 0,
+                "pendingUninstallCount": 0,
+                "hasPendingIpa": False,
+            },
+        )
+
+    def test_ipa_queue_offline_pending_recovers_and_manages_session_lifecycle(self):
+        import os
+        import sys
+
+        repo_int = str(Path(__file__).resolve().parents[1])
+        if repo_int not in sys.path:
+            sys.path.insert(0, repo_int)
+        from tools import system_ipa
+
+        data_dir = self.folder / "ipa-var"
+        data_dir.mkdir()
+        ipa_path = self._write_synthetic_ipa(self.folder / "synth.ipa")
+        queued = system_ipa.enqueue_install(data_dir, ipa_path)
+        self.assertEqual(queued["delivery_mode"], "offline-import")
+        req_id = queued["job"]["request_id"]
+        env_id = queued["job"]["env_id"]
+
+        # Simulate an interrupted in-flight install from a dead worker with an orphaned temp dir.
+        claimed = system_ipa.process_next(data_dir, worker_pid=999_999_937, session_id="sess-dead")
+        self.assertEqual(claimed["job"]["status"], "installing")
+        orphan_tmp = system_ipa.queue_dir(data_dir) / system_ipa.STAGING_DIR / f"tmp-{req_id}-orphan"
+        orphan_tmp.mkdir()
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+
+        ev_dir = self.folder / "ev-pending-ipa"
+        self.args[-1] = str(ev_dir)
+        self.evidence = ev_dir
+        observed = {}
+
+        def fake_run(command, *, env, stdout, stderr, **kwargs):
+            # Inside iuwp.exe execution, recovery must have completed and session.json must be active.
+            status = system_ipa.get_status(data_dir)
+            observed["session_active"] = status["session"]["session_marker_active"]
+            observed["delivery_mode"] = status["session"]["delivery_mode"]
+            observed["session_pid"] = status["session"].get("session_pid")
+            observed["job_status"] = status["jobs"][0]["status"]
+            observed["orphan_exists"] = orphan_tmp.exists()
+            (Path(env["IUWP_BOOT_TRACE_DIR"]) / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
+            (Path(env["IUWP_BOOT_TRACE_DIR"]) / "45.stderr.log").write_text(PROXY_IMAGE + BACK_IMAGE, encoding="utf-8")
+            stderr.write(STARTUP.encode("utf-8"))
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=fake_run):
+            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+        report = json.loads((ev_dir / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 0)
+        self.assertTrue(observed["session_active"])
+        self.assertEqual(observed["delivery_mode"], "hot-install")
+        self.assertEqual(observed["session_pid"], os.getpid())
+        self.assertEqual(observed["job_status"], "pending-install")
+        self.assertFalse(observed["orphan_exists"])
+
+        # After phase5a exits, session.json must be cleared.
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+        self.assertFalse(system_ipa.session_status(data_dir)["session_marker_active"])
+        ipa_q = report["ipaQueue"]
+        self.assertTrue(ipa_q["present"])
+        self.assertEqual(ipa_q["envId"], env_id)
+        self.assertEqual(ipa_q["pendingInstallCount"], 1)
+        self.assertEqual(ipa_q["pendingUninstallCount"], 0)
+        self.assertTrue(ipa_q["hasPendingIpa"])
+        self.assertGreaterEqual(ipa_q["recoveredCount"], 1)
+        self.assertTrue(ipa_q["sessionStarted"])
+        self.assertTrue(ipa_q["sessionStopped"])
+
+    def test_ipa_queue_session_stopped_on_timeout_and_mismatch_fails_closed(self):
+        import sys
+
+        repo_int = str(Path(__file__).resolve().parents[1])
+        if repo_int not in sys.path:
+            sys.path.insert(0, repo_int)
+        from tools import system_ipa
+
+        data_dir = self.folder / "ipa-timeout-var"
+        data_dir.mkdir()
+        ipa_path = self._write_synthetic_ipa(self.folder / "timeout.ipa", bundle_id="com.example.timeout", exe_name="TO")
+        system_ipa.enqueue_install(data_dir, ipa_path)
+
+        ev_timeout = self.folder / "ev-timeout-ipa"
+        self.args[-1] = str(ev_timeout)
+        self.evidence = ev_timeout
+
+        def timeout_run(command, **kwargs):
+            self.assertTrue((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=timeout_run):
+            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+        report = json.loads((ev_timeout / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertTrue(report["timedOut"])
+        self.assertFalse((system_ipa.queue_dir(data_dir) / system_ipa.SESSION_FILE).exists())
+        self.assertTrue(report["ipaQueue"]["sessionStopped"])
+        self.assertTrue(report["ipaQueue"]["hasPendingIpa"])
+
+        # Cross-environment mismatch (data_root pointing at a different directory) must fail closed.
+        env_file = system_ipa.queue_dir(data_dir) / system_ipa.ENVIRONMENT_FILE
+        env_data = json.loads(env_file.read_text(encoding="utf-8"))
+        env_data["data_root"] = str(self.folder / "other-volume")
+        env_file.write_text(json.dumps(env_data), encoding="utf-8")
+
+        ev_bad = self.folder / "ev-bad-env"
+        self.args[-1] = str(ev_bad)
+        self.evidence = ev_bad
+        with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run") as run_mock:
+            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+            run_mock.assert_not_called()
+        bad_report = json.loads((ev_bad / "phase5a.json").read_text(encoding="utf-8"))
+        self.assertEqual(code, 1)
+        self.assertIn("cross-environment", bad_report["error"])
+        self.assertTrue(bad_report["ipaQueue"]["present"])
+
 
 if __name__ == "__main__":
     unittest.main()

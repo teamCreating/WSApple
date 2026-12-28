@@ -34,6 +34,7 @@ def _write_run(
     window_verified: bool = True,
     stderr_lines: list[str] | None = None,
     root_hash: str = "a" * 64,
+    ipa_queue: dict | None = None,
 ) -> Path:
     folder = root / name
     folder.mkdir(parents=True)
@@ -64,6 +65,8 @@ def _write_run(
             "operable": False,
         },
     }
+    if ipa_queue is not None:
+        report["ipaQueue"] = ipa_queue
     (folder / "phase5a.json").write_text(json.dumps(report), encoding="utf-8")
     (folder / "regression.json").write_text(json.dumps({"rootHash": root_hash, "withinBudget": True}), encoding="utf-8")
     if stderr_lines is None:
@@ -226,6 +229,80 @@ class BootAcceptanceTests(unittest.TestCase):
             md = render_markdown(summary)
             self.assertIn("Clean cold boot", md)
             self.assertIn("With pending IPA", md)
+
+    def test_f3_auto_separates_from_phase5a_ipa_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean_dir = _write_run(
+                root,
+                "clean-auto",
+                boot_mode="reuse-data",
+                paint_ms=10500.0,
+                ipa_queue={
+                    "present": False,
+                    "envId": None,
+                    "pendingInstallCount": 0,
+                    "pendingUninstallCount": 0,
+                    "hasPendingIpa": False,
+                },
+            )
+            pending_dir = _write_run(
+                root,
+                "pending-auto",
+                boot_mode="reuse-data",
+                paint_ms=39000.0,
+                ipa_queue={
+                    "present": True,
+                    "envId": "env-test-1",
+                    "pendingInstallCount": 1,
+                    "pendingUninstallCount": 0,
+                    "hasPendingIpa": True,
+                },
+            )
+            count_only_dir = _write_run(
+                root,
+                "pending-count-only",
+                boot_mode="reuse-data",
+                paint_ms=45000.0,
+                ipa_queue={
+                    "present": True,
+                    "envId": "env-test-2",
+                    "pendingInstallCount": 2,
+                    "pendingUninstallCount": 0,
+                },
+            )
+            legacy_dir = _write_run(root, "legacy-no-queue", boot_mode="reuse-data", paint_ms=20000.0)
+
+            out_json = root / "acc.json"
+            out_md = root / "acc.md"
+            rc = main([
+                "--run", str(clean_dir),
+                "--run", str(pending_dir),
+                "--run", str(count_only_dir),
+                "--run", str(legacy_dir),
+                "--expected-repeats", "1",
+                "--output-json", str(out_json),
+                "--output-md", str(out_md),
+            ])
+            self.assertEqual(rc, 1)
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            cb = data["coldBootComparison"]
+            self.assertEqual(cb["cleanColdBoot"]["runIds"], ["clean-auto"])
+            self.assertEqual(cb["cleanColdBoot"]["worstCaseTimings"]["firstWindowPaintMs"]["max"], 10500.0)
+            self.assertEqual(cb["cleanColdBoot"]["pendingInstallTotal"], 0)
+            self.assertEqual(cb["withPendingIpa"]["runIds"], ["pending-auto", "pending-count-only"])
+            self.assertEqual(cb["withPendingIpa"]["worstCaseTimings"]["firstWindowPaintMs"]["max"], 45000.0)
+            self.assertEqual(cb["withPendingIpa"]["pendingInstallTotal"], 3)
+            self.assertEqual(cb["unknown"]["runIds"], ["legacy-no-queue"])
+            md = out_md.read_text(encoding="utf-8")
+            self.assertIn("Pending installs", md)
+            self.assertIn("`clean-cold-boot`", md)
+            self.assertIn("`with-pending-ipa`", md)
+
+            # Explicit override continues to take precedence over phase5a.json.
+            override = load_run_record(pending_dir, pending_ipa_state="clean-cold-boot")
+            self.assertEqual(override["pendingIpaState"], "clean-cold-boot")
+            self.assertTrue(override["ipaQueue"]["hasPendingIpa"])
 
     def test_eight_app_matrix_and_no_cherry_pick(self):
         with tempfile.TemporaryDirectory() as tmp:

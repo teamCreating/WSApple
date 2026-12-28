@@ -367,21 +367,65 @@ def _normalize_exit(report: Mapping[str, Any]) -> dict[str, Any]:
     return {"category": "unknown", "clean": False, "exitCode": code, "source": "none"}
 
 
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _infer_pending_ipa_state(report: Mapping[str, Any], explicit: str | None) -> str:
+    if explicit is not None:
+        if explicit not in PENDING_IPA_STATES:
+            raise ValueError(f"Invalid pending_ipa_state: {explicit!r}")
+        return explicit
+    ipa_queue = report.get("ipaQueue")
+    if isinstance(ipa_queue, Mapping):
+        has_pending = ipa_queue.get("hasPendingIpa")
+        pending_install = _non_negative_int(ipa_queue.get("pendingInstallCount"))
+        pending_uninstall = _non_negative_int(ipa_queue.get("pendingUninstallCount"))
+        if has_pending is True:
+            return "with-pending-ipa"
+        if (pending_install is not None and pending_install > 0) or (
+            pending_uninstall is not None and pending_uninstall > 0
+        ):
+            return "with-pending-ipa"
+        if has_pending is False:
+            return "clean-cold-boot"
+    return "unknown"
+
+
+def _summarize_ipa_queue(report: Mapping[str, Any]) -> dict[str, Any] | None:
+    ipa_queue = report.get("ipaQueue")
+    if not isinstance(ipa_queue, Mapping):
+        return None
+    install_count = _non_negative_int(ipa_queue.get("pendingInstallCount")) or 0
+    uninstall_count = _non_negative_int(ipa_queue.get("pendingUninstallCount")) or 0
+    return {
+        "present": bool(ipa_queue.get("present")),
+        "envId": ipa_queue.get("envId"),
+        "pendingInstallCount": install_count,
+        "pendingUninstallCount": uninstall_count,
+        "hasPendingIpa": bool(ipa_queue.get("hasPendingIpa")) or (install_count + uninstall_count > 0),
+    }
+
+
 def load_run_record(
     folder: Path,
     *,
     boot_mode: str | None = None,
-    pending_ipa_state: str = "clean-cold-boot",
+    pending_ipa_state: str | None = None,
     app_statuses: Mapping[str, str] | None = None,
     root_hash: str | None = None,
     max_paint_ms: float = 180_000.0,
 ) -> dict[str, Any]:
     """Load one evidence directory into a strict, non-merged run record."""
-    if pending_ipa_state not in PENDING_IPA_STATES:
+    if pending_ipa_state is not None and pending_ipa_state not in PENDING_IPA_STATES:
         raise ValueError(f"Invalid pending_ipa_state: {pending_ipa_state!r}")
     report = _read_json(folder / "phase5a.json")
     if report is None:
         raise FileNotFoundError(f"Missing phase5a.json in {folder}")
+    resolved_pending_ipa_state = _infer_pending_ipa_state(report, pending_ipa_state)
+    ipa_queue_summary = _summarize_ipa_queue(report)
     regression = _read_json(folder / "regression.json") or {}
     boot_timing = _read_json(folder / "boot-timing.json") or {}
 
@@ -443,7 +487,8 @@ def load_run_record(
         "runId": folder.name,
         "folder": str(folder),
         "bootMode": mode,
-        "pendingIpaState": pending_ipa_state,
+        "pendingIpaState": resolved_pending_ipa_state,
+        "ipaQueue": ipa_queue_summary,
         "clockDivisor": divisor,
         "normalClock": normal_clock,
         "network": report.get("network", "unknown"),
@@ -563,6 +608,12 @@ def _summarize_bucket(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {
         "runCount": len(runs),
         "runIds": [r["runId"] for r in runs],
+        "pendingInstallTotal": sum(
+            _non_negative_int((r.get("ipaQueue") or {}).get("pendingInstallCount")) or 0 for r in runs
+        ),
+        "pendingUninstallTotal": sum(
+            _non_negative_int((r.get("ipaQueue") or {}).get("pendingUninstallCount")) or 0 for r in runs
+        ),
         "worstCaseTimings": _timing_stats(runs),
         "singleRunPassCount": sum(1 for r in runs if r["singleRunPass"]),
         "operableCount": sum(1 for r in runs if r["operable"]),
@@ -756,14 +807,14 @@ def render_markdown(summary: Mapping[str, Any]) -> str:
         "",
         "## F3: Clean Cold Boot vs With Pending IPA",
         "",
-        "| Category | Runs | Single-run pass | Operable | GPU zero-upload | Worst first paint | Worst total |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Category | Runs | Pending installs | Single-run pass | Operable | GPU zero-upload | Worst first paint | Worst total |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     for label, key in (("Clean cold boot", "cleanColdBoot"), ("With pending IPA", "withPendingIpa"), ("Unknown", "unknown")):
         b = summary["coldBootComparison"][key]
         wt = b["worstCaseTimings"]
         lines.append(
-            f"| {label} | {b['runCount']} | {b['singleRunPassCount']} | {b['operableCount']} "
+            f"| {label} | {b['runCount']} | {b.get('pendingInstallTotal', 0)} | {b['singleRunPassCount']} | {b['operableCount']} "
             f"| {b['gpuZeroUploadCount']} | {_fmt_ms(wt['firstWindowPaintMs']['max'])} "
             f"| {_fmt_ms(wt['totalMs']['max'])} |"
         )
@@ -805,7 +856,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, action="append", default=[], help="evidence directory (repeatable)")
     parser.add_argument("--mode", choices=BOOT_MODES, help="explicit boot mode override for --run entries")
-    parser.add_argument("--pending-ipa-state", choices=PENDING_IPA_STATES, default="clean-cold-boot")
+    parser.add_argument("--pending-ipa-state", choices=PENDING_IPA_STATES, default=None,
+                        help="override F3 pending IPA state (defaults to auto-detection from phase5a.json)")
     parser.add_argument("--manifest", type=Path, help="JSON list of {path, bootMode?, pendingIpaState?, appStatuses?}")
     parser.add_argument("--expected-repeats", type=int, default=3)
     parser.add_argument("--max-paint-ms", type=float, default=180_000.0)
@@ -822,7 +874,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 load_run_record(
                     Path(entry["path"]),
                     boot_mode=entry.get("bootMode"),
-                    pending_ipa_state=entry.get("pendingIpaState", "clean-cold-boot"),
+                    pending_ipa_state=entry.get("pendingIpaState"),
                     app_statuses=entry.get("appStatuses"),
                     root_hash=entry.get("rootHash"),
                     max_paint_ms=args.max_paint_ms,

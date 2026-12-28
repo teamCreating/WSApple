@@ -2287,6 +2287,14 @@ def seed_skip_setup_prefs(root, data):
     return sorted(prefs)
 
 
+def _load_system_ipa():
+    tools_root = str(Path(__file__).resolve().parents[1])
+    if tools_root not in sys.path:
+        sys.path.insert(0, tools_root)
+    from tools import system_ipa
+    return system_ipa
+
+
 def main(argv=None):
     request_start_ns = time.monotonic_ns()
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
@@ -2403,6 +2411,8 @@ def main(argv=None):
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "preparedSkipSetup": False, "skipSetupPrefs": [],
+              "ipaQueue": {"present": False, "envId": None, "pendingInstallCount": 0,
+                           "pendingUninstallCount": 0, "hasPendingIpa": False},
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
               "homeScreen": "unverified", "interaction": "unverified", "phase5A": "unverified",
               "timing": {"clockSource": "monotonic_ns", "prepMs": None, "guestRunMs": None, "verifyMs": None,
@@ -2510,22 +2520,59 @@ def main(argv=None):
                         "are disabled in this run's new /var. Job dependencies and timing may change.")
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
                 report["disabledJobs"] = disable_missing_jobs(root, data)
-            guest_start_ns = time.monotonic_ns()
-            report["timing"]["prepMs"] = round((guest_start_ns - request_start_ns) / 1_000_000, 3)
-            with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
-                try:
-                    # Standalone capture parses the normal Mach trap and audit records.
-                    # Detailed service delivery records change the trap line format.
-                    env = os.environ.copy()
-                    env.pop("IUWP_SUPERVISED", None)
-                    env.pop("IUWP_BOOT_IPC_TRACE", None)
-                    env["IUWP_BOOT_TRACE_DIR"] = str(workers)
-                    run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
-                    report["runtimeExitCode"] = run.returncode
-                except subprocess.TimeoutExpired as error:
-                    report.update(timedOut=True, error=str(error))
-            guest_end_ns = time.monotonic_ns()
-            report["timing"]["guestRunMs"] = round((guest_end_ns - guest_start_ns) / 1_000_000, 3)
+            ipa_mod = None
+            ipa_env_id = None
+            ipa_session_id = None
+            ipa_env_file = data / "iUWP" / "ipa-queue" / "environment.json"
+            if os.path.lexists(ipa_env_file):
+                ipa_mod = _load_system_ipa()
+                report["ipaQueue"]["present"] = True
+                recovery = ipa_mod.recover_queue(data)
+                ipa_status = ipa_mod.get_status(data)
+                ipa_env_id = ipa_status.get("env_id")
+                jobs = ipa_status.get("jobs") or []
+                pending_install = sum(1 for job in jobs if job.get("status") == "pending-install")
+                pending_uninstall = sum(1 for job in jobs if job.get("status") == "pending-uninstall")
+                report["ipaQueue"].update(
+                    envId=ipa_env_id,
+                    pendingInstallCount=pending_install,
+                    pendingUninstallCount=pending_uninstall,
+                    hasPendingIpa=(pending_install > 0 or pending_uninstall > 0),
+                    recoveredCount=len(recovery.get("recovered") or []),
+                )
+            try:
+                if ipa_mod is not None:
+                    started = ipa_mod.begin_session(
+                        data, env_id=ipa_env_id, pid=os.getpid(), mode=args.boot_mode or "boot"
+                    )
+                    ipa_session_id = started["session"]["session_id"]
+                    report["ipaQueue"]["sessionStarted"] = True
+                    report["ipaQueue"]["sessionId"] = ipa_session_id
+                guest_start_ns = time.monotonic_ns()
+                report["timing"]["prepMs"] = round((guest_start_ns - request_start_ns) / 1_000_000, 3)
+                with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:
+                    try:
+                        # Standalone capture parses the normal Mach trap and audit records.
+                        # Detailed service delivery records change the trap line format.
+                        env = os.environ.copy()
+                        env.pop("IUWP_SUPERVISED", None)
+                        env.pop("IUWP_BOOT_IPC_TRACE", None)
+                        env["IUWP_BOOT_TRACE_DIR"] = str(workers)
+                        run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                        report["runtimeExitCode"] = run.returncode
+                    except subprocess.TimeoutExpired as error:
+                        report.update(timedOut=True, error=str(error))
+                guest_end_ns = time.monotonic_ns()
+                report["timing"]["guestRunMs"] = round((guest_end_ns - guest_start_ns) / 1_000_000, 3)
+            finally:
+                if ipa_mod is not None and ipa_session_id is not None:
+                    try:
+                        ipa_mod.end_session(data, env_id=ipa_env_id, session_id=ipa_session_id)
+                        report["ipaQueue"]["sessionStopped"] = True
+                    except (OSError, ValueError, RuntimeError) as stop_error:
+                        report["ipaQueue"]["sessionStopError"] = str(stop_error)
+                        if "error" not in report:
+                            report["error"] = f"failed to stop IPA queue session: {stop_error}"
             # Host-managed touch snapshots are not panel captures or window paints.
             installed = daemon_inventory(root)[0] if args.track_installed_daemons else None
             report.update(inspect_boot(folder, report["launchdUUIDs"], None if args.boot_touch_test else args.display,
