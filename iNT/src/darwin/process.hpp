@@ -3835,11 +3835,10 @@ public:
                         if (children && children->limit() > 64 && idleWorkingSet.role == system_process::BootRole::display)
                             ports.enableActiveBootPolling(true);
                     }
-                    // lsd waits for installd's inventory before it can
-                    // build the application map requested by SpringBoard.
+                    // Dependencies of the display handshake and application map.
                     if (paths.systemService && children && children->limit() > 64 &&
                         hardware == Sysctls::Hardware::d27ap)
-                        idleWorkingSet.role = system_process::applicationIndexRole(
+                        idleWorkingSet.role = system_process::expandedServiceRole(
                             executablePath, paths.signing, *credentials);
                     constexpr codesign::CdHash runningBoardHash{
                         0x3c,0xfe,0xe5,0x97,0x33,0x08,0xb4,0xfb,0xc1,0x14,0x71,0x02,0x36,0xfb,0xf4,0x2b,0x00,0x93,0x5e,0x7a};

@@ -671,7 +671,7 @@ int main() {
         }
         for (auto role : {system_process::BootRole::display, system_process::BootRole::launchd,
                           system_process::BootRole::launchServices, system_process::BootRole::installer,
-                          system_process::BootRole::indexProvider}) {
+                          system_process::BootRole::indexProvider, system_process::BootRole::biome}) {
             require(GetThreadPriority(thread) == original);
             system_process::BootThreadPriority raised(role, false);
             auto expected = original == THREAD_PRIORITY_NORMAL &&
@@ -687,7 +687,7 @@ int main() {
         signing.flags = codesign::bootStatusPlatform;
         signing.identifier = "com.apple.installd";
         Mounts::Credentials who{33, 33, 1, {33}};
-        auto role = [&] { return applicationIndexRole("/usr/libexec/installd", signing, who); };
+        auto role = [&] { return expandedServiceRole("/usr/libexec/installd", signing, who); };
         require(role() == BootRole::installer);
         who.gid = 501;
         require(role() == BootRole::ordinary);
@@ -701,19 +701,33 @@ int main() {
         signing.identifier = "com.apple.lsd";
         who = Mounts::Credentials{501, 501, 1, {501}};
         require(role() == BootRole::ordinary);
-        require(applicationIndexRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
+        require(expandedServiceRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
+        {
+            auto provider = signing;
+            provider.identifier = "com.apple.biomed";
+            constexpr auto path = "/System/Library/PrivateFrameworks/BiomeStreams.framework/Support/biomed";
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+            provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
+            require(expandedServiceRole(path, provider, who) == BootRole::biome);
+            require(expandedServiceRole("/usr/libexec/biomed", provider, who) == BootRole::ordinary);
+            auto other = who;
+            other.gid = 0;
+            require(expandedServiceRole(path, provider, other) == BootRole::ordinary);
+            provider.serviceProxy = true;
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+        }
         for (auto name : {"cfprefsd", "containermanagerd", "containermanagerd_system"}) {
             auto provider = signing;
             provider.identifier = std::string("com.apple.") + name;
             auto path = std::string(std::string_view(name) == "cfprefsd" ? "/usr/sbin/" : "/usr/libexec/") + name;
             Mounts::Credentials root{0, 0, 1, {0}};
-            require(applicationIndexRole(path, provider, root) == BootRole::ordinary);
+            require(expandedServiceRole(path, provider, root) == BootRole::ordinary);
             provider.flags |= codesign::bootStatusSigned | codesign::bootStatusValid;
-            require(applicationIndexRole(path, provider, root) == BootRole::indexProvider);
-            require(applicationIndexRole(path, provider, who) == BootRole::ordinary);
-            require(applicationIndexRole(path + ".other", provider, root) == BootRole::ordinary);
+            require(expandedServiceRole(path, provider, root) == BootRole::indexProvider);
+            require(expandedServiceRole(path, provider, who) == BootRole::ordinary);
+            require(expandedServiceRole(path + ".other", provider, root) == BootRole::ordinary);
             provider.serviceProxy = true;
-            require(applicationIndexRole(path, provider, root) == BootRole::ordinary);
+            require(expandedServiceRole(path, provider, root) == BootRole::ordinary);
         }
         Mounts app{};
         app.signing = signing;

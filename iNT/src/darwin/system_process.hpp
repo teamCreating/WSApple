@@ -52,7 +52,7 @@ inline thread_local WorkerLoadTiming workerLoad;
 
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
-enum class BootRole { ordinary, display, launchd, launchServices, installer, indexProvider };
+enum class BootRole { ordinary, display, launchd, launchServices, installer, indexProvider, biome };
 
 // main.cpp has already verified the system application against the firmware
 // profile and the pinned image. Never promote a daemon or a standalone app
@@ -74,7 +74,7 @@ inline bool containerManager(std::string_view path, const Mounts::Signing& signi
              signing.identifier == "com.apple.containermanagerd_system"));
 }
 
-inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signing& signing,
+inline BootRole expandedServiceRole(std::string_view path, const Mounts::Signing& signing,
                                      const Mounts::Credentials& credentials) {
     if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform) ||
         credentials.uid != credentials.gid) return BootRole::ordinary;
@@ -85,6 +85,11 @@ inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signin
     // Both indexers synchronously query these services during initial
     // registration. Match the signed image after xpcproxy has exec'd.
     constexpr auto trusted = codesign::bootStatusSigned | codesign::bootStatusValid;
+    // BackBoard waits for the mobile Biome endpoint before replying to
+    // SpringBoard. Keep normal daemon polling and reclamation for this worker.
+    if (credentials.uid == 501 && (signing.flags & trusted) == trusted &&
+        path == "/System/Library/PrivateFrameworks/BiomeStreams.framework/Support/biomed" &&
+        signing.identifier == "com.apple.biomed") return BootRole::biome;
     if (containerManager(path, signing, credentials) ||
         (!credentials.uid && (signing.flags & trusted) == trusted &&
          path == "/usr/sbin/cfprefsd" && signing.identifier == "com.apple.cfprefsd"))
@@ -103,6 +108,7 @@ public:
                                 role == BootRole::launchd ? "launchd" :
                                 role == BootRole::launchServices ? "lsd" :
                                 role == BootRole::installer ? "installd" :
+                                role == BootRole::biome ? "biomed" :
                                 role == BootRole::indexProvider ? "index-provider" : "display", unsigned(raised));
     }
     BootThreadPriority(const BootThreadPriority&) = delete;
@@ -153,7 +159,8 @@ struct IdleWorkingSet {
         PROCESS_MEMORY_COUNTERS usage{};
         if (!GlobalMemoryStatusEx(&memory) || !GetProcessMemoryInfo(self, &usage, sizeof usage) ||
             !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize,
-                           role != BootRole::ordinary && role != BootRole::indexProvider, expanded)) return;
+                           role != BootRole::ordinary && role != BootRole::indexProvider &&
+                           role != BootRole::biome, expanded)) return;
         nextTrim = now + std::chrono::seconds(30);
         if (SetProcessWorkingSetSize(self, SIZE_T(-1), SIZE_T(-1)) && trace)
             std::fprintf(stderr, "\nboot-idle-trim resident-mib=%llu available-mib=%llu\n",
