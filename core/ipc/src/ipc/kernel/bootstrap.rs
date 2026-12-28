@@ -3,6 +3,51 @@
 //! rights are committed together under the session lock.
 use super::*;
 
+// One private pipe worker per boot task. Keep diagnostics off the kernel
+// lock and omit names, object IDs and payloads from the host trace.
+#[derive(Default)]
+struct PollWindow {
+    pid: u32,
+    calls: u32,
+    names: usize,
+    pending: usize,
+    wait_us: u128,
+    held_us: u128,
+    sender_us: u128,
+}
+
+fn poll_start() -> Option<Instant> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::env::var("IUWP_PROFILE_TRANSLATION").as_deref() == Ok("1"))
+        .then(Instant::now)
+}
+
+fn record_poll(pid: u32, names: usize, pending: usize, start: Instant, locked: Instant, checked: Instant, end: Instant) {
+    use std::io::Write;
+    thread_local! {
+        static WINDOW: std::cell::RefCell<PollWindow> = Default::default();
+    }
+    WINDOW.with_borrow_mut(|w| {
+        if w.pid != pid {
+            *w = PollWindow { pid, ..Default::default() };
+        }
+        w.calls += 1;
+        w.names += names;
+        w.pending += pending;
+        w.wait_us += (locked - start).as_micros();
+        w.held_us += (end - locked).as_micros();
+        if pending != 0 {
+            w.sender_us += (end - checked).as_micros();
+        }
+        if w.calls == 1024 {
+            let _ = writeln!(std::io::stderr().lock(),
+                "iUWPBootPoll pid={} calls={} names={} pending={} wait_us={} held_us={} sender_us={}",
+                pid, w.calls, w.names, w.pending, w.wait_us, w.held_us, w.sender_us);
+            *w = PollWindow::default();
+        }
+    });
+}
+
 impl Kernel {
     fn validate_boot_audit(state: &State, audit: BootAudit) -> Kr<()> {
         if !(1..=i32::MAX as u32).contains(&audit.pid)
@@ -162,13 +207,16 @@ impl Kernel {
         }
         let mut rows = vec![[0, 0]; names.len()];
         let mut watches = Vec::new();
+        let start = poll_start();
         let mut state = self.state.lock().unwrap();
+        let locked = start.map(|_| Instant::now());
         let task = state.tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
             .ok_or(INVALID_RIGHT)?;
         if state.stopped {
             return Err(INVALID_RIGHT);
         }
+        let pid = task.boot_audit.unwrap().pid;
         let mut no_senders = BTreeSet::new();
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
@@ -211,9 +259,15 @@ impl Kernel {
             }
         }
         // Type and queue-only batches never walk other tasks' namespaces.
-        if pending.is_empty() { return Ok(rows); }
-        state.exclude_task_senders(&mut no_senders);
+        let checked = locked.map(|_| Instant::now());
+        if !pending.is_empty() {
+            state.exclude_task_senders(&mut no_senders);
+        }
+        let end = checked.map(|_| Instant::now());
         drop(state);
+        if let (Some(start), Some(locked), Some(checked), Some(end)) = (start, locked, checked, end) {
+            record_poll(pid, names.len(), pending.len(), start, locked, checked, end);
+        }
         for (i, id) in pending {
             rows[i][1] = u32::from(!no_senders.contains(&id));
         }

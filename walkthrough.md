@@ -3451,3 +3451,7 @@ WSM 批量轮询和 no-senders 通知在同一把锁内遍历任务。每个端�
 ## 2026-12-28 10:55:28 +08:00 | 按 24C69 固件版本目录提取 IOKit 框架元数据
 
 第 92、93 轮 identityservicesd 崩溃前重复查询 IOKit.framework。核对 OS 卷及 dyld 主缓存后，为公开 IOKit 框架保留 Versions/A 下 Resources/Info.plist 与 _CodeSignature/CodeResources，动态库继续使用缓存，不伪造顶层文件。真实 IPSW 单独提取 816 和 2941 字节两份 plist，标识为 com.apple.framework.IOKit，固件测试 19 项通过。崩溃因果待复测。
+
+## 2026-12-28 10:57:34 +08:00 | 区分 WSM 启动轮询的锁等待与发送权查询耗时
+
+93 轮 LaunchServices 扫描第 100 至 200 个扩展期间，三个进程的轮询同时变慢。仅在 IUWP_PROFILE_TRANSLATION=1 时对每个管道线程每 1024 次采样汇总锁外等待、持锁及其中发送权检查时间，释放锁后输出，无端口名或载荷。差异检查通过，待串行运行结束后与发送权提示一起编译。
