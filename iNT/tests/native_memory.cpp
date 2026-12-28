@@ -761,6 +761,16 @@ int main() {
         worker.nextTrim = now + std::chrono::seconds(30);
         require(!worker.idle(worker.nextSample, 2'000'101));
         require(worker.idle(worker.nextTrim, 2'000'102));
+        using Role = system_process::BootRole;
+        require(!worker.criticalForSample(10));
+        worker.role = Role::indexProvider;
+        require(!worker.criticalForSample(10));
+        require(worker.criticalForSample(11));
+        require(!worker.criticalForSample(11));
+        worker.role = Role::biome;
+        require(!worker.criticalForSample(12));
+        worker.role = Role::launchServices;
+        require(worker.criticalForSample(12));
         require(Trim::underPressure(5ull << 30, 32ull << 30, 120ull << 20));
         require(!Trim::underPressure(5ull << 30, 32ull << 30, 120ull << 20, true));
         require(Trim::underPressure(3ull << 30, 32ull << 30, 120ull << 20, true));

@@ -3462,7 +3462,7 @@ public:
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         if (children && children->limit() > 64 && systemIdentity && ports.selfPid > 1 &&
             !foregroundApplication && now >= idleWorkingSet.nextSample) {
-            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176);
+            idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());
             now = steady_clock::now();
         }
         if (isSuspended()) {

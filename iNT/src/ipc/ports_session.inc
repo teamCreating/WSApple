@@ -32,6 +32,7 @@ Clock::time_point sessionPoll = Clock::time_point::max();
 BootQueueCadence queueCadence;
 ActiveQueueCadence activeCadence;
 bool idleBootPolling = false;
+uint64_t bootRequestCount = 0;
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool taskNameBroker = false;
@@ -1123,6 +1124,7 @@ void pollShared(uint32_t requested = 0) {
         if (session.bootSession() && sender) {
             audit = session.lastBootAudit();
             if (!audit.pid || !audit.version) throw std::runtime_error("missing audit identity on private boot message");
+            if (id == 0x40000000) ++bootRequestCount;
         }
         if (trace)
             std::fprintf(stderr, " ipc=recv port=%x id=%x size=%u kr=0 sender=%u ", name, id, size, sender);

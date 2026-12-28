@@ -146,21 +146,30 @@ struct IdleWorkingSet {
         const auto floor = expanded && !critical && available < (8ull << 30) ? 40ull : 80ull;
         return available < std::min<uint64_t>(total / 3, threshold) && resident > (floor << 20);
     }
-    void onWait(Clock::time_point now, bool trace, bool expanded) {
+    // A provider can be CPU-quiet between synchronous directory operations
+    // while still serving the application scan. Use only the previous sample
+    // interval, and allow the normal critical-worker low-memory fallback.
+    uint64_t previousRequests = 0;
+    bool criticalForSample(uint64_t requests) {
+        auto last = std::exchange(previousRequests, requests);
+        if (role == BootRole::indexProvider) return requests > last;
+        return role != BootRole::ordinary && role != BootRole::biome;
+    }
+    void onWait(Clock::time_point now, bool trace, bool expanded, uint64_t requests) {
         if (now < nextSample) return;
         nextSample = now + std::chrono::seconds(2);
         FILETIME birth, exit, kernel, user;
         auto self = GetCurrentProcess();
         if (!GetProcessTimes(self, &birth, &exit, &kernel, &user)) return;
         auto ticks = [](FILETIME t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+        const bool critical = criticalForSample(requests);
         if (!idle(now, ticks(kernel) + ticks(user))) return;
         MEMORYSTATUSEX memory{};
         memory.dwLength = sizeof memory;
         PROCESS_MEMORY_COUNTERS usage{};
         if (!GlobalMemoryStatusEx(&memory) || !GetProcessMemoryInfo(self, &usage, sizeof usage) ||
             !underPressure(memory.ullAvailPhys, memory.ullTotalPhys, usage.WorkingSetSize,
-                           role != BootRole::ordinary && role != BootRole::indexProvider &&
-                           role != BootRole::biome, expanded)) return;
+                           critical, expanded)) return;
         nextTrim = now + std::chrono::seconds(30);
         if (SetProcessWorkingSetSize(self, SIZE_T(-1), SIZE_T(-1)) && trace)
             std::fprintf(stderr, "\nboot-idle-trim resident-mib=%llu available-mib=%llu\n",

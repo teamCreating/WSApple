@@ -2425,6 +2425,7 @@ public:
     HANDLE messageEvent() const {
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
+    uint64_t bootRequests() const { return bootRequestCount; }
     void enableIdleBootPolling() { idleBootPolling = true; }
     void enableActiveBootPolling(bool foreground = false) {
         activeCadence.enabled = true;
