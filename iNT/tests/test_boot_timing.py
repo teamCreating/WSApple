@@ -6,6 +6,22 @@ from boot_timing import analyze
 
 
 class TimingTests(unittest.TestCase):
+    def test_lsd_costs_stop_at_exec_and_reject_regression(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            image = "system-image pid=12 parent=1 uid=501 gid=501 version=60 platform=1 path=/usr/libexec/lsd\n"
+            trap = "iUWPLsdTrap end_ms=5000 trap=220 calls=30 total_us=15000 peak_us=4000\n"
+            budget = "iUWPLsdBudget end_ms=5000 charged=1234\n"
+            (root / "workers/12.stderr.log").write_text(
+                trap + image + budget + trap + trap.replace("5000 ", "6000 ", 1) +
+                budget.replace("1234", "123").replace("5000", "7000") +
+                image.replace("lsd", "other") + trap)
+            data = analyze(root)["launchServices"]["12"]["60"]
+            self.assertEqual((data["endMs"], data["charged"]), (5000, 1234))
+            self.assertEqual(data["traps"][220]["calls"], 60)
+
     def test_server_lock_windows_are_deltas(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

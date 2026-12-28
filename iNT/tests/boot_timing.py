@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from phase5a import APP_PATHS, IMAGE, TARGETS
+from phase5a import APP_PATHS, IMAGE, SERVICES, TARGETS
 
 TICK = re.compile(rb"pc=[0-9a-f]+ trap\[-3\] -> ([0-9a-f]+)")
 DIVISOR = re.compile(rb"boot-clock divisor=(\d+)\b")
@@ -27,6 +27,8 @@ BOARD_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPSpringB
 FOREGROUND_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPForegroundPoll"))
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
+LSD_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPLsdTrap"))
+LSD_BUDGET = re.compile(rb"iUWPLsdBudget end_ms=(\d{1,20}) charged=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
               "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
 CPU = re.compile(b"iUWPBootCpu " + b" ".join(key.encode() + rb"=(\d{1,20})" for key in CPU_FIELDS))
@@ -63,24 +65,45 @@ def active_poll(m, number):
     return sample
 
 
+def add_trap(traps, m):
+    end, trap, calls, total, peak = map(int, m.groups())
+    if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:
+        return
+    cost = traps.setdefault(trap, dict(calls=0, totalUs=0, peakUs=0, peakEndMs=0))
+    cost["calls"] += calls
+    cost["totalUs"] += total
+    if peak > cost["peakUs"]:
+        cost.update(peakUs=peak, peakEndMs=end)
+
+
 def workers(folder):
+    lsd_samples = {}
     board_polls, foreground_polls = {}, {}
     identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
             continue
-        version = app = None
+        version = app = lsd = None
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
                 if line.startswith(b"system-image "):
                     match = IMAGE.fullmatch(line.rstrip().decode(errors="replace"))
                     version = int(match[5]) if match and match[1] == pid else None
-                    app = None
+                    app = lsd = None
+                    if version and match[2] == "1" and match[6] == "1" and match[7] == SERVICES["com.apple.lsd"]:
+                        lsd = lsd_samples.setdefault(pid, {}).setdefault(str(version), dict(traps={}))
                     if version and match.group(2, 3, 4) == ("1", "501", "501") and match[6] == "1":
                         if match[7] == TARGETS["com.apple.SpringBoard"]:
                             identities.add((int(pid), version))
                         app = APP_PATHS.get(match[7])
+                elif lsd is not None and line.startswith(b"iUWPLsd"):
+                    if m := LSD_TRAP.fullmatch(line.rstrip()):
+                        add_trap(lsd["traps"], m)
+                    elif m := LSD_BUDGET.fullmatch(line.rstrip()):
+                        end, charged = map(int, m.groups())
+                        if end > lsd.get("endMs", -1) and lsd.get("charged", 0) <= charged < 2**64:
+                            lsd.update(endMs=end, charged=charged)
                 elif app and line.startswith(b"iUWPForegroundPoll "):
                     if (m := FOREGROUND_POLL.fullmatch(line.rstrip())) and (sample := active_poll(m, number)):
                         foreground_polls.setdefault(pid, {})[str(version)] = dict(sample, bundle=app)
@@ -103,7 +126,7 @@ def workers(folder):
                             entry.update(line=number, result=int(m[2]))
                             if m[3]:
                                 entry.update(lockMs=int(m[3]), replyMs=int(m[4]), status=int(m[5]))
-    return identities, snapshots, cpu, loads, clears, board_polls, foreground_polls
+    return identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples
 
 
 def counts():
@@ -141,7 +164,7 @@ def add_server_poll(server_polls, m):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls = workers(folder)
+    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls, lsd_samples = workers(folder)
     probe = None
     windows = {}
     init_traps = {}
@@ -164,14 +187,7 @@ def analyze(folder):
             elif m := INIT_POLL.fullmatch(line.rstrip()):
                 init_poll = active_poll(m, number) or init_poll
             elif m := INIT_TRAP.fullmatch(line.rstrip()):
-                end, trap, calls, total, peak = map(int, m.groups())
-                if not calls or peak > total or not -(1 << 31) <= trap < 1 << 31:
-                    continue
-                cost = init_traps.setdefault(trap, dict(calls=0, totalUs=0, peakUs=0, peakEndMs=0))
-                cost["calls"] += calls
-                cost["totalUs"] += total
-                if peak > cost["peakUs"]:
-                    cost.update(peakUs=peak, peakEndMs=end)
+                add_trap(init_traps, m)
             elif m := GPU_PROBE.fullmatch(line.rstrip()):
                 probe = dict(result=int(m[1]), elapsedMs=int(m[2]), line=number)
             elif m := DIVISOR.match(line):
@@ -207,6 +223,9 @@ def analyze(folder):
     return dict(scope="Probe gaps grouped by start. Spawn bounds include other work. Receives indicate staging. "
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
+                launchServices=lsd_samples,
+                launchServicesScope="Per image, cumulative instruction charges and sampled trap durations "
+                                    "in wall time including preemption. Excludes unsampled tail.",
                 initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,
                 foregroundPolls=foreground_polls, serverPolls=server_polls,
                 serverPollScope="Complete 1024-call windows by PID across exec. Lock wait and held time "
