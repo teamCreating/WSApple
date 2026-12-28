@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from phase5a import IMAGE, TARGETS
+from phase5a import APP_PATHS, IMAGE, TARGETS
 
 TICK = re.compile(rb"pc=[0-9a-f]+ trap\[-3\] -> ([0-9a-f]+)")
 DIVISOR = re.compile(rb"boot-clock divisor=(\d+)\b")
@@ -22,6 +22,7 @@ INIT_POLL = re.compile(rb"iUWPInitPoll scans=(\d{1,20}) overdue=(\d{1,20}) poll_
                        rb" extra=(\d{1,20}) extra_us=(\d{1,20}) extra_failed=(\d{1,20})"
                        rb" senders=(\d{1,20}) once=(\d{1,20}))?")
 BOARD_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPSpringBoardPoll"))
+FOREGROUND_POLL = re.compile(INIT_POLL.pattern.replace(b"iUWPInitPoll", b"iUWPForegroundPoll"))
 INIT_TRAP = re.compile(rb"iUWPInitTrap end_ms=(\d{1,20}) trap=(-?\d{1,10}) calls=(\d{1,20}) "
                        rb"total_us=(\d{1,20}) peak_us=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
@@ -61,21 +62,26 @@ def active_poll(m, number):
 
 
 def workers(folder):
-    board_polls = {}
+    board_polls, foreground_polls = {}, {}
     identities, snapshots, cpu, loads, clears = set(), {}, {}, {}, {}
     for path in sorted((folder / "workers").glob("*.stderr.log")):
         pid = path.name.split(".")[0]
         if not pid.isdecimal():
             continue
-        version = None
+        version = app = None
         with path.open("rb") as stream:
             for number, line in enumerate(stream, 1):
                 if line.startswith(b"system-image "):
                     match = IMAGE.fullmatch(line.rstrip().decode(errors="replace"))
                     version = int(match[5]) if match and match[1] == pid else None
-                    if (match and match[1] == pid and match.group(2, 3, 4) == ("1", "501", "501")
-                            and match[6] == "1" and match[7] == TARGETS["com.apple.SpringBoard"]):
-                        identities.add((int(pid), int(match[5])))
+                    app = None
+                    if version and match.group(2, 3, 4) == ("1", "501", "501") and match[6] == "1":
+                        if match[7] == TARGETS["com.apple.SpringBoard"]:
+                            identities.add((int(pid), version))
+                        app = APP_PATHS.get(match[7])
+                elif app and line.startswith(b"iUWPForegroundPoll "):
+                    if (m := FOREGROUND_POLL.fullmatch(line.rstrip())) and (sample := active_poll(m, number)):
+                        foreground_polls.setdefault(pid, {})[str(version)] = dict(sample, bundle=app)
                 elif version and line.startswith(b"iUWPSpringBoardPoll ") and (int(pid), version) in identities:
                     if (m := BOARD_POLL.fullmatch(line.rstrip())) and (sample := active_poll(m, number)):
                         board_polls.setdefault(pid, {})[str(version)] = sample
@@ -95,7 +101,7 @@ def workers(folder):
                             entry.update(line=number, result=int(m[2]))
                             if m[3]:
                                 entry.update(lockMs=int(m[3]), replyMs=int(m[4]), status=int(m[5]))
-    return identities, snapshots, cpu, loads, clears, board_polls
+    return identities, snapshots, cpu, loads, clears, board_polls, foreground_polls
 
 
 def counts():
@@ -118,7 +124,7 @@ def spawn_pressure(folder):
 
 
 def analyze(folder):
-    identities, snapshots, cpu, loads, clears, board_polls = workers(folder)
+    identities, snapshots, cpu, loads, clears, board_polls, foreground_polls = workers(folder)
     probe = None
     windows = {}
     init_traps = {}
@@ -176,6 +182,7 @@ def analyze(folder):
                       "Last cumulative poll sample per worker only. Missing samples do not imply zero polls.",
                 divisor=divisor, windows=windows, afterLastProbe=pending,
                 initPoll=init_poll, initTraps=init_traps, springBoardPolls=board_polls,
+                foregroundPolls=foreground_polls,
                 initTrapScope="Completed launchd invokes in sampled intervals only. Wall time includes host "
                               "preemption and trace output. Peak timestamp is the sample end.",
                 spawnPressure=spawn_pressure(folder),

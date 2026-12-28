@@ -75,7 +75,7 @@ struct BootQueueCadence {
 // session wake can preempt it, and targeted receives never use this path.
 struct ActiveQueueCadence {
     using Clock = std::chrono::steady_clock;
-    bool enabled = false, cooling = false;
+    bool enabled = false, cooling = false, foreground = false;
     unsigned long long scans = 0, overdue = 0, pollUs = 0, wakes = 0, watched = 0, batches = 0;
     struct BatchCost {
         unsigned long long calls = 0, elapsedUs = 0, failed = 0;
@@ -2417,7 +2417,10 @@ public:
         return sessionPoll == Clock::time_point::max() ? nullptr : session.wakeEvent();
     }
     void enableIdleBootPolling() { idleBootPolling = true; }
-    void enableActiveBootPolling() { activeCadence.enabled = true; }
+    void enableActiveBootPolling(bool foreground = false) {
+        activeCadence.enabled = true;
+        activeCadence.foreground = foreground;
+    }
     void messageSignalled() { ++queueCadence.wakes; queueCadence.reset(); sessionPoll = Clock::now(); }
     Clock::time_point nextTimer() const {
         auto next = awaitingService() ? std::min(sessionPoll, pendingTrust.front().deadline) : sessionPoll;

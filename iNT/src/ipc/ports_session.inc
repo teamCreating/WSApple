@@ -1045,7 +1045,7 @@ void pollShared(uint32_t requested = 0) {
             refreshSharedName(name);
         }
     }
-    // Expanded launchd and SpringBoard can have large watch lists. Negotiate the
+    // Active boot tasks can have large watch lists. Negotiate the
     // larger mixed snapshot without changing legacy status calls.
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
     const auto capacity = activeCadence.enabled ? SessionIpc::wideBootPoll().capacity : SessionIpc::maxStatuses;
@@ -1361,7 +1361,7 @@ void pollShared(uint32_t requested = 0) {
             std::fprintf(stderr, "\niUWP%sPoll scans=%llu overdue=%llu poll_us=%llu wakes=%llu "
                          "watched=%llu batches=%llu first=%llu first_us=%llu first_failed=%llu "
                          "extra=%llu extra_us=%llu extra_failed=%llu senders=%llu once=%llu\n",
-                         selfPid == 1 ? "Init" : "SpringBoard",
+                         selfPid == 1 ? "Init" : c.foreground ? "Foreground" : "SpringBoard",
                          c.scans, c.overdue, c.pollUs, c.wakes, c.watched, c.batches,
                          c.first.calls, c.first.elapsedUs, c.first.failed,
                          c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);

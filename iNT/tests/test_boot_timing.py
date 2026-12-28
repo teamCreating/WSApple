@@ -42,6 +42,20 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(list(report["springBoardPolls"]["27"]), ["42"])
             self.assertEqual(report["springBoardPolls"]["27"]["42"]["line"], 3)
 
+    def test_foreground_poll_uses_current_mobile_image(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            sample = "iUWPForegroundPoll scans=128 overdue=7 poll_us=192000 wakes=5 watched=2000 batches=128\n"
+            image = "system-image pid=14 parent=1 uid=501 gid=501 version=8 platform=1 path=/Applications/Setup.app/Setup\n"
+            (root / "workers/14.stderr.log").write_text(
+                sample + image + sample + image.replace("uid=501", "uid=0").replace("=8 ", "=9 ") + sample)
+            report = analyze(root)
+            self.assertEqual(report["springBoardPolls"], {})
+            self.assertEqual(list(report["foregroundPolls"]["14"]), ["8"])
+            self.assertEqual(report["foregroundPolls"]["14"]["8"]["bundle"], "com.apple.purplebuddy")
+
     def test_init_trap_intervals(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

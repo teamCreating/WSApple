@@ -3830,8 +3830,11 @@ public:
                     // Use the display thread's host scheduling class during
                     // foreground system app execution. bootRole() still
                     // excludes the pinned small-process baseline.
-                    if (paths.systemApplication)
+                    if (paths.systemApplication) {
                         idleWorkingSet.role = system_process::applicationBootRole(paths);
+                        if (children && children->limit() > 64 && idleWorkingSet.role == system_process::BootRole::display)
+                            ports.enableActiveBootPolling(true);
+                    }
                     // lsd waits for installd's inventory before it can
                     // build the application map requested by SpringBoard.
                     if (paths.systemService && children && children->limit() > 64 &&
