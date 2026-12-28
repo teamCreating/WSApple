@@ -14,10 +14,26 @@ class BootTrust {
     const std::shared_ptr<void> mapping, view;
     const size_t length;
     const StaticTrustIndex index;
+    const bool systemLaunchProfile;
     static constexpr size_t maxBytes = 16 << 20;
 
+    static bool checkSystemLaunchProfile(const void* data, size_t size) {
+        // SHA-384 of StaticTrustCache in the iPhone14,7 d27ap 24C69 Erase
+        // Install build manifest. AMFI from that build supplies these rules.
+        constexpr std::array<uint8_t, 48> expected = {
+            0xec, 0xcc, 0x7c, 0x0c, 0xc6, 0x27, 0x81, 0x50, 0x38, 0xc1, 0x0c, 0x09,
+            0x5e, 0x14, 0x1e, 0xfc, 0x63, 0x8e, 0x53, 0xa2, 0xf7, 0xd4, 0x7c, 0xb7,
+            0x9a, 0x7b, 0xd7, 0x65, 0x7b, 0x47, 0x6d, 0xb0, 0x04, 0xae, 0x6f, 0xcb,
+            0x0a, 0xd4, 0xef, 0x95, 0xc9, 0x13, 0x67, 0xf1, 0xcd, 0x55, 0xcd, 0xc1,
+        };
+        std::array<uint8_t, expected.size()> digest{};
+        return BCryptHash(BCRYPT_SHA384_ALG_HANDLE, nullptr, 0, static_cast<PUCHAR>(const_cast<void*>(data)),
+                          ULONG(size), digest.data(), ULONG(digest.size())) >= 0 && digest == expected;
+    }
+
     BootTrust(std::shared_ptr<void> handle, std::shared_ptr<void> mapped, size_t size, StaticTrustIndex parsed)
-        : mapping(std::move(handle)), view(std::move(mapped)), length(size), index(parsed) {}
+        : mapping(std::move(handle)), view(std::move(mapped)), length(size), index(parsed),
+          systemLaunchProfile(checkSystemLaunchProfile(view.get(), length)) {}
 
 public:
     static std::shared_ptr<const BootTrust> adopt(HANDLE handle, size_t length) {
@@ -43,19 +59,7 @@ public:
         return adopt(CreateFileMappingW(input.handle, nullptr, PAGE_READONLY, 0, 0, nullptr), size_t(length.QuadPart));
     }
 
-    bool matchesSystemLaunchProfile() const {
-        // SHA-384 of StaticTrustCache in the iPhone14,7 d27ap 24C69 Erase
-        // Install build manifest. AMFI from that build supplies these rules.
-        constexpr std::array<uint8_t, 48> expected = {
-            0xec, 0xcc, 0x7c, 0x0c, 0xc6, 0x27, 0x81, 0x50, 0x38, 0xc1, 0x0c, 0x09,
-            0x5e, 0x14, 0x1e, 0xfc, 0x63, 0x8e, 0x53, 0xa2, 0xf7, 0xd4, 0x7c, 0xb7,
-            0x9a, 0x7b, 0xd7, 0x65, 0x7b, 0x47, 0x6d, 0xb0, 0x04, 0xae, 0x6f, 0xcb,
-            0x0a, 0xd4, 0xef, 0x95, 0xc9, 0x13, 0x67, 0xf1, 0xcd, 0x55, 0xcd, 0xc1,
-        };
-        std::array<uint8_t, expected.size()> digest{};
-        return BCryptHash(BCRYPT_SHA384_ALG_HANDLE, nullptr, 0, static_cast<PUCHAR>(view.get()),
-                          ULONG(length), digest.data(), ULONG(digest.size())) >= 0 && digest == expected;
-    }
+    bool matchesSystemLaunchProfile() const { return systemLaunchProfile; }
 
     HANDLE handle() const { return mapping.get(); }
     size_t size() const { return length; }
