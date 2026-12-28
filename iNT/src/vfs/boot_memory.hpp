@@ -25,6 +25,11 @@ struct BootMemory {
     LONG persistedHasBaseline;
     LONG persistErrorCount;
     LONG persistConsecutiveFailures;
+    LONG persistBusy;
+    LONGLONG persistGeneration;
+    LONGLONG persistedCommittedGen;
+    LONGLONG persistedBaselineGen;
+    LONGLONG persistMutationSeq;
     uint64_t persistedSequence;
     LONGLONG persistedLastFlushMs;
     LONGLONG persistRetryAfterMs;
@@ -169,6 +174,21 @@ struct BootMemory {
         // Never steal the lock from a delayed or terminated worker.
         explicit FileLock(BootMemory& pool) : Lock(pool, 4000) {}
     };
+    struct PersistLock {
+        BootMemory* owner = nullptr;
+        explicit PersistLock(BootMemory& pool, DWORD waitMs = 8000) {
+            if (!InterlockedCompareExchange(&pool.persistBusy, 1, 0)) { owner = &pool; return; }
+            const auto start = waitMs ? GetTickCount64() : 0;
+            for (unsigned i = 1; waitMs ? GetTickCount64() - start < waitMs : i < 100; ++i) {
+                if (waitMs && i <= 4) SwitchToThread();
+                else Sleep(1);
+                if (!InterlockedCompareExchange(&pool.persistBusy, 1, 0)) { owner = &pool; break; }
+            }
+        }
+        PersistLock(const PersistLock&) = delete;
+        PersistLock& operator=(const PersistLock&) = delete;
+        ~PersistLock() { if (owner) InterlockedExchange(&owner->persistBusy, 0); }
+    };
 };
 
 // Boot-local POSIX named semaphores matching idroid::darwin flag/errno values.
@@ -266,7 +286,7 @@ struct BootSemaphores {
 // shared memory objects, POSIX semaphores) is never persisted.
 struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
-    static constexpr uint32_t formatVersion = 1;
+    static constexpr uint32_t formatVersion = 2;
     static constexpr uint32_t validTimezoneMask = 0x7u;
     static constexpr uint32_t validAclRightsMask = 0x3ffeu;
     // Darwin uid_t/gid_t are unsigned 32-bit values; _nobody is -2 (0xfffffffe)
@@ -274,9 +294,10 @@ struct BootMemoryPersistence {
     // "unchanged" sentinel by chown/fchown.
     static constexpr uint32_t maxOwnerUidGid = UINT32_MAX - 1u;
     static constexpr size_t maxPersistedBytes = 6u << 20;
-    static constexpr uint64_t coalesceWindowMs = 250;
+    static constexpr uint64_t coalesceWindowMs = 1500;
     static constexpr uint64_t errorBackoffBaseMs = 1000;
     static constexpr uint64_t maxErrorBackoffMs = 30000;
+    static constexpr DWORD persistLockWaitMs = 8000;
     static constexpr wchar_t fileName[] = L".iuwp-boot-memory.bin";
     static constexpr wchar_t tempPrefix[] = L".iuwp-boot-memory.bin.tmp.";
     static constexpr std::wstring_view fileNameView = L".iuwp-boot-memory.bin";
@@ -298,18 +319,25 @@ struct BootMemoryPersistence {
         uint32_t payloadSize;
         uint32_t checksum;
         uint64_t volumeSerial;
+        uint8_t rootFileId[16];
         uint32_t timezoneLinks;
         uint32_t ownerCount;
         uint32_t identityCount;
         uint32_t reserved;
     };
-    static_assert(sizeof(Header) == 48);
+    static_assert(sizeof(Header) == 64);
 
     enum class Status {
         ok,
         missing,
         ioError,
         corrupt,
+    };
+
+    enum class CommitStatus {
+        committed,
+        skippedStale,
+        failed,
     };
 
     struct PayloadHashes {
@@ -413,6 +441,7 @@ struct BootMemoryPersistence {
         InterlockedExchange(&pool.persistedHasBaseline, 0);
         InterlockedExchange64(&pool.persistedLastFlushMs, 0);
         InterlockedExchange64(&pool.persistRetryAfterMs, 0);
+        InterlockedExchange64(&pool.persistedBaselineGen, 0);
         InterlockedExchange(&pool.persistConsecutiveFailures, 0);
         pool.persistedVolumeSerial = 0;
         pool.persistedDirFileIdLo = 0;
@@ -637,77 +666,218 @@ struct BootMemoryPersistence {
         return matchesBaseline(pool, fp);
     }
 
+    struct Snapshot {
+        Header header{};
+        Fingerprint fp{};
+        std::vector<uint8_t> payload;
+        LONGLONG generation = 0;
+        LONGLONG mutationSeq = 0;
+        uint64_t tempSeq = 0;
+        bool durable = false;
+        bool noOp = false;
+    };
+
+    struct ScopedFileLockRelease {
+        BootMemory* pool = nullptr;
+        explicit ScopedFileLockRelease(BootMemory& p) : pool(&p) {
+            InterlockedExchange(&pool->busy, 0);
+        }
+        ScopedFileLockRelease(const ScopedFileLockRelease&) = delete;
+        ScopedFileLockRelease& operator=(const ScopedFileLockRelease&) = delete;
+        ~ScopedFileLockRelease() {
+            if (!pool) return;
+            for (unsigned i = 1; InterlockedCompareExchange(&pool->busy, 1, 0) != 0; ++i) {
+                if (i <= 4) SwitchToThread();
+                else Sleep(1);
+            }
+        }
+    };
+
+    static void recordFailureLocked(BootMemory& pool, const char* reason, DWORD winErr,
+                                    const char** errorOut, DWORD* winErrorOut) {
+        const LONG failures = InterlockedIncrement(&pool.persistConsecutiveFailures);
+        const uint64_t shift = uint64_t(std::min<LONG>(std::max<LONG>(failures - 1, 0), 6));
+        const uint64_t backoffMs = std::min<uint64_t>(maxErrorBackoffMs, errorBackoffBaseMs << shift);
+        const uint64_t now = GetTickCount64();
+        InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(now));
+        InterlockedExchange64(&pool.persistRetryAfterMs, LONGLONG(now + backoffMs));
+        InterlockedExchange(&pool.persistedDirty, 1);
+        if (errorOut) *errorOut = reason;
+        if (winErrorOut) *winErrorOut = winErr;
+    }
+
     // Caller holds BootMemory::FileLock (or owns pool exclusively).
-    static bool save(const std::filesystem::path& dataDir, BootMemory& pool, bool durable,
-                     const char** errorOut = nullptr, const FILE_ID_INFO* knownDirId = nullptr,
-                     DWORD* winErrorOut = nullptr) {
-        auto fail = [&](const char* reason, DWORD winErr = 0) {
-            const LONG failures = InterlockedIncrement(&pool.persistConsecutiveFailures);
-            const uint64_t shift = uint64_t(std::min<LONG>(std::max<LONG>(failures - 1, 0), 6));
-            const uint64_t backoffMs = std::min<uint64_t>(maxErrorBackoffMs, errorBackoffBaseMs << shift);
-            const uint64_t now = GetTickCount64();
-            InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(now));
-            InterlockedExchange64(&pool.persistRetryAfterMs, LONGLONG(now + backoffMs));
-            InterlockedExchange(&pool.persistedDirty, 1);
-            if (errorOut) *errorOut = reason;
-            if (winErrorOut) *winErrorOut = winErr;
+    // Performs only fast in-memory serialization, fingerprinting, and baseline check.
+    static bool captureSnapshotLocked(const std::filesystem::path& dataDir, BootMemory& pool,
+                                      bool durable, Snapshot& snap,
+                                      const char** errorOut = nullptr,
+                                      const FILE_ID_INFO* knownDirId = nullptr,
+                                      DWORD* winErrorOut = nullptr) {
+        if (dataDir.empty()) {
+            recordFailureLocked(pool, "empty data directory", 0, errorOut, winErrorOut);
             return false;
-        };
-        if (dataDir.empty()) return fail("empty data directory");
+        }
         FILE_ID_INFO dirId{};
         if (knownDirId) dirId = *knownDirId;
-        else if (!directoryIdentity(dataDir, dirId)) return fail("cannot read data volume serial", GetLastError());
-        const uint64_t volumeSerial = dirId.VolumeSerialNumber;
+        else if (!directoryIdentity(dataDir, dirId)) {
+            recordFailureLocked(pool, "cannot read data volume serial", GetLastError(), errorOut, winErrorOut);
+            return false;
+        }
 
-        thread_local std::vector<uint8_t> payload;
         uint32_t liveIdentities = 0, tzLinks = 0;
-        Fingerprint fp{};
         const char* serErr = nullptr;
-        if (!serializeAndFingerprint(dirId, pool, payload, liveIdentities, tzLinks, fp, &serErr))
-            return fail(serErr, 0);
+        if (!serializeAndFingerprint(dirId, pool, snap.payload, liveIdentities, tzLinks, snap.fp, &serErr)) {
+            recordFailureLocked(pool, serErr, 0, errorOut, winErrorOut);
+            return false;
+        }
         // Strict no-op skip: when serialized state matches the baseline and
         // either this save is non-durable or the baseline is already durable,
         // avoid allocating a temp file, flushing, or renaming.
-        if (matchesBaseline(pool, fp) && (!durable || !InterlockedCompareExchange(&pool.persistedDirty, 0, 0)))
+        if (matchesBaseline(pool, snap.fp) && (!durable || !InterlockedCompareExchange(&pool.persistedDirty, 0, 0))) {
+            snap.noOp = true;
             return true;
+        }
 
-        Header header{};
-        std::memcpy(header.magic, magic, sizeof magic);
-        header.version = formatVersion;
-        header.headerSize = sizeof(Header);
-        header.payloadSize = fp.payloadSize;
-        header.checksum = fp.checksum;
-        header.volumeSerial = volumeSerial;
-        header.timezoneLinks = tzLinks;
-        header.ownerCount = pool.ownerCount;
-        header.identityCount = liveIdentities;
-        header.reserved = 0;
+        snap.noOp = false;
+        snap.durable = durable;
+        snap.header = {};
+        std::memcpy(snap.header.magic, magic, sizeof magic);
+        snap.header.version = formatVersion;
+        snap.header.headerSize = sizeof(Header);
+        snap.header.payloadSize = snap.fp.payloadSize;
+        snap.header.checksum = snap.fp.checksum;
+        snap.header.volumeSerial = dirId.VolumeSerialNumber;
+        std::memcpy(snap.header.rootFileId, dirId.FileId.Identifier, sizeof snap.header.rootFileId);
+        snap.header.timezoneLinks = tzLinks;
+        snap.header.ownerCount = pool.ownerCount;
+        snap.header.identityCount = liveIdentities;
+        snap.header.reserved = 0;
 
-        const uint64_t seq = ++pool.persistedSequence;
+        snap.tempSeq = ++pool.persistedSequence;
+        snap.generation = InterlockedIncrement64(&pool.persistGeneration);
+        snap.mutationSeq = InterlockedCompareExchange64(&pool.persistMutationSeq, 0, 0);
+        // Advance last-flush timestamp while still under FileLock so concurrent
+        // writers coalesce instead of queueing behind persistBusy.
+        InterlockedExchange64(&pool.persistedLastFlushMs, LONGLONG(GetTickCount64()));
+        return true;
+    }
+
+    // Caller must NOT hold BootMemory::FileLock.
+    // Serializes all disk I/O under BootMemory::PersistLock and refuses to let
+    // an older snapshot generation overwrite a newer committed snapshot.
+    static CommitStatus commitSnapshot(const std::filesystem::path& dataDir, BootMemory& pool,
+                                       const Snapshot& snap, const char** errorOut = nullptr,
+                                       DWORD* winErrorOut = nullptr) {
+        auto fail = [&](const char* reason, DWORD winErr = 0) {
+            if (errorOut) *errorOut = reason;
+            if (winErrorOut) *winErrorOut = winErr;
+            return CommitStatus::failed;
+        };
+        BootMemory::PersistLock persistLock(pool, persistLockWaitMs);
+        if (!persistLock.owner)
+            return fail("timed out waiting for persistence writer lock", WAIT_TIMEOUT);
+
+        const LONGLONG committed = InterlockedCompareExchange64(&pool.persistedCommittedGen, 0, 0);
+        if (snap.generation <= committed)
+            return CommitStatus::skippedStale;
+
         const auto tmp = dataDir / (std::wstring(tempPrefix) + std::to_wstring(GetCurrentProcessId()) +
-                                    L"." + std::to_wstring(seq));
+                                    L"." + std::to_wstring(snap.tempSeq));
         const auto dst = filePath(dataDir);
 
         HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE)
             return fail("cannot create temp persistence file", GetLastError());
-        bool ok = writeAll(h, &header, sizeof header) &&
-                  (payload.empty() || writeAll(h, payload.data(), payload.size())) &&
-                  (!durable || FlushFileBuffers(h));
+        bool ok = writeAll(h, &snap.header, sizeof snap.header) &&
+                  (snap.payload.empty() || writeAll(h, snap.payload.data(), snap.payload.size())) &&
+                  (!snap.durable || FlushFileBuffers(h));
         const DWORD writeErr = ok ? 0 : GetLastError();
         CloseHandle(h);
         if (!ok) {
             DeleteFileW(tmp.c_str());
             return fail("cannot write temp persistence file", writeErr);
         }
-        const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (durable ? MOVEFILE_WRITE_THROUGH : 0u);
+        const DWORD moveFlags = MOVEFILE_REPLACE_EXISTING | (snap.durable ? MOVEFILE_WRITE_THROUGH : 0u);
         if (!MoveFileExW(tmp.c_str(), dst.c_str(), moveFlags)) {
             const DWORD moveErr = GetLastError();
             DeleteFileW(tmp.c_str());
             return fail("cannot atomically replace persistence file", moveErr);
         }
-        recordBaseline(pool, fp, durable);
+        InterlockedExchange64(&pool.persistedCommittedGen, snap.generation);
+        return CommitStatus::committed;
+    }
+
+    // Caller holds BootMemory::FileLock (or owns pool exclusively).
+    static bool finishSaveLocked(BootMemory& pool, const Snapshot& snap, CommitStatus status,
+                                 const char* commitErr, DWORD commitWinErr,
+                                 const char** errorOut = nullptr, DWORD* winErrorOut = nullptr) {
+        if (status == CommitStatus::skippedStale) return true;
+        if (status == CommitStatus::failed) {
+            recordFailureLocked(pool, commitErr, commitWinErr, errorOut, winErrorOut);
+            return false;
+        }
+        if (snap.generation >= InterlockedCompareExchange64(&pool.persistedBaselineGen, 0, 0)) {
+            InterlockedExchange64(&pool.persistedBaselineGen, snap.generation);
+            const bool cleanDurable =
+                snap.durable &&
+                snap.mutationSeq == InterlockedCompareExchange64(&pool.persistMutationSeq, 0, 0) &&
+                snap.generation == InterlockedCompareExchange64(&pool.persistGeneration, 0, 0);
+            recordBaseline(pool, snap.fp, cleanDurable);
+        }
         return true;
+    }
+
+    // Caller ALREADY holds BootMemory::FileLock. Snapshots under FileLock,
+    // releases FileLock for ALL disk I/O under PersistLock, then re-acquires
+    // FileLock before updating the baseline and returning.
+    static bool saveLocked(const std::filesystem::path& dataDir, BootMemory& pool, bool durable,
+                           const char** errorOut = nullptr, const FILE_ID_INFO* knownDirId = nullptr,
+                           DWORD* winErrorOut = nullptr) {
+        Snapshot snap{};
+        if (!captureSnapshotLocked(dataDir, pool, durable, snap, errorOut, knownDirId, winErrorOut))
+            return false;
+        if (snap.noOp) return true;
+
+        CommitStatus status = CommitStatus::failed;
+        const char* commitErr = nullptr;
+        DWORD commitWinErr = 0;
+        {
+            ScopedFileLockRelease release(pool);
+            status = commitSnapshot(dataDir, pool, snap, &commitErr, &commitWinErr);
+        }
+        return finishSaveLocked(pool, snap, status, commitErr, commitWinErr, errorOut, winErrorOut);
+    }
+
+    // Caller does NOT hold BootMemory::FileLock. Acquires FileLock only for
+    // fast in-memory snapshot capture and baseline update; ALL disk I/O runs
+    // under PersistLock with FileLock released.
+    static bool save(const std::filesystem::path& dataDir, BootMemory& pool, bool durable,
+                     const char** errorOut = nullptr, const FILE_ID_INFO* knownDirId = nullptr,
+                     DWORD* winErrorOut = nullptr) {
+        Snapshot snap{};
+        {
+            BootMemory::FileLock lock(pool);
+            if (!lock.owner) {
+                recordFailureLocked(pool, "timed out acquiring file metadata lock", WAIT_TIMEOUT, errorOut, winErrorOut);
+                return false;
+            }
+            if (!captureSnapshotLocked(dataDir, pool, durable, snap, errorOut, knownDirId, winErrorOut))
+                return false;
+            if (snap.noOp) return true;
+        }
+        const char* commitErr = nullptr;
+        DWORD commitWinErr = 0;
+        const CommitStatus status = commitSnapshot(dataDir, pool, snap, &commitErr, &commitWinErr);
+        BootMemory::FileLock lock(pool);
+        if (!lock.owner) {
+            if (status == CommitStatus::failed) {
+                if (errorOut) *errorOut = commitErr;
+                if (winErrorOut) *winErrorOut = commitWinErr;
+                return false;
+            }
+            return true;
+        }
+        return finishSaveLocked(pool, snap, status, commitErr, commitWinErr, errorOut, winErrorOut);
     }
 
     static void clearPersistentState(BootMemory& pool) {
@@ -724,9 +894,34 @@ struct BootMemoryPersistence {
         clearBaseline(pool);
     }
 
+    static bool isOwnerAlive(HANDLE volumeHint, const BootMemory::FileOwner& owner) {
+        FILE_ID_DESCRIPTOR desc{};
+        desc.dwSize = sizeof(desc);
+        desc.Type = ExtendedFileIdType;
+        desc.ExtendedFileId = owner.id.FileId;
+        HANDLE fh = OpenFileById(volumeHint, &desc, FILE_READ_ATTRIBUTES,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        if (fh == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_PARAMETER)
+                return false;
+            // Prune only on confirmed deletion; keep entries on transient errors.
+            return true;
+        }
+        FILE_BASIC_INFO basic{};
+        bool alive = true;
+        if (GetFileInformationByHandleEx(fh, FileBasicInfo, &basic, sizeof basic)) {
+            if (basic.CreationTime.QuadPart != owner.created)
+                alive = false;
+        }
+        CloseHandle(fh);
+        return alive;
+    }
+
     // Caller holds BootMemory::FileLock (or owns pool exclusively).
     static Status load(const std::filesystem::path& dataDir, BootMemory& pool,
-                       const char** errorOut = nullptr) {
+                       const char** errorOut = nullptr, bool pruneDead = true) {
         auto reject = [&](Status status, const char* reason) {
             if (errorOut) *errorOut = reason;
             if (status != Status::missing)
@@ -797,6 +992,8 @@ struct BootMemoryPersistence {
             return reject(Status::corrupt, "payload size mismatch");
         if (header.volumeSerial != dirSerial)
             return reject(Status::corrupt, "volume serial mismatch");
+        if (std::memcmp(header.rootFileId, dirId.FileId.Identifier, sizeof header.rootFileId) != 0)
+            return reject(Status::corrupt, "root directory file ID mismatch (copied volume)");
         if (header.timezoneLinks & ~validTimezoneMask)
             return reject(Status::corrupt, "invalid timezone link mask");
         if (header.ownerCount > BootMemory::ownerLimit)
@@ -921,6 +1118,55 @@ struct BootMemoryPersistence {
         if (cursor != payloadSize)
             return reject(Status::corrupt, "trailing data in persistence file");
 
+        // Prune confirmed-dead tombstones (deleted or FileId-reused files) and
+        // compact owners[], identitySlots[][], identities[], and hash chains.
+        uint32_t prunedOwners = 0;
+        uint32_t prunedIdentities = 0;
+        if (pruneDead && staged->ownerCount > 0) {
+            HANDLE volHint = CreateFileW(dataDir.c_str(), FILE_READ_ATTRIBUTES,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING,
+                                         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                                         nullptr);
+            if (volHint != INVALID_HANDLE_VALUE) {
+                std::vector<uint8_t> alive(staged->ownerCount, 1);
+                for (uint32_t i = 0; i < staged->ownerCount; ++i) {
+                    if (!isOwnerAlive(volHint, staged->owners[i])) {
+                        alive[i] = 0;
+                        ++prunedOwners;
+                    }
+                }
+                CloseHandle(volHint);
+                if (prunedOwners > 0) {
+                    auto compacted = std::make_unique<Staged>();
+                    for (uint32_t i = 0; i < staged->ownerCount; ++i) {
+                        if (!alive[i]) {
+                            for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                                if (staged->identitySlots[i][key]) ++prunedIdentities;
+                            }
+                            continue;
+                        }
+                        const uint32_t ni = compacted->ownerCount++;
+                        compacted->owners[ni] = staged->owners[i];
+                        auto& head = compacted->ownerHeads[BootMemory::ownerBucket(compacted->owners[ni])];
+                        compacted->ownerNext[ni] = head;
+                        head = uint16_t(ni + 1);
+                        for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                            const uint16_t oldSlot = staged->identitySlots[i][key];
+                            if (!oldSlot) continue;
+                            const uint16_t newSlot = ++compacted->identityCount;
+                            compacted->identitySlots[ni][key] = newSlot;
+                            compacted->identities[newSlot - 1] = staged->identities[oldSlot - 1];
+                        }
+                    }
+                    std::fprintf(stderr,
+                                 "system-data persistence pruned %u dead owner slot(s) and %u identity slot(s) (%u remaining)\n",
+                                 prunedOwners, prunedIdentities, compacted->ownerCount);
+                    staged = std::move(compacted);
+                }
+            }
+        }
+
         // Transactional commit into BootMemory (ephemeral IPC fields stay untouched).
         clearPersistentState(pool);
         InterlockedExchange(&pool.timezoneLinks, LONG(header.timezoneLinks));
@@ -932,9 +1178,17 @@ struct BootMemoryPersistence {
         std::memcpy(pool.identitySlots, staged->identitySlots, sizeof pool.identitySlots);
         pool.identityCount = staged->identityCount;
         pool.freeIdentity = 0;
-        recordBaseline(pool, makeFingerprint(dirId, uint32_t(payloadSize), hashes,
-                                             header.timezoneLinks, header.ownerCount, header.identityCount),
-                       true);
+        if (prunedOwners > 0) {
+            // Mark dirty so the compacted table replaces the bloated file on flush/shutdown.
+            InterlockedIncrement64(&pool.persistMutationSeq);
+            InterlockedExchange(&pool.persistedDirty, 1);
+        } else {
+            recordBaseline(pool, makeFingerprint(dirId, uint32_t(payloadSize), hashes,
+                                                 header.timezoneLinks, header.ownerCount, header.identityCount),
+                           true);
+            InterlockedExchange64(&pool.persistedBaselineGen,
+                                  InterlockedCompareExchange64(&pool.persistGeneration, 0, 0));
+        }
         return Status::ok;
     }
 };

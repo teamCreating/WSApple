@@ -738,29 +738,76 @@ static void checkBootMemoryPersistence() {
         applyHdr(dst, h);
     };
 
-    // Copy volA's valid blob into volBad (different directory, same volume serial).
+    // Copying volA's valid v2 blob into volBad (same volume serial, different rootFileId)
+    // must be rejected cleanly with an explicit copied-volume diagnostic.
     {
-        auto okPool = std::make_shared<BootMemory>();
+        auto badPool = std::make_shared<BootMemory>();
         writeRawFile(BootMemoryPersistence::filePath(volBad), validBytes);
-        require(BootMemoryPersistence::load(volBad, *okPool) == BootMemoryPersistence::Status::ok);
+        const char* reason = nullptr;
+        require(BootMemoryPersistence::load(volBad, *badPool, &reason) == BootMemoryPersistence::Status::corrupt);
+        require(reason && std::string_view(reason) == "root directory file ID mismatch (copied volume)");
+        require(badPool->ownerCount == 0 && badPool->identityCount == 0 &&
+                InterlockedCompareExchange(&badPool->timezoneLinks, 0, 0) == 0);
     }
 
-    // Bad magic, version, headerSize, reserved, volumeSerial, timezoneLinks, ownerCount, identityCount.
-    { auto b = validBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.headerSize = 44; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.reserved = 1; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.volumeSerial ^= 1; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.timezoneLinks = 8; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.ownerCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
-    { auto b = validBytes; auto h = copyHdr(b); h.identityCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
+    // Legacy v1 file must be rejected cleanly (48-byte empty v1 as out-of-bounds;
+    // v1 with payload >= 64 bytes as unsupported format version).
+    {
+        std::vector<uint8_t> v1Empty(48, 0);
+        std::memcpy(v1Empty.data(), BootMemoryPersistence::magic, sizeof BootMemoryPersistence::magic);
+        uint32_t ver = 1, hdrSize = 48;
+        std::memcpy(v1Empty.data() + 8, &ver, 4);
+        std::memcpy(v1Empty.data() + 12, &hdrSize, 4);
+        auto badPool = std::make_shared<BootMemory>();
+        const char* reason = nullptr;
+        writeRawFile(BootMemoryPersistence::filePath(volBad), v1Empty);
+        require(BootMemoryPersistence::load(volBad, *badPool, &reason) == BootMemoryPersistence::Status::corrupt);
+        require(reason && *reason);
+
+        std::vector<uint8_t> v1WithPayload(128, 0);
+        std::memcpy(v1WithPayload.data(), BootMemoryPersistence::magic, sizeof BootMemoryPersistence::magic);
+        std::memcpy(v1WithPayload.data() + 8, &ver, 4);
+        std::memcpy(v1WithPayload.data() + 12, &hdrSize, 4);
+        reason = nullptr;
+        writeRawFile(BootMemoryPersistence::filePath(volBad), v1WithPayload);
+        require(BootMemoryPersistence::load(volBad, *badPool, &reason) == BootMemoryPersistence::Status::corrupt);
+        require(reason && std::string_view(reason) == "unsupported format version");
+    }
+
+    // Build a valid blob matching volBad's directory identity for single-field header corruption tests.
+    FILE_ID_INFO badDirId{};
+    require(BootMemoryPersistence::directoryIdentity(volBad, badDirId));
+    auto volBadValidBytes = validBytes;
+    {
+        auto h = copyHdr(volBadValidBytes);
+        std::memcpy(h.rootFileId, badDirId.FileId.Identifier, sizeof h.rootFileId);
+        applyHdr(volBadValidBytes, h);
+    }
+    // Sanity check: volBadValidBytes loads cleanly when rootFileId matches.
+    {
+        auto okPool = std::make_shared<BootMemory>();
+        writeRawFile(BootMemoryPersistence::filePath(volBad), volBadValidBytes);
+        require(BootMemoryPersistence::load(volBad, *okPool, nullptr, false) == BootMemoryPersistence::Status::ok);
+    }
+
+    // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
+    { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 3; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.headerSize = 48; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.reserved = 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.volumeSerial ^= 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.rootFileId[0] ^= 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.timezoneLinks = 8; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.ownerCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.identityCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
     // Checksum mismatch (single flipped bit in payload).
-    { auto b = validBytes; b.back() ^= 1; expectReject(b); }
+    { auto b = volBadValidBytes; b.back() ^= 1; expectReject(b); }
     // Truncated header, truncated payload, trailing byte.
-    { std::vector<uint8_t> b(validBytes.begin(), validBytes.begin() + 16); expectReject(b); }
-    { std::vector<uint8_t> b(validBytes.begin(), validBytes.end() - 1); expectReject(b); }
-    { auto b = validBytes; b.push_back(0); expectReject(b); }
-    { auto b = validBytes; b.push_back(0); recomputeCrc(b); auto h = copyHdr(b); h.payloadSize -= 1; applyHdr(b, h); expectReject(b); }
+    { std::vector<uint8_t> b(volBadValidBytes.begin(), volBadValidBytes.begin() + 16); expectReject(b); }
+    { std::vector<uint8_t> b(volBadValidBytes.begin(), volBadValidBytes.end() - 1); expectReject(b); }
+    { auto b = volBadValidBytes; b.push_back(0); expectReject(b); }
+    { auto b = volBadValidBytes; b.push_back(0); recomputeCrc(b); auto h = copyHdr(b); h.payloadSize -= 1; applyHdr(b, h); expectReject(b); }
     // Oversized file (> maxPersistedBytes).
     {
         std::vector<uint8_t> big(BootMemoryPersistence::maxPersistedBytes + 1, 0);
@@ -768,7 +815,7 @@ static void checkBootMemoryPersistence() {
     }
     // Invalid trailing payload byte with matching header payloadSize + CRC.
     {
-        auto b = validBytes;
+        auto b = volBadValidBytes;
         b.push_back(0x42);
         recomputeCrc(b);
         expectReject(b);
@@ -797,6 +844,7 @@ static void checkBootMemoryPersistence() {
         h.payloadSize = uint32_t(payload.size());
         h.checksum = BootMemoryPersistence::crc32(payload.data(), payload.size());
         h.volumeSerial = badSerial;
+        std::memcpy(h.rootFileId, badDirId.FileId.Identifier, sizeof h.rootFileId);
         h.ownerCount = ownerCount;
         h.identityCount = idCount;
         std::memcpy(blob.data(), &h, sizeof h);
@@ -910,7 +958,7 @@ static void checkBootMemoryPersistence() {
         require(BootMemoryPersistence::save(volBounds, *full, true));
 
         auto reloadedFull = std::make_shared<BootMemory>();
-        require(BootMemoryPersistence::load(volBounds, *reloadedFull) == BootMemoryPersistence::Status::ok);
+        require(BootMemoryPersistence::load(volBounds, *reloadedFull, nullptr, false) == BootMemoryPersistence::Status::ok);
         require(reloadedFull->ownerCount == BootMemory::ownerLimit);
         require(reloadedFull->identityCount == BootMemory::ownerLimit);
         for (uint32_t i : {0u, 1u, 4095u, BootMemory::ownerLimit - 1}) {
@@ -1000,7 +1048,7 @@ static void checkBootMemoryPersistence() {
             pool->removeIdentity(pool->owners[0], 3); // absent key
             require(fsNoop.persistDataIdentityLocked(true, true));
             require(fsNoop.persistDataIdentityLocked(true, false));
-            require(BootMemoryPersistence::save(volNoop, *pool, false));
+            require(BootMemoryPersistence::saveLocked(volNoop, *pool, false));
         }
         require(pool->persistedSequence == afterAcl && pool->persistedDirty == 0);
 
@@ -1028,7 +1076,7 @@ static void checkBootMemoryPersistence() {
         {
             BootMemory::FileLock lock(*pool);
             pool->owners[0].uid = 64;
-            require(BootMemoryPersistence::save(volNoop2, *pool, true));
+            require(BootMemoryPersistence::saveLocked(volNoop2, *pool, true));
         }
         require(pool->persistedSequence == afterCoalesce + 2 && pool->persistedDirty == 0);
 
@@ -1050,7 +1098,7 @@ static void checkBootMemoryPersistence() {
             BootMemory::FileLock lock(*pool);
             const char* err = nullptr;
             DWORD winErr = 0;
-            require(!BootMemoryPersistence::save(missingDir, *pool, true, &err, nullptr, &winErr));
+            require(!BootMemoryPersistence::saveLocked(missingDir, *pool, true, &err, nullptr, &winErr));
             require(err && *err);
             require(pool->persistedDirty == 1);
             require(pool->persistConsecutiveFailures == 1);
@@ -1062,7 +1110,7 @@ static void checkBootMemoryPersistence() {
             require(pool->persistErrorCount == errCountBefore && pool->persistedSequence == seqBefore);
             require(pool->persistedDirty == 1 && pool->persistConsecutiveFailures == 1);
             // Successful save resets backoff state.
-            require(BootMemoryPersistence::save(volNoop, *pool, true));
+            require(BootMemoryPersistence::saveLocked(volNoop, *pool, true));
             require(pool->persistConsecutiveFailures == 0 && pool->persistRetryAfterMs == 0 && pool->persistedDirty == 0);
         }
 
@@ -1100,7 +1148,7 @@ static void checkBootMemoryPersistence() {
             require(BootMemoryPersistence::save(volHighUid, *highPool, true, &err));
 
             auto reloadedHigh = std::make_shared<BootMemory>();
-            require(BootMemoryPersistence::load(volHighUid, *reloadedHigh, &err) == BootMemoryPersistence::Status::ok);
+            require(BootMemoryPersistence::load(volHighUid, *reloadedHigh, &err, false) == BootMemoryPersistence::Status::ok);
             require(reloadedHigh->ownerCount == 2);
             BootMemory::Lock lock(*reloadedHigh);
             auto* n = reloadedHigh->findOwner(nobodyKey);
@@ -1152,6 +1200,177 @@ static void checkBootMemoryPersistence() {
         }
 
         fsNoop.close(dirFd.value);
+    }
+
+    // 6. FileLock must NOT be held during persistence disk I/O, and generation
+    //    ordering must prevent a stale snapshot from overwriting a newer commit.
+    {
+        auto volLock = root / "volLock";
+        require(fs::create_directories(volLock));
+        uint64_t serial = 0;
+        require(BootMemoryPersistence::directoryVolumeSerial(volLock, serial));
+        auto pool = std::make_shared<BootMemory>();
+        BootMemory::FileOwner key1{};
+        key1.id.VolumeSerialNumber = serial;
+        key1.id.FileId.Identifier[0] = 0x51;
+        key1.created = 700001;
+        key1.uid = 100;
+        key1.gid = 100;
+        require(pool->insertOwner(key1) != nullptr);
+
+        // Hold PersistLock on a helper thread to simulate stalled disk I/O.
+        std::atomic<bool> persistHeld{false};
+        std::atomic<bool> releasePersist{false};
+        std::thread ioStall([&] {
+            BootMemory::PersistLock pLock(*pool, 5000);
+            require(pLock.owner != nullptr);
+            persistHeld.store(true);
+            while (!releasePersist.load()) Sleep(5);
+        });
+        while (!persistHeld.load()) std::this_thread::yield();
+
+        // Start save() on another thread; it must release FileLock before waiting on PersistLock.
+        std::atomic<bool> saveFinished{false};
+        bool saveOk = false;
+        std::thread saver([&] {
+            saveOk = BootMemoryPersistence::save(volLock, *pool, true);
+            saveFinished.store(true);
+        });
+        Sleep(100);
+        require(!saveFinished.load());
+
+        // While save() is stalled inside PersistLock, FileLock MUST be immediately available.
+        BootMemory::FileOwner key2{};
+        key2.id.VolumeSerialNumber = serial;
+        key2.id.FileId.Identifier[0] = 0x52;
+        key2.created = 700002;
+        key2.uid = 200;
+        key2.gid = 200;
+        const uint64_t t0 = GetTickCount64();
+        {
+            BootMemory::Lock lock(*pool, 200);
+            require(lock.owner != nullptr);
+            require(pool->findOwner(key1) != nullptr);
+            require(pool->insertOwner(key2) != nullptr);
+        }
+        require(GetTickCount64() - t0 < 200);
+        require(!saveFinished.load());
+
+        // Release PersistLock and confirm saver completes cleanly.
+        releasePersist.store(true);
+        saver.join();
+        ioStall.join();
+        require(saveOk);
+        require(pool->persistGeneration == 1 && pool->persistedCommittedGen == 1);
+
+        // Deterministic generation-ordering check: newer snapshot committed first
+        // must NOT be overwritten by an older snapshot committed second.
+        auto genPool = std::make_shared<BootMemory>();
+        BootMemory::FileOwner gKey{};
+        gKey.id.VolumeSerialNumber = serial;
+        gKey.id.FileId.Identifier[0] = 0x61;
+        gKey.created = 710001;
+        gKey.uid = 111;
+        gKey.gid = 111;
+        require(genPool->insertOwner(gKey) != nullptr);
+
+        BootMemoryPersistence::Snapshot snapOld{}, snapNew{};
+        {
+            BootMemory::FileLock lock(*genPool);
+            require(BootMemoryPersistence::captureSnapshotLocked(volLock, *genPool, true, snapOld));
+            require(!snapOld.noOp && snapOld.generation == 1);
+            genPool->owners[0].uid = 222;
+            genPool->owners[0].gid = 222;
+            require(BootMemoryPersistence::captureSnapshotLocked(volLock, *genPool, true, snapNew));
+            require(!snapNew.noOp && snapNew.generation == 2);
+        }
+        require(BootMemoryPersistence::commitSnapshot(volLock, *genPool, snapNew) ==
+                BootMemoryPersistence::CommitStatus::committed);
+        require(BootMemoryPersistence::commitSnapshot(volLock, *genPool, snapOld) ==
+                BootMemoryPersistence::CommitStatus::skippedStale);
+        auto checkGen = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volLock, *checkGen, nullptr, false) == BootMemoryPersistence::Status::ok);
+        require(checkGen->ownerCount == 1 && checkGen->owners[0].uid == 222 && checkGen->owners[0].gid == 222);
+    }
+
+    // 7. Tombstone pruning on load(): live file A preserved with exact owner+identity,
+    //    deleted file B pruned and compacted, reused/mismatched creation-time entry pruned.
+    {
+        auto volPrune = root / "volPrune";
+        require(fs::create_directories(volPrune));
+        Mounts pPrune;
+        pPrune.init = true;
+        pPrune.sysroot = root;
+        pPrune.systemData = volPrune;
+        auto pool = std::make_shared<BootMemory>();
+        Files fsPrune;
+        fsPrune.mount(pPrune);
+        fsPrune.setDataIdentity(pool, {});
+
+        auto fdA = fsPrune.open("/var/fileA", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0640);
+        auto fdB = fsPrune.open("/var/fileB", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+        auto fdC = fsPrune.open("/var/fileC", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0644);
+        require(!fdA.error && !fdB.error && !fdC.error);
+        stat64_ info{};
+        BootMemory::FileOwner keyA{}, keyB{}, keyC{};
+        require(!fsPrune.stat(fdA.value, info, &keyA).error);
+        require(!fsPrune.stat(fdB.value, info, &keyB).error);
+        require(!fsPrune.stat(fdC.value, info, &keyC).error);
+        fsPrune.close(fdA.value);
+        fsPrune.close(fdB.value);
+        fsPrune.close(fdC.value);
+
+        {
+            BootMemory::FileLock lock(*pool);
+            auto* a = pool->findOwner(keyA);
+            auto* b = pool->findOwner(keyB);
+            auto* c = pool->findOwner(keyC);
+            require(a && b && c);
+            a->uid = 501; a->gid = 501;
+            b->uid = 33;  b->gid = 33;
+            c->uid = 64;  c->gid = 64;
+            c->created ^= 1; // Simulate FileId reused by a newer file (mismatched creation time).
+
+            auto* idA = pool->identityFor(*a, 2, true);
+            require(idA != nullptr);
+            idA->present = true;
+            idA->length = 5;
+            std::memcpy(idA->bytes, "LIVEA", 5);
+
+            auto* idB = pool->identityFor(*b, 4, true);
+            require(idB != nullptr);
+            idB->present = true;
+            idB->length = 5;
+            std::memcpy(idB->bytes, "DEADB", 5);
+
+            require(BootMemoryPersistence::saveLocked(volPrune, *pool, true));
+        }
+
+        // Delete file B on disk; file A stays live; file C has mismatched creation time.
+        require(fs::remove(volPrune / "fileB"));
+
+        auto reloaded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volPrune, *reloaded) == BootMemoryPersistence::Status::ok);
+        require(reloaded->ownerCount == 1);
+        require(reloaded->identityCount == 1);
+        require(reloaded->freeIdentity == 0);
+        require(reloaded->persistedDirty == 1);
+        {
+            BootMemory::Lock lock(*reloaded);
+            auto* a = reloaded->findOwner(keyA);
+            require(a && a->uid == 501 && a->gid == 501 && a->modeSet && a->privateMode == 0640);
+            auto* idA = reloaded->identityFor(*a, 2, false);
+            require(idA && idA->present && idA->length == 5 && !std::memcmp(idA->bytes, "LIVEA", 5));
+            require(!reloaded->findOwner(keyB));
+            require(!reloaded->findOwner(keyC));
+        }
+
+        // Saving the compacted table commits cleanly; reloading again needs no further pruning.
+        require(BootMemoryPersistence::save(volPrune, *reloaded, true));
+        auto reloadedAgain = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volPrune, *reloadedAgain) == BootMemoryPersistence::Status::ok);
+        require(reloadedAgain->ownerCount == 1 && reloadedAgain->identityCount == 1 &&
+                reloadedAgain->freeIdentity == 0 && reloadedAgain->persistedDirty == 0);
     }
 
     fs::remove_all(root);

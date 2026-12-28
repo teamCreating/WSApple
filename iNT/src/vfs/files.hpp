@@ -207,8 +207,8 @@ public:
             if (lock.owner && InterlockedCompareExchange(&bootData->persistedDirty, 0, 0)) {
                 const char* err = nullptr;
                 DWORD winErr = 0;
-                if (!BootMemoryPersistence::save(mounts.systemData, *bootData, true, &err,
-                                                 ensureSystemDataDirId(), &winErr))
+                if (!BootMemoryPersistence::saveLocked(mounts.systemData, *bootData, true, &err,
+                                                       ensureSystemDataDirId(), &winErr))
                     logPersistFailure(err, winErr);
             }
         }
@@ -833,31 +833,38 @@ public:
     }
     // Caller holds BootMemory::FileLock. Coalesces hot-path disk flushes
     // across all processes in the boot tree while preserving strict no-op
-    // skipping, atomic temp-file replacement, and durable shutdown flushing.
+    // skipping, lock-free disk I/O under PersistLock, atomic temp-file
+    // replacement, and durable shutdown flushing.
     bool persistDataIdentityLocked(bool durable, bool force = false) {
         if (!bootData || !hasSystemData()) return true;
         if (!durable && !force) {
+            InterlockedIncrement64(&bootData->persistMutationSeq);
             InterlockedExchange(&bootData->persistedDirty, 1);
             return true;
         }
         const uint64_t now = GetTickCount64();
         const LONGLONG retryAfter = InterlockedCompareExchange64(&bootData->persistRetryAfterMs, 0, 0);
         if (!force && retryAfter != 0 && now < uint64_t(retryAfter)) {
+            InterlockedIncrement64(&bootData->persistMutationSeq);
             InterlockedExchange(&bootData->persistedDirty, 1);
             return false;
         }
         const LONGLONG lastFlush = InterlockedCompareExchange64(&bootData->persistedLastFlushMs, 0, 0);
         if (!force && lastFlush != 0 && now - uint64_t(lastFlush) < BootMemoryPersistence::coalesceWindowMs) {
-            if (InterlockedCompareExchange(&bootData->persistedDirty, 0, 0) != 0) return true;
+            if (InterlockedCompareExchange(&bootData->persistedDirty, 0, 0) != 0) {
+                InterlockedIncrement64(&bootData->persistMutationSeq);
+                return true;
+            }
             if (BootMemoryPersistence::stateMatchesBaseline(mounts.systemData, *bootData, ensureSystemDataDirId()))
                 return true;
+            InterlockedIncrement64(&bootData->persistMutationSeq);
             InterlockedExchange(&bootData->persistedDirty, 1);
             return true;
         }
         const char* err = nullptr;
         DWORD winErr = 0;
-        if (!BootMemoryPersistence::save(mounts.systemData, *bootData, true, &err,
-                                         ensureSystemDataDirId(), &winErr)) {
+        if (!BootMemoryPersistence::saveLocked(mounts.systemData, *bootData, true, &err,
+                                               ensureSystemDataDirId(), &winErr)) {
             logPersistFailure(err, winErr);
             return false;
         }
