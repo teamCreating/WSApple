@@ -265,16 +265,24 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
     auto flags = bootStatusSigned | (code->flags & bootStatusAdHoc);
     auto entry = cache ? cache->member(code->hash) : std::nullopt;
     if (entry) flags |= bootStatusPlatform | bootStatusValid;
-    Mounts::Signing identity{flags, std::move(code->identifier),
-        bool(entry) && verifiedBooleanEntitlement(*code, panicCrashEntitlement)};
-    identity.serviceProxy = entry && cache->matchesSystemLaunchProfile() &&
-        verifiedBooleanEntitlement(*code, "com.apple.private.xpc.is.xpcproxy");
-    identity.lowSpaceWritesEntitled = entry &&
-        verifiedBooleanEntitlement(*code, "com.apple.private.vfs.allow-low-space-writes");
-    identity.personaManager = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-mgmt");
-    identity.personaProcInfo = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-proc-info");
-    identity.personaReadAll = entry && verifiedBooleanEntitlement(*code, "com.apple.private.persona-read-all");
-    identity.necpPolicies = entry && verifiedBooleanEntitlement(*code, "com.apple.private.necp.policies");
+    constexpr std::array<std::string_view, 7> checkedEntitlements = {
+        panicCrashEntitlement,
+        "com.apple.private.xpc.is.xpcproxy",
+        "com.apple.private.vfs.allow-low-space-writes",
+        "com.apple.private.persona-mgmt",
+        "com.apple.private.persona-proc-info",
+        "com.apple.private.persona-read-all",
+        "com.apple.private.necp.policies",
+    };
+    const auto der = entry ? verifiedSpecialBlob(*code, SpecialSlot::derEntitlements) : std::nullopt;
+    const auto ents = entry ? booleanEntitlementsFromBlob(der, checkedEntitlements) : std::array<bool, 7>{};
+    Mounts::Signing identity{flags, std::move(code->identifier), ents[0]};
+    identity.serviceProxy = entry && cache->matchesSystemLaunchProfile() && ents[1];
+    identity.lowSpaceWritesEntitled = ents[2];
+    identity.personaManager = ents[3];
+    identity.personaProcInfo = ents[4];
+    identity.personaReadAll = ents[5];
+    identity.necpPolicies = ents[6];
     identity.cdHash = code->hash;
     // verifiedPages checked the versioned header, string bounds and terminator.
     const auto* directory = code->directory.data();
@@ -285,7 +293,6 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
         }
     }
     if (entry) {
-        auto der = verifiedSpecialBlob(*code, SpecialSlot::derEntitlements);
         if (!der) {
             identity.derEntitlementsError = idroid::darwin::EBADEXEC_;
         } else if (der->size() > Mounts::Signing::maxDerEntitlements) {

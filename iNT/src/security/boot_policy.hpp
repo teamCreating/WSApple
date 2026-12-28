@@ -67,24 +67,40 @@ inline bool derKeyIs(Bytes key, std::string_view name) {
     return key.size() == name.size() && std::memcmp(key.data(), name.data(), name.size()) == 0;
 }
 
-inline bool verifiedBooleanEntitlement(const VerifiedCodeDirectory& code, std::string_view name) {
-    auto slot = verifiedSpecialSlot(code, SpecialSlot::derEntitlements);
-    if (!slot || slot->empty()) return false;
-    auto dictionary = coreEntitlementsDictionary(*slot);
-    if (!dictionary) return false;
-    std::optional<bool> value;
+template<size_t N>
+inline std::array<bool, N> booleanEntitlementsFromBlob(std::optional<Bytes> blob,
+                                                       const std::array<std::string_view, N>& names) {
+    std::array<bool, N> result{};
+    if (!blob || blob->size() <= 8) return result;
+    auto dictionary = coreEntitlementsDictionary(blob->subspan(8));
+    if (!dictionary) return result;
+    // 0 = unset, 1 = false, 2 = true, 3 = duplicate/invalid (per key).
+    std::array<uint8_t, N> states{};
     while (!dictionary->empty()) {
         auto pair = derField(*dictionary, 0x30);
-        if (!pair) return false;
+        if (!pair) return {};
         auto key = derField(*pair, 0x0c);
         auto entry = derValue(*pair);
-        if (!key || !entry || !pair->empty()) return false;
-        if (!derKeyIs(*key, name)) continue;
-        if (value || entry->tag != 1 || entry->bytes.size() != 1 ||
-            (entry->bytes[0] != 0 && entry->bytes[0] != 0xff)) return false;
-        value = entry->bytes[0] != 0;
+        if (!key || !entry || !pair->empty()) return {};
+        for (size_t i = 0; i < N; ++i) {
+            if (!derKeyIs(*key, names[i])) continue;
+            if (states[i] || entry->tag != 1 || entry->bytes.size() != 1 ||
+                (entry->bytes[0] != 0 && entry->bytes[0] != 0xff)) {
+                states[i] = 3;
+            } else {
+                states[i] = entry->bytes[0] ? 2 : 1;
+            }
+            break;
+        }
     }
-    return value.value_or(false);
+    for (size_t i = 0; i < N; ++i) result[i] = states[i] == 2;
+    return result;
+}
+
+inline bool verifiedBooleanEntitlement(const VerifiedCodeDirectory& code, std::string_view name) {
+    auto blob = verifiedSpecialBlob(code, SpecialSlot::derEntitlements);
+    const std::array<std::string_view, 1> names{name};
+    return booleanEntitlementsFromBlob(blob, names)[0];
 }
 
 inline std::optional<Bytes> constraintField(Bytes& entries, std::string_view name, uint8_t tag) {

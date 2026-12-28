@@ -1423,6 +1423,56 @@ static bool checkBootWorkers() {
            WaitForSingleObject(second.get(), 0) == WAIT_OBJECT_0;
 }
 
+static bool checkBooleanEntitlementsSinglePass() {
+    using namespace iuwp::codesign;
+    auto pushDer = [](std::vector<uint8_t>& out, uint8_t tag, const std::vector<uint8_t>& payload) {
+        out.push_back(tag);
+        if (payload.size() < 128) {
+            out.push_back(uint8_t(payload.size()));
+        } else {
+            out.push_back(0x81);
+            out.push_back(uint8_t(payload.size()));
+        }
+        out.insert(out.end(), payload.begin(), payload.end());
+    };
+    auto makePair = [&](std::string_view key, uint8_t tag, std::initializer_list<uint8_t> val) {
+        std::vector<uint8_t> inner, pair;
+        pushDer(inner, 0x0c, std::vector<uint8_t>(key.begin(), key.end()));
+        pushDer(inner, tag, std::vector<uint8_t>(val));
+        pushDer(pair, 0x30, inner);
+        return pair;
+    };
+    auto makeBlob = [&](std::initializer_list<std::vector<uint8_t>> pairs) {
+        std::vector<uint8_t> dict, body, wrapped, blob{0xfa, 0xde, 0x71, 0x72, 0, 0, 0, 0};
+        for (const auto& p : pairs) dict.insert(dict.end(), p.begin(), p.end());
+        pushDer(body, 0x02, {1});
+        pushDer(body, 0xb0, dict);
+        pushDer(wrapped, 0x70, body);
+        blob.insert(blob.end(), wrapped.begin(), wrapped.end());
+        const uint32_t total = uint32_t(blob.size());
+        blob[4] = uint8_t(total >> 24);
+        blob[5] = uint8_t(total >> 16);
+        blob[6] = uint8_t(total >> 8);
+        blob[7] = uint8_t(total);
+        return blob;
+    };
+    constexpr std::array<std::string_view, 3> names{"a", "b", "c"};
+    auto good = makeBlob({makePair("a", 1, {0xff}), makePair("b", 1, {0x00}), makePair("x", 1, {0xff})});
+    auto r1 = booleanEntitlementsFromBlob(iuwp::Bytes(good), names);
+    if (!r1[0] || r1[1] || r1[2]) return false;
+    auto dup = makeBlob({makePair("a", 1, {0xff}), makePair("a", 1, {0xff}), makePair("c", 1, {0xff})});
+    auto r2 = booleanEntitlementsFromBlob(iuwp::Bytes(dup), names);
+    if (r2[0] || r2[1] || !r2[2]) return false;
+    auto nonCanon = makeBlob({makePair("a", 1, {0x01}), makePair("c", 1, {0xff})});
+    auto r3 = booleanEntitlementsFromBlob(iuwp::Bytes(nonCanon), names);
+    if (r3[0] || r3[1] || !r3[2]) return false;
+    auto trunc = good;
+    trunc.pop_back();
+    auto r4 = booleanEntitlementsFromBlob(iuwp::Bytes(trunc), names);
+    if (r4[0] || r4[1] || r4[2]) return false;
+    return true;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
     if (!checkBootWorkers()) return 26;
@@ -1445,6 +1495,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkApplicationContainer()) return 24;
     if (!checkApplicationContainerMetadataVerification()) return 28;
     if (!checkApplicationConstraint()) return 25;
+    if (!checkBooleanEntitlementsSinglePass()) return 29;
     if (iuwp::system_process::BootSession::create().uuid ==
         iuwp::system_process::BootSession::create().uuid) return 13;
     if (!checkPlaintextLibrary()) {

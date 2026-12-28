@@ -168,16 +168,20 @@ int main() {
         std::puts("SKIP subcache symlink creation unavailable");
     }
 
-    // 5. readSystemInterpreter caching and invalidation on replacement
+    // 5. readSystemInterpreter caching, pointer reuse, and invalidation on replacement
     auto interp = dir / "dyld_stub";
     std::vector<uint8_t> v1{1, 2, 3, 4, 5, 6, 7, 8};
     writeFile(interp, v1);
-    CHECK(readSystemInterpreter(interp) == v1);
+    auto c1 = readSystemInterpreterCached(interp);
+    auto c2 = readSystemInterpreterCached(interp);
+    CHECK(c1 && c2 && c1.get() == c2.get() && *c1 == v1);
     CHECK(readSystemInterpreter(interp) == v1);
     auto interpTmp = dir / "dyld_stub_v2";
     std::vector<uint8_t> v2{9, 8, 7, 6, 5, 4, 3, 2, 1};
     writeFile(interpTmp, v2);
     CHECK(MoveFileExW(interpTmp.c_str(), interp.c_str(), MOVEFILE_REPLACE_EXISTING));
+    auto c3 = readSystemInterpreterCached(interp);
+    CHECK(c3 && c3.get() != c1.get() && *c3 == v2);
     CHECK(readSystemInterpreter(interp) == v2);
 
     // 6. readSystemInterpreter does not cache a reparse point

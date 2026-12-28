@@ -2484,7 +2484,7 @@ class Process {
                         (entry.rights & ~0x3ffeu)) return {ENOTSUP_, true};
                     uint32_t gid = 0;
                     for (size_t j = 12; j < 16; ++j) gid = (gid << 8) | entry.principal[j];
-                    if (gid > INT32_MAX || (i && gid != acl.gid)) return {ENOTSUP_, true};
+                    if (gid > BootMemoryPersistence::maxOwnerUidGid || (i && gid != acl.gid)) return {ENOTSUP_, true};
                     acl.gid = gid;
                     auto& rights = entry.flags == 1 ? acl.rights : acl.children;
                     if (rights) return {ENOTSUP_, true};

@@ -103,10 +103,10 @@ struct VerifiedCodeDirectory {
 inline std::optional<VerifiedCodeDirectory> verifiedCodeDirectory(Bytes image) {
     auto sig = signature(image);
     if (!sig) return {};
-    auto verified = signedRange(image, sig->dataoff, sig->datasize);
-    if (!verified) return {};
     auto superblob = image.subspan(sig->dataoff, sig->datasize);
     auto cd = directory(superblob);
+    auto verified = verifiedPages(image.first(sig->dataoff), cd, false);
+    if (!verified) return {};
     std::array<uint8_t, 32> digest{};
     if (BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, const_cast<PUCHAR>(cd.data()),
                    ULONG(cd.size()), digest.data(), ULONG(digest.size())) < 0) return {};
