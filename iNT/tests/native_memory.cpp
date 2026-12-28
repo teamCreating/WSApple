@@ -684,6 +684,26 @@ int main() {
         who = Mounts::Credentials{501, 501, 1, {501}};
         require(role() == BootRole::ordinary);
         require(applicationIndexRole("/usr/libexec/lsd", signing, who) == BootRole::launchServices);
+        Mounts app{};
+        app.signing = signing;
+        app.signing.identifier = "com.apple.purplebuddy";
+        app.credentials = who;
+        app.systemParent = 1;
+        app.foregroundApplication = true;
+        require(applicationBootRole(app) == BootRole::ordinary);
+        app.systemApplication = true;
+        require(applicationBootRole(app) == BootRole::display);
+        app.foregroundApplication = false;
+        require(applicationBootRole(app) == BootRole::ordinary);
+        app.foregroundApplication = true;
+        app.systemService = true;
+        require(applicationBootRole(app) == BootRole::ordinary);
+        app.systemService = false;
+        app.signing.flags = 0;
+        require(applicationBootRole(app) == BootRole::ordinary);
+        app.signing.flags = codesign::bootStatusPlatform;
+        app.systemParent = 2;
+        require(applicationBootRole(app) == BootRole::ordinary);
     }
     {
         using Trim = system_process::IdleWorkingSet;

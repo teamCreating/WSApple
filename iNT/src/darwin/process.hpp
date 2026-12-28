@@ -3827,6 +3827,11 @@ public:
                                          defer ? "system-gpu-deferred" : "system-gpu", ports.selfPid,
                                          executablePath.c_str(), ports.kernel.gpuName.c_str());
                     }
+                    // Use the display thread's host scheduling class during
+                    // foreground system app execution. bootRole() still
+                    // excludes the pinned small-process baseline.
+                    if (paths.systemApplication)
+                        idleWorkingSet.role = system_process::applicationBootRole(paths);
                     // lsd waits for installd's inventory before it can
                     // build the application map requested by SpringBoard.
                     if (paths.systemService && children && children->limit() > 64 &&

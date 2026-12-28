@@ -54,6 +54,17 @@ inline thread_local WorkerLoadTiming workerLoad;
 // many daemons at once. This scope ends before exec can reuse the thread.
 enum class BootRole { ordinary, display, launchd, launchServices, installer };
 
+// main.cpp has already verified the system application against the firmware
+// profile and the pinned image. Never promote a daemon or a standalone app
+// just because it requests a foreground role.
+inline BootRole applicationBootRole(const Mounts& paths) {
+    if (paths.systemApplication && paths.foregroundApplication && !paths.systemService &&
+        paths.systemParent == 1 && paths.credentials.uid == 501 && paths.credentials.gid == 501 &&
+        !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+        return BootRole::display;
+    return BootRole::ordinary;
+}
+
 inline BootRole applicationIndexRole(std::string_view path, const Mounts::Signing& signing,
                                      const Mounts::Credentials& credentials) {
     if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform) ||
