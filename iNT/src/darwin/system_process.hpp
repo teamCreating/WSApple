@@ -1401,7 +1401,17 @@ public:
         startup.StartupInfo.hStdError = err.get();
         startup.lpAttributeList = attributes;
         PROCESS_INFORMATION process{};
-        DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+        // CREATE_NO_WINDOW still starts a console host for each console worker.
+        // A launchd service with redirected streams only needs the inherited
+        // handles above. Keep the existing console behavior for interactive I/O.
+        auto redirected = [](HANDLE stream) {
+            const auto type = GetFileType(stream);
+            return type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE;
+        };
+        const bool detached = state.systemService && state.parent == 1 &&
+                              out && err && redirected(out.get()) && redirected(err.get());
+        DWORD flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT |
+                      (detached ? DETACHED_PROCESS : CREATE_NO_WINDOW);
         // Leave CPU priority boosts enabled for adaptive workers. Their
         // scheduling remains local to Windows, independent of Mach importance.
         if (policy.processType == spawn_abi::daemonAdaptive) flags |= NORMAL_PRIORITY_CLASS;

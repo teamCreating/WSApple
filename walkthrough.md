@@ -3649,3 +3649,15 @@ Phase5A 的 boot-abi 在 test_boot_nested_spawn 进程限制 2 和 12 时失败�
 重新编译 x64 宿主与 native-memory.exe，--check-system build/full5a-bundles-24C69 和原生内存测试均退出 0。Phase5A 6/6 通过（959285e9-87d1-40ab-9f55-bab4a2bbee99），Phase5Infra 8/8 通过（d362ee3b-6151-4660-aef1-dfdbbff3a88e）。编译仍有既有初始化警告。
 
 更新 docs/phase5a-ios-status.md，核对第 116 轮 launchd 时钟与 lsd 第 24291、24294 行，SystemDataOnly 索引替换发生在首次采样后 184.109 至 184.457 秒之间。主索引与 SpringBoard 有效映射仍待查。第 116 轮使用改动前宿主，未把单独的 GPU 测试计入整机成绩。
+
+## 2026-12-29 00:48:51 UTC+08:00 | Phase 5A 第 117、118 轮宿主启动拥塞
+
+第 117 轮使用 regression-24C69-all113-prio，第 118 轮使用当前源码重新编译的 x64 宿主和同一套运行库。两轮均设置宿主 IUWP_PROFILE_TRANSLATION=1，24C69、手动首次启动、独立新卷、完整作业、正常时钟、192 槽、180 秒、断网、390x844@3 窗口。原始证据在 build/phase5a-all-117 和 build/phase5a-all-118。第 117 轮宿主 SHA-256 前缀 ddd36d17，第 118 轮 53121dfd，桥均为 751e55a8。
+
+第 117 轮约 120 个 iuwp 同时有 149 个 conhost，结束后回落至 28。CREATE_NO_WINDOW 仍分配隐藏控制台。仅对 launchd 直接创建且 stdout 和 stderr 均指向磁盘或管道的系统服务使用 DETACHED_PROCESS，继续显式传递句柄，保留其他启动路径和调度策略。第 118 轮采样到 163 个 iuwp 时仅 32 个 conhost。
+
+按 launchd 日志成功返回的 suspended=0 和子进程初始 xpcproxy 镜像关联，计算返回后下一条时钟至子进程首个 trap[-3] 的延迟下界，24 MHz。完整样本 209 → 216，中位数 4.743 → 1.939 秒，P90 9.63 → 5.97 秒。按 phase5a.json 尝试 PID 匹配两轮共有的 167 个服务标签，每个标签取最后一个有数据的样本。146 个更快，中位数 4.464 → 1.384 秒。创建至宿主入口中位数 2.291 → 0.135 秒，仍含恢复线程前的时间。load_us 中位数 460 → 674 毫秒，包含 DLL 与 IPC attach，后续需关注该阶段。单次对照不能排除宿主负载波动。
+
+lsd 112、125 的第一份 /Applications 直接子包 Info.plist 成功打开时间分别约 149.65、142.85 秒。按 launchd 首个采样起算，180 秒内去重 18 → 12，含超时后日志 19 → 16。自动映像核验 147 → 139（共 724），路由行插入启动记录影响识别，例如第 117 轮 PID 112。两轮均 budget-timeout 退出 125，无面板首帧。此次改善集中于进程入口，未证明整机吞吐提升。
+
+x64 编译和 --check-system 通过，保留既有 IME 初始化警告。Phase5A 6/6 通过（12bcf551-a6c2-42b1-a661-f966175695b7）。
