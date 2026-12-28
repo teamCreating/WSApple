@@ -1132,6 +1132,10 @@ public:
                   const std::shared_ptr<SharedEntry>& entry,
                   const std::vector<std::string>& systemEnv = {}) {
         using namespace idroid::darwin;
+        using Clock = std::chrono::steady_clock;
+        const bool measure = state.parent == 1 && bootMetrics();
+        auto stamp = [measure] { return measure ? Clock::now() : Clock::time_point{}; };
+        const auto start = stamp();
         if (full()) {
             if (trace) std::fprintf(stderr, " child-table-full=%zu/%u", children.size(), processLimit - 1);
             return {EAGAIN_, true};
@@ -1146,6 +1150,7 @@ public:
         } else if (auto resolved = executable(root, guest, target); resolved.error) return resolved;
         inbox::Entry program;
         if (!openMountedImage(target, program)) return {ENOENT_, true};
+        const auto opened = stamp();
         Mounts::Signing signing;
         try {
             auto file = readMountedImage(program);
@@ -1247,6 +1252,7 @@ public:
             }
         }
         if (strings.size() > maxText) return {7, true}; // Darwin E2BIG.
+        const auto checked = stamp();
         state.pid = allocateIdentity(&IdentityCounters::pid);
         state.auditVersion = application ? 0 : allocateAuditVersion();
         if (!state.pid || (!application && !state.auditVersion)) return {EAGAIN_, true};
@@ -1336,6 +1342,7 @@ public:
         if (!DuplicateHandle(GetCurrentProcess(), memory.get(), GetCurrentProcess(), &copy,
                              FILE_MAP_READ, TRUE, 0)) return {EAGAIN_, true};
         Handle shared(copy);
+        const auto prepared = stamp();
         auto out = duplicate(GetStdHandle(STD_OUTPUT_HANDLE)), err = duplicate(GetStdHandle(STD_ERROR_HANDLE));
         if ((trace || bootMetrics()) && !application && state.parent == 1) {
             std::wstring directory(32768, 0);
@@ -1353,6 +1360,7 @@ public:
                 }
             }
         }
+        const auto redirectedAt = stamp();
         std::vector<HANDLE> inherited{shared.get(), executableHandle.get()};
         if (counter) inherited.push_back(counter.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
@@ -1444,8 +1452,10 @@ public:
         const bool publishWorker = job && !application && state.parent == 1 &&
                                    (state.systemService || state.systemApplication);
         if (suspended || state.systemApplication || publishWorker) flags |= CREATE_SUSPENDED;
+        const auto configured = stamp();
         if (!CreateProcessW(host.c_str(), command.data(), nullptr, nullptr, TRUE, flags,
                             environment.data(), system, &startup.StartupInfo, &process)) return {EAGAIN_, true};
+        const auto created = stamp();
         Handle thread(process.hThread);
         Handle worker(process.hProcess);
         if (publishWorker && !suspended && state.systemService && limit() > 64 &&
@@ -1473,9 +1483,21 @@ public:
                          suspended, needsBootstrap ? " bootstrap-pending" : "");
             if (application) std::fprintf(stderr, " app-parent-host-pid=%lu", GetCurrentProcessId());
         }
-        if (state.parent == 1 && bootMetrics())
-            std::fprintf(stderr, "\nmetric-spawn pid=%u suspended=%d tick=%llu\n",
-                         state.pid, int(suspended), (unsigned long long)idroid::commpage::absolute_time());
+        if (measure) {
+            // Capture the return milestone before emitting any diagnostic I/O.
+            // The child may already be running. Do not infer its start from this sample.
+            const auto published = stamp();
+            const auto tick = idroid::commpage::absolute_time();
+            auto us = [](Clock::time_point a, Clock::time_point b) {
+                return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::microseconds>(b - a).count());
+            };
+            std::fprintf(stderr, "\nmetric-spawn pid=%u suspended=%d tick=%llu "
+                         "open_us=%llu check_us=%llu prepare_us=%llu streams_us=%llu "
+                         "configure_us=%llu create_us=%llu publish_us=%llu\n",
+                         state.pid, int(suspended), (unsigned long long)tick,
+                         us(start, opened), us(opened, checked), us(checked, prepared), us(prepared, redirectedAt),
+                         us(redirectedAt, configured), us(configured, created), us(created, published));
+        }
         return {state.pid};
     }
 };

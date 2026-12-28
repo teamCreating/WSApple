@@ -27,6 +27,20 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(sample["appTicks"], {"/Applications/A.app": 80})
             self.assertTrue(sample["manifestLimitReached"])
 
+    def test_spawn_stages_require_a_complete_record(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            row = ("metric-spawn pid=8 suspended=1 tick=44 open_us=1 check_us=2 prepare_us=3 "
+                   "streams_us=0 configure_us=4 create_us=5000000 publish_us=6")
+            (root / "startup.stderr.log").write_text(
+                row + "\n" + row.split(" publish_us")[0] + "\n" + row.replace("open_us=1", "open_us=-1") + "\n" + row)
+            data = analyze(root)
+            self.assertEqual(data["workerMilestones"]["8"]["spawns"], [
+                dict(tick=44, suspended=True, stages=dict(open_us=1, check_us=2, prepare_us=3,
+                     streams_us=0, configure_us=4, create_us=5000000, publish_us=6))])
+            self.assertEqual(data["windows"], {})
+
     def test_lsd_costs_stop_at_exec_and_reject_regression(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

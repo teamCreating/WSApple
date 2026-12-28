@@ -111,7 +111,9 @@ def add_trap(traps, m):
 
 
 FIRST_CLOCK = re.compile(rb"metric-first-clock tick=(\d{1,20})")
-CREATED = re.compile(rb"metric-spawn pid=(\d{1,10}) suspended=([01]) tick=(\d{1,20})")
+SPAWN_FIELDS = ("open_us", "check_us", "prepare_us", "streams_us", "configure_us", "create_us", "publish_us")
+CREATED = re.compile(rb"metric-spawn pid=(\d{1,10}) suspended=([01]) tick=(\d{1,20})"
+                     + rb"(?: " + b" ".join(k.encode() + rb"=(\d{1,20})" for k in SPAWN_FIELDS) + rb")?")
 MANIFEST = re.compile(rb"metric-plist tick=(\d{1,20}) path=(/Applications/[^/\r\n]+\.app|"
                       rb"/System/Library/ExtensionKit/[^/\r\n]+\.appex)/Info\.plist")
 
@@ -265,8 +267,10 @@ def analyze(folder):
                 if (m := FIRST_CLOCK.fullmatch(line.rstrip(b"\r\n"))) and first_clock is None:
                     first_clock = int(m[1])
                 elif m := CREATED.fullmatch(line.rstrip(b"\r\n")):
-                    milestones.setdefault(m[1].decode(), {}).setdefault("spawns", []).append(
-                        dict(tick=int(m[3]), suspended=m[2] == b"1"))
+                    spawn = dict(tick=int(m[3]), suspended=m[2] == b"1")
+                    if m[4] is not None:
+                        spawn["stages"] = dict(zip(SPAWN_FIELDS, map(int, m.groups()[3:])))
+                    milestones.setdefault(m[1].decode(), {}).setdefault("spawns", []).append(spawn)
             elif m := TICK.fullmatch(line.rstrip()):
                 tick = int(m[1], 16)
                 if not divisor or (previous is not None and tick < previous):
