@@ -3,8 +3,8 @@
 # Keep native flags (including WSM's standalone --) out of parameter binding.
 $ErrorActionPreference = 'Stop'
 $Platform = $args[0]
-if ($Platform -notin 'ios', 'ipa', 'macos') {
-    throw 'Usage: ./wsapple.ps1 <ios|ipa|macos> [native arguments...]'
+if ($Platform -notin 'ios', 'ipa', 'system-ipa', 'macos') {
+    throw 'Usage: ./wsapple.ps1 <ios|ipa|system-ipa|macos> [native arguments...]'
 }
 $start = [Diagnostics.ProcessStartInfo]::new()
 $start.UseShellExecute = $false
@@ -18,6 +18,16 @@ switch ($Platform) {
     'ipa' {
         $start.FileName = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
         $start.ArgumentList.Add("$PSScriptRoot/iNT/tools/ipa.py")
+    }
+    'system-ipa' {
+        $venvPython = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+        if (Test-Path -LiteralPath $venvPython -PathType Leaf) {
+            $start.FileName = $venvPython
+        } else {
+            $fallbackPython = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            $start.FileName = if ($fallbackPython) { $fallbackPython.Source } else { $venvPython }
+        }
+        $start.ArgumentList.Add("$PSScriptRoot/iNT/tools/system_ipa.py")
     }
     'macos' { $start.FileName = "$PSScriptRoot/wsm/target/release/wsm.exe" }
 }
