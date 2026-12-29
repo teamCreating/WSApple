@@ -74,6 +74,14 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     if (paths.init || paths.systemPid) {
         auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
+        if (codesign::posterProvider(paths.executableName)) {
+            if (!paths.systemService || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
+                !spawn_abi::mobileGroups(paths.credentials) ||
+                !checked.allowsPosterProvider(paths.executableName, paths.systemParent, appSigningId) ||
+                system_process::verifyPluginContainer(paths.systemData, appContainer,
+                    checked.identity.identifier, paths.environment).error)
+                throw std::runtime_error("invalid poster provider image");
+        }
         if (paths.systemApplication) {
             if (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
                 (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) ||
@@ -334,8 +342,11 @@ static int runSystemChild(int argc, wchar_t** argv) {
             bool(state.trustMapping) != bool(state.trustBytes) || !state.credentials.valid() ||
             state.login.back() || state.posixCredentials > 1 || state.foregroundApplication > 1 ||
             state.systemService > 1 || state.supervised > 1 || state.traceBootIpc > 1 ||
-            state.systemService > 1 || state.systemApplication > 1 || state.systemApplicationMetadata > 1 ||
-            state.systemApplicationMetadata != state.systemApplication || state.interactive > 1 ||
+            state.systemService > 1 || state.systemApplication > 1 || state.systemApplicationMetadata > 2 ||
+            (state.systemApplicationMetadata == 1) != bool(state.systemApplication) || state.interactive > 1 ||
+            (state.systemApplicationMetadata == 2 &&
+             (!state.systemService || !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
+              !spawn_abi::mobileGroups(state.credentials))) ||
             (state.systemApplication && (state.systemService || !state.foregroundApplication ||
                 !state.posixCredentials || !state.launchPersona || !state.bootstrapName || argc != 7 ||
                 state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
@@ -422,7 +433,10 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (state.systemApplicationMetadata) {
                 appContainer = next();
                 appSigningId = next();
-                if (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) return 125;
+                if (state.systemApplicationMetadata == 2) {
+                    if (!codesign::posterProvider(paths.executableName) || !mobile::pluginContainer(appContainer))
+                        return 125;
+                } else if (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) return 125;
             }
         }
         paths.systemPid = state.pid;

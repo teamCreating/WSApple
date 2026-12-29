@@ -18,6 +18,10 @@ inline constexpr bool containerUuid(std::string_view path) {
 inline bool applicationContainer(std::string_view path) {
     return path.starts_with(mobileContainers) && containerUuid(path.substr(mobileContainers.size()));
 }
+inline constexpr std::string_view pluginContainers = "/private/var/mobile/Containers/Data/PluginKitPlugin/";
+inline bool pluginContainer(std::string_view path) {
+    return path.starts_with(pluginContainers) && containerUuid(path.substr(pluginContainers.size()));
+}
 
 // The original mobile account on this image is a member of these groups.
 // Validate the supplied list only. Never synthesize supplementary groups.

@@ -168,6 +168,43 @@ inline bool eligibleForTccProfile(const Mounts& paths) {
         derBooleanEntitlement(identity.derEntitlements, "com.apple.private.security.storage.TCC");
 }
 
+// D27AP 24C69 PosterBoard providers on the immutable OS volume. Match
+// the complete path, signed identifier and CDHash, never a job label.
+struct PosterProvider {
+    std::string_view executable, identifier;
+    CdHash hash;
+};
+inline constexpr std::string_view extensionRoot = "/System/Library/ExtensionKit/Extensions/";
+inline constexpr PosterProvider posterProviders[] = {
+    {"AmbientPhotoFramePosterProvider", "com.apple.PhotosUIPrivate.PhotosAmbientPosterProvider",
+     {0x5f,0xd2,0xd3,0xc3,0xdb,0xf2,0x0f,0x9d,0x90,0x32,0xc7,0x53,0xb0,0x56,0x11,0xe0,0x71,0x56,0x91,0x1f}},
+    {"CalendarPosterExtension", "com.apple.mobilecal.CalendarPosterExtension",
+     {0x90,0x90,0x88,0x98,0x6d,0xe5,0xa0,0xc2,0x07,0x53,0x67,0x8a,0xa7,0x6b,0x7d,0x57,0x68,0xae,0x88,0x4e}},
+    {"ClockPosterExtension", "com.apple.ClockPoster.ClockPosterExtension",
+     {0x4b,0x6b,0x63,0x67,0xf5,0x7f,0xad,0x85,0x6f,0x43,0x74,0x9c,0xda,0x97,0xb1,0x5f,0xb7,0x47,0xd8,0x5f}},
+    {"CollectionsPoster", "com.apple.WallpaperKit.CollectionsPoster",
+     {0xdc,0x07,0xa9,0x7e,0x31,0x86,0x92,0x90,0x0c,0x97,0xb7,0x13,0x23,0x23,0x69,0x81,0xc0,0x8d,0x6c,0x50}},
+    {"MercuryPosterExtension", "com.apple.MercuryPoster",
+     {0x05,0x78,0x98,0xa9,0x60,0x5f,0xde,0x92,0xc1,0x56,0x9b,0xeb,0x21,0xf6,0x20,0xf1,0xcb,0xb5,0xc3,0xb9}},
+    {"PhotosClockPoster", "com.apple.PhotosUIPrivate.PhotosClockPoster",
+     {0xa2,0x56,0x2f,0x98,0x5a,0x2d,0xde,0xfe,0x4b,0x3d,0x12,0xd6,0xc8,0xa5,0x6b,0x4f,0x41,0xb9,0xf0,0xa1}},
+    {"PhotosMemoriesPoster", "com.apple.PhotosUIPrivate.PhotosMemoriesPoster",
+     {0x98,0xe9,0x62,0x6d,0x50,0xf3,0x4a,0x22,0x11,0xe9,0x97,0x1f,0xc5,0x33,0xac,0x45,0x89,0x52,0xf8,0x61}},
+    {"PhotosPosterProvider", "com.apple.PhotosUIPrivate.PhotosPosterProvider",
+     {0x5e,0x9b,0x37,0xb9,0x06,0xc4,0xbb,0x99,0x9f,0x94,0xd5,0xce,0xef,0xaf,0xd2,0x8c,0x99,0x14,0x6a,0x66}},
+    {"WidgetFaceExtension", "com.apple.WidgetFace.WidgetFaceExtension",
+     {0x14,0xbf,0x6b,0xdd,0x07,0x0e,0x74,0x68,0x5b,0xf5,0xf7,0xe4,0x1b,0x1b,0x5c,0x82,0x37,0xca,0x4a,0x83}},
+};
+inline const PosterProvider* posterProvider(std::string_view path) {
+    if (!path.starts_with(extensionRoot)) return nullptr;
+    path.remove_prefix(extensionRoot.size());
+    const auto split = path.find(".appex/");
+    if (split == path.npos || path.substr(0, split) != path.substr(split + 7)) return nullptr;
+    for (const auto& provider : posterProviders)
+        if (path.substr(0, split) == provider.executable) return &provider;
+    return nullptr;
+}
+
 struct BootSigning {
     Mounts::Signing identity;
     EmbeddedLaunchPolicy embedded = EmbeddedLaunchPolicy::none;
@@ -206,6 +243,14 @@ struct BootSigning {
         if (app->requiresContainer)
             return !container.empty() && signingIdentifier == app->identifier;
         return container.empty() || signingIdentifier == app->identifier;
+    }
+    bool allowsPosterProvider(std::string_view path, uint32_t parent, std::string_view signingId) const {
+        const auto* provider = posterProvider(path);
+        constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+        return provider && parent == 1 && matchesSystemCategory(4) && embedded == EmbeddedLaunchPolicy::none &&
+            (identity.flags & required) == required && !identity.serviceProxy &&
+            identity.cdHash == provider->hash && identity.identifier == provider->identifier &&
+            signingId == provider->identifier;
     }
     bool allowsSystemService(uint32_t parent) const {
         // Code verification and the on-system-volume predicate use the

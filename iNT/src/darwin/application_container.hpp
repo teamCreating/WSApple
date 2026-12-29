@@ -10,8 +10,11 @@ namespace iuwp::system_process {
 
 // 24C69 MCM application data metadata uses ASCII, integers and dictionaries
 // with consecutive objects in offset-table order. Reject other encodings.
+enum class ContainerKind : uint8_t { application = 2, plugin = 4 };
 inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::string_view identifier,
-                                        std::string_view bundleUuid = {}) {
+                                        std::string_view bundleUuid = {},
+                                        ContainerKind kind = ContainerKind::application) {
+    if (kind == ContainerKind::plugin && !bundleUuid.empty()) return false;
     using Bytes = std::span<const uint8_t>;
     using std::size_t;
     auto text = [](Bytes bytes) {
@@ -99,7 +102,8 @@ inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::str
                 if (value.kind != 0x50 || text(value.payload) != identifier) return false;
                 foundIdentifier = true;
             } else if (key == "MCMMetadataContentClass") {
-                if (value.kind != 0x10 || number(value.payload) != (bundleUuid.empty() ? 2u : 1u)) return false;
+                if (value.kind != 0x10 || number(value.payload) != (bundleUuid.empty() ? uint8_t(kind) : 1u))
+                    return false;
                 foundClass = true;
             } else if (!bundleUuid.empty() && key == "MCMMetadataUUID") {
                 if (value.kind != 0x50 || text(value.payload) != bundleUuid) return false;

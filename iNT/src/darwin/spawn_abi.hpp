@@ -157,6 +157,7 @@ struct Policy {
     uint8_t launchType = 0;
     bool replace = false;
     std::string signingIdentifier{}, container{};
+    bool poster = false;
 
     bool systemService() const { return launchType == systemServiceLaunch; }
     bool daemonScheduling() const {
@@ -216,7 +217,11 @@ inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& pol
     };
     auto flags = read(0x40, uint16_t{});
     auto relaunch = serviceRelaunchHint(flags, policy.systemService());
-    if (serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
+    // PosterBoard uses an advisory active limit and a smaller fatal
+    // inactive limit on the initial launch of its providers.
+    const bool posterLimits = policy.poster && (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
+        read(0x48, int32_t{}) > 0 && read(0x4c, int32_t{}) > 0;
+    if (posterLimits || serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
                            read(0x4c, int32_t{}))) {
         std::ranges::fill(input.subspan(0x40, 2), 0);
         limits.jetsamRelaunchHint = relaunch;
@@ -232,7 +237,7 @@ inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& pol
         }
         if (!limits.setMemoryLimits(active, inactive)) return LimitResult::unsupported;
     }
-    if ((policy.replace || policy.systemApplication()) && read(0x28, uint64_t{}) == 0xfe &&
+    if ((policy.replace || policy.systemApplication() || policy.poster) && read(0x28, uint64_t{}) == 0xfe &&
         !read(0x30, uint64_t{})) {
         // No CPU monitor interval. Retain the worker's execution budget.
         take(0x28);

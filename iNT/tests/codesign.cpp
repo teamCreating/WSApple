@@ -519,6 +519,26 @@ static bool checkSystemMetalCapabilities() {
 
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
+    {
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = 1;
+        bytes[0x28] = 0xfe;
+        bytes[0x40] = 8;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 30;
+        bytes[0x48] = 50;
+        bytes[0x4c] = 30;
+        bytes[0xa8] = systemServiceLaunch;
+        auto request = readPolicy(bytes);
+        auto ordinary = bytes;
+        iuwp::Mounts::Membership limits{};
+        if (takeManagedLimits(ordinary, request, limits, 0, false) != LimitResult::ok ||
+            defaultExtensions(ordinary, request)) return false;
+        request.poster = true;
+        if (takeManagedLimits(bytes, request, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, request) || limits.jetsamPriority != 30 ||
+            limits.activeLimitFatal || !limits.inactiveLimitFatal) return false;
+    }
     for (uint16_t hint : {0x10, 0x20, 0x30}) {
         uint16_t flags = 0x8008 | hint;
         auto parsed = serviceRelaunchHint(flags, true);
@@ -1947,6 +1967,42 @@ static bool checkBooleanEntitlementsSinglePass() {
 }
 
 // Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
+static int verifyPosters(std::filesystem::path root, std::filesystem::path data) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    data = std::filesystem::canonical(data);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    for (const auto& provider : codesign::posterProviders) {
+        std::string name(provider.executable);
+        std::string guest = std::string(codesign::extensionRoot) + name + ".appex/" + name;
+        auto bytes = readImage(root / guest.substr(1));
+        auto checked = codesign::bootSigning(parse(bytes, LoadMode::dynamic), bytes, cache.get());
+        if (!checked.allowsPosterProvider(guest, 1, provider.identifier) ||
+            checked.allowsPosterProvider(guest, 2, provider.identifier) ||
+            checked.allowsPosterProvider(guest, 1, "com.apple.Preferences") ||
+            checked.allowsPosterProvider(guest + ".old", 1, provider.identifier) ||
+            checked.allowsSystemApplication(guest, 1) || checked.allowsSystemService(1)) return 51;
+        checked.identity.cdHash[0] ^= 1;
+        if (checked.allowsPosterProvider(guest, 1, provider.identifier)) return 52;
+        unsigned found = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/PluginKitPlugin")) {
+            if (!entry.is_directory()) continue;
+            auto path = std::string(mobile::pluginContainers) + entry.path().filename().string();
+            std::vector<std::string> env{"HOME=" + path.substr(8)};
+            if (system_process::verifyPluginContainer(data, path, provider.identifier, env).error) continue;
+            if (!system_process::verifyPluginContainer(data, path, "com.apple.Preferences", env).error ||
+                !system_process::verifyPluginContainer(data, path, provider.identifier, {"HOME=/var/mobile"}).error ||
+                !system_process::verifyApplicationContainerMetadata(data, path, provider.identifier).error ||
+                !system_process::verifyContainerMetadata(data, path, provider.identifier, {}).error) return 53;
+            ++found;
+        }
+        std::cerr << "Matched " << found << " data containers for " << name << '\n';
+        if (found != 1) return 54;
+    }
+    return 0;
+}
+
 static int verifyStagedApps(std::filesystem::path root, std::filesystem::path data, bool registered = false) {
     using namespace iuwp;
     root = std::filesystem::canonical(root);
@@ -2055,6 +2111,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "Plaintext framework signature checks failed\n";
         return 21;
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--poster-providers")
+        return verifyPosters(argv[2], argv[3]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--staged-apps")
         return verifyStagedApps(argv[2], argv[3]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--registered-apps")

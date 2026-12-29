@@ -437,7 +437,8 @@ inline Result applicationExecutable(const std::filesystem::path& bundle, std::st
 }
 
 inline Result verifyContainerMetadata(const std::filesystem::path& dataRoot, std::string_view container,
-                                      std::string_view identifier, std::string_view bundleUuid) {
+                                      std::string_view identifier, std::string_view bundleUuid,
+                                      ContainerKind kind = ContainerKind::application) {
     using namespace idroid::darwin;
     if (dataRoot.empty() || identifier.empty()) return {EINVAL_, true};
     if (!container.starts_with(Mounts::systemDataRoot) ||
@@ -453,9 +454,24 @@ inline Result verifyContainerMetadata(const std::filesystem::path& dataRoot, std
     if (!GetFileSizeEx(input.handle, &size) || size.QuadPart <= 0 || size.QuadPart > 65536)
         return {EINVAL_, true};
     auto bytes = readMountedImage(input);
-    if (bytes.size() != size_t(size.QuadPart) || !matchesApplicationContainer(bytes, identifier, bundleUuid))
+    if (bytes.size() != size_t(size.QuadPart) || !matchesApplicationContainer(bytes, identifier, bundleUuid, kind))
         return {EACCES_, true};
     return {0};
+}
+
+inline Result verifyPluginContainer(const std::filesystem::path& dataRoot, std::string_view container,
+                                    std::string_view identifier, const std::vector<std::string>& env) {
+    if (!mobile::pluginContainer(container)) return {idroid::darwin::EINVAL_, true};
+    bool home = false;
+    for (std::string_view value : env) {
+        if (!value.starts_with("HOME=")) continue;
+        value.remove_prefix(5);
+        if (home || (value != container && value != container.substr(sizeof("/private") - 1)))
+            return {idroid::darwin::EACCES_, true};
+        home = true;
+    }
+    if (!home) return {idroid::darwin::EACCES_, true};
+    return verifyContainerMetadata(dataRoot, container, identifier, {}, ContainerKind::plugin);
 }
 
 inline Result verifyApplicationContainerMetadata(const std::filesystem::path& dataRoot,
@@ -1586,6 +1602,14 @@ public:
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
                 return {EACCES_, true};
             }
+            if (policy.poster && (application || !trust || !trust->matchesSystemLaunchProfile() ||
+                !policy.systemService() || policy.replace || !wantsBootstrap || !state.posixCredentials ||
+                !state.launchPersona || !spawn_abi::mobileGroups(state.credentials) ||
+                !checked.allowsPosterProvider(guest, state.parent, policy.signingIdentifier) ||
+                verifyPluginContainer(dataRoot, policy.container, checked.identity.identifier, env).error)) {
+                if (trace) std::fprintf(stderr, " unsupported-spawn-policy=poster-provider");
+                return {EACCES_, true};
+            }
             signing = std::move(checked.identity);
             if (image.hasCodeSignature && !(signing.flags & codesign::bootStatusSigned)) {
                 if (trace) std::fprintf(stderr, " invalid-system-image-signature");
@@ -1606,6 +1630,8 @@ public:
             if (policy.systemApplication()) {
                 if (trace) std::fprintf(stderr, " system-application-image-category=%u",
                                         unsigned(checked.member->constraintCategory));
+            } else if (policy.poster) {
+                if (trace) std::fprintf(stderr, " poster-provider-category=4");
             } else if (policy.systemService()) {
                 // Only a verified System Mode init can request this path.
                 // The pinned image was opened below the read-only guest root.
@@ -1648,7 +1674,7 @@ public:
                    (state.networkMode && state.clock.divisor != 1)) {
             return {EINVAL_, true};
         }
-        state.systemApplicationMetadata = (!application && policy.systemApplication()) ? 1u : 0u;
+        state.systemApplicationMetadata = policy.poster ? 2u : state.systemApplication;
         if (state.systemApplicationMetadata) {
             strings += policy.container;
             strings.push_back(0);

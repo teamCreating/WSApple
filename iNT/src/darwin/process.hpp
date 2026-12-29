@@ -1161,10 +1161,13 @@ class Process {
                 abi::SandboxAttributes attr{};
                 if (ext.length != sizeof attr) return {EINVAL_, true};
                 if (!copyIn(ext.data, &attr, sizeof attr)) return {EFAULT_, true};
-                if (!attr.valid() || attr.profileLength || !abi::applicationContainer(attr.container.data()))
+                if (!attr.valid() || attr.profileLength ||
+                    !(policy.poster ? mobile::pluginContainer(attr.container.data()) :
+                                      abi::applicationContainer(attr.container.data())))
                     return {ENOTSUP_, true};
                 policy.container = attr.container.data();
-                if (ports.trace) std::fprintf(stderr, " sandbox-container=private-app/%u", attr.containerLength);
+                if (ports.trace) std::fprintf(stderr, " sandbox-container=%s/%u",
+                                              policy.poster ? "plugin" : "private-app", attr.containerLength);
             } else if (name == "AMFI" && policy.signingIdentifier.empty()) {
                 std::vector<uint8_t> constraint(size_t(ext.length));
                 if (!copyIn(ext.data, constraint.data(), constraint.size())) return {EFAULT_, true};
@@ -1254,7 +1257,7 @@ class Process {
         return result.error ? result : Result{0};
     }
 
-    Result spawnAttributes(spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
+    Result spawnAttributes(std::string_view path, spawn_abi::Block block, spawn_abi::Block actions, spawn_abi::Block groups,
                            spawn_abi::Block mac, spawn_abi::Block personaBlock,
                            spawn_abi::Block posixCred, spawn_abi::Block conclave,
                            system_process::Startup& state,
@@ -1300,6 +1303,8 @@ class Process {
         std::memcpy(&attr, input.data(), sizeof attr);
         policy = abi::readPolicy(input);
         policy.replace = (attr.flags & abi::setExec) != 0;
+        policy.poster = !policy.replace && policy.systemService() && policy.processType == abi::appDefault &&
+                        !policy.crashBehavior && codesign::posterProvider(path);
         if (ports.trace) std::fprintf(stderr, " spawn-flags=%x spawn-type=%x spawn-crash=%x spawn-launch=%u spawn-security=%x",
             unsigned(attr.flags), policy.processType, policy.crashBehavior, unsigned(policy.launchType), policy.taskSecurity);
         if (ports.trace && policy.launchType == abi::applicationLaunch && ports.selfPid == 1)
@@ -1337,12 +1342,14 @@ class Process {
                 unsupported = "app-proxy-options";
         }
         if (!unsupported && !policy.systemService()) unsupported = policy.unsupportedBehavior();
-        if (!unsupported && (policy.systemApplication() || proxyApp)) {
+        if (!unsupported && (policy.systemApplication() || proxyApp || policy.poster)) {
             if (!proxyApp && (input.size() != abi::ios27AttributeBytes || !canSetSystemSpawnPolicy() || !groups.size ||
                 !personaBlock.size || !posixCred.size || conclave.size || !(attr.flags & abi::setSession)))
                 return {ENOTSUP_, true};
             auto result = applicationPolicy(mac, input, policy);
             if (result.error) return result;
+            if (policy.poster && (policy.container.empty() || policy.signingIdentifier.empty()))
+                return {EACCES_, true};
             // 24C69 requests local-file materialization and process telemetry.
             // The private volume has no dataless files or host telemetry sink.
             if (field<uint32_t>(input.data() + 0x80) == 0xc &&
@@ -1412,7 +1419,7 @@ class Process {
         // credentials first, then the matching persona and its group list.
         if (!unsupported && personaBlock.size) {
             if (policy.replace) return {ENOTSUP_, true};
-            if (auto result = spawnPersona(personaBlock, input, state, policy.systemApplication()); result.error)
+            if (auto result = spawnPersona(personaBlock, input, state, policy.systemApplication() || policy.poster); result.error)
                 return result;
             // spawnPersona already checked the IDs, group list and live persona.
             // Keep the original root identity as inheritance on the worker wire.
@@ -1595,7 +1602,7 @@ class Process {
             auto conclave = desc.extensions[6];
             if (!conclave.valid() || (conclave.size && !desc.attributes.size)) return {EINVAL_, true};
             auto mac = desc.extensions[spawn_abi::Descriptor::macIndex];
-            if (auto result = spawnAttributes(desc.attributes, actions, groups, mac, personaBlock, posixCred, conclave, state,
+            if (auto result = spawnAttributes(path, desc.attributes, actions, groups, mac, personaBlock, posixCred, conclave, state,
                                               closeUnlisted, suspended, policy); result.error) {
                 if (ports.trace && policy.replace && actions.size) {
                     std::vector<spawn_abi::PortAction> requests;
@@ -1629,7 +1636,8 @@ class Process {
                 }
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
-                if (i == spawn_abi::Descriptor::macIndex && (policy.systemApplication() || policy.proxyApplication()))
+                if (i == spawn_abi::Descriptor::macIndex &&
+                    (policy.systemApplication() || policy.proxyApplication() || policy.poster))
                     continue;
                 if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
                     i == spawn_abi::Descriptor::credentialsIndex) continue;
