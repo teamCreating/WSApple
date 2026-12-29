@@ -4160,12 +4160,12 @@ public:
                 ports.kernel.bootstrapPort = 0;
                 if (paths.systemBootstrap)
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
-                if ((paths.systemService || paths.systemApplication) && paths.systemParent == 1 && paths.systemBootstrap &&
+                if (paths.managedImage() && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
                         paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath));
                     if (!paths.metalBundle.empty() && children) {
-                        const bool defer = children->limit() > 64 && paths.systemService &&
+                        const bool defer = children->limit() > 64 && (paths.systemService || paths.systemWidget) &&
                             paths.signing.identifier != "com.apple.springboard" &&
                             paths.signing.identifier != "com.apple.backboardd" &&
                             paths.signing.identifier != "com.apple.runningboardd";

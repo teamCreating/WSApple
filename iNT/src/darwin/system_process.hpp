@@ -65,6 +65,15 @@ inline bool bootMetrics() {
     return enabled;
 }
 
+// Keep the software scanout diagnostic local to backboardd. Removing
+// the entire bridge also removes Metal from offscreen clients such as
+// PosterBoard, whose gallery requires a real device and command queue.
+inline bool softwareCompositor(std::string_view path) {
+    if (path != "/usr/libexec/backboardd") return false;
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", value, 2) == 1 && value[0] == L'1';
+}
+
 // Per lsd image, never a source for guest file or index lookups. Reopening
 // one bundle must not consume the space for later first-open timestamps.
 class ManifestSamples {
@@ -1714,8 +1723,10 @@ public:
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
         Handle panelWriter;
         std::array<gpu::Handle, 4> gpuHandles;
-        if (graphics && !application && state.parent == 1 && (state.systemService || state.systemApplication))
-            gpuHandles = graphics->inherit(state.graphics);
+        if (graphics && !application && state.parent == 1 && (state.systemService || state.systemApplication)) {
+            if (!softwareCompositor(guest)) gpuHandles = graphics->inherit(state.graphics);
+            else if (trace) std::fprintf(stderr, " compositor=software");
+        }
         if (panel && panel->handle() && (proxy || (state.systemService && guest == "/usr/libexec/backboardd"))) {
             panelWriter = duplicate(panel->handle());
             if (!panelWriter) return {EAGAIN_, true};

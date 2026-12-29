@@ -49,7 +49,7 @@ static std::filesystem::path systemMetalBundle() {
 static void selectMetalBundle(Mounts& paths) {
     paths.metalBundle.clear();
     if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
-        paths.systemBootstrap && (paths.systemService || paths.systemApplication) &&
+        paths.systemBootstrap && paths.managedImage() &&
         !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
         paths.metalBundle = systemMetalBundle();
     system_process::applySystemMetalCapabilities(paths);
@@ -144,6 +144,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         auto& target = next.mounts;
         target = paths;
         target.systemApplication = false;
+        target.systemWidget = false;
         target.replaceImage = {};
         target.nanoAllocator = false;
         if (!request.keepBootstrap) target.systemBootstrap.reset();
@@ -165,6 +166,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                 if (system_process::verifyPluginContainer(paths.systemData, request.appContainer,
                         checked.identity.identifier, request.env).error) return {EACCES_, true};
                 target.foregroundApplication = false;
+                target.systemWidget = true;
                 if (trace) std::fprintf(stderr, " setexec-widget=%s", checked.identity.identifier.c_str());
             }
             if (request.proxyApplication) {

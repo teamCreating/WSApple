@@ -79,7 +79,8 @@ struct Mounts {
         }
     } credentials{};
     bool registeredBootstrap = false, nanoAllocator = false, foregroundApplication = false;
-    bool systemService = false, systemApplication = false;
+    bool systemService = false, systemApplication = false, systemWidget = false;
+    bool managedImage() const { return systemService || systemApplication || systemWidget; }
     bool init = false;
     uint32_t systemPid = 0, systemParent = 0, systemAuditVersion = 0;
     uint32_t launchPersona = 0;

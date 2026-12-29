@@ -491,7 +491,20 @@ static bool checkSpawnPolicyLayout() {
 
 static bool checkSystemMetalCapabilities() {
     using namespace iuwp;
+    // This test runs in a private child environment.
+    if (!SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"1") ||
+        !system_process::softwareCompositor("/usr/libexec/backboardd") ||
+        system_process::softwareCompositor("/usr/libexec/xpcproxy") ||
+        system_process::softwareCompositor("/Applications/PosterBoard.app/PosterBoard") ||
+        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"10") ||
+        system_process::softwareCompositor("/usr/libexec/backboardd") ||
+        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", nullptr) ||
+        system_process::softwareCompositor("/usr/libexec/backboardd")) return false;
     Mounts paths{};
+    paths.systemWidget = true;
+    if (!paths.managedImage() || paths.systemService || paths.systemApplication || paths.foregroundApplication)
+        return false;
+    paths.systemWidget = false;
     paths.systemService = true;
     paths.systemParent = 1;
     paths.signing.flags = codesign::bootStatusPlatform;
