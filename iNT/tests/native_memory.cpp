@@ -647,7 +647,7 @@ static void verifyPersistedFixture(const std::filesystem::path& root, const std:
         for (uint8_t i = 0; i < 64; ++i) require(d->backup[1].bytes[i] == uint8_t(0xa0u + i));
 
         // All MCM, PosterBoard and Chrono keys round-trip (including 0-byte and 512-byte values).
-        for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k) {
+        for (unsigned k = 0; k < BootMemory::cloudDatabaseUUID; ++k) {
             auto* id = reloaded->identityFor(*d, k, false);
             require(id && id->present);
             const uint16_t expectedLen = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
@@ -668,6 +668,10 @@ static void verifyPersistedFixture(const std::filesystem::path& root, const std:
         // Untracked mode (modeSet == false, privateMode == 0) preserved distinctly.
         auto* u = reloaded->findOwner(untrackedKey);
         require(u && u->uid == 33 && u->gid == 33 && !u->modeSet && u->privateMode == 0 && !u->hasMode());
+        auto* uuid = reloaded->identityFor(*u, BootMemory::cloudDatabaseUUID);
+        require(uuid && uuid->present && uuid->length == 16);
+        for (unsigned i = 0; i < 16; ++i) require(uuid->bytes[i] == uint8_t(i * 17));
+        require(!reloaded->identityFor(*d, BootMemory::cloudDatabaseUUID));
 
         // volB entry must NOT exist in volA.
         require(!reloaded->findOwner(volBKey));
@@ -828,7 +832,7 @@ static void checkBootMemoryPersistence() {
             d->backup[1].present = true;
             d->backup[1].length = 64;
             for (uint8_t i = 0; i < 64; ++i) d->backup[1].bytes[i] = uint8_t(0xa0u + i);
-            for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k) {
+            for (unsigned k = 0; k < BootMemory::cloudDatabaseUUID; ++k) {
                 auto* id = poolA->identityFor(*d, k, true);
                 require(id != nullptr);
                 const uint16_t len = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
@@ -846,6 +850,11 @@ static void checkBootMemoryPersistence() {
             tmpId->present = true;
             tmpId->length = 4;
             poolA->removeIdentity(*u, 2);
+            auto* uuid = poolA->identityFor(*u, BootMemory::cloudDatabaseUUID, true);
+            require(uuid && uuid == tmpId);
+            uuid->present = true;
+            uuid->length = 16;
+            for (unsigned i = 0; i < 16; ++i) uuid->bytes[i] = uint8_t(i * 17);
             require(writer.persistDataIdentityLocked(true));
         }
 
@@ -929,7 +938,7 @@ static void checkBootMemoryPersistence() {
         applyHdr(dst, h);
     };
 
-    require(copyHdr(validBytes).version == BootMemoryPersistence::chronoVersion);
+    require(copyHdr(validBytes).version == BootMemoryPersistence::cloudVersion);
     require(copyHdr(readRawFile(BootMemoryPersistence::filePath(volB))).version == BootMemoryPersistence::formatVersion);
     // Copying volA's valid blob into volBad (same volume serial, different rootFileId)
     // must be rejected cleanly with an explicit copied-volume diagnostic.
@@ -985,7 +994,8 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 5; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 6; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.headerSize = 48; applyHdr(b, h); expectReject(b); }
@@ -1100,12 +1110,14 @@ static void checkBootMemoryPersistence() {
         BootMemoryPersistence::appendVal(p, len);
         expectReject(makeSynthetic(1, 1, p));
     }
-    for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion}) {
+    for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion,
+                             BootMemoryPersistence::cloudVersion}) {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 0, 0, 0, 0);
         BootMemoryPersistence::appendVal(p, uint32_t(0));
         BootMemoryPersistence::appendVal(p, uint16_t(version == BootMemoryPersistence::posterVersion
-            ? BootMemory::chronoBase : BootMemory::opaqueKeys));
+            ? BootMemory::chronoBase : version == BootMemoryPersistence::chronoVersion
+            ? BootMemory::cloudDatabaseUUID : BootMemory::opaqueKeys));
         BootMemoryPersistence::appendVal(p, uint16_t(0));
         auto b = makeSynthetic(1, 1, p);
         auto h = copyHdr(b);
@@ -1113,7 +1125,20 @@ static void checkBootMemoryPersistence() {
         applyHdr(b, h);
         expectReject(b);
     }
-    // The last legal v3 key on a later owner must not mask a v4 key.
+    for (unsigned len : {0u, 15u, 17u}) {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 501, 501, 0, 0);
+        BootMemoryPersistence::appendVal(p, uint32_t(0));
+        BootMemoryPersistence::appendVal(p, uint16_t(BootMemory::cloudDatabaseUUID));
+        BootMemoryPersistence::appendVal(p, uint16_t(len));
+        p.resize(p.size() + len);
+        auto b = makeSynthetic(1, 1, p);
+        auto h = copyHdr(b);
+        h.version = BootMemoryPersistence::cloudVersion;
+        applyHdr(b, h);
+        expectReject(b);
+    }
+    // A later owner's older keys must not lower the format version.
     {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 501, 501, 0, 0);
@@ -1135,6 +1160,17 @@ static void checkBootMemoryPersistence() {
         archive->present = true;
         archive->length = 63;
         require(BootMemoryPersistence::save(volBad, *pool, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::chronoVersion);
+        auto upgraded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        auto* uuid = upgraded->identityFor(upgraded->owners[0], BootMemory::cloudDatabaseUUID, true);
+        require(uuid != nullptr);
+        uuid->present = true;
+        uuid->length = 16;
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::cloudVersion);
+        upgraded->removeIdentity(upgraded->owners[0], BootMemory::cloudDatabaseUUID);
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
         require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::chronoVersion);
         pool->removeIdentity(pool->owners[0], BootMemory::chronoBase);
         require(BootMemoryPersistence::save(volBad, *pool, true));
@@ -1818,6 +1854,67 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     require(!process.syscall(B_close, {fd}).error);
 }
 
+// cloudd creates the database with SQLite and sets the UUID by path.
+// Exercise the real syscall dispatcher, including a second guest opening
+// the same file and a third guest with a different executable identity.
+static void checkCloudDatabaseUUID(const Image& image, Bytes bytes, const std::filesystem::path& root) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    struct GuestMemory : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsChildWait() const override { return true; }
+    };
+    Mounts paths;
+    paths.systemParent = 1;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemChildren = std::make_shared<system_process::Table>();
+    paths.credentials = {501, 501, 1, {501}};
+    paths.signing.flags = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+    paths.executableName = "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd";
+    std::filesystem::create_directories(paths.systemData / "mobile/Library/Caches/CloudKit/cloudd_db");
+    std::array<uint8_t, 16> uuid{};
+    for (unsigned i = 0; i < uuid.size(); ++i) uuid[i] = uint8_t(17 * i);
+    for (unsigned n = 0; n < 4; ++n) {
+        GuestMemory memory(image);
+        Process process(memory);
+        paths.systemPid = 50 + n;
+        if (n == 1) paths.signing.flags &= ~codesign::bootStatusPlatform;
+        if (n == 2) paths.signing.flags |= codesign::bootStatusPlatform;
+        if (n == 3) paths.executableName = "/usr/libexec/other";
+        process.load(image, bytes, {}, paths);
+        auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!buf.error);
+        const auto path = buf.value, key = path + 128, value = key + 64;
+        constexpr char db[] = "/var/mobile/Library/Caches/CloudKit/cloudd_db/db";
+        constexpr char name[] = "CKSQLiteDatabaseUUID";
+        memory.write(path, db, sizeof db);
+        memory.write(key, name, sizeof name);
+        const uint64_t flags = n ? O_RDWR_ : O_RDWR_ | O_CREAT_;
+        auto file = process.syscall(B_open, {path, flags, 0644});
+        require(!file.error);
+        if (!n) {
+            memory.write(value, uuid.data(), uuid.size());
+            require(process.syscall(B_setxattr, {path, key, value, 15}).value == EINVAL_);
+            require(!process.syscall(B_setxattr, {path, key, value, 16}).error);
+            require(process.syscall(B_fsetxattr, {file.value, key, value, 16, 0, 2}).value == EEXIST_);
+        } else if (n == 2) {
+            require(process.syscall(B_getxattr, {path, key}).value == 16);
+            require(process.syscall(B_fgetxattr, {file.value, key, value, 15}).value == ERANGE_);
+            require(process.syscall(B_fgetxattr, {file.value, key, value, 16}).value == 16);
+            std::array<uint8_t, 16> restored{};
+            memory.read(value, restored.data(), restored.size());
+            require(restored == uuid);
+            require(!process.syscall(B_fremovexattr, {file.value, key}).error);
+            require(process.syscall(B_getxattr, {path, key}).value == ENOATTR_);
+        } else {
+            require(process.syscall(B_setxattr, {path, key, value, 16}).value == EACCES_);
+            require(process.syscall(B_fremovexattr, {file.value, key}).value == EACCES_);
+        }
+        require(!process.syscall(B_close, {file.value}).error);
+    }
+}
+
 // Observe copy-in at the syscall boundary, including unsuccessful lookups.
 // A second read of the same guest pointer could see different shared bytes.
 static void checkNoFollowStat(const Image& image, Bytes bytes) {
@@ -1833,6 +1930,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
         fs::create_directories((root / name).parent_path());
         require(bool(std::ofstream(root / name, std::ios::binary) << "fixture"));
     }
+    checkCloudDatabaseUUID(image, bytes, root);
     {
         struct StatMemory : WindowsMemory {
             using WindowsMemory::WindowsMemory;

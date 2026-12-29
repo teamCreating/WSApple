@@ -2217,6 +2217,10 @@ class Process {
         if (result.error) return result;
         if constexpr (pooled) {
             if (index < BootMemory::identityKeys && (data.mode & 0170000) != 0040000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
+            if (index == BootMemory::cloudDatabaseUUID) {
+                if ((data.mode & 0170000) != 0100000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
+                if (set && a[3] != BootMemory::databaseUUIDBytes) return {EINVAL_, true};
+            }
         }
         using Value = std::conditional_t<pooled, BootMemory::ContainerIdentity, BootMemory::FileOwner::Attribute>;
         Value value{};
@@ -2316,15 +2320,17 @@ class Process {
             "WidgetCacheManager_RemovedFromStore", "WidgetCacheManager_Version",
             "WidgetCacheManager_DeveloperError", "WidgetCacheManager_SHA256Hash"};
         static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::chronoBase);
-        static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::opaqueKeys);
+        static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::cloudDatabaseUUID);
+        const bool database = name == "CKSQLiteDatabaseUUID";
         const auto poster = std::find(std::begin(posterKeys), std::end(posterKeys), name);
         const auto chrono = std::find(std::begin(chronoKeys), std::end(chronoKeys), name);
         const bool widget = chrono != std::end(chronoKeys);
-        const bool cache = widget || poster != std::end(posterKeys);
+        const bool cache = database || widget || poster != std::end(posterKeys);
         if (!getting && !backup && !identity && !cache) return {ENOTSUP_, true};
         if (cache && !getting && (!processSigning || !(processSigning->flags & codesign::bootStatusPlatform) ||
-            executablePath != (widget ? "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
-                                      : "/Applications/PosterBoard.app/PosterBoard"))) return {EACCES_, true};
+            executablePath != (database ? "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd" :
+                               widget ? "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod" :
+                                        "/Applications/PosterBoard.app/PosterBoard"))) return {EACCES_, true};
         if (identity && system) {
             if (!processSigning || !system_process::containerManager(executablePath, *processSigning, *credentials))
                 return {uint32_t(getting ? ENOATTR_ : EACCES_), true};
@@ -2334,8 +2340,9 @@ class Process {
         Result result{ENOATTR_, true};
         if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - keys), a, set, remove);
         if (system && cache) {
-            const unsigned index = widget ? BootMemory::chronoBase + unsigned(chrono - chronoKeys)
-                                          : BootMemory::identityKeys + unsigned(poster - posterKeys);
+            const unsigned index = database ? BootMemory::cloudDatabaseUUID :
+                                   widget ? BootMemory::chronoBase + unsigned(chrono - chronoKeys) :
+                                            BootMemory::identityKeys + unsigned(poster - posterKeys);
             result = storedAttribute<true>(fd.value, index, a, set, remove);
         }
         if (system && backup)
