@@ -462,11 +462,15 @@ class BootEvidence(unittest.TestCase):
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(extra), len(set(extra)))
         # The extractor does not recurse into these resource directories.
-        for bundle in ("AboutSettings", "AppearanceSettings", "DisplayAndBrightness",
-                       "HomeScreenSettings", "WallpaperSettings"):
+        for bundle in ("AboutSettings", "AmbientSettings", "AppearanceSettings", "BatteryUsageUI",
+                       "ControlCenterSettings", "DisplayAndBrightness", "HomeScreenSettings",
+                       "VPNPreferences", "WallpaperSettings", "WiFiSettings"):
             directory = f"System/Library/PreferenceBundles/{bundle}.bundle"
             self.assertIn(directory, extra)
             self.assertIn(directory + "/_CodeSignature", extra)
+        for mode in ("Dark", "Light"):
+            self.assertIn(f"System/Library/PreferenceBundles/WallpaperSettings.bundle/"
+                          f"Wallpaper-Lock-Screen-Tutorial-{mode}.ca/assets", extra)
         for framework in ("NotesEditor", "NotesUI"):
             directory = f"System/Library/PrivateFrameworks/{framework}.framework"
             self.assertIn(directory, extra)
