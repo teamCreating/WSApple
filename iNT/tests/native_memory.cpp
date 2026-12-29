@@ -1971,6 +1971,45 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
             memory.read(out, &info, sizeof info);
             return info;
         };
+        // libc realpath uses this exact identity request on every component.
+        // A missing target must not hide the alias or leak its metadata.
+        {
+            const auto attr = out + 512;
+            const uint32_t fields[] = {5, 0x2b, 0, 0, 0, 0};
+            memory.write(attr, fields, sizeof fields);
+            auto checkType = [&](uint32_t option, uint32_t type, const stat64_& expected) {
+                one(path, [&] { return process.syscall(B_getattrlist, {path, attr, out, 128, option}); });
+                uint32_t words[7]{};
+                memory.read(out, words, sizeof words);
+                require(words[1] == 24 && words[3] == uint32_t(expected.dev) && words[4] == type);
+                require(words[5] == uint32_t(expected.ino) && words[6] == uint32_t(expected.ino >> 32));
+            };
+            for (auto entry : {"/var", "/etc", "/tmp", "/Library/Preferences"}) {
+                put(path, entry);
+                noFollow(path);
+                const auto link = readStat();
+                require(link.mode == 0120777 && link.dev == 1 && link.nlink == 1);
+                checkType(1, 5, link);
+                auto result = process.syscall(B_readlink, {path, out, 128});
+                require(!result.error && result.value == uint64_t(link.size));
+            }
+            put(path, "/var");
+            require(!process.syscall(B_stat64, {path, out}).error);
+            const auto target = readStat();
+            require(target.dev == 2 && (target.mode & 0170000) == 0040000);
+            checkType(0, 2, target);
+            for (auto entry : {"/var/", "/private/var"}) {
+                put(path, entry);
+                checkType(1, 2, target);
+            }
+            put(path, "/var");
+            const uint32_t full[] = {5, 0x08000000, 0, 0, 0, 0};
+            memory.write(attr, full, sizeof full);
+            require(!process.syscall(B_getattrlist, {path, attr, out, 128, 1}).error);
+            char alias[5]{};
+            memory.read(out + 12, alias, sizeof alias);
+            require(!std::memcmp(alias, "/var", sizeof alias));
+        }
         constexpr auto firmware = "/usr/share/zoneinfo.default/+VERSION";
         put(path, firmware);
         noFollow(path);

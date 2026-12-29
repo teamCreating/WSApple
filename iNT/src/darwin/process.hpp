@@ -2358,7 +2358,7 @@ class Process {
             std::string path;
             if (auto result = copyPath(source, path); result.error) return result;
             idroid::darwin::stat64_ link{};
-            if (files.timezoneLinkStatus(path, link))
+            if (!files.aliasStatus(path, dir, link).empty() || files.timezoneLinkStatus(path, link))
                 return copyOut(buffer, &link, sizeof link) ? Result{0} : Result{idroid::darwin::EFAULT_, true};
             // Resolve the same guest bytes inspected for a virtual link.
             file = openCopiedPath(path, 0, true, dir, 0);
@@ -2524,15 +2524,20 @@ class Process {
         constexpr uint32_t identityFields = name | device | fsid | type | object | fileID | fullPath | returned;
         const bool identityOnly = !(attrs.common & ~identityFields) && !attrs.directory && !attrs.file;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
-            // All mounts reject reparse points, including in parent components.
-            auto fd = files.open(requested, 0, true, dir);
-            if (fd.error) return fd;
             stat64_ info{};
-            if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
-                auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
-                if (result.error) {
-                    files.close(fd.value);
-                    return result;
+            const auto alias = !bulk && (options & noFollow) ? files.aliasStatus(requested, dir, info)
+                                                            : std::string_view{};
+            // All mounts reject reparse points, including in parent components.
+            Result fd{};
+            if (alias.empty()) {
+                fd = files.open(requested, 0, true, dir);
+                if (fd.error) return fd;
+                if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
+                    auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
+                    if (result.error) {
+                        files.close(fd.value);
+                        return result;
+                    }
                 }
             }
             const bool directory = (info.mode & 0170000) == 0040000;
@@ -2552,11 +2557,11 @@ class Process {
             if (attrs.common & device) words[next++] = uint32_t(info.dev);
             if (attrs.common & fsid) {
                 words[next++] = uint32_t(info.dev);
-                words[next++] = files.volumeType(fd.value);
+                words[next++] = alias.empty() ? files.volumeType(fd.value) : files.aliasVolumeType();
             }
             if (attrs.common & type) {
-                // VREG, VDIR and VCHR are the vnode types exposed by Files.
-                words[next++] = files.device(fd.value) ? 4 : directory ? 2 : 1;
+                // VLNK, VCHR, VDIR, VREG
+                words[next++] = !alias.empty() ? 5 : files.device(fd.value) ? 4 : directory ? 2 : 1;
             }
             if (attrs.common & object) {
                 words[next++] = uint32_t(info.ino);
@@ -2576,7 +2581,7 @@ class Process {
             if (attrs.common & flags) words[next++] = info.flags;
             if (attrs.common & userAccess) {
                 // Effective R_OK (4) | W_OK (2) | X_OK (1), matching accessFile().
-                const bool sealed = files.readOnlyMount(fd.value);
+                const bool sealed = !alias.empty() || files.readOnlyMount(fd.value);
                 const bool owned = !sealed && !files.device(fd.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
                 uint32_t permission = (uint32_t(info.mode) >> (owned ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0)) & 7u;
                 if (sealed) permission &= ~2u;
@@ -2617,9 +2622,10 @@ class Process {
                 std::memcpy(words.data() + next, value.data(), value.size());
                 next += (value.size() + 4) / 4;
             };
-            if (attrs.common & name) reference(nameRef, files.leafName(fd.value));
-            if (attrs.common & fullPath) reference(pathRef, files.guestPath(fd.value));
-            files.close(fd.value);
+            if (attrs.common & name)
+                reference(nameRef, alias.empty() ? files.leafName(fd.value) : alias.substr(alias.rfind('/') + 1));
+            if (attrs.common & fullPath) reference(pathRef, alias.empty() ? files.guestPath(fd.value) : alias);
+            if (alias.empty()) files.close(fd.value);
             if (bulk) {
                 // iDroid bsd_fs.cpp B_getattrlistbulk. Each record's length
                 // includes its 8-byte padding. Never split a record across calls.

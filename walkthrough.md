@@ -4383,3 +4383,11 @@ identityservicesd 的限额工作循环 90% / 50 秒注册成功，未重现原 
 第 231 轮 cloudd 反复创建本地 db，在设置 CKSQLiteDatabaseUUID 时返回 ENOTSUP，删除文件后触发同一异常。将这个固定 16 字节的属性放入已有的有界池，仅允许平台签名的原路径 cloudd 对系统数据卷普通文件增删，沿用文件权限、文件身份和锁。未更改云账号或网络配置。
 
 有该属性时写 v5，移除后按其余数据选用最低版本。原生测试覆盖真实扩展属性调用、权限、长度、共享读取、槽位回收、旧版兼容和损坏记录。只读核对第 231 轮数据卷，7064 条有效文件身份和 544 项关联属性一致，原文件哈希未变。原生内存测试、171 项离线检查、主宿主构建通过，仍有原有 imeCaret 警告。未再冷启动，尚未验证 cloudd 生命周期或应用交互。
+
+## 2026-12-30 07:04:09 UTC+08:00 · 让原版壁纸服务正确解析系统卷的固定链接
+
+第 231 轮 PosterBoard 创建 CollectionsPoster 临时目录后，原版 realpath 用 FSOPT_NOFOLLOW 和 0x2b 逐级查询 /var/...，没有 readlink。核对 24C69 PosterFoundation，PFSandboxExtendedURL 要求 /var 和 /etc 的规范路径带 /private 前缀。此前 getattrlist 把链接当成目标目录，导致校验失败。
+
+沿用现有固定别名表和挂载、路径限制。系统数据卷下的 lstat、fstatat 和不跟随链接的 getattrlist 对同一别名提供一致的链接标识、类型、长度和原路径。普通查询、尾部斜线及中间分量仍跟随目标。未开放 Windows 链接，未更改进程审计或沙箱授权。
+
+在 build/p2 使用独立 ARM64 临时测试宿主，仅给 Files 挂载隔离的 linkvar。原版 realpath 检查 /var/mobile/Library 和 /etc/passwd，由退出 9 变成 0。直接调用原版 PFSandboxExtendedURL 的 _canonicalSandboxExtensionPathForURL:error:，同一路径从报错变为准确返回 /private/var/mobile/Library，退出 0，见 pf232-0.log 和 pf232-1.log。原生内存回归和 171 项离线测试通过，主宿主构建保留已有四条 imeCaret 警告。未追加冷启动，临时目录授权、壁纸入库与主屏显示仍待验证。

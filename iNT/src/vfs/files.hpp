@@ -381,8 +381,15 @@ private:
         return mounts.systemMode() && (root == "/" || root == Mounts::systemDataRoot) ? apfsVolumeType : 1;
     }
 
+    struct Alias { std::string_view path, target; bool data; };
+    static constexpr Alias aliases[] = {
+        {"/var", "private/var", false}, {"/etc", "private/etc", false},
+        {"/tmp", "private/var/tmp", false},
+        {"/Library/Keychains", "../private/var/Keychains", true},
+        {"/Library/Preferences", "../private/var/preferences", true}
+    };
     Result normalize(std::string_view path, int32_t dir, std::string& name,
-                     std::string_view* link = nullptr) const {
+                     std::string_view* link = nullptr, const Alias** leaf = nullptr) const {
         using namespace idroid::darwin;
         if (path.empty()) return {ENOENT_, true};
         if (!path.starts_with('/')) {
@@ -406,17 +413,14 @@ private:
         name.resize(used);
         // Preserve Darwin's root aliases without following host symlinks.
         if (mounts.systemMode()) {
-            struct Alias { std::string_view path, target; bool data; };
-            const Alias aliases[] = {
-                {"/var", "private/var", false}, {"/etc", "private/etc", false},
-                {"/tmp", hasSystemData() ? "private/var/tmp" : "private/tmp", false},
-                {"/Library/Keychains", "../private/var/Keychains", true},
-                {"/Library/Preferences", "../private/var/preferences", true}
-            };
             for (const auto& alias : aliases) {
                 if ((alias.data && !hasSystemData()) || !within(name, alias.path)) continue;
-                if (link && name == alias.path) *link = alias.target;
                 auto dest = alias.target;
+                if (!hasSystemData() && alias.path == "/tmp") dest = "private/tmp";
+                if (name == alias.path) {
+                    if (link) *link = dest;
+                    if (leaf) *leaf = &alias;
+                }
                 if (dest.starts_with("../")) dest.remove_prefix(3);
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
@@ -490,6 +494,25 @@ private:
     }
 
 public:
+    // realpath walks each component with FSOPT_NOFOLLOW before readlink.
+    // Only the fixed guest aliases have this identity, never a host link.
+    std::string_view aliasStatus(std::string_view path, int32_t dir, idroid::darwin::stat64_& out) const {
+        if (!hasSystemData()) return {};
+        const auto leafName = path.substr(path.rfind('/') + 1);
+        if (leafName != "." && std::ranges::none_of(aliases, [&](const Alias& a) {
+                return a.path.substr(a.path.rfind('/') + 1) == leafName;
+            })) return {};
+        const Alias* alias = nullptr;
+        std::string name;
+        if (normalize(path, dir, name, nullptr, &alias).error || !alias) return {};
+        out.dev = int32_t(guestDevice(0, alias->path));
+        out.ino = 0x616c0000u + (alias - aliases);
+        out.mode = 0120777;
+        out.nlink = 1;
+        out.size = alias->target.size();
+        return alias->path;
+    }
+    uint32_t aliasVolumeType() const { return volumeType("/"); }
     Result readLink(std::string_view path, int32_t dir, std::string_view& target) {
         using namespace idroid::darwin;
         target = {};
