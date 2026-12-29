@@ -112,10 +112,6 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     selectMetalBundle(paths);
     prepareSystem(image, file, paths);
-    if (image.cache && paths.systemChildren) {
-        if (paths.init) paths.systemChildren->firmware = std::make_shared<FirmwareIndex>();
-        image.cache->shareNames(paths.systemChildren->firmware, paths.sysroot, paths.cache);
-    }
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
     // Windows worker, job membership and guest process identity survive exec.
@@ -172,8 +168,6 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                 return {ENOTSUP_, true};
             target.interpreter.clear();
             prepareSystem(next.image, next.bytes, target);
-            if (next.image.cache && target.systemChildren)
-                next.image.cache->shareNames(target.systemChildren->firmware, target.sysroot, target.cache);
         } catch (const std::runtime_error&) {
             return {8, true};
         }

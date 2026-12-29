@@ -3876,6 +3876,13 @@ public:
                 auto limit = paths.bootProcessLimit ? paths.bootProcessLimit : system_process::Table::defaultProcessLimit;
                 children = std::make_shared<system_process::Table>(system_process::Handle{}, limit);
             }
+            // Headless init creates its child table here. Bind the same lazy
+            // index for both launch modes, inherited workers and exec images.
+            if (cache && paths.systemMode()) {
+                if (paths.init && !children->firmware)
+                    children->firmware = std::make_shared<FirmwareIndex>();
+                cache->shareNames(children->firmware, paths.sysroot, paths.cache);
+            }
             if (!paths.init && !paths.systemChildren) application = &paths;
             processRoot = paths.sysroot;
             systemData = paths.systemData;

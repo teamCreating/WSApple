@@ -1835,6 +1835,10 @@ static void checkImmutableRanges() {
     put(regionSize, uint64_t(bytes.size()));
     put(mapSlideOffset, 0x400u);
     put(mapSlideCount, 5u);
+    put(imagesOffset, 0x600u);
+    put(imagesCount, 1u);
+    put(0x600, ImageInfo{base, 0, 0, 0x700, 0});
+    std::memcpy(bytes.data() + 0x700, "/fixture", 9);
     for (unsigned i = 0; i < 5; ++i) {
         unsigned prot = i == 0 ? 5 : i == 2 ? 3 : 1;
         MapSlide m{base + i * kPage, kPage, i * kPage, 0, 0, 0, i == 3 ? 3u : prot, prot};
@@ -1886,6 +1890,39 @@ static void checkImmutableRanges() {
         for (auto p : {middle - kPage, middle + kPage})
             require(process.pageIn(p, 1) && process.pageProtection(p) == 1);
     }
+    // Both headless init and panel init should publish only on first lookup.
+    // An early worker with no inherited index must still use the private parser.
+    std::ifstream input("build/hello", std::ios::binary);
+    std::vector<uint8_t> program(std::istreambuf_iterator<char>{input}, {});
+    auto table = std::make_shared<system_process::Table>();
+    auto load = [&](bool init, bool precreated, bool shared) {
+        struct ChildMemory : WindowsMemory {
+            using WindowsMemory::WindowsMemory;
+            bool supportsChildWait() const override { return true; }
+        };
+        auto image = parse(program);
+        image.cache = std::make_shared<SharedCache>(file);
+        Mounts paths;
+        paths.cache = fs::absolute(file);
+        paths.sysroot = paths.cache.parent_path();
+        paths.init = init;
+        if (precreated) paths.systemChildren = table;
+        if (!init) {
+            paths.systemParent = 1;
+            paths.systemPid = 42;
+        }
+        ChildMemory memory(image);
+        Process process(memory);
+        process.load(image, program, {}, paths);
+        if (init && precreated) require(table->firmware && !table->firmware->handle());
+        require(image.cache->addressOf("/fixture") == base);
+        require(image.cache->usingSharedNames() == shared);
+    };
+    load(true, false, true);
+    load(false, true, false);
+    load(true, true, true);
+    require(table->firmware->handle() != nullptr);
+    load(false, true, true);
     require(DeleteFileW(file));
 }
 
