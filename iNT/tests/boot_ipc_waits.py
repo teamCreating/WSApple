@@ -20,6 +20,10 @@ SEND = re.compile(r"ipc=(send(?:-wait)?) port=(\w+) id=(\w+) size=(\d+)(?: kr=([
 RECV = re.compile(r"ipc=recv port=(\w+) id=(\w+) size=(\d+) kr=0 sender=(\d+)"
                   r"(?: +audit-pid=(\d+) audit-uid=\d+ audit-gid=\d+ audit-version=(\d+))?")
 DELIVER = re.compile(r"ipc=deliver port=(\w+) id=(\w+) size=(\d+) sender=(\d+) reply=(\w+)")
+DESTRUCT = re.compile(rb"pc=[0-9a-f]+ _kernelrpc_mach_port_destruct_trap\[-25\] [0-9a-f]+ "
+                      rb"([0-9a-f]+) [0-9a-f]+ [0-9a-f]+ -> 0\s*$")
+TERMINATE = re.compile(rb"pc=[0-9a-f]+ terminate_with_payload\[520\] ([0-9a-f]+) ([0-9a-f]+) "
+                       rb"([0-9a-f]+)(?: [0-9a-f]+){4} -> 0\s*$")
 NOTICE = re.compile(r"ipc=(no-senders|send-possible|port-destroyed|reply-abandoned) port=(\w+)(?: target=(\w+))?")
 CONNECTION = re.compile(r"ipc=connection-port name=([0-9a-f]+) listener=([0-9a-f]+) bound=([01])\b")
 LOOKUP = re.compile(r"boot-lookup=(\S+)")
@@ -60,6 +64,8 @@ class Process:
         self.wakes = Counter()
         self.sends = Counter()
         self.sent_ports = defaultdict(list)
+        self.destructs = defaultdict(list)
+        self.terminations = []
         self.received = defaultdict(list)
         self.staged = defaultdict(deque)
         self.deliveries = 0
@@ -90,6 +96,12 @@ class Process:
                     elif b"-> errno " in raw and (failed := re.match(
                             rb"pc=[0-9a-f]+ ([a-zA-Z0-9_]+)\[\d+\].* -> errno (4e|2d)\s*$", raw)):
                         self.last_unsupported = dict(line=n, syscall=failed[1].decode(), errno=int(failed[2], 16))
+                if b"mach_port_destruct_trap" in raw and (destroy := DESTRUCT.match(raw)):
+                    self.destructs[self.version, destroy[1].decode()].append(n)
+                if b"terminate_with_payload" in raw and (call := TERMINATE.match(raw)):
+                    self.terminations.append(dict(callerPid=self.pid, callerVersion=self.version, line=n,
+                                                  targetPid=int(call[1], 16), namespace=call[2].decode(),
+                                                  code=call[3].decode()))
                 if not (b"ipc=" in raw or b"waiting thread=" in raw or b"resumed thread=" in raw
                         or b"system-image pid=" in raw or (self.split and b"mach_msg2_trap" in raw)):
                     continue
@@ -299,6 +311,13 @@ def identify(proc, request, processes, index):
     if sent == len(candidates) == 1 and request["sentLine"] is not None:
         peer, event = candidates[0]
         evidence["uniqueStage"] = dict(pid=peer, **event)
+        # A connection's receive name and the transferred send-once name
+        # have independent lifetimes. Never infer a reply from destruction.
+        if "deliveryLine" in event:
+            destroyed = processes[peer].destructs.get((event["version"], event["port"]), ())
+            later = next((n for n in destroyed if n > event["deliveryLine"]), None)
+            if later is not None:
+                evidence["receiveNameDestructLine"] = later
         if translated := event.get("translatedReply"):
             if translated != "0":
                 replies = processes[peer].sent_ports.get((event["version"], translated), [])
@@ -561,9 +580,12 @@ def analyze(root, reference=None, sysroot=None):
     progress = rpc_progress(routes)
     report = dict(evidence=root.name, processes=summaries, springBoard=board, pending=pending,
                   workerDiagnostics=dict(diagnostics),
+                  terminationCalls=[call for proc in processes.values() for call in proc.terminations],
                   kernelRoutes=routes, rpcProgress=progress, rpcPeers=rpc_peers(routes, processes),
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
+                    "Successful terminate_with_payload calls identify a target PID only. Check launchd for exit.",
+                    "receiveNameDestructLine matches a local name in the same image. Names can be reused.",
                     "XPC handshake results are local sends. A nearby lookup is context only, not proof of service identity.",
                     "A receiveRemote matching a timed-out handshake endpoint is context only, not an audited RPC.",
                     "One final worker diagnostic per PID. A prior unsupported syscall need not be its cause.",

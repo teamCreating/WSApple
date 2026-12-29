@@ -235,6 +235,25 @@ class WaitTests(unittest.TestCase):
         self.assertEqual(pending["peer"]["translatedReplySends"][0]["line"], 5)
         self.assertEqual(pending["status"], "no_audited_reply_observed")
 
+    def test_receive_name_destruction_and_termination_are_separate_evidence(self):
+        self.sb += [send(328), WAIT]
+        destroy = "pc=abc _kernelrpc_mach_port_destruct_trap[-25] 103 3803 0 500102940 -> 0"
+        self.cf += [destroy, recv("3803", 27, 125, 28),
+                    "ipc=deliver port=3803 id=40000000 size=328 sender=125 reply=aa03",
+                    destroy.replace("3803", "aa03"), destroy.replace("-> 0", "-> 4"), destroy]
+        terminate = "pc=abc terminate_with_payload[520] 1b a 8badf00d 0 0 500718c18 0 -> 0"
+        self.write(22, identity(22, "runningboardd", 100, 111) +
+                   [terminate, terminate.replace("-> 0", "-> errno 3")])
+        report = self.run_report()
+        self.assertEqual(report["terminationCalls"], [dict(callerPid=22, callerVersion=100, line=3,
+                                                          targetPid=27, namespace="a", code="8badf00d")])
+        pending = report["pending"][0]
+        self.assertEqual(pending["peer"]["receiveNameDestructLine"], 8)
+        self.assertEqual(pending["peer"]["translatedReplySends"], [])
+        self.assertEqual(pending["status"], "no_audited_reply_observed")
+        self.cf[-1:] = identity(103, "other", 184, 201) + [destroy]
+        self.assertNotIn("receiveNameDestructLine", self.run_report()["pending"][0]["peer"])
+
     def test_same_port_and_wrong_task_or_version_do_not_match(self):
         self.sb += [send(328), WAIT]
         self.cf += [recv("3503", 125, 27, 28), recv("3503", 27, 201, 28), recv("3503", 27, 125, 27)]
