@@ -139,14 +139,23 @@ class SessionIpc {
         return nullptr;
 #endif
     }
-    bool bind(HMODULE dll) {
-        close = std::bit_cast<decltype(close)>(GetProcAddress(dll, "phase3_close"));
-        control = std::bit_cast<decltype(control)>(GetProcAddress(dll, "phase3_v2_control"));
-        message = std::bit_cast<decltype(message)>(GetProcAddress(dll, "phase3_v3_message"));
-        section = std::bit_cast<decltype(section)>(GetProcAddress(dll, "phase3_section"));
-        fileSection = std::bit_cast<decltype(fileSection)>(GetProcAddress(dll, "phase3_file_section"));
-        releaseSection = std::bit_cast<decltype(releaseSection)>(GetProcAddress(dll, "phase3_release_section"));
-        bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(GetProcAddress(dll, "phase3_boot_copy_send_v4"));
+    struct Exports {
+        FARPROC close, control, message, section, fileSection, releaseSection, bootCopyPair;
+    };
+    static Exports resolve(HMODULE dll) {
+        return {GetProcAddress(dll, "phase3_close"), GetProcAddress(dll, "phase3_v2_control"),
+                GetProcAddress(dll, "phase3_v3_message"), GetProcAddress(dll, "phase3_section"),
+                GetProcAddress(dll, "phase3_file_section"), GetProcAddress(dll, "phase3_release_section"),
+                GetProcAddress(dll, "phase3_boot_copy_send_v4")};
+    }
+    bool bind(const Exports& api) {
+        close = std::bit_cast<decltype(close)>(api.close);
+        control = std::bit_cast<decltype(control)>(api.control);
+        message = std::bit_cast<decltype(message)>(api.message);
+        section = std::bit_cast<decltype(section)>(api.section);
+        fileSection = std::bit_cast<decltype(fileSection)>(api.fileSection);
+        releaseSection = std::bit_cast<decltype(releaseSection)>(api.releaseSection);
+        bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(api.bootCopyPair);
         return close && control && message && section && releaseSection;
     }
 public:
@@ -192,7 +201,7 @@ public:
         auto open = std::bit_cast<void*(*)()>(GetProcAddress(dll, "phase3_open"));
         named = std::bit_cast<decltype(named)>(GetProcAddress(dll, "phase3_named_service"));
         if (!extraServices.empty() && !named) return false;
-        if (open && bind(dll)) task = open();
+        if (open && bind(resolve(dll))) task = open();
         return task != nullptr;
     }
     bool bootRoot(BootAudit identity) {
@@ -202,8 +211,8 @@ public:
         auto root = std::bit_cast<void*(*)(uint32_t, uint32_t, uint32_t, uint32_t)>(GetProcAddress(dll, "phase3_boot_root_v3"));
         bootCopy = std::bit_cast<decltype(bootCopy)>(GetProcAddress(dll, "phase3_boot_copy_send_v3"));
         bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
-        if (!root || !bootCopy || !bootAudit || !bind(dll)) return false;
-        module = std::shared_ptr<void>(dll, [](void*) {});
+        if (!root || !bootCopy || !bootAudit || !bind(resolve(dll))) return false;
+        module = std::shared_ptr<void>(std::shared_ptr<void>{}, dll);
         task = root(identity.pid, identity.uid, identity.gid, identity.version);
         wake = createWake(identity);
         return task != nullptr;
@@ -223,10 +232,14 @@ public:
         auto dll = bootBridge();
         if (profile) QueryPerformanceCounter(&t1);
         if (task || module || hasServices() || !dll) return false;
-        auto attach = std::bit_cast<void*(*)(HANDLE, HANDLE, uint32_t)>(GetProcAddress(dll, "phase3_boot_attach"));
-        bootAudit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
-        if (!attach || !bootAudit || !bind(dll)) return false;
-        module = std::shared_ptr<void>(dll, [](void*) {});
+        // Only bootBridge is pinned across exec. An ordinary connection
+        // owns a releasable module and must resolve its own exports.
+        static const auto api = resolve(dll);
+        static const auto attach = std::bit_cast<void*(*)(HANDLE, HANDLE, uint32_t)>(GetProcAddress(dll, "phase3_boot_attach"));
+        static const auto audit = std::bit_cast<decltype(bootAudit)>(GetProcAddress(dll, "phase3_boot_received_audit_v2"));
+        bootAudit = audit;
+        if (!attach || !bootAudit || !bind(api)) return false;
+        module = std::shared_ptr<void>(std::shared_ptr<void>{}, dll);
         const bool coldAttach = !endpoint.attached;
         if (coldAttach) {
             auto child = attach(endpoint.input.release(), endpoint.output.release(), endpoint.name);

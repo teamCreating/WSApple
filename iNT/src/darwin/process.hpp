@@ -57,8 +57,10 @@ inline std::string executableBootHash(Bytes file, const system_process::Table* b
     if (!signature) return {};
     auto cd = codesign::directory(file.subspan(signature->dataoff, signature->datasize));
     if (cd.empty()) return {};
-    static const auto standalone = system_process::BootSession::create();
-    const auto& session = boot ? boot->session() : standalone;
+    const auto& session = boot ? boot->session() : []() -> const system_process::BootSession& {
+        static const auto standalone = system_process::BootSession::create();
+        return standalone;
+    }();
     std::array<uint8_t, 4 + 37 + 20> input{};
     auto next = std::ranges::copy(session.salt, input.begin()).out;
     std::ranges::copy(session.uuid, next);
@@ -4071,11 +4073,12 @@ public:
             }
             reserve(address, kPage, 1, data, false);
         }
-        for (auto s : image.segments) {
+        for (size_t index = 0; index < image.segments.size(); ++index) {
+            const auto& s = image.segments[index];
             if (cache && cache->overlaps(s.base, round_up(s.size)))
                 throw std::runtime_error("image overlaps dyld shared region");
             auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
-            reserve(s.base, round_up(s.size), s.protection, file.subspan(s.offset, s.bytes), false,
+            reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
                     maximum, {}, {}, s.bytes != 0);
         }
         const uint64_t bottom = guest_hi() - image.stack;

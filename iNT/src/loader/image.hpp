@@ -45,6 +45,18 @@ struct Image {
     std::vector<uint64_t> initializers;
     std::vector<std::string> rpaths;
     std::vector<Segment> segments;
+    // Boot images retain the exact validated dyld snapshot across an exec
+    // preparation that may replace the loader's thread-local cache entry.
+    std::shared_ptr<const std::vector<uint8_t>> interpreterFile;
+    size_t firstInterpreterSegment = 0;
+    Bytes segmentData(size_t index, Bytes executable) const {
+        const auto& segment = segments[index];
+        const Bytes source = interpreterFile && index >= firstInterpreterSegment ?
+                             Bytes(*interpreterFile) : executable;
+        if (segment.offset > source.size() || segment.bytes > source.size() - segment.offset)
+            throw std::runtime_error("invalid segment file range");
+        return source.subspan(segment.offset, segment.bytes);
+    }
     std::vector<Segment> byOrdinal;
     std::vector<std::string> dependencies;
     std::vector<size_t> reexports;
@@ -211,7 +223,7 @@ inline Image parse(Bytes file, LoadMode mode = LoadMode::direct, uint64_t slide 
     return result;
 }
 
-inline void loadInterpreter(Image& exe, std::vector<uint8_t>& file, Bytes interpreter) {
+inline void appendInterpreterSegments(Image& exe, Bytes interpreter, size_t fileOffset) {
     if (exe.interpreter.empty()) throw std::runtime_error("no LC_LOAD_DYLINKER");
     auto last = exe.segments.back();
     auto slide = last.base + round_up(last.size) + kPage;
@@ -224,11 +236,22 @@ inline void loadInterpreter(Image& exe, std::vector<uint8_t>& file, Bytes interp
         total += round_up(s.size);
         if (total > maxMapped || s.base + round_up(s.size) > guest_hi() - exe.stack)
             throw std::runtime_error("interpreter exceeds address space");
-        s.offset += file.size();
+        s.offset += fileOffset;
         exe.segments.push_back(s);
     }
-    file.insert(file.end(), interpreter.begin(), interpreter.end());
     exe.entry = dyld.entry;
     exe.viaDyld = true;
+}
+
+inline void loadInterpreter(Image& exe, std::vector<uint8_t>& file, Bytes interpreter) {
+    appendInterpreterSegments(exe, interpreter, file.size());
+    file.insert(file.end(), interpreter.begin(), interpreter.end());
+}
+
+inline void loadSystemInterpreter(Image& exe, std::shared_ptr<const std::vector<uint8_t>> interpreter) {
+    const auto first = exe.segments.size();
+    appendInterpreterSegments(exe, *interpreter, 0);
+    exe.firstInterpreterSegment = first;
+    exe.interpreterFile = std::move(interpreter);
 }
 } // namespace iuwp
