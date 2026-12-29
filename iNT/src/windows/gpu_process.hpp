@@ -14,7 +14,7 @@ inline int runWorker(int argc, wchar_t** argv) {
         }
         Channel channel(handles);
         auto& box = channel.box();
-        Broker broker(bridgePath(), box);
+        Broker broker(systemBridgePath(), box);
         if (!SetEvent(channel.replyEvent())) return 125;
         while (WaitForSingleObject(channel.requestEvent(), INFINITE) == WAIT_OBJECT_0) {
             bool quit = box.request.op == stop;

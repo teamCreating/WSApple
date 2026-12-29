@@ -7,6 +7,8 @@ label per line on 2026-12-29. The same revision supplies the lists in `ios-launc
 the iPhone policy in `tests/idroid_services.py`, adapted from
 [pruneSystemJobs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L814-L874)
 and [disableSystemDaemons](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L689-L739).
+The default BGRA8 display preference in the same Python module follows the display part of
+[seedManagedGlobalPrefs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L214-L258).
 The Windows host preserves signed firmware, writes the launchd disabled database on a
 dedicated volume and uses `src/darwin/service_policy.hpp` to decline recognized unwanted
 activations. Android daemon injection and optional package restorations are omitted.

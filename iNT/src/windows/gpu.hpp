@@ -21,6 +21,20 @@ inline std::filesystem::path bridgePath() {
     return value;
 }
 
+// System windows and their GPU worker share the same executable directory.
+// Never resolve a DLL from the working directory, guest root or PATH.
+inline std::filesystem::path systemBridgePath() {
+    if (auto configured = bridgePath(); !configured.empty()) return configured;
+    std::wstring executable(32768, 0);
+    const auto length = GetModuleFileNameW(nullptr, executable.data(), DWORD(executable.size()));
+    if (!length || length >= executable.size()) return {};
+    executable.resize(length);
+    auto path = std::filesystem::path(executable).parent_path() / L"wsm_reims.dll";
+    std::error_code error;
+    if (!path.is_absolute() || !std::filesystem::is_regular_file(path, error)) return {};
+    return path;
+}
+
 // Vulkan may keep callbacks after a client closes. Keep a reference to the
 // validated DLL for the lifetime of this process, including the GPU worker.
 class Bridge {

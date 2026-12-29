@@ -4134,3 +4134,11 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 版本不匹配、读取失败、重复标签和未知原因时放行受触发限制的请求。Phase 5A 新增 servicePolicyActivations 和 servicePolicyUnresolved 区分布局支持与无法识别的请求。未修改 Apple 固件、签名注册表或信任校验，原版 launchd 仍可能重试。fitcore 推送端点和 spaceattributiond 设备树条件仍仅在离线任务字典中调整。
 - x64 构建和 24C69 静态系统检查通过。C++ 策略、签名及原生内存测试通过。Python 离线测试通过 80 项 Phase 5A、84 项 boot、2 项入口和 1 项模块检查。编译器仍提示既有的 imeCaret 初始化警告。
 - 在隔离内存中单独执行本机 24C69 登记启动原因、插入和移除待启动任务的 ARM64 指令。用历史日志中的标签与原因构造任务，核对原生策略与 24C69 TSV。第 214 轮延后 137、放行 285，第 215 轮延后 281、放行 516。合计 384 次 Mach 请求全部放行，另测 163 个禁用标签和 7 个保留样例通过。回放样本不含历史进程内存，计数为请求次数。按用户要求未冷启动或完整启动，未实测进程数、内存和耗时变化。
+
+## 2026-12-29 23:17:36 UTC+08:00 | P2 · 修复窗口 GPU 配置、BGRA8 默认值和首帧前的服务等待
+
+- 静态核查第 216 轮。宿主目录已经有 wsm_reims.dll 和 Runtime/System/iUWPGPU.bundle，但未传入 WSM_REIMS_DLL，窗口跳过了 GPU 初始化。系统窗口和独立 GPU Worker 现在优先使用显式路径，缺省时只查宿主同目录的固定 DLL。-SystemGpu 构建可配套工作区已生成的桥库和系统插件。探测失败会释放 GPU Worker 并回退 CPU。无窗口和独立应用仍沿用原选择规则。
+- 参照 tiann/iDroid f8799cc 的 seedManagedGlobalPrefs，iDroid 新卷在 Managed Preferences/mobile/.GlobalPreferences.plist 缺省设置 CAEnableDeepFramebuffer=false。系统显示出口要求 BGRA，保留图层中间格式支持。日常入口复用已标记的旧卷时只补缺失的键，保留已有值。Phase 5A reuse-data 不写入此偏好。保持 full 配置、Setup 流程和签名固件不变。
+- 第 216 轮 SpringBoard 在约 306.64 秒查找 com.apple.sessionservices 后向端口 47703 发出 216 字节的同步请求，主线程直至退出才收到端口销毁通知。提供该服务的 liveactivitiesd 被按 xpc event 延后 115 次。第 215 轮同类同步请求收到 liveactivitiesd 的真实回复。现仅在准备延后时核对本次 posix_spawn 已验证的受监视端口，检查本地队列及会话中的队列深度。若已有消息则放行当次启动，保留消息、顺序和审计身份，不放宽禁用项。Phase 5A 新增 servicePolicyDemand 计数。没有把特定服务设为常驻。
+- x64 系统 GPU 构建、24C69 静态检查、服务策略、签名、原生内存、端口、跨进程队列、81 项 Phase 5A、84 项 boot、2 项入口和 1 项模块离线测试通过。独立 GPU Worker 在同目录查找及显式路径下通过。IOSurface、BootPanel、DirectComposition 测试验证了 D3D12 GPU 提交、CPU 回退和切回 GPU。编译中仍有既有的 imeCaret 初始化及 Winsock 头文件顺序警告。图形测试有颜色转换精度提示。
+- 只读取既有启动证据，未启动 iOS，未改动第 216 轮数据卷。尚未通过完整启动确认 SpringBoard 的真实首帧、Setup 或交互。

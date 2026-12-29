@@ -1720,6 +1720,7 @@ class BootEvidence(unittest.TestCase):
                       "service-policy enabled=1\nservice-policy activations=24C69\n"
                       "service-policy unresolved=com.apple.client\n"
                       "service-policy unresolved=com.apple.client\n"
+                      "service-policy demand=com.apple.liveactivitiesd\n"
                       "service-policy label=com.apple.pfd removed=1 deferred=0\n"
                       "service-policy label=com.apple.other removed=0 deferred=8\n"
                       "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
@@ -1727,6 +1728,7 @@ class BootEvidence(unittest.TestCase):
         self.assertTrue(checked["servicePolicyEnabled"])
         self.assertEqual(checked["servicePolicyActivations"], "24C69")
         self.assertEqual(checked["servicePolicyUnresolved"], {"com.apple.client": 2})
+        self.assertEqual(checked["servicePolicyDemand"], {"com.apple.liveactivitiesd": 1})
         self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
         self.assertEqual(checked["servicePolicyDeferred"], {"com.apple.other": 1})
         self.assertTrue(checked["idleExitEnabled"])
@@ -1748,6 +1750,9 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
         self.assertEqual(set(report["disabledJobs"]), {"com.apple.pfd", "com.apple.wifip2pd"})
         data = self.evidence / "var"
+        self.assertTrue(report["preparedBGRA8"])
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(display.read_bytes()), {"CAEnableDeepFramebuffer": False})
         overrides = data / "db/com.apple.xpc.launchd/disabled.plist"
         original = overrides.read_bytes()
         self.assertEqual(plistlib.loads(original), dict.fromkeys(idroid_services.DISABLED, True))
@@ -1759,6 +1764,17 @@ class BootEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             phase5a.configure_services(self.root, data, "full", True)
         self.assertEqual(overrides.read_bytes(), original)
+        # A historical iDroid volume may predate the display preference.
+        # The measurement-only reuse path must not migrate it.
+        old = plistlib.dumps({"custom": "keep"})
+        display.write_bytes(old)
+        self.evidence = self.folder / "idroid-reuse"
+        self.args[-1] = str(self.evidence)
+        code, reused = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(data),
+                                          default_profile=True)
+        self.assertEqual(code, 0)
+        self.assertFalse(reused["preparedBGRA8"])
+        self.assertEqual(display.read_bytes(), old)
         overrides.write_bytes(plistlib.dumps({}))
         with self.assertRaises(ValueError):
             phase5a.configure_services(self.root, data, "idroid", True)
@@ -1787,16 +1803,35 @@ class BootEvidence(unittest.TestCase):
         data = self.folder / "separate"
         prepare(self.root, data, policy)
         self.assertIn("12\tcom.apple.mobiletimerd\t", policy.read_text())
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        self.assertEqual(plistlib.loads(display.read_bytes()), {"CAEnableDeepFramebuffer": False})
+        display.write_bytes(plistlib.dumps({"custom": "value"}))
         db = data / "db/com.apple.xpc.launchd/disabled.plist"
         before = plistlib.loads(db.read_bytes())
         db.write_bytes(plistlib.dumps({**before, "com.apple.cloudd": True, "custom": True}))
         second = self.folder / "next.tsv"
         prepare(self.root, data, second)
+        self.assertEqual(plistlib.loads(display.read_bytes()), {"custom": "value", "CAEnableDeepFramebuffer": False})
+        self.assertTrue(display.read_bytes().startswith(b"<?xml"))
         self.assertEqual(policy.read_bytes(), second.read_bytes())
         self.assertEqual(plistlib.loads(db.read_bytes()), {**before, "custom": True})
         (data / "iUWP/ios-service-profile").write_bytes(b"other")
         with self.assertRaises(ValueError):
             prepare(self.root, data, self.folder / "reject.tsv")
+
+    def test_idroid_display_preserves_existing_choice_and_rejects_invalid_data(self):
+        data = self.folder / "old-volume"
+        display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+        display.parent.mkdir(parents=True)
+        original = plistlib.dumps({"CAEnableDeepFramebuffer": True, "custom": 1}, fmt=plistlib.FMT_BINARY)
+        display.write_bytes(original)
+        self.assertFalse(idroid_services.seed_display_preferences(data))
+        self.assertEqual(display.read_bytes(), original)
+        original = plistlib.dumps(["bad"])
+        display.write_bytes(original)
+        with self.assertRaises(ValueError):
+            idroid_services.seed_display_preferences(data)
+        self.assertEqual(display.read_bytes(), original)
 
     def test_idroid_iphone_launch_rules(self):
         self.assertEqual(len(idroid_services.DISABLED), 163)

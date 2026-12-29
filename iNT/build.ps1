@@ -41,12 +41,31 @@ try {
     $zig = "$packages/ziglang/zig.exe"
     New-Item -ItemType Directory -Force build | Out-Null
     if ($SystemGpu) {
+        # Package the workspace GPU bridge with the system host. An explicit
+        # WSM_REIMS_DLL remains an external runtime override.
+        $workspaceBridge = Join-Path $PSScriptRoot '../wsm/target/wsm-vgpu/release/wsm_reims.dll'
+        if (!$env:WSM_REIMS_DLL -and (Test-Path -LiteralPath $workspaceBridge -PathType Leaf)) {
+            Copy-Item -LiteralPath $workspaceBridge -Destination build/wsm_reims.dll
+        }
         if (!$Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py }
         if ($Test) {
-            if (!$env:WSM_REIMS_DLL) { throw 'Set WSM_REIMS_DLL to the absolute path of wsm_reims.dll' }
+            if (!$env:WSM_REIMS_DLL -and !(Test-Path -LiteralPath build/wsm_reims.dll -PathType Leaf)) {
+                throw 'Build the workspace GPU bridge or set WSM_REIMS_DLL to its absolute path.'
+            }
             foreach ($testName in 'system_gpu', 'system_gpu_panel') {
                 Invoke-BuildTool $zig c++ -target x86_64-windows-gnu -std=c++20 -O2 -Wall -Wextra -municode "tests/$testName.cpp" -luser32 -lole32 -luuid -o "build/$testName.exe"
-                Invoke-BuildTool "./build/$testName.exe"
+                if ($testName -eq 'system_gpu_panel' -and !$env:WSM_REIMS_DLL) {
+                    # This test also exercises the standalone application API,
+                    # which still requires an explicit bridge.
+                    try {
+                        $env:WSM_REIMS_DLL = (Resolve-Path -LiteralPath build/wsm_reims.dll).Path
+                        Invoke-BuildTool "./build/$testName.exe"
+                    } finally {
+                        $env:WSM_REIMS_DLL = $null
+                    }
+                } else {
+                    Invoke-BuildTool "./build/$testName.exe"
+                }
             }
         }
     }

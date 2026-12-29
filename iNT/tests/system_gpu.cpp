@@ -283,6 +283,15 @@ bool testWrongClient(gpu::Worker& worker, gpu::Client& firstClient, uint32_t obj
 }
 
 bool runTest() {
+    const auto configured = gpu::bridgePath();
+    const auto resolved = gpu::systemBridgePath();
+    CHECK(resolved.is_absolute() && std::filesystem::is_regular_file(resolved));
+    if (configured.empty()) {
+        CHECK(resolved.filename() == L"wsm_reims.dll");
+        CHECK(gpu::bridgePath().empty()); // The standalone application setting is unchanged.
+    } else {
+        CHECK(resolved == configured);
+    }
     gpu::Worker worker;
     CHECK(worker.channel->box().luid != 0);
     CHECK(worker.probeClear());

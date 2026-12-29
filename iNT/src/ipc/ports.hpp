@@ -2794,6 +2794,32 @@ public:
         return it != ports.end() && canReceive(name) && it->second.sends && it->second.importance &&
                !it->second.watchPid && !it->second.specialReply && !timers.contains(name);
     }
+    // A client can enqueue a request while launchd is retrying a different
+    // trigger for the same job. Inspect only the designated receive rights.
+    // Do not fetch the message, consume the wakeup or change its audit token.
+    bool hasServiceDemand(std::span<const uint32_t> names) {
+        uint32_t raw[SessionIpc::maxStatuses], count = 0;
+        for (auto name : names) {
+            const auto* port = receivePort(name);
+            if (!port || port->transit) continue;
+            if (!port->queue.empty() || port->pendingMessages) return true;
+            if (port->shared && session.queuedReceives()) {
+                // spawn actions are limited to 128 entries.
+                if (count == SessionIpc::maxStatuses) return true;
+                raw[count++] = port->shared;
+            }
+        }
+        if (!count) return false;
+        // The periodic snapshot may predate the client's send. Query depth
+        // once for the entire job even when no kevent subscription is armed.
+        uint32_t fields[SessionIpc::maxStatuses]{}, values[2 * SessionIpc::maxStatuses];
+        static_assert(SessionIpc::queueDepth == 0);
+        const bool snapshot = session.bootPoll(raw, fields, values, count) ||
+                              session.bootStatuses(raw, values, count);
+        for (uint32_t i = 0; i < count; ++i)
+            if (snapshot ? values[2*i] : session.call(SessionIpc::queuedMessages, raw[i])) return true;
+        return false;
+    }
     void watch(uint32_t name, uint32_t pid) {
         auto& port = ports.at(name);
         port.watchPid = pid;

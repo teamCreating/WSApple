@@ -2184,6 +2184,14 @@ static int bootSendWait(bool replyWatches = false) {
         const auto listener = guest.words[4];
         const auto carrier = trap(M_mach_reply_port);
         CHECK(app.canWatch(listener));
+        const uint32_t watches[]{listener};
+        CHECK(!app.hasServiceDemand(watches));
+        const uint32_t demand[]{19, 24, listener, 0, 0, 89};
+        std::memcpy(guest.words, demand, sizeof demand);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof demand}));
+        CHECK(app.hasServiceDemand(watches) && app.hasServiceDemand(watches));
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, listener}) && guest.words[5] == 89);
+        CHECK(!app.hasServiceDemand(watches));
         app.watch(listener, 81);
         const uint32_t copy[]{0x80000014, 40, carrier, 0, 0, 90, 1, listener, 0, 19 << 16};
         std::memcpy(guest.words, copy, sizeof copy);
@@ -2560,6 +2568,9 @@ static int bootTaskNames() {
         CHECK(!send(supervisor, transfer) && !receive(reply));
         auto inbox = guest.words[7];
         CHECK(inbox && app.canReceive(inbox));
+        const uint32_t watches[]{reply, inbox};
+        // The pending client must be visible before the next regular poll.
+        CHECK(app.hasServiceDemand(watches));
         CHECK(app.nextTimer() <= std::chrono::steady_clock::now());
         app.fireTimers();
         CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
@@ -2571,6 +2582,7 @@ static int bootTaskNames() {
         CHECK(app.messageReady(inbox) && !app.messageSize(inbox));
         CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}) && guest.words[5] == 45);
         CHECK(!app.messageReady(inbox));
+        CHECK(!app.hasServiceDemand(watches));
         CHECK(!trap(M_task_name_for_pid, {task, 21, 512}));
         peerName = guest.words[128];
         CHECK(peerName && peerName != task);

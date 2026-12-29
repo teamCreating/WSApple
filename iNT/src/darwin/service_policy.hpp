@@ -118,10 +118,11 @@ public:
         bool removed = false;
         unsigned deferred = 0;
         bool unresolved = false;
+        bool demand = false;
     };
-    template<class Read>
+    template<class Read, class Pending>
     Decision check(std::string_view file, std::span<const std::string> args,
-                   std::span<const std::string> env, Read read) const {
+                   std::span<const std::string> env, Read read, Pending pending) const {
         auto it = jobs.end();
         if (file == "/usr/libexec/xpcproxy" && args.size() > 1) it = jobs.find(args[1]);
         if (it == jobs.end()) {
@@ -144,7 +145,10 @@ public:
         const auto reason = activations.lookup(it->first, read);
         const auto trigger = reason == Reason::speculative ? speculative :
                              reason == Reason::semaphore ? semaphore : reason == Reason::xpcEvent ? event : 0;
-        return {it->first, false, flags & trigger, reason == Reason::unknown};
+        // The signed job still has its original LaunchEvents and KeepAlive.
+        // A retry may retain that reason even after a Mach client is blocked.
+        const bool demand = (flags & trigger) && pending();
+        return {it->first, false, demand ? 0u : flags & trigger, reason == Reason::unknown, demand};
     }
 };
 }

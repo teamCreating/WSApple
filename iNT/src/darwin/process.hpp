@@ -1674,9 +1674,10 @@ class Process {
         if (auto result = spawnStrings(a[4], env, remaining); result.error) return result;
         if (servicePolicy && !policy.replace && !policy.systemApplication() && canSetSystemSpawnPolicy()) {
             const auto decision = servicePolicy->check(path, args, env,
-                [this](uint64_t address, void* data, size_t size) { return copyIn(address, data, size); });
-            if (decision.unresolved && (ports.trace || system_process::bootMetrics()))
-                std::fprintf(stderr, "\nservice-policy unresolved=%.*s\n",
+                [this](uint64_t address, void* data, size_t size) { return copyIn(address, data, size); },
+                [&] { return ports.hasServiceDemand(watchPorts); });
+            if ((decision.unresolved || decision.demand) && (ports.trace || system_process::bootMetrics()))
+                std::fprintf(stderr, "\nservice-policy %s=%.*s\n", decision.demand ? "demand" : "unresolved",
                     int(decision.label.size()), decision.label.data());
             if (decision.removed || decision.deferred) {
                 if (ports.trace || system_process::bootMetrics())

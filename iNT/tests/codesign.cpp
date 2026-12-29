@@ -1503,24 +1503,37 @@ static bool checkServicePolicy() {
     using Args = std::vector<std::string>;
     const auto proxy = "/usr/libexec/xpcproxy";
     const Args a{proxy, "com.apple.client"};
+    unsigned polls = 0;
+    bool queued = true;
+    auto pending = [&] { ++polls; return queued; };
     if (!policy.supportsActivations() ||
-        !policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read).removed ||
-        !policy.check("/usr/libexec/removed", {}, {}, read).removed ||
-        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, read).removed ||
-        !policy.check("/usr/libexec/shared", {}, {}, read).label.empty() ||
-        policy.check("/usr/libexec/lsd", {}, {}, read).deferred || reads) return false;
-    auto client = [&](unsigned flags, bool unresolved = false) {
-        auto decision = policy.check(proxy, a, {}, read);
+        !policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read, pending).removed ||
+        !policy.check("/usr/libexec/removed", {}, {}, read, pending).removed ||
+        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, read, pending).removed ||
+        !policy.check("/usr/libexec/shared", {}, {}, read, pending).label.empty() ||
+        policy.check("/usr/libexec/lsd", {}, {}, read, pending).deferred || reads || polls) return false;
+    auto client = [&](unsigned flags, bool unresolved = false, bool demand = false) {
+        auto decision = policy.check(proxy, a, {}, read, pending);
         return decision.label == a[1] && !decision.removed && decision.deferred == flags &&
-               decision.unresolved == unresolved;
+               decision.unresolved == unresolved && decision.demand == demand;
     };
+    queued = false;
     for (uint32_t reason = 0; reason <= 17; ++reason) {
         put(second + 0x4ac, reason);
         if (!client(reason == 4 ? 2 : reason == 6 ? 4 : reason == 8 ? 8 : 0,
                     !reason || reason == 17)) return false;
     }
+    if (polls != 3) return false;
+    // An event retry after a synchronous XPC request must let the service
+    // check in. No exception is cached for the next undemanded activation.
+    for (uint32_t reason : {4u, 6u, 8u}) {
+        put(second + 0x4ac, reason);
+        queued = true;
+        if (!client(0, false, true)) return false;
+        queued = false;
+    }
     put(second + 0x4ac, 8u);
-    if (!client(8) || policy.check("/usr/libexec/mobiletimerd", {}, {}, read).deferred) return false;
+    if (!client(8) || policy.check("/usr/libexec/mobiletimerd", {}, {}, read, pending).deferred) return false;
     put(second + 0x4ac, 1u); // New Mach request for the same service.
     if (!client(0)) return false;
     name(first, "com.apple.client");
@@ -1544,8 +1557,8 @@ static bool checkServicePolicy() {
     different.back() ^= 1;
     std::istringstream original(input.str());
     ServicePolicy other(original, {different, base});
-    if (other.supportsActivations() || !other.check(proxy, a, {}, read).unresolved ||
-        !other.check("/usr/libexec/removed", {}, {}, read).removed || reads) return false;
+    if (other.supportsActivations() || !other.check(proxy, a, {}, read, pending).unresolved ||
+        !other.check("/usr/libexec/removed", {}, {}, read, pending).removed || reads) return false;
     for (auto bad : {"", "iNT-iPhone-1\n", "iNT-iPhone-1\n1\tfoo\t\n0\tfoo\t\n",
                      "iNT-iPhone-1\n3\tbad\t\n", "iNT-iPhone-1\n0\tbad path\t\n"}) {
         std::istringstream invalid(bad);

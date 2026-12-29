@@ -2,7 +2,7 @@
 """iPhone job policy from tiann/iDroid tools/fwprep/{launchd,data}.go.
 
 Compile a host service plan independently of the firmware's signed cache.
-Only the disabled database belongs on the guest data volume.
+Service overrides and display preferences belong on the guest data volume.
 """
 from copy import deepcopy
 import json
@@ -63,6 +63,34 @@ def disabled_database(previous):
         result.pop(label, None)
     result.update(dict.fromkeys(DISABLED, True))
     return result
+
+
+def seed_display_preferences(data):
+    """iDroid seedManagedGlobalPrefs. The system display accepts 8-bit BGRA."""
+    path = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+    if not path.resolve().is_relative_to(data.resolve()):
+        raise ValueError("managed display preferences outside the data volume")
+    prefs = {}
+    fmt = plistlib.FMT_BINARY
+    if os.path.lexists(path):
+        if not path.is_file() or path.stat().st_size > 4 << 20:
+            raise ValueError("invalid managed display preferences")
+        content = path.read_bytes()
+        prefs = plistlib.loads(content)
+        if not isinstance(prefs, dict):
+            raise ValueError("managed display preferences must be a dictionary")
+        if "CAEnableDeepFramebuffer" in prefs:
+            return False
+        if not content.startswith(b"bplist00"):
+            fmt = plistlib.FMT_XML
+    prefs["CAEnableDeepFramebuffer"] = False
+    payload = plistlib.dumps(prefs, fmt=fmt, sort_keys=False)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        temporary = Path(folder) / path.name
+        temporary.write_bytes(payload)
+        temporary.replace(path)
+    return True
 
 
 def compile_plan(root, folder):
@@ -148,6 +176,7 @@ def prepare_session(root, data, policy):
         data.mkdir(parents=True, exist_ok=True)
         reuse = any(data.iterdir())
         configure_services(root, data, "idroid", reuse)
+        seed_display_preferences(data)
         if reuse:
             # Like fwprep job, remove obsolete overrides on the marked iDroid
             # volume only. The separate Phase 5A reuse-data probe stays read-only.

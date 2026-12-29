@@ -2180,11 +2180,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
             result["servicePolicyEnabled"] = True
         elif line in ("service-policy activations=24C69", "service-policy activations=unsupported"):
             result["servicePolicyActivations"] = line.split("=", 1)[1]
-        elif line.startswith("service-policy unresolved="):
-            match = re.fullmatch(r"service-policy unresolved=([a-zA-Z0-9_.+-]{1,255})", line)
+        elif line.startswith(("service-policy unresolved=", "service-policy demand=")):
+            match = re.fullmatch(r"service-policy (unresolved|demand)=([a-zA-Z0-9_.+-]{1,255})", line)
             if match:
-                counts = result.setdefault("servicePolicyUnresolved", {})
-                counts[match[1]] = counts.get(match[1], 0) + 1
+                field = "servicePolicyDemand" if match[1] == "demand" else "servicePolicyUnresolved"
+                counts = result.setdefault(field, {})
+                counts[match[2]] = counts.get(match[2], 0) + 1
         elif line.startswith("service-policy label="):
             match = re.fullmatch(r"service-policy label=([a-zA-Z0-9_.+-]+) removed=([01]) deferred=(0|2|4|8)", line)
             if match:
@@ -2571,7 +2572,7 @@ def main(argv=None):
               "systemEnv": list(args.system_env),
               "serviceProfile": args.service_profile,
               "servicePolicyEnabled": False, "servicePolicyRemoved": {}, "servicePolicyDeferred": {},
-              "servicePolicyActivations": None, "servicePolicyUnresolved": {},
+              "servicePolicyActivations": None, "servicePolicyUnresolved": {}, "servicePolicyDemand": {},
               "idleExitRequested": "--idle-exit" in command, "idleExitEnabled": False,
               "idleExitRequests": 0, "idleExitReaps": [], "ignoredServiceOverrides": [],
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
@@ -2684,6 +2685,8 @@ def main(argv=None):
             report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
             if args.service_profile == "idroid":
                 import idroid_services
+                if not reuse_data and not report["preparedBGRA8"]:
+                    report["preparedBGRA8"] = idroid_services.seed_display_preferences(data)
                 report["servicePlan"] = idroid_services.compile_plan(root, folder)
                 note = ("iDroid iPhone service plan. The signed Apple cache remains intact. "
                         "Host decisions apply to recognized activation requests. Excluded from full-service acceptance.")

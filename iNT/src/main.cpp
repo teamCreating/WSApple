@@ -621,7 +621,8 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     auto mode = test ? BootPanel::Input::test : window ? BootPanel::Input::window : BootPanel::Input::none;
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
     std::unique_ptr<iuwp::gpu::Worker> graphics;
-    if (!iuwp::gpu::bridgePath().empty()) {
+    const auto bridge = window ? iuwp::gpu::systemBridgePath() : iuwp::gpu::bridgePath();
+    if (!bridge.empty()) {
         try {
             if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/System/iUWPGPU.bundle");
             graphics = std::make_unique<iuwp::gpu::Worker>();
@@ -632,12 +633,16 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                 const bool ok = graphics->probeClear();
                 if (evidence) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
                                         (unsigned long long)(GetTickCount64() - started));
+                if (!ok) throw std::runtime_error("GPU clear/readback failed");
             }
             if (evidence) std::fprintf(stderr, "system-gpu adapter=%s luid=%llx scanout=%d\n",
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {
+            graphics.reset();
             std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
         }
+    } else if (window && evidence) {
+        std::fprintf(stderr, "system-gpu unavailable: no WSM_REIMS_DLL or bundled wsm_reims.dll; using CPU\n");
     }
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {

@@ -81,6 +81,12 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 在 WSApple 根目录用 `./build.ps1 -Target iNT -Bridge` 配套构建 x64 宿主和私有桥。`$bootRoot` 应包含 SpringBoard、backboardd、原始 launchd.plist、账户和组文件及配套系统服务。每次使用固件目录外的新输出目录。
 
+#### 窗口与 GPU
+
+在根目录执行 `./build.ps1 -Target iNT -Bridge -SystemGpu` 构建带系统 Metal 插件的宿主。未指定 `WSM_REIMS_DLL` 时，构建会将已生成的 `wsm/target/wsm-vgpu/release/wsm_reims.dll` 放到宿主旁。窗口启动时优先使用 `WSM_REIMS_DLL` 指定的绝对路径，再查找宿主同目录的 `wsm_reims.dll`。独立应用和无窗口模式仍需显式配置 GPU。
+
+在采集日志中查看 `system-gpu adapter=` 和 `scanout=1`。进程预算超过 64 的窗口还会检查 `boot-gpu-probe clear=1`。桥接、插件或探测失败时记录原因并使用 CPU。GPU 探测成功只证明清屏和读回可用。确认真实送显还要检查合成器的 `system-scanout` 和对应的 `system-paint`。
+
 #### iDroid 服务配置
 
 从根目录离线生成本机固件的服务清单。此命令不启动客体，输出目录必须是新路径。
@@ -103,10 +109,13 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 Phase 5A 采集也默认使用 iDroid。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
 
+iDroid 新卷在 `Managed Preferences/mobile/.GlobalPreferences.plist` 中设置 `CAEnableDeepFramebuffer=false`，让 Core Animation 使用显示出口支持的 BGRA8。日常入口复用已标记的旧卷时只补缺少的键，保留已有选择和其他偏好。Phase 5A 的 `reuse-data` 不修改显示偏好。此设置独立于跳过 Setup 和主屏诊断。
+
 **Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主在已验证的 PID 1 提交 `posix_spawn` 时，通过代理参数、XPC 服务名或唯一直接路径识别任务。禁用项在分配 PID 和创建 Worker 前拒绝。其余有触发限制的任务按以下规则判断。
 
 - 仅对 UUID 匹配的 24C69 launchd，按实际映射基址只读检查待启动任务链表。要求标签完整匹配、PID 尚未分配、匹配唯一且链表有效。每次请求独立判断，控制台日志和 `--trace` 开关不影响决策。
 - 只取消该任务已裁掉的 speculative、semaphore 或 xpc event。后续 Mach 请求、事件发布者和显式启动照常放行。未知版本、找不到唯一任务或无法读取原因时放行，禁用清单仍生效。
+- 如启动原因仍是先前的主动触发，但当前任务的受监视端口已有消息，放行这次请求以便服务接收。宿主只查询队列深度，保留原消息及顺序。`phase5a.json` 的 `servicePolicyDemand` 按标签记录这类放行次数。
 - 原版 launchd 仍可重试。fitcore 的推送端点和 spaceattributiond 的设备树条件仅在离线任务字典中调整，客体注册表保持原样。
 
 检查 `phase5a.json` 中的 `servicePolicyActivations`。值为 `24C69` 表示匹配到已支持的布局，`unsupported` 表示只执行禁用清单。按服务查看 `servicePolicyRemoved`（拒绝）、`servicePolicyDeferred`（延后）和 `servicePolicyUnresolved`（原因未确定而放行）。这些字段按请求计数，同一服务可能重复请求。`ignoredServiceOverrides` 记录 launchd 忽略的禁用覆盖。
