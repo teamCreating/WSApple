@@ -1224,6 +1224,16 @@ class Process {
             }
             home = true;
         }
+        if (policy.proxyApplication()) {
+            // The mobile proxy cannot read MCM's private metadata as a guest.
+            // Validate the bounded, canonical container on the kernel side,
+            // then recheck it against the signed image at exec. No guest fd.
+            auto result = system_process::verifyApplicationContainerMetadata(
+                systemData, policy.container, policy.signingIdentifier);
+            if (ports.trace) std::fprintf(stderr, " app-container=%s home=%d",
+                                           result.error ? "rejected" : "matched", home);
+            return result;
+        }
         auto file = files.open(policy.container + "/.com.apple.mobile_container_manager.metadata.plist", O_RDONLY_);
         if (file.error) return file;
         stat64_ info{};

@@ -1893,7 +1893,7 @@ static bool checkBooleanEntitlementsSinglePass() {
 }
 
 // Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
-static int verifyStagedApps(std::filesystem::path root, std::filesystem::path data) {
+static int verifyStagedApps(std::filesystem::path root, std::filesystem::path data, bool registered = false) {
     using namespace iuwp;
     root = std::filesystem::canonical(root);
     data = std::filesystem::canonical(data);
@@ -1913,7 +1913,23 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
             auto checked = codesign::bootSigning(image, bytes, cache.get());
             constexpr std::string_view container =
                 "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
-            const auto home = app.requiresContainer ? container : std::string_view{};
+            std::string home(app.requiresContainer ? container : std::string_view{});
+            if (registered && app.requiresContainer) {
+                unsigned matches = 0;
+                for (auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/Application")) {
+                    auto candidate = std::string(mobile::mobileContainers) + entry.path().filename().string();
+                    if (!mobile::applicationContainer(candidate) ||
+                        system_process::verifyApplicationContainerMetadata(data, candidate, app.identifier).error)
+                        continue;
+                    if (!system_process::verifyApplicationContainerMetadata(data, candidate, "other").error) return 52;
+                    home = candidate;
+                    ++matches;
+                }
+                if (matches != 1) {
+                    std::cerr << "Expected one MCM data container for " << app.identifier << ", got " << matches << '\n';
+                    return 53;
+                }
+            }
             Mounts source{};
             source.systemService = true;
             source.systemParent = 1;
@@ -1987,6 +2003,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 4 && std::wstring_view(argv[1]) == L"--staged-apps")
         return verifyStagedApps(argv[2], argv[3]);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--registered-apps")
+        return verifyStagedApps(argv[2], argv[3], true);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {
