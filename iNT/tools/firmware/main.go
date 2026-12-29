@@ -277,7 +277,7 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 func run() error {
 	models := flag.Bool("framework-models", false, "list Core Data resources and Trial defaults relative to a framework collection")
 	listFiles := flag.Bool("list-files", false, "list regular files below the requested APFS directories")
-	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified StaticTrustCache IM4P to -out")
+	trust := flag.Bool("static-trust-cache", false, "copy the manifest-verified OS or Cryptex1,SystemOS trust cache to -out")
 	caches := flag.Bool("cache-set", false, "copy the original ARM64 dyld cache and subcaches to -out")
 	files := flag.Bool("files", false, "copy regular files directly in the specified directory to -out")
 	paths := flag.Bool("paths", false, "copy files or directory contents under -out, preserving relative paths")
@@ -297,8 +297,9 @@ func run() error {
 		return fmt.Errorf("-available-paths requires -paths")
 	}
 	if *trust {
-		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths || *component != "OS" {
-			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-device class] -out file <local IPSW or Apple URL>")
+		if flag.NArg() != 1 || *output == "" || *files || *caches || *paths ||
+			(*component != "OS" && *component != "Cryptex1,SystemOS") {
+			return fmt.Errorf("usage: iuwp-firmware -static-trust-cache [-volume OS|Cryptex1,SystemOS] [-device class] -out file <local IPSW or Apple URL>")
 		}
 	} else if flag.NArg() < 2 || (!*paths && !*listFiles && flag.NArg() != 2) {
 		return fmt.Errorf("usage: iuwp-firmware [options] <local IPSW or Apple URL> <path in volume> [more paths with -paths]")
@@ -315,7 +316,11 @@ func run() error {
 	}
 	defer a.close()
 	if *trust {
-		data, err := a.staticTrustCache(*device)
+		name := "StaticTrustCache"
+		if *component == "Cryptex1,SystemOS" {
+			name = "Cryptex1,SystemTrustCache"
+		}
+		data, err := a.trustCache(name, *device)
 		if err != nil {
 			return err
 		}
@@ -324,7 +329,7 @@ func run() error {
 			return err
 		}
 		defer out.Close()
-		return writeOutput(bytes.NewReader(data), int64(len(data)), "StaticTrustCache", out, filepath.Base(*output))
+		return writeOutput(bytes.NewReader(data), int64(len(data)), name, out, filepath.Base(*output))
 	}
 	volume, err := a.volume(*component, *device)
 	if err != nil {

@@ -1590,7 +1590,7 @@ public:
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
             auto image = parse(file, mode);
             initialImage = ProcessImage::from(image.uuid, guest);
-            auto checked = codesign::bootSigning(image, file, trust.get());
+            auto checked = codesign::bootSigning(image, file, trust.get(), guest, root);
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
                  !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
@@ -1602,12 +1602,12 @@ public:
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-application-image");
                 return {EACCES_, true};
             }
-            if (policy.poster && (application || !trust || !trust->matchesSystemLaunchProfile() ||
+            if (policy.systemExtension && (application || !trust || !trust->matchesSystemLaunchProfile() ||
                 !policy.systemService() || policy.replace || !wantsBootstrap || !state.posixCredentials ||
                 !state.launchPersona || !spawn_abi::mobileGroups(state.credentials) ||
-                !checked.allowsPosterProvider(guest, state.parent, policy.signingIdentifier) ||
+                !checked.allowsSystemExtension(guest, state.parent, policy.signingIdentifier) ||
                 verifyPluginContainer(dataRoot, policy.container, checked.identity.identifier, env).error)) {
-                if (trace) std::fprintf(stderr, " unsupported-spawn-policy=poster-provider");
+                if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-extension");
                 return {EACCES_, true};
             }
             signing = std::move(checked.identity);
@@ -1630,8 +1630,8 @@ public:
             if (policy.systemApplication()) {
                 if (trace) std::fprintf(stderr, " system-application-image-category=%u",
                                         unsigned(checked.member->constraintCategory));
-            } else if (policy.poster) {
-                if (trace) std::fprintf(stderr, " poster-provider-category=4");
+            } else if (policy.systemExtension) {
+                if (trace) std::fprintf(stderr, " system-extension-category=4");
             } else if (policy.systemService()) {
                 // Only a verified System Mode init can request this path.
                 // The pinned image was opened below the read-only guest root.
@@ -1674,7 +1674,7 @@ public:
                    (state.networkMode && state.clock.divisor != 1)) {
             return {EINVAL_, true};
         }
-        state.systemApplicationMetadata = policy.poster ? 2u : state.systemApplication;
+        state.systemApplicationMetadata = policy.systemExtension ? 2u : state.systemApplication;
         if (state.systemApplicationMetadata) {
             strings += policy.container;
             strings.push_back(0);

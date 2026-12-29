@@ -73,14 +73,14 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         paths.systemAuditVersion = system_process::Table::initAuditVersion;
     }
     if (paths.init || paths.systemPid) {
-        auto checked = codesign::bootSigning(image, file, paths.bootTrust.get());
-        if (codesign::posterProvider(paths.executableName)) {
+        auto checked = codesign::bootSigning(image, file, paths.bootTrust.get(), paths.executableName, paths.sysroot);
+        if (codesign::systemExtension(paths.executableName)) {
             if (!paths.systemService || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
                 !spawn_abi::mobileGroups(paths.credentials) ||
-                !checked.allowsPosterProvider(paths.executableName, paths.systemParent, appSigningId) ||
+                !checked.allowsSystemExtension(paths.executableName, paths.systemParent, appSigningId) ||
                 system_process::verifyPluginContainer(paths.systemData, appContainer,
                     checked.identity.identifier, paths.environment).error)
-                throw std::runtime_error("invalid poster provider image");
+                throw std::runtime_error("invalid system extension image");
         }
         if (paths.systemApplication) {
             if (!paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile() ||
@@ -434,7 +434,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
                 appContainer = next();
                 appSigningId = next();
                 if (state.systemApplicationMetadata == 2) {
-                    if (!codesign::posterProvider(paths.executableName) || !mobile::pluginContainer(appContainer))
+                    if (!codesign::systemExtension(paths.executableName) || !mobile::pluginContainer(appContainer))
                         return 125;
                 } else if (!appContainer.empty() && !spawn_abi::applicationContainer(appContainer)) return 125;
             }

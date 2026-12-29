@@ -4249,3 +4249,9 @@ IPC 核心 54 项、桥接 45 项、签名及实卷应用核验、x64 构建通�
 第 224 轮的 PosterBoard 已建立 PID 域，原版 launchd 为九个壁纸提供程序请求直接启动。根据实际 spawn 记录解析 APP_DEFAULT 服务的线程与内存限制、MAC 参数和插件容器。只对指定的系统卷路径启用此分支，逐项验证系统版本、平台签名、类别 4、CDHash、签名标识、父进程、mobile 账户与组、HOME 及 PluginKitPlugin 数据容器。宿主子进程启动时复核映像和容器。保持普通应用、一般服务和未识别扩展的检查不变。
 
 x64 构建和签名测试通过。新增 --poster-providers 使用本地 24C69 原始固件和第 224 轮数据卷逐个核对，九个签名各匹配一个类别 4 的容器，错配路径、标识、父进程、散列值、HOME 和类别被拒绝。模拟启动参数可解析 50/30 MiB 两档限制。尚未实测扩展的 MAC 内容及实际渲染效果。本轮共 1092 秒采样，平均 82.01 个宿主、峰值 98，私有工作集峰值 8.17 GiB，最低可用 10.29 GiB，整机 CPU 平均 81.39%，后段包括并行编译。
+
+## 2026-12-30 03:20:25 UTC+08:00 · 接入 SystemOS 信任缓存并校验三项 WebKit 扩展
+
+第 224 轮 Safari 已显示起始页，但 WebContent、Networking、GPU 三项扩展均因附加属性不受支持而失败，且三项均不属于系统主卷信任缓存。将指定 ExtensionKit 直接启动路径复用于这三个固件程序，保留各自不同的包名和可执行名，仍需通过原有的容器、身份、MAC 和启动策略。仅这三条路径在 D27AP 24C69 下读取 SystemTrustCache，核对 SHA-384、trcs 标签、完整路径、签名和类别，避免把覆盖卷的条目加入所有程序通用的信任集合。
+
+固件提取工具支持 -static-trust-cache -volume Cryptex1,SystemOS，完整资源准备流程提取 SystemTrustCache。Go 测试通过，实提文件 3287 字节，与 BuildManifest 核对后的原件逐字节一致。--system-extensions 在有匹配缓存时通过全部十二项真实容器核验，缺缓存时失败。签名测试、171 项离线回归、21 项资源测试、x64 构建通过。旧版提取器与 IPC 桥保存在 build/home224/previous，更新了 iNT/build 下的本地工具。尚未验证 WebKit 进程和 HTTPS。

@@ -534,7 +534,7 @@ static bool checkServiceJetsam() {
         iuwp::Mounts::Membership limits{};
         if (takeManagedLimits(ordinary, request, limits, 0, false) != LimitResult::ok ||
             defaultExtensions(ordinary, request)) return false;
-        request.poster = true;
+        request.systemExtension = true;
         if (takeManagedLimits(bytes, request, limits, 0, false) != LimitResult::ok ||
             !defaultExtensions(bytes, request) || limits.jetsamPriority != 30 ||
             limits.activeLimitFatal || !limits.inactiveLimitFatal) return false;
@@ -1967,24 +1967,31 @@ static bool checkBooleanEntitlementsSinglePass() {
 }
 
 // Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
-static int verifyPosters(std::filesystem::path root, std::filesystem::path data) {
+static int verifySystemExtensions(std::filesystem::path root, std::filesystem::path data, bool postersOnly) {
     using namespace iuwp;
     root = std::filesystem::canonical(root);
     data = std::filesystem::canonical(data);
     auto cache = codesign::BootTrust::open(root);
     if (!cache->matchesSystemLaunchProfile()) return 43;
-    for (const auto& provider : codesign::posterProviders) {
+    for (const auto& provider : codesign::systemExtensions) {
+        if (postersOnly && !provider.cryptexBundle.empty()) continue;
         std::string name(provider.executable);
-        std::string guest = std::string(codesign::extensionRoot) + name + ".appex/" + name;
+        std::string bundle = provider.cryptexBundle.empty() ? name : std::string(provider.cryptexBundle);
+        std::string guest = std::string(codesign::extensionRoot) + bundle + ".appex/" + name;
         auto bytes = readImage(root / guest.substr(1));
-        auto checked = codesign::bootSigning(parse(bytes, LoadMode::dynamic), bytes, cache.get());
-        if (!checked.allowsPosterProvider(guest, 1, provider.identifier) ||
-            checked.allowsPosterProvider(guest, 2, provider.identifier) ||
-            checked.allowsPosterProvider(guest, 1, "com.apple.Preferences") ||
-            checked.allowsPosterProvider(guest + ".old", 1, provider.identifier) ||
+        auto image = parse(bytes, LoadMode::dynamic);
+        auto checked = codesign::bootSigning(image, bytes, cache.get(), guest, root);
+        if (!provider.cryptexBundle.empty() &&
+            (codesign::bootSigning(image, bytes, cache.get()).member ||
+             codesign::bootSigning(image, bytes, cache.get(), guest).member ||
+             codesign::bootSigning(image, bytes, cache.get(), guest + ".old", root).member)) return 55;
+        if (!checked.allowsSystemExtension(guest, 1, provider.identifier) ||
+            checked.allowsSystemExtension(guest, 2, provider.identifier) ||
+            checked.allowsSystemExtension(guest, 1, "com.apple.Preferences") ||
+            checked.allowsSystemExtension(guest + ".old", 1, provider.identifier) ||
             checked.allowsSystemApplication(guest, 1) || checked.allowsSystemService(1)) return 51;
         checked.identity.cdHash[0] ^= 1;
-        if (checked.allowsPosterProvider(guest, 1, provider.identifier)) return 52;
+        if (checked.allowsSystemExtension(guest, 1, provider.identifier)) return 52;
         unsigned found = 0;
         for (const auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/PluginKitPlugin")) {
             if (!entry.is_directory()) continue;
@@ -2111,8 +2118,9 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "Plaintext framework signature checks failed\n";
         return 21;
     }
-    if (argc == 4 && std::wstring_view(argv[1]) == L"--poster-providers")
-        return verifyPosters(argv[2], argv[3]);
+    if (argc == 4 && (std::wstring_view(argv[1]) == L"--poster-providers" ||
+                      std::wstring_view(argv[1]) == L"--system-extensions"))
+        return verifySystemExtensions(argv[2], argv[3], std::wstring_view(argv[1]) == L"--poster-providers");
     if (argc == 4 && std::wstring_view(argv[1]) == L"--staged-apps")
         return verifyStagedApps(argv[2], argv[3]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--registered-apps")

@@ -168,14 +168,21 @@ inline bool eligibleForTccProfile(const Mounts& paths) {
         derBooleanEntitlement(identity.derEntitlements, "com.apple.private.security.storage.TCC");
 }
 
-// D27AP 24C69 PosterBoard providers on the immutable OS volume. Match
+// D27AP 24C69 providers on the immutable OS and SystemOS volumes. Match
 // the complete path, signed identifier and CDHash, never a job label.
-struct PosterProvider {
+struct SystemExtension {
     std::string_view executable, identifier;
     CdHash hash;
+    std::string_view cryptexBundle{};
 };
 inline constexpr std::string_view extensionRoot = "/System/Library/ExtensionKit/Extensions/";
-inline constexpr PosterProvider posterProviders[] = {
+inline constexpr SystemExtension systemExtensions[] = {
+    {"com.apple.WebKit.GPU", "com.apple.WebKit.GPU",
+     {0x79,0x2b,0xf6,0x48,0xb3,0x6b,0x26,0x51,0xe6,0x38,0x5d,0x7e,0x55,0x8e,0xa2,0x62,0x94,0xe2,0xbd,0xc1}, "GPUExtension"},
+    {"com.apple.WebKit.Networking", "com.apple.WebKit.Networking",
+     {0x4d,0xdf,0x1d,0x07,0xcf,0x0a,0xaa,0x10,0xd6,0x56,0xd7,0x2f,0x0d,0x9e,0xbf,0xbe,0xb7,0x84,0x18,0xbd}, "NetworkingExtension"},
+    {"com.apple.WebKit.WebContent", "com.apple.WebKit.WebContent",
+     {0xe8,0x98,0x1d,0xe4,0x3e,0xd6,0xae,0xac,0xed,0x5e,0xd1,0xc9,0x60,0x9a,0xd1,0x5c,0xc3,0xe3,0x4d,0x19}, "WebContentExtension"},
     {"AmbientPhotoFramePosterProvider", "com.apple.PhotosUIPrivate.PhotosAmbientPosterProvider",
      {0x5f,0xd2,0xd3,0xc3,0xdb,0xf2,0x0f,0x9d,0x90,0x32,0xc7,0x53,0xb0,0x56,0x11,0xe0,0x71,0x56,0x91,0x1f}},
     {"CalendarPosterExtension", "com.apple.mobilecal.CalendarPosterExtension",
@@ -195,14 +202,40 @@ inline constexpr PosterProvider posterProviders[] = {
     {"WidgetFaceExtension", "com.apple.WidgetFace.WidgetFaceExtension",
      {0x14,0xbf,0x6b,0xdd,0x07,0x0e,0x74,0x68,0x5b,0xf5,0xf7,0xe4,0x1b,0x1b,0x5c,0x82,0x37,0xca,0x4a,0x83}},
 };
-inline const PosterProvider* posterProvider(std::string_view path) {
+inline const SystemExtension* systemExtension(std::string_view path) {
     if (!path.starts_with(extensionRoot)) return nullptr;
     path.remove_prefix(extensionRoot.size());
     const auto split = path.find(".appex/");
-    if (split == path.npos || path.substr(0, split) != path.substr(split + 7)) return nullptr;
-    for (const auto& provider : posterProviders)
-        if (path.substr(0, split) == provider.executable) return &provider;
+    if (split == path.npos) return nullptr;
+    for (const auto& provider : systemExtensions) {
+        auto bundle = provider.cryptexBundle.empty() ? provider.executable : provider.cryptexBundle;
+        if (path.substr(0, split) == bundle && path.substr(split + 7) == provider.executable) return &provider;
+    }
     return nullptr;
+}
+
+// SystemOS is separately signed. Only its three pinned WebKit entry
+// points consult this cache, and only under the matching OS profile.
+inline std::optional<StaticTrustEntry> webKitMember(const fs::path& root, const CdHash& hash) {
+    constexpr std::array<uint8_t, 48> expected = {
+        0x57,0x69,0x10,0x3a,0x72,0x80,0x70,0xba,0xaf,0xdc,0x23,0x70,0x50,0xa0,0xf8,0x3e,
+        0x61,0xf9,0xf0,0x94,0x73,0xe0,0x6e,0xc1,0x13,0xff,0x73,0x16,0xd1,0x8b,0x75,0x8e,
+        0xc0,0xf4,0x4c,0x27,0xf7,0x69,0x39,0x80,0x4c,0xdf,0xe2,0x4a,0xe8,0x97,0x0a,0x2b,
+    };
+    inbox::Entry input;
+    LARGE_INTEGER length{};
+    if (!openMountedImage(root / "SystemTrustCache", input) ||
+        !GetFileSizeEx(input.handle, &length) || length.QuadPart != 3287) return {};
+    std::array<uint8_t, 3287> data{};
+    DWORD size = 0;
+    std::array<uint8_t, expected.size()> digest{};
+    if (!ReadFile(input.handle, data.data(), DWORD(data.size()), &size, nullptr) || size != data.size() ||
+        BCryptHash(BCRYPT_SHA384_ALG_HANDLE, nullptr, 0, data.data(), size,
+                   digest.data(), ULONG(digest.size())) < 0 || digest != expected) return {};
+    auto cache = StaticTrustIndex::parse(data, StaticTrustIndex::Volume::systemCryptex);
+    auto entry = cache ? cache->find(hash) : std::nullopt;
+    if (!entry || entry->hashType != 2 || entry->constraintCategory != 4 || entry->flags) return {};
+    return entry;
 }
 
 struct BootSigning {
@@ -244,8 +277,8 @@ struct BootSigning {
             return !container.empty() && signingIdentifier == app->identifier;
         return container.empty() || signingIdentifier == app->identifier;
     }
-    bool allowsPosterProvider(std::string_view path, uint32_t parent, std::string_view signingId) const {
-        const auto* provider = posterProvider(path);
+    bool allowsSystemExtension(std::string_view path, uint32_t parent, std::string_view signingId) const {
+        const auto* provider = systemExtension(path);
         constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
         return provider && parent == 1 && matchesSystemCategory(4) && embedded == EmbeddedLaunchPolicy::none &&
             (identity.flags & required) == required && !identity.serviceProxy &&
@@ -357,7 +390,8 @@ inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request,
         target.allowsSystemService(source.systemParent);
 }
 
-inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* cache = nullptr) {
+inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* cache = nullptr,
+                               std::string_view guest = {}, const fs::path& root = {}) {
     auto code = verifiedCodeDirectory(file);
     if (!code) return {};
     for (const auto& segment : image.segments)
@@ -365,6 +399,12 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
             segment.bytes > code->bytes - segment.offset)) return {};
     auto flags = bootStatusSigned | (code->flags & bootStatusAdHoc);
     auto entry = cache ? cache->member(code->hash) : std::nullopt;
+    if (const auto* provider = systemExtension(guest); provider && !provider->cryptexBundle.empty()) {
+        if (!cache || !cache->matchesSystemLaunchProfile() || root.empty() || provider->hash != code->hash)
+            return {};
+        entry = webKitMember(root, code->hash);
+        if (!entry) return {};
+    }
     if (entry) flags |= bootStatusPlatform | bootStatusValid;
     constexpr std::array<std::string_view, 7> checkedEntitlements = {
         panicCrashEntitlement,

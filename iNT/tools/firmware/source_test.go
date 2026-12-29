@@ -51,6 +51,9 @@ func TestStaticTrustCache(t *testing.T) {
 			}
 			a := archive{ReaderAt: bytes.NewReader(buf.Bytes()), size: int64(buf.Len())}
 			got, err := a.staticTrustCache("X")
+			if _, err := a.trustCache("Cryptex1,SystemTrustCache", "X"); err == nil {
+				t.Fatal("accepted base trust cache as SystemOS")
+			}
 			if (err == nil) != tc.valid || tc.valid && string(got) != data {
 				t.Fatal(got, err)
 			}

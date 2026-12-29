@@ -314,14 +314,21 @@ func (a *archive) volume(component, device string) (*io.SectionReader, error) {
 }
 
 func (a *archive) staticTrustCache(device string) ([]byte, error) {
-	file, expected, err := a.component("StaticTrustCache", device)
+	return a.trustCache("StaticTrustCache", device)
+}
+
+func (a *archive) trustCache(component, device string) ([]byte, error) {
+	if component != "StaticTrustCache" && component != "Cryptex1,SystemTrustCache" {
+		return nil, fmt.Errorf("unsupported trust cache %s", component)
+	}
+	file, expected, err := a.component(component, device)
 	if err != nil {
 		return nil, err
 	}
 	const limit = 16 << 20
 	if len(expected) != sha512.Size384 || file.Flags&1 != 0 || file.UncompressedSize64 == 0 ||
 		file.UncompressedSize64 > limit || file.CompressedSize64 > limit || !file.Mode().IsRegular() {
-		return nil, fmt.Errorf("invalid StaticTrustCache member or missing SHA-384 digest")
+		return nil, fmt.Errorf("invalid %s member or missing SHA-384 digest", component)
 	}
 	f, err := file.Open()
 	if err != nil {
@@ -334,7 +341,7 @@ func (a *archive) staticTrustCache(device string) ([]byte, error) {
 	}
 	sum := sha512.Sum384(data)
 	if len(data) > limit || !bytes.Equal(sum[:], expected) {
-		return nil, fmt.Errorf("StaticTrustCache SHA-384 mismatch")
+		return nil, fmt.Errorf("%s SHA-384 mismatch", component)
 	}
 	return data, nil
 }

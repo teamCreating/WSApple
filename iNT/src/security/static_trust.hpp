@@ -57,10 +57,11 @@ class StaticTrustIndex {
     }
 
 public:
-    static std::optional<StaticTrustIndex> parse(Bytes input) {
+    enum class Volume { system, systemCryptex };
+    static std::optional<StaticTrustIndex> parse(Bytes input, Volume volume = Volume::system) {
         auto sequence = derField(input, 0x30);
         if (!sequence || !input.empty() || !identifier(*sequence, "IM4P") ||
-            !identifier(*sequence, "trst") || !derField(*sequence, 0x16)) return {};
+            !identifier(*sequence, volume == Volume::system ? "trst" : "trcs") || !derField(*sequence, 0x16)) return {};
         auto payload = derField(*sequence, 0x04);
         if (!payload || !sequence->empty() || payload->size() < headerBytes ||
             little32(payload->data()) != 2) return {};

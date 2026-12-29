@@ -317,6 +317,13 @@ def populate(args):
     paths = {program for _, program in jobs}
     metadata = supporting_files(paths) | launch_plists(database, jobs)
     if full and build == "24C69" and args.device.lower() == "d27ap":
+        system_cache = root / "SystemTrustCache"
+        if not system_cache.resolve().is_relative_to(root):
+            raise ValueError("SystemTrustCache outside boot root")
+        if not system_cache.exists():
+            subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
+                            "Cryptex1,SystemOS", "-static-trust-cache", "-out",
+                            str(system_cache), str(args.ipsw)], check=True)
         for group in ("Frameworks", "PrivateFrameworks"):
             base = f"System/Library/{group}"
             metadata.update(framework_metadata(base, os_listing(args, base)))
