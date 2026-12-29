@@ -109,16 +109,18 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 iDroid 默认跳过 Setup，关闭客体锁屏，由 SpringBoard 直接进入主屏幕。准备器在独立数据卷写入 `com.apple.purplebuddy.plist` 的完成标记和 `ForceNoBuddy`，在 `Managed Preferences/mobile/com.apple.springboard.plist` 设置 `SBDontLockEver`。日常入口会同步这些标记，保留已有语言、地区和迁移记录。新卷默认使用 `en-US` 和 `en_US`。这些设置不影响 Windows 锁屏。
 
-Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。核对报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 可确认偏好已准备，实际显示仍需查看窗口。需要测试设置向导时，给 `phase5a.py` 指定 `--boot-mode manual`。`--boot-mode reuse-data` 只核对配置，不补写偏好。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
+Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 表示本次已准备偏好，实际显示仍需查看窗口。完整设置向导使用独立新卷和 `--service-profile full --boot-mode manual`。单独指定 `--boot-mode manual` 会保留 iDroid 的精简服务，仅用于诊断。完整服务验收可在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
 
-iDroid 新卷在 `Managed Preferences/mobile/.GlobalPreferences.plist` 中设置 `CAEnableDeepFramebuffer=false`，让 Core Animation 使用显示出口支持的 BGRA8。日常入口复用已标记的旧卷时只补缺少的键，保留已有选择和其他偏好。Phase 5A 的 `reuse-data` 不修改显示偏好。此设置独立于跳过 Setup 和主屏诊断。
+新卷在 `iUWP/ios-boot-mode` 记录选择。日常入口复用 `manual` 或 `diagnostic-home` 卷时保留原有向导和锁屏状态。旧版已标记 iDroid 卷缺少模式文件时，日常入口继续按默认主屏配置同步。日常入口也会恢复缺失的服务覆盖项，清理上游已重新启用的旧禁用项。`--boot-mode reuse-data` 仅检查原有配置，不补写。报告的 `idroidVolumeMode` 是创建时的模式，历史卷可能为 `null`。`idroidSetupFlags` 列出启动前实际存在的布尔值，空字典表示没有读到这些标记。
+
+iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.apple.arkit.planeEstimation.mlOnANEDevices=false`，保留已有选择。托管 `com.apple.coreanimation.plist` 设置 `CAEnableMedina=false`。默认主屏模式还会清理旧版强制纯色时钟和灵动岛填充选项。新卷准备容器、缓存、日志和空的 `keybags/persona.kb` 用户清单，保留已有 persona。固件提供 UTC 数据且客体尚未设置本地时区时，会话用虚拟链接提供 UTC。不会在 Windows 创建符号链接。
 
 **Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主在已验证的 PID 1 提交 `posix_spawn` 时，通过代理参数、XPC 服务名或唯一直接路径识别任务。禁用项在分配 PID 和创建 Worker 前拒绝。其余有触发限制的任务按以下规则判断。
 
 - 仅对 UUID 匹配的 24C69 launchd，按实际映射基址只读检查待启动任务链表。要求标签完整匹配、PID 尚未分配、匹配唯一且链表有效。每次请求独立判断，控制台日志和 `--trace` 开关不影响决策。
 - 只取消该任务已裁掉的 speculative、semaphore 或 xpc event。后续 Mach 请求、事件发布者和显式启动照常放行。未知版本、找不到唯一任务或无法读取原因时放行，禁用清单仍生效。
 - 如启动原因仍是先前的主动触发，但当前任务的受监视端口已有消息，放行这次请求以便服务接收。宿主只查询队列深度，保留原消息及顺序。`phase5a.json` 的 `servicePolicyDemand` 按标签记录这类放行次数。
-- 原版 launchd 仍可重试。fitcore 的推送端点和 spaceattributiond 的设备树条件仅在离线任务字典中调整，客体注册表保持原样。
+- 原版 launchd 仍可重试。`servicePlan.offlineOnlyRegistryChanges` 列出仅在离线任务字典中调整的项，24C69 涉及 fitcore 的推送端点和 spaceattributiond 的设备树条件。客体注册表保持原样。`hardwareRejectedServices` 记录 launchd 导入时明确返回错误 138 的服务和第一条日志行号。
 
 检查 `phase5a.json` 中的 `servicePolicyActivations`。值为 `24C69` 表示匹配到已支持的布局，`unsupported` 表示只执行禁用清单。按服务查看 `servicePolicyRemoved`（拒绝）、`servicePolicyDeferred`（延后）和 `servicePolicyUnresolved`（原因未确定而放行）。这些字段按请求计数，同一服务可能重复请求。`ignoredServiceOverrides` 记录 launchd 忽略的禁用覆盖。
 
@@ -259,7 +261,7 @@ SpringBoard 也会发出 92 字节的同步 `0x9c42`，在消息头指定一次�
 
 在 24C69 上，`iNT/tools/firmware/phase5a.paths` 是已有系统根及 `uikit.paths`、`home.paths` 以外的补充清单，含设备服务、SpringBoard 资源、原版 Spotlight 和“设置”。`-paths` 只提取目录顶层普通文件，此清单没有覆盖整套固件。可用 `$files = Get-Content iNT/tools/firmware/phase5a.paths` 及 `./build/iuwp-firmware.exe -paths -out build/ios-5a-extra $ipsw @files` 提取到新的临时目录，再按相对路径补充同一版本的只读测试根。另从同版 OS Cryptex 补充 `pkd` 依赖的 `PlugInKitDaemon` 二进制：`./build/iuwp-firmware.exe -device d27ap -volume 'Cryptex1,SystemOS' -paths -out build/ios-5a-extra/System/Cryptexes/OS $ipsw System/Library/PrivateFrameworks/PlugInKitDaemon.framework`。若 backboardd 在查询 `com.apple.wirelessperception.session` 后等待，检查 user/501 域的 wirelessperceptiond 是否真正启动并返回消息。加入该可执行文件后需使用新的诊断目录，避免沿用缺失任务清单。
 
-`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建空的 `root/Library/Preferences`、`mobile/Library/MobileContainerManager`、`mobile/Library/Caches`、`boot`、`keybags`、`run` 和 `tmp`。由 launchd 自行创建 utmpx，移动用户的偏好目录仍交给原版服务创建。容器管理服务有时早于 SpringBoard 启动，需有缓存父目录才能创建自己的子目录。由客体生成容器、应用索引、测试会话和 persona 清单。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
+`--prepare-log-dirs` 在新卷创建 `db/diagnostics`、`db/uuidtext`、`log/com.apple.xpc.launchd` 和 `logs`。`--prepare-user-dirs` 创建 `root/Library/Preferences`、`mobile/Library/MobileContainerManager`、`mobile/Library/Caches`、`boot`、`keybags`、`run` 和 `tmp`。iDroid 新卷自动执行这两项，完整服务卷按参数选择。由 launchd 自行创建 utmpx。容器管理服务有时早于 SpringBoard 启动，需有缓存父目录才能创建自己的子目录。由客体生成容器、应用索引和测试会话。虚拟数据卷使用宿主文件系统，没有 iOS 硬件加密。只用于隔离的测试数据。报告记录目录和私有桥摘要。原始日志、数据卷和固件留在本机。
 
 排查 LaunchServices 时先核对 `ContainerManagerCommon.framework/User.plist` 及同目录引用的配置。24C69 上缺少配置会使容器服务返回错误 149，lsd 随后因取不到用户容器而中止。若容器服务进入 ICU 后在 libc++abi 的 LDRAA 指令中断，请重新运行构建脚本并执行 `tests/cache.py Cache.test_auth_page`，确认使用了配套的 Unicorn 和客体探针。
 

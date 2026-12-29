@@ -19,6 +19,13 @@ PRESERVE = frozenset(RULES["core"] + RULES["eager"])
 SENTINEL = "usr/libexec/AuthenticationServicesAgent"
 # Wire format shared with src/darwin/service_policy.hpp.
 REMOVE, SPECULATIVE, SEMAPHORE, EVENT = 1, 2, 4, 8
+BOOT_MODE = "iUWP/ios-boot-mode"
+DATA_DIRS = (
+    "tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
+    "containers/Bundle/Application", "mobile/Library/Preferences", "mobile/Library/Caches",
+    "mobile/Media", "root/Library/Preferences", "root/Library/Caches", "db/timezone",
+    "run/lockdown", "logs/CrashReporter", "installd/Library/Caches", "keybags",
+)
 
 
 def program(job):
@@ -65,13 +72,31 @@ def disabled_database(previous):
     return result
 
 
-def merge_preferences(data, relative, values, *, defaults=None, create_only=False):
-    """Update only owned settings on an isolated, locked iDroid data volume."""
+def volume_path(data, relative):
     path = data / relative
-    if not path.resolve().is_relative_to(data.resolve()):
-        raise ValueError(f"preferences outside the data volume: {relative}")
+    resolved, base = path.resolve(), data.resolve()
+    if resolved != base / relative or not resolved.is_relative_to(base):
+        raise ValueError(f"unexpected redirected data path: {relative}")
+    return path
+
+
+def volume_mode(data):
+    """Old iDroid volumes have no record of the original Setup selection."""
+    path = volume_path(data, BOOT_MODE)
+    if not os.path.lexists(path):
+        return None
+    if path.is_file() and path.stat().st_size <= 32:
+        mode = path.read_text(encoding="ascii").strip()
+        if mode in ("manual", "skip-setup", "diagnostic-home"):
+            return mode
+    raise ValueError("invalid iDroid boot mode marker")
+
+
+def merge_preferences(data, relative, values, *, defaults=None, create_only=False, remove=(), retire_true=(),
+                      fmt=plistlib.FMT_BINARY):
+    """Update only owned settings on an isolated, locked iDroid data volume."""
+    path = volume_path(data, relative)
     prefs = {}
-    fmt = plistlib.FMT_BINARY
     if os.path.lexists(path):
         if not path.is_file() or path.stat().st_size > 4 << 20:
             raise ValueError(f"invalid preferences: {relative}")
@@ -81,9 +106,14 @@ def merge_preferences(data, relative, values, *, defaults=None, create_only=Fals
         prefs = plistlib.loads(content)
         if not isinstance(prefs, dict):
             raise ValueError(f"preferences must be a dictionary: {relative}")
-        if not content.startswith(b"bplist00"):
-            fmt = plistlib.FMT_XML
-    updated = {**(defaults or {}), **prefs, **values}
+        fmt = plistlib.FMT_BINARY if content.startswith(b"bplist00") else plistlib.FMT_XML
+    updated = {**(defaults or {}), **prefs}
+    for key in remove:
+        updated.pop(key, None)
+    for key in retire_true:
+        if updated.get(key) is True:
+            del updated[key]
+    updated.update(values)
     if updated == prefs and all(type(prefs[key]) is type(value) for key, value in values.items()):
         return False
     payload = plistlib.dumps(updated, fmt=fmt, sort_keys=False)
@@ -96,9 +126,22 @@ def merge_preferences(data, relative, values, *, defaults=None, create_only=Fals
 
 
 def seed_display_preferences(data):
-    """iDroid seedManagedGlobalPrefs. The system display accepts 8-bit BGRA."""
-    return merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
-                             defaults={"CAEnableDeepFramebuffer": False})
+    """Keep explicit global choices. This virtual device has no Medina display pipe."""
+    changed = merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
+                                defaults={"CAEnableDeepFramebuffer": False,
+                                          "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+    animation = merge_preferences(data, "Managed Preferences/mobile/com.apple.coreanimation.plist",
+                                  {"CAEnableMedina": False})
+    return changed or animation
+
+
+def seed_data_volume(data):
+    """fwprep's directory skeleton and initial persona. Keep any guest-created users."""
+    for relative in DATA_DIRS:
+        volume_path(data, relative).mkdir(parents=True, exist_ok=True)
+    return merge_preferences(data, "keybags/persona.kb", {
+        "UsePersonaManifestVersion": 1, "UsePersonaGenerationID": 1, "UserPersonaDictionary": {},
+    }, create_only=True)
 
 
 def compile_plan(root, folder):
@@ -111,6 +154,7 @@ def compile_plan(root, folder):
     buckets = {k: [] for k in ("core", "eager", "startup", "onDemand", "disabled", "missingCryptex")}
     records = {}
     programs = {}
+    offline_only = {}
     for key, job in jobs.items():
         if not isinstance(job, dict):
             continue
@@ -136,6 +180,13 @@ def compile_plan(root, folder):
                 flags |= SEMAPHORE
             if "LaunchEvents" in job and "LaunchEvents" not in entry:
                 flags |= EVENT
+            # The host TSV can filter activation reasons, but cannot express
+            # a change to the guest's hardware predicates or Mach registry.
+            if "_LimitLoadToDeviceTree" in job and "_LimitLoadToDeviceTree" not in entry:
+                offline_only.setdefault(label, []).append("_LimitLoadToDeviceTree")
+            if isinstance(job.get("MachServices"), dict):
+                for name in job["MachServices"].keys() - entry["MachServices"].keys():
+                    offline_only.setdefault(label, []).append("MachServices/" + name)
         buckets[bucket].append(label)
         # An ambiguous label must satisfy every matching definition.
         records[label] = records.get(label, flags) & flags
@@ -153,6 +204,7 @@ def compile_plan(root, folder):
             stream.write(f"{flags}\t{label}\t{path}\n")
     summary = dict(revision=RULES["revision"], appCryptex=cryptex, originalEntries=len(jobs),
                    retainedEntries=len(kept), disabledLabels=len(DISABLED),
+                   offlineOnlyRegistryChanges=offline_only,
                    matchedDisabledLabels=len(set(buckets["disabled"])),
                    absentDisabledLabels=sorted(DISABLED - programs.keys()),
                    absentPreservedLabels=sorted(PRESERVE - programs.keys()),
@@ -169,7 +221,7 @@ def compile_plan(root, folder):
 
 def prepare_session(root, data, policy):
     """Prepare the direct launcher without keeping a Python supervisor alive."""
-    from phase5a import configure_services, lock_system_data, seed_idroid_home
+    from phase5a import configure_services, lock_system_data, prepare_idroid_data, prepare_initial_directories
     root, data, policy = root.resolve(), data.resolve(), policy.absolute()
     if data.is_relative_to(root) or root.is_relative_to(data):
         raise ValueError("iDroid data must be separate from the firmware")
@@ -183,26 +235,11 @@ def prepare_session(root, data, policy):
             raise ValueError("firmware has no matching iPhone services")
         data.mkdir(parents=True, exist_ok=True)
         reuse = any(data.iterdir())
-        configure_services(root, data, "idroid", reuse)
-        seed_idroid_home(root, data)
-        seed_display_preferences(data)
-        if reuse:
-            # Like fwprep job, remove obsolete overrides on the marked iDroid
-            # volume only. The separate Phase 5A reuse-data probe stays read-only.
-            db = data / "db/com.apple.xpc.launchd/disabled.plist"
-            old = plistlib.loads(db.read_bytes())
-            updated = disabled_database(old)
-            if updated != old:
-                with tempfile.NamedTemporaryFile(dir=db.parent, delete=False) as staged:
-                    temporary = Path(staged.name)
-                    staged.write(plistlib.dumps(updated, fmt=plistlib.FMT_XML))
-                try:
-                    temporary.replace(db)
-                finally:
-                    temporary.unlink(missing_ok=True)
-            migrated = db.with_name("disabled.migrated")
-            if not os.path.lexists(migrated):
-                migrated.touch(exist_ok=False)
+        mode = volume_mode(data) if reuse else "skip-setup"
+        if not reuse:
+            prepare_initial_directories(root, data, logs=True, users=True)
+        configure_services(root, data, "idroid", reuse, sync_overrides=True)
+        prepare_idroid_data(root, data, mode or "skip-setup", reuse)
         with policy.open("xb") as stream:
             stream.write((Path(work) / "idroid-services.tsv").read_bytes())
 

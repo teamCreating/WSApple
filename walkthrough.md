@@ -4148,3 +4148,11 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 日常启动和 Phase 5A 新卷共用 iDroid 的主屏偏好。将 Setup 标记为已完成，设置 ForceNoBuddy，按固件版本补充迁移记录，通过托管 SpringBoard 偏好设置 SBDontLockEver 和 SBDisableHomeButtonDoublePress。保留原版 SpringBoard 的主屏启动流程，不更改签名固件或 Windows 锁屏。
 - 日常入口复用已标记的独立卷时同步上述标记，保留原语言、地区、迁移历史和其他偏好。新卷采用 iDroid 的 en-US 和 en_US。保留 Phase 5A 显式 manual、只读 reuse-data 和 full 原有行为。未默认启用主屏诊断选项。
 - 82 项 Phase 5A 和 15 项启动验收离线测试通过。在临时目录用 24C69 固件清单连续准备两次，Setup、迁移、SpringBoard 和显示偏好逐字节一致。未做冷启动，主屏实际显示和交互尚未验证。
+
+## 2026-12-30 00:21:54 UTC+08:00 | P2 · 统一 iDroid 数据卷准备和客体时区
+
+- 按 tiann/iDroid f8799cc 的 fwprep 补齐新卷容器、用户缓存、日志、时区目录和初始 persona 清单。日常入口与 Phase 5A 自动执行相同的新卷准备，保留 24C69 的 DarwinDirectory 来源校验。已有用户清单、语言、地区和迁移历史继续保留。没有迁移记录时要求固件提供构建号。
+- 托管全局偏好补齐 BGRA8 和 ARKit 无 ANE 的默认值，托管 Core Animation 关闭 Medina。默认主屏配置清理旧版时钟和灵动岛填充覆盖。通过启动会话共享的虚拟链接选择 UTC，已有客体时区优先，UTC 默认位不写入持久化格式，不创建宿主符号链接。
+- 新 iDroid 卷保存创建时的启动模式，日常入口复用手动 Setup 和诊断卷时保留向导选择。无模式标记的旧 iDroid 卷日常入口沿用默认主屏策略。旧服务覆盖库可按现行清单补全并清除已恢复项。Phase 5A 的 reuse-data 不补写，报告区分模式和实际的三个 Setup 标记。
+- 报告单列仅在离线清单调整的注册项和 launchd 硬件拒绝。保留签名固件和原版注册路径，spaceattributiond 的设备树条件及 fitcore 的推送端点仍未在客体注册时调整。
+- x64 宿主编译、24C69 --check-system、原生内存及虚拟时区测试通过。Python 离线测试通过 167 项 Phase 5A 和启动相关测试、1 项模块检查、2 项根入口测试。临时卷使用真实 24C69 清单，日常入口连续两次准备与替身拦截的 Phase 5A 默认入口生成 51 个目录、11 个文件和相同策略。核对原始 launchd.plist 及独立签名摘要不变。未运行 iOS 冷启动，未验证主屏、交互或资源降幅。

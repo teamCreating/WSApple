@@ -1723,6 +1723,9 @@ class BootEvidence(unittest.TestCase):
                       "service-policy demand=com.apple.liveactivitiesd\n"
                       "service-policy label=com.apple.pfd removed=1 deferred=0\n"
                       "service-policy label=com.apple.other removed=0 deferred=8\n"
+                      "com.apple.xpc.launchd|boot (user/501/com.apple.spaceattributiond) <Error>: "
+                      "Could not import service from caller: path = /jobs/storage.plist, "
+                      "caller = launchd[1], error = 138: Service cannot be loaded on this hardware\n"
                       "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
         checked = phase5a.inspect_boot(self.evidence, [UUID])
         self.assertTrue(checked["servicePolicyEnabled"])
@@ -1731,6 +1734,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(checked["servicePolicyDemand"], {"com.apple.liveactivitiesd": 1})
         self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
         self.assertEqual(checked["servicePolicyDeferred"], {"com.apple.other": 1})
+        self.assertEqual(list(checked["hardwareRejectedServices"]), ["com.apple.spaceattributiond"])
         self.assertTrue(checked["idleExitEnabled"])
         self.assertEqual(checked["idleExitRequests"], 1)
         self.assertEqual(checked["idleExitReaps"][0]["pid"], 44)
@@ -1767,8 +1771,19 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse((data / "preferences/FeatureFlags/Domain/IconServices.plist").exists())
         direct = self.folder / "daily"
         idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
-        for path in report["skipSetupPrefs"]:
-            self.assertEqual((data / path).read_bytes(), (direct / path).read_bytes())
+        self.assertTrue(report["preparedPersona"])
+        self.assertEqual(report["idroidVolumeMode"], "skip-setup")
+        self.assertEqual(report["idroidSetupFlags"], {
+            "SetupDone": True, "SetupFinishedAllSteps": True, "ForceNoBuddy": True})
+        self.assertEqual(plistlib.loads((data / "keybags/persona.kb").read_bytes()), {
+            "UsePersonaManifestVersion": 1, "UsePersonaGenerationID": 1, "UserPersonaDictionary": {},
+        })
+        for path in ("containers/Bundle/Application", "containers/Shared/SystemGroup",
+                     "db/timezone", "run/lockdown", "logs/CrashReporter", "installd/Library/Caches"):
+            self.assertTrue((data / path).is_dir() and (direct / path).is_dir())
+        def manifest(volume):
+            return {p.relative_to(volume): p.read_bytes() for p in volume.rglob("*") if p.is_file()}
+        self.assertEqual(manifest(data), manifest(direct))
 
     def test_idroid_explicit_manual_and_reuse_preserve_setup_and_signed_registry(self):
         config = self.root / "System/Library/xpc/launchd.plist"
@@ -1783,11 +1798,13 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(report["serviceProfile"], "idroid")
         self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
         self.assertFalse(report["preparedIdroidHome"])
+        self.assertEqual(report["idroidVolumeMode"], "manual")
         self.assertEqual(set(report["disabledJobs"]), {"com.apple.pfd", "com.apple.wifip2pd"})
         data = self.evidence / "var"
         self.assertTrue(report["preparedBGRA8"])
         display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
-        self.assertEqual(plistlib.loads(display.read_bytes()), {"CAEnableDeepFramebuffer": False})
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "CAEnableDeepFramebuffer": False, "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
         overrides = data / "db/com.apple.xpc.launchd/disabled.plist"
         original = overrides.read_bytes()
         self.assertEqual(plistlib.loads(original), dict.fromkeys(idroid_services.DISABLED, True))
@@ -1810,15 +1827,26 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertFalse(reused["preparedBGRA8"])
         self.assertFalse(reused["preparedIdroidHome"])
+        self.assertEqual(reused["idroidVolumeMode"], "manual")
+        self.assertEqual(reused["idroidSetupFlags"], {})
         self.assertFalse((data / "mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
         self.assertFalse((data / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
         self.assertEqual(display.read_bytes(), old)
+        idroid_services.prepare_session(self.root, data, self.folder / "manual-daily.tsv")
+        self.assertFalse((data / "mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        self.assertFalse((data / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
+        (data / idroid_services.BOOT_MODE).write_text("unknown", encoding="ascii")
+        with self.assertRaisesRegex(ValueError, "boot mode marker"):
+            idroid_services.prepare_session(self.root, data, self.folder / "invalid.tsv")
         overrides.write_bytes(plistlib.dumps({}))
         with self.assertRaises(ValueError):
             phase5a.configure_services(self.root, data, "idroid", True)
         self.assertEqual(config.read_bytes(), raw)
 
     def test_idroid_direct_preparation_isolated_and_repeatable(self):
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
         config = self.root / "System/Library/xpc/launchd.plist"
         config.parent.mkdir(parents=True)
         config.write_bytes(plistlib.dumps(dict(LaunchDaemons={
@@ -1842,18 +1870,28 @@ class BootEvidence(unittest.TestCase):
         prepare(self.root, data, policy)
         self.assertIn("12\tcom.apple.mobiletimerd\t", policy.read_text())
         display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
-        self.assertEqual(plistlib.loads(display.read_bytes()), {"CAEnableDeepFramebuffer": False})
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "CAEnableDeepFramebuffer": False, "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
+        animation = display.with_name("com.apple.coreanimation.plist")
+        self.assertEqual(plistlib.loads(animation.read_bytes()), {"CAEnableMedina": False})
+        animation.write_bytes(plistlib.dumps({"CAEnableMedina": True, "custom": 7}))
+        persona = data / "keybags/persona.kb"
+        existing = plistlib.dumps({"UsePersonaGenerationID": 9, "UserPersonaDictionary": {"existing": True}})
+        persona.write_bytes(existing)
         display.write_bytes(plistlib.dumps({"custom": "value"}))
         buddy = data / "mobile/Library/Preferences/com.apple.purplebuddy.plist"
         buddy.write_bytes(plistlib.dumps({"SetupDone": False, "Language": "zh-Hans", "Locale": "zh_CN"}))
         springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
-        springboard.write_bytes(plistlib.dumps({"custom": "keep"}))
+        springboard.write_bytes(plistlib.dumps({"custom": "keep", "SBDisallowGlassTime": True,
+                                               "SBAlwaysRenderSystemApertureFillOnGPU": True}))
         migration = buddy.with_name("com.apple.migration.plist")
         previous = plistlib.dumps({"LastSystemVersion": "prior"})
         migration.write_bytes(previous)
         db = data / "db/com.apple.xpc.launchd/disabled.plist"
         before = plistlib.loads(db.read_bytes())
-        db.write_bytes(plistlib.dumps({**before, "com.apple.cloudd": True, "custom": True}))
+        db.write_bytes(plistlib.dumps({**before, "com.apple.pfd": False, "com.apple.cloudd": True, "custom": True}))
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            phase5a.configure_services(self.root, data, "idroid", True)
         second = self.folder / "next.tsv"
         prepare(self.root, data, second)
         updated = plistlib.loads(buddy.read_bytes())
@@ -1862,11 +1900,26 @@ class BootEvidence(unittest.TestCase):
         managed = plistlib.loads(springboard.read_bytes())
         self.assertIs(managed["SBDontLockEver"], True)
         self.assertEqual(managed["custom"], "keep")
+        self.assertNotIn("SBDisallowGlassTime", managed)
+        self.assertNotIn("SBAlwaysRenderSystemApertureFillOnGPU", managed)
+        self.assertEqual(persona.read_bytes(), existing)
+        self.assertEqual(plistlib.loads(animation.read_bytes()), {"CAEnableMedina": False, "custom": 7})
         self.assertEqual(migration.read_bytes(), previous)
-        self.assertEqual(plistlib.loads(display.read_bytes()), {"custom": "value", "CAEnableDeepFramebuffer": False})
+        self.assertEqual(plistlib.loads(display.read_bytes()), {
+            "custom": "value", "CAEnableDeepFramebuffer": False,
+            "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
         self.assertTrue(display.read_bytes().startswith(b"<?xml"))
         self.assertEqual(policy.read_bytes(), second.read_bytes())
         self.assertEqual(plistlib.loads(db.read_bytes()), {**before, "custom": True})
+        db.unlink()
+        db.with_name("disabled.migrated").unlink()
+        (data / idroid_services.BOOT_MODE).unlink()
+        self.assertIsNone(idroid_services.volume_mode(data))
+        prepare(self.root, data, self.folder / "legacy.tsv")
+        self.assertEqual(plistlib.loads(db.read_bytes()), before)
+        self.assertTrue(db.read_bytes().startswith(b"<?xml"))
+        self.assertTrue(db.with_name("disabled.migrated").is_file())
+        self.assertTrue(phase5a.idroid_setup_flags(data)["ForceNoBuddy"])
         (data / "iUWP/ios-service-profile").write_bytes(b"other")
         with self.assertRaises(ValueError):
             prepare(self.root, data, self.folder / "reject.tsv")
@@ -1875,8 +1928,10 @@ class BootEvidence(unittest.TestCase):
         data = self.folder / "old-volume"
         display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
         display.parent.mkdir(parents=True)
-        original = plistlib.dumps({"CAEnableDeepFramebuffer": True, "custom": 1}, fmt=plistlib.FMT_BINARY)
+        original = plistlib.dumps({"CAEnableDeepFramebuffer": True, "custom": 1,
+                                  "com.apple.arkit.planeEstimation.mlOnANEDevices": True}, fmt=plistlib.FMT_BINARY)
         display.write_bytes(original)
+        self.assertTrue(idroid_services.seed_display_preferences(data))
         self.assertFalse(idroid_services.seed_display_preferences(data))
         self.assertEqual(display.read_bytes(), original)
         original = plistlib.dumps(["bad"])
@@ -1884,6 +1939,18 @@ class BootEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             idroid_services.seed_display_preferences(data)
         self.assertEqual(display.read_bytes(), original)
+
+    def test_idroid_home_requires_build_unless_already_migrated(self):
+        data = self.folder / "data"
+        data.mkdir()
+        with self.assertRaisesRegex(ValueError, "ProductBuildVersion"):
+            phase5a.seed_idroid_home(self.root, data)
+        self.assertEqual(list(data.iterdir()), [])
+        migration = data / "mobile/Library/Preferences/com.apple.migration.plist"
+        migration.parent.mkdir(parents=True)
+        migration.write_bytes(plistlib.dumps({"LastSystemVersion": "previous"}))
+        phase5a.seed_idroid_home(self.root, data)
+        self.assertEqual(plistlib.loads(migration.read_bytes()), {"LastSystemVersion": "previous"})
 
     def test_idroid_iphone_launch_rules(self):
         self.assertEqual(len(idroid_services.DISABLED), 163)
@@ -1897,6 +1964,14 @@ class BootEvidence(unittest.TestCase):
         jobs["cryptex"] = dict(Label="demo", ProgramArguments=["/System/Cryptexes/App/foo"])
         jobs["invalid"] = "untouched"
         jobs["analyticsd"]["DisableAllowed"] = False
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+        summary = idroid_services.compile_plan(self.root, self.folder)
+        self.assertEqual(summary["offlineOnlyRegistryChanges"], {
+            "com.apple.spaceattributiond": ["_LimitLoadToDeviceTree"],
+            "com.apple.fitcore": ["MachServices/com.apple.aps.seymour"],
+        })
         plan = idroid_services.prune_jobs(jobs, False)
         self.assertNotIn("pfd", plan)
         self.assertNotIn("analyticsd", plan)

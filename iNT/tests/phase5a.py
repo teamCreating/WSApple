@@ -849,6 +849,22 @@ def seed_service_data(root, data):
     return directories
 
 
+def prepare_initial_directories(root, data, *, logs, users):
+    """On a fresh volume these parents must exist before the first daemons race to use them."""
+    log_dirs = ["db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"] if logs else []
+    user_dirs = []
+    if users:
+        user_dirs = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
+                     "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
+        if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
+            user_dirs.extend(("db/timezone/tz", "mobile/tmp"))
+    for directory in log_dirs + user_dirs:
+        (data / directory).mkdir(parents=True)
+    if users:
+        user_dirs.extend(seed_service_data(root, data))
+    return log_dirs, user_dirs
+
+
 def daemon_inventory(sysroot):
     """Group unambiguous firmware labels by executable availability."""
     with (sysroot / "System/Library/xpc/launchd.plist").open("rb") as source:
@@ -894,8 +910,8 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-def configure_services(root, data, profile, reuse):
-    """Only create local overrides on a fresh volume. Never edit a signed firmware file."""
+def configure_services(root, data, profile, reuse, *, sync_overrides=False):
+    """The daily launcher may reconcile an existing, marked iDroid volume."""
     marker = data / "iUWP/ios-service-profile"
     if reuse and os.path.lexists(marker) != (profile == "idroid"):
         raise ValueError("service profile does not match the data volume")
@@ -908,17 +924,26 @@ def configure_services(root, data, profile, reuse):
     jobs = {label: inventory[label] for label in sorted(labels & inventory.keys())}
     if not jobs:
         raise ValueError("no matching iDroid jobs in the supplied LaunchDaemons inventory")
-    override = data / "db/com.apple.xpc.launchd/disabled.plist"
+    relative = "db/com.apple.xpc.launchd/disabled.plist"
+    override = idroid_services.volume_path(data, relative)
     if reuse:
         if (not marker.resolve().is_relative_to(data) or not marker.is_file() or
                 marker.stat().st_size > 32 or marker.read_bytes().strip() != b"idroid"):
             raise ValueError("invalid iDroid service profile marker")
-        if (not override.resolve().is_relative_to(data) or not override.is_file()
-                or override.stat().st_size > 4 << 20):
-            raise ValueError("missing or invalid iDroid service overrides")
-        current = plistlib.loads(override.read_bytes())
-        if not isinstance(current, dict) or any(current.get(label) is not True for label in jobs):
-            raise ValueError("incomplete iDroid service overrides on reused volume")
+        if sync_overrides:
+            migrated = idroid_services.volume_path(data, "db/com.apple.xpc.launchd/disabled.migrated")
+            if os.path.lexists(migrated) and not migrated.is_file():
+                raise ValueError("invalid iDroid migration marker")
+            idroid_services.merge_preferences(data, relative, dict.fromkeys(labels, True),
+                                               remove=idroid_services.RULES["reenable"], fmt=plistlib.FMT_XML)
+            if not os.path.lexists(migrated):
+                migrated.touch(exist_ok=False)
+        else:
+            if not override.is_file() or override.stat().st_size > 4 << 20:
+                raise ValueError("missing or invalid iDroid service overrides")
+            current = plistlib.loads(override.read_bytes())
+            if not isinstance(current, dict) or any(current.get(label) is not True for label in jobs):
+                raise ValueError("incomplete iDroid service overrides on reused volume")
     else:
         marker.parent.mkdir(exist_ok=True)
         with marker.open("x", encoding="ascii") as stream:
@@ -2242,6 +2267,9 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         if "com.apple.xpc.launchd|" not in line or not (event := SERVICE.search(line)):
             continue
         label, pid, level, message = event.groups()
+        if (level == "Error" and message.startswith("Could not import service from caller: ") and
+                "caller = launchd[1], error = 138:" in message):
+            result.setdefault("hardwareRejectedServices", {}).setdefault(label, number)
         # Count launchd observations even for jobs outside the tracked set.
         # Proxy and service notices can both refer to the same exit.
         crash = None
@@ -2425,6 +2453,8 @@ def seed_idroid_home(root, data):
     """Mirror iPhone fwprep's completed Setup and managed SpringBoard defaults."""
     import idroid_services
     prefs = _setup_preferences(root, home=True)
+    if _MIGRATION_PREFS not in prefs and not os.path.lexists(data / _MIGRATION_PREFS):
+        raise ValueError("missing ProductBuildVersion for iDroid migration record")
     buddy = prefs[_BUDDY_PREFS]
     # Migrators may rewrite Setup's completion flags. Keep an existing locale
     # and migration history when upgrading a marked volume via the daily launcher.
@@ -2434,8 +2464,35 @@ def seed_idroid_home(root, data):
         idroid_services.merge_preferences(data, _MIGRATION_PREFS, prefs[_MIGRATION_PREFS], create_only=True)
     idroid_services.merge_preferences(data, _SPRINGBOARD_PREFS, {
         "SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True,
-    })
+    }, remove=("SBAlwaysRenderSystemApertureFillOnGPU",), retire_true=("SBDisallowGlassTime",))
     return sorted([*prefs, _SPRINGBOARD_PREFS])
+
+
+def prepare_idroid_data(root, data, mode, reuse=False):
+    """Shared by the daily launcher and new Phase 5A volumes, never measurement-only reuse."""
+    import idroid_services
+    if not reuse:
+        with (data / idroid_services.BOOT_MODE).open("x", encoding="ascii") as marker:
+            marker.write(mode + "\n")
+    persona = idroid_services.seed_data_volume(data)
+    home = seed_idroid_home(root, data) if mode == "skip-setup" else []
+    idroid_services.seed_display_preferences(data)
+    return home, persona
+
+
+def idroid_setup_flags(data):
+    """Read the actual pre-boot flags, including volumes that predate the mode marker."""
+    import idroid_services
+    path = idroid_services.volume_path(data, _BUDDY_PREFS)
+    if not os.path.lexists(path):
+        return {}
+    if not path.is_file() or path.stat().st_size > 4 << 20:
+        raise ValueError("invalid iDroid Setup preferences")
+    prefs = plistlib.loads(path.read_bytes())
+    if not isinstance(prefs, dict):
+        raise ValueError("invalid iDroid Setup preferences")
+    return {key: prefs[key] for key in ("SetupDone", "SetupFinishedAllSteps", "ForceNoBuddy")
+            if isinstance(prefs.get(key), bool)}
 
 
 def seed_skip_setup_prefs(root, data):
@@ -2631,23 +2688,9 @@ def main(argv=None):
                 if binary.is_file():
                     with binary.open("rb") as stream:
                         report[field] = file_digest(stream, "sha256").hexdigest()
-            if args.prepare_log_dirs:
-                for directory in ("db/diagnostics", "db/uuidtext", "log/com.apple.xpc.launchd", "logs"):
-                    (data / directory).mkdir(parents=True)
-                    report["preparedLogDirs"].append(directory)
-            if args.prepare_user_dirs:
-                # containermanagerd can start before SpringBoard creates the
-                # mobile cache parent. Let each service create its own children.
-                # cfprefsd opens root's preferences directory directly and
-                # launchd creates utmpx under run. Neither creates its parent.
-                directories = ["root/Library/Preferences", "mobile/Library/MobileContainerManager",
-                               "mobile/Library/Caches", "boot", "keybags", "run", "tmp"]
-                if (root / "usr/share/zoneinfo.default/+VERSION").is_file():
-                    directories.extend(("db/timezone/tz", "mobile/tmp"))
-                for directory in directories:
-                    (data / directory).mkdir(parents=True)
-                    report["preparedUserDirs"].append(directory)
-                report["preparedUserDirs"].extend(seed_service_data(root, data))
+            fresh_idroid = args.service_profile == "idroid" and not reuse_data
+            report["preparedLogDirs"], report["preparedUserDirs"] = prepare_initial_directories(
+                root, data, logs=args.prepare_log_dirs or fresh_idroid, users=args.prepare_user_dirs or fresh_idroid)
             report["preparedBGRA8"] = False
             if args.prepare_bgra8 or args.prepare_home_prefs:
                 destination = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
@@ -2686,14 +2729,30 @@ def main(argv=None):
             report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
             if args.service_profile == "idroid":
                 import idroid_services
-                if args.boot_mode == "skip-setup":
-                    report["skipSetupPrefs"] = seed_idroid_home(root, data)
-                    report["preparedSkipSetup"] = report["preparedIdroidHome"] = True
-                if not reuse_data and not report["preparedBGRA8"]:
-                    report["preparedBGRA8"] = idroid_services.seed_display_preferences(data)
+                if reuse_data:
+                    report["idroidVolumeMode"] = idroid_services.volume_mode(data)
+                else:
+                    mode = args.boot_mode or "diagnostic-home"
+                    report["idroidVolumeMode"] = mode
+                    home, persona = prepare_idroid_data(root, data, mode)
+                    report["preparedUserDirs"] = sorted(set(report["preparedUserDirs"]) | set(idroid_services.DATA_DIRS))
+                    report["preparedPersona"] = persona
+                    report["skipSetupPrefs"] = home
+                    report["preparedSkipSetup"] = report["preparedIdroidHome"] = bool(home)
+                    report["preparedBGRA8"] = True
+                try:
+                    report["idroidSetupFlags"] = idroid_setup_flags(data)
+                except (OSError, ValueError, plistlib.InvalidFileException):
+                    if not reuse_data:
+                        raise
+                    # An unreadable guest preference is not evidence of Setup
+                    # completion and must not block a measurement-only boot.
+                    report["idroidSetupFlags"] = None
                 report["servicePlan"] = idroid_services.compile_plan(root, folder)
                 note = ("iDroid iPhone service plan. The signed Apple cache remains intact. "
                         "Host decisions apply to recognized activation requests. Excluded from full-service acceptance.")
+                if report["idroidVolumeMode"] == "manual":
+                    note += " Manual Setup uses reduced services. Use --service-profile full for complete Setup coverage."
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             if args.disable_missing_jobs:
                 note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "

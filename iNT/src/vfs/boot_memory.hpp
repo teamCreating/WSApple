@@ -19,8 +19,9 @@
 namespace iuwp {
 // Private to one boot tree. Names are guest bytes, never host object names.
 struct BootMemory {
-    // Only the three fixed tzinit targets are representable. No guest
-    // pointers or host links cross process boundaries.
+    // Low three bits are tzinit's fixed links. The iDroid UTC fallback
+    // lives only in this session, outside the on-disk validTimezoneMask.
+    static constexpr LONG utcDefault = 8;
     LONG timezoneLinks;
     // Persistence coordination (per-boot, never serialized to disk).
     LONG persistedLoaded;

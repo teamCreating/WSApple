@@ -427,6 +427,51 @@ static void checkTimezoneLinks() {
         require(!userDir.error && !reader.setDataMode(userDir.value, 0700).error);
         reader.close(userDir.value);
     }
+    paths.systemData = root / "idroid";
+    paths.servicePolicy = root / "policy.tsv";
+    fs::create_directories(paths.systemData / "db/timezone");
+    constexpr auto local = "/var/db/timezone/localtime";
+    constexpr auto choice = "/var/db/timezone/zoneinfo/America/Los_Angeles";
+    {
+        Files missing;
+        missing.mount(paths);
+        missing.setDataIdentity(std::make_shared<BootMemory>(), {});
+        stat64_ info{};
+        require(!missing.timezoneLinkStatus(local, info));
+    }
+    require(bool(std::ofstream(root / "usr/share/zoneinfo.default/UTC") << "UTC"));
+    {
+        Files init, worker;
+        init.mount(paths);
+        auto shared = std::make_shared<BootMemory>();
+        init.setDataIdentity(shared, {});
+        auto child = paths;
+        child.servicePolicy.clear();
+        child.init = false;
+        child.systemParent = 1;
+        child.systemPid = 2;
+        worker.mount(child);
+        worker.setDataIdentity(shared, Mounts::Credentials{501, 501, 1, {501}});
+        std::string_view link;
+        stat64_ info{};
+        require(!worker.readLink(local, AT_FDCWD_, link).error && link == "/usr/share/zoneinfo/UTC");
+        require(worker.timezoneLinkStatus(local, info) && info.size == int64_t(link.size()));
+        auto fd = worker.open("/etc/localtime", 0);
+        require(!fd.error);
+        worker.close(fd.value);
+        require(!fs::exists(paths.systemData / "db/timezone/localtime"));
+        require(init.timezoneLink(choice, local).value == EEXIST_);
+        require(!init.change(Files::Change::unlink, local, AT_FDCWD_).error);
+        require(!worker.timezoneLinkStatus(local, info));
+        require(!init.timezoneLink(choice, local).error);
+    }
+    {
+        Files next;
+        next.mount(paths);
+        next.setDataIdentity(std::make_shared<BootMemory>(), {});
+        std::string_view link;
+        require(!next.readLink(local, AT_FDCWD_, link).error && link == choice);
+    }
     fs::remove_all(root);
 }
 

@@ -87,6 +87,13 @@ class Files {
         {"/private/var/db/timezone/localtime", "/var/db/timezone/zoneinfo/America/Los_Angeles",
          "/usr/share/zoneinfo.default/America/Los_Angeles", 4}
     };
+    static constexpr LONG localtimeMask = zones[2].bit | BootMemory::utcDefault;
+    static constexpr ZoneLink activeZone(ZoneLink zone, LONG active) {
+        if (zone.bit == zones[2].bit && (active & BootMemory::utcDefault))
+            return {zone.path, "/usr/share/zoneinfo/UTC", "/usr/share/zoneinfo.default/UTC",
+                    BootMemory::utcDefault};
+        return zone;
+    }
     std::shared_ptr<BootMemory> bootData;
     FILE_ID_INFO systemDataDirId{};
     bool hasSystemDataDirId = false;
@@ -428,6 +435,7 @@ private:
                 if (within(name, "/private/var/db/timezone")) {
                     const auto active = InterlockedCompareExchange(&bootData->timezoneLinks, 0, 0);
                     for (auto zone : zones) {
+                        zone = activeZone(zone, active);
                         if (!(active & zone.bit) || !within(name, zone.path)) continue;
                         if (link && link->empty() && name == zone.path) *link = zone.target;
                         name.replace(0, zone.path.size(), zone.resolved);
@@ -548,7 +556,9 @@ public:
         if (!systemTimezone || !bootData) return false;
         for (auto zone : zones) {
             if (path != zone.path && path != zone.path.substr(8)) continue;
-            if (!(InterlockedCompareExchange(&bootData->timezoneLinks, 0, 0) & zone.bit)) return false;
+            const auto active = InterlockedCompareExchange(&bootData->timezoneLinks, 0, 0);
+            zone = activeZone(zone, active);
+            if (!(active & zone.bit)) return false;
             out.mode = 0120777;
             out.ino = 0x747a0000u + zone.bit;
             out.nlink = 1;
@@ -570,6 +580,7 @@ public:
             if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) return {ENOTDIR_, true};
             BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return {EAGAIN_, true};
+            if (zone.bit == zones[2].bit && (bootData->timezoneLinks & localtimeMask)) return {EEXIST_, true};
             if (InterlockedOr(&bootData->timezoneLinks, zone.bit) & zone.bit) return {EEXIST_, true};
             persistDataIdentityLocked(true, true);
             return {0};
@@ -660,7 +671,8 @@ public:
                 if (path != zone.path && path != zone.path.substr(8)) continue;
                 BootMemory::FileLock lock(*bootData);
                 if (!lock.owner) return {EAGAIN_, true};
-                if (InterlockedAnd(&bootData->timezoneLinks, ~zone.bit) & zone.bit) {
+                const auto bits = zone.bit == zones[2].bit ? localtimeMask : zone.bit;
+                if (InterlockedAnd(&bootData->timezoneLinks, ~bits) & bits) {
                     persistDataIdentityLocked(true, true);
                     return {0};
                 }
@@ -851,6 +863,16 @@ public:
             BootMemory::FileLock lock(*bootData);
             if (lock.owner && !bootData->persistedLoaded) {
                 BootMemoryPersistence::load(mounts.systemData, *bootData, nullptr, true, trace);
+                // fwprep seeds /var/db/timezone/localtime before tzinit runs.
+                // Keep a saved guest choice and never create a Windows symlink.
+                if (systemTimezone && !mounts.servicePolicy.empty() && !(bootData->timezoneLinks & localtimeMask)) {
+                    std::wstring utc;
+                    if (!Mounts::resolve(mounts.sysroot, "usr/share/zoneinfo.default/UTC", utc)) {
+                        const auto attrs = GetFileAttributesW(utc.c_str());
+                        if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+                            InterlockedOr(&bootData->timezoneLinks, zones[0].bit | BootMemory::utcDefault);
+                    }
+                }
                 InterlockedExchange(&bootData->persistedLoaded, 1);
             }
         }
