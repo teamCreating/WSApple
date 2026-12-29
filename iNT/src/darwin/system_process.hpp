@@ -68,10 +68,18 @@ inline bool bootMetrics() {
 // Keep the software scanout diagnostic local to backboardd. Removing
 // the entire bridge also removes Metal from offscreen clients such as
 // PosterBoard, whose gallery requires a real device and command queue.
-inline bool softwareCompositor(std::string_view path) {
-    if (path != "/usr/libexec/backboardd") return false;
+inline bool cpuCompositorRequested() {
     wchar_t value[2]{};
     return GetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", value, 2) == 1 && value[0] == L'1';
+}
+inline bool softwareCompositor(std::string_view path) {
+    return path == "/usr/libexec/backboardd" && cpuCompositorRequested();
+}
+inline void forwardCompositorOption(std::wstring& environment, bool proxy) {
+    if (proxy && cpuCompositorRequested()) {
+        environment += L"IUWP_BOOT_CPU_COMPOSITOR=1";
+        environment.push_back(0);
+    }
 }
 
 // Per lsd image, never a source for guest file or index lookups. Reopening
@@ -468,8 +476,33 @@ inline Result verifyContainerMetadata(const std::filesystem::path& dataRoot, std
     return {0};
 }
 
+// ExtensionKit may start with the mobile account's inherited HOME or
+// none at all. Scope it to the MAC container before passing the environment
+// to the worker. Never redirect an explicit, different private home.
+inline bool preparePluginHome(std::vector<std::string>& env, std::string_view container, bool trace = false) {
+    if (!mobile::pluginContainer(container)) return false;
+    std::string* home = nullptr;
+    bool scoped = false;
+    for (auto& item : env) {
+        std::string_view value(item);
+        if (!value.starts_with("HOME=")) continue;
+        if (home) return false;
+        home = &item;
+        value.remove_prefix(5);
+        if (value.ends_with('/')) value.remove_suffix(1);
+        scoped = value == container || value == container.substr(sizeof("/private") - 1);
+        if (!scoped && value != "/var/mobile" && value != "/private/var/mobile") return false;
+    }
+    if (trace) std::fprintf(stderr, " plugin-home=%s", !home ? "missing" : scoped ? "plugin" : "mobile");
+    if (!home) env.push_back("HOME=" + std::string(container));
+    else if (!scoped) *home = "HOME=" + std::string(container);
+    else if (home->ends_with('/')) home->pop_back();
+    return true;
+}
+
 inline Result verifyPluginContainer(const std::filesystem::path& dataRoot, std::string_view container,
-                                    std::string_view identifier, const std::vector<std::string>& env) {
+                                    std::string_view identifier, const std::vector<std::string>& env,
+                                    bool trace = false) {
     if (!mobile::pluginContainer(container)) return {idroid::darwin::EINVAL_, true};
     bool home = false;
     for (std::string_view value : env) {
@@ -480,7 +513,9 @@ inline Result verifyPluginContainer(const std::filesystem::path& dataRoot, std::
         home = true;
     }
     if (!home) return {idroid::darwin::EACCES_, true};
-    return verifyContainerMetadata(dataRoot, container, identifier, {}, ContainerKind::plugin);
+    auto result = verifyContainerMetadata(dataRoot, container, identifier, {}, ContainerKind::plugin);
+    if (trace) std::fprintf(stderr, " plugin-metadata=%llu", (unsigned long long)result.value);
+    return result;
 }
 
 inline Result verifyApplicationContainerMetadata(const std::filesystem::path& dataRoot,
@@ -1618,7 +1653,7 @@ public:
                 !policy.systemService() || policy.replace || !wantsBootstrap || !state.posixCredentials ||
                 !state.launchPersona || !spawn_abi::mobileGroups(state.credentials) ||
                 !checked.allowsSystemExtension(guest, state.parent, policy.signingIdentifier) ||
-                verifyPluginContainer(dataRoot, policy.container, checked.identity.identifier, env).error)) {
+                verifyPluginContainer(dataRoot, policy.container, checked.identity.identifier, env, trace).error)) {
                 if (trace) std::fprintf(stderr, " unsupported-spawn-policy=system-extension");
                 return {EACCES_, true};
             }
@@ -1871,6 +1906,9 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
+        // A service proxy's destination becomes known only at SETEXEC.
+        // Pass the host option separately from the guest environment.
+        forwardCompositorOption(environment, proxy);
 
         if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
             environment += L"IUWP_BOOT_CPU_HEADROOM=1";

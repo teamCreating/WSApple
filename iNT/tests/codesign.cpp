@@ -492,7 +492,12 @@ static bool checkSpawnPolicyLayout() {
 static bool checkSystemMetalCapabilities() {
     using namespace iuwp;
     // This test runs in a private child environment.
-    if (!SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"1") ||
+    if (!SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"1")) return false;
+    std::wstring helper;
+    system_process::forwardCompositorOption(helper, false);
+    if (!helper.empty()) return false;
+    system_process::forwardCompositorOption(helper, true);
+    if (helper != std::wstring(L"IUWP_BOOT_CPU_COMPOSITOR=1") + L'\0' ||
         !system_process::softwareCompositor("/usr/libexec/backboardd") ||
         system_process::softwareCompositor("/usr/libexec/xpcproxy") ||
         system_process::softwareCompositor("/Applications/PosterBoard.app/PosterBoard") ||
@@ -2013,6 +2018,18 @@ static int verifySystemExtensions(std::filesystem::path root, std::filesystem::p
             auto path = std::string(mobile::pluginContainers) + entry.path().filename().string();
             std::vector<std::string> env{"HOME=" + path.substr(8)};
             if (system_process::verifyPluginContainer(data, path, provider.identifier, env).error) continue;
+            for (auto inherited : {std::vector<std::string>{}, std::vector<std::string>{"HOME=/var/mobile"},
+                                   std::vector<std::string>{"HOME=" + path.substr(8) + "/"}}) {
+                if (!system_process::preparePluginHome(inherited, path) ||
+                    !system_process::preparePluginHome(inherited, path) || inherited.size() != 1 ||
+                    system_process::verifyPluginContainer(data, path, provider.identifier, inherited).error) return 64;
+            }
+            auto duplicate = env;
+            duplicate.push_back("HOME=/private/var/mobile");
+            std::vector<std::string> wrong{"HOME=" + path + "/../other"};
+            if (system_process::preparePluginHome(duplicate, path) ||
+                system_process::preparePluginHome(wrong, path) ||
+                system_process::preparePluginHome(env, "/var/mobile")) return 65;
             if (!system_process::verifyPluginContainer(data, path, "com.apple.Preferences", env).error ||
                 !system_process::verifyPluginContainer(data, path, provider.identifier, {"HOME=/var/mobile"}).error ||
                 !system_process::verifyApplicationContainerMetadata(data, path, provider.identifier).error ||

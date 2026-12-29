@@ -48,6 +48,7 @@ static std::filesystem::path systemMetalBundle() {
 
 static void selectMetalBundle(Mounts& paths) {
     paths.metalBundle.clear();
+    if (paths.systemService && system_process::softwareCompositor(paths.executableName)) return;
     if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
         paths.systemBootstrap && paths.managedImage() &&
         !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
@@ -164,7 +165,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
             if (request.proxyWidget) {
                 if (system_process::verifyPluginContainer(paths.systemData, request.appContainer,
-                        checked.identity.identifier, request.env).error) return {EACCES_, true};
+                        checked.identity.identifier, request.env, trace).error) return {EACCES_, true};
                 target.foregroundApplication = false;
                 target.systemWidget = true;
                 if (trace) std::fprintf(stderr, " setexec-widget=%s", checked.identity.identifier.c_str());
@@ -235,6 +236,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
         selectMetalBundle(target);
+        if (trace && target.systemService && system_process::softwareCompositor(target.executableName))
+            std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
         pending.emplace(std::move(next));

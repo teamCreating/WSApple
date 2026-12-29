@@ -1694,6 +1694,17 @@ class Process {
         if (policy.systemApplication() || policy.proxyApplication()) {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
+        if (policy.plugin()) {
+            if (!system_process::preparePluginHome(env, policy.container, ports.trace)) {
+                if (ports.trace) std::fprintf(stderr, " plugin-home=mismatch");
+                return {EACCES_, true};
+            }
+            if (env.size() > system_process::maxStrings) return {7, true};
+            size_t bytes = path.size() + 1;
+            for (const auto& arg : args) bytes += arg.size() + 1;
+            for (const auto& entry : env) bytes += entry.size() + 1;
+            if (bytes > system_process::maxText) return {7, true};
+        }
         if (policy.replace && args.empty()) return {EINVAL_, true};
         if (policy.replace && !policy.systemService() && !policy.proxyBundle()) {
             return replaceProcessImage({std::move(path), std::move(args), std::move(env),
