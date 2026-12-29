@@ -626,7 +626,7 @@ static void verifyPersistedFixture(const std::filesystem::path& root, const std:
         require(d->backup[1].present && d->backup[1].length == 64);
         for (uint8_t i = 0; i < 64; ++i) require(d->backup[1].bytes[i] == uint8_t(0xa0u + i));
 
-        // All five MCM and three PosterBoard keys round-trip (including 0-byte and 512-byte values).
+        // All MCM, PosterBoard and Chrono keys round-trip (including 0-byte and 512-byte values).
         for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k) {
             auto* id = reloaded->identityFor(*d, k, false);
             require(id && id->present);
@@ -795,7 +795,7 @@ static void checkBootMemoryPersistence() {
         require(!writer.stat(untrackedFd.value, info, &untrackedKey).error);
         writer.close(untrackedFd.value);
 
-        // Simulate Process::changeFileOwner + storedAttribute (backup[0..1] and the MCM and PosterBoard keys).
+        // Exercise every on-disk key, including MCM, PosterBoard and Chrono.
         {
             BootMemory::FileLock lock(*poolA);
             require(lock.owner != nullptr);
@@ -909,7 +909,7 @@ static void checkBootMemoryPersistence() {
         applyHdr(dst, h);
     };
 
-    require(copyHdr(validBytes).version == BootMemoryPersistence::posterVersion);
+    require(copyHdr(validBytes).version == BootMemoryPersistence::chronoVersion);
     require(copyHdr(readRawFile(BootMemoryPersistence::filePath(volB))).version == BootMemoryPersistence::formatVersion);
     // Copying volA's valid blob into volBad (same volume serial, different rootFileId)
     // must be rejected cleanly with an explicit copied-volume diagnostic.
@@ -965,7 +965,7 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 5; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.headerSize = 48; applyHdr(b, h); expectReject(b); }
@@ -1079,6 +1079,46 @@ static void checkBootMemoryPersistence() {
         BootMemoryPersistence::appendVal(p, keyIdx);
         BootMemoryPersistence::appendVal(p, len);
         expectReject(makeSynthetic(1, 1, p));
+    }
+    for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion}) {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 0, 0, 0, 0);
+        BootMemoryPersistence::appendVal(p, uint32_t(0));
+        BootMemoryPersistence::appendVal(p, uint16_t(version == BootMemoryPersistence::posterVersion
+            ? BootMemory::chronoBase : BootMemory::opaqueKeys));
+        BootMemoryPersistence::appendVal(p, uint16_t(0));
+        auto b = makeSynthetic(1, 1, p);
+        auto h = copyHdr(b);
+        h.version = version;
+        applyHdr(b, h);
+        expectReject(b);
+    }
+    // The last legal v3 key on a later owner must not mask a v4 key.
+    {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 501, 501, 0, 0);
+        appendOwner(p, 2, 501, 501, 0, 0);
+        BootMemoryPersistence::appendVal(p, uint32_t(1));
+        BootMemoryPersistence::appendVal(p, uint16_t(BootMemory::chronoBase - 1));
+        BootMemoryPersistence::appendVal(p, uint16_t(0));
+        auto b = makeSynthetic(2, 1, p);
+        auto h = copyHdr(b);
+        h.version = BootMemoryPersistence::posterVersion;
+        applyHdr(b, h);
+        auto path = BootMemoryPersistence::filePath(volBad);
+        writeRawFile(path, b);
+        auto pool = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *pool, nullptr, false) == BootMemoryPersistence::Status::ok);
+        require(pool->identityFor(pool->owners[1], BootMemory::chronoBase - 1) != nullptr);
+        auto* archive = pool->identityFor(pool->owners[0], BootMemory::chronoBase, true);
+        require(archive != nullptr);
+        archive->present = true;
+        archive->length = 63;
+        require(BootMemoryPersistence::save(volBad, *pool, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::chronoVersion);
+        pool->removeIdentity(pool->owners[0], BootMemory::chronoBase);
+        require(BootMemoryPersistence::save(volBad, *pool, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::posterVersion);
     }
     {
         std::vector<uint8_t> p;

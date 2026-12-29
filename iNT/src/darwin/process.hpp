@@ -2285,6 +2285,11 @@ class Process {
         auto read = copyPath(a[1], name, 128, false);
         if (read.error) return read;
         if (name.empty()) return {EINVAL_, true};
+        if (ports.trace) {
+            auto label = name;
+            for (auto& c : label) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+            std::fprintf(stderr, " xattr=%s", label.c_str());
+        }
         if (!byPath) {
             if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
         }
@@ -2300,12 +2305,24 @@ class Process {
         static constexpr std::string_view posterKeys[] = {
             "com.apple.posterboard.cache.epoch", "com.apple.posterboard.cache.osversion",
             "com.apple.posterboard.cache.schemaversion"};
-        static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::opaqueKeys);
+        // On-disk indices are append-only. ChronoKit attaches these to the
+        // archive before moving it out of its temporary directory.
+        static constexpr std::string_view chronoKeys[] = {
+            "com.apple.chrono.icon-sha256", "com.apple.chrono.icon-version",
+            "ArchiveFilePromise_ReloadDate", "ArchiveFilePromise_NeedsFileProtectionUpgrade",
+            "WidgetCacheManager_BuildVersion", "WidgetCacheManager_RequiresReload",
+            "WidgetCacheManager_RemovedFromStore", "WidgetCacheManager_Version",
+            "WidgetCacheManager_DeveloperError", "WidgetCacheManager_SHA256Hash"};
+        static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::chronoBase);
+        static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::opaqueKeys);
         const auto poster = std::find(std::begin(posterKeys), std::end(posterKeys), name);
-        const bool cache = poster != std::end(posterKeys);
+        const auto chrono = std::find(std::begin(chronoKeys), std::end(chronoKeys), name);
+        const bool widget = chrono != std::end(chronoKeys);
+        const bool cache = widget || poster != std::end(posterKeys);
         if (!getting && !backup && !identity && !cache) return {ENOTSUP_, true};
         if (cache && !getting && (!processSigning || !(processSigning->flags & codesign::bootStatusPlatform) ||
-            executablePath != "/Applications/PosterBoard.app/PosterBoard")) return {EACCES_, true};
+            executablePath != (widget ? "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod"
+                                      : "/Applications/PosterBoard.app/PosterBoard"))) return {EACCES_, true};
         if (identity && system) {
             if (!processSigning || !system_process::containerManager(executablePath, *processSigning, *credentials))
                 return {uint32_t(getting ? ENOATTR_ : EACCES_), true};
@@ -2314,9 +2331,11 @@ class Process {
         if (fd.error) return fd;
         Result result{ENOATTR_, true};
         if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - keys), a, set, remove);
-        if (system && cache)
-            result = storedAttribute<true>(fd.value, BootMemory::identityKeys + unsigned(poster - posterKeys),
-                                           a, set, remove);
+        if (system && cache) {
+            const unsigned index = widget ? BootMemory::chronoBase + unsigned(chrono - chronoKeys)
+                                          : BootMemory::identityKeys + unsigned(poster - posterKeys);
+            result = storedAttribute<true>(fd.value, index, a, set, remove);
+        }
         if (system && backup)
             result = storedAttribute<false>(fd.value, name == "com.apple.MobileBackup", a, set, remove);
         if (byPath) files.close(fd.value);

@@ -101,11 +101,12 @@ struct BootMemory {
         uint16_t length;
         uint8_t bytes[512];
     } identities[ownerLimit];
-    // MCM and PosterBoard use disjoint indices in one bounded pool. A zero slot denotes
+    // MCM, PosterBoard and Chrono use disjoint indices in one bounded pool. A zero slot denotes
     // absence, including for a directory with other attributes. FileLock
     // protects both owner indexing and the one-based free list.
     static constexpr unsigned identityKeys = 5;
-    static constexpr unsigned opaqueKeys = identityKeys + 3;
+    static constexpr unsigned chronoBase = identityKeys + 3;
+    static constexpr unsigned opaqueKeys = chronoBase + 10;
     uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[ownerLimit];
     uint16_t identityCount, freeIdentity;
     ContainerIdentity* identityFor(const FileOwner& owner, unsigned key, bool create = false) {
@@ -339,12 +340,12 @@ struct BootSemaphores {
 
 // Crash-safe, bounded, versioned persistence for BootMemory's volume-scoped
 // metadata (timezoneLinks, FileOwner table, GroupAcl, backup xattrs, and all
-// five opaque MCM keys plus optional PosterBoard cache attributes). Ephemeral IPC state (busy locks,
+// five opaque MCM keys plus optional PosterBoard and Chrono attributes). Ephemeral IPC state (busy locks,
 // shared memory objects, POSIX semaphores) is never persisted.
 struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
-    // v3 adds three opaque keys. Keep emitting v2 when no poster metadata is present.
-    static constexpr uint32_t formatVersion = 2, posterVersion = 3;
+    // Emit the oldest format capable of representing all live keys.
+    static constexpr uint32_t formatVersion = 2, posterVersion = 3, chronoVersion = 4;
     static constexpr uint32_t validTimezoneMask = 0x7u;
     static constexpr uint32_t validAclRightsMask = 0x3ffeu;
     // Darwin uid_t/gid_t are unsigned 32-bit values; _nobody is -2 (0xfffffffe)
@@ -691,7 +692,8 @@ struct BootMemoryPersistence {
                     if (!entry.present) continue;
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
                     if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
-                    if (version && key >= BootMemory::identityKeys) *version = posterVersion;
+                    if (version && key >= BootMemory::identityKeys)
+                        *version = std::max(*version, key >= BootMemory::chronoBase ? chronoVersion : posterVersion);
                     const uint16_t keyIndex = uint16_t(key);
                     uint8_t idRec[8];
                     std::memcpy(idRec + 0, &i, 4);
@@ -1041,7 +1043,7 @@ struct BootMemoryPersistence {
         std::memcpy(&header, raw.data(), sizeof header);
         if (std::memcmp(header.magic, magic, sizeof magic) != 0)
             return reject(Status::corrupt, "invalid magic");
-        if (header.version != formatVersion && header.version != posterVersion)
+        if (header.version != formatVersion && header.version != posterVersion && header.version != chronoVersion)
             return reject(Status::corrupt, "unsupported format version");
         if (header.headerSize != sizeof(Header))
             return reject(Status::corrupt, "invalid header size");
@@ -1157,7 +1159,8 @@ struct BootMemoryPersistence {
                 !readVal(payload, payloadSize, cursor, keyIndex) ||
                 !readVal(payload, payloadSize, cursor, len))
                 return reject(Status::corrupt, "truncated identity record");
-            const auto keys = header.version == posterVersion ? BootMemory::opaqueKeys : BootMemory::identityKeys;
+            const auto keys = header.version == chronoVersion ? BootMemory::opaqueKeys :
+                              header.version == posterVersion ? BootMemory::chronoBase : BootMemory::identityKeys;
             if (ownerIndex >= staged->ownerCount || keyIndex >= keys)
                 return reject(Status::corrupt, "identity index out of bounds");
             if (len > sizeof(BootMemory::ContainerIdentity::bytes) || payloadSize - cursor < len)
