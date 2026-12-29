@@ -1559,6 +1559,15 @@ static bool checkServicePolicy() {
     ServicePolicy other(original, {different, base});
     if (other.supportsActivations() || !other.check(proxy, a, {}, read, pending).unresolved ||
         !other.check("/usr/libexec/removed", {}, {}, read, pending).removed || reads) return false;
+    // Once the dictionary has been projected, do not cancel a legitimate
+    // request on a stale activation reason. Disabled jobs remain guarded.
+    std::istringstream projected("iNT-iPhone-2\n8\tcom.apple.client\t\n1\tcom.apple.disabled\t\n"
+                                 "@registration\t1\n8\tcom.apple.client\t/System/Library/LaunchDaemons/client.plist\n");
+    ServicePolicy applied(projected, source);
+    if (applied.rules().size() != 1) return false;
+    applied.registrationComplete();
+    if (!applied.rules().empty() || applied.check(proxy, a, {}, read, pending).deferred ||
+        !applied.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read, pending).removed || reads) return false;
     for (auto bad : {"", "iNT-iPhone-1\n", "iNT-iPhone-1\n1\tfoo\t\n0\tfoo\t\n",
                      "iNT-iPhone-1\n3\tbad\t\n", "iNT-iPhone-1\n0\tbad path\t\n"}) {
         std::istringstream invalid(bad);

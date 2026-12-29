@@ -17,9 +17,11 @@ The iPhone Home Screen defaults in `tests/phase5a.py` and `tests/idroid_services
 [Setup completion](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L80-L89),
 [migration records](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L571-L603)
 and [managed SpringBoard settings](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L813-L923).
-The Windows host preserves signed firmware, writes the launchd disabled database on a
-dedicated volume and uses `src/darwin/service_policy.hpp` to decline recognized unwanted
-activations. Android daemon injection and optional package restorations are omitted.
+The Windows host preserves signed firmware and writes the launchd disabled database on a
+dedicated volume. For the supported 24C69 launchd, `src/darwin/launchd_registration.hpp`
+applies the same removals to the decoded job dictionary through guest libxpc before
+registration. The spawn policy remains available for older plans and other versions.
+Android daemon injection and optional package restorations are omitted.
 
 On 2026-12-29, `src/darwin/idle_exit.hpp`, `system_process.hpp` and `process.hpp` adapted
 the protected daemon list, RAM and pressure thresholds, idle timing and respawn guard from

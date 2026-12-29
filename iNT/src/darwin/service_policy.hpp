@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace iuwp::system_process {
 // launchd queues its console notices asynchronously. Read the pending job
@@ -63,34 +64,76 @@ public:
     }
 };
 
-// This policy can only decline a launchd spawn. It is not a source of guest
-// executable paths, credentials, Mach rights or signing information.
+// Dictionary keys are lookups, never file paths to open. Only the named
+// deletions are representable. There is no replacement job or payload.
+struct RegistrationRule {
+    enum : unsigned { drop = 1, run = 2, keep = 4, events = 8, deviceTree = 16, seymour = 32 };
+    unsigned mask;
+    std::string label, key;
+};
+
 class ServicePolicy {
     static constexpr unsigned remove = 1, speculative = 2, semaphore = 4, event = 8;
     using Jobs = std::map<std::string, unsigned, std::less<>>;
     LaunchdActivations activations;
     Jobs jobs;
     std::map<std::string, Jobs::iterator, std::less<>> direct;
+    std::vector<RegistrationRule> registration;
+    bool registered = false;
+
+    void addRule(unsigned mask, const std::string& label, const std::string& key) {
+        using R = RegistrationRule;
+        const auto job = jobs.find(label);
+        constexpr std::string_view prefix = "/System/Library/";
+        const auto split = key.rfind('/');
+        if (!mask || mask > 62 || ((mask & R::drop) && mask != R::drop) ||
+            job == jobs.end() || ((mask & 15) & ~job->second) ||
+            !key.starts_with(prefix) || key.size() > 511 || !key.ends_with(".plist") ||
+            split <= prefix.size() || split + 7 >= key.size() ||
+            key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", prefix.size()) != split ||
+            key.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+._-", split + 1) != key.npos ||
+            (!registration.empty() && registration.back().key >= key) ||
+            ((mask & R::deviceTree) && (label != "com.apple.spaceattributiond" ||
+                key != "/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist")) ||
+            ((mask & R::seymour) && (label != "com.apple.fitcore" ||
+                key != "/System/Library/LaunchDaemons/com.apple.fitcore.plist")))
+            throw std::runtime_error("invalid iPhone registration rule");
+        registration.push_back({mask, label, key});
+    }
 
     void parse(std::istream& in) {
         std::string line;
-        if (!std::getline(in, line) || line != "iNT-iPhone-1")
+        if (!std::getline(in, line) || (line != "iNT-iPhone-1" && line != "iNT-iPhone-2"))
             throw std::runtime_error("invalid iPhone service policy header");
+        const bool v2 = line == "iNT-iPhone-2";
+        unsigned count = 0;
         while (std::getline(in, line)) {
+            constexpr std::string_view marker = "@registration\t";
+            if (v2 && !count && line.starts_with(marker)) {
+                auto [end, error] = std::from_chars(line.data() + marker.size(), line.data() + line.size(), count);
+                if (error != std::errc{} || end != line.data() + line.size() || !count || count > 8192)
+                    throw std::runtime_error("invalid iPhone registration count");
+                continue;
+            }
             const auto first = line.find('\t');
             const auto last = line.rfind('\t');
-            if (first == last || line.size() > 4355 || jobs.size() >= 8192 ||
+            if (first == last || line.size() > 4355 || (count ? registration.size() >= count : jobs.size() >= 8192) ||
                 line.find('\t', first + 1) != last || line.find_first_of("\r\0", 0, 2) != line.npos)
                 throw std::runtime_error("invalid iPhone service record");
             unsigned flags = 0;
             auto [end, error] = std::from_chars(line.data(), line.data() + first, flags);
             const auto label = line.substr(first + 1, last - first - 1);
             const auto path = line.substr(last + 1);
-            if (error != std::errc{} || end != line.data() + first || flags > 14 ||
-                ((flags & remove) && flags != remove) || label.empty() || label.size() > 255 ||
+            if (error != std::errc{} || end != line.data() + first || label.empty() || label.size() > 255 ||
                 label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+._-") != label.npos ||
                 (!path.empty() && !path.starts_with('/')))
                 throw std::runtime_error("invalid iPhone service flags or identity");
+            if (count) {
+                addRule(flags, label, path);
+                continue;
+            }
+            if (flags > 14 || ((flags & remove) && flags != remove))
+                throw std::runtime_error("invalid iPhone activation flags");
             auto [job, added] = jobs.emplace(label, flags);
             if (!added) throw std::runtime_error("duplicate iPhone service label");
             if (path.empty() || path == "/usr/libexec/xpcproxy") continue;
@@ -99,7 +142,8 @@ class ServicePolicy {
             auto [entry, unique] = direct.emplace(path, job);
             if (!unique) entry->second = jobs.end();
         }
-        if (!in.eof() || jobs.empty()) throw std::runtime_error("incomplete iPhone service policy");
+        if (!in.eof() || jobs.empty() || (v2 && (!count || registration.size() != count)))
+            throw std::runtime_error("incomplete iPhone service policy");
     }
 public:
     ServicePolicy(std::istream& in, LaunchdActivations source) : activations(source) { parse(in); }
@@ -112,6 +156,11 @@ public:
     ServicePolicy(const ServicePolicy&) = delete;
     ServicePolicy& operator=(const ServicePolicy&) = delete;
     bool supportsActivations() const { return activations.supported(); }
+    std::span<const RegistrationRule> rules() const { return registration; }
+    void registrationComplete() {
+        registered = true;
+        std::vector<RegistrationRule>().swap(registration);
+    }
 
     struct Decision {
         std::string_view label{};
@@ -140,13 +189,13 @@ public:
         }
         if (it == jobs.end()) return {};
         const auto flags = it->second;
-        if (!flags || (flags & remove)) return {it->first, bool(flags & remove)};
+        if (!flags || (flags & remove) || registered) return {it->first, bool(flags & remove)};
         using Reason = LaunchdActivations::Reason;
         const auto reason = activations.lookup(it->first, read);
         const auto trigger = reason == Reason::speculative ? speculative :
                              reason == Reason::semaphore ? semaphore : reason == Reason::xpcEvent ? event : 0;
-        // The signed job still has its original LaunchEvents and KeepAlive.
-        // A retry may retain that reason even after a Mach client is blocked.
+        // Legacy policy or unmatched registration. A retry may retain the
+        // original reason even after a Mach client is blocked.
         const bool demand = (flags & trigger) && pending();
         return {it->first, false, demand ? 0u : flags & trigger, reason == Reason::unknown, demand};
     }

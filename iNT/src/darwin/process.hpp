@@ -11,7 +11,7 @@
 #include "../security/codesign.hpp"
 #include "../security/lwcr.hpp"
 #include "system_process.hpp"
-#include "service_policy.hpp"
+#include "launchd_registration.hpp"
 #include "proc_info.hpp"
 #include "../security/detached_signing.hpp"
 #include "spawn_abi.hpp"
@@ -3608,6 +3608,61 @@ class Process {
 public:
     // One Windows app process hosts one guest. PID 1 is reserved for launchd.
     explicit Process(Memory& mem) : ports(GetCurrentProcessId()), memory(mem) {}
+    // Only the verified system launchd can own a policy. This site is the
+    // return from xpc_retain, before the first import of these services.
+    bool prepareRegistration(uint64_t header) {
+        using R = system_process::LaunchdRegistration;
+        if (!servicePolicy || servicePolicy->rules().empty()) return false;
+        const bool supported = servicePolicy->supportsActivations() &&
+            R::matchesImage(header, [this](uint64_t addr, void* out, size_t size) { return copyIn(addr, out, size); });
+        if (ports.trace || system_process::bootMetrics())
+            std::fprintf(stderr, "\nservice-registration %s\n", supported ? "ready" : "unsupported");
+        return supported;
+    }
+
+    // The adapter only supplies an ordinary, non-executable string buffer
+    // to guest XPC. All object access and ownership stay with libxpc.
+    struct Registration {
+        std::optional<system_process::LaunchdRegistration> plan;
+        uint64_t key = 0;
+    };
+    std::optional<system_process::LaunchdRegistration::Call> registrationCall(Registration& state, uint64_t value) {
+        auto& plan = state.plan;
+        bool valid = true;
+        if (!plan) {
+            plan.emplace(servicePolicy->rules(), value);
+            if (mapAnonymous(state.key, kPage, 0, 1, 3, 3))
+                throw std::runtime_error("cannot allocate launchd registration key");
+        } else {
+            valid = plan->complete(value, [this](uint64_t address, const std::string& label) {
+                std::array<char, 256> text{};
+                return label.size() < text.size() && copyIn(address, text.data(), label.size() + 1) &&
+                       !std::memcmp(text.data(), label.c_str(), label.size() + 1);
+            });
+        }
+        if (valid && !plan->done()) {
+            auto call = plan->call();
+            // Keys are complete std::strings or string literals.
+            if (call.key.size() >= kPage || !copyOut(state.key, call.key.data(), call.key.size() + 1))
+                throw std::runtime_error("unavailable launchd registration key");
+            return call;
+        }
+        if (machChange({idroid::ipc::kTaskName, state.key, kPage}, true))
+            throw std::runtime_error("cannot release launchd registration key");
+        if (ports.trace || system_process::bootMetrics()) {
+            if (valid)
+                std::fprintf(stderr, "\nservice-registration applied definitions=%zu removed=%u deletions=%zu device-tree=%u seymour=%u\n",
+                    servicePolicy->rules().size(), plan->removed, plan->deletions(), plan->deviceTree, plan->seymour);
+            else {
+                const auto key = plan->call().key;
+                std::fprintf(stderr, "\nservice-registration mismatch\nservice-registration missing-key=%.*s\n",
+                             int(key.size()), key.data());
+            }
+        }
+        plan.reset();
+        if (valid) servicePolicy->registrationComplete();
+        return std::nullopt;
+    }
     void profileRenames(bool enabled) { measureRename = enabled; }
     const mutations::RenameTiming& renameTiming() const { return lastRename; }
     bool bootCpuHeadroomEnabled() const { return cpuHeadroom; }

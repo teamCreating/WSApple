@@ -2201,7 +2201,15 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     scans, swipe_ticks = [], {}
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
-        if line == "service-policy enabled=1":
+        if line in ("service-registration ready", "service-registration unsupported", "service-registration mismatch"):
+            result["serviceRegistration"] = {"status": line.split()[1]}
+        elif line.startswith("service-registration applied "):
+            match = re.fullmatch(r"service-registration applied definitions=(\d{1,4}) removed=(\d{1,4}) "
+                                 r"deletions=(\d{1,5}) device-tree=([01]) seymour=([01])", line)
+            if match:
+                keys = ("definitions", "removed", "deletions", "deviceTree", "seymour")
+                result["serviceRegistration"] = dict(zip(keys, map(int, match.groups())), status="applied")
+        elif line == "service-policy enabled=1":
             result["servicePolicyEnabled"] = True
         elif line in ("service-policy activations=24C69", "service-policy activations=unsupported"):
             result["servicePolicyActivations"] = line.split("=", 1)[1]
@@ -2729,6 +2737,7 @@ def main(argv=None):
             report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
             if args.service_profile == "idroid":
                 import idroid_services
+                report["serviceRegistration"] = {"status": "unobserved"}
                 if reuse_data:
                     report["idroidVolumeMode"] = idroid_services.volume_mode(data)
                 else:
@@ -2750,7 +2759,7 @@ def main(argv=None):
                     report["idroidSetupFlags"] = None
                 report["servicePlan"] = idroid_services.compile_plan(root, folder)
                 note = ("iDroid iPhone service plan. The signed Apple cache remains intact. "
-                        "Host decisions apply to recognized activation requests. Excluded from full-service acceptance.")
+                        "Only an applied registration report confirms pre-import changes. Excluded from full-service acceptance.")
                 if report["idroidVolumeMode"] == "manual":
                     note += " Manual Setup uses reduced services. Use --service-profile full for complete Setup coverage."
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note

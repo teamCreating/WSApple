@@ -1718,6 +1718,8 @@ class BootEvidence(unittest.TestCase):
             log.write("\nidle-exit-policy enabled=1\nidle-exit-request pid=44 live=101 clean_ms=240001\n"
                       "idle-exit-reaped pid=44 status=9\n"
                       "service-policy enabled=1\nservice-policy activations=24C69\n"
+                      "service-registration ready\n"
+                      "service-registration applied definitions=523 removed=163 deletions=638 device-tree=1 seymour=1\n"
                       "service-policy unresolved=com.apple.client\n"
                       "service-policy unresolved=com.apple.client\n"
                       "service-policy demand=com.apple.liveactivitiesd\n"
@@ -1730,6 +1732,8 @@ class BootEvidence(unittest.TestCase):
         checked = phase5a.inspect_boot(self.evidence, [UUID])
         self.assertTrue(checked["servicePolicyEnabled"])
         self.assertEqual(checked["servicePolicyActivations"], "24C69")
+        self.assertEqual(checked["serviceRegistration"], {
+            "status": "applied", "definitions": 523, "removed": 163, "deletions": 638, "deviceTree": 1, "seymour": 1})
         self.assertEqual(checked["servicePolicyUnresolved"], {"com.apple.client": 2})
         self.assertEqual(checked["servicePolicyDemand"], {"com.apple.liveactivitiesd": 1})
         self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
@@ -1772,6 +1776,7 @@ class BootEvidence(unittest.TestCase):
         direct = self.folder / "daily"
         idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
         self.assertTrue(report["preparedPersona"])
+        self.assertEqual(report["serviceRegistration"], {"status": "unobserved"})
         self.assertEqual(report["idroidVolumeMode"], "skip-setup")
         self.assertEqual(report["idroidSetupFlags"], {
             "SetupDone": True, "SetupFinishedAllSteps": True, "ForceNoBuddy": True})
@@ -1966,12 +1971,21 @@ class BootEvidence(unittest.TestCase):
         jobs["analyticsd"]["DisableAllowed"] = False
         config = self.root / "System/Library/xpc/launchd.plist"
         config.parent.mkdir(parents=True)
-        config.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+        manifest = {f"/System/Library/LaunchDaemons/com.apple.{name}.plist": job for name, job in jobs.items()}
+        manifest["/System/Library/LaunchDaemons/com.apple.pfd-alt.plist"] = jobs["pfd"]
+        config.write_bytes(plistlib.dumps({"LaunchDaemons": manifest}))
         summary = idroid_services.compile_plan(self.root, self.folder)
-        self.assertEqual(summary["offlineOnlyRegistryChanges"], {
-            "com.apple.spaceattributiond": ["_LimitLoadToDeviceTree"],
-            "com.apple.fitcore": ["MachServices/com.apple.aps.seymour"],
-        })
+        self.assertTrue(summary["registrationPlan"]["encoded"])
+        self.assertEqual(summary["registrationPlan"]["deviceTree"], 1)
+        self.assertEqual(summary["registrationPlan"]["seymour"], 1)
+        tsv = (self.folder / "idroid-services.tsv").read_text()
+        self.assertTrue(tsv.startswith("iNT-iPhone-2\n"))
+        rules = tsv.split("@registration\t")[1].splitlines()
+        self.assertEqual(int(rules[0]), len(rules) - 1)
+        self.assertEqual(sum("\tcom.apple.pfd\t" in row for row in rules), 2)
+        self.assertIn("30\tcom.apple.spaceattributiond\t/System/Library/LaunchDaemons/com.apple.spaceattributiond.plist", rules)
+        self.assertIn("46\tcom.apple.fitcore\t/System/Library/LaunchDaemons/com.apple.fitcore.plist", rules)
+        self.assertFalse(any("\tcom.apple.lsd\t" in row for row in rules))
         plan = idroid_services.prune_jobs(jobs, False)
         self.assertNotIn("pfd", plan)
         self.assertNotIn("analyticsd", plan)

@@ -1,6 +1,7 @@
 #include "runtime/backend.hpp"
 #include "darwin/process.hpp"
 #include "execution/unicorn_auth.hpp"
+#include "launchd_xpc.hpp"
 #include <exception>
 #include <chrono>
 #include <cstdlib>
@@ -975,6 +976,9 @@ public:
         if (profile && cache) imageStarts = cache->imageStarts();
         auto callback = profile ? countBlock<true> : countBlock<false>;
         iuwp_bind_poll(uc, callback, this);
+        std::unique_ptr<LaunchdXpc<Process>> registration;
+        if (process.prepareRegistration(image.header))
+            registration = std::make_unique<LaunchdXpc<Process>>(uc, image.header);
         initial.save(uc);
         for (size_t index = 1; index < process.workerEnd(); ++index) idle.push_back(index);
         // A window or a supervising Job owns the worker lifetime. Explicit
@@ -1025,6 +1029,10 @@ public:
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (std::exchange(stoppedForSuspend, false) && !process.exited && action == Switch::none) {
                     pc = reg(UC_ARM64_REG_PC);
+                    continue;
+                }
+                if (registration && registration->pending() && !process.exited && action == Switch::none) {
+                    if (registration->resume(process, current, pc)) registration.reset();
                     continue;
                 }
                 if (process.exited || action == Switch::none) break;

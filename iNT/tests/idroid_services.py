@@ -19,6 +19,9 @@ PRESERVE = frozenset(RULES["core"] + RULES["eager"])
 SENTINEL = "usr/libexec/AuthenticationServicesAgent"
 # Wire format shared with src/darwin/service_policy.hpp.
 REMOVE, SPECULATIVE, SEMAPHORE, EVENT = 1, 2, 4, 8
+# Per-definition deletions, independent of the fallback spawn reasons.
+REGISTRY_KEYS = {"RunAtLoad": 2, "KeepAlive": 4, "LaunchEvents": 8, "_LimitLoadToDeviceTree": 16}
+SEYMOUR = 32
 BOOT_MODE = "iUWP/ios-boot-mode"
 DATA_DIRS = (
     "tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
@@ -154,7 +157,7 @@ def compile_plan(root, folder):
     buckets = {k: [] for k in ("core", "eager", "startup", "onDemand", "disabled", "missingCryptex")}
     records = {}
     programs = {}
-    offline_only = {}
+    changes = []
     for key, job in jobs.items():
         if not isinstance(job, dict):
             continue
@@ -169,6 +172,7 @@ def compile_plan(root, folder):
         if key not in kept:
             bucket = "disabled" if label in DISABLED else "missingCryptex"
             flags = REMOVE
+            changes.append((key, label, REMOVE))
         elif label in PRESERVE:
             bucket = "core" if label in RULES["core"] else "eager"
         else:
@@ -180,13 +184,11 @@ def compile_plan(root, folder):
                 flags |= SEMAPHORE
             if "LaunchEvents" in job and "LaunchEvents" not in entry:
                 flags |= EVENT
-            # The host TSV can filter activation reasons, but cannot express
-            # a change to the guest's hardware predicates or Mach registry.
-            if "_LimitLoadToDeviceTree" in job and "_LimitLoadToDeviceTree" not in entry:
-                offline_only.setdefault(label, []).append("_LimitLoadToDeviceTree")
-            if isinstance(job.get("MachServices"), dict):
-                for name in job["MachServices"].keys() - entry["MachServices"].keys():
-                    offline_only.setdefault(label, []).append("MachServices/" + name)
+            mask = sum(bit for name, bit in REGISTRY_KEYS.items() if name in job and name not in entry)
+            if entry.get("MachServices") != job.get("MachServices"):
+                mask |= SEYMOUR
+            if mask:
+                changes.append((key, label, mask))
         buckets[bucket].append(label)
         # An ambiguous label must satisfy every matching definition.
         records[label] = records.get(label, flags) & flags
@@ -194,17 +196,30 @@ def compile_plan(root, folder):
         records[label] = REMOVE
     for values in buckets.values():
         values.sort()
+    # A partial projection must never displace the legacy fallback.
+    supported = bool(changes) and all(
+        len(key) <= 511 and re.fullmatch(r"/System/Library/[A-Za-z0-9]+/[A-Za-z0-9+._-]+\.plist", key)
+        and (not mask & (16 | SEYMOUR) or key == f"/System/Library/LaunchDaemons/{label}.plist")
+        and not (mask & 15 & ~records[label]) for key, label, mask in changes)
     with (folder / "idroid-services.tsv").open("x", encoding="utf-8", newline="\n") as stream:
-        stream.write("iNT-iPhone-1\n")
+        stream.write("iNT-iPhone-2\n" if supported else "iNT-iPhone-1\n")
         for label, flags in sorted(records.items()):
             paths = programs.get(label, set())
             path = next(iter(paths)) if len(paths) == 1 else ""
             if not path.startswith("/") or any(c in path for c in "\r\n\t\0"):
                 path = ""
             stream.write(f"{flags}\t{label}\t{path}\n")
+        if supported:
+            stream.write(f"@registration\t{len(changes)}\n")
+            for key, label, mask in sorted(changes):
+                stream.write(f"{mask}\t{label}\t{key}\n")
     summary = dict(revision=RULES["revision"], appCryptex=cryptex, originalEntries=len(jobs),
                    retainedEntries=len(kept), disabledLabels=len(DISABLED),
-                   offlineOnlyRegistryChanges=offline_only,
+                   registrationPlan=dict(encoded=supported, definitions=len(changes),
+                                         removed=sum(mask == REMOVE for _, _, mask in changes),
+                                         deletions=sum(mask.bit_count() for _, _, mask in changes),
+                                         deviceTree=sum(bool(mask & 16) for _, _, mask in changes),
+                                         seymour=sum(bool(mask & SEYMOUR) for _, _, mask in changes)),
                    matchedDisabledLabels=len(set(buckets["disabled"])),
                    absentDisabledLabels=sorted(DISABLED - programs.keys()),
                    absentPreservedLabels=sorted(PRESERVE - programs.keys()),

@@ -115,12 +115,14 @@ Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。报告中的 `preparedI
 
 iDroid 在托管全局偏好中补齐 `CAEnableDeepFramebuffer=false` 和 `com.apple.arkit.planeEstimation.mlOnANEDevices=false`，保留已有选择。托管 `com.apple.coreanimation.plist` 设置 `CAEnableMedina=false`。默认主屏模式还会清理旧版强制纯色时钟和灵动岛填充选项。新卷准备容器、缓存、日志和空的 `keybags/persona.kb` 用户清单，保留已有 persona。固件提供 UTC 数据且客体尚未设置本地时区时，会话用虚拟链接提供 UTC。不会在 Windows 创建符号链接。
 
-**Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主在已验证的 PID 1 提交 `posix_spawn` 时，通过代理参数、XPC 服务名或唯一直接路径识别任务。禁用项在分配 PID 和创建 Worker 前拒绝。其余有触发限制的任务按以下规则判断。
+**Windows 注册流程**　原版加载器校验原始清单和独立签名。iDroid 准备器生成 `iNT-iPhone-2` 策略，按字典完整路径和 Label 记录删除项。新策略需要重新构建宿主。旧版 `iNT-iPhone-1` 文件仍可用，只执行启动限制。完整服务配置不安装注册策略。
 
-- 仅对 UUID 匹配的 24C69 launchd，按实际映射基址只读检查待启动任务链表。要求标签完整匹配、PID 尚未分配、匹配唯一且链表有效。每次请求独立判断，控制台日志和 `--trace` 开关不影响决策。
-- 只取消该任务已裁掉的 speculative、semaphore 或 xpc event。后续 Mach 请求、事件发布者和显式启动照常放行。未知版本、找不到唯一任务或无法读取原因时放行，禁用清单仍生效。
-- 如启动原因仍是先前的主动触发，但当前任务的受监视端口已有消息，放行这次请求以便服务接收。宿主只查询队列深度，保留原消息及顺序。`phase5a.json` 的 `servicePolicyDemand` 按标签记录这类放行次数。
-- 原版 launchd 仍可重试。`servicePlan.offlineOnlyRegistryChanges` 列出仅在离线任务字典中调整的项，24C69 涉及 fitcore 的推送端点和 spaceattributiond 的设备树条件。客体注册表保持原样。`hardwareRejectedServices` 记录 launchd 导入时明确返回错误 138 的服务和第一条日志行号。
+- 仅在通过身份检查的 PID 1 中启用。翻译执行器核对 24C69 的 launchd UUID、取得 `LaunchDaemons` 字典的位置及四个 libxpc 导入入口。原版 launchd 完成解码并持有字典后，先核对全部目标定义、标签和键，再通过[客体 XPC 字典接口](https://developer.apple.com/documentation/xpc/xpc_dictionary_set_value(_:_:_:))删除并逐项回读。原始清单、签名和代码保持不变。
+- 删除禁用任务及按需任务的主动触发。只对 `com.apple.spaceattributiond` 移除 `_LimitLoadToDeviceTree`，只对 `com.apple.fitcore` 去掉 `MachServices/com.apple.aps.seymour`，保留其余端点。24C69 预期修改 523 条定义，其中整项移除 163 条。保留 575 条定义，实际启动数由 launchd 决定。
+- `servicePlan.registrationPlan` 是准备器计划。`serviceRegistration.status` 为 `applied` 才表示执行器已回读确认，`ready` 仅表示找到匹配位置，`unobserved` 表示缺少运行证据。`hardwareRejectedServices` 记录 launchd 导入时明确返回错误 138 的服务和第一条日志行号。
+- 版本不支持（`unsupported`）或写入前核对失败（`mismatch`）时保留原字典，沿用 `posix_spawn` 限制。旧路径只延后能确认的主动触发，受监视端口有消息时放行，按标签计入 `servicePolicyDemand`。注册成功后关闭这项延后，保留禁用项拦截。若删除后回读仍有该键，停止本轮，避免部分配置被发布。
+
+`iNT/build.ps1 -Test` 中的 x64 注册夹具使用模拟 XPC 返回值。单独运行 `iNT/build/x64/unicorn_launchd.exe <策略.tsv> <固件目录>/sbin/launchd` 可离线检查该版本的调用位置并输出删除明细，不启动 iOS。
 
 检查 `phase5a.json` 中的 `servicePolicyActivations`。值为 `24C69` 表示匹配到已支持的布局，`unsupported` 表示只执行禁用清单。按服务查看 `servicePolicyRemoved`（拒绝）、`servicePolicyDeferred`（延后）和 `servicePolicyUnresolved`（原因未确定而放行）。这些字段按请求计数，同一服务可能重复请求。`ignoredServiceOverrides` 记录 launchd 忽略的禁用覆盖。
 
