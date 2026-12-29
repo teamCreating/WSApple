@@ -820,6 +820,9 @@ extern int usleep(unsigned);
 @interface NSURL : NSObject
 - (_Bool)isFileURL;
 @end
+@interface NSBundle : NSObject
+- (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension;
+@end
 @interface NSData : NSObject
 + (instancetype)dataWithContentsOfURL:(NSURL *)url options:(UInt)options error:(id *)error;
 @property(readonly) const void *bytes;
@@ -2594,6 +2597,16 @@ TRACE_MISSING_SELECTOR
     if (!data) return 0;
     return [self newLibraryWithBytes:data.bytes length:data.length error:error];
 }
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(id *)error {
+    // _MTLDevice's implementation opens the resource itself and passes
+    // specialization to MTLCompilerService, bypassing our library objects.
+    NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
+    if (!url) {
+        if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:6 userInfo:0];
+        return 0;
+    }
+    return [self newLibraryWithURL:url error:error];
+}
 #endif
 - (id)newLibraryWithData:(id)data error:(id *)error {
     const void *bytes = 0;
@@ -2663,6 +2676,9 @@ TRACE_MISSING_SELECTOR
 - (_Bool)supportsFeatureSet:(UInt)set { return compressedTextures && (set == 0 || set == 1); }
 - (_Bool)supportsFamily:(long)family { return compressedTextures && (family == 1001 || family == 1002); }
 - (_Bool)supportsTextureSampleCount:(UInt)count { return count == 1; }
+// The renderer emits one view per draw. Metal also checks this when
+// specializing a function from a framework's default library.
+- (_Bool)supportsVertexAmplificationCount:(UInt)count { return count == 1; }
 - (SizeAndAlign)heapBufferSizeAndAlignWithLength:(UInt)length options:(UInt)options {
     if (!length || length > IUWP_GPU_MAX_BYTES || (options & ~0x321UL) || (options >> 8) == 3)
         return (SizeAndAlign){0, 0};

@@ -4407,3 +4407,9 @@ identityservicesd 的限额工作循环 90% / 50 秒注册成功，未重现原 
 build/merged232 下 home-initial 和 home-final 均看到五款图标、黑底和两个白色小组件。电话 PID 200 触摸 5 后显示号码，宿主退格未见变化，点右下方删除位置后号码清空，上滑回到主屏。删除按钮图案缺失、延迟明显。未拨号。备忘录 PID 259 欢迎页继续区域可点但无图形，选择暂不开启 iCloud 后出现本地列表，点击新建后 PaperKit 设置空的 paint_kernel 计算函数触发 Metal 断言。照片 PID 318 的 Tungsten 报找不到默认 Metal 库。未复测设置和 Safari。
 
 本轮结束后处理两处有直接证据的缺口。九个提供程序的 temp 目录凭据各签发并接收一次，随后的同名 trash 目录请求均失败，poster 表零行。只补齐相同限定下的 trash 子目录，校验和独立句柄释放测试通过。提取清单加入 PencilKit 和 Tungsten。在隔离目录核对两套固件资源，向本地测试根新增 79 个文件共 21162440 字节，83 个文件全部与 24C69 OS 相同。原版后端可读两个库，识别 paint_kernel 为 kernel，未知函数返回空。独立 ARM64 客户端成功打开两个库，此后因缺少 supportsVertexAmplificationCount: 退出，继续跟踪。主宿主构建、原生内存、171 项离线和 23 项提取测试通过，仍有原有 imeCaret 警告。上述补齐未再冷启动。
+
+## 2026-12-30 07:35:40 UTC+08:00 · 让系统 Metal 插件通过图形后端加载框架默认库
+
+补齐 PencilKit 和 Tungsten 后，在独立 ARM64 客户端中复现固件 _MTLDevice 默认库调用。原实现尝试走 MTLCompilerService，设备缺少 supportsVertexAmplificationCount: 时抛异常。加入单视图能力查询后仍取不到 paint_kernel。系统插件现在通过 NSBundle 解析 default.metallib 并交给原有 URL 和库数据检查，缺少资源时返回 MTLLibraryErrorDomain 6。没有修改原始库或替换计算结果。
+
+普通 ARM64 插件重新编译 present.c 后链接成功。arm64e 插件构建和加载测试通过，新增 0、1、2 的视图数量检查和缺库错误测试。独立 ARM64 程序通过固件 Metal 依次打开两套库、用原版 MTLFunctionConstantValues 特化 paint_kernel、确认其类型为 3、设置 MTLComputePipelineDescriptor 并读回相同函数，退出 0，见 build/merged232/pencil-final.log。进一步创建计算管线仍返回空，后端未实现该计算执行。未再冷启动，未确认备忘录编辑页和照片图库可用。

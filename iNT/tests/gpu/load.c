@@ -16,6 +16,7 @@ extern void setQueue(void *, void *, void *) __asm__("_objc_msgSend");
 extern void setPriority(void *, void *, unsigned long) __asm__("_objc_msgSend");
 extern unsigned long priority(void *, void *) __asm__("_objc_msgSend");
 extern unsigned long alignment(void *, void *, unsigned long) __asm__("_objc_msgSend");
+extern _Bool supportsCount(void *, void *, unsigned long) __asm__("_objc_msgSend");
 extern void *createArchive(void *, void *, void *, void **) __asm__("_objc_msgSend");
 extern void *newTexture(void *, void *, void *) __asm__("_objc_msgSend");
 extern void *stringWithUTF8(void *, void *, const char *) __asm__("_objc_msgSend");
@@ -276,6 +277,12 @@ int main(void) {
                  objc_msgSend(queue, sel_registerName("completionQueue")) == &_dispatch_main_q;
     objc_release(queue);
     void *error = 0;
+    void *amplification = sel_registerName("supportsVertexAmplificationCount:");
+    if (supportsCount(device, amplification, 0) || !supportsCount(device, amplification, 1) ||
+        supportsCount(device, amplification, 2)) return 20;
+    void *missing = createArchive(device, sel_registerName("newDefaultLibraryWithBundle:error:"), 0, &error);
+    if (missing || !error || priority(error, sel_registerName("code")) != 6) return 21;
+    error = 0;
     void *value = createArchive(device, sel_registerName("newBinaryArchiveWithDescriptor:error:"), 0, &error);
     void *linear = sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");
     void *buffer = sel_registerName("minimumTextureBufferAlignmentForPixelFormat:");
