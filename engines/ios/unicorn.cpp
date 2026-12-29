@@ -8,6 +8,9 @@
 #include <memory>
 
 extern "C" void iuwp_clrex(uc_engine*);
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+#endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
 extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
 extern "C" void iuwp_translation_stats(uc_engine*, uint64_t[3]);
@@ -621,8 +624,12 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
         if (instruction != wsapple::abi::svc_instruction) throw std::runtime_error("expected Darwin svc #0x80");
-        auto number = int32_t(reg(UC_ARM64_REG_X16));
         Args args{};
+#if defined(__x86_64__) || defined(_M_X64)
+        static_assert(std::tuple_size_v<Args> == 8);
+        auto number = iuwp_svc_registers(uc, args.data());
+#else
+        auto number = int32_t(reg(UC_ARM64_REG_X16));
         // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
         if (number != -3 && number != -4) {
             // Read the entire Darwin argument bank in one Unicorn API call.
@@ -636,6 +643,7 @@ class Engine final : public Memory {
             for (size_t i = 0; i < args.size(); ++i) values[i] = &args[i];
             check(uc_reg_read_batch(uc, bank, values, int(args.size())));
         }
+#endif
         if (cpuTiming.start) recordPhase(number, args);
         const auto sequence = frames ? frames->sequence : 0;
         const auto invokeStart = profileTraps ? ns() : 0;

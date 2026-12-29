@@ -42,6 +42,8 @@ if ($Architecture -eq 'x64') {
     $key += " $((Get-FileHash -LiteralPath $entryPoll).Hash)"
     $revokeExec = "$PSScriptRoot/unicorn/revoke-exec.patch"
     $key += " $((Get-FileHash -LiteralPath $revokeExec).Hash)"
+    $svcRegisters = "$PSScriptRoot/unicorn/svc-registers.patch"
+    $key += " $((Get-FileHash -LiteralPath $svcRegisters).Hash)"
     $simd = "$PSScriptRoot/unicorn/pauth-ssse3.h"
     $key += " $((Get-FileHash -LiteralPath $simd).Hash)"
 }
@@ -135,6 +137,9 @@ try {
         (Get-Content -LiteralPath $revokeExec -Raw).Replace("`r`n", "`n") |
             git -C $repo apply --cached --whitespace=error -
         if ($LASTEXITCODE) { throw 'Cannot invalidate translated code on execute permission removal' }
+        (Get-Content -LiteralPath $svcRegisters -Raw).Replace("`r`n", "`n") |
+            git -C $repo apply --cached --whitespace=error -
+        if ($LASTEXITCODE) { throw 'Cannot add the A64 SVC register snapshot' }
     }
     if ($Architecture -eq 'arm64') {
         # Only modify the temporary index. Upstream emits x86 instructions

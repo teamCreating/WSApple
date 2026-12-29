@@ -62,6 +62,9 @@ try {
             Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_budget.c "build/$architecture/unicorn.a" -o $pollTest
             Invoke-BuildTool "./$pollTest"
             if ($architecture -eq 'x64') {
+                $svcTest = "build/$architecture/unicorn_svc.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_svc.c "build/$architecture/unicorn.a" -o $svcTest
+                Invoke-BuildTool "./$svcTest"
                 $branchTest = "build/$architecture/unicorn_indirect.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_indirect.c "build/$architecture/unicorn.a" -o $branchTest
                 Invoke-BuildTool "./$branchTest"
