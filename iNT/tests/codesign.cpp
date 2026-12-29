@@ -2030,6 +2030,26 @@ static int verifySystemExtensions(std::filesystem::path root, std::filesystem::p
             if (system_process::preparePluginHome(duplicate, path) ||
                 system_process::preparePluginHome(wrong, path) ||
                 system_process::preparePluginHome(env, "/var/mobile")) return 65;
+            bool testedSafari = false, testedOther = false;
+            for (const auto& app : std::filesystem::directory_iterator(data / "mobile/Containers/Data/Application")) {
+                if (!app.is_directory()) continue;
+                auto source = std::string(mobile::mobileContainers) + app.path().filename().string();
+                if (!mobile::applicationContainer(source)) continue;
+                bool safari = !system_process::verifyApplicationContainerMetadata(data, source, "com.apple.mobilesafari").error;
+                if (safari ? testedSafari : testedOther) continue;
+                (safari ? testedSafari : testedOther) = true;
+                std::vector<std::string> inherited{"HOME=" + source.substr(8) + "/", "TMPDIR=" + source + "/tmp/",
+                                                   "CFFIXED_USER_HOME=" + source};
+                auto hostile = inherited;
+                hostile[1] = "TMPDIR=" + source + "/../tmp/";
+                if (system_process::preparePluginHome(hostile, path, false, guest, data)) return 66;
+                bool allow = safari && !provider.cryptexBundle.empty();
+                if (system_process::preparePluginHome(inherited, path, false, guest, data) != allow) return 67;
+                if (allow && (inherited != std::vector<std::string>{"HOME=" + path, "TMPDIR=" + path + "/tmp/",
+                                                                     "CFFIXED_USER_HOME=" + path} ||
+                    system_process::verifyPluginContainer(data, path, provider.identifier, inherited).error)) return 68;
+            }
+            if (!postersOnly && (!testedSafari || !testedOther)) return 69;
             if (!system_process::verifyPluginContainer(data, path, "com.apple.Preferences", env).error ||
                 !system_process::verifyPluginContainer(data, path, provider.identifier, {"HOME=/var/mobile"}).error ||
                 !system_process::verifyApplicationContainerMetadata(data, path, provider.identifier).error ||

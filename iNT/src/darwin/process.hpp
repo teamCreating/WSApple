@@ -1695,7 +1695,7 @@ class Process {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
         if (policy.plugin()) {
-            if (!system_process::preparePluginHome(env, policy.container, ports.trace)) {
+            if (!system_process::preparePluginHome(env, policy.container, ports.trace, path, systemData)) {
                 if (ports.trace) std::fprintf(stderr, " plugin-home=mismatch");
                 return {EACCES_, true};
             }

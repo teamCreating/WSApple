@@ -476,24 +476,62 @@ inline Result verifyContainerMetadata(const std::filesystem::path& dataRoot, std
     return {0};
 }
 
-// ExtensionKit may start with the mobile account's inherited HOME or
-// none at all. Scope it to the MAC container before passing the environment
-// to the worker. Never redirect an explicit, different private home.
-inline bool preparePluginHome(std::vector<std::string>& env, std::string_view container, bool trace = false) {
+// A WebKit service in Safari's PID domain can inherit the app environment.
+// The inherited directory never becomes the service's container. Validate
+// the source and scope the environment to the separately checked MAC target.
+inline bool preparePluginHome(std::vector<std::string>& env, std::string_view container, bool trace = false,
+                              std::string_view guest = {}, const std::filesystem::path& dataRoot = {}) {
     if (!mobile::pluginContainer(container)) return false;
     std::string* home = nullptr;
     bool scoped = false;
+    std::string inherited;
     for (auto& item : env) {
         std::string_view value(item);
         if (!value.starts_with("HOME=")) continue;
-        if (home) return false;
+        if (home) {
+            if (trace) std::fprintf(stderr, " plugin-home-source=duplicate");
+            return false;
+        }
         home = &item;
         value.remove_prefix(5);
         if (value.ends_with('/')) value.remove_suffix(1);
         scoped = value == container || value == container.substr(sizeof("/private") - 1);
-        if (!scoped && value != "/var/mobile" && value != "/private/var/mobile") return false;
+        if (scoped || value == "/var/mobile" || value == "/private/var/mobile") continue;
+        const auto* extension = codesign::systemExtension(guest);
+        if (!extension || extension->cryptexBundle.empty()) return false;
+        inherited = value.starts_with("/var/") ? "/private" + std::string(value) : std::string(value);
+        if (!mobile::applicationContainer(inherited)) {
+            if (trace) std::fprintf(stderr, " plugin-home-source=%s",
+                                    mobile::pluginContainer(inherited) ? "other-plugin" : "other");
+            return false;
+        }
+        if (verifyContainerMetadata(dataRoot, inherited, "com.apple.mobilesafari", {}).error) {
+            if (trace) std::fprintf(stderr, " plugin-home-source=other-app");
+            return false;
+        }
     }
-    if (trace) std::fprintf(stderr, " plugin-home=%s", !home ? "missing" : scoped ? "plugin" : "mobile");
+    if (!inherited.empty()) {
+        for (auto key : {std::string_view("TMPDIR="), std::string_view("CFFIXED_USER_HOME=")}) {
+            bool seen = false;
+            const bool tmp = key == "TMPDIR=";
+            for (auto& item : env) {
+                if (!item.starts_with(key)) continue;
+                if (seen) return false;
+                seen = true;
+                auto value = std::string_view(item).substr(key.size());
+                if (value.ends_with('/')) value.remove_suffix(1);
+                if (tmp) {
+                    if (!value.ends_with("/tmp")) return false;
+                    value.remove_suffix(4);
+                }
+                if (value != inherited && value != std::string_view(inherited).substr(8) &&
+                    value != container && value != container.substr(8)) return false;
+                item = std::string(key) + std::string(container) + (tmp ? "/tmp/" : "");
+            }
+        }
+    }
+    if (trace) std::fprintf(stderr, " plugin-home=%s", !home ? "missing" : scoped ? "plugin" :
+                           inherited.empty() ? "mobile" : "safari");
     if (!home) env.push_back("HOME=" + std::string(container));
     else if (!scoped) *home = "HOME=" + std::string(container);
     else if (home->ends_with('/')) home->pop_back();
