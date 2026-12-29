@@ -2084,7 +2084,7 @@ class Process {
         return {0};
     }
 
-    template<bool identity>
+    template<bool pooled>
     Result storedAttribute(uint64_t fd, unsigned index, const Args& a, bool set, bool remove) {
         using namespace idroid::darwin;
         if (files.readOnlyMount(fd)) return {uint32_t(set || remove ? EROFS_ : ENOTSUP_), true};
@@ -2093,10 +2093,10 @@ class Process {
         stat64_ data{};
         auto result = files.stat(fd, data, &key);
         if (result.error) return result;
-        if constexpr (identity) {
-            if ((data.mode & 0170000) != 0040000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
+        if constexpr (pooled) {
+            if (index < BootMemory::identityKeys && (data.mode & 0170000) != 0040000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
         }
-        using Value = std::conditional_t<identity, BootMemory::ContainerIdentity, BootMemory::FileOwner::Attribute>;
+        using Value = std::conditional_t<pooled, BootMemory::ContainerIdentity, BootMemory::FileOwner::Attribute>;
         Value value{};
         if (set) {
             if (a[3] > sizeof value.bytes) return {ENOTSUP_, true};
@@ -2113,11 +2113,11 @@ class Process {
             // infer ownership from it or publish metadata on behalf of it.
             if (credentials->uid && (!owner || owner->uid != credentials->uid)) return {EACCES_, true};
             auto attribute = [&](bool create) -> Value* {
-                if constexpr (identity) return pool->identityFor(*owner, index, create);
+                if constexpr (pooled) return pool->identityFor(*owner, index, create);
                 else return &owner->backup[index];
             };
-            // Never create an ownership record as a side effect of MCM metadata.
-            if (identity && !owner && set) return {EACCES_, true};
+            // Never create an ownership record as a side effect of pooled metadata.
+            if (pooled && !owner && set) return {EACCES_, true};
             auto existing = owner ? attribute(false) : nullptr;
             bool present = existing && existing->present;
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
@@ -2134,7 +2134,7 @@ class Process {
                 *destination = value;
                 files.persistDataIdentityLocked(true);
             } else if (remove) {
-                if constexpr (identity) pool->removeIdentity(*owner, index);
+                if constexpr (pooled) pool->removeIdentity(*owner, index);
                 else *existing = {};
                 files.persistDataIdentityLocked(true);
             } else value = *existing;
@@ -2176,7 +2176,15 @@ class Process {
         const bool identity = key != std::end(keys);
         const bool backup = name == "com.apple.metadata:com_apple_backup_excludeItem" ||
                             name == "com.apple.MobileBackup";
-        if (!getting && !backup && !identity) return {ENOTSUP_, true};
+        static constexpr std::string_view posterKeys[] = {
+            "com.apple.posterboard.cache.epoch", "com.apple.posterboard.cache.osversion",
+            "com.apple.posterboard.cache.schemaversion"};
+        static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::opaqueKeys);
+        const auto poster = std::find(std::begin(posterKeys), std::end(posterKeys), name);
+        const bool cache = poster != std::end(posterKeys);
+        if (!getting && !backup && !identity && !cache) return {ENOTSUP_, true};
+        if (cache && !getting && (!processSigning || !(processSigning->flags & codesign::bootStatusPlatform) ||
+            executablePath != "/Applications/PosterBoard.app/PosterBoard")) return {EACCES_, true};
         if (identity && system) {
             if (!processSigning || !system_process::containerManager(executablePath, *processSigning, *credentials))
                 return {uint32_t(getting ? ENOATTR_ : EACCES_), true};
@@ -2185,6 +2193,9 @@ class Process {
         if (fd.error) return fd;
         Result result{ENOATTR_, true};
         if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - keys), a, set, remove);
+        if (system && cache)
+            result = storedAttribute<true>(fd.value, BootMemory::identityKeys + unsigned(poster - posterKeys),
+                                           a, set, remove);
         if (system && backup)
             result = storedAttribute<false>(fd.value, name == "com.apple.MobileBackup", a, set, remove);
         if (byPath) files.close(fd.value);

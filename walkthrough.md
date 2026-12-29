@@ -4199,3 +4199,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 第 221 轮 chronod[46] 的 102 次、PosterBoard[127] 的 69 次自身路径请求以及 runningboardd/lsd 的进程间查询均遇到 proc_info_extended_id ENOSYS。对照 Apple XNU bsd/kern/proc_info.c 的 proc_pidinfo 与 proc_pidpathinfo，支持实际出现的 PIDINFO / PIDPATHINFO / COMPARE_IDVERSION。校验完整版本和 1024 到 4096 字节范围，输出带零填充的客体路径。跨进程只使用已观察到的实时审计身份和 IPC 发布的已验证映像。超过桥接上限则省略可选路径，保证原签名信息完整。
 
 新增传输、越界、错误版本、非法路径、写出失败及最大签名载荷测试。签名及三款预置应用、IPC 信任与端口回归、171 项离线检查通过。x64 构建通过，4 条原有警告。尚未确认壁纸和小组件能否恢复。参考 https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c
+
+## 2026-12-30 02:15:36 UTC+08:00 · 持久化 PosterBoard 的壁纸缓存版本属性
+
+221 轮两次写入 com.apple.posterboard.cache.epoch 返回 ENOTSUP，临时文件未能发布为 LockScreenColorConfigurations.plist。为 epoch、osversion、schemaversion 在原有有界扩展属性池保留独立的键编号。只允许平台签名的原版 PosterBoard 对其拥有的客体文件写入，MCM 的五个键仍要求容器管理服务与目录。保留重命名、移除以及文件复用时的身份校验。
+
+有新属性时卷元数据使用 v3，无新属性继续生成 v2。旧程序不识别 v3，测试卷原始 v2 元数据另存 build/home220/snapshot/before222-metadata-v2.bin。原生内存跨进程持久化、不同卷、非法版本与错配键拒绝测试通过。签名与三个固件应用校验通过，x64 编译完成，原有四条警告。尚待运行时确认壁纸是否生成。

@@ -539,8 +539,8 @@ static void verifyPersistedFixture(const std::filesystem::path& root, const std:
         require(d->backup[1].present && d->backup[1].length == 64);
         for (uint8_t i = 0; i < 64; ++i) require(d->backup[1].bytes[i] == uint8_t(0xa0u + i));
 
-        // All 5 MCM ContainerIdentity keys round-trip accurately (including 0-byte and 512-byte values).
-        for (unsigned k = 0; k < BootMemory::identityKeys; ++k) {
+        // All five MCM and three PosterBoard keys round-trip (including 0-byte and 512-byte values).
+        for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k) {
             auto* id = reloaded->identityFor(*d, k, false);
             require(id && id->present);
             const uint16_t expectedLen = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
@@ -708,7 +708,7 @@ static void checkBootMemoryPersistence() {
         require(!writer.stat(untrackedFd.value, info, &untrackedKey).error);
         writer.close(untrackedFd.value);
 
-        // Simulate Process::changeFileOwner + storedAttribute (backup[0..1] and all 5 MCM identity keys).
+        // Simulate Process::changeFileOwner + storedAttribute (backup[0..1] and the MCM and PosterBoard keys).
         {
             BootMemory::FileLock lock(*poolA);
             require(lock.owner != nullptr);
@@ -721,7 +721,7 @@ static void checkBootMemoryPersistence() {
             d->backup[1].present = true;
             d->backup[1].length = 64;
             for (uint8_t i = 0; i < 64; ++i) d->backup[1].bytes[i] = uint8_t(0xa0u + i);
-            for (unsigned k = 0; k < BootMemory::identityKeys; ++k) {
+            for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k) {
                 auto* id = poolA->identityFor(*d, k, true);
                 require(id != nullptr);
                 const uint16_t len = k == 0 ? 0 : k == 4 ? 512 : uint16_t(17 + k * 5);
@@ -822,7 +822,9 @@ static void checkBootMemoryPersistence() {
         applyHdr(dst, h);
     };
 
-    // Copying volA's valid v2 blob into volBad (same volume serial, different rootFileId)
+    require(copyHdr(validBytes).version == BootMemoryPersistence::posterVersion);
+    require(copyHdr(readRawFile(BootMemoryPersistence::filePath(volB))).version == BootMemoryPersistence::formatVersion);
+    // Copying volA's valid blob into volBad (same volume serial, different rootFileId)
     // must be rejected cleanly with an explicit copied-volume diagnostic.
     {
         auto badPool = std::make_shared<BootMemory>();
@@ -876,7 +878,8 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 3; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.headerSize = 48; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.reserved = 1; applyHdr(b, h); expectReject(b); }

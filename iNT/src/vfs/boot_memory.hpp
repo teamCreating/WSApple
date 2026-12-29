@@ -101,11 +101,12 @@ struct BootMemory {
         uint16_t length;
         uint8_t bytes[512];
     } identities[ownerLimit];
-    // Five independent keys share one bounded pool. A zero slot denotes
+    // MCM and PosterBoard use disjoint indices in one bounded pool. A zero slot denotes
     // absence, including for a directory with other attributes. FileLock
     // protects both owner indexing and the one-based free list.
     static constexpr unsigned identityKeys = 5;
-    uint16_t identitySlots[ownerLimit][identityKeys], identityNext[ownerLimit];
+    static constexpr unsigned opaqueKeys = identityKeys + 3;
+    uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[ownerLimit];
     uint16_t identityCount, freeIdentity;
     ContainerIdentity* identityFor(const FileOwner& owner, unsigned key, bool create = false) {
         auto& slot = identitySlots[&owner - owners][key];
@@ -338,11 +339,12 @@ struct BootSemaphores {
 
 // Crash-safe, bounded, versioned persistence for BootMemory's volume-scoped
 // metadata (timezoneLinks, FileOwner table, GroupAcl, backup xattrs, and all
-// five opaque MCM ContainerIdentity keys). Ephemeral IPC state (busy locks,
+// five opaque MCM keys plus optional PosterBoard cache attributes). Ephemeral IPC state (busy locks,
 // shared memory objects, POSIX semaphores) is never persisted.
 struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
-    static constexpr uint32_t formatVersion = 2;
+    // v3 adds three opaque keys. Keep emitting v2 when no poster metadata is present.
+    static constexpr uint32_t formatVersion = 2, posterVersion = 3;
     static constexpr uint32_t validTimezoneMask = 0x7u;
     static constexpr uint32_t validAclRightsMask = 0x3ffeu;
     // Darwin uid_t/gid_t are unsigned 32-bit values; _nobody is -2 (0xfffffffe)
@@ -617,7 +619,9 @@ struct BootMemoryPersistence {
 
     static bool serializeAndFingerprint(const FILE_ID_INFO& dirId, const BootMemory& pool,
                                         std::vector<uint8_t>& payload, uint32_t& liveIdentities,
-                                        uint32_t& tzLinks, Fingerprint& fp, const char** errorOut) {
+                                        uint32_t& tzLinks, Fingerprint& fp, const char** errorOut,
+                                        uint32_t* version = nullptr) {
+        if (version) *version = formatVersion;
         auto fail = [&](const char* reason) {
             if (errorOut) *errorOut = reason;
             return false;
@@ -679,7 +683,7 @@ struct BootMemoryPersistence {
         liveIdentities = 0;
         if (pool.identityCount) {
             for (uint32_t i = 0; i < pool.ownerCount; ++i) {
-                for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                for (unsigned key = 0; key < BootMemory::opaqueKeys; ++key) {
                     const uint16_t slot = pool.identitySlots[i][key];
                     if (!slot) continue;
                     if (slot > BootMemory::ownerLimit) return fail("identity slot out of bounds");
@@ -687,6 +691,7 @@ struct BootMemoryPersistence {
                     if (!entry.present) continue;
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
                     if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
+                    if (version && key >= BootMemory::identityKeys) *version = posterVersion;
                     const uint16_t keyIndex = uint16_t(key);
                     uint8_t idRec[8];
                     std::memcpy(idRec + 0, &i, 4);
@@ -779,7 +784,8 @@ struct BootMemoryPersistence {
 
         uint32_t liveIdentities = 0, tzLinks = 0;
         const char* serErr = nullptr;
-        if (!serializeAndFingerprint(dirId, pool, snap.payload, liveIdentities, tzLinks, snap.fp, &serErr)) {
+        uint32_t version;
+        if (!serializeAndFingerprint(dirId, pool, snap.payload, liveIdentities, tzLinks, snap.fp, &serErr, &version)) {
             recordFailureLocked(pool, serErr, 0, errorOut, winErrorOut);
             return false;
         }
@@ -795,7 +801,7 @@ struct BootMemoryPersistence {
         snap.durable = durable;
         snap.header = {};
         std::memcpy(snap.header.magic, magic, sizeof magic);
-        snap.header.version = formatVersion;
+        snap.header.version = version;
         snap.header.headerSize = sizeof(Header);
         snap.header.payloadSize = snap.fp.payloadSize;
         snap.header.checksum = snap.fp.checksum;
@@ -1035,7 +1041,7 @@ struct BootMemoryPersistence {
         std::memcpy(&header, raw.data(), sizeof header);
         if (std::memcmp(header.magic, magic, sizeof magic) != 0)
             return reject(Status::corrupt, "invalid magic");
-        if (header.version != formatVersion)
+        if (header.version != formatVersion && header.version != posterVersion)
             return reject(Status::corrupt, "unsupported format version");
         if (header.headerSize != sizeof(Header))
             return reject(Status::corrupt, "invalid header size");
@@ -1066,7 +1072,7 @@ struct BootMemoryPersistence {
             uint16_t ownerNext[BootMemory::ownerLimit]{};
             BootMemory::FileOwner owners[BootMemory::ownerLimit]{};
             BootMemory::ContainerIdentity identities[BootMemory::ownerLimit]{};
-            uint16_t identitySlots[BootMemory::ownerLimit][BootMemory::identityKeys]{};
+            uint16_t identitySlots[BootMemory::ownerLimit][BootMemory::opaqueKeys]{};
             uint16_t identityCount = 0;
         };
         auto staged = std::make_unique<Staged>();
@@ -1151,7 +1157,8 @@ struct BootMemoryPersistence {
                 !readVal(payload, payloadSize, cursor, keyIndex) ||
                 !readVal(payload, payloadSize, cursor, len))
                 return reject(Status::corrupt, "truncated identity record");
-            if (ownerIndex >= staged->ownerCount || keyIndex >= BootMemory::identityKeys)
+            const auto keys = header.version == posterVersion ? BootMemory::opaqueKeys : BootMemory::identityKeys;
+            if (ownerIndex >= staged->ownerCount || keyIndex >= keys)
                 return reject(Status::corrupt, "identity index out of bounds");
             if (len > sizeof(BootMemory::ContainerIdentity::bytes) || payloadSize - cursor < len)
                 return reject(Status::corrupt, "invalid identity length");
@@ -1194,7 +1201,7 @@ struct BootMemoryPersistence {
                     auto compacted = std::make_unique<Staged>();
                     for (uint32_t i = 0; i < staged->ownerCount; ++i) {
                         if (!alive[i]) {
-                            for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                            for (unsigned key = 0; key < BootMemory::opaqueKeys; ++key) {
                                 if (staged->identitySlots[i][key]) ++prunedIdentities;
                             }
                             continue;
@@ -1204,7 +1211,7 @@ struct BootMemoryPersistence {
                         auto& head = compacted->ownerHeads[BootMemory::ownerBucket(compacted->owners[ni])];
                         compacted->ownerNext[ni] = head;
                         head = uint16_t(ni + 1);
-                        for (unsigned key = 0; key < BootMemory::identityKeys; ++key) {
+                        for (unsigned key = 0; key < BootMemory::opaqueKeys; ++key) {
                             const uint16_t oldSlot = staged->identitySlots[i][key];
                             if (!oldSlot) continue;
                             const uint16_t newSlot = ++compacted->identityCount;
