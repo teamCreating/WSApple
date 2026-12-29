@@ -1,10 +1,20 @@
 import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
-                              framework_models, location, programs, resources, service_tree_files, supporting_files)
+                              framework_models, location, programs, resources, safari_resources, service_tree_files,
+                              supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_safari_overlay(self):
+        files = set(safari_resources())
+        self.assertEqual(len(files), 19)
+        for name in ("MobileSafari", "SafariSharedUI", "SafariCore"):
+            path = f"/System/Library/PrivateFrameworks/{name}.framework/Assets.car"
+            self.assertIn(path, files)
+            self.assertEqual(location(path), ("OS", "", path[1:]))
+        self.assertIn("/System/Library/PrivateFrameworks/MobileSafariUI.framework/zh_CN.lproj/Localizable.strings", files)
+
     def test_trial_defaults(self):
         paths = ["System/Library/PrivateFrameworks/KRExperiments.framework/"
                  "default_factors_COREOS_GMPOWER_VM_TUNING_PAGE_SHORTAGE_THRESHOLDS.pb",

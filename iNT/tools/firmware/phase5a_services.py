@@ -224,6 +224,18 @@ def resources(program):
                 yield str(parent / name)
 
 
+def safari_resources():
+    # MobileSafari opens the unprefixed framework paths. The normal OS
+    # lookup falls back to the SystemOS Cryptex for these files on 24C69.
+    for name in ("MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore"):
+        base = f"/System/Library/PrivateFrameworks/{name}.framework"
+        if name != "MobileSafariUI":
+            yield f"{base}/Assets.car"
+        for language in ("en", "zh_CN"):
+            for filename in ("Localizable.strings", "Localizable.stringsdict"):
+                yield f"{base}/{language}.lproj/{filename}"
+
+
 def supporting_files(paths):
     metadata = {path for program in paths for path in resources(program)}
     # Standalone dependencies found outside the D27AP 24C69 shared cache.
@@ -312,6 +324,7 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
+        metadata.update(safari_resources())
         # The framework also contains volume tables for other device families.
         # Include its shared policies and only the D27 subtree on d27ap.
         media = "System/Library/PrivateFrameworks/MediaExperience.framework"
