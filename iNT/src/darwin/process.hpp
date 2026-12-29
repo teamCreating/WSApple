@@ -4113,7 +4113,7 @@ public:
                 if ((paths.systemService || paths.systemApplication) && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
                     ports.publishServiceImage(system_process::PeerImage::encode(
-                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona));
+                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath));
                     if (!paths.metalBundle.empty() && children) {
                         const bool defer = children->limit() > 64 && paths.systemService &&
                             paths.signing.identifier != "com.apple.springboard" &&
@@ -5135,6 +5135,23 @@ public:
         case B_gettid: return {ESRCH_, true}; // no identity assumed with settid
         case B___mac_syscall: return queryPolicy(a);
         case B_issetugid: return {0}; // no set-ID exec in this namespace
+        case B_proc_info_extended_id: {
+            // PROC_INFO_CALL_PIDINFO / PROC_PIDPATHINFO / PIF_COMPARE_IDVERSION.
+            if (a[0] != 2 || a[2] != 11 || a[3] != 1 || a[5]) return {ENOTSUP_, true};
+            const auto pid = uint32_t(a[1]);
+            auto output = [&](const char* path, size_t size) { return copyOut(a[6], path, size); };
+            if (pid == ports.selfPid)
+                return system_process::PidPath::write(a[7], a[4], ports.kernel.auditVersion, executablePath, output);
+            // Only answer from a live image published by an observed peer.
+            // Never derive a path from a mutable guest argv or a host PID.
+            auto peer = ports.observedIdentity(pid);
+            system_process::QueryIdentity identity;
+            std::string path;
+            if (peer && peer->version == a[4])
+                system_process::PeerImage::decode(ports.peerImage(peer->token()), pid, peer->version,
+                                                  system_process::SigningQuery::status, identity, &path);
+            return system_process::PidPath::write(a[7], a[4], identity.auditVersion, path, output);
+        }
         case B_proc_info: {
             if (a[0] == 15) { // PROC_INFO_CALL_SET_DYLD_IMAGES
                 if (uint32_t(a[1]) != ports.selfPid || !ports.kernel.setDyldInfo(a[4], uint32_t(a[5])))

@@ -543,37 +543,68 @@ struct QueryIdentity {
     }
 };
 
+// XNU proc_pidinfo / proc_pidpathinfo: accept one to four MAXPATHLENs,
+// and zero-fill the entire caller buffer only after matching the pidversion.
+struct PidPath {
+    static constexpr size_t capacity = 4096;
+    static bool valid(std::string_view path) {
+        return path.starts_with('/') && path.size() < capacity &&
+               path.find('\0') == path.npos && path.find('\\') == path.npos;
+    }
+    static Result write(uint64_t length, uint64_t requested, uint32_t version,
+                        std::string_view path, auto copy) {
+        using namespace idroid::darwin;
+        if (length < 1024) return {ENOMEM_, true};
+        if (length > capacity) return {EOVERFLOW_, true};
+        if (!version || requested != version || !valid(path)) return {ESRCH_, true};
+        if (path.size() >= length) return {ENAMETOOLONG_, true};
+        std::array<char, capacity> bytes{};
+        path.copy(bytes.data(), path.size());
+        return copy(bytes.data(), length) ? Result{0} : Result{EFAULT_, true};
+    }
+};
+
 // Private host-to-host projection of the verified image. Neither a path
 // reopened on demand nor a guest-provided blob is a signing authority.
 struct PeerImage {
     static constexpr size_t maxIdentifier = 32 * 1024;
     struct Header {
-        uint32_t pid, version, flags, identifierSize, derError, derSize, launchPersona;
+        uint32_t pid, version, flags, identifierSize, derError, derSize, launchPersona, pathSize;
         codesign::CdHash cdHash;
         Mounts::Signing::TeamId teamId;
     };
     static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version,
-                                       uint32_t launchPersona = 0) {
+                                       uint32_t launchPersona = 0, std::string_view path = {}) {
+        if (!path.empty() && !PidPath::valid(path)) return {};
         if (pid <= 1 || !version || !(signing.flags & codesign::bootStatusPlatform) ||
             signing.serviceProxy || signing.identifier.size() > maxIdentifier ||
             signing.derEntitlements.size() > Mounts::Signing::maxDerEntitlements) return {};
+        // Never displace signing evidence to fit optional path metadata.
+        if (sizeof(Header) + signing.identifier.size() + signing.derEntitlements.size() + path.size() >
+            SessionIpc::maxPeerImage) path = {};
         Header header{pid, version, signing.flags, uint32_t(signing.identifier.size()),
                       signing.derEntitlementsError, uint32_t(signing.derEntitlements.size()), launchPersona,
-                      signing.cdHash, signing.teamId};
-        std::vector<uint8_t> data(sizeof header + header.identifierSize + header.derSize);
+                      uint32_t(path.size()), signing.cdHash, signing.teamId};
+        std::vector<uint8_t> data(sizeof header + header.identifierSize + header.pathSize + header.derSize);
         std::memcpy(data.data(), &header, sizeof header);
         auto next = std::ranges::copy(signing.identifier, data.begin() + sizeof header).out;
+        next = std::ranges::copy(path, next).out;
         std::ranges::copy(signing.derEntitlements, next);
         return data;
     }
-    static bool decode(Bytes data, uint32_t pid, uint32_t version, SigningQuery query, QueryIdentity& identity) {
+    static bool decode(Bytes data, uint32_t pid, uint32_t version, SigningQuery query, QueryIdentity& identity,
+                       std::string* path = nullptr) {
         Header h{};
         if (data.size() < sizeof h) return false;
         std::memcpy(&h, data.data(), sizeof h);
         if (pid <= 1 || !version || h.pid != pid || h.version != version ||
             !(h.flags & codesign::bootStatusPlatform) || h.identifierSize > maxIdentifier ||
             h.derSize > Mounts::Signing::maxDerEntitlements ||
-            data.size() != sizeof h + h.identifierSize + h.derSize) return false;
+            h.pathSize >= PidPath::capacity || data.size() != sizeof h + h.identifierSize + h.pathSize + h.derSize)
+            return false;
+        std::string_view executable(reinterpret_cast<const char*>(data.data() + sizeof h + h.identifierSize), h.pathSize);
+        if (!executable.empty() && !PidPath::valid(executable)) return false;
+        if (path) path->assign(executable);
         identity = {h.flags, h.identifierSize, {}, h.derError, {}, h.version};
         identity.launchPersona = h.launchPersona;
         identity.cdHash = h.cdHash;

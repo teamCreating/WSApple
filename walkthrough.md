@@ -4193,3 +4193,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 第 221 轮使用第 220 轮的可写卷，原速时钟、客户端网络。桌面恢复后五款原版图标可见，见 build/merged221/home-after-relaunch.jpg，两个 Widget 仍为白块，壁纸仍黑。设置被看门狗终止，电话读取 contactStore 遇到空值陷阱。两次返回主屏时 backboardd 在 QuartzCore 0x1843d82cc 写入空地址，桌面自动重启。用户窗口关闭后运行时退出 0，报告 build/phase5a-all-221/phase5a.json。
 
 日志 283、664、676 显示备忘录、照片、Safari 都通过了启动类型检查，却在 additional-attributes 阶段失败。把受管启动的限额读取抽成公共函数，覆盖 xpcproxy 的类型 3 SETEXEC，保留角色、线程数、jetsam、节流、端口上限与未知字段拒绝。未修改签名、身份和容器要求。补充实参回放、非法角色和额外字段用例。171 项离线测试通过，x64 构建成功，保留 4 条既有警告。签名测试首次在清理临时目录时失败，同一程序复跑通过，三款固件应用校验通过。运行时验证待下一轮合并进行。
+
+## 2026-12-30 02:12:14 UTC+08:00 · 按审计版本提供 Darwin 进程映像路径查询
+
+第 221 轮 chronod[46] 的 102 次、PosterBoard[127] 的 69 次自身路径请求以及 runningboardd/lsd 的进程间查询均遇到 proc_info_extended_id ENOSYS。对照 Apple XNU bsd/kern/proc_info.c 的 proc_pidinfo 与 proc_pidpathinfo，支持实际出现的 PIDINFO / PIDPATHINFO / COMPARE_IDVERSION。校验完整版本和 1024 到 4096 字节范围，输出带零填充的客体路径。跨进程只使用已观察到的实时审计身份和 IPC 发布的已验证映像。超过桥接上限则省略可选路径，保证原签名信息完整。
+
+新增传输、越界、错误版本、非法路径、写出失败及最大签名载荷测试。签名及三款预置应用、IPC 信任与端口回归、171 项离线检查通过。x64 构建通过，4 条原有警告。尚未确认壁纸和小组件能否恢复。参考 https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/proc_info.c

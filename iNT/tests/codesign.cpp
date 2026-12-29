@@ -1212,8 +1212,33 @@ static bool checkPeerImage() {
     absent.flags &= ~codesign::bootStatusValid;
     if (absent.selectTeamId(128).value != EINVAL_) return false;
     std::memcpy(image.teamId.data(), "EXAMPLE123", 10);
-    auto bytes = PeerImage::encode(image, 2, 3, 200);
+    constexpr std::string_view executable = "/usr/libexec/example";
+    auto bytes = PeerImage::encode(image, 2, 3, 200, executable);
     QueryIdentity result{};
+    std::string path;
+    auto large = image;
+    large.identifier.resize(PeerImage::maxIdentifier, 'a');
+    large.derEntitlements.resize(Mounts::Signing::maxDerEntitlements);
+    auto full = PeerImage::encode(large, 2, 3, 200, "/" + std::string(4094, 'b'));
+    if (full.size() > SessionIpc::maxPeerImage ||
+        !PeerImage::decode(full, 2, 3, SigningQuery::derEntitlements, result, &path) ||
+        !path.empty() || result.derEntitlements != large.derEntitlements) return false;
+    if (!PeerImage::decode(bytes, 2, 3, SigningQuery::status, result, &path) || path != executable ||
+        !PeerImage::encode(image, 2, 3, 200, "C:\\host").empty() ||
+        !PeerImage::encode(image, 2, 3, 200, std::string_view("/a\0b", 4)).empty()) return false;
+    unsigned copies = 0;
+    auto copy = [&](const char* data, size_t n) {
+        ++copies;
+        return n == 4096 && std::string_view(data, path.size()) == path &&
+               std::all_of(data + path.size(), data + n, [](char c) { return !c; });
+    };
+    if (PidPath::write(4096, 3, 3, path, copy).error ||
+        PidPath::write(4096, 0x100000003ull, 3, path, copy).value != ESRCH_ ||
+        PidPath::write(4096, 3, 4, path, copy).value != ESRCH_ ||
+        PidPath::write(1023, 3, 3, path, copy).value != ENOMEM_ ||
+        PidPath::write(4097, 3, 3, path, copy).value != EOVERFLOW_ ||
+        PidPath::write(4096, 0, 0, path, copy).value != ESRCH_ || copies != 1 ||
+        PidPath::write(1024, 3, 3, path, [](auto, auto) { return false; }).value != EFAULT_) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
         result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
     auto updates = std::make_unique<IdentityUpdates>();
