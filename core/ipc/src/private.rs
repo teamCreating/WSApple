@@ -44,7 +44,7 @@ impl Poll {
 
     fn decode(&mut self, bytes: &[u8]) -> io::Result<Incoming> {
         if !bytes.is_empty() && self.wire == bytes {
-            return Ok(Incoming::Poll);
+            return Ok(Incoming::Poll { repeated: true });
         }
         match serde_json::from_slice(bytes)? {
             Request::BootPoll(names, flags) if (1..=BOOT_POLL_LIMIT).contains(&names.len())
@@ -53,7 +53,7 @@ impl Poll {
                 self.wire.extend_from_slice(bytes);
                 self.names = names;
                 self.flags = flags;
-                Ok(Incoming::Poll)
+                Ok(Incoming::Poll { repeated: false })
             }
             other => Ok(Incoming::Other(other)),
         }
@@ -87,8 +87,51 @@ impl ClientPoll {
 }
 
 enum Incoming {
-    Poll,
+    Poll { repeated: bool },
     Other(Request),
+}
+
+// The server owns one output buffer. Only keep rows for repeated batches,
+// so changing queries need neither a comparison nor a second frame.
+#[derive(Default)]
+struct ReplyFrame {
+    wire: Vec<u8>,
+    rows: Vec<[u32; 2]>,
+}
+
+impl ReplyFrame {
+    fn send(&mut self, output: &mut impl Write, repeated: bool, reply: &mut Reply) -> io::Result<()> {
+        // Small and changing queries go straight to the original encoder.
+        if !repeated || !matches!(reply, Reply::BootStatuses(rows)
+            if (128..=BOOT_POLL_LIMIT).contains(&rows.len()))
+        {
+            if !self.rows.is_empty() {
+                self.rows = Vec::new();
+            }
+            return write_bounded(output, reply, &mut self.wire);
+        }
+        // A request match alone says nothing about rights, queue depth or
+        // one-shot watches. Compare every word of the fresh kernel result.
+        if let Reply::BootStatuses(rows) = reply && self.rows == *rows {
+            return output.write_all(&self.wire);
+        }
+        // A failed write must never pair stale rows with a new frame.
+        self.rows = Vec::new();
+        write_bounded(output, reply, &mut self.wire)?;
+        if !self.wire.is_empty() && let Reply::BootStatuses(rows) = reply {
+            self.rows = std::mem::take(rows);
+        }
+        Ok(())
+    }
+}
+
+fn write_bounded(output: &mut impl Write, value: &impl Serialize, frame: &mut Vec<u8>) -> io::Result<()> {
+    let result = write_frame_into(output, value, frame);
+    // Avoid retaining large inline messages for every idle worker.
+    if frame.capacity() > 65536 {
+        *frame = Vec::new();
+    }
+    result
 }
 
 // One reader per direction for the lifetime of the pipe. The first read
@@ -121,12 +164,7 @@ impl Pipe {
     }
 
     fn send(&mut self, value: &impl Serialize) -> io::Result<()> {
-        let result = write_frame_into(&mut self.output, value, &mut self.frame);
-        // Avoid retaining large inline messages for every idle worker.
-        if self.frame.capacity() > 65536 {
-            self.frame = Vec::new();
-        }
-        result
+        write_bounded(&mut self.output, value, &mut self.frame)
     }
 
     pub(crate) fn call(&mut self, request: Request) -> io::Result<Reply> {
@@ -147,16 +185,18 @@ impl Pipe {
 
     pub fn serve_task(mut self, kernel: &Arc<Kernel>, task: u64, revoked: impl Fn() -> bool) {
         let mut poll = Poll::default();
+        let mut replies = ReplyFrame::default();
         while let Ok(incoming) = read_payload(&mut self.input, |bytes| poll.decode(bytes)) {
             if revoked() {
                 break;
             }
-            let reply = match incoming {
-                Incoming::Poll => kernel.boot_poll(task, &poll.names, &poll.flags)
+            let repeated = matches!(incoming, Incoming::Poll { repeated: true });
+            let mut reply = match incoming {
+                Incoming::Poll { .. } => kernel.boot_poll(task, &poll.names, &poll.flags)
                     .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
                 Incoming::Other(request) => dispatch(kernel, task, request),
             };
-            if revoked() || self.send(&reply).is_err() {
+            if revoked() || replies.send(&mut self.output, repeated, &mut reply).is_err() {
                 break;
             }
         }
@@ -196,6 +236,51 @@ fn dispatch(kernel: &Arc<Kernel>, task: u64, request: Request) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_status_frames_match_serde_and_invalidate_on_other_writes() {
+        let mut server = ReplyFrame::default();
+        let mut compare = |repeated, mut reply: Reply, retained| {
+            let mut expected = Vec::new();
+            write_frame_into(&mut expected, &reply, &mut Vec::new()).unwrap();
+            let mut actual = Vec::new();
+            server.send(&mut actual, repeated, &mut reply).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(server.rows.len(), retained);
+        };
+        for n in [0, 1, 16, 127, 128, 256, 512, BOOT_POLL_LIMIT, BOOT_POLL_LIMIT + 1] {
+            let retained = if (128..=BOOT_POLL_LIMIT).contains(&n) { n } else { 0 };
+            let mut rows = vec![[0, 2]; n];
+            compare(false, Reply::BootStatuses(rows.clone()), 0);
+            for _ in 0..3 { compare(true, Reply::BootStatuses(rows.clone()), retained); }
+            if n != 0 {
+                for index in [0, n / 2, n - 1] {
+                    rows[index] = [u32::MAX, 1];
+                    compare(true, Reply::BootStatuses(rows.clone()), retained);
+                    rows[index][1] = 0;
+                    compare(true, Reply::BootStatuses(rows.clone()), retained);
+                }
+            }
+            compare(true, Reply::Value(Err(4)), 0);
+            compare(true, Reply::BootStatuses(rows), retained);
+            compare(false, Reply::Value(Ok(0)), 0);
+        }
+    }
+
+    #[test]
+    fn failed_status_write_cannot_pair_old_rows_with_new_wire() {
+        let mut server = ReplyFrame::default();
+        let original = || Reply::BootStatuses(vec![[0, 0]; 128]);
+        let mut expected = Vec::new();
+        server.send(&mut expected, true, &mut original()).unwrap();
+        let mut short = [0u8; 7];
+        let mut changed = Reply::BootStatuses(vec![[1, 0]; 128]);
+        assert!(server.send(&mut &mut short[..], true, &mut changed).is_err());
+        assert!(server.rows.is_empty());
+        let mut actual = Vec::new();
+        server.send(&mut actual, true, &mut original()).unwrap();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn poll_reply_decode_tracks_exact_bytes_and_owns_its_rows() {
@@ -251,7 +336,7 @@ mod tests {
             let mut receiver = Poll::default();
             for (names, flags) in &queries {
                 let req = read_payload(&mut reader, |b| receiver.decode(b)).unwrap();
-                assert!(matches!(req, Incoming::Poll));
+                assert!(matches!(req, Incoming::Poll { .. }));
                 assert_eq!(&receiver.names, names);
                 assert_eq!(&receiver.flags, flags);
             }
@@ -262,10 +347,10 @@ mod tests {
     fn private_poll_does_not_reuse_a_query_for_other_or_malformed_messages() {
         let mut poll = Poll::default();
         let mut bytes = serde_json::to_vec(&Request::BootPoll(vec![1], vec![0])).unwrap();
-        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll));
+        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll { repeated: false }));
         let exec = serde_json::to_vec(&Request::BootExec(9)).unwrap();
         assert!(matches!(poll.decode(&exec).unwrap(), Incoming::Other(Request::BootExec(9))));
-        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll));
+        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll { repeated: true }));
         bytes[0] = b'?';
         assert!(poll.decode(&bytes).is_err());
         assert!(poll.decode(&[]).is_err());

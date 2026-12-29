@@ -89,6 +89,32 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
 }
 
 #[test]
+fn repeated_private_batches_refresh_depth_and_rights_without_intervening_client_calls() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let service = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(service, service, 20), 0);
+    let (mut child, dst) = worker(&mut root, service, 2);
+    let inbox = child.0.allocate(1).unwrap();
+    assert_eq!(send_right(&mut child, dst, inbox, 20, 41), 0);
+    let reply = received_right(&mut root, service);
+    // read_poll also issues scalar calls, which would replace the last frame.
+    let names = [inbox, dst].repeat(128);
+    let flags = [0, 2].repeat(128);
+    let mut check = |depth, kind| {
+        for _ in 0..4 {
+            assert_eq!(child.0.boot_poll(&names, &flags).unwrap(), [[depth, 0], [kind, 0]].repeat(128));
+        }
+    };
+    check(0, 1 << 16);
+    assert_eq!(send_right(&mut root, reply, service, 20, 42), 0);
+    check(1, 1 << 16);
+    assert_eq!(root.0.destroy(service), 0);
+    check(1, 1 << 20);
+    received_right(&mut child, inbox);
+    assert_eq!(child.0.boot_poll(&names, &flags).unwrap(), [[0, 0], [1 << 20, 0]].repeat(128));
+}
+
+#[test]
 fn identical_private_polls_observe_arrival_dequeue_and_right_loss() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
     let service = root.0.allocate(1).unwrap();
