@@ -4179,3 +4179,11 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 把程序目录的 class 1 元数据和可写数据目录的 class 2 元数据分开。launchd 创建前与 Worker 映射时均按同一卷检查 UUID、应用标识与目录类型，并用原有签名页验证和同版 StaticTrustCache 校验类别 16、CDHash、DER 权限及父进程。只识别三条精确的应用相对路径。备忘录与 Safari 必须携带匹配的数据容器和签名标识，照片按原签名要求不接受额外数据容器。
 
 宿主编译、--check-system、codesign signed-probe 与新增 --staged-apps 真实三包检查通过。隔离副本分别修改元数据 UUID、类别和标识，三次都在读取程序前被拒绝。保留原来的服务和沙盒限制，未用预检代替应用实际使用验收。
+
+## 2026-12-30 01:46:05 UTC+08:00 · 支持已验证移动应用代理换像并按 Metal 能力选择原生渲染路径
+
+第 220 轮首帧 440.109 秒，约 456 秒看见主屏，五款应用和两项小组件已由 SpringBoard 写入 IconState。图标仍为占位，壁纸黑色，小组件空白。尝试打开五款应用时设置、电话实际生成 Worker，备忘录、照片、Safari 都由 xpcproxy 以 0x4240、launch type 3 请求换像，原实现拒绝。合成器多次在相同 QuartzCore 栈因 Metal failed to build compute pipeline 退出，测试最终正常关窗。保留 build/merged220/home-456.jpg、phase5a-all-220 与 build/home220/snapshot 供复核。
+
+新增代理应用请求的独立校验，仅接受原版 xpcproxy 在 mobile 身份下的明确 bootstrap、已核准三包路径、签名和容器，沿用原有换像审计版本和端口交接。共享 UUID 和组校验下移至 runtime，消除模块依赖环。追溯 24C69 原库栈 0x184418e58 的选项字节 0x1edf6ada6 对应 CA_DISABLE_LUMA_COMPUTE。仅为使用系统 GPU 插件的 backboardd 选择非计算、非 tile 的原生渲染分支，iconservicesagent 单独让 RenderBox 使用软件绘制。iDroid 显示准备缺省关闭 EnhancedGlass，已有偏好优先。未强写主屏或合成任何内容。
+
+171 项离线测试、codesign 及原包 --staged-apps 在独立制卷与第 220 轮实卷通过，宿主编译成功。尚待同卷复核画面和交互。

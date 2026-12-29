@@ -3,7 +3,7 @@
 #pragma once
 
 #include "../runtime/mounts.hpp"
-#include "../darwin/spawn_abi.hpp"
+#include "../runtime/mobile_identity.hpp"
 #include "../loader/link.hpp"
 #include "boot_policy.hpp"
 #include <algorithm>
@@ -115,7 +115,7 @@ inline constexpr SystemApplication removableApplications[] = {
 inline constexpr std::string_view bundleUuid(std::string_view path) {
     if (!path.starts_with(bundleRoot)) return {};
     path.remove_prefix(bundleRoot.size());
-    if (path.size() <= 37 || path[36] != '/' || !spawn_abi::containerUuid(path.substr(0, 36))) return {};
+    if (path.size() <= 37 || path[36] != '/' || !mobile::containerUuid(path.substr(0, 36))) return {};
     return path.substr(0, 36);
 }
 
@@ -290,7 +290,18 @@ inline constexpr const ProxyRole* proxyRole(uint32_t id, std::string_view path =
 
 // Apply the extra restriction only to the original proxy's first exec.
 // Check the pinned binary's identifier, not the launchd job label or argv.
+inline bool mobileApplicationProxy(const Mounts& source, const Mounts::Exec& request) {
+    return request.proxyApplication && !request.systemService && request.bootstrap &&
+        source.systemService && !source.systemApplication && source.systemParent == 1 &&
+        source.signing.serviceProxy && source.executableName == "/usr/libexec/xpcproxy" &&
+        source.signing.identifier == "com.apple.xpc.proxy" && mobile::mobileGroups(request.credentials) &&
+        !bundleUuid(request.path).empty() && systemApplication(request.path);
+}
+
 inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
+    if (request.proxyApplication)
+        return mobileApplicationProxy(source, request) &&
+            target.allowsSystemApplication(request.path, source.systemParent, request.appContainer, request.appSigningId);
     if (!source.signing.serviceProxy) return true;
     const auto& c = request.credentials;
     if (!proxyRole(c.uid) && !proxyRole(c.gid)) return true;

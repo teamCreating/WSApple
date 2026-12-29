@@ -1772,7 +1772,8 @@ class BootEvidence(unittest.TestCase):
         springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
         self.assertEqual(plistlib.loads(springboard.read_bytes()),
                          {"SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True})
-        self.assertFalse((data / "preferences/FeatureFlags/Domain/IconServices.plist").exists())
+        icons = data / "preferences/FeatureFlags/Domain/IconServices.plist"
+        self.assertEqual(plistlib.loads(icons.read_bytes()), {"EnhancedGlass": {"Enabled": False}})
         direct = self.folder / "daily"
         idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
         self.assertTrue(report["preparedPersona"])
@@ -1973,9 +1974,14 @@ class BootEvidence(unittest.TestCase):
         original = plistlib.dumps({"CAEnableDeepFramebuffer": True, "custom": 1,
                                   "com.apple.arkit.planeEstimation.mlOnANEDevices": True}, fmt=plistlib.FMT_BINARY)
         display.write_bytes(original)
+        icons = data / "preferences/FeatureFlags/Domain/IconServices.plist"
+        icons.parent.mkdir(parents=True)
+        custom = plistlib.dumps({"EnhancedGlass": {"Enabled": True}, "unrelated": 1})
+        icons.write_bytes(custom)
         self.assertTrue(idroid_services.seed_display_preferences(data))
         self.assertFalse(idroid_services.seed_display_preferences(data))
         self.assertEqual(display.read_bytes(), original)
+        self.assertEqual(icons.read_bytes(), custom)
         original = plistlib.dumps(["bad"])
         display.write_bytes(original)
         with self.assertRaises(ValueError):

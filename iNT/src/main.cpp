@@ -52,6 +52,7 @@ static void selectMetalBundle(Mounts& paths) {
         paths.systemBootstrap && (paths.systemService || paths.systemApplication) &&
         !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
         paths.metalBundle = systemMetalBundle();
+    system_process::applySystemMetalCapabilities(paths);
 }
 
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
@@ -127,6 +128,9 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
         if (!request.credentials.valid()) return {EPERM_, true};
+        if (request.proxyApplication && (!codesign::mobileApplicationProxy(paths, request) ||
+            !paths.systemBootstrap || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
+            return {EPERM_, true};
         Replacement next{};
         auto& target = next.mounts;
         target = paths;
@@ -137,7 +141,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.registeredBootstrap = request.registeredBootstrap;
         if (!request.keepRegisteredMemory) target.registeredMemory.reset();
         target.executableName = request.path;
-        auto resolved = system_process::executable(paths.sysroot, request.path, target.executable);
+        auto resolved = system_process::systemExecutable(paths.sysroot, paths.systemData, request.path,
+                                                         request.proxyApplication, target.executable);
         if (resolved.error) return resolved;
         inbox::Entry input;
         if (!openMountedImage(target.executable, input)) return {ENOENT_, true};
@@ -147,6 +152,15 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             next.image.trace = trace;
             auto checked = codesign::bootSigning(next.image, next.bytes, paths.bootTrust.get());
             if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
+            if (request.proxyApplication) {
+                if (!request.appContainer.empty() && system_process::verifyApplicationContainerMetadata(
+                        paths.systemData, request.appContainer, checked.identity.identifier).error)
+                    return {EACCES_, true};
+                target.systemApplication = target.foregroundApplication = true;
+                target.nanoAllocator = request.nanoAllocator;
+                if (trace) std::fprintf(stderr, " setexec-application-category=%u",
+                                        unsigned(checked.member->constraintCategory));
+            }
             if (request.systemService) {
                 if (trace) std::fprintf(stderr, " setexec-category=%u embedded=%u",
                     checked.member ? unsigned(checked.member->constraintCategory) : 0, unsigned(checked.embedded));
@@ -164,7 +178,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             // Category 2 is qualified by the same firmware policy as launch type 1.
             // A differently sourced cache can identify platform code without
             // establishing what its constraint categories require at exec.
-            if (!request.systemService && checked.hasImplicitConstraint() && (!checked.matchesSystemCategory(2) ||
+            if (!request.systemService && !request.proxyApplication && checked.hasImplicitConstraint() &&
+                (!checked.matchesSystemCategory(2) ||
                 !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
                 return {ENOTSUP_, true};
             target.interpreter.clear();
@@ -186,7 +201,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemLogin = request.login;
         target.credentials = request.credentials;
         target.membership = request.membership;
-        if (request.systemService && paths.systemBootstrap) {
+        if ((request.systemService || request.proxyApplication) && paths.systemBootstrap) {
             // Keep the WSM task and adopt only the service rights selected
             // by the verified proxy after validating the replacement image.
             auto endpoint = std::make_shared<BootstrapEndpoint>();

@@ -1300,9 +1300,11 @@ class Process {
             abi::setSignalMask | abi::setExec | abi::startSuspended | abi::nanoAllocator | abi::setSession | abi::closeUnlisted;
         state.nanoAllocator = (attr.flags & abi::nanoAllocator) != 0;
         const char* unsupported = nullptr;
-        if (policy.launchType && !policy.systemService() && !policy.systemApplication()) unsupported = "launch-type";
+        const bool proxyApp = policy.proxyApplication();
+        if (policy.launchType && !policy.systemService() && !policy.systemApplication() && !proxyApp)
+            unsupported = "launch-type";
         else if (policy.taskSecurity) unsupported = "task-security";
-        else if (policy.systemService() || policy.systemApplication()) {
+        else if (policy.systemService() || policy.systemApplication() || proxyApp) {
             if (policy.replace) {
                 if (!processSigning || !processSigning->serviceProxy || ports.kernel.parentPid != 1)
                     unsupported = "service-proxy";
@@ -1314,16 +1316,19 @@ class Process {
         if (!unsupported && policy.crashBehavior &&
             (!processSigning || !processSigning->panicCrashEntitled)) unsupported = "crash-entitlement";
         if (!unsupported && policy.replace) {
-            const auto allowed = abi::setExec | abi::closeUnlisted |
+            const auto allowed = abi::setExec | abi::closeUnlisted | (proxyApp ? abi::nanoAllocator : 0) |
                 (policy.systemService() ? abi::setSignalMask | abi::setSignalDefault : 0);
             if (!replaceImage || !credentials || application || (attr.flags & ~allowed) ||
                 policy.processType || policy.crashBehavior || groups.size || posixCred.size ||
-                (!policy.systemService() && actions.size)) unsupported = "setexec-options";
+                (!policy.systemService() && !proxyApp && actions.size)) unsupported = "setexec-options";
+            if (proxyApp && (input.size() != abi::ios27AttributeBytes || personaBlock.size || conclave.size ||
+                             !actions.size || !credentials || !abi::mobileGroups(*credentials)))
+                unsupported = "app-proxy-options";
         }
         if (!unsupported && !policy.systemService()) unsupported = policy.unsupportedBehavior();
-        if (!unsupported && policy.systemApplication()) {
-            if (input.size() != abi::ios27AttributeBytes || !canSetSystemSpawnPolicy() || !groups.size ||
-                !personaBlock.size || !posixCred.size || conclave.size || !(attr.flags & abi::setSession))
+        if (!unsupported && (policy.systemApplication() || proxyApp)) {
+            if (!proxyApp && (input.size() != abi::ios27AttributeBytes || !canSetSystemSpawnPolicy() || !groups.size ||
+                !personaBlock.size || !posixCred.size || conclave.size || !(attr.flags & abi::setSession)))
                 return {ENOTSUP_, true};
             auto result = applicationPolicy(mac, input, policy);
             if (result.error) return result;
@@ -1651,7 +1656,8 @@ class Process {
                 }
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
-                if (i == spawn_abi::Descriptor::macIndex && policy.systemApplication()) continue;
+                if (i == spawn_abi::Descriptor::macIndex && (policy.systemApplication() || policy.proxyApplication()))
+                    continue;
                 if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
                     i == spawn_abi::Descriptor::credentialsIndex) continue;
                 auto extension = desc.extensions[i];
@@ -1689,11 +1695,16 @@ class Process {
                 return {uint64_t(decision.removed ? ENOENT_ : ECANCELED_), true};
             }
         }
-        if (policy.systemApplication()) {
+        if (policy.proxyApplication()) {
+            if (!special || !*special || registered || suspended) return {ENOTSUP_, true};
+            if (path.starts_with("/var/containers/Bundle/Application/")) path.insert(0, "/private");
+            if (codesign::bundleUuid(path).empty()) return {EACCES_, true};
+        }
+        if (policy.systemApplication() || policy.proxyApplication()) {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
         if (policy.replace && args.empty()) return {EINVAL_, true};
-        if (policy.replace && !policy.systemService()) {
+        if (policy.replace && !policy.systemService() && !policy.proxyApplication()) {
             return replaceProcessImage({std::move(path), std::move(args), std::move(env),
                 std::move(descriptors), state.signalMask, groupId, sessionId, login});
         }
@@ -1717,6 +1728,12 @@ class Process {
             if ((bootstrap && !next.bootstrap) || (ports.kernel.registered[0] && !next.registered))
                 return {ENOTSUP_, true};
             next.systemService = policy.systemService();
+            if (policy.proxyApplication()) {
+                next.proxyApplication = true;
+                next.nanoAllocator = state.nanoAllocator;
+                next.appContainer = std::move(policy.container);
+                next.appSigningId = std::move(policy.signingIdentifier);
+            }
             next.path = std::move(path);
             next.args = std::move(args);
             next.env = std::move(env);

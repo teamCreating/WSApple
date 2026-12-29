@@ -199,7 +199,12 @@ def seed_display_preferences(data):
                                           "com.apple.arkit.planeEstimation.mlOnANEDevices": False})
     animation = merge_preferences(data, "Managed Preferences/mobile/com.apple.coreanimation.plist",
                                   {"CAEnableMedina": False})
-    return changed or animation
+    # The host can store RGhA but cannot attach those surfaces to Metal.
+    # Ask IconServices to use its standard asset renderer. Never replace a
+    # guest's existing feature choices or import diagnostic content flags.
+    icons = merge_preferences(data, "preferences/FeatureFlags/Domain/IconServices.plist", {},
+                              defaults={"EnhancedGlass": {"Enabled": False}})
+    return changed or animation or icons
 
 
 def seed_data_volume(data):

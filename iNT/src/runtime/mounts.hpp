@@ -109,6 +109,8 @@ struct Mounts {
         uint32_t creationMask = 0022;
         bool throttleDisk = false;
         std::string cwd{};
+        bool proxyApplication = false, nanoAllocator = false;
+        std::string appContainer{}, appSigningId{};
     };
     std::function<Result(Exec)> replaceImage;
     struct ExecutionBudget {

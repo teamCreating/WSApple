@@ -1,5 +1,6 @@
 // Darwin 64-bit spawn encodings from XNU spawn_internal.h and spawn.h.
 #pragma once
+#include "../runtime/mobile_identity.hpp"
 
 #include <algorithm>
 #include <array>
@@ -54,33 +55,9 @@ struct SandboxAttributes {
     }
 };
 static_assert(sizeof(SandboxAttributes) == 0x450);
-inline constexpr std::string_view mobileContainers = "/private/var/mobile/Containers/Data/Application/";
-inline constexpr bool containerUuid(std::string_view path) {
-    if (path.size() != 36) return false;
-    for (size_t i = 0; i < path.size(); ++i) {
-        auto c = path[i];
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (c != '-') return false;
-        } else if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F')) return false;
-    }
-    return true;
-}
-
-inline bool applicationContainer(std::string_view path) {
-    return path.starts_with(mobileContainers) && containerUuid(path.substr(mobileContainers.size()));
-}
-
-// The original mobile account on this image is a member of these groups.
-// Validate the supplied list only. Never synthesize supplementary groups.
-inline bool mobileGroups(const auto& credentials) {
-    if (!credentials.valid() || credentials.uid != 501 || credentials.gid != 501) return false;
-    for (uint32_t i = 1; i < credentials.groupCount; ++i) {
-        auto g = credentials.groups[i];
-        if (g != 250 && g != 286 && g != 299) return false;
-        for (uint32_t j = 1; j < i; ++j) if (credentials.groups[j] == g) return false;
-    }
-    return true;
-}
+using mobile::mobileContainers;
+using mobile::applicationContainer;
+using mobile::mobileGroups;
 struct Coalition {
     uint64_t id;
     uint32_t role, reserved;
@@ -187,6 +164,9 @@ struct Policy {
         return launchType == applicationLaunch && processType == appDefault && !replace &&
                !taskSecurity && !crashBehavior;
     }
+    bool proxyApplication() const {
+        return launchType == applicationLaunch && replace && !processType && !taskSecurity && !crashBehavior;
+    }
 
     const char* unsupportedBehavior() const {
         if (crashBehavior & ~(panicOnCrash | panicOnNonzeroExit)) return "crash-policy";
@@ -236,7 +216,7 @@ inline bool defaultExtensions(std::span<uint8_t> data, const Policy& policy) {
         for (size_t offset : {170u, 171u, 177u, 178u, 179u}) data[offset] = 0;
     }
     // These fields are checked separately before the child is created.
-    if (policy.systemService() || policy.systemApplication()) data[0xa8] = 0;
+    if (policy.systemService() || policy.systemApplication() || policy.proxyApplication()) data[0xa8] = 0;
     std::ranges::fill(data.subspan(0x24, 4), 0);
     std::ranges::fill(data.subspan(0x94, 4), 0);
     // Extension pointers and additional scalar fields must be inactive.

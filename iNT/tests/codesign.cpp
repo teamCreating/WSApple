@@ -451,7 +451,41 @@ static bool checkSpawnPolicyLayout() {
     if (!policy.unsupportedBehavior()) return false;
     policy.launchType = applicationLaunch;
     policy.processType = daemonAdaptive;
-    return !policy.systemApplication();
+    if (policy.systemApplication() || policy.proxyApplication()) return false;
+    policy.processType = 0;
+    if (policy.proxyApplication()) return false;
+    policy.replace = true;
+    if (!policy.proxyApplication() || policy.systemApplication()) return false;
+    policy.taskSecurity = 1;
+    return !policy.proxyApplication();
+}
+
+static bool checkSystemMetalCapabilities() {
+    using namespace iuwp;
+    Mounts paths{};
+    paths.systemService = true;
+    paths.systemParent = 1;
+    paths.signing.flags = codesign::bootStatusPlatform;
+    paths.executableName = "/usr/libexec/backboardd";
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.metalBundle = "iUWPGPU.bundle";
+    paths.signing.serviceProxy = true;
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.signing.serviceProxy = false;
+    paths.environment = {"CA_DISABLE_TILE_SHADERS=0"};
+    system_process::applySystemMetalCapabilities(paths);
+    system_process::applySystemMetalCapabilities(paths);
+    if (paths.environment.size() != 7 || paths.environment.front() != "CA_DISABLE_TILE_SHADERS=0" ||
+        std::ranges::count(paths.environment, "CA_DISABLE_LUMA_COMPUTE=1") != 1) return false;
+    paths.environment.clear();
+    paths.executableName = "/System/Library/CoreServices/iconservicesagent";
+    system_process::applySystemMetalCapabilities(paths);
+    if (!paths.environment.empty()) return false;
+    paths.signing.identifier = "com.apple.iconservicesagent";
+    system_process::applySystemMetalCapabilities(paths);
+    return paths.environment == std::vector<std::string>{"RB_DISABLE_GPU=1"};
 }
 
 static bool checkServiceJetsam() {
@@ -1832,6 +1866,29 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
             constexpr std::string_view container =
                 "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
             const auto home = app.requiresContainer ? container : std::string_view{};
+            Mounts source{};
+            source.systemService = true;
+            source.systemParent = 1;
+            source.signing.serviceProxy = true;
+            source.signing.identifier = "com.apple.xpc.proxy";
+            source.executableName = "/usr/libexec/xpcproxy";
+            Mounts::Exec request{};
+            request.proxyApplication = true;
+            request.path = guest;
+            request.appContainer = home;
+            request.appSigningId = app.identifier;
+            request.credentials = {501, 501, 4, {501, 250, 286, 299}};
+            request.bootstrap = 1;
+            auto allowed = [&] { return codesign::allowsProxyTarget(source, request, checked); };
+            if (!allowed()) return 48;
+            request.credentials.uid = 0;
+            if (allowed()) return 49;
+            request.credentials.uid = 501;
+            source.signing.serviceProxy = false;
+            if (allowed()) return 50;
+            source.signing.serviceProxy = true;
+            request.bootstrap = 0;
+            if (allowed()) return 51;
             if (!checked.allowsSystemApplication(guest, 1, home, app.identifier) ||
                 checked.allowsSystemApplication(guest, 2, home, app.identifier) ||
                 checked.allowsSystemApplication(guest, 1, home, "other") ||
@@ -1848,6 +1905,7 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
 }
 
 int wmain(int argc, wchar_t** argv) {
+    if (!checkSystemMetalCapabilities()) return 52;
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
     if (!checkIdleExit()) return 69;
     if (!checkServicePolicy()) return 70;
