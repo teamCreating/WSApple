@@ -239,7 +239,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
         if (paths.systemIdentity) paths.systemIdentity->publishExec(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
-                                      paths.systemSession, paths.executableName, paths.credentials));
+                                      paths.systemSession, paths.executableName, paths.credentials),
+            system_process::ProcessImage::from(image.uuid, paths.executableName));
     }
 }
 
@@ -430,6 +431,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
         paths.systemApplication = state.systemApplication != 0;
         paths.parentVersion = state.parentVersion;
         paths.parentUniqueId = state.parentUniqueId;
+        paths.processUniqueId = state.processUniqueId;
         paths.systemAuditVersion = state.auditVersion;
         paths.systemGroup = state.group;
         paths.systemSession = state.session;

@@ -961,7 +961,8 @@ class Process {
         kernel.uid = next.uid;
         kernel.gid = next.gid;
         systemIdentity->publish(*processSigning, kernel.auditVersion,
-            system_process::shortInfo(ports.selfPid, kernel.parentPid, groupId, sessionId, executablePath, next));
+            system_process::shortInfo(ports.selfPid, kernel.parentPid, groupId, sessionId, executablePath, next),
+            system_process::ProcessImage::from(uniqueInfo.uuid, executablePath));
         return {0};
     }
 
@@ -1904,14 +1905,7 @@ class Process {
     }
 
     Result processStart(uint64_t& unixMicros) const {
-        using namespace idroid::darwin;
-        FILETIME created, exited, kernelTime, userTime;
-        if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernelTime, &userTime)) return {EIO_, true};
-        constexpr uint64_t windowsEpochMicros = 11'644'473'600'000'000ull;
-        const auto micros = ((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10;
-        if (micros < windowsEpochMicros) return {EIO_, true};
-        unixMicros = idroid::commpage::bootClock.processStartMicros(micros - windowsEpochMicros);
-        return {0};
+        return system_process::processStart(GetCurrentProcess(), unixMicros);
     }
 
     std::string_view commandName() const {
@@ -5196,19 +5190,18 @@ public:
             if (a[0] != 2) return {ENOTSUP_, true}; // PROC_INFO_CALL_PIDINFO
             if (a[2] == 24 || a[2] == 25) // PROC_PIDEXITREASONINFO / PROC_PIDEXITREASONBASICINFO
                 return procExitReason(uint32_t(a[1]), a[4], uint32_t(a[5]), a[2] == 25);
-            if (a[2] == 13 && uint32_t(a[1]) != ports.selfPid) { // PROC_PIDT_SHORTBSDINFO
-                if (a[5] < sizeof(ProcShortInfo)) return {ENOMEM_, true};
-                const auto pid = uint32_t(a[1]);
+            if ((a[2] == 13 || a[2] == 18) && uint32_t(a[1]) != ports.selfPid) {
+                // PROC_PIDT_SHORTBSDINFO / PROC_PIDT_BSDINFOWITHUNIQID.
+                const bool full = a[2] == 18;
+                const auto size = full ? sizeof(ProcBsdWithUniqueInfo) : sizeof(ProcShortInfo);
+                if (a[5] < size) return {ENOMEM_, true};
                 if (!children) return {ESRCH_, true};
-                system_process::QueryIdentity identity;
-                auto result = children->signing(pid, identity, system_process::SigningQuery::status);
+                ProcShortInfo brief{};
+                ProcBsdWithUniqueInfo detail{};
+                auto result = children->childInfo(uint32_t(a[1]), a[3] != 0, brief, full ? &detail : nullptr);
                 if (result.error) return result;
-                if (!children->live(pid)) {
-                    if (!a[3]) return {ESRCH_, true};
-                    identity.info.status = 5; // SZOMB
-                }
-                const auto& info = identity.info;
-                return copyOut(a[4], &info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
+                const void* data = full ? static_cast<const void*>(&detail) : &brief;
+                return copyOut(a[4], data, size) ? Result{size} : Result{EFAULT_, true};
             }
             if (a[2] == 20) { // PROC_PIDCOALITIONINFO
                 auto pid = uint32_t(a[1]);

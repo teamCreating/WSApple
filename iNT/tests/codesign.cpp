@@ -1823,17 +1823,44 @@ static bool checkBootWorkers() {
     if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE,
                         CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &startup, &info))
         return false;
-    Handle child(info.hProcess), thread(info.hThread);
+    Child record{};
+    record.process.reset(info.hProcess);
+    auto& child = record.process;
+    Handle thread(info.hThread);
+    record.unique = {{1}, 123, 99, 4, 1, {}};
+    QueryIdentity identity{};
+    identity.auditVersion = 4;
+    identity.info = shortInfo(16, 1, 16, 16, "/usr/libexec/xpcproxy", {});
+    identity.image = ProcessImage::from({1}, "/usr/libexec/xpcproxy");
+    iuwp::ProcShortInfo brief{};
+    iuwp::ProcBsdWithUniqueInfo before{}, after{};
+    auto checkExec = [&] {
+        if (record.describe(identity, false, brief, &before).error ||
+            before.bsd.pid != 16 || before.bsd.parentPid != 1 || before.bsd.status != 2 ||
+            before.unique.version != 4 || before.unique.uuid[0] != 1 || !before.bsd.startSeconds) return false;
+        auto updates = std::make_unique<IdentityUpdates>();
+        updates->publishExec({}, 5, shortInfo(16, 1, 16, 16, "/bin/chronod", {501, 501}),
+                             ProcessImage::from({2}, "/bin/chronod"));
+        return updates->read(identity, SigningQuery::status).value == 1 &&
+               !record.describe(identity, true, brief, &after).error &&
+               after.bsd.credentials.uid == 501 && std::string_view(after.bsd.name.data()) == "chronod" &&
+               after.unique.version == 5 && after.unique.uuid[0] == 2 && after.unique.parent == 99 &&
+               after.unique.unique == before.unique.unique && after.bsd.startMicros == before.bsd.startMicros &&
+               after.bsd.startSeconds == before.bsd.startSeconds;
+    };
     const bool registered = workers.publish(16, info.dwProcessId);
     auto first = workers.open(16), second = workers.open(16);
     DWORD code = 0;
-    if (!registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
+    if (!checkExec() || !registered || !first || !second || GetExitCodeProcess(first.get(), &code) ||
         WaitForSingleObject(second.get(), 0) != WAIT_TIMEOUT || ResumeThread(thread.get()) == DWORD(-1)) {
         TerminateProcess(child.get(), 1);
         return false;
     }
     if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
         !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    if (record.describe(identity, false, brief, &after).value != idroid::darwin::ESRCH_ ||
+        record.describe(identity, true, brief, &after).error || after.bsd.status != 5 ||
+        after.unique.version != 5 || after.unique.unique != before.unique.unique) return false;
     workers.retire(16);
     child.reset();
     if (!workers.publish(17, GetCurrentProcessId()) || workers.open(16)) return false;

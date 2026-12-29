@@ -343,7 +343,7 @@ struct Startup {
     uint32_t systemApplicationMetadata = 0;
     uint32_t pid, parent, group, session, auditVersion;
     uint32_t parentVersion = 0;
-    uint64_t parentUniqueId = 0;
+    uint64_t parentUniqueId = 0, processUniqueId = 0;
     uint32_t arguments, environment, systemEnvironment = 0, textBytes, timeout, descriptorCount, signalMask;
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
@@ -510,6 +510,18 @@ inline ProcShortInfo shortInfo(uint32_t pid, uint32_t parent, uint32_t group, ui
     return info;
 }
 
+struct ProcessImage {
+    std::array<uint8_t, 16> uuid{};
+    std::array<char, 32> name{};
+
+    static ProcessImage from(const std::array<uint8_t, 16>& uuid, std::string_view path) {
+        ProcessImage image{uuid};
+        if (auto pos = path.find_last_of("/\\"); pos != path.npos) path.remove_prefix(pos + 1);
+        path.copy(image.name.data(), image.name.size() - 1);
+        return image;
+    }
+};
+
 struct QueryIdentity {
     uint32_t flags = 0, identifierBytes = 0;
     std::string identifier;
@@ -521,6 +533,7 @@ struct QueryIdentity {
     codesign::CdHash cdHash{};
 
     Mounts::Signing::TeamId teamId{};
+    ProcessImage image{};
 
     Result selectTeamId(uint64_t capacity) {
         using namespace idroid::darwin;
@@ -682,6 +695,7 @@ struct IdentityUpdates {
         codesign::CdHash cdHash;
         Mounts::Signing::TeamId teamId;
         std::array<char, sizeof(ProcShortInfo)> info;
+        std::array<char, sizeof(ProcessImage)> image;
         std::array<char, maxIdentifier> identifier;
         std::array<uint8_t, Mounts::Signing::maxDerEntitlements> derEntitlements;
     };
@@ -705,13 +719,16 @@ struct IdentityUpdates {
         std::atomic_ref(exitReasonReady).store(1);
     }
 
-    void publish(const Mounts::Signing& signing, uint32_t version, const ProcShortInfo& info) {
+    void publish(const Mounts::Signing& signing, uint32_t version, const ProcShortInfo& info,
+                 const ProcessImage& image = {}) {
         auto commit = std::atomic_ref(generation);
         const auto next = commit.load() + 1;
         auto& slot = slots[next % slots.size()];
         const auto size = signing.identifier.size();
         for (size_t i = 0; i < sizeof info; ++i)
             std::atomic_ref(slot.info[i]).store(reinterpret_cast<const char*>(&info)[i]);
+        for (size_t i = 0; i < sizeof image; ++i)
+            std::atomic_ref(slot.image[i]).store(reinterpret_cast<const char*>(&image)[i]);
         std::atomic_ref(slot.flags).store(signing.flags);
         std::atomic_ref(slot.auditVersion).store(version);
         for (size_t i = 0; i < slot.cdHash.size(); ++i)
@@ -731,10 +748,11 @@ struct IdentityUpdates {
         commit.store(next);
     }
 
-    void publishExec(const Mounts::Signing& signing, uint32_t version, const ProcShortInfo& info) {
+    void publishExec(const Mounts::Signing& signing, uint32_t version, const ProcShortInfo& info,
+                     const ProcessImage& image = {}) {
         // Credential changes publish identity too. The commit below, not a
         // change to generation, is the NOTE_EXEC registration boundary.
-        publish(signing, version, info);
+        publish(signing, version, info, image);
         std::atomic_ref(lastExecVersion).store(version);
     }
 
@@ -780,8 +798,11 @@ struct IdentityUpdates {
             ProcShortInfo info;
             for (size_t i = 0; i < sizeof info; ++i)
                 reinterpret_cast<char*>(&info)[i] = load(slot.info[i]);
+            ProcessImage image{};
+            for (size_t i = 0; i < sizeof image; ++i)
+                reinterpret_cast<char*>(&image)[i] = load(slot.image[i]);
             if (load(generation) == current) {
-                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info, 0, cdHash, teamId};
+                output = {flags, size, std::move(identifier), derError, std::move(derEntitlements), version, info, 0, cdHash, teamId, image};
                 return {1};
             }
         }
@@ -824,6 +845,17 @@ struct CriticalExit {
     }
 };
 
+inline Result processStart(HANDLE process, uint64_t& unixMicros) {
+    using namespace idroid::darwin;
+    FILETIME created, exited, kernelTime, userTime;
+    if (!GetProcessTimes(process, &created, &exited, &kernelTime, &userTime)) return {EIO_, true};
+    constexpr uint64_t windowsEpochMicros = 11'644'473'600'000'000ull;
+    const auto micros = ((uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime) / 10;
+    if (micros < windowsEpochMicros) return {EIO_, true};
+    unixMicros = idroid::commpage::bootClock.processStartMicros(micros - windowsEpochMicros);
+    return {0};
+}
+
 struct Child {
     Mounts::Membership membership;
     uint32_t pid, group, session, auditVersion;
@@ -835,6 +867,39 @@ struct Child {
     View identityView;
     ProcShortInfo info;
     IdleExitSlot* idle = nullptr; // boot mapping, valid until wait4 retires this binding
+    ProcUniqueInfo unique{};
+    ProcessImage image{};
+    // The process ID and parent are stable across exec. The image UUID,
+    // command and audit version come from one committed identity generation.
+    Result describe(const QueryIdentity& current, bool includeZombie, ProcShortInfo& brief,
+                    ProcBsdWithUniqueInfo* detail) const {
+        using namespace idroid::darwin;
+        const bool exited = exitCode().has_value();
+        if (exited && !includeZombie) return {ESRCH_, true};
+        brief = current.info;
+        if (exited) brief.status = 5; // SZOMB
+        if (!detail) return {0};
+        uint64_t micros;
+        if (auto r = processStart(process.get(), micros); r.error) return r;
+        *detail = {};
+        auto& bsd = detail->bsd;
+        bsd.flags = brief.flags;
+        bsd.status = brief.status;
+        bsd.pid = brief.pid;
+        bsd.parentPid = brief.parentPid;
+        bsd.credentials = brief.credentials;
+        bsd.command = brief.command;
+        bsd.name = current.image.name;
+        bsd.fileCapacity = Files::spawnDescriptorLimit();
+        bsd.group = brief.group;
+        bsd.ttyDevice = UINT32_MAX;
+        bsd.startSeconds = micros / 1'000'000;
+        bsd.startMicros = micros % 1'000'000;
+        detail->unique = unique;
+        detail->unique.uuid = current.image.uuid;
+        detail->unique.version = int32_t(current.auditVersion);
+        return {0};
+    }
     uint32_t execVersion() const noexcept {
         const auto updates = static_cast<const IdentityUpdates*>(identityView.get());
         return updates ? IdentityUpdates::load(updates->lastExecVersion) : 0;
@@ -1301,7 +1366,16 @@ public:
         }
         output = QueryIdentity::from(record->signing, query, record->auditVersion);
         output.info = record->info;
+        output.image = record->image;
         return {0};
+    }
+    Result childInfo(uint32_t pid, bool includeZombie, ProcShortInfo& brief, ProcBsdWithUniqueInfo* detail) {
+        auto record = child(pid);
+        if (!record) return {idroid::darwin::ESRCH_, true};
+        QueryIdentity current;
+        auto result = signing(pid, current, SigningQuery::status);
+        if (result.error) return result;
+        return record->describe(current, includeZombie, brief, detail);
     }
     Result dirtyStatus(uint32_t pid) {
         // Like proc_find_zombref for PROC_DIRTYCONTROL_GET, keep the last
@@ -1460,6 +1534,7 @@ public:
         if (!openMountedImage(target, program)) return {ENOENT_, true};
         const auto opened = stamp();
         Mounts::Signing signing;
+        ProcessImage initialImage{};
         try {
             auto file = readMountedImage(program);
             if (application && !matchesInstalledImage(file, installedHash)) {
@@ -1468,6 +1543,7 @@ public:
             }
             auto mode = application && root.empty() ? LoadMode::embedded : LoadMode::dynamic;
             auto image = parse(file, mode);
+            initialImage = ProcessImage::from(image.uuid, guest);
             auto checked = codesign::bootSigning(image, file, trust.get());
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
@@ -1563,6 +1639,7 @@ public:
         const auto checked = stamp();
         state.pid = allocateIdentity(&IdentityCounters::pid);
         state.auditVersion = application ? 0 : allocateAuditVersion();
+        state.processUniqueId = makeProcessUniqueId();
         if (!state.pid || (!application && !state.auditVersion)) return {EAGAIN_, true};
         if (state.group == childIdentity) state.group = state.pid;
         if (state.session == childIdentity) state.session = state.pid;
@@ -1802,7 +1879,9 @@ public:
                             suspended ? std::move(thread) : Handle{}, needsBootstrap, policy.crashBehavior,
                             state.foregroundApplication != 0, std::move(signing), std::move(identityView),
                             shortInfo(state.pid, state.parent, state.group, state.session, guest, state.credentials),
-                            manager && publishWorker ? idleSlot(state.pid) : nullptr});
+                            manager && publishWorker ? idleSlot(state.pid) : nullptr,
+                            {initialImage.uuid, state.processUniqueId, state.parentUniqueId,
+                             int32_t(state.auditVersion), int32_t(state.parentVersion), {}}, initialImage});
         if (trace) {
             std::fprintf(stderr, " pid=%u host-pid=%lu suspended=%d%s", state.pid, process.dwProcessId,
                          suspended, needsBootstrap ? " bootstrap-pending" : "");
