@@ -8,7 +8,15 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 class ServicePaths(unittest.TestCase):
     def test_safari_overlay(self):
         files = set(safari_resources())
-        self.assertEqual(len(files), 19)
+        self.assertEqual(len(files), 39)
+        for filename in ("ABAutoCompleteMappings.plist", "Localizable.loctable", "Assets.car"):
+            self.assertIn(f"/System/Library/PrivateFrameworks/AutoFillUI.framework/{filename}", files)
+        for folder in ("Frameworks/SafariServices", "PrivateFrameworks/SafariShared",
+                       "PrivateFrameworks/SafariFoundation", "PrivateFrameworks/WebBookmarks"):
+            for language in ("en", "zh_CN"):
+                for ext in ("strings", "stringsdict"):
+                    self.assertIn(f"/System/Library/{folder}.framework/{language}.lproj/Localizable.{ext}", files)
+        self.assertIn("/System/Library/Frameworks/SafariServices.framework/Assets.car", files)
         for name in ("MobileSafari", "SafariSharedUI", "SafariCore"):
             path = f"/System/Library/PrivateFrameworks/{name}.framework/Assets.car"
             self.assertIn(path, files)

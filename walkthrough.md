@@ -4329,3 +4329,11 @@ assetsd 两次在创建 CreateDatabase_20261229-130303-08:00 同类标记时因�
 第 229 轮 chronod 读取多份扩展归档后，每次在 63 字节 setxattr 收到 ENOTSUP，随后删除临时文件。按本机 24C69 的 ChronoKit、ChronoServices 字符串目录，给十个归档和图标键分配固定索引。继续校验平台签名、chronod 程序路径、已知属主及读写参数，沿用不透明属性池与文件身份。跟踪模式输出过滤控制符后的属性名以核实实际访问，不输出属性值，不改变数据保护等级。
 
 元数据加载兼容 v2、v3，在有 Chrono 属性时才保存 v4。测试涵盖跨进程回读、各版本非法索引、v3 载入后不同文件同时存在壁纸及 Chrono 键，以及删除最后一项后回写 v3。原生测试与 171 项离线检查通过，宿主编译成功，仍有四条已有的 imeCaret 警告。小组件画面需在下一次合并验证时核实。
+
+## 2026-12-30 05:54:11 UTC+08:00 · 补齐 Safari 自动填充和书签资源并记录第 230 轮
+
+复用 220 数据卷、离线、时钟除数 6、CPU 合成和应用 Metal 分开，1200 秒上限，约 1184 秒采样。build/phase5a-all-230/phase5a.json 记录首帧 337.765 秒，约 345 秒可见五个应用图标。宿主进程均值 101.84、峰值 117，整机 CPU 平均 67.02%，宿主私有工作集均值 6.81 GiB、峰值 8.03 GiB、提交峰值 18.70 GiB，最低可用 8.01 GiB。关闭窗口退出码 0，面板与映像检查通过，人工验收未通过。截图与采样位于 build/merged230。
+
+chronod 的 63 字节 ArchiveFilePromise_ReloadDate 与 WidgetCacheManager_BuildVersion 均写入成功，插件容器产生 22 份包含占位内容的归档。两个小组件仍白块，壁纸仍黑。HEIC 缓存临时文件为零字节，双平面 xf20 及 420f 的 IOSurface 创建被拒。assetsd 成功建立 CreateDatabase 标记与 Photos.sqlite，之后等待 datamigrator，后者受第 5 类启动约束限制，照片因 scene-create 超时终止。电话出现数字键，点击 5 后没有输入，未拨出。主线程所等工作队列的持有者在等 identityservicesd，后者在申请配置 CPU 配额的工作循环失败后反复于 libdispatch 0x1af70e744 异常。电话最终因 scene-update 超时。文件属主表满，39 个 worker 日志共 526 次 errno 1c，需单独解决。
+
+Safari 可切换到书签，部分标题缺翻译，顶部短暂出现绿色条纹。输入界面加载时异常退出，完整栈落在 AutoFillUI 0x1de795c40，原库通过 pathForResource:ofType: 查找 ABAutoCompleteMappings.plist 后读取，当前根内缺失。扩展原有 D27AP 24C69 服务提取清单，加入 AutoFillUI 及 SafariServices、SafariShared、SafariFoundation、WebBookmarks 的资源。21 项工具测试通过。退出后从同版 OS 与 SystemOS 核对各 Info.plist 和原有文件，向本地测试根只补 20 个缺失文件共 820377 字节，回读 39 项全匹配。未另做冷启动，尚未验证界面修复。

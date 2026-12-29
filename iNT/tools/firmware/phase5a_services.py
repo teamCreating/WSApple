@@ -225,11 +225,15 @@ def resources(program):
 
 
 def safari_resources():
-    # MobileSafari opens the unprefixed framework paths. The normal OS
-    # lookup falls back to the SystemOS Cryptex for these files on 24C69.
-    for name in ("MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore"):
-        base = f"/System/Library/PrivateFrameworks/{name}.framework"
-        if name != "MobileSafariUI":
+    # AutoFillUI reads the mappings synchronously when UIKit prepares
+    # input. This bundle lives on OS, the Safari frameworks on SystemOS.
+    for filename in ("ABAutoCompleteMappings.plist", "Localizable.loctable", "Assets.car"):
+        yield f"/System/Library/PrivateFrameworks/AutoFillUI.framework/{filename}"
+    for name in ("MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore",
+                 "SafariShared", "WebBookmarks", "SafariFoundation", "SafariServices"):
+        collection = "Frameworks" if name == "SafariServices" else "PrivateFrameworks"
+        base = f"/System/Library/{collection}/{name}.framework"
+        if name in ("MobileSafari", "SafariSharedUI", "SafariCore", "SafariServices"):
             yield f"{base}/Assets.car"
         for language in ("en", "zh_CN"):
             for filename in ("Localizable.strings", "Localizable.stringsdict"):
