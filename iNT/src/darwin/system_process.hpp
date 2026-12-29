@@ -819,8 +819,12 @@ struct BootWorkers {
     bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
         if (pid <= 1 || !worker) return false;
         for (size_t i = 0; i < capacity; ++i) {
+            // Occupied bindings are also read by peers. Avoid taking write
+            // ownership of each cache line while searching for a free slot.
+            auto binding = std::atomic_ref(bindings[i]);
+            if (binding.load() != 0) continue;
             uint64_t empty = 0;
-            if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
+            if (binding.compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
                 std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
@@ -1225,10 +1229,17 @@ public:
     std::optional<Result> wait(int32_t selector, uint32_t group, bool noHang, Write write) {
         using namespace idroid::darwin;
         bool found = false;
-        for (auto it = children.begin(); it != children.end(); ++it) {
-            bool match = selector > 0 ? it->pid == uint32_t(selector) : selector == -1 ||
-                it->group == (selector == 0 ? group : uint32_t(-int64_t(selector)));
-            if (!match) continue;
+        auto first = children.begin(), last = children.end();
+        if (selector > 0) {
+            // Monotonic PIDs are unique even while a zombie awaits reap.
+            auto record = child(uint32_t(selector));
+            if (!record) return Result{ECHILD_, true};
+            first += record - children.data();
+            last = first + 1;
+        }
+        for (auto it = first; it != last; ++it) {
+            if (selector <= 0 && selector != -1 &&
+                it->group != (selector == 0 ? group : uint32_t(-int64_t(selector)))) continue;
             found = true;
             auto status = it->status();
             if (!status) continue;

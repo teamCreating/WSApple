@@ -1511,6 +1511,20 @@ static bool checkBootWorkers() {
     if (full.publish(999, GetCurrentProcessId())) return false;
     full.retire(BootWorkers::capacity + 1);
     if (!full.publish(999, GetCurrentProcessId()) || !full.open(999)) return false;
+    // Reuse holes in publication order without disturbing adjacent workers
+    // or inheriting the previous occupant's suspension count or role.
+    for (uint32_t pid : {2u, 97u, 192u}) {
+        auto count = full.suspendCounter(pid);
+        if (!count || full.role(pid, iuwp::spawn_abi::uiFocal).error) return false;
+        std::atomic_ref(*count).store(3);
+        full.retire(pid);
+        if (!full.publish(pid + 1000, GetCurrentProcessId())) return false;
+        full.retire(pid);
+        auto role = full.role(pid + 1000);
+        if (full.suspendCounter(pid) || full.suspendCounter(pid + 1000) != count ||
+            std::atomic_ref(*count).load() || role.error || role.value ||
+            !full.open(pid + 1) || full.publish(2000, GetCurrentProcessId())) return false;
+    }
     BootWorkers workers;
     if (workers.open(1) || workers.open(16) || workers.publish(1, GetCurrentProcessId())) return false;
 
