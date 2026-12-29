@@ -1463,6 +1463,148 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     require(!process.syscall(B_close, {fd}).error);
 }
 
+// Observe copy-in at the syscall boundary, including unsuccessful lookups.
+// A second read of the same guest pointer could see different shared bytes.
+static void checkNoFollowStat(const Image& image, Bytes bytes) {
+    namespace fs = std::filesystem;
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    const auto root = fs::absolute("build") / ("no-follow-" + std::to_string(GetCurrentProcessId()) +
+                                               "-" + std::to_string(GetTickCount64()));
+    require(fs::create_directory(root));
+    require(fs::create_directories(root / "var/db/timezone"));
+    for (auto name : {"usr/share/zoneinfo.default/+VERSION", "usr/share/icu/icutzformat.txt",
+                      "usr/share/zoneinfo.default/America/Los_Angeles"}) {
+        fs::create_directories((root / name).parent_path());
+        require(bool(std::ofstream(root / name, std::ios::binary) << "fixture"));
+    }
+    {
+        struct StatMemory : WindowsMemory {
+            using WindowsMemory::WindowsMemory;
+            uint64_t watched = 0;
+            unsigned starts = 0;
+            bool supportsChildWait() const override { return true; }
+            void read(uint64_t address, void* data, size_t length) override {
+                if (watched && address == watched) ++starts;
+                WindowsMemory::read(address, data, length);
+            }
+        } memory(image);
+        Mounts paths;
+        paths.systemParent = 1;
+        paths.systemPid = 42;
+        paths.sysroot = root;
+        paths.systemData = root / "var";
+        paths.credentials = {501, 501, 1, {501}};
+        paths.systemChildren = std::make_shared<system_process::Table>();
+        Process process(memory);
+        process.load(image, bytes, {}, paths);
+        auto allocation = process.syscall(B_mmap, {0, 2 * kPage, 3, 0x1002, UINT64_MAX});
+        require(!allocation.error);
+        const auto path = allocation.value, out = path + kPage / 2, boundary = path + kPage;
+        auto put = [&](uint64_t at, const char* name) { memory.write(at, name, std::strlen(name) + 1); };
+        auto one = [&](uint64_t at, auto call, uint64_t expected = 0) {
+            memory.watched = at;
+            memory.starts = 0;
+            auto result = call();
+            memory.watched = 0;
+            require(memory.starts == 1);
+            require(result.error == bool(expected) && result.value == expected);
+        };
+        auto noFollow = [&](uint64_t at, uint64_t expected = 0) {
+            one(at, [&] { return process.syscall(B_lstat64, {at, out}); }, expected);
+        };
+        auto readStat = [&] {
+            stat64_ info{};
+            memory.read(out, &info, sizeof info);
+            return info;
+        };
+        constexpr auto firmware = "/usr/share/zoneinfo.default/+VERSION";
+        put(path, firmware);
+        noFollow(path);
+        auto item = readStat();
+        require(item.mode == 0100444 && item.size == 7);
+        one(path, [&] { return process.syscall(B_lstat64, {path, 0}); }, EFAULT_);
+        put(path, "/usr/share/zoneinfo.default/missing");
+        noFollow(path, ENOENT_);
+        put(path, "/usr/share/zoneinfo.default");
+        auto dir = process.syscall(B_open, {path, O_DIRECTORY_});
+        require(!dir.error);
+        put(path, "+VERSION");
+        auto atDir = [&] { return process.syscall(B_fstatat64, {dir.value, path, out, AT_SYMLINK_NOFOLLOW_}); };
+        one(path, atDir);
+        require(readStat().ino == item.ino && readStat().dev == item.dev);
+        require(!process.syscall(B_close, {dir.value}).error);
+        one(path, atDir, EBADF_);
+
+        // A name can cross a page, end in the last readable byte, or run
+        // into an inaccessible next page. Keep the existing copyIn errors.
+        const size_t length = std::strlen(firmware);
+        put(boundary - length, firmware);
+        noFollow(boundary - length);
+        require(!process.syscall(B_mprotect, {boundary, kPage, 0}).error);
+        noFollow(boundary - length, EFAULT_);
+        put(boundary - length - 1, firmware);
+        noFollow(boundary - length - 1);
+        std::string longName(idroid::path::kMax, 'x');
+        memory.write(path, longName.data(), longName.size());
+        noFollow(path, ENAMETOOLONG_);
+
+        Files publisher;
+        publisher.mount(paths);
+        publisher.setDataIdentity(paths.systemChildren->sharedMemory(), {});
+        constexpr auto zone = "/var/db/timezone/zoneinfo";
+        put(path, zone);
+        noFollow(path, ENOENT_);
+        require(!publisher.timezoneLink("/usr/share/zoneinfo.default", zone).error);
+        noFollow(path);
+        require(readStat().mode == 0120777);
+        one(path, [&] { return process.syscall(B_stat64, {path, out}); });
+        require(readStat().mode == 0040555);
+        put(path, "/private/var/db/timezone/zoneinfo");
+        one(path, [&] { return process.syscall(B_fstatat64, {UINT32_MAX, path, out, AT_SYMLINK_NOFOLLOW_}); });
+        require(readStat().mode == 0120777);
+
+        constexpr auto parent = "/var/db/owned", child = "/var/db/owned/item";
+        require(!publisher.change(Files::Change::mkdir, parent, AT_FDCWD_).error);
+        auto folder = publisher.open(parent, O_DIRECTORY_);
+        auto file = publisher.open(child, O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+        require(!folder.error && !file.error);
+        require(!publisher.close(file.value).error);
+        require(!publisher.setDataMode(folder.value, 0700).error);
+        put(path, child);
+        noFollow(path, EACCES_);
+        constexpr uint32_t search = BootMemory::GroupAcl::search;
+        require(!publisher.setDirectoryAcl(folder.value, {501, search, 0}).error);
+        noFollow(path);
+        const auto owned = readStat();
+        require(owned.uid == 0 && owned.gid == 0 && (owned.mode & 0777) == 0600);
+        put(path, parent);
+        uint64_t capacity = 128;
+        const auto security = out + 256, size = out + 512;
+        memory.write(size, &capacity, sizeof capacity);
+        one(path, [&] { return process.syscall(B_lstat64_extended, {path, out, security, size}); });
+        uint32_t acl[17]{};
+        memory.read(size, &capacity, sizeof capacity);
+        memory.read(security, acl, sizeof acl);
+        require(capacity == sizeof acl && acl[0] == 0x012cc16d && acl[9] == 1 && acl[16] == search);
+        require(!publisher.setDirectoryAcl(folder.value, {}).error);
+        put(path, child);
+        noFollow(path, EACCES_);
+        require(!publisher.close(folder.value).error);
+
+        // Only the virtual link has no descriptor requirement.
+        const uint64_t limits[] = {0, paths.fileLimits.hard};
+        memory.write(size, limits, sizeof limits);
+        require(!process.syscall(B_setrlimit, {8, size}).error);
+        put(path, firmware);
+        noFollow(path, EMFILE_);
+        put(path, zone);
+        noFollow(path);
+        require(readStat().mode == 0120777);
+    }
+    fs::remove_all(root);
+}
+
 static void checkSystemAttributes(const Image& image, Bytes bytes) {
     namespace fs = std::filesystem;
     using namespace idroid::gen;
@@ -2007,6 +2149,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
     checkKernelEvents(image, bytes);
+    checkNoFollowStat(image, bytes);
     checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);

@@ -1912,6 +1912,11 @@ class Process {
         std::string path;
         auto read = copyPath(addr, path);
         if (read.error) return read;
+        return openCopiedPath(path, flags, metadata, dir, mode);
+    }
+
+    Result openCopiedPath(const std::string& path, uint32_t flags, bool metadata,
+                          int32_t dir, uint32_t mode) {
         auto result = files.open(path, flags, metadata, dir, files.creationMode(mode));
         if (manifestSamples && !metadata && !result.error && !manifestSamples->recordAndContinue(path))
             manifestSamples.reset();
@@ -2112,14 +2117,18 @@ class Process {
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_,
                     bool noFollow = false, BootMemory::GroupAcl* acl = nullptr) {
+        Result file{source};
         if (byPath && noFollow && files.hasSystemData()) {
             std::string path;
             if (auto result = copyPath(source, path); result.error) return result;
             idroid::darwin::stat64_ link{};
             if (files.timezoneLinkStatus(path, link))
                 return copyOut(buffer, &link, sizeof link) ? Result{0} : Result{idroid::darwin::EFAULT_, true};
+            // Resolve the same guest bytes inspected for a virtual link.
+            file = openCopiedPath(path, 0, true, dir, 0);
+        } else if (byPath) {
+            file = openFile(source, 0, true, dir);
         }
-        auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
         auto result = fileStatus(file.value, data, nullptr, acl);
