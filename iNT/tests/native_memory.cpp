@@ -121,6 +121,45 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkIdlePeerExit(const Image& image, Bytes bytes) {
+    using namespace idroid::gen;
+    using namespace std::chrono;
+    WindowsMemory memory(image);
+    struct Peer : Process {
+        using Process::Process;
+        std::shared_ptr<void> exitEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
+        std::shared_ptr<void> peerExitHandle(uint32_t pid) { return pid == 77 ? exitEvent : nullptr; }
+    } peer(memory);
+    peer.load(image, bytes, {});
+    auto allocation = peer.syscall(197, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto base = allocation.value;
+    Workqueue work;
+    require(!work.syscall(peer, B_workq_open, {}).error);
+    Workqueue::Event e{77, -5, 1, 0, 42, 0x80000000u, 0, 0, {}};
+    memory.write(base, &e, sizeof e);
+    require(!work.syscall(peer, B_kevent_id, {9, base, 1, 0, 0, 0, 0, 0x402}).error);
+    require(!work.pending(peer));
+    const auto original = work.nextTimer();
+    require(original != steady_clock::time_point::max());
+    Workqueue::IdleWait full;
+    full.count = MAXIMUM_WAIT_OBJECTS;
+    require(work.nextTimer(&full) == original);
+    Workqueue::IdleWait wait;
+    require(work.nextTimer(&wait) == steady_clock::time_point::max());
+    require(wait.count == 1 && wait.handles[0] == peer.exitEvent.get());
+    require(wait.include(peer.exitEvent.get()) && wait.count == 1);
+    require(SetEvent(peer.exitEvent.get()));
+    require(WaitForMultipleObjects(wait.count, wait.handles, FALSE, 0) == WAIT_OBJECT_0);
+    work.peerSignalled(wait.handles[0]);
+    require(work.pending(peer));
+    auto result = work.syscall(peer, B_kevent_id, {9, 0, 0, base, 1, 0, 0, 0x401});
+    require(!result.error && result.value == 1);
+    memory.read(base, &e, sizeof e);
+    require(e.ident == 77 && e.udata == 42 && e.fflags == 0x80000000u && !e.data && (e.flags & 0x8000));
+    require(!work.pending(peer));
+}
+
 static void checkPressureEvents(Process& process, WindowsMemory& memory, uint64_t base) {
     using namespace idroid::darwin;
     using namespace idroid::gen;
@@ -1209,7 +1248,38 @@ static void checkBootMemoryPersistence() {
         require(fs::create_directories(volLock));
         uint64_t serial = 0;
         require(BootMemoryPersistence::directoryVolumeSerial(volLock, serial));
-        auto pool = std::make_shared<BootMemory>();
+        // The mapped view and wake handles must outlive the process table.
+        auto pool = system_process::Table().sharedMemory();
+        auto events = pool->lockEvents();
+        require(events.file && events.persist && events.file != events.persist);
+        require(!std::make_shared<BootMemory>()->lockEvents().file);
+        for (bool persistence : {false, true}) {
+            HANDLE event = persistence ? events.persist : events.file;
+            auto waiting = [&] {
+                return uint32_t(std::atomic_ref<LONG>(persistence ? pool->persistBusy : pool->busy).load()) >> 1;
+            };
+            require(pool->acquire(persistence, 100));
+            // A stale hint cannot transfer ownership or override a timeout.
+            require(SetEvent(event) && !pool->acquire(persistence, 32));
+            require(waiting() == 0);
+            require(pool->acquire(!persistence, 100));
+            pool->release(!persistence);
+            std::atomic<int> inside{0}, completed{0};
+            std::thread workers[4];
+            for (auto& worker : workers) worker = std::thread([&] {
+                require(pool->acquire(persistence, 4000));
+                require(++inside == 1);
+                ++completed;
+                require(--inside == 0);
+                pool->release(persistence);
+            });
+            auto start = GetTickCount64();
+            while (waiting() != 4 && GetTickCount64() - start < 2000) Sleep(1);
+            require(waiting() == 4 && !completed.load());
+            pool->release(persistence);
+            for (auto& worker : workers) worker.join();
+            require(waiting() == 0 && completed.load() == 4);
+        }
         BootMemory::FileOwner key1{};
         key1.id.VolumeSerialNumber = serial;
         key1.id.FileId.Identifier[0] = 0x51;
@@ -1400,7 +1470,20 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         cadence.reset();
         require(cadence.interval(now, true, true) == 3ms);
         for (unsigned i = 0; i < 40; ++i) require(cadence.interval(now, true, false) <= 24ms);
-        require(cadence.emptyScans == 0 && cadence.extended == 1);
+        require(cadence.coveredScans == 0 && cadence.extended == 1);
+        for (unsigned i = 1; i < 64; ++i) require(cadence.interval(now, true, true, true) <= 48ms);
+        require(cadence.interval(now, true, true, true) == 96ms);
+        require(cadence.interval(now, true, true, false) == 48ms);
+        require(cadence.interval(now, true, false, true) == 24ms);
+        require(cadence.interval(now, false, true, true) == 3ms);
+        for (unsigned i = 1; i < 79; ++i) require(cadence.interval(now, true, true, true, true) <= 96ms);
+        require(cadence.interval(now, true, true, true, true) == 192ms);
+        for (unsigned i = 0; i < 16; ++i) cadence.interval(now, true, true, true, true);
+        require(cadence.interval(now, true, true, true, true) == 384ms);
+        require(cadence.interval(now, true, true, true, false) == 96ms);
+        require(cadence.interval(now, true, false, true, true) == 24ms);
+        cadence.reset();
+        require(cadence.interval(now, true, true, true, true) == 3ms);
         ActiveQueueCadence init;
         require(init.finish(now, now + 1ms) == now + 3ms);
         require(SetEvent(wake.get()) && !init.signalled(wake.get()));
@@ -1641,6 +1724,23 @@ static void checkSystemAttributes(const Image& image, Bytes bytes) {
             const bool directory = !std::strcmp(item, "/Items");
             const bool executable = std::strcmp(item, "/Items/data") != 0;
             const uint32_t permissions = executable ? 0555 : 0444;
+            // LaunchServices bundle traversal requests NAME, DEVID, OBJTYPE
+            // and OBJID. Compare the packed identity with an independent stat.
+            require(!process.syscall(B_stat64, {path, buffer}).error);
+            stat64_ expected{};
+            memory.read(buffer, &expected, sizeof expected);
+            request(0x2b);
+            require(!process.syscall(B_getattrlist, {path, attr, buffer, 128}).error);
+            uint32_t identity[7]{};
+            memory.read(buffer, identity, sizeof identity);
+            const auto leaf = std::strrchr(item, '/') + 1;
+            require(identity[1] == 24 && identity[2] == std::strlen(leaf) + 1);
+            require(identity[3] == uint32_t(expected.dev) && identity[4] == (directory ? 2u : 1u));
+            require((uint64_t(identity[6]) << 32 | identity[5]) == expected.ino);
+            char actual[16]{};
+            require(identity[2] <= sizeof actual);
+            memory.read(buffer + 28, actual, identity[2]);
+            require(!std::memcmp(actual, leaf, identity[2]));
             for (uint32_t fields : {type, mode, access, type | mode | access, type}) {
                 request(fields);
                 require(!process.syscall(B_getattrlist, {path, attr, buffer, 16}).error);
@@ -1835,6 +1935,10 @@ static void checkImmutableRanges() {
     put(regionSize, uint64_t(bytes.size()));
     put(mapSlideOffset, 0x400u);
     put(mapSlideCount, 5u);
+    put(imagesOffset, 0x600u);
+    put(imagesCount, 1u);
+    put(0x600, ImageInfo{base, 0, 0, 0x700, 0});
+    std::memcpy(bytes.data() + 0x700, "/fixture", 9);
     for (unsigned i = 0; i < 5; ++i) {
         unsigned prot = i == 0 ? 5 : i == 2 ? 3 : 1;
         MapSlide m{base + i * kPage, kPage, i * kPage, 0, 0, 0, i == 3 ? 3u : prot, prot};
@@ -1860,10 +1964,307 @@ static void checkImmutableRanges() {
         require(!cache.immutableRange(base + 1));
         for (unsigned i = 2; i <= 5; ++i) require(!cache.immutableRange(base + i * kPage));
     }
+    {
+        // The middle page is resident. Its neighbours only have dyld rights
+        // until a fault, even when one protection change spans all three.
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> program(std::istreambuf_iterator<char>{input}, {});
+        auto image = parse(program);
+        image.cache = std::make_shared<SharedCache>(file);
+        WindowsMemory memory(image);
+        Process process(memory);
+        process.load(image, program, {});
+        const auto middle = base + 2 * kPage;
+        require(process.pageIn(middle, 1));
+        auto protect = [&](unsigned prot) {
+            auto r = process.syscall(-idroid::gen::M__kernelrpc_mach_vm_protect_trap,
+                                     {idroid::ipc::kTaskName, middle - kPage, 3 * kPage, 0, prot});
+            require(!r.error && r.value == 0);
+        };
+        protect(0);
+        require(process.pageProtection(middle) == 0);
+        for (auto p : {middle - kPage, middle + kPage})
+            require(!process.pageProtection(p) && !process.pageIn(p, 1));
+        protect(1);
+        require(process.pageProtection(middle) == 1);
+        for (auto p : {middle - kPage, middle + kPage})
+            require(process.pageIn(p, 1) && process.pageProtection(p) == 1);
+    }
+    // Both headless init and panel init should publish only on first lookup.
+    // An early worker with no inherited index must still use the private parser.
+    std::ifstream input("build/hello", std::ios::binary);
+    std::vector<uint8_t> program(std::istreambuf_iterator<char>{input}, {});
+    auto table = std::make_shared<system_process::Table>();
+    auto load = [&](bool init, bool precreated, bool shared) {
+        struct ChildMemory : WindowsMemory {
+            using WindowsMemory::WindowsMemory;
+            bool supportsChildWait() const override { return true; }
+        };
+        auto image = parse(program);
+        image.cache = std::make_shared<SharedCache>(file);
+        Mounts paths;
+        paths.cache = fs::absolute(file);
+        paths.sysroot = paths.cache.parent_path();
+        paths.init = init;
+        if (precreated) paths.systemChildren = table;
+        if (!init) {
+            paths.systemParent = 1;
+            paths.systemPid = 42;
+        }
+        ChildMemory memory(image);
+        Process process(memory);
+        process.load(image, program, {}, paths);
+        if (init && precreated) require(table->firmware && !table->firmware->handle());
+        require(image.cache->addressOf("/fixture") == base);
+        require(image.cache->usingSharedNames() == shared);
+    };
+    load(true, false, true);
+    load(false, true, false);
+    load(true, true, true);
+    require(table->firmware->handle() != nullptr);
+    load(false, true, true);
     require(DeleteFileW(file));
 }
 
+static void checkAdvice(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    const uint64_t count = measure ? 4096 : 16;
+    auto allocation = process.syscall(B_mmap, {0, count * kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto base = allocation.value, middle = base + 5 * kPage;
+    auto advise = [&](uint64_t address, uint64_t length, unsigned behavior, unsigned error = 0) {
+        auto result = process.syscall(B_madvise, {address, length, behavior});
+        require(result.error == bool(error) && result.value == error);
+    };
+    auto checkByte = [&](uint8_t expected) {
+        uint8_t byte = 0;
+        memory.read(middle - 1, &byte, 1);
+        require(byte == expected);
+    };
+    const uint8_t marker = 0xa5;
+    memory.write(middle - 1, &marker, 1);
+    require(!process.syscall(B_mprotect, {middle, kPage, 0}).error);
+    for (unsigned behavior : {0, 1, 2, 3, 4, 5, 7, 8})
+        advise(middle - 1, 2, behavior);
+    advise(middle - 1, 2, 6, EINVAL_);
+    advise(middle - 1, 2, 11, EPERM_);
+    checkByte(marker);
+    advise(UINT64_MAX, 0, 7);
+    advise(UINT64_MAX, 2, 7, EINVAL_);
+    require(!process.syscall(B_munmap, {middle, kPage}).error);
+    advise(middle - 1, 1, 7);
+    advise(middle - 1, 2, 7, EINVAL_);
+    advise(middle, kPage, 7, EINVAL_);
+    advise(base, count * kPage, 7, EINVAL_);
+    advise(middle + kPage, kPage, 7);
+    advise(middle - 1, 2, 11, EINVAL_);
+    checkByte(marker);
+    auto fixed = process.syscall(B_mmap, {middle, kPage, 3, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == middle);
+    advise(base, count * kPage, 7);
+    checkByte(marker);
+    advise(middle - 1, 2, 11);
+    checkByte(0);
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value = 0;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        auto run = [&](unsigned pages, unsigned calls) {
+            auto call = [&](unsigned i) {
+                const auto index = (i * 2654435761u) % (count - pages + 1);
+                advise(base + index * kPage, pages * kPage, 7);
+            };
+            for (unsigned i = 0; i < 64; ++i) call(i);
+            auto begin = cycles();
+            for (unsigned i = 0; i < calls; ++i) call(i);
+            auto elapsed = cycles() - begin;
+            std::printf("%u,%u,%llu\n", pages, calls, elapsed);
+        };
+        run(1, 100000);
+        run(9, 20000);
+        run(2204, 200);
+    }
+    require(!process.syscall(B_munmap, {base, count * kPage}).error);
+    advise(base, kPage, 7, EINVAL_);
+}
+
+static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::darwin;
+    using namespace idroid::gen;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    const uint64_t pages = measure ? 4096 : 16;
+    auto mapping = process.syscall(B_mmap, {0, pages * kPage, 3, 0x1002, UINT64_MAX});
+    require(!mapping.error);
+    auto base = mapping.value, next = base + kPage;
+    auto fault = [](Result result) { require(result.error && result.value == EFAULT_); };
+    auto clock = [&](uint64_t addr) { return process.syscall(B_gettimeofday, {addr, 0, 0}); };
+    require(!clock(base).error);
+    require(!clock(next - 16).error);
+    require(!clock(next - 8).error);
+    require(!process.syscall(B_gettimeofday, {}).error);
+    uint64_t ticks = 0;
+    memory.write(base, &ticks, sizeof ticks);
+    require(!process.syscall(B_gettimeofday, {0, 0, base}).error);
+    memory.read(base, &ticks, sizeof ticks);
+    require(ticks != 0);
+    uint64_t seconds = 0;
+    memory.write(base, &seconds, sizeof seconds);
+    fault(process.syscall(B_gettimeofday, {base, 0, UINT64_MAX}));
+    memory.read(base, &seconds, sizeof seconds);
+    require(seconds != 0);
+    require(!process.syscall(B_mprotect, {next, kPage, 1}).error);
+    fault(clock(next - 8));
+    fault(clock(next));
+    require(!clock(next - 16).error);
+    require(!process.syscall(B_sigprocmask, {3, next, base}).error);
+    require(!process.syscall(B_mprotect, {next, kPage, 0}).error);
+    fault(process.syscall(B_sigprocmask, {3, next, base}));
+    require(!process.syscall(B_munmap, {next, kPage}).error);
+    fault(clock(next - 8));
+    fault(clock(next));
+    auto fixed = process.syscall(B_mmap, {next, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == next);
+    fault(clock(next));
+    require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
+    require(!clock(next).error);
+    // A failed two-page write must not modify even the writable half.
+    require(!clock(next - 8).error);
+    uint64_t sentinel = UINT64_MAX;
+    memory.write(next - 8, &sentinel, sizeof sentinel);
+    require(!process.syscall(B_mprotect, {next, kPage, 1}).error);
+    fault(clock(next - 8));
+    memory.read(next - 8, &sentinel, sizeof sentinel);
+    require(sentinel == UINT64_MAX);
+    require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
+    require(!clock(next - 8).error);
+    // Same direct-mapped slot, different page and rights.
+    auto alias = base + 4096 * kPage;
+    fixed = process.syscall(B_mmap, {alias, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == alias);
+    require(!clock(base).error);
+    fault(clock(alias));
+    require(!clock(base).error);
+    require(!process.syscall(B_munmap, {alias, kPage}).error);
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value = 0;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        auto run = [&](const char* name, auto call) {
+            constexpr unsigned calls = 100000;
+            for (unsigned i = 0; i < 256; ++i) require(!call(i).error);
+            auto start = cycles();
+            for (unsigned i = 0; i < calls; ++i) require(!call(i).error);
+            auto elapsed = cycles() - start;
+            std::printf("%s,%u,%llu\n", name, calls, elapsed);
+        };
+        run("time", [&](unsigned i) { return clock(base + (i % 32) * 16); });
+        run("time_ticks", [&](unsigned i) {
+            auto out = base + (i % 8) * kPage;
+            return process.syscall(B_gettimeofday, {out, 0, out + 32});
+        });
+        run("rlimit", [&](unsigned i) {
+            return process.syscall(B_getrlimit, {8, base + (i % 8) * kPage});
+        });
+        uint32_t set = 1;
+        memory.write(base, &set, sizeof set);
+        run("sigmask", [&](unsigned) { return process.syscall(B_sigprocmask, {3, base, next}); });
+        uint32_t old = 0;
+        memory.read(next, &old, sizeof old);
+        require(old == set);
+        run("cross_page", [&](unsigned) { return clock(next - 8); });
+    }
+    require(!process.syscall(B_munmap, {base, pages * kPage}).error);
+}
+
+static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    auto allocation = process.syscall(B_mmap, {0, 256 * kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    const auto base = allocation.value;
+    auto protect = [&](uint64_t addr, uint64_t size, unsigned prot, bool maximum = false) {
+        auto result = process.syscall(-M__kernelrpc_mach_vm_protect_trap,
+                                      {idroid::ipc::kTaskName, addr, size, maximum, prot});
+        require(!result.error);
+        return result.value;
+    };
+    // An unaligned request covers all nine pages, but leaves the next one alone.
+    require(!protect(base + 1, 0x200f0, 1));
+    for (unsigned i = 0; i < 10; ++i)
+        require(process.pageProtection(base + i * kPage) == (i == 9 ? 3u : 1u));
+    require(!protect(base, 9 * kPage, 3));
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        for (unsigned pages : {1u, 9u, 225u}) {
+            auto size = pages == 9 ? 0x200f0 : pages * kPage;
+            for (bool change : {false, true}) {
+                unsigned calls = (change ? 4000 : 100000) / pages;
+                if (calls % 2) ++calls;
+                auto run = [&](unsigned i) { require(!protect(base, size, change && !(i & 1) ? 1 : 3)); };
+                for (unsigned i = 0; i < 16; ++i) run(i);
+                auto start = cycles();
+                for (unsigned i = 0; i < calls; ++i) run(i);
+                auto elapsed = cycles() - start;
+                std::printf("mach,%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
+                auto bsd = [&](unsigned i) {
+                    require(!process.syscall(B_mprotect, {base, size, change && !(i & 1) ? 1u : 3u}).error);
+                };
+                for (unsigned i = 0; i < 16; ++i) bsd(i);
+                start = cycles();
+                for (unsigned i = 0; i < calls; ++i) bsd(i);
+                elapsed = cycles() - start;
+                std::printf("bsd,%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
+            }
+        }
+    }
+    auto last = base + 8 * kPage;
+    require(!protect(last, kPage, 1, true));
+    require(!protect(base, 8 * kPage, 1));
+    require(protect(base, 9 * kPage, 3) == 2); // KERN_PROTECTION_FAILURE
+    auto denied = process.syscall(B_mprotect, {base, 9 * kPage, 3});
+    require(denied.error && denied.value == EACCES_);
+    // A later hole takes precedence over the earlier maximum-rights failure.
+    require(!process.syscall(B_munmap, {last + 2 * kPage, kPage}).error);
+    denied = process.syscall(B_mprotect, {base, 11 * kPage, 3});
+    require(denied.error && denied.value == ENOMEM_);
+    require(process.pageProtection(base) == 1 && process.pageProtection(last) == 1);
+    require(!process.syscall(B_munmap, {last, kPage}).error);
+    require(protect(base, 10 * kPage, 3) == 1); // KERN_INVALID_ADDRESS
+    require(process.pageProtection(base) == 1 && !process.pageProtection(last));
+    require(process.pageProtection(last + kPage) == 3);
+    require(!process.syscall(B_munmap, {base, 8 * kPage}).error);
+    require(!process.syscall(B_munmap, {last + kPage, kPage}).error);
+    require(!process.syscall(B_munmap, {last + 3 * kPage, 245 * kPage}).error);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
+                      std::string_view(argv[1]) == "--bench-protect" ||
+                      std::string_view(argv[1]) == "--bench-copies")) {
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+        if (std::string_view(argv[1]) == "--bench-copies") checkShortCopies(parse(bytes), bytes, true);
+        else if (std::string_view(argv[1]) == "--bench-protect") checkProtectionRanges(parse(bytes), bytes, true);
+        else checkAdvice(parse(bytes), bytes, true);
+        return 0;
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--verify-persist") {
         namespace fs = std::filesystem;
         using namespace idroid::darwin;
@@ -2148,7 +2549,11 @@ int main(int argc, char** argv) {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkProtectionRanges(image, bytes, false);
+    checkShortCopies(image, bytes, false);
+    checkAdvice(image, bytes, false);
     checkKernelEvents(image, bytes);
+    checkIdlePeerExit(image, bytes);
     checkNoFollowStat(image, bytes);
     checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);

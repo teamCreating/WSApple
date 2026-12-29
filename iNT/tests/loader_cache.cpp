@@ -73,7 +73,7 @@ struct TempDir {
 };
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     auto dir = fs::temp_directory_path() / (L"iUWP-LoaderCache-" + std::to_wstring(GetCurrentProcessId()) +
                                             L"-" + std::to_wstring(GetTickCount64()));
     CHECK(fs::create_directory(dir));
@@ -183,6 +183,43 @@ int main() {
     auto c3 = readSystemInterpreterCached(interp);
     CHECK(c3 && c3.get() != c1.get() && *c3 == v2);
     CHECK(readSystemInterpreter(interp) == v2);
+
+    // Equal offsets can name different files. An already prepared image
+    // must keep its original bytes even after replacement and cache eviction.
+    Image split{};
+    split.segments = {{0x10000, kPage, 0, v2.size(), 5, 5}, {0x20000, kPage, 0, v1.size(), 5, 5}};
+    split.firstInterpreterSegment = 1;
+    split.interpreterFile = c1;
+    c1.reset();
+    c2.reset();
+    CHECK(std::ranges::equal(split.segmentData(0, v2), v2));
+    CHECK(std::ranges::equal(split.segmentData(1, v2), v1));
+    split.segments[1].bytes++;
+    bool rejected = false;
+    try { (void)split.segmentData(1, v2); } catch (const std::runtime_error&) { rejected = true; }
+    CHECK(rejected);
+
+    // Optional executable and dyld fixture pair. Compare every mapped byte
+    // and protection with the contiguous loader still used outside boot.
+    if (argc == 3) {
+        auto file = readImage(argv[1]);
+        auto contiguous = file;
+        auto oldImage = parse(file, LoadMode::dynamic);
+        auto newImage = oldImage;
+        auto linker = readSystemInterpreterCached(argv[2]);
+        loadInterpreter(oldImage, contiguous, *linker);
+        loadSystemInterpreter(newImage, linker);
+        CHECK(newImage.interpreterFile == linker && file.size() + linker->size() == contiguous.size());
+        CHECK(newImage.entry == oldImage.entry && newImage.viaDyld == oldImage.viaDyld);
+        CHECK(newImage.allImages.base == oldImage.allImages.base && newImage.allImages.size == oldImage.allImages.size);
+        CHECK(newImage.segments.size() == oldImage.segments.size());
+        for (size_t i = 0; i < newImage.segments.size(); ++i) {
+            const auto& a = oldImage.segments[i];
+            const auto& b = newImage.segments[i];
+            CHECK(a.base == b.base && a.size == b.size && a.protection == b.protection && a.maximum == b.maximum);
+            CHECK(std::ranges::equal(oldImage.segmentData(i, contiguous), newImage.segmentData(i, file)));
+        }
+    }
 
     // 6. readSystemInterpreter does not cache a reparse point
     auto interpLink = dir / "dyld_link";

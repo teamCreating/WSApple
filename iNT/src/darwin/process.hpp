@@ -57,8 +57,10 @@ inline std::string executableBootHash(Bytes file, const system_process::Table* b
     if (!signature) return {};
     auto cd = codesign::directory(file.subspan(signature->dataoff, signature->datasize));
     if (cd.empty()) return {};
-    static const auto standalone = system_process::BootSession::create();
-    const auto& session = boot ? boot->session() : standalone;
+    const auto& session = boot ? boot->session() : []() -> const system_process::BootSession& {
+        static const auto standalone = system_process::BootSession::create();
+        return standalone;
+    }();
     std::array<uint8_t, 4 + 37 + 20> input{};
     auto next = std::ranges::copy(session.salt, input.begin()).out;
     std::ranges::copy(session.uuid, next);
@@ -343,7 +345,7 @@ class Process {
     std::shared_ptr<SharedCache> cache;
     uint64_t stackBottom = 0;
     std::map<uint64_t, Page> pages;
-    // TLB refills revisit the same map nodes. Inserts keep their addresses
+    // TLB refills and syscall copies revisit map nodes. Inserts keep their addresses
     // stable. Invalidate before erasing and never cache permission bits.
     using PageNode = decltype(pages)::value_type;
     std::array<PageNode*, 4096> recentPages{};
@@ -516,18 +518,31 @@ class Process {
                     bool allowPermanent = false) {
         if (!releasable && memory.onStack(addr, length)) return true;
         if (addr >= guest_hi() || length > guest_hi() - addr) return false;
+        auto validate = [&](uint64_t p, Page& page) {
+            if ((page.prot & prot) != prot ||
+                (releasable && !page.releasable && !(allowPermanent && page.permanent))) return false;
+            if ((prot & 1) && page.source) loadMedia(p, page);
+            if ((prot & 2) && !releasable) chargePrivate(p, page);
+            return true;
+        };
+        // Short ABI copies often reuse the guest stack page. Share only
+        // the map node with TLB refills, never a prior access decision.
+        const auto base = round_down(addr);
+        const bool single = !releasable && length && length <= kPage - (addr - base);
+        if (single) {
+            auto* node = recentPage(base);
+            if (node && node->first == base) return validate(base, node->second);
+        }
         // A Mach copy often spans hundreds of contiguous pages. Walk the
         // ordered map once, still checking every protection and every hole.
-        auto it = pages.lower_bound(round_down(addr));
-        for (auto p = round_down(addr); p < addr + length; p += kPage, ++it) {
+        auto it = pages.lower_bound(base);
+        for (auto p = base; p < addr + length; p += kPage, ++it) {
             if (it == pages.end() || it->first != p) {
                 if (!cache || releasable || !pageIn(p, prot)) return false;
                 it = pages.find(p);
             }
-            if (it == pages.end() || (it->second.prot & prot) != prot ||
-                (releasable && !it->second.releasable && !(allowPermanent && it->second.permanent))) return false;
-            if ((prot & 1) && it->second.source) loadMedia(p, it->second);
-            if ((prot & 2) && !releasable) chargePrivate(p, it->second);
+            if (it == pages.end() || !validate(p, it->second)) return false;
+            if (single) recentPage(p) = &*it;
         }
         return true;
     }
@@ -2308,19 +2323,24 @@ class Process {
         if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
             (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
-        // Only these fields consume execute bits. Other records still need
-        // the file type, owner, ACL checks and the normal handle queries.
+        // Only mode and userAccess consume execute bits. Identity-only
+        // requests on sealed files need neither timestamps nor file sizes.
+        // Data files still go through fileStatus for ownership and ACLs.
         const auto probe = (attrs.common & (mode | userAccess)) ?
             Files::ExecuteProbe::required : Files::ExecuteProbe::unusedByAttributes;
+        constexpr uint32_t identityFields = name | device | fsid | type | object | fileID | fullPath | returned;
+        const bool identityOnly = !(attrs.common & ~identityFields) && !attrs.directory && !attrs.file;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
-            if (result.error) {
-                files.close(fd.value);
-                return result;
+            if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
+                auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
+                if (result.error) {
+                    files.close(fd.value);
+                    return result;
+                }
             }
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
@@ -3169,19 +3189,45 @@ class Process {
         return krSuccess;
     }
 
+    template<bool bsd = false>
     uint32_t protectPages(uint64_t base, uint64_t size, unsigned prot, bool maximum) {
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
         // changes. A repeated request needs neither a flush nor a page split.
-        bool changed = false;
+        // Keep the iterator on the next mapped page across cold dyld gaps.
+        // Reading rights by reference avoids copying backing and purge handles.
+        const auto first = pages.lower_bound(base);
+        auto it = first;
+        bool changed = false, denied = false;
+        Page cold{};
         for (auto p = base; p < base + size; p += kPage) {
-            Page page;
-            if (auto it = pages.find(p); it != pages.end()) page = it->second;
-            else if (!cachePage(p, page)) return krAddress;
-            if (prot & ~page.maximum) return krProtection;
-            changed |= (maximum ? page.maximum : page.prot) != prot;
+            const Page* page = &cold;
+            if (it != pages.end() && it->first == p) {
+                page = &it++->second;
+            } else {
+                if constexpr (bsd) return krAddress;
+                if (!cachePage(p, cold)) return krAddress;
+            }
+            if constexpr (bsd) {
+                // mprotect used to check the whole mapping before rights.
+                // A later hole or ineligible page must still win over EACCES.
+                if (!page->releasable && !page->permanent) return krAddress;
+                denied |= (prot & ~page->maximum) != 0;
+            } else if (prot & ~page->maximum) return krProtection;
+            changed |= (maximum ? page->maximum : page->prot) != prot;
         }
+        if (denied) return krProtection;
         if (!changed) return krSuccess;
+        if constexpr (bsd) {
+            // The validated single page is the entire run. Cold file pages
+            // have no backend mapping yet, just as in residentRuns.
+            if (size == kPage && !maximum) {
+                auto& page = first->second;
+                if (!page.source) memory.protect(base, size, prot);
+                page.prot = prot;
+                return krSuccess;
+            }
+        }
         // Downgrading the maximum also clamps current rights. Protect whole
         // runs of like pages: splitting a large bitmap page by page makes
         // Unicorn repeatedly copy its tail and rebuild the address space.
@@ -3189,12 +3235,14 @@ class Process {
             if (!maximum || (current & ~prot))
                 memory.protect(start, length, maximum ? current & prot : prot);
         }, maximum);
+        // Backend protection does not change the membership of pages.
+        // Publish logical permissions only after all backend calls finish.
+        it = first;
         for (auto p = base; p < base + size; p += kPage) {
-            auto it = pages.find(p);
-            const bool resident = it != pages.end();
+            const bool resident = it != pages.end() && it->first == p;
             Page original{};
             if (!resident) cache->permissions(p, original.prot, original.maximum);
-            auto& page = resident ? it->second : pendingCache.try_emplace(p, original).first->second;
+            auto& page = resident ? it++->second : pendingCache.try_emplace(p, original).first->second;
             if (maximum) {
                 page.maximum = prot;
                 page.prot &= prot;
@@ -3455,6 +3503,13 @@ class Process {
         if (!length) return {0};
         if (!range_in_guest(base, length)) return {EINVAL_, true};
         auto start = round_down(base), end = round_up(base + length);
+        // Non-destructive hints only require a fully mapped range. The
+        // reservation index includes PROT_NONE and lazy media, and vacate()
+        // splits it on partial unmap. A miss may still be a dyld mapping.
+        if (behavior != zero) {
+            auto next = occupied.upper_bound(start);
+            if (next != occupied.begin() && std::prev(next)->second >= end) return {0};
+        }
         // Validate the entire request before changing even the first page.
         // In particular, never zero a Windows shared file or loader memory.
         for (auto p = start; p < end; p += kPage) {
@@ -3483,12 +3538,16 @@ class Process {
         if (base % kPage || !length || length > maxMapped || (!release && prot > 7))
             return {EINVAL_, true};
         auto size = round_up(length);
-        if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
         if (release) {
+            if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
             if (machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
                 return {EACCES_, true};
-        } else if (protectPages(base, size, unsigned(prot), false) != krSuccess)
-            return {EACCES_, true};
+        } else {
+            if (base >= guest_hi() || size > guest_hi() - base) return {ENOMEM_, true};
+            auto status = protectPages<true>(base, size, unsigned(prot), false);
+            if (status == krAddress) return {ENOMEM_, true};
+            if (status != krSuccess) return {EACCES_, true};
+        }
         return {0};
     }
 
@@ -3543,7 +3602,8 @@ public:
     // either the next guest timer or the process execution deadline.
     void waitForEvent(std::chrono::steady_clock::time_point next,
                       std::chrono::steady_clock::time_point deadline, bool cancellable,
-                      std::chrono::steady_clock::time_point* requested = nullptr) {
+                      std::chrono::steady_clock::time_point* requested = nullptr,
+                      std::chrono::steady_clock::time_point beforeWorkTimers = std::chrono::steady_clock::time_point::min()) {
         using namespace std::chrono;
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
@@ -3578,16 +3638,32 @@ public:
         // Coarse Sleep/Wait timeouts can cost a whole host tick for a short
         // guest delay. Rearming replaces any deadline preempted by a message.
         if (wakeTimer) {
+            Workqueue::IdleWait wait;
+            wait.include(wakeTimer.get());
+            if (message) wait.include(message);
+            const auto firstPeer = wait.count;
+            auto dueAt = wake;
+            if (beforeWorkTimers > wake && ports.idleBootWorker()) {
+                auto limit = std::min({beforeWorkTimers, deadline, ports.nextTimer(),
+                                       now + milliseconds(cancellable ? 25 : 1000)});
+                if (limit > wake) {
+                    auto other = work.nextTimer(&wait);
+                    if (wait.count > firstPeer) dueAt = std::min(limit, other);
+                }
+            }
             using Tick = duration<int64_t, std::ratio<1, 10000000>>;
-            auto ticks = ceil<Tick>(wake - steady_clock::now()).count();
+            auto ticks = ceil<Tick>(dueAt - steady_clock::now()).count();
             if (ticks <= 0) return;
             LARGE_INTEGER due{};
             due.QuadPart = -ticks;
             if (SetWaitableTimer(wakeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
-                HANDLE events[] = {wakeTimer.get(), message};
-                auto result = WaitForMultipleObjects(message ? 2 : 1, events, FALSE, INFINITE);
-                if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
-                if (result != WAIT_FAILED) return;
+                auto result = WaitForMultipleObjects(wait.count, wait.handles, FALSE, INFINITE);
+                if (result < WAIT_OBJECT_0 + wait.count) {
+                    if (requested) *requested = dueAt;
+                    if (result >= WAIT_OBJECT_0 + firstPeer) work.peerSignalled(wait.handles[result - WAIT_OBJECT_0]);
+                    else if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
+                    return;
+                }
             }
         }
         if (message) {
@@ -3824,6 +3900,13 @@ public:
                 auto limit = paths.bootProcessLimit ? paths.bootProcessLimit : system_process::Table::defaultProcessLimit;
                 children = std::make_shared<system_process::Table>(system_process::Handle{}, limit);
             }
+            // Headless init creates its child table here. Bind the same lazy
+            // index for both launch modes, inherited workers and exec images.
+            if (cache && paths.systemMode()) {
+                if (paths.init && !children->firmware)
+                    children->firmware = std::make_shared<FirmwareIndex>();
+                cache->shareNames(children->firmware, paths.sysroot, paths.cache);
+            }
             if (!paths.init && !paths.systemChildren) application = &paths;
             processRoot = paths.sysroot;
             systemData = paths.systemData;
@@ -4054,11 +4137,12 @@ public:
             }
             reserve(address, kPage, 1, data, false);
         }
-        for (auto s : image.segments) {
+        for (size_t index = 0; index < image.segments.size(); ++index) {
+            const auto& s = image.segments[index];
             if (cache && cache->overlaps(s.base, round_up(s.size)))
                 throw std::runtime_error("image overlaps dyld shared region");
             auto maximum = (s.protection & 4) ? s.protection : (s.maximum & 3);
-            reserve(s.base, round_up(s.size), s.protection, file.subspan(s.offset, s.bytes), false,
+            reserve(s.base, round_up(s.size), s.protection, image.segmentData(index, file), false,
                     maximum, {}, {}, s.bytes != 0);
         }
         const uint64_t bottom = guest_hi() - image.stack;
@@ -5063,8 +5147,9 @@ public:
         }
         case B_thread_selfid: return {threads[current].identifier ? threads[current].identifier : current + 1};
         case B_gettimeofday: {
-            auto us = wallMicros();
-            auto ticks = absolute_time();
+            // Sample only requested clocks, still before either copyout.
+            auto us = a[0] ? wallMicros() : 0;
+            auto ticks = a[2] ? absolute_time() : 0;
             uint64_t tv[] = {us / 1000000, us % 1000000};
             if ((a[0] && !copyOut(a[0], tv, sizeof tv)) ||
                 (a[2] && !copyOut(a[2], &ticks, sizeof ticks))) return {EFAULT_, true};

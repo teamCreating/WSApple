@@ -3,6 +3,49 @@
 //! rights are committed together under the session lock.
 use super::*;
 
+// Called only for a validated full destination while holding the snapshot
+// lock. Process aliases in input order: the last name is checked at wake.
+fn arm_send_watch(watches: &mut BTreeMap<Id, BTreeMap<Id, u32>>,
+                  object: Id, task: Id, name: u32) -> bool {
+    use std::collections::btree_map::Entry;
+    let full = watches.len() >= 4096;
+    let entries = match watches.entry(object) {
+        Entry::Occupied(e) => e.into_mut(),
+        Entry::Vacant(_) if full => return false,
+        Entry::Vacant(e) => e.insert(BTreeMap::new()),
+    };
+    let full = entries.len() >= BOOT_STATUS_LIMIT;
+    match entries.entry(task) {
+        Entry::Occupied(mut e) => {
+            if *e.get() != name {
+                e.insert(name);
+            }
+        }
+        Entry::Vacant(_) if full => return false,
+        Entry::Vacant(e) => { e.insert(name); }
+    }
+    true
+}
+
+#[test]
+fn send_watch_keeps_last_alias_and_existing_slots_at_capacity() {
+    let mut watches = BTreeMap::new();
+    for object in 1..=4096 {
+        assert!(arm_send_watch(&mut watches, object, 1, 10));
+    }
+    assert!(!arm_send_watch(&mut watches, 4097, 1, 10));
+    for task in 2..=BOOT_STATUS_LIMIT as Id {
+        assert!(arm_send_watch(&mut watches, 1, task, 10));
+    }
+    assert!(!arm_send_watch(&mut watches, 1, 9999, 10));
+    for name in [10, 10, 20, 10] {
+        assert!(arm_send_watch(&mut watches, 1, 1, name));
+        assert_eq!(watches[&1][&1], name);
+    }
+    assert_eq!(watches.len(), 4096);
+    assert_eq!(watches[&1].len(), BOOT_STATUS_LIMIT);
+}
+
 // One private pipe worker per boot task. Keep diagnostics off the kernel
 // lock and omit names, object IDs and payloads from the host trace.
 #[derive(Default)]
@@ -221,18 +264,18 @@ impl Kernel {
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
             return Err(INVALID_VALUE);
         }
         let mut rows = vec![[0, 0]; names.len()];
-        let mut watches = Vec::new();
         let start = poll_start();
         let mut state = self.state.lock().unwrap();
         let locked = start.map(|_| Instant::now());
-        let task = state.tasks.get(&t)
+        let State { tasks, ports, hid, send_watches, stopped, .. } = &mut *state;
+        let task = tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
             .ok_or(INVALID_RIGHT)?;
-        if state.stopped {
+        if *stopped {
             return Err(INVALID_RIGHT);
         }
         let pid = task.boot_audit.unwrap().pid;
@@ -240,41 +283,42 @@ impl Kernel {
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
             let Ok(right) = task.space.get(name) else { continue };
+            if flag == BOOT_WATCH_DEPTH {
+                let Ok(id) = right.receiver() else { continue };
+                let Some(port) = ports.get_mut(&id) else { continue };
+                rows[i][0] = port.queue.len() as u32;
+                // Snapshot and one-shot arm share the enqueue lock. Only
+                // acknowledge the event actually bound to this receiver.
+                if task.wake.as_ref().is_some_and(|w| port.wake.ptr_eq(&Arc::downgrade(w))) {
+                    port.watch_depth = true;
+                    rows[i][1] = 2;
+                }
+                continue;
+            }
             if flag >= 2 {
                 rows[i][0] = right.type_bits();
                 // A send right can observe readiness, never a remote queue
                 // depth, limit, payload, or the identity of the receiver.
                 if flag >= 3 && let Right::Port { object, sends: 1.., .. } = right
-                    && let Some(port) = state.ports.get(object) {
+                    && let Some(port) = ports.get(object) {
                     if !port.full() {
                         rows[i][1] = 1;
-                    } else if flag == BOOT_SEND_WATCH && task.wake.is_some() {
-                        watches.push((i, *object, name));
+                    } else if flag == BOOT_SEND_WATCH && task.wake.is_some()
+                        && arm_send_watch(send_watches, *object, t, name) {
+                        rows[i][1] = 2;
                     }
                 }
                 continue;
             }
             let Ok(id) = right.receiver() else { continue };
-            rows[i][0] = state.ports[&id].queue.len() as u32;
+            rows[i][0] = ports[&id].queue.len() as u32;
             if flag == 1 {
-                if right.counts()[0] != 0 || state.hid.notifies(id) {
+                if right.counts()[0] != 0 || hid.notifies(id) {
                     rows[i][1] = 1;
                 } else {
                     no_senders.insert(id);
                     pending.push((i, id));
                 }
-            }
-        }
-        // Register under the snapshot lock so a dequeue cannot race the arm.
-        // At capacity return 0 and let the host keep polling at its fast rate.
-        for (i, object, name) in watches {
-            if state.send_watches.len() >= 4096 && !state.send_watches.contains_key(&object) {
-                continue;
-            }
-            let entries = state.send_watches.entry(object).or_default();
-            if entries.len() < BOOT_STATUS_LIMIT || entries.contains_key(&t) {
-                entries.insert(t, name);
-                rows[i][1] = 2;
             }
         }
         // Type and queue-only batches never walk other tasks' namespaces.

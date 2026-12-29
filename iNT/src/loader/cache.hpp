@@ -1,6 +1,7 @@
 #pragma once
 #include "image.hpp"
 #include "trie.hpp"
+#include "firmware_index.hpp"
 #include "../../third_party/ioswine/dsc.hpp"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -117,6 +118,9 @@ private:
         std::map<std::string, uint64_t, std::less<>> names;
         std::vector<uint64_t> headers;
         std::vector<uint8_t> aliases;
+        std::shared_ptr<FirmwareIndex> session;
+        std::filesystem::path root, path;
+        std::unique_ptr<FirmwareIndex::View> sharedNames;
         bool indexed = false;
         uint64_t first = 0, limit = 0;
     };
@@ -202,6 +206,35 @@ private:
         std::vector<ImageInfo> entries(count);
         main.read(offset, entries.data(), entries.size() * sizeof(ImageInfo));
         state->headers.reserve(count);
+        if (state->session) {
+            try {
+                const Mapping* last = nullptr;
+                state->sharedNames = state->session->open(state->root, state->path, main, entries,
+                    [&](uint64_t address) {
+                        // Unsigned subtraction also rejects addresses below the mapping.
+                        if (!last || address - last->table.address >= last->table.size)
+                            last = find(address);
+                        return last != nullptr;
+                    });
+            } catch (const std::runtime_error&) {
+                // A contiguous read can span a gap not needed by the original parser.
+            } catch (const std::bad_alloc&) {
+                // The index is optional, including under memory pressure.
+            }
+        }
+        if (state->sharedNames) {
+            for (const auto& entry : entries) state->headers.push_back(entry.address);
+        } else {
+            privateNames(main, entries);
+        }
+        auto size = main.get<uint64_t>(trieSize);
+        if (size > 16ull << 20) throw std::runtime_error("excessive cache path trie");
+        state->aliases.resize(size);
+        if (size) read(main.get<uint64_t>(trieAddress), state->aliases);
+        state->indexed = true;
+    }
+
+    void privateNames(File& main, std::span<const ioswine::dsc::ImageInfo> entries) {
         // Install names normally occupy a contiguous string pool, but their
         // offsets need not be sorted and a name can straddle a read window.
         std::vector<char> paths(64 * 1024);
@@ -223,11 +256,6 @@ private:
                 throw std::runtime_error("ambiguous cache install name");
             state->headers.push_back(entry.address);
         }
-        auto size = main.get<uint64_t>(trieSize);
-        if (size > 16ull << 20) throw std::runtime_error("excessive cache path trie");
-        state->aliases.resize(size);
-        if (size) read(main.get<uint64_t>(trieAddress), state->aliases);
-        state->indexed = true;
     }
 
     Image imageCommands(uint64_t address, uint64_t& budget) {
@@ -285,6 +313,16 @@ public:
         }
     }
 
+    // Called before the first VFS probe. Sequential exec clones keep the same view.
+    void shareNames(std::shared_ptr<FirmwareIndex> session, const std::filesystem::path& root,
+                    const std::filesystem::path& path) {
+        if (!session || state->indexed) return;
+        state->root = root;
+        state->path = path;
+        state->session = std::move(session);
+    }
+    bool usingSharedNames() const { return bool(state->sharedNames); }
+
     // Clone shares the validated file handles and mapping table with an
     // independent PointerAuth slot for sequential exec transitions.
     std::shared_ptr<SharedCache> clone() const {
@@ -332,6 +370,7 @@ public:
     std::map<uint64_t, std::string_view> imageStarts() {
         if (!state->indexed) indexNames();
         std::map<uint64_t, std::string_view> result;
+        if (state->sharedNames) state->sharedNames->append(result);
         for (const auto& [path, address] : state->names)
             result.emplace(address, std::string_view(path).substr(path.rfind('/') + 1));
         return result;
@@ -355,7 +394,9 @@ public:
 
     uint64_t addressOf(std::string_view path) {
         if (!state->indexed) indexNames();
-        if (auto it = state->names.find(path); it != state->names.end()) return it->second;
+        if (state->sharedNames) {
+            if (auto address = state->sharedNames->lookup(path)) return *address;
+        } else if (auto it = state->names.find(path); it != state->names.end()) return it->second;
         auto terminal = trieEntry(state->aliases, path);
         if (terminal.empty()) return 0;
         auto index = ioswine::leb(terminal);

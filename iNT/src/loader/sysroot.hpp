@@ -102,8 +102,7 @@ inline void prepareSystem(Image& image, std::vector<uint8_t>& bytes, Mounts& pat
     if (!paths.cache.empty()) image.cache = openSystemCache(paths.cache, reuse);
     if (!paths.interpreter.empty()) {
         if (reuse) {
-            auto interp = readSystemInterpreterCached(paths.interpreter);
-            loadInterpreter(image, bytes, *interp);
+            loadSystemInterpreter(image, readSystemInterpreterCached(paths.interpreter));
         } else {
             loadInterpreter(image, bytes, readImage(paths.interpreter));
         }

@@ -650,14 +650,34 @@ public:
         }
     }
 
-    Time nextTimer() const {
+    // Only the idle scheduler can replace a periodic peer check with a
+    // wait on the already-authorized process handle. Keep unslotted notes
+    // and all guest timers in the deadline calculation.
+    struct IdleWait {
+        HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+        DWORD count = 0;
+        bool include(HANDLE handle) {
+            if (count == MAXIMUM_WAIT_OBJECTS) return false;
+            if (std::find(handles, handles + count, handle) == handles + count) handles[count++] = handle;
+            return true;
+        }
+    };
+    Time nextTimer(IdleWait* wait = nullptr) const {
         auto next = Time::max();
         if (opened) for (auto& n : notes)
             if (n.enabled && (n.event.filter == -7 || n.event.filter == proc || n.event.filter == memoryStatus || n.network() ||
                 (n.watch && !n.watch->gone && !n.watch->deleted)) &&
-                n.deadline < next && available(n))
+                n.deadline < next && available(n)) {
+                if (wait && n.peerExit && !n.active && !n.deleting && wait->include(n.peerExit.get())) continue;
                 next = n.deadline;
+            }
         return next;
+    }
+    void peerSignalled(HANDLE handle) {
+        // Recheck via active() so normal filtering and one-shot delivery apply.
+        for (auto& n : notes)
+            if (n.peerExit.get() == handle && n.enabled && !n.active && !n.deleting)
+                n.deadline = Time::min();
     }
     static bool shouldReceive(const Event& e) {
         return e.filter == -8 && !(e.flags & (remove | vanished | eventError));

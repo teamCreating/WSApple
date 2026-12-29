@@ -348,11 +348,12 @@ struct Startup {
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0, supervised = 0, traceBootIpc = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
+    uint64_t fileWake = 0, persistWake = 0;
     gpu::Handles graphics{};
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
-    uint64_t bootstrapWake = 0;
+    uint64_t bootstrapWake = 0, firmwareMapping = 0;
     uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
@@ -818,8 +819,12 @@ struct BootWorkers {
     bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
         if (pid <= 1 || !worker) return false;
         for (size_t i = 0; i < capacity; ++i) {
+            // Occupied bindings are also read by peers. Avoid taking write
+            // ownership of each cache line while searching for a free slot.
+            auto binding = std::atomic_ref(bindings[i]);
+            if (binding.load() != 0) continue;
             uint64_t empty = 0;
-            if (std::atomic_ref(bindings[i]).compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
+            if (binding.compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
                 std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
@@ -953,19 +958,33 @@ class Table {
     }
 
 public:
+    std::shared_ptr<FirmwareIndex> firmware;
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
     static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
-    explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit)
+    explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit,
+                   Handle fileWake = {}, Handle persistWake = {})
         : pidMapping(std::move(inherited)), processLimit(limit) {
         const bool nested = bool(pidMapping);
         if (!nested)
             pidMapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(BootState), nullptr));
-        boot.reset(static_cast<BootState*>(MapViewOfFile(pidMapping.get(), FILE_MAP_WRITE, 0, 0,
-                                                        sizeof(BootState))), UnmapViewOfFile);
+        if (!nested) {
+            fileWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            persistWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        }
+        BootMemory::LockEvents events{fileWake.get(), persistWake.get()};
+        auto* view = static_cast<BootState*>(MapViewOfFile(pidMapping.get(), FILE_MAP_WRITE, 0, 0,
+                                                          sizeof(BootState)));
+        boot = std::shared_ptr<BootState>(view,
+                   [file = std::move(fileWake), persist = std::move(persistWake)](BootState* view) {
+                       if (!view) return;
+                       if (file || persist) view->memory.bindLockEvents({});
+                       UnmapViewOfFile(view);
+                   });
         if (!boot) throw std::runtime_error("cannot map guest boot state");
+        if (events.file || events.persist) boot->memory.bindLockEvents(events);
         if (nested) processLimit = boot->counters.processLimit;
         if (processLimit < 2 || processLimit > maximumProcessLimit)
             throw std::runtime_error("invalid guest process limit");
@@ -1211,10 +1230,17 @@ public:
     std::optional<Result> wait(int32_t selector, uint32_t group, bool noHang, Write write) {
         using namespace idroid::darwin;
         bool found = false;
-        for (auto it = children.begin(); it != children.end(); ++it) {
-            bool match = selector > 0 ? it->pid == uint32_t(selector) : selector == -1 ||
-                it->group == (selector == 0 ? group : uint32_t(-int64_t(selector)));
-            if (!match) continue;
+        auto first = children.begin(), last = children.end();
+        if (selector > 0) {
+            // Monotonic PIDs are unique even while a zombie awaits reap.
+            auto record = child(uint32_t(selector));
+            if (!record) return Result{ECHILD_, true};
+            first += record - children.data();
+            last = first + 1;
+        }
+        for (auto it = first; it != last; ++it) {
+            if (selector <= 0 && selector != -1 &&
+                it->group != (selector == 0 ? group : uint32_t(-int64_t(selector)))) continue;
             found = true;
             auto status = it->status();
             if (!status) continue;
@@ -1403,6 +1429,11 @@ public:
         auto counter = application ? Handle{} : duplicate(pidMapping.get());
         if (!application && !counter) return {EAGAIN_, true};
         state.pidMapping = uintptr_t(counter.get());
+        // Optional host-only hints follow the boot mapping, never an app grant.
+        const auto events = counter ? boot->memory.lockEvents() : BootMemory::LockEvents{};
+        auto fileWake = duplicate(events.file), persistWake = duplicate(events.persist);
+        state.fileWake = uintptr_t(fileWake.get());
+        state.persistWake = uintptr_t(persistWake.get());
         View identityView;
         Handle identityWriter;
         if (!application) {
@@ -1417,6 +1448,9 @@ public:
             identityWriter.reset(writer);
             state.identityMapping = uintptr_t(writer);
         }
+        Handle index;
+        if (!application && firmware && firmware->handle()) index = duplicate(firmware->handle());
+        state.firmwareMapping = uintptr_t(index.get());
         auto trustHandle = trust ? duplicate(trust->handle()) : Handle{};
         if (!executableHandle || (trust && !trustHandle)) return {EAGAIN_, true};
         state.executable = uintptr_t(executableHandle.get());
@@ -1471,10 +1505,13 @@ public:
         const auto redirectedAt = stamp();
         std::vector<HANDLE> inherited{shared.get(), executableHandle.get()};
         if (counter) inherited.push_back(counter.get());
+        if (fileWake) inherited.push_back(fileWake.get());
+        if (persistWake) inherited.push_back(persistWake.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
         if (panelWriter) inherited.push_back(panelWriter.get());
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
+        if (index) inherited.push_back(index.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());
         if (err) inherited.push_back(err.get());

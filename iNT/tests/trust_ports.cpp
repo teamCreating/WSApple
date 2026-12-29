@@ -2058,7 +2058,7 @@ static int serviceBootstrapAlias() {
 }
 
 // Exercise backpressure with the real private kernel and one queue slot.
-static int bootSendWait() {
+static int bootSendWait(bool replyWatches = false) {
     using iuwp::SessionIpc;
     using namespace idroid::ipc;
     SessionIpc supervisor;
@@ -2094,6 +2094,88 @@ static int bootSendWait() {
         wire.resize(512);
         return !supervisor.poll(service, wire, aux) && word(5) == id;
     };
+    // Exercise a full type snapshot and a short tail over a private pipe.
+    // Live replies must survive repeated scans. Death is reported once, in
+    // local name order, even when the destinations die in reverse order.
+    if (replyWatches) {
+        const auto inbox = trap(M_mach_reply_port);
+        const auto notify = trap(M_mach_reply_port);
+        const uint32_t offer[]{0x80000013, 40, port, 0, 0, 97, 1, inbox, 0, 20 << 16};
+        std::memcpy(guest.words, offer, sizeof offer);
+        CHECK(inbox && notify && !trap(M_mach_msg_trap, {0, 1, sizeof offer}) && take(97));
+        const auto remote = word(7);
+        // Hold a real message without receiving it. Quiet snapshots may
+        // back off, but the next arrival must preempt the fallback timer.
+        if (SessionIpc::supportsDepthWatch() && grant.wake) {
+            using namespace std::chrono;
+            app.enableIdleBootPolling();
+            auto enqueue = [&](uint32_t id) {
+                const uint32_t msg[]{19, 24, remote, 0, 0, id};
+                wire.resize(sizeof msg);
+                std::memcpy(wire.data(), msg, sizeof msg);
+                aux.clear();
+                return !supervisor.send(wire, aux, 0);
+            };
+            CHECK(enqueue(98));
+            CHECK(WaitForSingleObject(grant.wake.get(), 1000) == WAIT_OBJECT_0);
+            app.messageSignalled();
+            bool extended = false;
+            for (unsigned i = 0; i < 80 && !extended; ++i) {
+                auto due = app.nextTimer();
+                CHECK(due <= steady_clock::now() + milliseconds(100));
+                std::this_thread::sleep_until(due);
+                app.fireTimers();
+                extended = app.nextTimer() > steady_clock::now() + milliseconds(48);
+            }
+            CHECK(extended && WaitForSingleObject(grant.wake.get(), 0) == WAIT_TIMEOUT);
+            CHECK(enqueue(99) && WaitForSingleObject(grant.wake.get(), 1000) == WAIT_OBJECT_0);
+            app.messageSignalled();
+            app.fireTimers();
+            CHECK(app.nextTimer() <= steady_clock::now() + milliseconds(3));
+            for (auto id : {98u, 99u}) {
+                CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}));
+                CHECK(guest.words[5] == id);
+            }
+        }
+        constexpr auto count = SessionIpc::maxStatuses + 2;
+        std::array<uint32_t, count> dest{}, once{};
+        for (uint32_t i = 0; i < count; ++i) {
+            dest[i] = supervisor.call(SessionIpc::allocate);
+            const uint32_t msg[]{0x1513, 24, remote, dest[i], 0, 1000 + i};
+            wire.resize(sizeof msg);
+            std::memcpy(wire.data(), msg, sizeof msg);
+            aux.clear();
+            CHECK(dest[i] && !supervisor.send(wire, aux, 0));
+            app.messageSignalled();
+            app.fireTimers();
+            CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}));
+            once[i] = guest.words[2];
+            CHECK(once[i] && guest.words[5] == 1000 + i);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap,
+                        {task, once[i], 72, 1, notify, 21, 256}));
+        }
+        auto scan = [&] { app.messageSignalled(); app.fireTimers(); };
+        scan();
+        scan();
+        CHECK(!app.messageReady(notify));
+        for (auto i : {count - 1, count - 2, 0u})
+            CHECK(!supervisor.call(SessionIpc::destroy, dest[i]));
+        scan();
+        scan();
+        for (auto i : {0u, count - 2, count - 1}) {
+            CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, notify}));
+            CHECK(guest.words[5] == 72 && guest.words[8] == once[i]);
+        }
+        CHECK(!app.messageReady(notify));
+        const uint32_t response[]{18, 24, once[1], 0, 0, 98};
+        std::memcpy(guest.words, response, sizeof response);
+        CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof response}));
+        wire.resize(512);
+        CHECK(!supervisor.poll(dest[1], wire, aux) && word(5) == 98);
+        return 0;
+    }
     // A watched service can check in while a local queue holds a send copy.
     {
         guest.words[0] = 0x18; // MPO_IMPORTANCE_RECEIVER | MPO_INSERT_SEND_RIGHT
@@ -3995,7 +4077,7 @@ static int bootWorkerLifecycle() {
 int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
-        return serviceBootstrapAlias() || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
+        return serviceBootstrapAlias() || bootSendWait(true) || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
                bootExplicitTaskNames();
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!bootClockTests());

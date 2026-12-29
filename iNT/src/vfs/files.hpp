@@ -1702,6 +1702,23 @@ public:
     }
 
     enum class ExecuteProbe { required, unusedByAttributes };
+    // Only for identity fields of a freshly opened metadata descriptor.
+    // open() already inspected the pinned object and recorded its type.
+    // Use the same 128-bit Windows identity source as stat, even on ReFS.
+    bool readOnlyAttributeIdentity(uint64_t fd, idroid::darwin::stat64_& out) const {
+        const auto it = files.find(fd);
+        if (it == files.end()) return false;
+        const auto& file = it->second;
+        if (!file.handle || !file.readOnlyMount || !file.description->metadataOnly) return false;
+        FILE_ID_INFO id{};
+        if (!GetFileInformationByHandleEx(file.handle, FileIdInfo, &id, sizeof id)) return false;
+        out = {};
+        out.dev = int32_t(guestDevice(uint32_t(id.VolumeSerialNumber), file.name));
+        std::memcpy(&out.ino, id.FileId.Identifier, sizeof out.ino);
+        out.mode = (file.flags & idroid::darwin::O_DIRECTORY_) ? 0040000 : 0100000;
+        return true;
+    }
+
     Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr,
                 ExecuteProbe probe = ExecuteProbe::required) {
         using namespace idroid::darwin;

@@ -951,6 +951,46 @@ void refreshSharedName(uint32_t name) {
         destroy(name);
 }
 
+// Collect only subscribed send-once names. Keep this phase before the
+// receive snapshot: posting a dead-name notice can fill a local queue.
+bool pollWatchedReplies(Clock::time_point next, bool batchTypes) {
+    if (sessionOnce.empty() || deathNotices.empty()) return false;
+    constexpr auto limit = SessionIpc::maxStatuses;
+    uint32_t names[limit], raw[limit], fields[limit], rows[2 * limit];
+    uint32_t count = 0;
+    bool watched = false;
+    auto flush = [&] {
+        // A directed receive or an older bridge keeps scalar resolution.
+        // Recheck dead candidates on use before releasing the raw right.
+        const bool snapshot = batchTypes && count > 1 && session.bootPoll(raw, fields, rows, count);
+        if (batchTypes && count > 1 && !snapshot) batchTypes = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!snapshot || rows[2*i] == idroid::ipc::TYPE_DEAD_NAME)
+                refreshSharedName(names[i]);
+        }
+        count = 0;
+    };
+    for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
+        auto current = it++;
+        if (!deathNotices.contains(current->first)) continue;
+        if (!watched) {
+            watched = true;
+            sessionPoll = next;
+        }
+        if (activeCadence.enabled) ++activeCadence.onceQueries;
+        if (!batchTypes) {
+            refreshSharedName(current->first);
+            continue;
+        }
+        names[count] = current->first;
+        raw[count] = current->second.raw;
+        fields[count++] = SessionIpc::rightType;
+        if (count == limit) flush();
+    }
+    if (count) flush();
+    return watched;
+}
+
 bool canPollQueue(const Port& port) const {
     return !port.transit && port.queue.empty() && queued + 65536 + 1024 <= maxQueuedBytes &&
            pendingSessionBytes <= maxSessionPayload;
@@ -970,6 +1010,8 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
         activeCadence.watched += batch.size();
     }
     uint32_t names[SessionIpc::maxBootPoll], fields[SessionIpc::maxBootPoll], counts[2 * SessionIpc::maxBootPoll];
+    const bool armDepth = idleBootPolling && !activeCadence.enabled && queueCadence.quiet == 7 &&
+                          session.wakeEvent() && session.supportsDepthWatch();
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
         names[i] = port.shared;
@@ -977,10 +1019,17 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
             (idleBootPolling && session.wakeEvent() && session.supportsSendWatch() ?
                 SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
+        if (armDepth && fields[i] == SessionIpc::queueDepth) fields[i] = SessionIpc::watchQueueDepth;
     }
     const bool timed = trace && activeCadence.enabled;
     const auto start = timed ? Clock::now() : Clock::time_point{};
-    const bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
+    bool mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
+    if (!mixed && armDepth && std::count(fields, fields + batch.size(), SessionIpc::watchQueueDepth)) {
+        // A newer bridge may be talking to an older session server.
+        std::replace(fields, fields + batch.size(), SessionIpc::watchQueueDepth, SessionIpc::queueDepth);
+        mixed = session.bootPoll(names, fields, counts, uint32_t(batch.size()));
+        wakeOnly = false;
+    }
     if (timed) {
         auto& cost = first ? activeCadence.first : activeCadence.extra;
         ++cost.calls;
@@ -993,7 +1042,8 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
     for (size_t i = 0; i < batch.size(); ++i) {
         auto& port = *batch[i].port;
         const bool checkSend = fields[i] == SessionIpc::sendReadiness || fields[i] == SessionIpc::watchSendReadiness;
-        if (fields[i] != SessionIpc::queueDepth && fields[i] != SessionIpc::watchSendReadiness)
+        const bool depthArmed = mixed && fields[i] == SessionIpc::watchQueueDepth && counts[2*i + 1] == 2;
+        if (!depthArmed && fields[i] != SessionIpc::queueDepth && fields[i] != SessionIpc::watchSendReadiness)
             wakeOnly = false;
         if (checkSend && parked.name && batch[i].name == parked.name && mixed) {
             parked.registered = fields[i] == SessionIpc::watchSendReadiness && counts[2*i + 1] == 2;
@@ -1021,13 +1071,17 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
             continue;
         }
         // An earlier NO_SENDERS in this batch can have filled a local queue.
-        if (!canPollQueue(port)) continue;
+        if (!canPollQueue(port)) {
+            wakeOnly = false;
+            continue;
+        }
         const auto previousDepth = port.pendingMessages;
         port.pendingMessages = snapshot ? counts[2*i] : session.call(SessionIpc::queuedMessages, port.shared);
         // A queued head stays visible to readyQueue even if no guest thread
         // has elected to receive it yet. fetchSharedHead polls it directly.
         if (port.pendingMessages != previousDepth) idle = false;
         else if (port.pendingMessages) stable = true;
+        if (port.pendingMessages && !depthArmed) wakeOnly = false;
         if (!port.pendingMessages && fields[i] == SessionIpc::queueAndSenders &&
             !port.sends && !port.inFlight && port.noSenders &&
             !(snapshot ? counts[2*i + 1] : session.call(SessionIpc::senders, port.shared))) {
@@ -1058,16 +1112,9 @@ void pollShared(uint32_t requested = 0) {
     auto next = now + std::chrono::milliseconds(3);
     std::vector<uint8_t> bytes, aux;
     std::vector<uint32_t> dead;
-    bool watchedOnce = false, stable = false;
-    for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
-        auto name = (it++)->first;
-        if (deathNotices.contains(name)) {
-            watchedOnce = true;
-            if (activeCadence.enabled) ++activeCadence.onceQueries;
-            sessionPoll = next;
-            refreshSharedName(name);
-        }
-    }
+    const bool readiness = !requested && systemTransport() && session.queuedReceives();
+    const bool watchedOnce = pollWatchedReplies(next, readiness);
+    bool stable = false;
     // Active boot tasks can have large watch lists. Negotiate the
     // larger mixed snapshot without changing legacy status calls.
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
@@ -1087,6 +1134,7 @@ void pollShared(uint32_t requested = 0) {
     }
     bool idle = !watchedOnce && (senders.empty() || parked.name);
     bool firstBatch = true, wakeOnly = true;
+    const auto registeredBefore = queueCadence.registered;
     size_t count = 0;
     // Both maps are ordered by the local name. Merge only while collecting
     // a batch: delivering SEND_POSSIBLE can erase a notice during a flush.
@@ -1100,7 +1148,6 @@ void pollShared(uint32_t requested = 0) {
             count = 0;
         }
     };
-    const bool readiness = !requested && systemTransport() && session.queuedReceives();
     for (auto it = requested ? ports.find(requested) : ports.begin(); it != ports.end();
          it = requested ? ports.end() : std::next(it)) {
         auto& [name, port] = *it;
@@ -1423,8 +1470,10 @@ void pollShared(uint32_t requested = 0) {
                          c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);
     } else if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
+        const bool emptyReceivers = !stable && senders.empty() && !inheritedNotificationService &&
+                                    cadence.registered == registeredBefore;
         sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty(),
-                                     wakeOnly && !stable && (count || !firstBatch));
+                                     wakeOnly && (count || !firstBatch), session.supportsDepthWatch(), emptyReceivers);
         cadence.stable += stable;
         cadence.unobserved += !watchedOnce && !sessionOnce.empty();
         cadence.backedOff += cadence.quiet == 7;

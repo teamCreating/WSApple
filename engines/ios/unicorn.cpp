@@ -8,6 +8,10 @@
 #include <memory>
 
 extern "C" void iuwp_clrex(uc_engine*);
+#if defined(__x86_64__) || defined(_M_X64)
+extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
+#endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
 extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
 extern "C" void iuwp_translation_stats(uc_engine*, uint64_t[3]);
@@ -285,12 +289,16 @@ class Engine final : public Memory {
     bool stoppedForSuspend = false;
 
     void setResult(Result result) {
+#if defined(__x86_64__) || defined(_M_X64)
+        iuwp_svc_result(uc, result.value, result.error, result.second.has_value(), result.second.value_or(0));
+#else
         // Commit the optional second result only when the trap defines it.
         static constexpr int bank[] = {UC_ARM64_REG_X0, UC_ARM64_REG_NZCV, UC_ARM64_REG_X1};
         uint64_t flags = (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0);
         uint64_t second = result.second.value_or(0);
         void* values[] = {&result.value, &flags, &second};
         check(uc_reg_write_batch(uc, bank, values, result.second ? 3 : 2));
+#endif
     }
 
     // Keep held threads in place, including those with a completed IPC wait.
@@ -329,6 +337,7 @@ class Engine final : public Memory {
         if (requeue) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
+            const auto beforeWorkTimers = next;
             if (runnable(idle) != idle.end()) {
                 if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
                     break;
@@ -343,7 +352,7 @@ class Engine final : public Memory {
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
             if (system_process::bufferedWorkerTrace) std::fflush(stderr);
-            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr);
+            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr, beforeWorkTimers);
             if (waitStart) {
                 auto end = ns();
                 cpuTiming.waits += end - waitStart;
@@ -621,8 +630,12 @@ class Engine final : public Memory {
         auto pc = reg(UC_ARM64_REG_PC) - 4;
         read(pc, &instruction, sizeof instruction);
         if (instruction != wsapple::abi::svc_instruction) throw std::runtime_error("expected Darwin svc #0x80");
-        auto number = int32_t(reg(UC_ARM64_REG_X16));
         Args args{};
+#if defined(__x86_64__) || defined(_M_X64)
+        static_assert(std::tuple_size_v<Args> == 8);
+        auto number = iuwp_svc_registers(uc, args.data());
+#else
+        auto number = int32_t(reg(UC_ARM64_REG_X16));
         // Both Mach clock traps take no arguments. Still run normal trap bookkeeping.
         if (number != -3 && number != -4) {
             // Read the entire Darwin argument bank in one Unicorn API call.
@@ -636,6 +649,7 @@ class Engine final : public Memory {
             for (size_t i = 0; i < args.size(); ++i) values[i] = &args[i];
             check(uc_reg_read_batch(uc, bank, values, int(args.size())));
         }
+#endif
         if (cpuTiming.start) recordPhase(number, args);
         const auto sequence = frames ? frames->sequence : 0;
         const auto invokeStart = profileTraps ? ns() : 0;

@@ -596,7 +596,7 @@ impl Kernel {
                 // Context is a pointer in the sender's address space. An
                 // ordinary MOVE_RECEIVE never conveys the sender's guard.
                 let port = state.ports.get_mut(&id).unwrap();
-                port.wake = Default::default();
+                port.set_wake(Default::default());
                 port.transit = Some(dest.id);
                 port.context = 0;
                 port.guarded = false;
@@ -665,6 +665,8 @@ impl Kernel {
         if too_large && options & 4 != 0 {
             return Ok(Reply::TooLarge(size, (options & 8 != 0).then_some(member)));
         }
+        // The receiving client invalidates its snapshot on a real dequeue.
+        port.watch_depth = false;
         let seqno = port.seqno;
         port.seqno = seqno.wrapping_add(1);
         let context = port.context;
@@ -717,7 +719,7 @@ impl Kernel {
             let name = if let Some(p) = state.ports.get_mut(&right.id) {
                 if right.kind == 16 {
                     p.transit = None;
-                    p.wake = wake.clone();
+                    p.set_wake(wake.clone());
                     // Messages can arrive while MOVE_RECEIVE has no owner.
                     // Hand off the readiness edge along with the receive right.
                     if !p.queue.is_empty() {

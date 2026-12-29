@@ -507,6 +507,9 @@ pub unsafe extern "C" fn phase3_boot_poll_2048_v1(
 #[unsafe(no_mangle)]
 pub extern "C" fn phase3_boot_send_watch_v1() -> u32 { 0x103 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_boot_depth_watch_v1() -> u32 { 0x100 }
+
 /// Publish an opaque snapshot for the current verified platform image.
 ///
 /// # Safety

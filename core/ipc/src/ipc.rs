@@ -33,6 +33,7 @@ pub const BOOT_STATUS_LIMIT: usize = 256;
 // Only mixed boot snapshots have a larger negotiated transport. The
 // legacy status API and per-object send-watch capacity remain unchanged.
 pub const BOOT_POLL_LIMIT: usize = 2048;
+const BOOT_WATCH_DEPTH: u32 = 0x100;
 const BOOT_SEND_WATCH: u32 = 0x103;
 
 // Darwin packs Mach structs on 4-byte boundaries even for 64-bit tasks.
@@ -769,7 +770,7 @@ impl Client {
     }
     pub fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
             return Err(INVALID_VALUE);
         }
         let result = match &mut self.service {
