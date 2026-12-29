@@ -264,7 +264,8 @@ class GPU(unittest.TestCase):
             for name in ("metal", "metalpass"):
                 shutil.copyfile(BUILD / name, root / "App" / name)
             shaders = Path(__file__).resolve().parents[2] / "wsm/target/reims-vgpu/tests/shaders"
-            for name in ("render_small.metallib", "render_flat.metallib"):
+            for name in ("render_small.metallib", "render_flat.metallib",
+                         "compute_add.metallib", "compute_texwrite.metallib"):
                 shutil.copyfile(shaders / name, root / "App" / name)
 
             def launch(program, code, enabled=True, frame=None, extra=()):
@@ -290,6 +291,7 @@ class GPU(unittest.TestCase):
             shutil.copytree(BUILD / "Runtime" / plugin.name, plugin)
             self.assertIn(b"Metal device unavailable", launch("metal", 1, enabled=False).stderr)
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
+            launch("metalpass", 0, extra=("--guest-env", "IUWP_TEST_COMPUTE=1"))
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture, extra=("--wait-frames", "1"))
             self.assertIn(b"iUWPGPU draw vertices=3 status=0", result.stderr)

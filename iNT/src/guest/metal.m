@@ -51,7 +51,7 @@ typedef struct { UInt location, length; } ByteRange;
 enum { texture1D = 0, texture2D = 2, textureArray = 3, textureCube = 5, texture3D = 7 };
 enum { a8 = 1, r8 = 10, r16 = 20, r16Uint = 23, r16Float = 25, rg8 = 30,
        r32Float = 55, rgba8 = 70, bgra8 = 80, rg32Float = 105, rgba16Float = 115, depth32 = 252, depth32Stencil8 = 260 };
-enum { shaderRead = 1, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
+enum { shaderRead = 1, shaderWrite = 2, renderTarget = 4, loadClear = 2, store = 1, privateStorage = 2 };
 enum { pending = 0, committed = 2, scheduledState = 3, completed = 4, failed = 5 };
 
 __attribute__((objc_root_class))
@@ -326,7 +326,9 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     if (!w || !h || !d || !layers || w > IUWP_GPU_MAX_DIMENSION || h > IUWP_GPU_MAX_DIMENSION ||
         d > IUWP_GPU_MAX_DIMENSION || !l->count || l->count > sizeof l->level / sizeof l->level[0] ||
         desc.sampleCount != 1 || (l->storage && l->storage != privateStorage) ||
-        (l->usage & ~(UInt)(shaderRead | renderTarget | 0x10 | 0x10000))) return 0; // PixelFormatView and CA allocation hint
+        (l->usage & ~(UInt)(shaderRead | shaderWrite | renderTarget | 0x10 | 0x10000))) return 0;
+    if ((l->usage & shaderWrite) && (l->type != texture2D || l->count != 1 ||
+        l->format == depth32 || l->format == depth32Stencil8)) return 0;
     if (l->type != texture3D && d != 1) return 0;
     if (l->type != textureArray && layers != 1) return 0;
     switch (l->type) {
@@ -355,7 +357,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
             if (l->storage != privateStorage) return 0;
             l->texel = l->format == depth32 ? 4 : 8;
             break;
-        default: if (!compressedLayout(l, w, h)) return 0;
+    default: if ((l->usage & shaderWrite) || !compressedLayout(l, w, h)) return 0;
     }
     UInt decoded = 0;
     UInt budget = IUWP_GPU_MAX_BYTES / l->slices;
@@ -1976,6 +1978,8 @@ static void readAspect(const Transfer *t) {
     }
 }
 
+#include "compute.h"
+
 @interface IUWPGPUBlit : IUWPGPUEncoder {
     Transfer *head, *tail;
 }
@@ -2350,6 +2354,10 @@ TRACE_MISSING_SELECTOR
     return pass;
 }
 - (id)blitCommandEncoder { return [self beginEncoder:[IUWPGPUBlit class]]; }
+- (id)computeCommandEncoder { return [self beginEncoder:[IUWPGPUCompute class]]; }
+- (id)computeCommandEncoderWithDispatchType:(UInt)type {
+    return type == 0 ? [self computeCommandEncoder] : 0;
+}
 #ifdef IUWP_SYSTEM_GPU
 - (void)presentDrawable:(id)value {
     (void)value;

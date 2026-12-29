@@ -98,6 +98,14 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newFunctionWithName:(id)name;
 - (id)newFunctionWithName:(id)name constantValues:(id)values error:(id *)error;
 - (UInt)functionType;
+- (id)newComputePipelineStateWithFunction:(id)f error:(id *)error;
+- (id)computeCommandEncoder;
+- (void)setComputePipelineState:(id)state;
+- (void)setBuffer:(id)b offset:(UInt)o atIndex:(UInt)i;
+- (void)setBytes:(const void *)p length:(UInt)n atIndex:(UInt)i;
+- (void)setTexture:(id)t atIndex:(UInt)i;
+- (void)dispatchThreads:(Size)grid threadsPerThreadgroup:(Size)threads;
+- (void)dispatchThreadgroups:(Size)grid threadsPerThreadgroup:(Size)threads;
 - (id)newRenderPipelineStateWithDescriptor:(id)desc error:(id *)error;
 - (id)newDepthStencilStateWithDescriptor:(id)d;
 - (void)setDepthStencilState:(id)d;
@@ -405,6 +413,66 @@ static id shader(id device, const char *path, id name) {
     if ([library newFunctionWithName:@"missing_entry"]) return 0;
     [library release];
     return function;
+}
+
+static int compute(id device, id queue) {
+    id add = shader(device, "/App/compute_add.metallib", @"add_one");
+    id write = shader(device, "/App/compute_texwrite.metallib", @"tex_write");
+    id first = [device newComputePipelineStateWithFunction:add error:0];
+    id second = [device newComputePipelineStateWithFunction:write error:0];
+    [add release];
+    [write release];
+    if (!first || !second) return 101;
+    id tmp = [device newBufferWithLength:20 options:0];
+    id out = [device newBufferWithLength:16 options:0];
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70
+        width:3 height:2 mipmapped:0];
+    desc.usage = 3;
+    desc.storageMode = 0;
+    id image = [device newTextureWithDescriptor:desc];
+    if (!tmp || !out || !image) return 102;
+    id commands = [queue commandBuffer];
+    id enc = [commands computeCommandEncoder];
+    if (!enc) return 103;
+    uint32_t input[] = {7, 8, 9, 10};
+    [enc setComputePipelineState:first];
+    [enc setBuffer:tmp offset:4 atIndex:0];
+    [enc setBytes:input length:sizeof input atIndex:1];
+    input[0] = 0;
+    [enc dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [enc setBuffer:out offset:0 atIndex:0];
+    [enc setBuffer:tmp offset:4 atIndex:1];
+    [enc dispatchThreadgroups:(Size){1,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [enc setComputePipelineState:second];
+    [enc setTexture:image atIndex:0];
+    [enc dispatchThreads:(Size){3,2,1} threadsPerThreadgroup:(Size){2,1,1}];
+    [enc endEncoding];
+    [second release];
+    uint32_t *scratch = [tmp contents];
+    scratch[0] = 42;
+    [commands commit];
+    [commands waitUntilCompleted];
+    if ([commands status] != 4 || scratch[0] != 42) return 104;
+    for (unsigned i = 0; i < 4; ++i)
+        if (scratch[i+1] != 8+i || ((uint32_t *)[out contents])[i] != 9+i) return 105;
+    uint32_t pixels[6] = {0};
+    [image getBytes:pixels bytesPerRow:12 fromRegion:(Region){0,0,0,3,2,1} mipmapLevel:0];
+    for (unsigned i = 0; i < 6; ++i)
+        if (pixels[i] != (0xff800000u | (i/3 << 8) | i%3)) return 106;
+    // An incomplete binding must fail without touching the destination.
+    id bad = [queue commandBufferWithUnretainedReferences];
+    id incomplete = [bad computeCommandEncoder];
+    [incomplete setComputePipelineState:first];
+    [incomplete setBuffer:out offset:0 atIndex:0];
+    [incomplete dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [incomplete endEncoding];
+    [bad commit];
+    if ([bad status] != 5 || ((uint32_t *)[out contents])[0] != 9) return 107;
+    [first release];
+    [tmp release];
+    [out release];
+    [image release];
+    return 0;
 }
 
 static int indexedDepth(id device, id queue, MTLRenderPipelineDescriptor *desc) {
@@ -1117,6 +1185,7 @@ int main(void) {
         id device = MTLCreateSystemDefaultDevice();
         if (!device || ![device registryID]) return 1;
         if (getenv("IUWP_BENCH_DRAWABLE")) return measureDrawable(device);
+        if (getenv("IUWP_TEST_COMPUTE")) return compute(device, [device newCommandQueue]);
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];
