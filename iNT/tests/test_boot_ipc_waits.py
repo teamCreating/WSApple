@@ -36,6 +36,33 @@ def rpc(mid, size, port="3503"):
 
 
 class WaitTests(unittest.TestCase):
+    def test_receive_hint_after_failed_handshake_is_context_only(self):
+        binding = "ipc=connection-port name=7303 listener=7103 bound=1"
+        hello = "ipc=send port=7103 id=77303074 size=52 kr="
+        wait = WAIT.replace(" 3503 ", " 7303 ")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "workers").mkdir()
+            path = root / "workers/135.stderr.log"
+
+            def observe(*events):
+                lines = identity(135, "profiled", 151, 7) + [binding, hello + "10000004", *events]
+                path.write_text("\n".join(lines))
+                result = ipc.analyze(root)
+                self.assertFalse(result["pending"])
+                return result["processes"][0]["otherWaits"]
+
+            row, = observe(hello + "10000004", wait)
+            self.assertEqual((row["receiveRemote"], row["receive"], row["timedOutHandshakeLine"]),
+                             ("7303", "2303", 5))
+            self.assertEqual(observe(wait, "resumed thread=1 -> 0"), [])
+            for events in [(WAIT,), (wait, hello + "0"), (hello + "0", wait),
+                           (binding, wait), (binding.replace("bound=1", "bound=0"), wait),
+                           (wait, binding.replace("7103", "8103")),
+                           (*identity(135, "other", 152, 7), wait)]:
+                with self.subTest(events=events):
+                    self.assertNotIn("timedOutHandshakeLine", observe(*events)[0])
+
     def test_handshake_timeout_and_writable_are_scoped_to_image_and_listener(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

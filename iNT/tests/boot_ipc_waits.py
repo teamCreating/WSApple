@@ -67,6 +67,7 @@ class Process:
         self.lookups = {}
         self.last_lookup = None
         self.listeners = {}
+        self.endpoint_bindings = {}
         self.handshakes = []
         self.display_lists = {}
         self.diagnostic = None
@@ -100,6 +101,7 @@ class Process:
                     self.diagnostic = self.last_unsupported = None
                     self.last_lookup = None
                     self.listeners.clear()
+                    self.endpoint_bindings.clear()
                     self.split.clear()
                     self.waits.clear()
                     self.deferred.clear()
@@ -114,6 +116,7 @@ class Process:
                     row.update(lastLine=n, count=row["count"] + 1)
                 if "ipc=connection-port " in line and (match := CONNECTION.search(line)):
                     endpoint, listener, bound = match.groups()
+                    self.endpoint_bindings[endpoint] = n
                     if bound == "1":
                         self.listeners[listener] = (n, endpoint, self.last_lookup)
                     else:
@@ -181,6 +184,11 @@ class Process:
             syscall = SYSCALL.search(line)
             self.waits[thread] = dict(line=n, thread=thread, syscall=syscall[1] if syscall else None,
                                       receive=receive, request=request)
+            # A failed XPC handshake can leave a receive-only trap with no
+            # successful split send. Preserve its remote hint separately.
+            # Do not turn a listener or an unsuccessful send into an RPC.
+            if request is None and options & 2 and not options & 1 and remote not in (None, "0"):
+                self.waits[thread]["receiveRemote"] = remote
         for m in NOTICE.finditer(line):
             self.note(n, *m.groups())
         for m in RECV.finditer(line):
@@ -240,13 +248,32 @@ class Process:
                                     wakeLine=n, result=result))
 
     def summary(self):
+        others = []
+        for wait in self.waits.values():
+            if wait["request"]:
+                continue
+            row = dict(wait)
+            others.append(row)
+            if not (remote := wait.get("receiveRemote")):
+                continue
+            for handshake in reversed(self.handshakes):
+                if handshake["version"] != self.version or handshake.get("endpoint") != remote:
+                    continue
+                # Only the latest handshake for this binding can describe
+                # the cut-off. A subsequent retry may have succeeded.
+                binding = self.listeners.get(handshake["listener"])
+                if (binding and binding[:2] == (handshake["bindingLine"], remote)
+                        and self.endpoint_bindings.get(remote) == binding[0]
+                        and handshake["line"] < wait["line"] and handshake["kr"] == "10000004"):
+                    row["timedOutHandshakeLine"] = handshake["line"]
+                break
         return dict(pid=self.pid, image=self.name, roles=self.roles, version=self.version,
                     task=self.task, lines=self.lines, wakeResults=dict(self.wakes),
                     notifications=dict(self.notices), notificationWakeSamples=self.notice_wakes,
                     xpcHandshakes=self.handshakes,
                     displayListReplies=list(self.display_lists.values()), deliveryEvents=self.deliveries,
                     receivesWithoutAuditPid=self.orphaned,
-                    otherWaits=[w for w in self.waits.values() if not w["request"]])
+                    otherWaits=others)
 
 
 def identify(proc, request, processes, index):
@@ -538,6 +565,7 @@ def analyze(root, reference=None, sysroot=None):
                   unansweredByCandidatePid=dict(targets), springBoardCandidateChains=candidate_chains(board, pending),
                   limits=[
                     "XPC handshake results are local sends. A nearby lookup is context only, not proof of service identity.",
+                    "A receiveRemote matching a timed-out handshake endpoint is context only, not an audited RPC.",
                     "One final worker diagnostic per PID. A prior unsupported syscall need not be its cause.",
                     "Kernel sequence joins enqueue and dequeue only. Ownership can move. Missing stages are unknown.",
                     "Carrier owns the outer transfer queue at observation time. It need not receive the RPC.",
