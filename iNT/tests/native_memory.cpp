@@ -1463,6 +1463,88 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     require(!process.syscall(B_close, {fd}).error);
 }
 
+static void checkSystemAttributes(const Image& image, Bytes bytes) {
+    namespace fs = std::filesystem;
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    const auto root = fs::absolute("build") / ("attributes-" + std::to_string(GetCurrentProcessId()) +
+                                               "-" + std::to_string(GetTickCount64()));
+    require(fs::create_directory(root));
+    require(fs::create_directory(root / "Items"));
+    require(fs::copy_file("build/hello", root / "Items/tool"));
+    {
+        std::ofstream data(root / "Items/data", std::ios::binary);
+        data << std::string(64, 'd');
+        require(bool(data));
+    }
+    {
+        WindowsMemory memory(image);
+        Process process(memory);
+        Mounts paths;
+        paths.systemParent = 1;
+        paths.systemPid = 42;
+        paths.sysroot = root;
+        process.load(image, bytes, {}, paths);
+        auto allocation = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!allocation.error);
+        const auto path = allocation.value, attr = path + 128, buffer = attr + 128;
+        constexpr uint32_t mode = 0x20000, access = 0x200000, type = 8, name = 1, returned = 0x80000000;
+        auto putPath = [&](const char* value) { memory.write(path, value, std::strlen(value) + 1); };
+        auto request = [&](uint32_t mask) {
+            const uint32_t fields[] = {5, mask, 0, 0, 0, 0};
+            memory.write(attr, fields, sizeof fields);
+        };
+        for (const char* item : {"/Items/tool", "/Items/data", "/Items"}) {
+            putPath(item);
+            const bool directory = !std::strcmp(item, "/Items");
+            const bool executable = std::strcmp(item, "/Items/data") != 0;
+            const uint32_t permissions = executable ? 0555 : 0444;
+            for (uint32_t fields : {type, mode, access, type | mode | access, type}) {
+                request(fields);
+                require(!process.syscall(B_getattrlist, {path, attr, buffer, 16}).error);
+                uint32_t words[4]{};
+                memory.read(buffer, words, sizeof words);
+                unsigned n = 1;
+                if (fields & type) require(words[n++] == (directory ? 2u : 1u));
+                if (fields & mode) require(words[n++] == ((directory ? 0040000u : 0100000u) | permissions));
+                if (fields & access) require(words[n++] == (permissions & 7));
+                require(words[0] == n * 4);
+            }
+        }
+        putPath("/Items/missing");
+        require(process.syscall(B_getattrlist, {path, attr, buffer, 16}).value == ENOENT_);
+        putPath("/Items");
+        for (uint32_t fields : {type, type | mode | access}) {
+            const auto fd = process.syscall(B_open, {path, O_DIRECTORY_});
+            require(!fd.error);
+            request(fields | returned | name);
+            auto result = process.syscall(B_getattrlistbulk, {fd.value, attr, buffer, 512});
+            require(!result.error && result.value == 2);
+            uint64_t pos = buffer;
+            unsigned seen = 0;
+            for (unsigned i = 0; i < 2; ++i) {
+                uint32_t words[11]{};
+                memory.read(pos, words, sizeof words);
+                require(words[0] >= 40 && words[0] <= 256 && words[1] == (fields | returned | name));
+                require(words[7] == 5 && words[8] == 1);
+                char leaf[5]{};
+                memory.read(pos + 24 + words[6], leaf, sizeof leaf);
+                const bool tool = !std::memcmp(leaf, "tool", 5);
+                require(tool || !std::memcmp(leaf, "data", 5));
+                seen |= tool ? 1u : 2u;
+                if (fields & mode) require(words[9] == (tool ? 0100555u : 0100444u));
+                if (fields & access) require(words[10] == (tool ? 5u : 4u));
+                pos += words[0];
+            }
+            require(seen == 3 && !process.syscall(B_close, {fd.value}).error);
+        }
+    }
+    fs::remove(root / "Items/data");
+    fs::remove(root / "Items/tool");
+    fs::remove(root / "Items");
+    fs::remove(root);
+}
+
 static void checkFileLimits(const Image& image, Bytes bytes) {
     using namespace idroid::gen;
     using namespace idroid::darwin;
@@ -1925,6 +2007,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
     checkKernelEvents(image, bytes);
+    checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
     for (bool pageIn : {false, true})

@@ -1934,9 +1934,9 @@ class Process {
     }
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
-                      BootMemory::GroupAcl* acl = nullptr) {
+                      BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required) {
         BootMemory::FileOwner key{};
-        auto result = files.stat(fd, data, &key);
+        auto result = files.stat(fd, data, &key, probe);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
         // Untracked data files project the querying user's IDs. Explicit
         // shared ownership below always overrides this default.
@@ -2268,12 +2268,16 @@ class Process {
         if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
             (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
+        // Only these fields consume execute bits. Other records still need
+        // the file type, owner, ACL checks and the normal handle queries.
+        const auto probe = (attrs.common & (mode | userAccess)) ?
+            Files::ExecuteProbe::required : Files::ExecuteProbe::unusedByAttributes;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = fileStatus(fd.value, info);
+            auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
             if (result.error) {
                 files.close(fd.value);
                 return result;
