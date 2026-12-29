@@ -4361,3 +4361,11 @@ Safari 可切换到书签，部分标题缺翻译，顶部短暂出现绿色条�
 MIG 端口回归覆盖缺少容量、重查、重复字段、损坏布局及最后引用释放。原版 IOSurface 的 ARM64 测试实际分配 BGRA、420f 及 xf20，核对两个平面地址和各字段，写末字节后重新加锁读回，退出 0。主宿主构建通过，仍有已有的 imeCaret 警告。171 项离线检查通过。
 
 单独的 ImageIO 探针在分配、锁定和解锁时返回成功，但 CGImageDestinationFinalize 仍失败。带有不同组件描述和头部空间的 CoreVideo 布局仍未支持。不能据此判定 HEIC 缓存或小组件已恢复。未冷启动。
+
+## 2026-12-30 06:42:05 UTC+08:00 · 补齐电话联系人建议配置和模型并记录第 231 轮
+
+复用 220 数据卷，离线、时钟除数 6、backboardd 软件合成、应用 Metal，1200 秒上限。build/phase5a-all-231/phase5a.json 记录首帧 324.766 秒。build/merged231 下的采样约 1188 秒，宿主数均值 99.72 峰值 116，整机 CPU 平均 57.78%，宿主私有工作集合计平均 7.05 GiB 峰值 8.51 GiB，提交峰值 18.63 GiB，最低可用 7.99 GiB。手动关闭，运行时退出 0，映像与面板检查通过，人工交互未达标。图标逐个加载，电话退出回到主屏时五个图标齐全，仍是黑壁纸和两块白色小组件。未再观察到 errno 1c。chronod 的 36 次 CMPhoto 双平面请求均成功，但随后 36 次 CoreVideo 布局申请均失败。
+
+identityservicesd 的限额工作循环 90% / 50 秒注册成功，未重现原 libdispatch 崩溃。电话出现拨号盘，点击 5 未显示号码，PID 209 线程 5 在 CallsAppServices 调用 PeopleSuggester 时 SIGTRAP。Safari 读取新增 ABAutoCompleteMappings.plist，能显示书签、搜索和原版屏幕键盘，宿主输入和点击软键未显示文字，回主屏后 PID 260 触发 scene-update 看门狗。旧书签库中标题已经是 IPHONE_USER_GUIDE_TITLE，未编辑数据库。备忘录能显示欢迎页图文，滚动后仍无可见继续按钮。未测试 HTTPS、保存笔记、设置或照片交互。
+
+在本轮结束后，独立 ARM64 程序调用原版 _PSConfig defaultConfig，复现电话相同的 0x18959fa54、0x1bb08cc78 调用栈。将 PeopleSuggester 加到固件资源目录清单。用同版 D27AP 24C69 OS 验证本地测试根的 Info.plist、CodeResources，仅补齐缺失的 76 项共 4102494 字节，78 项逐一回读一致。原探针读取 Default、MessagesPinning、ContactEmbedding 和 vocab 后重复获取配置成功，退出 0。日志见 build/merged231/phone-before.log 和 phone-after.log。22 项提取工具测试通过。尚未在修复后复测拨号输入或删除。

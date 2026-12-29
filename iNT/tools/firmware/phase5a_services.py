@@ -25,7 +25,10 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "WRM", "WirelessInsights/TrialAssets",
 )) + tuple(f"System/Library/PrivateFrameworks/{name}.framework" for name in (
     "BatteryAlgorithms", "BatteryCenter", "BatteryDischarge", "BatteryIntelligence", "BatteryKit",
-    "KRExperiments", "LowPowerMode", "OSIntelligence", "PerfPowerMetricMonitor", "PerfPowerServicesMetadata",
+    # MobilePhone's CallsAppServices loads PeopleSuggester configuration,
+    # vocabulary and bundled prediction models together.
+    "KRExperiments", "LowPowerMode", "OSIntelligence", "PeopleSuggester",
+    "PerfPowerMetricMonitor", "PerfPowerServicesMetadata",
     "PerfPowerServicesReader", "PowerExperience", "PowerUI", "PowerLog", "PowerlogAccounting",
     "PowerlogControl", "PowerlogCore", "PowerlogDatabaseReader", "PowerlogFullOperators",
     "PowerlogHelperdOperators", "PowerlogLiteOperators",

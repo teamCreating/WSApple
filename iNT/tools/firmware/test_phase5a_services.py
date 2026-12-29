@@ -6,6 +6,17 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_phone_suggestion_resources(self):
+        directory = "System/Library/PrivateFrameworks/PeopleSuggester.framework"
+        paths = [f"{directory}/{name}" for name in (
+            "com.apple.PeopleSuggester.Config.Default.plist",
+            "com.apple.PeopleSuggester.MessagesPinning.Config.plist",
+            "com.apple.PeopleSuggester.ContactEmbedding.Features.plist", "vocab.plist",
+            "ContactRankerModel.mlmodelc/model0/coremldata.bin")]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        with self.assertRaises(ValueError):
+            list(service_tree_files([directory + ".backup/vocab.plist"]))
+
     def test_safari_overlay(self):
         files = set(safari_resources())
         self.assertEqual(len(files), 39)
