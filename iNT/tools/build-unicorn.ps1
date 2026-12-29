@@ -209,6 +209,11 @@ void flush_generated_code(char *start, char *end) {
         if ($_ -in $using:arch) {
             $opts += '-DNEED_CPU_H', '-include', 'aarch64.h', "-I$work/msvc/aarch64-softmmu", "-I$work/qemu/target/arm"
         }
+        # Keep address-mode checks local to the hot ARM helpers. Limit the
+        # larger inlining budget to the translation unit measured on x64.
+        if ($_ -eq 'qemu/target/arm/helper.c' -and $using:Architecture -eq 'x64') {
+            $opts += '-mllvm', '-inline-threshold=1200'
+        }
         $object = "$work/$($_.Replace('/', '_')).o"
         & $using:zig @opts -c "$work/$_" -o $object
         if ($LASTEXITCODE) { throw "Cannot compile Unicorn file $_" }
