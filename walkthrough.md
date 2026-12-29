@@ -4092,3 +4092,10 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 
 - 从 823c9b9 合并当前 P0 f5ac43a 和 P1 1863278。Git 写索引时有锁竞争，经核对 Unicorn 文件及完整暂存树与 merge-tree 的结果 4ef65a2 一致，保留两侧句柄检查和全部开发记录。
 - 计划基于合并提交重新构建 x64 宿主，使用 24C69 和独立新数据卷串行冷启动第 212 轮，结果另记。
+
+## 2026-12-29 20:44:16 UTC+08:00 | Phase 5A · 合并后第 213 轮首次初始化未通过
+
+- main a83fc0f 重新构建 x64 Unicorn、宿主及 Release IPC 桥和 sessiond，通过 24C69 --check-system。第 212 轮因运行目录漏放 iUWPGPU.bundle 而回退 CPU，正常关闭并作废。核对 GPU 包哈希后使用新目录和新数据卷重跑，未拼接两轮证据。
+- 第 213 轮 fresh-manual、D27AP 24C69、正常时钟、网络关闭、390x844@3、192 槽，RTX 3050 scanout=1。跟踪 724 项服务，未禁用作业，219 项镜像获验证。600 秒预算到期，宿主退出码 125，客体运行计时 605.15 秒。未观察到 Setup 镜像启动、窗口首帧、输入或响应，300 秒目标及原验收均未通过。
+- 按 launchd 首个时钟陷阱对齐相邻时钟采样，lsd 的 76 个应用首次打开区间约 65.63–106.65 秒，340 个 ExtensionKit 扩展约 180.27–441.04 秒。与第 211 轮相比，扩展区间从 264.11 秒缩至 260.78 秒，主库 open 从 485.60 秒提前到 444.87 秒，SpringBoard 主线程恢复从 485.83 秒提前到 445.15 秒。扫描顺序摘要不同，单轮不能归因。launchd 首次 child-table-full 约 431.59 秒，全程 203 条，前 300 秒为零。后续优先查扩展扫描及主线程恢复后到 Setup 拉起的依赖。
+- 本机证据在 build/phase5a-all-213 下的 phase5a.json、acceptance.md、local-first-manual-300.json 和 build/merged213 下的 host.jsonl、milestones.log、binaries.json。未清理现场。
