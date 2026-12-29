@@ -1741,6 +1741,30 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
         noFollow(path);
         auto item = readStat();
         require(item.mode == 0100444 && item.size == 7);
+        // Read a data-volume snapshot with the same flags as eligibility.plist.
+        {
+            require(bool(std::ofstream(root / "var/db/snapshot", std::ios::binary) << "fixture"));
+            put(path, "/var/db/snapshot");
+            auto fd = process.syscall(B_open, {path, O_RDONLY_});
+            require(!fd.error);
+            auto snapshot = process.syscall(B_mmap, {0, 7, 1, 0x40402, fd.value, 0});
+            require(!snapshot.error);
+            auto fails = [&](uint64_t prot, uint64_t flags, uint64_t offset, uint64_t expected) {
+                auto r = process.syscall(B_mmap, {0, 7, prot, flags, fd.value, offset});
+                require(r.error && r.value == expected);
+            };
+            fails(5, 0x40402, 0, EACCES_);
+            fails(1, 0x40402, kPage, EINVAL_);
+            fails(1, 0x40402, 1, EINVAL_);
+            fails(1, 0x40401, 0, EINVAL_);
+            fails(1, 0x41402, 0, EINVAL_);
+            require(!process.syscall(B_close, {fd.value}).error);
+            char contents[8]{};
+            memory.read(snapshot.value, contents, sizeof contents);
+            require(!std::memcmp(contents, "fixture", sizeof contents));
+            require(!process.syscall(B_munmap, {snapshot.value, kPage}).error);
+            put(path, firmware);
+        }
         one(path, [&] { return process.syscall(B_lstat64, {path, 0}); }, EFAULT_);
         put(path, "/usr/share/zoneinfo.default/missing");
         noFollow(path, ENOENT_);

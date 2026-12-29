@@ -3533,13 +3533,18 @@ class Process {
 
     Result allocate(const Args& a) {
         using namespace idroid::darwin;
-        constexpr unsigned mapResilientCodesign = 0x2000, mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
+        constexpr unsigned mapNoCache = 0x0400, mapResilientCodesign = 0x2000,
+                           mapResilientMedia = 0x4000, mapUnix03 = 0x40000;
         bool shared = a[3] & MAP_SHARED_;
         if (!a[1] || a[1] > maxMapped || a[2] > 7 || shared == bool(a[3] & MAP_PRIVATE_) ||
             (a[3] & ~uint64_t(MAP_SHARED_ | MAP_PRIVATE_ | MAP_FIXED_ | MAP_ANON_ |
-                              MAP_NORESERVE_ | mapResilientCodesign | mapResilientMedia | mapUnix03)))
+                              MAP_NORESERVE_ | mapNoCache | mapResilientCodesign | mapResilientMedia | mapUnix03)))
             return {EINVAL_, true};
         bool fixed = a[3] & MAP_FIXED_, file = !(a[3] & MAP_ANON_);
+        // The eligibility client requests MAP_PRIVATE | MAP_NOCACHE. The
+        // eager private mapping owns its bytes without retaining a file view.
+        bool noCache = a[3] & mapNoCache;
+        if (noCache && (!file || shared)) return {EINVAL_, true};
         // Support logd's private, read-only timesync snapshots. Keep the
         // ordinary file and EOF checks, and never grant write or execute.
         bool readOnlySnapshot = a[3] & mapResilientCodesign;
@@ -3572,7 +3577,7 @@ class Process {
         auto size = round_up(a[1]);
         auto base = fixed ? a[0] : freeRange(size, a[0], kPage, !file);
         if (!base) return {ENOMEM_, true};
-        const bool lazy = resilient && files.readOnlyMount(a[4]) && memory.canPageIn();
+        const bool lazy = resilient && !noCache && files.readOnlyMount(a[4]) && memory.canPageIn();
         size_t replaced = 0, replacedMedia = 0;
         if (fixed) {
             if (cache && cache->overlaps(base, size)) return {EACCES_, true};
