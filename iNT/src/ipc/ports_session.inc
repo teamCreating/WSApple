@@ -951,6 +951,46 @@ void refreshSharedName(uint32_t name) {
         destroy(name);
 }
 
+// Collect only subscribed send-once names. Keep this phase before the
+// receive snapshot: posting a dead-name notice can fill a local queue.
+bool pollWatchedReplies(Clock::time_point next, bool batchTypes) {
+    if (sessionOnce.empty() || deathNotices.empty()) return false;
+    constexpr auto limit = SessionIpc::maxStatuses;
+    uint32_t names[limit], raw[limit], fields[limit], rows[2 * limit];
+    uint32_t count = 0;
+    bool watched = false;
+    auto flush = [&] {
+        // A directed receive or an older bridge keeps scalar resolution.
+        // Recheck dead candidates on use before releasing the raw right.
+        const bool snapshot = batchTypes && count > 1 && session.bootPoll(raw, fields, rows, count);
+        if (batchTypes && count > 1 && !snapshot) batchTypes = false;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!snapshot || rows[2*i] == idroid::ipc::TYPE_DEAD_NAME)
+                refreshSharedName(names[i]);
+        }
+        count = 0;
+    };
+    for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
+        auto current = it++;
+        if (!deathNotices.contains(current->first)) continue;
+        if (!watched) {
+            watched = true;
+            sessionPoll = next;
+        }
+        if (activeCadence.enabled) ++activeCadence.onceQueries;
+        if (!batchTypes) {
+            refreshSharedName(current->first);
+            continue;
+        }
+        names[count] = current->first;
+        raw[count] = current->second.raw;
+        fields[count++] = SessionIpc::rightType;
+        if (count == limit) flush();
+    }
+    if (count) flush();
+    return watched;
+}
+
 bool canPollQueue(const Port& port) const {
     return !port.transit && port.queue.empty() && queued + 65536 + 1024 <= maxQueuedBytes &&
            pendingSessionBytes <= maxSessionPayload;
@@ -1058,16 +1098,9 @@ void pollShared(uint32_t requested = 0) {
     auto next = now + std::chrono::milliseconds(3);
     std::vector<uint8_t> bytes, aux;
     std::vector<uint32_t> dead;
-    bool watchedOnce = false, stable = false;
-    for (auto it = sessionOnce.begin(); it != sessionOnce.end();) {
-        auto name = (it++)->first;
-        if (deathNotices.contains(name)) {
-            watchedOnce = true;
-            if (activeCadence.enabled) ++activeCadence.onceQueries;
-            sessionPoll = next;
-            refreshSharedName(name);
-        }
-    }
+    const bool readiness = !requested && systemTransport() && session.queuedReceives();
+    const bool watchedOnce = pollWatchedReplies(next, readiness);
+    bool stable = false;
     // Active boot tasks can have large watch lists. Negotiate the
     // larger mixed snapshot without changing legacy status calls.
     std::array<BootWatch, SessionIpc::maxBootPoll> batch;
@@ -1100,7 +1133,6 @@ void pollShared(uint32_t requested = 0) {
             count = 0;
         }
     };
-    const bool readiness = !requested && systemTransport() && session.queuedReceives();
     for (auto it = requested ? ports.find(requested) : ports.begin(); it != ports.end();
          it = requested ? ports.end() : std::next(it)) {
         auto& [name, port] = *it;
