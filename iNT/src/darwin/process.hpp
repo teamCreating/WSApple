@@ -1301,10 +1301,10 @@ class Process {
         state.nanoAllocator = (attr.flags & abi::nanoAllocator) != 0;
         const char* unsupported = nullptr;
         const bool proxyApp = policy.proxyApplication();
-        if (policy.launchType && !policy.systemService() && !policy.systemApplication() && !proxyApp)
+        if (policy.launchType && !policy.managedLaunch())
             unsupported = "launch-type";
         else if (policy.taskSecurity) unsupported = "task-security";
-        else if (policy.systemService() || policy.systemApplication() || proxyApp) {
+        else if (policy.managedLaunch()) {
             if (policy.replace) {
                 if (!processSigning || !processSigning->serviceProxy || ports.kernel.parentPid != 1)
                     unsupported = "service-proxy";
@@ -1359,50 +1359,12 @@ class Process {
             state.foregroundApplication = 1;
             if (!policy.systemApplication()) std::ranges::fill(role, 0);
         }
-        if (!unsupported && (policy.systemService() || policy.systemApplication())) {
-            auto& limits = state.membership;
-            auto take = [&](size_t offset) {
-                auto value = field<uint32_t>(input.data() + offset);
-                std::ranges::fill(input.subspan(offset, 4), 0);
-                return value;
-            };
-            auto flags = field<uint16_t>(input.data() + 0x40);
-            auto relaunch = abi::serviceRelaunchHint(flags, policy.systemService());
-            if (abi::serviceJetsam(flags & ~relaunch, policy.replace, field<int32_t>(input.data() + 0x48),
-                                   field<int32_t>(input.data() + 0x4c))) {
-                std::ranges::fill(input.subspan(0x40, 2), 0);
-                limits.jetsamRelaunchHint = relaunch;
-                limits.activeLimitFatal = (flags & abi::activeFatal) != 0;
-                limits.inactiveLimitFatal = (flags & abi::inactiveFatal) != 0;
-                limits.jetsamPriority = int32_t(take(0x44));
-                auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
-                if (ports.trace) {
-                    std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
-                    if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
-                    if (relaunch) std::fprintf(stderr, " jetsam-relaunch=%x", unsigned(relaunch));
-                    std::fprintf(stderr, " jetsam-flags=%x", unsigned(flags));
-                }
-                if (!limits.setMemoryLimits(active, inactive)) return {ENOTSUP_, true};
-            }
-            if ((policy.replace || policy.systemApplication()) && field<uint64_t>(input.data() + 0x28) == 0xfe &&
-                !field<uint64_t>(input.data() + 0x30)) {
-                // No CPU monitor interval. Retain the worker's execution budget.
-                take(0x28);
-            }
-            if (policy.processType == abi::appDefault || policy.replace) {
-                limits.role = take(0x58);
-                limits.threadLimit = take(0x5c);
-                if (limits.role > 1)
-                    return {ENOTSUP_, true};
-            }
-            if (input.size() == abi::ios27AttributeBytes) {
-                limits.portSoftLimit = take(0x84);
-                limits.portHardLimit = policy.replace ? take(0x88) : state.portHardLimit;
-                if (limits.portHardLimit && limits.portSoftLimit > limits.portHardLimit)
-                    return {EINVAL_, true};
-                limits.crashCount = take(0xb4);
-                limits.throttleSeconds = take(0xb8);
-            }
+        // Type-3 SETEXEC from xpcproxy carries the app's role, thread
+        // limit, jetsam and throttle fields even with processType == 0.
+        if (!unsupported && policy.managedLaunch()) {
+            auto result = abi::takeManagedLimits(input, policy, state.membership, state.portHardLimit, ports.trace);
+            if (result == abi::LimitResult::invalid) return {EINVAL_, true};
+            if (result == abi::LimitResult::unsupported) return {ENOTSUP_, true};
             // XNU only binds the identifier when ExclaveCore is present.
             // This machine has no exclave hardware. Validate the ABI regardless.
             if (conclave.size) {

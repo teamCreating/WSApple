@@ -4187,3 +4187,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 新增代理应用请求的独立校验，仅接受原版 xpcproxy 在 mobile 身份下的明确 bootstrap、已核准三包路径、签名和容器，沿用原有换像审计版本和端口交接。共享 UUID 和组校验下移至 runtime，消除模块依赖环。追溯 24C69 原库栈 0x184418e58 的选项字节 0x1edf6ada6 对应 CA_DISABLE_LUMA_COMPUTE。仅为使用系统 GPU 插件的 backboardd 选择非计算、非 tile 的原生渲染分支，iconservicesagent 单独让 RenderBox 使用软件绘制。iDroid 显示准备缺省关闭 EnhancedGlass，已有偏好优先。未强写主屏或合成任何内容。
 
 171 项离线测试、codesign 及原包 --staged-apps 在独立制卷与第 220 轮实卷通过，宿主编译成功。尚待同卷复核画面和交互。
+
+## 2026-12-30 02:05:37 UTC+08:00 · 统一移动应用代理换像的资源参数解析并回放首批应用实参
+
+第 221 轮使用第 220 轮的可写卷，原速时钟、客户端网络。桌面恢复后五款原版图标可见，见 build/merged221/home-after-relaunch.jpg，两个 Widget 仍为白块，壁纸仍黑。设置被看门狗终止，电话读取 contactStore 遇到空值陷阱。两次返回主屏时 backboardd 在 QuartzCore 0x1843d82cc 写入空地址，桌面自动重启。用户窗口关闭后运行时退出 0，报告 build/phase5a-all-221/phase5a.json。
+
+日志 283、664、676 显示备忘录、照片、Safari 都通过了启动类型检查，却在 additional-attributes 阶段失败。把受管启动的限额读取抽成公共函数，覆盖 xpcproxy 的类型 3 SETEXEC，保留角色、线程数、jetsam、节流、端口上限与未知字段拒绝。未修改签名、身份和容器要求。补充实参回放、非法角色和额外字段用例。171 项离线测试通过，x64 构建成功，保留 4 条既有警告。签名测试首次在清理临时目录时失败，同一程序复跑通过，三款固件应用校验通过。运行时验证待下一轮合并进行。

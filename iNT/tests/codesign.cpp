@@ -455,9 +455,32 @@ static bool checkSpawnPolicyLayout() {
     policy.processType = 0;
     if (policy.proxyApplication()) return false;
     policy.replace = true;
-    if (!policy.proxyApplication() || policy.systemApplication()) return false;
+    if (!policy.proxyApplication() || policy.systemApplication() || !policy.managedLaunch()) return false;
+    // MobileNotes SETEXEC on 24C69. Unknown launch fields must still fail.
+    bytes = {};
+    bytes[0xa8] = applicationLaunch;
+    bytes[0x28] = 0xfe;
+    bytes[0x41] = 0x80;
+    bytes[0x44] = 30;
+    std::fill_n(bytes.begin() + 0x48, 8, 0xff);
+    bytes[0x58] = 1;
+    bytes[0x5c] = 32;
+    std::fill_n(bytes.begin() + 0x70, 16, 0xff);
+    std::fill_n(bytes.begin() + 0xb8, 3, 0xff);
+    bytes[0xbb] = 0x7f;
+    iuwp::Mounts::Membership limits{};
+    auto bad = bytes;
+    bad[0x58] = 2;
+    if (takeManagedLimits(bad, policy, limits, 0, false) != LimitResult::unsupported) return false;
+    bad = bytes;
+    bad[0xc0] = 1;
+    if (takeManagedLimits(bad, policy, limits, 0, false) != LimitResult::ok || defaultExtensions(bad, policy))
+        return false;
+    if (takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+        limits.jetsamPriority != 30 || limits.threadLimit != 32 || limits.role != 1 ||
+        limits.throttleSeconds != 0x7fffffff || !defaultExtensions(bytes, policy)) return false;
     policy.taskSecurity = 1;
-    return !policy.proxyApplication();
+    return !policy.proxyApplication() && !policy.managedLaunch();
 }
 
 static bool checkSystemMetalCapabilities() {

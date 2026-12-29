@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <span>
 #include <string>
 #include <string_view>
@@ -167,6 +168,9 @@ struct Policy {
     bool proxyApplication() const {
         return launchType == applicationLaunch && replace && !processType && !taskSecurity && !crashBehavior;
     }
+    bool managedLaunch() const {
+        return systemService() || systemApplication() || proxyApplication();
+    }
 
     const char* unsupportedBehavior() const {
         if (crashBehavior & ~(panicOnCrash | panicOnNonzeroExit)) return "crash-policy";
@@ -188,6 +192,61 @@ inline Policy readPolicy(std::span<const uint8_t> data) {
         uint32_t(data[0xaa]) | (uint32_t(data[0xab]) << 8);
     // Field offsets confirmed by the matching original libSystem setters.
     return {load32(0x24), load32(0x94), security, data[0xa8]};
+}
+
+enum class LimitResult { ok, invalid, unsupported };
+
+// Consume only recognized fields. defaultExtensions rejects any remainder.
+inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& policy, auto& limits,
+                                     uint32_t hardLimit, bool trace) {
+    if (!policy.managedLaunch() || !supportedAttributeLayout(input.size())) return LimitResult::unsupported;
+    auto read = [&](size_t offset, auto value) {
+        std::memcpy(&value, input.data() + offset, sizeof value);
+        return value;
+    };
+    auto take = [&](size_t offset) {
+        auto value = read(offset, uint32_t{});
+        std::ranges::fill(input.subspan(offset, 4), 0);
+        return value;
+    };
+    auto flags = read(0x40, uint16_t{});
+    auto relaunch = serviceRelaunchHint(flags, policy.systemService());
+    if (serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
+                           read(0x4c, int32_t{}))) {
+        std::ranges::fill(input.subspan(0x40, 2), 0);
+        limits.jetsamRelaunchHint = relaunch;
+        limits.activeLimitFatal = (flags & activeFatal) != 0;
+        limits.inactiveLimitFatal = (flags & inactiveFatal) != 0;
+        limits.jetsamPriority = int32_t(take(0x44));
+        auto active = int32_t(take(0x48)), inactive = int32_t(take(0x4c));
+        if (trace) {
+            std::fprintf(stderr, " jetsam-priority=%d limit-mb=%d", limits.jetsamPriority, active);
+            if (active != inactive) std::fprintf(stderr, " inactive-limit-mb=%d", inactive);
+            if (relaunch) std::fprintf(stderr, " jetsam-relaunch=%x", unsigned(relaunch));
+            std::fprintf(stderr, " jetsam-flags=%x", unsigned(flags));
+        }
+        if (!limits.setMemoryLimits(active, inactive)) return LimitResult::unsupported;
+    }
+    if ((policy.replace || policy.systemApplication()) && read(0x28, uint64_t{}) == 0xfe &&
+        !read(0x30, uint64_t{})) {
+        // No CPU monitor interval. Retain the worker's execution budget.
+        take(0x28);
+    }
+    if (policy.processType == appDefault || policy.replace) {
+        limits.role = take(0x58);
+        limits.threadLimit = take(0x5c);
+        if (limits.role > 1)
+            return LimitResult::unsupported;
+    }
+    if (input.size() == ios27AttributeBytes) {
+        limits.portSoftLimit = take(0x84);
+        limits.portHardLimit = policy.replace ? take(0x88) : hardLimit;
+        if (limits.portHardLimit && limits.portSoftLimit > limits.portHardLimit)
+            return LimitResult::invalid;
+        limits.crashCount = take(0xb4);
+        limits.throttleSeconds = take(0xb8);
+    }
+    return LimitResult::ok;
 }
 
 // Validate the unsupported fields separately. XNU's initializer sets the
@@ -216,7 +275,7 @@ inline bool defaultExtensions(std::span<uint8_t> data, const Policy& policy) {
         for (size_t offset : {170u, 171u, 177u, 178u, 179u}) data[offset] = 0;
     }
     // These fields are checked separately before the child is created.
-    if (policy.systemService() || policy.systemApplication() || policy.proxyApplication()) data[0xa8] = 0;
+    if (policy.managedLaunch()) data[0xa8] = 0;
     std::ranges::fill(data.subspan(0x24, 4), 0);
     std::ranges::fill(data.subspan(0x94, 4), 0);
     // Extension pointers and additional scalar fields must be inactive.
