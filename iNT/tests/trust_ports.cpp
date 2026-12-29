@@ -2104,6 +2104,39 @@ static int bootSendWait(bool replyWatches = false) {
         std::memcpy(guest.words, offer, sizeof offer);
         CHECK(inbox && notify && !trap(M_mach_msg_trap, {0, 1, sizeof offer}) && take(97));
         const auto remote = word(7);
+        // Hold a real message without receiving it. Quiet snapshots may
+        // back off, but the next arrival must preempt the fallback timer.
+        if (SessionIpc::supportsDepthWatch() && grant.wake) {
+            using namespace std::chrono;
+            app.enableIdleBootPolling();
+            auto enqueue = [&](uint32_t id) {
+                const uint32_t msg[]{19, 24, remote, 0, 0, id};
+                wire.resize(sizeof msg);
+                std::memcpy(wire.data(), msg, sizeof msg);
+                aux.clear();
+                return !supervisor.send(wire, aux, 0);
+            };
+            CHECK(enqueue(98));
+            CHECK(WaitForSingleObject(grant.wake.get(), 1000) == WAIT_OBJECT_0);
+            app.messageSignalled();
+            bool extended = false;
+            for (unsigned i = 0; i < 80 && !extended; ++i) {
+                auto due = app.nextTimer();
+                CHECK(due <= steady_clock::now() + milliseconds(100));
+                std::this_thread::sleep_until(due);
+                app.fireTimers();
+                extended = app.nextTimer() > steady_clock::now() + milliseconds(48);
+            }
+            CHECK(extended && WaitForSingleObject(grant.wake.get(), 0) == WAIT_TIMEOUT);
+            CHECK(enqueue(99) && WaitForSingleObject(grant.wake.get(), 1000) == WAIT_OBJECT_0);
+            app.messageSignalled();
+            app.fireTimers();
+            CHECK(app.nextTimer() <= steady_clock::now() + milliseconds(3));
+            for (auto id : {98u, 99u}) {
+                CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, inbox}));
+                CHECK(guest.words[5] == id);
+            }
+        }
         constexpr auto count = SessionIpc::maxStatuses + 2;
         std::array<uint32_t, count> dest{}, once{};
         for (uint32_t i = 0; i < count; ++i) {

@@ -77,6 +77,7 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
     for ((&name, &flag), &row) in names.iter().zip(flags).zip(&rows) {
         let expected = match flag {
             0 => task.0.status(name).map(|s| [s[4], 0]).unwrap_or_default(),
+            0x100 => task.0.status(name).map(|s| [s[4], row[1]]).unwrap_or_default(),
             1 => task.0.status(name).map(|s| [s[4], s[6]]).unwrap_or_default(),
             2 => [task.0.port_type(name).unwrap_or(0), 0],
             3 | 0x103 => [task.0.port_type(name).unwrap_or(0), row[1]],
@@ -105,6 +106,40 @@ fn identical_private_polls_observe_arrival_dequeue_and_right_loss() {
     assert_eq!(read_poll(&mut child, &names, &flags), [[0, 0], [1 << 16, 0]]);
     assert_eq!(root.0.destroy(service), 0);
     assert_eq!(read_poll(&mut child, &names, &flags), [[0, 0], [1 << 20, 0]]);
+}
+
+#[test]
+fn boot_depth_watch_requires_receiver_and_coalesces_nonempty_arrivals() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let raw = phase3_boot_wake_v1(&mut root, 1, 1);
+    assert!(!raw.is_null());
+    let event = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let poll = || unsafe { WaitForSingleObject(event.as_raw_handle(), 0) };
+    let service = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(service, service, 20), 0);
+    let (mut child, dst) = worker(&mut root, service, 2);
+    let inbox = child.0.allocate(1).unwrap();
+    let watch = phase3_boot_depth_watch_v1();
+    assert_eq!(send_right(&mut child, dst, inbox, 20, 41), 0);
+    assert_eq!(poll(), WAIT_OBJECT_0);
+    assert_eq!(read_poll(&mut child, &[dst], &[watch]), [[0, 0]]);
+    assert_eq!(read_poll(&mut child, &[inbox], &[watch]), [[0, 0]]);
+    for _ in 0..32 {
+        assert_eq!(read_poll(&mut root, &[service], &[watch]), [[1, 2]]);
+    }
+    assert_eq!(poll(), WAIT_TIMEOUT);
+    for (id, result) in [(42, WAIT_OBJECT_0), (43, WAIT_TIMEOUT)] {
+        assert_eq!(send_right(&mut child, dst, inbox, 20, id), 0);
+        assert_eq!(poll(), result);
+    }
+    assert_eq!(read_poll(&mut root, &[service], &[watch]), [[3, 2]]);
+    assert_eq!(send_right(&mut child, dst, inbox, 20, 44), 0);
+    assert_eq!(poll(), WAIT_OBJECT_0);
+    for _ in 0..4 { received_right(&mut root, service); }
+    assert_eq!(read_poll(&mut root, &[service], &[0]), [[0, 0]]);
 }
 
 #[test]

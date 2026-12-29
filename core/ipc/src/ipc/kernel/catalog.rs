@@ -116,7 +116,7 @@ impl State {
                 self.parked.remove(&id);
                 let wake = self.tasks[&t].wake.as_ref().map(Arc::downgrade).unwrap_or_default();
                 let port = self.ports.get_mut(&id).unwrap();
-                port.wake = wake;
+                port.set_wake(wake);
                 if !port.queue.is_empty() {
                     port.signal_receiver();
                 }
@@ -153,7 +153,7 @@ impl State {
             self.parked.insert(id);
             // Context and guards belong to the previous worker.
             let port = self.ports.get_mut(&id).unwrap();
-            port.wake = Default::default();
+            port.set_wake(Default::default());
             port.context = 0;
             port.guarded = false;
             port.strict_guard = false;

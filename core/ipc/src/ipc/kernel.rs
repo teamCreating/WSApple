@@ -187,11 +187,16 @@ struct Port {
     // A receive right in transit is owned by its destination queue.
     transit: Option<Id>,
     wake: std::sync::Weak<std::os::windows::io::OwnedHandle>,
+    watch_depth: bool,
 }
 impl Port {
+    fn set_wake(&mut self, wake: std::sync::Weak<std::os::windows::io::OwnedHandle>) {
+        self.watch_depth = false;
+        self.wake = wake;
+    }
     fn enqueue(&mut self, message: Message) {
         self.queue.push_back(message);
-        if self.queue.len() == 1 {
+        if std::mem::take(&mut self.watch_depth) || self.queue.len() == 1 {
             self.signal_receiver();
         }
     }
@@ -546,7 +551,7 @@ impl State {
                 if next.is_none() && self.ports.contains_key(&target) {
                     let seq = self.serial();
                     let port = self.ports.get_mut(&id).unwrap();
-                    port.wake = Default::default();
+                    port.set_wake(Default::default());
                     port.transit = Some(target);
                     port.context = guard.unwrap_or_default();
                     port.guarded = guard.is_some();

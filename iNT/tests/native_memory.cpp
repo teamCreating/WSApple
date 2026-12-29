@@ -1400,7 +1400,12 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         cadence.reset();
         require(cadence.interval(now, true, true) == 3ms);
         for (unsigned i = 0; i < 40; ++i) require(cadence.interval(now, true, false) <= 24ms);
-        require(cadence.emptyScans == 0 && cadence.extended == 1);
+        require(cadence.coveredScans == 0 && cadence.extended == 1);
+        for (unsigned i = 1; i < 64; ++i) require(cadence.interval(now, true, true, true) <= 48ms);
+        require(cadence.interval(now, true, true, true) == 96ms);
+        require(cadence.interval(now, true, true, false) == 48ms);
+        require(cadence.interval(now, true, false, true) == 24ms);
+        require(cadence.interval(now, false, true, true) == 3ms);
         ActiveQueueCadence init;
         require(init.finish(now, now + 1ms) == now + 3ms);
         require(SetEvent(wake.get()) && !init.signalled(wake.get()));

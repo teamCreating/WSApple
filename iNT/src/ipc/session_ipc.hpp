@@ -408,7 +408,12 @@ public:
     }
     // Mixed readiness snapshots avoid a pipe round trip per death watch and
     // only need a search for remote senders when NO_SENDERS is armed.
-    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2, sendReadiness = 3, watchSendReadiness = 0x103 };
+    enum PollField : uint32_t { queueDepth = 0, queueAndSenders = 1, rightType = 2, sendReadiness = 3,
+                                watchQueueDepth = 0x100, watchSendReadiness = 0x103 };
+    static bool supportsDepthWatch() {
+        static const bool supported = GetProcAddress(bootBridge(), "phase3_boot_depth_watch_v1") != nullptr;
+        return supported;
+    }
     static bool supportsSendWatch() {
         static const bool supported = GetProcAddress(bootBridge(), "phase3_boot_send_watch_v1") != nullptr;
         return supported;

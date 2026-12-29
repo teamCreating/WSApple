@@ -264,7 +264,7 @@ impl Kernel {
 
     pub fn boot_poll(&self, t: Id, names: &[u32], flags: &[u32]) -> Kr<Vec<[u32; 2]>> {
         if !(1..=BOOT_POLL_LIMIT).contains(&names.len()) || flags.len() != names.len() ||
-            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
+            flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH && f != BOOT_WATCH_DEPTH) {
             return Err(INVALID_VALUE);
         }
         let mut rows = vec![[0, 0]; names.len()];
@@ -283,6 +283,18 @@ impl Kernel {
         let mut pending = Vec::new();
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
             let Ok(right) = task.space.get(name) else { continue };
+            if flag == BOOT_WATCH_DEPTH {
+                let Ok(id) = right.receiver() else { continue };
+                let Some(port) = ports.get_mut(&id) else { continue };
+                rows[i][0] = port.queue.len() as u32;
+                // Snapshot and one-shot arm share the enqueue lock. Only
+                // acknowledge the event actually bound to this receiver.
+                if task.wake.as_ref().is_some_and(|w| port.wake.ptr_eq(&Arc::downgrade(w))) {
+                    port.watch_depth = true;
+                    rows[i][1] = 2;
+                }
+                continue;
+            }
             if flag >= 2 {
                 rows[i][0] = right.type_bits();
                 // A send right can observe readiness, never a remote queue
