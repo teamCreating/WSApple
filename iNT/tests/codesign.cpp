@@ -1463,6 +1463,7 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
 }
 
 static bool checkServicePolicy() {
+    using iuwp::system_process::LaunchdActivations;
     using iuwp::system_process::ServicePolicy;
     std::istringstream input("iNT-iPhone-1\n"
         "1\tcom.apple.disabled\t/usr/libexec/removed\n"
@@ -1470,38 +1471,85 @@ static bool checkServicePolicy() {
         "1\tcom.apple.disabled2\t/usr/libexec/shared\n"
         "0\tcom.apple.lsd\t/usr/libexec/lsd\n"
         "12\tcom.apple.mobiletimerd\t/usr/libexec/mobiletimerd\n");
-    ServicePolicy policy(input);
+    // Synthetic 24C69 pending list at a slid guest address. Spawn can run
+    // on another dispatch queue long before launchd flushes its console.
+    constexpr std::array<uint8_t, 16> uuid{0xed, 0x03, 0xd2, 0x31, 0xc4, 0x7d, 0x3f, 0x71,
+                                            0xbe, 0xc8, 0xd9, 0xa7, 0xd8, 0xa6, 0xe2, 0xbc};
+    constexpr uint64_t base = 0x123450000, head = base + 0x86130;
+    constexpr uint64_t first = head + 0x100, second = head + 0x800;
+    std::array<uint8_t, 4096> data{};
+    auto put = [&](uint64_t address, auto value) {
+        std::memcpy(data.data() + (address - head), &value, sizeof value);
+    };
+    auto name = [&](uint64_t job, const char* label) {
+        std::memcpy(data.data() + (job - head) + 0x5a0, label, std::strlen(label) + 1);
+    };
+    unsigned reads = 0;
+    auto read = [&](uint64_t address, void* out, size_t n) {
+        ++reads;
+        if (address < head || n > data.size() || address - head > data.size() - n) return false;
+        std::memcpy(out, data.data() + (address - head), n);
+        return true;
+    };
+    put(head, first);
+    put(first + 0x18, second);
+    put(first + 0x20, head);
+    put(first + 0x4ac, 4u);
+    name(first, "com.apple.mobiletimerd");
+    put(second + 0x20, first + 0x18);
+    name(second, "com.apple.client");
+    LaunchdActivations source(uuid, base);
+    ServicePolicy policy(input, source);
     using Args = std::vector<std::string>;
     const auto proxy = "/usr/libexec/xpcproxy";
     const Args a{proxy, "com.apple.client"};
-    if (!policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, 1).removed ||
-        !policy.check("/usr/libexec/removed", {}, {}, 1).removed ||
-        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, 1).removed ||
-        policy.check("/usr/libexec/shared", {}, {}, 1).removed ||
-        policy.check(proxy, a, {}, 1).deferred) return false;
-    auto notice = [](const std::string& name, const std::string& why) {
-        return "com.apple.xpc.launchd|2026-12-29 12:00:00.123456 (user/501/com.apple." +
-               name + ") <Notice>: launching: " + why + "\n";
+    if (!policy.supportsActivations() ||
+        !policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, read).removed ||
+        !policy.check("/usr/libexec/removed", {}, {}, read).removed ||
+        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, read).removed ||
+        !policy.check("/usr/libexec/shared", {}, {}, read).label.empty() ||
+        policy.check("/usr/libexec/lsd", {}, {}, read).deferred || reads) return false;
+    auto client = [&](unsigned flags, bool unresolved = false) {
+        auto decision = policy.check(proxy, a, {}, read);
+        return decision.label == a[1] && !decision.removed && decision.deferred == flags &&
+               decision.unresolved == unresolved;
     };
-    for (auto [why, flags] : {std::pair{"speculative", 2u}, {"semaphore", 4u}, {"xpc event", 8u},
-                              {"ipc (mach)", 0u}, {"event publisher", 0u}, {"launch job demand", 0u}}) {
-        policy.observe(notice("client", why), 10);
-        if (policy.check(proxy, a, {}, 11).deferred != flags ||
-            policy.check(proxy, a, {}, 12).deferred) return false;
+    for (uint32_t reason = 0; reason <= 17; ++reason) {
+        put(second + 0x4ac, reason);
+        if (!client(reason == 4 ? 2 : reason == 6 ? 4 : reason == 8 ? 8 : 0,
+                    !reason || reason == 17)) return false;
     }
-    policy.observe(notice("client", "xpc event"), 20);
-    policy.observe(notice("client", "ipc (mach)"), 21);
-    if (policy.check(proxy, a, {}, 22).deferred) return false;
-    policy.observe(notice("client", "speculative"), 30);
-    policy.observe(notice("mobiletimerd", "speculative"), 31);
-    policy.observe(notice("lsd", "xpc event"), 32);
-    if (policy.check("/usr/libexec/mobiletimerd", {}, {}, 33).deferred ||
-        policy.check("/usr/libexec/lsd", {}, {}, 34).deferred ||
-        policy.check(proxy, a, {}, 2030).deferred) return false;
+    put(second + 0x4ac, 8u);
+    if (!client(8) || policy.check("/usr/libexec/mobiletimerd", {}, {}, read).deferred) return false;
+    put(second + 0x4ac, 1u); // New Mach request for the same service.
+    if (!client(0)) return false;
+    name(first, "com.apple.client");
+    if (!client(0, true)) return false; // Ambiguous domain.
+    put(first + 0x4a8, 41u);
+    if (!client(0)) return false; // Completed dispatch awaiting removal.
+    name(second, "com.apple.client2");
+    put(second + 0x4ac, 8u);
+    if (!client(0, true)) return false;
+    name(second, "com.apple.client");
+    if (!client(8)) return false;
+    for (uint64_t next : std::array<uint64_t, 3>{first, head + data.size(), UINT64_MAX - 7}) {
+        put(second + 0x18, next);
+        if (!client(0, true)) return false;
+    }
+    put(second + 0x18, uint64_t(0));
+    put(second + 0x20, head);
+    if (!client(0, true)) return false;
+    reads = 0;
+    auto different = uuid;
+    different.back() ^= 1;
+    std::istringstream original(input.str());
+    ServicePolicy other(original, {different, base});
+    if (other.supportsActivations() || !other.check(proxy, a, {}, read).unresolved ||
+        !other.check("/usr/libexec/removed", {}, {}, read).removed || reads) return false;
     for (auto bad : {"", "iNT-iPhone-1\n", "iNT-iPhone-1\n1\tfoo\t\n0\tfoo\t\n",
                      "iNT-iPhone-1\n3\tbad\t\n", "iNT-iPhone-1\n0\tbad path\t\n"}) {
         std::istringstream invalid(bad);
-        try { ServicePolicy unexpected(invalid); return false; }
+        try { ServicePolicy unexpected(invalid, source); return false; }
         catch (const std::runtime_error&) {}
     }
     return true;

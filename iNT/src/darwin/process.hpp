@@ -1673,7 +1673,11 @@ class Process {
         if (auto result = spawnStrings(a[3], args, remaining); result.error) return result;
         if (auto result = spawnStrings(a[4], env, remaining); result.error) return result;
         if (servicePolicy && !policy.replace && !policy.systemApplication() && canSetSystemSpawnPolicy()) {
-            const auto decision = servicePolicy->check(path, args, env, GetTickCount64());
+            const auto decision = servicePolicy->check(path, args, env,
+                [this](uint64_t address, void* data, size_t size) { return copyIn(address, data, size); });
+            if (decision.unresolved && (ports.trace || system_process::bootMetrics()))
+                std::fprintf(stderr, "\nservice-policy unresolved=%.*s\n",
+                    int(decision.label.size()), decision.label.data());
             if (decision.removed || decision.deferred) {
                 if (ports.trace || system_process::bootMetrics())
                     std::fprintf(stderr, "\nservice-policy label=%.*s removed=%d deferred=%u\n",
@@ -2685,8 +2689,6 @@ class Process {
         while (done < length) {
             size_t count = std::min<uint64_t>(sizeof chunk, length - done);
             if (writing) memory.read(addr + done, chunk, count);
-            if (servicePolicy && writing && !offset && !done && count == length && console)
-                servicePolicy->observe({reinterpret_cast<const char*>(chunk), count}, GetTickCount64());
             if (!console && writing && fd == 2 && ports.trace && children && !done &&
                 count == length && !offset && files.guestPath(fd) == "/dev/null") {
                 auto line = swiftFatalLine({reinterpret_cast<const char*>(chunk), count});
@@ -4020,9 +4022,11 @@ public:
                 if (!paths.signing.verifiedInitParent || !paths.signing.systemServiceLauncher ||
                     !paths.bootTrust || ports.selfPid != 1 || executablePath != "/sbin/launchd")
                     throw std::runtime_error("service policy requires verified system launchd");
-                servicePolicy = std::make_unique<system_process::ServicePolicy>(paths.servicePolicy);
+                servicePolicy = std::make_unique<system_process::ServicePolicy>(paths.servicePolicy,
+                    system_process::LaunchdActivations(image.uuid, image.header));
                 if (ports.trace || system_process::bootMetrics())
-                    std::fprintf(stderr, "\nservice-policy enabled=1\n");
+                    std::fprintf(stderr, "\nservice-policy enabled=1\nservice-policy activations=%s\n",
+                        servicePolicy->supportsActivations() ? "24C69" : "unsupported");
             }
             if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher) {
                 ports.enableServiceLauncher();

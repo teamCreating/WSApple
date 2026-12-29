@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include <array>
 #include <charconv>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -10,15 +13,62 @@
 #include <string_view>
 
 namespace iuwp::system_process {
+// launchd queues its console notices asynchronously. Read the pending job
+// while PID 1 is in posix_spawn, before the guest receives a child PID.
+// These private offsets apply only to this exact 24C69 executable.
+class LaunchdActivations {
+    static constexpr std::array<uint8_t, 16> uuid24C69{
+        0xed, 0x03, 0xd2, 0x31, 0xc4, 0x7d, 0x3f, 0x71,
+        0xbe, 0xc8, 0xd9, 0xa7, 0xd8, 0xa6, 0xe2, 0xbc};
+    static constexpr uint64_t pending = 0x86130, links = 0x18, status = 0x4a8, name = 0x5a0;
+    uint64_t head = 0;
+public:
+    // Indices in the 24C69 launch reason table at __TEXT + 0x7ee90.
+    enum class Reason : uint32_t { unknown = 0, speculative = 4, semaphore = 6, xpcEvent = 8 };
+
+    LaunchdActivations(const std::array<uint8_t, 16>& uuid, uint64_t header) {
+        if (uuid == uuid24C69 && header && header <= UINT64_MAX - pending - 8)
+            head = header + pending;
+    }
+    bool supported() const { return head != 0; }
+
+    template<class Read>
+    Reason lookup(std::string_view label, Read read) const {
+        // LIST_INSERT_HEAD at +0x25a20, LIST_REMOVE at +0x23658. Several
+        // dispatch queues can have requests in flight. Never assume head
+        // belongs to the current syscall, or reuse a previous observation.
+        uint64_t slot = head, job = 0;
+        if (!slot || label.empty() || label.size() > 255 || !read(slot, &job, sizeof job))
+            return Reason::unknown;
+        Reason result = Reason::unknown;
+        for (unsigned count = 0; job; ++count) {
+            struct { uint64_t next, previous; } link;
+            struct { uint32_t pid, reason; } state;
+            char text[256];
+            if (count >= 1024 || (job & 7) || job > UINT64_MAX - name - sizeof text ||
+                !read(job + links, &link, sizeof link) || link.previous != slot ||
+                !read(job + status, &state, sizeof state)) return Reason::unknown;
+            if (!state.pid) {
+                if (!read(job + name, text, label.size() + 1)) return Reason::unknown;
+                if (!text[label.size()] && !std::memcmp(text, label.data(), label.size())) {
+                    if (result != Reason::unknown || !state.reason || state.reason >= 17)
+                        return Reason::unknown;
+                    result = Reason(state.reason);
+                }
+            }
+            slot = job + links;
+            job = link.next;
+        }
+        return result;
+    }
+};
+
 // This policy can only decline a launchd spawn. It is not a source of guest
 // executable paths, credentials, Mach rights or signing information.
 class ServicePolicy {
     static constexpr unsigned remove = 1, speculative = 2, semaphore = 4, event = 8;
-    struct Job {
-        unsigned flags, reason = 0;
-        uint64_t observed = 0;
-    };
-    using Jobs = std::map<std::string, Job, std::less<>>;
+    using Jobs = std::map<std::string, unsigned, std::less<>>;
+    LaunchdActivations activations;
     Jobs jobs;
     std::map<std::string, Jobs::iterator, std::less<>> direct;
 
@@ -41,7 +91,7 @@ class ServicePolicy {
                 label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+._-") != label.npos ||
                 (!path.empty() && !path.starts_with('/')))
                 throw std::runtime_error("invalid iPhone service flags or identity");
-            auto [job, added] = jobs.emplace(label, Job{flags});
+            auto [job, added] = jobs.emplace(label, flags);
             if (!added) throw std::runtime_error("duplicate iPhone service label");
             if (path.empty() || path == "/usr/libexec/xpcproxy") continue;
             // Multiple distinct labels may share a binary. Require a label
@@ -52,8 +102,8 @@ class ServicePolicy {
         if (!in.eof() || jobs.empty()) throw std::runtime_error("incomplete iPhone service policy");
     }
 public:
-    explicit ServicePolicy(std::istream& in) { parse(in); }
-    explicit ServicePolicy(const std::filesystem::path& file) {
+    ServicePolicy(std::istream& in, LaunchdActivations source) : activations(source) { parse(in); }
+    ServicePolicy(const std::filesystem::path& file, LaunchdActivations source) : activations(source) {
         if (!std::filesystem::is_regular_file(file) || std::filesystem::file_size(file) > (4u << 20))
             throw std::runtime_error("invalid iPhone service policy file");
         std::ifstream in(file, std::ios::binary);
@@ -61,35 +111,17 @@ public:
     }
     ServicePolicy(const ServicePolicy&) = delete;
     ServicePolicy& operator=(const ServicePolicy&) = delete;
+    bool supportsActivations() const { return activations.supported(); }
 
-    // 24C69 announces the activation reason on the launchd console before
-    // posix_spawn. The Darwin spawn attributes alone do not carry this
-    // distinction. Observe PID 1 directly, independent of host tracing.
-    // A missing or unknown reason must never suppress an on-demand call.
-    void observe(std::string_view line, uint64_t now) {
-        if (!line.starts_with("com.apple.xpc.launchd|")) return;
-        constexpr std::string_view marker = ") <Notice>: launching: ";
-        auto at = line.find(marker);
-        if (at == line.npos) return;
-        auto start = line.rfind(" (", at);
-        if (start == line.npos) return;
-        auto domain = line.substr(start + 2, at - start - 2);
-        if (!domain.starts_with("system/") && !domain.starts_with("user/501/")) return;
-        auto it = jobs.find(domain.substr(domain.rfind('/') + 1));
-        if (it == jobs.end()) return;
-        auto reason = line.substr(at + marker.size());
-        if (reason.ends_with('\n')) reason.remove_suffix(1);
-        it->second.observed = now;
-        it->second.reason = reason == "speculative" ? speculative : reason == "semaphore" ? semaphore :
-                            reason == "xpc event" ? event : 0;
-    }
     struct Decision {
         std::string_view label{};
         bool removed = false;
         unsigned deferred = 0;
+        bool unresolved = false;
     };
+    template<class Read>
     Decision check(std::string_view file, std::span<const std::string> args,
-                   std::span<const std::string> env, uint64_t now) {
+                   std::span<const std::string> env, Read read) const {
         auto it = jobs.end();
         if (file == "/usr/libexec/xpcproxy" && args.size() > 1) it = jobs.find(args[1]);
         if (it == jobs.end()) {
@@ -106,10 +138,13 @@ public:
             if (found != direct.end()) it = found->second;
         }
         if (it == jobs.end()) return {};
-        auto& job = it->second;
-        const auto trigger = now - job.observed < 2000 ? job.reason : 0;
-        job.reason = 0;
-        return {it->first, bool(job.flags & remove), job.flags & trigger};
+        const auto flags = it->second;
+        if (!flags || (flags & remove)) return {it->first, bool(flags & remove)};
+        using Reason = LaunchdActivations::Reason;
+        const auto reason = activations.lookup(it->first, read);
+        const auto trigger = reason == Reason::speculative ? speculative :
+                             reason == Reason::semaphore ? semaphore : reason == Reason::xpcEvent ? event : 0;
+        return {it->first, false, flags & trigger, reason == Reason::unknown};
     }
 };
 }

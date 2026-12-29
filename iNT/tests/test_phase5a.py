@@ -1717,11 +1717,16 @@ class BootEvidence(unittest.TestCase):
         with (self.evidence / "startup.stderr.log").open("a", encoding="utf-8") as log:
             log.write("\nidle-exit-policy enabled=1\nidle-exit-request pid=44 live=101 clean_ms=240001\n"
                       "idle-exit-reaped pid=44 status=9\n"
-                      "service-policy enabled=1\nservice-policy label=com.apple.pfd removed=1 deferred=0\n"
+                      "service-policy enabled=1\nservice-policy activations=24C69\n"
+                      "service-policy unresolved=com.apple.client\n"
+                      "service-policy unresolved=com.apple.client\n"
+                      "service-policy label=com.apple.pfd removed=1 deferred=0\n"
                       "service-policy label=com.apple.other removed=0 deferred=8\n"
                       "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
         checked = phase5a.inspect_boot(self.evidence, [UUID])
         self.assertTrue(checked["servicePolicyEnabled"])
+        self.assertEqual(checked["servicePolicyActivations"], "24C69")
+        self.assertEqual(checked["servicePolicyUnresolved"], {"com.apple.client": 2})
         self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
         self.assertEqual(checked["servicePolicyDeferred"], {"com.apple.other": 1})
         self.assertTrue(checked["idleExitEnabled"])

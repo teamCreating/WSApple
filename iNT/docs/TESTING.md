@@ -103,9 +103,15 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 
 Phase 5A 采集也默认使用 iDroid。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
 
-**Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主根据代理参数、XPC 服务名或唯一直接路径识别任务，在创建 Worker 前拒绝禁用项。24C69 的启动原因来自已验证 PID 1 的控制台写入，与宿主的 `--trace` 开关无关。匹配到已裁掉的 speculative、semaphore 或 xpc event 时取消当次请求。正常 Mach 请求、未知原因及过期记录放行。固件变化可能影响原因识别，launchd 也可能重试。任务字典中 fitcore 的推送端点与 spaceattributiond 的设备树条件仅在离线结果中调整，未更改客体注册表。
+**Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主在已验证的 PID 1 提交 `posix_spawn` 时，通过代理参数、XPC 服务名或唯一直接路径识别任务。禁用项在分配 PID 和创建 Worker 前拒绝。其余有触发限制的任务按以下规则判断。
 
-精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `phase5a.json` 的 `ignoredServiceOverrides`、`servicePolicyRemoved`、`servicePolicyDeferred`、`idleExitRequests` 和 `idleExitReaps`。前两类宿主决策按请求计数，重复请求可来自同一服务。
+- 仅对 UUID 匹配的 24C69 launchd，按实际映射基址只读检查待启动任务链表。要求标签完整匹配、PID 尚未分配、匹配唯一且链表有效。每次请求独立判断，控制台日志和 `--trace` 开关不影响决策。
+- 只取消该任务已裁掉的 speculative、semaphore 或 xpc event。后续 Mach 请求、事件发布者和显式启动照常放行。未知版本、找不到唯一任务或无法读取原因时放行，禁用清单仍生效。
+- 原版 launchd 仍可重试。fitcore 的推送端点和 spaceattributiond 的设备树条件仅在离线任务字典中调整，客体注册表保持原样。
+
+检查 `phase5a.json` 中的 `servicePolicyActivations`。值为 `24C69` 表示匹配到已支持的布局，`unsupported` 表示只执行禁用清单。按服务查看 `servicePolicyRemoved`（拒绝）、`servicePolicyDeferred`（延后）和 `servicePolicyUnresolved`（原因未确定而放行）。这些字段按请求计数，同一服务可能重复请求。`ignoredServiceOverrides` 记录 launchd 忽略的禁用覆盖。
+
+精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `idleExitRequests` 和 `idleExitReaps` 区分退出请求和实际回收。
 
 #### 完整服务采集
 
