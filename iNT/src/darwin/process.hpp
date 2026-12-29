@@ -2310,19 +2310,24 @@ class Process {
         if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
             (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
-        // Only these fields consume execute bits. Other records still need
-        // the file type, owner, ACL checks and the normal handle queries.
+        // Only mode and userAccess consume execute bits. Identity-only
+        // requests on sealed files need neither timestamps nor file sizes.
+        // Data files still go through fileStatus for ownership and ACLs.
         const auto probe = (attrs.common & (mode | userAccess)) ?
             Files::ExecuteProbe::required : Files::ExecuteProbe::unusedByAttributes;
+        constexpr uint32_t identityFields = name | device | fsid | type | object | fileID | fullPath | returned;
+        const bool identityOnly = !(attrs.common & ~identityFields) && !attrs.directory && !attrs.file;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
-            if (result.error) {
-                files.close(fd.value);
-                return result;
+            if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
+                auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
+                if (result.error) {
+                    files.close(fd.value);
+                    return result;
+                }
             }
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;

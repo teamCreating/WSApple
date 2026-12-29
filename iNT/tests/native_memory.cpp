@@ -1724,6 +1724,23 @@ static void checkSystemAttributes(const Image& image, Bytes bytes) {
             const bool directory = !std::strcmp(item, "/Items");
             const bool executable = std::strcmp(item, "/Items/data") != 0;
             const uint32_t permissions = executable ? 0555 : 0444;
+            // LaunchServices bundle traversal requests NAME, DEVID, OBJTYPE
+            // and OBJID. Compare the packed identity with an independent stat.
+            require(!process.syscall(B_stat64, {path, buffer}).error);
+            stat64_ expected{};
+            memory.read(buffer, &expected, sizeof expected);
+            request(0x2b);
+            require(!process.syscall(B_getattrlist, {path, attr, buffer, 128}).error);
+            uint32_t identity[7]{};
+            memory.read(buffer, identity, sizeof identity);
+            const auto leaf = std::strrchr(item, '/') + 1;
+            require(identity[1] == 24 && identity[2] == std::strlen(leaf) + 1);
+            require(identity[3] == uint32_t(expected.dev) && identity[4] == (directory ? 2u : 1u));
+            require((uint64_t(identity[6]) << 32 | identity[5]) == expected.ino);
+            char actual[16]{};
+            require(identity[2] <= sizeof actual);
+            memory.read(buffer + 28, actual, identity[2]);
+            require(!std::memcmp(actual, leaf, identity[2]));
             for (uint32_t fields : {type, mode, access, type | mode | access, type}) {
                 request(fields);
                 require(!process.syscall(B_getattrlist, {path, attr, buffer, 16}).error);
