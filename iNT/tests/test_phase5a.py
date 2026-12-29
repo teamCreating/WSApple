@@ -462,12 +462,23 @@ class BootEvidence(unittest.TestCase):
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(extra), len(set(extra)))
         # The extractor does not recurse into these resource directories.
-        for bundle in ("AboutSettings", "AmbientSettings", "AppearanceSettings", "BatteryUsageUI",
-                       "ControlCenterSettings", "DisplayAndBrightness", "HomeScreenSettings",
-                       "VPNPreferences", "WallpaperSettings", "WiFiSettings"):
+        for bundle in ("AboutSettings", "AccessibilitySettings", "AccountSettingsUI", "AmbientSettings",
+                       "AppearanceSettings", "BatteryUsageUI", "BluetoothSettings", "ControlCenterSettings",
+                       "DisplayAndBrightness", "FocusSettings", "GameCenterSettings", "HomeScreenSettings",
+                       "NotificationsSettings", "PasscodeAndBiometricsSettingsPref", "PrivacyAndSecuritySettings",
+                       "ScreenTimeSettings", "SoundsAndHaptics", "SpotlightSetting", "VPNPreferences",
+                       "WallpaperSettings", "WiFiSettings", "iCloudPreferences"):
             directory = f"System/Library/PreferenceBundles/{bundle}.bundle"
             self.assertIn(directory, extra)
             self.assertIn(directory + "/_CodeSignature", extra)
+        for device in ("iPhone", "iPad"):
+            directory = ("System/Library/PreferenceBundles/NotificationsSettings.bundle/"
+                         f"PriorityNotifications~{device}.ca")
+            self.assertIn(directory, extra)
+            self.assertIn(directory + "/assets", extra)
+        accessibility = "System/Library/PrivateFrameworks/AccessibilitySettingsUI.framework"
+        self.assertIn(accessibility, extra)
+        self.assertIn(accessibility + "/_CodeSignature", extra)
         for mode in ("Dark", "Light"):
             self.assertIn(f"System/Library/PreferenceBundles/WallpaperSettings.bundle/"
                           f"Wallpaper-Lock-Screen-Tutorial-{mode}.ca/assets", extra)

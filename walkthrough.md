@@ -4301,3 +4301,9 @@ WebContent 由 Safari 的 PID 域发起，MAC 和签名约束通过，HOME 检�
 
 第 224 轮 tccd 对照片、Safari 的 PIDPATHINFO 成功，紧接着只查 ATTR_CMN_FULLPATH 却遇到 EACCES。仅当守护进程已验签且应用了原版沙箱，并成功查询过目标进程路径时，重新核对存活身份、审计版本、签名标识、固定 CDHash、路径与 MCM 类 1 包信息，返回原有规范路径。不给客体文件描述符，其他属性与私有目录继续走原检查。
 低频观测增加只写临时文件导入结果、WebKit 主目录类别、隐私扩展操作及看门狗事件类别，不写入授权凭据和原因原文。原版签名、三个应用的路径及错误 PID、过期版本、错签名等反例、171 项回归和 x64 构建均通过。
+
+## 2026-12-30 04:53:45 UTC+08:00 · 补齐设置子页资源并记录第 228 轮交互结果
+
+本轮复用 220 数据，运行 1178 秒，离线，时钟除数 6，backboardd 软件合成，保留应用 GPU，关闭全量 trace。约 345 秒时主屏五个图标已显示，黑壁纸、两块白色小组件仍在。宿主进程均值 98.34、峰值 110，整机 CPU 均值 70.74%，宿主私有工作集均值 6.95 GiB、峰值 8.55 GiB，提交峰值 18.17 GiB，整机最低可用 8.21 GiB。手动关闭窗口，运行时返回 0，自动验收返回 1。截图及采样保存在 build/merged228。电话拨号盘无输入回显，scene-update 超时。照片 scene-create 超时，assetsd 在 _abortWithMigrationFailureReasonEACCES 中断。WebContent 与 Networking 均通过 Safari 容器检查，Safari 显示收藏夹后异常退出。小组件 10 次写句柄导入成功，但没有持久化时间线。设置可滑动和返回，辅助功能页空白，未复测壁纸库。
+
+按缺失的设置入口补齐 12 个 PreferenceBundles、通知教程子目录及 AccessibilitySettingsUI，保留原签名。D27AP 24C69 本地固件提取 188 个文件，其中 186 个新增到隔离测试根，逐字节校验一致。BluetoothSettings 及 AccessibilitySettingsUI 的代码路径经原版 dyld 缓存索引核实。清单与启动离线回归 168+1+2 项通过，未为此单独冷启动，子页实际显示待验证。
