@@ -894,6 +894,40 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
+IDROID_DISABLED = Path(__file__).resolve().parents[1] / "third_party/idroid/ios-disabled.txt"
+
+
+def configure_services(root, data, profile, reuse):
+    """Only create local overrides on a fresh volume. Never edit a signed firmware file."""
+    marker = data / "iUWP/ios-service-profile"
+    if reuse and os.path.lexists(marker) != (profile == "idroid"):
+        raise ValueError("service profile does not match the data volume")
+    if profile == "full":
+        return {}
+    labels = set(IDROID_DISABLED.read_text(encoding="ascii").splitlines())
+    installed, missing = daemon_inventory(root)
+    inventory = installed | missing
+    jobs = {label: inventory[label] for label in sorted(labels & inventory.keys())}
+    if not jobs:
+        raise ValueError("no matching iDroid jobs in the supplied LaunchDaemons inventory")
+    override = data / "db/com.apple.xpc.launchd/disabled.plist"
+    if reuse:
+        if (not override.resolve().is_relative_to(data) or not override.is_file()
+                or override.stat().st_size > 4 << 20):
+            raise ValueError("missing or invalid iDroid service overrides")
+        current = plistlib.loads(override.read_bytes())
+        if not isinstance(current, dict) or any(current.get(label) is not True for label in jobs):
+            raise ValueError("incomplete iDroid service overrides on reused volume")
+    else:
+        marker.parent.mkdir(exist_ok=True)
+        with marker.open("x", encoding="ascii") as stream:
+            stream.write("idroid\n")
+        override.parent.mkdir(parents=True, exist_ok=True)
+        with override.open("xb") as stream:
+            plistlib.dump(dict.fromkeys(jobs, True), stream, fmt=plistlib.FMT_BINARY)
+    return jobs
+
+
 # 24C69 requests a task name via XPC. The private descriptor adds four
 # bytes on the wire. Match local port names only within their own process.
 RBS = SERVICES["com.apple.runningboardd"]
@@ -2421,9 +2455,13 @@ def main(argv=None):
                         help="correlate installed LaunchDaemons with spawn, worker image and dyld evidence")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
+    parser.add_argument("--service-profile", choices=("full", "idroid"), default="full",
+                        help="use iDroid iOS service policy on a separate volume, independent of Setup mode")
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
                         help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
+    if args.service_profile == "idroid" and args.disable_missing_jobs:
+        parser.error("--service-profile idroid cannot be combined with --disable-missing-jobs")
     if args.host_model == "" or args.guest_model == "":
         parser.error("model labels cannot be blank")
     if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
@@ -2495,6 +2533,7 @@ def main(argv=None):
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
+              "serviceProfile": args.service_profile,
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "preparedSkipSetup": False, "skipSetupPrefs": [],
@@ -2601,6 +2640,10 @@ def main(argv=None):
                 report["preparedHomePrefs"] = True
                 note = ("Diagnostic home preferences seeded purplebuddy completion, SBDontLockEver, "
                         "SBDisallowGlassTime, CAEnableDeepFramebuffer=false, and IconServices EnhancedGlass=false.")
+                report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
+            report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
+            if args.service_profile == "idroid":
+                note = "iDroid service subset. Excluded from full-service acceptance."
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             if args.disable_missing_jobs:
                 note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "

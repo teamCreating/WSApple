@@ -4099,3 +4099,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 第 213 轮 fresh-manual、D27AP 24C69、正常时钟、网络关闭、390x844@3、192 槽，RTX 3050 scanout=1。跟踪 724 项服务，未禁用作业，219 项镜像获验证。600 秒预算到期，宿主退出码 125，客体运行计时 605.15 秒。未观察到 Setup 镜像启动、窗口首帧、输入或响应，300 秒目标及原验收均未通过。
 - 按 launchd 首个时钟陷阱对齐相邻时钟采样，lsd 的 76 个应用首次打开区间约 65.63–106.65 秒，340 个 ExtensionKit 扩展约 180.27–441.04 秒。与第 211 轮相比，扩展区间从 264.11 秒缩至 260.78 秒，主库 open 从 485.60 秒提前到 444.87 秒，SpringBoard 主线程恢复从 485.83 秒提前到 445.15 秒。扫描顺序摘要不同，单轮不能归因。launchd 首次 child-table-full 约 431.59 秒，全程 203 条，前 300 秒为零。后续优先查扩展扫描及主线程恢复后到 Setup 拉起的依赖。
 - 本机证据在 build/phase5a-all-213 下的 phase5a.json、acceptance.md、local-first-manual-300.json 和 build/merged213 下的 host.jsonl、milestones.log、binaries.json。未清理现场。
+
+## 2026-12-29 21:12:07 UTC+08:00 | P2 · 引入 iDroid iOS 服务配置与独立验收
+
+- 参考 tiann/iDroid f8799cc 的 launchdDisabledLabels，固定 163 项 iPhone 标签。24C69 现有安装清单匹配 161 项。通过新数据卷的 launchd disabled.plist 应用，固件、独立签名和 Setup 模式保持原样。复用卷检查配置一致性，不重写已有设置。
+- Phase 5A 采集器增加 --service-profile idroid，PowerShell 接口增加 -ServiceProfile idroid。默认 full。单独标记轻量模式，即便报告未列出禁用项也不能通过全服务交互验收。
+- test_phase5a.py 77 项、test_boot_acceptance.py 15 项通过。启动同机基线 build/p2/full1，等待实测。本提交仅覆盖服务清单，进程空闲退出和资源测量另记。

@@ -1,5 +1,11 @@
 # iDroid
 
+The iOS service policy in `ios-disabled.txt` is the iPhone `launchdDisabledLabels` list from
+[tools/fwprep/launchd.go](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L37-L257)
+at f8799cc5d0cb528124d74c1b725756ac34132455 (GPL, see LICENSE). Converted to one label per
+line on 2026-12-29. The iNT profile selects labels present in the supplied iOS inventory
+and uses the local launchd disabled database. It does not install Android daemons.
+
 Files from [tiann/iDroid](https://github.com/tiann/iDroid/tree/a64df1cec9600a74c423cf9f0f61a056b09be953) at a64df1cec9600a74c423cf9f0f61a056b09be953. See [LICENSE](LICENSE). Changes are listed below.
 
 - kernel/macho.h and tests/host/machotest.cpp provide the Mach-O command reader and its upstream regression tests. Replaced the compiler-specific memcpy builtin with standard C++ memcpy on 2026-12-15 for MSVC.

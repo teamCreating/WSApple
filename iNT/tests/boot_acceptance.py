@@ -522,7 +522,8 @@ def load_run_record(
     response_in_budget = (paint is not None and contact is not None and response is not None
                           and 0 <= paint <= contact <= response < max_paint_ms)
     disabled_jobs = report.get("disabledJobs") or {}
-    full_policy = not (disabled_jobs or report.get("disableMissingJobs") or report.get("preparedHomePrefs"))
+    profile = report.get("serviceProfile", "full")
+    full_policy = profile == "full" and not (disabled_jobs or report.get("disableMissingJobs") or report.get("preparedHomePrefs"))
     action = mono_raw.get("action")
     expected_action = "setup-swipe" if mode == "manual" else "settings-to-home"
     single_run_operable_pass = bool(single_run_graphics_pass and markers["operable"] and normal_clock
@@ -533,6 +534,7 @@ def load_run_record(
         "runId": folder.name,
         "folder": str(folder),
         "bootMode": mode,
+        "serviceProfile": profile,
         "pendingIpaState": resolved_pending_ipa_state,
         "ipaQueue": ipa_queue_summary,
         "clockDivisor": divisor,

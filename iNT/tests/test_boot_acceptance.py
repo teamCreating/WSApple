@@ -212,7 +212,8 @@ class BootAcceptanceTests(unittest.TestCase):
             log.write_text(raw)
             path = folder / "phase5a.json"
             report = json.loads(path.read_text())
-            for change in ({"disableMissingJobs": True}, {"disabledJobs": {"x": True}}, {"preparedHomePrefs": True}):
+            for change in ({"disableMissingJobs": True}, {"disabledJobs": {"x": True}}, {"preparedHomePrefs": True},
+                           {"serviceProfile": "idroid"}):
                 path.write_text(json.dumps(report | change))
                 self.assertFalse(load_run_record(folder)["singleRunPass"])
             report["windowPaint"]["version"] += 1

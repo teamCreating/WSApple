@@ -5,7 +5,8 @@ param(
     [string]$RustBin,
     [string]$IosSysroot,
     [string]$IosBuild = "$PSScriptRoot/../iNT/build",
-    [ValidateRange(2, 128)][int]$BootProcessLimit,
+    [ValidateRange(2, 224)][int]$BootProcessLimit,
+    [ValidateSet('full', 'idroid')][string]$ServiceProfile,
     [ValidateRange(1, [int]::MaxValue)][int]$BootTimeoutMs,
     [ValidateRange(1, [long]::MaxValue)][long]$BootInstructionLimit,
     [string]$BootDisplay,
@@ -65,7 +66,7 @@ if ($IosSysroot) {
 }
 if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
     $allowed = 'Suite', 'IosSysroot', 'IosBuild', 'Evidence', 'ExperimentGuestModel',
-               'BootProcessLimit', 'BootTimeoutMs', 'BootInstructionLimit', 'BootDisplay', 'BootWindow'
+               'BootProcessLimit', 'BootTimeoutMs', 'BootInstructionLimit', 'BootDisplay', 'BootWindow', 'ServiceProfile'
     foreach ($key in $PSBoundParameters.Keys) {
         if ($key -notin $allowed) { throw "Unexpected option for Phase5A: -$key" }
     }
@@ -73,6 +74,7 @@ if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
     if ($BootWindow -and !$BootDisplay) { throw '-BootWindow requires -BootDisplay.' }
     $options = @($system, '--host', $hostPath, '--evidence-dir', $Evidence)
     if ($BootProcessLimit) { $options += '--boot-process-limit', "$BootProcessLimit" }
+    if ($ServiceProfile) { $options += '--service-profile', $ServiceProfile.ToLowerInvariant() }
     if ($BootTimeoutMs) { $options += '--timeout-ms', "$BootTimeoutMs" }
     if ($BootInstructionLimit) { $options += '--instruction-limit', "$BootInstructionLimit" }
     if ($BootDisplay) { $options += '--display', $BootDisplay }
@@ -83,7 +85,7 @@ if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
     & $python -X utf8 -B "$PSScriptRoot/../iNT/tests/phase5a.py" @options
     exit $LASTEXITCODE
 }
-if ($BootProcessLimit -or $BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot options require Phase5A.' }
+if ($ServiceProfile -or $BootProcessLimit -or $BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot options require Phase5A.' }
 $options = @()
 if ($PSBoundParameters.ContainsKey('RoutingTrain')) {
     if ($Suite -eq 'Phase4' -or !$RoutingIpa -or !$RoutingTrain) {

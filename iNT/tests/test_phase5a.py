@@ -1701,6 +1701,32 @@ class BootEvidence(unittest.TestCase):
             panel.write_bytes(pixels)
             self.assertFalse(inspect()["verified"])
 
+    def test_idroid_profile_is_separate_from_setup_and_signed_registry(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        raw = plistlib.dumps({"LaunchDaemons": {
+            name: {"Label": "com.apple." + name, "Program": "/usr/libexec/" + name}
+            for name in ("pfd", "wifip2pd", "lsd", "notifyd", "SpringBoard", "purplebuddy.budd", "other")
+        }}, fmt=plistlib.FMT_BINARY)
+        config.write_bytes(raw)
+        code, report = self.run_collector("--boot-mode", "manual", "--service-profile", "idroid")
+        self.assertEqual(code, 0)
+        self.assertEqual(report["serviceProfile"], "idroid")
+        self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
+        self.assertEqual(set(report["disabledJobs"]), {"com.apple.pfd", "com.apple.wifip2pd"})
+        data = self.evidence / "var"
+        overrides = data / "db/com.apple.xpc.launchd/disabled.plist"
+        original = overrides.read_bytes()
+        self.assertEqual(plistlib.loads(original), dict.fromkeys(report["disabledJobs"], True))
+        self.assertEqual(phase5a.configure_services(self.root, data, "idroid", True), report["disabledJobs"])
+        with self.assertRaises(ValueError):
+            phase5a.configure_services(self.root, data, "full", True)
+        self.assertEqual(overrides.read_bytes(), original)
+        overrides.write_bytes(plistlib.dumps({}))
+        with self.assertRaises(ValueError):
+            phase5a.configure_services(self.root, data, "idroid", True)
+        self.assertEqual(config.read_bytes(), raw)
+
     def test_configd_override_tracks_extracted_program(self):
         label, program = "com.apple.configd", "/usr/libexec/configd"
         self.assertEqual(phase5a.SERVICES[label], program)
