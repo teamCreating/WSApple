@@ -1299,6 +1299,63 @@ static int mobileFramebuffer() {
     invalidWide = wide;
     invalidWide.bytesPerElement = 3;
     CHECK(!iuwp::validSurfaceLayout(invalidWide));
+    // CMPhoto uses symbols from plane zero as the keys of plane one.
+    for (uint32_t bytes : {1u, 2u}) {
+        const auto format = bytes == 1 ? iuwp::surface420f : iuwp::surfaceXf20;
+        const uint32_t pitch = 128 * bytes, luma = pitch * 96;
+        panel = {0xd3, 0x81000006};
+        intField("IOSurfaceWidth", 128);
+        intField("IOSurfaceHeight", 96);
+        intField("IOSurfacePixelFormat", format);
+        intField("IOSurfaceAllocSize", luma + luma / 2);
+        auto allocation = panel.size() - 2;
+        keyField("IOSurfacePlaneInfo");
+        auto array = panel.size();
+        panel.insert(panel.end(), {0x02000002, 0x01000006});
+        keyField("IOSurfacePlaneWidth"); panel.push_back(0x0c000002);
+        keyField("IOSurfacePlaneHeight"); panel.push_back(0x0c000004);
+        intField("IOSurfacePlaneOffset", 0);
+        intField("IOSurfacePlaneBytesPerElement", bytes);
+        intField("IOSurfacePlaneSize", luma);
+        intField("IOSurfacePlaneBytesPerRow", pitch);
+        panel[panel.size() - 3] |= 0x80000000;
+        panel.push_back(0x81000006);
+        auto chroma = panel.size();
+        uint32_t symbol = 12;
+        for (uint32_t value : {64u, 48u, luma, 2 * bytes, luma / 2, pitch}) {
+            panel.insert(panel.end(), {0x0c000000u | symbol, 0x04000040, value, 0});
+            symbol += symbol < 14 ? 1 : 2;
+        }
+        panel[panel.size() - 3] |= 0x80000000;
+        keyField("IOSurfacePreallocPages");
+        panel.push_back(0x8b000000);
+        CHECK(layout() && layout()->format == format && layout()->stride == pitch);
+        for (auto index : {allocation, array, chroma, chroma + 2, chroma + 6, chroma + 10,
+                           chroma + 14, chroma + 18, chroma + 22, panel.size() - 1}) {
+            panel[index] ^= 1;
+            CHECK(!layout());
+            panel[index] ^= 1;
+        }
+        std::vector<uint32_t> request{0, 1, 0, 1, 0, 0, uint32_t(panel.size() * 4)};
+        request.insert(request.end(), panel.begin(), panel.end());
+        request.insert(request.end(), {0, 0, 0, 0, 0x120, 0, 0, 0, 0, 0});
+        CHECK(!rpc(client, MIG_io_connect_method, request) && msg[8] == iuwp::IOSurfaceStore::bad && views.empty());
+        request[request.size() - 6] = 0xc68;
+        CHECK(!rpc(client, MIG_io_connect_method, request) && !msg[8] && msg[9] == 0x1b8 &&
+              msg[1] == 492 && msg[10 + 0x58 / 4] == 2 && views.size() == 2);
+        auto second = msg + 10 + 0x120 / 4;
+        CHECK(second[0] == 64 && second[2] == 48 && second[6] == luma &&
+              second[8] == pitch && second[10] == luma / 2 && second[12] == 0x01010000u + bytes * 2);
+        auto planarID = msg[16];
+        uint32_t findPlane[17]{0, 1, 4, 1, planarID};
+        findPlane[11] = 0x1b7;
+        CHECK(!rpc(client, MIG_io_connect_method, findPlane) && msg[8] == iuwp::IOSurfaceStore::bad);
+        findPlane[11] = 0x1b8;
+        CHECK(!rpc(client, MIG_io_connect_method, findPlane) && !msg[8] && msg[9] == 0x1b8 &&
+              msg[16] == planarID && msg[10 + 0x58 / 4] == 2);
+        CHECK(!surfaceTrap(5, planarID) && views.size() == 2);
+        CHECK(!surfaceTrap(5, planarID) && views.empty());
+    }
     for (auto index : {4, 5, 33, 39}) {
         auto saved = create[index];
         create[index] = index == 39 ? 0x11f : 1; // Parent, unknown format or insufficient capacity.

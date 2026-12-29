@@ -17,7 +17,11 @@ namespace iuwp {
 // All store operations run on the guest scheduler. Only backing leases outlive it.
 class IOSurfaceStore {
 public:
-    using Output = std::array<uint8_t, 0x120>;
+    static constexpr uint32_t singleSize = 0x120;
+    using Output = std::array<uint8_t, singleSize + 0x98>;
+    static uint32_t wireSize(const Output& out) {
+        return out[0x58] == 2 ? uint32_t(out.size()) : singleSize;
+    }
     struct Shared {
         std::shared_ptr<void> view;
         uint64_t address;
@@ -63,7 +67,7 @@ private:
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
             length > maxShared || length % page) return nullptr;
         auto h = static_cast<const Header*>(view.get());
-        if (h->tag != magic || !h->creator || !h->serial || !validSurfaceLayout(h->layout) ||
+        if (h->tag != magic || !h->creator || !h->serial || biPlanar(h->layout.format) || !validSurfaceLayout(h->layout) ||
             ((h->layout.allocSize + page - 1) & ~(page - 1)) != length - 2 * page) return nullptr;
         return h;
     }
@@ -156,6 +160,18 @@ private:
         put(out.data(), 0x48, p.format);
         put(out.data(), 0x60, 0x01010000u | p.bytesPerElement);
         put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
+        if (biPlanar(p.format)) {
+            put(out.data(), 0x58, 2u);
+            for (unsigned i = 0; i < 2; ++i) {
+                auto plane = out.data() + 0x88 + 0x98 * i;
+                put(plane, 0, uint64_t(p.width >> i));
+                put(plane, 8, uint64_t(p.height >> i));
+                put(plane, 0x18, uint64_t(i) * p.stride * p.height);
+                put(plane, 0x20, uint64_t(p.stride));
+                put(plane, 0x28, uint64_t(p.stride) * (p.height >> i));
+                put(plane, 0x30, 0x01010000u | (p.bytesPerElement << i));
+            }
+        }
     }
     template<class Guest>
     static constexpr bool maps = requires(Guest& g, uint64_t& base, uint32_t len, const std::shared_ptr<void>& owner) {
@@ -239,11 +255,11 @@ public:
     }
 
     // Selector 0. The dispatcher checks the parent scalar and reply capacity.
-    uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out) {
+    uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out, uint32_t capacity = sizeof(Output)) {
         if constexpr (!maps<decltype(guest)>) return unsupported;
         else {
             auto p = ioSurfaceLayout(serialized);
-            if (!p) return bad;
+            if (!p || capacity < (biPlanar(p->format) ? sizeof(Output) : singleSize)) return bad;
             const auto size = (p->allocSize + page - 1) & ~(page - 1);
             if (last == UINT32_MAX || entries.size() >= 256 ||
                 size + page > maxBytes - charged->load()) return noMemory;
@@ -251,7 +267,7 @@ public:
             auto& e = entries[n];
             if constexpr (requires(uint64_t& a) { guest.sharedSurface(a, size); }) {
                 const auto length = size + 2 * page;
-                if (length <= maxShared && length <= maxBytes - charged->load()) {
+                if (!biPlanar(p->format) && length <= maxShared && length <= maxBytes - charged->load()) {
                     uint64_t address = 0;
                     auto view = guest.sharedSurface(address, length);
                     if (view && address && !(uintptr_t(view.get()) % alignof(Header))) {
@@ -313,9 +329,12 @@ public:
         return 0;
     }
     // Selector 4 returns the same task's mapping, with another reference.
-    uint32_t lookup(uint32_t n, Output& out) {
+    uint32_t lookup(uint32_t n, Output& out, uint32_t capacity = sizeof(Output)) {
+        auto it = entries.find(n);
+        if (it == entries.end() || !it->second.held()) return missing;
+        if (capacity < (biPlanar(it->second.layout.format) ? sizeof(Output) : singleSize)) return bad;
         if (auto rc = retain(n)) return rc;
-        describe(entries.at(n), n, out);
+        describe(it->second, n, out);
         return 0;
     }
     uint32_t release(auto& guest, uint32_t n) {

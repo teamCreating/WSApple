@@ -14,6 +14,11 @@ inline constexpr uint32_t surfaceBGRA = 0x42475241;
 inline constexpr uint32_t surfaceW30R = 0x77333072;
 // IconServices renders into linear RGBA half-floats before compositing.
 inline constexpr uint32_t surfaceRGhA = 0x52476841;
+// Full-range bi-planar 4:2:0. Only private, contiguous CMPhoto buffers.
+inline constexpr uint32_t surface420f = 0x34323066, surfaceXf20 = 0x78663230;
+inline constexpr bool biPlanar(uint32_t format) {
+    return format == surface420f || format == surfaceXf20;
+}
 
 inline constexpr uint32_t surfaceElementSize(uint32_t format) {
     if (format == surfaceRGhA) return 8;
@@ -26,6 +31,13 @@ struct IOSurfaceLayout {
 };
 
 inline bool validSurfaceLayout(const IOSurfaceLayout& p) {
+    if (biPlanar(p.format)) {
+        const uint32_t bytes = p.format == surfaceXf20 ? 2 : 1;
+        return p.width && p.height && p.width <= 16384 && p.height <= 16384 &&
+               !((p.width | p.height) & 1) && !p.offset && p.bytesPerElement == bytes &&
+               p.stride >= p.width * bytes && p.stride <= 262144 && !(p.stride % (2 * bytes)) &&
+               uint64_t(p.stride) * (p.height + p.height / 2) == p.allocSize && p.allocSize <= (256u << 20);
+    }
     const auto bytes = surfaceElementSize(p.format);
     return p.width && p.height && p.width <= 16384 && p.height <= 16384 &&
            bytes && p.bytesPerElement == bytes && p.stride >= p.width * bytes &&
@@ -33,17 +45,18 @@ inline bool validSurfaceLayout(const IOSurfaceLayout& p) {
            uint64_t(p.stride) * p.height + p.offset <= p.allocSize && p.allocSize <= (256u << 20);
 }
 
-// Private, linear, single-plane only. Unknown keys could request a different layout,
+// Private, linear only. Unknown keys could request a different layout,
 // backing store or visibility. Validate the entire dictionary before allocating.
 inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> data) {
     enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name,
-                 CacheMode, MapCache, Casting, Region, Superbuffer, Protection, Count };
+                 CacheMode, MapCache, Casting, Region, Superbuffer, Protection, Planes, Prealloc, Count };
     constexpr std::array<std::string_view, Count> keys{
         "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
         "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
         "IOSurfaceElementWidth", "IOSurfaceElementHeight", "IOSurfaceIsGlobal", "IOSurfaceName",
         "IOSurfaceCacheMode", "IOSurfaceMapCacheAttribute", "IOSurfacePixelSizeCastingAllowed",
-        "IOSurfaceMemoryRegion", "IOSurfaceAllocateFromSuperbuffer", "IOSurfaceProtectionOptions"};
+        "IOSurfaceMemoryRegion", "IOSurfaceAllocateFromSuperbuffer", "IOSurfaceProtectionOptions",
+        "IOSurfacePlaneInfo", "IOSurfacePreallocPages"};
     std::array<std::optional<uint32_t>, Count> fields{};
     auto word = [&] {
         uint32_t v;
@@ -54,10 +67,59 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     if (data.size() < 8 || data.size() % 4 || word() != 0xd3) return std::nullopt;
     uint32_t root = word(), pairs = root & 0xffffff;
     if ((root >> 24) != 0x81 || pairs > Count) return std::nullopt;
-    // Number objects in preorder, excluding references. Only integer values
-    // may be reused. A reference to a key would repeat an existing key.
-    std::array<std::optional<uint32_t>, 1 + 2 * Count> numbers{};
+    // Number objects in preorder, excluding references. Two six-field
+    // dictionaries may reuse key symbols and integer objects across planes.
+    enum PlaneField { PW, PH, PO, PB, PS, PR, N };
+    constexpr std::array<std::string_view, N> planeKeys{
+        "IOSurfacePlaneWidth", "IOSurfacePlaneHeight", "IOSurfacePlaneOffset",
+        "IOSurfacePlaneBytesPerElement", "IOSurfacePlaneSize", "IOSurfacePlaneBytesPerRow"};
+    std::array<std::array<uint32_t, N>, 2> planes{};
+    constexpr unsigned maxObjects = 1 + 2 * Count + 2 * (1 + 2 * N);
+    std::array<std::optional<uint32_t>, maxObjects> numbers{};
+    std::array<uint8_t, maxObjects> symbols{};
     unsigned next = 1;
+    auto number = [&](uint32_t tag) -> std::optional<uint32_t> {
+        uint32_t kind = (tag >> 24) & 127, n = tag & 0xffffff;
+        if (kind == 12) return n < next ? numbers[n] : std::nullopt;
+        if (kind != 4 || (n != 8 && n != 16 && n != 32 && n != 64) || data.size() < 8)
+            return std::nullopt;
+        uint32_t value = word();
+        if (word() || (n < 32 && value >= (1u << n))) return std::nullopt;
+        return numbers[next++] = value;
+    };
+    auto readPlanes = [&] {
+        ++next; // array
+        for (unsigned i = 0; i < 2; ++i) {
+            if (data.size() < 4 || word() != ((i ? 0x81000000u : 0x01000000u) | N)) return false;
+            ++next;
+            unsigned seen = 0;
+            for (unsigned j = 0; j < N; ++j) {
+                if (data.size() < 8) return false;
+                uint32_t tag = word(), len = tag & 0xffffff, index;
+                if ((tag >> 24) == 12) {
+                    if (len >= next || !symbols[len]) return false;
+                    index = symbols[len] - 1;
+                } else {
+                    auto padded = (len + 3) & ~3u;
+                    if ((tag >> 24) != 8 || !len || padded > data.size() - 4 || data[len - 1]) return false;
+                    std::string_view key(reinterpret_cast<const char*>(data.data()), len - 1);
+                    auto pos = std::find(planeKeys.begin(), planeKeys.end(), key);
+                    if (pos == planeKeys.end()) return false;
+                    index = unsigned(pos - planeKeys.begin());
+                    symbols[next++] = uint8_t(index + 1);
+                    data = data.subspan(padded);
+                }
+                if (seen & (1u << index)) return false;
+                seen |= 1u << index;
+                tag = word();
+                if (bool(tag >> 31) != (j + 1 == N)) return false;
+                auto value = number(tag);
+                if (!value) return false;
+                planes[i][index] = *value;
+            }
+        }
+        return true;
+    };
     for (uint32_t i = 0; i < pairs; ++i) {
         if (data.size() < 8) return std::nullopt;
         uint32_t tag = word(), len = tag & 0xffffff, padded = (len + 3) & ~3u;
@@ -91,20 +153,17 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             data = data.subspan(bytes);
             fields[field] = 0;
             ++next;
-        } else if (field == Global || field == Casting) {
+        } else if (field == Planes) {
+            if (kind != 2 || n != 2 || !readPlanes()) return std::nullopt;
+            fields[field] = n;
+        } else if (field == Global || field == Casting || field == Prealloc) {
             // Permission to cast does not change the requested pixel layout.
-            if (kind != 11 || n > 1 || (field == Global && n)) return std::nullopt;
+            if (kind != 11 || n > 1 || (field != Casting && n)) return std::nullopt;
             fields[field] = n;
             ++next;
-        } else if (kind == 12) {
-            if (n >= next || !numbers[n]) return std::nullopt;
-            fields[field] = numbers[n];
         } else {
-            if (kind != 4 || (n != 8 && n != 16 && n != 32 && n != 64) || data.size() < 8)
-                return std::nullopt;
-            uint32_t value = word();
-            if (word() || (n < 32 && value >= (1u << n))) return std::nullopt;
-            fields[field] = numbers[next++] = value;
+            fields[field] = number(tag);
+            if (!fields[field]) return std::nullopt;
         }
     }
     // IconServices spells out the default allocation and protection.
@@ -115,6 +174,21 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     if (!data.empty() || !w || !h || w > 16384 || h > 16384 || !fields[Format] ||
         fields[ElemW].value_or(1) != 1 ||
         fields[ElemH].value_or(1) != 1) return std::nullopt;
+    if (fields[Planes]) {
+        if (!biPlanar(*fields[Format]) || fields[Stride] || fields[Bytes] ||
+            fields[Offset] || fields[Casting].value_or(0) || fields[Region]) return std::nullopt;
+        const uint32_t bytes = *fields[Format] == surfaceXf20 ? 2 : 1;
+        const auto pitch = planes[0][PR];
+        IOSurfaceLayout result{w, h, pitch, 0, *fields[Format], fields[Alloc].value_or(0), bytes};
+        if (!validSurfaceLayout(result)) return std::nullopt;
+        for (unsigned i = 0; i < 2; ++i) {
+            auto& p = planes[i];
+            if (p[PW] != (w >> i) || p[PH] != (h >> i) || p[PB] != (bytes << i) ||
+                p[PR] != pitch || p[PO] != i * pitch * h || p[PS] != pitch * p[PH]) return std::nullopt;
+        }
+        return result;
+    }
+    if (fields[Prealloc]) return std::nullopt;
     const auto bytes = surfaceElementSize(*fields[Format]);
     if (!bytes || fields[Bytes].value_or(bytes) != bytes) return std::nullopt;
     uint32_t stride = fields[Stride].value_or((w * bytes + 63) & ~63u);

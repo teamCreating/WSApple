@@ -249,18 +249,19 @@ public:
             return response(m, int32_t(IOSurfaceStore::unsupported));
         IOSurfaceStore::Output descriptor{};
         if (q.scalarCount != 1 || q.scalarCapacity || q.inputLength || q.outputLength ||
-            q.inlineCapacity < descriptor.size() || q.scalars[0] > UINT32_MAX ||
+            q.inlineCapacity < IOSurfaceStore::singleSize || q.scalars[0] > UINT32_MAX ||
             (q.selector == 0 ? q.scalars[0] != 0 : !q.input.empty())) return response(m, int32_t(IOSurfaceStore::bad));
         auto value = uint32_t(q.scalars[0]);
-        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor) :
+        auto kr = q.selector == 0 ? surfaces.create(guest, q.input, descriptor, q.inlineCapacity) :
                   q.selector == 34 ? surfaces.fromPort(guest, guest.surfacePort(value), descriptor) :
-                                     surfaces.lookup(value, descriptor);
+                                     surfaces.lookup(value, descriptor, q.inlineCapacity);
         if (kr) return response(m, int32_t(kr));
+        const auto size = IOSurfaceStore::wireSize(descriptor);
         pending = IOSurfaceStore::id(descriptor);
         if (!surfaces.holdReply(pending)) throw std::logic_error("missing IOSurface reply reference");
-        std::array<uint32_t, 4 + sizeof descriptor / 4> words{sizeof descriptor};
-        std::memcpy(words.data() + 1, descriptor.data(), descriptor.size());
-        return response(m, 0, words);
+        std::array<uint32_t, 4 + sizeof descriptor / 4> words{size};
+        std::memcpy(words.data() + 1, descriptor.data(), size);
+        return response(m, 0, std::span(words).first(4 + size / 4));
     }
     uint32_t swapEnd(IOObject& client, const IOMethodRequest& q, const IOSurfaceStore& surfaces) {
         using Store = IOSurfaceStore;
