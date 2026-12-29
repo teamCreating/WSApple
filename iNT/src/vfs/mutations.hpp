@@ -41,9 +41,18 @@ inline int error(DWORD code = GetLastError()) {
 // DOS devices are reserved even before an extension. Also reject the
 // superscript digits that Windows recognizes as serial/parallel ports.
 inline bool device(std::wstring_view name) {
-    std::wstring stem(name.substr(0, name.find(L'.')));
-    while (stem.ends_with(L' ')) stem.pop_back();
-    for (auto& c : stem) if (c >= L'a' && c <= L'z') c -= L'a' - L'A';
+    auto stem = name.substr(0, name.find(L'.'));
+    while (stem.ends_with(L' ')) stem.remove_suffix(1);
+    // Only fold possible device names. Keep non-ASCII code units intact,
+    // including the three superscript digits recognized below.
+    const auto n = stem.size();
+    if (n != 3 && n != 4 && n != 6 && n != 7) return false;
+    wchar_t folded[7];
+    for (size_t i = 0; i < n; ++i) {
+        auto c = stem[i];
+        folded[i] = c >= L'a' && c <= L'z' ? wchar_t(c - (L'a' - L'A')) : c;
+    }
+    stem = std::wstring_view(folded, n);
     if (stem == L"CON" || stem == L"NUL" || stem == L"PRN" || stem == L"AUX" ||
         stem == L"CONIN$" || stem == L"CONOUT$" || stem == L"CLOCK$") return true;
     return stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) &&
@@ -216,18 +225,23 @@ struct Path {
             wchar_t wide[255];
             int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, part.data(), int(part.size()), wide, 255);
             if (!n) return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG_ : EINVAL_;
-            leaf.assign(wide, n);
+            const std::wstring_view component(wide, size_t(n));
             if (systemData) {
-                if (leaf.find(sceneSeparator) != leaf.npos || sceneAlias(leaf)) return EACCES_;
-                if (sceneName(leaf, L':')) leaf[7] = sceneSeparator;
+                if (component.find(sceneSeparator) != component.npos || sceneAlias(component)) return EACCES_;
+                if (sceneName(component, L':')) wide[7] = sceneSeparator;
             }
-            if (!inbox::component(leaf) || device(leaf)) return EACCES_;
-            if (sep == relative.npos) return 0;
+            // Only the leaf outlives this iteration. open() validates each
+            // ancestor synchronously before issuing its relative NT open.
+            if (sep == relative.npos) {
+                if (!inbox::component(component) || device(component)) return EACCES_;
+                leaf.assign(component);
+                return 0;
+            }
             // Keep every ancestor open without FILE_SHARE_DELETE, including
             // home. A concurrent rename cannot redirect the next lookup.
             auto& child = chain.emplace_back();
             BY_HANDLE_FILE_INFORMATION info{};
-            if (int e = open(parent, leaf, FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE,
+            if (int e = open(parent, component, FILE_TRAVERSE, FILE_OPEN, FILE_DIRECTORY_FILE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, child.handle, info)) return e;
             if (check) {
                 const bool last = relative.find('/', sep + 1) == relative.npos;
