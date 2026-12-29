@@ -129,6 +129,8 @@ try {
         Invoke-BuildTool ./build/inbox.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/mutations.cpp -lntdll -lbcrypt -o build/mutations.exe
         Invoke-BuildTool ./build/mutations.exe
+        Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -municode -Isrc -Ithird_party/idroid tests/firmware_index.cpp -lbcrypt -o build/firmware-index.exe
+        Invoke-BuildTool ./build/firmware-index.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/volume.cpp -lntdll -o build/volume.exe
         Invoke-BuildTool ./build/volume.exe
         Invoke-BuildTool $zig c++ -std=c++20 -O2 -Wall -Wextra -Ithird_party/idroid tests/flock.cpp -o build/test-flock.exe

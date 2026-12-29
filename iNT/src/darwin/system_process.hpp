@@ -352,7 +352,7 @@ struct Startup {
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
-    uint64_t bootstrapWake = 0;
+    uint64_t bootstrapWake = 0, firmwareMapping = 0;
     uint32_t restoreEntryPriority = 0, privateWorkerTrace = 0;
 };
 
@@ -953,6 +953,7 @@ class Table {
     }
 
 public:
+    std::shared_ptr<FirmwareIndex> firmware;
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
     static constexpr uint32_t initAuditVersion = 1;
@@ -1417,6 +1418,9 @@ public:
             identityWriter.reset(writer);
             state.identityMapping = uintptr_t(writer);
         }
+        Handle index;
+        if (!application && firmware && firmware->handle()) index = duplicate(firmware->handle());
+        state.firmwareMapping = uintptr_t(index.get());
         auto trustHandle = trust ? duplicate(trust->handle()) : Handle{};
         if (!executableHandle || (trust && !trustHandle)) return {EAGAIN_, true};
         state.executable = uintptr_t(executableHandle.get());
@@ -1475,6 +1479,7 @@ public:
         if (panelWriter) inherited.push_back(panelWriter.get());
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
+        if (index) inherited.push_back(index.get());
         if (trustHandle) inherited.push_back(trustHandle.get());
         if (out) inherited.push_back(out.get());
         if (err) inherited.push_back(err.get());

@@ -112,6 +112,10 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     }
     selectMetalBundle(paths);
     prepareSystem(image, file, paths);
+    if (image.cache && paths.systemChildren) {
+        if (paths.init) paths.systemChildren->firmware = std::make_shared<FirmwareIndex>();
+        image.cache->shareNames(paths.systemChildren->firmware, paths.sysroot, paths.cache);
+    }
     if (!paths.systemPid) return run(image, file, args, paths);
     // Prepare the next address space before stopping the old engine. The
     // Windows worker, job membership and guest process identity survive exec.
@@ -168,6 +172,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                 return {ENOTSUP_, true};
             target.interpreter.clear();
             prepareSystem(next.image, next.bytes, target);
+            if (next.image.cache && target.systemChildren)
+                next.image.cache->shareNames(target.systemChildren->firmware, target.sysroot, target.cache);
         } catch (const std::runtime_error&) {
             return {8, true};
         }
@@ -328,7 +334,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
              (state.applicationChild || state.parent != 1 || !state.trustMapping)) ||
             length != sizeof state + fileBytes + state.textBytes) return 125;
         if (state.applicationChild) {
-            if (state.parent <= 1 || state.trustMapping || state.bootstrapName || state.pidMapping ||
+            if (state.parent <= 1 || state.firmwareMapping || state.trustMapping || state.bootstrapName || state.pidMapping ||
                 state.identityMapping || state.credentials.uid || state.auditVersion ||
                 state.networkMode > uint32_t(NetworkMode::client)) return 125;
         } else if (!state.parent || state.parent >= state.pid ||
@@ -361,6 +367,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
             BOOL inJob = FALSE;
             if (!IsProcessInJob(GetCurrentProcess(), nullptr, &inJob) || !inJob) return 125;
             paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)));
+            if (state.firmwareMapping)
+                paths.systemChildren->firmware = std::make_shared<FirmwareIndex>(
+                    reinterpret_cast<HANDLE>(state.firmwareMapping));
             if (state.graphics[0]) {
                 if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
                 paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);
