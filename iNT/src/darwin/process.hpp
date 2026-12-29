@@ -1795,6 +1795,16 @@ class Process {
     std::optional<int> childStatus(uint32_t pid, uint32_t* execVersion) {
         auto status = children ? children->status(pid, execVersion) : std::nullopt;
         if (status) ports.unwatch(pid);
+        else if (children && execVersion && *execVersion && canSetSystemSpawnPolicy()) {
+            // Register the committed identity before launchd receives NOTE_EXEC
+            // and reports the PID to RunningBoard.
+            children->observeProxyExec(pid, *execVersion, [&](BootAudit audit) {
+                const bool granted = ports.markForeground(audit);
+                if (ports.trace) std::fprintf(stderr, " foreground-exec=%u/%u granted=%d",
+                                              audit.pid, audit.version, int(granted));
+                return granted;
+            });
+        }
         return status;
     }
     Result signalChild(const Args& a, bool resume) {

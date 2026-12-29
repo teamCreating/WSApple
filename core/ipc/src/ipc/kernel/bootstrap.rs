@@ -146,10 +146,13 @@ impl Kernel {
         }
         audit.version = version;
         let proxy = worker.boot_proxy;
+        let mobile = worker.boot_image.role == boot_image::LaunchRole::MobileProxy;
         worker.boot_proxy = false;
         state.end_boot_image(task);
         if proxy {
             state.tasks.get_mut(&task).unwrap().boot_image.role = boot_image::LaunchRole::ProxyService;
+        } else if mobile {
+            state.tasks.get_mut(&task).unwrap().boot_image.role = boot_image::LaunchRole::MobileReplacement;
         }
         Ok(0)
     }
@@ -169,6 +172,9 @@ impl Kernel {
             (0, previous, _, _) if previous == gid && uid == gid => {
                 audit.uid = uid;
                 task.boot_proxy = false;
+                if uid == 501 {
+                    task.boot_image.role = boot_image::LaunchRole::MobileProxy;
+                }
             }
             _ => return Err(INVALID_RIGHT),
         }

@@ -856,6 +856,20 @@ inline Result processStart(HANDLE process, uint64_t& unixMicros) {
     return {0};
 }
 
+// Recheck the supervisor's own committed snapshot before publishing a
+// foreground grant. The worker has separately checked the full path,
+// category-16 launch policy, entitlements and the application container.
+inline bool foregroundReplacement(const QueryIdentity& image, uint32_t pid, uint32_t version) {
+    constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusPlatform | codesign::bootStatusValid;
+    if (!version || image.auditVersion != version || image.info.pid != pid || image.info.parentPid != 1 ||
+        image.info.credentials.uid != 501 || image.info.credentials.gid != 501 ||
+        (image.flags & required) != required) return false;
+    for (const auto& app : codesign::removableApplications)
+        if (app.hash == image.cdHash && ProcessImage::from({}, app.executable).name == image.image.name)
+            return true;
+    return false;
+}
+
 struct Child {
     Mounts::Membership membership;
     uint32_t pid, group, session, auditVersion;
@@ -869,6 +883,7 @@ struct Child {
     IdleExitSlot* idle = nullptr; // boot mapping, valid until wait4 retires this binding
     ProcUniqueInfo unique{};
     ProcessImage image{};
+    uint32_t reviewedExec = 0;
     // The process ID and parent are stable across exec. The image UUID,
     // command and audit version come from one committed identity generation.
     Result describe(const QueryIdentity& current, bool includeZombie, ProcShortInfo& brief,
@@ -1397,6 +1412,21 @@ public:
         info.observe(IdentityUpdates::load(updates->dirtyStatus), !exited && bool(record->suspendedThread));
         return info;
     }
+    template<class Grant>
+    void observeProxyExec(uint32_t pid, uint32_t version, Grant grant) {
+        auto record = child(pid);
+        if (!record || !record->signing.serviceProxy || !version || record->reviewedExec == version) return;
+        QueryIdentity image{};
+        if (signing(pid, image, SigningQuery::cdHash, true).error || image.auditVersion != version) return;
+        record->reviewedExec = version;
+        if (foregroundReplacement(image, pid, version) && grant(BootAudit{pid, 501, 501, version})) {
+            record->foregroundApplication = true;
+            if (job) workerRole(pid, spawn_abi::uiFocal);
+        } else if (record->foregroundApplication) {
+            record->foregroundApplication = false;
+            if (job) workerRole(pid, 0);
+        }
+    }
     std::optional<int> status(uint32_t pid, uint32_t* execVersion = nullptr) {
         auto record = child(pid);
         if (!record) return {};
@@ -1594,7 +1624,11 @@ public:
         }
         if (policy.daemonScheduling() && wantsBootstrap && !state.registeredBootstrap)
             return {ENOTSUP_, true};
-        if (auto unsupported = policy.unsupportedBehavior()) {
+        state.systemService = !application && state.parent == 1 && policy.systemService();
+        state.systemApplication = policy.systemApplication();
+        const bool proxy = state.systemService && !state.credentials.uid && !state.credentials.gid &&
+                           guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
+        if (auto unsupported = policy.unsupportedBehavior(proxy)) {
             if (trace) std::fprintf(stderr, " unsupported-spawn-policy=%s", unsupported);
             return {ENOTSUP_, true};
         }
@@ -1649,10 +1683,6 @@ public:
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
-        state.systemService = !application && state.parent == 1 && policy.systemService();
-        state.systemApplication = policy.systemApplication();
-        const bool proxy = state.systemService &&
-                           !audit.uid && !audit.gid && guest == "/usr/libexec/xpcproxy" && signing.serviceProxy;
         Handle panelWriter;
         std::array<gpu::Handle, 4> gpuHandles;
         if (graphics && !application && state.parent == 1 && (state.systemService || state.systemApplication))

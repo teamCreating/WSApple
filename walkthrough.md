@@ -4235,3 +4235,11 @@ Safari 与备忘录的 xpcproxy 已通过资源参数检查，进入容器验证
 第 223 轮复用测试数据，CPU 合成、客体时钟除以 4、网络关闭。首帧 243.235 秒，宿主峰值 99，私有工作集峰值 8.06 GiB，最低可用 10.26 GiB。末段同机编译，整机 CPU 含其他负载。主屏最终显示五个真实图标。设置可滑动、返回主屏并重新激活 PID 228，HomeScreenSettings.bundle 缺失使子页空白。备忘录与 Safari 均通过容器核验，前者缺 ICNoteEditorViewController.nib，后者出现 UIImage 返回空 CGImage 的异常。照片已越过模糊遮罩错误，仍因 section/item/subitem 均空触发断言。窗口已关闭，运行退出码 0，截图保留在 build/merged223。
 
 按 D27AP 24C69 实际文件布局在 phase5a.paths 补齐 38 个目录，含五个设置包及签名、NotesEditor 和 NotesUI 的 Base.lproj、照片及通讯录界面资源。Safari 的 19 份图集和本地化文件经完整提取流程的 SystemOS 覆盖卷回退获取。实提 310 个文件，已有 51 个逐字节一致，补充 259 个，不提交固件。171 项离线回归、21 项固件工具测试、签名及实卷应用核验、x64 编译均通过。尚需在新会话验证应用功能、小组件和壁纸。
+
+## 2026-12-30 03:09:30 UTC+08:00 · 在代理换像后由 launchd 核验前台身份并支持小组件的非界面代理
+
+第 224 轮首帧 283.016 秒，时钟除以 4，离线，CPU 合成。主屏最终五个图标齐全。设置子页可用，通知标记从关到开，系统写入 com.apple.springboard.plist 的 SBHomeScreenShowsBadgesInAppLibrary，返回主屏再激活后开关保留。备忘录读到编辑器 NIB 并显示欢迎页，未见继续按钮。Safari 可见起始页，未验证 HTTPS。电话仍在 0x100004a74 退出，照片仍因列表对象均空断言退出。截图位于 build/merged224。窗口已关闭，运行退出码为 0。
+
+RunningBoard 在收到 PID 后首次查询代理换像应用的任务名称返回 5，随后移除任务。WSM 现在区分经核验的代理降权和首次换像。父进程在报告 NOTE_EXEC 前匹配已提交的 CDHash、映像名、版本、UID/GID 和 PID，核准后才能发布前台身份，后续换像不继承授权。另按 XNU spawn_internal.h 的 APP_NONUI 语义，只允许已验签的 root 系统 xpcproxy 接受 0x200，不因此授予前台或扩展换像权限。
+
+IPC 核心 54 项、桥接 45 项、签名及实卷应用核验、x64 构建通过。前台身份与小组件代理变更在本轮之后完成，尚待实机验证。

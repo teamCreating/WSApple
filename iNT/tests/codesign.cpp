@@ -449,7 +449,13 @@ static bool checkSpawnPolicyLayout() {
     policy.crashBehavior = 0;
     policy.processType = 0x700;
     if (!policy.unsupportedBehavior()) return false;
+    policy.processType = appNonUi;
+    if (!policy.unsupportedBehavior() || policy.unsupportedBehavior(true) || policy.systemApplication()) return false;
+    policy.replace = true;
+    if (!policy.unsupportedBehavior(true)) return false;
+    policy.replace = false;
     policy.launchType = applicationLaunch;
+    if (!policy.unsupportedBehavior(true) || policy.systemApplication()) return false;
     policy.processType = daemonAdaptive;
     if (policy.systemApplication() || policy.proxyApplication()) return false;
     policy.processType = 0;
@@ -1746,6 +1752,27 @@ static bool checkIdleExit() {
 
 static bool checkChildLookup() {
     using namespace iuwp::system_process;
+    for (const auto& app : iuwp::codesign::removableApplications) {
+        QueryIdentity current{};
+        current.auditVersion = 343;
+        current.info.pid = 186;
+        current.info.parentPid = 1;
+        current.info.credentials.uid = current.info.credentials.gid = 501;
+        current.flags = iuwp::codesign::bootStatusSigned | iuwp::codesign::bootStatusPlatform |
+                        iuwp::codesign::bootStatusValid;
+        current.cdHash = app.hash;
+        current.image = ProcessImage::from({}, app.executable);
+        if (!foregroundReplacement(current, 186, 343) || foregroundReplacement(current, 186, 342) ||
+            foregroundReplacement(current, 187, 343)) return false;
+        current.cdHash[0] ^= 1;
+        if (foregroundReplacement(current, 186, 343)) return false;
+        current.cdHash = app.hash;
+        current.info.credentials.uid = 0;
+        if (foregroundReplacement(current, 186, 343)) return false;
+        current.info.credentials.uid = 501;
+        current.image.name[0] = 0;
+        if (foregroundReplacement(current, 186, 343)) return false;
+    }
     std::vector<Child> records;
     records.reserve(BootWorkers::capacity);
     auto matches = [&](uint32_t pid) {

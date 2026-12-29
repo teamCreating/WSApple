@@ -9,6 +9,8 @@ pub(super) enum LaunchRole {
     #[default]
     None,
     DirectMobile,
+    MobileProxy,
+    MobileReplacement,
     ProxyService,
     Foreground,
     TaskNameBroker,
@@ -66,7 +68,8 @@ impl State {
 
 impl Kernel {
     // Only the local supervisor can confirm a completed foreground launch.
-    // Match its full grant, including the initial audit version.
+    // Match its full grant, including the exact audit version. A mobile
+    // proxy can only be approved for its first committed replacement.
     pub fn mark_foreground(&self, parent: Id, audit: BootAudit) -> Kr<u32> {
         let mut state = self.state.lock().unwrap();
         let root = state.tasks.get(&parent).and_then(|task| task.boot_audit).ok_or(INVALID_RIGHT)?;
@@ -76,7 +79,7 @@ impl Kernel {
         }
         let child = state.tasks.values_mut().find(|task| {
             task.boot_system && task.boot_image.parent == Some(parent) && task.boot_audit == Some(audit)
-                && task.boot_image.role == LaunchRole::DirectMobile
+                && matches!(task.boot_image.role, LaunchRole::DirectMobile | LaunchRole::MobileReplacement)
         }).ok_or(INVALID_RIGHT)?;
         child.boot_image.role = LaunchRole::Foreground;
         Ok(0)

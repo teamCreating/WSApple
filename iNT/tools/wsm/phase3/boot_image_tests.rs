@@ -55,6 +55,24 @@ fn foreground(task: &mut Task, pid: u32) -> Option<(u32, [u32; 4])> {
 }
 
 #[test]
+fn mobile_proxy_needs_first_exec_and_supervisor_approval() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let port = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(port, port, 20), 0);
+    let (mut child, _) = proxy(&mut root, port, 0, 0, 0).unwrap();
+    assert_eq!(phase3_boot_drop_ids_v1(&mut child, 0, 501), 0);
+    assert_eq!(phase3_boot_drop_ids_v1(&mut child, 501, 501), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 2), 0);
+    assert_eq!(phase3_boot_exec(&mut child, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&child, 2, 501, 501, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 2), 0);
+    assert_eq!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 3), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 3), 0);
+    assert_eq!(phase3_boot_exec(&mut child, 4), 0);
+    assert_ne!(phase3_boot_mark_foreground_v1(&root, 2, 501, 501, 4), 0);
+}
+
+#[test]
 fn boot_bootstrap_foreground_requires_verified_proxy_exec_and_parent_approval() {
     let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
     let port = root.0.allocate(1).unwrap();
