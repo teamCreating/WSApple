@@ -1730,6 +1730,22 @@ int main(int argc, char** argv) {
         require(GetThreadPriority(thread) == original);
     }
     {
+        system_process::ManifestSamples samples;
+        const std::string app = "/Applications/A.app/Info.plist";
+        require(!samples.first("/Data/A.app/Info.plist"));
+        require(!samples.first("/Applications/A\n.app/Info.plist"));
+        require(!samples.first("/Applications/" + std::string(1024, 'A') + ".app/Info.plist"));
+        require(samples.first(app));
+        for (size_t i = 0; i < samples.limit + 1; ++i) require(!samples.first(app));
+        for (size_t i = 1; i < samples.limit; ++i) {
+            require(!samples.full());
+            require(samples.first("/System/Library/ExtensionKit/Extensions/" +
+                                  std::to_string(i) + ".appex/Info.plist"));
+        }
+        require(samples.full() && !samples.first("/Applications/B.app/Info.plist"));
+        require(system_process::ManifestSamples{}.first(app));
+    }
+    {
         using namespace system_process;
         Mounts::Signing signing{};
         signing.flags = codesign::bootStatusPlatform;

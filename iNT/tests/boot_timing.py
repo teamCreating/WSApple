@@ -152,6 +152,8 @@ def workers(folder, milestones):
                             lsd.setdefault(key, {}).setdefault(m[2].decode(errors="replace"), int(m[1]))
                         elif line.rstrip(b"\r\n") == b"metric-plist limit-reached":
                             lsd["manifestLimitReached"] = True
+                        elif line.rstrip(b"\r\n") == b"metric-plist allocation-failed":
+                            lsd["manifestAllocationFailed"] = True
                 elif provider and line.startswith(b"iUWPProviderRename "):
                     if m := PROVIDER_RENAME.fullmatch(line.rstrip()):
                         entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))

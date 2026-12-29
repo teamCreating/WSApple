@@ -43,12 +43,15 @@ class TimingTests(unittest.TestCase):
                 sample(44, "Other/C") + sample(45, "Extensions/A.appex/PlugIns/C") +
                 image.replace("version=61", "version=62").replace("uid=501", "uid=0") +
                 sample(46, "Extensions/C") + image.replace("version=61", "version=63") +
-                sample(47, "Extensions/A") + sample(48, "Extensions/D").rstrip())
+                sample(47, "Extensions/A") + "metric-plist allocation-failed\n" +
+                sample(48, "Extensions/D").rstrip())
             samples = analyze(root)["launchServices"]["7"]
             self.assertEqual(samples["61"]["extensionTicks"], {
                 base + "Extensions/A.appex": 41, base + "B.appex": 43})
             self.assertNotIn("extensionTicks", samples["62"])
             self.assertEqual(samples["63"]["extensionTicks"], {base + "Extensions/A.appex": 47})
+            self.assertTrue(samples["63"]["manifestAllocationFailed"])
+            self.assertNotIn("manifestLimitReached", samples["63"])
 
     def test_spawn_stages_require_a_complete_record(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -98,7 +98,7 @@ class Process {
     Files files;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
-    unsigned pendingManifestSamples = 0;
+    std::optional<system_process::ManifestSamples> manifestSamples;
     VnodeMonitor vnodes;
     Network network;
     struct Page {
@@ -1910,14 +1910,8 @@ class Process {
         auto read = copyPath(addr, path);
         if (read.error) return read;
         auto result = files.open(path, flags, metadata, dir, files.creationMode(mode));
-        if (pendingManifestSamples && !metadata && !result.error &&
-            ((path.starts_with("/Applications/") && path.ends_with(".app/Info.plist")) ||
-             (path.starts_with("/System/Library/ExtensionKit/") && path.ends_with(".appex/Info.plist"))) &&
-            path.size() <= 1024 && path.find_first_of("\r\n") == std::string::npos) {
-            std::fprintf(stderr, "metric-plist tick=%llu path=%s\n",
-                         (unsigned long long)idroid::commpage::absolute_time(), path.c_str());
-            if (!--pendingManifestSamples) std::fprintf(stderr, "metric-plist limit-reached\n");
-        }
+        if (manifestSamples && !metadata && !result.error && !manifestSamples->recordAndContinue(path))
+            manifestSamples.reset();
         if (!result.error && (flags & idroid::darwin::O_TRUNC_))
             vnodes.fileChanged(files, result.value, VnodeWatch::attributed);
         return result;
@@ -3939,7 +3933,7 @@ public:
                     idleWorkingSet.role != system_process::BootRole::display)
                     ports.enableIdleBootPolling();
                 if (system_process::bootMetrics() && idleWorkingSet.role == system_process::BootRole::launchServices)
-                    pendingManifestSamples = 2048;
+                    manifestSamples.emplace();
                 if ((ports.trace || system_process::bootMetrics()) && paths.systemPid)
                     std::fprintf(stderr, "system-image pid=%u parent=%u uid=%u gid=%u version=%u platform=%u path=%s\n",
                         ports.selfPid, paths.systemParent, credentials->uid, credentials->gid, paths.systemAuditVersion,

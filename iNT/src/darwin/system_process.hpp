@@ -15,7 +15,9 @@
 #include "kernel/commpage.h"
 #include <atomic>
 #include <chrono>
+#include <new>
 #include <psapi.h>
+#include <set>
 #include <type_traits>
 
 namespace iuwp::system_process {
@@ -59,6 +61,36 @@ inline bool bootMetrics() {
     }();
     return enabled;
 }
+
+// Per lsd image, never a source for guest file or index lookups. Reopening
+// one bundle must not consume the space for later first-open timestamps.
+class ManifestSamples {
+    std::set<std::string> paths;
+public:
+    static constexpr size_t limit = 2048;
+    bool first(const std::string& path) {
+        if (full() || path.size() > 1024 ||
+            !((path.starts_with("/Applications/") && path.ends_with(".app/Info.plist")) ||
+              (path.starts_with("/System/Library/ExtensionKit/") && path.ends_with(".appex/Info.plist"))) ||
+            path.find_first_of("\r\n") != std::string::npos) return false;
+        return paths.insert(path).second;
+    }
+    bool full() const { return paths.size() == limit; }
+    bool recordAndContinue(const std::string& path) noexcept {
+        try {
+            if (first(path)) {
+                std::fprintf(stderr, "metric-plist tick=%llu path=%s\n",
+                             (unsigned long long)idroid::commpage::absolute_time(), path.c_str());
+                if (full()) std::fprintf(stderr, "metric-plist limit-reached\n");
+            }
+            return !full();
+        } catch (const std::bad_alloc&) {
+            // The open already succeeded. Only stop the optional probe.
+            std::fprintf(stderr, "metric-plist allocation-failed\n");
+            return false;
+        }
+    }
+};
 
 // Keep the emulation thread responsive while a large boot is translating
 // many daemons at once. This scope ends before exec can reuse the thread.
