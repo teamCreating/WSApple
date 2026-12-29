@@ -359,10 +359,21 @@ static int exec_probe(long pid, int argc, char **argv, char **envp, char **apple
         struct proc_snapshot self, before;
         if (!read_proc_snapshot(1, "launchd", &self)) return 83;
         // The child's first open should reuse this descriptor after spawn.
+        // Suspend before registering so both execve and SETEXEC are observed
+        // even when the replacement exits immediately. Reap before enabling.
+        unsigned attrs[64] = {0x80};
+        word desc[18] = {sizeof attrs, (word)attrs};
         if (call(5, (word)"/dev/null", 1 | clofork, 0, 0, 0, 0) != 3 ||
-            spawn(&child, "/sbin/spawn-child", 0, args, env) || child != 2) return 31;
+            spawn(&child, "/sbin/spawn-child", desc, args, env) || child != 2) return 31;
+        struct proc_event watch = {child, -5, 1 | 8, 0, 123, 0xe4000000, 0, -1, {0}}, event;
+        if (register_worker() < 0 || poll_exit(&watch, &event) ||
+            call(37, child, 19, 0, 0, 0, 0)) return 106;
         if (call(7, child, (word)&status, 0, 0, 0, 0) != child) return 32;
         if (status != (43 << 8)) return status >> 8 ? status >> 8 : 42;
+        watch.flags = 4;
+        if (poll_exit(&watch, &event) != 1 || event.ident != child || event.filter != -5 ||
+            event.udata != 123 || event.flags != (0x8000 | 16 | 32) || event.fflags != 0xa4000000 ||
+            event.data != status || poll_exit(0, &event)) return 107;
         if (call(7, -1, (word)&status, 1, 0, 0, 0) != -10) return 33;
         long fd = call(5, (word)record, 0, 0, 0, 0, 0);
         if (fd < 0 || call(3, fd, (word)&before, sizeof before, 0, 0, 0) != sizeof before ||
@@ -549,6 +560,7 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
             ++token[5];
             if (!query_der_impl(1, -3, 3, token)) return 100;
         }
+        if (register_worker() < 0) return 108;
         for (unsigned i = 0; i < 3; ++i) {
             char stage[] = {(char)('0' + i), 0};
             char *args[] = {"before", stage, 0};
@@ -569,7 +581,10 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
                 token[5]++;
                 if (call(170, child, 0, (word)&flags, sizeof flags, (word)token, 0) != -3) return 104;
             }
-            if (call(37, child, 19, 0, 0, 0, 0)) return 91;
+            enum { add = 1, remove = 2, enable = 4, disable = 8, clear = 32, dispatch2 = 0x180 };
+            struct proc_event watch = {child, -5, add | disable | clear | dispatch2,
+                                       0x800008ff, 456, 0xe0000000, 0, -1, {0}}, event;
+            if (poll_exit(&watch, &event) || call(37, child, 19, 0, 0, 0, 0)) return 91;
             unsigned image = trusted && i == 2 ? 0 : i;
             int der_error = !trusted ? -22 : tampered && i == 1 ? -85 : 0;
             if (!identity_marker(stage[0], 'c', 0, timer) || !query_identity(child, identity_name(image), trusted) ||
@@ -579,9 +594,29 @@ static int exec_identity_probe(long pid, int argc, char **argv, char **envp) {
                 info[0] != child || info[1] != 1 || !(info[8] & 16) ||
                 !same((char*)(info + 4), image == 0 ? "identity-before" :
                       image == 1 ? "identity-after" : "identity-unsign")) return 105;
+            // The child waits for our marker. A second udata on this same
+            // loop was registered after the attempt and must see no history.
+            struct proc_event late = watch;
+            late.udata = 789;
+            late.flags = add | enable | clear | dispatch2;
+            if (poll_exit(&late, &event)) return 109;
+            late.flags = remove | enable | dispatch2;
+            if (poll_exit(&late, &event)) return 110;
+            // Re-adding the original disabled subscription keeps its boundary.
+            // Missing or rejected images stay on stage zero and signal nothing.
+            watch.flags = add | enable | clear | dispatch2;
+            if (poll_exit(&watch, &event) != (image ? 1 : 0)) return 111;
+            if (image && (event.ident != child || event.filter != -5 || event.udata != 456 ||
+                          event.flags != (clear | dispatch2) || event.data ||
+                          event.fflags != 0x20000000)) return 112;
+            watch.flags = enable | dispatch2;
+            if (poll_exit(&watch, &event)) return 113;
             if (!identity_marker(stage[0], 'p', 1, timer)) return 92;
             if (call(7, child, (word)&status, 0, 0, 0, 0) != child || status ||
                 call(169, child, 0, (word)&status, sizeof status, 0, 0) != -3) return 93;
+            if (poll_exit(0, &event) != 1 || event.ident != child || event.filter != -5 ||
+                event.udata != 456 || event.flags != (dispatch2 | clear | 16 | 0x8000) ||
+                event.fflags != 0x80000000 || event.data || poll_exit(0, &event)) return 114;
         }
         return 0;
     }

@@ -221,7 +221,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         pending.reset();
         if (paths.systemBootstrap && !SessionIpc::bootExec(*paths.systemBootstrap, paths.systemAuditVersion))
             throw std::runtime_error("cannot advance inherited bootstrap audit version");
-        if (paths.systemIdentity) paths.systemIdentity->publish(paths.signing, paths.systemAuditVersion,
+        if (paths.systemIdentity) paths.systemIdentity->publishExec(paths.signing, paths.systemAuditVersion,
             system_process::shortInfo(paths.systemPid, paths.systemParent, paths.systemGroup,
                                       paths.systemSession, paths.executableName, paths.credentials));
     }

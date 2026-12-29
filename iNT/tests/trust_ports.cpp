@@ -1983,6 +1983,33 @@ static int bootStatuses() {
         bytes.resize(256);
         CHECK(!task->poll(active, bytes, aux) && !std::memcmp(bytes.data() + 20, message + 5, 4));
         CHECK(task->bootStatuses(ports, counts, 4) && !counts[2] && counts[3] && !counts[6] && counts[7]);
+        // Hold the first frame across a timeout, scratch reuse and a full-size
+        // transfer. Exercise both the local root and the private worker pipe.
+        std::vector<uint8_t> held, heldAux;
+        for (uint32_t length : {128u, 24u, 1024u, 32764u, 32768u, 65536u, 28u}) {
+            const uint32_t header[]{19, length, active, 0, 0, 123 + length};
+            std::vector<uint8_t> wire(length, uint8_t(length / 4 + 7));
+            std::memcpy(wire.data(), header, sizeof header);
+            std::vector<uint8_t> sentAux(length == 128 ? 1024 : 0, 0x5a);
+            if (!sentAux.empty()) {
+                const uint32_t auxHeader[]{uint32_t(sentAux.size()), 0};
+                std::memcpy(sentAux.data(), auxHeader, sizeof auxHeader);
+            }
+            CHECK(!task->send(wire, sentAux, 0));
+            std::vector<uint8_t> frame, receivedAux;
+            CHECK(!task->pollQueued(active, frame, receivedAux));
+            CHECK(frame.size() == length && receivedAux == sentAux);
+            CHECK(!std::memcmp(frame.data() + 4, &length, 4));
+            CHECK(task->lastBootAudit().pid == (task == &root ? 1u : 42u));
+            CHECK(!std::memcmp(frame.data() + 20, wire.data() + 20, length - 20));
+            if (length == 128) {
+                held = std::move(frame);
+                heldAux = std::move(receivedAux);
+            }
+            CHECK(task->pollQueued(active, frame, receivedAux) == idroid::ipc::MACH_RCV_TIMED_OUT);
+            CHECK(held.size() == 128 && held[24] == 39 && held.back() == 39);
+            CHECK(heldAux.size() == 1024 && heldAux[8] == 0x5a && heldAux.back() == 0x5a);
+        }
         CHECK(!task->call(SessionIpc::release, active));
         CHECK(task->bootStatuses(ports, counts, 4) && !counts[3] && !counts[7]);
     }

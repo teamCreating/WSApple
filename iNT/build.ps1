@@ -61,6 +61,11 @@ try {
             $pollTest = "build/$architecture/unicorn_budget.exe"
             Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_budget.c "build/$architecture/unicorn.a" -o $pollTest
             Invoke-BuildTool "./$pollTest"
+            if ($architecture -eq 'x64') {
+                $branchTest = "build/$architecture/unicorn_indirect.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_indirect.c "build/$architecture/unicorn.a" -o $branchTest
+                Invoke-BuildTool "./$branchTest"
+            }
         }
     }
     Build-TranslatedHost x64 x86_64-windows-gnu build/iuwp.exe

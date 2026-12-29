@@ -1701,7 +1701,9 @@ public:
         return result.error ? result : Result{ENOENT_, true};
     }
 
-    Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr) {
+    enum class ExecuteProbe { required, unusedByAttributes };
+    Result stat(uint64_t fd, idroid::darwin::stat64_& out, BootMemory::FileOwner* key = nullptr,
+                ExecuteProbe probe = ExecuteProbe::required) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         auto h = files.at(fd).handle;
@@ -1765,7 +1767,8 @@ public:
         // Windows extraction loses POSIX execute bits. Identify runnable
         // thin binaries on the immutable system mount. The launch path
         // still validates the full image, signature and launch constraints.
-        if (!standard.Directory && readOnlyMount(fd) && mounts.systemMode() && standard.EndOfFile.QuadPart >= 32) {
+        if (!standard.Directory && probe == ExecuteProbe::required && readOnlyMount(fd) &&
+            mounts.systemMode() && standard.EndOfFile.QuadPart >= 32) {
             using namespace idroid::macho;
             auto input = ReOpenFile(h, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
             if (input != INVALID_HANDLE_VALUE) {

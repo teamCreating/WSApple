@@ -1760,13 +1760,15 @@ class Process {
         return result;
     }
 
-    bool hasChild(uint32_t pid) { return children && children->has(pid); }
+    bool hasChild(uint32_t pid, uint32_t* execVersion) {
+        return children && children->has(pid, execVersion);
+    }
     std::shared_ptr<void> peerExitHandle(uint32_t pid) {
         if (!children || !ports.canWatchPeerExit(pid)) return {};
         return children->peerExitHandle(pid);
     }
-    std::optional<int> childStatus(uint32_t pid) {
-        auto status = children ? children->status(pid) : std::nullopt;
+    std::optional<int> childStatus(uint32_t pid, uint32_t* execVersion) {
+        auto status = children ? children->status(pid, execVersion) : std::nullopt;
         if (status) ports.unwatch(pid);
         return status;
     }
@@ -1924,12 +1926,13 @@ class Process {
         using namespace idroid::darwin;
         if (a[2] & ~1ull || a[3]) return Result{ENOTSUP_, true};
         if (!children) return Result{ECHILD_, true};
-        return children->wait(int32_t(a[0]), groupId, bool(a[2]), [&](uint32_t pid, int status) {
+        auto reap = [&](uint32_t pid, int status, uint32_t execVersion) {
             if (a[1] && !copyOut(a[1], &status, sizeof status)) return false;
-            work.childExited(pid, status);
+            work.childExited(pid, status, execVersion);
             ports.unwatch(pid);
             return true;
-        });
+        };
+        return children->wait(int32_t(a[0]), groupId, bool(a[2]), reap);
     }
 
     Result openFile(uint64_t addr, uint32_t flags, bool metadata = false,
@@ -1937,6 +1940,11 @@ class Process {
         std::string path;
         auto read = copyPath(addr, path);
         if (read.error) return read;
+        return openCopiedPath(path, flags, metadata, dir, mode);
+    }
+
+    Result openCopiedPath(const std::string& path, uint32_t flags, bool metadata,
+                          int32_t dir, uint32_t mode) {
         auto result = files.open(path, flags, metadata, dir, files.creationMode(mode));
         if (manifestSamples && !metadata && !result.error && !manifestSamples->recordAndContinue(path))
             manifestSamples.reset();
@@ -1962,9 +1970,9 @@ class Process {
     }
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
-                      BootMemory::GroupAcl* acl = nullptr) {
+                      BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required) {
         BootMemory::FileOwner key{};
-        auto result = files.stat(fd, data, &key);
+        auto result = files.stat(fd, data, &key, probe);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
         // Untracked data files project the querying user's IDs. Explicit
         // shared ownership below always overrides this default.
@@ -2137,14 +2145,18 @@ class Process {
 
     Result statFile(uint64_t source, uint64_t buffer, bool byPath, int32_t dir = idroid::darwin::AT_FDCWD_,
                     bool noFollow = false, BootMemory::GroupAcl* acl = nullptr) {
+        Result file{source};
         if (byPath && noFollow && files.hasSystemData()) {
             std::string path;
             if (auto result = copyPath(source, path); result.error) return result;
             idroid::darwin::stat64_ link{};
             if (files.timezoneLinkStatus(path, link))
                 return copyOut(buffer, &link, sizeof link) ? Result{0} : Result{idroid::darwin::EFAULT_, true};
+            // Resolve the same guest bytes inspected for a virtual link.
+            file = openCopiedPath(path, 0, true, dir, 0);
+        } else if (byPath) {
+            file = openFile(source, 0, true, dir);
         }
-        auto file = byPath ? openFile(source, 0, true, dir) : Result{source};
         if (file.error) return file;
         idroid::darwin::stat64_ data{};
         auto result = fileStatus(file.value, data, nullptr, acl);
@@ -2296,12 +2308,16 @@ class Process {
         if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
             (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
+        // Only these fields consume execute bits. Other records still need
+        // the file type, owner, ACL checks and the normal handle queries.
+        const auto probe = (attrs.common & (mode | userAccess)) ?
+            Files::ExecuteProbe::required : Files::ExecuteProbe::unusedByAttributes;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             // All mounts reject reparse points, including in parent components.
             auto fd = files.open(requested, 0, true, dir);
             if (fd.error) return fd;
             stat64_ info{};
-            auto result = fileStatus(fd.value, info);
+            auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
             if (result.error) {
                 files.close(fd.value);
                 return result;

@@ -89,6 +89,17 @@ private:
         int64_t bytes = 0;
         bool gone = false, eof = false;
         bool network() const { return event.filter == -1 || event.filter == -2 || event.filter == -13; }
+        void observeExec(uint32_t version) {
+            if (!(event.fflags & noteExec)) return;
+            if (version && version != observed) {
+                observed = version;
+                pending |= noteExec;
+            }
+            if (pending & noteExec) {
+                event.data = 0;
+                active = true;
+            }
+        }
         void exited(int status) {
             // XNU filt_procevent records the raw wait status under NOTE_PDATAMASK.
             // Keep subscription bits separate from observed child transitions.
@@ -369,14 +380,15 @@ private:
             return 0;
         }
         if (e.filter == proc && (e.flags & add)) {
-            // launchd subscribes to all three transitions together. The child
-            // table currently exposes exits only, so require NOTE_EXIT.
+            // Keep the existing NOTE_EXIT requirement. launchd also requests
+            // NOTE_FORK; no fork transition is inferred from a spawn or exec.
             if (!(e.fflags & noteExit) || (e.fflags & ~(noteExit | noteFork | noteExec | noteExitStatus)))
                 return ENOTSUP_;
             if ((e.flags & vanished) && (e.flags & dispatch2) != dispatch2) return EINVAL_;
             if (e.ident > INT32_MAX) return ESRCH_;
             std::shared_ptr<void> peer;
-            if (!p.hasChild(uint32_t(e.ident))) {
+            uint32_t version = 0;
+            if (!p.hasChild(uint32_t(e.ident), (e.fflags & noteExec) ? &version : nullptr)) {
                 // BSProcessDeathWatcher also subscribes to a signed sibling.
                 // Only a parent may ask for a wait status or other transitions.
                 if (e.fflags != noteExit || !(peer = p.peerExitHandle(uint32_t(e.ident)))) return ESRCH_;
@@ -387,6 +399,13 @@ private:
             if (!qos(e.qos)) e.qos = manager;
             Note note{e, enabled, false, false, loop};
             note.peerExit = std::move(peer);
+            if (e.fflags & noteExec) {
+                // New subscriptions start at the committed image. EV_ADD on
+                // the same live knote must preserve an unconsumed transition.
+                const bool continuing = it != notes.end() && !it->deleting && (it->event.fflags & noteExec);
+                note.observed = continuing ? it->observed : version;
+                if (continuing) note.pending = it->pending & noteExec;
+            }
             note.deadline = Clock::now();
             if (it == notes.end()) notes.push_back(note);
             else *it = note;
@@ -543,8 +562,13 @@ private:
             if (n.peerExit) {
                 if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
                 else n.deadline = Clock::now() + std::chrono::milliseconds(16);
-            } else if (auto status = p.childStatus(uint32_t(n.event.ident))) n.exited(*status);
-            else n.deadline = Clock::now() + std::chrono::milliseconds(4);
+            } else {
+                uint32_t version = 0;
+                auto status = p.childStatus(uint32_t(n.event.ident), (n.event.fflags & noteExec) ? &version : nullptr);
+                n.observeExec(version);
+                if (status) n.exited(*status);
+                else if (!n.active) n.deadline = Clock::now() + std::chrono::milliseconds(4);
+            }
         }
         if (n.network() && n.enabled && !n.deleting) {
             if (n.gone) return true;
@@ -597,9 +621,12 @@ private:
 
 public:
     // wait4 can reap the child before the queue is serviced or re-enabled.
-    void childExited(uint32_t pid, int status) {
-        for (auto& n : notes)
-            if (n.event.filter == proc && !n.peerExit && n.event.ident == pid && !n.deleting) n.exited(status);
+    void childExited(uint32_t pid, int status, uint32_t execVersion) {
+        for (auto& n : notes) {
+            if (n.event.filter != proc || n.peerExit || n.event.ident != pid || n.deleting) continue;
+            n.observeExec(execVersion);
+            n.exited(status);
+        }
     }
 
     void closeDescriptor(uint64_t fd) {

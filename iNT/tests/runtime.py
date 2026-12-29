@@ -168,10 +168,14 @@ class Runtime(unittest.TestCase):
         guest = window(BUILD / "hello")
         self.assertEqual((guest.returncode, guest.stdout, guest.stderr),
                          (42, b"Hello from ARM64 iOS!\n", b""))
-        for option, value in (("--timeout-ms", "30"), ("--instruction-limit", "100")):
-            guest = window(option, value, BUILD / "traps", "loop")
-            self.assertEqual(guest.returncode, 125)
-            self.assertIn(b"execution budget", guest.stderr)
+        for options, expected in (
+            (("--timeout-ms", "30", "--instruction-limit", "1000000000000"), b"execution deadline"),
+            (("--instruction-limit", "100"), b"execution budget"),
+        ):
+            with self.subTest(options=options):
+                guest = window(*options, BUILD / "traps", "loop")
+                self.assertEqual(guest.returncode, 125)
+                self.assertIn(expected, guest.stderr)
 
     def test_window_and_capture_are_exclusive(self):
         for flag, value in (("--frame", "out.bmp"), ("--tap", "0.5,0.5"), ("--wait-frames", "1")):
@@ -233,7 +237,7 @@ class Runtime(unittest.TestCase):
         p = subprocess.run([HOST, "--timeout-ms", "30", "--instruction-limit",
                             "1000000000000", BUILD / "traps", "loop"], capture_output=True, timeout=5)
         self.assertEqual(p.returncode, 125)
-        self.assertIn(b"execution budget", p.stderr)
+        self.assertIn(b"execution deadline", p.stderr)
 
     def test_invalid_display(self):
         for spec in ("0x800", "10x-2", "800x600@", "30x40junk", "800x600@inf"):

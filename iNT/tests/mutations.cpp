@@ -24,6 +24,20 @@ static std::string bytes(const fs::path& file) {
 }
 
 int main() {
+    // Test the DOS stem independently of inbox::component. The first
+    // dot terminates the stem and only trailing ASCII spaces are removed.
+    for (auto name : {L"CoN"sv, L"Nul .txt"sv, L"pRn..x"sv, L"Aux  .dir"sv,
+                      L"cOnIn$"sv, L"cOnOuT$ .a.b"sv, L"Clock$"sv, L"COM0"sv,
+                      L"LPT9"sv, L"cOm¹.ext"sv, L"lPt² .log"sv, L"COM³"sv})
+        CHECK(mutations::device(name));
+    for (auto name : {L""sv, L"."sv, L"   .txt"sv, L".con"sv, L" NUL"sv, L"NUL\t"sv,
+                      L"con\0.x"sv, L"con\u00a0.txt"sv, L"CONIN"sv, L"CONOUT$x"sv,
+                      L"clock"sv, L"COM10"sv, L"LPT"sv, L"COM⁴"sv, L"LPT１"sv,
+                      L"ＣON"sv, L"cön"sv, L"Info.plist"sv})
+        CHECK(!mutations::device(name));
+    CHECK(mutations::device(L"nUL" + std::wstring(252, L' ')));
+    CHECK(!mutations::device(std::wstring(255, L'a')));
+
     auto root = fs::temp_directory_path() / (L"iUWP-Mutations-" + std::to_wstring(GetCurrentProcessId()) +
                                              L"-" + std::to_wstring(GetTickCount64()));
     CHECK(fs::create_directory(root));
@@ -68,6 +82,15 @@ int main() {
         // resolving it and creating or replacing a child.
         mutations::Path pinned;
         CHECK(pinned.resolve(home, "folder/child") == 0);
+        CHECK(pinned.leaf == L"child");
+        for (auto invalid : {"NUL.dat/missing", "clock$ /missing", "LPT².log/missing",
+                             "folder/../missing", "folder/COM0/sub", "folder/name /sub"}) {
+            mutations::Path bad;
+            CHECK(bad.resolve(home, invalid) == EACCES_);
+        }
+        mutations::Path unicode;
+        CHECK(unicode.resolve(home, "folder/长文件名称-文档.txt") == 0);
+        CHECK(unicode.leaf == L"长文件名称-文档.txt");
         CHECK(!MoveFileW((home / "folder").c_str(), (root / "away").c_str()));
         CHECK(!fs::exists(root / "away"));
     }
@@ -123,6 +146,8 @@ int main() {
         CHECK(dataMkdir(home, path, true) == EACCES_);
     }
     CHECK(!dataMkdir(home, scene, true));
+    CHECK(dataMkdir(home, "sceneID:com.apple.Preferences-default/child", true) == 0);
+    CHECK(dataRmdir(home, "sceneID:com.apple.Preferences-default/child", true) == 0);
     CHECK(dataMkdir(home, "sceneID:com.apple.Preferences-default/child:stream", true) == EACCES_);
     CHECK(!dataRmdir(home, scene, true));
     CHECK(fs::is_empty(home));

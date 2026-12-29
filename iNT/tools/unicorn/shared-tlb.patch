@@ -36,3 +36,30 @@
          unsigned int i;
          /* The main TLB is direct mapped. Visit only the slots for
           * pages covered by the new TB, including a possible second page.
+--- a/qemu/accel/tcg/cputlb.c
++++ b/qemu/accel/tcg/cputlb.c
+@@ -784,18 +784,18 @@ void tlb_set_dirty(CPUState *cpu, target_ulong vaddr)
+     struct uc_struct *uc = cpu->uc;
+ #endif
+     CPUArchState *env = cpu->env_ptr;
+-    int mmu_idx;
++    uint16_t modes;
+
+     // assert_cpu_is_self(cpu);
+
+     vaddr &= TARGET_PAGE_MASK;
+-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
+-        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr), vaddr);
+-    }
+-
+-    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++    /* A fill sets the mode bit before installing any translation. A full
++     * flush of that mode empties both its main and victim tables. */
++    for (modes = env_tlb(env)->c.dirty; modes; modes &= modes - 1) {
++        int mmu_idx = ctz32(modes);
+         int k;
++        tlb_set_dirty1_locked(tlb_entry(env, mmu_idx, vaddr), vaddr);
+         for (k = 0; k < CPU_VTLB_SIZE; k++) {
+             tlb_set_dirty1_locked(&env_tlb(env)->d[mmu_idx].vtable[k], vaddr);
+         }
+     }
