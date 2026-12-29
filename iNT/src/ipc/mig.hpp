@@ -851,12 +851,12 @@ public:
             if (request.size() != 72 || field<uint32_t>(request.data() + 24) != 0 ||
                 field<uint32_t>(request.data() + 28) != 1) return response(m, badArguments);
             const auto q = field<IuwpGpuRequest>(request.data() + 32);
-            const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect;
-            const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect;
+            const bool inputPixels = q.op == IuwpDraw || q.op == IuwpWriteAspect || q.op == IuwpDispatch;
+            const bool outputPixels = q.op == IuwpDraw || q.op == IuwpReadAspect || q.op == IuwpDispatch;
             const bool usesPixels = inputPixels || outputPixels;
             const bool surface = q.op == IuwpSurfaceAttachment;
             const size_t size = size_t(q.width) * q.height * 4;
-            if (q.op < IuwpLibrary || q.op > IuwpDrawRetire || q.length > IUWP_GPU_LIBRARY_LIMIT ||
+            if (q.op < IuwpLibrary || q.op > IuwpDispatch || q.length > IUWP_GPU_LIBRARY_LIMIT ||
                 bool(q.length) != bool(q.data) || q.data > UINT64_MAX - q.length ||
                 q.width > IUWP_GPU_MAX_DIMENSION || q.height > IUWP_GPU_MAX_DIMENSION ||
                 size > IUWP_GPU_MAX_BYTES ||

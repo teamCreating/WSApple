@@ -16,6 +16,7 @@ use reims_vgpu_vulkan::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+mod compute;
 
 // The runtime resolves Vulkan timestamps before its completion callbacks.
 // A queued combined submission can finish after its host frame marker.
@@ -838,7 +839,7 @@ impl Client {
         if let Some(group) = &self.group {
             let update = op == 10 && a != 0 && matches!(self.objects.get(&a),
                 Some(Object::StageBuffer(buf, _)) if group.stage_reads.contains(&(Arc::as_ptr(buf) as usize)));
-            if matches!(op, 4 | 5 | 7 | 8) || update || group.passes >= 32
+            if matches!(op, 4 | 5 | 7 | 8 | 17) || update || group.passes >= 32
                 || group.bytes + data.len() > SAMPLE_CHUNK
             {
                 self.flush_group()?;
@@ -880,6 +881,10 @@ impl Client {
             }
             return Some(a);
         }
+        if op == 17 {
+            let Object::Compute(state) = self.objects.get(&a)? else { return None; };
+            return compute::dispatch(state, &mut self.queue, b, data, output?.2);
+        }
         if op == 11 && b != 0 && data.is_empty() {
             let Object::Compute(state) = self.objects.get(&a)? else {
                 return None;
@@ -888,6 +893,7 @@ impl Client {
                 1 => state.max_total_threads_per_threadgroup(),
                 2 => state.thread_execution_width(),
                 3 => state.static_threadgroup_memory_length(),
+                4..=7 => u64::from(compute::masks(state)?[(b - 4) as usize]),
                 _ => return None,
             };
             // Reserve zero for a rejected query, including stale handles.
@@ -1617,7 +1623,7 @@ pub unsafe extern "C" fn wsm_reims_command_v1(
         } else {
             unsafe { std::slice::from_raw_parts(input, len as usize) }
         };
-        let output = if matches!(op, 4 | 7 | 8) {
+        let output = if matches!(op, 4 | 7 | 8 | 17) {
             if pixels.is_null() {
                 return None;
             }

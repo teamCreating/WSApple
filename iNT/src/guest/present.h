@@ -36,11 +36,16 @@
 enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
        IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment,
-       IuwpDrawQueued, IuwpDrawStatus, IuwpDrawRetire };
+       IuwpDrawQueued, IuwpDrawStatus, IuwpDrawRetire, IuwpDispatch };
 // Pipeline creation with b=0 and no descriptor bytes takes a kernel in a.
 // Pipeline queries with nonzero b return value+1 (zero means failure).
 enum { IuwpPipelineInfo = IuwpFragmentTextures, IuwpMaxThreads = 1,
-       IuwpExecutionWidth, IuwpStaticThreadgroupBytes };
+       IuwpExecutionWidth, IuwpStaticThreadgroupBytes, IuwpComputeBuffers,
+       IuwpComputeBufferWrites, IuwpComputeTextures, IuwpComputeTextureWrites };
+// Dispatch a=state, b=0 threads or 1 groups. Six grid/group dimensions
+// precede the bindings. The shared pixel arena holds their bytes in order.
+enum { IuwpComputeBuffer = 1, IuwpComputeTexture, IuwpComputeMemory };
+typedef struct { uint32_t kind, index, length, format, width, height; } IuwpComputeBinding;
 typedef struct {
     uint64_t data, pixels;
     uint32_t op, a, b, length, width, height;

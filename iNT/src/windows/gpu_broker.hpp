@@ -174,7 +174,8 @@ public:
             return {bridge.submit(transfer.get(), q.op == upload ? IuwpWriteAspect : IuwpReadAspect,
                                   t.transfer, 0, nullptr, 0, t.width, t.height, box.pixels)};
         }
-        if (q.op == IuwpDrawResident || q.op == IuwpWriteAspect || q.op == IuwpDraw || q.op == IuwpReadAspect)
+        if (q.op == IuwpDrawResident || q.op == IuwpWriteAspect || q.op == IuwpDraw ||
+            q.op == IuwpReadAspect || q.op == IuwpDispatch)
             if (!ready(sequence)) return {};
         if (q.op == IuwpReadAspect) std::memset(box.pixels, 0, q.bytes());
         return {bridge.submit(client, q.op, q.a, q.b, box.data, q.length, q.width, q.height, box.pixels)};

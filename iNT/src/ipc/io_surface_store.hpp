@@ -219,7 +219,7 @@ public:
     void enableMetal(std::shared_ptr<gpu::Client> client) { graphics = std::move(client); }
     uint32_t gpuCommand(uint32_t op, uint32_t a, uint32_t b, std::span<const uint8_t> data,
                         uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
-        if (!graphics || !op || op > IuwpSurfaceAttachment) return 0;
+        if (!graphics || !op || (op > IuwpSurfaceAttachment && op != IuwpDispatch)) return 0;
         gpu::Request q{op, a, b, w, h};
         if (op == IuwpSurfaceAttachment) {
             if (b || !data.empty() || !pixels.empty() || validateScanout(a, w, h, size_t(w) * 4)) return 0;

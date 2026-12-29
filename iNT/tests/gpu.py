@@ -50,9 +50,49 @@ class GPU(unittest.TestCase):
         self.assertGreater(send(11, state, 1), 1)
         self.assertGreater(send(11, state, 2), 1)
         self.assertEqual(send(11, state, 3), 1)
-        self.assertFalse(send(11, state, 4))
+        self.assertEqual([send(11, state, q) - 1 for q in range(4, 8)], [3, 1, 0, 0])
+        self.assertFalse(send(11, state, 8))
         self.assertTrue(send(5, state))
         self.assertFalse(send(11, state, 1))
+
+    def test_compute_dispatch(self):
+        client, command = self.client()
+        shaders = Path(__file__).resolve().parents[2] / "wsm/target/reims-vgpu/tests/shaders"
+
+        def pipeline(file, name):
+            blob = (shaders / f"compute_{file}.metallib").read_bytes()
+            lib = command(client, 1, 0, 0, blob, len(blob), 0, 0, None)
+            fn = command(client, 2, lib, 0, name, len(name), 0, 0, None)
+            state = command(client, 3, fn, 0, None, 0, 0, 0, None)
+            self.assertTrue(state)
+            return state
+
+        def run(state, packet, arena, groups=0):
+            return command(client, 17, state, groups, packet, len(packet), len(arena)//4, 1, arena)
+
+        pack = lambda *args: struct.pack("<6I", *args)
+        dims = pack(4, 1, 1, 4, 1, 1)
+        out, src = (pack(1, i, 16, 0, 0, 0) for i in (0, 1))
+        add = pipeline("add", b"add_one")
+        initial = struct.pack("<8I", 0, 0, 0, 0, 8, 9, 10, 11)
+        arena = ctypes.create_string_buffer(initial, len(initial))
+        for bad in (dims + out, dims + src + src, dims + src + out + b"x",
+                    dims + out + pack(1, 1, 17, 0, 0, 0), pack(4, 1, 1, 0, 1, 1) + out + src,
+                    pack(4, 1, 1, 4096, 1, 1) + out + src):
+            self.assertFalse(run(add, bad, arena))
+            self.assertEqual(arena.raw, initial)
+        self.assertTrue(run(add, dims + out + src, arena))
+        self.assertEqual(struct.unpack("<8I", arena.raw), (9, 10, 11, 12, 8, 9, 10, 11))
+        reverse = pipeline("tgmem", b"tg_reverse")
+        packet = pack(1, 1, 1, 4, 1, 1) + out + pack(3, 0, 16, 0, 0, 0)
+        self.assertTrue(run(reverse, packet, arena, 1))
+        self.assertEqual(struct.unpack("<4I", arena.raw[:16]), (9, 6, 3, 0))
+        write = pipeline("texwrite", b"tex_write")
+        grid = pack(3, 2, 1, 2, 1, 1)
+        self.assertFalse(run(write, grid + pack(2, 0, 20, 70, 3, 2), arena))
+        self.assertTrue(run(write, grid + pack(2, 0, 24, 70, 3, 2), arena))
+        self.assertEqual(arena.raw[:24], b"".join(bytes([x, y, 128, 255]) for y in range(2) for x in range(3)))
+        self.assertEqual(arena.raw[24:], initial[24:])
 
     def test_compressed_samples(self):
         client, command = self.client()
