@@ -1863,7 +1863,81 @@ static void checkImmutableRanges() {
     require(DeleteFileW(file));
 }
 
+static void checkAdvice(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    const uint64_t count = measure ? 4096 : 16;
+    auto allocation = process.syscall(B_mmap, {0, count * kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto base = allocation.value, middle = base + 5 * kPage;
+    auto advise = [&](uint64_t address, uint64_t length, unsigned behavior, unsigned error = 0) {
+        auto result = process.syscall(B_madvise, {address, length, behavior});
+        require(result.error == bool(error) && result.value == error);
+    };
+    auto checkByte = [&](uint8_t expected) {
+        uint8_t byte = 0;
+        memory.read(middle - 1, &byte, 1);
+        require(byte == expected);
+    };
+    const uint8_t marker = 0xa5;
+    memory.write(middle - 1, &marker, 1);
+    require(!process.syscall(B_mprotect, {middle, kPage, 0}).error);
+    for (unsigned behavior : {0, 1, 2, 3, 4, 5, 7, 8})
+        advise(middle - 1, 2, behavior);
+    advise(middle - 1, 2, 6, EINVAL_);
+    advise(middle - 1, 2, 11, EPERM_);
+    checkByte(marker);
+    advise(UINT64_MAX, 0, 7);
+    advise(UINT64_MAX, 2, 7, EINVAL_);
+    require(!process.syscall(B_munmap, {middle, kPage}).error);
+    advise(middle - 1, 1, 7);
+    advise(middle - 1, 2, 7, EINVAL_);
+    advise(middle, kPage, 7, EINVAL_);
+    advise(base, count * kPage, 7, EINVAL_);
+    advise(middle + kPage, kPage, 7);
+    advise(middle - 1, 2, 11, EINVAL_);
+    checkByte(marker);
+    auto fixed = process.syscall(B_mmap, {middle, kPage, 3, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == middle);
+    advise(base, count * kPage, 7);
+    checkByte(marker);
+    advise(middle - 1, 2, 11);
+    checkByte(0);
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value = 0;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        auto run = [&](unsigned pages, unsigned calls) {
+            auto call = [&](unsigned i) {
+                const auto index = (i * 2654435761u) % (count - pages + 1);
+                advise(base + index * kPage, pages * kPage, 7);
+            };
+            for (unsigned i = 0; i < 64; ++i) call(i);
+            auto begin = cycles();
+            for (unsigned i = 0; i < calls; ++i) call(i);
+            auto elapsed = cycles() - begin;
+            std::printf("%u,%u,%llu\n", pages, calls, elapsed);
+        };
+        run(1, 100000);
+        run(9, 20000);
+        run(2204, 200);
+    }
+    require(!process.syscall(B_munmap, {base, count * kPage}).error);
+    advise(base, kPage, 7, EINVAL_);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--bench-advice") {
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+        checkAdvice(parse(bytes), bytes, true);
+        return 0;
+    }
     if (argc == 5 && std::string_view(argv[1]) == "--verify-persist") {
         namespace fs = std::filesystem;
         using namespace idroid::darwin;
@@ -2148,6 +2222,7 @@ int main(int argc, char** argv) {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkAdvice(image, bytes, false);
     checkKernelEvents(image, bytes);
     checkNoFollowStat(image, bytes);
     checkSystemAttributes(image, bytes);

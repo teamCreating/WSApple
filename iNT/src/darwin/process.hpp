@@ -3455,6 +3455,13 @@ class Process {
         if (!length) return {0};
         if (!range_in_guest(base, length)) return {EINVAL_, true};
         auto start = round_down(base), end = round_up(base + length);
+        // Non-destructive hints only require a fully mapped range. The
+        // reservation index includes PROT_NONE and lazy media, and vacate()
+        // splits it on partial unmap. A miss may still be a dyld mapping.
+        if (behavior != zero) {
+            auto next = occupied.upper_bound(start);
+            if (next != occupied.begin() && std::prev(next)->second >= end) return {0};
+        }
         // Validate the entire request before changing even the first page.
         // In particular, never zero a Windows shared file or loader memory.
         for (auto p = start; p < end; p += kPage) {
