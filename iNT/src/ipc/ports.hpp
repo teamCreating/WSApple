@@ -17,6 +17,7 @@
 #include <cstring>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -1928,7 +1929,7 @@ class Ports {
                 matching ? kernel.matchingReply(m, request, makeIOObject, trace) :
                 ioObjects.contains(m.remote) ? kernel.ioObjectReply(m, request, ioObjects.at(m.remote),
                                                                     kernelSends.at(m.remote), memory, surfaces, surfaceReply, swapReply) :
-                (m.remote == restrictedName || peerTaskNames.contains(m.remote)) ?
+                (m.remote == restrictedName || peerTaskNames.contains(m.remote) || childTaskNames.contains(m.remote)) ?
                 kernel.taskNameReply(m, request, taskNameIdentity(m.remote)) :
                 kernel.gpuService && m.remote == kernel.gpuService &&
                     (m.id == IUWP_GPU_COMMAND || m.id == IUWP_GPU_CLEAR) ? kernel.gpuSubmit(m, request, read, write) :
@@ -2587,7 +2588,10 @@ public:
     bool trace = false;
     bool traceBootIpc = false;
     bool localPasteboard = false;
-    void enableServiceLauncher() { serviceLauncher = true; }
+    void enableServiceLauncher(std::function<std::optional<BootAudit>(uint32_t)> lookup) {
+        serviceLauncher = true;
+        childTaskAudit = std::move(lookup);
+    }
     bool markForeground(BootAudit audit) {
         return serviceLauncher && selfPid == 1 && !kernel.uid && !kernel.gid && systemTransport() &&
                !sessionDisconnected && session.markForeground(audit);
@@ -2826,6 +2830,16 @@ public:
         ++port.inFlight;
     }
     void unwatch(uint32_t pid) {
+        for (auto it = childTaskNames.begin(); it != childTaskNames.end(); ++it) {
+            if (it->second != pid) continue;
+            auto name = it->first;
+            childTaskNames.erase(it);
+            if (auto right = kernelSends.extract(name)) {
+                deadNames[name] = right.mapped();
+                nameGone(name, true);
+            }
+            break;
+        }
         for (auto& [name, port] : ports) {
             if (port.watchPid != pid) continue;
             port.watchPid = 0;
@@ -3257,14 +3271,22 @@ public:
             if (!guest.accessible(a[2], sizeof(uint32_t), 2)) return invalidAddress;
             auto pid = uint32_t(a[1]);
             bool caller = a[0] == kTaskName && kernelSends.contains(kTaskName);
-            auto peer = caller && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
-            if (!caller || (pid != selfPid && !peer)) {
+            auto child = caller ? liveChild(pid) : std::optional<BootAudit>{};
+            auto peer = caller && !child && pid != selfPid ? livePeer(pid) : std::optional<PeerIdentity>{};
+            if (!caller || (pid != selfPid && !peer && !child)) {
                 uint32_t empty = 0;
                 guest.copyOut(a[2], &empty, sizeof empty);
                 return 5; // KERN_FAILURE
             }
             uint32_t name = 0;
-            if (peer) {
+            if (child) {
+                for (auto [right, target] : childTaskNames)
+                    if (target == pid) { name = right; break; }
+                if (!name) {
+                    name = newName();
+                    childTaskNames.emplace(name, pid);
+                }
+            } else if (peer) {
                 name = nameForPeer(*peer, false);
                 if (!name) return shortage;
                 if (trace) std::fprintf(stderr, " task-name-pid=%u version=%u", pid, peer->identity.version);
@@ -3442,6 +3464,7 @@ public:
                 if (send->first == threadName) threadName = 0;
                 if (send->first == restrictedName && !queuedTaskNames) restrictedName = 0;
                 peerTaskNames.erase(send->first);
+                childTaskNames.erase(send->first);
                 bankViews.erase(send->first);
                 kernelSends.erase(send);
                 collectEntry(uint32_t(a[1]));

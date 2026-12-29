@@ -1588,6 +1588,39 @@ static int mobileFramebuffer() {
     return 0;
 }
 
+static int launcherChildName() {
+    using namespace idroid::ipc;
+    Guest guest;
+    iuwp::Ports app(1);
+    auto trap = [&](int number, const iuwp::Args& args = {}) { return app.trap(guest, number, args); };
+    auto task = trap(M_task_self_trap), notify = trap(M_mach_reply_port);
+    CHECK(trap(M_task_name_for_pid, {task, 46, 0}) == 5);
+    iuwp::BootAudit child{46, 501, 501, 7};
+    app.enableServiceLauncher([&](uint32_t) { return child; });
+    CHECK(trap(M_task_name_for_pid, {task, 46, 0}) == 5);
+    app.kernel.uid = app.kernel.gid = 0;
+    CHECK(trap(M_task_name_for_pid, {task, 47, 0}) == 5 && !guest.words[0]);
+    CHECK(!trap(M_task_name_for_pid, {task, 46, 0}));
+    auto name = guest.words[0];
+    CHECK(name && name != task);
+    ++child.version;
+    CHECK(!trap(M_task_name_for_pid, {task, 46, 0}) && guest.words[0] == name);
+    CHECK(!trap(M_pid_for_task, {name, 0}) && guest.words[0] == 46);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, name}));
+    CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap, {task, name, 72, 1, notify, 21, 0}));
+    app.unwatch(47);
+    CHECK(!trap(M__kernelrpc_mach_port_type_trap, {task, name, 0}) && guest.words[0] == 0x10000);
+    app.unwatch(46);
+    CHECK(trap(M_pid_for_task, {name, 0}) == 4);
+    CHECK(!trap(M__kernelrpc_mach_port_type_trap, {task, name, 0}) && guest.words[0] == 0x100000);
+    CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, notify}));
+    CHECK(guest.words[5] == 72 && guest.words[8] == name);
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, name}));
+    CHECK(!trap(M__kernelrpc_mach_port_deallocate_trap, {task, name}));
+    CHECK(!trap(M_task_name_for_pid, {task, 46, 0}) && guest.words[0] != name);
+    return 0;
+}
+
 static int localTaskName() {
     using namespace idroid::ipc;
     Guest guest;
@@ -4131,6 +4164,7 @@ int main(int argc, char **argv) {
     CHECK(!deviceTreeButtons(true));
     CHECK(!mobileFramebuffer());
     CHECK(!localTaskName());
+    CHECK(!launcherChildName());
     CHECK(!partialDelivery());
     CHECK(!trustAuditSnapshot());
     iuwp::trust::Channel channel;

@@ -4079,7 +4079,13 @@ public:
                         servicePolicy->supportsActivations() ? "24C69" : "unsupported");
             }
             if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher) {
-                ports.enableServiceLauncher();
+                ports.enableServiceLauncher([this](uint32_t pid) -> std::optional<BootAudit> {
+                    if (!children || !canSetSystemSpawnPolicy()) return {};
+                    system_process::QueryIdentity child;
+                    auto result = children->signing(pid, child, system_process::SigningQuery::status, true);
+                    if (result.error || child.info.parentPid != ports.selfPid || child.info.pid != pid) return {};
+                    return BootAudit{pid, child.info.credentials.uid, child.info.credentials.gid, child.auditVersion};
+                });
                 if (children && children->limit() > 64) ports.enableActiveBootPolling();
             }
             if (!paths.applicationChild) {

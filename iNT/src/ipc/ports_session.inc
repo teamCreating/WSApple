@@ -46,6 +46,17 @@ struct PeerTaskName {
 };
 std::map<uint32_t, PeerTaskName> peerTaskNames;
 
+// launchd's PID domain follows its child across xpcproxy exec. This local
+// name cannot be exported as a peer grant. unwatch retires it before reap.
+std::map<uint32_t, uint32_t> childTaskNames;
+std::function<std::optional<BootAudit>(uint32_t)> childTaskAudit;
+std::optional<BootAudit> liveChild(uint32_t pid) {
+    if (!serviceLauncher || selfPid != 1 || kernel.uid || kernel.gid || pid <= 1 || !childTaskAudit) return {};
+    auto audit = childTaskAudit(pid);
+    if (!audit || audit->pid != pid || !audit->version) return {};
+    return audit;
+}
+
 // The private transport binds read-only bank queries to the sending image.
 // A receiver cannot adopt or forward this name as its own voucher.
 static constexpr uint8_t senderBankQuery = 0x44;
@@ -200,6 +211,7 @@ std::optional<PeerIdentity> livePeer(uint32_t pid) {
 
 std::optional<BootAudit> taskNameIdentity(uint32_t name) {
     if (name && name == restrictedName) return BootAudit{selfPid, kernel.uid, kernel.gid, kernel.auditVersion};
+    if (auto it = childTaskNames.find(name); it != childTaskNames.end()) return liveChild(it->second);
     auto it = peerTaskNames.find(name);
     if (it == peerTaskNames.end()) return {};
     const auto& entry = it->second;
