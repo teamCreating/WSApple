@@ -22,6 +22,8 @@ RECV = re.compile(r"ipc=recv port=(\w+) id=(\w+) size=(\d+) kr=0 sender=(\d+)"
 DELIVER = re.compile(r"ipc=deliver port=(\w+) id=(\w+) size=(\d+) sender=(\d+) reply=(\w+)")
 DESTRUCT = re.compile(rb"pc=[0-9a-f]+ _kernelrpc_mach_port_destruct_trap\[-25\] [0-9a-f]+ "
                       rb"([0-9a-f]+) [0-9a-f]+ [0-9a-f]+ -> 0\s*$")
+DEALLOCATE = re.compile(rb"pc=[0-9a-f]+ _kernelrpc_mach_port_deallocate_trap\[-18\] 103 "
+                        rb"([0-9a-f]+) -> 0\s*$")
 TERMINATE = re.compile(rb"pc=[0-9a-f]+ terminate_with_payload\[520\] ([0-9a-f]+) ([0-9a-f]+) "
                        rb"([0-9a-f]+)(?: [0-9a-f]+){4} -> 0\s*$")
 NOTICE = re.compile(r"ipc=(no-senders|send-possible|port-destroyed|reply-abandoned) port=(\w+)(?: target=(\w+))?")
@@ -65,6 +67,7 @@ class Process:
         self.sends = Counter()
         self.sent_ports = defaultdict(list)
         self.destructs = defaultdict(list)
+        self.deallocations = defaultdict(list)
         self.terminations = []
         self.received = defaultdict(list)
         self.staged = defaultdict(deque)
@@ -98,6 +101,8 @@ class Process:
                         self.last_unsupported = dict(line=n, syscall=failed[1].decode(), errno=int(failed[2], 16))
                 if b"mach_port_destruct_trap" in raw and (destroy := DESTRUCT.match(raw)):
                     self.destructs[self.version, destroy[1].decode()].append(n)
+                if b"mach_port_deallocate_trap" in raw and (drop := DEALLOCATE.match(raw)):
+                    self.deallocations[self.version, drop[1].decode()].append(n)
                 if b"terminate_with_payload" in raw and (call := TERMINATE.match(raw)):
                     self.terminations.append(dict(callerPid=self.pid, callerVersion=self.version, line=n,
                                                   targetPid=int(call[1], 16), namespace=call[2].decode(),
@@ -323,6 +328,10 @@ def identify(proc, request, processes, index):
                 replies = processes[peer].sent_ports.get((event["version"], translated), [])
                 evidence["translatedReplySends"] = [
                     dict(line=n, id=mid, size=size) for n, mid, size in replies if n >= event["deliveryLine"]]
+                drops = processes[peer].deallocations.get((event["version"], translated), ())
+                later = next((n for n in drops if n > event["deliveryLine"]), None)
+                if later is not None:
+                    evidence["translatedReplyDeallocateLine"] = later
     return evidence
 
 
@@ -586,6 +595,7 @@ def analyze(root, reference=None, sysroot=None):
                   limits=[
                     "Successful terminate_with_payload calls identify a target PID only. Check launchd for exit.",
                     "receiveNameDestructLine matches a local name in the same image. Names can be reused.",
+                    "translatedReplyDeallocateLine records a local name only. A drop cannot establish why a reply is absent.",
                     "XPC handshake results are local sends. A nearby lookup is context only, not proof of service identity.",
                     "A receiveRemote matching a timed-out handshake endpoint is context only, not an audited RPC.",
                     "One final worker diagnostic per PID. A prior unsupported syscall need not be its cause.",

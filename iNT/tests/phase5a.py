@@ -2130,6 +2130,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                 for name, path in expected.items()}
     result = {"services": services, "applications": {}}
     signal_exits = {}
+    sandbox_exits = {}
     diagnostics = []
     spawns = {}
     app_jobs, ambiguous = {}, set()
@@ -2182,6 +2183,11 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
         # Count launchd observations even for jobs outside the tracked set.
         # Proxy and service notices can both refer to the same exit.
         crash = None
+        if pid and "OS_REASON_SANDBOX" in message and re.fullmatch(
+                r"(?:(?:xpcproxy|service) )?exited due to OS_REASON_SANDBOX(?: \| .*)?", message):
+            sandbox_exits.setdefault((label, int(pid)), dict(
+                label=label, pid=int(pid), line=number,
+                profileNotFound=message.endswith(f" | {label}: profile not found")))
         if pid and "exited due to SIG" in message:
             crash = re.fullmatch(r"(?:(?:xpcproxy|service) )?exited due to "
                                  r"(SIG(?:TRAP|ABRT|BUS|ILL|SEGV|FPE|SYS|KILL))(?:, ran for \d+ms)?", message)
@@ -2204,6 +2210,7 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
                                         "viaProxy": message.startswith("xpcproxy")})
 
     result["launchdSignalExits"] = list(signal_exits.values())
+    result["launchdSandboxExits"] = list(sandbox_exits.values())
     result["spawnDiagnostics"] = spawn_diagnostics("\n".join(diagnostics))
     result["launchdVerified"] = "launchdPidLine" in result and "launchdUUIDLine" in result
     task_names = {}

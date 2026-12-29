@@ -78,6 +78,7 @@ class Files {
         {2, {nullptr, false, true, false, 2, "/dev/console", idroid::darwin::O_WRONLY_}}
     };
     Mounts mounts;
+    bool tccSandbox = false;
     bool systemTimezone = false;
     struct ZoneLink { std::string_view path, target, resolved; LONG bit; };
     static constexpr ZoneLink zones[] = {
@@ -302,6 +303,19 @@ public:
     bool hasHome() const { return !mounts.home.empty(); }
     bool systemMode() const { return mounts.systemMode(); }
     bool hasSystemData() const { return systemMode() && !mounts.systemData.empty(); }
+    bool inTccSandbox() const { return tccSandbox; }
+    Result applyTccSandbox() {
+        using namespace idroid::darwin;
+        if (!hasSystemData() || tccSandbox) return {EPERM_, true};
+        // Do not carry an open data volume handle into the restricted state.
+        for (const auto& [fd, file] : files)
+            if (file.handle && !file.readOnlyMount) return {EBUSY_, true};
+        tccSandbox = true;
+        return {0};
+    }
+    bool sandboxAllowsWrite(uint64_t fd) const {
+        return !tccSandbox || (files.contains(fd) && tccStorage(files.at(fd).name));
+    }
     bool inDataGroup(uint32_t gid) const {
         const auto& c = mounts.credentials;
         auto groups = std::span(c.groups).first(c.groupCount);
@@ -330,6 +344,14 @@ private:
 
     static bool within(std::string_view path, std::string_view root) {
         return path.starts_with(root) && (path.size() == root.size() || path[root.size()] == '/');
+    }
+    // A conservative subset of the 24C69 profile. Match guest paths after
+    // alias and dirfd resolution, before any host lookup. The usual traversal,
+    // reparse, ownership and ACL checks still apply inside these directories.
+    static bool tccStorage(std::string_view name) {
+        return within(name, "/private/var/mobile/Library/TCC") ||
+               within(name, "/private/var/mobile/tmp/com.apple.tccd") ||
+               within(name, "/private/var/tmp/com.apple.tccd");
     }
     std::string_view dataRoot() const {
         return hasSystemData() ? Mounts::systemDataRoot : Mounts::data.substr(0, Mounts::data.size() - 1);
@@ -449,6 +471,7 @@ private:
         auto result = normalize(path, dir, name);
         if (result.error) return result;
         if (!within(name, dataRoot())) return {EROFS_, true};
+        if (tccSandbox && !tccStorage(name)) return {EACCES_, true};
         if (dataRelative(name).empty()) return {EBUSY_, true};
         if (dataDirectory().empty()) return {ENOENT_, true};
         if (name.back() == '/') {
@@ -557,6 +580,7 @@ public:
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         if (readOnlyMount(fd)) return {EROFS_, true};
+        if (!sandboxAllowsWrite(fd)) return {EACCES_, true};
         if (!bootData || !systemDataFile(fd) || (mode & 07000)) return {ENOTSUP_, true};
         BootMemory::FileOwner key{};
         stat64_ info{};
@@ -929,6 +953,12 @@ public:
             return {EINVAL_, true};
         bool writable = mode != O_RDONLY_, readable = !events && !search && mode != O_WRONLY_;
         if (!writable && (flags & O_TRUNC_)) return {EINVAL_, true};
+        if (tccSandbox && within(name, dataRoot()) && !tccStorage(name)) {
+            // Only allow metadata probes on the way to the service's own storage.
+            if (!metadata || writable || (flags & O_CREAT_) ||
+                (name != dataRoot() && name != "/private/var/mobile" && name != "/private/var/mobile/Library" &&
+                 name != "/private/var/mobile/tmp" && name != "/private/var/tmp")) return {EACCES_, true};
+        }
         bool localHosts = mounts.network != NetworkMode::off && (path == "/etc/hosts" || path == "/private/etc/hosts");
         if (localHosts || (hasHome() && !mounts.sysroot.empty() && (path == "/etc/passwd" || path == "/private/etc/passwd"))) {
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};
@@ -1613,6 +1643,7 @@ public:
     Result importDataFile(HANDLE h, std::string_view readerPath = {}) {
         using namespace idroid::darwin;
         std::unique_ptr<void, decltype(&CloseHandle)> owned(h, CloseHandle);
+        if (tccSandbox) return {EACCES_, true};
         const bool temp = readerPath.empty();
         if (!hasSystemData()) return {EINVAL_, true};
         if (temp) {

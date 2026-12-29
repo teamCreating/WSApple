@@ -96,6 +96,7 @@ class Process {
     uint32_t sessionId = 0, groupId = 0;
     Mounts::Login login{};
     Files files;
+    bool tccProfileAvailable = false;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
     std::optional<system_process::ManifestSamples> manifestSamples;
@@ -684,6 +685,24 @@ class Process {
         return copyOut(output, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
     }
 
+    Result namedSandbox(uint64_t selector, uint64_t address) {
+        using namespace idroid::darwin;
+        // 24C69 libsandbox.1: 0x16 probes a pointer to the name. Only
+        // selector 1 installs it, with a separate optional parameter buffer.
+        struct { uint64_t name, parameters, length; } request{};
+        const bool apply = selector == 1;
+        if (!copyIn(address, &request, apply ? sizeof request : sizeof request.name)) return {EFAULT_, true};
+        std::string name;
+        if (auto read = copyPath(request.name, name, 128, false); read.error) return read;
+        if (name != codesign::tccProfile) return {ENOENT_, true};
+        if (ports.trace) std::fprintf(stderr, " sandbox-profile=com.apple.tccd action=%s", apply ? "apply" : "probe");
+        if (!apply) return {0};
+        if (request.parameters || request.length) return {ENOTSUP_, true};
+        auto result = files.applyTccSandbox();
+        if (!result.error) network.mode = NetworkMode::off;
+        return result;
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
         if (a[1] == 0x66 && files.systemMode()) {
@@ -710,10 +729,12 @@ class Process {
                 (unsigned long long)request.input, (unsigned long long)result);
             return copyOut(request.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
         }
-        if (a[1] != 0x43 && a[1] != 4 && a[1] != 12 && a[1] != 2) return {ENOSYS_, true};
+        const bool named = tccProfileAvailable && (a[1] == 0x16 || a[1] == 1);
+        if (!named && a[1] != 0x43 && a[1] != 4 && a[1] != 12 && a[1] != 2) return {ENOSYS_, true};
         char policy[sizeof "Sandbox"];
         if (!copyIn(a[0], policy, sizeof policy)) return {EFAULT_, true};
         if (std::memcmp(policy, "Sandbox", sizeof policy)) return {ENOSYS_, true};
+        if (named) return namedSandbox(a[1], a[2]);
         if (a[1] == 2) {
             // iDroid sandbox_check ABI. CFPreferences keeps its descriptor
             // open only when the current process can use dup. GUARD_DUP
@@ -731,6 +752,10 @@ class Process {
             }
             if (!check.type && !check.argument && files.systemMode()) {
                 if (uint32_t(check.pid) != ports.selfPid) return {ESRCH_, true};
+                if (!check.operation && files.inTccSandbox()) {
+                    uint64_t sandboxed = 1;
+                    return copyOut(check.result, &sandboxed, sizeof sandboxed) ? Result{0} : Result{EFAULT_, true};
+                }
                 std::string op;
                 auto result = copyPath(check.operation, op);
                 if (result.error) return result;
@@ -793,6 +818,7 @@ class Process {
             auto result = files.stat(args[0], info);
             if (result.error) return result;
             if (files.readOnlyMount(args[0])) return {EROFS_, true};
+            if (!files.sandboxAllowsWrite(args[0])) return {EACCES_, true};
             if (files.device(args[0]) || !(info.mode & 0200)) return {EACCES_, true};
             return {0};
         }
@@ -1525,6 +1551,7 @@ class Process {
 
     Result spawn(const Args& a) {
         using namespace idroid::darwin;
+        if (files.inTccSandbox()) return {EPERM_, true};
         if (!children) return {ENOSYS_, true};
         if (credentials && !credentials->valid()) return {EPERM_, true};
         std::string path;
@@ -1700,6 +1727,7 @@ class Process {
 
     Result execve(const Args& a) {
         using namespace idroid::darwin;
+        if (files.inTccSandbox()) return {EPERM_, true};
         if (!replaceImage || !credentials) return {ENOTSUP_, true};
         Mounts::Exec next{};
         if (auto read = copyPath(a[0], next.path); read.error) return read;
@@ -2538,10 +2566,12 @@ class Process {
         stat64_ info{};
         auto result = fileStatus(file.value, info);
         bool sealed = files.readOnlyMount(file.value);
+        bool sandboxDenied = (mode & 2) && !files.sandboxAllowsWrite(file.value);
         bool owner = !sealed && !files.device(file.value) && (!ports.kernel.uid || info.uid == ports.kernel.uid);
         files.close(file.value);
         if (result.error) return result;
         if ((mode & 2) && sealed) return {EROFS_, true};
+        if (sandboxDenied) return {EACCES_, true};
         // Match statFile's virtual ownership. The guest does not change
         // credentials, so real and effective IDs select the same bits.
         auto permission = uint32_t(info.mode) >> (owner ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0);
@@ -3846,6 +3876,8 @@ public:
                     suspendCounter = children->workerSuspendCounter(ports.selfPid);
             }
             processSigning = paths.signing;
+            tccProfileAvailable = hardware == Sysctls::Hardware::d27ap && files.hasSystemData() &&
+                codesign::eligibleForTccProfile(paths);
             ports.kernel.parentPid = paths.systemParent;
             threads[0].signalMask = paths.systemSignalMask;
             login = paths.systemLogin;
