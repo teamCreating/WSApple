@@ -123,6 +123,7 @@ System/Library/PrivateFrameworks/SpringBoardHome.framework
 System/Library/PrivateFrameworks/MonogramPoster.framework
 System/Library/PrivateFrameworks/PhotosPosterCore.framework
 System/Library/PrivateFrameworks/PhotosPosterUI.framework
+System/Library/PrivateFrameworks/PhotosSwiftUICore.framework
 System/Library/PrivateFrameworks/PosterBoardServices.framework
 System/Library/PrivateFrameworks/PosterBoardUI.framework
 System/Library/PrivateFrameworks/PosterBoardUIServices.framework

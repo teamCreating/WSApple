@@ -489,7 +489,7 @@ class BootEvidence(unittest.TestCase):
         for app in ("MobileSafari", "MobileSMS", "Music"):
             self.assertIn(f"System/Library/AppPlaceholders/{app}.app", extra)
             self.assertNotIn(f"Applications/{app}.app", extra)
-        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI"):
+        for framework in ("OnBoardingKit", "Settings", "SettingsFoundation", "SettingsHostUI", "PhotosSwiftUICore"):
             self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
         self.assertIn("Library/Wallpaper/DefaultWallpapers~iphone.plist", extra)
         self.assertIn("Library/Wallpaper/Collections/Collections~iphone.plist", extra)

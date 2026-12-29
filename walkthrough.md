@@ -4205,3 +4205,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 221 轮两次写入 com.apple.posterboard.cache.epoch 返回 ENOTSUP，临时文件未能发布为 LockScreenColorConfigurations.plist。为 epoch、osversion、schemaversion 在原有有界扩展属性池保留独立的键编号。只允许平台签名的原版 PosterBoard 对其拥有的客体文件写入，MCM 的五个键仍要求容器管理服务与目录。保留重命名、移除以及文件复用时的身份校验。
 
 有新属性时卷元数据使用 v3，无新属性继续生成 v2。旧程序不识别 v3，测试卷原始 v2 元数据另存 build/home220/snapshot/before222-metadata-v2.bin。原生内存跨进程持久化、不同卷、非法版本与错配键拒绝测试通过。签名与三个固件应用校验通过，x64 编译完成，原有四条警告。尚待运行时确认壁纸是否生成。
+
+## 2026-12-30 02:25:42 UTC+08:00 · 补齐照片启动时需要的 PhotosSwiftUICore 原版资源
+
+第 222 轮在隔离目录使用 CPU 渲染、原速时钟和客户端网络，复用第 220 轮数据卷。主屏第一次观察即为五个原版图标，见 build/merged222/home-first.jpg。chronod 和 PosterBoard 的 102 与 69 次版本查询成功，三个壁纸缓存属性写入及重命名均成功，颜色配置仍为空数组，桌面黑底、白色小组件。Photos[230] 通过代理换像后在 PhotosSwiftUICore+0x7f1c 遇到空资源陷阱。原卷的 Assets.car 实含 VariableBlurMaskTop 等四项，原目录仅有 Info.plist 与签名。
+
+增加框架资源目录的固件准备项和回归断言。同一份 24C69 IPSW 的 Info.plist 哈希相同，已在测试会话中仅补入隔离副本原本缺少的 Assets.car 和 Localizable.loctable，未改动运行代码和安装包。再次点击尚未生成新的照片进程，本次无法凭清单断言功能可用。171 项离线检查通过。
