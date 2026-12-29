@@ -10,6 +10,7 @@
 extern "C" void iuwp_clrex(uc_engine*);
 #if defined(__x86_64__) || defined(_M_X64)
 extern "C" int32_t iuwp_svc_registers(uc_engine*, uint64_t[8]);
+extern "C" void iuwp_svc_result(uc_engine*, uint64_t, bool, bool, uint32_t);
 #endif
 extern "C" uint32_t* iuwp_attach_budget(uc_engine*, uint32_t, uint64_t, uint64_t, bool);
 extern "C" void iuwp_bind_poll(uc_engine*, uc_cb_hookcode_t, void*);
@@ -288,12 +289,16 @@ class Engine final : public Memory {
     bool stoppedForSuspend = false;
 
     void setResult(Result result) {
+#if defined(__x86_64__) || defined(_M_X64)
+        iuwp_svc_result(uc, result.value, result.error, result.second.has_value(), result.second.value_or(0));
+#else
         // Commit the optional second result only when the trap defines it.
         static constexpr int bank[] = {UC_ARM64_REG_X0, UC_ARM64_REG_NZCV, UC_ARM64_REG_X1};
         uint64_t flags = (reg(UC_ARM64_REG_NZCV) & ~carry) | (result.error ? carry : 0);
         uint64_t second = result.second.value_or(0);
         void* values[] = {&result.value, &flags, &second};
         check(uc_reg_write_batch(uc, bank, values, result.second ? 3 : 2));
+#endif
     }
 
     // Keep held threads in place, including those with a completed IPC wait.

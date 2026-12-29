@@ -65,6 +65,9 @@ try {
                 $svcTest = "build/$architecture/unicorn_svc.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_svc.c "build/$architecture/unicorn.a" -o $svcTest
                 Invoke-BuildTool "./$svcTest"
+                $resultTest = "build/$architecture/unicorn_svc_result.exe"
+                Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_svc_result.c "build/$architecture/unicorn.a" -o $resultTest
+                Invoke-BuildTool "./$resultTest"
                 $branchTest = "build/$architecture/unicorn_indirect.exe"
                 Invoke-BuildTool $zig cc -target $target -O2 -Wall -Wextra "-Ibuild/$architecture/include" tests/unicorn_indirect.c "build/$architecture/unicorn.a" -o $branchTest
                 Invoke-BuildTool "./$branchTest"

@@ -1,6 +1,6 @@
 --- a/qemu/target/arm/unicorn_aarch64.c
 +++ b/qemu/target/arm/unicorn_aarch64.c
-@@ -23,6 +23,20 @@
+@@ -23,6 +23,33 @@
      return ((CPUARMState *)uc->cpu->env_ptr)->pc;
  }
 
@@ -16,6 +16,19 @@
 +        memcpy(args, env->xregs, 8 * sizeof(*args));
 +    }
 +    return number;
++}
++
++/* Active A64 CPU only, including after a delayed result's context restore.
++ * CF is the unshifted carry bit. NF, ZF and VF remain independent. */
++void iuwp_svc_result(uc_engine *uc, uint64_t value, bool error,
++                     bool has_second, uint32_t second)
++{
++    CPUARMState *env = uc->cpu->env_ptr;
++    env->xregs[0] = value;
++    env->CF = error;
++    if (has_second) {
++        env->xregs[1] = second;
++    }
 +}
 +
  static void arm64_release(void *ctx)
