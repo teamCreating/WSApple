@@ -66,6 +66,56 @@ static int checkPlanes(int bytes) {
     return 0;
 }
 
+extern Ref kCVPixelBufferIOSurfacePropertiesKey, kIOSurfacePurgeWhenNotInUse, kCFBooleanTrue;
+extern int CVPixelBufferCreate(Ref, size_t, size_t, unsigned, Ref, Ref *);
+extern Ref CVPixelBufferGetIOSurface(Ref);
+extern int CVPixelBufferLockBaseAddress(Ref, unsigned long), CVPixelBufferUnlockBaseAddress(Ref, unsigned long);
+extern unsigned char *CVPixelBufferGetBaseAddressOfPlane(Ref, size_t);
+extern size_t CVPixelBufferGetBytesPerRowOfPlane(Ref, size_t);
+extern unsigned IOSurfaceGetSubsampling(Ref);
+extern size_t IOSurfaceGetNumberOfComponentsOfPlane(Ref, size_t);
+extern unsigned IOSurfaceGetNameOfComponentOfPlane(Ref, size_t, size_t);
+extern unsigned IOSurfaceGetBitDepthOfComponentOfPlane(Ref, size_t, size_t);
+extern unsigned IOSurfaceGetRangeOfComponentOfPlane(Ref, size_t, size_t);
+
+// Exercise the nested dictionaries and reused Boolean emitted by CoreVideo.
+// The 84x84 icon uses 88 rows of storage. Plane one must not start at row 84.
+static int checkVideo(unsigned bytes) {
+    Ref props = CFDictionaryCreate(0, &kIOSurfacePurgeWhenNotInUse, &kCFBooleanTrue, 1,
+                                   kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+    Ref attrs = CFDictionaryCreate(0, &kCVPixelBufferIOSurfacePropertiesKey, &props, 1,
+                                   kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks);
+    Ref buffer = 0;
+    int result = CVPixelBufferCreate(0, 84, 84, bytes == 2 ? 'xf20' : '420f', attrs, &buffer);
+    CFRelease(attrs);
+    CFRelease(props);
+    if (result || !buffer) return 20;
+    Ref surface = CVPixelBufferGetIOSurface(buffer);
+    if (!surface || IOSurfaceGetPlaneCount(surface) != 2 || IOSurfaceGetSubsampling(surface) != 3) return 21;
+    if (CVPixelBufferLockBaseAddress(buffer, 0)) return 22;
+    unsigned char *base = IOSurfaceGetBaseAddress(surface);
+    size_t pitch = bytes == 2 ? 192 : 128;
+    for (unsigned i = 0; i < 2; ++i) {
+        unsigned char *p = CVPixelBufferGetBaseAddressOfPlane(buffer, i);
+        if (!base || p != base + 512 + i * 88 * pitch || CVPixelBufferGetBytesPerRowOfPlane(buffer, i) != pitch ||
+            IOSurfaceGetSizeOfPlane(surface, i) != pitch * (88 >> i) ||
+            IOSurfaceGetHeightOfPlane(surface, i) != (84 >> i) ||
+            IOSurfaceGetNumberOfComponentsOfPlane(surface, i) != i + 1) return 23;
+        for (unsigned c = 0; c <= i; ++c) {
+            if (IOSurfaceGetNameOfComponentOfPlane(surface, i, c) != (i ? 7 - c : 5) ||
+                IOSurfaceGetRangeOfComponentOfPlane(surface, i, c) != 1 ||
+                IOSurfaceGetBitDepthOfComponentOfPlane(surface, i, c) != (bytes == 2 ? 10 : 8)) return 24;
+        }
+        p[pitch * (84 >> i) - 1] = 0xa0 + i;
+    }
+    if (CVPixelBufferUnlockBaseAddress(buffer, 0) || CVPixelBufferLockBaseAddress(buffer, 1)) return 25;
+    for (unsigned i = 0; i < 2; ++i)
+        if (IOSurfaceGetBaseAddressOfPlane(surface, i)[pitch * (84 >> i) - 1] != 0xa0 + i) return 26;
+    if (CVPixelBufferUnlockBaseAddress(buffer, 1)) return 27;
+    CFRelease(buffer);
+    return 0;
+}
+
 int main(void) {
     Ref keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfacePixelFormat, kIOSurfaceBytesPerElement};
     int values[] = {17, 3, 0x42475241, 4};
@@ -83,6 +133,10 @@ int main(void) {
     if (IOSurfaceGetBaseAddress(surface)[2 * stride + 67] != 0xa5) return 6;
     if (IOSurfaceUnlock(surface, 1, 0)) return 7;
     CFRelease(surface);
-    int status = checkPlanes(1);
-    return status ? status : checkPlanes(2);
+    for (unsigned bytes = 1; bytes <= 2; ++bytes) {
+        int status = checkPlanes(bytes);
+        if (!status) status = checkVideo(bytes);
+        if (status) return status;
+    }
+    return 0;
 }

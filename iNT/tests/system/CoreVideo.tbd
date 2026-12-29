@@ -1,0 +1,10 @@
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-ios ]
+install-name: '/System/Library/Frameworks/CoreVideo.framework/CoreVideo'
+exports:
+  - targets: [ arm64-ios ]
+    symbols: [ _kCVPixelBufferIOSurfacePropertiesKey, _CVPixelBufferCreate, _CVPixelBufferGetIOSurface,
+               _CVPixelBufferLockBaseAddress, _CVPixelBufferUnlockBaseAddress,
+               _CVPixelBufferGetBaseAddressOfPlane, _CVPixelBufferGetBytesPerRowOfPlane ]
+...

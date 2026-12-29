@@ -1302,6 +1302,21 @@ static int mobileFramebuffer() {
     // CMPhoto uses symbols from plane zero as the keys of plane one.
     for (uint32_t bytes : {1u, 2u}) {
         const auto format = bytes == 1 ? iuwp::surface420f : iuwp::surfaceXf20;
+        const uint32_t row = bytes == 1 ? 128 : 192;
+        const iuwp::IOSurfaceLayout video{84, 84, bytes == 1 ? 208u : 308u, 0, format,
+                                           bytes == 1 ? 17536u : 25936u, 1};
+        const iuwp::IOSurfacePlaneStorage padded{512, row, row * 88};
+        CHECK(iuwp::validSurfaceLayout(video, padded));
+        CHECK(!iuwp::validSurfaceLayout(video) &&
+              !iuwp::validSurfaceLayout(video, {0, row, row * 88}) &&
+              !iuwp::validSurfaceLayout(video, {512, row - 64, row * 88}) &&
+              !iuwp::validSurfaceLayout(video, {512, row, row * 82}) &&
+              !iuwp::validSurfaceLayout(video, {512, row, row * 89}) &&
+              !iuwp::validSurfaceLayout(video, {512, row, row * 90}) &&
+              !iuwp::validSurfaceLayout(video, {512, row, 0xffffff00}));
+        auto truncated = video;
+        truncated.allocSize = 512 + row * 132 - 1;
+        CHECK(!iuwp::validSurfaceLayout(truncated, padded));
         const uint32_t pitch = 128 * bytes, luma = pitch * 96;
         panel = {0xd3, 0x81000006};
         intField("IOSurfaceWidth", 128);

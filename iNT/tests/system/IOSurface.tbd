@@ -9,6 +9,9 @@ exports:
                _IOSurfaceGetPlaneCount, _IOSurfaceGetBaseAddressOfPlane, _IOSurfaceGetBytesPerRowOfPlane,
                _IOSurfaceGetWidthOfPlane, _IOSurfaceGetHeightOfPlane, _IOSurfaceGetBytesPerElementOfPlane,
                _IOSurfaceGetSizeOfPlane, _IOSurfaceGetOffsetOfPlane,
+               _kIOSurfacePurgeWhenNotInUse, _IOSurfaceGetSubsampling,
+               _IOSurfaceGetNameOfComponentOfPlane, _IOSurfaceGetBitDepthOfComponentOfPlane,
+               _IOSurfaceGetRangeOfComponentOfPlane, _IOSurfaceGetNumberOfComponentsOfPlane,
                _kIOSurfaceAllocSize, _kIOSurfacePlaneInfo, _kIOSurfacePlaneWidth, _kIOSurfacePlaneHeight,
                _kIOSurfacePlaneOffset, _kIOSurfacePlaneSize, _kIOSurfacePlaneBytesPerElement, _kIOSurfacePlaneBytesPerRow,
                _kIOSurfaceWidth, _kIOSurfaceHeight, _kIOSurfacePixelFormat, _kIOSurfaceBytesPerElement ]

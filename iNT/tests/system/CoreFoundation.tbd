@@ -9,5 +9,5 @@ exports:
                _CFRunLoopStop, _CFRunLoopTimerIsValid, _CFRunLoopTimerInvalidate, _CFRunLoopTimerSetNextFireDate, _CFRelease,
                ___CFConstantStringClassReference, _CFNumberCreate, _CFDictionaryCreate,
                _kCFTypeDictionaryKeyCallBacks, _kCFTypeDictionaryValueCallBacks,
-               _CFArrayCreate, _kCFTypeArrayCallBacks ]
+               _CFArrayCreate, _kCFTypeArrayCallBacks, _kCFBooleanTrue ]
 ...

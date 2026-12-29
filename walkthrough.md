@@ -4369,3 +4369,11 @@ MIG 端口回归覆盖缺少容量、重查、重复字段、损坏布局及最�
 identityservicesd 的限额工作循环 90% / 50 秒注册成功，未重现原 libdispatch 崩溃。电话出现拨号盘，点击 5 未显示号码，PID 209 线程 5 在 CallsAppServices 调用 PeopleSuggester 时 SIGTRAP。Safari 读取新增 ABAutoCompleteMappings.plist，能显示书签、搜索和原版屏幕键盘，宿主输入和点击软键未显示文字，回主屏后 PID 260 触发 scene-update 看门狗。旧书签库中标题已经是 IPHONE_USER_GUIDE_TITLE，未编辑数据库。备忘录能显示欢迎页图文，滚动后仍无可见继续按钮。未测试 HTTPS、保存笔记、设置或照片交互。
 
 在本轮结束后，独立 ARM64 程序调用原版 _PSConfig defaultConfig，复现电话相同的 0x18959fa54、0x1bb08cc78 调用栈。将 PeopleSuggester 加到固件资源目录清单。用同版 D27AP 24C69 OS 验证本地测试根的 Info.plist、CodeResources，仅补齐缺失的 76 项共 4102494 字节，78 项逐一回读一致。原探针读取 Default、MessagesPinning、ContactEmbedding 和 vocab 后重复获取配置成功，退出 0。日志见 build/merged231/phone-before.log 和 phone-after.log。22 项提取工具测试通过。尚未在修复后复测拨号输入或删除。
+
+## 2026-12-30 06:47:30 UTC+08:00 · 保留 CoreVideo 图标缓冲区的头部、行填充和分量元数据
+
+第 231 轮 chronod 的 36 个后续请求为 84×84 的 CoreVideo 表面。以同版原始框架创建带 IOSurfacePurgeWhenNotInUse 的 CVPixelBuffer，得到与整机日志一致的 1140 和 1148 字节参数。原宿主创建失败。仅实现平面值时还有一次失败，定位到 NonPurgeable 对前一个布尔对象的引用。
+
+区分六字段 CMPhoto 和十二字段 CoreVideo 请求。检查有界对象引用、分量顺序与位深、4:2:0 子采样、整块与各平面行距、像素高度、分配的行数和总长度。私有条目保存实际的 512 字节头部、行距和亮度平面长度，允许可见 84 行和分配 88 行不同。双平面仍不进入跨任务共享、面板或 GPU 路径。可回收提示不主动丢弃内容。
+
+加入原版 CoreVideo 的 ARM64 用例，验证 420f 和 xf20 两种缓冲区的创建、访问器、亮度和色度末像素写入、重新加锁读回及释放。与两种 CMPhoto 布局和 BGRA 共五次创建均成功，退出 0。端口与异常边界回归、171 项离线检查、主宿主构建通过，仍有已有的 imeCaret 警告。独立 ImageIO 写 HEIC 仍在 CGImageDestinationFinalize 返回失败，不等同于 chronod 全链路通过。未追加冷启动。

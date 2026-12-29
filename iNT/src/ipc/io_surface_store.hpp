@@ -73,6 +73,7 @@ private:
     }
     struct Entry {
         IOSurfaceLayout layout{};
+        IOSurfacePlaneStorage storage{};
         std::shared_ptr<void> pixels, state;
         uint64_t base = 0, status = 0;
         uint32_t refs = 1, pending = 0;
@@ -162,14 +163,28 @@ private:
         put(out.data(), 0x78, e.shared ? e.header()->serial : 0x100001000ull + n);
         if (biPlanar(p.format)) {
             put(out.data(), 0x58, 2u);
+            const auto& s = e.storage;
+            const auto pitch = s.pitch ? s.pitch : p.stride;
+            const auto luma = s.pitch ? s.lumaSize : pitch * p.height;
+            const auto bytes = p.format == surfaceXf20 ? 2u : 1u;
+            if (s.pitch) out[0x6c] = 3; // kIOSurfaceSubsampling
             for (unsigned i = 0; i < 2; ++i) {
                 auto plane = out.data() + 0x88 + 0x98 * i;
                 put(plane, 0, uint64_t(p.width >> i));
                 put(plane, 8, uint64_t(p.height >> i));
-                put(plane, 0x18, uint64_t(i) * p.stride * p.height);
-                put(plane, 0x20, uint64_t(p.stride));
-                put(plane, 0x28, uint64_t(p.stride) * (p.height >> i));
-                put(plane, 0x30, 0x01010000u | (p.bytesPerElement << i));
+                put(plane, 0x18, uint64_t(s.offset) + i * luma);
+                put(plane, 0x20, uint64_t(pitch));
+                put(plane, 0x28, uint64_t(luma >> i));
+                put(plane, 0x30, 0x01010000u | (bytes << i));
+                if (s.pitch) {
+                    plane[0x34] = uint8_t(i + 1);
+                    for (unsigned c = 0; c <= i; ++c) {
+                        plane[0x38 + c] = bytes == 2 ? 10 : 8;
+                        plane[0x3c + c] = uint8_t(c * bytes * 8 + (bytes == 2 ? 6 : 0));
+                        plane[0x40 + c] = uint8_t(i ? 7 - c : 5);
+                        plane[0x48 + c] = 1;
+                    }
+                }
             }
         }
     }
@@ -258,13 +273,15 @@ public:
     uint32_t create(auto& guest, std::span<const uint8_t> serialized, Output& out, uint32_t capacity = sizeof(Output)) {
         if constexpr (!maps<decltype(guest)>) return unsupported;
         else {
-            auto p = ioSurfaceLayout(serialized);
+            IOSurfacePlaneStorage storage;
+            auto p = ioSurfaceLayout(serialized, &storage);
             if (!p || capacity < (biPlanar(p->format) ? sizeof(Output) : singleSize)) return bad;
             const auto size = (p->allocSize + page - 1) & ~(page - 1);
             if (last == UINT32_MAX || entries.size() >= 256 ||
                 size + page > maxBytes - charged->load()) return noMemory;
             const auto n = ++last;
             auto& e = entries[n];
+            e.storage = storage;
             if constexpr (requires(uint64_t& a) { guest.sharedSurface(a, size); }) {
                 const auto length = size + 2 * page;
                 if (!biPlanar(p->format) && length <= maxShared && length <= maxBytes - charged->load()) {
