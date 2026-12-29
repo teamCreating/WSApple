@@ -3182,6 +3182,7 @@ class Process {
         return krSuccess;
     }
 
+    template<bool bsd = false>
     uint32_t protectPages(uint64_t base, uint64_t size, unsigned prot, bool maximum) {
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
@@ -3190,16 +3191,36 @@ class Process {
         // Reading rights by reference avoids copying backing and purge handles.
         const auto first = pages.lower_bound(base);
         auto it = first;
-        bool changed = false;
+        bool changed = false, denied = false;
         Page cold{};
         for (auto p = base; p < base + size; p += kPage) {
             const Page* page = &cold;
-            if (it != pages.end() && it->first == p) page = &it++->second;
-            else if (!cachePage(p, cold)) return krAddress;
-            if (prot & ~page->maximum) return krProtection;
+            if (it != pages.end() && it->first == p) {
+                page = &it++->second;
+            } else {
+                if constexpr (bsd) return krAddress;
+                if (!cachePage(p, cold)) return krAddress;
+            }
+            if constexpr (bsd) {
+                // mprotect used to check the whole mapping before rights.
+                // A later hole or ineligible page must still win over EACCES.
+                if (!page->releasable && !page->permanent) return krAddress;
+                denied |= (prot & ~page->maximum) != 0;
+            } else if (prot & ~page->maximum) return krProtection;
             changed |= (maximum ? page->maximum : page->prot) != prot;
         }
+        if (denied) return krProtection;
         if (!changed) return krSuccess;
+        if constexpr (bsd) {
+            // The validated single page is the entire run. Cold file pages
+            // have no backend mapping yet, just as in residentRuns.
+            if (size == kPage && !maximum) {
+                auto& page = first->second;
+                if (!page.source) memory.protect(base, size, prot);
+                page.prot = prot;
+                return krSuccess;
+            }
+        }
         // Downgrading the maximum also clamps current rights. Protect whole
         // runs of like pages: splitting a large bitmap page by page makes
         // Unicorn repeatedly copy its tail and rebuild the address space.
@@ -3510,12 +3531,16 @@ class Process {
         if (base % kPage || !length || length > maxMapped || (!release && prot > 7))
             return {EINVAL_, true};
         auto size = round_up(length);
-        if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
         if (release) {
+            if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
             if (machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
                 return {EACCES_, true};
-        } else if (protectPages(base, size, unsigned(prot), false) != krSuccess)
-            return {EACCES_, true};
+        } else {
+            if (base >= guest_hi() || size > guest_hi() - base) return {ENOMEM_, true};
+            auto status = protectPages<true>(base, size, unsigned(prot), false);
+            if (status == krAddress) return {ENOMEM_, true};
+            if (status != krSuccess) return {EACCES_, true};
+        }
         return {0};
     }
 

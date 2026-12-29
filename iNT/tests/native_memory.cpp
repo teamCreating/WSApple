@@ -2085,7 +2085,15 @@ static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure)
                 auto start = cycles();
                 for (unsigned i = 0; i < calls; ++i) run(i);
                 auto elapsed = cycles() - start;
-                std::printf("%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
+                std::printf("mach,%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
+                auto bsd = [&](unsigned i) {
+                    require(!process.syscall(B_mprotect, {base, size, change && !(i & 1) ? 1u : 3u}).error);
+                };
+                for (unsigned i = 0; i < 16; ++i) bsd(i);
+                start = cycles();
+                for (unsigned i = 0; i < calls; ++i) bsd(i);
+                elapsed = cycles() - start;
+                std::printf("bsd,%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
             }
         }
     }
@@ -2093,13 +2101,20 @@ static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure)
     require(!protect(last, kPage, 1, true));
     require(!protect(base, 8 * kPage, 1));
     require(protect(base, 9 * kPage, 3) == 2); // KERN_PROTECTION_FAILURE
+    auto denied = process.syscall(B_mprotect, {base, 9 * kPage, 3});
+    require(denied.error && denied.value == EACCES_);
+    // A later hole takes precedence over the earlier maximum-rights failure.
+    require(!process.syscall(B_munmap, {last + 2 * kPage, kPage}).error);
+    denied = process.syscall(B_mprotect, {base, 11 * kPage, 3});
+    require(denied.error && denied.value == ENOMEM_);
     require(process.pageProtection(base) == 1 && process.pageProtection(last) == 1);
     require(!process.syscall(B_munmap, {last, kPage}).error);
     require(protect(base, 10 * kPage, 3) == 1); // KERN_INVALID_ADDRESS
     require(process.pageProtection(base) == 1 && !process.pageProtection(last));
     require(process.pageProtection(last + kPage) == 3);
     require(!process.syscall(B_munmap, {base, 8 * kPage}).error);
-    require(!process.syscall(B_munmap, {last + kPage, 247 * kPage}).error);
+    require(!process.syscall(B_munmap, {last + kPage, kPage}).error);
+    require(!process.syscall(B_munmap, {last + 3 * kPage, 245 * kPage}).error);
 }
 
 int main(int argc, char** argv) {
