@@ -1984,11 +1984,13 @@ public:
                 dir.offset += step;
                 continue;
             }
-            std::wstring scene;
+            std::wstring decoded;
             if (systemDataFile(fd) && mutations::sceneName(leaf, mutations::sceneSeparator)) {
-                scene = leaf;
-                scene[7] = L':';
-                leaf = scene;
+                decoded = leaf;
+                decoded[7] = L':';
+                leaf = decoded;
+            } else if (systemDataFile(fd) && mutations::decodeCacheName(dataRelative(file.name), leaf, decoded)) {
+                leaf = decoded;
             }
             char name[1024]; // Darwin __DARWIN_MAXPATHLEN
             int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, leaf.data(),

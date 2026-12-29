@@ -236,6 +236,44 @@ static void checkTimezoneLinks() {
         user.uid = 501;
         reader.setDataIdentity(shared, user);
         {
+            fs::create_directories(paths.systemData / "mobile/Media/PhotoData/Caches");
+            fs::create_directories(paths.systemData / "mobile/Library/chronod/icons");
+            const std::string icons = "/var/mobile/Library/chronod/icons/";
+            const std::string photos = "/var/mobile/Media/PhotoData/Caches/";
+            const std::string marker = "CreateDatabase_20261229-130303-08:00";
+            const std::string icon = "\u01ac\1\x15::com.apple.Preferences.heic";
+            auto listed = [&](const std::string& dir, const std::string& name) {
+                auto fd = reader.open(dir, O_DIRECTORY_);
+                require(!fd.error);
+                std::array<uint8_t, 4096> buf{};
+                uint64_t base = 0;
+                auto n = reader.entries(fd.value, buf, base);
+                reader.close(fd.value);
+                require(!n.error && n.value <= buf.size());
+                return std::string_view(reinterpret_cast<char*>(buf.data()), n.value).find(name) != std::string_view::npos;
+            };
+            auto mark = reader.open(photos + marker, O_CREAT_ | O_TRUNC_ | O_WRONLY_);
+            require(!mark.error);
+            reader.close(mark.value);
+            require(listed(photos, marker));
+            const auto temporary = icons + "." + icon + "-mJ9EwM";
+            auto out = reader.open(temporary, O_WRONLY_ | O_CREAT_ | O_EXCL_);
+            require(!out.error);
+            reader.close(out.value);
+            require(listed(icons, "." + icon + "-mJ9EwM"));
+            require(!reader.rename(temporary, AT_FDCWD_, icons + icon, AT_FDCWD_, 0).error);
+            require(listed(icons, icon));
+            auto in = reader.open(icons + icon, O_RDONLY_);
+            require(!in.error);
+            reader.close(in.value);
+            for (auto bad : {photos + marker + ":stream", photos + "CreateDatabase_20261229-130303-08:xx",
+                             icons + marker, photos + icon, icons + icon + ":$DATA",
+                             icons + "\u01ac\1\x14::com.apple.Preferences.heic",
+                             icons + "SC\uf03aICcom.apple.Preferences.heic",
+                             icons + "SC_ICC~1.HEI", photos + "SC_CRE~1"})
+                require(reader.open(bad, O_RDONLY_).value == EACCES_);
+        }
+        {
             constexpr auto keyDir = "/Library/Keychains";
             require(reader.prepareSystemKeychainDirectory().value == EPERM_);
             require(!writer.prepareSystemKeychainDirectory().error);

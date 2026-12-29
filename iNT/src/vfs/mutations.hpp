@@ -168,9 +168,64 @@ inline bool sceneName(std::wstring_view name, wchar_t separator) {
            id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == id.npos;
 }
 
-inline bool sceneAlias(std::wstring_view name) {
-    // Windows may assign SCENEI~1.APP or a shorter hashed stem. Do not
-    // accept an 8.3 alias as a second name for a mapped component.
+// These are guest leaf names, never NT streams. Keep the host spelling
+// inaccessible to direct guest lookup, just like SplashBoard snapshots.
+inline constexpr std::string_view photoCaches = "mobile/Media/PhotoData/Caches";
+inline constexpr std::string_view chronoIcons = "mobile/Library/chronod/icons";
+inline bool databaseMarker(std::wstring_view leaf, wchar_t separator) {
+    constexpr std::wstring_view prefix = L"CreateDatabase_";
+    if (!leaf.starts_with(prefix)) return false;
+    auto stamp = leaf.substr(prefix.size());
+    // yyyyMMdd-HHmmss±HH:mm
+    if (stamp.size() != 21 || stamp[8] != L'-' || (stamp[15] != L'+' && stamp[15] != L'-') ||
+        stamp[18] != separator) return false;
+    for (size_t i = 0; i < stamp.size(); ++i)
+        if (i != 8 && i != 15 && i != 18 && (stamp[i] < L'0' || stamp[i] > L'9')) return false;
+    return true;
+}
+
+// The Chrono identifier is a tagged, length-prefixed bundle ID, also
+// used in the hidden sibling written by the atomic-save path.
+inline size_t chronoIconLength(std::wstring_view leaf, bool host) {
+    const bool temporary = leaf.starts_with(L'.');
+    if (temporary) leaf.remove_prefix(1);
+    if (leaf.size() < 10) return 0;
+    if (host) {
+        if (!leaf.starts_with(L"SC\uf03aIC")) return 0;
+    } else if (!leaf.starts_with(L"\u01ac\1") || leaf.substr(3, 2) != L"::") return 0;
+    if (temporary) {
+        auto suffix = leaf.substr(leaf.size() - 7);
+        if (suffix.front() != L'-' ||
+            suffix.find_first_not_of(L"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 1) != suffix.npos)
+            return 0;
+        leaf.remove_suffix(7);
+    }
+    if (leaf.size() <= 10 || !leaf.ends_with(L".heic")) return 0;
+    auto id = leaf.substr(5, leaf.size() - 10);
+    return id.size() < 32 && (host || leaf[2] == id.size()) && id.starts_with(L"com.apple.") &&
+           id.back() != L'.' && id.find(L"..") == id.npos &&
+           id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") == id.npos ? id.size() : 0;
+}
+
+inline bool decodeCacheName(std::string_view directory, std::wstring_view leaf, std::wstring& out) {
+    if (directory == photoCaches && leaf.starts_with(L"SC\uf03a") && databaseMarker(leaf.substr(3), sceneSeparator)) {
+        out = leaf.substr(3);
+        out[out.size() - 3] = L':';
+        return true;
+    }
+    if (directory != chronoIcons) return false;
+    auto length = chronoIconLength(leaf, true);
+    if (!length) return false;
+    out = leaf;
+    size_t i = leaf.front() == L'.';
+    out.replace(i, 5, L"\u01ac\1?::");
+    out[i + 2] = wchar_t(length);
+    return true;
+}
+
+inline bool mappedAlias(std::wstring_view name) {
+    // Every mapped name uses the same SC prefix (after any leading dot).
+    // Block both SCENEI~1.APP and shorter hashed 8.3 aliases.
     auto stem = name.substr(0, name.find(L'.'));
     auto tilde = stem.find(L'~');
     return stem.size() <= 8 && tilde != stem.npos && tilde >= 2 && tilde + 1 < stem.size() &&
@@ -205,6 +260,7 @@ struct Path {
                 MountRoots* pinned = nullptr, bool firmware = false, const DirectoryCheck& check = {}) {
         if (home.empty() || home.relative_path().empty() || relative.empty()) return EACCES_;
         if (relative.size() >= idroid::path::kMax) return ENAMETOOLONG_;
+        const auto directory = relative.substr(0, relative.rfind('/'));
         if (pinned) {
             if (int e = pinned->acquire(home, firmware, relative, parent)) return e;
         } else {
@@ -220,8 +276,13 @@ struct Path {
             if (!n) return GetLastError() == ERROR_INSUFFICIENT_BUFFER ? ENAMETOOLONG_ : EINVAL_;
             leaf.assign(wide, n);
             if (systemData) {
-                if (leaf.find(sceneSeparator) != leaf.npos || sceneAlias(leaf)) return EACCES_;
+                if (leaf.find(sceneSeparator) != leaf.npos || mappedAlias(leaf)) return EACCES_;
                 if (sceneName(leaf, L':')) leaf[7] = sceneSeparator;
+                else if (sep == relative.npos && directory == photoCaches && databaseMarker(leaf, L':')) {
+                    leaf[leaf.size() - 3] = sceneSeparator;
+                    leaf.insert(0, L"SC\uf03a");
+                } else if (sep == relative.npos && directory == chronoIcons && chronoIconLength(leaf, false))
+                    leaf.replace(leaf.front() == L'.' ? 1 : 0, 5, L"SC\uf03aIC");
             }
             if (!inbox::component(leaf) || device(leaf)) return EACCES_;
             if (sep == relative.npos) return 0;
