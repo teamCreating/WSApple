@@ -5090,8 +5090,9 @@ public:
         }
         case B_thread_selfid: return {threads[current].identifier ? threads[current].identifier : current + 1};
         case B_gettimeofday: {
-            auto us = wallMicros();
-            auto ticks = absolute_time();
+            // Sample only requested clocks, still before either copyout.
+            auto us = a[0] ? wallMicros() : 0;
+            auto ticks = a[2] ? absolute_time() : 0;
             uint64_t tv[] = {us / 1000000, us % 1000000};
             if ((a[0] && !copyOut(a[0], tv, sizeof tv)) ||
                 (a[2] && !copyOut(a[2], &ticks, sizeof ticks))) return {EFAULT_, true};

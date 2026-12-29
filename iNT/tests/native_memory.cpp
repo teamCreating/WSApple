@@ -1972,6 +1972,17 @@ static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
     require(!clock(base).error);
     require(!clock(next - 16).error);
     require(!clock(next - 8).error);
+    require(!process.syscall(B_gettimeofday, {}).error);
+    uint64_t ticks = 0;
+    memory.write(base, &ticks, sizeof ticks);
+    require(!process.syscall(B_gettimeofday, {0, 0, base}).error);
+    memory.read(base, &ticks, sizeof ticks);
+    require(ticks != 0);
+    uint64_t seconds = 0;
+    memory.write(base, &seconds, sizeof seconds);
+    fault(process.syscall(B_gettimeofday, {base, 0, UINT64_MAX}));
+    memory.read(base, &seconds, sizeof seconds);
+    require(seconds != 0);
     require(!process.syscall(B_mprotect, {next, kPage, 1}).error);
     fault(clock(next - 8));
     fault(clock(next));
@@ -1980,12 +1991,23 @@ static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
     require(!process.syscall(B_mprotect, {next, kPage, 0}).error);
     fault(process.syscall(B_sigprocmask, {3, next, base}));
     require(!process.syscall(B_munmap, {next, kPage}).error);
+    fault(clock(next - 8));
     fault(clock(next));
     auto fixed = process.syscall(B_mmap, {next, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
     require(!fixed.error && fixed.value == next);
     fault(clock(next));
     require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
     require(!clock(next).error);
+    // A failed two-page write must not modify even the writable half.
+    require(!clock(next - 8).error);
+    uint64_t sentinel = UINT64_MAX;
+    memory.write(next - 8, &sentinel, sizeof sentinel);
+    require(!process.syscall(B_mprotect, {next, kPage, 1}).error);
+    fault(clock(next - 8));
+    memory.read(next - 8, &sentinel, sizeof sentinel);
+    require(sentinel == UINT64_MAX);
+    require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
+    require(!clock(next - 8).error);
     // Same direct-mapped slot, different page and rights.
     auto alias = base + 4096 * kPage;
     fixed = process.syscall(B_mmap, {alias, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
