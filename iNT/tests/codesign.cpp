@@ -1258,6 +1258,20 @@ static bool checkPeerImage() {
     std::memcpy(image.teamId.data(), "EXAMPLE123", 10);
     constexpr std::string_view executable = "/usr/libexec/example";
     auto bytes = PeerImage::encode(image, 2, 3, 200, executable);
+    for (const auto& app : codesign::removableApplications) {
+        const auto installed = std::string(codesign::bundleRoot) + "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/" +
+                               std::string(app.executable);
+        auto mobileImage = image;
+        mobileImage.flags = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        mobileImage.identifier = app.identifier;
+        mobileImage.cdHash = app.hash;
+        auto published = PeerImage::encode(mobileImage, 8, 29, 200, installed);
+        if (!tccImagePath(installed, published, 8, 29) || tccImagePath(installed, published, 8, 30) ||
+            tccImagePath(installed, published, 7, 29) || tccImagePath(installed + "/..", published, 8, 29) ||
+            tccImagePath(installed, bytes, 2, 3)) return false;
+        mobileImage.cdHash[0] ^= 1;
+        if (tccImagePath(installed, PeerImage::encode(mobileImage, 8, 29, 200, installed), 8, 29)) return false;
+    }
     QueryIdentity result{};
     std::string path;
     auto large = image;

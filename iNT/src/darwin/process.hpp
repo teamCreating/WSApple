@@ -101,6 +101,7 @@ class Process {
     Files files;
     bool tccProfileAvailable = false;
     system_process::TccHandles tccHandles;
+    std::map<std::string, std::pair<uint32_t, uint32_t>> tccImageQueries;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
     std::optional<system_process::ManifestSamples> manifestSamples;
@@ -819,7 +820,13 @@ class Process {
         if (!copyIn(a[0], policy, sizeof policy)) return {EFAULT_, true};
         if (std::memcmp(policy, "Sandbox", sizeof policy)) return {ENOSYS_, true};
         if (named) return namedSandbox(a[1], a[2]);
-        if (extension) return tccExtension(a[1], a[2]);
+        if (extension) {
+            auto result = tccExtension(a[1], a[2]);
+            if (system_process::bootMetrics() && (tccProfileAvailable || !result.error))
+                std::fprintf(stderr, "tcc-extension pid=%u operation=%u errno=%u\n", ports.selfPid,
+                             unsigned(a[1]), result.error ? unsigned(result.value) : 0);
+            return result;
+        }
         if (a[1] == 2) {
             // iDroid sandbox_check ABI. CFPreferences keeps its descriptor
             // open only when the current process can use dup. GUARD_DUP
@@ -1762,10 +1769,13 @@ class Process {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
         if (policy.plugin()) {
-            if (!system_process::preparePluginHome(env, policy.container, ports.trace, path, systemData)) {
+            if (!system_process::preparePluginHome(env, policy.container,
+                                                   ports.trace || system_process::bootMetrics(), path, systemData)) {
                 if (ports.trace) std::fprintf(stderr, " plugin-home=mismatch");
+                if (system_process::bootMetrics()) std::fprintf(stderr, " plugin-home=mismatch\n");
                 return {EACCES_, true};
             }
+            if (system_process::bootMetrics()) std::fprintf(stderr, " plugin-home=accepted\n");
             if (env.size() > system_process::maxStrings) return {7, true};
             size_t bytes = path.size() + 1;
             for (const auto& arg : args) bytes += arg.size() + 1;
@@ -2596,6 +2606,23 @@ class Process {
         if (!bulk) {
             std::string requested;
             auto read = copyPath(path, requested);
+            if (!read.error && tccProfileAvailable && files.inTccSandbox() && !options &&
+                attrs.common == fullPath && !attrs.directory && !attrs.file && !attrs.fork &&
+                requested.size() < 1024 && requested.starts_with(codesign::bundleRoot)) {
+                auto query = tccImageQueries.find(requested);
+                if (query == tccImageQueries.end()) return {EACCES_, true};
+                auto [pid, version] = query->second;
+                auto peer = ports.observedIdentity(pid);
+                if (!peer || peer->version != version ||
+                    !system_process::tccImagePath(requested, ports.peerImage(peer->token()), pid, version))
+                    return {EACCES_, true};
+                std::filesystem::path target;
+                auto checked = system_process::systemExecutable(processRoot, systemData, requested, true, target);
+                if (checked.error) return checked;
+                std::array<uint32_t, 3 + 1024 / 4> words{0, 8, uint32_t(requested.size() + 1)};
+                std::memcpy(words.data() + 3, requested.data(), requested.size());
+                return copyRecord(words.data(), 3 + (requested.size() + 4) / 4);
+            }
             return read.error ? read : pack(requested, AT_FDCWD_, 0);
         }
         if (size > maxMapped) return {EINVAL_, true};
@@ -4728,6 +4755,15 @@ public:
             if (a[5]) {
                 std::string reason;
                 if (auto r = copyPath(a[5], reason, 1024, false); r.error) return r;
+                if (a[2] == 0x8badf00d && ports.canManageSibling(pid) &&
+                    (ports.trace || system_process::bootMetrics())) {
+                    const char* event = "unknown";
+                    for (auto kind : {"scene-create", "scene-update", "process-launch", "process-exit",
+                                      "suspend", "resume", "background-task"}) {
+                        if (reason.find(kind) != reason.npos) { event = kind; break; }
+                    }
+                    std::fprintf(stderr, "\nwatchdog-request pid=%u event=%s\n", pid, event);
+                }
             }
             if (ports.selfPid == 1 && !ports.kernel.uid) return children->terminateChild(pid);
             if (ports.canManageSibling(pid)) return children->peerTerminate(pid);
@@ -4755,9 +4791,15 @@ public:
                 if (ports.directoryFromPort(uint32_t(a[0]), directory)) return files.importDirectory(directory);
                 if (auto file = ports.dataFromPort(uint32_t(a[0]))) return files.importDataFile(file.release());
                 std::array<char, 1024> filePath{};
-                for (bool writer : {false, true})
-                    if (auto file = ports.dataFromPort(uint32_t(a[0]), &filePath, writer))
-                        return files.importDataFile(file.release(), filePath.data(), writer);
+                for (bool writer : {false, true}) {
+                    if (auto file = ports.dataFromPort(uint32_t(a[0]), &filePath, writer)) {
+                        auto result = files.importDataFile(file.release(), filePath.data(), writer);
+                        if (writer && system_process::bootMetrics())
+                            std::fprintf(stderr, "scratch-writer pid=%u errno=%u\n", ports.selfPid,
+                                         result.error ? unsigned(result.value) : 0);
+                        return result;
+                    }
+                }
             }
             HANDLE dataFile = nullptr;
             std::string_view filePath;
@@ -5283,7 +5325,13 @@ public:
             if (peer && peer->version == a[4])
                 system_process::PeerImage::decode(ports.peerImage(peer->token()), pid, peer->version,
                                                   system_process::SigningQuery::status, identity, &path);
-            return system_process::PidPath::write(a[7], a[4], identity.auditVersion, path, output);
+            auto result = system_process::PidPath::write(a[7], a[4], identity.auditVersion, path, output);
+            if (!result.error && tccProfileAvailable && files.inTccSandbox() &&
+                !codesign::bundleUuid(path).empty() && codesign::systemApplication(path)) {
+                if (tccImageQueries.size() >= 16) tccImageQueries.erase(tccImageQueries.begin());
+                tccImageQueries[path] = {pid, identity.auditVersion};
+            }
+            return result;
         }
         case B_proc_info: {
             if (a[0] == 15) { // PROC_INFO_CALL_SET_DYLD_IMAGES

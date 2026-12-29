@@ -732,6 +732,21 @@ struct PeerImage {
     }
 };
 
+// tccd resolves ATTR_CMN_FULLPATH immediately after a versioned pidpath
+// lookup. Return only a canonical, still-live installed image path. This
+// does not open the bundle for the daemon or expose its data container.
+inline bool tccImagePath(std::string_view requested, Bytes published, uint32_t pid, uint32_t version) {
+    constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusValid |
+                              codesign::bootStatusPlatform;
+    const auto* app = codesign::systemApplication(requested);
+    if (!app || app->category != 16 || codesign::bundleUuid(requested).empty()) return false;
+    QueryIdentity identity;
+    std::string path;
+    return PeerImage::decode(published, pid, version, SigningQuery::identifier, identity, &path) &&
+           path == requested && (identity.flags & required) == required &&
+           identity.identifier == app->identifier && identity.cdHash == app->hash;
+}
+
 // Only a live, observed mobile client can be the subject of cfprefsd's
 // file-write-data fallback. This does not grant the daemon a task right.
 struct PreferenceWrite {
