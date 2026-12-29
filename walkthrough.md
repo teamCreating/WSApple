@@ -4337,3 +4337,11 @@ assetsd 两次在创建 CreateDatabase_20261229-130303-08:00 同类标记时因�
 chronod 的 63 字节 ArchiveFilePromise_ReloadDate 与 WidgetCacheManager_BuildVersion 均写入成功，插件容器产生 22 份包含占位内容的归档。两个小组件仍白块，壁纸仍黑。HEIC 缓存临时文件为零字节，双平面 xf20 及 420f 的 IOSurface 创建被拒。assetsd 成功建立 CreateDatabase 标记与 Photos.sqlite，之后等待 datamigrator，后者受第 5 类启动约束限制，照片因 scene-create 超时终止。电话出现数字键，点击 5 后没有输入，未拨出。主线程所等工作队列的持有者在等 identityservicesd，后者在申请配置 CPU 配额的工作循环失败后反复于 libdispatch 0x1af70e744 异常。电话最终因 scene-update 超时。文件属主表满，39 个 worker 日志共 526 次 errno 1c，需单独解决。
 
 Safari 可切换到书签，部分标题缺翻译，顶部短暂出现绿色条纹。输入界面加载时异常退出，完整栈落在 AutoFillUI 0x1de795c40，原库通过 pathForResource:ofType: 查找 ABAutoCompleteMappings.plist 后读取，当前根内缺失。扩展原有 D27AP 24C69 服务提取清单，加入 AutoFillUI 及 SafariServices、SafariShared、SafariFoundation、WebBookmarks 的资源。21 项工具测试通过。退出后从同版 OS 与 SystemOS 核对各 Info.plist 和原有文件，向本地测试根只补 20 个缺失文件共 820377 字节，回读 39 项全匹配。未另做冷启动，尚未验证界面修复。
+
+## 2026-12-30 06:01:25 UTC+08:00 · 文件属主表满时按文件身份回收已失效的记录
+
+第 230 轮持续运行后 8192 个文件属主槽位用满，电话和其他服务在磁盘仍有可用空间时收到 ENOSPC。只读核对该卷，7171 个文件 ID 和创建时间仍匹配，另有 1021 个 ID 在 NTFS 查询时返回错误 87。实际创建、持有、删除、关闭实验确认 POSIX 删除后未关闭的句柄仍可经 ID 打开，最后关闭后才返回 87。
+
+在需要新属主槽位且已满时，持有 FileLock，从近期记录起检查同卷身份，先按目录的有效 ID 验证查询能力，仅在 NTFS 将错误 87 用作失效证据。保留瞬时失败和跨卷记录。一次至多释放 128 条，归还失效文件的不透明属性槽，随活记录迁移关联索引，重建哈希链并标记持久化状态。保持槽位上限、正常创建路径、权限校验和无可回收记录时的 ENOSPC。最坏情况下仍需在锁内检查满表。
+
+新增独立卷测试先复现建目录失败，修复后覆盖 POSIX 删除但仍打开、旧文件描述符的客体模式、最后关闭后可重用、移动条目的 UID、GID 及 Chrono 属性和无可回收项时不创建文件。宿主构建与原生回归通过（已有 imeCaret 警告）。使用第 230 轮实卷快照在独立进程内存中回收 128 条，单次耗时 12808 微秒，和启动时清理的结果逐项比对 7171 条有效身份、权限、ACL、备份属性及 544 个关联属性均保留，持久化文件哈希不变。本修复未再冷启动。

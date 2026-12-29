@@ -587,6 +587,10 @@ public:
         }
         return {ENOTSUP_, true};
     }
+    bool reserveOwnerLocked() {
+        return bootData && hasSystemData() &&
+            BootMemoryPersistence::reserveOwnerLocked(mounts.systemData, *bootData);
+    }
     Result setDataMode(uint64_t fd, uint32_t mode) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
@@ -603,6 +607,7 @@ public:
         // Caller-relative stat defaults never confer permission to chmod.
         if (uid && (!owner || uid != owner->uid)) return {EPERM_, true};
         if (!owner) {
+            if (!reserveOwnerLocked()) return {ENOSPC_, true};
             key.uid = uid;
             key.gid = mounts.credentials.gid;
             owner = bootData->insertOwner(key);
@@ -631,6 +636,7 @@ public:
         auto owner = bootData->findOwner(key);
         const bool inserted = !owner;
         if (!owner) {
+            if (!reserveOwnerLocked()) return {ENOSPC_, true};
             owner = bootData->insertOwner(key);
             if (!owner) return {ENOSPC_, true};
         }
@@ -695,7 +701,7 @@ public:
             mutations::Item created;
             BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return {EAGAIN_, true};
-            if (bootData->ownerCount == BootMemory::ownerLimit) return {ENOSPC_, true};
+            if (!reserveOwnerLocked()) return {ENOSPC_, true};
             if (int e = mutations::open(item.parent, item.leaf, FILE_TRAVERSE, FILE_CREATE, FILE_DIRECTORY_FILE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE, created.handle, created.info))
                 return {uint32_t(e), true};
@@ -1131,8 +1137,7 @@ public:
             if (checkOwner && (flags & O_CREAT_)) {
                 lock.emplace(*bootData);
                 if (!lock->owner) return {EAGAIN_, true};
-                if (bootData->ownerCount >= std::size(bootData->owners))
-                    return {ENOSPC_, true};
+                if (!reserveOwnerLocked()) return {ENOSPC_, true};
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,

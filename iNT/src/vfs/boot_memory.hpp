@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <memory>
 #include <map>
@@ -94,7 +95,7 @@ struct BootMemory {
     uint32_t ownerCount;
     uint16_t ownerHeads[bucketCount], ownerNext[ownerLimit];
     FileOwner owners[ownerLimit];
-    // Owner slots are append-only. Keep opaque MCM data out of stat's
+    // Owner indices can change under FileLock during reclamation. Keep opaque MCM data out of stat's
     // FileOwner copies and never interpret it as credentials or an ACL.
     struct ContainerIdentity {
         bool present;
@@ -955,17 +956,22 @@ struct BootMemoryPersistence {
         clearBaseline(pool);
     }
 
-    static bool isOwnerAlive(HANDLE volumeHint, const BootMemory::FileOwner& owner) {
+    static HANDLE openById(HANDLE volumeHint, const FILE_ID_INFO& id) {
         FILE_ID_DESCRIPTOR desc{};
         desc.dwSize = sizeof(desc);
         desc.Type = ExtendedFileIdType;
-        desc.ExtendedFileId = owner.id.FileId;
-        HANDLE fh = OpenFileById(volumeHint, &desc, FILE_READ_ATTRIBUTES,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                 nullptr, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        desc.ExtendedFileId = id.FileId;
+        return OpenFileById(volumeHint, &desc, FILE_READ_ATTRIBUTES,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    static bool isOwnerAlive(HANDLE volumeHint, const BootMemory::FileOwner& owner, bool staleIdIsInvalid = true) {
+        HANDLE fh = openById(volumeHint, owner.id);
         if (fh == INVALID_HANDLE_VALUE) {
             const DWORD err = GetLastError();
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND || err == ERROR_INVALID_PARAMETER)
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND ||
+                (staleIdIsInvalid && err == ERROR_INVALID_PARAMETER))
                 return false;
             // Prune only on confirmed deletion; keep entries on transient errors.
             return true;
@@ -978,6 +984,57 @@ struct BootMemoryPersistence {
         }
         CloseHandle(fh);
         return alive;
+    }
+
+    // Caller holds FileLock, with no retained pointers into owners[]. Start
+    // at recent temporary files. Never infer deletion from a missing path
+    // in a directory walk: an unlinked open fd may still own the file ID.
+    static bool reserveOwnerLocked(const std::filesystem::path& dataDir, BootMemory& pool) {
+        if (pool.ownerCount < BootMemory::ownerLimit) return true;
+        HANDLE hint = CreateFileW(dataDir.c_str(), FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (hint == INVALID_HANDLE_VALUE) return false;
+        FILE_ID_INFO volume{};
+        const auto before = pool.ownerCount;
+        if (GetFileInformationByHandleEx(hint, FileIdInfo, &volume, sizeof volume)) {
+            // NTFS reports ERROR_INVALID_PARAMETER for a stale file reference.
+            // First establish that this volume accepts the exact lookup form.
+            HANDLE probe = openById(hint, volume);
+            if (probe == INVALID_HANDLE_VALUE) {
+                CloseHandle(hint);
+                return false;
+            }
+            CloseHandle(probe);
+            wchar_t fsName[32]{};
+            const bool ntfs = GetVolumeInformationByHandleW(hint, nullptr, 0, nullptr, nullptr, nullptr,
+                fsName, DWORD(std::size(fsName))) && !std::wcscmp(fsName, L"NTFS");
+            for (uint32_t i = before; i && before - pool.ownerCount < 128;) {
+                auto& owner = pool.owners[--i];
+                if (owner.id.VolumeSerialNumber != volume.VolumeSerialNumber ||
+                    isOwnerAlive(hint, owner, ntfs)) continue;
+                for (unsigned k = 0; k < BootMemory::opaqueKeys; ++k)
+                    pool.removeIdentity(owner, k);
+                const auto last = --pool.ownerCount;
+                if (i != last) {
+                    owner = pool.owners[last];
+                    std::memcpy(pool.identitySlots[i], pool.identitySlots[last], sizeof pool.identitySlots[i]);
+                }
+                pool.owners[last] = {};
+                std::memset(pool.identitySlots[last], 0, sizeof pool.identitySlots[last]);
+            }
+        }
+        CloseHandle(hint);
+        if (pool.ownerCount == before) return false;
+        std::memset(pool.ownerHeads, 0, sizeof pool.ownerHeads);
+        for (uint32_t i = 0; i < pool.ownerCount; ++i) {
+            auto& head = pool.ownerHeads[BootMemory::ownerBucket(pool.owners[i])];
+            pool.ownerNext[i] = head;
+            head = uint16_t(i + 1);
+        }
+        InterlockedIncrement64(&pool.persistMutationSeq);
+        InterlockedExchange(&pool.persistedDirty, 1);
+        return true;
     }
 
     // Caller holds BootMemory::FileLock (or owns pool exclusively).

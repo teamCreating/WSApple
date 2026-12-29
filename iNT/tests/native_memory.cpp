@@ -1618,6 +1618,83 @@ static void checkBootMemoryPersistence() {
                 reloadedAgain->freeIdentity == 0 && reloadedAgain->persistedDirty == 0);
     }
 
+    // Fill the owner table while a POSIX-unlinked fd is still live. One
+    // dead temporary row must release its own xattr but not the moved row's.
+    {
+        auto dir = root / "volPressure";
+        require(fs::create_directories(dir));
+        Mounts mounts;
+        mounts.init = true;
+        mounts.sysroot = root;
+        mounts.systemData = dir;
+        auto pool = std::make_shared<BootMemory>();
+        Files files;
+        files.mount(mounts);
+        files.setDataIdentity(pool, {});
+        auto removed = files.open("/var/dead", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+        auto held = files.open("/var/held", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0640);
+        require(!removed.error && !held.error);
+        BootMemory::FileOwner deadKey{}, heldKey{}, keptKey{};
+        stat64_ info{};
+        require(!files.stat(removed.value, info, &deadKey).error);
+        require(!files.stat(held.value, info, &heldKey).error);
+        files.close(removed.value);
+        require(!files.change(Files::Change::unlink, "/var/dead", AT_FDCWD_).error);
+        require(!files.change(Files::Change::unlink, "/var/held", AT_FDCWD_).error);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner != nullptr);
+            // Foreign volume IDs cannot be probed using this directory.
+            for (uint32_t i = pool->ownerCount; i < BootMemory::ownerLimit - 1; ++i) {
+                BootMemory::FileOwner key{};
+                key.id.VolumeSerialNumber = deadKey.id.VolumeSerialNumber ^ 1;
+                key.created = i;
+                require(pool->insertOwner(key) != nullptr);
+            }
+        }
+        auto kept = files.open("/var/kept", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0644);
+        require(!kept.error && !files.stat(kept.value, info, &keptKey).error);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner && pool->ownerCount == BootMemory::ownerLimit);
+            auto* dead = pool->findOwner(deadKey);
+            auto* live = pool->findOwner(keptKey);
+            require(dead && live);
+            live->uid = 501;
+            live->gid = 501;
+            auto* old = pool->identityFor(*dead, 0, true);
+            auto* attr = pool->identityFor(*live, BootMemory::chronoBase, true);
+            require(old && attr);
+            old->present = attr->present = true;
+            attr->length = 1;
+            attr->bytes[0] = 42;
+        }
+        require(!files.change(Files::Change::mkdir, "/var/new", AT_FDCWD_, 0700).error);
+        // Files::stat returns the backing identity. The Darwin layer
+        // overlays the guest mode from the owner row under FileLock.
+        require(!files.stat(held.value, info, &heldKey).error);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner && !pool->findOwner(deadKey));
+            auto* openOwner = pool->findOwner(heldKey);
+            require(openOwner && openOwner->hasMode() && openOwner->privateMode == 0640);
+            auto* live = pool->findOwner(keptKey);
+            require(live && live->uid == 501 && live->gid == 501 && live->privateMode == 0644);
+            auto* attr = pool->identityFor(*live, BootMemory::chronoBase);
+            require(attr && attr->present && attr->length == 1 && attr->bytes[0] == 42);
+            require(pool->freeIdentity && pool->ownerCount == BootMemory::ownerLimit);
+        }
+        require(files.open("/var/full", O_CREAT_ | O_RDWR_).value == ENOSPC_ && !fs::exists(dir / "full"));
+        files.close(held.value);
+        auto next = files.open("/var/next", O_CREAT_ | O_RDWR_);
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner && !next.error && !pool->findOwner(heldKey) && pool->findOwner(keptKey));
+        }
+        files.close(next.value);
+        files.close(kept.value);
+    }
+
     fs::remove_all(root);
 }
 

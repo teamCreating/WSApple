@@ -2194,6 +2194,7 @@ class Process {
                 return {EPERM_, true};
         }
         if (!owner) {
+            if (!files.reserveOwnerLocked()) return {ENOSPC_, true};
             owner = pool->insertOwner(key);
             if (!owner) return {ENOSPC_, true};
             owner->uid = credentials->uid;
@@ -2244,6 +2245,7 @@ class Process {
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
             if (present && set && (a[5] & 2)) return {EEXIST_, true};
             if (!owner) {
+                if (!files.reserveOwnerLocked()) return {ENOSPC_, true};
                 owner = pool->insertOwner(key);
                 if (!owner) return {ENOSPC_, true};
                 owner->uid = credentials->uid;
