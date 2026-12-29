@@ -415,12 +415,10 @@ inline Result applicationExecutable(const std::filesystem::path& bundle, std::st
     return mountedExecutable(bundle, guest.substr(Mounts::app.size() - 1), target);
 }
 
-inline Result verifyApplicationContainerMetadata(const std::filesystem::path& dataRoot,
-                                                 std::string_view container,
-                                                 std::string_view identifier) {
+inline Result verifyContainerMetadata(const std::filesystem::path& dataRoot, std::string_view container,
+                                      std::string_view identifier, std::string_view bundleUuid) {
     using namespace idroid::darwin;
-    if (dataRoot.empty() || identifier.empty() || !spawn_abi::applicationContainer(container))
-        return {EINVAL_, true};
+    if (dataRoot.empty() || identifier.empty()) return {EINVAL_, true};
     if (!container.starts_with(Mounts::systemDataRoot) ||
         container.size() <= Mounts::systemDataRoot.size() ||
         container[Mounts::systemDataRoot.size()] != '/') return {EINVAL_, true};
@@ -434,9 +432,29 @@ inline Result verifyApplicationContainerMetadata(const std::filesystem::path& da
     if (!GetFileSizeEx(input.handle, &size) || size.QuadPart <= 0 || size.QuadPart > 65536)
         return {EINVAL_, true};
     auto bytes = readMountedImage(input);
-    if (bytes.size() != size_t(size.QuadPart) || !matchesApplicationContainer(bytes, identifier))
+    if (bytes.size() != size_t(size.QuadPart) || !matchesApplicationContainer(bytes, identifier, bundleUuid))
         return {EACCES_, true};
     return {0};
+}
+
+inline Result verifyApplicationContainerMetadata(const std::filesystem::path& dataRoot,
+                                                 std::string_view container, std::string_view identifier) {
+    if (!spawn_abi::applicationContainer(container)) return {idroid::darwin::EINVAL_, true};
+    return verifyContainerMetadata(dataRoot, container, identifier, {});
+}
+
+// Only an explicit foreground application launch may open an executable
+// from the writable volume. Both sides then verify the pinned image bytes.
+inline Result systemExecutable(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
+                               std::string_view guest, bool foregroundApp, std::filesystem::path& target) {
+    if (!guest.starts_with(codesign::bundleRoot)) return executable(root, guest, target);
+    const auto* app = codesign::systemApplication(guest);
+    if (!foregroundApp || !app || app->category != 16) return {idroid::darwin::EACCES_, true};
+    const auto uuid = codesign::bundleUuid(guest);
+    const auto dir = guest.substr(0, codesign::bundleRoot.size() + uuid.size());
+    auto checked = verifyContainerMetadata(dataRoot, dir, app->identifier, uuid);
+    if (checked.error) return checked;
+    return mountedExecutable(dataRoot, guest.substr(Mounts::systemDataRoot.size()), target);
 }
 
 inline bool matchesInstalledImage(Bytes image, std::string_view sha256) {
@@ -1384,7 +1402,8 @@ public:
             if (allowed == application->spawnHelpers.end()) return {EACCES_, true};
             installedHash = allowed->second;
             if (auto resolved = applicationExecutable(application->bundle, guest, target); resolved.error) return resolved;
-        } else if (auto resolved = executable(root, guest, target); resolved.error) return resolved;
+        } else if (auto resolved = systemExecutable(root, dataRoot, guest, policy.systemApplication(), target);
+                   resolved.error) return resolved;
         inbox::Entry program;
         if (!openMountedImage(target, program)) return {ENOENT_, true};
         const auto opened = stamp();

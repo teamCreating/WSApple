@@ -10,7 +10,8 @@ namespace iuwp::system_process {
 
 // 24C69 MCM application data metadata uses ASCII, integers and dictionaries
 // with consecutive objects in offset-table order. Reject other encodings.
-inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::string_view identifier) {
+inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::string_view identifier,
+                                        std::string_view bundleUuid = {}) {
     using Bytes = std::span<const uint8_t>;
     using std::size_t;
     auto text = [](Bytes bytes) {
@@ -73,7 +74,7 @@ inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::str
 
     // MCM emits a tree of dictionaries. Scalars may be shared, even between
     // levels. Reject cycles, repeated dictionaries and unreferenced objects.
-    bool foundIdentifier = false, foundClass = false;
+    bool foundIdentifier = false, foundClass = false, foundUuid = false;
     auto visit = [&](auto&& self, size_t index, unsigned depth) -> bool {
         auto& dict = objects[index];
         if (dict.kind != 0xd0 || dict.reached || depth > 8) return false;
@@ -98,13 +99,17 @@ inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::str
                 if (value.kind != 0x50 || text(value.payload) != identifier) return false;
                 foundIdentifier = true;
             } else if (key == "MCMMetadataContentClass") {
-                if (value.kind != 0x10 || number(value.payload) != 2) return false;
+                if (value.kind != 0x10 || number(value.payload) != (bundleUuid.empty() ? 2u : 1u)) return false;
                 foundClass = true;
+            } else if (!bundleUuid.empty() && key == "MCMMetadataUUID") {
+                if (value.kind != 0x50 || text(value.payload) != bundleUuid) return false;
+                foundUuid = true;
             }
         }
         return true;
     };
-    if (!visit(visit, root, 0) || !foundIdentifier || !foundClass) return false;
+    if (!visit(visit, root, 0) || !foundIdentifier || !foundClass || (!bundleUuid.empty() && !foundUuid))
+        return false;
     for (size_t i = 0; i < count; ++i) if (!objects[i].reached) return false;
     return true;
 }

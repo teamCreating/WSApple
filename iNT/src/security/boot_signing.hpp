@@ -3,6 +3,7 @@
 #pragma once
 
 #include "../runtime/mounts.hpp"
+#include "../darwin/spawn_abi.hpp"
 #include "../loader/link.hpp"
 #include "boot_policy.hpp"
 #include <algorithm>
@@ -88,6 +89,7 @@ struct SystemApplication {
     std::string_view executable, identifier;
     CdHash hash;
     bool requiresContainer = false;
+    uint8_t category = 14;
 };
 inline constexpr std::string_view containerRequiredEntitlement = "com.apple.private.security.container-required";
 inline constexpr SystemApplication systemApplications[] = {
@@ -99,9 +101,32 @@ inline constexpr SystemApplication systemApplications[] = {
      {0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a}, true},
 };
 
+// Category 16 applications live in a class-1 bundle container. Their class-2
+// private data container, if required, is a separate identity.
+inline constexpr std::string_view bundleRoot = "/private/var/containers/Bundle/Application/";
+inline constexpr SystemApplication removableApplications[] = {
+    {"MobileSafari.app/MobileSafari", "com.apple.mobilesafari",
+     {0x94,0x48,0xb1,0x5e,0x1b,0xdf,0x9f,0x15,0x8f,0x82,0x12,0x8d,0xaa,0x88,0x0a,0x3e,0x20,0xa2,0xa1,0xcd}, true, 16},
+    {"Photos.app/Photos", "com.apple.mobileslideshow",
+     {0x58,0x49,0x8b,0xc5,0x29,0x47,0x12,0xae,0x39,0x0b,0x3f,0x60,0x07,0xde,0xaa,0x4b,0x3e,0x83,0x6a,0xaf}, false, 16},
+    {"MobileNotes.app/MobileNotes", "com.apple.mobilenotes",
+     {0x5a,0xfb,0xcc,0x5f,0xa9,0x36,0xe7,0x6e,0xc8,0x7d,0x71,0xf7,0x95,0x14,0xb5,0xfd,0xf3,0x2f,0x42,0x5c}, true, 16},
+};
+inline constexpr std::string_view bundleUuid(std::string_view path) {
+    if (!path.starts_with(bundleRoot)) return {};
+    path.remove_prefix(bundleRoot.size());
+    if (path.size() <= 37 || path[36] != '/' || !spawn_abi::containerUuid(path.substr(0, 36))) return {};
+    return path.substr(0, 36);
+}
+
 inline constexpr const SystemApplication* systemApplication(std::string_view path) {
     for (const auto& app : systemApplications)
         if (path == app.executable) return &app;
+    if (!bundleUuid(path).empty()) {
+        path.remove_prefix(bundleRoot.size() + 37);
+        for (const auto& app : removableApplications)
+            if (path == app.executable) return &app;
+    }
     return nullptr;
 }
 
@@ -154,18 +179,19 @@ struct BootSigning {
     }
     const SystemApplication* matchedSystemApplication(std::string_view path, uint32_t parent) const {
         constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
-        if (parent != 1 || embedded != EmbeddedLaunchPolicy::none || !matchesSystemCategory(14) ||
+        auto app = systemApplication(path);
+        if (!app || parent != 1 || embedded != EmbeddedLaunchPolicy::none || !matchesSystemCategory(app->category) ||
             member->hashType != 2 || (identity.flags & required) != required || identity.serviceProxy ||
             identity.derEntitlementsError || identity.derEntitlements.empty()) return nullptr;
-        for (const auto& app : systemApplications) {
-            if (path != app.executable || identity.identifier != app.identifier || identity.cdHash != app.hash)
-                continue;
-            if (app.requiresContainer &&
-                !derBooleanEntitlement(identity.derEntitlements, containerRequiredEntitlement))
-                return nullptr;
-            return &app;
-        }
-        return nullptr;
+        if (identity.identifier != app->identifier || identity.cdHash != app->hash) return nullptr;
+        if (app->requiresContainer && !derBooleanEntitlement(identity.derEntitlements, containerRequiredEntitlement))
+            return nullptr;
+        if (app->category == 16 &&
+            (!derBooleanEntitlement(identity.derEntitlements, "com.apple.private.security.system-application") ||
+             (!app->requiresContainer &&
+              !derBooleanEntitlement(identity.derEntitlements, "com.apple.private.security.no-container"))))
+            return nullptr;
+        return app;
     }
     bool allowsSystemApplication(std::string_view path, uint32_t parent) const {
         const auto* app = matchedSystemApplication(path, parent);
@@ -175,6 +201,7 @@ struct BootSigning {
                                  std::string_view container, std::string_view signingIdentifier) const {
         const auto* app = matchedSystemApplication(path, parent);
         if (!app) return false;
+        if (app->category == 16 && !app->requiresContainer && !container.empty()) return false;
         if (!signingIdentifier.empty() && signingIdentifier != app->identifier) return false;
         if (app->requiresContainer)
             return !container.empty() && signingIdentifier == app->identifier;

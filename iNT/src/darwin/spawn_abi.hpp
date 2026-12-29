@@ -55,9 +55,7 @@ struct SandboxAttributes {
 };
 static_assert(sizeof(SandboxAttributes) == 0x450);
 inline constexpr std::string_view mobileContainers = "/private/var/mobile/Containers/Data/Application/";
-inline bool applicationContainer(std::string_view path) {
-    if (!path.starts_with(mobileContainers)) return false;
-    path.remove_prefix(mobileContainers.size());
+inline constexpr bool containerUuid(std::string_view path) {
     if (path.size() != 36) return false;
     for (size_t i = 0; i < path.size(); ++i) {
         auto c = path[i];
@@ -66,6 +64,10 @@ inline bool applicationContainer(std::string_view path) {
         } else if (!(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'F')) return false;
     }
     return true;
+}
+
+inline bool applicationContainer(std::string_view path) {
+    return path.starts_with(mobileContainers) && containerUuid(path.substr(mobileContainers.size()));
 }
 
 // The original mobile account on this image is a member of these groups.

@@ -57,7 +57,8 @@ static void selectMetalBundle(Mounts& paths) {
 static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::string> args,
                             const inbox::Entry* pinned = nullptr,
                             std::string_view appContainer = {}, std::string_view appSigningId = {}) {
-    auto resolved = system_process::executable(paths.sysroot, paths.executableName, paths.executable);
+    auto resolved = system_process::systemExecutable(paths.sysroot, paths.systemData, paths.executableName,
+                                                      paths.systemApplication, paths.executable);
     if (resolved.error) throw std::runtime_error("invalid system executable " + paths.executableName);
     inbox::Entry program;
     if (!pinned && !openMountedImage(paths.executable, program))

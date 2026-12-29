@@ -224,6 +224,13 @@ static bool checkSystemApplications() {
     constexpr std::string_view validContainer =
         "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
     constexpr std::string_view phonePath = "/Applications/MobilePhone.app/MobilePhone";
+    for (auto& app : removableApplications) {
+        auto prefix = std::string(bundleRoot) + "A0123456-1234-ABCD-9876-123456789ABC/";
+        auto suffix = std::string(app.executable);
+        if (systemApplication(prefix + suffix) != &app || systemApplication("/Applications/" + suffix) ||
+            systemApplication(prefix + "../" + suffix) || systemApplication(prefix + suffix + ".copy") ||
+            systemApplication(std::string(bundleRoot) + "invalid/" + suffix)) return false;
+    }
     constexpr std::string_view phoneId = "com.apple.mobilephone";
     constexpr CdHash phoneHash{0x98,0x6b,0x05,0x1b,0x1a,0x98,0x3c,0x4e,0x56,0x99,
                                0xe8,0x0e,0x82,0xc1,0x28,0x08,0x35,0xba,0x01,0x6a};
@@ -1803,6 +1810,43 @@ static bool checkBooleanEntitlementsSinglePass() {
     return true;
 }
 
+// Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.
+static int verifyStagedApps(std::filesystem::path root, std::filesystem::path data) {
+    using namespace iuwp;
+    root = std::filesystem::canonical(root);
+    data = std::filesystem::canonical(data);
+    auto cache = codesign::BootTrust::open(root);
+    if (!cache->matchesSystemLaunchProfile()) return 43;
+    for (const auto& app : codesign::removableApplications) {
+        unsigned found = 0;
+        for (const auto& dir : std::filesystem::directory_iterator(data / "containers/Bundle/Application")) {
+            if (!std::filesystem::exists(dir.path() / app.executable)) continue;
+            std::string guest = std::string(codesign::bundleRoot) + dir.path().filename().string() +
+                                "/" + std::string(app.executable);
+            std::filesystem::path target;
+            if (!system_process::systemExecutable(root, data, guest, false, target).error ||
+                system_process::systemExecutable(root, data, guest, true, target).error) return 44;
+            auto bytes = readImage(target);
+            auto image = parse(bytes, LoadMode::dynamic);
+            auto checked = codesign::bootSigning(image, bytes, cache.get());
+            constexpr std::string_view container =
+                "/private/var/mobile/Containers/Data/Application/A0123456-1234-ABCD-9876-123456789ABC";
+            const auto home = app.requiresContainer ? container : std::string_view{};
+            if (!checked.allowsSystemApplication(guest, 1, home, app.identifier) ||
+                checked.allowsSystemApplication(guest, 2, home, app.identifier) ||
+                checked.allowsSystemApplication(guest, 1, home, "other") ||
+                checked.allowsSystemApplication(guest, 1, home.empty() ? container : std::string_view{}, app.identifier))
+                return 45;
+            checked.member->constraintCategory = 14;
+            if (checked.allowsSystemApplication(guest, 1, home, app.identifier)) return 46;
+            std::cout << "Verified staged app " << app.identifier << '\n';
+            ++found;
+        }
+        if (found != 1) return 47;
+    }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
     if (!checkIdleExit()) return 69;
@@ -1835,6 +1879,8 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "Plaintext framework signature checks failed\n";
         return 21;
     }
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--staged-apps")
+        return verifyStagedApps(argv[2], argv[3]);
     if (argc == 4 && std::wstring_view(argv[1]) == L"--static-trust") {
         try { return verifyTrustCache(argv[2], argv[3]); }
         catch (const std::exception& error) {
