@@ -16,6 +16,8 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "DefaultsConfigurations", "DeviceConfiguration", "DuetActivityScheduler", "DuetExpertCenter",
     "DuetKnowledgeBase", "EventTimingProfiles", "FeatureFlags", "HIDPlugins", "KerberosPlugins",
     "Frameworks/MediaToolbox.framework/D27", "Frameworks/MediaToolbox.framework/Default",
+    # PaperKit in Notes resolves paint_kernel from the PencilKit bundle.
+    "Frameworks/PencilKit.framework",
     "PrivateFrameworks/MediaExperience.framework/D27",
     "LifecyclePolicy", "LocationBundles", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
@@ -32,6 +34,8 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "PerfPowerServicesReader", "PowerExperience", "PowerUI", "PowerLog", "PowerlogAccounting",
     "PowerlogControl", "PowerlogCore", "PowerlogDatabaseReader", "PowerlogFullOperators",
     "PowerlogHelperdOperators", "PowerlogLiteOperators",
+    # PhotosFormats initializes Tungsten from its bundled default.metallib.
+    "Tungsten",
 ))
 
 

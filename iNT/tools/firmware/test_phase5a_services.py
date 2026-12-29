@@ -6,6 +6,16 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_notes_and_photos_metal_resources(self):
+        pencil = "System/Library/Frameworks/PencilKit.framework"
+        tungsten = "System/Library/PrivateFrameworks/Tungsten.framework"
+        files = [f"{pencil}/default.metallib", f"{pencil}/SixChannelComposite.ci.metallib",
+                 f"{pencil}/Assets.car", f"{tungsten}/default.metallib"]
+        self.assertEqual(list(service_tree_files(files)), ["/" + path for path in files])
+        for bad in [f"{pencil}.other/default.metallib", f"{tungsten}/../default.metallib"]:
+            with self.assertRaises(ValueError):
+                list(service_tree_files([bad]))
+
     def test_phone_suggestion_resources(self):
         directory = "System/Library/PrivateFrameworks/PeopleSuggester.framework"
         paths = [f"{directory}/{name}" for name in (

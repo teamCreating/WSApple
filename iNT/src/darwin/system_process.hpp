@@ -735,8 +735,8 @@ struct PeerImage {
 // PosterFoundation sends a single-use directory token in the descriptor
 // request. The provider already runs as mobile. No token changes VFS access.
 struct PosterDirectory {
-    static constexpr std::string_view prefix =
-        "/private/var/mobile/Library/Application Support/com.apple.PosterKit/temp/";
+    static constexpr std::string_view root =
+        "/private/var/mobile/Library/Application Support/com.apple.PosterKit/";
     static constexpr std::string_view issuer = "/Applications/PosterBoard.app/PosterBoard";
     static constexpr auto required =
         codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
@@ -754,8 +754,13 @@ struct PosterDirectory {
     bool matches(const codesign::SystemExtension& ext, uint32_t target, uint32_t generation) const {
         if (!version || pid <= 1 || pid != target || version != generation || path.back()) return false;
         std::string_view value(path.data());
-        if (!value.starts_with(prefix)) return false;
-        value.remove_prefix(prefix.size());
+        if (!value.starts_with(root)) return false;
+        value.remove_prefix(root.size());
+        // PosterBoard prepares two distinct URLs for each reload. Both
+        // carry the provider, PID and nonce. Never grant the parent itself.
+        if (value.starts_with("temp/")) value.remove_prefix(5);
+        else if (value.starts_with("trash/")) value.remove_prefix(6);
+        else return false;
         auto base = std::string(ext.identifier) + "_" + std::to_string(pid) + "_";
         if (!value.starts_with(base)) return false;
         value.remove_prefix(base.size());

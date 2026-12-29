@@ -1945,15 +1945,21 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
     wrong.flags &= ~codesign::bootStatusPlatform;
     require(!PosterDirectory::provider(paths.executableName, wrong));
     PosterDirectory grant{158, 285};
-    const auto path = std::string(PosterDirectory::prefix) + "com.apple.WallpaperKit.CollectionsPoster_158_A3F9554";
+    const auto prefix = std::string(PosterDirectory::root);
+    const std::string leaf = "com.apple.WallpaperKit.CollectionsPoster_158_A3F9554";
+    const auto path = prefix + "temp/" + leaf;
+    const auto trash = prefix + "trash/" + leaf;
     path.copy(grant.path.data(), grant.path.size());
     require(grant.matches(*ext, 158, 285));
-    for (auto bad : {path + "/..", path + "F", path.substr(8), path.substr(0, path.size() - 1) + "."}) {
+    for (auto bad : {path + "/..", path + "F", path.substr(8), path.substr(0, path.size() - 1) + ".",
+                     prefix + "trash/", prefix + "trashX/" + leaf, prefix + "trash/../temp/" + leaf,
+                     trash + "/child", prefix + "trash/com.apple.WallpaperKit.CollectionsPoster_159_A3F9554"}) {
         PosterDirectory other{158, 285};
         bad.copy(other.path.data(), other.path.size());
         require(!other.matches(*ext, 158, 285));
     }
     std::filesystem::create_directories(paths.systemData / "mobile/Library/Application Support/com.apple.PosterKit/temp");
+    std::filesystem::create_directories(paths.systemData / "mobile/Library/Application Support/com.apple.PosterKit/trash");
     Files files;
     files.mount(paths);
     files.setDataIdentity(paths.systemChildren->sharedMemory(), paths.credentials);
@@ -1991,12 +1997,27 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
     require(pending.issue(token, grant));
     require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
     require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
-    uint64_t release[3]{};
-    memory.read(out, release, 8);
-    require(release[0] != 0);
-    memory.write(arg, release, sizeof release);
-    require(!process.syscall(B___mac_syscall, {policy, 7, arg}).error);
-    require(process.syscall(B___mac_syscall, {policy, 7, arg}).value == EINVAL_);
+    uint64_t first{}, second{};
+    memory.read(out, &first, 8);
+    require(!files.change(Files::Change::mkdir, trash, AT_FDCWD_).error);
+    dir = files.open(trash, O_DIRECTORY_);
+    require(!dir.error && !files.stat(dir.value, data, &key).error);
+    require(!files.close(dir.value).error && !grant.sameDirectory(key));
+    trash.copy(grant.path.data(), grant.path.size());
+    require(grant.matches(*ext, 158, 285));
+    grant.id = key.id;
+    grant.created = key.created;
+    require(TccTransfers::generate(token) && pending.issue(token, grant));
+    memory.write(addr, token.data(), token.size());
+    require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
+    memory.read(out, &second, 8);
+    require(first && second && first != second);
+    for (auto handle : {first, second}) {
+        uint64_t release[] = {handle, 0, 0};
+        memory.write(arg, release, sizeof release);
+        require(!process.syscall(B___mac_syscall, {policy, 7, arg}).error);
+        require(process.syscall(B___mac_syscall, {policy, 7, arg}).value == EINVAL_);
+    }
 }
 
 // Observe copy-in at the syscall boundary, including unsuccessful lookups.
