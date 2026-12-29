@@ -3186,13 +3186,18 @@ class Process {
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
         // changes. A repeated request needs neither a flush nor a page split.
+        // Keep the iterator on the next mapped page across cold dyld gaps.
+        // Reading rights by reference avoids copying backing and purge handles.
+        const auto first = pages.lower_bound(base);
+        auto it = first;
         bool changed = false;
+        Page cold{};
         for (auto p = base; p < base + size; p += kPage) {
-            Page page;
-            if (auto it = pages.find(p); it != pages.end()) page = it->second;
-            else if (!cachePage(p, page)) return krAddress;
-            if (prot & ~page.maximum) return krProtection;
-            changed |= (maximum ? page.maximum : page.prot) != prot;
+            const Page* page = &cold;
+            if (it != pages.end() && it->first == p) page = &it++->second;
+            else if (!cachePage(p, cold)) return krAddress;
+            if (prot & ~page->maximum) return krProtection;
+            changed |= (maximum ? page->maximum : page->prot) != prot;
         }
         if (!changed) return krSuccess;
         // Downgrading the maximum also clamps current rights. Protect whole
@@ -3202,12 +3207,14 @@ class Process {
             if (!maximum || (current & ~prot))
                 memory.protect(start, length, maximum ? current & prot : prot);
         }, maximum);
+        // Backend protection does not change the membership of pages.
+        // Publish logical permissions only after all backend calls finish.
+        it = first;
         for (auto p = base; p < base + size; p += kPage) {
-            auto it = pages.find(p);
-            const bool resident = it != pages.end();
+            const bool resident = it != pages.end() && it->first == p;
             Page original{};
             if (!resident) cache->permissions(p, original.prot, original.maximum);
-            auto& page = resident ? it->second : pendingCache.try_emplace(p, original).first->second;
+            auto& page = resident ? it++->second : pendingCache.try_emplace(p, original).first->second;
             if (maximum) {
                 page.maximum = prot;
                 page.prot &= prot;

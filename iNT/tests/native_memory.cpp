@@ -1860,6 +1860,32 @@ static void checkImmutableRanges() {
         require(!cache.immutableRange(base + 1));
         for (unsigned i = 2; i <= 5; ++i) require(!cache.immutableRange(base + i * kPage));
     }
+    {
+        // The middle page is resident. Its neighbours only have dyld rights
+        // until a fault, even when one protection change spans all three.
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> program(std::istreambuf_iterator<char>{input}, {});
+        auto image = parse(program);
+        image.cache = std::make_shared<SharedCache>(file);
+        WindowsMemory memory(image);
+        Process process(memory);
+        process.load(image, program, {});
+        const auto middle = base + 2 * kPage;
+        require(process.pageIn(middle, 1));
+        auto protect = [&](unsigned prot) {
+            auto r = process.syscall(-idroid::gen::M__kernelrpc_mach_vm_protect_trap,
+                                     {idroid::ipc::kTaskName, middle - kPage, 3 * kPage, 0, prot});
+            require(!r.error && r.value == 0);
+        };
+        protect(0);
+        require(process.pageProtection(middle) == 0);
+        for (auto p : {middle - kPage, middle + kPage})
+            require(!process.pageProtection(p) && !process.pageIn(p, 1));
+        protect(1);
+        require(process.pageProtection(middle) == 1);
+        for (auto p : {middle - kPage, middle + kPage})
+            require(process.pageIn(p, 1) && process.pageProtection(p) == 1);
+    }
     require(DeleteFileW(file));
 }
 
@@ -2001,12 +2027,67 @@ static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
     require(!process.syscall(B_munmap, {base, pages * kPage}).error);
 }
 
+static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    auto allocation = process.syscall(B_mmap, {0, 256 * kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    const auto base = allocation.value;
+    auto protect = [&](uint64_t addr, uint64_t size, unsigned prot, bool maximum = false) {
+        auto result = process.syscall(-M__kernelrpc_mach_vm_protect_trap,
+                                      {idroid::ipc::kTaskName, addr, size, maximum, prot});
+        require(!result.error);
+        return result.value;
+    };
+    // An unaligned request covers all nine pages, but leaves the next one alone.
+    require(!protect(base + 1, 0x200f0, 1));
+    for (unsigned i = 0; i < 10; ++i)
+        require(process.pageProtection(base + i * kPage) == (i == 9 ? 3u : 1u));
+    require(!protect(base, 9 * kPage, 3));
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        for (unsigned pages : {1u, 9u, 225u}) {
+            auto size = pages == 9 ? 0x200f0 : pages * kPage;
+            for (bool change : {false, true}) {
+                unsigned calls = (change ? 4000 : 100000) / pages;
+                if (calls % 2) ++calls;
+                auto run = [&](unsigned i) { require(!protect(base, size, change && !(i & 1) ? 1 : 3)); };
+                for (unsigned i = 0; i < 16; ++i) run(i);
+                auto start = cycles();
+                for (unsigned i = 0; i < calls; ++i) run(i);
+                auto elapsed = cycles() - start;
+                std::printf("%u,%d,%u,%llu\n", pages, int(change), calls, elapsed);
+            }
+        }
+    }
+    auto last = base + 8 * kPage;
+    require(!protect(last, kPage, 1, true));
+    require(!protect(base, 8 * kPage, 1));
+    require(protect(base, 9 * kPage, 3) == 2); // KERN_PROTECTION_FAILURE
+    require(process.pageProtection(base) == 1 && process.pageProtection(last) == 1);
+    require(!process.syscall(B_munmap, {last, kPage}).error);
+    require(protect(base, 10 * kPage, 3) == 1); // KERN_INVALID_ADDRESS
+    require(process.pageProtection(base) == 1 && !process.pageProtection(last));
+    require(process.pageProtection(last + kPage) == 3);
+    require(!process.syscall(B_munmap, {base, 8 * kPage}).error);
+    require(!process.syscall(B_munmap, {last + kPage, 247 * kPage}).error);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
+                      std::string_view(argv[1]) == "--bench-protect" ||
                       std::string_view(argv[1]) == "--bench-copies")) {
         std::ifstream input("build/hello", std::ios::binary);
         std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
         if (std::string_view(argv[1]) == "--bench-copies") checkShortCopies(parse(bytes), bytes, true);
+        else if (std::string_view(argv[1]) == "--bench-protect") checkProtectionRanges(parse(bytes), bytes, true);
         else checkAdvice(parse(bytes), bytes, true);
         return 0;
     }
@@ -2294,6 +2375,7 @@ int main(int argc, char** argv) {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkProtectionRanges(image, bytes, false);
     checkShortCopies(image, bytes, false);
     checkAdvice(image, bytes, false);
     checkKernelEvents(image, bytes);
