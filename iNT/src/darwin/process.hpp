@@ -11,6 +11,7 @@
 #include "../security/codesign.hpp"
 #include "../security/lwcr.hpp"
 #include "system_process.hpp"
+#include "service_policy.hpp"
 #include "proc_info.hpp"
 #include "../security/detached_signing.hpp"
 #include "spawn_abi.hpp"
@@ -128,6 +129,7 @@ class Process {
     Ulocks locks;
     size_t current = 0;
     std::shared_ptr<system_process::Table> children;
+    std::unique_ptr<system_process::ServicePolicy> servicePolicy;
     struct Coalition {
         uint32_t flags;
         bool terminated = false;
@@ -1670,6 +1672,18 @@ class Process {
         size_t remaining = system_process::maxText - path.size() - 1;
         if (auto result = spawnStrings(a[3], args, remaining); result.error) return result;
         if (auto result = spawnStrings(a[4], env, remaining); result.error) return result;
+        if (servicePolicy && !policy.replace && !policy.systemApplication() && canSetSystemSpawnPolicy()) {
+            const auto decision = servicePolicy->check(path, args, env, GetTickCount64());
+            if (decision.removed || decision.deferred) {
+                if (ports.trace || system_process::bootMetrics())
+                    std::fprintf(stderr, "\nservice-policy label=%.*s removed=%d deferred=%u\n",
+                        int(decision.label.size()), decision.label.data(), int(decision.removed), decision.deferred);
+                // No PID, job entry, port transfer or worker for this request.
+                // Cancellation applies to one activation. A later Mach request
+                // can still launch a deferred job using its original rights.
+                return {uint64_t(decision.removed ? ENOENT_ : ECANCELED_), true};
+            }
+        }
         if (policy.systemApplication()) {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
@@ -2671,6 +2685,8 @@ class Process {
         while (done < length) {
             size_t count = std::min<uint64_t>(sizeof chunk, length - done);
             if (writing) memory.read(addr + done, chunk, count);
+            if (servicePolicy && writing && !offset && !done && count == length && console)
+                servicePolicy->observe({reinterpret_cast<const char*>(chunk), count}, GetTickCount64());
             if (!console && writing && fd == 2 && ports.trace && children && !done &&
                 count == length && !offset && files.guestPath(fd) == "/dev/null") {
                 auto line = swiftFatalLine({reinterpret_cast<const char*>(chunk), count});
@@ -4000,6 +4016,14 @@ public:
             };
         }
         if (paths.init || paths.systemParent) {
+            if (paths.init && !paths.servicePolicy.empty()) {
+                if (!paths.signing.verifiedInitParent || !paths.signing.systemServiceLauncher ||
+                    !paths.bootTrust || ports.selfPid != 1 || executablePath != "/sbin/launchd")
+                    throw std::runtime_error("service policy requires verified system launchd");
+                servicePolicy = std::make_unique<system_process::ServicePolicy>(paths.servicePolicy);
+                if (ports.trace || system_process::bootMetrics())
+                    std::fprintf(stderr, "\nservice-policy enabled=1\n");
+            }
             if (paths.init && paths.signing.verifiedInitParent && paths.signing.systemServiceLauncher) {
                 ports.enableServiceLauncher();
                 if (children && children->limit() > 64) ports.enableActiveBootPolling();

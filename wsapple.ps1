@@ -42,11 +42,43 @@ $private = Get-Content -LiteralPath "$PSScriptRoot/iNT/tools/session-variables.t
 foreach ($key in $private + @('WSM_SESSION_JOB', 'WSM_PHASE5', 'IUWP_PRIVATE_APP_GROUP')) {
     [void]$start.Environment.Remove($key)
 }
-for ($index = 1; $index -lt $args.Count; ++$index) { $start.ArgumentList.Add($args[$index]) }
-$child = [Diagnostics.Process]::Start($start)
+$profileIndex = -1
+$policy = $null
+if ($Platform -eq 'ios' -and $args[1] -ceq '--boot') {
+    $profileIndex = [Array]::IndexOf($args, '--service-profile')
+    $dataIndex = [Array]::IndexOf($args, '--system-data')
+    if ($profileIndex -ge 0) {
+        $rootIndex = [Array]::IndexOf($args, '--sysroot')
+        if ($args[$profileIndex + 1] -ne 'idroid' -or $rootIndex -lt 0 -or $dataIndex -lt 0 -or
+            !$args[$rootIndex + 1] -or !$args[$dataIndex + 1] -or $args -ccontains '--service-policy' -or
+            ($args -ceq '--service-profile').Count -ne 1 -or ($args -ceq '--sysroot').Count -ne 1 -or
+            ($args -ceq '--system-data').Count -ne 1) {
+            throw 'Use ios --boot --service-profile idroid --sysroot ROOT --system-data SEPARATE_DATA.'
+        }
+        $python = "$PSScriptRoot/iNT/.venv/Scripts/python.exe"
+        if (!(Test-Path -LiteralPath $python -PathType Leaf)) { $python = 'python' }
+        $file = Join-Path ([IO.Path]::GetTempPath()) "wsapple-$([Guid]::NewGuid()).tsv"
+        & $python -B "$PSScriptRoot/iNT/tests/idroid_services.py" $args[$rootIndex + 1] --prepare-session $args[$dataIndex + 1] --policy-file $file
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the iDroid service policy.' }
+        $policy = $file
+    } elseif ($dataIndex -ge 0 -and $args[$dataIndex + 1] -and
+              (Test-Path -LiteralPath (Join-Path $args[$dataIndex + 1] 'iUWP/ios-service-profile'))) {
+        throw 'This data volume requires --service-profile idroid.'
+    }
+}
 try {
+    for ($index = 1; $index -lt $args.Count; ++$index) {
+        if ($index -eq $profileIndex) {
+            $start.ArgumentList.Add('--service-policy')
+            $start.ArgumentList.Add($policy)
+            if ($args -cnotcontains '--idle-exit') { $start.ArgumentList.Add('--idle-exit') }
+            ++$index
+        } else { $start.ArgumentList.Add($args[$index]) }
+    }
+    $child = [Diagnostics.Process]::Start($start)
     $child.WaitForExit()
     exit $child.ExitCode
 } finally {
-    $child.Dispose()
+    if ($child) { $child.Dispose() }
+    if ($policy) { Remove-Item -LiteralPath $policy -ErrorAction SilentlyContinue }
 }

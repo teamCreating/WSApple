@@ -847,12 +847,18 @@ int wmain(int argc, wchar_t** argv) {
     uint32_t timeout = 0;
     uint32_t bootProcessLimit = 0;
     bool idleExit = false;
+    const wchar_t* servicePolicy = nullptr;
     uint32_t bootClockDivisor = 0;
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
         if (arg == L"--boot" && !boot) { boot = true; ++first; continue; }
         if (arg == L"--idle-exit" && !idleExit) { idleExit = true; ++first; continue; }
+        if (arg == L"--service-policy" && !servicePolicy && first + 1 < argc && *argv[first + 1]) {
+            servicePolicy = argv[first + 1];
+            first += 2;
+            continue;
+        }
         if (arg == L"--trace") { trace = true; ++first; continue; }
         if (arg == L"--isolated-pasteboard") { isolatedPasteboard = true; ++first; continue; }
         if (arg == L"--local-pasteboard") { localPasteboard = true; ++first; continue; }
@@ -1106,8 +1112,8 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
         return 125;
     }
-    if (idleExit && !boot) {
-        std::fprintf(stderr, "--idle-exit requires --boot\n");
+    if ((idleExit || servicePolicy) && !boot) {
+        std::fprintf(stderr, "--idle-exit and --service-policy require --boot\n");
         return 2;
     }
     if (bootProcessLimit && !boot) {
@@ -1121,7 +1127,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--idle-exit] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--idle-exit] [--service-policy FILE] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -1188,6 +1194,7 @@ int wmain(int argc, wchar_t** argv) {
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
             paths.idleExit = idleExit;
+            if (servicePolicy) paths.servicePolicy = std::filesystem::canonical(servicePolicy);
             if (systemData) iuwp::mountSystemData(paths, systemData);
             paths.executableName = "/sbin/launchd";
             paths.instructionLimit = instructions;

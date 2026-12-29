@@ -2,9 +2,14 @@
 
 The iOS service policy in `ios-disabled.txt` is the iPhone `launchdDisabledLabels` list from
 [tools/fwprep/launchd.go](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L37-L257)
-at f8799cc5d0cb528124d74c1b725756ac34132455 (GPL, see LICENSE). Converted to one label per
-line on 2026-12-29. The iNT profile selects labels present in the supplied iOS inventory
-and uses the local launchd disabled database. It does not install Android daemons.
+at f8799cc5d0cb528124d74c1b725756ac34132455 (GPL-3.0-or-later, see LICENSE). Converted to one
+label per line on 2026-12-29. The same revision supplies the lists in `ios-launchd.json` and
+the iPhone policy in `tests/idroid_services.py`, adapted from
+[pruneSystemJobs](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/launchd.go#L814-L874)
+and [disableSystemDaemons](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/tools/fwprep/data.go#L689-L739).
+The Windows host preserves signed firmware, writes the launchd disabled database on a
+dedicated volume and uses `src/darwin/service_policy.hpp` to decline recognized unwanted
+activations. Android daemon injection and optional package restorations are omitted.
 
 On 2026-12-29, `src/darwin/idle_exit.hpp`, `system_process.hpp` and `process.hpp` adapted
 the protected daemon list, RAM and pressure thresholds, idle timing and respawn guard from

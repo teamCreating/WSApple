@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import phase5a
+import idroid_services
 
 
 UUID = "ed03d231-c47d-3f71-bec8-d9a7d8a6e2bc"
@@ -1165,6 +1166,9 @@ class BootEvidence(unittest.TestCase):
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
             self.assertEqual("--idle-exit" in command, "idroid" in extra or "--idle-exit" in extra)
+            self.assertEqual("--service-policy" in command, "idroid" in extra)
+            if "idroid" in extra:
+                self.assertEqual(command[command.index("--service-policy") + 1], self.evidence / "idroid-services.tsv")
             self.assertEqual(env.get("IUWP_BOOT_CPU_HEADROOM"), "1" if "--boot-cpu-headroom" in extra else None)
             if "--boot-metrics" in extra:
                 self.assertNotIn("--trace", command)
@@ -1710,8 +1714,13 @@ class BootEvidence(unittest.TestCase):
         with (self.evidence / "startup.stderr.log").open("a", encoding="utf-8") as log:
             log.write("\nidle-exit-policy enabled=1\nidle-exit-request pid=44 live=101 clean_ms=240001\n"
                       "idle-exit-reaped pid=44 status=9\n"
+                      "service-policy enabled=1\nservice-policy label=com.apple.pfd removed=1 deferred=0\n"
+                      "service-policy label=com.apple.other removed=0 deferred=8\n"
                       "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
         checked = phase5a.inspect_boot(self.evidence, [UUID])
+        self.assertTrue(checked["servicePolicyEnabled"])
+        self.assertEqual(checked["servicePolicyRemoved"], {"com.apple.pfd": 1})
+        self.assertEqual(checked["servicePolicyDeferred"], {"com.apple.other": 1})
         self.assertTrue(checked["idleExitEnabled"])
         self.assertEqual(checked["idleExitRequests"], 1)
         self.assertEqual(checked["idleExitReaps"][0]["pid"], 44)
@@ -1733,7 +1742,11 @@ class BootEvidence(unittest.TestCase):
         data = self.evidence / "var"
         overrides = data / "db/com.apple.xpc.launchd/disabled.plist"
         original = overrides.read_bytes()
-        self.assertEqual(plistlib.loads(original), dict.fromkeys(report["disabledJobs"], True))
+        self.assertEqual(plistlib.loads(original), dict.fromkeys(idroid_services.DISABLED, True))
+        self.assertTrue(overrides.with_name("disabled.migrated").is_file())
+        self.assertEqual(report["servicePlan"]["retainedEntries"], 5)
+        self.assertNotIn("pfd", plistlib.loads((self.evidence / "idroid-jobs.plist").read_bytes()))
+        self.assertIn("1\tcom.apple.pfd\t/usr/libexec/pfd\n", (self.evidence / "idroid-services.tsv").read_text())
         self.assertEqual(phase5a.configure_services(self.root, data, "idroid", True), report["disabledJobs"])
         with self.assertRaises(ValueError):
             phase5a.configure_services(self.root, data, "full", True)
@@ -1742,6 +1755,71 @@ class BootEvidence(unittest.TestCase):
         with self.assertRaises(ValueError):
             phase5a.configure_services(self.root, data, "idroid", True)
         self.assertEqual(config.read_bytes(), raw)
+
+    def test_idroid_direct_preparation_isolated_and_repeatable(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(plistlib.dumps(dict(LaunchDaemons={
+            "pfd": dict(Label="com.apple.pfd", Program="/usr/libexec/pfd"),
+            "time": dict(Label="com.apple.mobiletimerd", Program="/usr/libexec/mobiletimerd",
+                         RunAtLoad=True, KeepAlive=True, LaunchEvents={"timer": {}})})))
+        prepare = idroid_services.prepare_session
+        data = self.folder / "data"
+        policy = self.folder / "policy.tsv"
+        with self.assertRaises(ValueError):
+            prepare(self.root, self.root / "unsafe", policy)
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, self.root / "unsafe.tsv")
+        data.mkdir()
+        other = data / "original"
+        other.write_bytes(b"present")
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, policy)
+        self.assertEqual(list(data.iterdir()), [other])
+        data = self.folder / "separate"
+        prepare(self.root, data, policy)
+        self.assertIn("12\tcom.apple.mobiletimerd\t", policy.read_text())
+        db = data / "db/com.apple.xpc.launchd/disabled.plist"
+        before = plistlib.loads(db.read_bytes())
+        db.write_bytes(plistlib.dumps({**before, "com.apple.cloudd": True, "custom": True}))
+        second = self.folder / "next.tsv"
+        prepare(self.root, data, second)
+        self.assertEqual(policy.read_bytes(), second.read_bytes())
+        self.assertEqual(plistlib.loads(db.read_bytes()), {**before, "custom": True})
+        (data / "iUWP/ios-service-profile").write_bytes(b"other")
+        with self.assertRaises(ValueError):
+            prepare(self.root, data, self.folder / "reject.tsv")
+
+    def test_idroid_iphone_launch_rules(self):
+        self.assertEqual(len(idroid_services.DISABLED), 163)
+        self.assertEqual(len(idroid_services.RULES["core"]), 40)
+        self.assertFalse(idroid_services.DISABLED & idroid_services.PRESERVE)
+        common = dict(RunAtLoad=True, KeepAlive={"SuccessfulExit": False}, LaunchEvents={"x": {}},
+                      MachServices={"com.apple.aps.seymour": True, "other": True}, _LimitLoadToDeviceTree="a")
+        jobs = {label: dict(common, Label="com.apple." + label) for label in
+                ("pfd", "analyticsd", "lsd", "chronod", "remindd", "mobiletimerd", "fitcore",
+                 "spaceattributiond", "cloudd", "weatherd", "osanalytics.osanalyticshelper")}
+        jobs["cryptex"] = dict(Label="demo", ProgramArguments=["/System/Cryptexes/App/foo"])
+        jobs["invalid"] = "untouched"
+        jobs["analyticsd"]["DisableAllowed"] = False
+        plan = idroid_services.prune_jobs(jobs, False)
+        self.assertNotIn("pfd", plan)
+        self.assertNotIn("analyticsd", plan)
+        self.assertNotIn("cryptex", plan)
+        self.assertIn("cryptex", idroid_services.prune_jobs(jobs, True))
+        self.assertEqual(plan["invalid"], "untouched")
+        for keep in ("lsd", "chronod"):
+            self.assertEqual(plan[keep], jobs[keep])
+        for label in ("remindd", "mobiletimerd", "cloudd", "weatherd", "osanalytics.osanalyticshelper"):
+            self.assertEqual("RunAtLoad" in plan[label], label in ("remindd", "mobiletimerd"))
+            self.assertNotIn("KeepAlive", plan[label])
+            self.assertEqual("LaunchEvents" in plan[label], label in ("weatherd", "osanalytics.osanalyticshelper"))
+            self.assertEqual(plan[label]["MachServices"], common["MachServices"])
+        self.assertNotIn("_LimitLoadToDeviceTree", plan["spaceattributiond"])
+        self.assertEqual(plan["fitcore"]["MachServices"], {"other": True})
+        self.assertIn("com.apple.aps.seymour", jobs["fitcore"]["MachServices"])
+        previous = {"com.apple.cloudd": True, "com.apple.fitcore": True, "com.apple.pfd": False, "other": True}
+        self.assertEqual(idroid_services.disabled_database(previous), dict.fromkeys(idroid_services.DISABLED | {"other"}, True))
 
     def test_configd_override_tracks_extracted_program(self):
         label, program = "com.apple.configd", "/usr/libexec/configd"

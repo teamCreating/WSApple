@@ -47,7 +47,7 @@
 
 `$bootRoot` 指向包含原版 `/sbin/launchd`、`/usr/lib/dyld` 和启动所需系统服务的完整只读固件目录。x64 的原版启动回归使用已有 WSM 桥，关闭来宾网络，在本次总报告的 `original-boot/var` 创建可写卷。`original-boot/boot.json` 记录实际宿主摘要、固件 launchd UUID、预算、进程退出码和早期检查点结果。原始输出保存在同目录。只跑原版启动时，可直接调用 `tests/userspace.py` 并传入 `--evidence-dir`、`--timeout-ms 180000` 和 `--instruction-limit 1500000000`。完整桌面启动另由实际服务与图形会话的证据验收。
 
-默认 System Mode 进程预算为 9，包含 PID 1。测试较大进程树时可给统一入口传入 `-BootProcessLimit 16`，或给原版启动探针和宿主传入 `--boot-process-limit 16`。有效范围为 2 到 64。预算减去 PID 1 后成为 Windows Job 的并发进程上限，客体父子进程通过 `kern.maxproc` 读取同一会话预算。报告的 `bootProcessLimit` 记录是否显式给了上限。[Windows Job 进程上限](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
+默认 System Mode 进程预算为 9，包含 PID 1。测试较大进程树时可给统一入口传入 `-BootProcessLimit 16`，或给原版启动探针和宿主传入 `--boot-process-limit 16`。Phase 5A 采集和宿主支持 2 到 224。预算减去 PID 1 后成为 Windows Job 的并发进程上限，客体父子进程通过 `kern.maxproc` 读取同一会话预算。报告的 `bootProcessLimit` 记录是否显式给了上限。[Windows Job 进程上限](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
 
 使用 `--evidence-dir` 时，`boot.json` 的 `observedMilestones` 按实际检查顺序保留已完成检查点。`spawnDiagnostics` 按已记录的拒绝原因、扩展编号和子进程表饱和比例列出计数，可随原始日志比较不同引导设置。每个计数对应一次日志事件，常驻服务的就绪状态需另有客体验收证据。
 
@@ -80,6 +80,34 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 ```
 
 在 WSApple 根目录用 `./build.ps1 -Target iNT -Bridge` 配套构建 x64 宿主和私有桥。`$bootRoot` 应包含 SpringBoard、backboardd、原始 launchd.plist、账户和组文件及配套系统服务。每次使用固件目录外的新输出目录。
+
+#### iDroid 服务配置
+
+从根目录离线生成本机固件的服务清单。此命令不启动客体，输出目录必须是新路径。
+
+```powershell
+./iNT/.venv/Scripts/python.exe -B iNT/tests/idroid_services.py $bootRoot --output ./build/ios-service-plan
+```
+
+规则来自 [iDroid f8799cc](../third_party/idroid/README.md)。`idroid-services.json` 列出每组标签、固件未包含的标签和任务条数。`idroid-jobs.plist` 是便于检查的独立任务字典。`idroid-services.tsv` 是宿主读取的启动策略。原有固件和独立签名保持不变。
+
+| 本机 24C69 的 738 条任务定义 | 条数 | 处理方式 |
+| --- | ---: | --- |
+| 核心服务 | 38 | 保留固件配置，包括 SpringBoard、runningboardd、lsd 等 |
+| chronod | 1 | 保留原有启动触发 |
+| remindd、mobiletimerd | 2 | 保留 RunAtLoad，去掉 KeepAlive 和 LaunchEvents |
+| 按需处理 | 534 | 保留 Mach 服务，移除主动触发，weatherd 和 osanalyticshelper 保留 LaunchEvents |
+| 移除 | 163 | 清单有 163 个独立标签，命中 161 个，两个标签各有两条记录 |
+
+实际使用时给 `./wsapple.ps1 ios --boot` 追加 `--service-profile idroid --sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。启动前的 Python 进程写入 `disabled.plist` 和迁移标记，清理旧版禁用项后退出。服务配置不设置 Setup 完成状态，也不安装 Android 专用服务。192 仅为该设备的测试预算。
+
+Phase 5A 可在 `phase5a.py` 加 `--service-profile idroid`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时加 `-ServiceProfile idroid`。默认 `full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。`--disable-missing-jobs` 不能与精简配置混用。
+
+**Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主根据代理参数、XPC 服务名或唯一直接路径识别任务，在创建 Worker 前拒绝禁用项。24C69 的启动原因来自已验证 PID 1 的控制台写入，与宿主的 `--trace` 开关无关。匹配到已裁掉的 speculative、semaphore 或 xpc event 时取消当次请求。正常 Mach 请求、未知原因及过期记录放行。固件变化可能影响原因识别，launchd 也可能重试。任务字典中 fitcore 的推送端点与 spaceattributiond 的设备树条件仅在离线结果中调整，未更改客体注册表。
+
+精简配置自动启用 `--idle-exit`。PID 1 依照进程数、空闲时长和内存压力分配退出请求。Worker 在等待点复核忙闲、消息、角色及断言，退出后仍由父进程 wait4 回收。查看 `phase5a.json` 的 `ignoredServiceOverrides`、`servicePolicyRemoved`、`servicePolicyDeferred`、`idleExitRequests` 和 `idleExitReaps`。前两类宿主决策按请求计数，重复请求可来自同一服务。
+
+#### 完整服务采集
 
 ```powershell
 ./iNT/.venv/Scripts/python.exe -B iNT/tests/phase5a.py $bootRoot --host iNT/build/iuwp.exe `

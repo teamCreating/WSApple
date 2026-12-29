@@ -894,9 +894,6 @@ def disable_missing_jobs(sysroot, data):
     return dict(sorted(missing.items()))
 
 
-IDROID_DISABLED = Path(__file__).resolve().parents[1] / "third_party/idroid/ios-disabled.txt"
-
-
 def configure_services(root, data, profile, reuse):
     """Only create local overrides on a fresh volume. Never edit a signed firmware file."""
     marker = data / "iUWP/ios-service-profile"
@@ -904,7 +901,8 @@ def configure_services(root, data, profile, reuse):
         raise ValueError("service profile does not match the data volume")
     if profile == "full":
         return {}
-    labels = set(IDROID_DISABLED.read_text(encoding="ascii").splitlines())
+    import idroid_services
+    labels = idroid_services.DISABLED
     installed, missing = daemon_inventory(root)
     inventory = installed | missing
     jobs = {label: inventory[label] for label in sorted(labels & inventory.keys())}
@@ -912,6 +910,9 @@ def configure_services(root, data, profile, reuse):
         raise ValueError("no matching iDroid jobs in the supplied LaunchDaemons inventory")
     override = data / "db/com.apple.xpc.launchd/disabled.plist"
     if reuse:
+        if (not marker.resolve().is_relative_to(data) or not marker.is_file() or
+                marker.stat().st_size > 32 or marker.read_bytes().strip() != b"idroid"):
+            raise ValueError("invalid iDroid service profile marker")
         if (not override.resolve().is_relative_to(data) or not override.is_file()
                 or override.stat().st_size > 4 << 20):
             raise ValueError("missing or invalid iDroid service overrides")
@@ -924,7 +925,8 @@ def configure_services(root, data, profile, reuse):
             stream.write("idroid\n")
         override.parent.mkdir(parents=True, exist_ok=True)
         with override.open("xb") as stream:
-            plistlib.dump(dict.fromkeys(jobs, True), stream, fmt=plistlib.FMT_BINARY)
+            plistlib.dump(idroid_services.disabled_database({}), stream, fmt=plistlib.FMT_XML)
+        override.with_name("disabled.migrated").touch(exist_ok=False)
     return jobs
 
 
@@ -2174,6 +2176,14 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     scans, swipe_ticks = [], {}
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if line == "service-policy enabled=1":
+            result["servicePolicyEnabled"] = True
+        elif line.startswith("service-policy label="):
+            match = re.fullmatch(r"service-policy label=([a-zA-Z0-9_.+-]+) removed=([01]) deferred=(0|2|4|8)", line)
+            if match:
+                field = "servicePolicyRemoved" if match[2] == "1" else "servicePolicyDeferred"
+                counts = result.setdefault(field, {})
+                counts[match[1]] = counts.get(match[1], 0) + 1
         if line.startswith("idle-exit-"):
             if line == "idle-exit-policy enabled=1":
                 result["idleExitEnabled"] = True
@@ -2528,6 +2538,8 @@ def main(argv=None):
         command.extend(["--boot-clock-divisor", str(divisor)])
     if args.service_profile == "idroid" or args.idle_exit:
         command.append("--idle-exit")
+    if args.service_profile == "idroid":
+        command.extend(["--service-policy", folder / "idroid-services.tsv"])
     for entry in args.system_env:
         command.extend(["--system-env", entry])
     if args.display:
@@ -2548,6 +2560,7 @@ def main(argv=None):
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
               "serviceProfile": args.service_profile,
+              "servicePolicyEnabled": False, "servicePolicyRemoved": {}, "servicePolicyDeferred": {},
               "idleExitRequested": "--idle-exit" in command, "idleExitEnabled": False,
               "idleExitRequests": 0, "idleExitReaps": [], "ignoredServiceOverrides": [],
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
@@ -2659,7 +2672,10 @@ def main(argv=None):
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
             if args.service_profile == "idroid":
-                note = "iDroid service subset. Excluded from full-service acceptance."
+                import idroid_services
+                report["servicePlan"] = idroid_services.compile_plan(root, folder)
+                note = ("iDroid iPhone service plan. The signed Apple cache remains intact. "
+                        "Host decisions apply to recognized activation requests. Excluded from full-service acceptance.")
                 report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
             if args.disable_missing_jobs:
                 note = ("Diagnostic subset. Only absent absolute executables in LaunchDaemons "

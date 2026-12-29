@@ -60,6 +60,8 @@ Phase 2 沿用固定版本的 Dynarmic，在[取指适配器](engines/dynarmic/a
 
 根启动器将参数逐项传递给所选宿主，并返回它的退出码。运行各模块文档中的原生命令前，请先进入对应的 `iNT/` 或 `wsm/`。
 
+iOS 可选择 [iDroid 服务配置](iNT/docs/TESTING.md#idroid-服务配置)。使用 `./wsapple.ps1 ios --boot --service-profile idroid --sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`，其中 `$idroidData` 为独立数据卷。默认服务配置仍为 `full`。
+
 ### 系统会话和独立窗口
 
 工作区默认构建 WSM。在根目录执行以下命令构建 WSApple 工具，并查看系统会话及独立窗口的参数。

@@ -1,6 +1,7 @@
 #include "../src/security/boot_signing.hpp"
 #include "../src/security/lwcr.hpp"
 #include "../src/darwin/system_process.hpp"
+#include "../src/darwin/service_policy.hpp"
 #include "../src/darwin/spawn_abi.hpp"
 #include "../src/vfs/boot_memory.hpp"
 #include "../src/vfs/files.hpp"
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <iomanip>
 #include <limits>
+#include <sstream>
 #include <thread>
 
 static bool checkApplicationContainer() {
@@ -1460,6 +1462,51 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+static bool checkServicePolicy() {
+    using iuwp::system_process::ServicePolicy;
+    std::istringstream input("iNT-iPhone-1\n"
+        "1\tcom.apple.disabled\t/usr/libexec/removed\n"
+        "14\tcom.apple.client\t/usr/libexec/shared\n"
+        "1\tcom.apple.disabled2\t/usr/libexec/shared\n"
+        "0\tcom.apple.lsd\t/usr/libexec/lsd\n"
+        "12\tcom.apple.mobiletimerd\t/usr/libexec/mobiletimerd\n");
+    ServicePolicy policy(input);
+    using Args = std::vector<std::string>;
+    const auto proxy = "/usr/libexec/xpcproxy";
+    const Args a{proxy, "com.apple.client"};
+    if (!policy.check(proxy, Args{proxy, "com.apple.disabled"}, {}, 1).removed ||
+        !policy.check("/usr/libexec/removed", {}, {}, 1).removed ||
+        !policy.check(proxy, {}, Args{"XPC_SERVICE_NAME=com.apple.disabled2"}, 1).removed ||
+        policy.check("/usr/libexec/shared", {}, {}, 1).removed ||
+        policy.check(proxy, a, {}, 1).deferred) return false;
+    auto notice = [](const std::string& name, const std::string& why) {
+        return "com.apple.xpc.launchd|2026-12-29 12:00:00.123456 (user/501/com.apple." +
+               name + ") <Notice>: launching: " + why + "\n";
+    };
+    for (auto [why, flags] : {std::pair{"speculative", 2u}, {"semaphore", 4u}, {"xpc event", 8u},
+                              {"ipc (mach)", 0u}, {"event publisher", 0u}, {"launch job demand", 0u}}) {
+        policy.observe(notice("client", why), 10);
+        if (policy.check(proxy, a, {}, 11).deferred != flags ||
+            policy.check(proxy, a, {}, 12).deferred) return false;
+    }
+    policy.observe(notice("client", "xpc event"), 20);
+    policy.observe(notice("client", "ipc (mach)"), 21);
+    if (policy.check(proxy, a, {}, 22).deferred) return false;
+    policy.observe(notice("client", "speculative"), 30);
+    policy.observe(notice("mobiletimerd", "speculative"), 31);
+    policy.observe(notice("lsd", "xpc event"), 32);
+    if (policy.check("/usr/libexec/mobiletimerd", {}, {}, 33).deferred ||
+        policy.check("/usr/libexec/lsd", {}, {}, 34).deferred ||
+        policy.check(proxy, a, {}, 2030).deferred) return false;
+    for (auto bad : {"", "iNT-iPhone-1\n", "iNT-iPhone-1\n1\tfoo\t\n0\tfoo\t\n",
+                     "iNT-iPhone-1\n3\tbad\t\n", "iNT-iPhone-1\n0\tbad path\t\n"}) {
+        std::istringstream invalid(bad);
+        try { ServicePolicy unexpected(invalid); return false; }
+        catch (const std::runtime_error&) {}
+    }
+    return true;
+}
+
 static bool checkIdleExit() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -1689,6 +1736,7 @@ static bool checkBooleanEntitlementsSinglePass() {
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
     if (!checkIdleExit()) return 69;
+    if (!checkServicePolicy()) return 70;
     if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;

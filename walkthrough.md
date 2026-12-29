@@ -4112,3 +4112,11 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 只处理明确允许空闲退出且在当前映像内主动从忙转闲的系统服务。遇到新消息、忙碌、角色、挂起或 RunningBoard 保护时阻止退出，解除保护后重计空闲时间。保留客体 wait4、信号状态和短期重启保护。没有移植 Android 强行结束 App 的逻辑。
 - 根入口 test.ps1 支持 -ServiceProfile idroid 和 Phase5A 的 192 进程预算。采集端分别记录启用、请求、实际回收及 launchd 拒绝的覆盖。默认 full 不启用，支持显式 --idle-exit。
 - 用户要求停止整机测试时已停止本次进程树，确认无 iuwp.exe 残留。停止前记录了 6 次请求、5 次实际回收，退出码 4294967295 属于人工停止。该轮早于保护解除重计时修改，不能作为最终启动验收。后续只做离线验证。x64 优化编译、静态系统检查、签名和原生映射测试均通过，Python 启动采集 78 项、验收 15 项和根入口 2 项通过。
+
+## 2026-12-29 21:46:11 UTC+08:00 | P2 · 移植 iDroid 的 iPhone 任务筛选并接入 WSApple 日常启动
+
+- 固定 tiann/iDroid f8799cc5d0cb528124d74c1b725756ac34132455，按 tools/fwprep/launchd.go 的 pruneSystemJobs 和 data.go 的 disableSystemDaemons 处理核心、chronod、闹钟、提醒事项、事件例外、缺失 App Cryptex、账户服务及旧覆盖。清单 163 个禁用标签，另有 58 个移除旧覆盖的标签。保留原版 Setup 流程，不注入 Android 专用服务或选装包。
+- 本地 24C69 离线解析出 738 条定义，禁用清单命中 161 个标签共 163 条定义。保留的 575 条中核心 38、chronod 1、保留 RunAtLoad 2、按需 534。通过 iNT/tests/idroid_services.py 可生成 JSON 分组、宿主 TSV 和独立任务字典。未写入固件或改动信任缓存。任务条数不代表已启动进程数。
+- 日常入口 wsapple.ps1 ios --boot --service-profile idroid 在独立数据卷同步 disabled.plist、涵盖迁移标记及旧覆盖恢复，准备器退出后由已验证的 PID 1 在进程创建前应用宿主限制。Phase5A 使用同一生成器并分别记录请求、拒绝、延后和真实回收。默认 full 及手动 Setup 语义保持原样。
+- 受签名注册表的边界约束，Windows 层按代理参数、服务名或唯一直接路径拦截禁用项，按 PID 1 控制台的即时启动原因取消被裁掉的主动触发。未知原因、过期记录和真实 Mach 请求放行。此实现不能消除 launchd 重试，fitcore 推送端点和 spaceattributiond 设备树条件仅在独立任务字典生效。
+- 用户要求在做完前不跑冷启动和完整启动，未新增启动或对照。标准 x64 宿主与私有桥构建通过。通过 54 项 IPC、44 项桥接、80 项 Phase5A、84 项 boot、2 项根入口、1 项模块、C++ 签名与原生内存测试。用无客体参数替身验证新卷和复用路径，用实际 24C69 TSV 离线验证 163 个禁用标签与触发例外。未验证最终启动耗时、资源降幅或 Setup。
