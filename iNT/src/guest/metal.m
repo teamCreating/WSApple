@@ -970,6 +970,18 @@ TRACE_MISSING_SELECTOR
 - (UInt)functionType { return handle >> 28; }
 - (void)dealloc { [_name release]; [super dealloc]; }
 @end
+@interface ComputeDescriptor : NSObject
+@property(readonly) IUWPGPUFunction *computeFunction;
+@property(readonly) id label;
+@property(readonly) UInt maxTotalThreadsPerThreadgroup;
+@property(readonly) _Bool supportIndirectCommandBuffers;
+@end
+@interface IUWPGPUComputePipeline : IUWPGPUObject
+@property(nonatomic) UInt maxTotalThreadsPerThreadgroup, threadExecutionWidth, staticThreadgroupMemoryLength;
+@end
+@implementation IUWPGPUComputePipeline
+- (_Bool)supportIndirectCommandBuffers { return 0; }
+@end
 @interface ConstantValues : NSObject
 - (NSMutableArray *)newIndexedConstantArray;
 - (NSMutableArray *)newNamedConstantArray;
@@ -2616,6 +2628,47 @@ TRACE_MISSING_SELECTOR
     id result = [self newLibraryWithBytes:mapped ? bytes : 0 length:length error:error];
     [mapped release];
     return result;
+}
+- (id)newComputePipelineStateWithFunction:(IUWPGPUFunction *)function options:(UInt)options
+                              reflection:(id *)reflection error:(id *)error {
+    if (reflection) *reflection = 0;
+    if (!options && [function isKindOfClass:[IUWPGPUFunction class]] &&
+        function.device == self && [function functionType] == 3) {
+        IUWPGPUComputePipeline *state = [IUWPGPUComputePipeline new];
+        if (state) {
+            state->handle = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipeline, .a=function->handle});
+            if (state->handle) {
+                uint32_t limits[4] = {0};
+                for (uint32_t i = IuwpMaxThreads; i <= IuwpStaticThreadgroupBytes; ++i)
+                    limits[i] = iuwp_gpu_command((IuwpGpuRequest){.op=IuwpPipelineInfo, .a=state->handle, .b=i});
+                if (limits[IuwpMaxThreads] > 1 && limits[IuwpExecutionWidth] > 1 && limits[IuwpStaticThreadgroupBytes]) {
+                    state.device = self;
+                    state.maxTotalThreadsPerThreadgroup = limits[IuwpMaxThreads] - 1;
+                    state.threadExecutionWidth = limits[IuwpExecutionWidth] - 1;
+                    state.staticThreadgroupMemoryLength = limits[IuwpStaticThreadgroupBytes] - 1;
+                    return state;
+                }
+            }
+            [state release];
+        }
+    }
+    if (error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
+    return 0;
+}
+- (id)newComputePipelineStateWithFunction:(IUWPGPUFunction *)function error:(id *)error {
+    return [self newComputePipelineStateWithFunction:function options:0 reflection:0 error:error];
+}
+- (id)newComputePipelineStateWithDescriptor:(ComputeDescriptor *)descriptor options:(UInt)options
+                                reflection:(id *)reflection error:(id *)error {
+    if (reflection) *reflection = 0;
+    if (descriptor.supportIndirectCommandBuffers || descriptor.maxTotalThreadsPerThreadgroup) {
+        if (error) *error = [NSError errorWithDomain:@"MTLRenderPipelineErrorDomain" code:1 userInfo:0];
+        return 0;
+    }
+    IUWPGPUComputePipeline *state = [self newComputePipelineStateWithFunction:descriptor.computeFunction
+        options:options reflection:reflection error:error];
+    state.label = descriptor.label;
+    return state;
 }
 - (id)newRenderPipelineStateWithDescriptor:(PipelineDescriptor *)descriptor error:(id *)error {
     IUWPGPUFunction *v = descriptor.vertexFunction, *f = descriptor.fragmentFunction;

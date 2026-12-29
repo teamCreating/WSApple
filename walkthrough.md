@@ -4413,3 +4413,9 @@ build/merged232 下 home-initial 和 home-final 均看到五款图标、黑底�
 补齐 PencilKit 和 Tungsten 后，在独立 ARM64 客户端中复现固件 _MTLDevice 默认库调用。原实现尝试走 MTLCompilerService，设备缺少 supportsVertexAmplificationCount: 时抛异常。加入单视图能力查询后仍取不到 paint_kernel。系统插件现在通过 NSBundle 解析 default.metallib 并交给原有 URL 和库数据检查，缺少资源时返回 MTLLibraryErrorDomain 6。没有修改原始库或替换计算结果。
 
 普通 ARM64 插件重新编译 present.c 后链接成功。arm64e 插件构建和加载测试通过，新增 0、1、2 的视图数量检查和缺库错误测试。独立 ARM64 程序通过固件 Metal 依次打开两套库、用原版 MTLFunctionConstantValues 特化 paint_kernel、确认其类型为 3、设置 MTLComputePipelineDescriptor 并读回相同函数，退出 0，见 build/merged232/pencil-final.log。进一步创建计算管线仍返回空，后端未实现该计算执行。未再冷启动，未确认备忘录编辑页和照片图库可用。
+
+## 2026-12-30 07:40:26 UTC+08:00 · 让 Metal 计算函数创建真实 Vulkan 管线状态
+
+第 232 轮后原版 PencilKit 已可取到 paint_kernel，但设备创建管线仍为空。使用已有的函数对象和同一客户端的管线请求，把只有内核函数且无渲染描述数据的创建送到 reims-vgpu 的计算管线接口，等待 finish 成功后才返回状态。按后端查询执行宽度、最大线程数、静态线程组内存。拒绝过期或错误类型的对象、非默认反射选项、间接命令和未支持的线程上限。
+
+Rust 锁定依赖离线构建通过，保留链接器提示。普通 ARM64、arm64e 插件构建和加载回归通过。独立原版 ARM64 程序用 24C69 的默认库和函数常量创建 paint_kernel 管线并读取能力，退出 0，见 build/p2/compute233/pencil-final.log。桥接层实测返回 1024、32、0，未特化函数被拒。后端提示浮点精度可能有差异。3 项 GPU 回归通过，含管线生存期、释放、错误句柄和原有渲染。尚未验证调度、写回与应用编辑页。未冷启动。

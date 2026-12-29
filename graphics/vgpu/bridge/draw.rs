@@ -4,7 +4,7 @@ use metal2vulkan::library::FunctionStage;
 use reims_vgpu_vulkan::{
     core::platform::{
         host_range::HostRange,
-        resource::{FunctionConstant, Library, RenderPipeline, Texture},
+        resource::{ComputePipeline, FunctionConstant, Library, RenderPipeline, Texture},
         types::{MtlRegion, MtlScissorRect, MtlViewport, NsRange},
         values::{
             AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, DepthAttachmentSet,
@@ -12,7 +12,7 @@ use reims_vgpu_vulkan::{
             StencilDesc, VertexDesc,
         },
     },
-    rt_platform::{RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
+    rt_platform::{RtComputePipeline, RtFunction, RtLibrary, RtRenderPipeline, RtSampler},
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,6 +46,7 @@ enum Object {
     StageBuffer(Arc<RtObj<RtBuffer>>, usize),
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
+    Compute(RtObj<RtComputePipeline>),
     Pipeline(RtObj<RtRenderPipeline>, u64),
     Attachment(RtObj<RtTexture>),
     ColorTarget(Arc<RtObj<RtTexture>>),
@@ -879,6 +880,19 @@ impl Client {
             }
             return Some(a);
         }
+        if op == 11 && b != 0 && data.is_empty() {
+            let Object::Compute(state) = self.objects.get(&a)? else {
+                return None;
+            };
+            let value = match b {
+                1 => state.max_total_threads_per_threadgroup(),
+                2 => state.thread_execution_width(),
+                3 => state.static_threadgroup_memory_length(),
+                _ => return None,
+            };
+            // Reserve zero for a rejected query, including stale handles.
+            return u32::try_from(value).ok()?.checked_add(1);
+        }
         if op == 11 && b == 0 && data.is_empty() {
             let Object::Pipeline(p, _) = self.objects.get(&a)? else {
                 return None;
@@ -1368,6 +1382,17 @@ impl Client {
                     let values = decode_constants(records)?;
                     lib.new_function_with_constants(on, name, &values).ok()??
                 })
+            }
+            3 if b == 0 && data.is_empty() => {
+                let Object::Function(kernel) = self.objects.get(&a)? else {
+                    return None;
+                };
+                if !matches!(kernel.linked().function.info().stage, FunctionStage::Kernel) {
+                    return None;
+                }
+                let state = device.new_compute_pipeline_state_for_function(Some(kernel)).ok()??;
+                state.finish().ok()?;
+                Object::Compute(state)
             }
             3 => {
                 let Object::Function(vertex) = self.objects.get(&a)? else {

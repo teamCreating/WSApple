@@ -30,6 +30,30 @@ class GPU(unittest.TestCase):
         self.addCleanup(dll.wsm_reims_close_v1, client)
         return client, command
 
+    def test_compute_pipeline(self):
+        client, command = self.client()
+        shaders = Path(__file__).resolve().parents[2] / "wsm/target/reims-vgpu/tests/shaders"
+
+        def send(op, a=0, b=0, data=b""):
+            return command(client, op, a, b, data, len(data), 0, 0, None)
+
+        lib = send(1, data=(shaders / "compute_add.metallib").read_bytes())
+        fn = send(2, lib, data=b"add_one")
+        self.assertEqual(fn >> 28, 3)
+        self.assertFalse(send(3, lib))
+        self.assertFalse(send(3, fn, data=b"x"))
+        state = send(3, fn)
+        self.assertTrue(state)
+        self.assertTrue(send(5, lib) and send(5, fn))
+        self.assertFalse(send(3, fn))
+        self.assertFalse(send(11, state, 0))
+        self.assertGreater(send(11, state, 1), 1)
+        self.assertGreater(send(11, state, 2), 1)
+        self.assertEqual(send(11, state, 3), 1)
+        self.assertFalse(send(11, state, 4))
+        self.assertTrue(send(5, state))
+        self.assertFalse(send(11, state, 1))
+
     def test_compressed_samples(self):
         client, command = self.client()
 

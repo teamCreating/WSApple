@@ -37,6 +37,10 @@ enum { IuwpLibrary = 1, IuwpFunction, IuwpPipeline, IuwpDraw, IuwpRelease,
        IuwpAttachment, IuwpReadAspect, IuwpWriteAspect, IuwpSampleTexture, IuwpStageBuffer,
        IuwpFragmentTextures, IuwpDrawResident, IuwpSurfaceAttachment,
        IuwpDrawQueued, IuwpDrawStatus, IuwpDrawRetire };
+// Pipeline creation with b=0 and no descriptor bytes takes a kernel in a.
+// Pipeline queries with nonzero b return value+1 (zero means failure).
+enum { IuwpPipelineInfo = IuwpFragmentTextures, IuwpMaxThreads = 1,
+       IuwpExecutionWidth, IuwpStaticThreadgroupBytes };
 typedef struct {
     uint64_t data, pixels;
     uint32_t op, a, b, length, width, height;
