@@ -88,6 +88,26 @@ fn read_poll(task: &mut Task, names: &[u32], flags: &[u32]) -> Vec<[u32; 2]> {
 }
 
 #[test]
+fn identical_private_polls_observe_arrival_dequeue_and_right_loss() {
+    let mut root = unsafe { Box::from_raw(phase3_boot_root_v3(1, 0, 0, 1)) };
+    let service = root.0.allocate(1).unwrap();
+    assert_eq!(root.0.insert(service, service, 20), 0);
+    let (mut child, dst) = worker(&mut root, service, 2);
+    let inbox = child.0.allocate(1).unwrap();
+    assert_eq!(send_right(&mut child, dst, inbox, 20, 41), 0);
+    let reply = received_right(&mut root, service);
+    let names = [inbox, dst];
+    let flags = [0, 2];
+    assert_eq!(read_poll(&mut child, &names, &flags), [[0, 0], [1 << 16, 0]]);
+    assert_eq!(send_right(&mut root, reply, service, 20, 42), 0);
+    assert_eq!(read_poll(&mut child, &names, &flags), [[1, 0], [1 << 16, 0]]);
+    received_right(&mut child, inbox);
+    assert_eq!(read_poll(&mut child, &names, &flags), [[0, 0], [1 << 16, 0]]);
+    assert_eq!(root.0.destroy(service), 0);
+    assert_eq!(read_poll(&mut child, &names, &flags), [[0, 0], [1 << 20, 0]]);
+}
+
+#[test]
 fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -116,6 +136,11 @@ fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     assert_eq!(root.0.set_qlimit(service, 1), 0);
     assert_eq!(read_poll(&mut child, &[dst; 2], &[3, watch]), [[1 << 16, 0], [1 << 16, 2]]);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);
+    assert_eq!(root.0.set_qlimit(service, 2), 0);
+    assert_eq!(poll(&worker), WAIT_OBJECT_0);
+    assert_eq!(root.0.set_qlimit(service, 1), 0);
+    // Repeat the identical request after the first one-shot watch fired.
+    assert_eq!(read_poll(&mut child, &[dst; 2], &[3, watch]), [[1 << 16, 0], [1 << 16, 2]]);
     assert_eq!(root.0.set_qlimit(service, 2), 0);
     assert_eq!(poll(&worker), WAIT_OBJECT_0);
     assert_eq!(root.0.set_qlimit(service, 1), 0);

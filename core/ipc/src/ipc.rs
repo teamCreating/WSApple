@@ -772,13 +772,14 @@ impl Client {
             flags.iter().any(|&f| f > 3 && f != BOOT_SEND_WATCH) {
             return Err(INVALID_VALUE);
         }
-        match &self.service {
-            Service::Local(kernel, task) => kernel.boot_poll(*task, names, flags),
-            Service::Private(_) => match self.call(Request::BootPoll(names.to_vec(), flags.to_vec())) {
-                Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
-                Reply::Value(Err(e)) => Err(e),
-                _ => Err(INVALID_RIGHT),
-            },
+        let result = match &mut self.service {
+            Service::Local(kernel, task) => return kernel.boot_poll(*task, names, flags),
+            Service::Private(pipe) => pipe.boot_poll(names, flags).ok(),
+            _ => return Err(INVALID_RIGHT),
+        };
+        match self.finish_call(result) {
+            Reply::BootStatuses(rows) if rows.len() == names.len() => Ok(rows),
+            Reply::Value(Err(e)) => Err(e),
             _ => Err(INVALID_RIGHT),
         }
     }
@@ -856,6 +857,9 @@ impl Client {
             Service::Remote(c) => c.call(req).ok(),
             Service::Disconnected => None,
         };
+        self.finish_call(result)
+    }
+    fn finish_call(&mut self, result: Option<Reply>) -> Reply {
         result.unwrap_or_else(|| {
             // A moved right cannot be retried on another connection.
             self.service = Service::Disconnected;

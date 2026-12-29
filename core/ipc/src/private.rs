@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::ipc::{Kernel, Reply, Request};
+use crate::ipc::{BOOT_POLL_LIMIT, Kernel, Reply, Request};
 use crate::session::{read_size, write_frame_into};
 use serde::{Serialize, de::DeserializeOwned};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::io::{FromRawHandle, RawHandle};
 use std::sync::Arc;
 
@@ -11,20 +11,76 @@ pub struct Pipe {
     input: BufReader<File>,
     output: File,
     frame: Vec<u8>,
+    poll: Option<Box<Poll>>,
+}
+
+// The private pipe has one peer and one direction for requests. Keep just
+// the last poll's encoding. Queue contents, send rights and wake watches
+// must be evaluated by the kernel on every call, including exact repeats.
+#[derive(Default)]
+struct Poll {
+    names: Vec<u32>,
+    flags: Vec<u32>,
+    wire: Vec<u8>,
+}
+
+impl Poll {
+    fn send(&mut self, output: &mut impl Write, names: &[u32], flags: &[u32]) -> io::Result<()> {
+        if self.names == names && self.flags == flags && !self.wire.is_empty() {
+            return output.write_all(&self.wire);
+        }
+        // Match Request::BootPoll without allocating two temporary vectors.
+        #[derive(Serialize)]
+        enum Borrowed<'a> {
+            BootPoll(&'a [u32], &'a [u32]),
+        }
+        write_frame_into(output, &Borrowed::BootPoll(names, flags), &mut self.wire)?;
+        self.names.clear();
+        self.names.extend_from_slice(names);
+        self.flags.clear();
+        self.flags.extend_from_slice(flags);
+        Ok(())
+    }
+
+    fn decode(&mut self, bytes: &[u8]) -> io::Result<Incoming> {
+        if !bytes.is_empty() && self.wire == bytes {
+            return Ok(Incoming::Poll);
+        }
+        match serde_json::from_slice(bytes)? {
+            Request::BootPoll(names, flags) if (1..=BOOT_POLL_LIMIT).contains(&names.len())
+                && names.len() == flags.len() && bytes.len() <= 65536 => {
+                self.wire.clear();
+                self.wire.extend_from_slice(bytes);
+                self.names = names;
+                self.flags = flags;
+                Ok(Incoming::Poll)
+            }
+            other => Ok(Incoming::Other(other)),
+        }
+    }
+}
+
+enum Incoming {
+    Poll,
+    Other(Request),
 }
 
 // One reader per direction for the lifetime of the pipe. The first read
 // usually includes both the length and the payload of a readiness poll.
 fn read_frame<T: DeserializeOwned>(input: &mut BufReader<impl Read>) -> io::Result<T> {
+    read_payload(input, |payload| Ok(serde_json::from_slice(payload)?))
+}
+
+fn read_payload<T>(input: &mut BufReader<impl Read>, decode: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
     let size = read_size(input)?;
     if let Some(payload) = input.buffer().get(..size) {
-        let value = serde_json::from_slice(payload);
+        let value = decode(payload);
         input.consume(size);
-        return Ok(value?);
+        return value;
     }
     let mut payload = vec![0u8; size];
     input.read_exact(&mut payload)?;
-    Ok(serde_json::from_slice(&payload)?)
+    decode(&payload)
 }
 
 impl Pipe {
@@ -34,6 +90,7 @@ impl Pipe {
             input: BufReader::with_capacity(4096, unsafe { File::from_raw_handle(input) }),
             output: unsafe { File::from_raw_handle(output) },
             frame: Vec::new(),
+            poll: None,
         }
     }
 
@@ -51,41 +108,26 @@ impl Pipe {
         read_frame(&mut self.input)
     }
 
+    pub(crate) fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> io::Result<Reply> {
+        self.poll.get_or_insert_with(Box::default).send(&mut self.output, names, flags)?;
+        read_frame(&mut self.input)
+    }
+
     pub fn serve(self, kernel: Arc<Kernel>) {
         let task = kernel.attach_with_access(crate::ipc::Access::Unrestricted);
         self.serve_task(&kernel, task, || false);
     }
 
     pub fn serve_task(mut self, kernel: &Arc<Kernel>, task: u64, revoked: impl Fn() -> bool) {
-        while let Ok(request) = read_frame(&mut self.input) {
+        let mut poll = Poll::default();
+        while let Ok(incoming) = read_payload(&mut self.input, |bytes| poll.decode(bytes)) {
             if revoked() {
                 break;
             }
-            let reply = match request {
-                Request::BootExec(version) => Reply::Value(kernel.exec_boot_audit(task, version)),
-                Request::BootAttach(name) => kernel
-                    .boot_attach(task, name)
-                    .map(|(pid, kind)| Reply::BootAttach(pid, kind))
-                    .unwrap_or_else(|e| Reply::Value(Err(e))),
-                Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
-                Request::BootServicePort(action @ (2 | 3), port, listener) =>
-                    Reply::Value(kernel.boot_service_port(task, action, port, listener)),
-                Request::BootPublishImage(version, bytes) =>
-                    Reply::Value(kernel.publish_boot_image(task, version, bytes)),
-                Request::BootPeerImage(pid, version) => kernel.peer_boot_image(task, pid, version)
-                    .map(Reply::BootImage).unwrap_or_else(|e| Reply::Value(Err(e))),
-                Request::BootEnableTaskNameBroker => Reply::Value(kernel.enable_task_name_broker(task)),
-                Request::BootEnableForegroundReceiver => Reply::Value(kernel.enable_foreground_receiver(task)),
-                Request::BootValidForegroundReply(issuer, broker, app, target) =>
-                    Reply::Value(kernel.valid_foreground_reply(task, issuer.into(), broker, app.into(), target)),
-                Request::BootForegroundTask(pid) => kernel.foreground_task(task, pid)
-                    .map(|(id, audit)| Reply::BootForegroundTask(id, audit))
-                    .unwrap_or_else(|e| Reply::Value(Err(e))),
-                Request::BootStatuses(ports) => kernel.boot_statuses(task, &ports)
+            let reply = match incoming {
+                Incoming::Poll => kernel.boot_poll(task, &poll.names, &poll.flags)
                     .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
-                Request::BootPoll(ports, flags) => kernel.boot_poll(task, &ports, &flags)
-                    .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
-                request => kernel.dispatch(task, request),
+                Incoming::Other(request) => dispatch(kernel, task, request),
             };
             if revoked() || self.send(&reply).is_err() {
                 break;
@@ -95,9 +137,86 @@ impl Pipe {
     }
 }
 
+fn dispatch(kernel: &Arc<Kernel>, task: u64, request: Request) -> Reply {
+    match request {
+        Request::BootExec(version) => Reply::Value(kernel.exec_boot_audit(task, version)),
+        Request::BootAttach(name) => kernel
+            .boot_attach(task, name)
+            .map(|(pid, kind)| Reply::BootAttach(pid, kind))
+            .unwrap_or_else(|e| Reply::Value(Err(e))),
+        Request::BootDropIds(uid, gid) => Reply::Value(kernel.drop_boot_ids(task, uid, gid)),
+        Request::BootServicePort(action @ (2 | 3), port, listener) =>
+            Reply::Value(kernel.boot_service_port(task, action, port, listener)),
+        Request::BootPublishImage(version, bytes) =>
+            Reply::Value(kernel.publish_boot_image(task, version, bytes)),
+        Request::BootPeerImage(pid, version) => kernel.peer_boot_image(task, pid, version)
+            .map(Reply::BootImage).unwrap_or_else(|e| Reply::Value(Err(e))),
+        Request::BootEnableTaskNameBroker => Reply::Value(kernel.enable_task_name_broker(task)),
+        Request::BootEnableForegroundReceiver => Reply::Value(kernel.enable_foreground_receiver(task)),
+        Request::BootValidForegroundReply(issuer, broker, app, target) =>
+            Reply::Value(kernel.valid_foreground_reply(task, issuer.into(), broker, app.into(), target)),
+        Request::BootForegroundTask(pid) => kernel.foreground_task(task, pid)
+            .map(|(id, audit)| Reply::BootForegroundTask(id, audit))
+            .unwrap_or_else(|e| Reply::Value(Err(e))),
+        Request::BootStatuses(ports) => kernel.boot_statuses(task, &ports)
+            .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
+        Request::BootPoll(ports, flags) => kernel.boot_poll(task, &ports, &flags)
+            .map(Reply::BootStatuses).unwrap_or_else(|e| Reply::Value(Err(e))),
+        request => kernel.dispatch(task, request),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_poll_frames_match_the_existing_protocol_and_all_query_fields() {
+        let queries = [
+            (vec![1, 2], vec![0, 1]),
+            (vec![1, 2], vec![0, 1]),
+            (vec![2, 1], vec![0, 1]),
+            (vec![2, 1], vec![0, 3]),
+            (vec![2, 1], vec![0, 0x103]),
+            (vec![u32::MAX; BOOT_POLL_LIMIT], vec![2; BOOT_POLL_LIMIT]),
+        ];
+        let mut sender = Poll::default();
+        let mut wire = Vec::new();
+        let mut reference = Vec::new();
+        for (names, flags) in &queries {
+            sender.send(&mut wire, names, flags).unwrap();
+            let request = Request::BootPoll(names.clone(), flags.clone());
+            write_frame_into(&mut reference, &request, &mut Vec::new()).unwrap();
+        }
+        assert_eq!(wire, reference);
+        for capacity in [1, 7, 4096, wire.len()] {
+            let mut reader = BufReader::with_capacity(capacity, wire.as_slice());
+            let mut receiver = Poll::default();
+            for (names, flags) in &queries {
+                let req = read_payload(&mut reader, |b| receiver.decode(b)).unwrap();
+                assert!(matches!(req, Incoming::Poll));
+                assert_eq!(&receiver.names, names);
+                assert_eq!(&receiver.flags, flags);
+            }
+        }
+    }
+
+    #[test]
+    fn private_poll_does_not_reuse_a_query_for_other_or_malformed_messages() {
+        let mut poll = Poll::default();
+        let mut bytes = serde_json::to_vec(&Request::BootPoll(vec![1], vec![0])).unwrap();
+        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll));
+        let exec = serde_json::to_vec(&Request::BootExec(9)).unwrap();
+        assert!(matches!(poll.decode(&exec).unwrap(), Incoming::Other(Request::BootExec(9))));
+        assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Poll));
+        bytes[0] = b'?';
+        assert!(poll.decode(&bytes).is_err());
+        assert!(poll.decode(&[]).is_err());
+        for ports in [vec![], vec![1, 2], vec![0; BOOT_POLL_LIMIT + 1]] {
+            let bytes = serde_json::to_vec(&Request::BootPoll(ports, vec![0])).unwrap();
+            assert!(matches!(poll.decode(&bytes).unwrap(), Incoming::Other(Request::BootPoll(..))));
+        }
+    }
 
     #[test]
     fn boot_bootstrap_pipe_frames_survive_read_ahead_and_fragmentation() {
