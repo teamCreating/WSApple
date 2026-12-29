@@ -5,12 +5,16 @@ Compile a host service plan independently of the firmware's signed cache.
 Service overrides and first-boot preferences belong on the guest data volume.
 """
 from copy import deepcopy
+from hashlib import file_digest
 import json
 import os
 from pathlib import Path
 import plistlib
 import re
+import shutil
+import stat
 import tempfile
+import uuid
 
 SOURCE = Path(__file__).resolve().parents[1] / "third_party/idroid"
 RULES = json.loads((SOURCE / "ios-launchd.json").read_text(encoding="utf-8"))
@@ -126,6 +130,66 @@ def merge_preferences(data, relative, values, *, defaults=None, create_only=Fals
         temporary.write_bytes(payload)
         temporary.replace(path)
     return True
+
+
+# Only the three removable apps in the 24C69 acceptance set. Never stage a
+# placeholder, a poster proxy or an arbitrary directory from the data volume.
+STAGED_APPS = {
+    "MobileNotes": ("com.apple.mobilenotes", "b48234338907f335387c9b93a84fca148786c798a3a226b5be746a8eafc69fac"),
+    "MobileSafari": ("com.apple.mobilesafari", "5cfd41a390116be58c9399a2192bf2be70fcee60f1d29a2b8664ec153a41d3d5"),
+    "Photos": ("com.apple.mobileslideshow", "44b29bf923398b4fa5fcc87d9f45b4880b67d99476880034f742ce47653b5341"),
+}
+
+
+def stage_system_apps(root, data):
+    """fwprep stageIntoBundleContainer on a new volume, keeping the IPSW read-only."""
+    staged = volume_path(root, "private/var/staged_system_apps")
+    if not staged.is_dir():
+        return []
+    bundles = volume_path(data, "containers/Bundle/Application")
+    if any(bundles.iterdir()):
+        raise ValueError("system app staging requires an empty bundle directory")
+    installed = []
+    with tempfile.TemporaryDirectory(dir=data) as temp:
+        for name, (identifier, digest) in STAGED_APPS.items():
+            app = staged / (name + ".app")
+            if not os.path.lexists(app):
+                continue
+            # Check the whole tree before following any Info.plist or copying
+            # resources. The archive extractor emits no links or device files.
+            pending = [app]
+            while pending:
+                entry = pending.pop()
+                s = entry.lstat()
+                if (getattr(s, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or
+                        not (stat.S_ISDIR(s.st_mode) or (stat.S_ISREG(s.st_mode) and s.st_nlink == 1))):
+                    raise ValueError(f"invalid staged entry: {entry}")
+                if stat.S_ISDIR(s.st_mode):
+                    pending.extend(entry.iterdir())
+            info = plistlib.loads((app / "Info.plist").read_bytes())
+            with (app / name).open("rb") as stream:
+                actual = file_digest(stream, "sha256").hexdigest()
+            if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != identifier or
+                    info.get("CFBundleExecutable") != name or actual != digest or
+                    not (app / "_CodeSignature/CodeResources").is_file() or not (app / "Assets.car").is_file()):
+                raise ValueError(f"unexpected 24C69 staged app: {name}")
+            key = str(uuid.uuid4()).upper()
+            container = Path(temp) / key
+            container.mkdir()
+            meta = {
+                "MCMMetadataActiveDPClass": -1, "MCMMetadataContentClass": 1,
+                "MCMMetadataCreator": "com.apple.mobile.installd", "MCMMetadataIdentifier": identifier,
+                "MCMMetadataInfo": {"com.apple.MobileInstallation.ContentProtectionClass": -1},
+                "MCMMetadataOwnership": {"gid": 33, "mode": "u+rwx,g+rx,o+rx", "uid": 33, "version": 1},
+                "MCMMetadataSchemaVersion": 1, "MCMMetadataUUID": key, "MCMMetadataVersion": 11,
+            }
+            (container / ".com.apple.mobile_container_manager.metadata.plist").write_bytes(
+                plistlib.dumps(meta, fmt=plistlib.FMT_BINARY))
+            shutil.copytree(app, container / app.name, copy_function=shutil.copyfile)
+            installed.append(identifier)
+        for container in Path(temp).iterdir():
+            container.rename(bundles / container.name)
+    return installed
 
 
 def seed_display_preferences(data):

@@ -4167,3 +4167,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 ## 2026-12-30 01:18:12 UTC+08:00 · 支持 IconServices 使用的 RGhA 半精度 IOSurface
 
 第 219 轮 iconservicesagent 的 17 次 RGhA（0x52476841）分配均返回 -536870206。按像素格式确定元素宽度、默认 64 字节对齐行距与分配上限，跨任务导入也校验相同布局。屏幕输出及 GPU attachment 仍要求 BGRA8，未覆盖 EnhancedGlass 偏好。trust_ports 原生测试通过，覆盖 42、68、84、124 像素请求以及错配元素、短行、错位和容量不足。尚未用真实主屏确认最终图标。
+
+## 2026-12-30 01:21:03 UTC+08:00 · 补齐主屏扩展点并在新卷预置三款原版可移除应用
+
+第 219 轮 lsd 六次查找 ExtensionPointDefinitions.sysexpt 返回 errno 2。按本机 D27AP 24C69 OS 原卷补充扩展点、Poster host、Chrono 支持和三款应用的 80 个目录。原备忘录副本缺少 PlugIns 下的六个扩展，重新提取后 Notes、Safari、Photos 分别有 7、5、4 个扩展。DesiredIconState.plist 的两组原生候选分别包含备忘录和照片小组件。
+
+参照 iDroid stageIntoBundleContainer，在跳过设置的新卷内复制经标识、主程序 SHA-256 及入口资源核对的三个包，生成 class 1 元数据。只读源不移动，不写 LS 索引或图标布局，不向现有卷静默重装。171 项离线测试通过，隔离根 build/home220/root 与 stage-test 已完成实际提取和制卷检查。尚未验收扩展运行、界面和用户交互。

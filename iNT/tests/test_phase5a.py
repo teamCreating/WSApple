@@ -1848,6 +1848,43 @@ class BootEvidence(unittest.TestCase):
             phase5a.configure_services(self.root, data, "idroid", True)
         self.assertEqual(config.read_bytes(), raw)
 
+    def test_idroid_removable_apps_only_on_new_skip_volume(self):
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        app = self.root / "private/var/staged_system_apps/MobileNotes.app"
+        (app / "_CodeSignature").mkdir(parents=True)
+        (app / "_CodeSignature/CodeResources").write_bytes(b"resources")
+        (app / "Assets.car").write_bytes(b"icons")
+        identifier = "com.apple.mobilenotes"
+        (app / "Info.plist").write_bytes(plistlib.dumps(dict(CFBundleIdentifier=identifier,
+                                                             CFBundleExecutable="MobileNotes")))
+        (app / "MobileNotes").write_bytes(b"fixture")
+        (app.parent / "EmojiPoster.app").mkdir()
+        data = self.folder / "new"
+        bundles = data / "containers/Bundle/Application"
+        idroid_services.seed_data_volume(data)
+        (data / "iUWP").mkdir()
+        with self.assertRaises(ValueError):
+            idroid_services.stage_system_apps(self.root, data)
+        self.assertEqual(list(bundles.iterdir()), [])
+        with patch.dict(idroid_services.STAGED_APPS, MobileNotes=(identifier, sha256(b"fixture").hexdigest())):
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, data, "skip-setup")[2], [identifier])
+            container, = bundles.iterdir()
+            meta = plistlib.loads((container / ".com.apple.mobile_container_manager.metadata.plist").read_bytes())
+            self.assertEqual(meta["MCMMetadataIdentifier"], identifier)
+            self.assertEqual(meta["MCMMetadataUUID"], container.name)
+            self.assertEqual(meta["MCMMetadataContentClass"], 1)
+            installed = container / app.name / "MobileNotes"
+            self.assertEqual(installed.read_bytes(), b"fixture")
+            installed.unlink()
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, data, "skip-setup", reuse=True)[2], [])
+            self.assertFalse(installed.exists())
+            self.assertEqual((app / "MobileNotes").read_bytes(), b"fixture")
+            manual = self.folder / "manual"
+            (manual / "iUWP").mkdir(parents=True)
+            self.assertEqual(phase5a.prepare_idroid_data(self.root, manual, "manual")[2], [])
+
     def test_idroid_direct_preparation_isolated_and_repeatable(self):
         version = self.root / "System/Library/CoreServices/SystemVersion.plist"
         version.parent.mkdir(parents=True, exist_ok=True)

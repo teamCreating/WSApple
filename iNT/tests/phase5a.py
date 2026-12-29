@@ -2483,9 +2483,10 @@ def prepare_idroid_data(root, data, mode, reuse=False):
         with (data / idroid_services.BOOT_MODE).open("x", encoding="ascii") as marker:
             marker.write(mode + "\n")
     persona = idroid_services.seed_data_volume(data)
+    staged = idroid_services.stage_system_apps(root, data) if not reuse and mode == "skip-setup" else []
     home = seed_idroid_home(root, data) if mode == "skip-setup" else []
     idroid_services.seed_display_preferences(data)
-    return home, persona
+    return home, persona, staged
 
 
 def idroid_setup_flags(data):
@@ -2743,7 +2744,8 @@ def main(argv=None):
                 else:
                     mode = args.boot_mode or "diagnostic-home"
                     report["idroidVolumeMode"] = mode
-                    home, persona = prepare_idroid_data(root, data, mode)
+                    home, persona, staged = prepare_idroid_data(root, data, mode)
+                    report["stagedSystemApps"] = staged
                     report["preparedUserDirs"] = sorted(set(report["preparedUserDirs"]) | set(idroid_services.DATA_DIRS))
                     report["preparedPersona"] = persona
                     report["skipSetupPrefs"] = home
