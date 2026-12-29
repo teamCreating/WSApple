@@ -35,6 +35,14 @@ PROVIDER_TRAP = re.compile(INIT_TRAP.pattern.replace(b"iUWPInitTrap", b"iUWPProv
 PROVIDERS = {SERVICES[label] for label in (
     "com.apple.cfprefsd.xpc.daemon", "com.apple.mobile.installd", "com.apple.iconservices.iconservicesagent",
     "com.apple.containermanagerd", "com.apple.containermanagerd.system")}
+# A manifest can still be observed when the container fails to publish.
+# Count only complete local rename results. No trace means no observation.
+CONTAINER_ID = rb"[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}"
+CONTAINER_MOVE = re.compile(
+    rb"pc=[0-9a-f]+ rename\[128\] [0-9a-f]+ [0-9a-f]+ "
+    rb"path=/private/var/mobile/Containers/Staging/" + CONTAINER_ID +
+    rb" path=/private/var/mobile/Containers/((?:Data|Shared)/[A-Za-z0-9_]{1,64})/" + CONTAINER_ID +
+    rb" -> (?:0|errno ([1-9a-f][0-9a-f]{0,7}))\r?\n")
 LSD_BUDGET = re.compile(rb"iUWPLsdBudget end_ms=(\d{1,20}) charged=(\d{1,20})")
 CPU_FIELDS = ("host", "elapsed_ms", "process_cpu_ms", "emu_ms", "translation_ms", "interrupt_ms",
               "scheduler_ms", "wait_ms", "blocks", "pages", "tlb_fills")
@@ -154,6 +162,19 @@ def workers(folder, milestones):
                             lsd["manifestLimitReached"] = True
                         elif line.rstrip(b"\r\n") == b"metric-plist allocation-failed":
                             lsd["manifestAllocationFailed"] = True
+                elif provider and b" rename[128] " in line and provider == SERVICES["com.apple.containermanagerd"]:
+                    if m := CONTAINER_MOVE.fullmatch(line):
+                        entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))
+                        moves = entry.setdefault("containerMoves", {})
+                        result = moves.setdefault(m[1].decode(), dict(succeeded=0, failed=0, errnoCounts={}))
+                        if m[2]:
+                            code = str(int(m[2], 16))
+                            errors = result["errnoCounts"]
+                            errors[code] = errors.get(code, 0) + 1
+                            result["failed"] += 1
+                            result.setdefault("firstFailureLine", number)
+                        else:
+                            result["succeeded"] += 1
                 elif provider and line.startswith(b"iUWPProviderRename "):
                     if m := PROVIDER_RENAME.fullmatch(line.rstrip()):
                         entry = providers.setdefault(pid, {}).setdefault(str(version), dict(path=provider, traps={}))

@@ -113,6 +113,35 @@ class TimingTests(unittest.TestCase):
             self.assertEqual(renames["totals"]["commit_us"], 85)
             self.assertEqual((renames["peak"]["total_us"], renames["peak"]["line"]), (90, 4))
 
+    def test_container_moves_count_complete_results_by_image_and_destination(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "workers").mkdir()
+            (root / "startup.stderr.log").write_text("")
+            image = "system-image pid=14 parent=1 uid=0 gid=0 version=33 platform=1 path=/usr/libexec/containermanagerd\n"
+            row = ("pc=23fd884ac rename[128] 500015000 500015400 "
+                   "path=/private/var/mobile/Containers/Staging/82B4B321-3DDA-4E49-90EA-7D6602D74E79 "
+                   "path=/private/var/mobile/Containers/Data/PluginKitPlugin/F103F940-194D-4D76-9470-686ED897CEC5 -> ")
+            failed = row + "errno d\n"
+            (root / "workers/14.stderr.log").write_bytes((
+                failed + image.replace("platform=1", "platform=0") + failed + image +
+                row + "0\r\n" + failed + failed + row + "errno 23\n" +
+                row.replace("PluginKitPlugin", "Application") + "0\n" +
+                failed.replace("Data/PluginKitPlugin", "Shared/AppGroup") +
+                failed.replace("/Data/", "/Dead/") + failed.replace("/Staging/", "/tmp/") +
+                image.replace("33", "34") + row + "0\n" +
+                image.replace("containermanagerd", "cfprefsd") + failed +
+                image + failed.rstrip()).encode())
+            providers = analyze(root)["indexProviders"]["14"]
+            moves = providers["33"]["containerMoves"]
+            self.assertEqual(moves["Data/PluginKitPlugin"],
+                             dict(succeeded=1, failed=3, errnoCounts={"13": 2, "35": 1}, firstFailureLine=6))
+            self.assertEqual(moves["Data/Application"], dict(succeeded=1, failed=0, errnoCounts={}))
+            self.assertEqual(moves["Shared/AppGroup"],
+                             dict(succeeded=0, failed=1, errnoCounts={"13": 1}, firstFailureLine=10))
+            self.assertEqual(providers["34"]["containerMoves"]["Data/PluginKitPlugin"],
+                             dict(succeeded=1, failed=0, errnoCounts={}))
+
     def test_server_lock_windows_are_deltas(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
