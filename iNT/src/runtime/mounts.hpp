@@ -118,6 +118,8 @@ struct Mounts {
     std::shared_ptr<ExecutionBudget> execBudget;
     std::shared_ptr<system_process::Table> systemChildren;
     uint32_t bootProcessLimit = 0;
+    bool idleExit = false;
+    std::function<bool()> bootMinimized;
     std::shared_ptr<BootstrapEndpoint> systemBootstrap;
     // An explicitly authorized application can inherit one notification service.
     std::shared_ptr<NotificationEndpoint> notificationService;

@@ -2174,6 +2174,16 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     scans, swipe_ticks = [], {}
     panel_prefix = "system-paint " if window else "system-panel "
     for number, line in trace_lines(folder / "startup.stderr.log"):
+        if line.startswith("idle-exit-"):
+            if line == "idle-exit-policy enabled=1":
+                result["idleExitEnabled"] = True
+            elif match := re.fullmatch(r"idle-exit-reaped pid=(\d+) status=(\d+)", line):
+                result.setdefault("idleExitReaps", []).append(
+                    {"pid": int(match[1]), "status": int(match[2]), "line": number})
+            elif line.startswith("idle-exit-request pid="):
+                result["idleExitRequests"] = result.get("idleExitRequests", 0) + 1
+        if "Ignoring disabled state because DisableAllowed=false: " in line:
+            result.setdefault("ignoredServiceOverrides", []).append(line.rsplit(": ", 1)[-1])
         if window and len(shortcuts) < 16 and line.startswith("window-hid swipe-up "):
             if match := re.fullmatch(r"window-hid swipe-up sequence=([1-9][0-9]{0,9})(?: tick=(\d{1,20}))?", line):
                 shortcuts.append((number, int(match[1])))
@@ -2457,6 +2467,8 @@ def main(argv=None):
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
     parser.add_argument("--service-profile", choices=("full", "idroid"), default="full",
                         help="use iDroid iOS service policy on a separate volume, independent of Setup mode")
+    parser.add_argument("--idle-exit", action="store_true",
+                        help="also test cooperative iDroid idle exit with the full service inventory")
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
                         help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
@@ -2514,6 +2526,8 @@ def main(argv=None):
                "--boot-process-limit", str(args.boot_process_limit)]
     if args.boot_clock_divisor:
         command.extend(["--boot-clock-divisor", str(divisor)])
+    if args.service_profile == "idroid" or args.idle_exit:
+        command.append("--idle-exit")
     for entry in args.system_env:
         command.extend(["--system-env", entry])
     if args.display:
@@ -2534,6 +2548,8 @@ def main(argv=None):
               "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
               "serviceProfile": args.service_profile,
+              "idleExitRequested": "--idle-exit" in command, "idleExitEnabled": False,
+              "idleExitRequests": 0, "idleExitReaps": [], "ignoredServiceOverrides": [],
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
               "preparedSkipSetup": False, "skipSetupPrefs": [],

@@ -6,6 +6,14 @@ at f8799cc5d0cb528124d74c1b725756ac34132455 (GPL, see LICENSE). Converted to one
 line on 2026-12-29. The iNT profile selects labels present in the supplied iOS inventory
 and uses the local launchd disabled database. It does not install Android daemons.
 
+On 2026-12-29, `src/darwin/idle_exit.hpp`, `system_process.hpp` and `process.hpp` adapted
+the protected daemon list, RAM and pressure thresholds, idle timing and respawn guard from
+[kernel/proc.cpp](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/kernel/proc.cpp#L2132-L2516)
+and [kernel/proc.h](https://github.com/tiann/iDroid/blob/f8799cc5d0cb528124d74c1b725756ac34132455/kernel/proc.h)
+from the same revision (GPL-3.0-or-later). The Windows implementation uses Job accounting,
+physical memory and page file usage. Only eligible, explicitly clean platform daemons may
+accept requests at a scheduler wait. Application and extension shedding is omitted.
+
 Files from [tiann/iDroid](https://github.com/tiann/iDroid/tree/a64df1cec9600a74c423cf9f0f61a056b09be953) at a64df1cec9600a74c423cf9f0f61a056b09be953. See [LICENSE](LICENSE). Changes are listed below.
 
 - kernel/macho.h and tests/host/machotest.cpp provide the Mach-O command reader and its upstream regression tests. Replaced the compiler-specific memcpy builtin with standard C++ memcpy on 2026-12-15 for MSVC.

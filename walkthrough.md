@@ -4105,3 +4105,10 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 参考 tiann/iDroid f8799cc 的 launchdDisabledLabels，固定 163 项 iPhone 标签。24C69 现有安装清单匹配 161 项。通过新数据卷的 launchd disabled.plist 应用，固件、独立签名和 Setup 模式保持原样。复用卷检查配置一致性，不重写已有设置。
 - Phase 5A 采集器增加 --service-profile idroid，PowerShell 接口增加 -ServiceProfile idroid。默认 full。单独标记轻量模式，即便报告未列出禁用项也不能通过全服务交互验收。
 - test_phase5a.py 77 项、test_boot_acceptance.py 15 项通过。启动同机基线 build/p2/full1，等待实测。本提交仅覆盖服务清单，进程空闲退出和资源测量另记。
+
+## 2026-12-29 21:34:31 UTC+08:00 | P2 · 移植 iDroid 空闲退出与压力判断
+
+- 参考 iDroid f8799cc 的 kernel/proc.cpp 和 proc.h。PID 1 在已有等待循环中根据 Job 活动进程数、最小化时长、可用内存及分页文件实占选择预算。普通前台档超过 80 个进程后按 120 秒空闲时间筛选，带延迟标志的服务等 240 秒。未新增常驻线程。
+- 只处理明确允许空闲退出且在当前映像内主动从忙转闲的系统服务。遇到新消息、忙碌、角色、挂起或 RunningBoard 保护时阻止退出，解除保护后重计空闲时间。保留客体 wait4、信号状态和短期重启保护。没有移植 Android 强行结束 App 的逻辑。
+- 根入口 test.ps1 支持 -ServiceProfile idroid 和 Phase5A 的 192 进程预算。采集端分别记录启用、请求、实际回收及 launchd 拒绝的覆盖。默认 full 不启用，支持显式 --idle-exit。
+- 用户要求停止整机测试时已停止本次进程树，确认无 iuwp.exe 残留。停止前记录了 6 次请求、5 次实际回收，退出码 4294967295 属于人工停止。该轮早于保护解除重计时修改，不能作为最终启动验收。后续只做离线验证。x64 优化编译、静态系统检查、签名和原生映射测试均通过，Python 启动采集 78 项、验收 15 项和根入口 2 项通过。

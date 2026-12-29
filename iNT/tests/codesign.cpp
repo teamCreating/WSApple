@@ -1460,6 +1460,84 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+static bool checkIdleExit() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    using namespace proc_dirty;
+    constexpr auto small = 13ull << 29, large = small + 1;
+    const auto normal = IdleExitPolicy::select(90000, 14999, 81, large);
+    const auto hidden = IdleExitPolicy::select(90000, 15000, 66, large);
+    const auto low = IdleExitPolicy::select(60000, 0, 61, small);
+    const auto lowHidden = IdleExitPolicy::select(60000, 15000, 51, small);
+    if (IdleExitPolicy::select(59999, 0, 170, large, 1, 60).budget ||
+        IdleExitPolicy::select(60000, 0, 170, large, 5).budget != 16 ||
+        IdleExitPolicy::select(60000, 0, 141, large, 27, 45).budget != 4 ||
+        IdleExitPolicy::select(60000, 0, 140, large, 27, 45).pressure ||
+        IdleExitPolicy::select(60000, 30000, 76, small, 34, 20).budget != 6 ||
+        IdleExitPolicy::select(60000, 29999, 76, small, 34, 20).pressure) return false;
+    if (normal.minimumMs != 120000 || normal.budget != 2 || hidden.minimumMs != 30000 ||
+        hidden.budget != 3 || low.minimumMs != 45000 || low.budget != 4 ||
+        lowHidden.minimumMs != 20000 || lowHidden.budget != 4 ||
+        IdleExitPolicy::select(89999, 15000, 200, large).budget ||
+        IdleExitPolicy::select(59999, 15000, 200, small).budget ||
+        IdleExitPolicy::select(90000, 0, 80, large).budget ||
+        IdleExitPolicy::select(90000, 15000, 65, large).budget ||
+        IdleExitPolicy::select(60000, 15000, 50, small).budget) return false;
+    constexpr auto path = "/usr/libexec/example";
+    if (!idleExitDaemon(path, 0) || !idleExitDaemon(path, 0x10) ||
+        idleExitDaemon(path, 0x20) || idleExitDaemon(path, 0x30)) return false;
+    for (auto core : {"/usr/libexec/lsd", "/usr/libexec/profiled", "/System/Library/Foo/budd",
+                      "/System/Library/Foo.app/Foo", "/System/Library/Foo.appex/Foo",
+                      "/Applications/Setup.app/Setup", "/usr/libexec/xpcproxy", "/tmp/example"})
+        if (idleExitDaemon(core, 0)) return false;
+    BootWorkers workers;
+    if (!workers.publish(8, GetCurrentProcessId())) return false;
+    auto* slot = workers.idleSlot(8);
+    if (!slot) return false;
+    constexpr uint32_t flags = tracked | allowsIdleExit;
+    slot->begin(path, 1000);
+    slot->restartGrace(8, 2000);
+    if (slot->candidate(300000, normal, flags)) return false;
+    slot->transition(flags, 10000);
+    if (slot->candidate(129999, normal, flags) || slot->candidate(130000, normal, flags) != 10000 ||
+        slot->candidate(130000, normal, tracked) || slot->candidate(130000, normal, flags | dirty))
+        return false;
+    for (auto policy : {defer, deferAlways}) {
+        auto deferred = flags | (policy << policyShift);
+        if (slot->candidate(249999, normal, deferred) ||
+            slot->candidate(250000, normal, deferred) != 10000) return false;
+    }
+    if (!slot->grant(10000, 130000)) return false;
+    slot->transition(flags | dirty, 130001);
+    if (slot->accept(130002, 8, flags, false) || slot->grant(10000, 130002)) return false;
+    slot->transition(flags, 130010);
+    if (!slot->grant(130010, 260000) || slot->accept(262000, 8, flags, false) ||
+        !slot->grant(130010, 270000) || slot->accept(270001, 8, flags, true)) return false;
+    if (slot->update(8, IdleExitSlot::assertion, 60, 275000) ||
+        !slot->update(8, IdleExitSlot::managed, IdleExitSlot::managed, 276000) ||
+        !slot->grant(130010, 280000) || !slot->update(8, IdleExitSlot::assertion, 60, 280001) ||
+        !slot->update(8, IdleExitSlot::assertion, 0, 280002) ||
+        slot->accept(280003, 8, flags, false) || slot->candidate(400001, normal, flags) ||
+        slot->candidate(400002, normal, flags) != 280002) return false;
+    if (!slot->update(8, IdleExitSlot::elevated, IdleExitSlot::elevated, 400003) ||
+        !workers.protectedRole(*slot, 8) || !slot->update(8, IdleExitSlot::elevated, 0, 400004) ||
+        slot->candidate(520003, normal, flags) || slot->candidate(520004, normal, flags) != 400004 ||
+        workers.role(8, 1).error || !workers.protectedRole(*slot, 8) || workers.role(8, 0).error ||
+        workers.protectedRole(*slot, 8)) return false;
+    slot->transition(flags, 130010);
+    if (!slot->grant(130010, 290000) || !slot->accept(290001, 8, flags, false) ||
+        slot->accept(290002, 8, flags, false) || slot->update(8, IdleExitSlot::assertion, 40, 290002)) return false;
+    IdleExitHistory history;
+    history.record(slot->image, slot->accepted);
+    if (!history.eligible(slot->image, 1000) || !history.eligible(slot->image, 590001) ||
+        history.eligible(slot->image, 590000) || history.eligible(slot->image, 900000)) return false;
+    workers.retire(8);
+    if (!workers.publish(9, GetCurrentProcessId()) || slot != workers.idleSlot(9) ||
+        slot->update(8, IdleExitSlot::managed, IdleExitSlot::managed, 300000) || slot->accepted || slot->clean ||
+        slot->image || slot->granted || slot->request || workers.protectedRole(*slot, 9)) return false;
+    return true;
+}
+
 static bool checkChildLookup() {
     using namespace iuwp::system_process;
     std::vector<Child> records;
@@ -1610,6 +1688,7 @@ static bool checkBooleanEntitlementsSinglePass() {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc == 2 && std::wstring_view(argv[1]) == L"--exit-watch-worker") return 41;
+    if (!checkIdleExit()) return 69;
     if (!checkBootWorkers()) return 26;
     if (!checkSelfConstraint()) return 11;
     if (!checkPeerImage()) return 12;

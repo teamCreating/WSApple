@@ -1164,6 +1164,7 @@ class BootEvidence(unittest.TestCase):
                 data = self.evidence / "var"
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
+            self.assertEqual("--idle-exit" in command, "idroid" in extra or "--idle-exit" in extra)
             self.assertEqual(env.get("IUWP_BOOT_CPU_HEADROOM"), "1" if "--boot-cpu-headroom" in extra else None)
             if "--boot-metrics" in extra:
                 self.assertNotIn("--trace", command)
@@ -1700,6 +1701,21 @@ class BootEvidence(unittest.TestCase):
                        BITMAP[:54] + b"\x12\x34\x56\xff" * 3 + b"\x12\x34\x56\x00"):
             panel.write_bytes(pixels)
             self.assertFalse(inspect()["verified"])
+
+    def test_idle_exit_diagnostics(self):
+        _, report = self.run_collector("--idle-exit")
+        self.assertEqual(report["serviceProfile"], "full")
+        self.assertTrue(report["idleExitRequested"])
+        self.assertFalse(report["idleExitEnabled"])
+        with (self.evidence / "startup.stderr.log").open("a", encoding="utf-8") as log:
+            log.write("\nidle-exit-policy enabled=1\nidle-exit-request pid=44 live=101 clean_ms=240001\n"
+                      "idle-exit-reaped pid=44 status=9\n"
+                      "Ignoring disabled state because DisableAllowed=false: com.apple.DumpPanic\n")
+        checked = phase5a.inspect_boot(self.evidence, [UUID])
+        self.assertTrue(checked["idleExitEnabled"])
+        self.assertEqual(checked["idleExitRequests"], 1)
+        self.assertEqual(checked["idleExitReaps"][0]["pid"], 44)
+        self.assertEqual(checked["ignoredServiceOverrides"], ["com.apple.DumpPanic"])
 
     def test_idroid_profile_is_separate_from_setup_and_signed_registry(self):
         config = self.root / "System/Library/xpc/launchd.plist"

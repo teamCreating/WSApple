@@ -656,6 +656,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         guest.systemChildren->panel = panel;
         if (graphics) guest.systemChildren->graphics = graphics->channel;
         guest.cancelled = desktop.cancelled;
+        guest.bootMinimized = desktop.bootMinimized;
         bool captured = false;
         // Optional diagnostic capture after the SpringBoard fade-in. The
         // default still captures the first frame with any visible variation.
@@ -845,11 +846,13 @@ int wmain(int argc, wchar_t** argv) {
     uint64_t instructions = 0;
     uint32_t timeout = 0;
     uint32_t bootProcessLimit = 0;
+    bool idleExit = false;
     uint32_t bootClockDivisor = 0;
     const wchar_t *dyld = nullptr, *home = nullptr, *cache = nullptr, *sysroot = nullptr, *systemData = nullptr;
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
         if (arg == L"--boot" && !boot) { boot = true; ++first; continue; }
+        if (arg == L"--idle-exit" && !idleExit) { idleExit = true; ++first; continue; }
         if (arg == L"--trace") { trace = true; ++first; continue; }
         if (arg == L"--isolated-pasteboard") { isolatedPasteboard = true; ++first; continue; }
         if (arg == L"--local-pasteboard") { localPasteboard = true; ++first; continue; }
@@ -1103,6 +1106,10 @@ int wmain(int argc, wchar_t** argv) {
         std::fprintf(stderr, "--boot-clock-divisor requires --boot and a scaled clock requires --network off\n");
         return 125;
     }
+    if (idleExit && !boot) {
+        std::fprintf(stderr, "--idle-exit requires --boot\n");
+        return 2;
+    }
     if (bootProcessLimit && !boot) {
         std::fprintf(stderr, "--boot-process-limit requires --boot\n");
         return 125;
@@ -1114,7 +1121,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--idle-exit] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -1180,6 +1187,7 @@ int wmain(int argc, wchar_t** argv) {
             paths.init = true;
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
+            paths.idleExit = idleExit;
             if (systemData) iuwp::mountSystemData(paths, systemData);
             paths.executableName = "/sbin/launchd";
             paths.instructionLimit = instructions;

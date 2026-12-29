@@ -82,6 +82,7 @@ struct Desktop {
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     bool wasMinimized = false;
+    std::atomic<bool> bootMinimized{false};
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
     bool reportedBootPaint = false;
@@ -850,6 +851,7 @@ struct Desktop {
                 if (self->boot) self->paintedAt = GetTickCount64();
                 break;
             case WM_SIZE: {
+                self->bootMinimized.store(w == SIZE_MINIMIZED);
                 LARGE_INTEGER restored{};
                 if (self->trace && !self->key.empty()) {
                     bool minimized = w == SIZE_MINIMIZED;
@@ -1079,6 +1081,7 @@ struct Desktop {
         localPasteboard = usesUIKit && (paths.localPasteboard || paths.isolatedPasteboard);
         if (usesUIKit) paths.visibility = &scene;
         paths.cancelled = [this] { return closing && GetTickCount64() >= closeDeadline; };
+        if (boot) paths.bootMinimized = [this] { return bootMinimized.load(); };
         paths.interactive = true;
         worker = std::thread([this, paths = std::move(paths), guest = std::move(guest)] {
             try { status = guest(paths); }

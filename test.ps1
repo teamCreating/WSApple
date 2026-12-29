@@ -20,7 +20,8 @@ param(
     [string]$PortableZip,
     [ValidateRange(1, 20)][int]$Repeat = 3,
     [ValidateRange(0, 64)][int]$ActivationRepeat = 0,
-    [ValidateRange(2, 128)][int]$BootProcessLimit,
+    [ValidateRange(2, 224)][int]$BootProcessLimit,
+    [ValidateSet('full', 'idroid')][string]$ServiceProfile,
     [string]$RuntimeRoot,
     [string]$RustBin,
     [string]$IosSysroot,
@@ -55,7 +56,7 @@ if ($Suite -in 'Phase5A', 'Phase5A-iOS') {
     $Suite = 'SystemBoot'
     $PSBoundParameters['Suite'] = $Suite
 }
-if ($BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot collection options require Phase5A with -IosSysroot and -Evidence.' }
+if ($ServiceProfile -or $BootTimeoutMs -or $BootInstructionLimit -or $BootDisplay -or $BootWindow) { throw 'Boot collection options require Phase5A with -IosSysroot and -Evidence.' }
 if ($Suite -in 'Phase4', 'Phase5B', 'Phase5B-iOS') {
     & "$PSScriptRoot/integration/guest-apps.ps1" @PSBoundParameters
     exit 0

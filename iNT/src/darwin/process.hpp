@@ -151,6 +151,7 @@ class Process {
     system_process::IdentityUpdates* systemIdentity = nullptr;
     uint32_t portHardLimit = 0;
     uint32_t* dirtyStatus = nullptr;
+    system_process::IdleExitSlot* idleExit = nullptr;
     LONG* suspendCounter = nullptr;
     bool foregroundApplication = false;
     bool cpuHeadroom = false;
@@ -1813,30 +1814,64 @@ class Process {
             const auto policy = control & deferrals;
             if (((control & allowsIdleExit) && !(control & tracked)) ||
                 (policy && !(control & allowsIdleExit)) || policy == deferrals) return {EINVAL_, true};
-            // Record the requested policy for this task across exec. This
-            // session does not force idle exits under host memory pressure.
+            // Tracking alone is not an idle interval. Only allow an exit
+            // after an explicit dirty-to-clean transition in the current image.
             auto next = flags.load() | (control & (tracked | allowsIdleExit));
             if (policy) next = (next & ~(deferrals << policyShift)) | (policy << policyShift);
             flags.store(next);
+            if (idleExit) idleExit->store(idleExit->request, 0);
             return {0};
         }
         if (operation == clear) {
             if (!control || (control & ~deferrals)) return {EINVAL_, true};
             flags.fetch_and(~(deferrals << policyShift));
+            if (idleExit) idleExit->store(idleExit->request, 0);
             return {0};
         }
         if (operation != set) return {ENOTSUP_, true};
         const auto prior = flags.load();
         if (!(prior & tracked)) return {EINVAL_, true};
         if (bool(prior & dirty) == bool(control)) return {EALREADY_, true};
-        flags.store(control ? prior | dirty : prior & ~dirty);
+        const auto next = control ? prior | dirty : prior & ~dirty;
+        flags.store(next);
+        if (idleExit) idleExit->transition(next, GetTickCount64());
         return {0};
     }
 
     Result memoryStatusControl(const Args& a) {
         using namespace idroid::darwin;
+        using Slot = system_process::IdleExitSlot;
         constexpr uint32_t getPriorityList = 1;
         constexpr auto entrySize = sizeof(MemoryStatusPriority);
+        const auto cmd = uint32_t(a[0]);
+        if (children && children->idleExitEnabled() && (cmd == 2 || (cmd >= 14 && cmd <= 17))) {
+            const auto pid = uint32_t(a[1]);
+            if (!pid) return {EINVAL_, true};
+            if (!credentials || !ports.canManageSibling(pid)) return {EPERM_, true};
+            auto slot = children->idleSlot(pid);
+            if (!slot) return {ESRCH_, true};
+            if (cmd == 17) {
+                auto value = slot->load(slot->controller);
+                if (value >> 32 != pid) return {ESRCH_, true};
+                return {uint32_t(bool(value & Slot::managed))};
+            }
+            if (cmd == 2) {
+                // SET_PRIORITY_PROPERTIES, PRIORITY_ASSERTION from RunningBoard.
+                if (!a[2]) return {ENOSYS_, true};
+                if (a[2] != 1 || !a[3] || a[4] != 16) return {EINVAL_, true};
+                struct Properties { int32_t priority; uint32_t reserved; uint64_t data; } prop;
+                if (!copyIn(a[3], &prop, sizeof prop)) return {EFAULT_, true};
+                if (prop.priority < -2 || prop.priority > 210) return {EINVAL_, true};
+                const auto priority = prop.priority == -1 ? MemoryStatusPriority::defaultPriority :
+                                      prop.priority <= 20 ? 0 : prop.priority;
+                return slot->update(pid, Slot::assertion, uint32_t(priority), GetTickCount64()) ?
+                    Result{0} : Result{EPERM_, true};
+            }
+            const auto mask = cmd == 16 ? Slot::managed : Slot::elevated;
+            const bool enable = cmd == 16 ? a[2] != 0 : cmd == 14;
+            return slot->update(pid, mask, enable ? mask : 0, GetTickCount64()) ?
+                Result{0} : Result{ESRCH_, true};
+        }
         if (uint32_t(a[0]) != getPriorityList) return {ENOSYS_, true};
         if (!credentials || ports.kernel.uid) return {EPERM_, true};
         const uint32_t pid = uint32_t(a[1]);
@@ -3630,6 +3665,19 @@ public:
         // A wake hint only advances the next poll. Queue ownership, guest
         // timeouts and notifications are still resolved by pollWaits().
         auto message = ports.messageEvent();
+        if (idleExit && idleExit->load(idleExit->request)) {
+            // A wake that raced the last poll must be processed first.
+            if (message && WaitForSingleObject(message, 0) == WAIT_OBJECT_0) {
+                idleExit->store(idleExit->request, 0);
+                ports.messageSignalled();
+                return;
+            }
+            const bool protect = children->protectedRole(*idleExit, ports.selfPid) ||
+                children->hasChildren() || awaitingCritical || wake <= steady_clock::now();
+            if (idleExit->accept(GetTickCount64(), ports.selfPid, std::atomic_ref(*dirtyStatus).load(), protect))
+                throw system_process::SignaledExit(system_process::GuestSignal::kill, false,
+                    "idle-exit pid=" + std::to_string(ports.selfPid) + " path=" + executablePath);
+        }
         if (children && (awaitingCritical ||
             std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
             if (children->idleUntil(wake, message)) ports.messageSignalled();
@@ -3676,6 +3724,7 @@ public:
     }
     template<class Notify>
     auto pollWaits(Notify notify) {
+        if (children && ports.selfPid == 1) children->manageIdleChildren(ports.trace);
         if (auto fatal = criticalChildExit()) throw fatal->failure();
         ports.blocking = locks.blocking = false;
         auto previousEntries = portHardLimit ? ports.ipcEntries(portHardLimit) : 0;
@@ -3900,6 +3949,8 @@ public:
                 auto limit = paths.bootProcessLimit ? paths.bootProcessLimit : system_process::Table::defaultProcessLimit;
                 children = std::make_shared<system_process::Table>(system_process::Handle{}, limit);
             }
+            if (paths.init && paths.idleExit && paths.signing.verifiedInitParent && paths.bootTrust)
+                children->enableIdleExit(paths.bootMinimized, ports.trace);
             // Headless init creates its child table here. Bind the same lazy
             // index for both launch modes, inherited workers and exec images.
             if (cache && paths.systemMode()) {
@@ -3971,8 +4022,19 @@ public:
                 portHardLimit = paths.systemPortHardLimit;
                 systemIdentity = paths.systemIdentity;
                 dirtyStatus = systemIdentity ? &systemIdentity->dirtyStatus : nullptr;
-                if (children && ports.selfPid > 1 && paths.systemParent == 1)
+                if (children && ports.selfPid > 1 && paths.systemParent == 1) {
                     suspendCounter = children->workerSuspendCounter(ports.selfPid);
+                    if (auto slot = children->idleSlot(ports.selfPid)) {
+                        slot->reset();
+                        if (dirtyStatus && paths.systemService && !paths.signing.serviceProxy &&
+                            !foregroundApplication && paths.bootTrust && paths.systemBootstrap &&
+                            (paths.signing.flags & codesign::bootStatusPlatform) &&
+                            system_process::idleExitDaemon(executablePath, paths.membership.jetsamRelaunchHint)) {
+                            slot->begin(executablePath, GetTickCount64());
+                            idleExit = slot;
+                        }
+                    }
+                }
             }
             processSigning = paths.signing;
             tccProfileAvailable = hardware == Sysctls::Hardware::d27ap && files.hasSystemData() &&

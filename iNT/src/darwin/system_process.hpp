@@ -10,6 +10,7 @@
 #include "../ipc/session_ipc.hpp"
 #include "exit_reason.hpp"
 #include "proc_info.hpp"
+#include "idle_exit.hpp"
 #include "boot_panel.hpp"
 #include "../services/gpu_channel.hpp"
 #include "kernel/commpage.h"
@@ -763,6 +764,7 @@ struct Child {
     Mounts::Signing signing;
     View identityView;
     ProcShortInfo info;
+    IdleExitSlot* idle = nullptr; // boot mapping, valid until wait4 retires this binding
     uint32_t execVersion() const noexcept {
         const auto updates = static_cast<const IdentityUpdates*>(identityView.get());
         return updates ? IdentityUpdates::load(updates->lastExecVersion) : 0;
@@ -813,6 +815,7 @@ struct BootWorkers {
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
     alignas(8) uint64_t roles[capacity]{};
+    IdleExitSlot idle[capacity]{};
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
     static_assert(std::atomic_ref<LONG>::is_always_lock_free);
 
@@ -825,6 +828,7 @@ struct BootWorkers {
             if (binding.load() != 0) continue;
             uint64_t empty = 0;
             if (binding.compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
+                idle[i].bind(pid);
                 std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
@@ -836,6 +840,7 @@ struct BootWorkers {
         for (size_t i = 0; i < capacity; ++i) {
             auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
+                idle[i].bind(0);
                 std::atomic_ref(suspendCount[i]).store(0);
                 std::atomic_ref(roles[i]).store(0);
                 value.store(0);
@@ -853,6 +858,7 @@ struct BootWorkers {
             auto current = value.load();
             while (current >> 32 == pid) {
                 if (!requested) return {uint32_t(current)};
+                if (!*requested && uint32_t(current)) idle[&slot - roles].restartGrace(pid, GetTickCount64());
                 if (value.compare_exchange_strong(current, (uint64_t(pid) << 32) | *requested)) return {0};
             }
         }
@@ -865,6 +871,15 @@ struct BootWorkers {
                 return &suspendCount[i];
         }
         return nullptr;
+    }
+    IdleExitSlot* idleSlot(uint32_t pid) {
+        auto count = suspendCounter(pid);
+        return count ? &idle[count - suspendCount] : nullptr;
+    }
+    bool protectedRole(IdleExitSlot& slot, uint32_t pid) {
+        const auto i = &slot - idle;
+        return slot.protectedNow(pid) || std::atomic_ref(roles[i]).load() != (uint64_t(pid) << 32) ||
+               std::atomic_ref(suspendCount[i]).load() != 0;
     }
     struct LiveWorker {
         Handle handle;
@@ -907,7 +922,10 @@ struct BootWorkers {
         if (!worker) return {ESRCH_, true};
         auto count = std::atomic_ref(suspendCount[worker->slot]);
         LONG cur = count.load();
-        while (cur > 0 && !count.compare_exchange_weak(cur, cur - 1)) {}
+        while (cur > 0) {
+            if (cur == 1) idle[worker->slot].restartGrace(pid, GetTickCount64());
+            if (count.compare_exchange_weak(cur, cur - 1)) break;
+        }
         return {0};
     }
     Result terminate(uint32_t pid) {
@@ -926,6 +944,7 @@ class Table {
         LONG pid, auditVersion;
         uint32_t processLimit;
         BootString productVersion{}, releaseType{};
+        uint32_t idleExit = 0;
     };
     // One inherited mapping per boot. File mappings may outlive the table,
     // so sharedMemory() returns an alias owning the complete mapped view.
@@ -941,6 +960,12 @@ class Table {
     std::shared_ptr<BootState> boot;
     std::vector<Child> children;
     uint32_t processLimit;
+    struct IdleManager {
+        uint64_t started = GetTickCount64(), hidden = 0, next = 0;
+        std::function<bool()> minimized;
+        IdleExitHistory history;
+    };
+    std::unique_ptr<IdleManager> manager;
 
     uint32_t allocateIdentity(LONG IdentityCounters::* field) {
         auto last = &(boot->counters.*field);
@@ -1052,6 +1077,75 @@ public:
 
     uint32_t allocateAuditVersion() { return allocateIdentity(&IdentityCounters::auditVersion); }
     uint32_t limit() const { return processLimit; }
+    void enableIdleExit(std::function<bool()> minimized, bool trace) {
+        if (!job || manager) return;
+        manager = std::make_unique<IdleManager>();
+        manager->minimized = std::move(minimized);
+        boot->counters.idleExit = 1;
+        if (trace || bootMetrics()) std::fprintf(stderr, "\nidle-exit-policy enabled=1\n");
+    }
+    IdleExitSlot* idleSlot(uint32_t pid) {
+        return boot->counters.idleExit ? boot->workers.idleSlot(pid) : nullptr;
+    }
+    bool idleExitEnabled() const { return boot->counters.idleExit != 0; }
+    bool protectedRole(IdleExitSlot& slot, uint32_t pid) {
+        return boot->workers.protectedRole(slot, pid);
+    }
+    void manageIdleChildren(bool trace) {
+        if (!manager) return;
+        const auto now = GetTickCount64();
+        auto& m = *manager;
+        if (now < m.next) return;
+        m.next = now + 1000;
+        if (!m.minimized || !m.minimized()) m.hidden = 0;
+        else if (!m.hidden) m.hidden = now;
+        MEMORYSTATUSEX mem{};
+        mem.dwLength = sizeof mem;
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+        if (!GlobalMemoryStatusEx(&mem) || !QueryInformationJobObject(job.get(),
+            JobObjectBasicAccountingInformation, &accounting, sizeof accounting, nullptr)) return;
+        const auto live = accounting.ActiveProcesses; // iDroid excludes PID 1.
+        if (!mem.ullTotalPhys) return;
+        const auto available = mem.ullAvailPhys * 100 / mem.ullTotalPhys;
+        uint64_t swapPct = 0;
+        if (available < 35 && now - m.started >= 60000) {
+            SIZE_T pages = 0;
+            if (EnumPageFilesW([](LPVOID context, PENUM_PAGE_FILE_INFORMATION page, LPCWSTR) -> BOOL {
+                    *static_cast<SIZE_T*>(context) += page->TotalInUse;
+                    return TRUE;
+                }, &pages)) {
+                SYSTEM_INFO system{};
+                GetSystemInfo(&system);
+                swapPct = pages * uint64_t(system.dwPageSize) * 100 / mem.ullTotalPhys;
+            }
+        }
+        auto policy = IdleExitPolicy::select(now - m.started, m.hidden ? now - m.hidden : 0,
+                                            live, mem.ullTotalPhys, available, swapPct);
+        if (!policy.budget) return;
+        struct Pick { uint64_t since; IdleExitSlot* slot; uint32_t pid; };
+        std::array<Pick, maximumProcessLimit> picks;
+        size_t count = 0;
+        for (auto& record : children) {
+            if (record.foregroundApplication || record.suspendedThread || !record.identityView ||
+                record.crashBehavior || record.needsBootstrap) continue;
+            auto slot = record.idle;
+            if (!slot || protectedRole(*slot, record.pid)) continue;
+            auto updates = static_cast<const IdentityUpdates*>(record.identityView.get());
+            const auto since = slot->candidate(now, policy, IdentityUpdates::load(updates->dirtyStatus));
+            if (!since || WaitForSingleObject(record.process.get(), 0) != WAIT_TIMEOUT ||
+                !m.history.eligible(slot->load(slot->image), slot->load(slot->started))) continue;
+            picks[count++] = {since, slot, record.pid};
+        }
+        std::sort(picks.begin(), picks.begin() + count, [](auto& a, auto& b) { return a.since < b.since; });
+        for (size_t i = 0; i < count && policy.budget; ++i) {
+            auto& pick = picks[i];
+            if (!pick.slot->grant(pick.since, now)) continue;
+            --policy.budget;
+            if (trace || bootMetrics()) std::fprintf(stderr,
+                "\nidle-exit-request pid=%u live=%lu clean_ms=%llu pressure=%d avail_pct=%llu swap_pct=%llu\n",
+                pick.pid, live, now - pick.since, int(policy.pressure), available, swapPct);
+        }
+    }
     const BootSession& session() const { return boot->session; }
     BootString& bootString(bool productVersion) {
         return productVersion ? boot->counters.productVersion : boot->counters.releaseType;
@@ -1059,6 +1153,7 @@ public:
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
+    bool hasChildren() const { return !children.empty(); }
     bool live(uint32_t pid) const {
         const auto* record = childByPid(std::span(children), pid);
         return record && !record->exitCode();
@@ -1246,6 +1341,14 @@ public:
             if (!status) continue;
             auto pid = it->pid;
             if (!write(pid, *status, it->execVersion())) return Result{EFAULT_, true};
+            if (manager && *status == int(GuestSignal::kill)) {
+                if (auto slot = it->idle) {
+                    if (auto when = slot->load(slot->accepted)) {
+                        manager->history.record(slot->load(slot->image), when);
+                        std::fprintf(stderr, "\nidle-exit-reaped pid=%u status=%d\n", pid, *status);
+                    }
+                }
+            }
             if (job) boot->workers.retire(pid);
             children.erase(it);
             return Result{pid};
@@ -1627,7 +1730,8 @@ public:
         children.push_back({state.membership, state.pid, state.group, state.session, state.auditVersion, std::move(worker),
                             suspended ? std::move(thread) : Handle{}, needsBootstrap, policy.crashBehavior,
                             state.foregroundApplication != 0, std::move(signing), std::move(identityView),
-                            shortInfo(state.pid, state.parent, state.group, state.session, guest, state.credentials)});
+                            shortInfo(state.pid, state.parent, state.group, state.session, guest, state.credentials),
+                            manager && publishWorker ? idleSlot(state.pid) : nullptr});
         if (trace) {
             std::fprintf(stderr, " pid=%u host-pid=%lu suspended=%d%s", state.pid, process.dwProcessId,
                          suspended, needsBootstrap ? " bootstrap-pending" : "");
