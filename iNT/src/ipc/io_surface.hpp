@@ -12,6 +12,13 @@ inline constexpr uint32_t surfaceBGRA = 0x42475241;
 // kCVPixelFormatType_30RGBLEPackedWideGamut. QuartzCore uses this as a
 // four-byte intermediate. Keep the original bits and format across tasks.
 inline constexpr uint32_t surfaceW30R = 0x77333072;
+// IconServices renders into linear RGBA half-floats before compositing.
+inline constexpr uint32_t surfaceRGhA = 0x52476841;
+
+inline constexpr uint32_t surfaceElementSize(uint32_t format) {
+    if (format == surfaceRGhA) return 8;
+    return format == surfaceBGRA || format == surfaceW30R ? 4 : 0;
+}
 
 struct IOSurfaceLayout {
     uint32_t width, height, stride, offset, format, allocSize, bytesPerElement;
@@ -19,10 +26,10 @@ struct IOSurfaceLayout {
 };
 
 inline bool validSurfaceLayout(const IOSurfaceLayout& p) {
+    const auto bytes = surfaceElementSize(p.format);
     return p.width && p.height && p.width <= 16384 && p.height <= 16384 &&
-           (p.format == surfaceBGRA || p.format == surfaceW30R) &&
-           p.bytesPerElement == 4 && p.stride >= p.width * 4 &&
-           p.stride <= 262144 && !(p.stride % 4) && !(p.offset % 64) &&
+           bytes && p.bytesPerElement == bytes && p.stride >= p.width * bytes &&
+           p.stride <= 262144 && !(p.stride % bytes) && !(p.offset % 64) &&
            uint64_t(p.stride) * p.height + p.offset <= p.allocSize && p.allocSize <= (256u << 20);
 }
 
@@ -106,14 +113,16 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     constexpr uint32_t maxBytes = 256u << 20;
     uint32_t w = fields[Width].value_or(0), h = fields[Height].value_or(0);
     if (!data.empty() || !w || !h || w > 16384 || h > 16384 || !fields[Format] ||
-        fields[Bytes].value_or(4) != 4 || fields[ElemW].value_or(1) != 1 ||
+        fields[ElemW].value_or(1) != 1 ||
         fields[ElemH].value_or(1) != 1) return std::nullopt;
-    uint32_t stride = fields[Stride].value_or((w * 4 + 63) & ~63u);
+    const auto bytes = surfaceElementSize(*fields[Format]);
+    if (!bytes || fields[Bytes].value_or(bytes) != bytes) return std::nullopt;
+    uint32_t stride = fields[Stride].value_or((w * bytes + 63) & ~63u);
     uint32_t offset = fields[Offset].value_or(0);
     uint64_t end = offset + uint64_t(stride) * h;
     if (end > maxBytes) return std::nullopt;
     uint32_t size = fields[Alloc].value_or(uint32_t(end));
-    IOSurfaceLayout p{w, h, stride, offset, *fields[Format], size, 4};
+    IOSurfaceLayout p{w, h, stride, offset, *fields[Format], size, bytes};
     if (!validSurfaceLayout(p)) return std::nullopt;
     return p;
 }

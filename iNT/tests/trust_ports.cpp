@@ -1257,6 +1257,29 @@ static int mobileFramebuffer() {
     CHECK(!layout());
     panel[protection - 1] = 0x0c000002;
     CHECK(layout() == icon);
+    // 24C69 iconservicesagent supplies no pitch or allocation size for RGhA.
+    for (uint32_t edge : {42u, 68u, 84u, 124u}) {
+        panel = {0xd3, 0x81000005};
+        intField("IOSurfaceHeight", edge);
+        intField("IOSurfaceWidth", edge);
+        intField("IOSurfacePixelFormat", 0x52476841);
+        intField("IOSurfaceBytesPerElement", 8);
+        auto element = panel.size() - 2;
+        keyField("IOSurfaceName");
+        textField(0x89000000, "iconservicesagent");
+        const auto pitch = (edge * 8 + 63) & ~63u;
+        iuwp::IOSurfaceLayout half{edge, edge, pitch, 0, 0x52476841, pitch * edge, 8};
+        CHECK(layout() == half);
+        panel[element] = 4;
+        CHECK(!layout());
+        half.stride = edge * 4;
+        CHECK(!iuwp::validSurfaceLayout(half));
+        half.stride = edge * 8 + 4;
+        CHECK(!iuwp::validSurfaceLayout(half));
+        half.stride = pitch;
+        --half.allocSize;
+        CHECK(!iuwp::validSurfaceLayout(half));
+    }
     // SpringBoard 24C69 on D27. The full-screen intermediate has padding
     // and a different format from the final BGRA framebuffer.
     panel = {0xd3, 0x8100000a};
