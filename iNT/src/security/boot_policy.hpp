@@ -120,14 +120,16 @@ inline bool constraintByte(Bytes& entries, std::string_view name, uint8_t tag, u
 
 // LWCR v1. Consume the entire dictionary so extra facts, duplicate keys,
 // or a different constraint language version remain unsupported.
-inline bool requiresKernelParent(Bytes input) {
+inline bool requiresParentFact(Bytes input, std::string_view fact) {
     auto dictionary = coreEntitlementsDictionary(input);
     if (!dictionary || !constraintByte(*dictionary, "ccat", 0x02, 0) ||
         !constraintByte(*dictionary, "comp", 0x02, 1)) return false;
     auto requirements = constraintField(*dictionary, "reqs", 0xb0);
-    return requirements && constraintByte(*requirements, "is-kernel-proc", 0x01, 0xff) &&
+    return requirements && constraintByte(*requirements, fact, 0x01, 0xff) &&
         requirements->empty() && constraintByte(*dictionary, "vers", 0x02, 1) && dictionary->empty();
 }
+inline bool requiresKernelParent(Bytes input) { return requiresParentFact(input, "is-kernel-proc"); }
+inline bool requiresInitParent(Bytes input) { return requiresParentFact(input, "is-init-proc"); }
 
 // The launchd spawn constraint is an assertion about the selected file.
 // Only a single signing identifier is supported. Reject extra predicates,

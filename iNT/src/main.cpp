@@ -136,7 +136,8 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
     auto replace = [&](Mounts::Exec request) -> Result {
         using namespace idroid::darwin;
         if (!request.credentials.valid()) return {EPERM_, true};
-        if (request.proxyApplication && (!codesign::mobileApplicationProxy(paths, request) ||
+        const bool proxyBundle = request.proxyApplication || request.proxyWidget;
+        if (proxyBundle && (!codesign::mobileApplicationProxy(paths, request) ||
             !paths.systemBootstrap || !paths.bootTrust || !paths.bootTrust->matchesSystemLaunchProfile()))
             return {EPERM_, true};
         Replacement next{};
@@ -150,7 +151,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         if (!request.keepRegisteredMemory) target.registeredMemory.reset();
         target.executableName = request.path;
         auto resolved = system_process::systemExecutable(paths.sysroot, paths.systemData, request.path,
-                                                         request.proxyApplication, target.executable);
+                                                         request.proxyApplication, target.executable, request.proxyWidget);
         if (resolved.error) return resolved;
         inbox::Entry input;
         if (!openMountedImage(target.executable, input)) return {ENOENT_, true};
@@ -160,6 +161,12 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             next.image.trace = trace;
             auto checked = codesign::bootSigning(next.image, next.bytes, paths.bootTrust.get());
             if (!codesign::allowsProxyTarget(paths, request, checked)) return {EPERM_, true};
+            if (request.proxyWidget) {
+                if (system_process::verifyPluginContainer(paths.systemData, request.appContainer,
+                        checked.identity.identifier, request.env).error) return {EACCES_, true};
+                target.foregroundApplication = false;
+                if (trace) std::fprintf(stderr, " setexec-widget=%s", checked.identity.identifier.c_str());
+            }
             if (request.proxyApplication) {
                 if (!request.appContainer.empty() && system_process::verifyApplicationContainerMetadata(
                         paths.systemData, request.appContainer, checked.identity.identifier).error)
@@ -179,7 +186,9 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             target.systemService = paths.systemService && request.systemService;
             if (next.image.hasCodeSignature && !(target.signing.flags & codesign::bootStatusSigned))
                 return {8, true};
-            if (!request.systemService && checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
+            // allowsProxyTarget checked the exact signed widget parent fact.
+            if (!request.systemService && !request.proxyWidget &&
+                checked.embedded != codesign::EmbeddedLaunchPolicy::none) return {ENOTSUP_, true};
             if (paths.signing.flags & codesign::bootStatusPlatform) {
                 if (!(target.signing.flags & codesign::bootStatusPlatform)) return {EACCES_, true};
             }
@@ -209,7 +218,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         target.systemLogin = request.login;
         target.credentials = request.credentials;
         target.membership = request.membership;
-        if ((request.systemService || request.proxyApplication) && paths.systemBootstrap) {
+        if ((request.systemService || proxyBundle) && paths.systemBootstrap) {
             // Keep the WSM task and adopt only the service rights selected
             // by the verified proxy after validating the replacement image.
             auto endpoint = std::make_shared<BootstrapEndpoint>();

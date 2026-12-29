@@ -1134,7 +1134,8 @@ class Process {
         return {0};
     }
 
-    Result applicationPolicy(spawn_abi::Block block, std::span<uint8_t> input, spawn_abi::Policy& policy) {
+    Result applicationPolicy(std::string_view path, spawn_abi::Block block, std::span<uint8_t> input,
+                             spawn_abi::Policy& policy) {
         using namespace idroid::darwin;
         namespace abi = spawn_abi;
         constexpr size_t offset = (abi::Descriptor::extensionCount - abi::Descriptor::macIndex) * 8;
@@ -1161,16 +1162,16 @@ class Process {
                 abi::SandboxAttributes attr{};
                 if (ext.length != sizeof attr) return {EINVAL_, true};
                 if (!copyIn(ext.data, &attr, sizeof attr)) return {EFAULT_, true};
-                if (ports.trace && policy.systemExtension)
-                    std::fprintf(stderr, " extension-sandbox=%u/%u valid=%d", attr.profileLength,
-                                 attr.containerLength, int(attr.valid()));
-                if (!attr.valid() || attr.profileLength ||
-                    !(policy.systemExtension ? mobile::pluginContainer(attr.container.data()) :
-                                      abi::applicationContainer(attr.container.data())))
+                if (!attr.valid()) return {ENOTSUP_, true};
+                if (ports.trace && policy.plugin())
+                    std::fprintf(stderr, " extension-sandbox=%s/%u", attr.profile.data(), attr.containerLength);
+                if (policy.plugin() ?
+                    (!codesign::extensionProfile(path, attr.profile.data()) || !mobile::pluginContainer(attr.container.data())) :
+                    (attr.profileLength || !abi::applicationContainer(attr.container.data())))
                     return {ENOTSUP_, true};
                 policy.container = attr.container.data();
                 if (ports.trace) std::fprintf(stderr, " sandbox-container=%s/%u",
-                                              policy.systemExtension ? "plugin" : "private-app", attr.containerLength);
+                                              policy.plugin() ? "plugin" : "private-app", attr.containerLength);
             } else if (name == "AMFI" && policy.signingIdentifier.empty()) {
                 std::vector<uint8_t> constraint(size_t(ext.length));
                 if (!copyIn(ext.data, constraint.data(), constraint.size())) return {EFAULT_, true};
@@ -1308,6 +1309,12 @@ class Process {
         policy.replace = (attr.flags & abi::setExec) != 0;
         policy.systemExtension = !policy.replace && policy.systemService() && policy.processType == abi::appDefault &&
                         !policy.crashBehavior && codesign::systemExtension(path);
+        // chronod's non-UI widgets have no application launch type.
+        // Only the mobile proxy with an explicit bootstrap action and MAC
+        // constraints may replace itself with a registered widget image.
+        policy.proxyWidget = policy.replace && !policy.launchType && !policy.processType &&
+            !policy.crashBehavior && !policy.taskSecurity && attr.flags == (abi::setExec | abi::closeUnlisted) &&
+            codesign::widgetExtension(path);
         if (ports.trace) std::fprintf(stderr, " spawn-flags=%x spawn-type=%x spawn-crash=%x spawn-launch=%u spawn-security=%x",
             unsigned(attr.flags), policy.processType, policy.crashBehavior, unsigned(policy.launchType), policy.taskSecurity);
         if (ports.trace && policy.launchType == abi::applicationLaunch && ports.selfPid == 1)
@@ -1319,7 +1326,7 @@ class Process {
             abi::setSignalMask | abi::setExec | abi::startSuspended | abi::nanoAllocator | abi::setSession | abi::closeUnlisted;
         state.nanoAllocator = (attr.flags & abi::nanoAllocator) != 0;
         const char* unsupported = nullptr;
-        const bool proxyApp = policy.proxyApplication();
+        const bool proxyApp = policy.proxyBundle();
         if (policy.launchType && !policy.managedLaunch())
             unsupported = "launch-type";
         else if (policy.taskSecurity) unsupported = "task-security";
@@ -1335,7 +1342,7 @@ class Process {
         if (!unsupported && policy.crashBehavior &&
             (!processSigning || !processSigning->panicCrashEntitled)) unsupported = "crash-entitlement";
         if (!unsupported && policy.replace) {
-            const auto allowed = abi::setExec | abi::closeUnlisted | (proxyApp ? abi::nanoAllocator : 0) |
+            const auto allowed = abi::setExec | abi::closeUnlisted | (policy.proxyApplication() ? abi::nanoAllocator : 0) |
                 (policy.systemService() ? abi::setSignalMask | abi::setSignalDefault : 0);
             if (!replaceImage || !credentials || application || (attr.flags & ~allowed) ||
                 policy.processType || policy.crashBehavior || groups.size || posixCred.size ||
@@ -1349,9 +1356,9 @@ class Process {
             if (!proxyApp && (input.size() != abi::ios27AttributeBytes || !canSetSystemSpawnPolicy() || !groups.size ||
                 !personaBlock.size || !posixCred.size || conclave.size || !(attr.flags & abi::setSession)))
                 return {ENOTSUP_, true};
-            auto result = applicationPolicy(mac, input, policy);
+            auto result = applicationPolicy(path, mac, input, policy);
             if (result.error) return result;
-            if (policy.systemExtension && (policy.container.empty() || policy.signingIdentifier.empty()))
+            if (policy.plugin() && (policy.container.empty() || policy.signingIdentifier.empty()))
                 return {EACCES_, true};
             // 24C69 requests local-file materialization and process telemetry.
             // The private volume has no dataless files or host telemetry sink.
@@ -1640,7 +1647,7 @@ class Process {
             }
             for (size_t i = 1; i < desc.extensions.size(); ++i) {
                 if (i == spawn_abi::Descriptor::macIndex &&
-                    (policy.systemApplication() || policy.proxyApplication() || policy.systemExtension))
+                    (policy.systemApplication() || policy.proxyBundle() || policy.systemExtension))
                     continue;
                 if (i == 2 || i == 6 || i == spawn_abi::Descriptor::personaIndex ||
                     i == spawn_abi::Descriptor::credentialsIndex) continue;
@@ -1679,7 +1686,7 @@ class Process {
                 return {uint64_t(decision.removed ? ENOENT_ : ECANCELED_), true};
             }
         }
-        if (policy.proxyApplication()) {
+        if (policy.proxyBundle()) {
             if (!special || !*special || registered || suspended) return {ENOTSUP_, true};
             if (path.starts_with("/var/containers/Bundle/Application/")) path.insert(0, "/private");
             if (codesign::bundleUuid(path).empty()) return {EACCES_, true};
@@ -1688,7 +1695,7 @@ class Process {
             if (auto result = checkApplicationContainer(path, policy, env); result.error) return result;
         }
         if (policy.replace && args.empty()) return {EINVAL_, true};
-        if (policy.replace && !policy.systemService() && !policy.proxyApplication()) {
+        if (policy.replace && !policy.systemService() && !policy.proxyBundle()) {
             return replaceProcessImage({std::move(path), std::move(args), std::move(env),
                 std::move(descriptors), state.signalMask, groupId, sessionId, login});
         }
@@ -1712,8 +1719,9 @@ class Process {
             if ((bootstrap && !next.bootstrap) || (ports.kernel.registered[0] && !next.registered))
                 return {ENOTSUP_, true};
             next.systemService = policy.systemService();
-            if (policy.proxyApplication()) {
-                next.proxyApplication = true;
+            if (policy.proxyBundle()) {
+                next.proxyApplication = policy.proxyApplication();
+                next.proxyWidget = policy.proxyWidget;
                 next.nanoAllocator = state.nanoAllocator;
                 next.appContainer = std::move(policy.container);
                 next.appSigningId = std::move(policy.signingIdentifier);

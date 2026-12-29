@@ -480,16 +480,19 @@ inline Result verifyApplicationContainerMetadata(const std::filesystem::path& da
     return verifyContainerMetadata(dataRoot, container, identifier, {});
 }
 
-// Only an explicit foreground application launch may open an executable
-// from the writable volume. Both sides then verify the pinned image bytes.
+// An installed widget shares the owning bundle's MCM record, never its
+// private data record. Ordinary spawn and foreground exec cannot select it.
 inline Result systemExecutable(const std::filesystem::path& root, const std::filesystem::path& dataRoot,
-                               std::string_view guest, bool foregroundApp, std::filesystem::path& target) {
+                               std::string_view guest, bool foregroundApp, std::filesystem::path& target,
+                               bool proxyWidget = false) {
+    const auto* widget = codesign::widgetExtension(guest);
+    if (proxyWidget && (foregroundApp || !widget)) return {idroid::darwin::EACCES_, true};
     if (!guest.starts_with(codesign::bundleRoot)) return executable(root, guest, target);
     const auto* app = codesign::systemApplication(guest);
-    if (!foregroundApp || !app || app->category != 16) return {idroid::darwin::EACCES_, true};
+    if (!proxyWidget && (!foregroundApp || !app || app->category != 16)) return {idroid::darwin::EACCES_, true};
     const auto uuid = codesign::bundleUuid(guest);
     const auto dir = guest.substr(0, codesign::bundleRoot.size() + uuid.size());
-    auto checked = verifyContainerMetadata(dataRoot, dir, app->identifier, uuid);
+    auto checked = verifyContainerMetadata(dataRoot, dir, proxyWidget ? widget->owner : app->identifier, uuid);
     if (checked.error) return checked;
     return mountedExecutable(dataRoot, guest.substr(Mounts::systemDataRoot.size()), target);
 }

@@ -157,7 +157,8 @@ struct Policy {
     uint8_t launchType = 0;
     bool replace = false;
     std::string signingIdentifier{}, container{};
-    bool systemExtension = false;
+    bool systemExtension = false, proxyWidget = false;
+    bool plugin() const { return systemExtension || proxyWidget; }
 
     bool systemService() const { return launchType == systemServiceLaunch; }
     bool daemonScheduling() const {
@@ -170,8 +171,9 @@ struct Policy {
     bool proxyApplication() const {
         return launchType == applicationLaunch && replace && !processType && !taskSecurity && !crashBehavior;
     }
+    bool proxyBundle() const { return proxyApplication() || proxyWidget; }
     bool managedLaunch() const {
-        return systemService() || systemApplication() || proxyApplication();
+        return systemService() || systemApplication() || proxyBundle();
     }
 
     const char* unsupportedBehavior(bool verifiedProxy = false) const {
@@ -219,7 +221,7 @@ inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& pol
     auto relaunch = serviceRelaunchHint(flags, policy.systemService());
     // PosterBoard uses an advisory active limit and a smaller fatal
     // inactive limit on the initial launch of its providers.
-    const bool extensionLimits = policy.systemExtension && (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
+    const bool extensionLimits = policy.plugin() && (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
         read(0x48, int32_t{}) > 0 && read(0x4c, int32_t{}) > 0;
     if (extensionLimits || serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
                            read(0x4c, int32_t{}))) {

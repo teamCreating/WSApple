@@ -56,7 +56,11 @@ inline bool matchesApplicationContainer(std::span<const uint8_t> plist, std::str
         auto& object = objects[i];
         object.kind = tag & 0xf0;
         uint64_t length = tag & 15;
-        if (object.kind == 0x10) {
+        if (kind == ContainerKind::plugin && (tag == 0x08 || tag == 0x09)) {
+            // MobileNotes carries a boolean SystemOrAnyPersonaExtensionMarker
+            // inside MCMMetadataInfo. It is neither a class nor an identity.
+            if (!body.empty()) return false;
+        } else if (object.kind == 0x10) {
             if (length > 3 || body.size() != (1u << length)) return false;
         } else {
             if (object.kind != 0x50 && object.kind != 0xd0) return false;

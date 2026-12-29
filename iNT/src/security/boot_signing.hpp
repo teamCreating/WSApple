@@ -74,7 +74,7 @@ public:
 inline constexpr uint32_t bootStatusValid = 0x1, bootStatusAdHoc = 0x2,
     bootStatusPlatform = 0x04000000, bootStatusSigned = 0x20000000;
 
-enum class EmbeddedLaunchPolicy { none, kernelParent, systemServiceFromInit, unsupported };
+enum class EmbeddedLaunchPolicy { none, kernelParent, systemServiceFromInit, unsupported, initParent };
 
 // Setup and Preferences (24C69) have a signed application-identifier matching
 // the CodeDirectory and declare no-sandbox (plus system-container / no-container).
@@ -127,6 +127,33 @@ inline constexpr const SystemApplication* systemApplication(std::string_view pat
         for (const auto& app : removableApplications)
             if (path == app.executable) return &app;
     }
+    return nullptr;
+}
+
+// Removable apps have separate identities for the installed bundle, the
+// widget's signed image and the widget's private PluginKit data directory.
+struct WidgetExtension {
+    std::string_view executable, owner, identifier;
+    CdHash hash;
+    EmbeddedLaunchPolicy parent = EmbeddedLaunchPolicy::none;
+};
+inline constexpr WidgetExtension widgets[] = {
+    {"MobileNotes.app/PlugIns/com.apple.mobilenotes.WidgetExtension.appex/com.apple.mobilenotes.WidgetExtension",
+     "com.apple.mobilenotes", "com.apple.mobilenotes.WidgetExtension",
+     {0x6e,0x4c,0xf6,0x1c,0xfb,0x7b,0xd3,0xb0,0x0a,0x54,0x08,0x7d,0x0b,0xe8,0x89,0x95,0x34,0x4b,0x1c,0xad}},
+    {"Photos.app/PlugIns/PhotosReliveWidget.appex/PhotosReliveWidget",
+     "com.apple.mobileslideshow", "com.apple.mobileslideshow.PhotosReliveWidget",
+     {0x85,0xee,0xcc,0xc5,0x97,0xce,0x2a,0xfb,0x7c,0x7d,0x30,0x2d,0x90,0x9d,0xa4,0xfc,0x7e,0xab,0x6a,0xe9}},
+    {"MobileSafari.app/PlugIns/SafariWidgetExtension.appex/SafariWidgetExtension",
+     "com.apple.mobilesafari", "com.apple.mobilesafari.SafariWidgetExtension",
+     {0x8f,0xf4,0x19,0xef,0xf6,0xe2,0x94,0xb6,0xc9,0x2d,0x3b,0xa1,0xf6,0xce,0x11,0xc9,0x8f,0x77,0x14,0x40},
+     EmbeddedLaunchPolicy::initParent},
+};
+inline constexpr const WidgetExtension* widgetExtension(std::string_view path) {
+    if (bundleUuid(path).empty()) return nullptr;
+    path.remove_prefix(bundleRoot.size() + 37);
+    for (const auto& widget : widgets)
+        if (path == widget.executable) return &widget;
     return nullptr;
 }
 
@@ -238,6 +265,12 @@ inline std::optional<StaticTrustEntry> webKitMember(const fs::path& root, const 
     return entry;
 }
 
+inline bool extensionProfile(std::string_view path, std::string_view profile) {
+    if (const auto* provider = systemExtension(path))
+        return profile == (provider->cryptexBundle.empty() ? "plugin" : provider->identifier);
+    return widgetExtension(path) && profile == "plugin";
+}
+
 struct BootSigning {
     Mounts::Signing identity;
     EmbeddedLaunchPolicy embedded = EmbeddedLaunchPolicy::none;
@@ -284,6 +317,15 @@ struct BootSigning {
             (identity.flags & required) == required && !identity.serviceProxy &&
             identity.cdHash == provider->hash && identity.identifier == provider->identifier &&
             signingId == provider->identifier;
+    }
+    bool allowsWidget(std::string_view path, uint32_t parent, std::string_view signingId) const {
+        const auto* widget = widgetExtension(path);
+        constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+        return widget && parent == 1 && matchesSystemCategory(0) && member->hashType == 2 &&
+            embedded == widget->parent && (identity.flags & required) == required && !identity.serviceProxy &&
+            !identity.derEntitlementsError && !identity.derEntitlements.empty() &&
+            identity.cdHash == widget->hash && identity.identifier == widget->identifier &&
+            signingId == widget->identifier;
     }
     bool allowsSystemService(uint32_t parent) const {
         // Code verification and the on-system-volume predicate use the
@@ -369,14 +411,18 @@ inline constexpr const ProxyRole* proxyRole(uint32_t id, std::string_view path =
 // Apply the extra restriction only to the original proxy's first exec.
 // Check the pinned binary's identifier, not the launchd job label or argv.
 inline bool mobileApplicationProxy(const Mounts& source, const Mounts::Exec& request) {
-    return request.proxyApplication && !request.systemService && request.bootstrap &&
+    return (request.proxyApplication != request.proxyWidget) && !request.systemService && request.bootstrap &&
         source.systemService && !source.systemApplication && source.systemParent == 1 &&
         source.signing.serviceProxy && source.executableName == "/usr/libexec/xpcproxy" &&
         source.signing.identifier == "com.apple.xpc.proxy" && mobile::mobileGroups(request.credentials) &&
-        !bundleUuid(request.path).empty() && systemApplication(request.path);
+        !bundleUuid(request.path).empty() && (request.proxyWidget ?
+            widgetExtension(request.path) != nullptr : systemApplication(request.path) != nullptr);
 }
 
 inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
+    if (request.proxyWidget)
+        return mobileApplicationProxy(source, request) && mobile::pluginContainer(request.appContainer) &&
+            target.allowsWidget(request.path, source.systemParent, request.appSigningId);
     if (request.proxyApplication)
         return mobileApplicationProxy(source, request) &&
             target.allowsSystemApplication(request.path, source.systemParent, request.appContainer, request.appSigningId);
@@ -449,6 +495,8 @@ inline BootSigning bootSigning(const Image& image, Bytes file, const BootTrust* 
     }
     auto parent = verifiedSpecialSlot(*code, SpecialSlot::launchParent);
     auto self = verifiedSpecialSlot(*code, SpecialSlot::launchSelf);
+    if (parent && self && self->empty() && requiresInitParent(*parent))
+        return {std::move(identity), EmbeddedLaunchPolicy::initParent, entry};
     if (!parent || !self || (!parent->empty() && !requiresKernelParent(*parent)))
         return {std::move(identity), EmbeddedLaunchPolicy::unsupported, entry};
     if (!self->empty()) {

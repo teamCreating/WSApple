@@ -4255,3 +4255,11 @@ x64 构建和签名测试通过。新增 --poster-providers 使用本地 24C69 �
 第 224 轮 Safari 已显示起始页，但 WebContent、Networking、GPU 三项扩展均因附加属性不受支持而失败，且三项均不属于系统主卷信任缓存。将指定 ExtensionKit 直接启动路径复用于这三个固件程序，保留各自不同的包名和可执行名，仍需通过原有的容器、身份、MAC 和启动策略。仅这三条路径在 D27AP 24C69 下读取 SystemTrustCache，核对 SHA-384、trcs 标签、完整路径、签名和类别，避免把覆盖卷的条目加入所有程序通用的信任集合。
 
 固件提取工具支持 -static-trust-cache -volume Cryptex1,SystemOS，完整资源准备流程提取 SystemTrustCache。Go 测试通过，实提文件 3287 字节，与 BuildManifest 核对后的原件逐字节一致。--system-extensions 在有匹配缓存时通过全部十二项真实容器核验，缺缓存时失败。签名测试、171 项离线回归、21 项资源测试、x64 构建通过。旧版提取器与 IPC 桥保存在 build/home224/previous，更新了 iNT/build 下的本地工具。尚未验证 WebKit 进程和 HTTPS。
+
+## 2026-12-30 03:35:10 UTC+08:00 · 按插件身份核验三个小组件换像及系统扩展配置
+
+第 225 轮 CPU 合成、离线、四分之一时钟，已确认五款图标与设置跨轮偏好，证据在 build/merged225/home-initial.jpg 和 settings-badges-persisted.jpg。Safari 换像后 RunningBoard 首两次 task_name_for_pid 均成功，WebContent 的非空沙盒配置被拒，随后 Safari 被原版超时机制终止。桌面仍黑，两个白块。壁纸设置仅见新增，打开图库时 PosterBoard 在 newCommandQueue 返回 nil 后构造字典触发异常。
+
+只允许从已核实的 mobile xpcproxy 按实测 0x4040、launchType=0、显式 bootstrap 和 MAC 请求换入三个精确路径。包容器匹配宿主应用，插件数据目录及 HOME 独立匹配类 4，校验原版类别 0、CDHash、签名标识与 Safari 的 is-init-proc 父约束，不授予前台应用身份。处理 Notes 元数据中的布尔标量。系统扩展按 WebKit 各自签名中声明的配置或暂定的六字节 plugin 精确匹配，实际字符串待追踪确认，其他仍拒绝。未实现完整的 Apple 沙盒解释器。
+
+x64 宿主重建成功，保留四条已有告警。真实卷三应用与三小组件、九个壁纸提供方和三个 WebKit 程序验证及错误路径、身份、容器、哈希和父约束拒绝测试通过，171 项离线回归通过。第 225 轮运行的是修改前副本，尚不能算渲染通过。

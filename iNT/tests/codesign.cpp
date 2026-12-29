@@ -1978,6 +1978,8 @@ static int verifySystemExtensions(std::filesystem::path root, std::filesystem::p
         std::string name(provider.executable);
         std::string bundle = provider.cryptexBundle.empty() ? name : std::string(provider.cryptexBundle);
         std::string guest = std::string(codesign::extensionRoot) + bundle + ".appex/" + name;
+        if (!codesign::extensionProfile(guest, provider.cryptexBundle.empty() ? "plugin" : provider.identifier) ||
+            codesign::extensionProfile(guest, "default") || codesign::extensionProfile(guest, "")) return 56;
         auto bytes = readImage(root / guest.substr(1));
         auto image = parse(bytes, LoadMode::dynamic);
         auto checked = codesign::bootSigning(image, bytes, cache.get(), guest, root);
@@ -2060,6 +2062,54 @@ static int verifyStagedApps(std::filesystem::path root, std::filesystem::path da
             request.appSigningId = app.identifier;
             request.credentials = {501, 501, 4, {501, 250, 286, 299}};
             request.bootstrap = 1;
+            if (registered) {
+                for (const auto& widget : codesign::widgets) {
+                    if (app.identifier != widget.owner) continue;
+                    auto id = std::string(codesign::bundleRoot) + dir.path().filename().string() +
+                        "/" + std::string(widget.executable);
+                    if (!system_process::systemExecutable(root, data, id, false, target).error ||
+                        !system_process::systemExecutable(root, data, id, true, target).error ||
+                        !system_process::systemExecutable(root, data, id + ".copy", false, target, true).error ||
+                        system_process::systemExecutable(root, data, id, false, target, true).error) return 57;
+                    auto file = readImage(target);
+                    auto signedWidget = codesign::bootSigning(parse(file, LoadMode::dynamic), file, cache.get());
+                    auto plugin = request;
+                    plugin.proxyApplication = false;
+                    plugin.proxyWidget = true;
+                    plugin.path = id;
+                    plugin.appSigningId = widget.identifier;
+                    auto permit = [&] { return codesign::allowsProxyTarget(source, plugin, signedWidget); };
+                    if (permit() || !codesign::extensionProfile(id, "plugin") ||
+                        codesign::extensionProfile(id, "com.apple.WebKit.WebContent")) return 58;
+                    unsigned count = 0;
+                    for (const auto& entry : std::filesystem::directory_iterator(data / "mobile/Containers/Data/PluginKitPlugin")) {
+                        auto path = std::string(mobile::pluginContainers) + entry.path().filename().string();
+                        if (system_process::verifyPluginContainer(data, path, widget.identifier, {"HOME=" + path}).error)
+                            continue;
+                        plugin.appContainer = path;
+                        ++count;
+                    }
+                    if (count != 1 || !permit() || signedWidget.allowsSystemService(1) ||
+                        signedWidget.allowsWidget(id, 2, widget.identifier) ||
+                        signedWidget.allowsWidget(id, 1, app.identifier)) {
+                        std::cerr << "widget " << widget.identifier << " containers=" << count <<
+                            " embedded=" << unsigned(signedWidget.embedded) << " id=" << signedWidget.identity.identifier << '\n';
+                        return 59;
+                    }
+                    plugin.proxyApplication = true;
+                    if (permit()) return 60;
+                    plugin.proxyApplication = false;
+                    plugin.credentials.uid = 0;
+                    if (permit()) return 61;
+                    plugin.credentials.uid = 501;
+                    signedWidget.identity.cdHash[0] ^= 1;
+                    if (permit()) return 62;
+                    signedWidget.identity.cdHash[0] ^= 1;
+                    signedWidget.embedded = codesign::EmbeddedLaunchPolicy::unsupported;
+                    if (permit()) return 63;
+                    std::cout << "Verified installed widget " << widget.identifier << '\n';
+                }
+            }
             auto allowed = [&] { return codesign::allowsProxyTarget(source, request, checked); };
             if (!allowed()) return 48;
             request.credentials.uid = 0;
