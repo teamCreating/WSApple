@@ -1081,7 +1081,15 @@ static bool checkPeerImage() {
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::cdHash, result) ||
         result.launchPersona != 200 || result.cdHash != image.cdHash) return false;
     auto updates = std::make_unique<IdentityUpdates>();
+    auto lastExec = [&] { return IdentityUpdates::load(updates->lastExecVersion); };
+    if (lastExec()) return false;
     updates->publish(image, 3, {});
+    ProcShortInfo proxy{};
+    proxy.credentials.gid = 501;
+    updates->publish(image, 3, proxy);
+    proxy.credentials.uid = 501;
+    updates->publish(image, 3, proxy);
+    if (lastExec()) return false;
     if (!PeerImage::decode(bytes, 2, 3, SigningQuery::teamId, result) ||
         result.selectTeamId(128).error || result.identifier != "EXAMPLE123" ||
         result.identifierBytes != 10 || !result.derEntitlements.empty() ||
@@ -1092,7 +1100,10 @@ static bool checkPeerImage() {
     image.cdHash.back() = 0x34;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||
         result.cdHash.back() != 0x12 || result.auditVersion != 3) return false;
-    updates->publish(image, 4, {});
+    updates->publishExec(image, 4, {});
+    if (lastExec() != 4) return false;
+    updates->publish(image, 4, proxy);
+    if (lastExec() != 4) return false;
     if (updates->read(result, SigningQuery::teamId).value != 1 ||
         result.auditVersion != 4 || result.selectTeamId(128).value != ENOENT_) return false;
     if (updates->read(result, SigningQuery::cdHash).value != 1 ||

@@ -615,6 +615,7 @@ struct IdentityUpdates {
     };
     uint64_t generation;
     uint32_t dirtyStatus; // Process state, independent of its exec image.
+    uint32_t lastExecVersion; // Per-child, initially zero. Only a committed replacement advances it.
     std::array<Slot, 2> slots;
     uint32_t exitReasonReady;
     ExitReasonInfo exitReason;
@@ -656,6 +657,13 @@ struct IdentityUpdates {
             for (size_t i = 0; i < derSize; ++i)
                 std::atomic_ref(slot.derEntitlements[i]).store(signing.derEntitlements[i]);
         commit.store(next);
+    }
+
+    void publishExec(const Mounts::Signing& signing, uint32_t version, const ProcShortInfo& info) {
+        // Credential changes publish identity too. The commit below, not a
+        // change to generation, is the NOTE_EXEC registration boundary.
+        publish(signing, version, info);
+        std::atomic_ref(lastExecVersion).store(version);
     }
 
     template<class T>
@@ -754,6 +762,10 @@ struct Child {
     Mounts::Signing signing;
     View identityView;
     ProcShortInfo info;
+    uint32_t execVersion() const noexcept {
+        const auto updates = static_cast<const IdentityUpdates*>(identityView.get());
+        return updates ? IdentityUpdates::load(updates->lastExecVersion) : 0;
+    }
     std::optional<DWORD> exitCode() const noexcept {
         DWORD code;
         if (WaitForSingleObject(process.get(), 0) != WAIT_OBJECT_0 || !GetExitCodeProcess(process.get(), &code))
@@ -1032,7 +1044,11 @@ public:
         const auto* record = childByPid(std::span(children), pid);
         return record && !record->exitCode();
     }
-    bool has(uint32_t pid) { return child(pid) != nullptr; }
+    bool has(uint32_t pid, uint32_t* execVersion = nullptr) {
+        auto record = child(pid);
+        if (record && execVersion) *execVersion = record->execVersion();
+        return record != nullptr;
+    }
     std::shared_ptr<void> peerExitHandle(uint32_t pid) {
         return job ? nullptr : boot->workers.open(pid);
     }
@@ -1123,9 +1139,13 @@ public:
         info.observe(IdentityUpdates::load(updates->dirtyStatus), !exited && bool(record->suspendedThread));
         return info;
     }
-    std::optional<int> status(uint32_t pid) {
+    std::optional<int> status(uint32_t pid, uint32_t* execVersion = nullptr) {
         auto record = child(pid);
-        return record ? record->status() : std::nullopt;
+        if (!record) return {};
+        auto status = record->status();
+        // Load after the handle check to include a final exec before exit.
+        if (execVersion) *execVersion = record->execVersion();
+        return status;
     }
     Result signal(uint32_t pid, int signal) {
         using namespace idroid::darwin;
@@ -1199,7 +1219,7 @@ public:
             auto status = it->status();
             if (!status) continue;
             auto pid = it->pid;
-            if (!write(pid, *status)) return Result{EFAULT_, true};
+            if (!write(pid, *status, it->execVersion())) return Result{EFAULT_, true};
             if (job) boot->workers.retire(pid);
             children.erase(it);
             return Result{pid};

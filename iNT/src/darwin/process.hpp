@@ -1732,13 +1732,15 @@ class Process {
         return result;
     }
 
-    bool hasChild(uint32_t pid) { return children && children->has(pid); }
+    bool hasChild(uint32_t pid, uint32_t* execVersion) {
+        return children && children->has(pid, execVersion);
+    }
     std::shared_ptr<void> peerExitHandle(uint32_t pid) {
         if (!children || !ports.canWatchPeerExit(pid)) return {};
         return children->peerExitHandle(pid);
     }
-    std::optional<int> childStatus(uint32_t pid) {
-        auto status = children ? children->status(pid) : std::nullopt;
+    std::optional<int> childStatus(uint32_t pid, uint32_t* execVersion) {
+        auto status = children ? children->status(pid, execVersion) : std::nullopt;
         if (status) ports.unwatch(pid);
         return status;
     }
@@ -1896,12 +1898,13 @@ class Process {
         using namespace idroid::darwin;
         if (a[2] & ~1ull || a[3]) return Result{ENOTSUP_, true};
         if (!children) return Result{ECHILD_, true};
-        return children->wait(int32_t(a[0]), groupId, bool(a[2]), [&](uint32_t pid, int status) {
+        auto reap = [&](uint32_t pid, int status, uint32_t execVersion) {
             if (a[1] && !copyOut(a[1], &status, sizeof status)) return false;
-            work.childExited(pid, status);
+            work.childExited(pid, status, execVersion);
             ports.unwatch(pid);
             return true;
-        });
+        };
+        return children->wait(int32_t(a[0]), groupId, bool(a[2]), reap);
     }
 
     Result openFile(uint64_t addr, uint32_t flags, bool metadata = false,
