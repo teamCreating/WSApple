@@ -348,6 +348,7 @@ struct Startup {
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0, supervised = 0, traceBootIpc = 0;
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
+    uint64_t fileWake = 0, persistWake = 0;
     gpu::Handles graphics{};
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
@@ -958,14 +959,27 @@ public:
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
     static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
-    explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit)
+    explicit Table(Handle inherited = {}, uint32_t limit = defaultProcessLimit,
+                   Handle fileWake = {}, Handle persistWake = {})
         : pidMapping(std::move(inherited)), processLimit(limit) {
         const bool nested = bool(pidMapping);
         if (!nested)
             pidMapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(BootState), nullptr));
-        boot.reset(static_cast<BootState*>(MapViewOfFile(pidMapping.get(), FILE_MAP_WRITE, 0, 0,
-                                                        sizeof(BootState))), UnmapViewOfFile);
+        if (!nested) {
+            fileWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            persistWake.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        }
+        BootMemory::LockEvents events{fileWake.get(), persistWake.get()};
+        auto* view = static_cast<BootState*>(MapViewOfFile(pidMapping.get(), FILE_MAP_WRITE, 0, 0,
+                                                          sizeof(BootState)));
+        boot = std::shared_ptr<BootState>(view,
+                   [file = std::move(fileWake), persist = std::move(persistWake)](BootState* view) {
+                       if (!view) return;
+                       if (file || persist) view->memory.bindLockEvents({});
+                       UnmapViewOfFile(view);
+                   });
         if (!boot) throw std::runtime_error("cannot map guest boot state");
+        if (events.file || events.persist) boot->memory.bindLockEvents(events);
         if (nested) processLimit = boot->counters.processLimit;
         if (processLimit < 2 || processLimit > maximumProcessLimit)
             throw std::runtime_error("invalid guest process limit");
@@ -1403,6 +1417,11 @@ public:
         auto counter = application ? Handle{} : duplicate(pidMapping.get());
         if (!application && !counter) return {EAGAIN_, true};
         state.pidMapping = uintptr_t(counter.get());
+        // Optional host-only hints follow the boot mapping, never an app grant.
+        const auto events = counter ? boot->memory.lockEvents() : BootMemory::LockEvents{};
+        auto fileWake = duplicate(events.file), persistWake = duplicate(events.persist);
+        state.fileWake = uintptr_t(fileWake.get());
+        state.persistWake = uintptr_t(persistWake.get());
         View identityView;
         Handle identityWriter;
         if (!application) {
@@ -1471,6 +1490,8 @@ public:
         const auto redirectedAt = stamp();
         std::vector<HANDLE> inherited{shared.get(), executableHandle.get()};
         if (counter) inherited.push_back(counter.get());
+        if (fileWake) inherited.push_back(fileWake.get());
+        if (persistWake) inherited.push_back(persistWake.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
         if (panelWriter) inherited.push_back(panelWriter.get());
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());

@@ -1209,7 +1209,38 @@ static void checkBootMemoryPersistence() {
         require(fs::create_directories(volLock));
         uint64_t serial = 0;
         require(BootMemoryPersistence::directoryVolumeSerial(volLock, serial));
-        auto pool = std::make_shared<BootMemory>();
+        // The mapped view and wake handles must outlive the process table.
+        auto pool = system_process::Table().sharedMemory();
+        auto events = pool->lockEvents();
+        require(events.file && events.persist && events.file != events.persist);
+        require(!std::make_shared<BootMemory>()->lockEvents().file);
+        for (bool persistence : {false, true}) {
+            HANDLE event = persistence ? events.persist : events.file;
+            auto waiting = [&] {
+                return uint32_t(std::atomic_ref<LONG>(persistence ? pool->persistBusy : pool->busy).load()) >> 1;
+            };
+            require(pool->acquire(persistence, 100));
+            // A stale hint cannot transfer ownership or override a timeout.
+            require(SetEvent(event) && !pool->acquire(persistence, 32));
+            require(waiting() == 0);
+            require(pool->acquire(!persistence, 100));
+            pool->release(!persistence);
+            std::atomic<int> inside{0}, completed{0};
+            std::thread workers[4];
+            for (auto& worker : workers) worker = std::thread([&] {
+                require(pool->acquire(persistence, 4000));
+                require(++inside == 1);
+                ++completed;
+                require(--inside == 0);
+                pool->release(persistence);
+            });
+            auto start = GetTickCount64();
+            while (waiting() != 4 && GetTickCount64() - start < 2000) Sleep(1);
+            require(waiting() == 4 && !completed.load());
+            pool->release(persistence);
+            for (auto& worker : workers) worker.join();
+            require(waiting() == 0 && completed.load() == 4);
+        }
         BootMemory::FileOwner key1{};
         key1.id.VolumeSerialNumber = serial;
         key1.id.FileId.Identifier[0] = 0x51;

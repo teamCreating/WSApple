@@ -1,11 +1,14 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <map>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -153,22 +156,80 @@ struct BootMemory {
     Semaphore semaphores[128];
     alignas(64) uint8_t data[capacity];
 
+    // Handles and mapped addresses are process-local. The boot view owns
+    // these two auto-reset events until the last alias releases the view.
+    struct LockEvents { HANDLE file, persist; };
+    static inline std::mutex eventsMutex;
+    static inline std::map<const BootMemory*, LockEvents> eventsByView;
+    void bindLockEvents(LockEvents events) {
+        std::lock_guard guard(eventsMutex);
+        if (events.file || events.persist) eventsByView[this] = events;
+        else eventsByView.erase(this);
+    }
+    LockEvents lockEvents() const {
+        std::lock_guard guard(eventsMutex);
+        auto it = eventsByView.find(this);
+        return it == eventsByView.end() ? LockEvents{} : it->second;
+    }
+
+    // Keep the old retry-count path for untimed users. A notification is
+    // only a hint: never steal ownership, including after a worker dies.
+    // Bit zero owns the lock. Each registered waiter adds two. Release
+    // observes both in one atomic operation without a second shared load.
+    static_assert(std::atomic_ref<LONG>::is_always_lock_free);
+    bool acquire(bool persistence, DWORD waitMs) {
+        std::atomic_ref<LONG> word(persistence ? persistBusy : busy);
+        if (!(word.fetch_or(1, std::memory_order_acquire) & 1)) return true;
+        return waitForLock(word, persistence, waitMs);
+    }
+    bool waitForLock(std::atomic_ref<LONG> word, bool persistence, DWORD waitMs) {
+        auto take = [&] { return !(word.fetch_or(1, std::memory_order_acquire) & 1); };
+        if (!waitMs) {
+            for (unsigned i = 1; i < 100; ++i) {
+                Sleep(1);
+                if (take()) return true;
+            }
+            return false;
+        }
+        const auto start = GetTickCount64();
+        for (unsigned i = 0; i < 4 && GetTickCount64() - start < waitMs; ++i) {
+            SwitchToThread();
+            if (take()) return true;
+        }
+        const auto events = lockEvents();
+        HANDLE event = persistence ? events.persist : events.file;
+        if (waitMs != INFINITE && GetTickCount64() - start >= waitMs) return false;
+        if (event) word.fetch_add(2, std::memory_order_relaxed);
+        // Register before rechecking the word to close the release/wait race.
+        bool held = event && take();
+        while (!held) {
+            const auto elapsed = GetTickCount64() - start;
+            if (waitMs != INFINITE && elapsed >= waitMs) break;
+            const DWORD slice = waitMs == INFINITE ? 16 : std::min<DWORD>(16, waitMs - DWORD(elapsed));
+            if (!event || WaitForSingleObject(event, slice) == WAIT_FAILED) Sleep(1);
+            held = take();
+        }
+        if (event) word.fetch_sub(2, std::memory_order_relaxed);
+        return held;
+    }
+    void release(bool persistence) {
+        std::atomic_ref<LONG> word(persistence ? persistBusy : busy);
+        if (word.fetch_sub(1, std::memory_order_release) == 1) return;
+        notifyWaiter(persistence);
+    }
+    void notifyWaiter(bool persistence) {
+        const auto events = lockEvents();
+        if (HANDLE event = persistence ? events.persist : events.file) SetEvent(event);
+    }
+
     struct Lock {
         BootMemory* owner = nullptr;
         explicit Lock(BootMemory& pool, DWORD waitMs = 0) {
-            if (!InterlockedCompareExchange(&pool.busy, 1, 0)) { owner = &pool; return; }
-            // Metadata publication may span an NT create or transaction.
-            // Use elapsed time for that path, independent of timer resolution.
-            const auto start = waitMs ? GetTickCount64() : 0;
-            for (unsigned i = 1; waitMs ? GetTickCount64() - start < waitMs : i < 100; ++i) {
-                if (waitMs && i <= 4) SwitchToThread();
-                else Sleep(1);
-                if (!InterlockedCompareExchange(&pool.busy, 1, 0)) { owner = &pool; break; }
-            }
+            if (pool.acquire(false, waitMs)) owner = &pool;
         }
         Lock(const Lock&) = delete;
         Lock& operator=(const Lock&) = delete;
-        ~Lock() { if (owner) InterlockedExchange(&owner->busy, 0); }
+        ~Lock() { if (owner) owner->release(false); }
     };
     struct FileLock : Lock {
         // Never steal the lock from a delayed or terminated worker.
@@ -177,17 +238,11 @@ struct BootMemory {
     struct PersistLock {
         BootMemory* owner = nullptr;
         explicit PersistLock(BootMemory& pool, DWORD waitMs = 8000) {
-            if (!InterlockedCompareExchange(&pool.persistBusy, 1, 0)) { owner = &pool; return; }
-            const auto start = waitMs ? GetTickCount64() : 0;
-            for (unsigned i = 1; waitMs ? GetTickCount64() - start < waitMs : i < 100; ++i) {
-                if (waitMs && i <= 4) SwitchToThread();
-                else Sleep(1);
-                if (!InterlockedCompareExchange(&pool.persistBusy, 1, 0)) { owner = &pool; break; }
-            }
+            if (pool.acquire(true, waitMs)) owner = &pool;
         }
         PersistLock(const PersistLock&) = delete;
         PersistLock& operator=(const PersistLock&) = delete;
-        ~PersistLock() { if (owner) InterlockedExchange(&owner->persistBusy, 0); }
+        ~PersistLock() { if (owner) owner->release(true); }
     };
 };
 
@@ -680,16 +735,13 @@ struct BootMemoryPersistence {
     struct ScopedFileLockRelease {
         BootMemory* pool = nullptr;
         explicit ScopedFileLockRelease(BootMemory& p) : pool(&p) {
-            InterlockedExchange(&pool->busy, 0);
+            pool->release(false);
         }
         ScopedFileLockRelease(const ScopedFileLockRelease&) = delete;
         ScopedFileLockRelease& operator=(const ScopedFileLockRelease&) = delete;
         ~ScopedFileLockRelease() {
             if (!pool) return;
-            for (unsigned i = 1; InterlockedCompareExchange(&pool->busy, 1, 0) != 0; ++i) {
-                if (i <= 4) SwitchToThread();
-                else Sleep(1);
-            }
+            pool->acquire(false, INFINITE);
         }
     };
 
