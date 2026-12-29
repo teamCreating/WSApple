@@ -1134,6 +1134,7 @@ void pollShared(uint32_t requested = 0) {
     }
     bool idle = !watchedOnce && (senders.empty() || parked.name);
     bool firstBatch = true, wakeOnly = true;
+    const auto registeredBefore = queueCadence.registered;
     size_t count = 0;
     // Both maps are ordered by the local name. Merge only while collecting
     // a batch: delivering SEND_POSSIBLE can erase a notice during a flush.
@@ -1469,8 +1470,10 @@ void pollShared(uint32_t requested = 0) {
                          c.extra.calls, c.extra.elapsedUs, c.extra.failed, c.senderQueries, c.onceQueries);
     } else if (idleBootPolling && readiness && session.wakeEvent() && sessionPoll == next) {
         auto& cadence = queueCadence;
+        const bool emptyReceivers = !stable && senders.empty() && !inheritedNotificationService &&
+                                    cadence.registered == registeredBefore;
         sessionPoll = cadence.finish(now, Clock::now(), idle && dead.empty(),
-                                     wakeOnly && (count || !firstBatch), session.supportsDepthWatch());
+                                     wakeOnly && (count || !firstBatch), session.supportsDepthWatch(), emptyReceivers);
         cadence.stable += stable;
         cadence.unobserved += !watchedOnce && !sessionOnce.empty();
         cadence.backedOff += cadence.quiet == 7;

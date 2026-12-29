@@ -121,6 +121,45 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkIdlePeerExit(const Image& image, Bytes bytes) {
+    using namespace idroid::gen;
+    using namespace std::chrono;
+    WindowsMemory memory(image);
+    struct Peer : Process {
+        using Process::Process;
+        std::shared_ptr<void> exitEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle};
+        std::shared_ptr<void> peerExitHandle(uint32_t pid) { return pid == 77 ? exitEvent : nullptr; }
+    } peer(memory);
+    peer.load(image, bytes, {});
+    auto allocation = peer.syscall(197, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!allocation.error);
+    auto base = allocation.value;
+    Workqueue work;
+    require(!work.syscall(peer, B_workq_open, {}).error);
+    Workqueue::Event e{77, -5, 1, 0, 42, 0x80000000u, 0, 0, {}};
+    memory.write(base, &e, sizeof e);
+    require(!work.syscall(peer, B_kevent_id, {9, base, 1, 0, 0, 0, 0, 0x402}).error);
+    require(!work.pending(peer));
+    const auto original = work.nextTimer();
+    require(original != steady_clock::time_point::max());
+    Workqueue::IdleWait full;
+    full.count = MAXIMUM_WAIT_OBJECTS;
+    require(work.nextTimer(&full) == original);
+    Workqueue::IdleWait wait;
+    require(work.nextTimer(&wait) == steady_clock::time_point::max());
+    require(wait.count == 1 && wait.handles[0] == peer.exitEvent.get());
+    require(wait.include(peer.exitEvent.get()) && wait.count == 1);
+    require(SetEvent(peer.exitEvent.get()));
+    require(WaitForMultipleObjects(wait.count, wait.handles, FALSE, 0) == WAIT_OBJECT_0);
+    work.peerSignalled(wait.handles[0]);
+    require(work.pending(peer));
+    auto result = work.syscall(peer, B_kevent_id, {9, 0, 0, base, 1, 0, 0, 0x401});
+    require(!result.error && result.value == 1);
+    memory.read(base, &e, sizeof e);
+    require(e.ident == 77 && e.udata == 42 && e.fflags == 0x80000000u && !e.data && (e.flags & 0x8000));
+    require(!work.pending(peer));
+}
+
 static void checkPressureEvents(Process& process, WindowsMemory& memory, uint64_t base) {
     using namespace idroid::darwin;
     using namespace idroid::gen;
@@ -1437,6 +1476,14 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
         require(cadence.interval(now, true, true, false) == 48ms);
         require(cadence.interval(now, true, false, true) == 24ms);
         require(cadence.interval(now, false, true, true) == 3ms);
+        for (unsigned i = 1; i < 79; ++i) require(cadence.interval(now, true, true, true, true) <= 96ms);
+        require(cadence.interval(now, true, true, true, true) == 192ms);
+        for (unsigned i = 0; i < 16; ++i) cadence.interval(now, true, true, true, true);
+        require(cadence.interval(now, true, true, true, true) == 384ms);
+        require(cadence.interval(now, true, true, true, false) == 96ms);
+        require(cadence.interval(now, true, false, true, true) == 24ms);
+        cadence.reset();
+        require(cadence.interval(now, true, true, true, true) == 3ms);
         ActiveQueueCadence init;
         require(init.finish(now, now + 1ms) == now + 3ms);
         require(SetEvent(wake.get()) && !init.signalled(wake.get()));
@@ -2185,6 +2232,7 @@ int main(int argc, char** argv) {
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
     checkKernelEvents(image, bytes);
+    checkIdlePeerExit(image, bytes);
     checkNoFollowStat(image, bytes);
     checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);

@@ -44,18 +44,25 @@ struct BootQueueCadence {
     using Clock = std::chrono::steady_clock;
     Clock::time_point probe{};
     unsigned quiet = 0, coveredScans = 0;
+    unsigned emptyScans = 0;
     unsigned long long extended = 0;
     unsigned long long samples = 0, overdue = 0, pollUs = 0, wakes = 0;
     unsigned long long stable = 0, unobserved = 0, backedOff = 0, registered = 0;
-    void reset() { quiet = coveredScans = 0; }
-    std::chrono::milliseconds interval(Clock::time_point now, bool idle, bool wakeOnly = false, bool depthWatch = false) {
+    void reset() { quiet = coveredScans = emptyScans = 0; }
+    std::chrono::milliseconds interval(Clock::time_point now, bool idle, bool wakeOnly = false,
+                                       bool depthWatch = false, bool emptyReceivers = false) {
         probe = now + std::chrono::milliseconds(3);
         quiet = idle ? std::min(quiet + 1, 7u) : 0;
         // Only fully covered sweeps can extend the fallback. Nonempty
         // queues require explicit rearming on every quiet snapshot.
         coveredScans = idle && wakeOnly ? std::min(coveredScans + 1, 64u) : 0;
+        // Only acknowledged, empty receive queues can use the long fallback.
+        // Retain the short probe for a worker running outside the event wait.
+        emptyScans = coveredScans == 64 && depthWatch && emptyReceivers ?
+                     std::min(emptyScans + 1, 32u) : 0;
         if (coveredScans >= 32) {
             ++extended;
+            if (emptyScans >= 16) return std::chrono::milliseconds(emptyScans == 32 ? 384 : 192);
             return std::chrono::milliseconds(depthWatch && coveredScans == 64 ? 96 : 48);
         }
         return std::chrono::milliseconds(3u << (quiet < 4 ? 0 : quiet - 4));
@@ -66,11 +73,11 @@ struct BootQueueCadence {
         return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
     }
     Clock::time_point finish(Clock::time_point start, Clock::time_point end, bool idle, bool wakeOnly = false,
-                             bool depthWatch = false) {
+                             bool depthWatch = false, bool emptyReceivers = false) {
         using namespace std::chrono;
         ++samples;
         pollUs += duration_cast<microseconds>(end - start).count();
-        const auto due = start + interval(start, idle, wakeOnly, depthWatch);
+        const auto due = start + interval(start, idle, wakeOnly, depthWatch, emptyReceivers);
         // A stalled pipe can consume the entire interval. Only defer an
         // unchanged snapshot, and let an already signalled event preempt it.
         if (!idle || due > end) return due;
@@ -2427,6 +2434,7 @@ public:
     }
     uint64_t bootRequests() const { return bootRequestCount; }
     void enableIdleBootPolling() { idleBootPolling = true; }
+    bool idleBootWorker() const { return idleBootPolling && !activeCadence.enabled; }
     void enableActiveBootPolling(bool foreground = false) {
         activeCadence.enabled = true;
         activeCadence.foreground = foreground;

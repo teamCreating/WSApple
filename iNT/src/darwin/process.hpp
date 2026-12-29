@@ -3543,7 +3543,8 @@ public:
     // either the next guest timer or the process execution deadline.
     void waitForEvent(std::chrono::steady_clock::time_point next,
                       std::chrono::steady_clock::time_point deadline, bool cancellable,
-                      std::chrono::steady_clock::time_point* requested = nullptr) {
+                      std::chrono::steady_clock::time_point* requested = nullptr,
+                      std::chrono::steady_clock::time_point beforeWorkTimers = std::chrono::steady_clock::time_point::min()) {
         using namespace std::chrono;
         auto now = steady_clock::now();
         const bool awaitingCritical = children && children->awaitingCriticalExit();
@@ -3578,16 +3579,32 @@ public:
         // Coarse Sleep/Wait timeouts can cost a whole host tick for a short
         // guest delay. Rearming replaces any deadline preempted by a message.
         if (wakeTimer) {
+            Workqueue::IdleWait wait;
+            wait.include(wakeTimer.get());
+            if (message) wait.include(message);
+            const auto firstPeer = wait.count;
+            auto dueAt = wake;
+            if (beforeWorkTimers > wake && ports.idleBootWorker()) {
+                auto limit = std::min({beforeWorkTimers, deadline, ports.nextTimer(),
+                                       now + milliseconds(cancellable ? 25 : 1000)});
+                if (limit > wake) {
+                    auto other = work.nextTimer(&wait);
+                    if (wait.count > firstPeer) dueAt = std::min(limit, other);
+                }
+            }
             using Tick = duration<int64_t, std::ratio<1, 10000000>>;
-            auto ticks = ceil<Tick>(wake - steady_clock::now()).count();
+            auto ticks = ceil<Tick>(dueAt - steady_clock::now()).count();
             if (ticks <= 0) return;
             LARGE_INTEGER due{};
             due.QuadPart = -ticks;
             if (SetWaitableTimer(wakeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
-                HANDLE events[] = {wakeTimer.get(), message};
-                auto result = WaitForMultipleObjects(message ? 2 : 1, events, FALSE, INFINITE);
-                if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
-                if (result != WAIT_FAILED) return;
+                auto result = WaitForMultipleObjects(wait.count, wait.handles, FALSE, INFINITE);
+                if (result < WAIT_OBJECT_0 + wait.count) {
+                    if (requested) *requested = dueAt;
+                    if (result >= WAIT_OBJECT_0 + firstPeer) work.peerSignalled(wait.handles[result - WAIT_OBJECT_0]);
+                    else if (result == WAIT_OBJECT_0 + 1) ports.messageSignalled();
+                    return;
+                }
             }
         }
         if (message) {

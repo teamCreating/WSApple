@@ -329,6 +329,7 @@ class Engine final : public Memory {
         if (requeue) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
+            const auto beforeWorkTimers = next;
             if (runnable(idle) != idle.end()) {
                 if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
                     break;
@@ -343,7 +344,7 @@ class Engine final : public Memory {
             const auto waitStart = cpuTiming.start ? ns() : 0;
             Clock::time_point requested{};
             if (system_process::bufferedWorkerTrace) std::fflush(stderr);
-            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr);
+            process.waitForEvent(next, deadline, bool(cancelled), frames ? &requested : nullptr, beforeWorkTimers);
             if (waitStart) {
                 auto end = ns();
                 cpuTiming.waits += end - waitStart;
