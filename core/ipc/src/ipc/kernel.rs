@@ -81,6 +81,7 @@ struct Task {
     ports: TaskPorts,
     staged: Option<(SpawnTicket, TaskPorts, Option<Id>)>,
     space: Space,
+    poll_order: Option<Box<bootstrap::PollOrder>>,
     threads: BTreeMap<u64, Id>,
     // Keep the section alive until the receiver has opened its own view.
     pending: Vec<SharedMapping>,
