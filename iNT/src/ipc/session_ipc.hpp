@@ -6,7 +6,10 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,6 +74,7 @@ struct NotificationGrant {
 class SessionIpc {
     std::shared_ptr<void> module;
     void* task = nullptr;
+    std::vector<uint8_t> receiveScratch;
     void (*close)(void*) = nullptr;
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
@@ -462,6 +466,28 @@ public:
         auto kr = message(task, port, bytes.data(), uint32_t(bytes.size()), 0, aux.data(), &size);
         if (!kr) aux.resize(size);
         return kr;
+    }
+    // The bridge exclusively borrows this task and requires initialized storage
+    // for the largest frame. Only the returned prefix belongs to the queue.
+    uint32_t pollQueued(uint32_t port, std::vector<uint8_t>& bytes, std::vector<uint8_t>& aux) {
+        constexpr uint32_t capacity = 65536;
+        receiveScratch.resize(capacity);
+        auto kr = poll(port, receiveScratch, aux);
+        if (kr) return kr;
+        uint32_t size;
+        std::memcpy(&size, receiveScratch.data() + 4, sizeof size);
+        if (size < 24 || size > capacity) throw std::runtime_error("invalid session message size");
+        if (size < capacity / 2) {
+            try {
+                bytes.assign(receiveScratch.begin(), receiveScratch.begin() + size);
+                return 0;
+            } catch (const std::bad_alloc&) {
+                // The bridge has committed the receive. Deliver its storage below.
+            }
+        }
+        receiveScratch.resize(size);
+        bytes.swap(receiveScratch);
+        return 0;
     }
     // addr is zero for an outgoing snapshot, or a WSM VM address on receive.
     // An incoming view can outlive both the queued message and this client.

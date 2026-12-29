@@ -1141,8 +1141,7 @@ void pollShared(uint32_t requested = 0) {
             continue;
         }
         const auto pending = std::exchange(port.pendingMessages, 0u);
-        bytes.resize(65536);
-        auto kr = session.poll(port.shared, bytes, aux);
+        auto kr = session.pollQueued(port.shared, bytes, aux);
         if (kr == idroid::ipc::MACH_RCV_TIMED_OUT) {
             if (!port.sends && !port.inFlight && port.noSenders &&
                 !session.call(SessionIpc::senders, port.shared)) {
@@ -1155,8 +1154,7 @@ void pollShared(uint32_t requested = 0) {
             if (trace) std::fprintf(stderr, " ipc=recv port=%x id=0 size=0 kr=%x", name, kr);
             continue;
         }
-        auto size = field<uint32_t>(bytes.data() + 4);
-        bytes.resize(size);
+        auto size = uint32_t(bytes.size());
         auto id = field<uint32_t>(bytes.data() + 20);
         auto sender = session.call(SessionIpc::sender);
         BootAudit audit;
