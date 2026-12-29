@@ -11,7 +11,7 @@ pub struct Pipe {
     input: BufReader<File>,
     output: File,
     frame: Vec<u8>,
-    poll: Option<Box<Poll>>,
+    poll: Option<Box<ClientPoll>>,
 }
 
 // The private pipe has one peer and one direction for requests. Keep just
@@ -57,6 +57,32 @@ impl Poll {
             }
             other => Ok(Incoming::Other(other)),
         }
+    }
+}
+
+// Only the client retains a decoded status vector. Always read the full
+// reply, and reuse a decode only for an identical frame on this pipe.
+#[derive(Default)]
+struct ClientPoll {
+    request: Poll,
+    payload: Vec<u8>,
+    rows: Vec<[u32; 2]>,
+}
+
+impl ClientPoll {
+    fn decode(&mut self, bytes: &[u8]) -> io::Result<Reply> {
+        if !self.payload.is_empty() && bytes == self.payload {
+            return Ok(Reply::BootStatuses(self.rows.clone()));
+        }
+        let reply = serde_json::from_slice(bytes)?;
+        if let Reply::BootStatuses(rows) = &reply
+            && (1..=BOOT_POLL_LIMIT).contains(&rows.len()) && bytes.len() <= 65536
+        {
+            self.payload.clear();
+            self.payload.extend_from_slice(bytes);
+            self.rows.clone_from(rows);
+        }
+        Ok(reply)
     }
 }
 
@@ -109,8 +135,9 @@ impl Pipe {
     }
 
     pub(crate) fn boot_poll(&mut self, names: &[u32], flags: &[u32]) -> io::Result<Reply> {
-        self.poll.get_or_insert_with(Box::default).send(&mut self.output, names, flags)?;
-        read_frame(&mut self.input)
+        let poll = self.poll.get_or_insert_with(Box::default);
+        poll.request.send(&mut self.output, names, flags)?;
+        read_payload(&mut self.input, |bytes| poll.decode(bytes))
     }
 
     pub fn serve(self, kernel: Arc<Kernel>) {
@@ -169,6 +196,36 @@ fn dispatch(kernel: &Arc<Kernel>, task: u64, request: Request) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_reply_decode_tracks_exact_bytes_and_owns_its_rows() {
+        let mut poll = ClientPoll::default();
+        assert!(poll.decode(&[]).is_err());
+        for rows in [
+            vec![[0, 0], [1, 2]], vec![[0, 0], [1, 3]], vec![[1, 3], [0, 0]],
+            vec![[1, 3]], vec![[u32::MAX, 1]; BOOT_POLL_LIMIT],
+        ] {
+            let wire = serde_json::to_vec(&Reply::BootStatuses(rows.clone())).unwrap();
+            for _ in 0..2 {
+                let Reply::BootStatuses(mut decoded) = poll.decode(&wire).unwrap() else { panic!() };
+                assert_eq!(decoded, rows);
+                decoded[0][0] ^= 1;
+                assert_eq!(poll.rows, rows);
+            }
+            assert!(poll.decode(&wire[..wire.len() - 1]).is_err());
+        }
+        let previous = poll.payload.clone();
+        let error = serde_json::to_vec(&Reply::Value(Err(5))).unwrap();
+        assert!(matches!(poll.decode(&error).unwrap(), Reply::Value(Err(5))));
+        for count in [0, BOOT_POLL_LIMIT + 1] {
+            let wire = serde_json::to_vec(&Reply::BootStatuses(vec![[0, 0]; count])).unwrap();
+            assert!(matches!(poll.decode(&wire).unwrap(), Reply::BootStatuses(r) if r.len() == count));
+        }
+        let mut padded = serde_json::to_vec(&Reply::BootStatuses(vec![[0, 0]])).unwrap();
+        padded.resize(65537, b' ');
+        assert!(matches!(poll.decode(&padded).unwrap(), Reply::BootStatuses(r) if r == [[0, 0]]));
+        assert_eq!(poll.payload, previous);
+    }
 
     #[test]
     fn private_poll_frames_match_the_existing_protocol_and_all_query_fields() {
