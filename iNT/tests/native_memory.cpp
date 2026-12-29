@@ -2326,7 +2326,38 @@ static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure)
     require(!process.syscall(B_munmap, {last + 3 * kPage, 245 * kPage}).error);
 }
 
+static void checkTccExtensions() {
+    using namespace system_process;
+    constexpr auto name = "com.apple.tcc.kTCCServiceAddressBook";
+    auto a = std::make_unique<TccTransfers>();
+    auto b = std::make_unique<TccTransfers>();
+    TccTransfers::Token token{}, other{};
+    TccExtension grant;
+    require(!a->take(token, grant));
+    require(TccTransfers::generate(token) && TccTransfers::generate(other) && token != other);
+    require(!a->issue(token, "com.apple.app-sandbox.read-write", 0, "/"));
+    require(!a->issue(token, "com.apple.tcc.", 3, ""));
+    require(!a->issue(token, "com.apple.tcc.a;foo", 3, ""));
+    require(!a->issue(token, name, 0, "/private/var"));
+    require(!a->issue(token, name, 3, "/"));
+    require(!a->issue(token, name, 2, ""));
+    require(a->issue(token, name, 0, "/"));
+    require(!b->take(token, grant) && !a->take(other, grant));
+    require(a->take(token, grant) && !a->take(token, grant));
+    require(!grant.type && std::string_view(grant.name.data()) == name);
+    TccHandles client, peer;
+    auto first = client.accept(grant);
+    require(first && !peer.release(first));
+    require(client.release(first) && !client.release(first));
+    require(a->issue(other, "com.apple.tcc.X", 3, "") && a->take(other, grant));
+    require(grant.type == 3 && std::string_view(grant.name.data()) == "com.apple.tcc.X");
+    for (int i = 0; i < 256; ++i) require(client.accept(grant) > first);
+    require(client.full() && !client.accept(grant));
+    require(client.release(first + 1) && client.accept(grant) > first + 256);
+}
+
 int main(int argc, char** argv) {
+    checkTccExtensions();
     if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
                       std::string_view(argv[1]) == "--bench-protect" ||
                       std::string_view(argv[1]) == "--bench-copies")) {

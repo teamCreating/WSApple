@@ -100,6 +100,7 @@ class Process {
     Mounts::Login login{};
     Files files;
     bool tccProfileAvailable = false;
+    system_process::TccHandles tccHandles;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
     std::optional<system_process::ManifestSamples> manifestSamples;
@@ -721,6 +722,70 @@ class Process {
         return result;
     }
 
+    Result tccExtension(uint64_t op, uint64_t address) {
+        using namespace idroid::darwin;
+        using namespace system_process;
+        constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        if (!children || !credentials || !processSigning || !files.hasSystemData() ||
+            (processSigning->flags & required) != required) return {ENOSYS_, true};
+        if (op == 5) {
+            if (!tccProfileAvailable || !files.inTccSandbox()) return {ENOSYS_, true};
+            struct { uint64_t name, type, subject, flags, out, pid, version; } q{};
+            if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+            if (q.flags || q.pid || q.version || (q.type == 3 && q.subject)) return {ENOTSUP_, true};
+            std::string name, subject;
+            if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
+            if (q.subject) {
+                if (auto r = copyPath(q.subject, subject, 8, false); r.error) return r;
+            }
+            if (!TccExtension::valid(name, q.type, subject)) return {ENOTSUP_, true};
+            TccTransfers::Token token{};
+            if (!accessible(q.out, token.size(), 2)) return {EFAULT_, true};
+            if (!TccTransfers::generate(token)) return {EIO_, true};
+            auto pool = children->sharedMemory();
+            BootMemory::FileLock lock(*pool);
+            if (!lock.owner) return {EAGAIN_, true};
+            auto& transfers = children->tccTransfers();
+            if (!transfers.issue(token, name, q.type, subject)) return {ENOSPC_, true};
+            if (!copyOut(q.out, token.data(), token.size())) {
+                TccExtension discarded;
+                transfers.take(token, discarded);
+                return {EFAULT_, true};
+            }
+            if (ports.trace) std::fprintf(stderr, " tcc-extension=issued");
+            return {0};
+        }
+        if (op == 6) {
+            struct { uint64_t token, length, out; } q{};
+            if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+            TccTransfers::Token token{};
+            if (q.length != token.size()) return {ENOTSUP_, true};
+            if (!copyIn(q.token, token.data(), token.size()) || !accessible(q.out, 8, 2)) return {EFAULT_, true};
+            if (tccHandles.full()) return {ENOSPC_, true};
+            TccExtension grant;
+            {
+                auto pool = children->sharedMemory();
+                BootMemory::FileLock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                if (!children->tccTransfers().take(token, grant)) return {EACCES_, true};
+            }
+            auto handle = tccHandles.accept(grant);
+            if (!copyOut(q.out, &handle, sizeof handle)) {
+                tccHandles.release(handle);
+                return {EFAULT_, true};
+            }
+            if (ports.trace) std::fprintf(stderr, " tcc-extension=consumed");
+            return {0};
+        }
+        if (op == 7) {
+            uint64_t q[3]{};
+            if (!copyIn(address, q, sizeof q)) return {EFAULT_, true};
+            if (q[1] || q[2] || !tccHandles.release(q[0])) return {EINVAL_, true};
+            return {0};
+        }
+        return {ENOSYS_, true};
+    }
+
     Result queryPolicy(const Args& a) {
         using namespace idroid::darwin;
         if (a[1] == 0x66 && files.systemMode()) {
@@ -748,11 +813,13 @@ class Process {
             return copyOut(request.output, &result, sizeof result) ? Result{0} : Result{EFAULT_, true};
         }
         const bool named = tccProfileAvailable && (a[1] == 0x16 || a[1] == 1);
-        if (!named && a[1] != 0x43 && a[1] != 4 && a[1] != 12 && a[1] != 2) return {ENOSYS_, true};
+        const bool extension = files.systemMode() && a[1] >= 5 && a[1] <= 7;
+        if (!named && !extension && a[1] != 0x43 && a[1] != 4 && a[1] != 12 && a[1] != 2) return {ENOSYS_, true};
         char policy[sizeof "Sandbox"];
         if (!copyIn(a[0], policy, sizeof policy)) return {EFAULT_, true};
         if (std::memcmp(policy, "Sandbox", sizeof policy)) return {ENOSYS_, true};
         if (named) return namedSandbox(a[1], a[2]);
+        if (extension) return tccExtension(a[1], a[2]);
         if (a[1] == 2) {
             // iDroid sandbox_check ABI. CFPreferences keeps its descriptor
             // open only when the current process can use dup. GUARD_DUP

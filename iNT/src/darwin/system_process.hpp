@@ -4,6 +4,7 @@
 #include "../vfs/files.hpp"
 #include "spawn_abi.hpp"
 #include "application_container.hpp"
+#include "tcc_extensions.hpp"
 #include "persona.hpp"
 #include "../loader/link.hpp"
 #include "../security/boot_signing.hpp"
@@ -1205,6 +1206,7 @@ class Table {
         persona::Table personas;
         BootMemory memory;
         BootWorkers workers;
+        TccTransfers tcc;
     };
     Handle job;
     Handle pidMapping;
@@ -1403,6 +1405,7 @@ public:
     }
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
+    TccTransfers& tccTransfers() { return boot->tcc; } // Requires BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool hasChildren() const { return !children.empty(); }
     bool live(uint32_t pid) const {
