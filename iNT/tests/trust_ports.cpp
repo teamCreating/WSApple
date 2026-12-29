@@ -2339,6 +2339,43 @@ static int bootSendWait() {
     poll();
     CHECK(completed.size() == 4 && completed.back().first == 10 && !completed.back().second && take(0x1234));
 
+    // A full snapshot delivers SEND_POSSIBLE and erases subscriptions while
+    // the next batch still needs its own notices. Mix in a dead-name request
+    // and verify that the second sweep cannot redeliver earlier results.
+    if (supervisor.bootPoll(&service, &field, readiness, 1)) {
+        struct Notice { uint32_t local, target; };
+        std::vector<Notice> notices;
+        uint32_t destroyAfter = 0;
+        for (unsigned i = 0; i < SessionIpc::maxStatuses + 2; ++i) {
+            const auto local = trap(M_mach_reply_port);
+            const auto target = trap(M_mach_reply_port);
+            CHECK(local && target && !trap(M__kernelrpc_mach_port_insert_right_trap, {task, local, local, 20}));
+            const uint32_t packet[]{0x80000013, 40, port, 0, 0, 96, 1, local, 0, 16 << 16};
+            std::memcpy(guest.words, packet, sizeof packet);
+            CHECK(!trap(M_mach_msg_trap, {0, 1, sizeof packet}) && take(96) && word(7));
+            if (!i) destroyAfter = word(7);
+            CHECK(!trap(M__kernelrpc_mach_port_request_notification_trap,
+                        {task, local, i ? 66u : 72u, 1, target, 21, 256}));
+            CHECK(!app.messageSize(target));
+            notices.push_back({local, target});
+        }
+        app.messageSignalled();
+        app.fireTimers();
+        CHECK(!app.messageSize(notices.front().target));
+        for (size_t i = 1; i < notices.size(); ++i) {
+            auto [local, target] = notices[i];
+            CHECK(app.messageSize(target) == 36);
+            CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, target}));
+            CHECK(guest.words[5] == 66 && guest.words[8] == local);
+        }
+        CHECK(!supervisor.call(SessionIpc::destroy, destroyAfter));
+        app.messageSignalled();
+        app.fireTimers();
+        CHECK(!trap(M_mach_msg_trap, {0, 0x102, 0, sizeof guest.words, notices.front().target}));
+        CHECK(guest.words[5] == 72 && guest.words[8] == notices.front().local);
+        for (auto [local, target] : notices) CHECK(!app.messageSize(target));
+    }
+
     // Destination death must cancel the pending transfer without consuming it.
     CHECK(fill());
     auto kept = trap(M_mach_reply_port);

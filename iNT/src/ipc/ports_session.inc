@@ -956,7 +956,7 @@ bool canPollQueue(const Port& port) const {
            pendingSessionBytes <= maxSessionPayload;
 }
 
-struct BootWatch { uint32_t name; Port* port; };
+struct BootWatch { uint32_t name; bool armed; Port* port; };
 struct ParkedWatch {
     uint32_t name = 0;
     bool registered = false, retryNow = false;
@@ -973,10 +973,7 @@ bool checkBootQueues(std::span<BootWatch> batch, std::vector<uint32_t>& dead, bo
     for (size_t i = 0; i < batch.size(); ++i) {
         const auto& port = *batch[i].port;
         names[i] = port.shared;
-        auto request = deathNotices.find(batch[i].name);
-        bool armed = (request != deathNotices.end() && request->second.armed) ||
-                     (parked.name && batch[i].name == parked.name);
-        fields[i] = port.transit == UINT32_MAX ? (armed ?
+        fields[i] = port.transit == UINT32_MAX ? (batch[i].armed ?
             (idleBootPolling && session.wakeEvent() && session.supportsSendWatch() ?
                 SessionIpc::watchSendReadiness : SessionIpc::sendReadiness) : SessionIpc::rightType) :
             !port.sends && !port.inFlight && port.noSenders ? SessionIpc::queueAndSenders : SessionIpc::queueDepth;
@@ -1091,10 +1088,14 @@ void pollShared(uint32_t requested = 0) {
     bool idle = !watchedOnce && (senders.empty() || parked.name);
     bool firstBatch = true, wakeOnly = true;
     size_t count = 0;
-    auto watch = [&](uint32_t name, Port& port) {
-        batch[count++] = {name, &port};
+    // Both maps are ordered by the local name. Merge only while collecting
+    // a batch: delivering SEND_POSSIBLE can erase a notice during a flush.
+    auto notice = deathNotices.begin();
+    auto watch = [&](uint32_t name, Port& port, bool armed = false) {
+        batch[count++] = {name, armed, &port};
         if (count == capacity) {
             idle &= checkBootQueues(std::span(batch).first(count), dead, stable, firstBatch, wakeOnly, parked);
+            notice = deathNotices.upper_bound(name);
             firstBatch = false;
             count = 0;
         }
@@ -1118,10 +1119,14 @@ void pollShared(uint32_t requested = 0) {
         }
         if (port.transit == UINT32_MAX) {
             if (!port.sends && !port.inFlight) dead.push_back(name);
-            else if (port.backup || deathNotices.contains(name) || name == parked.name) {
-                if (readiness) watch(name, port);
-                else if (session.call(SessionIpc::type, port.shared) == idroid::ipc::TYPE_DEAD_NAME)
-                    dead.push_back(name);
+            else if (readiness) {
+                while (notice != deathNotices.end() && notice->first < name) ++notice;
+                const bool subscribed = notice != deathNotices.end() && notice->first == name;
+                if (port.backup || subscribed || name == parked.name)
+                    watch(name, port, (subscribed && notice->second.armed) || (parked.name && name == parked.name));
+            } else if ((port.backup || deathNotices.contains(name) || name == parked.name) &&
+                       session.call(SessionIpc::type, port.shared) == idroid::ipc::TYPE_DEAD_NAME) {
+                dead.push_back(name);
             }
             continue;
         }
