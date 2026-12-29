@@ -125,6 +125,24 @@ inline bool derBooleanEntitlement(Bytes blob, std::string_view name) {
     return value.value_or(false);
 }
 
+// D27AP 24C69 has a built-in profile for the mobile TCC service. Only
+// expose the subset implemented by the host to this exact signed image.
+inline constexpr std::string_view tccProfile = "com.apple.tccd";
+inline constexpr std::string_view tccExecutable =
+    "/System/Library/PrivateFrameworks/TCC.framework/Support/tccd";
+inline constexpr CdHash tccHash = {
+    0x45,0xc1,0xc3,0xa5,0xf4,0x2c,0xec,0x0c,0x1b,0x0c,0x53,0xba,0x21,0x39,0x9f,0x35,0xa3,0x5e,0x9b,0x7c
+};
+inline bool eligibleForTccProfile(const Mounts& paths) {
+    constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+    const auto& identity = paths.signing;
+    return paths.systemMode() && paths.systemService && !paths.systemApplication && paths.systemParent == 1 &&
+        paths.executableName == tccExecutable && paths.credentials.uid == 501 && paths.credentials.gid == 501 &&
+        !identity.serviceProxy && (identity.flags & required) == required &&
+        identity.identifier == tccProfile && identity.cdHash == tccHash && !identity.derEntitlementsError &&
+        derBooleanEntitlement(identity.derEntitlements, "com.apple.private.security.storage.TCC");
+}
+
 struct BootSigning {
     Mounts::Signing identity;
     EmbeddedLaunchPolicy embedded = EmbeddedLaunchPolicy::none;

@@ -3,6 +3,7 @@
 #include "../src/darwin/system_process.hpp"
 #include "../src/darwin/spawn_abi.hpp"
 #include "../src/vfs/boot_memory.hpp"
+#include "../src/vfs/files.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -145,6 +146,75 @@ static std::vector<uint8_t> makeDerBooleanBlob(std::string_view key, bool value)
     };
     blob.insert(blob.end(), der.begin(), der.end());
     return blob;
+}
+
+static bool checkTccSandbox() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    using namespace idroid::darwin;
+    namespace fs = std::filesystem;
+    Mounts paths;
+    paths.systemPid = 36;
+    paths.systemParent = 1;
+    paths.systemService = true;
+    paths.executableName = tccExecutable;
+    paths.credentials.uid = paths.credentials.gid = paths.credentials.groups[0] = 501;
+    paths.signing.flags = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+    paths.signing.identifier = tccProfile;
+    paths.signing.cdHash = tccHash;
+    paths.signing.derEntitlementsError = 0;
+    constexpr std::string_view storage = "com.apple.private.security.storage.TCC";
+    paths.signing.derEntitlements = makeDerBooleanBlob(storage, true);
+    if (!eligibleForTccProfile(paths)) return false;
+    auto rejects = [&](auto change) {
+        auto other = paths;
+        change(other);
+        return !eligibleForTccProfile(other);
+    };
+    if (!rejects([](auto& p) { p.systemService = false; }) ||
+        !rejects([](auto& p) { p.systemParent = 2; }) ||
+        !rejects([](auto& p) { p.credentials.uid = 0; }) ||
+        !rejects([](auto& p) { p.executableName += ".copy"; }) ||
+        !rejects([](auto& p) { p.signing.identifier += ".other"; }) ||
+        !rejects([](auto& p) { p.signing.flags &= ~bootStatusPlatform; }) ||
+        !rejects([](auto& p) { p.signing.cdHash[0] ^= 1; }) ||
+        !rejects([](auto& p) { p.signing.serviceProxy = true; }) ||
+        !rejects([](auto& p) { p.signing.derEntitlementsError = EINVAL_; }) ||
+        !rejects([](auto& p) { p.signing.derEntitlements.clear(); }) ||
+        !rejects([&](auto& p) { p.signing.derEntitlements = makeDerBooleanBlob(storage, false); })) return false;
+
+    const auto root = fs::temp_directory_path() / (L"iuwp-tcc-" + std::to_wstring(GetCurrentProcessId()));
+    if (!fs::create_directory(root)) return false;
+    paths.systemData = root;
+    fs::create_directories(root / "mobile/Library/TCC");
+    fs::create_directories(root / "mobile/Library/TCC-other");
+    fs::create_directories(root / "mobile/tmp/com.apple.tccd");
+    std::ofstream(root / "mobile/Library/TCC-other/private") << "data";
+    bool ok = [&] {
+        Files files;
+        files.mount(paths);
+        auto outside = files.open("/var/mobile/Library/TCC-other/private", O_RDONLY_);
+        if (outside.error || !files.applyTccSandbox().error || files.inTccSandbox()) return false;
+        files.close(outside.value);
+        if (files.applyTccSandbox().error || !files.inTccSandbox() || !files.applyTccSandbox().error) return false;
+        constexpr auto create = O_RDWR_ | O_CREAT_;
+        auto db = files.open("/var/mobile/Library/TCC/TCC.db", create);
+        auto temp = files.open("/private/var/mobile/tmp/com.apple.tccd/temp", create);
+        if (db.error || temp.error || !files.sandboxAllowsWrite(db.value)) return false;
+        files.close(db.value);
+        files.close(temp.value);
+        auto denied = [](Result r) { return r.error && r.value == EACCES_; };
+        return denied(files.open("//var/mobile/Library/TCC-other/private", O_RDONLY_)) &&
+            denied(files.open("/var/mobile/Library/TCC-other/new", O_RDONLY_ | O_CREAT_)) &&
+            denied(files.open("/var/mobile/tmp/com.apple.tccd2/data", create)) &&
+            files.open("/var/mobile/Library/TCC/../TCC-other/private", O_RDONLY_).error &&
+            denied(files.change(Files::Change::mkdir, "/var/mobile/Library/new", AT_FDCWD_)) &&
+            denied(files.change(Files::Change::unlink, "/var/mobile/Library/TCC-other/private", AT_FDCWD_)) &&
+            denied(files.rename("/var/mobile/Library/TCC/TCC.db", AT_FDCWD_, "/var/mobile/other", AT_FDCWD_, 0)) &&
+            denied(files.rename("/var/mobile/other", AT_FDCWD_, "/var/mobile/Library/TCC/TCC.db", AT_FDCWD_, 0));
+    }();
+    fs::remove_all(root);
+    return ok;
 }
 
 static bool checkSystemApplications() {
@@ -1492,6 +1562,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPanelButton()) return 21;
     if (!checkSpawnPolicyLayout()) return 22;
     if (!checkSystemApplications()) return 23;
+    if (!checkTccSandbox()) return 42;
     if (!checkApplicationContainer()) return 24;
     if (!checkApplicationContainerMetadataVerification()) return 28;
     if (!checkApplicationConstraint()) return 25;

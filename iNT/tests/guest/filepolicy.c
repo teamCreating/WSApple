@@ -7,6 +7,10 @@ static long query(int number, const word *args) {
 }
 
 int main(void) {
+    // An application cannot probe or install a system service's profile.
+    word profile[] = {(word)"com.apple.tccd", 0, 0};
+    CHECK(query(0x16, profile) == -enosys);
+    CHECK(query(1, profile) == -enosys);
     word result = 99, pid = call(20, 0, 0, 0, 0, 0, 0);
     word check[] = {(word)&result, pid, (word)"syscall-unix", 0x41, 41};
     CHECK(query(2, check) == 0 && result == 0);

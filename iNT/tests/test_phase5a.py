@@ -1099,6 +1099,20 @@ class BootEvidence(unittest.TestCase):
             dict(label="com.apple.untracked", pid=94, signal="SIGKILL", line=3),
         ])
 
+    def test_sandbox_exits_distinguish_missing_profiles_from_other_aborts(self):
+        event = "com.apple.xpc.launchd| (user/501/com.apple.tccd [36]) <Notice>: "
+        missing = event + "xpcproxy exited due to OS_REASON_SANDBOX | com.apple.tccd: profile not found\n"
+        duplicate = missing.replace("xpcproxy ", "service ")
+        other = event.replace("[36]", "[517]") + "exited due to OS_REASON_SANDBOX | other failure\n"
+        ignored = missing.replace(" [36]", "") + other.replace("exited due to", "reported")
+        (self.folder / "startup.stderr.log").write_text(missing + duplicate + other + ignored, encoding="utf-8")
+        report = phase5a.inspect_boot(self.folder, [UUID])
+        self.assertEqual(report["launchdSignalExits"], [])
+        self.assertEqual(report["launchdSandboxExits"], [
+            dict(label="com.apple.tccd", pid=36, line=1, profileNotFound=True),
+            dict(label="com.apple.tccd", pid=517, line=3, profileNotFound=False),
+        ])
+
     def test_launchd_crash_matches_spawned_service_once(self):
         workers = self.folder / "workers"
         workers.mkdir()

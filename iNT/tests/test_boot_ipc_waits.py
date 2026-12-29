@@ -254,6 +254,21 @@ class WaitTests(unittest.TestCase):
         self.cf[-1:] = identity(103, "other", 184, 201) + [destroy]
         self.assertNotIn("receiveNameDestructLine", self.run_report()["pending"][0]["peer"])
 
+    def test_translated_reply_deallocation_uses_local_name_after_delivery(self):
+        self.sb += [send(328), WAIT]
+        drop = "pc=abc _kernelrpc_mach_port_deallocate_trap[-18] 103 aa03 -> 0"
+        self.cf += [drop, recv("3803", 27, 125, 28),
+                    "ipc=deliver port=3803 id=40000000 size=328 sender=125 reply=aa03",
+                    drop.replace("aa03", "3803"), drop.replace("-> 0", "-> 4"),
+                    drop.replace("103 aa03", "203 aa03"), drop, drop]
+        pending = self.run_report()["pending"][0]
+        self.assertEqual(pending["peer"]["translatedReplyDeallocateLine"], 9)
+        self.assertNotIn("receiveNameDestructLine", pending["peer"])
+        self.assertEqual(pending["peer"]["translatedReplySends"], [])
+        self.assertEqual(pending["status"], "no_audited_reply_observed")
+        self.cf[-2:] = identity(103, "other", 184, 201) + [drop]
+        self.assertNotIn("translatedReplyDeallocateLine", self.run_report()["pending"][0]["peer"])
+
     def test_same_port_and_wrong_task_or_version_do_not_match(self):
         self.sb += [send(328), WAIT]
         self.cf += [recv("3503", 125, 27, 28), recv("3503", 27, 201, 28), recv("3503", 27, 125, 27)]
