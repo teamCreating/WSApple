@@ -796,7 +796,8 @@ public:
         auto error = dataRename(dataDirectory(), dataRelative(oldName), dataRelative(newName),
                                 flags & exclusive, flags & swap, hasSystemData(), directoryCheck(GroupAcl::deleteChild),
                                 directoryCheck(GroupAcl::addFile), directoryCheck(GroupAcl::addDirectory),
-                                hasSystemData() ? &mountRoots : nullptr, timing);
+                                hasSystemData() ? &mountRoots : nullptr, timing,
+                                hasSystemData() ? bootData.get() : nullptr);
         if (error) return {uint32_t(error), true};
         if (timing) timing->mark(timing->cleanup);
         // Relative operations on a directory descriptor follow that directory
@@ -1144,14 +1145,21 @@ public:
                     CloseHandle(h);
                     return failed;
                 }
-                std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
                 // FILE_OPEN pins an existing object without changing it.
                 // Join the creator's publication lock before consulting its
                 // ACL, truncating it or making the handle guest-visible.
                 if (!lock) {
                     lock.emplace(*bootData);
                     if (!lock->owner) { CloseHandle(h); return {EAGAIN_, true}; }
+                    // FILE_OPEN may have observed a tunneled creation time
+                    // before the renamer restored it under this same lock.
+                    if (!GetFileTime(h, &info.ftCreationTime, nullptr, nullptr)) {
+                        auto failed = failure();
+                        CloseHandle(h);
+                        return failed;
+                    }
                 }
+                std::memcpy(&key.created, &info.ftCreationTime, sizeof key.created);
                 auto existing = bootData->findOwner(key);
                 auto uid = mounts.credentials.uid;
                 if (existing && existing->hasMode() && uid) {

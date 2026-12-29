@@ -4307,3 +4307,9 @@ WebContent 由 Safari 的 PID 域发起，MAC 和签名约束通过，HOME 检�
 本轮复用 220 数据，运行 1178 秒，离线，时钟除数 6，backboardd 软件合成，保留应用 GPU，关闭全量 trace。约 345 秒时主屏五个图标已显示，黑壁纸、两块白色小组件仍在。宿主进程均值 98.34、峰值 110，整机 CPU 均值 70.74%，宿主私有工作集均值 6.95 GiB、峰值 8.55 GiB，提交峰值 18.17 GiB，整机最低可用 8.21 GiB。手动关闭窗口，运行时返回 0，自动验收返回 1。截图及采样保存在 build/merged228。电话拨号盘无输入回显，scene-update 超时。照片 scene-create 超时，assetsd 在 _abortWithMigrationFailureReasonEACCES 中断。WebContent 与 Networking 均通过 Safari 容器检查，Safari 显示收藏夹后异常退出。小组件 10 次写句柄导入成功，但没有持久化时间线。设置可滑动和返回，辅助功能页空白，未复测壁纸库。
 
 按缺失的设置入口补齐 12 个 PreferenceBundles、通知教程子目录及 AccessibilitySettingsUI，保留原签名。D27AP 24C69 本地固件提取 188 个文件，其中 186 个新增到隔离测试根，逐字节校验一致。BluetoothSettings 及 AccessibilitySettingsUI 的代码路径经原版 dyld 缓存索引核实。清单与启动离线回归 168+1+2 项通过，未为此单独冷启动，子页实际显示待验证。
+
+## 2026-12-30 05:01:39 UTC+08:00 · 保留 NTFS 普通重命名后的客体属主及扩展属性
+
+从第 227 轮 PosterBoard 更新 ProviderInfo.plist 后移除备份属性返回 EACCES 反查。228 数据卷上 9 个 ProviderInfo.plist、46 个偏好文件的当前文件 ID 能找到记录，但创建时间已不匹配。NTFS 名称隧道可让新文件继承旧目标的创建时间。BootMemory 使用完整文件 ID 与创建时间联合查找，因此不能只按 ID 推断属主，也不能给遗留文件重新分配权限。
+
+在一次普通重命名的提交阶段持有共享文件锁，通过已固定的源句柄比较并恢复创建时间，沿用事务交换的身份校验。并发打开已有文件时进入同一锁后复查创建时间。保留路径校验、目录权限、单次内核重命名及旧目标描述符语义。覆盖直接替换和先删除后排他移入，检查其他用户读权限、备份扩展属性和身份。修复前 native_memory 在跨用户拒读断言失败，修复后通过，mutations 通过，宿主构建成功（已有 imeCaret 初始化警告）。未追认历史属主，未修改客体内容。

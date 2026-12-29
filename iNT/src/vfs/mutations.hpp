@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "inbox.hpp"
+#include "boot_memory.hpp"
+#include <optional>
 #include "kernel/darwin.h"
 #include "kernel/path.h"
 #include <bcrypt.h>
@@ -241,8 +243,9 @@ struct Path {
 
 struct Item : inbox::Entry {
     BY_HANDLE_FILE_INFORMATION info{};
-    int lookup(const Path& path, bool probe = false) {
-        return mutations::open(path.parent, path.leaf, probe ? 0 : DELETE, FILE_OPEN, 0,
+    int lookup(const Path& path, bool probe = false, bool preserveBirth = false) {
+        DWORD access = probe ? 0 : DELETE | (preserveBirth ? FILE_WRITE_ATTRIBUTES : 0);
+        return mutations::open(path.parent, path.leaf, access, FILE_OPEN, 0,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | (probe ? FILE_SHARE_DELETE : 0), handle, info);
     }
     bool directory() const { return info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY; }
@@ -284,13 +287,14 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
                       const mutations::DirectoryCheck& check = {},
                       const mutations::DirectoryCheck& addFile = {},
                       const mutations::DirectoryCheck& addDirectory = {}, mutations::MountRoots* roots = nullptr,
-                      mutations::RenameTiming* timing = nullptr) {
+                      mutations::RenameTiming* timing = nullptr,
+                      BootMemory* metadata = nullptr) {
     using namespace idroid::darwin;
     if (timing) timing->last = mutations::RenameTiming::Clock::now();
     mutations::Path oldPath(systemData), newPath(systemData);
     if (int e = oldPath.resolve(home, from, roots, false, check)) return e;
     mutations::Item source, target;
-    if (int e = source.lookup(oldPath)) return e;
+    if (int e = source.lookup(oldPath, false, metadata != nullptr)) return e;
     if (from == to) return 0;
     if (source.directory() && to.starts_with(from) && to.size() > from.size() && to[from.size()] == '/')
         return EINVAL_;
@@ -328,8 +332,23 @@ inline int dataRename(const std::filesystem::path& home, std::string_view from,
     // directory handle to the NT API and keep the entire lookup relative.
     IO_STATUS_BLOCK status{};
     if (timing) timing->mark(timing->target);
+    // All directory checks above may acquire the metadata lock themselves.
+    // Serialize just the rename and birth-time correction with guest opens.
+    std::optional<BootMemory::FileLock> lock;
+    if (metadata && !source.directory()) {
+        lock.emplace(*metadata);
+        if (!lock->owner) return EAGAIN_;
+    }
     auto rc = mutations::setFileInformation(source.handle, &status, rename,
         sizeof(FILE_RENAME_INFO) + rename->FileNameLength, mutations::renameInformationEx);
+    if (NT_SUCCESS(rc) && lock) {
+        // Even a currently absent target may still be in NTFS's tunnel cache.
+        // Never reopen by name or transfer the old destination's permissions.
+        BY_HANDLE_FILE_INFORMATION actual{};
+        if (!GetFileInformationByHandle(source.handle, &actual)) return EIO_;
+        if (CompareFileTime(&source.info.ftCreationTime, &actual.ftCreationTime) &&
+            !mutations::txswap::preserveOwnerKey(source.handle, source.info)) return EIO_;
+    }
     if (timing) timing->mark(timing->commit);
     return NT_SUCCESS(rc) ? 0 : mutations::error(RtlNtStatusToDosError(rc));
 }

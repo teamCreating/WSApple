@@ -319,6 +319,31 @@ static void checkTimezoneLinks() {
         require(reader.open("/private/var/db/owned", O_DIRECTORY_).value == EACCES_);
         require(reader.change(Files::Change::unlink, file, AT_FDCWD_).value == EACCES_);
         require(!writer.setDataMode(folder.value, 0755).error);
+        // NTFS may tunnel the destination's creation time onto a replacement.
+        // The incoming inode must keep its own virtual permissions and xattrs.
+        for (bool unlinkFirst : {false, true}) {
+            const auto dst = unlinkFirst ? "/var/db/owned/deleted.plist" : "/var/db/owned/current.plist";
+            const auto src = unlinkFirst ? "/var/db/owned/tmp2" : "/var/db/owned/tmp1";
+            auto old = writer.open(dst, O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0644);
+            require(!old.error);
+            writer.close(old.value);
+            Sleep(25); // Make the old and new file creation times distinct.
+            auto fresh = writer.open(src, O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+            BootMemory::FileOwner before{}, after{};
+            require(!fresh.error && !writer.stat(fresh.value, info, &before).error);
+            writer.close(fresh.value);
+            auto owner = shared->findOwner(before);
+            require(owner && owner->privateMode == 0600);
+            owner->backup[0].present = true;
+            if (unlinkFirst) require(!writer.change(Files::Change::unlink, dst, AT_FDCWD_).error);
+            require(!writer.rename(src, AT_FDCWD_, dst, AT_FDCWD_, unlinkFirst ? 4 : 0).error);
+            auto moved = writer.open(dst, O_RDONLY_);
+            require(!moved.error && !writer.stat(moved.value, info, &after).error);
+            writer.close(moved.value);
+            require(reader.open(dst, O_RDONLY_).value == EACCES_);
+            require(shared->findOwner(after) == owner && owner->backup[0].present);
+            require(after.created == before.created);
+        }
         {
             constexpr auto reservation = "/var/db/owned/reserved.plist";
             auto create = [&] { return writer.open(reservation, O_CREAT_, false, AT_FDCWD_, 0600); };
