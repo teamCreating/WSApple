@@ -23,7 +23,7 @@ class Phase5Entrypoints(unittest.TestCase):
             for suite in ("Phase5A", "Phase5A-iOS"):
                 with self.subTest(suite=suite):
                     output = Path(tmp) / ("run " + suite)
-                    profile = ["-ServiceProfile", "iDroid"] if suite == "Phase5A-iOS" else []
+                    profile = ["-ServiceProfile", "full"] if suite == "Phase5A-iOS" else []
                     result = self.invoke(suite, "-IosSysroot", root, "-IosBuild", tmp, "-Evidence", output,
                                          "-BootProcessLimit", "192", "-BootDisplay", "320x480", "-BootWindow",
                                          "-BootTimeoutMs", "5000", "-BootInstructionLimit", "3000000000",
@@ -34,8 +34,8 @@ class Phase5Entrypoints(unittest.TestCase):
                     self.assertIsNone(report["runtimeExitCode"])
                     self.assertFalse(report["targetImagesVerified"])
                     self.assertEqual(report["bootProcessLimit"], 192)
-                    self.assertEqual(report["serviceProfile"], "idroid" if profile else "full")
-                    self.assertEqual(report["idleExitRequested"], bool(profile))
+                    self.assertEqual(report["serviceProfile"], "full" if profile else "idroid")
+                    self.assertEqual(report["idleExitRequested"], not profile)
                     self.assertEqual(report["display"], "320x480")
                     self.assertEqual(report["timeoutMs"], 5000)
                     self.assertEqual(report["instructionLimit"], 3_000_000_000)

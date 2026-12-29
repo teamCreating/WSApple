@@ -99,9 +99,9 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 | 按需处理 | 534 | 保留 Mach 服务，移除主动触发，weatherd 和 osanalyticshelper 保留 LaunchEvents |
 | 移除 | 163 | 清单有 163 个独立标签，命中 161 个，两个标签各有两条记录 |
 
-实际使用时给 `./wsapple.ps1 ios --boot` 追加 `--service-profile idroid --sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。启动前的 Python 进程写入 `disabled.plist` 和迁移标记，清理旧版禁用项后退出。服务配置不设置 Setup 完成状态，也不安装 Android 专用服务。192 仅为该设备的测试预算。
+日常启动默认使用 iDroid。给 `./wsapple.ps1 ios --boot` 追加 `--sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。启动前的 Python 进程写入 `disabled.plist` 和迁移标记，清理旧版禁用项后退出。服务配置不设置 Setup 完成状态，也不安装 Android 专用服务。192 仅为该设备的测试预算。
 
-Phase 5A 可在 `phase5a.py` 加 `--service-profile idroid`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时加 `-ServiceProfile idroid`。默认 `full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。`--disable-missing-jobs` 不能与精简配置混用。
+Phase 5A 采集也默认使用 iDroid。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
 
 **Windows 适配边界**　Apple 的签名注册表仍由原版加载器校验和注册。宿主根据代理参数、XPC 服务名或唯一直接路径识别任务，在创建 Worker 前拒绝禁用项。24C69 的启动原因来自已验证 PID 1 的控制台写入，与宿主的 `--trace` 开关无关。匹配到已裁掉的 speculative、semaphore 或 xpc event 时取消当次请求。正常 Mach 请求、未知原因及过期记录放行。固件变化可能影响原因识别，launchd 也可能重试。任务字典中 fitcore 的推送端点与 spaceattributiond 的设备树条件仅在离线结果中调整，未更改客体注册表。
 

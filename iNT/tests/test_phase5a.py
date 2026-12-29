@@ -1149,7 +1149,10 @@ class BootEvidence(unittest.TestCase):
                 (self.folder / "startup.stderr.log").write_text(startup, encoding="utf-8")
                 self.assertFalse(phase5a.inspect_boot(self.folder, [UUID])["targetImagesVerified"])
 
-    def run_collector(self, *extra, status=0, timeout=False, panel=False):
+    def run_collector(self, *extra, status=0, timeout=False, panel=False, default_profile=False):
+        # Most synthetic roots do not contain the iPhone job inventory.
+        if not default_profile and "--disable-missing-jobs" not in extra:
+            extra = (*extra, "--service-profile", "full")
         def run(command, *, env, stdout, stderr, **kwargs):
             workers = Path(env["IUWP_BOOT_TRACE_DIR"])
             self.assertEqual(workers, self.evidence / "workers")
@@ -1165,9 +1168,9 @@ class BootEvidence(unittest.TestCase):
                 data = self.evidence / "var"
             self.assertEqual(command[command.index("--system-data") + 1], data)
             self.assertIn("--boot", command)
-            self.assertEqual("--idle-exit" in command, "idroid" in extra or "--idle-exit" in extra)
-            self.assertEqual("--service-policy" in command, "idroid" in extra)
-            if "idroid" in extra:
+            self.assertEqual("--idle-exit" in command, default_profile or "--idle-exit" in extra)
+            self.assertEqual("--service-policy" in command, default_profile)
+            if default_profile:
                 self.assertEqual(command[command.index("--service-policy") + 1], self.evidence / "idroid-services.tsv")
             self.assertEqual(env.get("IUWP_BOOT_CPU_HEADROOM"), "1" if "--boot-cpu-headroom" in extra else None)
             if "--boot-metrics" in extra:
@@ -1734,7 +1737,7 @@ class BootEvidence(unittest.TestCase):
             for name in ("pfd", "wifip2pd", "lsd", "notifyd", "SpringBoard", "purplebuddy.budd", "other")
         }}, fmt=plistlib.FMT_BINARY)
         config.write_bytes(raw)
-        code, report = self.run_collector("--boot-mode", "manual", "--service-profile", "idroid")
+        code, report = self.run_collector("--boot-mode", "manual", default_profile=True)
         self.assertEqual(code, 0)
         self.assertEqual(report["serviceProfile"], "idroid")
         self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
@@ -2708,7 +2711,8 @@ class BootEvidence(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
 
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=fake_run):
-            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
         report = json.loads((ev_dir / "phase5a.json").read_text(encoding="utf-8"))
         self.assertEqual(code, 0)
         self.assertTrue(observed["session_active"])
@@ -2752,7 +2756,8 @@ class BootEvidence(unittest.TestCase):
             raise subprocess.TimeoutExpired(command, kwargs["timeout"])
 
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run", side_effect=timeout_run):
-            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
         report = json.loads((ev_timeout / "phase5a.json").read_text(encoding="utf-8"))
         self.assertEqual(code, 1)
         self.assertTrue(report["timedOut"])
@@ -2770,7 +2775,8 @@ class BootEvidence(unittest.TestCase):
         self.args[-1] = str(ev_bad)
         self.evidence = ev_bad
         with patch.object(phase5a, "executable_uuids", return_value=[UUID]), patch.object(subprocess, "run") as run_mock:
-            code = phase5a.main([*self.args, "--boot-mode", "reuse-data", "--data-dir", str(data_dir)])
+            code = phase5a.main([*self.args, "--service-profile", "full", "--boot-mode", "reuse-data",
+                                 "--data-dir", str(data_dir)])
             run_mock.assert_not_called()
         bad_report = json.loads((ev_bad / "phase5a.json").read_text(encoding="utf-8"))
         self.assertEqual(code, 1)

@@ -2475,13 +2475,16 @@ def main(argv=None):
                         help="correlate installed LaunchDaemons with spawn, worker image and dyld evidence")
     parser.add_argument("--disable-missing-jobs", action="store_true",
                         help="diagnostic only: seed disabled.plist for jobs missing from this extracted sysroot")
-    parser.add_argument("--service-profile", choices=("full", "idroid"), default="full",
-                        help="use iDroid iOS service policy on a separate volume, independent of Setup mode")
+    parser.add_argument("--service-profile", choices=("full", "idroid"),
+                        help="default: idroid on an isolated volume. Use full for the original service inventory")
     parser.add_argument("--idle-exit", action="store_true",
                         help="also test cooperative iDroid idle exit with the full service inventory")
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
                         help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
+    # The explicit missing-files diagnostic supplies its own disabled database.
+    if args.service_profile is None:
+        args.service_profile = "full" if args.disable_missing_jobs else "idroid"
     if args.service_profile == "idroid" and args.disable_missing_jobs:
         parser.error("--service-profile idroid cannot be combined with --disable-missing-jobs")
     if args.host_model == "" or args.guest_model == "":
