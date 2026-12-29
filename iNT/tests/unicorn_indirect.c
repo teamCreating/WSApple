@@ -139,7 +139,7 @@ static void scenario(int profile, int collision, int bench) {
 
 /* Branch at the very last instruction of one page. Only the destination
  * changes. Revisit the unchanged source on both sides of each operation. */
-static void boundary(unsigned page) {
+static void boundary(unsigned page, int contiguous) {
     uc_engine *uc;
     check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     check(uc_ctl_set_page_size(uc, page));
@@ -149,8 +149,12 @@ static void boundary(unsigned page) {
     const uint64_t dest = A + page, src = dest - 4, stop = A + 0x100;
     const uint32_t jump = 0xd61f0020u;  /* br x1 */
     uint32_t block[] = {0x91000400u, 0xd61f0040u}; /* add x0,x0,#1; br x2 */
-    check(uc_mem_map(uc, A, page, UC_PROT_ALL));
-    check(uc_mem_map(uc, dest, page, UC_PROT_ALL));
+    if (contiguous) {
+        check(uc_mem_map(uc, A, 2 * page, UC_PROT_ALL));
+    } else {
+        check(uc_mem_map(uc, A, page, UC_PROT_ALL));
+        check(uc_mem_map(uc, dest, page, UC_PROT_ALL));
+    }
     check(uc_mem_write(uc, src, &jump, sizeof jump));
     check(uc_mem_write(uc, dest, block, sizeof block));
     put(uc, UC_ARM64_REG_X0, 0);
@@ -159,25 +163,35 @@ static void boundary(unsigned page) {
     check(uc_emu_start(uc, src, stop, 0, 0));
     check(uc_emu_start(uc, src, stop, 0, 0));
     if (get(uc, UC_ARM64_REG_X0) != 2) exit(7);
+    /* Revoke only the destination. The source must still branch, and the
+     * cached destination must fault before it can change X0. */
+    check(uc_mem_protect(uc, dest, page, UC_PROT_READ));
+    if (uc_emu_start(uc, src, stop, 0, 0) != UC_ERR_FETCH_PROT ||
+        get(uc, UC_ARM64_REG_PC) != dest || get(uc, UC_ARM64_REG_X0) != 2) exit(13);
+    check(uc_mem_protect(uc, dest, page, UC_PROT_ALL));
+    check(uc_emu_start(uc, src, stop, 0, 0));
+    if (get(uc, UC_ARM64_REG_PC) != stop || get(uc, UC_ARM64_REG_X0) != 3) exit(14);
     check(uc_ctl_remove_cache(uc, dest, dest + sizeof block));
     block[0] = 0x91001000u; /* add x0, x0, #4 */
     check(uc_mem_write(uc, dest, block, sizeof block));
     check(uc_emu_start(uc, src, stop, 0, 0));
-    if (get(uc, UC_ARM64_REG_X0) != 6) exit(8);
+    if (get(uc, UC_ARM64_REG_X0) != 7) exit(8);
     check(uc_mem_unmap(uc, dest, page));
     if (uc_emu_start(uc, src, stop, 0, 0) != UC_ERR_FETCH_UNMAPPED ||
-        get(uc, UC_ARM64_REG_PC) != dest || get(uc, UC_ARM64_REG_X0) != 6) exit(9);
+        get(uc, UC_ARM64_REG_PC) != dest || get(uc, UC_ARM64_REG_X0) != 7) exit(9);
     check(uc_mem_map(uc, dest, page, UC_PROT_ALL));
     block[0] = 0x91001c00u; /* add x0, x0, #7 */
     check(uc_mem_write(uc, dest, block, sizeof block));
     check(uc_emu_start(uc, src, stop, 0, 0));
-    if (get(uc, UC_ARM64_REG_X0) != 13) exit(10);
+    if (get(uc, UC_ARM64_REG_X0) != 14) exit(10);
     check(uc_close(uc));
 }
 
 int main(int argc, char **argv) {
-    boundary(4096);
-    boundary(16384);
+    for (int contiguous = 0; contiguous <= 1; ++contiguous) {
+        boundary(4096, contiguous);
+        boundary(16384, contiguous);
+    }
     int bench = argc == 2 && !strcmp(argv[1], "--bench");
     for (int profile = 0; profile <= 1; ++profile)
         for (int collision = 0; collision <= 1; ++collision)
