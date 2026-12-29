@@ -145,6 +145,10 @@ fn boot_bootstrap_wake_tracks_the_receiver_not_the_sender() {
     assert_eq!(poll(&worker), WAIT_OBJECT_0);
     assert_eq!(root.0.set_qlimit(service, 1), 0);
     assert_eq!(read_poll(&mut child, &[dst; 2], &[watch; 2]), [[1 << 16, 2]; 2]);
+    for _ in 0..32 {
+        assert_eq!(read_poll(&mut child, &[dst], &[watch]), [[1 << 16, 2]]);
+    }
+    assert_eq!(poll(&worker), WAIT_TIMEOUT);
     let reply = received_right(&mut root, service);
     assert_eq!(poll(&worker), WAIT_OBJECT_0);
     assert_eq!(poll(&worker), WAIT_TIMEOUT);
