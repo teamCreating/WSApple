@@ -52,12 +52,35 @@ pub extern "C" fn phase3_boot_open_temp_v1(task: &mut Task, name: u32) -> RawHan
 pub unsafe extern "C" fn phase3_boot_make_reader_v1(
     task: &mut Task, raw: RawHandle, path: *const u8, len: usize,
 ) -> u32 {
+    unsafe { make_named(task, raw, path, len, 0) }
+}
+
+/// # Safety
+/// Caller borrows an O_WRONLY guest scratch file and len bytes of guest path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_make_writer_v1(
+    task: &mut Task, raw: RawHandle, path: *const u8, len: usize,
+) -> u32 {
+    unsafe { make_named(task, raw, path, len, 1) }
+}
+
+fn valid_named(path: &str, flags: u32) -> bool {
+    let root = match flags {
+        0 => "/private/var/",
+        1 => "/private/var/mobile/tmp/",
+        _ => return false,
+    };
+    path.len() < 1024 && !path.contains('\0') && path.strip_prefix(root)
+        .is_some_and(|tail| tail.split('/').all(|s| !matches!(s, "" | "." | "..")))
+}
+
+unsafe fn make_named(task: &mut Task, raw: RawHandle, path: *const u8, len: usize, flags: u32) -> u32 {
     use std::os::windows::io::FromRawHandle;
     if raw.is_null() || path.is_null() || !(1..1024).contains(&len) { return 0; }
     let Ok(path) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path, len) }) else { return 0; };
-    if !path.starts_with("/private/var/") || path.contains('\0') { return 0; }
+    if !valid_named(path, flags) { return 0; }
     let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(raw) });
-    let info = crate::ipc::FdSnapshot { path: path.to_owned(), flags: 0, offset: 0 };
+    let info = crate::ipc::FdSnapshot { path: path.to_owned(), flags, offset: 0 };
     task.0.make_fileport(info, Some(&file)).unwrap_or(0)
 }
 
@@ -68,10 +91,22 @@ pub unsafe extern "C" fn phase3_boot_make_reader_v1(
 pub unsafe extern "C" fn phase3_boot_open_reader_v1(
     task: &mut Task, name: u32, path: *mut u8,
 ) -> RawHandle {
+    unsafe { open_named(task, name, path, 0) }
+}
+
+/// # Safety
+/// Caller supplies a 1024-byte output buffer and owns the returned handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_boot_open_writer_v1(
+    task: &mut Task, name: u32, path: *mut u8,
+) -> RawHandle {
+    unsafe { open_named(task, name, path, 1) }
+}
+
+unsafe fn open_named(task: &mut Task, name: u32, path: *mut u8, flags: u32) -> RawHandle {
     use std::os::windows::io::IntoRawHandle;
     let Ok((info, Some(file))) = task.0.open_fileport(name) else { return std::ptr::null_mut(); };
-    if path.is_null() || info.flags != 0 || info.offset != 0 || info.path.len() >= 1024 ||
-        !info.path.starts_with("/private/var/") || info.path.contains('\0') {
+    if path.is_null() || info.flags != flags || info.offset != 0 || !valid_named(&info.path, flags) {
         return std::ptr::null_mut();
     }
     unsafe {

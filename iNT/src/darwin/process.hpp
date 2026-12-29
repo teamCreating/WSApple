@@ -4687,16 +4687,21 @@ public:
             if (number == B_fileport_makefd) {
                 if (ports.directoryFromPort(uint32_t(a[0]), directory)) return files.importDirectory(directory);
                 if (auto file = ports.dataFromPort(uint32_t(a[0]))) return files.importDataFile(file.release());
-                std::array<char, 1024> readerPath{};
-                if (auto file = ports.dataFromPort(uint32_t(a[0]), &readerPath))
-                    return files.importDataFile(file.release(), readerPath.data());
+                std::array<char, 1024> filePath{};
+                for (bool writer : {false, true})
+                    if (auto file = ports.dataFromPort(uint32_t(a[0]), &filePath, writer))
+                        return files.importDataFile(file.release(), filePath.data(), writer);
             }
             HANDLE dataFile = nullptr;
-            std::string_view readerPath;
+            std::string_view filePath;
+            bool writer = false;
             const bool exportFile = number == B_fileport_makeport && !files.necp(a[0]);
             if (exportFile) {
                 dataFile = files.exportTemp(a[0]);
-                if (!dataFile && (dataFile = files.exportReader(a[0]))) readerPath = files.guestPath(a[0]);
+                if (!dataFile) {
+                    writer = files.allowed(a[0], true);
+                    if ((dataFile = files.exportNamedFile(a[0], writer))) filePath = files.guestPath(a[0]);
+                }
                 if (!dataFile) {
                     auto result = files.exportDirectory(a[0], directory);
                     if (result.error) return result;
@@ -4715,7 +4720,7 @@ public:
                 if (session && !session->policyStorage().state) return {ENOTSUP_, true};
                 if (!accessible(a[1], sizeof(uint32_t), 2)) return {EFAULT_, true};
                 auto name = session ? ports.makePolicyPort(session->policyStorage()) :
-                            dataFile ? ports.makeDataPort(dataFile, readerPath) : ports.makeDirectoryPort(directory);
+                            dataFile ? ports.makeDataPort(dataFile, filePath, writer) : ports.makeDirectoryPort(directory);
                 if (dataFile && !name) return {ENOTSUP_, true};
                 if (!name) return {ENOMEM_, true};
                 if (!copyOut(a[1], &name, sizeof name)) {

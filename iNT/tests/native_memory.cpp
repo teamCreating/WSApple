@@ -220,6 +220,7 @@ static void checkTimezoneLinks() {
     paths.sysroot = root;
     paths.systemData = root / "var";
     fs::create_directories(paths.systemData / "db/timezone");
+    fs::create_directories(paths.systemData / "mobile/tmp");
     for (auto name : {"usr/share/zoneinfo.default/+VERSION", "usr/share/icu/icutzformat.txt",
                       "usr/share/zoneinfo.default/America/Los_Angeles"}) {
         fs::create_directories((root / name).parent_path());
@@ -404,6 +405,29 @@ static void checkTimezoneLinks() {
         auto read = reader.open(file, O_RDONLY_);
         require(!read.error);
         require(!writer.exportReader(created.value) && !writer.exportReader(folder.value));
+        {
+            constexpr auto scratch = "/var/mobile/tmp/timeline";
+            auto out = writer.open(scratch, O_CREAT_ | O_WRONLY_, false, AT_FDCWD_, 0600);
+            require(!out.error && !writer.exportReader(out.value));
+            writer.setGuard(out.value, 123, 8);
+            require(!writer.exportNamedFile(out.value, true));
+            writer.setGuard(out.value, 0, 0);
+            HANDLE copy = nullptr;
+            auto handle = writer.exportNamedFile(out.value, true);
+            require(handle && DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &copy,
+                                              0, FALSE, DUPLICATE_SAME_ACCESS));
+            auto guest = std::string(writer.guestPath(out.value));
+            writer.close(out.value);
+            require(!writer.change(Files::Change::unlink, scratch, AT_FDCWD_).error);
+            auto in = reader.importDataFile(copy, guest, true);
+            require(!in.error && reader.allowed(in.value, true) && !reader.allowed(in.value, false));
+            require(reader.descriptorFlags(in.value) == 1 && !reader.exportReader(in.value));
+            require(reader.exportNamedFile(in.value, true) == copy);
+            reader.close(in.value);
+            auto outside = writer.open(file, O_WRONLY_);
+            require(!outside.error && !writer.exportNamedFile(outside.value, true));
+            writer.close(outside.value);
+        }
         reader.setGuard(read.value, 123, 8);
         require(!reader.exportReader(read.value));
         reader.setGuard(read.value, 0, 0);

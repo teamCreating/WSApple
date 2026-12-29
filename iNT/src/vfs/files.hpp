@@ -1651,28 +1651,31 @@ public:
             !unlinkedRegular(f.handle)) return nullptr;
         return f.handle;
     }
-    HANDLE exportReader(uint64_t fd) const {
+    HANDLE exportNamedFile(uint64_t fd, bool writer) const {
         using namespace idroid::darwin;
         if (!files.contains(fd) || !systemDataFile(fd)) return nullptr;
         const auto& f = files.at(fd);
-        if (f.guardFlags || !f.readable || f.writable || f.description->metadataOnly ||
+        if (f.guardFlags || f.readable == writer || f.writable != writer || f.description->metadataOnly ||
             (f.flags & (O_DIRECTORY_ | O_NONBLOCK_ | O_APPEND_)) || f.name.empty() || f.name.size() >= 1024)
             return nullptr;
+        if (writer && !f.name.starts_with("/private/var/mobile/tmp/")) return nullptr;
         return f.handle;
     }
+    HANDLE exportReader(uint64_t fd) const { return exportNamedFile(fd, false); }
     // The broker duplicates the original handle with unchanged access.
     // A recorded guest name is metadata, never used to reopen the file.
-    Result importDataFile(HANDLE h, std::string_view readerPath = {}) {
+    Result importDataFile(HANDLE h, std::string_view path = {}, bool writer = false) {
         using namespace idroid::darwin;
         std::unique_ptr<void, decltype(&CloseHandle)> owned(h, CloseHandle);
         if (tccSandbox) return {EACCES_, true};
-        const bool temp = readerPath.empty();
+        const bool temp = path.empty();
+        if (writer && !path.starts_with("/private/var/mobile/tmp/")) return {EINVAL_, true};
         if (!hasSystemData()) return {EINVAL_, true};
         if (temp) {
             if (!unlinkedRegular(h)) return {EINVAL_, true};
         } else {
             FILE_BASIC_INFO info{};
-            if (!within(readerPath, Mounts::systemDataRoot) || readerPath.size() >= 1024 ||
+            if (!within(path, Mounts::systemDataRoot) || path.size() >= 1024 ||
                 GetFileType(h) != FILE_TYPE_DISK ||
                 !GetFileInformationByHandleEx(h, FileBasicInfo, &info, sizeof info) ||
                 (info.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
@@ -1680,7 +1683,8 @@ public:
         }
         auto fd = freeDescriptor();
         if (fd >= limits().soft) return {EMFILE_, true};
-        File f{h, true, temp, false, 0, std::string(readerPath), uint32_t((temp ? O_RDWR_ : O_RDONLY_) | O_CLOEXEC_)};
+        auto mode = temp ? O_RDWR_ : writer ? O_WRONLY_ : O_RDONLY_;
+        File f{h, !writer, temp || writer, false, 0, std::string(path), uint32_t(mode | O_CLOEXEC_)};
         f.description->anonymousTemp = temp;
         files.emplace(fd, std::move(f));
         owned.release();

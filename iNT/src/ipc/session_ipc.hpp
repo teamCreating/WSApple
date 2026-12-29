@@ -362,16 +362,24 @@ public:
     bool supportsReaderFiles() const {
         return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_make_reader_v1");
     }
-    uint32_t makeReader(HANDLE file, std::string_view path) {
+    bool supportsWriterFiles() const {
+        return bootSession() && GetProcAddress(bootBridge(), "phase3_boot_make_writer_v1") &&
+               GetProcAddress(bootBridge(), "phase3_boot_open_writer_v1");
+    }
+    uint32_t makeNamedFile(HANDLE file, std::string_view path, bool writer) {
         using Make = uint32_t(*)(void*, HANDLE, const char*, size_t);
         if (!bootSession() || !attached || !file || path.empty()) return 0;
-        static auto make = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_reader_v1"));
+        static auto readPort = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_reader_v1"));
+        static auto writePort = std::bit_cast<Make>(GetProcAddress(bootBridge(), "phase3_boot_make_writer_v1"));
+        auto make = writer ? writePort : readPort;
         return make ? make(task, file, path.data(), path.size()) : 0;
     }
-    IpcHandle openReader(uint32_t name, std::array<char, 1024>& path) {
+    IpcHandle openNamedFile(uint32_t name, std::array<char, 1024>& path, bool writer) {
         using Open = HANDLE(*)(void*, uint32_t, char*);
         if (!bootSession() || !attached || !name) return {};
-        static auto open = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_reader_v1"));
+        static auto readPort = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_reader_v1"));
+        static auto writePort = std::bit_cast<Open>(GetProcAddress(bootBridge(), "phase3_boot_open_writer_v1"));
+        auto open = writer ? writePort : readPort;
         return IpcHandle(open ? open(task, name, path.data()) : nullptr);
     }
     bool bindFileWorker(BootAudit audit, HANDLE process) {

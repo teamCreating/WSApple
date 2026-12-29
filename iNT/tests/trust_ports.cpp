@@ -3432,6 +3432,34 @@ static int bootExplicitTaskNames() {
             CHECK(GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES);
             std::puts("Live data reader fileport preserves read-only access");
         }
+        if (supervisor.supportsWriterFiles()) {
+            wchar_t path[MAX_PATH]{}, tmp[MAX_PATH]{};
+            CHECK(GetTempPathW(MAX_PATH, path) && GetTempFileNameW(path, L"iuw", 0, tmp));
+            iuwp::IpcHandle file(CreateFileW(tmp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                                             OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, nullptr));
+            CHECK(file.get() != INVALID_HANDLE_VALUE);
+            CHECK(!tx.ports.makeDataPort(file.get(), "/private/var/db/lock", true));
+            CHECK(!tx.ports.makeDataPort(file.get(), "/private/var/mobile/tmp/../file", true));
+            constexpr auto scratch = "/private/var/mobile/tmp/test";
+            auto port = tx.ports.makeDataPort(file.get(), scratch, true);
+            CHECK(port && !tx.sendName(port, 17));
+            file.reset();
+            CHECK(!receive(inbox));
+            auto received = msg[7];
+            std::array<char, 1024> name{};
+            CHECK(!rx.ports.dataFromPort(received) && !rx.ports.dataFromPort(received, &name));
+            auto writer = rx.ports.dataFromPort(received, &name, true);
+            CHECK(writer && !std::strcmp(name.data(), scratch));
+            CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
+            CHECK(!rx.ports.dataFromPort(received, &name, true));
+            DWORD bytes = 0;
+            char data = 0;
+            CHECK(WriteFile(writer.get(), "x", 1, &bytes, nullptr) && bytes == 1);
+            CHECK(!ReadFile(writer.get(), &data, 1, &bytes, nullptr) && GetLastError() == ERROR_ACCESS_DENIED);
+            writer.reset();
+            CHECK(GetFileAttributesW(tmp) == INVALID_FILE_ATTRIBUTES);
+            std::puts("Live scratch fileport preserves write-only access");
+        }
         // A policy fileport is a capability, not a mappable memory entry.
         // Both endpoints must observe updates after the message is delivered.
         auto policy = tx.ports.createPolicySession();

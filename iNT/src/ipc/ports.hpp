@@ -2644,9 +2644,9 @@ public:
     bool bindFileWorker(BootAudit audit, HANDLE process) {
         return selfPid == 1 && !sessionDisconnected && session.bindFileWorker(audit, process);
     }
-    uint32_t makeDataPort(HANDLE file, std::string_view readerPath = {}) {
-        if (!systemTransport() || !publishedImage) return 0;
-        auto raw = readerPath.empty() ? session.makeTemp(file) : session.makeReader(file, readerPath);
+    uint32_t makeDataPort(HANDLE file, std::string_view path = {}, bool writer = false) {
+        if (!systemTransport() || !publishedImage || (writer && path.empty())) return 0;
+        auto raw = path.empty() ? session.makeTemp(file) : session.makeNamedFile(file, path, writer);
         if (!raw) return 0;
         auto name = create();
         if (!name) {
@@ -2659,11 +2659,11 @@ public:
         p.sends = 1;
         return name;
     }
-    IpcHandle dataFromPort(uint32_t name, std::array<char, 1024>* readerPath = nullptr) {
-        if (!systemTransport() || !publishedImage) return {};
+    IpcHandle dataFromPort(uint32_t name, std::array<char, 1024>* path = nullptr, bool writer = false) {
+        if (!systemTransport() || !publishedImage || (writer && !path)) return {};
         auto it = ports.find(name);
         if (it == ports.end() || !it->second.sends || it->second.transit != UINT32_MAX) return {};
-        return readerPath ? session.openReader(it->second.shared, *readerPath) : session.openTemp(it->second.shared);
+        return path ? session.openNamedFile(it->second.shared, *path, writer) : session.openTemp(it->second.shared);
     }
     uint32_t makeDirectoryPort(const DirectoryPort& record) {
         static_assert(sizeof record <= kPage);
