@@ -4391,3 +4391,11 @@ identityservicesd 的限额工作循环 90% / 50 秒注册成功，未重现原 
 沿用现有固定别名表和挂载、路径限制。系统数据卷下的 lstat、fstatat 和不跟随链接的 getattrlist 对同一别名提供一致的链接标识、类型、长度和原路径。普通查询、尾部斜线及中间分量仍跟随目标。未开放 Windows 链接，未更改进程审计或沙箱授权。
 
 在 build/p2 使用独立 ARM64 临时测试宿主，仅给 Files 挂载隔离的 linkvar。原版 realpath 检查 /var/mobile/Library 和 /etc/passwd，由退出 9 变成 0。直接调用原版 PFSandboxExtendedURL 的 _canonicalSandboxExtensionPathForURL:error:，同一路径从报错变为准确返回 /private/var/mobile/Library，退出 0，见 pf232-0.log 和 pf232-1.log。原生内存回归和 171 项离线测试通过，主宿主构建保留已有四条 imeCaret 警告。未追加冷启动，临时目录授权、壁纸入库与主屏显示仍待验证。
+
+## 2026-12-30 07:09:42 UTC+08:00 · 为已验证的壁纸扩展传递临时目录凭据
+
+在隔离 ARM64 探针中调用原版 PFSandboxExtendedURL 的初始化与签发方法。规范路径校验成功后到达 Sandbox 操作 5，原宿主返回 ENOSYS（build/p2/pfissue232-1.log）。核对 24C69 的参数与第 231 轮九个实际目录名称。
+
+新增独立的 64 槽会话内一次性凭据。仅允许 mobile 下的平台签名 PosterBoard 对已从真实 IPC 观察到的同代壁纸扩展发放。核验目标程序路径、签名标识、固定 CDHash、PID、审计版本、指定临时目录格式及 mobile 属主。接收时按当前进程重新验证并比较卷、文件 ID 和创建时间。释放与 TCC 共用进程内句柄序号，凭据分开保存。回收已退出的壁纸提供程序时尝试清理未使用凭据。不会由凭据更改文件访问权限或接受任意路径。
+
+主宿主编译通过，仍有已有四条 imeCaret 警告。171 项离线检查和原生测试通过。覆盖错误签名、路径、目标、审计版本、目录身份、重放、释放和已退出提供程序。接收和释放经真实系统调用入口测试，签发到跨进程接收及最终壁纸显示仍需整机验证。

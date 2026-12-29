@@ -732,6 +732,74 @@ struct PeerImage {
     }
 };
 
+// PosterFoundation sends a single-use directory token in the descriptor
+// request. The provider already runs as mobile. No token changes VFS access.
+struct PosterDirectory {
+    static constexpr std::string_view prefix =
+        "/private/var/mobile/Library/Application Support/com.apple.PosterKit/temp/";
+    static constexpr std::string_view issuer = "/Applications/PosterBoard.app/PosterBoard";
+    static constexpr auto required =
+        codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+    uint32_t pid{}, version{};
+    std::array<char, 192> path{};
+    FILE_ID_INFO id{};
+    int64_t created{};
+
+    static const codesign::SystemExtension* provider(std::string_view image, const auto& signing) {
+        auto ext = codesign::systemExtension(image);
+        if (!ext || !ext->cryptexBundle.empty() || (signing.flags & required) != required ||
+            signing.identifier != ext->identifier || signing.cdHash != ext->hash) return nullptr;
+        return ext;
+    }
+    bool matches(const codesign::SystemExtension& ext, uint32_t target, uint32_t generation) const {
+        if (!version || pid <= 1 || pid != target || version != generation || path.back()) return false;
+        std::string_view value(path.data());
+        if (!value.starts_with(prefix)) return false;
+        value.remove_prefix(prefix.size());
+        auto base = std::string(ext.identifier) + "_" + std::to_string(pid) + "_";
+        if (!value.starts_with(base)) return false;
+        value.remove_prefix(base.size());
+        return value.size() == 7 && value.find_first_not_of("0123456789ABCDEF") == value.npos;
+    }
+    bool sameDirectory(const BootMemory::FileOwner& key) const {
+        return created == key.created && id.VolumeSerialNumber == key.id.VolumeSerialNumber &&
+               !std::memcmp(&id.FileId, &key.id.FileId, sizeof id.FileId);
+    }
+};
+
+// Separate from TCC. FileLock protects pending tokens in the session.
+struct PosterTransfers {
+    using Token = TccTransfers::Token;
+    struct Slot { Token token{}; PosterDirectory grant{}; };
+    Slot slots[64]{};
+    bool issue(const Token& token, const PosterDirectory& grant) {
+        if (!token.front() || token.back()) return false;
+        Slot* free = nullptr;
+        for (auto& slot : slots) {
+            if (slot.token == token) return false;
+            if (!slot.token.front() && !free) free = &slot;
+        }
+        if (!free) return false;
+        *free = {token, grant};
+        return true;
+    }
+    bool take(const Token& token, const codesign::SystemExtension& ext,
+              uint32_t pid, uint32_t version, PosterDirectory& grant) {
+        if (!token.front() || token.back()) return false;
+        for (auto& slot : slots) {
+            if (slot.token != token || !slot.grant.matches(ext, pid, version)) continue;
+            grant = slot.grant;
+            slot = {};
+            return true;
+        }
+        return false;
+    }
+    void retire(uint32_t pid) {
+        for (auto& slot : slots)
+            if (slot.grant.pid == pid) slot = {};
+    }
+};
+
 // tccd resolves ATTR_CMN_FULLPATH immediately after a versioned pidpath
 // lookup. Return only a canonical, still-live installed image path. This
 // does not open the bundle for the daemon or expose its data container.
@@ -1222,6 +1290,7 @@ class Table {
         BootMemory memory;
         BootWorkers workers;
         TccTransfers tcc;
+        PosterTransfers posters;
     };
     Handle job;
     Handle pidMapping;
@@ -1421,6 +1490,7 @@ public:
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     TccTransfers& tccTransfers() { return boot->tcc; } // Requires BootMemory::Lock.
+    PosterTransfers& posterTransfers() { return boot->posters; } // Requires BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool hasChildren() const { return !children.empty(); }
     bool live(uint32_t pid) const {
@@ -1643,6 +1713,12 @@ public:
                 }
             }
             if (job) boot->workers.retire(pid);
+            if (job && std::ranges::any_of(codesign::systemExtensions, [&](const auto& ext) {
+                    return ext.cryptexBundle.empty() && ext.identifier == it->signing.identifier;
+                })) {
+                BootMemory::Lock lock(boot->memory, 1);
+                if (lock.owner) boot->posters.retire(pid);
+            }
             children.erase(it);
             return Result{pid};
         }

@@ -1915,6 +1915,90 @@ static void checkCloudDatabaseUUID(const Image& image, Bytes bytes, const std::f
     }
 }
 
+static void checkPosterDirectory(const Image& image, Bytes bytes, const std::filesystem::path& root) {
+    using namespace system_process;
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    struct GuestMemory : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsChildWait() const override { return true; }
+    };
+    Mounts paths;
+    paths.systemParent = 1;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemChildren = std::make_shared<Table>();
+    paths.credentials = {501, 501, 1, {501}};
+    paths.signing.flags = PosterDirectory::required;
+    paths.systemPid = 158;
+    paths.systemAuditVersion = 285;
+    paths.executableName = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex/CollectionsPoster";
+    const auto ext = codesign::systemExtension(paths.executableName);
+    require(ext && !PosterDirectory::provider(paths.executableName, paths.signing));
+    paths.signing.identifier = ext->identifier;
+    paths.signing.cdHash = ext->hash;
+    require(PosterDirectory::provider(paths.executableName, paths.signing) == ext);
+    auto wrong = paths.signing;
+    wrong.cdHash[0] ^= 1;
+    require(!PosterDirectory::provider(paths.executableName, wrong));
+    wrong = paths.signing;
+    wrong.flags &= ~codesign::bootStatusPlatform;
+    require(!PosterDirectory::provider(paths.executableName, wrong));
+    PosterDirectory grant{158, 285};
+    const auto path = std::string(PosterDirectory::prefix) + "com.apple.WallpaperKit.CollectionsPoster_158_A3F9554";
+    path.copy(grant.path.data(), grant.path.size());
+    require(grant.matches(*ext, 158, 285));
+    for (auto bad : {path + "/..", path + "F", path.substr(8), path.substr(0, path.size() - 1) + "."}) {
+        PosterDirectory other{158, 285};
+        bad.copy(other.path.data(), other.path.size());
+        require(!other.matches(*ext, 158, 285));
+    }
+    std::filesystem::create_directories(paths.systemData / "mobile/Library/Application Support/com.apple.PosterKit/temp");
+    Files files;
+    files.mount(paths);
+    files.setDataIdentity(paths.systemChildren->sharedMemory(), paths.credentials);
+    require(!files.change(Files::Change::mkdir, path, AT_FDCWD_).error);
+    auto dir = files.open(path, O_DIRECTORY_);
+    stat64_ data{};
+    BootMemory::FileOwner key{};
+    require(!dir.error && !files.stat(dir.value, data, &key).error);
+    require(!files.close(dir.value).error);
+    grant.id = key.id;
+    grant.created = key.created;
+    auto& pending = paths.systemChildren->posterTransfers();
+    PosterTransfers::Token token{};
+    require(TccTransfers::generate(token) && pending.issue(token, grant));
+    PosterDirectory copy{};
+    require(!pending.issue(token, grant) && !pending.take(token, *ext, 157, 285, copy));
+    require(!pending.take(token, *ext, 158, 284, copy));
+    pending.retire(158);
+    require(!pending.take(token, *ext, 158, 285, copy));
+
+    GuestMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!buf.error);
+    auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
+    memory.write(policy, "Sandbox", 8);
+    memory.write(addr, token.data(), token.size());
+    uint64_t consume[] = {addr, token.size(), out};
+    memory.write(arg, consume, sizeof consume);
+    grant.created++;
+    require(pending.issue(token, grant));
+    require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+    grant.created--;
+    require(pending.issue(token, grant));
+    require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
+    require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+    uint64_t release[3]{};
+    memory.read(out, release, 8);
+    require(release[0] != 0);
+    memory.write(arg, release, sizeof release);
+    require(!process.syscall(B___mac_syscall, {policy, 7, arg}).error);
+    require(process.syscall(B___mac_syscall, {policy, 7, arg}).value == EINVAL_);
+}
+
 // Observe copy-in at the syscall boundary, including unsuccessful lookups.
 // A second read of the same guest pointer could see different shared bytes.
 static void checkNoFollowStat(const Image& image, Bytes bytes) {
@@ -1931,6 +2015,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
         require(bool(std::ofstream(root / name, std::ios::binary) << "fixture"));
     }
     checkCloudDatabaseUUID(image, bytes, root);
+    checkPosterDirectory(image, bytes, root);
     {
         struct StatMemory : WindowsMemory {
             using WindowsMemory::WindowsMemory;

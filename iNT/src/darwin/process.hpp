@@ -101,6 +101,7 @@ class Process {
     Files files;
     bool tccProfileAvailable = false;
     system_process::TccHandles tccHandles;
+    std::map<uint64_t, system_process::PosterDirectory> posterHandles;
     std::map<std::string, std::pair<uint32_t, uint32_t>> tccImageQueries;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
@@ -723,16 +724,78 @@ class Process {
         return result;
     }
 
-    Result tccExtension(uint64_t op, uint64_t address) {
+    struct IssueExtension { uint64_t name, type, subject, flags, out, pid, version; };
+
+    Result posterDirectoryKey(const system_process::PosterDirectory& grant, BootMemory::FileOwner& key) {
+        using namespace idroid::darwin;
+        auto fd = files.open(grant.path.data(), O_DIRECTORY_, false);
+        if (fd.error) return fd;
+        stat64_ data{};
+        auto status = files.systemDataFile(fd.value) && files.guestPath(fd.value) == grant.path.data() ?
+            files.stat(fd.value, data, &key) : Result{EACCES_, true};
+        files.close(fd.value);
+        if (status.error) return status;
+        if ((data.mode & 0170000) != 0040000) return {ENOTDIR_, true};
+        return {0};
+    }
+
+    Result issuePosterDirectory(const IssueExtension& q) {
+        using namespace idroid::darwin;
+        using namespace system_process;
+        // Canonical path and target PID + audit generation, as submitted by
+        // sandbox_extension_issue_file_to_process on 24C69.
+        if (q.flags != 0x30002 || q.type || q.pid <= 1 || q.pid > UINT32_MAX || !q.version ||
+            q.version > UINT32_MAX || processSigning->identifier != "com.apple.PosterBoard" ||
+            credentials->uid != 501 || credentials->gid != 501) return {ENOTSUP_, true};
+        std::string name, subject;
+        PosterDirectory grant{uint32_t(q.pid), uint32_t(q.version)};
+        if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
+        if (name != "com.apple.app-sandbox.read-write") return {ENOTSUP_, true};
+        if (auto r = copyPath(q.subject, subject, grant.path.size(), false); r.error) return r;
+        if (subject.size() >= grant.path.size()) return {ENAMETOOLONG_, true};
+        subject.copy(grant.path.data(), subject.size());
+        auto peer = ports.observedIdentity(grant.pid);
+        QueryIdentity signing;
+        std::string image;
+        if (!peer || peer->uid != 501 || peer->gid != 501 || peer->version != grant.version ||
+            !PeerImage::decode(ports.peerImage(peer->token()), grant.pid, grant.version,
+                               SigningQuery::identifier, signing, &image)) return {ESRCH_, true};
+        auto ext = PosterDirectory::provider(image, signing);
+        if (!ext || !grant.matches(*ext, grant.pid, grant.version)) return {EACCES_, true};
+        BootMemory::FileOwner key{};
+        if (auto r = posterDirectoryKey(grant, key); r.error) return r;
+        grant.id = key.id;
+        grant.created = key.created;
+        PosterTransfers::Token token{};
+        if (!accessible(q.out, token.size(), 2)) return {EFAULT_, true};
+        if (!TccTransfers::generate(token)) return {EIO_, true};
+        auto pool = children->sharedMemory();
+        BootMemory::FileLock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = pool->findOwner(key);
+        if (!owner || owner->uid != 501) return {EACCES_, true};
+        auto& transfers = children->posterTransfers();
+        if (!transfers.issue(token, grant)) return {ENOSPC_, true};
+        if (!copyOut(q.out, token.data(), token.size())) {
+            transfers.take(token, *ext, grant.pid, grant.version, grant);
+            return {EFAULT_, true};
+        }
+        if (ports.trace) std::fprintf(stderr, " poster-directory=issued target=%u", grant.pid);
+        return {0};
+    }
+
+    Result sandboxExtension(uint64_t op, uint64_t address) {
         using namespace idroid::darwin;
         using namespace system_process;
         constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
         if (!children || !credentials || !processSigning || !files.hasSystemData() ||
             (processSigning->flags & required) != required) return {ENOSYS_, true};
         if (op == 5) {
-            if (!tccProfileAvailable || !files.inTccSandbox()) return {ENOSYS_, true};
-            struct { uint64_t name, type, subject, flags, out, pid, version; } q{};
+            const bool poster = executablePath == PosterDirectory::issuer;
+            if (!poster && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
+            IssueExtension q{};
             if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+            if (poster) return issuePosterDirectory(q);
             if (q.flags || q.pid || q.version || (q.type == 3 && q.subject)) return {ENOTSUP_, true};
             std::string name, subject;
             if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
@@ -762,13 +825,32 @@ class Process {
             TccTransfers::Token token{};
             if (q.length != token.size()) return {ENOTSUP_, true};
             if (!copyIn(q.token, token.data(), token.size()) || !accessible(q.out, 8, 2)) return {EFAULT_, true};
-            if (tccHandles.full()) return {ENOSPC_, true};
+            if (tccHandles.full() || tccHandles.active.size() + posterHandles.size() >= 256) return {ENOSPC_, true};
             TccExtension grant;
+            PosterDirectory directory{};
+            auto pool = children->sharedMemory();
             {
-                auto pool = children->sharedMemory();
                 BootMemory::FileLock lock(*pool);
                 if (!lock.owner) return {EAGAIN_, true};
-                if (!children->tccTransfers().take(token, grant)) return {EACCES_, true};
+                if (!children->tccTransfers().take(token, grant)) {
+                    auto ext = PosterDirectory::provider(executablePath, *processSigning);
+                    if (!ext || credentials->uid != 501 || credentials->gid != 501 ||
+                        !children->posterTransfers().take(token, *ext, ports.selfPid,
+                                                          ports.kernel.auditVersion, directory)) return {EACCES_, true};
+                }
+            }
+            if (directory.pid) {
+                BootMemory::FileOwner key{};
+                if (auto r = posterDirectoryKey(directory, key); r.error) return r;
+                BootMemory::FileLock lock(*pool);
+                if (!lock.owner) return {EAGAIN_, true};
+                auto owner = pool->findOwner(key);
+                if (!owner || owner->uid != 501 || !directory.sameDirectory(key)) return {EACCES_, true};
+                auto handle = tccHandles.next++;
+                if (!copyOut(q.out, &handle, sizeof handle)) return {EFAULT_, true};
+                posterHandles.emplace(handle, directory);
+                if (ports.trace) std::fprintf(stderr, " poster-directory=consumed");
+                return {0};
             }
             auto handle = tccHandles.accept(grant);
             if (!copyOut(q.out, &handle, sizeof handle)) {
@@ -781,7 +863,7 @@ class Process {
         if (op == 7) {
             uint64_t q[3]{};
             if (!copyIn(address, q, sizeof q)) return {EFAULT_, true};
-            if (q[1] || q[2] || !tccHandles.release(q[0])) return {EINVAL_, true};
+            if (q[1] || q[2] || (!posterHandles.erase(q[0]) && !tccHandles.release(q[0]))) return {EINVAL_, true};
             return {0};
         }
         return {ENOSYS_, true};
@@ -821,7 +903,7 @@ class Process {
         if (std::memcmp(policy, "Sandbox", sizeof policy)) return {ENOSYS_, true};
         if (named) return namedSandbox(a[1], a[2]);
         if (extension) {
-            auto result = tccExtension(a[1], a[2]);
+            auto result = sandboxExtension(a[1], a[2]);
             if (system_process::bootMetrics() && (tccProfileAvailable || !result.error))
                 std::fprintf(stderr, "tcc-extension pid=%u operation=%u errno=%u\n", ports.selfPid,
                              unsigned(a[1]), result.error ? unsigned(result.value) : 0);
