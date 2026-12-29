@@ -56,49 +56,6 @@ fn record_poll(pid: u32, names: usize, pending: usize, start: Instant, locked: I
     });
 }
 
-// Retain only the query and a permutation, never a right, port or result.
-// A task may change rights between identical polls, including across exec.
-#[derive(Default)]
-pub(super) struct PollOrder {
-    names: Vec<u32>,
-    order: Vec<usize>,
-}
-
-impl PollOrder {
-    #[inline(never)]
-    fn lookup<'a>(slot: &mut Option<Box<Self>>, space: &'a Space, names: &[u32]) -> Option<Vec<Option<&'a Right>>> {
-        // Avoid scanning large sparse spaces or sorting one-off queries.
-        if space.names.len() > names.len() * 2 {
-            return None;
-        }
-        let cache = slot.get_or_insert_with(Default::default);
-        if cache.names != names {
-            cache.names.clear();
-            cache.names.extend_from_slice(names);
-            cache.order.clear();
-            return None;
-        }
-        if cache.order.is_empty() {
-            cache.order.extend(0..names.len());
-            cache.order.sort_unstable_by_key(|&i| names[i]);
-        }
-        // Walk the current namespace once, keeping the cursor on a match
-        // for repeated names. Restore caller order before handling watches.
-        let mut rights = vec![None; names.len()];
-        let mut entries = space.names.range(names[cache.order[0]]..);
-        let mut current = entries.next();
-        for &i in &cache.order {
-            while current.is_some_and(|(&n, _)| n < names[i]) {
-                current = entries.next();
-            }
-            if let Some((&n, right)) = current && n == names[i] {
-                rights[i] = Some(right);
-            }
-        }
-        Some(rights)
-    }
-}
-
 impl Kernel {
     fn validate_boot_audit(state: &State, audit: BootAudit) -> Kr<()> {
         if !(1..=i32::MAX as u32).contains(&audit.pid)
@@ -270,10 +227,9 @@ impl Kernel {
         let mut rows = vec![[0, 0]; names.len()];
         let mut watches = Vec::new();
         let start = poll_start();
-        let mut guard = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let locked = start.map(|_| Instant::now());
-        let state = &mut *guard;
-        let task = state.tasks.get_mut(&t)
+        let task = state.tasks.get(&t)
             .filter(|t| t.boot_system && t.boot_audit.is_some())
             .ok_or(INVALID_RIGHT)?;
         if state.stopped {
@@ -282,17 +238,8 @@ impl Kernel {
         let pid = task.boot_audit.unwrap().pid;
         let mut no_senders = BTreeSet::new();
         let mut pending = Vec::new();
-        let rights = if names.len() >= 128 {
-            PollOrder::lookup(&mut task.poll_order, &task.space, names)
-        } else {
-            None
-        };
         for (i, (&name, &flag)) in names.iter().zip(flags).enumerate() {
-            let right = match &rights {
-                Some(batch) => batch[i],
-                None => task.space.get(name).ok(),
-            };
-            let Some(right) = right else { continue };
+            let Ok(right) = task.space.get(name) else { continue };
             if flag >= 2 {
                 rows[i][0] = right.type_bits();
                 // A send right can observe readiness, never a remote queue
@@ -336,7 +283,7 @@ impl Kernel {
             state.exclude_task_senders(&mut no_senders);
         }
         let end = checked.map(|_| Instant::now());
-        drop(guard);
+        drop(state);
         if let (Some(start), Some(locked), Some(checked), Some(end)) = (start, locked, checked, end) {
             record_poll(pid, names.len(), pending.len(), start, locked, checked, end);
         }
@@ -400,70 +347,4 @@ fn public_dispatch_rejects_private_boot_requests() {
     assert_eq!(kernel.boot_statuses(parent, &[]), Err(INVALID_VALUE));
     assert_eq!(kernel.boot_statuses(parent, &[service; BOOT_STATUS_LIMIT + 1]), Err(INVALID_VALUE));
     kernel.detach(child);
-}
-
-#[test]
-fn large_boot_polls_keep_input_order_and_use_live_rights() {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::Threading::CreateEventW;
-    let kernel = Arc::new(Kernel::default());
-    let mut root = Client::local(kernel.clone());
-    let (_, task) = root.local_task().unwrap();
-    kernel.bind_boot_audit(task, BootAudit { pid: 1, uid: 0, gid: 0, version: 1 }).unwrap();
-    let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
-    assert!(!event.is_null());
-    kernel.boot_wake(task, 1, 1, unsafe { OwnedHandle::from_raw_handle(event) }).unwrap();
-
-    let compare = |names: &[u32], flags: &[u32]| {
-        let before = kernel.boot_poll(task, names, flags).unwrap();
-        let expected: Vec<_> = names.chunks(17).zip(flags.chunks(17))
-            .flat_map(|(n, f)| kernel.boot_poll(task, n, f).unwrap()).collect();
-        assert_eq!(before, expected);
-        for _ in 0..3 {
-            assert_eq!(kernel.boot_poll(task, names, flags).unwrap(), expected);
-        }
-    };
-    let mut ports = Vec::new();
-    for len in [256, 1024, BOOT_POLL_LIMIT] {
-        while ports.len() < len {
-            let name = root.allocate(1).unwrap();
-            if ports.len() % 13 == 0 {
-                assert_eq!(root.insert(name, name, 20), 0);
-                assert_eq!(root.set_qlimit(name, 1), 0);
-                let bytes = [19u32, 24, name, 0, 0, 41].into_iter().flat_map(u32::to_le_bytes).collect();
-                let packet = Packet { bytes, ..Default::default() };
-                assert_eq!(root.code(Request::Send(packet, Some(0), false)), 0);
-            }
-            ports.push(name);
-        }
-        let mut names: Vec<_> = (0..len).map(|i| ports[(i * 37) % len]).collect();
-        let mut flags: Vec<_> = (0..len).map(|i| (i % 4) as u32).collect();
-        let victim = ports[0];
-        names[..6].copy_from_slice(&[victim, victim, victim, victim, 0, u32::MAX]);
-        compare(&names, &flags);
-        names.reverse();
-        compare(&names, &flags);
-        flags.rotate_left(1);
-        compare(&names, &flags);
-        if len != BOOT_POLL_LIMIT { continue; }
-
-        assert_eq!(root.deallocate(victim), 0);
-        compare(&names, &flags);
-        assert_eq!(root.destroy(victim), 0);
-        compare(&names, &flags);
-        let replacement = root.allocate(1).unwrap();
-        assert_eq!(root.insert(victim, replacement, 16), 0);
-        compare(&names, &flags);
-
-        // Leave one global watch slot. The higher name appears first on purpose.
-        names[..2].copy_from_slice(&[ports[26], ports[13]]);
-        flags.fill(2);
-        compare(&names, &flags);
-        kernel.state.lock().unwrap().send_watches.extend((1..4096).map(|i| (Id::MAX - i, BTreeMap::new())));
-        flags[..2].fill(BOOT_SEND_WATCH);
-        for _ in 0..3 {
-            let rows = kernel.boot_poll(task, &names, &flags).unwrap();
-            assert_eq!([rows[0][1], rows[1][1]], [2, 0]);
-        }
-    }
 }
