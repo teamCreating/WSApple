@@ -2385,10 +2385,14 @@ def lock_system_data(data):
         handle.close()
 
 
-def seed_skip_setup_prefs(root, data):
-    """Seed only minimal Setup completion and migration records without altering lock screen, language or rendering."""
+_BUDDY_PREFS = "mobile/Library/Preferences/com.apple.purplebuddy.plist"
+_MIGRATION_PREFS = "mobile/Library/Preferences/com.apple.migration.plist"
+_SPRINGBOARD_PREFS = "Managed Preferences/mobile/com.apple.springboard.plist"
+
+
+def _setup_preferences(root, *, home=False):
     prefs = {
-        "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
+        _BUDDY_PREFS: {
             "SetupDone": True,
             "SetupFinishedAllSteps": True,
             "SetupState": "SetupUsingAssistant",
@@ -2397,12 +2401,15 @@ def seed_skip_setup_prefs(root, data):
             "setupMigratorVersion": 13,
         },
     }
+    if home:
+        prefs[_BUDDY_PREFS].update(ForceNoBuddy=True, HSA2UpgradeMiniBuddy3Ran=True,
+                                   PaymentMiniBuddy4Ran=True, Language="en-US", Locale="en_US")
     system_version = root / "System/Library/CoreServices/SystemVersion.plist"
     if system_version.is_file():
         with system_version.open("rb") as stream:
             build_version = plistlib.load(stream).get("ProductBuildVersion")
         if isinstance(build_version, str) and build_version:
-            prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
+            prefs[_MIGRATION_PREFS] = {
                 "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
                 "DMUserDataDisposition": {
                     "EraseIsRapidReturnToService": False,
@@ -2411,6 +2418,29 @@ def seed_skip_setup_prefs(root, data):
                 },
                 "LastSystemVersion": build_version,
             }
+    return prefs
+
+
+def seed_idroid_home(root, data):
+    """Mirror iPhone fwprep's completed Setup and managed SpringBoard defaults."""
+    import idroid_services
+    prefs = _setup_preferences(root, home=True)
+    buddy = prefs[_BUDDY_PREFS]
+    # Migrators may rewrite Setup's completion flags. Keep an existing locale
+    # and migration history when upgrading a marked volume via the daily launcher.
+    locale = {key: buddy.pop(key) for key in ("Language", "Locale")}
+    idroid_services.merge_preferences(data, _BUDDY_PREFS, buddy, defaults=locale)
+    if _MIGRATION_PREFS in prefs:
+        idroid_services.merge_preferences(data, _MIGRATION_PREFS, prefs[_MIGRATION_PREFS], create_only=True)
+    idroid_services.merge_preferences(data, _SPRINGBOARD_PREFS, {
+        "SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True,
+    })
+    return sorted([*prefs, _SPRINGBOARD_PREFS])
+
+
+def seed_skip_setup_prefs(root, data):
+    """Minimal full-profile Setup completion, without lock screen or rendering changes."""
+    prefs = _setup_preferences(root)
     for relative, payload in prefs.items():
         destination = data / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -2445,7 +2475,7 @@ def main(argv=None):
     parser.add_argument("--host-model", type=str.strip, help="Windows machine label for the report")
     parser.add_argument("--guest-model", type=str.strip, help="iOS device and board label for the report")
     parser.add_argument("--boot-mode", choices=("manual", "skip-setup", "reuse-data"),
-                        help="first-boot manual, minimal first-boot skip-setup, or daily reuse-data cold boot")
+                        help="manual Setup, skip-setup (default for iDroid), or reuse-data without re-seeding")
     parser.add_argument("--data-dir", type=Path,
                         help="existing guest data volume to reuse (required for --boot-mode reuse-data)")
     parser.add_argument("--fresh-data-dir", type=Path,
@@ -2475,7 +2505,7 @@ def main(argv=None):
     parser.add_argument("--prepare-user-dirs", action="store_true",
                         help="create empty home and session directories for guest-generated test data")
     parser.add_argument("--prepare-bgra8", action="store_true",
-                        help="disable deep framebuffer on the new data volume without skipping Setup")
+                        help="disable deep framebuffer without changing the selected boot mode")
     parser.add_argument("--prepare-home-prefs", action="store_true",
                         help="diagnostic only: seed purplebuddy and SpringBoard managed preferences to boot directly "
                              "to the Home Screen with 8-bit BGRA framebuffer")
@@ -2495,6 +2525,8 @@ def main(argv=None):
         args.service_profile = "full" if args.disable_missing_jobs else "idroid"
     if args.service_profile == "idroid" and args.disable_missing_jobs:
         parser.error("--service-profile idroid cannot be combined with --disable-missing-jobs")
+    if args.service_profile == "idroid" and args.boot_mode is None and not args.prepare_home_prefs:
+        args.boot_mode = "skip-setup"
     if args.host_model == "" or args.guest_model == "":
         parser.error("model labels cannot be blank")
     if args.boot_clock_divisor and len(args.boot_clock_divisor) > 1:
@@ -2577,7 +2609,7 @@ def main(argv=None):
               "idleExitRequests": 0, "idleExitReaps": [], "ignoredServiceOverrides": [],
               "timedOut": False, "disableMissingJobs": args.disable_missing_jobs, "disabledJobs": {},
               "preparedLogDirs": [], "preparedUserDirs": [], "preparedHomePrefs": False,
-              "preparedSkipSetup": False, "skipSetupPrefs": [],
+              "preparedSkipSetup": False, "preparedIdroidHome": False, "skipSetupPrefs": [],
               "ipaQueue": {"present": False, "envId": None, "pendingInstallCount": 0,
                            "pendingUninstallCount": 0, "hasPendingIpa": False},
               "targetImagesVerified": False, "serviceReadiness": "unverified", "firstFrame": "unverified",
@@ -2626,43 +2658,12 @@ def main(argv=None):
                 if not args.prepare_home_prefs:
                     note = "Diagnostic 8-bit display preference CAEnableDeepFramebuffer=false."
                     report["limitation"] = f"{report['limitation']} {note}" if "limitation" in report else note
-            if args.boot_mode == "skip-setup":
+            if args.boot_mode == "skip-setup" and args.service_profile == "full":
                 report["skipSetupPrefs"] = seed_skip_setup_prefs(root, data)
                 report["preparedSkipSetup"] = True
             if args.prepare_home_prefs:
-                prefs = {
-                    "mobile/Library/Preferences/com.apple.purplebuddy.plist": {
-                        "SetupDone": True,
-                        "SetupFinishedAllSteps": True,
-                        "SetupState": "SetupUsingAssistant",
-                        "SetupVersion": 11,
-                        "ForceNoBuddy": True,
-                        "SetupLastExit": datetime(2026, 12, 1, 0, 0, 0),
-                        "setupMigratorVersion": 13,
-                        "HSA2UpgradeMiniBuddy3Ran": True,
-                        "PaymentMiniBuddy4Ran": True,
-                        "Language": "en-US",
-                        "Locale": "en_US",
-                    },
-                    "Managed Preferences/mobile/com.apple.springboard.plist": {
-                        "SBDontLockEver": True,
-                        "SBDisallowGlassTime": True,
-                    },
-                }
-                system_version = root / "System/Library/CoreServices/SystemVersion.plist"
-                if system_version.is_file():
-                    with system_version.open("rb") as stream:
-                        build_version = plistlib.load(stream).get("ProductBuildVersion")
-                    if isinstance(build_version, str) and build_version:
-                        prefs["mobile/Library/Preferences/com.apple.migration.plist"] = {
-                            "DMLastMigrationResults": {"buildVersion": build_version, "success": True},
-                            "DMUserDataDisposition": {
-                                "EraseIsRapidReturnToService": False,
-                                "SyntheticDidUpgrade": False,
-                                "buildVersion": build_version,
-                            },
-                            "LastSystemVersion": build_version,
-                        }
+                prefs = _setup_preferences(root, home=True)
+                prefs[_SPRINGBOARD_PREFS] = {"SBDontLockEver": True, "SBDisallowGlassTime": True}
                 for relative, payload in prefs.items():
                     destination = data / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -2685,6 +2686,9 @@ def main(argv=None):
             report["disabledJobs"] = configure_services(root, data, args.service_profile, reuse_data)
             if args.service_profile == "idroid":
                 import idroid_services
+                if args.boot_mode == "skip-setup":
+                    report["skipSetupPrefs"] = seed_idroid_home(root, data)
+                    report["preparedSkipSetup"] = report["preparedIdroidHome"] = True
                 if not reuse_data and not report["preparedBGRA8"]:
                     report["preparedBGRA8"] = idroid_services.seed_display_preferences(data)
                 report["servicePlan"] = idroid_services.compile_plan(root, folder)

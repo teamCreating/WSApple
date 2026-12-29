@@ -1736,7 +1736,41 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(checked["idleExitReaps"][0]["pid"], 44)
         self.assertEqual(checked["ignoredServiceOverrides"], ["com.apple.DumpPanic"])
 
-    def test_idroid_profile_is_separate_from_setup_and_signed_registry(self):
+    def test_idroid_defaults_to_home_without_diagnostic_overrides(self):
+        config = self.root / "System/Library/xpc/launchd.plist"
+        config.parent.mkdir(parents=True)
+        config.write_bytes(plistlib.dumps({"LaunchDaemons": {
+            "pfd": {"Label": "com.apple.pfd", "Program": "/usr/libexec/pfd"},
+        }}))
+        version = self.root / "System/Library/CoreServices/SystemVersion.plist"
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
+        code, report = self.run_collector(default_profile=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["bootMode"], "skip-setup")
+        self.assertTrue(report["preparedSkipSetup"] and report["preparedIdroidHome"])
+        self.assertTrue(report["preparedBGRA8"])
+        self.assertFalse(report["preparedHomePrefs"])
+        data = self.evidence / "var"
+        prefs = data / "mobile/Library/Preferences"
+        buddy = plistlib.loads((prefs / "com.apple.purplebuddy.plist").read_bytes())
+        for key in ("SetupDone", "SetupFinishedAllSteps", "ForceNoBuddy",
+                    "HSA2UpgradeMiniBuddy3Ran", "PaymentMiniBuddy4Ran"):
+            self.assertIs(buddy[key], True)
+        self.assertEqual((buddy["Language"], buddy["Locale"]), ("en-US", "en_US"))
+        self.assertEqual(buddy["setupMigratorVersion"], 13)
+        migration = plistlib.loads((prefs / "com.apple.migration.plist").read_bytes())
+        self.assertEqual(migration["LastSystemVersion"], "24C69")
+        springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
+        self.assertEqual(plistlib.loads(springboard.read_bytes()),
+                         {"SBDontLockEver": True, "SBDisableHomeButtonDoublePress": True})
+        self.assertFalse((data / "preferences/FeatureFlags/Domain/IconServices.plist").exists())
+        direct = self.folder / "daily"
+        idroid_services.prepare_session(self.root, direct, self.folder / "daily.tsv")
+        for path in report["skipSetupPrefs"]:
+            self.assertEqual((data / path).read_bytes(), (direct / path).read_bytes())
+
+    def test_idroid_explicit_manual_and_reuse_preserve_setup_and_signed_registry(self):
         config = self.root / "System/Library/xpc/launchd.plist"
         config.parent.mkdir(parents=True)
         raw = plistlib.dumps({"LaunchDaemons": {
@@ -1748,6 +1782,7 @@ class BootEvidence(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(report["serviceProfile"], "idroid")
         self.assertFalse(report["preparedSkipSetup"] or report["preparedHomePrefs"])
+        self.assertFalse(report["preparedIdroidHome"])
         self.assertEqual(set(report["disabledJobs"]), {"com.apple.pfd", "com.apple.wifip2pd"})
         data = self.evidence / "var"
         self.assertTrue(report["preparedBGRA8"])
@@ -1774,6 +1809,9 @@ class BootEvidence(unittest.TestCase):
                                           default_profile=True)
         self.assertEqual(code, 0)
         self.assertFalse(reused["preparedBGRA8"])
+        self.assertFalse(reused["preparedIdroidHome"])
+        self.assertFalse((data / "mobile/Library/Preferences/com.apple.purplebuddy.plist").exists())
+        self.assertFalse((data / "Managed Preferences/mobile/com.apple.springboard.plist").exists())
         self.assertEqual(display.read_bytes(), old)
         overrides.write_bytes(plistlib.dumps({}))
         with self.assertRaises(ValueError):
@@ -1806,11 +1844,25 @@ class BootEvidence(unittest.TestCase):
         display = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
         self.assertEqual(plistlib.loads(display.read_bytes()), {"CAEnableDeepFramebuffer": False})
         display.write_bytes(plistlib.dumps({"custom": "value"}))
+        buddy = data / "mobile/Library/Preferences/com.apple.purplebuddy.plist"
+        buddy.write_bytes(plistlib.dumps({"SetupDone": False, "Language": "zh-Hans", "Locale": "zh_CN"}))
+        springboard = data / "Managed Preferences/mobile/com.apple.springboard.plist"
+        springboard.write_bytes(plistlib.dumps({"custom": "keep"}))
+        migration = buddy.with_name("com.apple.migration.plist")
+        previous = plistlib.dumps({"LastSystemVersion": "prior"})
+        migration.write_bytes(previous)
         db = data / "db/com.apple.xpc.launchd/disabled.plist"
         before = plistlib.loads(db.read_bytes())
         db.write_bytes(plistlib.dumps({**before, "com.apple.cloudd": True, "custom": True}))
         second = self.folder / "next.tsv"
         prepare(self.root, data, second)
+        updated = plistlib.loads(buddy.read_bytes())
+        self.assertTrue(updated["SetupDone"] and updated["ForceNoBuddy"])
+        self.assertEqual((updated["Language"], updated["Locale"]), ("zh-Hans", "zh_CN"))
+        managed = plistlib.loads(springboard.read_bytes())
+        self.assertIs(managed["SBDontLockEver"], True)
+        self.assertEqual(managed["custom"], "keep")
+        self.assertEqual(migration.read_bytes(), previous)
         self.assertEqual(plistlib.loads(display.read_bytes()), {"custom": "value", "CAEnableDeepFramebuffer": False})
         self.assertTrue(display.read_bytes().startswith(b"<?xml"))
         self.assertEqual(policy.read_bytes(), second.read_bytes())

@@ -4142,3 +4142,9 @@ test_boot_timing 20 项通过。用第 150 轮留存的完整低频记录回放�
 - 第 216 轮 SpringBoard 在约 306.64 秒查找 com.apple.sessionservices 后向端口 47703 发出 216 字节的同步请求，主线程直至退出才收到端口销毁通知。提供该服务的 liveactivitiesd 被按 xpc event 延后 115 次。第 215 轮同类同步请求收到 liveactivitiesd 的真实回复。现仅在准备延后时核对本次 posix_spawn 已验证的受监视端口，检查本地队列及会话中的队列深度。若已有消息则放行当次启动，保留消息、顺序和审计身份，不放宽禁用项。Phase 5A 新增 servicePolicyDemand 计数。没有把特定服务设为常驻。
 - x64 系统 GPU 构建、24C69 静态检查、服务策略、签名、原生内存、端口、跨进程队列、81 项 Phase 5A、84 项 boot、2 项入口和 1 项模块离线测试通过。独立 GPU Worker 在同目录查找及显式路径下通过。IOSurface、BootPanel、DirectComposition 测试验证了 D3D12 GPU 提交、CPU 回退和切回 GPU。编译中仍有既有的 imeCaret 初始化及 Winsock 头文件顺序警告。图形测试有颜色转换精度提示。
 - 只读取既有启动证据，未启动 iOS，未改动第 216 轮数据卷。尚未通过完整启动确认 SpringBoard 的真实首帧、Setup 或交互。
+
+## 2026-12-30 00:04:22 UTC+08:00 | P2 · iDroid 默认跳过 Setup 并关闭客体锁屏
+
+- 日常启动和 Phase 5A 新卷共用 iDroid 的主屏偏好。将 Setup 标记为已完成，设置 ForceNoBuddy，按固件版本补充迁移记录，通过托管 SpringBoard 偏好设置 SBDontLockEver 和 SBDisableHomeButtonDoublePress。保留原版 SpringBoard 的主屏启动流程，不更改签名固件或 Windows 锁屏。
+- 日常入口复用已标记的独立卷时同步上述标记，保留原语言、地区、迁移历史和其他偏好。新卷采用 iDroid 的 en-US 和 en_US。保留 Phase 5A 显式 manual、只读 reuse-data 和 full 原有行为。未默认启用主屏诊断选项。
+- 82 项 Phase 5A 和 15 项启动验收离线测试通过。在临时目录用 24C69 固件清单连续准备两次，Setup、迁移、SpringBoard 和显示偏好逐字节一致。未做冷启动，主屏实际显示和交互尚未验证。

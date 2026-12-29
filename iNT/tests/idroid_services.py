@@ -2,7 +2,7 @@
 """iPhone job policy from tiann/iDroid tools/fwprep/{launchd,data}.go.
 
 Compile a host service plan independently of the firmware's signed cache.
-Service overrides and display preferences belong on the guest data volume.
+Service overrides and first-boot preferences belong on the guest data volume.
 """
 from copy import deepcopy
 import json
@@ -65,32 +65,40 @@ def disabled_database(previous):
     return result
 
 
-def seed_display_preferences(data):
-    """iDroid seedManagedGlobalPrefs. The system display accepts 8-bit BGRA."""
-    path = data / "Managed Preferences/mobile/.GlobalPreferences.plist"
+def merge_preferences(data, relative, values, *, defaults=None, create_only=False):
+    """Update only owned settings on an isolated, locked iDroid data volume."""
+    path = data / relative
     if not path.resolve().is_relative_to(data.resolve()):
-        raise ValueError("managed display preferences outside the data volume")
+        raise ValueError(f"preferences outside the data volume: {relative}")
     prefs = {}
     fmt = plistlib.FMT_BINARY
     if os.path.lexists(path):
         if not path.is_file() or path.stat().st_size > 4 << 20:
-            raise ValueError("invalid managed display preferences")
+            raise ValueError(f"invalid preferences: {relative}")
+        if create_only:
+            return False
         content = path.read_bytes()
         prefs = plistlib.loads(content)
         if not isinstance(prefs, dict):
-            raise ValueError("managed display preferences must be a dictionary")
-        if "CAEnableDeepFramebuffer" in prefs:
-            return False
+            raise ValueError(f"preferences must be a dictionary: {relative}")
         if not content.startswith(b"bplist00"):
             fmt = plistlib.FMT_XML
-    prefs["CAEnableDeepFramebuffer"] = False
-    payload = plistlib.dumps(prefs, fmt=fmt, sort_keys=False)
+    updated = {**(defaults or {}), **prefs, **values}
+    if updated == prefs and all(type(prefs[key]) is type(value) for key, value in values.items()):
+        return False
+    payload = plistlib.dumps(updated, fmt=fmt, sort_keys=False)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=path.parent) as folder:
         temporary = Path(folder) / path.name
         temporary.write_bytes(payload)
         temporary.replace(path)
     return True
+
+
+def seed_display_preferences(data):
+    """iDroid seedManagedGlobalPrefs. The system display accepts 8-bit BGRA."""
+    return merge_preferences(data, "Managed Preferences/mobile/.GlobalPreferences.plist", {},
+                             defaults={"CAEnableDeepFramebuffer": False})
 
 
 def compile_plan(root, folder):
@@ -161,7 +169,7 @@ def compile_plan(root, folder):
 
 def prepare_session(root, data, policy):
     """Prepare the direct launcher without keeping a Python supervisor alive."""
-    from phase5a import configure_services, lock_system_data
+    from phase5a import configure_services, lock_system_data, seed_idroid_home
     root, data, policy = root.resolve(), data.resolve(), policy.absolute()
     if data.is_relative_to(root) or root.is_relative_to(data):
         raise ValueError("iDroid data must be separate from the firmware")
@@ -176,6 +184,7 @@ def prepare_session(root, data, policy):
         data.mkdir(parents=True, exist_ok=True)
         reuse = any(data.iterdir())
         configure_services(root, data, "idroid", reuse)
+        seed_idroid_home(root, data)
         seed_display_preferences(data)
         if reuse:
             # Like fwprep job, remove obsolete overrides on the marked iDroid

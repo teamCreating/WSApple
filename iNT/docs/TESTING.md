@@ -105,9 +105,11 @@ $guestModel = Read-Host 'Guest device, board and iOS build'
 | 按需处理 | 534 | 保留 Mach 服务，移除主动触发，weatherd 和 osanalyticshelper 保留 LaunchEvents |
 | 移除 | 163 | 清单有 163 个独立标签，命中 161 个，两个标签各有两条记录 |
 
-日常启动默认使用 iDroid。给 `./wsapple.ps1 ios --boot` 追加 `--sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。启动前的 Python 进程写入 `disabled.plist` 和迁移标记，清理旧版禁用项后退出。服务配置不设置 Setup 完成状态，也不安装 Android 专用服务。192 仅为该设备的测试预算。
+日常启动默认使用 iDroid。给 `./wsapple.ps1 ios --boot` 追加 `--sysroot $bootRoot --system-data $idroidData --boot-process-limit 192`。首次使用新路径或空目录，后续只能复用已标记的独立卷。192 仅为该设备的测试预算。
 
-Phase 5A 采集也默认使用 iDroid。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。`--boot-mode reuse-data` 对启动配置只做核对。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
+iDroid 默认跳过 Setup，关闭客体锁屏，由 SpringBoard 直接进入主屏幕。准备器在独立数据卷写入 `com.apple.purplebuddy.plist` 的完成标记和 `ForceNoBuddy`，在 `Managed Preferences/mobile/com.apple.springboard.plist` 设置 `SBDontLockEver`。日常入口会同步这些标记，保留已有语言、地区和迁移记录。新卷默认使用 `en-US` 和 `en_US`。这些设置不影响 Windows 锁屏。
+
+Phase 5A 新卷也默认使用 iDroid 和 `skip-setup`。核对报告中的 `preparedIdroidHome` 和 `preparedSkipSetup` 可确认偏好已准备，实际显示仍需查看窗口。需要测试设置向导时，给 `phase5a.py` 指定 `--boot-mode manual`。`--boot-mode reuse-data` 只核对配置，不补写偏好。完整服务卷和完整服务验收请在启动器或 `phase5a.py` 中指定 `--service-profile full`，或在 `./test.ps1 -Suite Phase5A-iOS` 采集时指定 `-ServiceProfile full`。精简配置不参与完整服务验收。显式的 `--disable-missing-jobs` 仍使用独立诊断清单，不能与显式的 `--service-profile idroid` 混用。
 
 iDroid 新卷在 `Managed Preferences/mobile/.GlobalPreferences.plist` 中设置 `CAEnableDeepFramebuffer=false`，让 Core Animation 使用显示出口支持的 BGRA8。日常入口复用已标记的旧卷时只补缺少的键，保留已有选择和其他偏好。Phase 5A 的 `reuse-data` 不修改显示偏好。此设置独立于跳过 Setup 和主屏诊断。
 
