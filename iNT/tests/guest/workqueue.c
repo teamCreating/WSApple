@@ -172,9 +172,24 @@ int main(void) {
     static Event loop = {.filter = -17, .flags = add | enable,
                          .qos = 0x8ff, .fflags = 0x111, .ext = {0, 0, 1, 1}};
     loop.ident = loop.ext[1] = (word)&state;
+    // Register the workloop before delivering the event. The binding,
+    // including EV_ERROR receipts, uses the original worker and TLS.
+    unsigned limited[9] = {36, 7, (unsigned)loop.ident, (unsigned)(loop.ident >> 32), 56, 2, 0, 1};
+    if (call(530, 1, 0, (word)limited, 36, 0, 0) != -22) return 25;
+    limited[6] = 101;
+    if (call(530, 1, 0, (word)limited, 36, 0, 0) != -22) return 26;
+    limited[6] = 50;
+    limited[7] = 0;
+    if (call(530, 1, 0, (word)limited, 36, 0, 0) != -22) return 27;
+    limited[7] = 0x1000000;
+    if (call(530, 1, 0, (word)limited, 36, 0, 0) != -22) return 28;
+    limited[7] = 1;
+    if (call(530, 1, 0, (word)limited, 36, 0, 0) ||
+        call(530, 1, 0, (word)limited, 36, 0, 0) != -17) return 29;
     if (call8(375, loop.ident, (word)&loop, 1, (word)&result, 1, 0, 0, 0x403) || loops) return 18;
     state = 1;
     if (call8(375, loop.ident, (word)&loop, 1, (word)&result, 1, 0, 0, 0x403) || loops != 1 || receipts != 3) return 19;
+    if (call(530, 2, 0, (word)limited, 36, 0, 0)) return 30;
     // Neither spin loop issues a syscall. Both contexts must get a time slice.
     if (work(0x20, 0, 1, 0x8ff) || phase != 1) return 20;
     phase = 2;

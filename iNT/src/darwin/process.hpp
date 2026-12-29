@@ -3997,6 +3997,11 @@ public:
                 [](const auto& t) { return t.tsd != 0; }) >= membership.threadLimit;
     }
     bool workPending() { return (!atThreadLimit() || idleWorkers) && work.pending(*this); }
+    bool beginWorkSlice() { return work.beginSlice(current); }
+    void endWorkSlice() { work.endSlice(current); }
+    bool canResume(size_t index, std::chrono::steady_clock::time_point& wake) {
+        return !suspended(index) && work.eligible(index, wake);
+    }
     auto nextTimer() const { return std::min(work.nextTimer(), ports.nextTimer()); }
     size_t idleWorkers = 0;
     bool workerReturned() {

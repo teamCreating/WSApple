@@ -121,6 +121,26 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkWorkloopBudget() {
+    using namespace std::chrono;
+    using Time = steady_clock::time_point;
+    const Time start = Time{} + seconds(5);
+    WorkloopCpuBudget budget(25, 2, start);
+    require(budget.interval == seconds(2) && budget.allowance == milliseconds(500));
+    auto wake = Time::max();
+    budget.charge(milliseconds(300), start + milliseconds(300));
+    require(budget.ready(start + seconds(1), wake) && wake == Time::max());
+    budget.charge(milliseconds(210), start + milliseconds(1210));
+    require(!budget.ready(start + milliseconds(1210), wake) && wake == start + seconds(2));
+    auto earlier = start + milliseconds(1500);
+    require(!budget.ready(start + milliseconds(1250), earlier) && earlier == start + milliseconds(1500));
+    require(budget.ready(wake, wake) && budget.used == milliseconds(0));
+    budget.charge(milliseconds(40), start + milliseconds(4010));
+    require(budget.used == milliseconds(10) && budget.refill == start + seconds(6));
+    require(budget.ready(start + seconds(101), wake) && budget.refill == start + seconds(102));
+    require(budget.used == milliseconds(0));
+}
+
 static void checkIdlePeerExit(const Image& image, Bytes bytes) {
     using namespace idroid::gen;
     using namespace std::chrono;
@@ -2860,6 +2880,7 @@ int main(int argc, char** argv) {
     checkShortCopies(image, bytes, false);
     checkAdvice(image, bytes, false);
     checkKernelEvents(image, bytes);
+    checkWorkloopBudget();
     checkIdlePeerExit(image, bytes);
     checkNoFollowStat(image, bytes);
     checkSystemAttributes(image, bytes);

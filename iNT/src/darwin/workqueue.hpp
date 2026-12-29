@@ -9,7 +9,7 @@
 #include "kernel/commpage.h"
 #include <list>
 #include <optional>
-#include <set>
+#include <map>
 #include <utility>
 
 namespace iuwp {
@@ -30,6 +30,41 @@ struct MemoryPressure {
         MEMORYSTATUSEX info{};
         info.dwLength = sizeof info;
         return GlobalMemoryStatusEx(&info) ? level(info.ullAvailPhys, info.ullTotalPhys, previous) : previous;
+    }
+};
+
+// XNU workq_thread_reset_cpupercent installs a blocking limit on the
+// worker for one binding. Its trp_refillms value is multiplied by
+// NSEC_PER_SEC in pthread_workqueue.c, despite the field's name.
+struct WorkloopCpuBudget {
+    using Clock = std::chrono::steady_clock;
+    using Time = Clock::time_point;
+    using Duration = Clock::duration;
+    Duration interval, allowance, used{};
+    Time refill;
+    WorkloopCpuBudget(unsigned percent, unsigned seconds, Time now)
+        : interval(guestDelay(now, uint64_t(seconds) * 1'000'000'000)),
+          allowance(interval / 100 * percent), refill(now + interval) {}
+
+    void refresh(Time now) {
+        if (now < refill || refill == Time::max()) return;
+        const auto left = interval - (now - refill) % interval;
+        refill = now + std::min(left, Time::max() - now);
+        used = {};
+    }
+    void charge(Duration cpu, Time now) {
+        if (now >= refill && refill != Time::max()) {
+            // At most the part of the slice in the new period can count.
+            cpu = std::min(cpu, (now - refill) % interval);
+            refresh(now);
+        }
+        used += std::min(cpu, allowance - used);
+    }
+    bool ready(Time now, Time& wake) {
+        refresh(now);
+        if (used < allowance) return true;
+        wake = std::min(wake, refill);
+        return false;
     }
 };
 
@@ -122,7 +157,20 @@ private:
     uint32_t managerPriority = 0;
 
     // An explicit workloop has a user reference even before the first note.
-    std::set<uint64_t> explicitLoops;
+    struct Limit { uint32_t percent, seconds; };
+    std::map<uint64_t, Limit> explicitLoops;
+    std::map<size_t, WorkloopCpuBudget> budgets;
+    Clock::duration sliceStart{};
+    // All translated threads share one host execution thread. Sample it
+    // only at slice boundaries of workers with an active CPU limit.
+    static Clock::duration threadTime() {
+        FILETIME created, exited, kernel, user;
+        if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user))
+            throw std::runtime_error("workloop CPU time unavailable");
+        auto ticks = [](FILETIME t) { return uint64_t(t.dwHighDateTime) << 32 | t.dwLowDateTime; };
+        return std::chrono::duration_cast<Clock::duration>(
+            std::chrono::nanoseconds((ticks(kernel) + ticks(user)) * 100));
+    }
     bool loopExists(uint64_t loop) const {
         return explicitLoops.contains(loop) ||
             std::any_of(notes.begin(), notes.end(), [&](auto& n) { return n.loop == loop; }) ||
@@ -143,8 +191,8 @@ private:
         if (a[3] < sizeof(v.version)) return {EINVAL_, true};
         if (!p.copyIn(a[2], &v, std::min<uint64_t>(wireSize, a[3]))) return {EFAULT_, true};
         if (v.version != a[3] || !v.id || v.id == UINT64_MAX) return {EINVAL_, true};
-        if (p.ports.trace) std::fprintf(stderr, " workloop(id=%llx flags=%x pri=%u policy=%u)",
-            (unsigned long long)v.id, v.flags, v.priority, v.policy);
+        if (p.ports.trace) std::fprintf(stderr, " workloop(id=%llx flags=%x pri=%u policy=%u cpu=%u refill=%u)",
+            (unsigned long long)v.id, v.flags, v.priority, v.policy, v.percent, v.refill);
         if (a[0] == 2) {
             if (explicitLoops.erase(v.id)) return {0};
             return {uint64_t(loopExists(v.id) ? EINVAL_ : ENOENT_), true};
@@ -154,11 +202,10 @@ private:
         if ((v.flags & 2) && v.policy != 1 && v.policy != 2 && v.policy != 4) return {EINVAL_, true};
         if ((v.flags & 4) && (!v.percent || v.percent > 100 || !v.refill || v.refill > 0xffffff))
             return {EINVAL_, true};
-        // The cooperative scheduler accepts priority/policy hints only.
-        if (v.flags & ~3u) return {ENOTSUP_, true};
+        if (v.flags & ~7u) return {ENOTSUP_, true};
         if (loopExists(v.id)) return {EEXIST_, true};
         if (explicitLoops.size() >= 4096) return {EAGAIN_, true};
-        explicitLoops.insert(v.id);
+        explicitLoops.emplace(v.id, (v.flags & 4) ? Limit{v.percent, v.refill} : Limit{});
         return {0};
     }
 
@@ -683,6 +730,23 @@ public:
         return e.filter == -8 && !(e.flags & (remove | vanished | eventError));
     }
     bool takeReturn() { return std::exchange(returning, false); }
+    bool beginSlice(size_t worker) {
+        if (budgets.empty() || !budgets.contains(worker)) return false;
+        sliceStart = threadTime();
+        return true;
+    }
+    void endSlice(size_t worker) {
+        if (budgets.empty()) return;
+        if (auto it = budgets.find(worker); it != budgets.end()) {
+            auto cpu = threadTime();
+            it->second.charge(cpu - std::min(cpu, sliceStart), Clock::now());
+        }
+    }
+    bool eligible(size_t worker, Time& wake) {
+        if (budgets.empty()) return true;
+        auto it = budgets.find(worker);
+        return it == budgets.end() || it->second.ready(Clock::now(), wake);
+    }
     template<class P>
     bool pending(P& p) { return opened && (stackReply || !requests.empty() || readyClass(p).priority); }
 
@@ -706,6 +770,11 @@ public:
         Request r{c == manager ? managerPriority : c | 0xffu, !loop && c == manager, {}, loop};
         r.events = collect(p, loop, c, 16);
         running.emplace(worker, Worker{r.priority, c, loop});
+        if (auto it = explicitLoops.find(loop); it != explicitLoops.end()) {
+            auto limit = it->second;
+            if (limit.percent && limit.percent < 100)
+                budgets.try_emplace(worker, limit.percent, limit.seconds, Clock::now());
+        }
         return r;
     }
 
@@ -878,6 +947,7 @@ public:
                     return {0}; // keep this bucket bound across the upcall
                 }
             }
+            budgets.erase(worker);
             running.erase(it);
             returning = true;
             return {0};

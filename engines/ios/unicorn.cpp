@@ -309,6 +309,7 @@ class Engine final : public Memory {
 
     uint64_t schedule() {
         using Clock = std::chrono::steady_clock;
+        process.endWorkSlice();
         auto reason = std::exchange(action, Switch::none);
         bool requeue = false;
         // Defer the save until we know whether another runnable thread won.
@@ -338,14 +339,18 @@ class Engine final : public Memory {
         if (requeue) ready.push_back(current);
         for (;;) {
             if (process.newPthread()) break;
-            const auto beforeWorkTimers = next;
+            auto beforeWorkTimers = next;
             if (runnable(idle) != idle.end()) {
                 if ((service || reason != Switch::rotate || process.nextTimer() <= Clock::now()) && process.workPending())
                     break;
                 // Sampling sockets and vnode watches advances their deadlines.
                 next = std::min(next, process.nextTimer());
             }
-            if (auto it = runnable(ready); it != ready.end()) {
+            auto it = std::find_if(ready.begin(), ready.end(), [&](size_t id) {
+                return process.canResume(id, beforeWorkTimers);
+            });
+            next = std::min(next, beforeWorkTimers);
+            if (it != ready.end()) {
                 if (live && *it != current) contexts[current].save(uc);
                 return resume(next, it, live && *it == current);
             }
@@ -387,6 +392,7 @@ class Engine final : public Memory {
         if (trace && !pthread) std::fprintf(stderr, "worker=%zu flags=%llx events=%llu\n", current,
             (unsigned long long)call.args[4], (unsigned long long)call.args[5]);
         quantumLeft = 65536;
+        process.beginWorkSlice();
         return call.pc;
     }
 
@@ -405,7 +411,8 @@ class Engine final : public Memory {
             setResult(*saved.resumed);
             saved.resumed.reset();
         }
-        quantumLeft = ready.empty() && next == Clock::time_point::max() ? 0 : 65536;
+        const bool limited = process.beginWorkSlice();
+        quantumLeft = !limited && ready.empty() && next == Clock::time_point::max() ? 0 : 65536;
         auto pc = reg(UC_ARM64_REG_PC);
         return saved.synchronization == process.synchronization() ? pc : process.restartPC(pc);
     }
