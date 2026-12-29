@@ -1931,11 +1931,83 @@ static void checkAdvice(const Image& image, Bytes bytes, bool measure) {
     advise(base, kPage, 7, EINVAL_);
 }
 
+static void checkShortCopies(const Image& image, Bytes bytes, bool measure) {
+    using namespace idroid::darwin;
+    using namespace idroid::gen;
+    WindowsMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {});
+    const uint64_t pages = measure ? 4096 : 16;
+    auto mapping = process.syscall(B_mmap, {0, pages * kPage, 3, 0x1002, UINT64_MAX});
+    require(!mapping.error);
+    auto base = mapping.value, next = base + kPage;
+    auto fault = [](Result result) { require(result.error && result.value == EFAULT_); };
+    auto clock = [&](uint64_t addr) { return process.syscall(B_gettimeofday, {addr, 0, 0}); };
+    require(!clock(base).error);
+    require(!clock(next - 16).error);
+    require(!clock(next - 8).error);
+    require(!process.syscall(B_mprotect, {next, kPage, 1}).error);
+    fault(clock(next - 8));
+    fault(clock(next));
+    require(!clock(next - 16).error);
+    require(!process.syscall(B_sigprocmask, {3, next, base}).error);
+    require(!process.syscall(B_mprotect, {next, kPage, 0}).error);
+    fault(process.syscall(B_sigprocmask, {3, next, base}));
+    require(!process.syscall(B_munmap, {next, kPage}).error);
+    fault(clock(next));
+    auto fixed = process.syscall(B_mmap, {next, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == next);
+    fault(clock(next));
+    require(!process.syscall(B_mprotect, {next, kPage, 3}).error);
+    require(!clock(next).error);
+    // Same direct-mapped slot, different page and rights.
+    auto alias = base + 4096 * kPage;
+    fixed = process.syscall(B_mmap, {alias, kPage, 1, 0x1002 | MAP_FIXED_, UINT64_MAX});
+    require(!fixed.error && fixed.value == alias);
+    require(!clock(base).error);
+    fault(clock(alias));
+    require(!clock(base).error);
+    require(!process.syscall(B_munmap, {alias, kPage}).error);
+    if (measure) {
+        auto cycles = [] {
+            ULONG64 value = 0;
+            require(QueryThreadCycleTime(GetCurrentThread(), &value));
+            return value;
+        };
+        auto run = [&](const char* name, auto call) {
+            constexpr unsigned calls = 100000;
+            for (unsigned i = 0; i < 256; ++i) require(!call(i).error);
+            auto start = cycles();
+            for (unsigned i = 0; i < calls; ++i) require(!call(i).error);
+            auto elapsed = cycles() - start;
+            std::printf("%s,%u,%llu\n", name, calls, elapsed);
+        };
+        run("time", [&](unsigned i) { return clock(base + (i % 32) * 16); });
+        run("time_ticks", [&](unsigned i) {
+            auto out = base + (i % 8) * kPage;
+            return process.syscall(B_gettimeofday, {out, 0, out + 32});
+        });
+        run("rlimit", [&](unsigned i) {
+            return process.syscall(B_getrlimit, {8, base + (i % 8) * kPage});
+        });
+        uint32_t set = 1;
+        memory.write(base, &set, sizeof set);
+        run("sigmask", [&](unsigned) { return process.syscall(B_sigprocmask, {3, base, next}); });
+        uint32_t old = 0;
+        memory.read(next, &old, sizeof old);
+        require(old == set);
+        run("cross_page", [&](unsigned) { return clock(next - 8); });
+    }
+    require(!process.syscall(B_munmap, {base, pages * kPage}).error);
+}
+
 int main(int argc, char** argv) {
-    if (argc == 2 && std::string_view(argv[1]) == "--bench-advice") {
+    if (argc == 2 && (std::string_view(argv[1]) == "--bench-advice" ||
+                      std::string_view(argv[1]) == "--bench-copies")) {
         std::ifstream input("build/hello", std::ios::binary);
         std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
-        checkAdvice(parse(bytes), bytes, true);
+        if (std::string_view(argv[1]) == "--bench-copies") checkShortCopies(parse(bytes), bytes, true);
+        else checkAdvice(parse(bytes), bytes, true);
         return 0;
     }
     if (argc == 5 && std::string_view(argv[1]) == "--verify-persist") {
@@ -2222,6 +2294,7 @@ int main(int argc, char** argv) {
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
     auto image = parse(bytes);
+    checkShortCopies(image, bytes, false);
     checkAdvice(image, bytes, false);
     checkKernelEvents(image, bytes);
     checkNoFollowStat(image, bytes);

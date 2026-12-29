@@ -343,7 +343,7 @@ class Process {
     std::shared_ptr<SharedCache> cache;
     uint64_t stackBottom = 0;
     std::map<uint64_t, Page> pages;
-    // TLB refills revisit the same map nodes. Inserts keep their addresses
+    // TLB refills and syscall copies revisit map nodes. Inserts keep their addresses
     // stable. Invalidate before erasing and never cache permission bits.
     using PageNode = decltype(pages)::value_type;
     std::array<PageNode*, 4096> recentPages{};
@@ -516,18 +516,31 @@ class Process {
                     bool allowPermanent = false) {
         if (!releasable && memory.onStack(addr, length)) return true;
         if (addr >= guest_hi() || length > guest_hi() - addr) return false;
+        auto validate = [&](uint64_t p, Page& page) {
+            if ((page.prot & prot) != prot ||
+                (releasable && !page.releasable && !(allowPermanent && page.permanent))) return false;
+            if ((prot & 1) && page.source) loadMedia(p, page);
+            if ((prot & 2) && !releasable) chargePrivate(p, page);
+            return true;
+        };
+        // Short ABI copies often reuse the guest stack page. Share only
+        // the map node with TLB refills, never a prior access decision.
+        const auto base = round_down(addr);
+        const bool single = !releasable && length && length <= kPage - (addr - base);
+        if (single) {
+            auto* node = recentPage(base);
+            if (node && node->first == base) return validate(base, node->second);
+        }
         // A Mach copy often spans hundreds of contiguous pages. Walk the
         // ordered map once, still checking every protection and every hole.
-        auto it = pages.lower_bound(round_down(addr));
-        for (auto p = round_down(addr); p < addr + length; p += kPage, ++it) {
+        auto it = pages.lower_bound(base);
+        for (auto p = base; p < addr + length; p += kPage, ++it) {
             if (it == pages.end() || it->first != p) {
                 if (!cache || releasable || !pageIn(p, prot)) return false;
                 it = pages.find(p);
             }
-            if (it == pages.end() || (it->second.prot & prot) != prot ||
-                (releasable && !it->second.releasable && !(allowPermanent && it->second.permanent))) return false;
-            if ((prot & 1) && it->second.source) loadMedia(p, it->second);
-            if ((prot & 2) && !releasable) chargePrivate(p, it->second);
+            if (it == pages.end() || !validate(p, it->second)) return false;
+            if (single) recentPage(p) = &*it;
         }
         return true;
     }
