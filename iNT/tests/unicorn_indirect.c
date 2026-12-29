@@ -1,0 +1,187 @@
+/* Compare the same A64 instructions with and without a jump-cache collision.
+ * Exercise normal and instrumented dispatch, including an indirect fetch of
+ * code that was invalidated while occupying the other slot in a pair. */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <unicorn/unicorn.h>
+
+extern void iuwp_dispatch_stats(uc_engine *, uint64_t stats[15]);
+#define A UINT64_C(0x100000000)
+#define PAGE_B (A + UINT64_C(0x40000))
+#define STOP (A + UINT64_C(0x1400))
+#define PAGE 4096u
+
+static void check(uc_err e) {
+    if (e != UC_ERR_OK) {
+        fprintf(stderr, "Unicorn error %s\n", uc_strerror(e));
+        exit(1);
+    }
+}
+static void put(uc_engine *uc, int reg, uint64_t x) {
+    check(uc_reg_write(uc, reg, &x));
+}
+static uint64_t get(uc_engine *uc, int reg) {
+    uint64_t v;
+    check(uc_reg_read(uc, reg, &v));
+    return v;
+}
+static void write_a(uc_engine *uc, unsigned step) {
+    const uint32_t code[] = {
+        0x91000000u | (step << 10),   /* add x0, x0, #step */
+        0xd61f0020u,                  /* br x1 */
+    };
+    check(uc_mem_write(uc, A, code, sizeof code));
+}
+static void run(uc_engine *uc, uint64_t b, uint64_t n, unsigned step,
+                int start_b, uc_err expected) {
+    put(uc, UC_ARM64_REG_X0, 0);
+    put(uc, UC_ARM64_REG_X1, b);
+    put(uc, UC_ARM64_REG_X2, A);
+    put(uc, UC_ARM64_REG_X3, n);
+    put(uc, UC_ARM64_REG_X5, STOP);
+    uc_err e = uc_emu_start(uc, start_b ? b : A, STOP, 0, 0);
+    uint64_t pc = get(uc, UC_ARM64_REG_PC), x0 = get(uc, UC_ARM64_REG_X0);
+    uint64_t want = expected ? 2 : 2*n + step*(n - start_b);
+    if (e != expected || pc != (expected ? A : STOP) || x0 != want ||
+        get(uc, UC_ARM64_REG_X3) != (expected ? n-1 : 0)) {
+        fprintf(stderr, "error %u want %u, pc %llx, x0 %llu want %llu\n",
+                (unsigned)e, (unsigned)expected, (unsigned long long)pc,
+                (unsigned long long)x0, (unsigned long long)want);
+        exit(2);
+    }
+}
+static unsigned index_of(uint64_t pc) {
+    return ((pc >> 2) ^ (pc >> 18) ^ (pc >> 34)) & 65535u;
+}
+static unsigned long long cycles(void) {
+    ULONG64 t;
+    if (!QueryThreadCycleTime(GetCurrentThread(), &t)) exit(3);
+    return (unsigned long long)t;
+}
+
+static void scenario(int profile, int collision, int bench) {
+    const uint64_t b = PAGE_B + (collision ? 4 : 0x104);
+    if ((index_of(A) == index_of(b)) != collision) exit(4);
+    const uint32_t code[] = {
+        0x91000800u, /* add x0, x0, #2 */
+        0xf1000463u, /* subs x3, x3, #1 */
+        0x9a8200a4u, /* csel x4, x5, x2, eq */
+        0xd61f0080u, /* br x4 */
+    };
+    uc_engine *uc;
+    uint64_t stats[15] = {0};
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    if (profile) iuwp_dispatch_stats(uc, stats);
+    check(uc_mem_map(uc, A, PAGE, UC_PROT_ALL));
+    check(uc_mem_map(uc, A + PAGE, PAGE, UC_PROT_ALL));
+    check(uc_mem_map(uc, PAGE_B, PAGE, UC_PROT_ALL));
+    write_a(uc, 1);
+    check(uc_mem_write(uc, b, code, sizeof code));
+    run(uc, b, 4096, 1, 0, UC_ERR_OK);
+    if (profile) {
+        uint64_t hits = 0, fallback = 0, exits = 0;
+        for (int i = 0; i < 12; i += 3) {
+            hits += stats[i];
+            fallback += stats[i+1];
+            exits += stats[i+2];
+        }
+        printf("conflict=%d direct=%llu fallback=%llu exits=%llu\n", collision,
+               (unsigned long long)hits, (unsigned long long)fallback,
+               (unsigned long long)exits);
+        if (hits + fallback + exits != 8192 ||
+            (collision ? fallback : hits) < 8000) exit(5);
+    }
+    if (bench && !profile) {
+        const uint64_t n = 1000000;
+        for (unsigned i = 0; i < 7; ++i) {
+            unsigned long long t0 = cycles();
+            run(uc, b, n, 1, 0, UC_ERR_OK);
+            unsigned long long elapsed = cycles() - t0;
+            printf("conflict=%d trial=%u thread_cycles_per_branch=%.3f\n",
+                   collision, i, elapsed / (2.0*n));
+        }
+    }
+    /* A+4 is itself a branch to B and has the neighboring natural hash.
+     * Alternate all three destinations, then evict A while B is hot. */
+    if (collision) {
+        if (index_of(A+4) != (index_of(A) ^ 1u)) exit(11);
+        for (unsigned j = 0; j < 8; ++j) {
+            put(uc, UC_ARM64_REG_X0, 0);
+            put(uc, UC_ARM64_REG_X2, A+4);
+            put(uc, UC_ARM64_REG_X3, 31);
+            check(uc_emu_start(uc, b, STOP, 0, 0));
+            if (get(uc, UC_ARM64_REG_X0) != 62 || get(uc, UC_ARM64_REG_X3)) exit(12);
+            run(uc, b, 31, 1, j & 1, UC_ERR_OK);
+        }
+    }
+
+    /* At STOP, B was last used. Start at B to reach A indirectly. */
+    check(uc_ctl_remove_cache(uc, A, A + 8));
+    write_a(uc, 4);
+    run(uc, b, 33, 4, 1, UC_ERR_OK);
+    check(uc_mem_protect(uc, A, PAGE, UC_PROT_READ));
+    run(uc, b, 33, 4, 1, UC_ERR_FETCH_PROT);
+    check(uc_mem_protect(uc, A, PAGE, UC_PROT_ALL));
+    run(uc, b, 33, 4, 1, UC_ERR_OK);
+    check(uc_mem_unmap(uc, A, PAGE));
+    run(uc, b, 33, 4, 1, UC_ERR_FETCH_UNMAPPED);
+    check(uc_mem_map(uc, A, PAGE, UC_PROT_ALL));
+    write_a(uc, 7);
+    run(uc, b, 33, 7, 1, UC_ERR_OK);
+    check(uc_ctl_flush_tb(uc));
+    run(uc, b, 33, 7, 1, UC_ERR_OK);
+    check(uc_close(uc));
+}
+
+/* Branch at the very last instruction of one page. Only the destination
+ * changes. Revisit the unchanged source on both sides of each operation. */
+static void boundary(unsigned page) {
+    uc_engine *uc;
+    check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
+    check(uc_ctl_set_page_size(uc, page));
+    unsigned actual = 0;
+    check(uc_ctl_get_page_size(uc, &actual));
+    if (actual != page) exit(6);
+    const uint64_t dest = A + page, src = dest - 4, stop = A + 0x100;
+    const uint32_t jump = 0xd61f0020u;  /* br x1 */
+    uint32_t block[] = {0x91000400u, 0xd61f0040u}; /* add x0,x0,#1; br x2 */
+    check(uc_mem_map(uc, A, page, UC_PROT_ALL));
+    check(uc_mem_map(uc, dest, page, UC_PROT_ALL));
+    check(uc_mem_write(uc, src, &jump, sizeof jump));
+    check(uc_mem_write(uc, dest, block, sizeof block));
+    put(uc, UC_ARM64_REG_X0, 0);
+    put(uc, UC_ARM64_REG_X1, dest);
+    put(uc, UC_ARM64_REG_X2, stop);
+    check(uc_emu_start(uc, src, stop, 0, 0));
+    check(uc_emu_start(uc, src, stop, 0, 0));
+    if (get(uc, UC_ARM64_REG_X0) != 2) exit(7);
+    check(uc_ctl_remove_cache(uc, dest, dest + sizeof block));
+    block[0] = 0x91001000u; /* add x0, x0, #4 */
+    check(uc_mem_write(uc, dest, block, sizeof block));
+    check(uc_emu_start(uc, src, stop, 0, 0));
+    if (get(uc, UC_ARM64_REG_X0) != 6) exit(8);
+    check(uc_mem_unmap(uc, dest, page));
+    if (uc_emu_start(uc, src, stop, 0, 0) != UC_ERR_FETCH_UNMAPPED ||
+        get(uc, UC_ARM64_REG_PC) != dest || get(uc, UC_ARM64_REG_X0) != 6) exit(9);
+    check(uc_mem_map(uc, dest, page, UC_PROT_ALL));
+    block[0] = 0x91001c00u; /* add x0, x0, #7 */
+    check(uc_mem_write(uc, dest, block, sizeof block));
+    check(uc_emu_start(uc, src, stop, 0, 0));
+    if (get(uc, UC_ARM64_REG_X0) != 13) exit(10);
+    check(uc_close(uc));
+}
+
+int main(int argc, char **argv) {
+    boundary(4096);
+    boundary(16384);
+    int bench = argc == 2 && !strcmp(argv[1], "--bench");
+    for (int profile = 0; profile <= 1; ++profile)
+        for (int collision = 0; collision <= 1; ++collision)
+            scenario(profile, collision, bench);
+    puts("A64 conflict, dispatch, invalidation, fetch permissions and remap passed");
+    return 0;
+}
