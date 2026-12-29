@@ -208,8 +208,14 @@ private:
         state->headers.reserve(count);
         if (state->session) {
             try {
+                const Mapping* last = nullptr;
                 state->sharedNames = state->session->open(state->root, state->path, main, entries,
-                    [&](uint64_t address) { return find(address) != nullptr; });
+                    [&](uint64_t address) {
+                        // Unsigned subtraction also rejects addresses below the mapping.
+                        if (!last || address - last->table.address >= last->table.size)
+                            last = find(address);
+                        return last != nullptr;
+                    });
             } catch (const std::runtime_error&) {
                 // A contiguous read can span a gap not needed by the original parser.
             } catch (const std::bad_alloc&) {

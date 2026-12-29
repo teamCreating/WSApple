@@ -72,10 +72,16 @@ public:
         const char* pool = nullptr;
     public:
         std::optional<uint64_t> lookup(std::string_view path) const {
-            auto it = std::lower_bound(rows.begin(), rows.end(), path,
-                [&](const Row& row, auto key) { return name(pool, row) < key; });
-            if (it == rows.end() || name(pool, *it) != path) return {};
-            return it->address;
+            // Validation guarantees equal names always have the same address.
+            auto remaining = rows;
+            while (!remaining.empty()) {
+                auto mid = remaining.size() / 2;
+                const auto& row = remaining[mid];
+                int order = name(pool, row).compare(path);
+                if (!order) return row.address;
+                remaining = order < 0 ? remaining.subspan(mid + 1) : remaining.first(mid);
+            }
+            return {};
         }
         void append(std::map<uint64_t, std::string_view>& starts) const {
             for (const auto& row : rows) {
@@ -158,10 +164,13 @@ public:
         std::string_view previous;
         uint64_t priorAddress = 0;
         for (uint32_t i = 0; i < key.count; ++i) {
+            // Check every live address in file order for mapping locality.
+            // The ordinal permutation below independently binds each sorted row.
+            if (!mapped(images[i].address)) return {};
             const auto& row = rows[i];
             if (row.ordinal >= key.count || seen[row.ordinal] || row.offset >= size ||
                 row.offset != images[row.ordinal].pathOffset - key.poolOffset ||
-                row.address != images[row.ordinal].address || !mapped(row.address) ||
+                row.address != images[row.ordinal].address ||
                 !row.length || row.length >= 1024 || row.length >= size - row.offset) return {};
             seen[row.ordinal] = 1;
             auto pathName = name(pool, row);

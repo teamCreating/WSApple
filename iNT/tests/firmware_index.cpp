@@ -74,6 +74,21 @@ static void fixture() {
         check(bool(out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size())));
     };
     write();
+    // A previous valid mapping must not cover its exclusive end or a lower gap.
+    for (uint64_t address : {base + kPage, base - 1}) {
+        put(0x520, ImageInfo{address, 0, 0, 0x600, 0});
+        write();
+        auto invalid = std::make_shared<FirmwareIndex>();
+        bool rejected = false;
+        try {
+            SharedCache cache(path);
+            cache.shareNames(invalid, folder, path);
+            cache.addressOf("/a");
+        } catch (const std::runtime_error&) { rejected = true; }
+        check(rejected && !invalid->handle());
+    }
+    put(0x520, ImageInfo{base + 32, 0, 0, 0x600, 0});
+    write();
     auto session = std::make_shared<FirmwareIndex>();
     verify(path, session);
     worker(path, session->handle());
@@ -176,6 +191,25 @@ static void bench(const fs::path& root) {
     SharedCache a(file), b(file);
     b.shareNames(session, root, file);
     check(a.imageStarts() == b.imageStarts() && b.usingSharedNames());
+
+    // Compare every live install name, not just the benchmark's hot key.
+    std::ifstream input(file, std::ios::binary);
+    auto read = [&](uint32_t offset, auto& value) {
+        input.seekg(offset);
+        check(bool(input.read(reinterpret_cast<char*>(&value), sizeof value)));
+    };
+    uint32_t offset, count;
+    read(imagesOffset, offset);
+    read(imagesCount, count);
+    check(count <= 65536);
+    for (uint32_t i = 0; i < count; ++i) {
+        ImageInfo entry;
+        read(offset + i * sizeof entry, entry);
+        input.seekg(entry.pathOffset);
+        char path[1025];
+        check(bool(input.getline(path, sizeof path, '\0')) && !input.eof());
+        check(a.addressOf(path) == entry.address && b.addressOf(path) == entry.address);
+    }
 }
 
 int wmain(int argc, wchar_t** argv) {
