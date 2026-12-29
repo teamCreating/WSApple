@@ -1379,9 +1379,49 @@ static int verifyTrustCache(const std::filesystem::path& cachePath, const std::f
     return 0;
 }
 
+static bool checkChildLookup() {
+    using namespace iuwp::system_process;
+    std::vector<Child> records;
+    records.reserve(BootWorkers::capacity);
+    auto matches = [&](uint32_t pid) {
+        auto it = std::ranges::find(records, pid, &Child::pid);
+        auto* expected = it == records.end() ? nullptr : &*it;
+        const auto& view = records;
+        static_assert(std::is_same_v<decltype(childByPid(std::span(view), pid)), const Child*>);
+        static_assert(std::is_same_v<decltype(childByPid(std::span(records), pid)), Child*>);
+        return childByPid(std::span(records), pid) == expected && childByPid(std::span(view), pid) == expected;
+    };
+    auto check = [&] {
+        for (uint32_t pid = 0; pid <= 3u * BootWorkers::capacity; ++pid)
+            if (!matches(pid)) return false;
+        constexpr uint32_t last = INT32_MAX;
+        return matches(last - 2) && matches(last - 1) && matches(last) &&
+               matches(last + 1u) && matches(UINT32_MAX);
+    };
+    if (!check()) return false;
+    // Interleaved parents and failed creations leave holes in the sequence.
+    for (uint32_t i = 0; i < BootWorkers::capacity - 1; ++i)
+        records.emplace_back().pid = 2 + 3 * i;
+    if (!check()) return false;
+    records.erase(records.begin() + records.size() / 2);
+    if (!check()) return false;
+    records.erase(records.begin());
+    if (!check()) return false;
+    records.pop_back();
+    records.emplace_back().pid = INT32_MAX - 1;
+    records.emplace_back().pid = INT32_MAX;
+    // Exec updates the audit generation without changing the table key.
+    auto& edge = records.back();
+    edge.auditVersion = 7;
+    if (!check() || childByPid(std::span(records), edge.pid) != &edge || edge.auditVersion != 7) return false;
+    records.clear();
+    return check();
+}
+
 // Two lookups for one guest process must remain bound to the same
 // Windows process object even when launchd reaps and reuses the slot.
 static bool checkBootWorkers() {
+    if (!checkChildLookup()) return false;
     using namespace iuwp::system_process;
     static_assert(BootWorkers::capacity > MAXIMUM_WAIT_OBJECTS);
     BootWorkers full;

@@ -13,11 +13,13 @@
 #include "boot_panel.hpp"
 #include "../services/gpu_channel.hpp"
 #include "kernel/commpage.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <new>
 #include <psapi.h>
 #include <set>
+#include <span>
 #include <type_traits>
 
 namespace iuwp::system_process {
@@ -777,6 +779,19 @@ struct Child {
     }
 };
 
+// Table appends successful creates in increasing PID order. Other
+// parents and failed creates can leave gaps. Reaping preserves order.
+// An exited child still matches until its parent reaps that exact PID.
+template<class T>
+inline T* childByPid(std::span<T> records, uint32_t pid) {
+    if (records.size() < 32) {
+        const auto it = std::ranges::find(records, pid, &Child::pid);
+        return it == records.end() ? nullptr : &*it;
+    }
+    const auto it = std::ranges::lower_bound(records, pid, {}, &Child::pid);
+    return it != records.end() && it->pid == pid ? &*it : nullptr;
+}
+
 // Only launchd publishes direct workers. Guest PIDs are monotonic within
 // a boot. Keep each binding until wait reaps the process, so its Windows
 // process object stays pinned while another worker opens a wait handle.
@@ -922,8 +937,7 @@ class Table {
     }
 
     Child* child(uint32_t pid) {
-        auto it = std::ranges::find(children, pid, &Child::pid);
-        return it == children.end() ? nullptr : &*it;
+        return childByPid(std::span(children), pid);
     }
 
 public:
@@ -1015,8 +1029,8 @@ public:
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool live(uint32_t pid) const {
-        auto it = std::ranges::find(children, pid, &Child::pid);
-        return it != children.end() && !it->exitCode();
+        const auto* record = childByPid(std::span(children), pid);
+        return record && !record->exitCode();
     }
     bool has(uint32_t pid) { return child(pid) != nullptr; }
     std::shared_ptr<void> peerExitHandle(uint32_t pid) {
