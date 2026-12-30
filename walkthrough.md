@@ -4713,3 +4713,8 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 照片进入图库和搜索，assetsd 能打开 imagewriter 并检查两份 Incoming 图片，但 ZASSET 仍为 0。搜索聚焦后 Photos[177] 向媒体服务发送含内存对象的消息返回 0x1000000c，libxpc 随后中断。备忘录小组件从已有笔记更新为 New Note，能新建笔记，显示拼音键盘和候选，未验证汉字写入保存。
 - 再次切换备忘录时 backboardd[30] 接收来自 222 的 0x9c43 消息遇到 shared memory entry quota exceeded，随后重启显示服务。约 930 秒时主屏先有两个图标，结束时五个齐全，两组件白块。SpringBoard[275] 两次发出快照目录授权，Mercury[332] 两次消费成功，仍无可见壁纸。电话显示 5、58，右侧无退格图案，点击后仍是 58，未拨号。
 - 本地证据 build/phase5a-all-240/phase5a.json、workers、build/merged240/host.jsonl、frames.jsonl 和 home-first、home-note-updated、photos-library、notes-pinyin、home-retry、phone-final、home-last 等 JPG。未再冷启动，四类验收仍有缺口。
+
+## 2026-12-30 13:52:30 UTC+08:00 · 补齐电话拨号盘使用的 CallsDialer 图集
+
+- 第 240 轮 MobilePhone 查找 keypad-delete-arrow 和 keypad-delete-x 均未显示。D27AP 24C69 同版 OS 的 CallsDialer.framework/Assets.car 同时包含两项，原测试根只有框架元数据。将这一个资源加入提取清单与断言，仅向本地测试根新增缺失的原版文件，未提交固件。
+- 独立 ARM64 探针通过 NSBundle 和 UIImage 分别加载两个名称。补齐前首项为空退出 12，补齐后原版 UIKit 打开 642456 字节图集并成功返回两张图，退出 0。169 项离线回归、1 项模块检查和 2 项入口测试通过。尚未用完整电话界面验证按钮可见或退格动作，未追加冷启动。

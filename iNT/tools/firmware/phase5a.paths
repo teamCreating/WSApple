@@ -134,6 +134,7 @@ System/Library/PrivateFrameworks/PhotosUICore.framework/Grades
 System/Library/PrivateFrameworks/PhotosUIFoundation.framework
 System/Library/PrivateFrameworks/PhotosUIPrivate.framework
 System/Library/PrivateFrameworks/TelephonyUI.framework
+System/Library/PrivateFrameworks/CallsDialer.framework/Assets.car
 System/Library/PrivateFrameworks/Preferences.framework
 System/Library/PrivateFrameworks/Settings.framework
 System/Library/PrivateFrameworks/SettingsFoundation.framework

@@ -495,6 +495,7 @@ class BootEvidence(unittest.TestCase):
             self.assertIn(directory + "/Base.lproj", extra)
         for framework in ("PhotosUICore", "PhotosUIPrivate", "PhotoLibraryServices", "PhoneKit"):
             self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
+        self.assertIn("System/Library/PrivateFrameworks/CallsDialer.framework/Assets.car", extra)
         for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
             self.assertIn("System/Library/" + directory, extra)
         for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
