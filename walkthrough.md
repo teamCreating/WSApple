@@ -5085,3 +5085,7 @@ Enumerated complete regular-file trees for 28 apps. Health and Reminders have Wi
 The native --registered-apps test stopped on an image open in a deep launcher profile with widget paths up to 277 characters. Read the verified app and widget paths through the same handle-relative mounted-image operations as the system worker. The same profile now passes all 33 registrations, including the required data container and widget checks.
 
 SpringBoard wrote two pages and four dock entries. The first foreground attempt was interrupted by repeated backboardd render-pipeline failures. The packaged bridge dated December 28 predates the December 30 GPU changes. Rebuilt wsm_reims.dll and verified the installed copy matches the new release binary before restarting through WinUI.
+
+## 2026-12-31 01:27:55 +08:00 — Refresh cached workspace graphics bridges
+
+A branch switch left a December 28 DLL in the Cargo target directory even though the checkout includes newer attachment formats. When packaging a workspace bridge with both pinned source checkouts present, run the existing incremental vGPU build first. Preserve the external WSM_REIMS_DLL override and prebuilt-only deployments. Parsed the PowerShell script and ran the packaging branch with an isolated output path. Cargo finished in 0.24 seconds and the copied file matched the release SHA-256.

@@ -48,6 +48,12 @@ try {
         # WSM_REIMS_DLL remains an external runtime override.
         $workspaceBridge = Join-Path $PSScriptRoot '../wsm/target/wsm-vgpu/release/wsm_reims.dll'
         if (!$env:WSM_REIMS_DLL -and (Test-Path -LiteralPath $workspaceBridge -PathType Leaf)) {
+            # Branch switches preserve target/. Let Cargo check the bridge and
+            # its dependencies before copying an existing local build.
+            if ((Test-Path -LiteralPath ../wsm/target/reims-vgpu/.git) -and
+                (Test-Path -LiteralPath ../wsm/target/metal2vulkan/.git)) {
+                Invoke-BuildTool pwsh -NoProfile -File ../wsm/scripts/build-vgpu.ps1
+            }
             Copy-Item -LiteralPath $workspaceBridge -Destination build/wsm_reims.dll
         }
         if (!$Sysroot) { Invoke-BuildTool .venv/Scripts/python.exe tests/gpu_bundle.py }
