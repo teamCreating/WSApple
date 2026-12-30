@@ -957,6 +957,50 @@ static bool checkEmptyMarkers() {
     return !accepts(filter);
 }
 
+static bool checkDataMigratorProxy() {
+    using namespace iuwp;
+    using namespace iuwp::codesign;
+    Mounts source{};
+    source.systemService = true;
+    source.systemParent = 1;
+    source.executableName = "/usr/libexec/xpcproxy";
+    source.signing.serviceProxy = true;
+    source.signing.identifier = "com.apple.xpc.proxy";
+    source.signing.cdHash = xpcProxyHash;
+    source.signing.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
+    Mounts::Exec request{};
+    request.path = dataMigratorPath;
+    request.systemService = true;
+    request.bootstrap = 0x2303;
+    request.credentials = {501, 501, 4, {501, 250, 299, 286}};
+    BootSigning target{};
+    target.member = StaticTrustEntry{2, 0, 5};
+    target.identity.identifier = "com.apple.datamigrator";
+    target.identity.cdHash = dataMigratorHash;
+    target.identity.flags = source.signing.flags;
+    target.identity.derEntitlementsError = 0;
+    target.identity.derEntitlements = {1};
+    if (target.allowsSystemService(1) || !allowsProxyTarget(source, request, target) ||
+        !allowsDataMigratorProxy(source, request, target)) return false;
+    auto rejects = [&](auto& field, auto value) {
+        auto saved = std::exchange(field, value);
+        bool denied = !allowsDataMigratorProxy(source, request, target);
+        field = std::move(saved);
+        return denied;
+    };
+    return rejects(source.systemParent, 2) && rejects(source.systemService, false) &&
+        rejects(source.signing.serviceProxy, false) && rejects(source.signing.flags, bootStatusSigned) &&
+        rejects(source.signing.identifier, "other") && rejects(source.signing.cdHash, CdHash{}) &&
+        rejects(request.systemService, false) && rejects(request.bootstrap, 0) &&
+        rejects(request.proxyWidget, true) && rejects(request.appContainer, "/tmp") &&
+        rejects(request.credentials, Mounts::Credentials{}) && rejects(request.credentials.groups[1], 0) &&
+        rejects(request.path, "/usr/libexec/datamigrator") && rejects(target.identity.cdHash, CdHash{}) &&
+        rejects(target.identity.identifier, "other") && rejects(target.identity.serviceProxy, true) &&
+        rejects(target.identity.derEntitlementsError, 1) && rejects(target.identity.flags, bootStatusValid) &&
+        rejects(target.member->constraintCategory, 4) && rejects(target.member->flags, 1) &&
+        rejects(target.member->hashType, 1) && rejects(target.embedded, EmbeddedLaunchPolicy::systemServiceFromInit);
+}
+
 static bool checkFixedProxyRoles() {
     using namespace iuwp;
     using namespace iuwp::codesign;
@@ -2281,7 +2325,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkBootOwners() || !checkBootSemaphores()) return 41;
     if (!checkPersonas() || !checkPersonaPublication()) return 13;
     if (!checkPeerRequirement()) return 14;
-    if (!checkFixedProxyRoles()) return 15;
+    if (!checkFixedProxyRoles() || !checkDataMigratorProxy()) return 15;
     if (!checkEmptyMarkers()) return 16;
     if (!checkBootPanel()) return 17;
     if (!checkPanelPointers()) return 18;

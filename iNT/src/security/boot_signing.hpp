@@ -419,6 +419,32 @@ inline bool mobileApplicationProxy(const Mounts& source, const Mounts::Exec& req
             widgetExtension(request.path) != nullptr : systemApplication(request.path) != nullptr);
 }
 
+// D27AP 24C69 category 5 requires platform validation and a qualified
+// parent. Model only the init-parent case for this mobile XPC service.
+// Do not extend the generic service or direct-spawn policy.
+inline constexpr CdHash xpcProxyHash = {
+    0x3d,0xca,0x8e,0xa5,0x5d,0xd3,0x18,0x2f,0x2c,0xe9,0xe1,0x1e,0x84,0x88,0xc7,0x47,0xc2,0xef,0x31,0xb3};
+inline constexpr CdHash dataMigratorHash = {
+    0xf8,0x4b,0x68,0xb6,0xca,0x9f,0x85,0x04,0x17,0x9e,0xa5,0x85,0x48,0x94,0xb3,0x82,0xd4,0x10,0x8a,0x75};
+inline constexpr std::string_view dataMigratorPath =
+    "/System/Library/PrivateFrameworks/DataMigration.framework/XPCServices/"
+    "com.apple.datamigrator.xpc/com.apple.datamigrator";
+
+inline bool allowsDataMigratorProxy(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
+    constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
+    return source.systemService && !source.systemApplication && !source.systemWidget && source.systemParent == 1 &&
+        source.signing.serviceProxy && source.executableName == "/usr/libexec/xpcproxy" &&
+        source.signing.identifier == "com.apple.xpc.proxy" && source.signing.cdHash == xpcProxyHash &&
+        (source.signing.flags & required) == required && request.systemService && request.bootstrap &&
+        !request.proxyApplication && !request.proxyWidget && request.appContainer.empty() &&
+        request.appSigningId.empty() && mobile::mobileGroups(request.credentials) &&
+        request.path == dataMigratorPath && target.matchesSystemCategory(5) && target.member->hashType == 2 &&
+        target.embedded == EmbeddedLaunchPolicy::none && (target.identity.flags & required) == required &&
+        !target.identity.serviceProxy && target.identity.identifier == "com.apple.datamigrator" &&
+        target.identity.cdHash == dataMigratorHash && !target.identity.derEntitlementsError &&
+        !target.identity.derEntitlements.empty();
+}
+
 inline bool allowsProxyTarget(const Mounts& source, const Mounts::Exec& request, const BootSigning& target) {
     if (request.proxyWidget)
         return mobileApplicationProxy(source, request) && mobile::pluginContainer(request.appContainer) &&

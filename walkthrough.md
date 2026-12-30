@@ -4565,3 +4565,9 @@ build/merged236/host.jsonl 有宿主的采样中，进程均值 97.21、峰值 1
 第 236 轮 PosterBoard[140] 接收描述目录后可以写入角色、标识和 providerInfo.plist，但在建立 scratch 后开始删除整个描述目录，版本目录未写入。数据库副本 integrity_check 正常。原版缓存中 PBFPosterModelStoreCoordinator 的 ensureFileSystemIntegrity 调用 _accessQueue_correctPermissionsForInternalDirectories，后者对目录和标识文件调用 pbf_setPurgable:NO error:，失败时把错误传给创建者。该方法只读打开文件，调用 ffsctl 0xc0084a44，八字节策略为 0 时清除可回收属性，开启时为 0x18205。该命令在此进程返回 ENOTSUP 共 150 次。
 
 宿主数据卷不会清理这些客体文件，支持文件属主或 root 对已存在普通目录及文件确认零策略，保持读写缓冲区、描述符、只读挂载和沙盒检查，不改变文件内容。非零策略、额外选项和路径式请求仍不支持。原生回归覆盖只读方式打开目录与标识文件、关闭后的描述符、无效指针、未登记属主、只读固件和非零策略。171 项离线检查及 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未做冷启动，尚不能确认壁纸入库和显示。
+
+## 2026-12-30 10:44:06 UTC+08:00 · 按原版 init 父进程条件接入移动账号的数据迁移服务
+
+第 236 轮 assetsd 等待 com.apple.datamigrator，全部 19 次第 5 类换像拒绝均为该目标。核对 D27AP 24C69 清单中内核缓存摘要和原版隐式约束，第 5 类要求平台验证，父进程条件允许 init。仅实现本轮观测到的 init 启动 xpcproxy 后换像分支，保留其他父进程、直接启动及通用策略的现有限制。
+
+要求匹配固件策略、系统服务上下文、bootstrap、mobile 身份与组，核对代理和目标的原版路径、标识、CodeDirectory 哈希、平台签名以及目标的信任表项与权限数据。原版两份文件离线通过，通用服务入口仍拒绝第 5 类。签名测试覆盖父进程、身份、端口、签名、类别等反例。三个预置应用校验、171 项离线检查与 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未重启系统，尚未验证数据迁移、照片界面和相册访问。

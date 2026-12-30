@@ -182,8 +182,10 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
             if (request.systemService) {
                 if (trace) std::fprintf(stderr, " setexec-category=%u embedded=%u",
                     checked.member ? unsigned(checked.member->constraintCategory) : 0, unsigned(checked.embedded));
-                if (!paths.signing.serviceProxy || paths.systemParent != 1 ||
-                    !checked.allowsSystemService(paths.systemParent)) return {ENOTSUP_, true};
+                if (!paths.signing.serviceProxy || paths.systemParent != 1) return {ENOTSUP_, true};
+                if (!checked.allowsSystemService(paths.systemParent) &&
+                    !(paths.systemBootstrap && paths.bootTrust && paths.bootTrust->matchesSystemLaunchProfile() &&
+                      codesign::allowsDataMigratorProxy(paths, request, checked))) return {ENOTSUP_, true};
             }
             target.signing = std::move(checked.identity);
             target.systemService = paths.systemService && request.systemService;
