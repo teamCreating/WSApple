@@ -4579,3 +4579,13 @@ build/merged236/host.jsonl 有宿主的采样中，进程均值 97.21、峰值 1
 独立 ARM64 程序调用原版 CFBundleCopyLocalizedString，补入前默认返回 ON_MY_DEVICE_TYPE，补入后默认和指定 en 返回 On My iPhone，指定 zh_CN 返回“我的iPhone”。26 项固件清单测试和 171 项离线检查通过。旧数据卷保存的名称是否由原版程序更新尚未验证。
 
 另核对同轮组件证据，22 份 chrono-timeline 中 21 份位于 placeholders，只有 1 份位于 timelines。chronod 完整读出 18264 字节的备忘录正式时间线，其中包含文件夹及笔记链接。SpringBoard 两种组件的 snapshot-cache 打开均返回 ENOENT。图标 HEIC 为空与白块是否有因果关系仍未确认。本次未追加冷启动。
+
+## 2026-12-30 11:14:33 UTC+08:00 · 记录第 237 轮五款系统应用和主屏实测
+
+以 c3305ea 和 build/merged237 下固定构建运行一次 24C69 复用卷冷启动，沿用 220 数据、iDroid、时钟除数 6、离线、192 个进程上限及 1200 秒时限。build/phase5a-all-237/phase5a.json 记录首帧 212.281 秒，客体运行 1185.732 秒，窗口主动关闭，运行时退出 0，无超时或残留宿主，另用 87.116 秒收集证据。首帧面板来自 backboardd[30]，token 1，RGB 各通道仅 0 到 3。180 秒时仍有加载条，约 225 秒 home-initial.jpg 才有清晰的五个图标。自动 operable、settingsRoundTrip.roundTripVerified 均为 false，没有索引、图标位置和交互帧关联。本轮截图保存在 build/merged237 下，手工操作与自动结果分别记录。
+
+host.jsonl 共 582 份有宿主的样本。首帧前 104 份宿主均值 82.88、峰值 114，整机 CPU 平均 87.16%，宿主私有工作集均值 5.10、峰值 6.99 GiB。首帧后 478 份含交互，均值 107.01、峰值 122，整机 CPU 平均 65.57%，私有工作集均值 8.50、峰值 10.75 GiB。全程宿主均值 102.70，整机 CPU 平均 69.43%，相邻采样相同 PID 和创建时间估计宿主 CPU 46.12%。私有工作集均值 7.89 GiB，提交均值 17.85、峰值 22.44 GiB，整机最低可用 5.14 GiB。约 1156 秒私有工作集峰值时，照片 1059、SpringBoard 1044、Safari 1022、电话 829、设置 818 MiB。无空闲结论。
+
+照片[172] 能显示空图库，合集和图库选中态可往返。datamigrator[53] 完成第 5 类换像，assetsd[176] 收到其 19 次回复，Photos.sqlite 的 ZASSET 为 0，仍需本地样本。备忘录[199] 读回三条旧记录及 red 和 nihao，标题恢复 All on My iPhone，旧键名已不在 ZNAME。拼音键盘换行、输入 ni、退格生效，未出现候选，撤回本次输入。kbd[91/218/233] 仍因 0x18c56daf0 空读退出，容器服务向对应请求签发时三次 errno 3f，需核对真实路径长度。设置[250] 打开通用，上滑后再次激活同进程并恢复通用，图标缺失。电话[281] 标签已本地化，按 5、8 显示 58，删除位置图案缺失，单击直接清空，按 3 后再按删除也清空，未拨号。Safari[302] 有两组 WebContent、Networking 和 GPU，书签页和地址栏光标出现，IPHONE_USER_GUIDE_TITLE 仍显示键名，未验证联网。五个应用均通过底部上滑返回主屏。
+
+PosterBoard[131] 收到 47 次描述凭据，清除可回收属性成功 175 次，五处 ProviderInfo.plist 返回 EPERM。保留 10 个描述目录，但每次创建 versions/0/scratch/SnapshotCache.cachedb 后均删除版本 0。关窗后从副本验证三库 quick_check 均为 ok，poster 和 posterRoleMembership 表为空。组件 21 份占位归档、1 份正式时间线，仍黑壁纸和两个白块。
