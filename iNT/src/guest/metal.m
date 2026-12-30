@@ -381,6 +381,8 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
 @public
     uint8_t *pixels;
     IUWPGPUBuffer *backing, *heapStorage;
+    IUWPGPUTexture *parent;
+    UInt parentLevel;
     void *surface;
     uint32_t surfaceID;
     uint32_t lock;
@@ -575,7 +577,7 @@ static void invalidateSample(IUWPGPUTexture *t) {
 
 enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
 static _Bool isResidentColor(IUWPGPUTexture *t) {
-    return t && t->layout.type == texture2D && t->layout.count == 1 &&
+    return t && !t->parent && t->layout.type == texture2D && t->layout.count == 1 &&
            (t->surface ? t.pixelFormat == bgra8 :
             (t.pixelFormat == bgra8 || t.pixelFormat == rgba8));
 }
@@ -695,6 +697,30 @@ TRACE_MISSING_SELECTOR
     // Only a same-format full-resource view has identical sample semantics.
     return format == layout.format ? [self retain] : 0;
 }
+- (id)newTextureViewWithPixelFormat:(UInt)format textureType:(UInt)type
+                            levels:(ByteRange)levels slices:(ByteRange)slices {
+    if (format != layout.format || type != texture2D || type != layout.type ||
+        slices.location || slices.length != 1 || levels.location >= layout.count) return 0;
+    if (!levels.location && levels.length == layout.count) return [self retain];
+    // QuartzCore samples one level of a downsampled image. The mip chain
+    // already has stable CPU storage, retained by the view through its parent.
+    if (levels.length != 1 || surface || backing || !pixels || layout.blockWidth ||
+        (layout.usage && !(layout.usage & shaderRead))) return 0;
+    IUWPGPUTexture *view = [IUWPGPUTexture new];
+    if (!view) return 0;
+    TextureLevel level = layout.level[levels.location];
+    view->parent = [self retain];
+    view->parentLevel = levels.location;
+    view->pixels = pixels + level.offset;
+    level.offset = 0;
+    view->layout = layout;
+    view->layout.usage = shaderRead;
+    view->layout.sliceBytes = level.image;
+    view->layout.count = 1;
+    view->layout.level[0] = level;
+    view.device = self.device;
+    return view;
+}
 - (UInt)width { return layout.level[0].width; }
 - (UInt)height { return layout.level[0].height; }
 - (UInt)depth { return layout.level[0].depth; }
@@ -709,9 +735,9 @@ TRACE_MISSING_SELECTOR
 - (_Bool)isSparse { return 0; }
 - (_Bool)isAliasable { return [heapStorage isAliasable]; }
 - (void)makeAliasable { [heapStorage makeAliasable]; }
-- (id)rootResource { return 0; }
-- (id)parentTexture { return 0; }
-- (UInt)parentRelativeLevel { return 0; }
+- (id)rootResource { return parent; }
+- (id)parentTexture { return parent; }
+- (UInt)parentRelativeLevel { return parentLevel; }
 - (UInt)parentRelativeSlice { return 0; }
 - (id)buffer { return backing; }
 - (UInt)bufferOffset { return backing ? pixels - (uint8_t *)backing->storage : 0; }
@@ -728,7 +754,7 @@ TRACE_MISSING_SELECTOR
     enum { keepCurrent = 1, nonVolatile = 2, volatileContents = 3, empty = 4 };
     os_unfair_lock_lock(&lock);
     UInt previous = purgeState ? purgeState : nonVolatile;
-    if (surface || backing) {
+    if (surface || backing || parent) {
         os_unfair_lock_unlock(&lock);
         return previous;
     }
@@ -748,6 +774,11 @@ TRACE_MISSING_SELECTOR
 - (void)transfer:(void *)data row:(UInt)row image:(UInt)image region:(Region)region
            level:(UInt)level slice:(UInt)slice upload:(_Bool)upload {
     if (!data) return;
+    if (parent) {
+        if (!level && !slice) [parent transfer:data row:row image:image region:region
+            level:parentLevel slice:0 upload:upload];
+        return;
+    }
     if (surface) {
         os_unfair_lock_lock(&lock);
         transferSurface(self, data, row, image, region, level, slice, upload);
@@ -804,7 +835,8 @@ TRACE_MISSING_SELECTOR
 - (void)dealloc {
     invalidateSample(self);
     if (attachment) iuwp_gpu_command((IuwpGpuRequest){.op=IuwpRelease,.a=attachment});
-    if (heapStorage) [heapStorage release];
+    if (parent) [parent release];
+    else if (heapStorage) [heapStorage release];
     else if (backing) [backing release];
     else free(pixels);
     if (surface) CFRelease(surface);
@@ -1798,7 +1830,7 @@ done:
         for (DrawItem *item = firstDraw; item; item = item->next)
             for (unsigned j = 0; j < item->state.sampleBytes / sizeof(SampleBinding); ++j) {
                 IUWPGPUTexture *src = item->sampled[j];
-                if (!src->backing) continue;
+                if (!src->backing && !src->parent) continue;
                 os_unfair_lock_lock(&src->lock);
                 invalidateSample(src);
                 os_unfair_lock_unlock(&src->lock);
@@ -2023,7 +2055,7 @@ static void readAspect(const Transfer *t) {
     TextureSpan from, to;
     if (![src isKindOfClass:[IUWPGPUTexture class]] || ![dst isKindOfClass:[IUWPGPUTexture class]] ||
         src.device != device || dst.device != device || src.pixelFormat != dst.pixelFormat ||
-        !textureSpan(src, slice, level, o, s, &from) || !textureSpan(dst, ds, dl, d, s, &to)) {
+        dst->parent || !textureSpan(src, slice, level, o, s, &from) || !textureSpan(dst, ds, dl, d, s, &to)) {
         invalid = 1;
         return;
     }
@@ -2036,7 +2068,7 @@ static void readAspect(const Transfer *t) {
       destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)o options:(UInt)options {
     TextureSpan to;
     if (options || ![dst isKindOfClass:[IUWPGPUTexture class]] || dst.device != device ||
-        !textureSpan(dst, slice, level, o, s, &to) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
+        dst->parent || !textureSpan(dst, slice, level, o, s, &to) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
         src.device != device || offset > src.length) { invalid = 1; return; }
     s = storageSize(&dst->layout, s);
     if (!row && dst->layout.pvrtc) row = s.width * dst->layout.texel;
@@ -2665,6 +2697,9 @@ TRACE_MISSING_SELECTOR
 }
 - (id)newComputePipelineStateWithFunction:(IUWPGPUFunction *)function error:(id *)error {
     return [self newComputePipelineStateWithFunction:function options:0 reflection:0 error:error];
+}
+- (id)newComputePipelineStateWithDescriptor:(ComputeDescriptor *)descriptor error:(id *)error {
+    return [self newComputePipelineStateWithDescriptor:descriptor options:0 reflection:0 error:error];
 }
 - (id)newComputePipelineStateWithDescriptor:(ComputeDescriptor *)descriptor options:(UInt)options
                                 reflection:(id *)reflection error:(id *)error {

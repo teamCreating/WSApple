@@ -165,6 +165,9 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (_Bool)allowGPUOptimizedContents;
 - (_Bool)isSparse;
 - (id)parentTexture;
+- (UInt)parentRelativeLevel;
+- (id)newTextureViewWithPixelFormat:(UInt)format textureType:(UInt)type
+                             levels:(ByteRange)levels slices:(ByteRange)slices;
 - (UInt)resourceOptions;
 - (void)replaceRegion:(Region)r mipmapLevel:(UInt)level withBytes:(const void *)src bytesPerRow:(UInt)row;
 - (void)getBytes:(void *)dst bytesPerRow:(UInt)row bytesPerImage:(UInt)image fromRegion:(Region)r
@@ -468,6 +471,38 @@ static int compute(id device, id queue) {
     [incomplete endEncoding];
     [bad commit];
     if ([bad status] != 5 || ((uint32_t *)[out contents])[0] != 9) return 107;
+    id suballocated = [queue commandBuffer];
+    id next = [suballocated computeCommandEncoder];
+    id shared = [device newBufferWithLength:32 options:0];
+    [next setComputePipelineState:first];
+    [next setBuffer:shared offset:16 atIndex:0];
+    [next setBuffer:shared offset:0 atIndex:1];
+    [next dispatchThreads:(Size){4,1,1} threadsPerThreadgroup:(Size){4,1,1}];
+    [next endEncoding];
+    uint32_t *data = [shared contents];
+    if (!data) return 108;
+    for (unsigned i = 0; i < 4; ++i) data[i] = 40+i;
+    [suballocated commit];
+    [suballocated waitUntilCompleted];
+    if ([suballocated status] != 4) return 109;
+    for (unsigned i = 0; i < 4; ++i)
+        if (data[i] != 40+i || data[i+4] != 41+i) return 110;
+    [shared release];
+    desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:70 width:2 height:2 mipmapped:1];
+    desc.usage = 1;
+    desc.storageMode = 0;
+    id chain = [device newTextureWithDescriptor:desc];
+    id view = [chain newTextureViewWithPixelFormat:70 textureType:2
+        levels:(ByteRange){1,1} slices:(ByteRange){0,1}];
+    if (!chain || [view parentTexture] != chain || [view parentRelativeLevel] != 1 ||
+        [chain newTextureViewWithPixelFormat:70 textureType:2 levels:(ByteRange){2,1} slices:(ByteRange){0,1}])
+        return 111;
+    uint32_t pixel = 0xff554433, readback = 0;
+    [chain replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:1 withBytes:&pixel bytesPerRow:4];
+    [chain release];
+    [view getBytes:&readback bytesPerRow:4 fromRegion:(Region){0,0,0,1,1,1} mipmapLevel:0];
+    if (pixel != readback) return 112;
+    [view release];
     [first release];
     [tmp release];
     [out release];

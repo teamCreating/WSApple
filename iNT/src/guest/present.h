@@ -45,6 +45,8 @@ enum { IuwpPipelineInfo = IuwpFragmentTextures, IuwpMaxThreads = 1,
 // Dispatch a=state, b=0 threads or 1 groups. Six grid/group dimensions
 // precede the bindings. The shared pixel arena holds their bytes in order.
 enum { IuwpComputeBuffer = 1, IuwpComputeTexture, IuwpComputeMemory };
+// Buffers use width as the byte offset. For aliases, format holds the
+// original slot plus one and length is zero (no duplicate payload).
 typedef struct { uint32_t kind, index, length, format, width, height; } IuwpComputeBinding;
 typedef struct {
     uint64_t data, pixels;

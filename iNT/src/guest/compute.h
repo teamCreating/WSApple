@@ -44,6 +44,7 @@ static int runCompute(Dispatch *item) {
     ComputePacket packet;
     memcpy(packet.dims, item->dims, sizeof packet.dims);
     uint32_t *locks[computeSlots];
+    uint32_t writes = s->writes;
     UInt count = 0, total = 0, nlocks = 0;
     for (UInt i = 0; i < computeSlots; ++i) {
         uint32_t *lock;
@@ -54,8 +55,23 @@ static int runCompute(Dispatch *item) {
             if (!b || !b->storage || s->offsets[i] >= b.length ||
                 b.length - s->offsets[i] > IUWP_GPU_MAX_BYTES ||
                 ((s->writes & (1u << i)) && (b->borrowed || (s->inlineMask & (1u << i))))) return 1;
+            // QuartzCore suballocates arguments and results from a single
+            // buffer. Upload that allocation once, with per-slot offsets.
+            UInt first = i;
+            _Bool shared = 0;
+            for (UInt j = 0; j < stageSlots; ++j) {
+                if (j == i || !(s->used & (1u << j)) || s->buffers[j] != b) continue;
+                shared = 1;
+                if (j < first) first = j;
+            }
+            if (first != i) {
+                packet.slots[count++] = (IuwpComputeBinding){IuwpComputeBuffer, i, 0, first+1, s->offsets[i], 0};
+                if (s->writes & (1u << i)) writes |= 1u << first;
+                continue;
+            }
             lock = &b->lock;
-            slot = (IuwpComputeBinding){IuwpComputeBuffer, i, b.length - s->offsets[i], 0, 0, 0};
+            slot = (IuwpComputeBinding){IuwpComputeBuffer, i, shared ? b.length : b.length - s->offsets[i],
+                                       0, shared ? s->offsets[i] : 0, 0};
         } else {
             UInt j = i - stageSlots;
             if (!(s->images & (1u << j))) continue;
@@ -64,22 +80,20 @@ static int runCompute(Dispatch *item) {
             if (!t || t->framebufferOnly || t->backing || t->layout.blockWidth ||
                 t->layout.type != texture2D || t->layout.count != 1 ||
                 (t.usage && !(t.usage & required))) return 1;
-            lock = &t->lock;
+            lock = t->parent ? &t->parent->lock : &t->lock;
             slot = (IuwpComputeBinding){IuwpComputeTexture, j, t->layout.sliceBytes, t.pixelFormat, t.width, t.height};
         }
         if (!slot.length || slot.length > IUWP_GPU_MAX_BYTES - total) return 1;
         total += slot.length;
         packet.slots[count++] = slot;
-        // Match blit lock order. Aliases cannot be represented by independent
-        // writable staging ranges. Only allow repeated read-only bindings.
+        // Match blit lock order. Only read-only textures may be repeated.
         UInt at = 0;
         while (at < nlocks && (uintptr_t)locks[at] > (uintptr_t)lock) ++at;
         if (at < nlocks && lock == locks[at]) {
-            uint32_t writes = i < stageSlots ? s->writes : s->imageWrites;
+            if (i < stageSlots) return 1;
             for (UInt k = 0; k < slot.index; ++k) {
-                _Bool same = i < stageSlots ? s->buffers[k] == s->buffers[i]
-                                             : s->textures[k] == s->textures[slot.index];
-                if (same && (writes & ((1u << k) | (1u << slot.index)))) return 1;
+                if (s->textures[k] == s->textures[slot.index] &&
+                    (s->imageWrites & ((1u << k) | (1u << slot.index)))) return 1;
             }
         } else {
             memmove(locks + at + 1, locks + at, (nlocks++ - at) * sizeof *locks);
@@ -102,7 +116,8 @@ static int runCompute(Dispatch *item) {
         IuwpComputeBinding slot = packet.slots[k];
         UInt i = slot.index;
         if (slot.kind == IuwpComputeBuffer) {
-            memcpy(p, (uint8_t *)s->buffers[i]->storage + s->offsets[i], slot.length);
+            if (!slot.length) continue;
+            memcpy(p, (uint8_t *)s->buffers[i]->storage + (s->offsets[i] - slot.width), slot.length);
         } else {
             IUWPGPUTexture *t = s->textures[i];
             if (t->surface) {
@@ -122,9 +137,9 @@ static int runCompute(Dispatch *item) {
         IuwpComputeBinding slot = packet.slots[k];
         UInt i = slot.index;
         if (slot.kind == IuwpComputeBuffer) {
-            if (s->writes & (1u << i)) {
+            if (slot.length && (writes & (1u << i))) {
                 IUWPGPUBuffer *b = s->buffers[i];
-                memcpy((uint8_t *)b->storage + s->offsets[i], p, slot.length);
+                memcpy((uint8_t *)b->storage + (s->offsets[i] - slot.width), p, slot.length);
                 b->stageEpoch = 0;
             }
         } else if (s->imageWrites & (1u << i)) {

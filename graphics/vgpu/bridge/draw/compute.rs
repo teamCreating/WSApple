@@ -70,17 +70,33 @@ pub(super) fn dispatch(
     let platform = PLATFORM.get()?;
     let device = platform.system_default_device()?;
     let on = OnFault::Return;
-    let mut bound = Vec::new();
+    let mut bound: Vec<(u32, RtObj<RtBuffer>, std::ops::Range<usize>, bool)> = Vec::new();
+    let mut bindings = Vec::new();
     let mut images = Vec::new();
     let mut shared = Vec::new();
     for record in records {
         let [kind, slot, length, format, w, h] = words(record);
         let mask = remaining.get_mut(kind.checked_sub(1)? as usize)?;
         let bit = 1u32.checked_shl(slot)?;
-        if *mask & bit == 0 || length == 0 || (kind != 2 && (format | w | h) != 0) {
+        if *mask & bit == 0 || (kind == 3 && (format | w | h) != 0) {
             return None;
         }
         *mask &= !bit;
+        // A repeated buffer references the original slot, never a client
+        // handle. Keep aliasing and offsets intact for in-place kernels.
+        if kind == 1 && format != 0 {
+            let pos = bound.iter().position(|b| b.0 == format - 1)?;
+            let (_, _, range, write) = &mut bound[pos];
+            if length != 0 || h != 0 || w as usize >= range.len() {
+                return None;
+            }
+            *write |= write_buffers & bit != 0;
+            bindings.push((u64::from(slot), pos, u64::from(w)));
+            continue;
+        }
+        if length == 0 || (kind == 1 && (w >= length || h != 0)) {
+            return None;
+        }
         if kind == 3 {
             memory = memory.checked_add(length.into())?;
             if memory > 32768 {
@@ -102,7 +118,8 @@ pub(super) fn dispatch(
                     src.len(),
                 );
             }
-            bound.push((u64::from(slot), buf, range, write_buffers & bit != 0));
+            bindings.push((u64::from(slot), bound.len(), u64::from(w)));
+            bound.push((slot, buf, range, write_buffers & bit != 0));
         } else {
             layout(w, h, w.checked_mul(4)?)?;
             let row = w as usize * Sample::texel_size(format)?;
@@ -153,11 +170,11 @@ pub(super) fn dispatch(
     let encode =
         |cmd: ComputeCmd<'_, RtPlatform>| enc.encode(on, cmd).ok()?.recorded().then_some(());
     encode(ComputeCmd::SetComputePipelineState { state: Some(state) })?;
-    for (index, buf, ..) in &bound {
+    for (index, pos, offset) in bindings {
         encode(ComputeCmd::SetBuffers {
-            buffers: &[Some(buf)],
-            offsets: &[0],
-            range: NsRange::new(*index, 1),
+            buffers: &[Some(&bound[pos].1)],
+            offsets: &[offset],
+            range: NsRange::new(index, 1),
         })?;
     }
     for (index, tex, ..) in &images {

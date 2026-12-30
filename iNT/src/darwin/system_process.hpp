@@ -402,15 +402,14 @@ inline void mergeSystemEnvironment(std::vector<std::string>& env, const std::vec
     }
 }
 
-// The system GPU plug-in implements render/blit encoders, but has no
-// compute or tile encoder. QuartzCore has render-pass alternatives on
-// 24C69. Keep the choice local to the compositor and honor explicit values.
+// 24C69's two-pass luminance reduction uses serial compute. Keep render
+// fallbacks for tile shaders, blur and imageblock kernels. Honor overrides.
 inline void applySystemMetalCapabilities(Mounts& paths) {
     if (paths.metalBundle.empty() || !paths.systemService || paths.systemParent != 1 ||
         paths.signing.serviceProxy || !(paths.signing.flags & codesign::bootStatusPlatform)) return;
     if (paths.executableName == "/usr/libexec/backboardd") {
         mergeSystemEnvironment(paths.environment, {
-            "CA_DISABLE_LUMA_COMPUTE=1", "CA_DISABLE_TILE_SHADERS=1",
+            "CA_DISABLE_TILE_SHADERS=1",
             "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
             "CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1", "CA_DISABLE_COMPUTE_BLUR=1",
             "CA_DISABLE_BACKDROP_COMPUTE=1",

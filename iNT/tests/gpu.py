@@ -83,6 +83,15 @@ class GPU(unittest.TestCase):
             self.assertEqual(arena.raw, initial)
         self.assertTrue(run(add, dims + out + src, arena))
         self.assertEqual(struct.unpack("<8I", arena.raw), (9, 10, 11, 12, 8, 9, 10, 11))
+        # Slot 1 owns the allocation. Slot 0 writes the second half.
+        storage = pack(1, 1, 32, 0, 0, 0)
+        alias = pack(1, 0, 0, 2, 16, 0)
+        for bad in (alias + storage, storage + pack(1, 0, 0, 2, 32, 0),
+                    storage + pack(1, 0, 16, 2, 16, 0), storage + pack(1, 0, 0, 3, 16, 0)):
+            self.assertFalse(run(add, dims + bad, arena))
+        self.assertTrue(run(add, dims + storage + alias, arena))
+        self.assertEqual(struct.unpack("<8I", arena.raw), (9, 10, 11, 12, 10, 11, 12, 13))
+        arena.raw = initial
         reverse = pipeline("tgmem", b"tg_reverse")
         packet = pack(1, 1, 1, 4, 1, 1) + out + pack(3, 0, 16, 0, 0, 0)
         self.assertTrue(run(reverse, packet, arena, 1))

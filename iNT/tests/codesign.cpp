@@ -524,8 +524,11 @@ static bool checkSystemMetalCapabilities() {
     paths.environment = {"CA_DISABLE_TILE_SHADERS=0"};
     system_process::applySystemMetalCapabilities(paths);
     system_process::applySystemMetalCapabilities(paths);
-    if (paths.environment.size() != 7 || paths.environment.front() != "CA_DISABLE_TILE_SHADERS=0" ||
-        std::ranges::count(paths.environment, "CA_DISABLE_LUMA_COMPUTE=1") != 1) return false;
+    if (paths.environment.size() != 6 || paths.environment.front() != "CA_DISABLE_TILE_SHADERS=0" ||
+        std::ranges::count(paths.environment, "CA_DISABLE_LUMA_COMPUTE=1")) return false;
+    paths.environment.push_back("CA_DISABLE_LUMA_COMPUTE=1");
+    system_process::applySystemMetalCapabilities(paths);
+    if (paths.environment.size() != 7 || paths.environment.back() != "CA_DISABLE_LUMA_COMPUTE=1") return false;
     paths.environment.clear();
     paths.executableName = "/System/Library/CoreServices/iconservicesagent";
     system_process::applySystemMetalCapabilities(paths);
