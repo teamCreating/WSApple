@@ -4862,9 +4862,13 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - x64 宿主、原生内存及文件扩展授权、临时快照包交付和四项属性读写、五组 trust_ports、8 项缓存测试、原固件快照策略及 15 项 GPU 测试通过。1170×2532 浅色和深色独立绘制结果与第 248 轮修复后的离线样本逐字节一致。默认 iNT/build 的旧桥库在 seedLaunchImage 校验失败，已备份至 build/p2/scene249/default-backup，替换为与第 248 轮相同的 core/ipc/target/release 配套 DLL 和会话程序，更新宿主及端口测试程序后复验通过。构建仍有原有的初始化和头文件顺序警告。
 - 本轮只做离线验证，保留正式数据卷和之前各轮运行目录。未做冷启动，仍须通过整机验证场景完成、实际快照生成和 SpringBoard 最终显示。
 
-## 2026-12-30 20:36:41 UTC+08:00 · 整理 WSApple 项目首页与系统模式使用指南
+## 2026-12-30 20:36:41 UTC+08:00 · 整理 WSUAP 项目首页与系统模式使用指南
 
 - 按首次运行、理解架构、启动系统和独立应用的顺序重写 readme.md。用流程图说明 wsapple.ps1 的四个入口、两个宿主及共用模块，保留各阶段的复测命令和开发资料。
 - 将第 249 轮的 build/merged249/screen-069.bmp 无损转存为 docs/images/ios-system-mode-24c69.png，核对 390×844 全部像素一致。首页并列展示本机 SpringBoard、Mercury 壁纸与上游 WSM 的 macOS 登录画面，分别标注来源和验证范围。
 - 新增 docs/ios-system-mode.md，按 D27AP 24C69 说明会话桥和图形插件构建、系统根与数据卷分离、固件分批提取、服务补充和主屏资源检查。区分默认 iDroid 配置与完整服务卷。
 - 使用现有产物运行 iOS hello 和 WSM 三后端示例，核对退出码与输出。在 build/readme-check/taplamp 独立样例库中安装并列出 TapLamp。现有 24C69 系统根通过 --check-system 和六项文件检查。检查 59 处文档链接与图片引用、14 个 PowerShell 代码块语法，模拟提取参数分批。未重新提取 IPSW、构建或冷启动，未更改 system-mode-v0.1.0 标签。
+
+## 2026-12-30 20:40:35 UTC+08:00 · 更正 WSUAP 项目名称
+
+- 将首页标题、项目简介和上一条首页更新记录中的名称统一为 WSUAP。保留实际使用的 wsapple.ps1、wsapple.exe 和 Cargo 包名 wsapple，确保示例命令与仓库一致。
