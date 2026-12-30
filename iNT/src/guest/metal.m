@@ -400,6 +400,21 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     return 1;
 }
 
+// Layout queries precede resource creation. Snapshot only the geometry,
+// without allocating pixels or retaining a mutable descriptor.
+@interface IUWPGPUTextureLayout : NSObject {
+@public
+    SizeAndAlign allocation;
+    Size granularity;
+}
+@end
+@implementation IUWPGPUTextureLayout
+TRACE_MISSING_SELECTOR
+- (UInt)size { return allocation.size; }
+- (UInt)alignment { return allocation.align; }
+- (Size)copyGranularity { return granularity; }
+@end
+
 @interface IUWPGPUTexture : NSObject {
 @public
     uint8_t *pixels;
@@ -2874,6 +2889,31 @@ TRACE_MISSING_SELECTOR
 // The renderer emits one view per draw. Metal also checks this when
 // specializing a function from a framework's default library.
 - (_Bool)supportsVertexAmplificationCount:(UInt)count { return count == 1; }
+- (SizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc {
+    TextureLayout l = {0};
+    if (!desc || !makeLayout(&l, desc)) return (SizeAndAlign){0, 0};
+    // The heap allocates a single buffer for all slices and mip levels.
+    return [self heapBufferSizeAndAlignWithLength:l.sliceBytes * l.slices options:l.storage << 8];
+}
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeapOrBufferBacked:(_Bool)backed {
+    TextureLayout l = {0};
+    if (!desc || !makeLayout(&l, desc)) {
+        GPU_TRACE(8, "unsupported layout %lux%lu format=%lu storage=%lu usage=%lu\n",
+                  desc.width, desc.height, desc.pixelFormat, desc.storageMode, desc.usage);
+        return 0;
+    }
+    UInt bytes = l.sliceBytes * l.slices;
+    SizeAndAlign allocation = backed ? [self heapBufferSizeAndAlignWithLength:bytes options:l.storage << 8]
+                                     : (SizeAndAlign){bytes, 16};
+    if (!allocation.size) return 0;
+    IUWPGPUTextureLayout *layout = [IUWPGPUTextureLayout new];
+    if (!layout) return 0;
+    layout->allocation = allocation;
+    layout->granularity = l.blockWidth ? (Size){l.blockWidth, l.blockHeight, 1} : (Size){1, 1, 1};
+    GPU_TRACE(8, "texture layout %lux%lu format=%lu bytes=%lu backed=%d\n",
+              desc.width, desc.height, l.format, allocation.size, backed);
+    return layout;
+}
 - (SizeAndAlign)heapBufferSizeAndAlignWithLength:(UInt)length options:(UInt)options {
     if (!length || length > IUWP_GPU_MAX_BYTES || (options & ~0x321UL) || (options >> 8) == 3)
         return (SizeAndAlign){0, 0};

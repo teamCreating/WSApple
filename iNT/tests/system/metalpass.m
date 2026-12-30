@@ -5,6 +5,7 @@ typedef struct { double r, g, b, a; } Color;
 typedef struct { UInt x, y, z, width, height, depth; } Region;
 typedef struct { UInt x, y, z; } Origin;
 typedef struct { UInt width, height, depth; } Size;
+typedef struct { UInt size, align; } SizeAndAlign;
 typedef struct { UInt location, length; } ByteRange;
 typedef struct { double width, height; } LayerSize;
 typedef struct { double x, y, width, height, nearZ, farZ; } Viewport;
@@ -129,6 +130,10 @@ extern id dispatch_data_create(const void *, UInt, void *, void (^)(void));
 - (id)newBufferWithBytes:(const void *)bytes length:(UInt)length options:(UInt)options;
 - (id)newBufferWithLength:(UInt)length options:(UInt)options;
 - (id)newHeapWithDescriptor:(MTLHeapDescriptor *)desc;
+- (id)newTextureLayoutWithDescriptor:(MTLTextureDescriptor *)desc isHeapOrBufferBacked:(_Bool)backed;
+- (SizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc;
+- (UInt)alignment;
+- (Size)copyGranularity;
 - (UInt)usedSize;
 - (UInt)heapOffset;
 - (id)heap;
@@ -205,6 +210,23 @@ static int buffers(id device) {
     [a release];
     [b release];
     if ([heap usedSize]) return 14;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:10
+        width:4 height:4 mipmapped:1];
+    td.storageMode = 0;
+    td.usage = 1;
+    id layout = [device newTextureLayoutWithDescriptor:td isHeapOrBufferBacked:1];
+    id linear = [device newTextureLayoutWithDescriptor:td isHeapOrBufferBacked:0];
+    SizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:td];
+    id texture = [heap newTextureWithDescriptor:td];
+    td.mipmapLevelCount = 1;
+    Size unit = [layout copyGranularity];
+    if (!texture || need.size != 32 || need.align != 16 || [heap usedSize] != need.size ||
+        [layout size] != need.size || [layout alignment] != need.align || [linear size] != 21 ||
+        unit.width != 1 || unit.height != 1 || unit.depth != 1) return 15;
+    [texture release];
+    [layout release];
+    [linear release];
+    if ([heap usedSize] || [device newTextureLayoutWithDescriptor:0 isHeapOrBufferBacked:1]) return 16;
     [heap release];
     return 0;
 }

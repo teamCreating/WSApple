@@ -19,6 +19,7 @@ extern unsigned long alignment(void *, void *, unsigned long) __asm__("_objc_msg
 extern _Bool supportsCount(void *, void *, unsigned long) __asm__("_objc_msgSend");
 extern void *createArchive(void *, void *, void *, void **) __asm__("_objc_msgSend");
 extern void *newTexture(void *, void *, void *) __asm__("_objc_msgSend");
+extern void *newLayout(void *, void *, void *, _Bool) __asm__("_objc_msgSend");
 extern void *stringWithUTF8(void *, void *, const char *) __asm__("_objc_msgSend");
 extern void setConstant(void *, void *, const void *, unsigned long, void *) __asm__("_objc_msgSend");
 extern void *objectAt(void *, void *, unsigned long) __asm__("_objc_msgSend");
@@ -86,6 +87,11 @@ static int checkHeapTexture(void *device) {
     setPriority(desc, sel_registerName("setUsage:"), 1);
     setPriority(desc, sel_registerName("setStorageMode:"), 0);
     void *allocate = sel_registerName("newTextureWithDescriptor:");
+    void *layout = newLayout(device, sel_registerName("newTextureLayoutWithDescriptor:isHeapOrBufferBacked:"),
+                             desc, 1);
+    if (!layout || priority(layout, sel_registerName("size")) != 2048 ||
+        priority(layout, sel_registerName("alignment")) != 16) return 0;
+    objc_release(layout);
     void *first = newTexture(heap, allocate, desc);
     void *second = newTexture(heap, allocate, desc);
     if (!first || !second || newTexture(heap, allocate, desc) ||
