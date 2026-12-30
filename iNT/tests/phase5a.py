@@ -277,6 +277,12 @@ ICON_PC = r"pc=[0-9a-f]{1,16} "
 ICON_PTR = r"[0-9a-f]{1,16}"
 ICON_FD = r"[1-9a-f][0-9a-f]{0,7}"
 ICON_OPEN = re.compile(ICON_PC + rf"open\[5\] {ICON_PTR} 40100000 0 path=/{ICON_DIR}/? -> ({ICON_FD})")
+# A reused data volume can load its active layout without saving it again.
+ICON_LOAD = re.compile(
+    ICON_PC + rf"open\[5\] {ICON_PTR} 4 0 path=/{ICON_DIR}/IconState\.plist -> (?P<fd>{ICON_FD})\n" +
+    ICON_PC + rf"fstat64\[339\] (?P=fd) {ICON_PTR} -> 0\n" +
+    ICON_PC + rf"read\[3\] (?P=fd) {ICON_PTR} (?P<size>[1-9a-f][0-9a-f]{{0,7}}) -> (?P=size)\n" +
+    ICON_PC + r"close\[6\] (?P=fd) -> 0")
 # 24C69 writes a temporary file (in a sibling or NSIRD_SpringBoard_* dir) and commits it with renameat.
 # Require the same directory descriptors, matching temp dir path, a complete write and a synced file.
 ICON_SAVE = re.compile(
@@ -295,8 +301,22 @@ class IconStateTrace:
         self.directory = None
         self.steps = []
         self.saves = {}
+        self.loading = []
+        self.loaded = None
 
     def observe(self, number, line):
+        if f" path=/{ICON_DIR}/IconState.plist -> " in line and " open[5] " in line:
+            self.loading = [(number, line)]
+        elif self.loading:
+            if number != self.loading[-1][0] + 1 or len(line) > 512:
+                self.loading.clear()
+            else:
+                self.loading.append((number, line))
+                if len(self.loading) == 4:
+                    if match := ICON_LOAD.fullmatch("\n".join(step for _, step in self.loading)):
+                        self.loaded = {"openLine": number - 3, "readLine": number - 1,
+                                       "closeLine": number, "bytes": int(match["size"], 16)}
+                    self.loading.clear()
         if match := ICON_OPEN.fullmatch(line):
             self.directory = number, match[1]
             self.steps.clear()
@@ -353,9 +373,9 @@ def read_observed_file(folder, relative, limit, expected_size=None):
 
 def application_cache_markers(data_dir, store):
     """Report only paired 24C69 CSStore strings, never a registration or launch claim."""
-    # 24C69 stores with all 340 extensions exceed 3.5 MiB. Only
+    # 24C69 stores after extension registration can reach 7,030,212 bytes. Only
     # accept larger stores if both declared ends match the file exactly.
-    data = read_observed_file(data_dir, store.removeprefix("var/") + ".csstore", 4 << 20)
+    data = read_observed_file(data_dir, store.removeprefix("var/") + ".csstore", 8 << 20)
     if not data or len(data) < 20 or not data.startswith(b"bdsl\x02\x00"):
         return
     end, mirror = struct.unpack_from("<II", data, 12)
@@ -2038,6 +2058,8 @@ def inspect_worker(path, pid, expected, via_proxy, scanout=None, *, window=False
                 milestones["backlightReads"] = backlight.lines
             if icons and icons.saves:
                 milestones["iconStateSaves"] = icons.saves
+            if icons and icons.loaded:
+                milestones["iconStateLoad"] = icons.loaded
             if context.rows:
                 milestones["quartzCore9d0a"] = context.rows
             identity = (pid, target["version"])
@@ -2345,8 +2367,12 @@ def inspect_boot(folder, identifiers, display=None, *, window=False, capture_win
     correlate_contexts(contexts)
     correlate_queues(queues)
     for attempt in services["com.apple.SpringBoard"]["attempts"]:
-        for name, save in attempt.get("milestones", {}).get("iconStateSaves", {}).items():
-            if position := preferences_location(data_dir, name, save["last"]["bytes"]):
+        milestones = attempt.get("milestones", {})
+        observed = {name: save["last"]["bytes"] for name, save in milestones.get("iconStateSaves", {}).items()}
+        if load := milestones.get("iconStateLoad"):
+            observed.setdefault("IconState.plist", load["bytes"])
+        for name, size in observed.items():
+            if position := preferences_location(data_dir, name, size):
                 result.setdefault("preferencesInFinalIconState", {})[name] = position
     result["targetImagesVerified"] = all(services[label]["imageVerified"] for label in TARGETS)
     if display:

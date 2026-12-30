@@ -833,6 +833,39 @@ class BootEvidence(unittest.TestCase):
         self.assertNotIn("private.bundle", json.dumps(report))
         self.assertNotIn("homeScreen", report)
 
+    def test_reused_layout_requires_verified_springboard_and_complete_read(self):
+        (self.folder / "startup.stderr.log").write_text(STARTUP)
+        workers = self.folder / "workers"
+        workers.mkdir()
+        path = self.folder / phase5a.ICON_DIR / "IconState.plist"
+        path.parent.mkdir(parents=True)
+        data = plistlib.dumps({"iconLists": [["private.bundle", "com.apple.Preferences"]]},
+                              fmt=plistlib.FMT_BINARY)
+        path.write_bytes(data)
+        read = (f"pc=a open[5] ff 4 0 path=/{phase5a.ICON_DIR}/IconState.plist -> c\n"
+                "pc=b fstat64[339] c aa -> 0\n"
+                f"pc=c read[3] c bb {len(data):x} -> {len(data):x}\n"
+                "pc=d close[6] c -> 0\n")
+
+        def inspect(trace):
+            (workers / "15.stderr.log").write_text(trace)
+            return phase5a.inspect_boot(self.folder, [UUID])
+
+        trace = SPRING_IMAGE + read
+        report = inspect(trace)
+        evidence = report["services"]["com.apple.SpringBoard"]["attempts"][0]["milestones"]
+        self.assertNotIn("iconStateSaves", evidence)
+        self.assertEqual(evidence["iconStateLoad"]["bytes"], len(data))
+        self.assertEqual(report["preferencesInFinalIconState"], {
+            "IconState.plist": {"pageIndex0": 0, "iconIndex0": 1}})
+        self.assertNotIn("private.bundle", json.dumps(report))
+        for bad in (SPRING_IMAGE + STOP + read, read + SPRING_IMAGE, trace.replace("uid=501", "uid=0"),
+                    trace.replace("read[3] c", "read[3] d"), trace.replace("close[6] c", "close[6] d"),
+                    trace.replace("IconState.plist", "Other.plist"), trace.replace(f"-> {len(data):x}", "-> 1")):
+            self.assertNotIn("preferencesInFinalIconState", inspect(bad))
+        path.write_bytes(data + b"x")
+        self.assertNotIn("preferencesInFinalIconState", inspect(trace))
+
     def test_icon_saves_require_verified_directory_write_sync_and_rename(self):
         worker = self.folder / "15.stderr.log"
         save = icon_save("IconState.plist", 100)
@@ -996,7 +1029,12 @@ class BootEvidence(unittest.TestCase):
                              {"main": {"renameLine": 5, "apps": ["Setup"]}})
         for suffix in ("", "b07870ca1", "b07870cz"):
             self.assertIsNone(inspect(trace.replace("b07870ca", suffix)))
-        main.write_bytes(store(bytes(4 << 20), setup, buddy))
+        large = store(bytes(7_030_000), setup, buddy)
+        main.write_bytes(large)
+        self.assertEqual(inspect(trace), {"main": {"renameLine": 5, "apps": ["Setup"]}})
+        main.write_bytes(large + bytes(4))
+        self.assertIsNone(inspect(trace))
+        main.write_bytes(store(bytes(8 << 20), setup, buddy))
         self.assertIsNone(inspect(trace))
         valid = store(setup, buddy)
         for bad in (store(setup, settings), store(prefs, buddy), store(setup, buddy + b".budd"),
