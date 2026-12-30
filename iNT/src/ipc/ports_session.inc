@@ -1388,10 +1388,17 @@ void pollShared(uint32_t requested = 0) {
                                 --n;
                                 std::memcpy(e.bytes.data() + 24, &n, 4);
                             }
-                            if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes)
-                                throw std::runtime_error("shared memory entry quota exceeded");
-                            auto alias = newName();
-                            if (!alias) throw std::runtime_error("shared memory entry name quota exceeded");
+                            // The bridge has already committed this receive. As
+                            // for failed OOL copyout, deliver the other rights
+                            // and report the missing descriptor to the guest.
+                            auto alias = fitsEntry(length) ? newName() : 0;
+                            if (!alias) {
+                                if (trace) std::fprintf(stderr, " ipc=entry-shortage count=%zu bytes=%zu request=%u ",
+                                                        memoryEntries.size(), entryBytes, length);
+                                e.entryShortage = true;
+                                restorePort(0);
+                                continue;
+                            }
                             MemoryEntry imported{{}, d[10] & 3u, 1};
                             if (policy) {
                                 imported.protection = 0;

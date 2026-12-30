@@ -3347,10 +3347,10 @@ static int bootExplicitTaskNames() {
     CHECK(!rx.start(grant, receiver));
     rx.ports.enableIdleBootPolling();
     auto& msg = rx.guest.words;
-    auto receive = [&](uint32_t name, uint32_t capacity = sizeof(Guest::words)) {
+    auto receive = [&](uint32_t name, uint32_t capacity = sizeof(Guest::words), uint32_t options = 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         rx.ports.fireTimers();
-        return rx.trap(M_mach_msg_trap, {0, 0x03000102, 0, capacity, name});
+        return rx.trap(M_mach_msg_trap, {0, 0x03000102 | options, 0, capacity, name});
     };
     const auto token = sender.token();
     uint32_t peer, bank = 0;
@@ -3456,6 +3456,39 @@ static int bootExplicitTaskNames() {
             CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, received}));
             CHECK(!rx.ports.directoryFromPort(received, imported));
             std::puts("directory fileport transfer passed");
+        }
+        {
+            // Reproduce a multi-entry layer transaction at the ordinary
+            // receiver's count limit using one-page fileports as fixtures.
+            std::vector<uint32_t> held;
+            auto release = [&](uint32_t name) {
+                return rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, name});
+            };
+            for (unsigned i = 0; i < 255; ++i) {
+                auto name = rx.ports.makeDirectoryPort({});
+                CHECK(name);
+                held.push_back(name);
+            }
+            iuwp::DirectoryPort dir{}, imported{};
+            dir.fileId[0] = 42;
+            auto port = tx.ports.makeDirectoryPort(dir);
+            const uint32_t pair[]{0x80000013, 52, tx.dest, 0, 0, 0x9c43, 2,
+                                  port, 0, 19u << 16, port, 0, 19u << 16};
+            CHECK(port && !tx.send(pair));
+            CHECK(receive(inbox, 24, 4) == idroid::ipc::MACH_RCV_TOO_LARGE);
+            CHECK(receive(inbox) == (0x1000400c | 0x1000));
+            CHECK(msg[5] == 0x9c43 && !msg[10]);
+            CHECK(rx.ports.directoryFromPort(msg[7], imported) && imported.fileId[0] == 42);
+            CHECK(!rx.ports.makeDirectoryPort({}) && !release(msg[7]));
+            rx.ports.kernel.scanout = [](iuwp::Frame, uint32_t, uint32_t) { return true; };
+            CHECK(!tx.send(pair) && !receive(inbox));
+            CHECK(msg[7] != msg[10] && rx.ports.directoryFromPort(msg[7], imported) &&
+                  rx.ports.directoryFromPort(msg[10], imported));
+            CHECK(!release(msg[7]) && !release(msg[10]));
+            rx.ports.kernel.scanout = {};
+            for (auto name : held) CHECK(!release(name));
+            CHECK(!tx.sendName(port, 17) && !receive(inbox) && !release(msg[7]));
+            std::puts("display entry quota and partial receive passed");
         }
         if (supervisor.supportsTempFiles()) {
             wchar_t path[MAX_PATH]{}, tmp[MAX_PATH]{};

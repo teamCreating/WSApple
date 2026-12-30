@@ -4718,3 +4718,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 
 - 第 240 轮 MobilePhone 查找 keypad-delete-arrow 和 keypad-delete-x 均未显示。D27AP 24C69 同版 OS 的 CallsDialer.framework/Assets.car 同时包含两项，原测试根只有框架元数据。将这一个资源加入提取清单与断言，仅向本地测试根新增缺失的原版文件，未提交固件。
 - 独立 ARM64 探针通过 NSBundle 和 UIImage 分别加载两个名称。补齐前首项为空退出 12，补齐后原版 UIKit 打开 642456 字节图集并成功返回两张图，退出 0。169 项离线回归、1 项模块检查和 2 项入口测试通过。尚未用完整电话界面验证按钮可见或退格动作，未追加冷启动。
+
+## 2026-12-30 13:58:02 UTC+08:00 · 按显示合成负载限制内存条目并保留配额不足时的接收语义
+
+- 第 240 轮 backboardd[30] 在备忘录 0x9c43 多描述符消息中途抛出 shared memory entry quota exceeded。日志里 412 个普通导入、4 个 surface、33 个本地创建请求的累计尺寸约 60 MiB，包括已释放的项，提示小图层数量上限先于字节上限触发。
+- 只有实际持有 scanout 回调的显示服务按 64 MiB 预算与 16 KiB 页数限制条目，仍受 Mach 名字空间限制。普通进程维持 256 项，所有进程保留 64 MiB 上限。导入时条目或名称不足会置空该描述符、记录数量和字节并在接收时返回已有的 Mach 消息体空间错误，保留其余描述符。
+- 在真实桥上用两个测试服务、255 个已有条目和一对新描述符验证普通进程短缓冲重试、部分交付、显示接收 257 项和释放后再次接收。trust_ports 默认、--service-bootstrap、--boot-statuses、--hybrid-notify 均通过。未再冷启动，尚需实机验证连续切换应用时的稳定性。

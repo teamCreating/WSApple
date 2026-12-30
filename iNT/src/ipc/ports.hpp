@@ -155,6 +155,7 @@ class Ports {
         std::vector<BrokerName> brokerNames{};
         std::vector<uint32_t> bankOffsets{};
         std::vector<uint32_t> portNames{}; // pending COPY_SEND arrays, in descriptor order
+        bool entryShortage = false;
     };
     struct Vector { uint64_t data, receive; uint32_t sendSize, receiveSize; };
     static_assert(sizeof(Vector) == 24);
@@ -289,6 +290,14 @@ class Ports {
     };
     std::map<uint32_t, MemoryEntry> memoryEntries;
     size_t entryBytes = 0;
+    bool fitsEntry(uint64_t length) const {
+        // The scanout owner receives small QuartzCore layers from every
+        // client. Bound those by the same byte budget and Mach name space
+        // instead of imposing the per-client count on the entire display.
+        constexpr size_t budget = 64u << 20;
+        const size_t limit = kernel.scanout ? budget / kPage : 256;
+        return memoryEntries.size() < limit && entryBytes <= budget && length <= budget - entryBytes;
+    }
     std::vector<std::weak_ptr<PurgeState>> namedObjects;
     uint32_t inheritedBootstrap = 0, inheritedMemory = 0;
     struct Semaphore { uint32_t count; bool lifo; };
@@ -461,7 +470,7 @@ class Ports {
         auto mode = dataShare ? vmShare : permission & ~(isMask | 3u);
         if (mode != vmCopy && mode != vmShare && mode != namedPurgable) return unsupported;
         if (!(permission & 1) || !length) return invalidArgument;
-        if (memoryEntries.size() >= 256 || length > (64u << 20) - entryBytes) return shortage;
+        if (!fitsEntry(length)) return shortage;
         MemoryEntry entry{{}, permission & 3u, 1};
         if (mode == namedPurgable) {
             if (source || (permission & isMask)) return invalidArgument;
@@ -476,7 +485,7 @@ class Ports {
             }
             if (source % kPage || (!dataShare && length % kPage)) return invalidArgument;
             length = round_up(length + entry.dataOffset);
-            if (length > (64u << 20) - entryBytes) return shortage;
+            if (!fitsEntry(length)) return shortage;
             if (auto error = guest.capturePages(source, length, entry.shared, entry.protection, permission & isMask,
                                                 &entry.section, systemTransport() ? &entry.sessionAddress : nullptr,
                                                 dataShare, entry.dataOffset, &entry.fileTransport, &entry.fileTail,
@@ -560,7 +569,7 @@ class Ports {
     }
 
     uint32_t queueSurface(const std::shared_ptr<IOSurfaceStore::Shared>& surface) {
-        if (!surface || memoryEntries.size() >= 256 || surface->length > (64u << 20) - entryBytes) return 0;
+        if (!surface || !fitsEntry(surface->length)) return 0;
         auto name = newName();
         if (!name) return 0;
         MemoryEntry entry{{}, 0, 1};
@@ -1223,7 +1232,7 @@ class Ports {
     }
     template<class Guest>
     uint32_t copyout(Guest& guest, Envelope& envelope, bool drop) {
-        uint32_t result = success;
+        uint32_t result = envelope.entryShortage ? receiveVmError : success;
         auto count = descriptors(envelope);
         if (!count) return success;
         auto rest = std::span(envelope.bytes).subspan(28);
@@ -2667,7 +2676,7 @@ public:
     }
     uint32_t makeDirectoryPort(const DirectoryPort& record) {
         static_assert(sizeof record <= kPage);
-        if (memoryEntries.size() >= 256 || kPage > (64u << 20) - entryBytes) return 0;
+        if (!fitsEntry(kPage)) return 0;
         auto name = newName();
         if (!name) return 0;
         MemoryEntry entry{{}, 0, 0};
@@ -2694,7 +2703,7 @@ public:
         return {{view, state}, address};
     }
     uint32_t makePolicyPort(const PolicySession& policy) {
-        if (!policy.state || memoryEntries.size() >= 256 || kPage > (64u << 20) - entryBytes) return 0;
+        if (!policy.state || !fitsEntry(kPage)) return 0;
         auto name = newName();
         if (!name) return 0;
         MemoryEntry entry{{}, 0, 0};
