@@ -5097,3 +5097,7 @@ Safari opened its start page, bookmarks and text input. The separate WebContent 
 On paging backends, represent large private anonymous RW allocations as cold address intervals between the heap and the commpage window. Allocate resident pages only on access or protection changes. Track replacement, region lookup and partial unmap alongside existing mappings, retaining private memory accounting and rejecting execute access. No JavaScriptCore environment overrides or binary patches.
 
 Rebuilt the host. The --jetsam and full native memory suites passed, including alignment, both trims, first access, protection checks, upper bound, reuse hints and release. The launcher reboot restored the Mercury wallpaper and the Safari dock icon.
+
+## 2026-12-31 01:45:47 +08:00 — Diagnose WebKit message failures
+
+WebContent passed the previous Gigacage failure and checked in. On address-field activation MobileSafari trapped in the WebKit IPC sendMessage failure path. Added bounded Mach send failure metadata to the existing opt-in boot metrics, with no payloads, port names or addresses. Rebuilt and confirmed the launcher records failed sends with the originating guest PID and return code.

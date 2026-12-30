@@ -2432,6 +2432,13 @@ class Ports {
                 return success;
             }
             if (*code) {
+                // Keep failed send metadata available without full IPC tracing.
+                // Do not record payloads, guest pointers or port names.
+                if (measureSendFailures && failedSendReports < 64) {
+                    ++failedSendReports;
+                    std::fprintf(stderr, "mach-send-failure pid=%u id=%x bits=%x size=%u descriptors=%u kr=%x\n",
+                                 selfPid, unsigned(m.id), m.bits, m.send_size, count.value_or(0), *code);
+                }
                 armOnTimeout(m, *code);
                 return *code;
             }
@@ -2628,6 +2635,8 @@ public:
         e.ext[3] = aux;
     }
     uint32_t selfPid;
+    bool measureSendFailures = false;
+    unsigned failedSendReports = 0;
     Clock::time_point executionDeadline = Clock::time_point::max();
     bool trace = false;
     bool traceBootIpc = false;

@@ -5021,6 +5021,7 @@ public:
         executablePath = paths.executableName;
         ports.trace = image.trace;
         ports.traceBootIpc = image.trace && paths.traceBootIpc;
+        ports.measureSendFailures = paths.systemPid && system_process::bootMetrics();
         if (paths.supervised && !paths.home.empty() && !paths.systemPid && !paths.init)
             ports.joinApplicationSession();
         ports.configurePasteboard(paths.localPasteboard, paths.isolatedPasteboard);
