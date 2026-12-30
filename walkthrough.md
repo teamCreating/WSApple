@@ -4559,3 +4559,9 @@ build/merged236/host.jsonl 有宿主的采样中，进程均值 97.21、峰值 1
 第 236 轮 kbd[84/238/250] 都从 SafariCore 的 WBSSetUpAccessToAppDataContainerWithIdentifier 进入 sandbox_extension_consume，在相同指令 0x18c56daf0 读取空地址。核对原版缓存中的参数为 com.apple.mobilesafari。containermanagerd[34] 已查到对应的应用数据容器，随后 Sandbox 操作 5 返回 ENOSYS。按 Container.Class.appData.plist 和 container_sandbox_issue_custom_extension 支持携带接收方 PID 和审计版本的默认文件凭据。未定向请求仍拒绝。仅允许通过签名、身份和授权检查的原版容器服务向已通信且具有 otherIdLookup 与 storage.Safari 的 mobile 键盘签发。检查原版 MCM 标识、数据类别、目录卷和文件 ID、创建时间，接收时重验。会话内限量一次性转交，支持释放和退出清理，不额外授予文件权限，也不改写原版返回或输入结果。
 
 原生回归通过，覆盖身份与授权、错误版本、错误接收方、重复消费、重复释放、无效元数据、同名目录重建和退出清理。独立用 24C69 信任缓存验证两份原版程序签名，DER 数据分别为 1008 和 7824 字节，复用卷精确匹配 1 个 Safari 数据目录。171 项离线回归、签名与三款暂存应用检查、宿主 x64 优化构建通过。仍有原来的 4 处 imeCaret 警告。尚未复验实际跨进程签发参数、键盘稳定性和拼音选词，本次无冷启动。
+
+## 2026-12-30 10:36:06 UTC+08:00 · 支持壁纸描述目录的不可清理属性确认
+
+第 236 轮 PosterBoard[140] 接收描述目录后可以写入角色、标识和 providerInfo.plist，但在建立 scratch 后开始删除整个描述目录，版本目录未写入。数据库副本 integrity_check 正常。原版缓存中 PBFPosterModelStoreCoordinator 的 ensureFileSystemIntegrity 调用 _accessQueue_correctPermissionsForInternalDirectories，后者对目录和标识文件调用 pbf_setPurgable:NO error:，失败时把错误传给创建者。该方法只读打开文件，调用 ffsctl 0xc0084a44，八字节策略为 0 时清除可回收属性，开启时为 0x18205。该命令在此进程返回 ENOTSUP 共 150 次。
+
+宿主数据卷不会清理这些客体文件，支持文件属主或 root 对已存在普通目录及文件确认零策略，保持读写缓冲区、描述符、只读挂载和沙盒检查，不改变文件内容。非零策略、额外选项和路径式请求仍不支持。原生回归覆盖只读方式打开目录与标识文件、关闭后的描述符、无效指针、未登记属主、只读固件和非零策略。171 项离线检查及 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未做冷启动，尚不能确认壁纸入库和显示。

@@ -5253,6 +5253,18 @@ public:
             return renamePath(int32_t(a[0]), a[1], int32_t(a[2]), a[3], number == B_renameatx_np ? uint32_t(a[4]) : 0);
         case B_fstatat64: return statFile(a[1], a[2], true, int32_t(a[0]), a[3] & AT_SYMLINK_NOFOLLOW_);
         case B_fsctl: case B_ffsctl: {
+            // 24C69 pbf_setPurgable:error: uses _IOWR('J', 68, uint64_t)
+            // on an O_RDONLY file or directory. A nonzero policy requests
+            // actual eviction support, which this volume does not offer.
+            constexpr uint32_t purgeablePolicy = 0xc0084a44;
+            if (number == B_ffsctl && uint32_t(a[1]) == purgeablePolicy && !a[3]) {
+                uint64_t policy{};
+                if (!copyIn(a[2], &policy, sizeof policy) || !accessible(a[2], sizeof policy, 2))
+                    return {EFAULT_, true};
+                if (policy) return {ENOTSUP_, true};
+                if (auto r = files.clearDataPurgeable(a[0]); r.error) return r;
+                return copyOut(a[2], &policy, sizeof policy) ? Result{0} : Result{EFAULT_, true};
+            }
             // iOS 27 libSystem queries APFS device status with _IOR('J', 106, uint64_t).
             // A directory-backed system root has no underlying APFS device flags.
             constexpr uint32_t deviceStatus = 0x40084a6a;

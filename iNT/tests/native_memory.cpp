@@ -2338,6 +2338,43 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
         };
         require(!consume(reply).error);
         require(consume(reply).value == EACCES_);
+        // PosterBoard confirms the non-purgeable policy on both the
+        // descriptor directory and the identifiers written inside it.
+        const auto filename = out + 128;
+        auto checkPin = [&](const std::string& file, uint32_t expected) {
+            memory.write(filename, file.c_str(), file.size() + 1);
+            auto opened = process.syscall(B_open, {filename, 0, 0});
+            require(!opened.error);
+            auto fd = opened.value;
+            constexpr uint32_t pin = 0xc0084a44;
+            uint64_t policyValue = 0;
+            memory.write(arg, &policyValue, sizeof policyValue);
+            require(process.syscall(B_ffsctl, {fd, pin, 0, 0}).value == EFAULT_);
+            require(process.syscall(B_ffsctl, {fd, pin, arg, 1}).value == ENOTSUP_);
+            require(process.syscall(B_fsctl, {filename, pin, arg, 0}).value == ENOTSUP_);
+            auto pinned = process.syscall(B_ffsctl, {fd, pin, arg, 0});
+            require(pinned.error == (expected != 0) && pinned.value == expected);
+            memory.read(arg, &policyValue, sizeof policyValue);
+            require(policyValue == 0);
+            policyValue = 0x18205;
+            memory.write(arg, &policyValue, sizeof policyValue);
+            require(process.syscall(B_ffsctl, {fd, pin, arg, 0}).value == ENOTSUP_);
+            memory.read(arg, &policyValue, sizeof policyValue);
+            require(policyValue == 0x18205);
+            require(!process.syscall(B_close, {fd}).error);
+            policyValue = 0;
+            memory.write(arg, &policyValue, sizeof policyValue);
+            require(process.syscall(B_ffsctl, {fd, pin, arg, 0}).value == EBADF_);
+        };
+        checkPin(subject, 0);
+        const auto identifier = subject + "/com.apple.posterkit.role.identifier";
+        memory.write(filename, identifier.c_str(), identifier.size() + 1);
+        auto created = process.syscall(B_open, {filename, O_CREAT_ | O_EXCL_ | O_RDWR_, 0600});
+        require(!created.error && !process.syscall(B_close, {created.value}).error);
+        checkPin(identifier, 0);
+        require(!process.syscall(B_unlink, {filename}).error);
+        checkPin("/usr/share/icu/icutzformat.txt", EROFS_);
+        checkPin("/private/var/db/timezone", EPERM_);
         require(!files.change(Files::Change::rmdir, subject, AT_FDCWD_).error);
         require(!files.change(Files::Change::mkdir, subject, AT_FDCWD_).error);
         require(consume(stale).value == EACCES_);

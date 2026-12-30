@@ -613,6 +613,25 @@ public:
         return bootData && hasSystemData() &&
             BootMemoryPersistence::reserveOwnerLocked(mounts.systemData, *bootData);
     }
+    // The host-backed data volume never reclaims guest files as cache.
+    // Only an owner (or root) may confirm that an existing item is pinned.
+    Result clearDataPurgeable(uint64_t fd) {
+        using namespace idroid::darwin;
+        if (!files.contains(fd)) return {EBADF_, true};
+        if (readOnlyMount(fd)) return {EROFS_, true};
+        if (!sandboxAllowsWrite(fd)) return {EACCES_, true};
+        if (!bootData || !systemDataFile(fd) || files.at(fd).description->anonymousTemp)
+            return {ENOTSUP_, true};
+        BootMemory::FileOwner key{};
+        stat64_ info{};
+        if (auto r = stat(fd, info, &key); r.error) return r;
+        BootMemory::FileLock lock(*bootData);
+        if (!lock.owner) return {EAGAIN_, true};
+        const auto owner = bootData->findOwner(key);
+        const auto uid = mounts.credentials.uid;
+        if (uid && (!owner || owner->uid != uid)) return {EPERM_, true};
+        return {0};
+    }
     Result setDataMode(uint64_t fd, uint32_t mode) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
