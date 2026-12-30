@@ -30,7 +30,7 @@ extern int snprintf(char *, size_t, const char *, ...);
 extern long write(int, const void *, size_t);
 static _Bool tracing, compressedTextures, batchPasses;
 #ifndef IUWP_SYSTEM_GPU
-static _Bool pipelineDrawables;
+static _Bool pipelineDrawables, probePassGroups;
 #endif
 // Bound each event independently so texture traffic cannot hide presentation.
 #define GPU_TRACE(limit, ...) do { \
@@ -961,6 +961,7 @@ extern int usleep(unsigned);
 @interface IUWPGPUQueue : NSObject {
 @public
     uint32_t lock;
+    _Bool groupPasses;
 }
 @property(nonatomic, retain) id device, label;
 #ifdef IUWP_SYSTEM_GPU
@@ -978,7 +979,7 @@ extern int usleep(unsigned);
 @interface IUWPGPUEncoder : NSObject {
 @public
     _Bool ended, invalid, keep;
-    _Bool queueLast, intermediate, appended;
+    _Bool queueLast, intermediate, groupPasses, appended;
     uint32_t drawToken;
     IUWPGPUTexture *presentTarget; // Borrowed during synchronous execution only.
     id device;
@@ -1906,7 +1907,7 @@ static void writeDrawItems(uint8_t *out, DrawItem *first, DrawItem *stop, const 
     _Bool queued = queueLast && !stop && target->layerDrawable;
     // An intermediate write to the drawable need not produce a snapshot.
     // Keep IOSurface publication synchronous across the shared GPU service.
-    _Bool append = batchPasses && (intermediate || stop) && !target->surface;
+    _Bool append = groupPasses && (intermediate || stop) && !target->surface;
     uint32_t result = iuwp_gpu_command((IuwpGpuRequest){.op=queued ? IuwpDrawQueued : IuwpDrawResident,
         .a=target->attachment, .b=(count << 8) | load | (append ? IUWP_GPU_CONTINUE_PASS : 0),
         .data=(uintptr_t)payload, .length=bytes});
@@ -2560,6 +2561,7 @@ TRACE_MISSING_SELECTOR
         encoder->queueLast = pipelineDrawables && i + 1 == count && (!handlers || _commandQueue.completionQueue);
         if (drawable && i + 1 == count) encoder->presentTarget = drawable.texture;
 #endif
+        encoder->groupPasses = _commandQueue->groupPasses;
         encoder->intermediate = i + 1 < count;
         int result = [encoder executeWithEpoch:epoch];
         grouped |= encoder->appended;
@@ -2702,6 +2704,9 @@ TRACE_MISSING_SELECTOR
 #endif
     const char *batch = getenv("IUWP_BATCH_PASSES");
     batchPasses = batch && batch[0] == '1' && !batch[1];
+#ifndef IUWP_SYSTEM_GPU
+    probePassGroups = pipelineDrawables && !batch;
+#endif
     const char *textures = getenv("IUWP_COMPRESSED_TEXTURES");
     compressedTextures = textures && textures[0] == '1' && !textures[1];
     tracing = value && value[0] == '1' && !value[1];
@@ -3039,8 +3044,16 @@ TRACE_MISSING_SELECTOR
 }
 - (id)newCommandQueue {
     IUWPGPUQueue *queue = [IUWPGPUQueue new];
+    if (!queue) return 0;
     queue.device = self;
+    queue->groupPasses = batchPasses;
 #ifndef IUWP_SYSTEM_GPU
+    // An empty drain is a no-op on an idle bridge. Older bridges reject
+    // this command, so never send them a continuation bit on a real draw.
+    if (probePassGroups)
+        queue->groupPasses = iuwp_gpu_command((IuwpGpuRequest){
+            .op=IuwpDrawResident, .b=IUWP_GPU_CONTINUE_PASS}) == 1;
+    GPU_TRACE(4, "pass groups=%d\n", queue->groupPasses);
     if (pipelineDrawables)
         queue.completionQueue = [dispatch_queue_create("org.iuwp.metal.completion", 0) autorelease];
 #endif

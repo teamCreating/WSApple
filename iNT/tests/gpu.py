@@ -471,6 +471,21 @@ class GPU(unittest.TestCase):
             with Image.open(grouped, formats=["BMP"]) as image:
                 self.assertEqual(image.size, expected.size)
                 self.assertEqual(image.tobytes(), expected.tobytes())
+            # Application Mode pipelines drawables. Its default must probe
+            # the bridge, while an explicit opt-out keeps immediate passes.
+            for enabled in (True, False):
+                with self.subTest(auto_groups=enabled):
+                    flags = ["--guest-env", "IUWP_PIPELINED=1"]
+                    if not enabled:
+                        flags.extend(["--guest-env", "IUWP_BATCH_PASSES=0"])
+                    output = root / f"pipeline-{int(enabled)}.bmp"
+                    trial = launch("metalpass", 0, frame=output,
+                                   extra=(*flags, "--wait-frames", "1"))
+                    self.assertIn(f"iUWPGPU pass groups={int(enabled)}".encode(), trial.stderr)
+                    self.assertNotIn(b"iUWPGPU execution failed", trial.stderr)
+                    with Image.open(output, formats=["BMP"]) as image:
+                        self.assertEqual(image.size, expected.size)
+                        self.assertEqual(image.tobytes(), expected.tobytes())
             image = plugin / "iUWPGPU"
             data = bytearray(image.read_bytes())
             data[4096] ^= 1

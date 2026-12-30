@@ -406,6 +406,28 @@ a 3.21 ms Vulkan span. Identifying the source of that delay requires
 timing the worker and desktop waits separately. Throughput above 60
 cannot imply more than 60 physical refreshes per second on this panel.
 
+## Automatic pass grouping on application queues
+
+On Windows x64 with Intel Arc 130T and iOS 24C69, launch Phigros 4.2.0
+build 5 from a test library with networking off, an adaptive window and
+the default pipelined Metal bridge. Enable host frame profiling. Stay at
+the title without tapping, wait 30 seconds after the first nonuniform
+image and compare the last 12 seconds of unique D3D12 paints. This route
+uses an 844 × 390 drawable and a 1055 × 488 client. Leave uncapped display
+links and compressed texture compatibility off.
+
+| Queue configuration | Paints | Paints/s | P95 interval (ms) | Mean resident draw calls combined per frame (ms) |
+|---|---:|---:|---:|---:|
+| Previous default at adc8806 | 280 | 23.35 | 57.64 | 19.89 |
+| Forced grouping at adc8806 | 607 | 50.61 | 25.31 | 0.53 |
+| Automatic grouping | 596 | 49.61 | 24.84 | 0.56 |
+
+Each row is one trial. All sampled frames used direct signals with zero
+pixel readbacks. The last column sums op 12 bridge wall time for each
+frame before averaging. Some GPU work finishes later on the worker.
+Use the same scene and dimensions when comparing results. The uncapped
+chart runs below exercise a different workload.
+
 ## Native-resolution menu and transition measurements
 
 [Stage results](ios-menu-df36bdb.csv) cover Phigros 4.2.0b5 on iOS 24C69.
@@ -414,7 +436,14 @@ copied profile, network off, host frame profiling, `--display 1200x1920`,
 `--guest-env IUWP_UNCAPPED=1` and `--guest-env IUWP_PIPELINED=1`.
 The landscape drawable was 1920 × 1200 throughout each measured interval.
 
-Two additional guest switches are opt-in. Rebuild both the Metal plug-in
+The historical runs below opted into both switches. Current pipelined
+application queues enable pass grouping when the bridge accepts an empty
+group drain. Use `--guest-env IUWP_BATCH_PASSES=0` to compare immediate
+passes or `=1` to explicitly request grouping. System GPU queues and
+non-pipelined applications still require opt-in. Compressed texture
+compatibility and uncapped display links remain separate opt-ins.
+
+Rebuild both the Metal plug-in
 and Vulkan bridge before using them. A pass group also needs the updated
 window host to keep intermediate writes out of the presentation path.
 
