@@ -464,7 +464,8 @@ class BootEvidence(unittest.TestCase):
         # The extractor does not recurse into these resource directories.
         for bundle in ("AboutSettings", "AccessibilitySettings", "AccountSettingsUI", "AmbientSettings",
                        "AppearanceSettings", "BatteryUsageUI", "BluetoothSettings", "ControlCenterSettings",
-                       "DisplayAndBrightness", "FocusSettings", "GameCenterSettings", "HomeScreenSettings",
+                       "DateAndTime", "DisplayAndBrightness", "FocusSettings", "GameCenterSettings",
+                       "HomeScreenSettings", "InternationalSettings", "KeyboardSettings", "KeyboardSettingsBundle",
                        "NotificationsSettings", "PasscodeAndBiometricsSettingsPref", "PrivacyAndSecuritySettings",
                        "ScreenTimeSettings", "SoundsAndHaptics", "SpotlightSetting", "VPNPreferences",
                        "WallpaperSettings", "WiFiSettings", "iCloudPreferences"):

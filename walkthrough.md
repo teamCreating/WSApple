@@ -4499,3 +4499,9 @@ PerfPowerServices 共启动 13 次，每次五次打开受管偏好目录返回 
 第 234 轮 launchd 七次启动 /System/Library/TextInput/kbd，均因 additional-attributes 返回 ENOTSUP。对应的系统服务使用 App 调度类型、优先级 90、0x8008 标志、活跃 96 MiB 提示和非活跃 50 MiB 强制上限。沿用扩展已具备的双状态管理，仅接收初次启动、无额外安全及崩溃策略的 App 类型系统服务和两个正值。保留映像、身份、未知字段与其他服务检查。加入真实参数及错误类型、缺失上限、未知标志回归。
 
 固件清单增加 TextInput_zh.bundle。已从本地 D27AP 24C69 OS 提取 50 个文件，共 76269 字节，逐文件核对后增量补入 build/home220/root，包含简体拼音布局及输入模式，不改用户偏好。离线探针确认 com.apple.kbd 属于约束 1，现有服务签名检查允许 PID 1 启动。签名和三款应用暂存、原生内存与等待、171 项 Python 检查及 x64 优化构建通过，构建仍有 4 条既有 imeCaret 初始化警告。键盘触摸、输入与保存需要界面复验。
+
+## 2026-12-30 09:36:15 UTC+08:00 · 补齐通用设置里的键盘、语言与日期资源
+
+第 235 轮原版 Preferences 进入通用页后能滚动并通过主屏往返。回弹时点进日期与时间，返回后再进入键盘页，两个页面均空白。PID 252 查找 DateAndTime.bundle 和 KeyboardSettingsBundle.bundle 均返回 ENOENT。用 24C69 OS 卷实查，KeyboardSettingsBundle.bundle 与 KeyboardSettings.bundle 是不同目录。将两者、InternationalSettings.bundle、DateAndTime.bundle 和四个 _CodeSignature 目录同时加入固件清单及非递归提取回归。没有改写快捷方式或偏好。
+
+本轮关窗后才将上述 61 个原版文件共 6348461 字节补入 build/home220/root，按文件比对一致。171 项离线检查通过。新增页面能否加载及切换简体拼音尚待复验。

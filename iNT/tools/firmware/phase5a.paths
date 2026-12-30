@@ -68,6 +68,8 @@ System/Library/PreferenceBundles/ControlCenterSettings.bundle
 System/Library/PreferenceBundles/ControlCenterSettings.bundle/ControlCenterSettingsTip-Phone-Dark-LTR.ca
 System/Library/PreferenceBundles/ControlCenterSettings.bundle/ControlCenterSettingsTip-Phone-Light-LTR.ca
 System/Library/PreferenceBundles/ControlCenterSettings.bundle/_CodeSignature
+System/Library/PreferenceBundles/DateAndTime.bundle
+System/Library/PreferenceBundles/DateAndTime.bundle/_CodeSignature
 System/Library/PreferenceBundles/DisplayAndBrightness.bundle
 System/Library/PreferenceBundles/DisplayAndBrightness.bundle/_CodeSignature
 System/Library/PreferenceBundles/FocusSettings.bundle
@@ -76,6 +78,12 @@ System/Library/PreferenceBundles/GameCenterSettings.bundle
 System/Library/PreferenceBundles/GameCenterSettings.bundle/_CodeSignature
 System/Library/PreferenceBundles/HomeScreenSettings.bundle
 System/Library/PreferenceBundles/HomeScreenSettings.bundle/_CodeSignature
+System/Library/PreferenceBundles/InternationalSettings.bundle
+System/Library/PreferenceBundles/InternationalSettings.bundle/_CodeSignature
+System/Library/PreferenceBundles/KeyboardSettings.bundle
+System/Library/PreferenceBundles/KeyboardSettings.bundle/_CodeSignature
+System/Library/PreferenceBundles/KeyboardSettingsBundle.bundle
+System/Library/PreferenceBundles/KeyboardSettingsBundle.bundle/_CodeSignature
 System/Library/PreferenceBundles/NotificationsSettings.bundle
 System/Library/PreferenceBundles/NotificationsSettings.bundle/PriorityNotifications~iPad.ca
 System/Library/PreferenceBundles/NotificationsSettings.bundle/PriorityNotifications~iPad.ca/assets
