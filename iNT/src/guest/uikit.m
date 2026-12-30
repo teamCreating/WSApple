@@ -157,7 +157,7 @@ extern NSString *NSHomeDirectory(void);
 - (void)endBackgroundTask:(unsigned long)identifier {}
 @end
 
-static _Bool trace, interactive, needsFrame, background;
+static _Bool trace, interactive, needsFrame, background, activationFrame;
 extern void (*iuwp_frame_marker)(const char *);
 extern int snprintf(char *, unsigned long, const char *, ...);
 
@@ -442,7 +442,11 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
         double delay = (wheel || followups == 2) ? .1 : followups ? .35 : .5 + 4 * (finish - start);
         // A sampled frame never consumes a final refresh. Always allow a
         // model frame after the animation settles or sampling times out.
-        nextRefresh = motion ? finish : finish + delay;
+        // The first layout includes cold font and scene setup. Do not use
+        // its cost to throttle the next transaction: UIKit may only populate
+        // text and other deferred views after returning to the main loop.
+        nextRefresh = (motion || activationFrame) ? finish : finish + delay;
+        activationFrame = 0;
     }
 }
 
@@ -466,6 +470,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
     terminateAfter = 0;
     nextPreferenceCheck = 0;
     needsFrame = 1;
+    activationFrame = interactive;
     if (timer) return;
     timer = CFRunLoopTimerCreate(0, CFAbsoluteTimeGetCurrent(), 1. / 30, 0, 0, tick, 0);
     if (!timer) {

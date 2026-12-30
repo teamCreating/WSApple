@@ -1,4 +1,5 @@
 """Package a freestanding ARM64 application, install updates and check isolation."""
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -471,13 +472,9 @@ class Installation(unittest.TestCase):
                 low, high = image.crop(bounds).convert("L").getextrema()
                 self.assertGreater(high - low, 60)
 
-    def test_real_telegram_first_phone_entry_if_supplied(self):
-        """Leave onboarding and edit a number offline in one fresh guest process."""
-        archive = os.environ.get("WSAPPLE_TELEGRAM_IPA")
-        if not archive:
-            self.skipTest("set WSAPPLE_TELEGRAM_IPA and prepare the x64 application runtime")
+    @contextmanager
+    def installed_window(self, archive):
         import lifecycle
-        import time
 
         class LauncherWindow(lifecycle.Window):
             # ipa.py spawns the runtime as a child on this private desktop.
@@ -494,6 +491,37 @@ class Installation(unittest.TestCase):
                    "--display", "auto", "--network", "off", "--", identifier]
         with mock.patch.object(lifecycle, "Window", LauncherWindow), \
                 lifecycle.desktop_window(command, Path(self.tmp.name)) as window:
+            try:
+                yield window
+            finally:
+                window.close()
+
+    def test_real_langeasylexis_privacy_if_supplied(self):
+        """Deferred text must appear without a scroll or accepting the policy."""
+        archive = os.environ.get("WSAPPLE_LANGEASYLEXIS_IPA")
+        if not archive:
+            self.skipTest("set WSAPPLE_LANGEASYLEXIS_IPA and prepare the x64 application runtime")
+        with self.installed_window(archive) as window:
+            def has_text(box, minimum):
+                region = window.client_image().resize((390, 844)).crop(box).convert("L")
+                histogram = region.histogram()
+                # Reject a dark launch frame or an empty sheet.
+                return (sum(histogram[235:]) > region.width * region.height // 2
+                        and sum(histogram[:130]) >= minimum)
+
+            # Measure from the dialog, excluding translation and launch time.
+            window.wait(lambda: has_text((110, 230, 280, 260), 150),
+                        "dialog title", poll_ms=200)
+            window.wait(lambda: has_text((75, 280, 315, 550), 2200),
+                        "multiline policy body", timeout=8, poll_ms=200)
+
+    def test_real_telegram_first_phone_entry_if_supplied(self):
+        """Leave onboarding and edit a number offline in one fresh guest process."""
+        archive = os.environ.get("WSAPPLE_TELEGRAM_IPA")
+        if not archive:
+            self.skipTest("set WSAPPLE_TELEGRAM_IPA and prepare the x64 application runtime")
+        import time
+        with self.installed_window(archive) as window:
             def capture():
                 return window.client_image().convert("RGB").resize((390, 844))
 
@@ -512,20 +540,17 @@ class Installation(unittest.TestCase):
                         and (digits.getextrema()[0] < 100) == filled
                         and enabled(frame, 587) == filled)
 
-            try:
-                window.wait(lambda: enabled(capture(), 773), "welcome", poll_ms=250)
-                # The welcome button is drawn before the entrance transition enables taps.
-                time.sleep(1)
-                window.click(.5, .916)
-                window.wait(lambda: phone_state(False), "phone form", timeout=60, poll_ms=250)
-                window.click(.5, .85)
-                window.wait(lambda: phone_state(True), "keypad digit", timeout=30, poll_ms=250)
-                window.click(.83, .97)
-                window.wait(lambda: phone_state(False), "backspace", timeout=30, poll_ms=250)
-                window.post(0x102, ord("7"), 1)  # WM_CHAR
-                window.wait(lambda: phone_state(True), "hardware digit", timeout=30, poll_ms=250)
-            finally:
-                window.close()
+            window.wait(lambda: enabled(capture(), 773), "welcome", poll_ms=250)
+            # The welcome button is drawn before the entrance transition enables taps.
+            time.sleep(1)
+            window.click(.5, .916)
+            window.wait(lambda: phone_state(False), "phone form", timeout=60, poll_ms=250)
+            window.click(.5, .85)
+            window.wait(lambda: phone_state(True), "keypad digit", timeout=30, poll_ms=250)
+            window.click(.83, .97)
+            window.wait(lambda: phone_state(False), "backspace", timeout=30, poll_ms=250)
+            window.post(0x102, ord("7"), 1)  # WM_CHAR
+            window.wait(lambda: phone_state(True), "hardware digit", timeout=30, poll_ms=250)
 
     def test_real_phigros_ipa_install_if_supplied(self):
         """Install the real Unity IPA when the local regression asset is available."""
