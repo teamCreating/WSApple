@@ -7,6 +7,7 @@
 #include "runloop.h"
 
 extern _Bool iuwp_capture_edges;
+extern _Bool iuwp_update_number_pad(void *window);
 extern _Bool iuwp_wheel(void *window, const IuwpInput *event, _Bool refill);
 extern _Bool iuwp_composed_pan(void *window, uint32_t frame);
 extern IuwpList iuwp_list_bounds(void *, double, unsigned, void **);
@@ -239,6 +240,7 @@ static void tick(CFRunLoopTimerRef timer, void *context) {
             return;
         }
         UIWindow *window = contact ? contact : iuwp_key_window();
+        if (!contact && iuwp_update_number_pad(window)) needsFrame = 1;
         if (!contact && window && iuwp_update_picker(window)) {
             needsFrame = 1;
             return;

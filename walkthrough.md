@@ -2881,3 +2881,13 @@ Verified offline on Windows 10 x64 with iOS 27.3 (24C69). Rebuilt the phase 3 br
 Telegram 13.5.1 reached its welcome screen on a clean installation with automatic discovery. The first Start Messaging transition can still leave the phone graphic and button visible without the input fields. Reopening the same installation displayed the full phone form and a test digit enabled Continue. No number was submitted. The local OpenGL ES intro, remote push, iCloud, network login and long-running messaging remain unverified or unavailable.
 
 The final isolated run passed all 45 IPA tests with both local IPA fixtures, all 23 catalog tests and all three clipboard checks. The sparse application root used a matching service directory selected through the local cache configuration.
+
+## 2026-12-30 22:20:44 UTC+08:00 · Fix first-launch phone entry in the iOS UIKit bridge
+
+Telegram 13.5.1 waits for a positive input height before revealing the phone form on its animated onboarding path. Standalone UIKit accepted desktop keystrokes but had no remote keyboard surface to report. Reopening skipped the affected transition.
+
+The bridge now follows the key window's first responder, provides a numeric keypad for numeric and phone keyboard types, and leaves custom input views alone. The keypad publishes its screen, frame, duration and animation notifications as it moves. Keyboard hit testing precedes application window hit testing inside the panel. Taps use the same responder editing path as physical keys. No bundle ID checks or changes to the IPA are involved.
+
+The opt-in WSAPPLE_TELEGRAM_IPA test uses a fresh installation on an isolated Windows desktop. It clicks the welcome button once, checks the phone form, taps a digit, clears it with backspace and sends a desktop digit. It verifies visible text and the Continue button state without submitting a number.
+
+The final bridge passed three independent clean Telegram first-entry runs offline, including one in the IPA suite. The suite passed 45 tests and skipped the optional Phigros fixture. SMS verification and network sign-in were outside this test.

@@ -327,3 +327,153 @@ _Bool iuwp_deliver_key(void *keyWindow, const IuwpInput *event) {
     if (text) [target insertText:text];
     return text != 0;
 }
+
+// Standalone UIKit has no remote keyboard window. Give numeric responders
+// a local input surface and publish its actual occupied area to layout clients.
+typedef struct { double top, left, bottom, right; } PadInsets;
+@interface UIView (IUWPPad)
++ (id)alloc;
++ (id)buttonWithType:(long)type;
+- (id)initWithFrame:(CaretRect)frame;
+- (void)removeFromSuperview;
+- (void)addSubview:(id)view;
+- (void)setBackgroundColor:(id)color;
+- (void)setTitleColor:(id)color forState:(unsigned long)state;
+- (void)setTitle:(id)title forState:(unsigned long)state;
+- (void)setFrame:(CaretRect)frame;
+- (void)addTarget:(id)target action:(SEL)action forControlEvents:(unsigned long)events;
+- (void)setTag:(long)tag;
+- (long)tag;
+- (long)keyboardType;
+- (id)inputView;
+- (PadInsets)safeAreaInsets;
++ (void)animateWithDuration:(double)duration animations:(void (^)(void))animations
+                 completion:(void (^)(_Bool))completion;
+- (id)screen;
+- (id)layer;
+@end
+@interface NSObject (IUWPPad)
++ (Class)class;
+- (void)release;
++ (id)systemGray5Color;
++ (id)systemBackgroundColor;
++ (id)labelColor;
++ (id)valueWithCGRect:(CaretRect)frame;
++ (id)numberWithDouble:(double)number;
++ (id)numberWithInt:(int)number;
++ (id)numberWithBool:(_Bool)number;
++ (id)dictionaryWithObjects:(id *)objects forKeys:(id *)keys count:(unsigned long)count;
++ (id)defaultCenter;
+- (void)postNotificationName:(id)name object:(id)object userInfo:(id)info;
+- (void)setCornerRadius:(double)radius;
+@end
+extern id const UIKeyboardWillChangeFrameNotification, UIKeyboardDidChangeFrameNotification;
+extern id const UIKeyboardWillShowNotification, UIKeyboardDidShowNotification;
+extern id const UIKeyboardWillHideNotification, UIKeyboardDidHideNotification;
+extern id const UIKeyboardFrameBeginUserInfoKey, UIKeyboardFrameEndUserInfoKey;
+extern id const UIKeyboardAnimationDurationUserInfoKey, UIKeyboardAnimationCurveUserInfoKey;
+extern id const UIKeyboardIsLocalUserInfoKey;
+
+extern UIView *iuwp_input_view;
+static CaretRect padFrame;
+
+static id digit(unsigned value) {
+    uint16_t c = '0' + value;
+    return [objc_getClass("NSString") stringWithCharacters:&c length:1];
+}
+
+@interface IUWPPadActions : NSObject
+@end
+@implementation IUWPPadActions
++ (void)press:(UIView *)button {
+    long key = [button tag];
+    IuwpInput event = {0};
+    if (key == 11) event.key = IUWP_KEY_DELETE;
+    else if (key == 10) event.key = IUWP_KEY_ESCAPE;
+    else {
+        event.key = IUWP_KEY_TEXT;
+        event.text[0] = '0' + key;
+        event.length = 1;
+    }
+    iuwp_deliver_key([button window], &event);
+}
+@end
+
+static UIView *makePad(CaretRect frame, double height) {
+    Class color = objc_getClass("UIColor");
+    UIView *panel = [[objc_getClass("UIView") alloc] initWithFrame:frame];
+    [panel setBackgroundColor:[color systemGray5Color]];
+    double width = frame.width / 3;
+    for (int i = 0; i < 12; ++i) {
+        UIView *button = [objc_getClass("UIButton") buttonWithType:1];
+        [button setFrame:(CaretRect){width * (i % 3) + 3, height * (i / 3) + 3, width - 6, height - 6}];
+        int key = i < 9 ? i + 1 : i == 9 ? 10 : i == 10 ? 0 : 11;
+        [button setTag:key];
+        [button setTitle:key == 11 ? @"⌫" : key == 10 ? @"↓" : digit(key) forState:0];
+        [button setTitleColor:[color labelColor] forState:0];
+        if (key < 10) [button setBackgroundColor:[color systemBackgroundColor]];
+        [[button layer] setCornerRadius:6];
+        [button addTarget:[IUWPPadActions class] action:@selector(press:) forControlEvents:1ul << 6];
+        [panel addSubview:button];
+    }
+    return panel;
+}
+
+_Bool iuwp_update_number_pad(void *keyWindow) {
+    UIView *window = keyWindow;
+    // Avoid walking the view tree on every idle run-loop turn.
+    UIView *field = [window respondsToSelector:@selector(firstResponder)] ? [window firstResponder] : 0;
+    long type = [field respondsToSelector:@selector(keyboardType)] ? [field keyboardType] : -1;
+    enum { NumberPad = 4, PhonePad = 5, ASCIICapableNumberPad = 11 };
+    _Bool visible = (type == NumberPad || type == PhonePad || type == ASCIICapableNumberPad) &&
+                    !([field respondsToSelector:@selector(inputView)] && [field inputView]);
+    if (!visible && !iuwp_input_view) return 0;
+    if (!window) window = [iuwp_input_view window];
+    CaretRect bounds = [window bounds];
+    double row = bounds.height < 500 ? 40 : 52;
+    double height = visible ? 4 * row + [window safeAreaInsets].bottom : 0;
+    CaretRect end = {0, bounds.height - height, bounds.width, height};
+    if (visible && iuwp_input_view && [iuwp_input_view window] == window && padFrame.width == end.width &&
+        padFrame.y == end.y && padFrame.height == height) return 0;
+    _Bool showing = !iuwp_input_view;
+    CaretRect begin = showing ? (CaretRect){0, bounds.height, bounds.width, height} : padFrame;
+    // Hiding moves the entire input view below the screen.
+    if (!visible) end.height = begin.height;
+    const double duration = 0.25;
+    id screen = [window screen];
+    Class number = objc_getClass("NSNumber");
+    id keys[] = {UIKeyboardFrameBeginUserInfoKey, UIKeyboardFrameEndUserInfoKey,
+                 UIKeyboardAnimationDurationUserInfoKey, UIKeyboardAnimationCurveUserInfoKey,
+                 UIKeyboardIsLocalUserInfoKey};
+    id values[] = {[objc_getClass("NSValue") valueWithCGRect:begin], [objc_getClass("NSValue") valueWithCGRect:end],
+                   [number numberWithDouble:duration], [number numberWithInt:0], [number numberWithBool:1]};
+    id info = [objc_getClass("NSDictionary") dictionaryWithObjects:values forKeys:keys count:5];
+    id center = [objc_getClass("NSNotificationCenter") defaultCenter];
+    [center postNotificationName:UIKeyboardWillChangeFrameNotification object:screen userInfo:info];
+    if (showing || !visible)
+        [center postNotificationName:visible ? UIKeyboardWillShowNotification : UIKeyboardWillHideNotification
+                              object:screen userInfo:info];
+
+    UIView *panel = iuwp_input_view;
+    if (visible) {
+        [panel removeFromSuperview];
+        [panel release];
+        panel = makePad(end, row);
+        [panel setFrame:begin];
+        [window addSubview:panel];
+    }
+    iuwp_input_view = visible ? panel : 0;
+    padFrame = end;
+    [objc_getClass("UIView") animateWithDuration:duration animations:^{
+        [panel setFrame:end];
+    } completion:^(_Bool finished) {
+        if (!visible) [panel removeFromSuperview];
+        if (!finished || (visible ? iuwp_input_view != panel : iuwp_input_view != 0)) return;
+        [center postNotificationName:UIKeyboardDidChangeFrameNotification object:screen userInfo:info];
+        if (showing || !visible)
+            [center postNotificationName:visible ? UIKeyboardDidShowNotification : UIKeyboardDidHideNotification
+                                  object:screen userInfo:info];
+    }];
+    if (!visible) [panel release];
+    return 1;
+}

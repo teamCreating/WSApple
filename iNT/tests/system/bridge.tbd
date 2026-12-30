@@ -5,6 +5,12 @@ install-name: '/System/Library/Frameworks/UIKit.framework/UIKit'
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _UIApplicationDidBecomeActiveNotification, _UIApplicationDidEnterBackgroundNotification,
-               _UIBackgroundTaskInvalid ]
+               _UIBackgroundTaskInvalid,
+               _UIKeyboardWillChangeFrameNotification, _UIKeyboardDidChangeFrameNotification,
+               _UIKeyboardWillShowNotification, _UIKeyboardDidShowNotification,
+               _UIKeyboardWillHideNotification, _UIKeyboardDidHideNotification,
+               _UIKeyboardFrameBeginUserInfoKey, _UIKeyboardFrameEndUserInfoKey,
+               _UIKeyboardAnimationDurationUserInfoKey, _UIKeyboardAnimationCurveUserInfoKey,
+               _UIKeyboardIsLocalUserInfoKey ]
     objc-classes: [ UIApplication, UIScreen ]
 ...

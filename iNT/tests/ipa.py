@@ -471,6 +471,58 @@ class Installation(unittest.TestCase):
                 low, high = image.crop(bounds).convert("L").getextrema()
                 self.assertGreater(high - low, 60)
 
+    def test_real_telegram_first_phone_entry_if_supplied(self):
+        """Leave onboarding and edit a number offline in one fresh guest process."""
+        archive = os.environ.get("WSAPPLE_TELEGRAM_IPA")
+        if not archive:
+            self.skipTest("set WSAPPLE_TELEGRAM_IPA and prepare the x64 application runtime")
+        import lifecycle
+        import time
+
+        class LauncherWindow(lifecycle.Window):
+            # ipa.py spawns the runtime as a child on this private desktop.
+            def owns(self, hwnd):
+                name = lifecycle.ct.create_unicode_buffer(64)
+                lifecycle.user.GetClassNameW(hwnd, name, len(name))
+                return name.value == "iUWP.Desktop"
+
+        command = [sys.executable, ROOT / "tools/ipa.py", "--library", self.library,
+                   "open", archive, "--display", "390x844", "--network", "off"]
+        with mock.patch.object(lifecycle, "Window", LauncherWindow), \
+                lifecycle.desktop_window(command, Path(self.tmp.name)) as window:
+            def capture():
+                return window.client_image().convert("RGB").resize((390, 844))
+
+            def enabled(frame, y):
+                red, green, blue = frame.getpixel((100, y))
+                return red < 100 and green > 60 and blue > 180
+
+            def phone_state(filled):
+                frame = capture()
+                # Require the form title, a keypad key, and an actual dark digit
+                # in the phone field (the empty placeholder is light gray).
+                title = frame.crop((95, 215, 295, 260)).convert("L")
+                key = frame.crop((175, 700, 215, 730)).convert("L")
+                digits = frame.crop((106, 418, 260, 450)).convert("L")
+                return (title.getextrema()[0] < 100 and key.getextrema()[0] < 100
+                        and (digits.getextrema()[0] < 100) == filled
+                        and enabled(frame, 587) == filled)
+
+            try:
+                window.wait(lambda: enabled(capture(), 773), "welcome", poll_ms=250)
+                # The welcome button is drawn before the entrance transition enables taps.
+                time.sleep(1)
+                window.click(.5, .916)
+                window.wait(lambda: phone_state(False), "phone form", timeout=60, poll_ms=250)
+                window.click(.5, .85)
+                window.wait(lambda: phone_state(True), "keypad digit", timeout=30, poll_ms=250)
+                window.click(.83, .97)
+                window.wait(lambda: phone_state(False), "backspace", timeout=30, poll_ms=250)
+                window.post(0x102, ord("7"), 1)  # WM_CHAR
+                window.wait(lambda: phone_state(True), "hardware digit", timeout=30, poll_ms=250)
+            finally:
+                window.close()
+
     def test_real_phigros_ipa_install_if_supplied(self):
         """Install the real Unity IPA when the local regression asset is available."""
         archive = os.environ.get("WSAPPLE_PHIGROS_IPA")

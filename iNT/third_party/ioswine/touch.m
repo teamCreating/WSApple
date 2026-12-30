@@ -29,6 +29,15 @@ __attribute__((objc_root_class))
 - (void)release;
 - (_Bool)respondsToSelector:(SEL)selector;
 @end
+// A local input view occupies the keyboard plane above application content.
+// Custom window hit tests can otherwise route its taps to underlying views.
+@class UIWindow;
+UIView *iuwp_input_view;
+@interface UIView : NSObject
+- (UIWindow *)window;
+- (CGPoint)convertPoint:(CGPoint)point fromView:(id)view;
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event;
+@end
 @interface UIWindow : NSObject
 - (CGRect)bounds;
 - (unsigned)_contextId;
@@ -159,7 +168,12 @@ static int deliver(UIWindow *window, const IuwpPointer *p, long phase, int chang
     if (phase == began) {
         [touch setInitialTouchTimestamp:slots[changedIdx].start];
         [touch setTapCount:1];
-        UIView *hit = [window hitTest:point withEvent:event];
+        UIView *hit = 0;
+        if (iuwp_input_view && [iuwp_input_view window] == window) {
+            CGPoint local = [iuwp_input_view convertPoint:point fromView:window];
+            hit = [iuwp_input_view hitTest:local withEvent:event];
+        }
+        if (!hit) hit = [window hitTest:point withEvent:event];
         if (!hit) {
             releaseSlotTouch(changedIdx);
             return 0;
