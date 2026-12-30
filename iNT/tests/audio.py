@@ -9,9 +9,28 @@ import tempfile
 import unittest
 
 from ipa import BUILD, HOST
+from bridge import build_library
 
 
 class Audio(unittest.TestCase):
+    def test_short_player(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("home", "Runtime", "App"):
+                (root / name).mkdir()
+            shutil.copyfile(BUILD / "Runtime/iUWPUIKit.dylib", root / "Runtime/iUWPUIKit.dylib")
+            build_library("clip", ["tests/system/clip.m"],
+                          [f"tests/system/{name}.tbd" for name in
+                           ("libSystem", "objc", "Foundation", "CoreFoundation", "AVFAudio")],
+                          executable=True, output_directory=root / "App")
+            p = subprocess.run([args.host, "--sysroot", args.sysroot, "--home", root / "home",
+                                "--bundle-id", "org.iuwp.clip", "--uikit-runtime", root / "Runtime",
+                                "--display", "320x480", "--window", "--trace", root / "App/clip"],
+                               capture_output=True, timeout=30)
+            self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1500:]))
+            self.assertEqual(p.stderr.count(b"clip submitted=4800 nonzero=4800 ok=1"), 2)
+            self.assertEqual(p.stderr.count(b"audio WASAPI submitted=4800 "), 2)
+
     def test_remoteio(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

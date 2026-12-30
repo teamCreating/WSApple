@@ -2877,3 +2877,11 @@ When key-window lookup fails, a legacy app without a scene manifest can now atta
 The new firmware test creates a legacy window and checks that a tap changes its rendered color at 125% scale. With the original snapshot code it exceeded the 45-second budget. With the fix it passed in 4.49 seconds. The application display link, scroll paging and page controller paging tests also passed.
 
 Two offline temporary launches through wsapple window on iOS 27.3 (24C69), Windows x64 translation, reached first paint in 20.33 and 21.30 seconds from host entry. Both displayed the privacy prompt. Dragging scrolled its text. Consent, sign-in and subsequent screens were left untested. These runs used the local host and a rebuilt UIKit bridge with pre-existing workspace changes. Only the window fix, fixture, test and this entry belong to this commit.
+
+## 2026-12-30 22:15:31 +08:00 | Phase 5B guest vocabulary study and pronunciation
+
+In an isolated online guest profile, accepted the requested prompt, dismissed the age chooser, opened visitor mode and selected free study in the 2,173-word CET-4 core book. After one learned word a restart retained 1/10 and 2,172 remaining. The first recognition group finished with ten correct and zero incorrect. Opening spelling then stopped in FrontBoard at +0x6a9d8, tracked separately.
+
+AudioQueueServer lookup failed and AVAudioPlayer returned false for both prepare and play on real pronunciation data. Added a fallback for short, non-looping, in-memory mono/stereo clips. AudioToolbox decodes to stereo float PCM, the existing Windows endpoint accepts bounded writes and the main queue delivers completion. This path uses one endpoint and does not mix overlapping players. Automatic and manual playback of forum submitted 47,232 and 49,536 frames at 48 kHz with nonzero PCM and zero empty refills. No subjective sound-quality check.
+
+Added an SDK-free mono WAV test for stop, replay, PCM and delegate completion. All three audio tests and the legacy window, display link, scroll and page controller firmware tests passed on iOS 27.3 (24C69).
