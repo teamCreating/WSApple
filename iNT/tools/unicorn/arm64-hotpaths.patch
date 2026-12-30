@@ -796,17 +796,28 @@ diff --git a/qemu/include/exec/tb-lookup.h b/qemu/include/exec/tb-lookup.h
 diff --git a/qemu/target/arm/translate-a64.c b/qemu/target/arm/translate-a64.c
 --- a/qemu/target/arm/translate-a64.c
 +++ b/qemu/target/arm/translate-a64.c
-@@ -329,4 +329,11 @@
+@@ -329,4 +329,22 @@
 -    /* Only link tbs from inside the same guest page */
 +    /* The iUWP dyld cache has fixed virtual-to-physical slots for the
 +     * lifetime of the engine. The host unlinks translated blocks before
-+     * revoking execute permission. Keep the page rule everywhere else. */
++     * revoking execute permission. */
      if ((s->base.tb->pc & TARGET_PAGE_MASK) != (dest & TARGET_PAGE_MASK)) {
 +        if (s->base.tb->pc >= uc->iuwp_cache_base &&
 +            s->base.tb->pc < uc->iuwp_cache_end &&
 +            dest >= uc->iuwp_cache_base && dest < uc->iuwp_cache_end) {
 +            return true;
 +        }
++#ifdef HOST_I386
++        /* The x64 iOS runtime maps instruction fetches outside dyld
++         * identically. Both unmap and execute revocation invalidate
++         * incoming links before changing these mappings. Do not link
++         * across the two address domains or for generic Unicorn users. */
++        if (uc->iuwp_local_stop && uc->iuwp_cache_end > uc->iuwp_cache_base &&
++            TARGET_PAGE_BITS == 14 &&
++            (s->base.tb->pc < uc->iuwp_cache_base || s->base.tb->pc >= uc->iuwp_cache_end) &&
++            (dest < uc->iuwp_cache_base || dest >= uc->iuwp_cache_end))
++            return true;
++#endif
          return false;
      }
 @@ -1383,5 +1390,28 @@

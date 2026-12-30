@@ -368,7 +368,10 @@ class Process {
     using PageNode = decltype(pages)::value_type;
     std::array<PageNode*, 4096> recentPages{};
     PageNode*& recentPage(uint64_t base) {
-        return recentPages[(base / kPage) % recentPages.size()];
+        // Fold the next page-index digits into the slot so that pages
+        // colliding in the direct-mapped CPU TLB need not evict each other here.
+        const auto page = base / kPage;
+        return recentPages[(page ^ (page / recentPages.size())) % recentPages.size()];
     }
     // Framework pages faulted in from dyld have their own bounded backing
     // store. Loading a framework must not consume the application's heap

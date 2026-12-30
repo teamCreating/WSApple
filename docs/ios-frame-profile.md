@@ -406,6 +406,35 @@ a 3.21 ms Vulkan span. Identifying the source of that delay requires
 timing the worker and desktop waits separately. Throughput above 60
 cannot imply more than 60 physical refreshes per second on this panel.
 
+## AArch64 execution and memory on the x64 host
+
+[Phigros run data](ios-phigros-arm64-6f51112.csv) compares the 6f51112
+host with a larger busy-mode TLB, folded page-node indices and direct
+A64 branches between identity-mapped code pages. Host SHA-256 prefixes
+were AD696E11070DF20D (baseline), EA3F1404EDAE882E (memory only) and
+4674CAE0F12A50D8 (combined). The memory-only run was exploratory and
+excluded from the paired comparison. The combined result does not
+isolate the contribution of any one change.
+
+On Intel Arc 130T, run Phigros 4.2.0 build 5 with the same 24C69 sysroot,
+GPU bridge and UIKit runtime, a fresh copy of the same home, network off,
+a 1920 × 1200 drawable and a 1920 × 1175 client on a private desktop.
+Use host frame profiling, uncapped links, pipelining, compressed texture
+compatibility and automatic pass grouping. Wait for 45, 35, 48 and 30
+consecutive frames with 3, 39, 5 and 3 stage-buffer commands, respectively.
+Allow three seconds to settle in each menu and four in the chart. Measure
+each menu for four seconds and 光 HD 7 for 30 seconds without note input.
+
+Compare baseline, combined, combined, baseline in that order. Pool unique
+paint intervals by scene, including the preceding paint at each start.
+Compute FPS as total paints divided by total elapsed seconds. Use nearest
+rank for paint interval percentiles. Execution and refill columns are
+per-frame medians from submission counters. All sampled paints were
+D3D12 with no pixel-returning draw or readback commands. The chapter
+used GPU copies. Other measured windows used direct signals. Transition
+frames are excluded. Two runs per host do not control for thermals,
+background activity, display scanout or player input.
+
 ## Automatic pass grouping on application queues
 
 On Windows x64 with Intel Arc 130T and iOS 24C69, launch Phigros 4.2.0

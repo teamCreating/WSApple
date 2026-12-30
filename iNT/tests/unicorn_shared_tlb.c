@@ -138,6 +138,22 @@ int main(void) {
     printf("data refills for 128 passes: %u\n", reads);
     /* One compulsory refill per data page, then the whole chain fits. */
     if (reads != PAGES) return 4;
+    /* A second chain segment 64 MiB away collides at every slot in a
+     * 4096-entry table. The preceding traversal established a busy MMU
+     * mode. A flush can grow it without invalidating a live translation. */
+    const uint64_t second = DATA + UINT64_C(4096) * PAGE;
+    check(uc_mem_map(uc, second, PAGE * PAGES, UC_PROT_READ | UC_PROT_WRITE));
+    for (unsigned i = 0; i < PAGES; ++i) {
+        uint64_t peer = second + i * PAGE;
+        uint64_t next = DATA + ((i + 1) % PAGES) * PAGE;
+        check(uc_mem_write(uc, DATA + i * PAGE, &peer, sizeof(peer)));
+        check(uc_mem_write(uc, peer, &next, sizeof(next)));
+    }
+    check(uc_ctl_flush_tlb(uc));
+    reads = 0;
+    traverse(uc, 16 * PAGES);
+    printf("data refills for 8 paired passes: %u\n", reads);
+    if (reads != 2 * PAGES) return 14;
     /* An unmapped address must no longer use the old backing. */
     check(uc_mem_unmap(uc, DATA, PAGE));
     check(uc_ctl_flush_tlb(uc));

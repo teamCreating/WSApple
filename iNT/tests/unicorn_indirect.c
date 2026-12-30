@@ -1,6 +1,7 @@
 /* Compare the same A64 instructions with and without a jump-cache collision.
  * Exercise normal and instrumented dispatch, including an indirect fetch of
  * code that was invalidated while occupying the other slot in a pair. */
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,7 @@
 #include <windows.h>
 #include <unicorn/unicorn.h>
 
+extern uint32_t *iuwp_attach_budget(uc_engine *, uint32_t, uint64_t, uint64_t, bool);
 extern void iuwp_dispatch_stats(uc_engine *, uint64_t stats[15]);
 #define A UINT64_C(0x100000000)
 #define PAGE_B (A + UINT64_C(0x40000))
@@ -139,7 +141,7 @@ static void scenario(int profile, int collision, int bench) {
 
 /* Branch at the very last instruction of one page. Only the destination
  * changes. Revisit the unchanged source on both sides of each operation. */
-static void boundary(unsigned page, int contiguous) {
+static void boundary(unsigned page, int contiguous, bool direct) {
     uc_engine *uc;
     check(uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc));
     check(uc_ctl_set_page_size(uc, page));
@@ -147,7 +149,10 @@ static void boundary(unsigned page, int contiguous) {
     check(uc_ctl_get_page_size(uc, &actual));
     if (actual != page) exit(6);
     const uint64_t dest = A + page, src = dest - 4, stop = A + 0x100;
-    const uint32_t jump = 0xd61f0020u;  /* br x1 */
+    /* The direct variant can chain across the page boundary in iOS mode.
+     * Keep the synthetic shared cache disjoint from the identity code. */
+    if (direct) iuwp_attach_budget(uc, 0, A + 4 * page, A + 8 * page, true);
+    const uint32_t jump = direct ? 0x14000001u : 0xd61f0020u; /* b +4 or br x1 */
     uint32_t block[] = {0x91000400u, 0xd61f0040u}; /* add x0,x0,#1; br x2 */
     if (contiguous) {
         check(uc_mem_map(uc, A, 2 * page, UC_PROT_ALL));
@@ -189,8 +194,9 @@ static void boundary(unsigned page, int contiguous) {
 
 int main(int argc, char **argv) {
     for (int contiguous = 0; contiguous <= 1; ++contiguous) {
-        boundary(4096, contiguous);
-        boundary(16384, contiguous);
+        boundary(4096, contiguous, false);
+        boundary(16384, contiguous, false);
+        boundary(16384, contiguous, true);
     }
     int bench = argc == 2 && !strcmp(argv[1], "--bench");
     for (int profile = 0; profile <= 1; ++profile)

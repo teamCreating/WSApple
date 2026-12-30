@@ -1,6 +1,6 @@
 --- a/qemu/accel/tcg/cputlb.c
 +++ b/qemu/accel/tcg/cputlb.c
-@@ -164,6 +164,16 @@
+@@ -164,6 +164,21 @@
          new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
      }
 
@@ -11,7 +11,12 @@
 +    if (uc->iuwp_local_stop && uc->iuwp_cache_end > uc->iuwp_cache_base &&
 +        TARGET_PAGE_BITS == 14 &&
 +        (desc->window_max_entries >= 128 || old_size >= 4096)) {
-+        new_size = MAX(new_size, 4096);
++        /* Large working sets collide at 64 MiB strides in the 4096-slot
++         * table. Grow only a busy mode, retaining the existing allocation
++         * fallback and the dynamic policy for larger translations. */
++        unsigned floor_bits = (desc->window_max_entries >= 1024 ||
++                               old_size >= 16384) ? 14 : 12;
++        new_size = MAX(new_size, 1u << floor_bits);
 +    }
 +
      if (new_size == old_size) {
