@@ -282,6 +282,10 @@ int main(void) {
         supportsCount(device, amplification, 2)) return 20;
     void *missing = createArchive(device, sel_registerName("newDefaultLibraryWithBundle:error:"), 0, &error);
     if (missing || !error || priority(error, sel_registerName("code")) != 6) return 21;
+    void *pipeline = sel_registerName("newPipelineLibraryWithFilePath:error:");
+    error = 0;
+    if (createArchive(device, pipeline, 0, &error) || !error ||
+        priority(error, sel_registerName("code")) != 6 || createArchive(device, pipeline, 0, 0)) return 22;
     error = 0;
     void *value = createArchive(device, sel_registerName("newBinaryArchiveWithDescriptor:error:"), 0, &error);
     void *linear = sel_registerName("minimumLinearTextureAlignmentForPixelFormat:");

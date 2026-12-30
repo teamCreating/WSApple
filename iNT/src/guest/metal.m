@@ -2643,6 +2643,14 @@ TRACE_MISSING_SELECTOR
     if (error) *error = [NSError errorWithDomain:@"MTLBinaryArchiveErrorDomain" code:2 userInfo:0];
     return 0;
 }
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(id *)error {
+    // The inherited loader selects a pipelines.<GPU> cache by dereferencing
+    // targetDeviceInfo. No Apple GPU cache is compatible with this device.
+    // Report the loader's cache-open error so callers can use their AIR library.
+    (void)path;
+    if (error) *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:6 userInfo:0];
+    return 0;
+}
 - (id)newLibraryWithURL:(NSURL *)url error:(id *)error {
     if (![url isFileURL]) return [self newLibraryWithBytes:0 length:0 error:error];
     NSData *data = [NSData dataWithContentsOfURL:url options:1 error:error]; // mapped if safe

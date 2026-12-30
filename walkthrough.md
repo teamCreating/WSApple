@@ -4437,3 +4437,11 @@ PencilKit 的默认特化 paint_kernel 反射显示读取或写入 0、1、2 号
 回查 226 轮 backboardd 在 0x1843d82cc 写空地址。调用栈 0x1844196c8 经过已禁用亮度计算和 tile 路径的渲染回退。24C69 实际通过短版描述符入口和指定层级的纹理视图调用 compute_average_luma、compute_sum_luma。新增这两个接口，支持读取单个 2D mip，父纹理保留至视图释放。同一缓冲区的多个绑定只上传一次，偏移在后端绑定，按合并后的写入标记读回，检查无效引用及越界。仅撤销 backboardd 默认注入的 CA_DISABLE_LUMA_COMPUTE，继续尊重外部显式选项。
 
 使用原版 QuartzCore 库探测两段管线，黑、灰、白输入的 RGB 各通道累计值分别为 0、4112.063 和 8192，像素计数均为 8192。系统插件独立 ARM64 客户端读取 512×64 图像的第 1 级，复用同一分配的 0、32、48 字节偏移，核对三组结果，退出 0，见 build/p2/compute233/lumaprobe-final.log。普通与系统插件回归、签名与环境覆盖、5 项 GPU 和 171 项离线检查通过。主宿主保留 4 个既有 imeCaret 警告。仍需整机验证合成与前后台切换。
+
+## 2026-12-30 08:22:15 UTC+08:00 · 记录第 233 轮并使不兼容的设备管线库返回原生错误
+
+第 233 轮以 a4605bf 和固定副本运行，D27AP 24C69、复用 220 数据卷、时钟除数 6、离线、GPU 合成、RB_DISABLE_GPU=1，观察上限 1200 秒。见 build/phase5a-all-233/phase5a.json、build/merged233/host.jsonl 与同目录截图。首帧 320.922 秒。取约 1190 秒连续宿主样本，排除运行结束后离线探针，进程平均 96.35 个峰值 111 个，整机 CPU 均值 54.90%，宿主私有工作集合计均值 6.18 GiB 峰值 7.79 GiB，提交峰值 18.16 GiB，整机最低可用 7.98 GiB。1080 到 1180 秒主屏无操作，整机 CPU 均值 33.81%，宿主私有工作集均值 6.64 GiB。手动关窗，退出 0。首帧和映像检查通过，未通过完整交互验收。
+
+SpringBoard 27 与 backboardd 30 各启动一次，未再出现以往返回主屏时的空写。五个图标从占位逐步恢复，黑底、两个白块仍在。10 份目录凭据全部被接收，PosterBoard 的 poster 表仍为空。合成反复请求 494×494 半浮点目标，512×512 备用目标同样不支持。照片 221 成功加载 Tungsten 并显示含 Continue 的欢迎界面，触摸后主线程等锁，返回时 scene-update 看门狗终止。电话 278 输入 5 和 9 显示 59，点不可见的删除区域后号码整段消失，拨号键绘制有缺损，未拨号。设置 314 首页可见，进入通用时找不到 GeneralSettingsUI.framework，触发 0x1001295e0 陷阱。未测 Safari 联网。
+
+备忘录 197 列表显示上一轮新建的空笔记。新建时 PaperKit 调用 newPipelineLibraryWithFilePath:error:，固件 Metal 在 0x1a5ae53c8 解引用空 targetDeviceInfo。系统插件现在对不兼容的 Apple 专用管线缓存返回与固件缓存打不开时一致的 MTLLibraryErrorDomain 6，允许调用者加载默认库。未假造 Apple 设备信息。arm64e 插件回归和独立 ARM64 程序通过，使用真实 PencilKit_iOS.pipelinelib 路径验证有、无 error 输出参数两种调用，之后从默认库创建画笔管线成功，见 build/p2/compute233/pipeline-final.log。修复在本轮测试副本之外，尚未验证编辑页。
