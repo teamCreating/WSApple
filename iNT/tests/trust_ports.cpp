@@ -1696,6 +1696,83 @@ static int mobileFramebuffer() {
     app.kernel.scanout = {};
     app.kernel.present = {};
 
+    // Standalone Metal uses the same private IOSurface and real lock traps.
+    // Only the tightly packed texture on the other side of GpuCommand is fake.
+    std::vector<uint8_t> resident(expected.size());
+    uint32_t format = 0, binds = 0, uploads = 0, reads = 0, releases = 0, draws = 0;
+    bool failRead = false;
+    app.kernel.gpuCommand = [&](uint32_t op, uint32_t a, uint32_t b, auto data,
+                                uint32_t w, uint32_t h, auto pixels) -> uint32_t {
+        if (op == IuwpAttachment) {
+            const uint32_t dimensions[]{17, 3};
+            if (a != (format ? format : 80u) || b || data.size() != sizeof dimensions ||
+                std::memcmp(data.data(), dimensions, sizeof dimensions) || w || h || !pixels.empty()) return 0;
+            ++binds;
+            return 42;
+        }
+        if (a != 42) return 0;
+        if (op == IuwpRelease) { ++releases; return 1; }
+        if (op == IuwpDrawResident) {
+            ++draws;
+            for (auto& byte : resident) byte ^= 0xff;
+            return 1;
+        }
+        if (b || w != 17 || h != 3 || !data.empty() || pixels.size() != resident.size()) return 0;
+        if (op == IuwpWriteAspect) { ++uploads; std::ranges::copy(pixels, resident.begin()); }
+        else if (op == IuwpReadAspect) {
+            ++reads;
+            if (failRead) return 0;
+            std::ranges::copy(resident, pixels.begin());
+        }
+        else return 0;
+        return 1;
+    };
+    app.enableMetal();
+    auto& gpu = app.kernel.gpuCommand;
+    auto bind = [&](uint32_t n, uint32_t w = 17) { return gpu(IuwpSurfaceAttachment, n, format, {}, w, 3, {}); };
+    auto draw = [&] {
+        const IuwpClearColor color{};
+        return gpu(IuwpDrawResident, 42, 2, {reinterpret_cast<const uint8_t*>(&color), sizeof color}, 0, 0, {});
+    };
+    auto drop = [&] { return gpu(IuwpRelease, 42, 0, {}, 0, 0, {}); };
+    CHECK(!bind(source)); // Released above.
+    CHECK(!rpc(client, MIG_io_connect_method, padded) && created());
+    source = msg[16];
+    base = msg[10] | (uint64_t(msg[11]) << 32);
+    CHECK(views.contains(base) && views.at(base).length == 448);
+    pixelsIn = static_cast<uint8_t*>(views.at(base).owner.get());
+    std::array<uint8_t, 448> guarded;
+    guarded.fill(0xab);
+    auto guardedPixel = [&](size_t i) -> uint8_t& { return guarded[64 + i / 68 * 128 + i % 68]; };
+    for (size_t i = 0; i < expected.size(); ++i) guardedPixel(i) = expected[i];
+    auto checkDraw = [&] {
+        for (size_t i = 0; i < expected.size(); ++i) guardedPixel(i) ^= 0xff;
+        return !std::memcmp(pixelsIn, guarded.data(), guarded.size());
+    };
+    CHECK(!surfaceTrap(2, source) && !bind(source));
+    std::memcpy(pixelsIn, guarded.data(), guarded.size());
+    CHECK(!surfaceTrap(3, source) && !bind(source, 16) && !binds);
+    CHECK(bind(source) == 42 && bind(source) == 42 && binds == 1 && uploads == 1 && resident == expected);
+    CHECK(drop() && !releases && draw() && draws == 1 && !reads);
+    CHECK(!surfaceTrap(2, source, 1) && reads == 1 && !draw() && draws == 1);
+    CHECK(checkDraw());
+    CHECK(!surfaceTrap(3, source, 1) && uploads == 1 && !surfaceTrap(2, source) && reads == 1);
+    pixelsIn[64] ^= 1;
+    guarded[64] ^= 1;
+    CHECK(!surfaceTrap(3, source) && uploads == 2 && resident.front() == guarded[64]);
+    CHECK(drop() && releases == 1);
+    format = IUWP_GPU_SURFACE_SRGB;
+    CHECK(bind(source) == 42 && binds == 2 && uploads == 3 && draw() && drop() && releases == 2 && reads == 2);
+    CHECK(checkDraw());
+    // A failed final download must not pin a dead target or publish stale staging bytes.
+    CHECK(bind(source) == 42 && draw());
+    failRead = true;
+    CHECK(!drop() && reads == 3 && releases == 3 && !std::memcmp(pixelsIn, guarded.data(), guarded.size()));
+    failRead = false;
+    CHECK(bind(source) == 42 && binds == 4 && uploads == 5 && resident.front() == guarded[64]);
+    CHECK(drop() && releases == 4 && reads == 3);
+    CHECK(!surfaceTrap(5, source) && views.empty() && !bind(source));
+
     CHECK(!rpc(client, MIG_io_connect_method, create) && created() && msg[16] != id);
     id = msg[16];
     CHECK(!surfaceTrap(5, id) && views.empty() && surfaceTrap(5, id));

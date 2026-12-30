@@ -343,7 +343,7 @@ class GPU(unittest.TestCase):
         self.assertFalse(upload(retry, continuation, 8192))
         self.assertTrue(command(client, 5, retry, 0, None, 0, 0, 0, None))
 
-    def test_atx_roundtrip(self):
+    def snapshot_probe(self, name, display):
         from bridge import build_library, METAL_FLAGS
         from gpu_bundle import build_metal
 
@@ -356,32 +356,48 @@ class GPU(unittest.TestCase):
             shutil.copyfile(args.runtime / "iUWPUIKit.dylib", runtime / "iUWPUIKit.dylib")
             frameworks = ("Foundation", "Metal", "IOSurface", "CoreFoundation", "CoreVideo")
             inputs = [tests / "gpu/libSystem.tbd", tests / "gpu/objc.tbd",
-                      *(tests / "system" / f"{name}.tbd" for name in frameworks),
+                      *(tests / "system" / f"{framework}.tbd" for framework in frameworks),
                       *sorted((tests / "gpu/atx").glob("*.tbd"))]
-            build_library("gpu-atx", ["tests/gpu/atx/roundtrip.m", "src/guest/present.c"],
+            build_library(name, [f"tests/gpu/atx/{name}.m", "src/guest/present.c"],
                           inputs, METAL_FLAGS, executable=True, output_directory=app)
             capture = root / "result.bmp"
             command = [args.host, "--sysroot", args.sysroot, "--home", home,
                        "--bundle-id", "org.iuwp.atx", "--uikit-runtime", runtime,
-                       "--display", "320x480", "--frame", capture, "--instruction-limit", "15000000000",
-                       "--trace", "--guest-env", "IUWP_GPU_TRACE=1", app / "gpu-atx"]
+                       "--display", display, "--frame", capture, "--instruction-limit", "15000000000",
+                       "--trace", "--guest-env", "IUWP_GPU_TRACE=1", app / name]
             result = subprocess.run(command, env=dict(os.environ, WSM_REIMS_DLL=str(args.dll.resolve(strict=True))),
                                     capture_output=True, timeout=90)
-            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr[-1600:]))
-            self.assertEqual(result.stdout.count(b"ATX readback"), 4)
-            thumbnail = next((line for line in result.stderr.splitlines()
-                              if b"surface-method=0" in line and b"IOSurfaceWidth[4]=293 " in line), b"")
-            for field in (b"in=676 ", b"IOSurfaceHeight[4]=633 ", b"IOSurfaceBytesPerRow[4]=1216 ",
-                          b"IOSurfaceAllocSize[4]=778304 ", b"IOSurfaceMemoryRegion[9]", b"kr=0 "):
-                self.assertIn(field, thumbnail)
-            for size, length, row, rows in (("293x633", 196608, 1184, 159), ("1170x2532", 2981888, 4688, 633)):
-                self.assertIn(f"import texture {size} format=204 bytes={length}".encode(), result.stderr)
-                for action in ("write", "read"):
-                    self.assertIn(f"layout {action} level=0 slice=0 bytes={row} rows={rows}".encode(), result.stderr)
+            diagnostics = [line for line in result.stderr.splitlines() if b"iUWPGPU " in line and
+                           (b"rejected" in line or b"unrecognized" in line or b"failed" in line)]
+            if result.returncode:
+                self.fail(f"{name} exited with {result.returncode}\n" +
+                          (result.stdout + b"\n".join(diagnostics) + b"\n" + result.stderr[-1000:]).decode(errors="replace"))
             with Image.open(capture) as frame:
-                self.assertEqual(frame.size, (320, 480))
-                self.assertEqual(frame.getpixel((8, 8))[:3], (255, 0, 0))
-                self.assertEqual(frame.getpixel((311, 471))[:3], (0, 255, 255))
+                return result, frame.convert("RGB")
+
+    def test_atx_roundtrip(self):
+        result, frame = self.snapshot_probe("roundtrip", "320x480")
+        self.assertEqual(result.stdout.count(b"ATX readback"), 4)
+        thumbnail = next((line for line in result.stderr.splitlines()
+                          if b"surface-method=0" in line and b"IOSurfaceWidth[4]=293 " in line), b"")
+        for field in (b"in=676 ", b"IOSurfaceHeight[4]=633 ", b"IOSurfaceBytesPerRow[4]=1216 ",
+                      b"IOSurfaceAllocSize[4]=778304 ", b"IOSurfaceMemoryRegion[9]", b"kr=0 "):
+            self.assertIn(field, thumbnail)
+        for size, length, row, rows in (("293x633", 196608, 1184, 159), ("1170x2532", 2981888, 4688, 633)):
+            self.assertIn(f"import texture {size} format=204 bytes={length}".encode(), result.stderr)
+            for action in ("write", "read"):
+                self.assertIn(f"layout {action} level=0 slice=0 bytes={row} rows={rows}".encode(), result.stderr)
+        self.assertEqual(frame.size, (320, 480))
+        self.assertEqual(frame.getpixel((8, 8)), (255, 0, 0))
+        self.assertEqual(frame.getpixel((311, 471)), (0, 255, 255))
+
+    def test_poster_preview(self):
+        result, frame = self.snapshot_probe("preview", "144x72")
+        for scale in (1, 2, 3):
+            for stage in ("UIKit", "ATX"):
+                self.assertIn(f"poster {scale}x {stage} {48 * scale}x{24 * scale} ".encode(), result.stdout)
+        self.assertEqual(frame.size, (144, 72))
+        self.assertEqual(frame.getpixel((72, 36)), (255, 0, 255))
 
     def test_metal(self):
         with tempfile.TemporaryDirectory() as tmp:

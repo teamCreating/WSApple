@@ -3095,7 +3095,14 @@ public:
         return true;
     }
     void enableKeychain() { kernel.keychainPort = newName(); }
-    void enableMetal() { kernel.gpuService = newName(); }
+    void enableMetal() {
+        kernel.gpuService = newName();
+        if (!kernel.gpuCommand) return;
+        kernel.gpuCommand = [this, submit = std::move(kernel.gpuCommand)](uint32_t op, uint32_t a, uint32_t b,
+                            std::span<const uint8_t> data, uint32_t w, uint32_t h, std::span<uint8_t> out) {
+            return surfaces.localGpuCommand(submit, op, a, b, data, w, h, out);
+        };
+    }
     void enableTrust(const trust::Client& client, trust::Channel* server) {
         trustServer = server;
         if (server) {
