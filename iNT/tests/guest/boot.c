@@ -345,9 +345,12 @@ static int boot_volume_attributes(void) {
     unsigned out[36];
     // RETURNED_ATTRS, volume creation time, name reference, capabilities,
     // UUID, valid/native attributes and one padded NUL for the missing name.
+    // Both system mounts advertise FinderInfo in validattr. The field
+    // remains a VFS projection and is absent from nativeattr.
+    enum { finder_info = 0x4000 };
     const unsigned expected[35] = {
         [0] = 140, [1] = 0x80000000, [2] = 0x40020000, [10] = 96, [11] = 1,
-        [13] = 2, [17] = 2, [24] = 0xca279e2f, [25] = 0x407ad001, [26] = 5, [27] = 0x62f
+        [13] = 2, [17] = 2, [24] = 0xca279e2f | finder_info, [25] = 0x407ad001, [26] = 5, [27] = 0x62f
     };
     const char *paths[] = {"/", "/private/var", "/sbin/launchd"};
     for (unsigned i = 0; i < 3; ++i) {

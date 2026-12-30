@@ -5125,3 +5125,7 @@ The native child-watch regression covers the Win32 limit, a zombie beyond the fi
 Safari displayed its start page on first launch and the tab overview on relaunch. Both attempts ended in SIGTRAP. Both the 0.1.1 session and this build logged the same two final send failures for message 0xdba1dba (0x10000004 and 0x1000000c). WebContent also trapped in both sessions. Tab navigation could not be verified. No Mach IPC or WebKit behavior was changed.
 
 Clock opened from the Home Screen and switched from World Clock to Alarms. Left the launcher session running on Alarms.
+
+## 2026-12-31 03:16:20 +08:00 — Correct the System Mode volume fixture
+
+The boot data test returned 81 on a clean build of 28bb256 and on the updated host. The volume projection already reports ATTR_CMN_FNDRINFO in validattr for both system mounts. The fixture still expected the earlier mask. Include that bit in the expected capabilities and keep all word, padding, length and nativeattr checks. Rebuilt the guest and confirmed test_boot_system_data passes on both hosts without changing volume behavior.
