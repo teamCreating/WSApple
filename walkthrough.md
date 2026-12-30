@@ -4748,3 +4748,10 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 
 - 对第 240 轮 assetsd 的 malformed incoming filename 逐步核对。原版 DCIMImageWriter 生成的名字包含百分之一秒的绝对时间、双下划线、资源 UUID 与扩展名。PLImageWriter 通过双下划线分段后才提取 UUID。
 - build/p2/photo241 的独立 ARM64 探针在原系统库中验证旧名 IMG_0003.JPG 被拒绝，生成两份相机写入名并通过 PLImageWriter 读回各自 UUID，退出 0。原始样本均为 392×876 JPEG，已核实与 100APPLE 中两张测试截图逐字节一致。仅在关机的复用测试卷 DCIM/.MISC/Incoming 以新名称排他创建副本，保持旧文件不变。未写入 Photos.sqlite。尚需观察实际导入、缩放和切换。
+
+## 2026-12-30 14:33:51 UTC+08:00 · 记录第 241 轮复用数据卷冷启动及四个应用的交互结果
+
+- 仅一次系统启动。build/phase5a-all-241/phase5a.json 和 build/merged241 下截图、帧号及 host.jsonl 留存本地。iDroid 默认策略，reuse-data，离线，时钟除数 6，窗口 390×844@3，RB_DISABLE_GPU=1。首绘 208.953 秒，约 210 秒已见主屏和占位。运行 1173.785 秒后关窗，退出 0，未超时。自动检查只认定目标映像和面板，未认定整机可用。
+- 有宿主的 574 个采样点平均 102.11 个、峰值 125，整机 CPU 平均 77.46%，相邻两次都在的宿主进程 CPU 估算 52.36%。宿主私有工作集总和平均 8.11、最高 12.06 GiB，私有提交平均 17.82、最高 22.99 GiB，系统最低可用 3.94 GiB。启动和操作混合样本，不代表稳定空闲。无进程表满、backboardd 条目不足或异常退出，最终帧序号 1299。仍有服务反复退出，其中 linkd 6 次超过私有内存限制。
+- 五个图标最终均可见。备忘录用拼音输入、退格、选字并添加感叹号，列表第 6 条为“你好！”，停机后在副本上解压 NoteStore 正文确认。后台进程被 SIGKILL 后再点图标黑屏。组件停留旧标题。照片搜索可唤起键盘和候选栏，assetsd 已将两份样本移到 100APPLE，但 O_SYMLINK 打开普通文件收到 EINVAL，Photos.sqlite 中 ZASSET 为 0，组件仍占位。
+- 电话读取 CallsDialer 图集成功，首次提交 66 个描述符时 0x9c43 返回 0x1000000e，统一日志证实 msg too large，两次前台均为黑屏，未拨号。设置原彩显示已由开切为关并在重进面板时读回，保留该测试卷状态待跨启动复核。未测 Safari。壁纸仍黑，Mercury 已拿到快照，随后两次报告缺少 newTextureLayoutWithDescriptor:isHeapOrBufferBacked:。没有将上述项目判为整体验收通过。
