@@ -4693,3 +4693,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 第 239 轮两份发布的 CSStore 分别为 7030212 和 6785076 字节，均超过原 4 MiB 探测上限。只将该类文件上限提至 8 MiB，保留内部长度及镜像、路径、链接、成功发布与应用标识配对校验。单独记录已验证的 SpringBoard 连续打开、查询、完整读取和关闭 IconState.plist 的证据。读取和保存分开报告，保存优先，最终文件仍需匹配大小且通过二进制 plist 校验。
 
 172 项离线测试通过。只读重放第 239 轮，两个库均识别 Preferences，60653 至 60656 行读取 1092 字节，最终设置位置为第 1 页第 5 项。lsdIndexed 和 iconStateLocated 为真，roundTripVerified 仍为假。未修改原报告、数据卷或应用往返验收条件。
+
+## 2026-12-30 13:26:06 UTC+08:00 · 支持 SpringBoard 向指定壁纸扩展交付快照临时目录
+
+第 239 轮版本 27 的 SpringBoard 五次向 PID 208 签发 PFTemporaryDirectory/SandboxExtendedURLRW 目录失败，错误 78。版本 379 的 Mercury 收到相同的五条 URL，均因无令牌导致 PFSandboxExtendedURL、PUIPosterSnapshotDestinationFinalizer 和 BSAction 解码失败。核对原版 PosterFoundation 0x1c747bd88、libsandbox 0x2d13d6f10，实际调用为读写类、规范路径、标志 0x30002、指定 PID 与审计版本。对照本地固件的 EXExtensionPointIdentifier，匹配已固定签名的八个提供者。
+
+沿用 PosterTransfers 一次性传递，校验 SpringBoard 镜像及签名、目标进程身份、目录属主、文件标识与创建时间。仅接受规范前缀及六位字母数字后缀，禁止链接和派生描述符，任一端退出时清理。原生回归覆盖签发方身份、错误扩展、路径越界、代次、回收、令牌重放、创建时间不一致和 Mercury 进程按原 ABI 领取。x64 优化构建、39 项 ARM64 运行时和 172 项离线测试通过。未冷启动，实际跨进程签发和壁纸显示待确认。另有 764 次延长渲染断言失败，未改变 RunningBoard 的验证结果。

@@ -843,6 +843,11 @@ struct PosterDirectory {
         "/private/var/mobile/Library/Application Support/com.apple.PosterKit/";
     static constexpr std::string_view issuer = "/Applications/PosterBoard.app/PosterBoard";
     static constexpr std::string_view boardId = "com.apple.PosterBoard";
+    static constexpr std::string_view springId = "com.apple.springboard";
+    static constexpr codesign::CdHash springHash{
+        0x2b,0x97,0x36,0xf1,0x92,0x8c,0x1b,0x0b,0x37,0x3a,0xde,0x84,0x28,0x79,0x34,0x99,0xa3,0x67,0x3d,0xce};
+    static constexpr std::string_view snapshotRoot =
+        "/private/var/mobile/tmp/PFTemporaryDirectory/SandboxExtendedURLRW-";
     static constexpr auto required =
         codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
     uint32_t pid{}, version{};
@@ -853,6 +858,29 @@ struct PosterDirectory {
     // process that issued the original temporary directory can redeem it.
     uint32_t boardPid{}, boardVersion{};
     bool descriptor = false;
+    // Snapshot paths have no provider name. Bind the token to the verified
+    // receiver as well as its audit generation, without sharing pointers.
+    uint8_t snapshotTarget = 0;
+
+    static bool snapshotIssuer(std::string_view image, const auto& signing) {
+        return image == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
+               signing.identifier == springId && !signing.serviceProxy && signing.cdHash == springHash &&
+               (signing.flags & required) == required;
+    }
+    static uint8_t snapshotProvider(const codesign::SystemExtension& ext) {
+        // 24C69 EXExtensionPointIdentifier == com.apple.posterkit.provider
+        // among the pinned system extensions. Zero denotes a non-snapshot.
+        constexpr std::string_view providers[] = {
+            "AmbientPhotoFramePosterProvider", "CalendarPosterExtension", "ClockPosterExtension",
+            "CollectionsPoster", "MercuryPosterExtension", "PhotosClockPoster",
+            "PhotosMemoriesPoster", "PhotosPosterProvider"};
+        for (size_t i = 0; i < std::size(providers); ++i)
+            if (ext.executable == providers[i]) return uint8_t(i + 1);
+        return 0;
+    }
+    const char* label() const {
+        return snapshotTarget ? "snapshot" : descriptor ? "descriptor" : "directory";
+    }
 
     static const codesign::SystemExtension* provider(std::string_view image, const auto& signing) {
         auto ext = codesign::systemExtension(image);
@@ -863,6 +891,12 @@ struct PosterDirectory {
     bool matches(const codesign::SystemExtension& ext, uint32_t target, uint32_t generation) const {
         if (descriptor || !version || pid <= 1 || pid != target || version != generation || path.back()) return false;
         std::string_view value(path.data());
+        if (snapshotTarget) {
+            if (snapshotProvider(ext) != snapshotTarget || !value.starts_with(snapshotRoot)) return false;
+            value.remove_prefix(snapshotRoot.size());
+            return value.size() == 6 && value.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == value.npos;
+        }
         if (!value.starts_with(root)) return false;
         value.remove_prefix(root.size());
         // PosterBoard prepares two distinct URLs for each reload. Both
@@ -877,7 +911,7 @@ struct PosterDirectory {
     }
     bool allowsDescriptor(const codesign::SystemExtension& ext, uint32_t providerPid, uint32_t generation,
                           std::string_view subject) const {
-        if (!matches(ext, providerPid, generation) || boardPid <= 1 || !boardVersion) return false;
+        if (snapshotTarget || !matches(ext, providerPid, generation) || boardPid <= 1 || !boardVersion) return false;
         std::string_view parent(path.data());
         if (!parent.substr(root.size()).starts_with("temp/") || !subject.starts_with(parent)) return false;
         subject.remove_prefix(parent.size());
@@ -1858,6 +1892,7 @@ public:
                 if (lock.owner) boot->keyboards.retire(pid);
             }
             if (job && (it->signing.identifier == PosterDirectory::boardId ||
+                it->signing.identifier == PosterDirectory::springId ||
                 std::ranges::any_of(codesign::systemExtensions, [&](const auto& ext) {
                     return ext.cryptexBundle.empty() && ext.identifier == it->signing.identifier;
                 }))) {

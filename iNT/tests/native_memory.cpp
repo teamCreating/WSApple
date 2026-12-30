@@ -2363,6 +2363,78 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
     pending.retire(158);
     require(!pending.take(token, *ext, 158, 285, copy));
 
+    // SpringBoard sends a writable snapshot destination directly to a
+    // renderer. Unlike PosterBoard's temp URL, it carries no bundle ID.
+    {
+        constexpr std::string_view spring = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+        auto signing = paths.signing;
+        signing.identifier = PosterDirectory::springId;
+        signing.cdHash = PosterDirectory::springHash;
+        require(PosterDirectory::snapshotIssuer(spring, signing));
+        require(!PosterDirectory::snapshotIssuer(PosterDirectory::issuer, signing));
+        signing.serviceProxy = true;
+        require(!PosterDirectory::snapshotIssuer(spring, signing));
+        signing.serviceProxy = false;
+        signing.cdHash[0] ^= 1;
+        require(!PosterDirectory::snapshotIssuer(spring, signing));
+        auto client = paths;
+        client.executableName =
+            "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension";
+        auto mercury = codesign::systemExtension(client.executableName);
+        require(mercury != nullptr);
+        client.signing.identifier = mercury->identifier;
+        client.signing.cdHash = mercury->hash;
+        PosterDirectory snap{158, 285};
+        snap.boardPid = 26;
+        snap.boardVersion = 27;
+        snap.snapshotTarget = PosterDirectory::snapshotProvider(*mercury);
+        const auto rootPath = std::string(PosterDirectory::snapshotRoot);
+        const auto destination = rootPath + "rIENc1";
+        for (auto bad : {rootPath, destination + "/child", destination + "x", rootPath + "../abc",
+                         rootPath + "abc-de", destination.substr(8), path}) {
+            snap.path.fill(0);
+            bad.copy(snap.path.data(), snap.path.size());
+            require(!snap.matches(*mercury, 158, 285));
+        }
+        snap.path.fill(0);
+        destination.copy(snap.path.data(), snap.path.size());
+        require(snap.matches(*mercury, 158, 285) && !snap.matches(*ext, 158, 285));
+        require(!snap.allowsDescriptor(*mercury, 158, 285,
+            destination + "/com.apple.posterkit.provider.path.descriptor-123456"));
+        std::filesystem::create_directories(paths.systemData / "mobile/tmp/PFTemporaryDirectory");
+        require(!files.change(Files::Change::mkdir, destination, AT_FDCWD_).error);
+        auto fd = files.open(destination, O_DIRECTORY_ | O_NOFOLLOW_ANY_);
+        BootMemory::FileOwner destKey{};
+        require(!fd.error && !files.stat(fd.value, data, &destKey).error && destKey.created);
+        require(!files.close(fd.value).error);
+        snap.id = destKey.id;
+        snap.created = destKey.created;
+        PosterTransfers::Token one{};
+        require(TccTransfers::generate(one) && pending.issue(one, snap));
+        require(!pending.take(one, *ext, 158, 285, copy));
+        require(!pending.take(one, *mercury, 158, 286, copy));
+        require(!pending.takeDescriptor(one, 26, 27, copy));
+        pending.retire(26);
+        require(!pending.take(one, *mercury, 158, 285, copy));
+
+        GuestMemory memory(image);
+        Process process(memory);
+        process.load(image, bytes, {}, client);
+        auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!buf.error);
+        auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
+        memory.write(policy, "Sandbox", 8);
+        memory.write(addr, one.data(), one.size());
+        uint64_t consume[] = {addr, one.size(), out};
+        memory.write(arg, consume, sizeof consume);
+        require(pending.issue(one, snap));
+        require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
+        require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+        ++snap.created;
+        require(pending.issue(one, snap));
+        require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+    }
+
     // A provider can return a single descriptor under its live temp grant.
     // Exercise the original file-issue ABI, then redeem in a separate process.
     grant.boardPid = 140;

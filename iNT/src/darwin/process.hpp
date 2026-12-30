@@ -741,13 +741,13 @@ class Process {
         return {0};
     }
 
-    Result issuePosterDirectory(const IssueExtension& q) {
+    Result issuePosterDirectory(const IssueExtension& q, bool snapshot) {
         using namespace idroid::darwin;
         using namespace system_process;
         // Canonical path and target PID + audit generation, as submitted by
         // sandbox_extension_issue_file_to_process on 24C69.
         if (q.flags != 0x30002 || q.type || q.pid <= 1 || q.pid > UINT32_MAX || !q.version ||
-            q.version > UINT32_MAX || processSigning->identifier != PosterDirectory::boardId ||
+            q.version > UINT32_MAX || (!snapshot && processSigning->identifier != PosterDirectory::boardId) ||
             credentials->uid != 501 || credentials->gid != 501) return {ENOTSUP_, true};
         std::string name, subject;
         PosterDirectory grant{uint32_t(q.pid), uint32_t(q.version)};
@@ -756,6 +756,7 @@ class Process {
         if (auto r = copyPath(q.subject, subject, grant.path.size(), false); r.error) return r;
         if (subject.size() >= grant.path.size()) return {ENAMETOOLONG_, true};
         subject.copy(grant.path.data(), subject.size());
+        if (snapshot && !subject.starts_with(PosterDirectory::snapshotRoot)) return {EACCES_, true};
         auto peer = ports.observedIdentity(grant.pid);
         QueryIdentity signing;
         std::string image;
@@ -763,7 +764,12 @@ class Process {
             !PeerImage::decode(ports.peerImage(peer->token()), grant.pid, grant.version,
                                SigningQuery::identifier, signing, &image)) return {ESRCH_, true};
         auto ext = PosterDirectory::provider(image, signing);
-        if (!ext || !grant.matches(*ext, grant.pid, grant.version)) return {EACCES_, true};
+        if (!ext) return {EACCES_, true};
+        if (snapshot) {
+            grant.snapshotTarget = PosterDirectory::snapshotProvider(*ext);
+            if (!grant.snapshotTarget) return {EACCES_, true};
+        }
+        if (!grant.matches(*ext, grant.pid, grant.version)) return {EACCES_, true};
         grant.boardPid = ports.selfPid;
         grant.boardVersion = ports.kernel.auditVersion;
         return publishPosterDirectory(q, grant, *ext);
@@ -805,7 +811,8 @@ class Process {
         using namespace idroid::darwin;
         using namespace system_process;
         BootMemory::FileOwner key{};
-        if (auto r = extensionDirectoryKey(grant, key); r.error) return r;
+        if (auto r = extensionDirectoryKey(grant, key, grant.snapshotTarget ? O_NOFOLLOW_ANY_ : 0); r.error) return r;
+        if (grant.snapshotTarget && !key.created) return {EACCES_, true};
         grant.id = key.id;
         grant.created = key.created;
         PosterTransfers::Token token{};
@@ -824,7 +831,7 @@ class Process {
             return {EFAULT_, true};
         }
         if (ports.trace) std::fprintf(stderr, " poster-%s=issued target=%u",
-            grant.descriptor ? "descriptor" : "directory", grant.descriptor ? grant.boardPid : grant.pid);
+            grant.label(), grant.descriptor ? grant.boardPid : grant.pid);
         return {0};
     }
 
@@ -881,13 +888,15 @@ class Process {
             (processSigning->flags & required) != required) return {ENOSYS_, true};
         if (op == 5) {
             const bool poster = executablePath == PosterDirectory::issuer;
+            const bool snapshot = PosterDirectory::snapshotIssuer(executablePath, *processSigning);
             auto provider = PosterDirectory::provider(executablePath, *processSigning);
             const bool manager = KeyboardContainer::issuer(executablePath, *processSigning, *credentials);
-            if (!poster && !provider && !manager && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
+            if (!poster && !snapshot && !provider && !manager && (!tccProfileAvailable || !files.inTccSandbox()))
+                return {ENOSYS_, true};
             IssueExtension q{};
             if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
             if (manager) return issueKeyboardContainer(q);
-            if (poster) return issuePosterDirectory(q);
+            if (poster || snapshot) return issuePosterDirectory(q, snapshot);
             if (provider) return issuePosterDescriptor(q, *provider);
             if (q.flags || q.pid || q.version || (q.type == 3 && q.subject)) return {ENOTSUP_, true};
             std::string name, subject;
@@ -957,7 +966,8 @@ class Process {
             }
             if (directory.pid) {
                 BootMemory::FileOwner key{};
-                if (auto r = extensionDirectoryKey(directory, key); r.error) return r;
+                if (auto r = extensionDirectoryKey(directory, key, directory.snapshotTarget ? O_NOFOLLOW_ANY_ : 0);
+                    r.error) return r;
                 BootMemory::FileLock lock(*pool);
                 if (!lock.owner) return {EAGAIN_, true};
                 auto owner = pool->findOwner(key);
@@ -965,8 +975,7 @@ class Process {
                 auto handle = tccHandles.next++;
                 if (!copyOut(q.out, &handle, sizeof handle)) return {EFAULT_, true};
                 posterHandles.emplace(handle, directory);
-                if (ports.trace) std::fprintf(stderr, " poster-%s=consumed",
-                    directory.descriptor ? "descriptor" : "directory");
+                if (ports.trace) std::fprintf(stderr, " poster-%s=consumed", directory.label());
                 return {0};
             }
             auto handle = tccHandles.accept(grant);
@@ -4766,12 +4775,9 @@ public:
                         idleWorkingSet.role = system_process::BootRole::display;
                         ports.enableTaskNameBroker();
                     }
-                    constexpr codesign::CdHash springBoardHash{
-                        0x2b,0x97,0x36,0xf1,0x92,0x8c,0x1b,0x0b,0x37,0x3a,0xde,0x84,0x28,0x79,0x34,0x99,0xa3,0x67,0x3d,0xce};
                     if (paths.systemService && paths.bootTrust && paths.systemMode() &&
-                        executablePath == "/System/Library/CoreServices/SpringBoard.app/SpringBoard" &&
-                        paths.signing.identifier == "com.apple.springboard" && credentials->uid == 501 &&
-                        credentials->gid == 501 && paths.signing.cdHash == springBoardHash &&
+                        system_process::PosterDirectory::snapshotIssuer(executablePath, paths.signing) &&
+                        credentials->uid == 501 && credentials->gid == 501 &&
                         paths.bootTrust->matchesSystemLaunchProfile()) {
                         idleWorkingSet.role = system_process::BootRole::display;
                         ports.enableForegroundReceiver();
