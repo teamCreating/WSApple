@@ -499,6 +499,11 @@ class BootEvidence(unittest.TestCase):
             self.assertIn("System/Library/" + directory, extra)
         for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
             self.assertIn("System/Library/TextInput/" + directory, extra)
+        # UIContinuousPathIntroductionView creates a player item from the
+        # appearance-specific movie when the keyboard is first shown.
+        for appearance in ("Light", "Dark"):
+            self.assertIn("System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle/"
+                          f"UIKeyboardContinuousPathIntroduction{appearance}.mov", extra)
         for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
                        "TextInput.framework", "TextInputUI.framework", "Lexicon.framework",
                        "UIKitCore.framework/Keyboard-default.plist",

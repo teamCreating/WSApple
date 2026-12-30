@@ -270,6 +270,8 @@ System/Library/PrivateFrameworks/UIKitCore.framework/en.lproj
 System/Library/PrivateFrameworks/TextInputUI.framework
 System/Library/PrivateFrameworks/TextInput.framework
 System/Library/PrivateFrameworks/Lexicon.framework
+System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle/UIKeyboardContinuousPathIntroductionDark.mov
+System/Library/PrivateFrameworks/UIKitCore.framework/Artwork.bundle/UIKeyboardContinuousPathIntroductionLight.mov
 System/Library/PrivateFrameworks/UIKitCore.framework/Keyboard-default.plist
 System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable
 System/Library/TextInput/TextInput_en.bundle

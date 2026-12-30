@@ -4675,3 +4675,9 @@ build/phase5a-all-239/phase5a.json 首帧 511.453 秒，backboardd[30] 版本 52
 home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标均已出现。WidgetRenderer_Default[204] 真实启动，主屏备忘录显示的标题、摘要和时间与 notes-list 相符。Persist/0000000000000017.tracev3 中 SpringBoard 版本 27 无该渲染器启动失败，版本 372 的照片时间线文件缺失报错 10 次，显示占位。Mercury[208] 完成 7 次纹理拷贝提交，格式 81、深度 250、2 倍采样管线成功，未见壁纸绘制提交。版本 379 有 764 次 RBSServiceErrorDomain 扩展点断言失败，尚未证实因果关系。
 
 备忘录[233] 和照片[266] 分别在新建笔记和搜索时因 NSInvalidArgumentException 向数组插入空的 objects[0] 退出。kbd[94] 成功打开 Lexicon 的 SQL 和简体中文语言模型，未能验证中文选词及保存。assetsd[214] 两次读 Incoming，Photos.sqlite 中 ZASSET 仍为零。三份 SQLite 副本 quick_check 通过。电话[295] 显示 5、58，右侧退格位置点一次清空两位，图案仍缺，未拨号。设置[318] 显示首页，关窗前仅部分图标回填。未重复 Safari。主库超过自动检测器的 4 MiB 读取上限，报告 lsdIndexed、iconStateLocated、settingsRoundTrip.roundTripVerified、operable 均为 false。保留原报告和画面证据，未判定全部通过。
+
+## 2026-12-30 13:15:58 UTC+08:00 · 补齐备忘录与照片首次显示键盘时所需的滑行输入教程
+
+第 239 轮原始诊断中 MobileNotes[233] 和 Photos[266] 的首次异常栈前 16 帧相同。UIKitCore 的 UIContinuousPathIntroductionView 在 0x18503101c 取教程 URL，0x1850310d4 创建播放器项目，0x18503117c 将空项目放入数组触发异常。原 Artwork.bundle 仅有 Info.plist 和 Assets.car。固件清单加入浅色和深色的 UIKeyboardContinuousPathIntroduction 视频并增加回归断言，保留系统教程和用户设置。
+
+从同版 24C69 D27AP 固件补入本地测试根，逐字节核对 282378 和 450560 字节的资源，仓库不包含固件。独立 ARM64 探针使用原版 NSBundle 与 AVFCore，补前缺少 URL 和播放器项目，返回 22，补后两种外观均能创建项目、数组和队列，返回 0。证据在 build/p2/intro240。171 项离线测试通过。未追加冷启动，整机中文输入与保存仍待验证。
