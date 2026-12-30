@@ -19,6 +19,7 @@
 #include "kernel/commpage.h"
 #include <array>
 #include <utility>
+#include <set>
 
 namespace iuwp {
 class KernelMessages {
@@ -37,6 +38,7 @@ class KernelMessages {
     Image::Code allImages{};
     bool finalDyldInfo = false;
 
+    mutable std::set<std::string> observedServices;
     // Inline lookup replies follow ioswine libsystem_kernel/src/launchd.c.
     std::vector<uint8_t> lookup(const idroid::ipc::MsgArgs& m, Bytes request, bool trace) const {
         auto name = ioswine::xpc::lookupName(request.subspan(24));
@@ -47,6 +49,7 @@ class KernelMessages {
         if (name && *name == "com.apple.securityd") port = keychainPort;
         if (name && *name == IUWP_DISPLAY_SERVICE) port = presentPort;
         const int error = port ? 0 : name ? 124 : 22;
+        if (name) serviceLookup(*name, port ? "builtin" : "unresolved");
         if (trace && name) {
             std::fprintf(stderr, " lookup=");
             for (unsigned char c : *name) std::fputc(c > 32 && c < 127 ? c : '?', stderr);
@@ -1100,6 +1103,14 @@ public:
     std::array<uint32_t, 36> hostPorts{};
     std::array<uint32_t, 3> registered{};
     uint64_t memorySize = maxMapped;
+    bool traceServices = false;
+    void serviceLookup(std::string_view name, const char* route) const {
+        // Guest-controlled input. Bound both the number and size of diagnostics.
+        if (!traceServices || observedServices.size() >= 256) return;
+        std::string line = std::string("service-lookup route=") + route + " name=";
+        for (unsigned char c : name.substr(0, 255)) line += c > 32 && c < 127 ? char(c) : '?';
+        if (observedServices.insert(line).second) std::fprintf(stderr, "%s\n", line.c_str());
+    }
     KernelMessages() = default;
     KernelMessages(Image::Code images, bool pac, uint32_t process)
         : allImages(images), arm64e(pac), pid(process) {}

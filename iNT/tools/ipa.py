@@ -28,6 +28,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "third_party/idroid/scripts"))
 import ipa_preflight as upstream
 
+if __package__:
+    from . import ipa_services
+else:
+    import ipa_services
+
 # Unity game bundles can exceed 2 GiB after expansion while still fitting the
 # per-image and helper limits below. Keep a bounded archive-wide budget for
 # installation without excluding real development IPAs.
@@ -237,6 +242,12 @@ def spawn_helper_path(relative):
 
 
 def install(library, path, *, new_only=False, expected_id=None):
+    code, bundle, _ = install_archive(library, path, new_only=new_only, expected_id=expected_id)
+    print(bundle)
+    return code
+
+
+def install_archive(library, path, *, new_only=False, expected_id=None, reuse=False):
     with zipfile.ZipFile(path) as archive:
         if sum(i.file_size for i in archive.infolist()) > MAX_INSTALL:
             raise ValueError("uncompressed IPA exceeds installation budget")
@@ -251,8 +262,18 @@ def install(library, path, *, new_only=False, expected_id=None):
         current = home / "current.json"
         with hold_installation(home), ExitStack() as stack:
             if new_only and os.path.lexists(current):
-                print(bundle)
-                return ALREADY_INSTALLED
+                return ALREADY_INSTALLED, bundle, None
+            # Hash the same open file that was preflighted. Reopening an
+            # unchanged IPA must not rotate the installation or its grants.
+            archive.fp.seek(0)
+            digest = hashlib.file_digest(archive.fp, "sha256").hexdigest()
+            if reuse and os.path.lexists(current):
+                old, installed = installation(home, bundle)
+                if old.get("archive_sha256") == digest and old["executable"] == name:
+                    directory(installed)
+                    if not stat.S_ISREG(checked(installed / name).st_mode):
+                        raise ValueError("missing installed executable")
+                    return 0, bundle, old["version"]
             tmp = stack.enter_context(tempfile.TemporaryDirectory(dir=home))
             stage = Path(tmp) / "bundle"
             stage.mkdir()
@@ -299,8 +320,11 @@ def install(library, path, *, new_only=False, expected_id=None):
                         continue
                     with target.open("rb") as staged:
                         helpers[helper] = hashlib.file_digest(staged, "sha256").hexdigest()
+            # Reject invalid private service declarations before publishing an update.
+            if reuse:
+                ipa_services.private_workers(stage, checked, component, upstream.check_slice)
             version = uuid.uuid4().hex
-            record = dict(identifier=bundle, executable=name, version=version)
+            record = dict(identifier=bundle, executable=name, version=version, archive_sha256=digest)
             if helpers:
                 record["spawn_helpers"] = helpers
             staged_icon = Path(tmp) / "shell.ico"
@@ -315,8 +339,7 @@ def install(library, path, *, new_only=False, expected_id=None):
                     manifest.rename(current)
                 except FileExistsError:
                     (home / version).rename(stage)
-                    print(bundle)
-                    return ALREADY_INSTALLED
+                    return ALREADY_INSTALLED, bundle, None
             else:
                 manifest.replace(current)
             # Publish the optional decoration only for the winning install.
@@ -333,8 +356,7 @@ def install(library, path, *, new_only=False, expected_id=None):
                             icon.unlink()
                 except (OSError, ValueError):
                     pass
-        print(bundle)
-        return 0
+        return 0, bundle, version
 
 
 def valid_group(name):
@@ -590,13 +612,51 @@ def show_error(message):
     ctypes.windll.user32.MessageBoxW(None, str(message), "iUWP", 0x10)
 
 
-def stage_uikit(folder, runtime):
+def application_sysroot(explicit):
+    chosen = explicit or os.environ.get("IUWP_SYSROOT")
+    cache = ROOT / ".cache"
+    if not chosen:
+        config = cache / "application-sysroot.txt"
+        if config.is_file():
+            chosen = Path(config.read_text(encoding="utf-8-sig").strip())
+            if not chosen.is_absolute():
+                raise ValueError("application-sysroot.txt must contain an absolute system directory")
+        else:
+            chosen = cache / "sysroot"
+    root = Path(os.path.abspath(chosen))
+    if not (root / "usr/lib/dyld").is_file():
+        raise ValueError("missing iOS system directory with usr/lib/dyld, supply --sysroot or set IUWP_SYSROOT")
+    check_library(root)
+    return root
+
+
+def metal_bridge(plan):
+    if "metal" not in plan.capabilities or os.environ.get("IUWP_METAL") == "0":
+        return None
+    plugin = ROOT / "build/Runtime/iUWPGPU.bundle"
+    if not all((plugin / name).is_file() for name in ("Info.plist", plugin.stem)):
+        return None
+    configured = os.environ.get("WSM_REIMS_DLL")
+    if configured:
+        path = Path(configured)
+        if not path.is_absolute() or not path.is_file():
+            raise ValueError("WSM_REIMS_DLL must specify an existing absolute file")
+        return path
+    if native_machine() == 0x8664:
+        candidates = [ROOT / "build/wsm_reims.dll"]
+        if (ROOT.parent / "wsapple.ps1").is_file():
+            candidates.append(ROOT.parent / "wsm/target/wsm-vgpu/release/wsm_reims.dll")
+        return next((path for path in candidates if path.is_file()), None)
+    return None
+
+
+def stage_uikit(folder, runtime, *, metal=False):
     """Prepare a private read-only guest mount for this launch only."""
     bridge = ROOT / "build/Runtime/iUWPUIKit.dylib"
     if not bridge.is_file():
         raise ValueError("missing UIKit runtime, run ./build.ps1 -Test")
     shutil.copyfile(bridge, runtime / bridge.name)
-    if os.environ.get("IUWP_METAL") == "1" and os.environ.get("WSM_REIMS_DLL"):
+    if metal or (os.environ.get("IUWP_METAL") == "1" and os.environ.get("WSM_REIMS_DLL")):
         plugin = bridge.parent / "iUWPGPU.bundle"
         if plugin.is_dir():
             destination = runtime / plugin.name
@@ -641,12 +701,15 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         uikit=False, auto_uikit=False, type_text=None, keys=(), pick_file=None, guest_env=(), cancel_picker=False,
         local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False,
         use_saved_pasteboard=True, catalog_pasteboard=None, catalog_cancel=None, data_home=None,
-        metal_frames_only=False):
+        metal_frames_only=False, expected_version=None, original_notifyd=False, service_trace=False,
+        auto_group=False):
     if network is not None and network not in NETWORK_MODES:
         raise ValueError(f"--network must be one of {', '.join(NETWORK_MODES)}")
     home = location(library, identifier)
     check_library(library)
     record, folder = installation(home, identifier)
+    if expected_version is not None and expected_version != record["version"]:
+        raise ValueError("application changed between import and launch")
     if data_home is not None:
         # An external session owns this volume, including temporary cleanup.
         # Never silently recreate it or fall back to the installer's data.
@@ -661,18 +724,36 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
     guest_env = list(guest_env)
     group_variable = "IUWP_PRIVATE_APP_GROUP="
     selected = None
-    if (auto_uikit or uikit) and not any(item.startswith(group_variable) for item in guest_env):
+    read_groups = (auto_uikit or uikit) and not any(item.startswith(group_variable) for item in guest_env)
+    if read_groups:
         selected = private_group(home)
-    choices = [] if selected else None
-    if auto_uikit or selected:
+    choices = [] if read_groups and (selected or auto_group) else None
+    if auto_uikit or choices is not None:
         # Decide using the exact version selected for this launch, even when
         # another instance has installed an update since the library was read.
         directory(folder)
         embedded = embedded_display(folder / record["executable"], choices)
         if auto_uikit:
             uikit = not embedded
+        # A unique declared group can be backed by this app's private data.
+        # Never guess among groups or override a saved or explicit selection.
+        if auto_group and not selected and choices and len(choices) == 1:
+            selected = choices[0]
         if not embedded and selected and selected in choices:
             guest_env.append(group_variable + selected)
+    plan = ipa_services.Requirements()
+    standard = host is None and sysroot and not dyld and not cache and catalog_pasteboard is None
+    if standard:
+        directory(folder)
+        plan = ipa_services.discover(folder, record["executable"], checked, component, upstream.check_slice)
+    if original_notifyd and (not standard or native_machine() != 0x8664):
+        raise ValueError("--original-notifyd requires the default Windows x64 host and a system directory")
+    if original_notifyd and not timeout_ms:
+        # Diagnostic mode can stall inside the original synchronous libnotify call.
+        timeout_ms = 30_000
+    metal = metal_bridge(plan) if uikit else None
+    if metal and not any(v.startswith("IUWP_PIPELINED=") for v in guest_env):
+        guest_env.append("IUWP_PIPELINED=1")
     # The CLI supplies one ordered sequence. Keep the original run() API's
     # single-coordinate form and trailing text and keys for Python callers.
     steps = [tap] if isinstance(tap, str) else list(tap or ())
@@ -688,6 +769,19 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         mode = pasteboard_default(home, record["version"])
         local_pasteboard = mode == "local"
         isolated_pasteboard = mode == "isolated"
+    # An internal board has no desktop transfer capability or persistent grant.
+    internal_board = (use_saved_pasteboard and not (isolated_pasteboard or local_pasteboard)
+                      and "pasteboard" in plan.capabilities and native_machine() == 0x8664
+                      and all(f.is_file() for f in service_components(pasteboard=True)))
+    if service_trace and sys.stderr is not None:
+        print("application-services " + json.dumps({
+            "imports": sorted(plan.capabilities), "xpc": sorted(plan.workers),
+            "metal": bool(metal), "notifyd": original_notifyd,
+            "private_group": any(value.startswith(group_variable) for value in guest_env),
+            "pasteboard": "local" if local_pasteboard else "isolated" if isolated_pasteboard
+                          else "guest" if internal_board else "off",
+            "trustd_available": bool(sysroot and (Path(sysroot) / "usr/libexec/trustd").is_file()),
+        }), file=sys.stderr, flush=True)
     # Accept the original single Path from Python callers, or the ordered
     # list supplied by the command line for one multi-document selection.
     files = pick_file if isinstance(pick_file, (list, tuple)) else (() if pick_file is None else (pick_file,))
@@ -730,6 +824,8 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         command.append("--reuse-window")
     if trace:
         command.append("--trace")
+    if service_trace and host is None:
+        command.append("--trace-services")
     for option, value in (("--network", network), ("--display", display), ("--frame", frame),
                           ("--timeout-ms", timeout_ms), ("--instruction-limit", instruction_limit)):
         if value is not None:
@@ -779,9 +875,16 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
                 return 130
             return launch_host(arguments, identifier, window, private_env=catalog_pasteboard.env,
                                trace=trace, cancel=catalog_cancel)
-        if not isolated_pasteboard:
-            return launch_host(arguments, identifier, window)
-        with pasteboard_session(sysroot, trace) as env:
+        with ExitStack() as stack:
+            env = None
+            if plan.workers or internal_board or original_notifyd:
+                env = stack.enter_context(application_session(
+                    Path(sysroot), plan.workers, record["version"], trace, isolated_pasteboard,
+                    internal_board, original_notifyd))
+            elif isolated_pasteboard:
+                env = stack.enter_context(pasteboard_session(sysroot, trace))
+            if metal:
+                env = dict(env if env is not None else clean_session_environment(), WSM_REIMS_DLL=str(metal))
             return launch_host(arguments, identifier, window, private_env=env, trace=trace)
 
     with hold_installation(home):
@@ -795,7 +898,7 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
             with tempfile.TemporaryDirectory(prefix="iuwp-ui-") as tmp:
                 runtime = Path(tmp)
                 if uikit:
-                    stage_uikit(folder, runtime)
+                    stage_uikit(folder, runtime, metal=bool(metal))
                 if local_pasteboard:
                     service = ROOT / "build/Runtime/iUWPPasteboard.dylib"
                     if not service.is_file():
@@ -811,11 +914,17 @@ class CatalogPasteboard(NamedTuple):
     shared_text: bool = False
 
 
-def pasteboard_components():
+def service_components(*, pasteboard):
     root = ROOT / "build"
-    daemon = root / "phase3-sessiond.exe"
-    worker = root / "Runtime/iUWPPasted"
-    for file in (daemon, worker, root / "iuwp_phase3.dll"):
+    files = [root / "phase3-sessiond.exe", root / "iuwp_phase3.dll"]
+    if pasteboard:
+        files.append(root / "Runtime/iUWPPasted")
+    return files
+
+
+def pasteboard_components():
+    daemon, bridge, worker = service_components(pasteboard=True)
+    for file in (daemon, worker, bridge):
         if not file.is_file():
             raise ValueError(f"missing isolated pasteboard component: {file.name}")
     return daemon, worker
@@ -828,7 +937,7 @@ def pasteboard_program(worker, root):
     return shutil.copyfile(worker, bundle / worker.name)
 
 
-def pasteboard_arguments(sysroot, home, program, trace):
+def worker_arguments(sysroot, home, program, trace):
     home.mkdir()
     # The supervisor owns the idle service's lifetime.
     args = ["--sysroot", str(sysroot), "--home", str(home), "--network", "off",
@@ -843,7 +952,7 @@ def clean_session_environment():
 
 
 @contextmanager
-def pasteboard_daemon(command, trace, catalog=False):
+def session_daemon(command, trace, catalog=False, label="pasteboard"):
     import queue
     import threading
 
@@ -851,8 +960,8 @@ def pasteboard_daemon(command, trace, catalog=False):
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW) as session:
         try:
-            if trace:
-                print(f"pasteboard-session pid={session.pid}" + (" catalog=1" if catalog else ""),
+            if trace and sys.stderr is not None:
+                print(f"{label}-session pid={session.pid}" + (" catalog=1" if catalog else ""),
                       file=sys.stderr, flush=True)
             ready = queue.Queue(maxsize=1)
             limit = 4096 if catalog else 64
@@ -860,9 +969,9 @@ def pasteboard_daemon(command, trace, catalog=False):
             try:
                 response = ready.get(timeout=10)
             except queue.Empty:
-                raise RuntimeError("pasteboard session startup timed out") from None
+                raise RuntimeError(f"{label} session startup timed out") from None
             if not response.endswith(b"\n"):
-                raise RuntimeError("pasteboard session startup failed")
+                raise RuntimeError(f"{label} session startup failed")
             yield env, response.strip(), session.stdin
         finally:
             try:
@@ -886,12 +995,76 @@ def pasteboard_session(sysroot, trace):
     daemon, worker = pasteboard_components()
     with tempfile.TemporaryDirectory(prefix="iuwp-pasted-") as tmp:
         root = Path(tmp)
-        args = pasteboard_arguments(sysroot, root / "data", pasteboard_program(worker, root), trace)
-        with pasteboard_daemon([daemon, "--service", PRIVATE_PASTEBOARD, *args], trace) as (env, response, _):
+        args = worker_arguments(sysroot, root / "data", pasteboard_program(worker, root), trace)
+        with session_daemon([daemon, "--service", PRIVATE_PASTEBOARD, *args], trace) as (env, response, _):
             endpoint = response.decode("ascii")
             if not session_endpoint(endpoint):
                 raise RuntimeError("pasteboard session startup failed")
             yield dict(env, WSM_SESSION=endpoint, IUWP_IPC_SERVICE=PRIVATE_PASTEBOARD)
+
+
+@contextmanager
+def service_catalog(daemon, root, services, clients, trace, label):
+    manifest = root / "catalog.json"
+    manifest.write_text(json.dumps({
+        "services": services,
+        "clients": [{"id": client, "services": names} for client, names in clients.items()],
+    }), encoding="ascii")
+    with session_daemon([daemon, "--catalog", manifest], trace, catalog=True, label=label) as (env, response, commands):
+        try:
+            endpoints = json.loads(response)
+        except (ValueError, UnicodeError):
+            raise RuntimeError(f"{label} catalog startup failed") from None
+        if (not isinstance(endpoints, dict) or endpoints.keys() != clients.keys()
+                or not all(session_endpoint(value) for value in endpoints.values())
+                or len(set(endpoints.values())) != len(clients)):
+            raise RuntimeError(f"{label} catalog startup failed")
+        yield env, endpoints, commands
+
+
+@contextmanager
+def application_session(sysroot, workers, version, trace, isolated, internal, notifyd):
+    """Register listeners. WSM starts a guest only when a client queues work."""
+    if native_machine() != 0x8664:
+        raise ValueError("on-demand application services require Windows x64")
+    board = isolated or internal
+    if len(workers) + int(board) + int(notifyd) > ipa_services.MAX_SERVICES:
+        raise ValueError("too many services for one application session")
+    components = service_components(pasteboard=board)
+    for file in components:
+        if not file.is_file():
+            raise ValueError(f"missing application service component: {file.name}")
+    sysroot = Path(os.path.abspath(sysroot))
+    with tempfile.TemporaryDirectory(prefix="iuwp-services-") as tmp:
+        root = Path(tmp)
+        programs = dict(workers)
+        if board:
+            programs[PRIVATE_PASTEBOARD] = pasteboard_program(components[-1], root)
+        notify_name = "org.iuwp.notifyd"
+        if notifyd:
+            check_library(sysroot)
+            source = ipa_services.notification_program(sysroot, checked)
+            target = root / "notify" / source.name
+            target.parent.mkdir()
+            programs[notify_name] = shutil.copyfile(source, target)
+        services = []
+        for index, (name, program) in enumerate(programs.items()):
+            check_library(program.parent)
+            checked(program)
+            args = worker_arguments(sysroot, root / f"home-{index}", program.absolute(), trace)
+            if name == notify_name:
+                args.extend(["-shm_pages", "0", "-service", notify_name])
+            services.append({"name": name, "arguments": args})
+        clients = {version: list(programs)}
+        with service_catalog(components[0], root, services, clients, trace, "application") as (env, endpoints, _):
+            client = dict(env, WSM_SESSION=endpoints[version])
+            routes = list(programs)
+            if isolated:
+                client["IUWP_IPC_SERVICE"] = PRIVATE_PASTEBOARD
+                routes.remove(PRIVATE_PASTEBOARD)
+            if routes:
+                client["IUWP_IPC_SERVICES"] = ",".join(routes)
+            yield client
 
 
 @contextmanager
@@ -904,24 +1077,12 @@ def pasteboard_catalog(sysroot, versions, trace, *, shared_text=False):
                  for version in versions.values()}
         if shared_text:
             services = [{"name": PRIVATE_PASTEBOARD,
-                         "arguments": [*pasteboard_arguments(sysroot, root / "data", program, trace), "--shared-text"]}]
+                         "arguments": [*worker_arguments(sysroot, root / "data", program, trace), "--shared-text"]}]
         else:
-            services = [{"name": name, "arguments": pasteboard_arguments(sysroot, root / version, program, trace)}
+            services = [{"name": name, "arguments": worker_arguments(sysroot, root / version, program, trace)}
                         for version, name in names.items()]
-        manifest = root / "catalog.json"
-        manifest.write_text(json.dumps({
-            "services": services,
-            "clients": [{"id": version, "services": [name]} for version, name in names.items()],
-        }), encoding="ascii")
-        with pasteboard_daemon([daemon, "--catalog", manifest], trace, catalog=True) as (env, response, commands):
-            try:
-                endpoints = json.loads(response)
-            except (ValueError, UnicodeError):
-                raise RuntimeError("pasteboard catalog startup failed") from None
-            if (not isinstance(endpoints, dict) or endpoints.keys() != names.keys()
-                    or not all(session_endpoint(value) for value in endpoints.values())
-                    or len(set(endpoints.values())) != len(names)):
-                raise RuntimeError("pasteboard catalog startup failed")
+        clients = {version: [name] for version, name in names.items()}
+        with service_catalog(daemon, root, services, clients, trace, "pasteboard") as (env, endpoints, commands):
             def retire(identifier):
                 version = versions[identifier]
                 control = f"revoke {version}" if shared_text else f"retire {names[version]}"
@@ -1054,7 +1215,7 @@ def launch_host(command, identifier, window, *, private_env=None, trace=False, c
         options["env"] = private_env
     elif any(name in os.environ for name in SESSION_ENVIRONMENT):
         options["env"] = clean_session_environment()
-    trace_client = trace and private_env is not None and sys.stderr is not None
+    trace_client = trace and private_env is not None and "WSM_SESSION" in private_env and sys.stderr is not None
 
     def invoke(**kwargs):
         if cancel is None and not trace_client:
@@ -1064,7 +1225,8 @@ def launch_host(command, identifier, window, *, private_env=None, trace=False, c
             kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NEW_PROCESS_GROUP
         with subprocess.Popen(command, **options, **kwargs) as host:
             if trace_client:
-                print(f"pasteboard-client pid={host.pid} app={identifier}", file=sys.stderr, flush=True)
+                role = "pasteboard" if "IUWP_IPC_SERVICE" in private_env else "application"
+                print(f"{role}-client pid={host.pid} app={identifier}", file=sys.stderr, flush=True)
             return wait_catalog_host(host, window, cancel) if cancel is not None else host.wait()
 
     if window and sys.stderr is None:
@@ -1108,7 +1270,7 @@ def main(argv=None):
     managed.add_argument("--share-text-version", action="append", metavar="APP=VERSION",
                          help="authorize two specific installed versions for one shared plain-text clipboard; repeat for each app")
     managed.add_argument("identifiers", nargs="+")
-    launch = actions.add_parser("run")
+    launch = argparse.ArgumentParser(add_help=False)
     launch.add_argument("--host", type=Path, help="override the native Windows runtime executable")
     launch.add_argument("--data-home", type=Path, help="use a prepared application container outside the library")
     launch.add_argument("--window", action="store_true", help="open an interactive desktop window")
@@ -1119,7 +1281,7 @@ def main(argv=None):
                        help="provide a private in-process UIPasteboard for this launch")
     board.add_argument("--isolated-pasteboard", action="store_true",
                        help="provide a private UIPasteboard in a separate x64 host process")
-    board.add_argument("--no-pasteboard", action="store_true", help="ignore the installed clipboard default for this launch")
+    board.add_argument("--no-pasteboard", action="store_true", help="disable automatic and saved pasteboard services for this launch")
     launch.add_argument("--network", choices=NETWORK_MODES,
                         help="guest TCP access, loopback only or Windows name resolution and general TCP (client), default off")
     presenter = launch.add_mutually_exclusive_group()
@@ -1156,8 +1318,17 @@ def main(argv=None):
     launch.add_argument("--trace", action="store_true")
     launch.add_argument("--timeout-ms", type=int)
     launch.add_argument("--instruction-limit", type=int)
+    launch.add_argument("--trace-services", action="store_true", help="print the service plan and distinct bootstrap lookups")
+    launch.add_argument("--original-notifyd", action="store_true",
+                        help="diagnose original notifyd registration, replies can stall (default app timeout 30s)")
+    common = launch
+    launch = actions.add_parser("run", parents=[common])
     launch.add_argument("identifier")
     launch.add_argument("args", nargs=argparse.REMAINDER)
+    opening = actions.add_parser("open", parents=[common], help="install or reuse an IPA and run it with on-demand services")
+    opening.add_argument("ipa", type=Path)
+    opening.add_argument("--no-auto-group", action="store_true", help="only use an explicitly chosen private group")
+    opening.add_argument("--headless", action="store_true", help="run a non-visual application without UIKit")
     cli = parser.parse_args(argv)
     try:
         if cli.action == "install":
@@ -1191,17 +1362,31 @@ def main(argv=None):
                                             shared_versions=shared_versions)
             except KeyboardInterrupt:
                 return 130
+        expected_version = None
+        if cli.action == "open":
+            if cli.dyld or cli.cache:
+                opening.error("open uses a prepared system directory, use run for custom dyld or cache paths")
+            if cli.headless and (cli.window or cli.frame or cli.uikit or cli.auto_uikit or cli.display):
+                opening.error("--headless cannot be combined with display output or UIKit")
+            cli.sysroot = application_sysroot(cli.sysroot)
+            cli.window = cli.window or (not cli.headless and not cli.frame)
+            cli.auto_uikit = not cli.headless and not cli.uikit
+            cli.args = []
         if cli.window and (cli.frame is not None or cli.steps or cli.pick_file is not None or cli.cancel_picker):
             launch.error("--window cannot be combined with --frame, --tap, --swipe, --wait-frames, --wait-picker, "
                          "--type-text, --key or picker scripts")
         if (cli.uikit or cli.auto_uikit) and (not cli.sysroot or not (cli.window or (cli.display and cli.frame))):
             option = "--uikit" if cli.uikit else "--auto-uikit"
             launch.error(f"{option} requires --sysroot and either --window or --display with --frame")
+        if cli.action == "open":
+            _, cli.identifier, expected_version = install_archive(cli.library, cli.ipa, reuse=True)
         return run(cli.library, cli.identifier, cli.args, cli.dyld, cli.cache, cli.sysroot,
                    host=cli.host, window=cli.window, reuse_window=cli.reuse_window, network=cli.network,
                    uikit=cli.uikit, auto_uikit=cli.auto_uikit, data_home=cli.data_home,
                    local_pasteboard=cli.local_pasteboard, isolated_pasteboard=cli.isolated_pasteboard,
-                   use_saved_pasteboard=not cli.no_pasteboard,
+                   use_saved_pasteboard=not cli.no_pasteboard, expected_version=expected_version,
+                   original_notifyd=cli.original_notifyd, service_trace=cli.trace_services,
+                   auto_group=cli.action == "open" and not cli.no_auto_group and cli.host is None,
                    close_after_frame=cli.close_after_frame, metal_frames_only=cli.metal_frames_only,
                    display=cli.display, frame=cli.frame, trace=cli.trace, timeout_ms=cli.timeout_ms,
                    instruction_limit=cli.instruction_limit, tap=cli.steps,

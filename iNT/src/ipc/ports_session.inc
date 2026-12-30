@@ -255,6 +255,7 @@ void dropReply(const Envelope& e) {
 
 uint32_t sharedService(const idroid::ipc::MsgArgs& m, bool checkIn, std::string_view service) {
     auto failed = [&](uint32_t code) {
+        if (!checkIn) kernel.serviceLookup(service, "session-failed");
         if (trace) std::fprintf(stderr, " ipc=%s name=%.*s port=0 kr=%x", checkIn ? "checkin" : "lookup",
                                 int(service.size()), service.data(), code);
         return deliverService(m.local, ioswine::xpc::reply(code), true);
@@ -283,6 +284,7 @@ uint32_t sharedService(const idroid::ipc::MsgArgs& m, bool checkIn, std::string_
         else session.call(SessionIpc::limit, raw, 16);
     }
     auto kr = serviceRight(m, name, checkIn);
+    if (!checkIn) kernel.serviceLookup(service, kr ? "session-failed" : "session");
     if (kr && fresh) destroy(name);
     if (trace) std::fprintf(stderr, " ipc=%s name=%.*s port=%x kr=%x task=%u ", checkIn ? "checkin" : "lookup",
                             int(service.size()), service.data(), name, kr, session.call(SessionIpc::pid));

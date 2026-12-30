@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 from PIL import Image
 
@@ -36,6 +37,29 @@ class Board(unittest.TestCase):
                 self.assertEqual(run.returncode, 125, run.stderr)
                 self.assertIn(b"--local-pasteboard", run.stderr)
                 self.assertFalse(self.frame.exists())
+
+    def test_open_guest_only_service(self):
+        if not options.isolated or options.host.resolve() != launcher.default_host().resolve():
+            self.skipTest("requires the default x64 host and private WSM worker")
+        folder = self.frame.parent
+        package = folder / "Board.ipa"
+        with zipfile.ZipFile(package, "w") as archive:
+            for path in (self.program, self.program.parent / "Info.plist"):
+                archive.write(path, f"Payload/Board.app/{path.name}")
+        command = [sys.executable, "-B", launcher.__file__, "--library", folder / "Apps", "open",
+                   package, "--sysroot", options.sysroot, "--trace-services", "--display", "360x480",
+                   "--frame", self.frame, "--instruction-limit", "2400000000", "--timeout-ms", "150000"]
+        denied = subprocess.run([*command, "--key", "export-pasteboard"], capture_output=True, timeout=20)
+        self.assertEqual(denied.returncode, 125)
+        self.assertIn(b"requires --local-pasteboard or --isolated-pasteboard", denied.stderr)
+        self.assertNotIn(b"service-start", denied.stderr)
+        run = subprocess.run([*command, "--tap", "0.5,0.5", "--tap", "0.5,0.5"], capture_output=True, timeout=170)
+        self.assertEqual(run.returncode, 0, run.stderr[-1000:])
+        self.assertEqual(run.stdout.splitlines(), [
+            b"BoardProbe: step=0 exact=1 advanced=1", b"BoardProbe: step=1 exact=1 advanced=1"])
+        self.assertEqual(run.stderr.count(b"service-start pid="), 1)
+        self.assertIn(b"service-lookup route=session name=org.iuwp.private-pasted", run.stderr)
+        self.assertIn(b"service-exit pid=", run.stderr)
 
     def test_round_trip(self):
         tap = ["--tap", "0.5,0.5"]

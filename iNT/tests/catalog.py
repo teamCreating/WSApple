@@ -3,6 +3,7 @@ import base64
 from contextlib import contextmanager
 import io
 import json
+import os
 from pathlib import Path
 import plistlib
 import struct
@@ -63,6 +64,135 @@ class Catalog(unittest.TestCase):
         (folder / "Info.plist").write_bytes(plistlib.dumps(fields))
         (folder / record["executable"]).write_bytes(image or executable())
         return folder
+
+    def test_open_reuses_installation_and_rejects_invalid_update(self):
+        identifier = "org.example.client"
+        self.package(identifier)
+        self.cli("install", self.archive)
+        home = ipa.location(self.library, identifier)
+        version = ipa.installation(home)[0]["version"]
+        marker = home / "data/Documents/keep"
+        marker.write_bytes(b"keep")
+        self.assertEqual(ipa.install_archive(self.library, self.archive, reuse=True), (0, identifier, version))
+        self.package(identifier, {"XPCServices/Unsafe.xpc/Info.plist": plistlib.dumps(dict(
+            CFBundlePackageType="XPC!", CFBundleIdentifier="com.apple.securityd", CFBundleExecutable="service"))})
+        with self.assertRaisesRegex(ValueError, "invalid or duplicate"):
+            ipa.install_archive(self.library, self.archive, reuse=True)
+        self.assertEqual(ipa.installation(home)[0]["version"], version)
+        self.package(identifier, {"new": b"content"})
+        new = ipa.install_archive(self.library, self.archive, reuse=True)[2]
+        self.assertNotEqual(new, version)
+        self.assertEqual(marker.read_bytes(), b"keep")
+        with self.assertRaisesRegex(ValueError, "changed between import"):
+            ipa.run(self.library, identifier, [], None, expected_version=version)
+
+    def test_framework_discovery_and_explicit_disable(self):
+        identifier = "org.example.framework"
+        app = self.fixture(identifier, executable(symbol=b"_OBJC_CLASS_$_UIPasteboard"))
+        framework = app / "Frameworks/Engine.framework"
+        framework.mkdir(parents=True)
+        metal = executable(1, b"_MTLCreateSystemDefaultDevice")
+        fat = struct.pack(">7I", 0xcafebabe, 1, 0x100000c, 0, 32, len(metal), 2)
+        (framework / "Engine").write_bytes(fat.ljust(32, bytes(1)) + metal)
+        (app / "Frameworks/Extra.dylib").write_bytes(executable(1, b"_OBJC_CLASS_$_UIPasteboard"))
+        plan = ipa.ipa_services.discover(app, "App", ipa.checked, ipa.component, ipa.upstream.check_slice)
+        self.assertEqual(plan.capabilities, {"metal", "pasteboard"})
+        self.assertEqual(ipa.ipa_services.imports(metal[:-1]), set())
+        with (mock.patch.dict(os.environ, {"IUWP_METAL": "0"}),
+              mock.patch.object(ipa, "stage_uikit") as stage,
+              mock.patch.object(ipa, "application_session") as session,
+              mock.patch.object(ipa, "launch_host", return_value=0) as start):
+            self.assertEqual(ipa.run(self.library, identifier, [], None, sysroot=Path("ios"), uikit=True,
+                                     window=True, use_saved_pasteboard=False), 0)
+            session.assert_not_called()
+            self.assertFalse(stage.call_args.kwargs["metal"])
+            self.assertIsNone(start.call_args.kwargs["private_env"])
+
+    def test_service_grants_and_worker_isolation(self):
+        identifier = "org.example.client"
+        app = self.fixture(identifier)
+        folder = app / "XPCServices/Example.xpc"
+        folder.mkdir(parents=True)
+        info = dict(CFBundlePackageType="XPC!", CFBundleIdentifier="org.example.worker",
+                    CFBundleExecutable="worker", XPCService={"ServiceType": "Application"},
+                    MachServices={"com.apple.trustd": True}, ProgramArguments=["--network", "client"])
+        (folder / "worker").write_bytes(executable())
+        (folder / "Info.plist").write_bytes(plistlib.dumps(info))
+        workers = ipa.ipa_services.private_workers(app, ipa.checked, ipa.component, ipa.upstream.check_slice)
+        self.assertEqual(workers, {"org.example.worker": folder / "worker"})
+        endpoint = "1234:" + "b" * 32
+        version = app.name
+
+        @contextmanager
+        def daemon(command, trace, catalog, label):
+            self.assertTrue(catalog)
+            doc = json.loads(command[-1].read_bytes())
+            self.assertEqual(doc["clients"], [{"id": version, "services": [*workers, ipa.PRIVATE_PASTEBOARD]}])
+            first, second = [job["arguments"] for job in doc["services"]]
+            self.assertEqual(first[-1], str(folder / "worker"))
+            self.assertEqual(first[first.index("--network") + 1], "off")
+            self.assertNotIn("client", first)
+            self.assertNotEqual(first[first.index("--home") + 1], second[second.index("--home") + 1])
+            yield ipa.clean_session_environment(), json.dumps({version: endpoint}).encode(), io.BytesIO()
+
+        with (mock.patch.object(ipa, "native_machine", return_value=0x8664),
+              mock.patch.object(ipa, "service_components", return_value=[app / "App"] * 3),
+              mock.patch.dict(os.environ, dict(WSM_SESSION="inherited", IUWP_IPC_SERVICE="inherited")),
+              mock.patch.object(ipa, "session_daemon", side_effect=daemon)):
+            with ipa.application_session(app, workers, version, False, False, True, False) as env:
+                self.assertEqual(env["WSM_SESSION"], endpoint)
+                self.assertNotIn("IUWP_IPC_SERVICE", env)
+                self.assertEqual(env["IUWP_IPC_SERVICES"], "org.example.worker," + ipa.PRIVATE_PASTEBOARD)
+            with ipa.application_session(app, workers, version, False, True, False, False) as env:
+                self.assertEqual(env["IUWP_IPC_SERVICE"], ipa.PRIVATE_PASTEBOARD)
+                self.assertEqual(env["IUWP_IPC_SERVICES"], "org.example.worker")
+        encrypted = struct.pack("<14I", 0xfeedfacf, 0x100000c, 0, 2, 1, 24, 0, 0, 0x2c, 24, 0, 0, 1, 0)
+        (folder / "worker").write_bytes(encrypted)
+        with self.assertRaisesRegex(ValueError, "encrypted XPC executable"):
+            ipa.ipa_services.private_workers(app, ipa.checked, ipa.component, ipa.upstream.check_slice)
+        (folder / "worker").write_bytes(executable())
+        for key, value in (("CFBundleExecutable", "../App"), ("CFBundleIdentifier", "org.iuwp.notifyd"),
+                           ("CFBundleIdentifier", "bad,alias"), ("CFBundleIdentifier", "com.apple.trustd")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                (folder / "Info.plist").write_bytes(plistlib.dumps(info | {key: value}))
+                ipa.ipa_services.private_workers(app, ipa.checked, ipa.component, ipa.upstream.check_slice)
+
+    def test_open_system_directory_precedence(self):
+        def system(name):
+            root = self.library / name
+            (root / "usr/lib").mkdir(parents=True)
+            (root / "usr/lib/dyld").touch()
+            return root
+
+        local = system(".cache/sysroot")
+        configured = system("configured")
+        env = system("env")
+        explicit = system("explicit")
+        with mock.patch.object(ipa, "ROOT", self.library), mock.patch.dict(os.environ, {"IUWP_SYSROOT": ""}):
+            self.assertEqual(ipa.application_sysroot(None), local)
+            (self.library / ".cache/application-sysroot.txt").write_text(str(configured), encoding="utf-8")
+            self.assertEqual(ipa.application_sysroot(None), configured)
+            os.environ["IUWP_SYSROOT"] = str(env)
+            self.assertEqual(ipa.application_sysroot(None), env)
+            self.assertEqual(ipa.application_sysroot(explicit), explicit)
+            with self.assertRaisesRegex(ValueError, "missing iOS system"):
+                ipa.application_sysroot(self.library / "missing")
+
+    def test_original_notification_inventory(self):
+        inventory = self.library / "System/Library/xpc/launchd.plist"
+        inventory.parent.mkdir(parents=True)
+        program = self.library / "usr/sbin/notifyd"
+        program.parent.mkdir(parents=True)
+        program.touch()
+        job = dict(MachServices={"com.apple.system.notification_center": True},
+                   ProgramArguments=["/usr/sbin/notifyd", "--ignored"])
+        inventory.write_bytes(plistlib.dumps(dict(LaunchDaemons={"original": job})))
+        self.assertEqual(ipa.ipa_services.notification_program(self.library, ipa.checked), program)
+        for jobs in ({"a": job, "b": job}, {"a": job | {"Disabled": True}},
+                     {"a": job | {"Program": "/usr/bin/other"}}):
+            inventory.write_bytes(plistlib.dumps(dict(LaunchDaemons=jobs)))
+            with self.assertRaises(ValueError):
+                ipa.ipa_services.notification_program(self.library, ipa.checked)
 
     def test_pasteboard_default_is_bound_to_one_app_version(self):
         first, second = "org.example.first", "org.example.second"
@@ -187,7 +317,7 @@ class Catalog(unittest.TestCase):
         commands = io.BytesIO()
 
         @contextmanager
-        def daemon(command, _trace, catalog):
+        def daemon(command, _trace, catalog, label):
             manifest = json.loads(command[-1].read_text(encoding="ascii"))
             service, = manifest["services"]
             self.assertEqual(service["arguments"][-1], "--shared-text")
@@ -198,7 +328,7 @@ class Catalog(unittest.TestCase):
             yield {}, json.dumps(endpoints).encode("ascii"), commands
 
         with (mock.patch.object(ipa, "pasteboard_components", return_value=(Path("sessiond"), worker)),
-              mock.patch.object(ipa, "pasteboard_daemon", side_effect=daemon),
+              mock.patch.object(ipa, "session_daemon", side_effect=daemon),
               ipa.pasteboard_catalog(Path("ios"), versions, False, shared_text=True) as (grants, revoke)):
             self.assertTrue(all(grant.shared_text for grant in grants.values()))
             self.assertEqual(grants[first].env["IUWP_IPC_SERVICE"], grants[second].env["IUWP_IPC_SERVICE"])
@@ -255,7 +385,7 @@ class Catalog(unittest.TestCase):
         with (mock.patch.object(ipa, "native_machine", return_value=0x8664),
               mock.patch.object(ipa, "isolated_pasteboard_version", side_effect=lambda _lib, key: versions[key]),
               mock.patch.object(ipa, "pasteboard_components", return_value=(Path("sessiond.exe"), worker)),
-              mock.patch.object(ipa, "pasteboard_daemon", side_effect=daemon),
+              mock.patch.object(ipa, "session_daemon", side_effect=daemon),
               mock.patch.object(ipa, "run") as launch):
             with self.assertRaisesRegex(RuntimeError, "pasteboard catalog startup failed"):
                 ipa.run_pasteboard_group(self.library, Path("ios"), launches)
@@ -303,6 +433,10 @@ class Catalog(unittest.TestCase):
         self.cli("private-group", "--name", "group.second", identifier)
         self.cli("private-group", "--clear", "--", identifier)
         self.assertEqual(launch(), [])
+        with (mock.patch.object(ipa, "stage_uikit"),
+              mock.patch.object(ipa, "launch_host", return_value=0) as start):
+            ipa.run(self.library, identifier, [], None, sysroot=Path("ios"), auto_uikit=True, auto_group=True)
+            self.assertIn("IUWP_PRIVATE_APP_GROUP=group.second", start.call_args.args[0])
         self.assertEqual(marker.read_bytes(), b"keep")
         self.assertEqual(ipa.group_hints(payload, 48, len(payload) - 49), [])
         self.assertEqual(ipa.group_hints(payload[:68], 48, 20), [])

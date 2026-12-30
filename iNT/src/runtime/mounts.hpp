@@ -161,6 +161,7 @@ struct Mounts {
     bool interactive = false;
     bool supervised = false;
     bool traceBootIpc = false;
+    bool traceServices = false;
     NetworkMode network = NetworkMode::off;
     uint64_t instructionLimit = 0;
     uint32_t timeoutMs = 0;

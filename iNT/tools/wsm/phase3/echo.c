@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "calls.h"
 
+#ifndef ECHO_SERVICE
+#define ECHO_SERVICE "org.iuwp.echo"
+#endif
+_Static_assert(sizeof(ECHO_SERVICE) > 12 && sizeof(ECHO_SERVICE) <= 16, "wire name must occupy 16 bytes");
+
 // Match tests/trust_ports.cpp's launchd dictionaries using ioswine xpcwire.
 static unsigned find_service(unsigned boot, unsigned reply, int server) {
     struct Packet {
@@ -14,8 +19,8 @@ static unsigned find_service(unsigned boot, unsigned reply, int server) {
     union { struct Packet p; unsigned msg[160]; } buffer;
     struct Packet p = {
         0x1513, 0, boot, reply, 0, server ? 0x40000325 : 0x40000324,
-        0x40585043, 5, 0xf000, 0, server ? 4u : 1u, "name", 0x9000, 14,
-        "org.iuwp.echo", {{"type", 0x4000, 6, 0}, {"handle", 0x4000, 0, 0}, {"flags", 0x4000, 0, 0}}
+        0x40585043, 5, 0xf000, 0, server ? 4u : 1u, "name", 0x9000, sizeof(ECHO_SERVICE),
+        ECHO_SERVICE, {{"type", 0x4000, 6, 0}, {"handle", 0x4000, 0, 0}, {"flags", 0x4000, 0, 0}}
     };
     p.size = server ? sizeof p : __builtin_offsetof(struct Packet, options);
     p.bytes = p.size - 40;

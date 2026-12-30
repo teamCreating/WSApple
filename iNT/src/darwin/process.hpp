@@ -3543,6 +3543,7 @@ public:
         membership = paths.membership;
         ports.setNameLimits(membership.portSoftLimit, paths.systemPortHardLimit ? 0 : membership.portHardLimit);
         ports.kernel = {image.allImages, bool(image.auth), ports.selfPid};
+        ports.kernel.traceServices = paths.traceServices;
         if (paths.notificationService) {
             if (!ports.adoptNotificationService(*paths.notificationService))
                 throw std::runtime_error("cannot attach inherited notification service");

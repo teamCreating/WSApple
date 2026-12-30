@@ -1448,6 +1448,12 @@ class Ports {
         // lookup. Only its non-system alias may be registered by the worker.
         if (!checkIn && isolatedPasteboard && *key == pasteboardName)
             return sharedService(m, false, session.service);
+        // An extra client grant can supply an app-private board without
+        // enabling desktop clipboard shortcuts or transfer commands. The
+        // listener only has the primary grant and cannot alias itself.
+        if (!checkIn && !localPasteboard && *key == pasteboardName &&
+            session.service != privatePasteboard && session.routes(privatePasteboard))
+            return sharedService(m, false, privatePasteboard);
         constexpr std::string_view notificationCenter = "com.apple.system.notification_center";
         constexpr std::string_view notifyListener = "org.iuwp.notifyd";
         if (!checkIn && *key == notificationCenter && inheritedNotificationService)
@@ -1465,6 +1471,7 @@ class Ports {
         auto entry = services.find(*key);
         if (!checkIn) {
             if (entry == services.end() || !ports.at(entry->second).published) return {};
+            kernel.serviceLookup(*key, "local");
             if (trace) std::fprintf(stderr, " lookup=%.*s listener=%x", int(key->size()), key->data(), entry->second);
             return serviceRight(m, entry->second, false);
         }

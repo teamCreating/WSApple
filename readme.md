@@ -53,10 +53,13 @@ Phase 2 沿用固定版本的 Dynarmic，在[取指适配器](engines/dynarmic/a
 使用可信的本地固件及应用，按两个模块各自的说明准备目录。下面的路径相对调用时所在的目录。iNT 的 `--sysroot` 和 WSM 的 `--runtime` 采用不同格式，可写卷也分开存放。
 
 ```powershell
+./wsapple.ps1 ipa open ./Example.ipa --sysroot D:/ios/sysroot --trace-services
 ./wsapple.ps1 ipa --library ./.cache/apps list
 ./wsapple.ps1 ios --boot --sysroot ./.cache/ios --system-data ./.cache/ios-data
 ./wsapple.ps1 macos run --runtime ./wsm/runtime-out -- /bin/echo hello
 ```
+
+[Open an IPA with on-demand iOS services](iNT/docs/APPLICATION_SERVICES.md) covers one-time system setup, service discovery, private data and compatibility limits.
 
 根启动器将参数逐项传递给所选宿主，并返回它的退出码。运行各模块文档中的原生命令前，请先进入对应的 `iNT/` 或 `wsm/`。
 
