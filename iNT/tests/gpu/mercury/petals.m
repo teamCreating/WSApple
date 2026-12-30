@@ -12,7 +12,18 @@ extern const char *getenv(const char *);
 extern id MTLCreateSystemDefaultDevice(void);
 typedef struct { UInt x, y, z, width, height, depth; } Region;
 typedef struct { double r, g, b, a; } Color;
-enum { width = 320, height = 480, samples = 2, bgraSRGB = 81, depth32 = 250 };
+enum { samples = 2, bgraSRGB = 81, depth32 = 250 };
+#ifdef IUWP_MERCURY_PHONE_SURFACE
+enum { width = 1170, height = 2532, pitch = 4864, surfaceBytes = 12320768 };
+extern id kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat, kIOSurfaceAllocSize;
+extern void *IOSurfaceCreate(id);
+extern UInt IOSurfaceGetBytesPerRow(void *);
+extern void *IOSurfaceGetBaseAddress(void *);
+extern int IOSurfaceLock(void *, unsigned, unsigned *), IOSurfaceUnlock(void *, unsigned, unsigned *);
+extern void CFRelease(void *);
+#else
+enum { width = 320, height = 480 };
+#endif
 enum { meshCount = 6 };
 static const UInt strides[] = {12, 12, 8};
 typedef struct {
@@ -69,6 +80,7 @@ typedef struct {
 - (void)setSampleCount:(UInt)n;
 - (void)setUsage:(UInt)flags;
 - (id)newTextureWithDescriptor:(id)descriptor;
+- (id)newTextureWithDescriptor:(id)descriptor iosurface:(void *)surface plane:(UInt)plane;
 - (void)getBytes:(void *)data bytesPerRow:(UInt)row fromRegion:(Region)region mipmapLevel:(UInt)level;
 - (void)setDepthCompareFunction:(UInt)function;
 - (void)setDepthWriteEnabled:(_Bool)enabled;
@@ -142,7 +154,7 @@ static id pipeline(id device, id bundle) {
     return [device newRenderPipelineStateWithDescriptor:state error:0];
 }
 
-static int textures(id device, id bundle, id encoder) {
+static int textures(id device, id bundle, id encoder, id *dark) {
     void *mtk = dlopen("/System/Library/Frameworks/MetalKit.framework/MetalKit", 2);
     if (!mtk) return 11;
     id loader = [[objc_getClass("MTKTextureLoader") alloc] initWithDevice:device];
@@ -157,15 +169,20 @@ static int textures(id device, id bundle, id encoder) {
     id number = objc_getClass("NSNumber");
     id values[] = {[number numberWithUnsignedInteger:2], [number numberWithBool:0], [number numberWithBool:1]};
     id opts = [objc_getClass("NSDictionary") dictionaryWithObjects:values forKeys:options count:3];
+    // 24C69 Mercury loads all seven images, including darkTex on a light
+    // poster. Loading the image and binding it for a draw are separate.
     id names[] = {@"petal-main", @"petal-sss", @"petal-lighting", @"petal-colormask-a",
-                  @"petal-colormask-b", @"petal-noise", @"petal-dark"};
+                  @"petal-colormask-b", @"petal-dark", @"petal-noise"};
+    id loaded[7];
     for (unsigned i = 0; i < 7; ++i) {
         id url = [bundle URLForResource:names[i] withExtension:@"png"];
         if (!url) return 13;
-        id texture = [loader newTextureWithContentsOfURL:url options:opts error:0];
-        if (!texture) return 14;
-        [encoder setFragmentTexture:texture atIndex:i == 6 ? 11 : i];
+        loaded[i] = [loader newTextureWithContentsOfURL:url options:opts error:0];
+        if (!loaded[i]) return 14;
     }
+    [encoder setFragmentTexture:loaded[6] atIndex:5];
+    for (unsigned i = 0; i < 5; ++i) [encoder setFragmentTexture:loaded[i] atIndex:i];
+    *dark = loaded[5];
     return 0;
 }
 
@@ -184,7 +201,7 @@ static id target(id device, UInt format, _Bool multisampled) {
 // Fixed test view and palette. The layouts and binding slots come from the
 // AIR metadata of the installed default.metallib. This exercises the shaders
 // directly without asking the Swift coordinator to choose a time of day.
-static void uniforms(id encoder, const Mesh *meshes) {
+static void uniforms(id encoder, const Mesh *meshes, _Bool darkMode) {
     float lo[] = {1e20f,1e20f,1e20f}, hi[] = {-1e20f,-1e20f,-1e20f};
     for (UInt i = 0; i < meshCount; ++i) {
         const float *p = meshes[i].streams[0];
@@ -214,7 +231,7 @@ static void uniforms(id encoder, const Mesh *meshes) {
     const _Float16 constants[] = {1,1,.5,1,.5,1,.01,.5,1,1,1,0,0,0};
     const _Float16 scene[11][4] = {
         {1,.1,.3}, {.1,.7,1}, {.8,.1,.7}, {1,.6,.1},
-        {.1,.2,1}, {.1,.7,1}, {.1,1,.3}, {1,.3,.1}, {1,.7,.2}, {.5,.9,.3}, {0}
+        {.1,.2,1}, {.1,.7,1}, {.1,1,.3}, {1,.3,.1}, {1,.7,.2}, {.5,.9,.3}, {darkMode}
     };
     _Static_assert(sizeof common == 16 && sizeof vert == 144 && sizeof scene == 88, "Celosia uniforms");
     [encoder setVertexBytes:&common length:sizeof common atIndex:3];
@@ -236,7 +253,24 @@ static int draw(id bundle, const Mesh *meshes) {
     [depthDesc setDepthWriteEnabled:1];
     id depthState = [device newDepthStencilStateWithDescriptor:depthDesc];
     id ms = target(device, bgraSRGB, 1), depth = target(device, depth32, 1);
+#ifdef IUWP_MERCURY_PHONE_SURFACE
+    // Match the 24C69 IOSurface, including padding between BGRA rows.
+    id number = objc_getClass("NSNumber");
+    id keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat,
+                 @"IOSurfaceBytesPerRow", kIOSurfaceAllocSize};
+    id values[] = {[number numberWithUnsignedInteger:width], [number numberWithUnsignedInteger:height],
+                   [number numberWithUnsignedInteger:4], [number numberWithUnsignedInteger:0x42475241],
+                   [number numberWithUnsignedInteger:pitch], [number numberWithUnsignedInteger:surfaceBytes]};
+    void *surface = IOSurfaceCreate([objc_getClass("NSDictionary") dictionaryWithObjects:values forKeys:keys count:6]);
+    if (!surface || IOSurfaceGetBytesPerRow(surface) != pitch) return 21;
+    id desc = [objc_getClass("MTLTextureDescriptor") texture2DDescriptorWithPixelFormat:bgraSRGB
+                                      width:width height:height mipmapped:0];
+    [desc setUsage:4];
+    [desc setStorageMode:0];
+    id resolved = [device newTextureWithDescriptor:desc iosurface:surface plane:0];
+#else
     id resolved = target(device, bgraSRGB, 0);
+#endif
     if (!depthState || !ms || !depth || !resolved) return 10;
     id pass = [objc_getClass("MTLRenderPassDescriptor") renderPassDescriptor];
     id color = [[pass colorAttachments] objectAtIndexedSubscript:0];
@@ -254,9 +288,11 @@ static int draw(id bundle, const Mesh *meshes) {
     if (!encoder) return 15;
     [encoder setRenderPipelineState:state];
     [encoder setDepthStencilState:depthState];
-    int error = textures(device, bundle, encoder);
+    id dark = 0;
+    _Bool darkMode = getenv("IUWP_MERCURY_DARK_TEXTURE") != 0;
+    int error = textures(device, bundle, encoder, &dark);
     if (error) return error;
-    uniforms(encoder, meshes);
+    uniforms(encoder, meshes, darkMode);
     for (UInt i = 0; i < meshCount; ++i) {
         const Mesh *mesh = meshes + i;
         for (unsigned j = 0; j < 3; ++j) {
@@ -268,6 +304,10 @@ static int draw(id bundle, const Mesh *meshes) {
         }
         id index = [device newBufferWithBytes:mesh->triangles length:mesh->indices * 4 options:0];
         if (!index) return 17;
+        // Mercury 24C69 (+0xe67e4): sceneData.darkMode at byte 80 controls
+        // the fifth mesh only. The sixth explicitly clears the slot.
+        if (i == 4 && darkMode) [encoder setFragmentTexture:dark atIndex:11];
+        if (i == 5) [encoder setFragmentTexture:0 atIndex:11];
         [encoder drawIndexedPrimitives:3 indexCount:mesh->indices indexType:1 indexBuffer:index indexBufferOffset:0];
     }
     [encoder endEncoding];
@@ -275,7 +315,17 @@ static int draw(id bundle, const Mesh *meshes) {
     [commands waitUntilCompleted];
     if ([commands status] != 4) return 18;
     static uint8_t pixels[height * width][4];
+#ifdef IUWP_MERCURY_PHONE_SURFACE
+    if (IOSurfaceLock(surface, 1, 0)) return 22;
+    const uint8_t *base = IOSurfaceGetBaseAddress(surface);
+    if (!base) return 23;
+    for (unsigned y = 0; y < height; ++y)
+        __builtin_memcpy(pixels + y * width, base + y * pitch, width * 4);
+    if (IOSurfaceUnlock(surface, 1, 0)) return 24;
+    CFRelease(surface);
+#else
     [resolved getBytes:pixels bytesPerRow:4 * width fromRegion:(Region){0,0,0,width,height,1} mipmapLevel:0];
+#endif
     unsigned colored = 0;
     for (unsigned i = 0; i < width * height; ++i) {
         unsigned low = 255, high = 0;

@@ -4843,3 +4843,12 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - iDroid 启动准备在数据卷锁内按格式和文件内容备份需重建的 scratch 缓存。对第 246 轮特定黑图仅在 Mercury 文件身份和摘要匹配时处理，保护普通黑色壁纸与已有备份。此次仅在合成测试目录验证迁移，未处理 build/phase5a-var-220，未执行冷启动。
 - x64 优化宿主与原生内存全量回归通过，保留 4 条已有编译警告。签名与 GPU 面板测试、208 项 Python 离线测试、27 项固件清单测试、Metal 预览和 ATX 往返均通过。默认 iNT/build/iuwp.exe 已更新，旧 exe 和 pdb 备份到 build/p2/graphics247/before。
 - 使用 iNT/tests/mercury.py 和本机已解包固件，原版 Apple ModelIO 加载 6 个网格，Celosia 使用固件着色器和 7 张纹理完成 6 次索引绘制及 2× MSAA 解析。固定场景的客体回读与 BMP 均有 64,067 / 153,600 个彩色像素，24,890 种彩色值。--preview-only 无 Metal 预览三档分别完整覆盖 1,152、4,608 和 10,368 像素。结果在 build/p2/graphics247/mercury 与 preview。整机主屏壁纸交付、资源占用和启动耗时仍待实机验证。
+
+## 2026-12-30 19:22:39 UTC+08:00 · 修复 Mercury 壁纸空纹理槽引起的整批绘制拒绝
+
+- 复查第 247 轮的 workers/160.stderr.log 第 6297、9995–10029 行与 178.stderr.log 第 9755–9779 行。两个 Mercury 实例均读到 petal-dark.png，绘制时只绑定 5、0 至 4 号槽。旧插件在第一个网格就拒绝 slot=11，连续六次后编码器为 ended=1 invalid=1，提交返回 status=5。按相邻的 24 MHz 客体时钟采样，160 提交失败约 6.42 个客体秒后才收到 RunningBoard 的 scene-create 看门狗终止请求。保留看门狗和计时逻辑，因果关系仍待整机验证。
+- 对照 24C69 MercuryPosterExtension 的 +0xe67e4 至 +0xe6838 与 default.metallib 的 celosia::fragmentShader。fragment buffer 7 中 sceneData 偏移 80 的 darkMode 大于零时仅第五个网格绑定 darkTex，第六个显式清空。着色器以 air.is_null_texture_2d 判断空槽，使用内置采样器。旧探针对六个网格都绑定 11，绕开了实际失败分支。
+- 参考旁边 iDroid 98d6e2f2 的 gpu/patches/metal2vulkan/series 第 13 项，其运行时支持原生空描述符或占用状态保护。核对本地 graphics/vgpu/bridge/draw.rs 的反射、绑定和分段逻辑。反射仅列出可能访问的纹理。iNT 的 recordDraw 现在只打包已绑定的纹理，保留空槽，由现有后端处理解绑及分段。没有生成替代图、硬编码应用或槽号。真实纹理的设备、用途、格式、反馈和容量校验及提交检查保留。
+- 更新 iNT/tests/mercury.py 和 petals.m，默认按浅色路径绑定，--dark-texture 覆盖第五个网格绑定后第六个清空，--phone-surface 以 1170×2532、每行 4864 字节的 BGRA IOSurface 接收 2× MSAA 解析结果。使用固件原始网格与着色器、固定视角和配色，核对六次绘制、提交完成、客体回读与窗口 BMP。另在 metalpass 加入同一编码器内绑定、清空、再绑定的逐像素回归。
+- 在 build/p2/wall248/actual-old 和 actual-updated 中用同一宿主、WSM DLL 与同一份探针二进制，仅更换系统 GPU 插件。第 247 轮原件复现六次 slot=11 拒绝和一次编码器拒绝，探针退出 18。新插件六次绘制成功，命令状态 4，退出 0。全尺寸浅色 1,231,952 个彩色像素，深色 1,231,916 个，总计均为 2,962,440 像素。新系统插件与独立编译插件的浅色 BMP 逐字节一致。普通分辨率两种绑定路径、PosterBoard 1× 至 3× CPU 预览、系统插件载入及 15 项 GPU 测试通过。
+- 已重建 iNT/build/Runtime 下系统和独立 GPU 插件。未执行冷启动，未触碰第 247 轮留存运行目录或正式数据卷。新快照生成、交付及 SpringBoard 最终显示尚未验证。

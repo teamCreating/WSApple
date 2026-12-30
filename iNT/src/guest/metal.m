@@ -1596,17 +1596,21 @@ static UInt bindingSize(StageBinding slot) {
     uint32_t vs = sizes[0], fs = sizes[1];
     SampleBinding bindings[16];
     unsigned samples = 0;
-    // Bit 16 marks a valid pipeline, not a texture binding.
+    // Reflection lists possible accesses, not required bindings. A shader
+    // may test is_null_texture before sampling. Keep nil slots absent so
+    // the runtime sees a null descriptor, not a substitute texture. The
+    // bridge splits passes when the set of bound slots changes.
     for (uint32_t mask = pipeline->fragmentTextures & 0xffff; mask; mask &= mask - 1) {
         unsigned i = __builtin_ctz(mask);
         IUWPGPUTexture *t = textures[i];
-        if (!t || t == target || t->layout.type != texture2D ||
+        if (!t) continue;
+        if (t == target || t->layout.type != texture2D ||
             (!t->layout.blockWidth && t->layout.format != a8 && t->layout.format != r8 && t->layout.format != r16 && t->layout.format != rg8 &&
              t->layout.format != rgba8 && t->layout.format != bgra8 &&
              t->layout.format != bgra8SRGB && t->layout.format != rgba16Float) ||
             overhead + vs + fs + (samples + 1) * sizeof(SampleBinding) > IUWP_GPU_LIBRARY_LIMIT) {
             GPU_TRACE(24, "rejected sample slot=%u prior=%d format=%lu levels=%lu type=%lu sampler=%d stageBytes=%u/%u size=%lux%lu\n",
-                i, samples, t.pixelFormat, t ? t->layout.count : 0UL, t ? t->layout.type : 0UL, !!samplers[i], vs, fs, t.width, t.height);
+                i, samples, t.pixelFormat, t->layout.count, t->layout.type, !!samplers[i], vs, fs, t.width, t.height);
             invalid = 1;
             return;
         }

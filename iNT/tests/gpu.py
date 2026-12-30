@@ -439,6 +439,7 @@ class GPU(unittest.TestCase):
             launch("metalpass", 0, extra=("--guest-env", "IUWP_TEST_OFFSCREEN=1"))
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture, extra=("--wait-frames", "1"))
+            self.assertIn(b"Sparse texture bind, nil and rebind passed", result.stdout)
             self.assertIn(b"iUWPGPU draw vertices=3 status=0", result.stderr)
             self.assertNotIn(b"iUWPGPU execution failed", result.stderr)
             self.assertIn(b"iUWPGPU batch draws=2 ", result.stderr)
@@ -465,6 +466,7 @@ class GPU(unittest.TestCase):
             grouped_result = launch("metalpass", 0, frame=grouped, extra=(
                 "--guest-env", "IUWP_COMPRESSED_TEXTURES=1",
                 "--guest-env", "IUWP_BATCH_PASSES=1", "--wait-frames", "1"))
+            self.assertIn(b"Sparse texture bind, nil and rebind passed", grouped_result.stdout)
             self.assertNotIn(b"iUWPGPU execution failed", grouped_result.stderr)
             with Image.open(grouped, formats=["BMP"]) as image:
                 self.assertEqual(image.size, expected.size)

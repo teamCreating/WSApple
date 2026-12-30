@@ -826,6 +826,10 @@ static int compileShaders(id device, id *result) {
              " texture2d<float> b [[texture(3)]], sampler t [[sampler(3)]]) {"
              " float2 uv=float2(1.25f,0.5f); float4 v=a.sample(s,uv);"
              " return float4(v.r,v.g,b.sample(t,uv).b,v.a); }\n"
+             "fragment float4 sparseSample(texture2d<float> a [[texture(0)]], sampler s [[sampler(0)]],"
+             " texture2d<float> b [[texture(11)]]) {"
+             " float2 uv=float2(0.5f); float4 v=a.sample(s,uv);"
+             " return float4(v.r,v.g,b.sample(s,uv).b,v.a); }\n"
              "fragment half4 sampleHalf(texture2d<half> tex [[texture(0)]], sampler s [[sampler(0)]])"
              " { return tex.sample(s, float2(0.25f)); }\n\0"
             options:options error:0];
@@ -1035,6 +1039,73 @@ static int draw(id device, id queue, int variant, id library) {
         if (out[y][x] != expected) return 57;
     }
     [texture release];
+    return 0;
+}
+
+// Keep the sampler and texture 0 live throughout. The middle draw must still
+// run, with a zero blue channel from the backend's null texture descriptor.
+static int sparseSamples(id device, id queue, id library) {
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    id vertex = [library newFunctionWithName:@"triangle"];
+    id fragment = [library newFunctionWithName:@"sparseSample"];
+    pd.vertexFunction = vertex;
+    pd.fragmentFunction = fragment;
+    ColorAttachment *format = [[pd colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 80;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:pd error:0];
+    [vertex release];
+    [fragment release];
+    [(id)pd release];
+    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+    id sampler = [device newSamplerStateWithDescriptor:sd];
+    [(id)sd release];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80
+        width:1 height:1 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 1;
+    id sources[3];
+    uint32_t colors[] = {0xffff0000, 0xff0000ff, 0xff00007f};
+    for (int i = 0; i < 3; ++i) {
+        sources[i] = [device newTextureWithDescriptor:td];
+        if (!sources[i]) return 130;
+        [sources[i] replaceRegion:(Region){0,0,0,1,1,1} mipmapLevel:0 withBytes:&colors[i] bytesPerRow:4];
+    }
+    td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:80 width:3 height:1 mipmapped:0];
+    td.storageMode = 0;
+    td.usage = 4;
+    id target = [device newTextureWithDescriptor:td];
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *color = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    color.texture = target;
+    color.loadAction = 2;
+    color.storeAction = 1;
+    color.clearColor = (Color){0,1,0,1};
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!pipeline || !sampler || !target || !enc) return 131;
+    [enc setRenderPipelineState:pipeline];
+    float shape[] = {-1,-1,4,4};
+    [enc setVertexBytes:shape length:sizeof shape atIndex:0];
+    [enc setFragmentTexture:sources[0] atIndex:0];
+    [enc setFragmentSamplerState:sampler atIndex:0];
+    id sequence[] = {sources[1], 0, sources[2]};
+    for (UInt i = 0; i < 3; ++i) {
+        [enc setScissorRect:(Scissor){i,0,1,1}];
+        [enc setFragmentTexture:sequence[i] atIndex:11];
+        [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    }
+    [enc endEncoding];
+    [cmd commit];
+    if ([cmd status] != 4) return 132;
+    uint32_t pixels[3] = {};
+    [target getBytes:pixels bytesPerRow:sizeof pixels fromRegion:(Region){0,0,0,3,1,1} mipmapLevel:0];
+    [target release];
+    for (int i = 0; i < 3; ++i) [sources[i] release];
+    [sampler release];
+    [pipeline release];
+    if (pixels[0] != 0xffff00ff || pixels[1] != 0xffff0000 || pixels[2] != 0xffff007f) return 133;
+    const char result[] = "Sparse texture bind, nil and rebind passed\n";
+    write(1, result, sizeof result - 1);
     return 0;
 }
 
@@ -1479,6 +1550,7 @@ int main(void) {
         if (error) return error;
         for (int variant = 0; variant <= 6 && !error; ++variant)
             error = draw(device, queue, variant, library);
+        if (!error) error = sparseSamples(device, queue, library);
         if (!error) error = residentColor(device, queue, library);
         if (!error) error = stageReuse(device, queue, library);
         [library release];
