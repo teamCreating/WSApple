@@ -17,6 +17,7 @@ import sys
 import tempfile
 import time
 
+import poster_cache
 from userspace import default_host, executable_uuids, spawn_diagnostics
 
 
@@ -2587,6 +2588,8 @@ def main(argv=None):
     parser.add_argument("--boot-clock-divisor", type=boot_clock_divisor, action="append", metavar="N",
                         help="divide the guest boot clock by N (1..64, default 1). Host timeouts use real time.")
     parser.add_argument("--display", metavar="WIDTHxHEIGHT[@SCALE]")
+    parser.add_argument("--gpu-mode", choices=poster_cache.GPU_MODES, action="append",
+                        help="GPU policy (default full). apps and services use a CPU window server")
     display_mode = parser.add_mutually_exclusive_group()
     display_mode.add_argument("--window", action="store_true",
                               help="show the boot display in a window (requires --display)")
@@ -2614,6 +2617,9 @@ def main(argv=None):
     parser.add_argument("--system-env", action="append", default=[], metavar="NAME=VALUE",
                         help="boot-wide environment entry forwarded to iuwp --boot --system-env")
     args = parser.parse_args(argv)
+    if args.gpu_mode and len(args.gpu_mode) != 1:
+        parser.error("--gpu-mode may only be specified once")
+    gpu_mode = args.gpu_mode[0] if args.gpu_mode else "full"
     # The explicit missing-files diagnostic supplies its own disabled database.
     if args.service_profile is None:
         args.service_profile = "full" if args.disable_missing_jobs else "idroid"
@@ -2689,6 +2695,8 @@ def main(argv=None):
         command.append("--idle-exit")
     if args.service_profile == "idroid":
         command.extend(["--service-policy", folder / "idroid-services.tsv"])
+    if gpu_mode != "full":
+        command.extend(["--gpu-mode", gpu_mode])
     for entry in args.system_env:
         command.extend(["--system-env", entry])
     if args.display:
@@ -2709,7 +2717,7 @@ def main(argv=None):
               "bootClockDivisor": divisor, "unlimited": args.unlimited,
               "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
-              "serviceProfile": args.service_profile,
+              "serviceProfile": args.service_profile, "gpuMode": gpu_mode, "posterCache": None,
               "servicePolicyEnabled": False, "servicePolicyRemoved": {}, "servicePolicyDeferred": {},
               "servicePolicyActivations": None, "servicePolicyUnresolved": {}, "servicePolicyDemand": {},
               "idleExitRequested": "--idle-exit" in command, "idleExitEnabled": False,
@@ -2839,6 +2847,12 @@ def main(argv=None):
                     ipa_session_id = started["session"]["session_id"]
                     report["ipaQueue"]["sessionStarted"] = True
                     report["ipaQueue"]["sessionId"] = ipa_session_id
+                if args.service_profile == "idroid":
+                    # Match the panel's explicit override and bridge search.
+                    # An actual device failure is only known inside the host.
+                    bridge = os.environ.get("WSM_REIMS_DLL") or (args.window and host.with_name("wsm_reims.dll").is_file())
+                    cpu = os.environ.get("IUWP_BOOT_CPU_COMPOSITOR") == "1" or bool(args.display and not bridge)
+                    report["posterCache"] = poster_cache.refresh(data, gpu_mode, cpu_compositor=cpu)
                 guest_start_ns = time.monotonic_ns()
                 report["timing"]["prepMs"] = round((guest_start_ns - request_start_ns) / 1_000_000, 3)
                 with (folder / "startup.stdout.log").open("wb") as out, (folder / "startup.stderr.log").open("wb") as err:

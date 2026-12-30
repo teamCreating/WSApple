@@ -1330,6 +1330,22 @@ class BootEvidence(unittest.TestCase):
         self.assertFalse(report["systemEnv"])
         self.assertEqual(report["bootClockDivisor"], 1)
 
+    def test_gpu_modes_reject_invalid_or_repeated_options_before_preparation(self):
+        for extra in (("--gpu-mode", "cpu"), ("--gpu-mode", "apps", "--gpu-mode", "services")):
+            with self.assertRaises(SystemExit), patch.object(subprocess, "run") as run:
+                phase5a.main([*self.args, *extra])
+            run.assert_not_called()
+            self.assertFalse(self.evidence.exists())
+
+    def test_gpu_mode_independent_from_idroid_cache_policy(self):
+        with patch.object(phase5a.poster_cache, "refresh") as cache:
+            code, report = self.run_collector("--gpu-mode", "services")
+        self.assertEqual(code, 0)
+        cache.assert_not_called()
+        self.assertIsNone(report["posterCache"])
+        self.assertEqual(report["gpuMode"], "services")
+        self.assertEqual(report["command"][report["command"].index("--gpu-mode") + 1], "services")
+
     def test_boot_metrics_is_host_only_and_keeps_full_policy(self):
         with patch.dict(phase5a.os.environ, IUWP_PROFILE_GUEST="1", IUWP_BOOT_ROUTE_ID="abc",
                         IUWP_BOOT_ROUTE_FILE="test", IUWP_BOOT_CPU_HEADROOM="1"):
@@ -1890,6 +1906,9 @@ class BootEvidence(unittest.TestCase):
         version.write_bytes(plistlib.dumps({"ProductBuildVersion": "24C69"}))
         code, report = self.run_collector(default_profile=True)
         self.assertEqual(code, 0)
+        self.assertEqual(report["gpuMode"], "full")
+        self.assertNotIn("--gpu-mode", report["command"])
+        self.assertEqual(report["posterCache"], {"policy": "empty", "moved": [], "warnings": []})
         self.assertEqual(report["bootMode"], "skip-setup")
         self.assertTrue(report["preparedSkipSetup"] and report["preparedIdroidHome"])
         self.assertTrue(report["preparedBGRA8"])
@@ -1961,11 +1980,21 @@ class BootEvidence(unittest.TestCase):
         # The measurement-only reuse path must not migrate it.
         old = plistlib.dumps({"custom": "keep"})
         display.write_bytes(old)
+        pc = phase5a.poster_cache
+        cache = data / pc.EXTENSIONS / pc.MERCURY / "configurations/id/versions/0/scratch/SnapshotCache.cachedb"
+        image = cache / pc.BUNDLES / "test" / pc.COMPOSITE
+        image.parent.mkdir(parents=True)
+        image.write_bytes(b"AAPL")
         self.evidence = self.folder / "idroid-reuse"
         self.args[-1] = str(self.evidence)
         code, reused = self.run_collector("--boot-mode", "reuse-data", "--data-dir", str(data),
-                                          default_profile=True)
+                                          "--gpu-mode", "apps", default_profile=True)
         self.assertEqual(code, 0)
+        self.assertEqual(reused["command"][reused["command"].index("--gpu-mode") + 1], "apps")
+        self.assertEqual(reused["posterCache"]["policy"], "before-png")
+        self.assertEqual(len(reused["posterCache"]["moved"]), 1)
+        self.assertTrue(cache.with_name("SnapshotCache.before-png").is_dir())
+        self.assertFalse(cache.exists())
         self.assertFalse(reused["preparedBGRA8"])
         self.assertFalse(reused["preparedIdroidHome"])
         self.assertEqual(reused["idroidVolumeMode"], "manual")

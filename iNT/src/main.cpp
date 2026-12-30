@@ -48,10 +48,10 @@ static std::filesystem::path systemMetalBundle() {
 
 static void selectMetalBundle(Mounts& paths) {
     paths.metalBundle.clear();
-    if (paths.systemService && system_process::softwareCompositor(paths.executableName)) return;
     if (paths.systemChildren && paths.systemChildren->graphics && paths.systemParent == 1 &&
         paths.systemBootstrap && paths.managedImage() &&
-        !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform))
+        system_process::graphicsAccess(paths.gpuMode, paths.cpuCompositor, paths.executableName, paths.signing)
+            == system_process::GraphicsAccess::metal)
         paths.metalBundle = systemMetalBundle();
     system_process::applySystemMetalCapabilities(paths);
 }
@@ -102,6 +102,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                 }
             }
         }
+        paths.sandboxContainer = appContainer;
         paths.signing = std::move(checked.identity);
         if (paths.init) {
             if (image.hasCodeSignature && !(paths.signing.flags & codesign::bootStatusSigned))
@@ -187,6 +188,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
                     !(paths.systemBootstrap && paths.bootTrust && paths.bootTrust->matchesSystemLaunchProfile() &&
                       codesign::allowsDataMigratorProxy(paths, request, checked))) return {ENOTSUP_, true};
             }
+            target.sandboxContainer = request.appContainer;
             target.signing = std::move(checked.identity);
             target.systemService = paths.systemService && request.systemService;
             if (next.image.hasCodeSignature && !(target.signing.flags & codesign::bootStatusSigned))
@@ -238,7 +240,7 @@ static int runSystemProcess(Mounts& paths, bool trace, std::span<const std::stri
         }
         target.systemAuditVersion = paths.systemChildren->allocateAuditVersion();
         selectMetalBundle(target);
-        if (trace && target.systemService && system_process::softwareCompositor(target.executableName))
+        if (trace && target.systemService && target.cpuCompositor && target.executableName == "/usr/libexec/backboardd")
             std::fprintf(stderr, " setexec-compositor=software");
         if (!target.systemAuditVersion) return {EAGAIN_, true};
         next.request = std::move(request);
@@ -359,6 +361,9 @@ static int runSystemChild(int argc, wchar_t** argv) {
         }
         auto fileBytes = size_t(state.descriptorCount) * sizeof(BootDescriptor);
         if (!state.clock.valid() || (state.applicationChild && state.clock.divisor != 1) ||
+            !gpuModeName(state.gpuMode) || state.cpuCompositor > 1 ||
+            (state.gpuMode != GpuMode::full && !state.cpuCompositor) ||
+            (state.applicationChild && (state.cpuCompositor || state.graphics[0])) ||
             state.applicationChild > 1 || state.pid < 2 || state.pid > INT32_MAX ||
             state.arguments > maxStrings || state.environment > maxStrings || state.systemEnvironment > maxStrings ||
             (state.applicationChild && state.systemEnvironment) ||
@@ -407,6 +412,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
             return value;
         };
         Mounts paths;
+        paths.gpuMode = state.gpuMode;
+        paths.cpuCompositor = state.cpuCompositor != 0;
         if (state.entryMapping || state.entryLength || state.entryProtection) {
             if (state.applicationChild || !state.entryMapping) return 125;
             paths.registeredMemory = SharedEntry::map(IpcHandle(reinterpret_cast<HANDLE>(state.entryMapping)),
@@ -683,13 +690,14 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     auto panel = std::make_shared<BootPanel>(paths.display, nullptr, mode);
     std::unique_ptr<iuwp::gpu::Worker> graphics;
     const auto bridge = window ? iuwp::gpu::systemBridgePath() : iuwp::gpu::bridgePath();
+    paths.cpuCompositor = useCpuCompositor(paths.gpuMode, !bridge.empty());
     if (!bridge.empty()) {
         try {
             if (iuwp::systemMetalBundle().empty()) throw std::runtime_error("missing Runtime/System/iUWPGPU.bundle");
             graphics = std::make_unique<iuwp::gpu::Worker>();
             auto& box = graphics->channel->box();
-            box.scanout = window && !test;
-            if (box.scanout && paths.bootProcessLimit > 64) {
+            box.scanout = window && !test && !paths.cpuCompositor;
+            if (window && !test && paths.bootProcessLimit > 64) {
                 auto started = GetTickCount64();
                 const bool ok = graphics->probeClear();
                 if (evidence) std::fprintf(stderr, "boot-gpu-probe clear=%d elapsed_ms=%llu\n", int(ok),
@@ -700,11 +708,14 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                                     box.name, static_cast<unsigned long long>(box.luid), int(box.scanout));
         } catch (const std::exception& e) {
             graphics.reset();
+            paths.cpuCompositor = true;
             std::fprintf(stderr, "system-gpu unavailable: %s; using CPU\n", e.what());
         }
     } else if (window && evidence) {
         std::fprintf(stderr, "system-gpu unavailable: no WSM_REIMS_DLL or bundled wsm_reims.dll; using CPU\n");
     }
+    if (evidence) std::fprintf(stderr, "boot-gpu mode=%s compositor=%s metal=%d\n", gpuModeName(paths.gpuMode),
+                               paths.cpuCompositor ? "cpu" : "gpu", int(bool(graphics)));
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
@@ -884,6 +895,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     int first = 1;
     bool boot = false;
+    std::optional<iuwp::GpuMode> gpuMode;
     std::map<std::string, std::string> spawnHelpers;
     bool trace = false, window = false, localPasteboard = false, closeAfterFrame = false;
     bool metalFramesOnly = false;
@@ -919,6 +931,14 @@ int wmain(int argc, wchar_t** argv) {
     while (first < argc) {
         auto arg = std::wstring_view(argv[first]);
         if (arg == L"--boot" && !boot) { boot = true; ++first; continue; }
+        if (arg == L"--gpu-mode") {
+            if (gpuMode || first + 1 >= argc || !(gpuMode = iuwp::system_process::parseGpuMode(argv[first + 1]))) {
+                std::fprintf(stderr, "expected one --gpu-mode full|apps|services\n");
+                return 125;
+            }
+            first += 2;
+            continue;
+        }
         if (arg == L"--idle-exit" && !idleExit) { idleExit = true; ++first; continue; }
         if (arg == L"--service-policy" && !servicePolicy && first + 1 < argc && *argv[first + 1]) {
             servicePolicy = argv[first + 1];
@@ -1165,6 +1185,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--sysroot") sysroot = argv[first++];
         else cache = argv[first++];
     }
+    if (gpuMode && !boot) {
+        std::fprintf(stderr, "--gpu-mode requires --boot\n");
+        return 125;
+    }
     if (systemData && !boot) {
         std::fprintf(stderr, "--system-data requires --boot\n");
         return 125;
@@ -1193,7 +1217,7 @@ int wmain(int argc, wchar_t** argv) {
     if (boot && (!sysroot || !*sysroot || first != argc || dyld || cache || home || runtime || !spawnHelpers.empty() ||
                  !bundleIdentifier.empty() || (window && !display.available()) || desktopLaunch != iuwp::DesktopLaunch::direct ||
                  localPasteboard || !steps.empty() || !pickedFiles.empty() || cancelPicker || closeAfterFrame)) {
-        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--boot-process-limit N | --process-limit N] [--idle-exit] [--service-policy FILE] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
+        std::fprintf(stderr, "usage: iuwp --boot --sysroot <dir> [--display WIDTHxHEIGHT[@SCALE] [--frame NEW.bmp] [--window]] [--gpu-mode full|apps|services] [--boot-process-limit N | --process-limit N] [--idle-exit] [--service-policy FILE] [--boot-clock-divisor N] [--trace] [--timeout-ms N] [--instruction-limit N] [--network off|loopback|client] [--guest-env NAME=VALUE]... [--system-env NAME=VALUE]...\n");
         return 125;
     }
     if (desktopLaunch != iuwp::DesktopLaunch::direct && (!window || !home || bundleIdentifier.empty())) {
@@ -1257,6 +1281,8 @@ int wmain(int argc, wchar_t** argv) {
             if (trace || iuwp::system_process::bootMetrics())
                 std::fprintf(stderr, "boot-clock divisor=%u\n", bootClockDivisor ? bootClockDivisor : 1u);
             paths.init = true;
+            paths.gpuMode = gpuMode.value_or(iuwp::GpuMode::full);
+            paths.cpuCompositor = true; // A panel boot updates this after probing the bridge.
             paths.traceBootIpc = trace && (paths.supervised || GetEnvironmentVariableW(L"IUWP_BOOT_IPC_TRACE", nullptr, 0));
             paths.bootProcessLimit = bootProcessLimit;
             paths.idleExit = idleExit;

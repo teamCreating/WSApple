@@ -19,6 +19,7 @@
 #include <windows.h>
 
 namespace iuwp {
+enum class GpuMode : uint32_t { full, apps, services };
 struct BootstrapEndpoint;
 struct NotificationEndpoint;
 struct SharedEntry;
@@ -95,6 +96,7 @@ struct Mounts {
     bool throttleDisk = false;
     std::vector<BootDescriptor> systemFiles;
     std::string systemCwd; // Resolved guest directory for in-process exec only.
+    std::string sandboxContainer; // Verified spawn metadata, never a guest HOME string.
     struct Exec {
         std::string path;
         std::vector<std::string> args, env;
@@ -120,6 +122,8 @@ struct Mounts {
     };
     std::shared_ptr<ExecutionBudget> execBudget;
     std::shared_ptr<system_process::Table> systemChildren;
+    GpuMode gpuMode = GpuMode::full;
+    bool cpuCompositor = false;
     uint32_t bootProcessLimit = 0;
     bool idleExit = false;
     std::filesystem::path servicePolicy;

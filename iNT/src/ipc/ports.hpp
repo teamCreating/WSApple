@@ -3064,6 +3064,12 @@ public:
         if (trace) std::fprintf(stderr, "ipc=app-attach task=%u pid=%u\n", session.call(SessionIpc::pid), selfPid);
     }
     KernelMessages kernel;
+    bool enableSurfaceSync(const std::shared_ptr<gpu::Channel>& channel) {
+        if (!channel || kernel.gpuService || !publishedImage || !systemTransport() ||
+            !channel->box().luid || InterlockedCompareExchange(&channel->box().dead, 0, 0)) return false;
+        surfaces.enableSurfaceSync(std::make_shared<gpu::Client>(channel, gpu::Client::Start::firstCommand));
+        return true;
+    }
     bool enableMetal(const std::shared_ptr<gpu::Channel>& channel,
                      gpu::Client::Start start = gpu::Client::Start::immediate) {
         if (!channel || kernel.gpuService || !publishedImage || !systemTransport()) return false;

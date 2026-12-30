@@ -633,6 +633,30 @@ bool runTest() {
     CHECK(backingMatches(firstPixels, {188./255, 137./255, 0, 0.5}));
     CHECK(firstStore.trap(firstGuest, 3, firstId, 0, seedOutB) == 0);
     CHECK(secondStore.gpuCommand(IuwpRelease, srgb, 0, {}, 0, 0, {}));
+
+    // A CPU compositor only synchronizes imported pixels. Importing a surface
+    // grants neither a guest Metal object nor a direct scanout ticket.
+    Guest cpuGuest;
+    iuwp::IOSurfaceStore cpuStore;
+    auto sync = std::make_shared<gpu::Client>(worker.channel, gpu::Client::Start::firstCommand);
+    cpuStore.enableSurfaceSync(sync);
+    iuwp::IOSurfaceStore::Output descriptor{};
+    CHECK(cpuStore.fromPort(cpuGuest, firstBacking, descriptor) == 0);
+    const auto cpuId = iuwp::IOSurfaceStore::id(descriptor);
+    uint64_t noTicket = 0;
+    CHECK(!cpuStore.gpuCommand(IuwpSurfaceAttachment, cpuId, 0, {}, width, height, {}));
+    CHECK(cpuStore.scanoutTicket(cpuId, noTicket) && !noTicket && !sync->id);
+    CHECK(clearResident(secondStore, secondObject, redColor));
+    std::vector<uint8_t> readback;
+    CHECK(cpuStore.snapshot(cpuId, width, height, readback) == 0);
+    CHECK(sync->id && pixelsMatch(readback, redColor));
+    CHECK(cpuStore.trap(cpuGuest, 2, cpuId, 0, 0) == 0);
+    auto* cpuPixels = cpuGuest.mappedPixels(descriptorAddress(descriptor));
+    CHECK(cpuPixels != nullptr);
+    std::memcpy(cpuPixels, cpu.data(), cpu.size());
+    CHECK(cpuStore.trap(cpuGuest, 3, cpuId, 0, 0) == 0);
+    CHECK(readResident(secondStore, secondObject, gpuPixels) && bytesMatch(gpuPixels, cpu));
+    CHECK(cpuStore.trap(cpuGuest, 5, cpuId, 0, 0) == 0);
     return true;
 }
 

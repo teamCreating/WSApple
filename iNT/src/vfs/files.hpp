@@ -2,6 +2,7 @@
 #include "directory_port.hpp"
 #include "../runtime/mounts.hpp"
 #include "boot_memory.hpp"
+#include "file_extensions.hpp"
 #include "../runtime/entropy.hpp"
 #include "kernel/darwin.h"
 #include "kernel/macho.h"
@@ -78,6 +79,8 @@ class Files {
         {2, {nullptr, false, true, false, 2, "/dev/console", idroid::darwin::O_WRONLY_}}
     };
     Mounts mounts;
+    bool containerBypass = false;
+    file_extensions::Active exceptionGrants;
     bool tccSandbox = false;
     bool systemTimezone = false;
     struct ZoneLink { std::string_view path, target, resolved; LONG bit; };
@@ -225,6 +228,9 @@ public:
         if (!paths.fileLimits.valid()) throw std::runtime_error("invalid guest file limits");
         mountRoots.clear();
         mounts = paths;
+        containerBypass = false;
+        fileGrants.entries.clear();
+        exceptionGrants.entries.clear();
         systemDataDirId = {};
         hasSystemDataDirId = false;
         // Fresh data volumes use tzinit's system dataset until there is
@@ -320,8 +326,11 @@ public:
         tccSandbox = true;
         return {0};
     }
+    file_extensions::Active fileGrants;
     bool sandboxAllowsWrite(uint64_t fd) const {
-        return !tccSandbox || (files.contains(fd) && tccStorage(files.at(fd).name));
+        auto it = files.find(fd);
+        return it != files.end() && (!tccSandbox || tccStorage(it->second.name)) &&
+               containerAllows(it->second.name, true);
     }
     bool inDataGroup(uint32_t gid) const {
         const auto& c = mounts.credentials;
@@ -352,6 +361,37 @@ private:
 
     static bool within(std::string_view path, std::string_view root) {
         return path.starts_with(root) && (path.size() == root.size() || path[root.size()] == '/');
+    }
+    static constexpr std::string_view guarded[] = {
+        "/private/var/mobile/Containers/Data/Application", "/private/var/containers/Data/Application",
+        "/private/var/mobile/Containers/Data/PluginKitPlugin", "/private/var/keybags", "/private/var/Keychains"
+    };
+    static bool withinNt(std::string_view path, std::string_view root) {
+        return path.size() >= root.size() && (path.size() == root.size() || path[root.size()] == '/') &&
+               !_strnicmp(path.data(), root.data(), root.size());
+    }
+    bool restricted() const {
+        return mounts.credentials.uid && !containerBypass && !mounts.sandboxContainer.empty();
+    }
+    // File extensions never replace the mount, traversal, ACL or TCC checks.
+    bool containerAllows(std::string_view name, bool write) const {
+        if (!restricted() || !within(name, Mounts::systemDataRoot) ||
+            within(name, mounts.sandboxContainer)) return true;
+        // A DOS short name must not select a protected tree. Allow unrelated
+        // filenames with a tilde inside an application's own documents.
+        if (auto pos = name.find('~'); pos != name.npos && pos + 1 < name.size() &&
+            name[pos + 1] >= '0' && name[pos + 1] <= '9') {
+            auto parent = name.substr(0, name.rfind('/', pos));
+            for (auto root : guarded)
+                if (withinNt(root, parent) || withinNt(parent, root)) return false;
+        }
+        for (auto root : guarded) {
+            if (!withinNt(name, root)) continue;
+            const bool vault = root.ends_with("/keybags") || root.ends_with("/Keychains");
+            if (!vault && name.size() <= root.size() + 1) return !write;
+            return fileGrants.allows(name, write) || (!vault && exceptionGrants.allows(name, write));
+        }
+        return true;
     }
     // A conservative subset of the 24C69 profile. Match guest paths after
     // alias and dirfd resolution, before any host lookup. The usual traversal,
@@ -501,6 +541,7 @@ private:
         auto result = normalize(path, dir, name);
         if (result.error) return result;
         if (!within(name, dataRoot())) return {EROFS_, true};
+        if (!containerAllows(name, true)) return {EACCES_, true};
         if (tccSandbox && !tccStorage(name)) return {EACCES_, true};
         if (dataRelative(name).empty()) return {EBUSY_, true};
         if (dataDirectory().empty()) return {ENOENT_, true};
@@ -512,6 +553,63 @@ private:
     }
 
 public:
+    const auto& sandboxContainer() const { return mounts.sandboxContainer; }
+    void setSandboxContainer(std::string path) { mounts.sandboxContainer = std::move(path); }
+    void setContainerBypass(bool value) { containerBypass = value; }
+    bool bypassesContainer() const { return containerBypass || !mounts.credentials.uid; }
+    void addSandboxException(std::string_view subject, bool write) {
+        if (exceptionGrants.entries.size() >= file_extensions::maxHandles) return;
+        std::string path;
+        if (!subject.starts_with('/') || subject.find('\\') != subject.npos ||
+            normalize(subject, idroid::darwin::AT_FDCWD_, path).error) return;
+        if (path.size() > 1 && path.ends_with('/')) path.pop_back();
+        if (path.find("/../") != path.npos || path.ends_with("/..") || path.find(':') != path.npos) return;
+        file_extensions::Grant g{write ? "files.read-write" : "files.read", std::move(path)};
+        exceptionGrants.entries.emplace(exceptionGrants.entries.size(), std::move(g));
+    }
+    Result sandboxCheck(std::string_view subject, bool write, bool existence) const {
+        using namespace idroid::darwin;
+        // A failed lookup still needs a policy answer. Resolve dot segments
+        // lexically for probes only, without ever walking an NT parent.
+        std::string canonical;
+        if (subject.starts_with('/')) {
+            while (!subject.empty()) {
+                subject.remove_prefix(1);
+                auto part = subject.substr(0, subject.find('/'));
+                subject.remove_prefix(part.size());
+                if (part.empty() || part == ".") continue;
+                if (part == "..") {
+                    if (!canonical.empty()) canonical.resize(canonical.rfind('/'));
+                } else {
+                    canonical += '/';
+                    canonical += part;
+                }
+            }
+            if (canonical.empty()) canonical = "/";
+            subject = canonical;
+        }
+        std::string path;
+        if (auto r = normalize(subject, AT_FDCWD_, path); r.error) return r;
+        if (existence && restricted() && within(path, "/Applications") &&
+            !fileGrants.allows(path, false) && !exceptionGrants.allows(path, false))
+            return {EPERM_, true};
+        return {uint64_t(!containerAllows(path, write))};
+    }
+    Result extensionSubject(std::string_view subject, std::string& path, bool write) const {
+        using namespace idroid::darwin;
+        if (!subject.starts_with('/') || subject.find('\\') != subject.npos) return {EINVAL_, true};
+        // Keep the mount's strict traversal rules. Canonicalize only fixed
+        // Darwin aliases and harmless separators before signing the path.
+        auto r = normalize(subject, AT_FDCWD_, path);
+        if (r.error) return r;
+        if (path.size() > 1 && path.back() == '/') path.pop_back();
+        if (path == "/" || within(path, "/dev") || !containerAllows(path, write)) return {EACCES_, true};
+        if (restricted()) {
+            for (auto root : guarded)
+                if (withinNt(root, path)) return {EACCES_, true};
+        }
+        return {0};
+    }
     // realpath walks each component with FSOPT_NOFOLLOW before readlink.
     // Only the fixed guest aliases have this identity, never a host link.
     std::string_view aliasStatus(std::string_view path, int32_t dir, idroid::darwin::stat64_& out) const {
@@ -1152,6 +1250,7 @@ public:
             return {EINVAL_, true};
         bool writable = mode != O_RDONLY_, readable = !events && !search && mode != O_WRONLY_;
         if (!writable && (flags & O_TRUNC_)) return {EINVAL_, true};
+        if (!containerAllows(name, writable || (flags & O_CREAT_))) return {EACCES_, true};
         if (tccSandbox && within(name, dataRoot()) && !tccStorage(name)) {
             // Only allow metadata probes on the way to the service's own storage.
             if (!metadata || writable || (flags & O_CREAT_) ||

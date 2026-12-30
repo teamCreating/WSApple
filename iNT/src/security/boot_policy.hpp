@@ -103,6 +103,62 @@ inline bool verifiedBooleanEntitlement(const VerifiedCodeDirectory& code, std::s
     return booleanEntitlementsFromBlob(blob, names)[0];
 }
 
+struct FileSandboxEntitlements {
+    bool manager = false, bypass = false;
+    std::vector<std::string> read, write;
+};
+
+// The caller supplies the running image's verified slot 7 with its blob
+// header. Reject ambiguous rights without retaining earlier grants.
+inline FileSandboxEntitlements fileSandboxEntitlements(Bytes blob) {
+    if (blob.size() <= 8 || be32(blob.data()) != 0xfade7172u || be32(blob.data() + 4) != blob.size())
+        return {};
+    auto dictionary = coreEntitlementsDictionary(blob.subspan(8));
+    if (!dictionary) return {};
+    constexpr std::array<std::string_view, 6> names{
+        "com.apple.private.security.container-manager",
+        "com.apple.private.sandbox.container-manager",
+        "com.apple.private.security.no-sandbox",
+        "com.apple.private.security.storage.AppDataContainers",
+        "com.apple.security.temporary-exception.files.absolute-path.read-only",
+        "com.apple.security.temporary-exception.files.absolute-path.read-write",
+    };
+    std::array<bool, names.size()> seen{};
+    FileSandboxEntitlements result;
+    while (!dictionary->empty()) {
+        auto pair = derField(*dictionary, 0x30);
+        if (!pair) return {};
+        auto key = derField(*pair, 0x0c);
+        auto value = derValue(*pair);
+        if (!key || key->empty() || !value || !pair->empty()) return {};
+        auto match = std::ranges::find_if(names, [&](auto name) { return derKeyIs(*key, name); });
+        if (match == names.end()) continue;
+        auto index = size_t(match - names.begin());
+        if (seen[index]) return {};
+        seen[index] = true;
+        if (index < 4) {
+            if (value->tag != 1 || value->bytes.size() != 1) return {};
+            if (!value->bytes[0]) continue;
+            if (value->bytes[0] != 0xff) return {};
+            if (index < 2) result.manager = true;
+            result.bypass = true;
+            continue;
+        }
+        if (value->tag != 0x30) return {};
+        auto& paths = index == 4 ? result.read : result.write;
+        while (!value->bytes.empty()) {
+            auto item = derField(value->bytes, 0x0c);
+            if (!item || item->empty() || item->front() != '/' || item->size() > INT_MAX) return {};
+            std::string_view path(reinterpret_cast<const char*>(item->data()), item->size());
+            if (path.find('\0') != path.npos ||
+                !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(), int(path.size()), nullptr, 0))
+                return {};
+            paths.emplace_back(path);
+        }
+    }
+    return result;
+}
+
 inline std::optional<Bytes> constraintField(Bytes& entries, std::string_view name, uint8_t tag) {
     auto pair = derField(entries, 0x30);
     if (!pair) return {};

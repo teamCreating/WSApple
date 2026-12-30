@@ -4832,3 +4832,14 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 原数据卷复测 220.44 秒首帧，230.6 秒截图已见五个图标，背景仍然纯黑。Mercury PID 161 的 14 次快照均成功写入四项属性，SpringBoard PID 26 成功读到 Composite.atx。它还需要在收到快照后更新方向并写入 RuntimeSnapshot，54 次 setxattr 和 4 次 fsetxattr 因写入方限制收到 EACCES。日志保存在 D:/iUWP-build/phase5a-all-245，采样和截图在 build/merged245。
 - 复用已有 PosterDirectory::snapshotIssuer 精确核验 SpringBoard 身份，仅允许该主屏进程和既有的壁纸渲染器修改其拥有的常规文件的四项属性。验证路径替换、按描述符写入、按路径读回与伪造身份拒绝。x64 优化宿主及 native-memory 全量回归通过。
 - 13 个留存的 Composite.atx 和主屏 RuntimeSnapshot 的有效块均为不透明纯黑。Mercury 管线创建成功，现有日志仅见上传贴图，尚未确认原始绘制缺失原因。文件交接和颜色需要分别验收。未替换任何客体图像、缓存或配置。
+
+## 2026-12-30 18:53:49 UTC+08:00 · 对齐 iDroid 文件授权和 24C69 壁纸生成链路
+
+- 第 246 轮黑图追踪到三个连续阻断点。原宿主将 ModelIO 的通用只读文件申请送入 Poster 专用授权，独立探针读不到网格。修正签发后，libusd_ms 找不到 /usr/lib/usd/usd 插件。补齐资源又暴露每次 384 MiB 的 PROT_NONE 地址预留被 256 MiB 上限拒绝。三项均在独立 ARM64 探针上复现。
+- 参考旁边 iDroid 98d6e2f2 的 kernel/sandbox.h、sandbox.cpp、bsd.cpp 和 proc.cpp。实现 Sandbox 5/6/7 文件扩展、会话 HMAC、定向身份、重复兑换、单句柄撤销及 256 个活动句柄上限。定向令牌额外绑定审计版本。接入查询、容器分配、预期容器和换像重建，依据已核验的 DER 读取管理权限及临时绝对路径例外。保留固件只读限制、目录遍历和 ACL 检查，TCC、键盘与 Poster 专有交接继续走原验证。
+- 系统固件清单增加 OS 卷 usr/lib/usd 下的 usd 和 libraries 两棵资源树。增量补入本机 build/home220/root 原先缺失的 365 个常规文件，共 7,768,089 字节，逐一核对 SHA-256。未复制顶层动态库链接。最小集 79 个 USD 插件文件的绘制与完整资源集一致。超出单次普通映射上限的私有匿名无权限区先记地址预算，按 mprotect 范围提交，保留普通可读写映射上限。
+- 参考 iDroid 的 GPU 策略、PosterCache.java 和 tools/fwprep/cache.go。新增 full、apps、services 三档，默认 full。后两档用软件合成，按需同步 IOSurface。services 仅给符合身份的 Mercury 和 Collections 供应方 Metal。Windows 宿主没有 Camera2 ISP，apps 和 services 不给相机服务 Metal。旧 CPU 合成开关仍有效。
+- 按 24C69 实际方法和寄存器重新定位标准色域、软件合成 PNG 及无 Metal 时的 UIKit 图层预览。无 Metal 旧探针在构造选项字典时因命令队列为空退出 125。只在缓存 UUID 和原始页 SHA-256 匹配时生成进程私有执行页，保留共享缓存和磁盘原文。离线验证格式开关、PNG 分支、变化页拒绝、复读原页及无 Metal 的 1×、2×、3× 五色覆盖。
+- iDroid 启动准备在数据卷锁内按格式和文件内容备份需重建的 scratch 缓存。对第 246 轮特定黑图仅在 Mercury 文件身份和摘要匹配时处理，保护普通黑色壁纸与已有备份。此次仅在合成测试目录验证迁移，未处理 build/phase5a-var-220，未执行冷启动。
+- x64 优化宿主与原生内存全量回归通过，保留 4 条已有编译警告。签名与 GPU 面板测试、208 项 Python 离线测试、27 项固件清单测试、Metal 预览和 ATX 往返均通过。默认 iNT/build/iuwp.exe 已更新，旧 exe 和 pdb 备份到 build/p2/graphics247/before。
+- 使用 iNT/tests/mercury.py 和本机已解包固件，原版 Apple ModelIO 加载 6 个网格，Celosia 使用固件着色器和 7 张纹理完成 6 次索引绘制及 2× MSAA 解析。固定场景的客体回读与 BMP 均有 64,067 / 153,600 个彩色像素，24,890 种彩色值。--preview-only 无 Metal 预览三档分别完整覆盖 1,152、4,608 和 10,368 像素。结果在 build/p2/graphics247/mercury 与 preview。整机主屏壁纸交付、资源占用和启动耗时仍待实机验证。

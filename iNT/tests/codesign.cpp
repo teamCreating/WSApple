@@ -556,21 +556,64 @@ static bool checkSpawnPolicyLayout() {
 
 static bool checkSystemMetalCapabilities() {
     using namespace iuwp;
+    using system_process::GraphicsAccess;
+    using system_process::graphicsAccess;
+    using system_process::parseGpuMode;
+    using system_process::useCpuCompositor;
+    if (parseGpuMode(L"full") != GpuMode::full || parseGpuMode(L"apps") != GpuMode::apps ||
+        parseGpuMode(L"services") != GpuMode::services || parseGpuMode(L"") || parseGpuMode(L"Apps") ||
+        parseGpuMode(L"gpu") || system_process::gpuModeName(GpuMode(99))) return false;
     // This test runs in a private child environment.
     if (!SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"1")) return false;
-    std::wstring helper;
-    system_process::forwardCompositorOption(helper, false);
-    if (!helper.empty()) return false;
-    system_process::forwardCompositorOption(helper, true);
-    if (helper != std::wstring(L"IUWP_BOOT_CPU_COMPOSITOR=1") + L'\0' ||
-        !system_process::softwareCompositor("/usr/libexec/backboardd") ||
-        system_process::softwareCompositor("/usr/libexec/xpcproxy") ||
-        system_process::softwareCompositor("/Applications/PosterBoard.app/PosterBoard") ||
+    if (!useCpuCompositor(GpuMode::full, true) ||
         !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", L"10") ||
-        system_process::softwareCompositor("/usr/libexec/backboardd") ||
-        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", nullptr) ||
-        system_process::softwareCompositor("/usr/libexec/backboardd")) return false;
+        useCpuCompositor(GpuMode::full, true) ||
+        !SetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", nullptr)) return false;
     Mounts paths{};
+    if (paths.gpuMode != GpuMode::full || paths.cpuCompositor || useCpuCompositor(paths.gpuMode, true) ||
+        !useCpuCompositor(paths.gpuMode, false) || !useCpuCompositor(GpuMode::apps, true) ||
+        !useCpuCompositor(GpuMode::services, true)) return false;
+    Mounts::Signing image;
+    image.flags = system_process::PosterDirectory::required;
+    image.identifier = "com.apple.backboardd";
+    constexpr auto compositor = "/usr/libexec/backboardd";
+    if (graphicsAccess(GpuMode::full, false, compositor, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::full, true, compositor, image) != GraphicsAccess::pixels ||
+        graphicsAccess(GpuMode::apps, true, compositor, image) != GraphicsAccess::pixels ||
+        graphicsAccess(GpuMode::services, true, compositor, image) != GraphicsAccess::pixels) return false;
+    image.identifier = "com.apple.Preferences";
+    constexpr auto app = "/Applications/Preferences.app/Preferences";
+    if (graphicsAccess(GpuMode::apps, true, app, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::services, true, app, image) != GraphicsAccess::none ||
+        graphicsAccess(GpuMode::apps, true, compositor, image) != GraphicsAccess::none) return false;
+    image.identifier = "com.apple.cameracaptured";
+    constexpr auto camera = "/usr/libexec/cameracaptured";
+    if (graphicsAccess(GpuMode::apps, true, camera, image) != GraphicsAccess::none ||
+        graphicsAccess(GpuMode::services, true, camera, image) != GraphicsAccess::none) return false;
+    using Posters = system_process::PosterDirectory;
+    image.identifier = Posters::boardId;
+    if (graphicsAccess(GpuMode::full, true, Posters::issuer, image) != GraphicsAccess::metal ||
+        graphicsAccess(GpuMode::services, true, Posters::issuer, image) != GraphicsAccess::pixels) return false;
+    image.identifier = Posters::springId;
+    image.cdHash = Posters::springHash;
+    constexpr auto spring = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+    if (graphicsAccess(GpuMode::services, true, spring, image) != GraphicsAccess::pixels) return false;
+    image.cdHash[0] ^= 1;
+    if (graphicsAccess(GpuMode::services, true, spring, image) != GraphicsAccess::none) return false;
+    for (const auto& ext : codesign::systemExtensions) {
+        auto path = std::string(codesign::extensionRoot) + std::string(ext.executable) + ".appex/" +
+                    std::string(ext.executable);
+        image.identifier = ext.identifier;
+        image.cdHash = ext.hash;
+        const bool selected = ext.executable == "MercuryPosterExtension" || ext.executable == "CollectionsPoster";
+        if (graphicsAccess(GpuMode::services, true, path, image) !=
+            (selected ? GraphicsAccess::metal : GraphicsAccess::none)) return false;
+        image.cdHash[0] ^= 1;
+        if (graphicsAccess(GpuMode::services, true, path, image) != GraphicsAccess::none) return false;
+        image.serviceProxy = true;
+        if (graphicsAccess(GpuMode::full, false, path, image) != GraphicsAccess::none) return false;
+        image.serviceProxy = false;
+    }
     paths.systemWidget = true;
     if (!paths.managedImage() || paths.systemService || paths.systemApplication || paths.foregroundApplication)
         return false;
@@ -1251,7 +1294,7 @@ static bool checkBootOwners() {
         pool->removeIdentity(directory, i);
         if (pool->identityFor(directory, i)) return false;
     }
-    for (unsigned i = 1; i < BootMemory::ownerLimit; ++i) {
+    for (unsigned i = 1; i < BootMemory::identityLimit; ++i) {
         auto entry = pool->identityFor(pool->owners[i], 0, true);
         if (!entry || entry->present || entry->bytes[0]) return false;
         entry->present = true;
@@ -2137,6 +2180,43 @@ static bool checkBootWorkers() {
            WaitForSingleObject(second.get(), 0) == WAIT_OBJECT_0;
 }
 
+static bool checkFileSandboxEntitlements(const auto& makePair, const auto& makeBlob) {
+    using namespace iuwp::codesign;
+    constexpr std::string_view manager = "com.apple.private.security.container-manager";
+    constexpr std::string_view alternate = "com.apple.private.sandbox.container-manager";
+    constexpr std::string_view noSandbox = "com.apple.private.security.no-sandbox";
+    constexpr std::string_view appData = "com.apple.private.security.storage.AppDataContainers";
+    constexpr auto ro = "com.apple.security.temporary-exception.files.absolute-path.read-only";
+    constexpr auto rw = "com.apple.security.temporary-exception.files.absolute-path.read-write";
+    auto rejected = [](const auto& blob) {
+        auto grants = fileSandboxEntitlements(blob);
+        return !grants.manager && !grants.bypass && grants.read.empty() && grants.write.empty();
+    };
+    for (auto key : {manager, alternate, noSandbox, appData}) {
+        auto grants = fileSandboxEntitlements(makeDerBooleanBlob(key, true));
+        if (!grants.bypass || grants.manager != (key == manager || key == alternate) ||
+            !rejected(makeDerBooleanBlob(key, false))) return false;
+    }
+    auto read = makePair(ro, 0x30, {12, 1, '/', 12, 4, '/', 'v', 'a', 'r'});
+    auto write = makePair(rw, 0x30, {12, 3, '/', 0xc3, 0xa9});
+    auto yes = makePair(manager, 1, {0xff});
+    auto blob = makeBlob({read, write, makePair("other", 1, {0xff})});
+    auto grants = fileSandboxEntitlements(blob);
+    if (grants.manager || grants.bypass || grants.read != std::vector<std::string>{"/", "/var"} ||
+        grants.write != std::vector<std::string>{"/\xc3\xa9"}) return false;
+    for (size_t i = 0; i < blob.size(); ++i)
+        if (!rejected(iuwp::Bytes(blob).first(i))) return false;
+    blob[0] ^= 1;
+    if (!rejected(blob)) return false;
+    // An invalid second field must also discard an earlier privilege.
+    for (auto& bad : {yes, makePair(appData, 1, {1}), makePair(noSandbox, 2, {0xff}),
+                      makePair(ro, 0x0c, {'/'}), makePair(ro, 0x30, {2, 1, 1}),
+                      makePair(ro, 0x30, {12, 2, '/'}), makePair(rw, 0x30, {12, 1, 'x'}),
+                      makePair(rw, 0x30, {12, 2, '/', 0}), makePair(rw, 0x30, {12, 2, '/', 0xff})})
+        if (!rejected(makeBlob({yes, bad}))) return false;
+    return rejected(makeBlob({read, read}));
+}
+
 static bool checkBooleanEntitlementsSinglePass() {
     using namespace iuwp::codesign;
     auto pushDer = [](std::vector<uint8_t>& out, uint8_t tag, const std::vector<uint8_t>& payload) {
@@ -2184,7 +2264,7 @@ static bool checkBooleanEntitlementsSinglePass() {
     trunc.pop_back();
     auto r4 = booleanEntitlementsFromBlob(iuwp::Bytes(trunc), names);
     if (r4[0] || r4[1] || r4[2]) return false;
-    return true;
+    return checkFileSandboxEntitlements(makePair, makeBlob);
 }
 
 // Opt-in offline check of real, unmodified 24C69 app images on a prepared volume.

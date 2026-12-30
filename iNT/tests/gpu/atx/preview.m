@@ -132,14 +132,23 @@ static void *decodePreview(void *image, id type) {
 
 int main(void) {
     @autoreleasepool {
+#ifdef IUWP_CPU_PREVIEW
+        const _Bool cpu = 1;
+#else
+        const _Bool cpu = 0;
+#endif
         id device = MTLCreateSystemDefaultDevice();
-        if (!device) return 1;
+        if (cpu ? device != 0 : !device) return 1;
+        if (cpu) {
+            printf("poster CPU device=nil\n");
+            fflush(0);
+        }
         if (!dlopen("/System/Library/PrivateFrameworks/UIKitCore.framework/UIKitCore", 2) ||
             !dlopen("/System/Library/PrivateFrameworks/PosterBoard.framework/PosterBoard", 1) ||
             !dlopen("/System/Library/PrivateFrameworks/PosterUIFoundation.framework/PosterUIFoundation", 1)) return 2;
-        id type = [[objc_getClass("PUIImageOnDiskFormat") defaultFormat] typeIdentifier];
+        id type = cpu ? 0 : [[objc_getClass("PUIImageOnDiskFormat") defaultFormat] typeIdentifier];
         id builder = [objc_getClass("PBFHomeScreenPreviewImageBuilder") new];
-        if (![type isEqualToString:@"com.apple.atx"] || !builder) return 3;
+        if ((!cpu && ![type isEqualToString:@"com.apple.atx"]) || !builder) return 3;
         int failures = 0;
         for (unsigned scale = 1; scale <= maxScale; ++scale) {
             id root = pattern();
@@ -157,16 +166,20 @@ int main(void) {
             }
             void *image = [preview CGImage];
             if (!check(image, scale, "UIKit")) failures |= 1;
-            void *decoded = image ? decodePreview(image, type) : 0;
-            if (!check(decoded, scale, "ATX")) failures |= 2;
-            if (decoded) CGImageRelease(decoded);
+            // The standalone CPU case verifies the view itself. The Metal
+            // case also exercises ATX and presents the decoded pixels.
+            if (!cpu) {
+                void *decoded = image ? decodePreview(image, type) : 0;
+                if (!check(decoded, scale, "ATX")) failures |= 2;
+                if (decoded) CGImageRelease(decoded);
+            }
             [root release];
             fflush(0);
         }
         [builder release];
         [device release];
         if (failures) return 10 + failures;
-        if (iuwp_submit_metal(pixels, width * maxScale, height * maxScale, width * maxScale * 4)) return 4;
+        if (!cpu && iuwp_submit_metal(pixels, width * maxScale, height * maxScale, width * maxScale * 4)) return 4;
     }
     return 0;
 }

@@ -113,6 +113,7 @@ private:
         }
     };
     struct State {
+        std::array<uint8_t, 16> mainUuid{};
         std::deque<File> files;
         std::map<uint64_t, Mapping> mappings;
         std::map<std::string, uint64_t, std::less<>> names;
@@ -145,6 +146,7 @@ private:
             header.get<uint32_t>(mappingOffset) < imagesCount + 4)
             throw std::runtime_error("expected modern ARM64 dyld shared cache");
         auto id = header.get<std::array<uint8_t, 16>>(uuid);
+        if (!expected) state->mainUuid = id;
         if (expected && std::memcmp(id.data(), expected->uuid, id.size()))
             throw std::runtime_error("dyld subcache UUID mismatch");
         auto offset = header.get<uint32_t>(mapSlideOffset);
@@ -350,6 +352,7 @@ public:
     }
 
     uint64_t base() const { return state->first; }
+    const auto& mainUuid() const { return state->mainUuid; }
     uint64_t end() const { return state->limit; }
     struct ImmutableRange {
         HANDLE file;

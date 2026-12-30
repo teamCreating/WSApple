@@ -98,6 +98,9 @@ private:
     };
     std::map<uint32_t, Entry> entries;
     std::shared_ptr<gpu::Client> graphics;
+    // A CPU compositor may lock an imported, GPU-dirty backing. This client
+    // can only synchronize those pixels, never bind a texture or take a ticket.
+    std::shared_ptr<gpu::Client> surfaceSync;
     std::map<uint32_t, std::shared_ptr<Shared>> attachments;
     // Standalone apps have a task-local command client, no broker keys or
     // shared sections. Keep a single resident target per private IOSurface.
@@ -118,12 +121,13 @@ private:
     // the initial CPU contents need a transfer; resident draws stay on the GPU.
     bool transfer(Header& h, bool upload) const {
         if (!h.gpuKey || (!upload && !h.gpuDirty)) return true;
-        if (!graphics) return false;
+        const auto& client = graphics ? graphics : surfaceSync;
+        if (!client) return false;
         const auto& p = h.layout;
         gpu::Request q{upload ? gpu::upload : gpu::download, 0, 0, p.width, p.height};
         q.key = h.gpuKey;
         auto pixels = reinterpret_cast<uint8_t*>(&h) + 2 * page + p.offset;
-        if (!graphics->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
+        if (!client->command(q, {}, {pixels, p.allocSize - p.offset}, p.stride).result) return false;
         h.gpuDirty = false;
         return true;
     }
@@ -252,9 +256,10 @@ public:
     IOSurfaceStore& operator=(const IOSurfaceStore&) = delete;
 
     void enableMetal(std::shared_ptr<gpu::Client> client) { graphics = std::move(client); }
+    void enableSurfaceSync(std::shared_ptr<gpu::Client> client) { surfaceSync = std::move(client); }
     uint32_t localGpuCommand(const GpuCommand& submit, uint32_t op, uint32_t a, uint32_t b,
                              std::span<const uint8_t> data, uint32_t w, uint32_t h, std::span<uint8_t> pixels) {
-        if (!submit || graphics) return 0;
+        if (!submit || graphics || surfaceSync) return 0;
         if (op == IuwpSurfaceAttachment) {
             if ((b && b != IUWP_GPU_SURFACE_SRGB) || !data.empty() || !pixels.empty() ||
                 validateScanout(a, w, h, size_t(w) * 4)) return 0;

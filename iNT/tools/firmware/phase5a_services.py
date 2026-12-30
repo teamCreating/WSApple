@@ -45,7 +45,11 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "PowerlogHelperdOperators", "PowerlogLiteOperators",
     # PhotosFormats initializes Tungsten from its bundled default.metallib.
     "Tungsten",
-))
+)) + (
+    # Model I/O discovers USD plug-ins, shaders and MaterialX libraries on OS.
+    # Keep the sibling dylib links out of the regular-file inventory.
+    "usr/lib/usd/usd", "usr/lib/usd/libraries",
+)
 
 
 def driver_plists(names):
@@ -315,6 +319,19 @@ def extract(args, volume, dest, paths, *, required=False):
     return missing
 
 
+def missing_files(root, paths):
+    """Group absent files by firmware volume, including gaps in an existing tree."""
+    groups = defaultdict(set)
+    for path in sorted(paths):
+        volume, mount, relative = location(path)
+        dest = root / mount / relative
+        if not dest.resolve().is_relative_to(root):
+            raise ValueError(f"Path outside boot root: {path}")
+        if not dest.is_file():
+            groups[volume, mount].add(relative)
+    return groups
+
+
 def populate(args):
     root = args.root.resolve(strict=True)
     with tempfile.TemporaryDirectory() as tmp:
@@ -323,7 +340,6 @@ def populate(args):
             if (Path(tmp) / name).read_bytes() != (root / name).read_bytes():
                 raise ValueError(f"Firmware mismatch: {name}")
     database = plistlib.loads((root / DATABASE).read_bytes())
-    groups = defaultdict(set)
     jobs = list(programs(database, args.launch_daemon, extensions_only=args.extensions_only,
                          daemons_only=args.daemons_only))
     full = not (args.launch_daemon or args.extensions_only or args.daemons_only)
@@ -383,15 +399,8 @@ def populate(args):
                 pending.append(directory[1:])
         extract(args, "OS", root, pending, required=True)
         metadata.update((f"{ZONEINFO}/+VERSION", f"{ZONEINFO}/America/Los_Angeles"))
-    for path in sorted(paths | metadata):
-        volume, mount, relative = location(path)
-        dest = root / mount / relative
-        if not dest.resolve().is_relative_to(root):
-            raise ValueError(f"Path outside boot root: {path}")
-        if not dest.is_file():
-            groups[volume, mount].add(relative)
     missing = set()
-    for (volume, mount), pending in groups.items():
+    for (volume, mount), pending in missing_files(root, paths | metadata).items():
         absent = extract(args, volume, root / mount, sorted(pending))
         # launchd also uses unprefixed paths for overlaid Cryptex services.
         if volume == "OS":

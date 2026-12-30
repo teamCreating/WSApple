@@ -3795,6 +3795,73 @@ static void checkPolicySession(const Image& image, Bytes bytes) {
     }
 }
 
+static void checkLargeReservation(const wchar_t* cacheFile, Bytes program) {
+    using namespace idroid::darwin;
+    using namespace idroid::gen;
+    auto image = parse(program);
+    image.viaDyld = true; // Use the system image's 1 GiB address budget.
+    image.cache = std::make_shared<SharedCache>(cacheFile);
+    struct Probe : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        uint64_t mapped = 0, unmapped = 0;
+        void map(uint64_t base, uint64_t length, unsigned prot, Bytes data) override {
+            require(length <= maxMapped);
+            mapped += length;
+            WindowsMemory::map(base, length, prot, data);
+        }
+        void unmap(uint64_t base, uint64_t length) override {
+            unmapped += length;
+            WindowsMemory::unmap(base, length);
+        }
+    } memory(image);
+    Process process(memory);
+    process.load(image, program, {});
+    memory.mapped = memory.unmapped = 0;
+    constexpr uint64_t arena = 384ull << 20, remaining = (1ull << 30) - arena;
+    constexpr unsigned flags = MAP_PRIVATE_ | MAP_ANON_;
+    auto expectError = [](Result r, uint64_t error) { require(r.error && r.value == error); };
+    for (unsigned prot : {1u, 3u})
+        expectError(process.syscall(B_mmap, {0, maxMapped + kPage, prot, flags, UINT64_MAX}), EINVAL_);
+    expectError(process.syscall(B_mmap, {0, arena, 0, MAP_SHARED_ | MAP_ANON_, UINT64_MAX}), EINVAL_);
+    expectError(process.syscall(B_mmap, {0, arena, 0, flags, UINT64_MAX, kPage}), EINVAL_);
+    auto reserve = [&](uint64_t size) { return process.syscall(B_mmap, {0, size, 0, flags, UINT64_MAX}); };
+    expectError(reserve((1ull << 30) + kPage), EINVAL_);
+    const auto allocation = reserve(arena);
+    require(!allocation.error && !memory.mapped);
+    const auto base = allocation.value, mid = base + arena / 2, last = base + arena - kPage;
+    // The image and its stack already occupy part of the address budget.
+    expectError(reserve(remaining), ENOMEM_);
+    require(process.pageProtection(mid) == 0 && !process.pageIn(mid, 1));
+    expectError(process.syscall(B_mprotect, {mid + 1, kPage, 3}), EINVAL_);
+    expectError(process.syscall(B_mprotect, {mid, kPage, 5}), EACCES_);
+    require(!process.syscall(B_munmap, {last, kPage}).error && !memory.unmapped);
+    expectError(process.syscall(B_mprotect, {last - kPage, 2 * kPage, 3}), ENOMEM_);
+    require(!memory.mapped && process.pageProtection(last - kPage) == 0);
+
+    require(!process.syscall(B_mprotect, {mid, kPage, 3}).error && memory.mapped == kPage);
+    const uint32_t marker = 0x1234abcd;
+    memory.write(mid, &marker, sizeof marker);
+    // Only the two uncommitted neighbours should be mapped in this mixed run.
+    require(!process.syscall(B_mprotect, {mid - kPage, 3 * kPage, 1}).error);
+    for (auto p : {mid - kPage, mid, mid + kPage}) require(process.pageProtection(p) == 1);
+    require(!process.syscall(B_mprotect, {mid, kPage, 0}).error);
+    require(!process.syscall(B_mprotect, {mid, kPage, 3}).error && memory.mapped == 3 * kPage);
+    uint32_t value = 0;
+    memory.read(mid, &value, sizeof value);
+    require(value == marker);
+    memory.read(mid + kPage, &value, sizeof value);
+    require(value == 0);
+    expectError(process.syscall(B_munmap, {base, arena}), ENOMEM_);
+    require(!memory.unmapped && process.pageProtection(mid) == 3);
+    require(!process.syscall(B_munmap, {mid, kPage}).error && memory.unmapped == kPage);
+    require(!process.syscall(B_munmap, {base, mid - base}).error);
+    require(!process.syscall(B_munmap, {mid + kPage, last - mid - kPage}).error);
+    require(memory.unmapped == 3 * kPage);
+    const auto retry = reserve(remaining);
+    require(!retry.error && !process.syscall(B_munmap, {retry.value, remaining}).error);
+    require(memory.mapped == 3 * kPage && memory.unmapped == 3 * kPage);
+}
+
 static void checkImmutableRanges() {
     using namespace ioswine::dsc;
     constexpr uint64_t base = 0x180000000ull;
@@ -3865,6 +3932,7 @@ static void checkImmutableRanges() {
     // An early worker with no inherited index must still use the private parser.
     std::ifstream input("build/hello", std::ios::binary);
     std::vector<uint8_t> program(std::istreambuf_iterator<char>{input}, {});
+    checkLargeReservation(file, program);
     auto table = std::make_shared<system_process::Table>();
     auto load = [&](bool init, bool precreated, bool shared) {
         struct ChildMemory : WindowsMemory {
@@ -4125,6 +4193,218 @@ static void checkProtectionRanges(const Image& image, Bytes bytes, bool measure)
     require(!process.syscall(B_munmap, {last + 3 * kPage, 245 * kPage}).error);
 }
 
+static void checkFileExtensions(const Image& image, Bytes bytes) {
+    namespace fs = std::filesystem;
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    struct App : WindowsMemory {
+        Process process;
+        uint64_t page;
+        bool supportsChildWait() const override { return true; }
+        App(const Image& image, Bytes bytes, const Mounts& paths) : WindowsMemory(image), process(*this) {
+            process.load(image, bytes, {}, paths);
+            auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+            require(!buf.error);
+            page = buf.value;
+            write(page, "Sandbox", 8);
+        }
+        Result call(uint64_t op, std::initializer_list<uint64_t> args) {
+            write(page + 64, args.begin(), args.size() * sizeof(uint64_t));
+            return process.syscall(B___mac_syscall, {page, op, page + 64});
+        }
+        std::string issue(const std::string& path, bool writable, uint64_t error = 0,
+                          uint32_t pid = 0, uint32_t version = 0, const char* cls = nullptr) {
+            auto name = cls ? cls : writable ? "com.apple.app-sandbox.read-write" : "com.apple.app-sandbox.read";
+            write(page + 128, name, std::strlen(name) + 1);
+            write(page + 256, path.c_str(), path.size() + 1);
+            auto r = call(5, {page + 128, 0, page + 256, pid ? 0x30000u : 0u, page + 2048, pid, version});
+            require(r.error == bool(error) && r.value == error);
+            if (error) return {};
+            std::array<char, 2048> text{};
+            read(page + 2048, text.data(), text.size());
+            require(text[0] && std::ranges::find(text, '\0') != text.end());
+            return text.data();
+        }
+        uint64_t consume(const std::string& token, uint64_t error = 0) {
+            write(page + 2048, token.c_str(), token.size() + 1);
+            auto r = call(6, {page + 2048, token.size() + 1, page + 128});
+            require(r.error == bool(error) && r.value == error);
+            uint64_t handle{};
+            if (!error) read(page + 128, &handle, sizeof handle);
+            require(bool(handle) != bool(error));
+            return handle;
+        }
+        void expectContainer(std::string_view container) {
+            uint64_t expected[2]{2, 2};
+            write(page + 128, expected, sizeof expected);
+            require(!call(0x43, {page + 128, page + 136}).error);
+            read(page + 128, expected, sizeof expected);
+            require(expected[0] == !container.empty() && !expected[1]);
+            if (!container.empty()) {
+                require(!call(4, {process.syscall(B_getpid, {}).value, 0, page + 256, 512}).error);
+                char path[512]{};
+                read(page + 256, path, sizeof path);
+                require(path == container);
+            }
+        }
+        void check(const char* operation, const std::string& path, bool denied, uint64_t error = 0) {
+            write(page + 256, path.c_str(), path.size() + 1);
+            write(page + 1408, operation, std::strlen(operation) + 1);
+            auto r = call(2, {page + 128, 0, page + 1408, 0x10001, page + 256});
+            require(r.error == bool(error) && r.value == error);
+            if (error) return;
+            uint64_t result = 2;
+            read(page + 128, &result, sizeof result);
+            require(result == denied);
+        }
+        void probe(const std::string& path, uint32_t flags, uint64_t error = 0) {
+            write(page + 256, path.c_str(), path.size() + 1);
+            auto fd = process.syscall(B_open, {page + 256, flags, 0600});
+            require(fd.error == bool(error));
+            if (fd.error) require(fd.value == error);
+            else require(!process.syscall(B_close, {fd.value}).error);
+        }
+    };
+    const auto root = fs::absolute("build") / ("file-extension-" + std::to_string(GetCurrentProcessId()) +
+                                              "-" + std::to_string(GetTickCount64()));
+    require(fs::create_directory(root));
+    Mounts paths;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemChildren = std::make_shared<system_process::Table>();
+    paths.systemParent = 1;
+    paths.systemPid = 80;
+    paths.systemAuditVersion = 96;
+    paths.credentials = {501, 501, 1, {501}};
+    const auto first = std::string(mobile::mobileContainers) + "00000000-0000-0000-0000-000000000001";
+    const auto second = std::string(mobile::mobileContainers) + "00000000-0000-0000-0000-000000000002";
+    for (auto& path : {first, second})
+        require(fs::create_directories(root / path.substr(sizeof("/private/") - 1)));
+    const auto file = first + "/test;data", sibling = file + "-other";
+    paths.sandboxContainer = first;
+    std::string ro, rw, targeted;
+    // Native guest mappings use fixed addresses. Preserve the session Table
+    // while each independently loaded Process owns the address space in turn.
+    {
+        App issuer(image, bytes, paths);
+        issuer.probe(file, O_RDWR_ | O_CREAT_ | O_EXCL_);
+        issuer.probe(sibling, O_RDWR_ | O_CREAT_ | O_EXCL_);
+        issuer.issue("/", true, EACCES_);
+        issuer.issue("/var/mobile/Containers/Data/Application", false, EACCES_);
+        issuer.issue("/var/mobile/containers/data/application", false, EACCES_);
+        issuer.issue(first, true, EPERM_, 0, 0, "com.apple.sandbox.container");
+        require(issuer.call(0x42, {0, 0, issuer.page + 256}).value == EPERM_);
+        issuer.issue(second, false, EACCES_);
+        issuer.issue(first + "/missing", false, ENOENT_);
+        issuer.issue(file, false, ESRCH_, 80, 97);
+        ro = issuer.issue(file, false);
+        rw = issuer.issue(file, true);
+        targeted = issuer.issue(file, false, 0, 80, 96);
+        auto handle = issuer.consume(targeted);
+        require(!issuer.call(7, {handle, 0, 0}).error);
+    }
+    paths.systemAuditVersion++;
+    {
+        App replacement(image, bytes, paths);
+        replacement.consume(targeted, EINVAL_);
+    }
+    paths.systemPid++;
+    paths.sandboxContainer = second;
+    {
+        App peer(image, bytes, paths);
+        peer.expectContainer(second);
+        peer.check("file-test-existence", "/Applications", true, EPERM_);
+        peer.check("file-test-existence", "/missing/../Applications/Example.app", true, EPERM_);
+        peer.check("file-test-existence", "/Applications-other", false);
+        peer.check("file-read-metadata", file, true);
+        peer.check("file-read-data", second + "/Documents", false);
+        peer.probe(file, O_RDONLY_, EACCES_);
+        peer.issue(file, true, EACCES_);
+        peer.consume(targeted, EINVAL_);
+        peer.consume("not an extension", EINVAL_);
+        peer.consume(std::string(2048, 'x'), EINVAL_);
+        peer.consume(ro + "-other", EINVAL_);
+        auto forged = ro;
+        forged.insert(forged.find(".read;") + 5, "-write");
+        peer.consume(forged, EINVAL_);
+        auto read = peer.consume(ro);
+        peer.check("file-read-data", file, false);
+        peer.check("file-write-create", file, true);
+        peer.probe(file.substr(8), O_RDONLY_); // /var alias
+        peer.probe(sibling, O_RDONLY_, EACCES_);
+        peer.probe(file, O_RDWR_, EACCES_);
+        peer.issue(file, true, EACCES_);
+        auto write = peer.consume(rw);
+        peer.check("file-write-data", file, false);
+        peer.probe(file, O_RDWR_);
+        require(!peer.call(7, {write, 0, 0}).error);
+        require(peer.call(7, {write, 0, 0}).value == EINVAL_);
+        peer.probe(file, O_RDWR_, EACCES_);
+        peer.probe(file, O_RDONLY_);
+        // The release ABI only reads one word, even at a page boundary.
+        peer.write(peer.page + kPage - 8, &read, 8);
+        require(!peer.process.syscall(B___mac_syscall, {peer.page, 7, peer.page + kPage - 8}).error);
+        peer.probe(file, O_RDONLY_, EACCES_);
+        // iDroid file tokens are reusable. Each redemption owns a distinct slot.
+        uint64_t last = 0;
+        for (int i = 0; i < 256; ++i) {
+            auto next = peer.consume(ro);
+            require(next > last);
+            last = next;
+        }
+        peer.consume(ro, ENOSPC_);
+        require(!peer.call(7, {last, 0, 0}).error && peer.consume(ro) > last);
+    }
+    paths.systemChildren = std::make_shared<system_process::Table>();
+    {
+        App otherSession(image, bytes, paths);
+        otherSession.consume(rw, EINVAL_);
+        otherSession.probe(file, O_RDONLY_, EACCES_);
+    }
+    {
+        Files files;
+        files.mount(paths);
+        files.addSandboxException("/var/mobile/Containers/Data/Application/", false);
+        require(!files.sandboxCheck(file, false, false).value && files.sandboxCheck(file, true, false).value);
+        files.addSandboxException("/", true);
+        require(!files.sandboxCheck(file, true, false).value);
+        require(files.sandboxCheck("/var/keybags", false, false).value);
+        require(files.sandboxCheck("/var/Keychains/test", false, false).value);
+        files.mount(paths);
+        require(files.sandboxCheck(file, false, false).value);
+    }
+    paths.sandboxContainer.clear();
+    std::string own, extra;
+    {
+        auto manager = paths;
+        manager.executableName = "/usr/libexec/containermanagerd";
+        manager.signing.flags = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        App issuer(image, bytes, manager);
+        issuer.expectContainer({});
+        own = issuer.issue("/.nofollow" + first, true, 0, 81, 97, "com.apple.sandbox.container");
+        extra = issuer.issue(second, true, 0, 81, 97, "com.apple.sandbox.container");
+        issuer.write(issuer.page + 256, first.c_str(), first.size() + 1);
+        require(issuer.call(0x42, {81, 98, issuer.page + 256}).value == ESRCH_);
+        require(!issuer.call(0x42, {81, 97, issuer.page + 256}).error);
+        issuer.expectContainer(first);
+    }
+    {
+        App client(image, bytes, paths);
+        client.expectContainer({});
+        auto handle = client.consume(own);
+        client.expectContainer(first);
+        require(!client.call(7, {handle}).error);
+        client.expectContainer(first);
+        client.probe(second, O_RDONLY_ | O_DIRECTORY_, EACCES_);
+        auto extension = client.consume(extra);
+        client.probe(second, O_RDONLY_ | O_DIRECTORY_);
+        client.expectContainer(first);
+        require(!client.call(7, {extension}).error);
+        client.probe(second, O_RDONLY_ | O_DIRECTORY_, EACCES_);
+    }
+    fs::remove_all(root);
+}
+
 static void checkTccExtensions() {
     using namespace system_process;
     constexpr auto name = "com.apple.tcc.kTCCServiceAddressBook";
@@ -4156,6 +4436,16 @@ static void checkTccExtensions() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--reservations") {
+        checkImmutableRanges();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--file-extensions") {
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+        checkFileExtensions(parse(bytes), bytes);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--system-override") {
         std::ifstream input("build/hello", std::ios::binary);
         std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
@@ -4476,6 +4766,7 @@ int main(int argc, char** argv) {
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
     checkSystemOverride(image, bytes);
+    checkFileExtensions(image, bytes);
     checkAllMemoryLimits(image, bytes);
     for (int pass = 0; pass < 2; ++pass) {
         WindowsMemory memory(image);

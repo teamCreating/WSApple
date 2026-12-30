@@ -19,6 +19,7 @@
 #include <atomic>
 #include <chrono>
 #include <new>
+#include <optional>
 #include <psapi.h>
 #include <set>
 #include <span>
@@ -66,21 +67,28 @@ inline bool bootMetrics() {
     return enabled;
 }
 
-// Keep the software scanout diagnostic local to backboardd. Removing
-// the entire bridge also removes Metal from offscreen clients such as
-// PosterBoard, whose gallery requires a real device and command queue.
+// Sample the legacy host override at panel startup. Startup carries the
+// decision through xpcproxy and SETEXEC without forwarding an environment key.
 inline bool cpuCompositorRequested() {
     wchar_t value[2]{};
     return GetEnvironmentVariableW(L"IUWP_BOOT_CPU_COMPOSITOR", value, 2) == 1 && value[0] == L'1';
 }
-inline bool softwareCompositor(std::string_view path) {
-    return path == "/usr/libexec/backboardd" && cpuCompositorRequested();
+inline std::optional<GpuMode> parseGpuMode(std::wstring_view value) {
+    if (value == L"full") return GpuMode::full;
+    if (value == L"apps") return GpuMode::apps;
+    if (value == L"services") return GpuMode::services;
+    return {};
 }
-inline void forwardCompositorOption(std::wstring& environment, bool proxy) {
-    if (proxy && cpuCompositorRequested()) {
-        environment += L"IUWP_BOOT_CPU_COMPOSITOR=1";
-        environment.push_back(0);
+inline const char* gpuModeName(GpuMode mode) {
+    switch (mode) {
+        case GpuMode::full: return "full";
+        case GpuMode::apps: return "apps";
+        case GpuMode::services: return "services";
     }
+    return nullptr;
+}
+inline bool useCpuCompositor(GpuMode mode, bool available) {
+    return !available || mode != GpuMode::full || cpuCompositorRequested();
 }
 
 // Per lsd image, never a source for guest file or index lookups. Reopening
@@ -391,6 +399,8 @@ struct Startup {
     uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
     uint64_t fileWake = 0, persistWake = 0;
     gpu::Handles graphics{};
+    GpuMode gpuMode = GpuMode::full;
+    uint32_t cpuCompositor = 0;
     uint64_t entryMapping = 0;
     uint32_t entryLength = 0, entryProtection = 0;
     uint64_t instructions, bootstrapInput = 0, bootstrapOutput = 0, executable = 0, trustMapping = 0;
@@ -953,6 +963,29 @@ struct PosterDirectory {
     }
 };
 
+// A proxy has no guest device. Re-evaluate the authenticated image after
+// exec, including a service launched under a different name by xpcproxy.
+enum class GraphicsAccess { none, pixels, metal };
+inline GraphicsAccess graphicsAccess(GpuMode mode, bool cpuCompositor, std::string_view path,
+                                     const Mounts::Signing& signing) {
+    using enum GraphicsAccess;
+    if (signing.serviceProxy || !(signing.flags & codesign::bootStatusPlatform)) return none;
+    const bool compositor = path == "/usr/libexec/backboardd";
+    if (compositor && (cpuCompositor || mode != GpuMode::full))
+        return signing.identifier == "com.apple.backboardd" ? pixels : none;
+    if (mode == GpuMode::full) return metal;
+    // iNT does not ship iDroid's Camera2 ISP provider.
+    if (mode == GpuMode::apps) return path == "/usr/libexec/cameracaptured" ? none : metal;
+    if (mode != GpuMode::services) return none;
+    if (auto ext = PosterDirectory::provider(path, signing);
+        ext && (ext->executable == "MercuryPosterExtension" || ext->executable == "CollectionsPoster"))
+        return metal;
+    if (PosterDirectory::snapshotIssuer(path, signing) ||
+        (path == PosterDirectory::issuer && signing.identifier == PosterDirectory::boardId))
+        return pixels;
+    return none;
+}
+
 // Separate from TCC. FileLock protects pending tokens in the session.
 struct PosterTransfers {
     using Token = TccTransfers::Token;
@@ -1400,6 +1433,17 @@ struct BootWorkers {
     }
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
+    // A peer's sandbox_set_container_path_for_audit_token takes effect on
+    // its next kernel entry. Only a change requires the boot memory lock.
+    struct ContainerUpdate {
+        uint32_t revision, pid, version;
+        std::array<char, 128> path;
+    };
+    ContainerUpdate containers[capacity]{};
+    ContainerUpdate* containerSlot(uint32_t pid) {
+        auto count = suspendCounter(pid);
+        return count ? &containers[count - suspendCount] : nullptr;
+    }
     IdleExitSlot idle[capacity]{};
     // Accessed under BootMemory::Lock. The guest PID tags each record so a
     // late set, reap or exec cannot expose the old limits to a reused slot.
@@ -1658,6 +1702,7 @@ class Table {
         BootMemory memory;
         BootWorkers workers;
         TccTransfers tcc;
+        file_extensions::Key fileExtensionKey;
         PosterTransfers posters;
         KeyboardTransfers keyboards;
     };
@@ -1693,6 +1738,8 @@ public:
     KinfoProc64 initInfo{};
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
+    GpuMode gpuMode = GpuMode::full;
+    bool cpuCompositor = false;
     static constexpr uint32_t initAuditVersion = 1;
     static constexpr uint32_t defaultProcessLimit = 9; // Init plus all live descendants.
     static constexpr uint32_t maximumProcessLimit = BootWorkers::capacity;
@@ -1724,6 +1771,8 @@ public:
         if (nested) return;
         boot->counters = {1, initAuditVersion, processLimit};
         boot->session = BootSession::create();
+        if (!randomBytes(boot->fileExtensionKey.data(), ULONG(boot->fileExtensionKey.size())))
+            throw std::runtime_error("cannot initialize sandbox file extensions");
         boot->workers.waitKey = BootSession::create().uuid;
         job.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION config{};
@@ -1915,6 +1964,22 @@ public:
     std::shared_ptr<BootMemory> sharedMemory() const { return {boot, &boot->memory}; }
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     TccTransfers& tccTransfers() { return boot->tcc; } // Requires BootMemory::Lock.
+    const file_extensions::Key& fileExtensionKey() const { return boot->fileExtensionKey; }
+    BootWorkers::ContainerUpdate* containerSlot(uint32_t pid) { return boot->workers.containerSlot(pid); }
+    Result assignContainer(uint32_t pid, uint32_t version, std::string_view path) {
+        using namespace idroid::darwin;
+        BootMemory::Lock lock(boot->memory, 100);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto slot = containerSlot(pid);
+        if (!slot) return {ESRCH_, true};
+        if (path.size() >= slot->path.size()) return {ENAMETOOLONG_, true};
+        slot->pid = pid;
+        slot->version = version;
+        path.copy(slot->path.data(), path.size());
+        slot->path[path.size()] = 0;
+        std::atomic_ref(slot->revision).fetch_add(1);
+        return {0};
+    }
     PosterTransfers& posterTransfers() { return boot->posters; } // Requires BootMemory::Lock.
     KeyboardTransfers& keyboardTransfers() { return boot->keyboards; } // Requires BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
@@ -2327,9 +2392,15 @@ public:
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
         Handle panelWriter;
         std::array<gpu::Handle, 4> gpuHandles;
+        if (!application) {
+            state.gpuMode = gpuMode;
+            state.cpuCompositor = cpuCompositor;
+        }
         if (graphics && !application && state.parent == 1 && (state.systemService || state.systemApplication)) {
-            if (!softwareCompositor(guest)) gpuHandles = graphics->inherit(state.graphics);
-            else if (trace) std::fprintf(stderr, " compositor=software");
+            if (proxy || graphicsAccess(gpuMode, cpuCompositor, guest, signing) != GraphicsAccess::none)
+                gpuHandles = graphics->inherit(state.graphics);
+            if (trace && cpuCompositor && guest == "/usr/libexec/backboardd")
+                std::fprintf(stderr, " compositor=software");
         }
         if (panel && panel->handle() && (proxy || (state.systemService && guest == "/usr/libexec/backboardd"))) {
             panelWriter = duplicate(panel->handle());
@@ -2475,9 +2546,6 @@ public:
         std::wstring environment = L"SystemRoot=";
         environment += system;
         environment.push_back(0);
-        // A service proxy's destination becomes known only at SETEXEC.
-        // Pass the host option separately from the guest environment.
-        forwardCompositorOption(environment, proxy);
 
         if (state.systemService && state.parent == 1 && !application && limit() > 64 && bootCpuHeadroom()) {
             environment += L"IUWP_BOOT_CPU_HEADROOM=1";

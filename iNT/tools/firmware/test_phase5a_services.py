@@ -1,11 +1,35 @@
+from pathlib import Path
+import tempfile
 import unittest
 
-from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, launch_plists,
-                              framework_models, location, programs, resources, safari_resources, service_tree_files,
-                              supporting_files)
+from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, framework_models,
+                              launch_plists, location, missing_files, programs, resources, safari_resources,
+                              service_tree_files, supporting_files)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_usd_resources_fill_existing_os_tree_without_dylib_links(self):
+        paths = ["usr/lib/usd/usd/plugInfo.json",
+                 "usr/lib/usd/usd/glf/resources/plugInfo.json",
+                 "usr/lib/usd/usd/glf/resources/shaders/pcfShader.glslfx",
+                 "usr/lib/usd/libraries/bxdf/standard_surface.mtlx"]
+        files = list(service_tree_files(paths))
+        self.assertEqual(files, ["/" + path for path in paths])
+        for invalid in ("usr/lib/usd/libusd.dylib", "usr/lib/usd/libraries.bak/test.mtlx",
+                        "usr/lib/usd/usd/../libusd.dylib"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files([invalid]))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for path in paths:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / paths[0]).write_bytes(b"existing")
+            self.assertEqual(missing_files(root, files), {("OS", ""): set(paths[1:])})
+            for path in paths[1:]:
+                (root / path).touch()
+            self.assertFalse(missing_files(root, files))
+            self.assertEqual((root / paths[0]).read_bytes(), b"existing")
+
     def test_local_account_display_names(self):
         directory = "System/Library/PrivateFrameworks/AccountsUI.framework"
         paths = [f"{directory}/{name}" for name in (
