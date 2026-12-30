@@ -2608,6 +2608,35 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
                     require(std::string_view(text.data(), text.size()) == target);
                 }
             }
+            for (auto leaf : {"CoreGlyphs.bundle", "CoreGlyphsPrivate.bundle", "CoreGlyphsPriority.bundle"}) {
+                const auto entry = std::string("/System/Library/CoreServices/") + leaf;
+                const auto target = std::string("../PrivateFrameworks/SFSymbols.framework//") + leaf;
+                const auto resolved = std::string("System/Library/PrivateFrameworks/SFSymbols.framework/") + leaf;
+                require(fs::create_directories(root / resolved));
+                require(bool(std::ofstream(root / resolved / "Assets.car", std::ios::binary) << leaf));
+                put(path, entry.c_str());
+                noFollow(path);
+                const auto link = readStat();
+                require(link.mode == 0120777 && uint64_t(link.size) == target.size());
+                checkType(1, 5, link);
+                auto result = process.syscall(B_readlink, {path, out, 128});
+                require(!result.error && result.value == target.size());
+                char text[128]{};
+                memory.read(out, text, result.value);
+                require(target == text);
+                require(!process.syscall(B_stat64, {path, out}).error);
+                checkType(0, 2, readStat());
+                put(path, (entry + "/Assets.car").c_str());
+                auto file = process.syscall(B_open, {path, O_RDONLY_});
+                require(!file.error && !process.syscall(B_fstat64, {file.value, out}).error);
+                const auto viaLink = readStat();
+                require(!process.syscall(B_close, {file.value}).error);
+                put(path, ("/" + resolved + "/Assets.car").c_str());
+                require(!process.syscall(B_stat64, {path, out}).error);
+                require(viaLink.ino == readStat().ino && viaLink.dev == 1 && uint64_t(viaLink.size) == std::strlen(leaf));
+                put(path, (entry + ".other/Assets.car").c_str());
+                require(process.syscall(B_stat64, {path, out}).value == ENOENT_);
+            }
             // The isolated guest starts with no standard descriptors. Match
             // launchd's service setup before the O_EVTONLY directory open.
             put(path, "/dev/null");

@@ -387,7 +387,14 @@ private:
         {"/tmp", "private/var/tmp", false},
         {"/Library/Keychains", "../private/var/Keychains", true},
         {"/Library/Preferences", "../private/var/preferences", true},
-        {"/Library/Managed Preferences/mobile", "../../private/var/Managed Preferences/mobile", true}
+        {"/Library/Managed Preferences/mobile", "../../private/var/Managed Preferences/mobile", true},
+        // D27AP 24C69. Preserve the literal double slash for readlink.
+        {"/System/Library/CoreServices/CoreGlyphs.bundle",
+         "../PrivateFrameworks/SFSymbols.framework//CoreGlyphs.bundle", false},
+        {"/System/Library/CoreServices/CoreGlyphsPrivate.bundle",
+         "../PrivateFrameworks/SFSymbols.framework//CoreGlyphsPrivate.bundle", false},
+        {"/System/Library/CoreServices/CoreGlyphsPriority.bundle",
+         "../PrivateFrameworks/SFSymbols.framework//CoreGlyphsPriority.bundle", false}
     };
     Result normalize(std::string_view path, int32_t dir, std::string& name,
                      std::string_view* link = nullptr, const Alias** leaf = nullptr) const {
@@ -422,9 +429,17 @@ private:
                     if (link) *link = dest;
                     if (leaf) *leaf = &alias;
                 }
-                // These fixed relative links climb back to the guest root.
-                while (dest.starts_with("../")) dest.remove_prefix(3);
-                name.replace(1, alias.path.size() - 1, dest);
+                // Resolve only the fixed link text relative to its directory.
+                // Never accept ".." from a guest component or follow an NT link.
+                auto parent = alias.path.rfind('/');
+                while (dest.starts_with("../")) {
+                    if (!parent) return {EINVAL_, true};
+                    parent = alias.path.rfind('/', parent - 1);
+                    dest.remove_prefix(3);
+                }
+                name.replace(parent + 1, alias.path.size() - parent - 1, dest);
+                if (auto doubled = dest.find("//"); doubled != dest.npos)
+                    name.erase(parent + 1 + doubled, 1);
                 break;
             }
             if (systemTimezone && bootData) {

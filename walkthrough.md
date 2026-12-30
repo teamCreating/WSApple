@@ -4605,3 +4605,11 @@ PosterBoard[131] 收到 47 次描述凭据，清除可回收属性成功 175 次
 在 System Mode 通过 getattrlist 和批量读取返回 32 字节 FinderInfo，只读固件保留空字段。支持路径及描述符的单字段写入，沿用所有权、共享锁和变更通知。拒绝混合字段更新。全零清除并回收槽位。已有文件身份池追加键，只有保存该键时才需第 6 版，旧卷可继续读取。旧版宿主不识别第 6 版。未改固件、壁纸数据库或显示结果。
 
 隔离 ARM64 程序以 501 身份新建目录，原版 Foundation 两次设置均成功，getattrlist 读回包标志，另一 URL 读回排除备份。另测 NSURLIsPackageKey 高层读取因未启动 com.apple.lsd.mapdb 返回 4099，留待整机检查。Windows 原生回归覆盖卷声明、布局、写入与清除、只读挂载、短缓冲区、无效指针与描述符、新旧持久格式和损坏记录。171 项离线检查、原生回归及 x64 优化构建通过，保留 4 处原有 imeCaret 警告。没有追加冷启动，未确认版本入库及壁纸画面。
+
+## 2026-12-30 11:37:47 UTC+08:00 · 还原系统图标服务读取的三条 CoreGlyphs 固件链接
+
+第 237 轮设置[250] 与 iconservicesagent[134] 之间的图标请求已收发，但图标服务反复读同一份 C48C08F6 开头的 .isdata。只读核查卷中 store-source-registry.map，电池、Wi-Fi、通用等 29 条源记录均指向它，84×84 图像的 28224 字节像素全部为零。另有两条 gear 记录指向全零的 180×180 图像。回溯第 223 轮生成首份透明缓存前，原版服务多次查询 CoreServices 下 CoreGlyphs 和 CoreGlyphsPrivate 时收到 ENOENT。
+
+直接从 D27AP 24C69 的 OS 卷读取 CoreServices 目录项，确认 CoreGlyphs、CoreGlyphsPrivate、CoreGlyphsPriority 三个 bundle 均为指向 SFSymbols.framework 的相对链接。将这三条原始目标文本纳入已有的客体固定映射，readlink 保留原始双斜线，访问时按链接所在目录解析。仍不跟随宿主链接，不放行客体提供的父目录穿越。未修改固件或清理现有图标缓存。
+
+Windows 原生用例验证链接、目录、子项身份、近似名称和既有别名。独立 ARM64 进程用 readlink、realpath 和成对 open/read 逐字节比对 110560296、18936008、217112 字节的三份 Assets.car，全部一致。171 项离线检查和 x64 优化构建通过，保留 4 处既有 imeCaret 警告。下次整机验证应排除旧全透明缓存命中，尚未验证原版渲染和图标显示。
