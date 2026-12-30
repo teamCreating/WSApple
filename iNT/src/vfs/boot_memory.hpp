@@ -114,7 +114,14 @@ struct BootMemory {
     // Keep the Windows creation time in FileOwner immutable. A guest
     // creation date copied by Foundation is a separate per-file value.
     static constexpr unsigned birthTime = finderInfo + 1;
-    static constexpr unsigned opaqueKeys = birthTime + 1;
+    // PaperBoard writes orientation, device orientation, scale and version
+    // before it publishes a snapshot bundle by renaming the directory.
+    static constexpr unsigned snapshotBase = birthTime + 1;
+    static constexpr std::array<unsigned, 4> snapshotBytes{8, 8, 8, 1};
+    static constexpr unsigned opaqueKeys = snapshotBase + snapshotBytes.size();
+    static constexpr bool validSnapshotLength(unsigned index, size_t length) {
+        return index >= snapshotBase && index < opaqueKeys && snapshotBytes[index - snapshotBase] == length;
+    }
     static bool validBirthTime(const uint8_t* bytes, size_t length) {
         if (length != 16) return false;
         int64_t nanos;
@@ -362,7 +369,7 @@ struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
     // Emit the oldest format capable of representing all live keys.
     static constexpr uint32_t formatVersion = 2, posterVersion = 3, chronoVersion = 4, cloudVersion = 5;
-    static constexpr uint32_t finderVersion = 6, birthVersion = 7;
+    static constexpr uint32_t finderVersion = 6, birthVersion = 7, snapshotVersion = 8;
     static constexpr unsigned keyCount(uint32_t version) {
         switch (version) {
             case formatVersion: return BootMemory::identityKeys;
@@ -370,7 +377,8 @@ struct BootMemoryPersistence {
             case chronoVersion: return BootMemory::cloudDatabaseUUID;
             case cloudVersion: return BootMemory::finderInfo;
             case finderVersion: return BootMemory::birthTime;
-            case birthVersion: return BootMemory::opaqueKeys;
+            case birthVersion: return BootMemory::snapshotBase;
+            case snapshotVersion: return BootMemory::opaqueKeys;
             default: return 0;
         }
     }
@@ -727,10 +735,13 @@ struct BootMemoryPersistence {
                         return fail("invalid FinderInfo length");
                     if (key == BootMemory::birthTime && !BootMemory::validBirthTime(entry.bytes, entry.length))
                         return fail("invalid creation time");
+                    if (key >= BootMemory::snapshotBase && !BootMemory::validSnapshotLength(key, entry.length))
+                        return fail("invalid snapshot attribute length");
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
                     if (liveIdentities >= BootMemory::identityLimit) return fail("identity count exceeds limit");
                     if (version && key >= BootMemory::identityKeys)
-                        *version = std::max(*version, key == BootMemory::birthTime ? birthVersion :
+                        *version = std::max(*version, key >= BootMemory::snapshotBase ? snapshotVersion :
+                                                     key == BootMemory::birthTime ? birthVersion :
                                                      key == BootMemory::finderInfo ? finderVersion :
                                                      key == BootMemory::cloudDatabaseUUID ? cloudVersion :
                                                      key >= BootMemory::chronoBase ? chronoVersion : posterVersion);
@@ -1262,6 +1273,8 @@ struct BootMemoryPersistence {
                 return reject(Status::corrupt, "invalid CloudKit database UUID length");
             if (keyIndex == BootMemory::finderInfo && len != sizeof(BootMemory::FinderInfo))
                 return reject(Status::corrupt, "invalid FinderInfo length");
+            if (keyIndex >= BootMemory::snapshotBase && !BootMemory::validSnapshotLength(keyIndex, len))
+                return reject(Status::corrupt, "invalid snapshot attribute length");
             if (len > sizeof(BootMemory::ContainerIdentity::bytes) || payloadSize - cursor < len)
                 return reject(Status::corrupt, "invalid identity length");
             if (keyIndex == BootMemory::birthTime && !BootMemory::validBirthTime(payload + cursor, len))

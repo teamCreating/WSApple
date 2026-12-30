@@ -2533,6 +2533,10 @@ class Process {
                 if ((data.mode & 0170000) != 0100000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
                 if (set && a[3] != BootMemory::databaseUUIDBytes) return {EINVAL_, true};
             }
+            if (index >= BootMemory::snapshotBase) {
+                if ((data.mode & 0170000) != 0100000) return {uint32_t(set || remove ? ENOTSUP_ : ENOATTR_), true};
+                if (set && !BootMemory::validSnapshotLength(index, a[3])) return {EINVAL_, true};
+            }
         }
         using Value = std::conditional_t<pooled, BootMemory::ContainerIdentity, BootMemory::FileOwner::Attribute>;
         Value value{};
@@ -2616,6 +2620,12 @@ class Process {
         "WidgetCacheManager_DeveloperError", "WidgetCacheManager_SHA256Hash"};
     static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::chronoBase);
     static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::cloudDatabaseUUID);
+    static constexpr std::string_view snapshotKeys[] = {
+        "kPaperboardIOSurfaceInterfaceOrientationPropertiesKey",
+        "kPaperboardIOSurfaceDeviceOrientationPropertiesKey",
+        "kPaperboardIOSurfaceDeviceScalePropertiesKey",
+        "kPaperboardIOSurfaceSnapshotVersionPropertiesKey"};
+    static_assert(std::size(snapshotKeys) == BootMemory::snapshotBytes.size());
     static constexpr std::string_view backupKeys[] = {"com.apple.metadata:com_apple_backup_excludeItem", "com.apple.MobileBackup"};
     static constexpr std::string_view databaseKey = "CKSQLiteDatabaseUUID";
 
@@ -2664,6 +2674,7 @@ class Process {
         append(BootMemory::identityKeys, posterKeys);
         append(BootMemory::chronoBase, chronoKeys);
         append(BootMemory::cloudDatabaseUUID, {&databaseKey, 1});
+        append(BootMemory::snapshotBase, snapshotKeys);
         for (unsigned i = 0; i < std::size(backupKeys); ++i)
             if (owner->backup[i].present) add(backupKeys[i]);
         return {0};
@@ -2697,9 +2708,20 @@ class Process {
         const bool database = name == databaseKey;
         const auto poster = std::find(std::begin(posterKeys), std::end(posterKeys), name);
         const auto chrono = std::find(std::begin(chronoKeys), std::end(chronoKeys), name);
+        const auto snapshot = std::find(std::begin(snapshotKeys), std::end(snapshotKeys), name);
+        const bool surface = snapshot != std::end(snapshotKeys);
         const bool widget = chrono != std::end(chronoKeys);
         const bool cache = database || widget || poster != std::end(posterKeys);
-        if (!getting && !backup && !identity && !cache) return {ENOTSUP_, true};
+        if (!getting && !backup && !identity && !cache && !surface) return {ENOTSUP_, true};
+        // The renderer writes the ATX attributes before the bundle is moved
+        // to SpringBoard. Keep PosterBoard's own cache keys separate.
+        if (surface && !getting) {
+            using system_process::PosterDirectory;
+            auto provider = processSigning && !processSigning->serviceProxy
+                ? PosterDirectory::provider(executablePath, *processSigning) : nullptr;
+            if (!provider || !PosterDirectory::snapshotProvider(*provider) || credentials->uid != 501)
+                return {EACCES_, true};
+        }
         if (cache && !getting && (!processSigning || !(processSigning->flags & codesign::bootStatusPlatform) ||
             executablePath != (database ? "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd" :
                                widget ? "/System/Library/PrivateFrameworks/ChronoCore.framework/Support/chronod" :
@@ -2712,6 +2734,9 @@ class Process {
         if (fd.error) return fd;
         Result result{ENOATTR_, true};
         if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - identityKeys), a, set, remove);
+        if (system && surface)
+            result = storedAttribute<true>(fd.value, BootMemory::snapshotBase + unsigned(snapshot - snapshotKeys),
+                                           a, set, remove);
         if (system && cache) {
             const unsigned index = database ? BootMemory::cloudDatabaseUUID :
                                    widget ? BootMemory::chronoBase + unsigned(chrono - chronoKeys) :

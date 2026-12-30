@@ -1,6 +1,7 @@
 #define IUWP_NATIVE_BACKEND 1
 #include "darwin/process.hpp"
 #include "execution/windows_memory.hpp"
+#include <bit>
 #include <fstream>
 #include <iterator>
 #include <source_location>
@@ -1148,6 +1149,22 @@ static std::vector<uint8_t> readRawFile(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(in), {}};
 }
 
+// 24C69 PosterUIFoundation writes two NSInteger orientations, a CGFloat
+// scale and the one-byte snapshot version after saving Composite.atx.
+static constexpr struct {
+    const char* name;
+    uint16_t length;
+    uint64_t value;
+} snapshotProperties[] = {
+    {"kPaperboardIOSurfaceInterfaceOrientationPropertiesKey", 8, 1},
+    {"kPaperboardIOSurfaceDeviceOrientationPropertiesKey", 8, 2},
+    {"kPaperboardIOSurfaceDeviceScalePropertiesKey", 8, std::bit_cast<uint64_t>(3.0)},
+    {"kPaperboardIOSurfaceSnapshotVersionPropertiesKey", 1, 15},
+};
+static_assert(BootMemory::snapshotBase == BootMemory::birthTime + 1);
+static_assert(BootMemory::snapshotBase + std::size(snapshotProperties) == BootMemory::opaqueKeys);
+static_assert(BootMemoryPersistence::snapshotVersion == 8);
+
 static void verifyPersistedFixture(const std::filesystem::path& root, const std::filesystem::path& volA,
                                    const std::filesystem::path& volB,
                                    const BootMemory::FileOwner& dirKey,
@@ -1374,7 +1391,7 @@ static void checkBootMemoryPersistence() {
         require(!writer.stat(untrackedFd.value, info, &untrackedKey).error);
         writer.close(untrackedFd.value);
 
-        // Exercise every on-disk key, including MCM, PosterBoard and Chrono.
+        // Exercise the keys available through the CloudKit format.
         {
             BootMemory::FileLock lock(*poolA);
             require(lock.owner != nullptr);
@@ -1549,7 +1566,7 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::birthVersion + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::snapshotVersion + 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
@@ -1667,7 +1684,7 @@ static void checkBootMemoryPersistence() {
     }
     for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion,
                              BootMemoryPersistence::cloudVersion, BootMemoryPersistence::finderVersion,
-                             BootMemoryPersistence::birthVersion}) {
+                             BootMemoryPersistence::birthVersion, BootMemoryPersistence::snapshotVersion}) {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 0, 0, 0, 0);
         BootMemoryPersistence::appendVal(p, uint32_t(0));
@@ -1675,7 +1692,8 @@ static void checkBootMemoryPersistence() {
             ? BootMemory::chronoBase : version == BootMemoryPersistence::chronoVersion
             ? BootMemory::cloudDatabaseUUID : version == BootMemoryPersistence::cloudVersion
             ? BootMemory::finderInfo : version == BootMemoryPersistence::finderVersion
-            ? BootMemory::birthTime : BootMemory::opaqueKeys));
+            ? BootMemory::birthTime : version == BootMemoryPersistence::birthVersion
+            ? BootMemory::snapshotBase : BootMemory::opaqueKeys));
         BootMemoryPersistence::appendVal(p, uint16_t(0));
         auto b = makeSynthetic(1, 1, p);
         auto h = copyHdr(b);
@@ -1708,6 +1726,28 @@ static void checkBootMemoryPersistence() {
         h.version = BootMemoryPersistence::finderVersion;
         applyHdr(b, h);
         expectReject(b);
+    }
+    // Isolate version rejection from length validation. A structurally
+    // valid snapshot record is still out of bounds for a v7 reader.
+    for (unsigned i = 0; i < std::size(snapshotProperties); ++i) {
+        const auto& property = snapshotProperties[i];
+        auto snapshotBlob = [&](uint32_t version, uint16_t length) {
+            std::vector<uint8_t> p;
+            appendOwner(p, 1, 501, 501, 0, 0);
+            BootMemoryPersistence::appendVal(p, uint32_t(0));
+            BootMemoryPersistence::appendVal(p, uint16_t(BootMemory::snapshotBase + i));
+            BootMemoryPersistence::appendVal(p, length);
+            p.resize(p.size() + length);
+            std::memcpy(p.data() + p.size() - length, &property.value, std::min<size_t>(length, sizeof property.value));
+            auto b = makeSynthetic(1, 1, p);
+            auto h = copyHdr(b);
+            h.version = version;
+            applyHdr(b, h);
+            return b;
+        };
+        expectReject(snapshotBlob(BootMemoryPersistence::birthVersion, property.length));
+        expectReject(snapshotBlob(BootMemoryPersistence::snapshotVersion, property.length - 1));
+        expectReject(snapshotBlob(BootMemoryPersistence::snapshotVersion, property.length + 1));
     }
     // A later owner's older keys must not lower the format version.
     {
@@ -1763,6 +1803,27 @@ static void checkBootMemoryPersistence() {
         require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
         birth = upgraded->identityFor(upgraded->owners[0], BootMemory::birthTime);
         require(birth && birth->present && birth->length == 16 && !std::memcmp(birth->bytes, date, 16));
+        for (unsigned i = 0; i < std::size(snapshotProperties); ++i) {
+            const auto& property = snapshotProperties[i];
+            auto* entry = upgraded->identityFor(upgraded->owners[0], BootMemory::snapshotBase + i, true);
+            require(entry != nullptr);
+            entry->present = true;
+            entry->length = property.length;
+            std::memcpy(entry->bytes, &property.value, property.length);
+        }
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::snapshotVersion);
+        upgraded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        for (unsigned i = 0; i < std::size(snapshotProperties); ++i) {
+            const auto& property = snapshotProperties[i];
+            auto* entry = upgraded->identityFor(upgraded->owners[0], BootMemory::snapshotBase + i);
+            require(entry && entry->present && entry->length == property.length &&
+                    !std::memcmp(entry->bytes, &property.value, property.length));
+            upgraded->removeIdentity(upgraded->owners[0], BootMemory::snapshotBase + i);
+        }
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::birthVersion);
         upgraded->removeIdentity(upgraded->owners[0], BootMemory::birthTime);
         upgraded->removeIdentity(upgraded->owners[0], BootMemory::finderInfo);
         require(BootMemoryPersistence::save(volBad, *upgraded, true));
@@ -1830,7 +1891,8 @@ static void checkBootMemoryPersistence() {
             require(BootMemoryPersistence::save(volBounds, *full, true));
             const auto path = BootMemoryPersistence::filePath(volBounds);
             const auto header = copyHdr(readRawFile(path));
-            require(header.version == 7 && header.ownerCount == owners && header.identityCount == identities);
+            require(header.version == BootMemoryPersistence::birthVersion &&
+                    header.ownerCount == owners && header.identityCount == identities);
             full.reset();
             full = std::make_shared<BootMemory>();
             // Synthetic file IDs cannot be probed on the host volume.
@@ -2828,8 +2890,19 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
 
     // SpringBoard sends a writable snapshot destination directly to a
     // renderer. Unlike PosterBoard's temp URL, it carries no bundle ID.
+    constexpr std::string_view spring = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+    const auto rootPath = std::string(PosterDirectory::snapshotRoot);
+    const auto destination = rootPath + "rIENc1";
+    const auto bundle = destination + "/Snapshot.pks";
+    const auto composite = bundle + "/Resources/Composite.atx";
+    auto client = paths;
+    client.executableName =
+        "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension";
+    auto mercury = codesign::systemExtension(client.executableName);
+    require(mercury != nullptr);
+    client.signing.identifier = mercury->identifier;
+    client.signing.cdHash = mercury->hash;
     {
-        constexpr std::string_view spring = "/System/Library/CoreServices/SpringBoard.app/SpringBoard";
         auto signing = paths.signing;
         signing.identifier = PosterDirectory::springId;
         signing.cdHash = PosterDirectory::springHash;
@@ -2840,19 +2913,10 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
         signing.serviceProxy = false;
         signing.cdHash[0] ^= 1;
         require(!PosterDirectory::snapshotIssuer(spring, signing));
-        auto client = paths;
-        client.executableName =
-            "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension";
-        auto mercury = codesign::systemExtension(client.executableName);
-        require(mercury != nullptr);
-        client.signing.identifier = mercury->identifier;
-        client.signing.cdHash = mercury->hash;
         PosterDirectory snap{158, 285};
         snap.boardPid = 26;
         snap.boardVersion = 27;
         snap.snapshotTarget = PosterDirectory::snapshotProvider(*mercury);
-        const auto rootPath = std::string(PosterDirectory::snapshotRoot);
-        const auto destination = rootPath + "rIENc1";
         for (auto bad : {rootPath, destination + "/child", destination + "x", rootPath + "../abc",
                          rootPath + "abc-de", destination.substr(8), path}) {
             snap.path.fill(0);
@@ -2893,9 +2957,87 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
         require(pending.issue(one, snap));
         require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
         require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+
+        // Mercury finishes the ATX under a temporary bundle before the
+        // builder moves that entire directory to SpringBoard's destination.
+        const std::string temporary = "/var/mobile/tmp/PFTemporaryDirectory/"
+            "PUIPosterSnapshotBundleBuilder-6618477F-C195-444E-8331-528280EADD33";
+        const auto resources = temporary + "/Resources";
+        const auto staging = resources + "/Composite.atx";
+        const auto source = out + 128, target = source + 256, name = target + 256, value = name + 96;
+        memory.write(source, temporary.c_str(), temporary.size() + 1);
+        require(!process.syscall(B_mkdir, {source, 0755}).error);
+        memory.write(source, resources.c_str(), resources.size() + 1);
+        require(!process.syscall(B_mkdir, {source, 0755}).error);
+        const auto& first = snapshotProperties[0];
+        memory.write(name, first.name, std::strlen(first.name) + 1);
+        memory.write(value, &first.value, first.length);
+        require(process.syscall(B_setxattr, {source, name, value, first.length}).value == ENOTSUP_);
+        memory.write(source, staging.c_str(), staging.size() + 1);
+        auto file = process.syscall(B_open, {source, O_CREAT_ | O_EXCL_ | O_RDWR_, 0644});
+        require(!file.error);
+        for (const auto& property : snapshotProperties) {
+            memory.write(name, property.name, std::strlen(property.name) + 1);
+            memory.write(value, &property.value, property.length);
+            require(process.syscall(B_setxattr, {source, name, value, property.length + 1u}).value == EINVAL_);
+            require(process.syscall(B_getxattr, {source, name}).value == ENOATTR_);
+            require(!process.syscall(B_setxattr, {source, name, value, property.length}).error);
+            require(process.syscall(B_fsetxattr, {file.value, name, value, property.length, 0, 2}).value == EEXIST_);
+            require(process.syscall(B_fgetxattr, {file.value, name}).value == property.length);
+        }
+        require(!process.syscall(B_close, {file.value}).error);
+        memory.write(source, temporary.c_str(), temporary.size() + 1);
+        memory.write(target, bundle.c_str(), bundle.size() + 1);
+        require(!process.syscall(B_rename, {source, target}).error);
+        memory.write(source, staging.c_str(), staging.size() + 1);
+        require(process.syscall(B_getxattr, {source, name}).value == ENOENT_);
+
         ++snap.created;
         require(pending.issue(one, snap));
         require(process.syscall(B___mac_syscall, {policy, 6, arg}).value == EACCES_);
+    }
+    // A caller with Mercury's path but the wrong signing hash cannot
+    // overwrite the file. The recipient reads all four keys after the move.
+    for (bool forged : {true, false}) {
+        auto reader = client;
+        if (forged) {
+            reader.signing.cdHash[0] ^= 1;
+        } else {
+            reader.systemPid = 26;
+            reader.systemAuditVersion = 27;
+            reader.executableName = spring;
+            reader.signing.identifier = PosterDirectory::springId;
+            reader.signing.cdHash = PosterDirectory::springHash;
+        }
+        GuestMemory memory(image);
+        Process process(memory);
+        process.load(image, bytes, {}, reader);
+        auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!buf.error);
+        const auto filename = buf.value, name = filename + 256, value = name + 96;
+        memory.write(filename, composite.c_str(), composite.size() + 1);
+        std::string expected;
+        for (const auto& property : snapshotProperties) {
+            memory.write(name, property.name, std::strlen(property.name) + 1);
+            if (forged) {
+                require(process.syscall(B_setxattr, {filename, name, value, property.length}).value == EACCES_);
+                require(process.syscall(B_removexattr, {filename, name}).value == EACCES_);
+                continue;
+            }
+            expected.append(property.name).push_back('\0');
+            if (property.length > 1)
+                require(process.syscall(B_getxattr, {filename, name, value, property.length - 1u}).value == ERANGE_);
+            require(process.syscall(B_getxattr, {filename, name, value, property.length}).value == property.length);
+            uint64_t restored = 0;
+            memory.read(value, &restored, property.length);
+            require(restored == property.value);
+        }
+        if (!forged) {
+            require(process.syscall(B_listxattr, {filename, value, expected.size()}).value == expected.size());
+            std::string listed(expected.size(), '\0');
+            memory.read(value, listed.data(), listed.size());
+            require(listed == expected);
+        }
     }
 
     // A provider can return a single descriptor under its live temp grant.
