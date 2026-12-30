@@ -864,6 +864,7 @@ extern int usleep(unsigned);
 - (_Bool)isFileURL;
 @end
 @interface NSBundle : NSObject
++ (instancetype)mainBundle;
 - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension;
 @end
 @interface NSData : NSObject
@@ -2675,6 +2676,11 @@ TRACE_MISSING_SELECTOR
         return 0;
     }
     return [self newLibraryWithURL:url error:error];
+}
+- (id)newDefaultLibrary {
+    // The inherited loader returns firmware functions without host handles.
+    // For an extension the main bundle is the .appex, not its containing app.
+    return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:0];
 }
 #endif
 - (id)newLibraryWithData:(id)data error:(id *)error {

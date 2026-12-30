@@ -4625,3 +4625,11 @@ build/merged238 下保存截图、frames.jsonl 和 host.jsonl。运行期取至�
 照片[272] 可进图库和搜索，点击新版功能介绍的继续后回到搜索框，两张 DCIM 样本未入库。assetsd[247] 只查了 .MISC/Incoming。ni 能输入，候选栏为空。关窗后在副本核查，三个数据库 quick_check 均正常。ZASSET 为 0，poster 和 posterRoleMembership 各 1 条，34 个壁纸描述目录、35 个版本，MercuryPosterExtension[165] 已取配置并发送合成请求。壁纸显示仍未通过。chronod/icons 有 19 个零字节临时文件。
 
 本轮 kbd[91/284] 成功消费 Safari 凭据，越过旧故障，改在 0x180600f94 空读。核对 24C69 的调用点 0x1cd85ba2c 和 0x1cd85ba3c，Lexicon 查找 vulgar_word_usage_database_schema.sql 失败后直接将空 URL 传给 CFURLCopyFileSystemPath。实卷此前只有 Info.plist 和签名目录。关窗后从同版 D27AP OS 卷提取 Lexicon.framework，核对 Info.plist 一致并补入缺少的 SQL 及四份数据文件。把此目录加入 phase5a.paths 及清单回归。未提交固件。独立 ARM64 程序使用原版 CFBundle 和相同资源名，修复前 URL 为空，修复后读回完整 1411 字节。SQLite 内存库执行原始 SQL 后 properties、vword_usage 建立成功，完整性正常。171 项离线检查通过。尚未复验键盘进程和候选，无追加冷启动。
+
+## 2026-12-30 12:09:42 UTC+08:00 · 让系统 Metal 默认库使用当前主包并核对 Celosia 采样条件
+
+第 238 轮关机后只做离线检查。设置电池图标所涉 CoreGlyphs 路径通过原版 CFBundle 与 NSString 解析均可取到图集，暂不放宽路径权限。壁纸配置的标识为 celosia.timeOfDay。MercuryPosterExtension 的 0xe188c（相对镜像基址）调用 newDefaultLibrary。此前继承的实现虽能读原始库并返回正确函数类型，产生的库没有宿主句柄，独立 ARM64 检查在类型校验返回 7。系统 Metal 插件现将无参数入口交给现有主包资源、库切片和设备加载路径。未修改固件或替换壁纸。补入主包缺少默认库时返回空的回归。
+
+两次 arm64e 插件构建和 24C69 dyld 加载测试通过。使用部署产物和原版 Mercury 默认库，build/p2/mercury238/final.log 中 celosia::vertexShader 与 celosia::fragmentShader 句柄及类型正常，两个布尔常量的四种组合均专门化成功。另用 add_one 样例验证可建立计算管线。探针客体均退出 0，因用 --frame 连接图形设备且没有提交帧，外层返回 125，不能用于画面验收。同库 shippou::two::compute 另遇 DynamicCall 不支持，与当前壁纸区分。
+
+Celosia 在 0xe18b8 检查 2 或 4 倍采样，不支持时走 0xe196c 记录 MTLDevice does not support sampleCount 后退出初始化，没有单采样回退。目前插件只支持单采样。原版管线还要求颜色格式 81 和深度格式 250。没有虚报采样能力，没有追加冷启动，仍需真实多采样、格式支持及屏幕验证。

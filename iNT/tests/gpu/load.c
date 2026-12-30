@@ -282,6 +282,8 @@ int main(void) {
         supportsCount(device, amplification, 2)) return 20;
     void *missing = createArchive(device, sel_registerName("newDefaultLibraryWithBundle:error:"), 0, &error);
     if (missing || !error || priority(error, sel_registerName("code")) != 6) return 21;
+    // This probe's main bundle contains no default.metallib.
+    if (objc_msgSend(device, sel_registerName("newDefaultLibrary"))) return 23;
     void *pipeline = sel_registerName("newPipelineLibraryWithFilePath:error:");
     error = 0;
     if (createArchive(device, pipeline, 0, &error) || !error ||
