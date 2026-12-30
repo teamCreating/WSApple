@@ -28,9 +28,27 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    void ToggleLogos(object sender, RoutedEventArgs e) =>
-        LogoChoices.Visibility = LogoChoices.Visibility == Visibility.Visible
-            ? Visibility.Collapsed : Visibility.Visible;
+    void ResizeLayout(object sender, SizeChangedEventArgs e)
+    {
+        var width = e.NewSize.Width;
+        bool compact = width <= 640, wide = width >= 1008;
+        double inset = compact ? 16 : 32;
+        double side = Math.Max(inset, Math.Floor((width - 1024) / 2));
+        Body.Padding = new Thickness(side, inset, side, inset);
+        Brand.Width = Brand.Height = compact ? 64 : 96;
+        DownloadActions.Orientation = width < 400 ? Orientation.Vertical : Orientation.Horizontal;
+        foreach (var grid in new[] { Steps, ModeGrid, Tools })
+        {
+            bool across = grid == Tools ? !compact : wide;
+            grid.ColumnSpacing = across ? 16 : 0;
+            grid.RowSpacing = across ? 0 : 12;
+            if (grid != Tools)
+                grid.ColumnDefinitions[1].Width = across ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            var second = (FrameworkElement)grid.Children[1];
+            Grid.SetColumn(second, across ? 1 : 0);
+            Grid.SetRow(second, across ? 0 : 1);
+        }
+    }
 
     void InitializeLogos()
     {
@@ -44,11 +62,13 @@ public sealed partial class MainWindow : Window
             ("wsuap-logo-phone", "活力手机"), ("wsuap-logo-cube", "蓝绿立方")
         })
         {
-            var uri = new Uri(Path.Combine(Runtime.Root, "docs", "images", id + ".png"));
+            var assets = Path.Combine(AppContext.BaseDirectory, "Assets");
+            var uri = new Uri(Path.Combine(assets, id + ".png"));
             var bitmap = new BitmapImage { DecodePixelWidth = 256, UriSource = uri };
             void ApplyLogo()
             {
                 Brand.Source = bitmap;
+                AppWindow.SetIcon(Path.Combine(assets, id + ".ico"));
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Brand, "WSUAP · " + name);
             }
             if (Brand.Source == null || selected == id) ApplyLogo();
@@ -64,11 +84,13 @@ public sealed partial class MainWindow : Window
                     Directory.CreateDirectory(State);
                     File.WriteAllText(file, id);
                     ApplyLogo();
-                    LogoChoices.Visibility = Visibility.Collapsed;
+                    LogoMenu.Hide();
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 { Message("无法保存 Logo 选择：" + ex.Message, InfoBarSeverity.Error); }
             };
+            Grid.SetRow(button, LogoChoices.Children.Count / 2);
+            Grid.SetColumn(button, LogoChoices.Children.Count % 2);
             LogoChoices.Children.Add(button);
         }
     }
@@ -80,13 +102,16 @@ public sealed partial class MainWindow : Window
         Notice.IsOpen = text.Length > 0;
     }
 
-    async Task Work(Func<Task> action)
+    async Task Work(Func<Task> action, bool showProgress = true)
     {
         if (busy) return;
         busy = true;
         Setup.IsHitTestVisible = Modes.IsHitTestVisible = Apps.IsHitTestVisible = Settings.IsEnabled = false;
-        Progress.Visibility = Visibility.Visible;
-        Progress.IsIndeterminate = true;
+        if (showProgress)
+        {
+            Progress.IsIndeterminate = true;
+            Progress.Visibility = Visibility.Visible;
+        }
         Message("");
         try { await action(); }
         catch (OperationCanceledException) when (download?.IsCancellationRequested == true)
@@ -109,20 +134,36 @@ public sealed partial class MainWindow : Window
         foreach (var panel in new[] { Setup, Modes, Apps })
             panel.Visibility = panel == page ? Visibility.Visible : Visibility.Collapsed;
         Settings.Visibility = page == Setup ? Visibility.Collapsed : Visibility.Visible;
-        Back.Visibility = system.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        Back.Visibility = system.Length == 0 || page == Modes ? Visibility.Collapsed : Visibility.Visible;
+        Heading.Text = page == Apps ? "应用库" : page == Modes ? "选择启动模式"
+            : system.Length == 0 ? "准备 iOS 运行环境" : "系统设置";
+        Summary.Text = page == Apps ? "管理已安装的 iOS 应用。"
+            : page == Modes ? "启动 iOS 系统，或直接运行单个应用。"
+            : "首次使用请先安装固件。已有系统目录可以直接导入。";
         Message("");
     }
 
-    async void Ready(object sender, RoutedEventArgs e) => await Work(async () => {
+    void Ready(object sender, RoutedEventArgs e)
+    {
+        Root.Loaded -= Ready;
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, LoadProfile);
+    }
+
+    async void LoadProfile() => await Work(async () => {
         var folders = Load();
         if (File.Exists(StorageFile)) storage = File.ReadAllText(StorageFile);
-        Target.Text = "下载和安装位置  " + storage;
+        Target.Text = storage;
         library = folders.Library;
         LibraryPath.Text = library;
-        ShowPage(Setup);
-        if (Directory.Exists(Destination) && !File.Exists(Runtime.Settings)) await Use(Destination);
-        else if (!string.IsNullOrEmpty(folders.Sysroot)) await Use(folders.Sysroot);
-    });
+        var current = Directory.Exists(Destination) && !File.Exists(Runtime.Settings)
+            ? Destination : folders.Sysroot;
+        if (string.IsNullOrEmpty(current)) ShowPage(Setup);
+        else
+        {
+            try { await Use(current); }
+            catch { ShowPage(Setup); throw; }
+        }
+    }, showProgress: false);
 
     async Task Use(string path)
     {
@@ -171,7 +212,7 @@ public sealed partial class MainWindow : Window
         Directory.CreateDirectory(selected);
         File.WriteAllText(StorageFile, selected);
         storage = selected;
-        Target.Text = "下载和安装位置  " + storage;
+        Target.Text = storage;
     });
 
     async void PickSystem(object sender, RoutedEventArgs e) => await Work(async () => {
@@ -181,6 +222,8 @@ public sealed partial class MainWindow : Window
     void SelectImage(string path)
     {
         ImagePath.Text = image = path;
+        ImageState.Text = "已选择固件";
+        Fetch.ClearValue(FrameworkElement.StyleProperty);
         Install.IsEnabled = true;
     }
 

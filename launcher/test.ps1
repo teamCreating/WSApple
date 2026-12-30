@@ -50,6 +50,8 @@ try {
     Write-Output 'First run OK'
     [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
     foreach ($name in '复古电脑','活力手机','蓝绿立方') {
+        # Allow the previous flyout close animation to finish before reopening.
+        Start-Sleep -Milliseconds 450
         Invoke-LauncherButton '更换 Logo'
         Invoke-LauncherButton $name
         [void](Wait-LauncherElement "WSUAP · $name")

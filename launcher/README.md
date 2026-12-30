@@ -1,6 +1,6 @@
 # Windows 上的 WSUAP 启动器
 
-点击启动器左上角的 Logo，可预览并切换笑脸窗口（默认）、复古电脑、活力手机和蓝绿立方。选择保存在当前用户配置的 `Launcher/logo.txt` 中，重启后仍生效。
+点击启动器左上角的 Logo，可预览并切换笑脸窗口（默认）、复古电脑、活力手机和蓝绿立方。选择保存在当前用户配置的 `Launcher/logo.txt` 中，重启后仍生效。窗口图标跟随选择，资源管理器中的程序图标固定使用笑脸窗口。构建脚本会从项目原图生成 16 至 256 像素的多尺寸 ICO。
 
 在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、.NET 10 SDK、Visual Studio 2026 Build Tools（含 MSBuild、Windows SDK 和 AppxPackage 资源生成任务）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
 
@@ -12,6 +12,8 @@
 ```
 
 已有 x64 宿主、UIKit、会话桥、系统图形组件、Python 环境和固件工具时，可用 `./launcher/build.ps1` 单独重建界面。构建输出包含 Windows App SDK 运行时。保留项目目录结构，启动器使用仓库里的 iNT 和 PowerShell 脚本。
+
+界面参照 Microsoft 的[响应式布局断点](https://learn.microsoft.com/zh-cn/windows/apps/design/layout/screen-sizes-and-breakpoints-for-responsive-design)。窗口宽度达到 1008 有效像素时，安装步骤和启动模式并排显示。640 有效像素及以下时缩小页边距，应用库操作移到搜索框下方。
 
 ## 首次使用
 
