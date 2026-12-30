@@ -466,6 +466,12 @@ class SystemRoot(unittest.TestCase):
         self.install_init()
         folder = self.root / "System/Library/LaunchDaemons"
         folder.mkdir(parents=True)
+        # Force multiple native directory batches. The host filter can be
+        # case-insensitive, but the guest prefix and suffix must stay exact.
+        (folder / "com.Apple.jetsamproperties.Mismatch.plist").touch()
+        for n in range(128):
+            (folder / f"com.apple.jetsamproperties.Invalid-{n}.plist").touch()
+            (folder / f"com.example.unrelated.{n}.plist").touch()
         for suffix, expected in [("NonUI", b""), ("X42", b"X42\0"), ("Y33", b"")]:
             (folder / f"com.apple.jetsamproperties.{suffix}.plist").touch()
             p = subprocess.run([HOST, "--boot", "--sysroot", self.root], capture_output=True, timeout=10)

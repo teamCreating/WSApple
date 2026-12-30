@@ -11,6 +11,7 @@
 #include "kernel/vm.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include "mutations.hpp"
@@ -35,6 +36,7 @@ enum class PipeEnd { none, read, write };
 
 class Files {
     struct Directory {
+        static constexpr DWORD batchBytes = 16 * 1024;
         // Windows advances a whole batch in one call. Keep the unconsumed
         // part until the guest supplies space for each complete dirent.
         std::vector<uint64_t> batch;
@@ -2256,7 +2258,7 @@ public:
             }
             if (dir.offset == dir.batch.size() * sizeof(uint64_t)) {
                 auto query = dir.batch.empty() ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
-                constexpr DWORD batchBytes = 16 * 1024;
+                constexpr DWORD batchBytes = Directory::batchBytes;
                 dir.batch.resize(batchBytes / sizeof(uint64_t));
                 if (!GetFileInformationByHandleEx(file.handle, query, dir.batch.data(), batchBytes)) {
                     if (GetLastError() != ERROR_NO_MORE_FILES) {
@@ -2324,12 +2326,37 @@ public:
         return {used};
     }
 
+private:
+    // A private scan of a freshly opened firmware directory may seed the
+    // same cursor with a native search expression. Keep the regular record
+    // validation and name checks even if the filesystem ignores the filter.
+    void startFirmwareScan(File& file, std::wstring_view pattern) {
+        auto& dir = file.description->directory;
+        if (!file.readOnlyMount || !file.handle || !dir.batch.empty() || dir.position || dir.eof ||
+            pattern.empty() || pattern.size() > 255) return;
+        using Query = NTSTATUS (NTAPI *)(HANDLE, HANDLE, PIO_APC_ROUTINE, void*, IO_STATUS_BLOCK*,
+                                         void*, ULONG, FILE_INFORMATION_CLASS, BOOLEAN, UNICODE_STRING*, BOOLEAN);
+        static const auto query = std::bit_cast<Query>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryDirectoryFile"));
+        if (!query) return;
+        USHORT size = USHORT(pattern.size() * sizeof(wchar_t));
+        UNICODE_STRING name{size, size, const_cast<PWSTR>(pattern.data())};
+        IO_STATUS_BLOCK io{};
+        constexpr DWORD bytes = Directory::batchBytes;
+        dir.batch.resize(bytes / sizeof(uint64_t));
+        auto status = query(file.handle, nullptr, nullptr, nullptr, &io, dir.batch.data(), bytes,
+                            FileIdBothDirectoryInformation, FALSE, &name, TRUE);
+        if (status != 0 || !io.Information) dir.batch.clear();
+    }
+
+public:
     template<class Emit>
-    Result bulkEntries(uint64_t fd, size_t& used, Emit emit) {
+    Result bulkEntries(uint64_t fd, size_t& used, Emit emit, std::wstring_view pattern = {}) {
         using namespace idroid::darwin;
         if (!allowed(fd, false)) return {EBADF_, true};
         auto& file = files.at(fd);
         if (!(file.flags & O_DIRECTORY_)) return {ENOTDIR_, true};
+        if (!pattern.empty()) startFirmwareScan(file, pattern);
         return enumerate(fd, used, [&](uint64_t, std::string_view leaf, bool) {
             if (leaf != "." && leaf != ".." && !emit(leaf)) return false;
             ++file.description->directory.position;

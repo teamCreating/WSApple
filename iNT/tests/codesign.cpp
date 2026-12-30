@@ -796,6 +796,33 @@ static bool checkBootPanel() {
            copy.boot.sequence == 2 && copy.variedBootRGB();
 }
 
+static bool checkPanelWake() {
+    using namespace iuwp;
+    using namespace iuwp::system_process;
+    Display display{2, 1, 2};
+    BootPanel panel(display, nullptr, true);
+    BootPanel writer(display, panel.handle());
+    auto event = duplicate(panel.wakeEvent());
+    if (!event) return false;
+    writer.adoptWake(event.release());
+    auto ready = [&] { return WaitForSingleObject(panel.wakeEvent(), 0) == WAIT_OBJECT_0; };
+    BootPanel::Stamp stamp{13, 23, 1, 42, 0}, shown{};
+    Frame frame{}, copy{};
+    frame.width = 4;
+    frame.height = 2;
+    if (ready() || writer.publish(frame, stamp) || ready()) return false;
+    frame.bgra.resize(32);
+    if (!writer.publish(frame, stamp)) return false;
+    ++stamp.token;
+    frame.bgra[0] = 23;
+    if (!writer.publish(frame, stamp) || !ready() || ready() || !panel.take(copy, shown) ||
+        shown.sequence != 2 || copy.bgra != frame.bgra || panel.take(copy, shown)) return false;
+    if (writer.clear(13, 23, 1, 3) || ready() || !writer.clear(13, 23, 2, 3) ||
+        !ready() || !panel.take(copy, shown) || shown.surface || shown.sequence != 3) return false;
+    panel.notifyReader();
+    return ready() && !panel.take(copy, shown) && !ready();
+}
+
 static bool checkPanelPointers() {
     using namespace iuwp;
     using namespace iuwp::system_process;
@@ -2560,7 +2587,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPeerRequirement()) return 14;
     if (!checkFixedProxyRoles() || !checkDataMigratorProxy()) return 15;
     if (!checkEmptyMarkers()) return 16;
-    if (!checkBootPanel()) return 17;
+    if (!checkBootPanel() || !checkPanelWake()) return 17;
     if (!checkPanelPointers()) return 18;
     if (!checkPanelTestInput()) return 27;
     if (!checkInheritedServiceIdentity()) return 19;

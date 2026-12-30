@@ -5135,3 +5135,25 @@ The boot data test returned 81 on a clean build of 28bb256 and on the updated ho
 Use one parsed launchd registry per direct launch for service policy and volume checks. Resolve program paths only for the labels needed by the override inventory, after grouping duplicate labels. Continue to generate the full TSV and retain the inspection JSON and binary plist for the collector. The direct launcher previously discarded those two files. No policy is reused across boots.
 
 Compared separate Python process launches on the same 24C69 firmware with two isolated, marked data volumes in skip-setup mode. One warm-up and six alternating pairs while a System Mode session was running. Median preparation was 2.118 s before and 0.922 s after. This includes Python startup and volume preparation. The TSV and all 11 volume files matched byte for byte in each pair using the same Python hash seed within each pair to stabilize dictionary ordering. Different seeds can change XML key order. The collector and daily launcher test now compares the policy bytes as well as volume files. All 90 Phase5A tests passed.
+
+## 2026-12-31 03:22:38 +08:00 — Reduce System Mode startup waits and panel latency
+
+On the launcher path each worker used to enumerate the entire LaunchDaemons directory when looking up the hardware memory profile. Start that private VFS scan with a native filename filter. Keep the same record parser, exact guest name validation and ambiguity handling. A missing query API or unsuccessful initial batch falls back to regular enumeration. The expanded fixture spans multiple directory batches and includes case variants, invalid product names and unrelated files.
+
+Reuse the scheduler's high-resolution timer for finite child waits when a spare Windows wait slot exists. The full-set fallback, message priority, process status checks and timer resolution outside the scheduler are unchanged. The panel now wakes its reader after a committed publish or withdrawal, and on accepted host contacts. Writers inherit signal-only access alongside the existing panel mapping. The reader still checks sequence and route ownership and retains the 8 ms fallback for timed gestures, unavailable notifications and subscription changes. The optional boot metrics log the first frame submitted to the desktop before presentation is confirmed.
+
+Local measurements on the same 24C69 firmware and x64 host:
+
+| Controlled operation | Previous median | New median |
+| --- | ---: | ---: |
+| Open, enumerate and close the profile directory | 242.65 µs | 73.95 µs |
+| Child wait with a requested 3 ms deadline | 12.42 ms | 3.41 ms |
+| Synthetic frame publication to reader pickup | 15.23 ms | 0.022 ms |
+
+Four alternating process pairs produced 48 groups of 50 scans per build with identical match counts. Frame pickup used 240 small shared-panel samples per path with the producer sleeping 1 ms before publishing, which tends to synchronize with Windows timer ticks. It excludes composition, guest execution and screen refresh. A separate fixture alternated 40 waits per path, including cases with no message handle, and verified message wakes at 1 through 96 children. The slower relative subcache open experiment and the inconclusive alternate memory mapping were discarded.
+
+The 19 boot tests, 90 Phase5A tests, pointer tests and native panel/registration checks passed, including 33 staged apps. The GPU build's two test groups passed (55 and 47). The first updated host submitted a frame at 158.288 s. Some icons were still loading after four minutes during concurrent tests. Clock opened and switched from World Clock to Alarms. Closing the window returned exit code zero and left no iuwp processes.
+
+With the updated launcher preparation the interval from log creation to the first launchd clock sample was 1.97 s, compared with 3.14 s on 28bb256 and 3.18 s before the launcher change on the updated host. This uses the logged 24 MHz clock with divisor six and the host performance counter. Keep this interval separate from time to an interactive Home Screen.
+
+A second boot using the same launcher profile without concurrent tests submitted its first frame at 159.527 s. Icon rendering remained slow. At 229 s after the launchd clock sample the icon service had consumed 119.48 CPU seconds and was still populating the first page. No whole-boot or guest FPS speedup is established.

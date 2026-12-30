@@ -431,10 +431,12 @@ static int runSystemChild(int argc, wchar_t** argv) {
                 if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
                 paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);
             }
+            if (state.panelWake && !state.panelMapping) return 125;
             if (state.panelMapping) {
                 if (!state.systemService || state.parent != 1) return 125;
                 Handle mapping(reinterpret_cast<HANDLE>(state.panelMapping));
                 paths.systemChildren->panel = std::make_shared<BootPanel>(state.display, mapping.get());
+                paths.systemChildren->panel->adoptWake(reinterpret_cast<HANDLE>(state.panelWake));
             }
             if (state.firmwareMapping)
                 paths.systemChildren->firmware = std::make_shared<FirmwareIndex>(
@@ -674,6 +676,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     const char* contrast = std::getenv("IUWP_BOOT_CAPTURE_CONTRAST");
     std::filesystem::path extra;
     const bool evidence = trace || bootMetrics();
+    const auto panelStarted = std::chrono::steady_clock::now();
     if (capture && evidence && window && contrast && std::string_view(contrast) == "1") {
         extra = capture;
         extra += L".contrast.bmp";
@@ -717,6 +720,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
     if (evidence) std::fprintf(stderr, "boot-gpu mode=%s compositor=%s metal=%d\n", gpuModeName(paths.gpuMode),
                                paths.cpuCompositor ? "cpu" : "gpu", int(bool(graphics)));
     iuwp::BootPointerGate pointers(idroid::commpage::clockDivisor());
+    pointers.inputReady = [panel] { panel->notifyReader(); };
     pointers.buttonRoute = [panel](const iuwp::BootFrameStamp& painted, uint64_t time) {
         return panel->buttonRoute(painted, time);
     };
@@ -744,6 +748,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         std::thread reader([&] {
             try {
                 BootPanel::Stamp stamp{};
+                bool firstFrame = window && evidence;
                 for (;;) {
                     bool last = stop.load();
                     if (test) {
@@ -792,7 +797,15 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                                          stamp.pid, stamp.version, stamp.token, stamp.surface, stamp.sequence);
                             extra.clear();
                         }
-                        if (desktop.present) desktop.present(std::move(frame));
+                        if (desktop.present) {
+                            desktop.present(std::move(frame));
+                            if (firstFrame) {
+                                firstFrame = false;
+                                const auto elapsed = std::chrono::steady_clock::now() - panelStarted;
+                                std::fprintf(stderr, "\nmetric-panel-submit sequence=%u elapsed_ms=%lld\n",
+                                    stamp.sequence, (long long)std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count());
+                            }
+                        }
                     }
                     if (last || (window && desktop.cancelled && desktop.cancelled())) break;
                     if (window && stamp.sequence) {
@@ -800,7 +813,9 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
                         if (pointers.offer(stamp.epoch, generation, GetTickCount64()))
                             panel->pumpPointers(*generation, desktop.pollPointer);
                     }
-                    Sleep(8);
+                    // Retain the periodic check for subscription changes,
+                    // scheduled swipe samples and workers without an event.
+                    panel->waitForUpdate(8);
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -813,6 +828,7 @@ static int runBootPanel(iuwp::Mounts paths, bool trace, const wchar_t* capture, 
         try { result = iuwp::runSystemProcess(guest, trace); }
         catch (...) { bootFailure = std::current_exception(); }
         stop = true;
+        panel->notifyReader();
         if (window || test) panel->closePointers();
         reader.join();
         guest.systemChildren->shutdown();

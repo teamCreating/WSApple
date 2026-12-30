@@ -396,7 +396,7 @@ struct Startup {
     uint32_t bootstrapName = 0, trustBytes = 0;
     uint32_t secondaryBootstrap = 0;
     uint32_t applicationChild = 0, networkMode = 0, interactive = 0, supervised = 0, traceBootIpc = 0;
-    uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0;
+    uint64_t pidMapping = 0, identityMapping = 0, panelMapping = 0, panelWake = 0;
     uint64_t fileWake = 0, persistWake = 0;
     gpu::Handles graphics{};
     GpuMode gpuMode = GpuMode::full;
@@ -2215,7 +2215,7 @@ public:
                    WaitForSingleObject(child.process.get(), 0) == WAIT_TIMEOUT;
         });
     }
-    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message) const {
+    bool idleUntil(std::chrono::steady_clock::time_point when, HANDLE message, HANDLE timer = nullptr) const {
         using namespace std::chrono;
         std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> handles;
         // Reserve the message slot. For large sessions the caller polls all
@@ -2226,6 +2226,20 @@ public:
         if (!count) return false;
         const auto messageIndex = count;
         if (message && count < handles.size()) handles[count++] = message;
+        // A millisecond timeout can cost a full Windows tick during early
+        // boot. Use the scheduler's timer only in a spare slot. Never evict
+        // a process or consume a message to make room for the deadline.
+        if (timer && count < handles.size() && when != steady_clock::time_point::max()) {
+            using Tick = duration<int64_t, std::ratio<1, 10000000>>;
+            LARGE_INTEGER due{};
+            due.QuadPart = -ceil<Tick>(when - steady_clock::now()).count();
+            if (due.QuadPart >= 0) return false;
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                handles[count] = timer;
+                const auto result = WaitForMultipleObjects(count + 1, handles.data(), FALSE, INFINITE);
+                if (result != WAIT_FAILED) return message && result == WAIT_OBJECT_0 + messageIndex;
+            }
+        }
         auto remaining = ceil<milliseconds>(when - steady_clock::now()).count();
         if (remaining <= 0) return false;
         auto result = WaitForMultipleObjects(count, handles.data(), FALSE,
@@ -2450,7 +2464,7 @@ public:
         state.textBytes = uint32_t(strings.size());
         if (!Files::validBootFiles(descriptors)) return {EINVAL_, true};
         BootAudit audit{state.pid, state.credentials.uid, state.credentials.gid, state.auditVersion};
-        Handle panelWriter;
+        Handle panelWriter, panelWake;
         std::array<gpu::Handle, 4> gpuHandles;
         if (!application) {
             state.gpuMode = gpuMode;
@@ -2466,6 +2480,14 @@ public:
             panelWriter = duplicate(panel->handle());
             if (!panelWriter) return {EAGAIN_, true};
             state.panelMapping = uintptr_t(panelWriter.get());
+            if (panel->wakeEvent()) {
+                HANDLE copy = nullptr;
+                if (DuplicateHandle(GetCurrentProcess(), panel->wakeEvent(), GetCurrentProcess(),
+                                    &copy, EVENT_MODIFY_STATE, TRUE, 0)) {
+                    panelWake.reset(copy);
+                    state.panelWake = uintptr_t(copy);
+                }
+            }
         }
         auto endpoint = wantsBootstrap ? grantBootstrap(audit, proxy) : BootstrapEndpoint{};
         const bool needsBootstrap = wantsBootstrap && !endpoint.name;
@@ -2565,6 +2587,7 @@ public:
         if (persistWake) inherited.push_back(persistWake.get());
         if (identityWriter) inherited.push_back(identityWriter.get());
         if (panelWriter) inherited.push_back(panelWriter.get());
+        if (panelWake) inherited.push_back(panelWake.get());
         for (const auto& h : gpuHandles) if (h) inherited.push_back(h.get());
         if (section) inherited.push_back(section.get());
         if (index) inherited.push_back(index.get());

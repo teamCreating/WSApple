@@ -360,6 +360,7 @@ public:
           swipeIntervalNs(swipeDurationMs * 1'000'000 * clockDivisor / PointerQueue::steps) {}
     std::function<uint32_t(const BootFrameStamp&, uint64_t)> buttonRoute;
     std::function<bool(uint32_t, uint64_t, uint64_t)> pressButton;
+    std::function<void()> inputReady;
     void cancelButton() {
         std::lock_guard lock(mutex);
         heldRoute = 0;

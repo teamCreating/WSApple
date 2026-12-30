@@ -4679,7 +4679,7 @@ public:
             // callback. Only a callback-only embedder needs a bounded return.
             auto until = cancellable ? std::min(deadline, now + milliseconds(25)) : deadline;
             if (children->awaitingCriticalExit()) {
-                children->idleUntil(until, event.get());
+                children->idleUntil(until, event.get(), wakeTimer.get());
             } else {
                 const auto timeout = until == steady_clock::time_point::max() ? INFINITE :
                     DWORD(std::min<int64_t>(ceil<milliseconds>(until - now).count(), INFINITE - 1));
@@ -4735,7 +4735,7 @@ public:
         }
         if (children && (awaitingCritical ||
             std::ranges::any_of(threads, [](const auto& t) { return t.childWait.has_value(); }))) {
-            if (children->idleUntil(wake, message)) ports.messageSignalled();
+            if (children->idleUntil(wake, message, wakeTimer.get())) ports.messageSignalled();
             return;
         }
         // Coarse Sleep/Wait timeouts can cost a whole host tick for a short
