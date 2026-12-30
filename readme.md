@@ -19,6 +19,8 @@ WSApple 面向两个目标。完整的 macOS 与 iOS 用户态由各自的系统
 
 ## 在 Windows x64 上开始
 
+可从 GitHub Actions 或 Releases 下载预编译包。参见[校验、运行和发布说明](docs/windows-release.md)。
+
 使用 PowerShell 7.3 以上版本和 Git。iNT 需要 uv，由构建脚本准备 Python 和 Zig。WSM 和可选的 iNT 会话桥需要 Rust 1.90 的 MSVC x64 工具链、Visual Studio C++ 工具和 CMake。首次构建会下载固定版本的依赖。下列检查无需 Apple 固件。
 
 ```powershell

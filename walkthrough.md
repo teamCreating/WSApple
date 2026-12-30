@@ -2891,3 +2891,11 @@ Added an SDK-free mono WAV test for stop, replay, PCM and delegate completion. A
 LangEasyLexis logged sqlite3_step disk I/O errors immediately after unlinking a multi-database journal and syncing its read-only parent descriptor. Files::sync rejected every directory. Reopen the validated data directory by its handle with an empty relative NT name and only the rights needed for a synchronous flush. Preserve the guest descriptor, reject read-only mounts and propagate host failures.
 
 The inbox regression renames a directory while open, syncs the same object and checks that a closed descriptor fails. It passed. The previous run recorded 63 rejected syncs and 11 disk I/O errors. After rebuilding the x64 host, startup and the first home screen recorded 80 successful syncs with no such errors.
+
+## 2026-12-30 22:23:54 +08:00 | Windows x64 CI and release
+
+Added a GitHub Actions workflow for pull requests, main pushes, manual builds and numeric vMAJOR.MINOR.PATCH tags. Reuse the root All -Test build so both runtime suites and the shared ABI check run without private firmware. A separate tag-only job verifies the downloaded SHA-256 checksum and publishes those same bytes. Only that job requests contents write access. The ARM64 graphics workflow remains separate.
+
+Added tools/package-windows.ps1 and docs/windows-release.md. The ZIP uses explicit paths to preserve launcher dependencies while excluding private data and unrelated build outputs. The script extracts the ZIP and exercises both hosts, launcher routing and a synthetic IPA install before exporting the archive and checksum.
+
+Validated with actionlint 1.7.7 and local existing binaries. The extracted shared matrix, IPA install, hello exit 42, WSM self-test and sha256sum passed. Missing inputs produced a nonzero exit without a published ZIP. A clean hosted build and the GitHub release step have not been run.
