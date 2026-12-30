@@ -209,7 +209,7 @@ impl Sample {
             1 | 10 => Some(1),       // A8, R8
             20 | 30 => Some(2),      // R16, RG8
             70 | 80 => Some(4),      // RGBA8, BGRA8
-            115 => Some(8),          // RGBA16Float compositor lookup tables
+            115 => Some(8),          // RGBA16Float
             _ => None,
         }
     }
@@ -656,7 +656,7 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
         } else {
             let (format, attrs) = inputs.split_at_checked(4)?;
             color.pixel_format = word(format);
-            if !matches!(color.pixel_format, 70 | 80) || attrs.len() != count as usize * 28 {
+            if !matches!(color.pixel_format, 70 | 80 | 115) || attrs.len() != count as usize * 28 {
                 return None;
             }
             attrs
@@ -1211,10 +1211,13 @@ impl Client {
                     })
                 }
             }
-            6 if matches!(a, 70 | 80) && data.len() == 8 => {
+            6 if matches!(a, 70 | 80 | 115) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
-                layout(w, h, w.checked_mul(4)?)?;
+                let len = layout(w, h, w.checked_mul(Sample::texel_size(a)? as u32)?)?;
+                if a == 115 && (b != 0 || len > 64 << 20) {
+                    return None;
+                }
                 // Usage 5 (ShaderRead | RenderTarget) allocates an indexed texture
                 // that can be rendered into, blitted to/from, and sampled directly.
                 let desc = PLATFORM.get()?.texture_descriptor(&TextureDesc {
@@ -1251,17 +1254,28 @@ impl Client {
                         (tex, false)
                     }
                     Object::ColorTarget(tex) => {
-                        if b != 0 || !matches!(tex.pixel_format(), 70 | 80) {
+                        if !matches!((tex.pixel_format(), b), (70 | 80, 0) | (115, 115)) {
                             return None;
                         }
                         (tex.as_ref(), true)
                     }
                     _ => return None,
                 };
-                if tex.width() != w as u64 || tex.height() != h as u64 {
+                // The channel measures payloads in 32-bit words. A half-float
+                // texel needs two. Reconstruct the real extent from the object.
+                let (tw, th) = (tex.width() as u32, tex.height() as u32);
+                let packed = if b != 115 {
+                    (tw, th)
+                } else if tw <= 8192 {
+                    (tw * 2, th)
+                } else {
+                    (tw, th * 2)
+                };
+                if packed != (w, h) {
                     return None;
                 }
-                let row = w as usize * if b == 2 { 1 } else { 4 };
+                let (w, h) = (tw, th);
+                let row = w as usize * match b { 2 => 1, 115 => 8, _ => 4 };
                 let pitch = row.next_multiple_of(256);
                 let len = pitch * h as usize;
                 if op == 7 && self.staged_color.take() == Some(a) {
@@ -1416,6 +1430,9 @@ impl Client {
             4 => {
                 let (w, h, pixels) = output?;
                 let draws = decode_draws(a, b, data, w, h)?;
+                if draws.iter().any(|d| d.color_format == 115) {
+                    return None;
+                }
                 return (submit(w, h, w * 4, Source::Draws(&draws), pixels) == 0).then_some(1);
             }
             12 => {
@@ -1447,6 +1464,9 @@ impl Client {
                     return None;
                 };
                 let target_format = target.pixel_format();
+                if scanout.is_some() && target_format != 80 {
+                    return None;
+                }
                 let target_w = u32::try_from(target.width()).ok()?;
                 let target_h = u32::try_from(target.height()).ok()?;
                 let draws = if draw_count == 0 {

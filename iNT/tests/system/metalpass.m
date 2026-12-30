@@ -418,6 +418,66 @@ static id shader(id device, const char *path, id name) {
     return function;
 }
 
+static int halfFloatTarget(id device, id queue) {
+    // Exercise the compositor's private 494x494 offscreen target, including
+    // the unaligned final row. Values outside [0,1] must survive the blit.
+    enum { side = 494, pitch = 8 * side, bytes = pitch * side };
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.storageMode = 2;
+    hd.size = bytes;
+    id heap = [device newHeapWithDescriptor:hd];
+    [(id)hd release];
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:115
+        width:side height:side mipmapped:0];
+    td.storageMode = 2;
+    td.usage = 5;
+    id image = [heap newTextureWithDescriptor:td];
+    [heap release];
+    id out = [device newBufferWithLength:bytes options:0];
+    if (!image || !out) return 113;
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    id v = shader(device, "/App/render_small.metallib", @"render_small");
+    id f = shader(device, "/App/render_flat.metallib", @"render_flat");
+    desc.vertexFunction = v;
+    desc.fragmentFunction = f;
+    [v release];
+    [f release];
+    ColorAttachment *format = [[desc colorAttachments] objectAtIndexedSubscript:0];
+    format.pixelFormat = 115;
+    id pipeline = [device newRenderPipelineStateWithDescriptor:desc error:0];
+    [(id)desc release];
+    if (!pipeline) return 114;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    ColorAttachment *c = [[pass colorAttachments] objectAtIndexedSubscript:0];
+    c.texture = image;
+    c.loadAction = 2;
+    c.storeAction = 1;
+    id cmd = [queue commandBuffer];
+    id enc = [cmd renderCommandEncoderWithDescriptor:pass];
+    if (!enc) return 115;
+    float pos[] = {-1, -1, 4, 4}, color[] = {1.5f, -0.25f, 0.125f, 0.5f};
+    [enc setRenderPipelineState:pipeline];
+    [enc setVertexBytes:pos length:sizeof pos atIndex:0];
+    [enc setFragmentBytes:color length:sizeof color atIndex:0];
+    [enc drawPrimitives:3 vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    id copy = [cmd blitCommandEncoder];
+    [copy copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:(Origin){0}
+        sourceSize:(Size){side,side,1} toBuffer:out destinationOffset:0
+        destinationBytesPerRow:pitch destinationBytesPerImage:bytes];
+    [copy endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != 4) return 116;
+    uint64_t *data = [out contents];
+    for (unsigned i = 0; i < side * side; ++i)
+        if (data[i] != 0x38003000b4003e00ULL) return 117;
+    [out release];
+    [image release];
+    [pipeline release];
+    return 0;
+}
+
 static int compute(id device, id queue) {
     id add = shader(device, "/App/compute_add.metallib", @"add_one");
     id write = shader(device, "/App/compute_texwrite.metallib", @"tex_write");
@@ -1220,7 +1280,11 @@ int main(void) {
         id device = MTLCreateSystemDefaultDevice();
         if (!device || ![device registryID]) return 1;
         if (getenv("IUWP_BENCH_DRAWABLE")) return measureDrawable(device);
-        if (getenv("IUWP_TEST_COMPUTE")) return compute(device, [device newCommandQueue]);
+        if (getenv("IUWP_TEST_OFFSCREEN")) {
+            id queue = [device newCommandQueue];
+            int status = compute(device, queue);
+            return status ? status : halfFloatTarget(device, queue);
+        }
         int error = buffers(device);
         if (error) return error;
         id queue = [device newCommandQueueWithMaxCommandBufferCount:8];

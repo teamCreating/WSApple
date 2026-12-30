@@ -138,6 +138,33 @@ class GPU(unittest.TestCase):
         self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
         self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
 
+    def test_half_float_targets(self):
+        client, command = self.client()
+
+        def target(w, h, hint=0):
+            return command(client, 6, 115, hint, struct.pack("<II", w, h), 8, 0, 0, None)
+
+        self.assertFalse(target(4096, 4096))
+        self.assertFalse(target(32, 32, 1))
+        for w, h in ((494, 494), (512, 512), (8193, 1)):
+            handle = target(w, h)
+            self.assertTrue(handle)
+            arena = ctypes.create_string_buffer(8*w*h)
+            size = (2*w, h) if w <= 8192 else (w, 2*h)
+            self.assertFalse(command(client, 7, handle, 0, None, 0, w, h, arena))
+            self.assertFalse(command(client, 8, handle, 115, None, 0, w, h, arena))
+            arena.raw = struct.pack("<4e", -0.5, 0.25, 2.0, 1.0) * (w*h)
+            self.assertTrue(command(client, 8, handle, 115, None, 0, *size, arena))
+            expected = arena.raw
+            ctypes.memset(arena, 0, len(arena))
+            self.assertTrue(command(client, 7, handle, 115, None, 0, *size, arena))
+            self.assertEqual(arena.raw, expected)
+            clear = struct.pack("<4d", 1.5, -0.25, 0.125, 0.5)
+            self.assertTrue(command(client, 12, handle, 2, clear, len(clear), 0, 0, None))
+            self.assertTrue(command(client, 7, handle, 115, None, 0, *size, arena))
+            self.assertEqual(arena.raw, struct.pack("<4e", 1.5, -0.25, 0.125, 0.5) * (w*h))
+            self.assertTrue(command(client, 5, handle, 0, None, 0, 0, 0, None))
+
     def test_resident_pass_groups(self):
         client, command = self.client()
         wh = struct.pack("<II", 7, 3)
@@ -300,7 +327,7 @@ class GPU(unittest.TestCase):
             shutil.copytree(BUILD / "Runtime" / plugin.name, plugin)
             self.assertIn(b"Metal device unavailable", launch("metal", 1, enabled=False).stderr)
             self.assertIn(b"Metal device available", launch("metal", 0).stdout)
-            launch("metalpass", 0, extra=("--guest-env", "IUWP_TEST_COMPUTE=1"))
+            launch("metalpass", 0, extra=("--guest-env", "IUWP_TEST_OFFSCREEN=1"))
             capture = root / "metalpass.bmp"
             result = launch("metalpass", 0, frame=capture, extra=("--wait-frames", "1"))
             self.assertIn(b"iUWPGPU draw vertices=3 status=0", result.stderr)

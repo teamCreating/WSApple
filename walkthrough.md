@@ -4451,3 +4451,9 @@ SpringBoard 27 与 backboardd 30 各启动一次，未再出现以往返回主�
 第 233 轮设置主页可见，点通用时 /System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework 的父目录和框架均不存在，随后 Preferences 在加载子页时触发 Swift 陷阱。将系统固件准备流程的资源范围扩展到 PrivateFrameworks/Settings 子树，继续执行同卷路径、重复和越界校验。该目录包含通用、显示与亮度、隐私、声音和 SettingsUIKitPrivate 五个框架。
 
 使用本地 D27AP 24C69 OS 清单提取 419 个文件、70096928 字节，逐项核对后仅向隔离测试根新增缺失项，未覆盖已存在文件。24 项资源测试通过。独立 ARM64 客户端用原版 NSBundle 获取了 GeneralSettingsUI 的 Assets.car 和 ModelNames.loctable，退出 0，见 build/p2/compute233/settings-final.log。未再冷启动，尚未确认点击通用后的界面。
+
+## 2026-12-30 08:28:35 UTC+08:00 · 支持合成器的 RGBA16Float 离屏渲染与无损读回
+
+第 233 轮 backboardd 反复申请格式 115 的 494×494 和 512×512 离屏颜色目标。让 Metal 客户端、管线和 Rust 后端接受该格式，按每像素两个 32 位字传输并校验原始宽高、格式和通道容量。继续限制直接显示输出，未扩展半浮点 IOSurface，保留现有 RenderBox 配置。
+
+实测 6 项 GPU 测试通过。ARM64 客户端在 494×494 目标绘制三角形再 blit，逐像素核对 1.5、-0.25、0.125、0.5 四个分量。QuartzCore 亮度探针和 171 项离线回归通过。仅验证绘制路径，尚无新整机画面证明小组件已恢复。

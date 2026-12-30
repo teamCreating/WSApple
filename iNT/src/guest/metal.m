@@ -349,7 +349,7 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
             l->texel = l->format == rg32Float ? 8 : l->format == r32Float ? 4 : 2;
             break;
         case rgba16Float:
-            if (l->type != texture2D || l->count != 1 || (l->usage & renderTarget)) return 0;
+            if (l->type != texture2D || l->count != 1) return 0;
             l->texel = 8;
             break;
         case rgba8: case bgra8: l->texel = 4; break;
@@ -576,10 +576,23 @@ static void invalidateSample(IUWPGPUTexture *t) {
 }
 
 enum { blitDepth = 1, blitStencil = 2, colorAspect = 4 };
+static _Bool renderColor(UInt format) {
+    return format == bgra8 || format == rgba8 || format == rgba16Float;
+}
 static _Bool isResidentColor(IUWPGPUTexture *t) {
     return t && !t->parent && t->layout.type == texture2D && t->layout.count == 1 &&
-           (t->surface ? t.pixelFormat == bgra8 :
-            (t.pixelFormat == bgra8 || t.pixelFormat == rgba8));
+           (t->surface ? t.pixelFormat == bgra8 : renderColor(t.pixelFormat));
+}
+static _Bool transferColor(IUWPGPUTexture *t, _Bool upload) {
+    uint32_t w = t.width, h = t.height, aspect = 0;
+    // The mailbox counts 32-bit words. A 64-bit texel occupies two.
+    if (t.pixelFormat == rgba16Float) {
+        aspect = rgba16Float;
+        if (w <= IUWP_GPU_MAX_DIMENSION / 2) w *= 2;
+        else h *= 2;
+    }
+    return iuwp_gpu_command((IuwpGpuRequest){.op=upload ? IuwpWriteAspect : IuwpReadAspect,
+        .a=t->attachment, .b=aspect, .width=w, .height=h, .pixels=(uintptr_t)t->pixels}) != 0;
 }
 // Call with t->lock held. Keeps single-level 2D color targets GPU-resident
 // across render passes and samples until CPU access or presentation.
@@ -596,18 +609,14 @@ static _Bool syncColor(IUWPGPUTexture *t, _Bool upload) {
             if (!t->attachment) return 0;
         }
         if (t->resident & colorAspect) return 1;
-        if (!iuwp_gpu_command((IuwpGpuRequest){.op=IuwpWriteAspect, .a=t->attachment, .b=0,
-            .width=(uint32_t)t.width, .height=(uint32_t)t.height, .pixels=(uintptr_t)t->pixels}))
-            return 0;
+        if (!transferColor(t, 1)) return 0;
         t->resident |= colorAspect;
         t->dirty &= ~colorAspect;
         return 1;
     }
     if (!ensurePixels(t)) return 0;
     if (!(t->dirty & colorAspect)) return 1;
-    if (!iuwp_gpu_command((IuwpGpuRequest){.op=IuwpReadAspect, .a=t->attachment, .b=0,
-        .width=(uint32_t)t.width, .height=(uint32_t)t.height, .pixels=(uintptr_t)t->pixels}))
-        return 0;
+    if (!transferColor(t, 0)) return 0;
     t->dirty &= ~colorAspect;
     return 1;
 }
@@ -1188,7 +1197,7 @@ static _Bool pipelineState(PipelineDescriptor *desc, PipelineState *state) {
               c.pixelFormat, c.writeMask, [c isBlendingEnabled], desc.rasterSampleCount,
               desc.depthAttachmentPixelFormat, desc.stencilAttachmentPixelFormat, !!desc.vertexDescriptor,
               [desc isAlphaToCoverageEnabled], [desc isAlphaToOneEnabled], [desc isRasterizationEnabled]);
-    if ((c.pixelFormat != bgra8 && c.pixelFormat != rgba8) || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
+    if (!renderColor(c.pixelFormat) || c.writeMask > 15 || desc.rasterSampleCount != 1 ||
         (desc.depthAttachmentPixelFormat && desc.depthAttachmentPixelFormat != depth32 &&
          desc.depthAttachmentPixelFormat != depth32Stencil8) ||
         (desc.stencilAttachmentPixelFormat && desc.stencilAttachmentPixelFormat != depth32Stencil8) ||
@@ -2360,7 +2369,7 @@ TRACE_MISSING_SELECTOR
     GPU_TRACE(6, "attachments depth=%lu/%lu stencil=%lu/%lu\n", depth.loadAction, depth.storeAction,
               stencil.loadAction, stencil.storeAction);
     if (![target isKindOfClass:[IUWPGPUTexture class]] || target.device != _commandQueue.device ||
-        (target.pixelFormat != bgra8 && target.pixelFormat != rgba8) || (target.usage && !(target.usage & renderTarget)) ||
+        !renderColor(target.pixelFormat) || (target.usage && !(target.usage & renderTarget)) ||
         !validAspect(depth, target, 0) || !validAspect(stencil, target, 1) ||
         first.loadAction > loadClear || first.storeAction > store || first.resolveTexture ||
         first.level || first.slice || first.depthPlane) return 0;
