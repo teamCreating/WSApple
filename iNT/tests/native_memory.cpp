@@ -230,6 +230,36 @@ static void checkPressureEvents(Process& process, WindowsMemory& memory, uint64_
     checkEvent(0);
 }
 
+static void checkDescriptorDuplication() {
+    using namespace idroid::darwin;
+    Files files;
+    std::string path;
+    auto queue = std::make_shared<LegacyQueue>();
+    auto source = files.addSocket({}, {}, queue);
+    require(!source.error && source.value == 3);
+    require(!files.setLimits({7, 32}, false).error);
+    auto first = files.control(3, 67, 5, path);
+    require(!first.error && first.value == 5 && files.queue(5) == queue &&
+            files.descriptorFlags(5) == 1 && !files.descriptorFlags(3));
+    auto second = files.control(5, 0, 5, path);
+    require(!second.error && second.value == 6 && files.queue(6) == queue &&
+            !files.descriptorFlags(6) && files.descriptorFlags(5) == 1);
+    auto fail = [&](unsigned fd, uint64_t minimum, unsigned error) {
+        auto result = files.control(fd, 67, minimum, path);
+        require(result.error && result.value == error);
+    };
+    fail(4, 3, EBADF_);
+    fail(3, 7, EINVAL_);
+    fail(3, UINT32_MAX, EINVAL_);
+    fail(3, 5, EMFILE_);
+    files.setGuard(3, 1, 2);
+    fail(3, 3, EPERM_);
+    files.setGuard(3, 0, 0);
+    auto gap = files.control(3, 67, 3, path);
+    require(!gap.error && gap.value == 4 && files.descriptorFlags(4) == 1);
+    require(!files.close(3).error && !files.queue(3) && files.queue(4) == queue);
+}
+
 static void checkDirectorySwap() {
     namespace fs = std::filesystem;
     using namespace idroid::darwin;
@@ -3276,6 +3306,7 @@ int main(int argc, char** argv) {
     require(objcFatalLine(exception + std::string(1024, 'x')).empty());
     require(objcFatalLine("regular stderr\n").empty());
     checkTimezoneLinks();
+    checkDescriptorDuplication();
     checkDirectorySwap();
     checkBootMemoryPersistence();
     std::ifstream input("build/hello", std::ios::binary);

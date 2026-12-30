@@ -549,12 +549,9 @@ public:
 private:
     std::vector<uint64_t> generations = std::vector<uint64_t>(descriptorLimit);
     // Lowering the soft limit leaves high-numbered descriptors open.
-    uint64_t freeDescriptor() const {
-        uint64_t fd = 0;
-        for (const auto& entry : files) {
-            if (entry.first != fd) break;
-            ++fd;
-        }
+    uint64_t freeDescriptor(uint64_t fd = 0) const {
+        for (auto it = fd ? files.lower_bound(fd) : files.begin();
+             it != files.end() && it->first == fd; ++it) ++fd;
         return fd;
     }
 public:
@@ -1331,7 +1328,8 @@ public:
         return {0};
     }
 
-    Result duplicate(int fd, std::optional<unsigned> target = {}) {
+    Result duplicate(int fd, std::optional<unsigned> target = {}, unsigned minimum = 0,
+                     bool closeOnExec = false) {
         using namespace idroid::darwin;
         if (fd < 0 || !files.contains(fd)) return {EBADF_, true};
         auto& original = files.at(fd);
@@ -1347,11 +1345,12 @@ public:
                 close(next, true);
             }
         } else {
-            next = freeDescriptor();
+            next = freeDescriptor(minimum);
             if (next >= limits().soft) return {EMFILE_, true};
         }
         auto& copy = files.emplace(next, original).first->second;
         copy.flags &= ~(O_CLOEXEC_ | O_CLOFORK_);
+        if (closeOnExec) copy.flags |= O_CLOEXEC_;
         return {next};
     }
 
@@ -1452,6 +1451,12 @@ public:
         if (!files.contains(fd)) return {EBADF_, true};
         auto& f = files.at(fd);
         switch (cmd) {
+        case 0: case 67: { // F_DUPFD, F_DUPFD_CLOEXEC
+            // The argument is a lower bound, never a dup2 replacement.
+            const auto minimum = uint32_t(arg);
+            if (minimum >= limits().soft) return {EINVAL_, true};
+            return duplicate(int(fd), {}, minimum, cmd == 67);
+        }
         case 1: return {f.description->necp || f.description->pipeEnd != PipeEnd::none ?
                             descriptorFlags(fd) : uint32_t(bool(f.flags & O_CLOEXEC_))}; // F_GETFD
         case 2: // F_SETFD

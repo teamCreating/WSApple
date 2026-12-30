@@ -5,6 +5,8 @@ install-name: '/System/Library/Frameworks/CoreFoundation.framework/CoreFoundatio
 exports:
   - targets: [ arm64-ios ]
     symbols: [ _kCFRunLoopDefaultMode, _kCFRunLoopCommonModes, _CFAbsoluteTimeGetCurrent, _CFRunLoopGetCurrent,
+               _CFFileDescriptorCreate, _CFFileDescriptorEnableCallBacks, _CFFileDescriptorInvalidate,
+               _CFFileDescriptorGetNativeDescriptor,
                _CFRunLoopGetMain, _CFRunLoopTimerCreate, _CFRunLoopAddTimer, _CFRunLoopRemoveTimer, _CFRunLoopRunInMode,
                _CFRunLoopStop, _CFRunLoopTimerIsValid, _CFRunLoopTimerInvalidate, _CFRunLoopTimerSetNextFireDate, _CFRelease,
                ___CFConstantStringClassReference, _CFNumberCreate, _CFDictionaryCreate,

@@ -4505,3 +4505,9 @@ PerfPowerServices 共启动 13 次，每次五次打开受管偏好目录返回 
 第 235 轮原版 Preferences 进入通用页后能滚动并通过主屏往返。回弹时点进日期与时间，返回后再进入键盘页，两个页面均空白。PID 252 查找 DateAndTime.bundle 和 KeyboardSettingsBundle.bundle 均返回 ENOENT。用 24C69 OS 卷实查，KeyboardSettingsBundle.bundle 与 KeyboardSettings.bundle 是不同目录。将两者、InternationalSettings.bundle、DateAndTime.bundle 和四个 _CodeSignature 目录同时加入固件清单及非递归提取回归。没有改写快捷方式或偏好。
 
 本轮关窗后才将上述 61 个原版文件共 6348461 字节补入 build/home220/root，按文件比对一致。171 项离线检查通过。新增页面能否加载及切换简体拼音尚待复验。
+
+## 2026-12-30 09:37:42 UTC+08:00 · 实现 Darwin 最小编号描述符复制并验证原版 CoreFoundation 回调创建
+
+第 235 轮 PerfPowerServices 打开受管偏好目录后创建 kqueue，fcntl(fd, 67, 3) 两次返回 EINVAL，CFFileDescriptorEnableCallBacks 读取空指针。chronod PID 46 也有 146 次同类失败。通过本地 sys/fcntl.h 和原版 ARM64 CoreFoundation 独立用例核实为 F_DUPFD_CLOEXEC。支持 F_DUPFD 和 F_DUPFD_CLOEXEC，从给定下限选取第一个空闲编号，沿用 dup 的文件描述共享和 GUARD_DUP 检查。仅在指定时给新描述符设置 close-on-exec，保留已有项，分别处理参数越界和无空位。
+
+原生用例覆盖 kqueue 共享、源关闭、空洞重用、两种关闭标志行为、无效来源、保护与软限制。原版 CoreFoundation 独立用例在 7408399 创建失败退出 2，修复后从 3 得到副本 4 和 5，创建、启用、失效通过并退出 0。已纳入 tests/system/runloop.c，24C69 得到 runloop ok。原生内存与等待测试、171 项离线检查、x64 优化构建通过，原有 4 处 imeCaret 警告未改。没有额外冷启动，未验证系统服务后续事件投递。

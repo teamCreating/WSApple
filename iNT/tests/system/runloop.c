@@ -1,5 +1,20 @@
 #include "../../src/guest/runloop.h"
 
+typedef struct __CFFileDescriptor *CFFileDescriptorRef;
+typedef void (*DescriptorCallback)(CFFileDescriptorRef, unsigned long, void *);
+extern int kqueue(void);
+extern CFFileDescriptorRef CFFileDescriptorCreate(CFAllocatorRef, int, unsigned char,
+                                                   DescriptorCallback, const void *);
+extern int CFFileDescriptorGetNativeDescriptor(CFFileDescriptorRef);
+extern void CFFileDescriptorEnableCallBacks(CFFileDescriptorRef, unsigned long);
+extern void CFFileDescriptorInvalidate(CFFileDescriptorRef);
+
+static void descriptorReady(CFFileDescriptorRef ref, unsigned long mask, void *context) {
+    (void)ref;
+    (void)mask;
+    (void)context;
+}
+
 struct Probe {
     CFRunLoopRef loop;
     CFRunLoopTimerRef timer;
@@ -31,6 +46,15 @@ int main(void) {
     if (reason != kCFRunLoopRunStopped) return 3;
     if (probe.calls != 1 || probe.fired < deadline) return 4;
     if (valid) return 5;
+    // PowerlogCore wraps an existing kqueue. CoreFoundation duplicates it
+    // with F_DUPFD_CLOEXEC before it can enable read callbacks.
+    int fd = kqueue();
+    if (fd < 0) return 7;
+    CFFileDescriptorRef descriptor = CFFileDescriptorCreate(0, fd, 1, descriptorReady, 0);
+    if (!descriptor || CFFileDescriptorGetNativeDescriptor(descriptor) != fd) return 8;
+    CFFileDescriptorEnableCallBacks(descriptor, 1);
+    CFFileDescriptorInvalidate(descriptor);
+    CFRelease(descriptor);
     static const char ok[] = "runloop ok\n";
     return write(1, ok, sizeof ok - 1) == sizeof ok - 1 ? 0 : 6;
 }
