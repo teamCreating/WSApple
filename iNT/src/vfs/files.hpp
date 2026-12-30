@@ -347,6 +347,7 @@ public:
 
 private:
     static constexpr uint32_t uniqueOpen = 0x2000; // XNU O_UNIQUE
+    static constexpr uint32_t syncOpen = 0x80; // XNU O_SYNC
     static constexpr uint32_t executeOnly = 0x40000000; // XNU O_EXEC, part of O_SEARCH
 
     static bool within(std::string_view path, std::string_view root) {
@@ -1109,8 +1110,12 @@ public:
         const bool requireUnique = flags & uniqueOpen;
         flags &= ~uniqueOpen; // O_UNIQUE applies only to the initial lookup.
         auto mode = flags & O_ACCMODE_;
+        const auto openLock = flags & (O_SHLOCK_ | O_EXLOCK_);
+        if (openLock == (O_SHLOCK_ | O_EXLOCK_) ||
+            (openLock && (metadata || (flags & (O_EVTONLY_ | executeOnly))))) return {EINVAL_, true};
+        flags &= ~(O_SHLOCK_ | O_EXLOCK_); // acquisition, not persistent status flags
         if (mode == O_ACCMODE_ || (flags & ~(O_ACCMODE_ | O_CREAT_ | O_EXCL_ | O_TRUNC_ |
-            O_APPEND_ | O_NONBLOCK_ | O_CLOEXEC_ | O_NOCTTY_ | O_NOFOLLOW_ | O_NOFOLLOW_ANY_ |
+            O_APPEND_ | O_NONBLOCK_ | syncOpen | O_CLOEXEC_ | O_NOCTTY_ | O_NOFOLLOW_ | O_NOFOLLOW_ANY_ |
             O_DIRECTORY_ | O_CLOFORK_ | O_EVTONLY_ | executeOnly))) return {EINVAL_, true};
         // Directory observers open the target without O_DIRECTORY. Keep
         // only metadata access, even if the existing target is a file.
@@ -1131,6 +1136,7 @@ public:
         }
         bool localHosts = mounts.network != NetworkMode::off && (path == "/etc/hosts" || path == "/private/etc/hosts");
         if (localHosts || (hasHome() && !mounts.sysroot.empty() && (path == "/etc/passwd" || path == "/private/etc/passwd"))) {
+            if (openLock) return {ENOTSUP_, true};
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};
             if (flags & O_DIRECTORY_) return {ENOTDIR_, true};
             File file{nullptr, readable, false, true, false, name, flags};
@@ -1139,6 +1145,7 @@ public:
             return {fd};
         }
         if (randomInode(path)) {
+            if (openLock) return {ENOTSUP_, true};
             if (flags & O_DIRECTORY_) return {ENOTDIR_, true};
             if ((flags & O_CREAT_) && (flags & O_EXCL_)) return {EEXIST_, true};
             if (writable || (flags & O_CREAT_)) return {EROFS_, true};
@@ -1150,6 +1157,7 @@ public:
             return {fd};
         }
         if (path == "/dev/null" || path == "/dev/console") {
+            if (openLock) return {ENOTSUP_, true};
             if (flags & O_DIRECTORY_) return {ENOTDIR_, true};
             if ((flags & O_CREAT_) && (flags & O_EXCL_)) return {EEXIST_, true};
             // A reopened guest console writes to the diagnostic stream.
@@ -1180,6 +1188,7 @@ public:
                 // A standalone image has a guest bundle directory, but the
                 // host directory containing the image is never mounted.
                 if (path == "/App") {
+                    if (openLock) return {ENOTSUP_, true};
                     files.emplace(fd, File{nullptr, readable, false, true, false, name, flags | O_DIRECTORY_});
                     return {fd};
                 }
@@ -1225,6 +1234,7 @@ public:
         if (base.empty()) return {ENOENT_, true};
         if (path.empty()) {
             if (writable || (flags & O_CREAT_)) return {EISDIR_, true};
+            if (openLock) return {ENOTSUP_, true};
             flags |= O_DIRECTORY_;
         } else if (readOnlyMount) {
             // Preserve the daemon's guest paths for fcntl and openat. The
@@ -1282,7 +1292,7 @@ public:
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,
-                                       sharing, h, info, &created, requireUnique))
+                                       sharing, h, info, &created, requireUnique, writable && (flags & syncOpen)))
                 return {uint32_t(e), true};
             if (checkOwner) {
                 BootMemory::FileOwner key{};
@@ -1333,15 +1343,28 @@ public:
                 }
             }
             if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) flags |= O_DIRECTORY_;
+            if (openLock) {
+                // Never wait for another open description while holding the
+                // volume metadata lock. Acquire before truncation or fd publication.
+                lock.reset();
+                uint32_t operation = openLock == O_EXLOCK_ ? 2 : 1;
+                if (flags & O_NONBLOCK_) operation |= 4;
+                if (int e = fileLocks.whole(h, operation, [this] { return lockCancelled(); })) {
+                    CloseHandle(h);
+                    return {uint32_t(e), true};
+                }
+            }
             // Defer destructive operations until the final handle has been
             // checked for links, including a hard link to a file outside home.
             if ((flags & O_TRUNC_) && !SetEndOfFile(h)) {
                 auto failed = failure();
+                if (openLock) fileLocks.whole(h, 8);
                 CloseHandle(h);
                 return failed;
             }
             auto& opened = files.emplace(fd, File{h, readable, writable, readOnlyMount, false, name, flags}).first->second;
             opened.description->metadataOnly = metadata;
+            opened.description->usedOfdLocks = openLock != 0;
             // Only the successful NT create proves this description made
             // the placeholder. O_CREAT alone can reopen a preexisting file.
             opened.description->createdPlaceholder = created && lock && !mounts.credentials.uid &&
@@ -1552,7 +1575,7 @@ public:
         case 3: // F_GETFL
             if (f.description->socket)
                 return {(f.flags & O_ACCMODE_) | (nonblocking(fd) ? O_NONBLOCK_ : 0u)};
-            return {f.flags & (O_ACCMODE_ | O_APPEND_ | O_NONBLOCK_ | O_EVTONLY_ | executeOnly | O_DIRECTORY_)};
+            return {f.flags & (O_ACCMODE_ | O_APPEND_ | O_NONBLOCK_ | syncOpen | O_EVTONLY_ | executeOnly | O_DIRECTORY_)};
         case 4: // F_SETFL
             if (!f.description->socket || (arg & ~(O_ACCMODE_ | O_NONBLOCK_))) return {EINVAL_, true};
             f.description->nonblocking = (arg & O_NONBLOCK_) != 0;

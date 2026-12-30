@@ -69,7 +69,7 @@ inline int inspect(HANDLE handle, BY_HANDLE_FILE_INFORMATION& info, bool require
 // object. Callers can truncate or rename the validated handle afterwards.
 inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG disposition,
                 ULONG options, DWORD share, HANDLE& result, BY_HANDLE_FILE_INFORMATION& info,
-                bool* created = nullptr, bool requireUnique = false) {
+                bool* created = nullptr, bool requireUnique = false, bool writeThrough = false) {
     if (!parent || !inbox::component(name) || device(name)) return EACCES_;
     if (disposition != FILE_OPEN && disposition != FILE_OPEN_IF && disposition != FILE_CREATE) return EINVAL_;
     if (options && options != FILE_DIRECTORY_FILE && options != FILE_NON_DIRECTORY_FILE) return EINVAL_;
@@ -81,7 +81,7 @@ inline int open(HANDLE parent, std::wstring_view name, DWORD access, ULONG dispo
     HANDLE handle = nullptr;
     auto rc = NtCreateFile(&handle, access | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attrs, &status, nullptr,
         FILE_ATTRIBUTE_NORMAL, share, disposition, options | FILE_OPEN_REPARSE_POINT |
-        FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+        FILE_SYNCHRONOUS_IO_NONALERT | (writeThrough ? FILE_WRITE_THROUGH : 0), nullptr, 0);
     // RtlNtStatusToDosError collapses STATUS_FILE_IS_A_DIRECTORY into
     // ERROR_ACCESS_DENIED, losing Darwin's distinction between the two.
     if (rc == NTSTATUS(0xC00000BA)) return EISDIR_;

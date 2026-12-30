@@ -33,6 +33,19 @@ int main(void) {
     char bytes[128];
     int home = call(5, (word)"/Data", search, 0, 0, 0, 0);
     CHECK(home >= 3);
+    // Synchronous Photos job markers and the nonblocking activity probe.
+    const char *job = "/Data/imagewriter";
+    int marker = call(5, (word)job, 0xaa1, 0666, 0, 0, 0);
+    CHECK(marker >= 3 && output(marker, "x", 1) == 1);
+    CHECK(call(92, marker, 3, 0, 0, 0, 0) == 0x81);
+    CHECK(open_at(home, "imagewriter", 0x24) == -35);
+    CHECK(open_at(home, "imagewriter", 0x415) == -35);
+    CHECK(close_fd(marker) == 0);
+    marker = open_at(home, "imagewriter", 0x24);
+    CHECK(marker >= 3 && call(3, marker, (word)bytes, 1, 0, 0, 0) == 1 && bytes[0] == 'x');
+    CHECK(close_fd(marker) == 0 && unlink_at(home, "imagewriter", 0) == 0);
+    marker = open_at(home, "imagewriter", 0xa91);
+    CHECK(marker >= 3 && close_fd(marker) == 0 && unlink_at(home, "imagewriter", 0) == 0);
     CHECK(call(475, home, (word)"草稿", 0700, 0, 0, 0) == 0);
     CHECK(call(475, home, (word)"草稿", 0700, 0, 0, 0) == -17); // EEXIST
     int dir = open_at(home, "草稿", search);

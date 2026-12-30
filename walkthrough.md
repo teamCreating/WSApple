@@ -4699,3 +4699,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 第 239 轮版本 27 的 SpringBoard 五次向 PID 208 签发 PFTemporaryDirectory/SandboxExtendedURLRW 目录失败，错误 78。版本 379 的 Mercury 收到相同的五条 URL，均因无令牌导致 PFSandboxExtendedURL、PUIPosterSnapshotDestinationFinalizer 和 BSAction 解码失败。核对原版 PosterFoundation 0x1c747bd88、libsandbox 0x2d13d6f10，实际调用为读写类、规范路径、标志 0x30002、指定 PID 与审计版本。对照本地固件的 EXExtensionPointIdentifier，匹配已固定签名的八个提供者。
 
 沿用 PosterTransfers 一次性传递，校验 SpringBoard 镜像及签名、目标进程身份、目录属主、文件标识与创建时间。仅接受规范前缀及六位字母数字后缀，禁止链接和派生描述符，任一端退出时清理。原生回归覆盖签发方身份、错误扩展、路径越界、代次、回收、令牌重放、创建时间不一致和 Mercury 进程按原 ABI 领取。x64 优化构建、39 项 ARM64 运行时和 172 项离线测试通过。未冷启动，实际跨进程签发和壁纸显示待确认。另有 764 次延长渲染断言失败，未改变 RunningBoard 的验证结果。
+
+## 2026-12-30 13:30:28 UTC+08:00 · 支持照片写入任务和备忘录需要的同步打开与文件锁
+
+第 239 轮 assetsd[214] 的原版统一日志确认传入两个 Incoming 文件并提交恢复任务。随后 103 次尝试以 0xaa1 创建 PhotoData/imagewriter 都返回 EINVAL，另有 0x24 活动探测、0xa91 事务和备忘录的 0x220 数据库锁打开失败。对照本地 XNU 的 fcntl.h 与 _o_sync.h，将 O_SYNC 写操作映射到 NT FILE_WRITE_THROUGH，打开时共享锁和独占锁沿用现有 flock 表。校验访问权限后先释放卷元数据锁，再等文件锁，获得锁后才允许截断和发布描述符。非阻塞冲突返回 EAGAIN，最后一个副本关闭时释放锁。
+
+新增原生文件回归和 ARM64 dataops 实际系统调用，验证同步标志、排他创建、别名、普通读、重复描述符、共享锁与非阻塞冲突保留内容。x64 优化构建、独立跨进程文件锁、原生内存测试、39 项 ARM64 运行时和 172 项离线测试通过。未改写相册数据库。图片后续是否被原版恢复任务接收仍需整机验证。

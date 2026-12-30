@@ -407,6 +407,41 @@ static void checkTimezoneLinks() {
         {
             fs::create_directories(paths.systemData / "mobile/Media/PhotoData/Caches");
             fs::create_directories(paths.systemData / "mobile/Library/chronod/icons");
+            // 24C69 assetsd uses O_SYNC | O_CREAT | O_EXCL and an open-time
+            // flock. Contention must neither truncate the file nor leak an fd.
+            {
+                constexpr auto job = "/var/mobile/Media/PhotoData/imagewriter";
+                constexpr auto alias = "/private/var/mobile/Media/PhotoData/imagewriter";
+                require(reader.open(job, 0x24).value == ENOENT_);
+                auto marker = reader.open(job, 0xaa1, false, AT_FDCWD_, 0644);
+                require(!marker.error);
+                std::string unused;
+                require(reader.control(marker.value, 3, 0, unused).value == 0x81);
+                char payload[] = "job";
+                require(reader.transfer(marker.value, true, payload, 3).value == 3);
+                require(reader.open(alias, 0xaa1).value == EEXIST_);
+                require(reader.open(alias, 0x24).value == EAGAIN_);
+                require(reader.open(alias, O_TRUNC_ | O_WRONLY_ | O_NONBLOCK_ | O_SHLOCK_).value == EAGAIN_);
+                auto copy = reader.duplicate(int(marker.value));
+                require(!copy.error && !reader.close(marker.value, true).error);
+                auto plain = reader.open(alias, O_RDONLY_);
+                require(!plain.error && plain.value == marker.value);
+                char kept[3]{};
+                require(reader.transfer(plain.value, false, kept, 3).value == 3 && !std::memcmp(payload, kept, 3));
+                require(reader.flock(plain.value, 5).value == EAGAIN_);
+                require(!reader.close(copy.value, true).error && !reader.flock(plain.value, 5).error);
+                auto second = reader.open(job, O_NONBLOCK_ | O_SHLOCK_);
+                require(!second.error && !reader.close(plain.value, true).error);
+                require(reader.open(job, 0x24).value == EAGAIN_);
+                require(!reader.close(second.value, true).error);
+                auto notes = reader.open(job, 0x220);
+                require(!notes.error && !reader.close(notes.value, true).error);
+                require(reader.open(job, O_SHLOCK_ | O_EXLOCK_).value == EINVAL_);
+                require(!reader.change(Files::Change::unlink, job, AT_FDCWD_).error);
+                auto transaction = reader.open(job, 0xa91);
+                require(!transaction.error && !reader.close(transaction.value, true).error);
+                require(!reader.change(Files::Change::unlink, job, AT_FDCWD_).error);
+            }
             const std::string icons = "/var/mobile/Library/chronod/icons/";
             const std::string photos = "/var/mobile/Media/PhotoData/Caches/";
             const std::string marker = "CreateDatabase_20261229-130303-08:00";
