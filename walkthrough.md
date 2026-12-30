@@ -4737,3 +4737,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 240 轮 chronod 在请求 PhotosReliveWidgetFeaturedConfiguration 和 PLPhotosReliveWidgetConfigurationIntent 时连接 com.apple.linkd.registry 失败，随后使用 noIntent 请求照片时间线，扩展返回 CHSErrorDomain 1103。13 次 linkd 退出均报告 AppIntentSchemas/Database.swift:69 databaseFileMissing。
 - 从 24C69 D27AP 原版 OS 提取 AppIntentSchemas.framework/AppIntentSchemas.sqlite（8953856 字节），加入固件清单及清单测试，仅向 build/home220/root 补入缺失的同名资源。未改动组件偏好、缓存或时间线，未提交固件。只读 quick_check 正常，797 个 schemaRecord 中有 62 条属于 photos。
 - 独立 ARM64 探针调用原版 SchemaLibrary 构造函数，缺库时复现相同的 Swift 异常地址与调用栈。补齐后初始化成功，放宽探针指令和时间限制后读取 domains 返回成功，退出 0。169 项离线回归、1 项模块和 2 项入口检查通过。尚未重新冷启动，仍须验证 chronod 成功取得默认配置、组件有内容。
+
+## 2026-12-30 14:10:22 UTC+08:00 · 让 RunningBoard 识别已有的受限进程路径查询能力
+
+- 第 240 轮 runningboardd[21] 注册会话代理成功，但 Sandbox 自查 process-info-pidinfo 时收到 ENOSYS。原版 RBSExecutablePathForPID 在首次查询时缓存该结果，统一日志中 238 次拒绝查询路径，包括刚解析为 MercuryPoster 的 PID 170。这会阻止 RBXPCBundleProperties 通过可执行文件读取扩展的 Info.plist。
+- 仅在当前根服务通过现有签名和身份检查、会话实际接受代理注册且连接有效时，向其无过滤器的自身查询返回允许。普通服务仍被拒绝。未改动 proc_pidpath、端口或映像授权，查询其他进程时仍须满足既有审计版本与已观察对端检查。
+- 重编 x64 宿主、native_memory 和 trust_ports。原生测试覆盖 PosterBoard 自查拒绝、跨 PID 拒绝，桥测试覆盖注册前、注册成功和非代理根服务、GID 变化。四组 trust_ports、7 项合成进程和 39 项运行时测试通过。未冷启动，尚未验证 Mercury 断言和实际壁纸画面。

@@ -2616,10 +2616,12 @@ public:
     }
     void enableTaskNameBroker() {
         taskNameBroker = true;
-        if (systemTransport() && canQueryTaskNames() && !sessionDisconnected) {
-            const bool enabled = session.enableTaskNameBroker();
-            if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, enabled);
-        }
+        processInfoBroker = systemTransport() && canQueryTaskNames() && !sessionDisconnected &&
+                            session.enableTaskNameBroker();
+        if (trace) std::fprintf(stderr, "ipc=foreground-broker pid=%u enabled=%d\n", selfPid, processInfoBroker);
+    }
+    bool canInspectPeerPaths() const {
+        return processInfoBroker && selfPid > 1 && !kernel.gid && canQueryTaskNames() && !sessionDisconnected;
     }
     void enableForegroundReceiver() {
         foregroundReceiver = systemTransport() && publishedImage && !sessionDisconnected &&

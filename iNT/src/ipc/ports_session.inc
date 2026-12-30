@@ -36,6 +36,7 @@ uint64_t bootRequestCount = 0;
 bool sessionDisconnected = false;
 bool serviceLauncher = false;
 bool taskNameBroker = false;
+bool processInfoBroker = false;
 bool foregroundReceiver = false;
 bool publishedImage = false;
 std::deque<PeerIdentity> observedPeers;

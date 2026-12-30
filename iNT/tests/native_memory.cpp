@@ -2540,6 +2540,18 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
         require(!buf.error);
         auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
         memory.write(policy, "Sandbox", 8);
+        // A signed poster host is not the process-information broker.
+        constexpr char pidInfo[] = "process-info-pidinfo";
+        memory.write(addr, pidInfo, sizeof pidInfo);
+        uint64_t query[] = {out, board.systemPid, addr, 0, 0};
+        memory.write(arg, query, sizeof query);
+        require(!process.syscall(B___mac_syscall, {policy, 2, arg}).error);
+        uint64_t denied = 0;
+        memory.read(out, &denied, sizeof denied);
+        require(denied == 1);
+        query[1]++;
+        memory.write(arg, query, sizeof query);
+        require(process.syscall(B___mac_syscall, {policy, 2, arg}).value == ESRCH_);
         auto consume = [&](const auto& credential) {
             uint64_t q[] = {addr, credential.size(), out};
             memory.write(addr, credential.data(), credential.size());

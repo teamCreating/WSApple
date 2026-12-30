@@ -1060,8 +1060,13 @@ class Process {
                 std::string op;
                 auto result = copyPath(check.operation, op);
                 if (result.error) return result;
-                if (op != "mach-task-name") return {ENOSYS_, true};
-                uint64_t denied = !ports.canQueryTaskNames();
+                // RunningBoardServices caches this self-check before asking
+                // proc_pidpath for extension bundle properties. The actual
+                // lookup still requires a current, observed peer image.
+                uint64_t denied;
+                if (op == "mach-task-name") denied = !ports.canQueryTaskNames();
+                else if (op == "process-info-pidinfo") denied = !ports.canInspectPeerPaths();
+                else return {ENOSYS_, true};
                 return copyOut(check.result, &denied, sizeof denied) ? Result{0} : Result{EFAULT_, true};
             }
             if (check.type == 6 && files.systemMode()) { // Mach service name filter

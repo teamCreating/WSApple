@@ -3034,8 +3034,13 @@ static int bootForegroundTaskNames() {
     auto ordinaryGrant = supervisor.copyBootstrap(service, sibling);
     Service broker(root.pid), ordinary(sibling.pid);
     CHECK(!broker.start(brokerGrant, root) && !ordinary.start(ordinaryGrant, sibling));
+    CHECK(!broker.ports.canInspectPeerPaths() && !ordinary.ports.canInspectPeerPaths());
     broker.ports.enableTaskNameBroker();
     ordinary.ports.enableTaskNameBroker();
+    CHECK(broker.ports.canInspectPeerPaths() && !ordinary.ports.canInspectPeerPaths());
+    broker.ports.kernel.gid = 501;
+    CHECK(!broker.ports.canInspectPeerPaths());
+    broker.ports.kernel.gid = 0;
     auto lookup = [](Service& caller, uint32_t pid) {
         return caller.trap(M_task_name_for_pid, {caller.task, pid, 512});
     };
