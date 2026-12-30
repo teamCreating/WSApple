@@ -2346,7 +2346,8 @@ class Process {
     }
 
     Result fileStatus(uint64_t fd, idroid::darwin::stat64_& data, const BootAudit* subject = nullptr,
-                      BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required) {
+                      BootMemory::GroupAcl* acl = nullptr, Files::ExecuteProbe probe = Files::ExecuteProbe::required,
+                      BootMemory::FinderInfo* finder = nullptr) {
         BootMemory::FileOwner key{};
         auto result = files.stat(fd, data, &key, probe);
         if (result.error || files.readOnlyMount(fd) || files.device(fd)) return result;
@@ -2362,6 +2363,11 @@ class Process {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
                 if (acl) *acl = owner->acl;
+                if (finder) {
+                    auto value = pool->identityFor(*owner, BootMemory::finderInfo);
+                    if (value && value->present && value->length == finder->size())
+                        std::memcpy(finder->data(), value->bytes, finder->size());
+                }
                 if (owner->hasMode()) data.mode = uint16_t((data.mode & ~0777u) | owner->privateMode);
             }
         }
@@ -2453,6 +2459,15 @@ class Process {
             if (pooled && !owner && set) return {EACCES_, true};
             auto existing = owner ? attribute(false) : nullptr;
             bool present = existing && existing->present;
+            if constexpr (pooled) {
+                // An empty FinderInfo field clears the metadata, including its pool slot.
+                if (set && index == BootMemory::finderInfo &&
+                    std::all_of(value.bytes, value.bytes + value.length, [](uint8_t b) { return b == 0; })) {
+                    if (!present) return {0};
+                    set = false;
+                    remove = true;
+                }
+            }
             if (!present && (!set || (a[5] & 4))) return {ENOATTR_, true};
             if (present && set && (a[5] & 2)) return {EEXIST_, true};
             if (!owner) {
@@ -2581,6 +2596,35 @@ class Process {
         return {0};
     }
 
+    struct Attributes {
+        uint16_t count, reserved;
+        uint32_t common, volume, directory, file, fork;
+    };
+    static_assert(sizeof(Attributes) == 24);
+    static constexpr uint32_t finderInfoBit = 0x4000; // ATTR_CMN_FNDRINFO
+
+    Result setAttributes(const Args& a, bool byPath) {
+        using namespace idroid::darwin;
+        if (!children || !credentials || !files.hasSystemData()) return {ENOSYS_, true};
+        Attributes attrs{};
+        if (!copyIn(a[1], &attrs, sizeof attrs)) return {EFAULT_, true};
+        if (attrs.count != 5 || attrs.reserved) return {EINVAL_, true};
+        // Reject mixed updates before changing any field. Foundation passes
+        // 36 bytes for the 32-byte field, with no record length prefix.
+        if (attrs.common != finderInfoBit || attrs.volume || attrs.directory || attrs.file || attrs.fork ||
+            (a[4] & ~(byPath ? uint64_t(1) : uint64_t(0)))) return {ENOTSUP_, true};
+        if (a[3] < sizeof(BootMemory::FinderInfo)) return {EINVAL_, true};
+        if (!byPath) {
+            if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
+        }
+        auto fd = byPath ? openFile(a[0], a[4] ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
+        if (fd.error) return fd;
+        Args field{fd.value, 0, a[2], sizeof(BootMemory::FinderInfo)};
+        auto result = storedAttribute<true>(fd.value, BootMemory::finderInfo, field, true, false);
+        if (byPath) files.close(fd.value);
+        return result;
+    }
+
     // Common path attributes, following iDroid kernel/bsd_fs.cpp do_getattrlist.
     // Darwin packs fields on 4-byte boundaries. Each attrreference_t is
     // relative to itself and points past all requested fixed fields.
@@ -2601,11 +2645,7 @@ class Process {
         constexpr uint32_t known = name | device | fsid | type | object | created | modified | changed |
                                    accessed | owner | group | mode | flags | userAccess | fileID | fullPath | dataProtect | returned;
         constexpr uint64_t noFollow = 1, reportFullSize = 4, packInvalid = 8, extended = 0x20;
-        struct Attributes {
-            uint16_t count, reserved;
-            uint32_t common, volume, directory, file, fork;
-        } attrs;
-        static_assert(sizeof(Attributes) == 24);
+        Attributes attrs{};
         if (!copyIn(list, &attrs, sizeof attrs)) return {EFAULT_, true};
         if (attrs.count != 5) return {EINVAL_, true};
         if (ports.trace)
@@ -2688,6 +2728,9 @@ class Process {
             if (attrs.volume & attributes) {
                 // validattr and nativeattr. These attributes are VFS projections.
                 words[next] = known;
+                // Foundation probes "/" once for both APFS mounts. Sealed
+                // files have an empty FinderInfo field and remain read-only.
+                if (children && credentials) words[next] |= finderInfoBit;
                 words[next + 1] = supported;
                 words[next + 2] = links | mountStatus;
                 words[next + 3] = knownFile;
@@ -2715,12 +2758,12 @@ class Process {
         // With RETURNED_ATTRS, omit unsupported fields unless their fixed
         // slots were explicitly requested. No unsupported bit is reported.
         if ((attrs.common & returned) && !(options & packInvalid)) {
-            attrs.common &= known;
+            attrs.common &= known | finderInfoBit;
             attrs.directory &= links | mountStatus;
             attrs.file &= knownFile;
             attrs.fork = 0;
         }
-        if ((attrs.common & ~known) || (attrs.directory & ~(links | mountStatus)) ||
+        if ((attrs.common & ~(known | finderInfoBit)) || (attrs.directory & ~(links | mountStatus)) ||
             (attrs.file & ~knownFile) || attrs.fork) return {ENOTSUP_, true};
 
         // Only mode and userAccess consume execute bits. Identity-only
@@ -2732,6 +2775,7 @@ class Process {
         const bool identityOnly = !(attrs.common & ~identityFields) && !attrs.directory && !attrs.file;
         auto pack = [&](std::string_view requested, int32_t dir, size_t used) -> Result {
             stat64_ info{};
+            BootMemory::FinderInfo finder{};
             const auto alias = !bulk && (options & noFollow) ? files.aliasStatus(requested, dir, info)
                                                             : std::string_view{};
             // All mounts reject reparse points, including in parent components.
@@ -2740,21 +2784,29 @@ class Process {
                 fd = files.open(requested, 0, true, dir);
                 if (fd.error) return fd;
                 if (!identityOnly || !files.readOnlyAttributeIdentity(fd.value, info)) {
-                    auto result = fileStatus(fd.value, info, nullptr, nullptr, probe);
+                    auto result = fileStatus(fd.value, info, nullptr, nullptr, probe,
+                                             attrs.common & finderInfoBit ? &finder : nullptr);
                     if (result.error) {
                         files.close(fd.value);
                         return result;
                     }
                 }
             }
+            const bool hasFinder = (attrs.common & finderInfoBit) && alias.empty() && children &&
+                                   credentials && files.hasSystemData() && !files.device(fd.value) &&
+                                   (files.readOnlyMount(fd.value) || files.systemDataFile(fd.value));
+            if ((attrs.common & finderInfoBit) && !hasFinder && !(attrs.common & returned)) {
+                if (alias.empty()) files.close(fd.value);
+                return {ENOTSUP_, true};
+            }
             const bool directory = (info.mode & 0170000) == 0040000;
             const uint32_t dirBits = directory ? attrs.directory : 0;
             const uint32_t fileBits = directory ? 0 : attrs.file;
-            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 4 + 1 + 2 + 2 + 1 + 2 + 11;
+            constexpr size_t fixedWords = 1 + 5 + 2 + 1 + 2 + 1 + 2 + 4 * 4 + 8 + 4 + 1 + 2 + 2 + 1 + 2 + 11;
             std::array<uint32_t, fixedWords + 2 * ((idroid::path::kMax + 3) / 4) + 1> words{};
             size_t next = 1;
             if (attrs.common & returned) {
-                words[next] = attrs.common;
+                words[next] = hasFinder ? attrs.common : attrs.common & ~finderInfoBit;
                 words[next + 2] = dirBits;
                 words[next + 3] = fileBits;
                 next += 5;
@@ -2782,6 +2834,10 @@ class Process {
             if (attrs.common & modified) time(info.mtime);
             if (attrs.common & changed) time(info.ctime);
             if (attrs.common & accessed) time(info.atime);
+            if (hasFinder || ((attrs.common & finderInfoBit) && (options & packInvalid))) {
+                std::memcpy(words.data() + next, finder.data(), finder.size());
+                next += finder.size() / sizeof(uint32_t);
+            }
             if (attrs.common & owner) words[next++] = info.uid;
             if (attrs.common & group) words[next++] = info.gid;
             if (attrs.common & mode) words[next++] = info.mode;
@@ -5403,6 +5459,8 @@ public:
         }
         case B_stat64: case B_lstat64: return statFile(a[0], a[1], true, AT_FDCWD_, number == B_lstat64);
         case B_getattrlist: return pathAttributes(a[0], a[1], a[2], a[3], a[4]);
+        case B_setattrlist: return setAttributes(a, true);
+        case B_fsetattrlist: return setAttributes(a, false);
         case B_getattrlistbulk: return pathAttributes(a[0], a[1], a[2], a[3], a[4], true);
         case B_fstat64: return statFile(a[0], a[1], false);
         case B_getxattr: case B_setxattr: case B_removexattr:

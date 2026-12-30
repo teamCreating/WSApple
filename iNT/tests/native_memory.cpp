@@ -1109,7 +1109,7 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 6; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::finderVersion + 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
@@ -1226,13 +1226,14 @@ static void checkBootMemoryPersistence() {
         expectReject(makeSynthetic(1, 1, p));
     }
     for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion,
-                             BootMemoryPersistence::cloudVersion}) {
+                             BootMemoryPersistence::cloudVersion, BootMemoryPersistence::finderVersion}) {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 0, 0, 0, 0);
         BootMemoryPersistence::appendVal(p, uint32_t(0));
         BootMemoryPersistence::appendVal(p, uint16_t(version == BootMemoryPersistence::posterVersion
             ? BootMemory::chronoBase : version == BootMemoryPersistence::chronoVersion
-            ? BootMemory::cloudDatabaseUUID : BootMemory::opaqueKeys));
+            ? BootMemory::cloudDatabaseUUID : version == BootMemoryPersistence::cloudVersion
+            ? BootMemory::finderInfo : BootMemory::opaqueKeys));
         BootMemoryPersistence::appendVal(p, uint16_t(0));
         auto b = makeSynthetic(1, 1, p);
         auto h = copyHdr(b);
@@ -1250,6 +1251,19 @@ static void checkBootMemoryPersistence() {
         auto b = makeSynthetic(1, 1, p);
         auto h = copyHdr(b);
         h.version = BootMemoryPersistence::cloudVersion;
+        applyHdr(b, h);
+        expectReject(b);
+    }
+    for (unsigned len : {0u, 31u, 33u}) {
+        std::vector<uint8_t> p;
+        appendOwner(p, 1, 501, 501, 0, 0);
+        BootMemoryPersistence::appendVal(p, uint32_t(0));
+        BootMemoryPersistence::appendVal(p, uint16_t(BootMemory::finderInfo));
+        BootMemoryPersistence::appendVal(p, uint16_t(len));
+        p.resize(p.size() + len);
+        auto b = makeSynthetic(1, 1, p);
+        auto h = copyHdr(b);
+        h.version = BootMemoryPersistence::finderVersion;
         applyHdr(b, h);
         expectReject(b);
     }
@@ -1282,6 +1296,20 @@ static void checkBootMemoryPersistence() {
         require(uuid != nullptr);
         uuid->present = true;
         uuid->length = 16;
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::cloudVersion);
+        auto* finder = upgraded->identityFor(upgraded->owners[0], BootMemory::finderInfo, true);
+        require(finder != nullptr);
+        finder->present = true;
+        finder->length = 32;
+        finder->bytes[8] = 0x20;
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::finderVersion);
+        upgraded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        finder = upgraded->identityFor(upgraded->owners[0], BootMemory::finderInfo);
+        require(finder && finder->present && finder->length == 32 && finder->bytes[8] == 0x20);
+        upgraded->removeIdentity(upgraded->owners[0], BootMemory::finderInfo);
         require(BootMemoryPersistence::save(volBad, *upgraded, true));
         require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::cloudVersion);
         upgraded->removeIdentity(upgraded->owners[0], BootMemory::cloudDatabaseUUID);
@@ -2386,6 +2414,57 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
             require(process.syscall(B_ffsctl, {fd, pin, arg, 0}).value == EBADF_);
         };
         checkPin(subject, 0);
+        // Foundation probes the root's validattr before setting NSURLIsPackageKey
+        // on a data directory. Setter bytes start at zero, getter bytes follow
+        // the length, returned masks and object type.
+        {
+            constexpr uint32_t finder = 0x4000, returned = 0x80000000;
+            uint32_t fields[] = {5, 0, 0xc0000000, 0, 0, 0};
+            memory.write(addr, fields, sizeof fields);
+            memory.write(filename, "/", 2);
+            require(!process.syscall(B_getattrlist, {filename, addr, out, 44, 0x20}).error);
+            uint32_t valid[11]{};
+            memory.read(out, valid, sizeof valid);
+            require(valid[0] == 44 && (valid[1] & finder));
+            fields[2] = 0;
+            auto request = [&](uint32_t bits) {
+                fields[1] = bits;
+                memory.write(addr, fields, sizeof fields);
+            };
+            request(finder);
+            uint8_t value[36]{};
+            value[8] = 0x20;
+            value[31] = 0x39;
+            value[32] = 0xff;
+            memory.write(arg, value, sizeof value);
+            require(process.syscall(B_setattrlist, {filename, addr, arg, 36, 1}).value == EROFS_);
+            memory.write(filename, subject.c_str(), subject.size() + 1);
+            auto readBack = [&](bool present) {
+                request(returned | finder | 8 | 0x8000);
+                require(!process.syscall(B_getattrlist, {filename, addr, out, 64, 0x25}).error);
+                uint32_t words[16]{};
+                memory.read(out, words, sizeof words);
+                require(words[0] == 64 && words[1] == fields[1] && words[6] == 2 && words[15] == 501);
+                uint8_t empty[32]{};
+                require(!std::memcmp(words + 7, present ? value : empty, 32));
+                request(finder);
+            };
+            readBack(false);
+            require(process.syscall(B_setattrlist, {filename, addr, arg, 31, 1}).value == EINVAL_);
+            require(process.syscall(B_setattrlist, {filename, addr, 0, 32, 1}).value == EFAULT_);
+            require(!process.syscall(B_setattrlist, {filename, addr, arg, 36, 1}).error);
+            readBack(true);
+            BootMemory::FinderInfo empty{};
+            memory.write(arg, empty.data(), empty.size());
+            request(finder | 0x20000);
+            require(process.syscall(B_setattrlist, {filename, addr, arg, 36, 1}).value == ENOTSUP_);
+            readBack(true);
+            auto dir = process.syscall(B_open, {filename, O_DIRECTORY_});
+            require(!dir.error && !process.syscall(B_fsetattrlist, {dir.value, addr, arg, 32}).error);
+            require(!process.syscall(B_close, {dir.value}).error);
+            require(process.syscall(B_fsetattrlist, {dir.value, addr, arg, 32}).value == EBADF_);
+            readBack(false);
+        }
         const auto identifier = subject + "/com.apple.posterkit.role.identifier";
         memory.write(filename, identifier.c_str(), identifier.size() + 1);
         auto created = process.syscall(B_open, {filename, O_CREAT_ | O_EXCL_ | O_RDWR_, 0600});

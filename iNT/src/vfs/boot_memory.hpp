@@ -102,13 +102,15 @@ struct BootMemory {
         uint16_t length;
         uint8_t bytes[512];
     } identities[ownerLimit];
-    // MCM, PosterBoard, Chrono and CloudKit use disjoint indices in one bounded pool. A zero slot denotes
+    // MCM, PosterBoard, Chrono, CloudKit and FinderInfo use disjoint indices in one bounded pool. A zero slot denotes
     // absence, including for a directory with other attributes. FileLock
     // protects both owner indexing and the one-based free list.
     static constexpr unsigned identityKeys = 5;
     static constexpr unsigned chronoBase = identityKeys + 3;
     static constexpr unsigned cloudDatabaseUUID = chronoBase + 10;
-    static constexpr unsigned opaqueKeys = cloudDatabaseUUID + 1;
+    static constexpr unsigned finderInfo = cloudDatabaseUUID + 1;
+    static constexpr unsigned opaqueKeys = finderInfo + 1;
+    using FinderInfo = std::array<uint8_t, 32>;
     static constexpr unsigned databaseUUIDBytes = 16;
     uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[ownerLimit];
     uint16_t identityCount, freeIdentity;
@@ -343,18 +345,20 @@ struct BootSemaphores {
 
 // Crash-safe, bounded, versioned persistence for BootMemory's volume-scoped
 // metadata (timezoneLinks, FileOwner table, GroupAcl, backup xattrs, and all
-// five opaque MCM keys plus optional PosterBoard, Chrono and CloudKit attributes). Ephemeral IPC state (busy locks,
+// five opaque MCM keys plus PosterBoard, Chrono, CloudKit and FinderInfo). Ephemeral IPC state (busy locks,
 // shared memory objects, POSIX semaphores) is never persisted.
 struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
     // Emit the oldest format capable of representing all live keys.
     static constexpr uint32_t formatVersion = 2, posterVersion = 3, chronoVersion = 4, cloudVersion = 5;
+    static constexpr uint32_t finderVersion = 6;
     static constexpr unsigned keyCount(uint32_t version) {
         switch (version) {
             case formatVersion: return BootMemory::identityKeys;
             case posterVersion: return BootMemory::chronoBase;
             case chronoVersion: return BootMemory::cloudDatabaseUUID;
-            case cloudVersion: return BootMemory::opaqueKeys;
+            case cloudVersion: return BootMemory::finderInfo;
+            case finderVersion: return BootMemory::opaqueKeys;
             default: return 0;
         }
     }
@@ -704,10 +708,13 @@ struct BootMemoryPersistence {
                     if (!entry.present) continue;
                     if (key == BootMemory::cloudDatabaseUUID && entry.length != BootMemory::databaseUUIDBytes)
                         return fail("invalid CloudKit database UUID length");
+                    if (key == BootMemory::finderInfo && entry.length != sizeof(BootMemory::FinderInfo))
+                        return fail("invalid FinderInfo length");
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
                     if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
                     if (version && key >= BootMemory::identityKeys)
-                        *version = std::max(*version, key == BootMemory::cloudDatabaseUUID ? cloudVersion :
+                        *version = std::max(*version, key == BootMemory::finderInfo ? finderVersion :
+                                                     key == BootMemory::cloudDatabaseUUID ? cloudVersion :
                                                      key >= BootMemory::chronoBase ? chronoVersion : posterVersion);
                     const uint16_t keyIndex = uint16_t(key);
                     uint8_t idRec[8];
@@ -1235,6 +1242,8 @@ struct BootMemoryPersistence {
                 return reject(Status::corrupt, "identity index out of bounds");
             if (keyIndex == BootMemory::cloudDatabaseUUID && len != BootMemory::databaseUUIDBytes)
                 return reject(Status::corrupt, "invalid CloudKit database UUID length");
+            if (keyIndex == BootMemory::finderInfo && len != sizeof(BootMemory::FinderInfo))
+                return reject(Status::corrupt, "invalid FinderInfo length");
             if (len > sizeof(BootMemory::ContainerIdentity::bytes) || payloadSize - cursor < len)
                 return reject(Status::corrupt, "invalid identity length");
             if (staged->identitySlots[ownerIndex][keyIndex] != 0)

@@ -4597,3 +4597,11 @@ PosterBoard[131] 收到 47 次描述凭据，清除可回收属性成功 175 次
 只为键盘定向凭据增加相应的读取长度，剥离最多一次标记后必须完整匹配原有规范 UUID 数据目录，签发与消费均要求 O_NOFOLLOW_ANY，保留签名、权限、元数据、身份、目录 ID 及创建时间校验。凭据中只保存原有格式的规范路径。未增加全局 VFS 别名。
 
 原生用例验证带标记和普通路径、重复或错误标记、额外路径分量、重放、目录替换及指向原目录的同名符号链接。链接用例实际执行且拒绝成功。171 项离线检查和 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未追加冷启动，尚需确认整机凭据实际消费、kbd 稳定性和拼音候选。
+
+## 2026-12-30 11:32:05 UTC+08:00 · 支持壁纸版本目录所需的 FinderInfo 包标志
+
+第 237 轮 PosterBoard[131] 十次建立 versions/0/scratch 和 SnapshotCache.cachedb，随后两次读取 scratch 属性，未写入即回滚版本。核查 24C69 的 PBFPosterModelStoreCoordinator 和 PFServerPosterPath，创建版本时先用 NSURLIsPackageKey 标记 scratch，再设置 NSURLIsExcludedFromBackupKey。用临时独立宿主、隔离的数据目录和原版 Foundation 复现，框架从根卷查询 validattr 并缓存。只在数据卷声明能力仍然失败。在两个挂载点支持读取后，框架发出属性掩码 0x4000 的 setattrlist，传入 36 字节，其中 FinderInfo 第 8 字节为 0x20。
+
+在 System Mode 通过 getattrlist 和批量读取返回 32 字节 FinderInfo，只读固件保留空字段。支持路径及描述符的单字段写入，沿用所有权、共享锁和变更通知。拒绝混合字段更新。全零清除并回收槽位。已有文件身份池追加键，只有保存该键时才需第 6 版，旧卷可继续读取。旧版宿主不识别第 6 版。未改固件、壁纸数据库或显示结果。
+
+隔离 ARM64 程序以 501 身份新建目录，原版 Foundation 两次设置均成功，getattrlist 读回包标志，另一 URL 读回排除备份。另测 NSURLIsPackageKey 高层读取因未启动 com.apple.lsd.mapdb 返回 4099，留待整机检查。Windows 原生回归覆盖卷声明、布局、写入与清除、只读挂载、短缓冲区、无效指针与描述符、新旧持久格式和损坏记录。171 项离线检查、原生回归及 x64 优化构建通过，保留 4 处原有 imeCaret 警告。没有追加冷启动，未确认版本入库及壁纸画面。
