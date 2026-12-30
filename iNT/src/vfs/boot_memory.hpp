@@ -90,8 +90,10 @@ struct BootMemory {
     // Registration of hundreds of extensions creates several temporary
     // objects per bundle. All workers map this table at different addresses,
     // so chains use one-based indices, with zero for the end of a chain.
-    static constexpr uint32_t ownerLimit = 8192, bucketCount = 4096;
-    static_assert(ownerLimit <= UINT16_MAX);
+    // A reused system volume can already have over 8K live owners at boot.
+    // Opaque attributes are sparse and do not need one allocation per owner.
+    static constexpr uint32_t ownerLimit = 32768, identityLimit = 8192, bucketCount = 16384;
+    static_assert(ownerLimit <= UINT16_MAX && identityLimit <= UINT16_MAX);
     uint32_t ownerCount;
     uint16_t ownerHeads[bucketCount], ownerNext[ownerLimit];
     FileOwner owners[ownerLimit];
@@ -101,7 +103,7 @@ struct BootMemory {
         bool present;
         uint16_t length;
         uint8_t bytes[512];
-    } identities[ownerLimit];
+    } identities[identityLimit];
     // MCM, PosterBoard, Chrono, CloudKit and FinderInfo use disjoint indices in one bounded pool. A zero slot denotes
     // absence, including for a directory with other attributes. FileLock
     // protects both owner indexing and the one-based free list.
@@ -121,7 +123,7 @@ struct BootMemory {
     }
     using FinderInfo = std::array<uint8_t, 32>;
     static constexpr unsigned databaseUUIDBytes = 16;
-    uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[ownerLimit];
+    uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[identityLimit];
     uint16_t identityCount, freeIdentity;
     ContainerIdentity* identityFor(const FileOwner& owner, unsigned key, bool create = false) {
         auto& slot = identitySlots[&owner - owners][key];
@@ -129,7 +131,7 @@ struct BootMemory {
             if (freeIdentity) {
                 slot = freeIdentity;
                 freeIdentity = identityNext[slot - 1];
-            } else if (identityCount < ownerLimit) {
+            } else if (identityCount < identityLimit) {
                 slot = ++identityCount;
             }
         }
@@ -378,7 +380,10 @@ struct BootMemoryPersistence {
     // and KAUTH_UID_NONE is -101 (0xffffff9b). UINT32_MAX is reserved as the
     // "unchanged" sentinel by chown/fchown.
     static constexpr uint32_t maxOwnerUidGid = UINT32_MAX - 1u;
-    static constexpr size_t maxPersistedBytes = 6u << 20;
+    // Header, owners (fixed fields, ACL, two backup attributes), opaque records.
+    static constexpr size_t maxPersistedBytes = 64u +
+        BootMemory::ownerLimit * (44u + 12u + 2u * (1u + sizeof(BootMemory::FileOwner::Attribute::bytes))) +
+        BootMemory::identityLimit * (8u + sizeof(BootMemory::ContainerIdentity::bytes));
     static constexpr uint64_t coalesceWindowMs = 1500;
     static constexpr uint64_t errorBackoffBaseMs = 1000;
     static constexpr uint64_t maxErrorBackoffMs = 30000;
@@ -654,7 +659,7 @@ struct BootMemoryPersistence {
             return false;
         };
         if (pool.ownerCount > BootMemory::ownerLimit) return fail("owner count exceeds limit");
-        if (pool.identityCount > BootMemory::ownerLimit) return fail("identity count exceeds limit");
+        if (pool.identityCount > BootMemory::identityLimit) return fail("identity count exceeds limit");
 
         payload.clear();
         const size_t expected = std::min<size_t>(
@@ -713,7 +718,7 @@ struct BootMemoryPersistence {
                 for (unsigned key = 0; key < BootMemory::opaqueKeys; ++key) {
                     const uint16_t slot = pool.identitySlots[i][key];
                     if (!slot) continue;
-                    if (slot > BootMemory::ownerLimit) return fail("identity slot out of bounds");
+                    if (slot > BootMemory::identityLimit) return fail("identity slot out of bounds");
                     const auto& entry = pool.identities[slot - 1];
                     if (!entry.present) continue;
                     if (key == BootMemory::cloudDatabaseUUID && entry.length != BootMemory::databaseUUIDBytes)
@@ -723,7 +728,7 @@ struct BootMemoryPersistence {
                     if (key == BootMemory::birthTime && !BootMemory::validBirthTime(entry.bytes, entry.length))
                         return fail("invalid creation time");
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
-                    if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
+                    if (liveIdentities >= BootMemory::identityLimit) return fail("identity count exceeds limit");
                     if (version && key >= BootMemory::identityKeys)
                         *version = std::max(*version, key == BootMemory::birthTime ? birthVersion :
                                                      key == BootMemory::finderInfo ? finderVersion :
@@ -1151,7 +1156,7 @@ struct BootMemoryPersistence {
             return reject(Status::corrupt, "invalid timezone link mask");
         if (header.ownerCount > BootMemory::ownerLimit)
             return reject(Status::corrupt, "owner count exceeds limit");
-        if (header.identityCount > BootMemory::ownerLimit)
+        if (header.identityCount > BootMemory::identityLimit)
             return reject(Status::corrupt, "identity count exceeds limit");
 
         const uint8_t* payload = raw.data() + sizeof(Header);
@@ -1165,7 +1170,7 @@ struct BootMemoryPersistence {
             uint16_t ownerHeads[BootMemory::bucketCount]{};
             uint16_t ownerNext[BootMemory::ownerLimit]{};
             BootMemory::FileOwner owners[BootMemory::ownerLimit]{};
-            BootMemory::ContainerIdentity identities[BootMemory::ownerLimit]{};
+            BootMemory::ContainerIdentity identities[BootMemory::identityLimit]{};
             uint16_t identitySlots[BootMemory::ownerLimit][BootMemory::opaqueKeys]{};
             uint16_t identityCount = 0;
         };

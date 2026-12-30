@@ -1274,7 +1274,13 @@ class BootEvidence(unittest.TestCase):
             else:
                 self.assertIn("--trace", command)
                 self.assertNotIn("IUWP_BOOT_METRICS", env)
-            self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
+            self.assertNotIn("--unlimited", command)
+            if "--unlimited" in extra:
+                self.assertIsNone(kwargs["timeout"])
+                self.assertNotIn("--timeout-ms", command)
+                self.assertNotIn("--instruction-limit", command)
+            else:
+                self.assertEqual(kwargs["timeout"], int(command[command.index("--timeout-ms") + 1]) / 1000 + 10)
             (workers / "15.stderr.log").write_text(SPRING_IMAGE, encoding="utf-8")
             trace = PROXY_IMAGE + BACK_IMAGE
             self.assertEqual("--window" in command, "--window" in extra)
@@ -1361,6 +1367,44 @@ class BootEvidence(unittest.TestCase):
                 phase5a.main([*self.args, flag, "  "])
             self.assertEqual(error.exception.code, 2)
             self.assertFalse(self.evidence.exists())
+
+    def test_unlimited_window_omits_execution_limits_and_preserves_process_limit(self):
+        code, report = self.run_collector("--window", "--display", "393x852@3", "--unlimited",
+                                          "--boot-process-limit", "192", "--boot-clock-divisor", "6")
+        self.assertEqual(code, 0)
+        self.assertTrue(report["window"] and report["unlimited"])
+        self.assertIsNone(report["timeoutMs"])
+        self.assertIsNone(report["instructionLimit"])
+        self.assertFalse(report["timedOut"])
+        self.assertEqual(report["bootProcessLimit"], 192)
+        command = report["command"]
+        self.assertEqual(command[command.index("--boot-process-limit") + 1], "192")
+
+    def test_unlimited_requires_window_and_rejects_explicit_budgets(self):
+        window = ("--window", "--display", "2x2")
+        with patch.object(subprocess, "run") as run:
+            for options in (("--unlimited",), ("--display", "2x2", "--unlimited"),
+                            ("--display", "2x2", "--boot-touch-test", "--unlimited"),
+                            (*window, "--timeout-ms", "120000", "--unlimited"),
+                            (*window, "--unlimited", "--instruction-limit=2000000000"),
+                            (*window, "--unlimited", "--timeout-ms=0"),
+                            (*window, "--unlimited", "--boot-process-limit", "225"),
+                            (*window, "--timeout-ms", "0"), (*window, "--instruction-limit", "-1")):
+                with self.subTest(options=options), self.assertRaises(SystemExit) as error:
+                    phase5a.main([*self.args, *options])
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(self.evidence.exists())
+            run.assert_not_called()
+
+    def test_window_keeps_default_execution_limits(self):
+        code, report = self.run_collector("--window", "--display", "2x2")
+        self.assertEqual(code, 0)
+        self.assertFalse(report["unlimited"])
+        self.assertEqual(report["timeoutMs"], 120000)
+        self.assertEqual(report["instructionLimit"], 2_000_000_000)
+        command = report["command"]
+        self.assertEqual(command[command.index("--timeout-ms") + 1], "120000")
+        self.assertEqual(command[command.index("--instruction-limit") + 1], "2000000000")
 
     def test_boot_clock_divisor_is_opt_in_and_keeps_host_timeout(self):
         flag = "--boot-clock-divisor"

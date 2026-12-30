@@ -2575,8 +2575,10 @@ def main(argv=None):
     parser.add_argument("--network", choices=("off", "loopback", "client"), default="off",
                         help="guest network mode (default off; scaled clocks require off)")
     parser.add_argument("--evidence-dir", type=Path, required=True, help="new directory outside the firmware")
-    parser.add_argument("--timeout-ms", type=int, default=120000)
-    parser.add_argument("--instruction-limit", type=int, default=2_000_000_000)
+    parser.add_argument("--timeout-ms", type=int, help="host execution timeout in milliseconds (default 120000)")
+    parser.add_argument("--instruction-limit", type=int, help="guest instruction budget (default 2000000000)")
+    parser.add_argument("--unlimited", action="store_true",
+                        help="run a window without time or instruction limits (requires --window)")
     parser.add_argument("--boot-process-limit", type=int, default=24)
     parser.add_argument("--boot-cpu-headroom", action="store_true",
                         help="opt in to translator thread placement for expanded eight-CPU x64 boots")
@@ -2642,7 +2644,18 @@ def main(argv=None):
         parser.error("--boot-touch-test requires --display")
     if args.capture_window_frame and not args.window:
         parser.error("--capture-window-frame requires --window")
-    if args.timeout_ms <= 0 or args.instruction_limit <= 0 or not 2 <= args.boot_process_limit <= 224:
+    if args.unlimited:
+        if not args.window:
+            parser.error("--unlimited requires --window")
+        if args.timeout_ms is not None or args.instruction_limit is not None:
+            parser.error("--unlimited cannot be combined with --timeout-ms or --instruction-limit")
+    else:
+        if args.timeout_ms is None:
+            args.timeout_ms = 120000
+        if args.instruction_limit is None:
+            args.instruction_limit = 2_000_000_000
+    if (not 2 <= args.boot_process_limit <= 224 or
+            (not args.unlimited and (args.timeout_ms <= 0 or args.instruction_limit <= 0))):
         parser.error("execution limits must be positive and --boot-process-limit must be 2..224")
     root, host, folder = args.sysroot.resolve(), args.host.resolve(), args.evidence_dir.resolve()
     if folder.is_relative_to(root):
@@ -2666,9 +2679,10 @@ def main(argv=None):
     except OSError as error:
         parser.error(str(error))
     command = [host, "--boot", "--sysroot", root, "--system-data", data, "--network", args.network,
-               *([] if args.boot_metrics else ["--trace"]),
-               "--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit),
-               "--boot-process-limit", str(args.boot_process_limit)]
+               *([] if args.boot_metrics else ["--trace"])]
+    if not args.unlimited:
+        command.extend(["--timeout-ms", str(args.timeout_ms), "--instruction-limit", str(args.instruction_limit)])
+    command.extend(["--boot-process-limit", str(args.boot_process_limit)])
     if args.boot_clock_divisor:
         command.extend(["--boot-clock-divisor", str(divisor)])
     if args.service_profile == "idroid" or args.idle_exit:
@@ -2692,7 +2706,8 @@ def main(argv=None):
               "hostModelLabel": args.host_model, "guestModelLabel": args.guest_model,
               "systemRoot": str(root), "systemData": str(data), "workerTraceDir": str(workers),
               "display": args.display, "window": args.window, "bootProcessLimit": args.boot_process_limit,
-              "bootClockDivisor": divisor, "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
+              "bootClockDivisor": divisor, "unlimited": args.unlimited,
+              "timeoutMs": args.timeout_ms, "instructionLimit": args.instruction_limit,
               "systemEnv": list(args.system_env),
               "serviceProfile": args.service_profile,
               "servicePolicyEnabled": False, "servicePolicyRemoved": {}, "servicePolicyDeferred": {},
@@ -2842,7 +2857,8 @@ def main(argv=None):
                                 env.pop(key, None)
                             env.update(IUWP_BOOT_METRICS="1", IUWP_PROFILE_TRANSLATION="1")
                         env["IUWP_BOOT_TRACE_DIR"] = str(workers)
-                        run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=args.timeout_ms / 1000 + 10)
+                        timeout = None if args.unlimited else args.timeout_ms / 1000 + 10
+                        run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=timeout)
                         report["runtimeExitCode"] = run.returncode
                     except subprocess.TimeoutExpired as error:
                         report.update(timedOut=True, error=str(error))

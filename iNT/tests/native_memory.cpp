@@ -1559,7 +1559,7 @@ static void checkBootMemoryPersistence() {
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.rootFileId[0] ^= 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.timezoneLinks = 8; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.ownerCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.identityCount = BootMemory::ownerLimit + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.identityCount = BootMemory::identityLimit + 1; applyHdr(b, h); expectReject(b); }
     // Checksum mismatch (single flipped bit in payload).
     { auto b = volBadValidBytes; b.back() ^= 1; expectReject(b); }
     // Truncated header, truncated payload, trailing byte.
@@ -1797,48 +1797,87 @@ static void checkBootMemoryPersistence() {
         expectReject(makeSynthetic(1, 2, p));
     }
 
-    // 4. Full pool-bounds test (exact ownerLimit = 8192 owners and 8192 identities).
+    // 4. Grow a v7 volume past the old owner ceiling. Opaque identities
+    // have a separate budget and may refer to owners above that ceiling.
     {
+        constexpr uint32_t oldLimit = 8192;
+        static_assert(BootMemory::ownerLimit > oldLimit);
         uint64_t serial = 0;
         require(BootMemoryPersistence::directoryVolumeSerial(volBounds, serial));
         auto full = std::make_shared<BootMemory>();
-        for (uint32_t i = 0; i < BootMemory::ownerLimit; ++i) {
+        auto ownerKey = [serial](uint32_t i) {
             BootMemory::FileOwner key{};
             key.id.VolumeSerialNumber = serial;
             std::memcpy(key.id.FileId.Identifier, &i, sizeof i);
             key.created = 900000 + int64_t(i);
+            return key;
+        };
+        auto addOwner = [&](uint32_t i) {
+            auto key = ownerKey(i);
             key.uid = 501;
             key.gid = 501;
             key.modeSet = (i & 1) != 0;
             key.privateMode = key.modeSet ? uint16_t(i & 0777u) : 0;
+            key.backup[0].present = true;
+            key.backup[0].length = sizeof key.backup[0].bytes;
+            std::memcpy(key.backup[0].bytes, &i, sizeof i);
             auto* inserted = full->insertOwner(key);
             require(inserted != nullptr);
+            return inserted;
+        };
+        const int64_t date[]{123456789, 987654300};
+        auto roundTrip = [&](uint32_t owners, uint32_t identities) {
+            require(BootMemoryPersistence::save(volBounds, *full, true));
+            const auto path = BootMemoryPersistence::filePath(volBounds);
+            const auto header = copyHdr(readRawFile(path));
+            require(header.version == 7 && header.ownerCount == owners && header.identityCount == identities);
+            full.reset();
+            full = std::make_shared<BootMemory>();
+            // Synthetic file IDs cannot be probed on the host volume.
+            require(BootMemoryPersistence::load(volBounds, *full, nullptr, false) == BootMemoryPersistence::Status::ok);
+            require(full->ownerCount == owners && full->identityCount == identities);
+            auto* legacy = full->findOwner(ownerKey(oldLimit - 1));
+            require(legacy != nullptr);
+            auto* birth = full->identityFor(*legacy, BootMemory::birthTime);
+            require(birth && birth->present && birth->length == sizeof date &&
+                    !std::memcmp(birth->bytes, date, sizeof date));
+        };
+        for (uint32_t i = 0; i < oldLimit; ++i) addOwner(i);
+        {
+            auto* birth = full->identityFor(full->owners[oldLimit - 1], BootMemory::birthTime, true);
+            require(birth != nullptr);
+            birth->present = true;
+            birth->length = sizeof date;
+            std::memcpy(birth->bytes, date, sizeof date);
+        }
+        roundTrip(oldLimit, 1);
+
+        constexpr uint32_t firstTagged = BootMemory::ownerLimit - (BootMemory::identityLimit - 1);
+        for (uint32_t i = oldLimit; i < BootMemory::ownerLimit; ++i) {
+            auto* inserted = addOwner(i);
+            if (i < firstTagged) continue;
             auto* id = full->identityFor(*inserted, i % BootMemory::identityKeys, true);
             require(id != nullptr);
             id->present = true;
-            id->length = 4;
-            std::memcpy(id->bytes, &i, 4);
+            id->length = sizeof id->bytes;
+            std::memcpy(id->bytes, &i, sizeof i);
         }
-        BootMemory::FileOwner extra{};
-        extra.id.VolumeSerialNumber = serial;
-        extra.created = 1;
-        require(!full->insertOwner(extra));
-        require(BootMemoryPersistence::save(volBounds, *full, true));
-
-        auto reloadedFull = std::make_shared<BootMemory>();
-        require(BootMemoryPersistence::load(volBounds, *reloadedFull, nullptr, false) == BootMemoryPersistence::Status::ok);
-        require(reloadedFull->ownerCount == BootMemory::ownerLimit);
-        require(reloadedFull->identityCount == BootMemory::ownerLimit);
-        for (uint32_t i : {0u, 1u, 4095u, BootMemory::ownerLimit - 1}) {
-            BootMemory::FileOwner probe{};
-            probe.id.VolumeSerialNumber = serial;
-            std::memcpy(probe.id.FileId.Identifier, &i, sizeof i);
-            probe.created = 900000 + int64_t(i);
-            auto* found = reloadedFull->findOwner(probe);
+        require(!full->insertOwner(ownerKey(BootMemory::ownerLimit)));
+        require(!full->identityFor(full->owners[0], 0, true));
+        roundTrip(BootMemory::ownerLimit, BootMemory::identityLimit);
+        require(fs::file_size(BootMemoryPersistence::filePath(volBounds)) > (6u << 20));
+        for (uint32_t i : {0u, 1u, 4095u, oldLimit - 1, oldLimit, firstTagged, BootMemory::ownerLimit - 1}) {
+            auto* found = full->findOwner(ownerKey(i));
             require(found && found->uid == 501 && found->modeSet == ((i & 1) != 0));
-            auto* id = reloadedFull->identityFor(*found, i % BootMemory::identityKeys, false);
+            require(found->backup[0].present && found->backup[0].length == sizeof found->backup[0].bytes &&
+                    !std::memcmp(found->backup[0].bytes, &i, sizeof i));
+            auto* id = full->identityFor(*found, i % BootMemory::identityKeys);
+            if (i < firstTagged) {
+                require(!id);
+                continue;
+            }
             uint32_t tag = 0;
-            require(id && id->present && id->length == 4);
+            require(id && id->present && id->length == sizeof id->bytes);
             std::memcpy(&tag, id->bytes, 4);
             require(tag == i);
         }
@@ -2338,7 +2377,25 @@ static void checkBootMemoryPersistence() {
             require(attr && attr->present && attr->length == 1 && attr->bytes[0] == 42);
             require(pool->freeIdentity && pool->ownerCount == BootMemory::ownerLimit);
         }
-        require(files.open("/var/full", O_CREAT_ | O_RDWR_).value == ENOSPC_ && !fs::exists(dir / "full"));
+        // Round 243: mkdir of an existing cache must report EEXIST even
+        // when there is no spare owner slot. A reopen consumes no slot.
+        auto duplicateDir = files.change(Files::Change::mkdir, "/var/new", AT_FDCWD_, 0755);
+        require(duplicateDir.error && duplicateDir.value == EEXIST_ && fs::is_directory(dir / "new"));
+        auto reopened = files.open("/var/kept", O_CREAT_ | O_RDWR_, false, AT_FDCWD_, 0600);
+        require(!reopened.error);
+        files.close(reopened.value);
+        auto exclusive = files.open("/var/kept", O_CREAT_ | O_EXCL_ | O_RDWR_);
+        require(exclusive.error && exclusive.value == EEXIST_);
+        auto noFile = files.open("/var/full", O_CREAT_ | O_RDWR_);
+        require(noFile.error && noFile.value == ENOSPC_ && !fs::exists(dir / "full"));
+        auto noDir = files.change(Files::Change::mkdir, "/var/full-dir", AT_FDCWD_, 0700);
+        require(noDir.error && noDir.value == ENOSPC_ && !fs::exists(dir / "full-dir"));
+        {
+            BootMemory::FileLock lock(*pool);
+            require(lock.owner && pool->ownerCount == BootMemory::ownerLimit);
+            auto* live = pool->findOwner(keptKey);
+            require(live && live->uid == 501 && live->gid == 501 && live->privateMode == 0644);
+        }
         files.close(held.value);
         auto next = files.open("/var/next", O_CREAT_ | O_RDWR_);
         {

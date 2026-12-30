@@ -629,6 +629,20 @@ public:
         return bootData && hasSystemData() &&
             BootMemoryPersistence::reserveOwnerLocked(mounts.systemData, *bootData);
     }
+    // With a full table, check the pinned name before the expensive dead-owner
+    // sweep. An existing leaf needs no new owner. Reopen it with FILE_OPEN so
+    // even a concurrent removal cannot create an object without metadata.
+    int prepareCreateLocked(const mutations::Path& item, ULONG& disposition) {
+        using namespace idroid::darwin;
+        if (bootData->ownerCount < BootMemory::ownerLimit) return 0;
+        mutations::Item existing;
+        const int e = existing.lookup(item, true);
+        if (e == ENOENT_) return reserveOwnerLocked() ? 0 : ENOSPC_;
+        if (e) return e;
+        if (disposition == FILE_CREATE) return EEXIST_;
+        disposition = FILE_OPEN;
+        return 0;
+    }
     // The host-backed data volume never reclaims guest files as cache.
     // Only an owner (or root) may confirm that an existing item is pinned.
     Result clearDataPurgeable(uint64_t fd) {
@@ -812,8 +826,9 @@ public:
             mutations::Item created;
             BootMemory::FileLock lock(*bootData);
             if (!lock.owner) return {EAGAIN_, true};
-            if (!reserveOwnerLocked()) return {ENOSPC_, true};
-            if (int e = mutations::open(item.parent, item.leaf, FILE_TRAVERSE, FILE_CREATE, FILE_DIRECTORY_FILE,
+            ULONG disposition = FILE_CREATE;
+            if (int e = prepareCreateLocked(item, disposition)) return {uint32_t(e), true};
+            if (int e = mutations::open(item.parent, item.leaf, FILE_TRAVERSE, disposition, FILE_DIRECTORY_FILE,
                                         FILE_SHARE_READ | FILE_SHARE_WRITE, created.handle, created.info))
                 return {uint32_t(e), true};
             BootMemory::FileOwner key{};
@@ -1297,7 +1312,7 @@ public:
             if (checkOwner && (flags & O_CREAT_)) {
                 lock.emplace(*bootData);
                 if (!lock->owner) return {EAGAIN_, true};
-                if (!reserveOwnerLocked()) return {ENOSPC_, true};
+                if (int e = prepareCreateLocked(item, disposition)) return {uint32_t(e), true};
             }
             bool created = false;
             if (int e = mutations::open(item.parent, item.leaf, access, disposition, options,

@@ -4811,3 +4811,11 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - **launchd**　回收第三个 runningboardd 后，startup.stderr.log 第 111590 行显示 system_override(UINT64_MAX, 3) 返回 0x4e 即 ENOSYS。24C69 原版 launchd 的关机处理函数在 +0x1654c 发起该调用，错误分支在 +0x1656c 触发断言，与日志偏移 91500 一致。调用点能解释断言，不能单凭先后顺序认定是谁发起关机。
 - **系统调用 454**　参考 [Apple XNU 的实现](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_overrides.c#L91-L121) 和 [标志定义](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/kern_overrides.h#L36-L68)，仅允许由内核启动并核验通过的根用户 PID 1 /sbin/launchd。验证参数后只挂起调用的客体线程。有限等待按客体时钟换算，零和超长等待防止回绕，禁用标志不会提前唤醒已有调用。保留宿主取消和执行期限。CPU、I/O 和快速 Jetsam 仅作为客体提示记录，不改变 Windows 资源策略，尚未实现信号打断此等待。
 - **验证**　先在修复前复现任务名拒绝，再验证 192 字节请求和 332 字节回复、一次性权利、未授权或未观察者、普通发送拒绝、换像失效与审计查询。trust_ports 默认、--service-bootstrap、--hybrid-notify、--boot-statuses、--suspension 均通过。native-memory --system-override 及全量回归通过，覆盖无权限和非法标志、6 倍时钟、长短等待、禁用与执行截止。x64 优化宿主构建通过，保留原有初始化及 Winsock 头顺序警告。产物在 build/p2/r242fix 和 build/p2/override242。未冷启动，尚未验收主屏首绘和整机稳定性。
+
+## 2026-12-30 17:25:16 +08:00 第 243 轮主屏提前退出与不限时观察
+
+- 第 243 轮三个 SpringBoard 实例在 BaseBoardUI 同一断点终止，launchd 提交重启并移除主屏任务。缓存目录已存在，mkdirat 却返回 ENOSPC。PosterBoard 创建 Application Support 目录也收到相同错误。原卷 v7 校验正常，结束时文件所有者记录达 8190/8192，扩展属性只用到 599 项。
+- 把会话共享文件所有者表调整为 32768 项，扩展属性池独立保留 8192 项。按序列化格式计算最大持久化字节数，不更改 v7 格式或卷绑定。新卷记录超过旧上限后旧宿主不能直接加载，复测前的元数据副本保存在 build/p2/owner244/boot-memory-before.bin，仅供核查。
+- 满表时在原有文件锁下探测已经固定的父目录中的目标。已有目录及排他创建返回 EEXIST，普通重开改用 FILE_OPEN 并继续核验权限。仅新建时回收确已失效的记录，无法分配则拒绝创建。
+- phase5a 增加显式窗口模式 --unlimited，省略执行期限和指令预算，同时取消采集进程的超时。拒绝与显式执行预算混用，保留原有默认配置、进程数限制与正常关闭路径。
+- x64 优化宿主构建、native-memory 全量测试及 88 项 phase5a 离线测试通过，覆盖跨旧容量和旧 6 MiB 限制的 v7 重载、满表重开与新建失败。构建保留原有警告。待用原数据卷验证主屏、壁纸和 RunningBoard。
