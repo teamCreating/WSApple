@@ -647,12 +647,42 @@ public:
         if (uid && (!owner || owner->uid != uid)) return {EPERM_, true};
         return {0};
     }
-    Result setDataMode(uint64_t fd, uint32_t mode) {
+    Result setStandaloneBirthTime(uint64_t fd, uint32_t mode, idroid::darwin::timespec_ time) {
+        using namespace idroid::darwin;
+        if (!files.contains(fd)) return {EBADF_, true};
+        if (readOnlyMount(fd)) return {EROFS_, true};
+        if (systemMode() || device(fd) || !files.at(fd).handle || !within(guestPath(fd), dataRoot()))
+            return {ENOTSUP_, true};
+        stat64_ info{};
+        if (auto r = stat(fd, info); r.error) return r;
+        if ((info.mode & 0170000) != 0100000 || (info.mode & 07777) != (mode & 07777))
+            return {ENOTSUP_, true};
+        constexpr int64_t epoch = 11644473600, frequency = 10000000;
+        if (time.nsec < 0 || time.nsec >= 1000000000) return {EINVAL_, true};
+        if (time.sec < -epoch || time.sec > (INT64_MAX - time.nsec / 100) / frequency - epoch)
+            return {EOVERFLOW_, true};
+        // Foundation converts NSDate back to nanoseconds. Truncate the
+        // fractional Windows tick just as the file system does.
+        auto ticks = (time.sec + epoch) * frequency + time.nsec / 100;
+        if (!ticks) return {EINVAL_, true};
+        FILETIME created{};
+        std::memcpy(&created, &ticks, sizeof created);
+        auto h = ReOpenFile(files.at(fd).handle, FILE_WRITE_ATTRIBUTES,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0);
+        if (h == INVALID_HANDLE_VALUE) return failure();
+        auto result = SetFileTime(h, &created, nullptr, nullptr) ? Result{0} : failure();
+        CloseHandle(h);
+        return result;
+    }
+
+    Result setDataMode(uint64_t fd, uint32_t mode, const idroid::darwin::timespec_* birth = nullptr,
+                       const BootMemory::FinderInfo* finder = nullptr) {
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         if (readOnlyMount(fd)) return {EROFS_, true};
         if (!sandboxAllowsWrite(fd)) return {EACCES_, true};
         if (!bootData || !systemDataFile(fd) || (mode & 07000)) return {ENOTSUP_, true};
+        if (birth && (birth->nsec < 0 || birth->nsec >= 1000000000)) return {EINVAL_, true};
         BootMemory::FileOwner key{};
         stat64_ info{};
         if (auto result = stat(fd, info, &key); result.error) return result;
@@ -662,6 +692,7 @@ public:
         auto uid = mounts.credentials.uid;
         // Caller-relative stat defaults never confer permission to chmod.
         if (uid && (!owner || uid != owner->uid)) return {EPERM_, true};
+        if (birth && !owner) return {EPERM_, true};
         if (!owner) {
             if (!reserveOwnerLocked()) return {ENOSPC_, true};
             key.uid = uid;
@@ -670,7 +701,26 @@ public:
             if (!owner) return {ENOSPC_, true};
         }
         const uint16_t nextMode = uint16_t(mode & 0777);
-        if (owner->modeSet && owner->privateMode == nextMode) return {0};
+        if (birth) {
+            static_assert(sizeof(*birth) == 16);
+            // Allocate all needed slots before publishing any change.
+            auto old = bootData->identityFor(*owner, BootMemory::birthTime);
+            auto date = bootData->identityFor(*owner, BootMemory::birthTime, true);
+            if (!date) return {ENOSPC_, true};
+            if (finder && std::ranges::any_of(*finder, [](uint8_t b) { return b != 0; })) {
+                auto field = bootData->identityFor(*owner, BootMemory::finderInfo, true);
+                if (!field) {
+                    if (!old) bootData->removeIdentity(*owner, BootMemory::birthTime);
+                    return {ENOSPC_, true};
+                }
+                field->present = true;
+                field->length = sizeof(*finder);
+                std::memcpy(field->bytes, finder->data(), sizeof(*finder));
+            } else if (finder) bootData->removeIdentity(*owner, BootMemory::finderInfo);
+            date->present = true;
+            date->length = sizeof(*birth);
+            std::memcpy(date->bytes, birth, sizeof(*birth));
+        } else if (owner->modeSet && owner->privateMode == nextMode) return {0};
         owner->privateMode = nextMode;
         owner->modeSet = true;
         persistDataIdentityLocked(true);
@@ -1734,13 +1784,6 @@ public:
         if (description.socket || description.necp || description.queue || description.pipeEnd != PipeEnd::none)
             return {EINVAL_, true};
         return {0};
-    }
-
-    Result listExtendedAttributes(uint64_t fd) const {
-        using namespace idroid::darwin;
-        if (auto valid = validateExtendedAttributeFile(fd); valid.error) return valid;
-        // NT streams and metadata are outside the guest VFS.
-        return {ENOTSUP_, true};
     }
 
     bool systemDataFile(uint64_t fd) const {

@@ -2362,6 +2362,9 @@ class Process {
             if (auto owner = pool->findOwner(key)) {
                 data.uid = owner->uid;
                 data.gid = owner->gid;
+                auto birth = pool->identityFor(*owner, BootMemory::birthTime);
+                if (birth && birth->present && birth->length == sizeof(data.birthtime))
+                    std::memcpy(&data.birthtime, birth->bytes, sizeof(data.birthtime));
                 if (acl) *acl = owner->acl;
                 if (finder) {
                     auto value = pool->identityFor(*owner, BootMemory::finderInfo);
@@ -2499,6 +2502,77 @@ class Process {
         return {value.length};
     }
 
+    static constexpr std::string_view identityKeys[] = {
+        "com.apple.containermanager.identity", "com.apple.containermanager.identifier",
+        "com.apple.containermanager.schema-version", "com.apple.containermanager.instance-uuid",
+        "com.apple.containermanager.uuid"};
+    static_assert(std::size(identityKeys) == BootMemory::identityKeys);
+    static constexpr std::string_view posterKeys[] = {
+        "com.apple.posterboard.cache.epoch", "com.apple.posterboard.cache.osversion",
+        "com.apple.posterboard.cache.schemaversion"};
+    // On-disk indices are append-only. ChronoKit attaches these to the
+    // archive before moving it out of its temporary directory.
+    static constexpr std::string_view chronoKeys[] = {
+        "com.apple.chrono.icon-sha256", "com.apple.chrono.icon-version",
+        "ArchiveFilePromise_ReloadDate", "ArchiveFilePromise_NeedsFileProtectionUpgrade",
+        "WidgetCacheManager_BuildVersion", "WidgetCacheManager_RequiresReload",
+        "WidgetCacheManager_RemovedFromStore", "WidgetCacheManager_Version",
+        "WidgetCacheManager_DeveloperError", "WidgetCacheManager_SHA256Hash"};
+    static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::chronoBase);
+    static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::cloudDatabaseUUID);
+    static constexpr std::string_view backupKeys[] = {"com.apple.metadata:com_apple_backup_excludeItem", "com.apple.MobileBackup"};
+    static constexpr std::string_view databaseKey = "CKSQLiteDatabaseUUID";
+
+    Result listAttributes(const Args& a, bool byPath) {
+        using namespace idroid::darwin;
+        constexpr uint32_t noFollow = 1, showCompression = 0x20;
+        if (uint32_t(a[3]) & ~(showCompression | (byPath ? noFollow : 0))) return {EINVAL_, true};
+        auto file = byPath ? openFile(a[0], a[3] & noFollow ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
+        if (file.error) return file;
+        std::string names;
+        auto result = attributeNames(file.value, names);
+        if (byPath) files.close(file.value);
+        if (result.error) return result;
+        if (a[1] && a[2] && !names.empty()) {
+            if (a[2] < names.size()) return {ERANGE_, true};
+            if (!copyOut(a[1], names.data(), names.size())) return {EFAULT_, true};
+        }
+        return {names.size()};
+    }
+
+    Result attributeNames(uint64_t fd, std::string& names) {
+        using namespace idroid::darwin;
+        if (auto valid = files.validateExtendedAttributeFile(fd); valid.error) return valid;
+        // Only guest metadata can be enumerated. Never expose NT streams.
+        if (!children || !credentials || !files.systemDataFile(fd)) return {0};
+        BootMemory::FileOwner key{};
+        stat64_ data{};
+        if (auto result = files.stat(fd, data, &key); result.error) return result;
+        auto pool = children->sharedMemory();
+        BootMemory::FileLock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto owner = pool->findOwner(key);
+        if (!owner || (credentials->uid && credentials->uid != owner->uid)) return {0};
+        auto add = [&](std::string_view name) {
+            names.append(name);
+            names.push_back(0);
+        };
+        auto append = [&](unsigned first, std::span<const std::string_view> keys) {
+            for (auto name : keys) {
+                auto value = pool->identityFor(*owner, first++);
+                if (value && value->present) add(name);
+            }
+        };
+        if (processSigning && system_process::containerManager(executablePath, *processSigning, *credentials))
+            append(0, identityKeys);
+        append(BootMemory::identityKeys, posterKeys);
+        append(BootMemory::chronoBase, chronoKeys);
+        append(BootMemory::cloudDatabaseUUID, {&databaseKey, 1});
+        for (unsigned i = 0; i < std::size(backupKeys); ++i)
+            if (owner->backup[i].present) add(backupKeys[i]);
+        return {0};
+    }
+
     Result extendedAttribute(const Args& a, bool byPath, bool set, bool remove) {
         using namespace idroid::darwin;
         const bool system = children && credentials && files.systemMode();
@@ -2521,29 +2595,10 @@ class Process {
         if (!byPath) {
             if (auto valid = files.validateExtendedAttributeFile(a[0]); valid.error) return valid;
         }
-        static constexpr std::string_view keys[] = {
-            "com.apple.containermanager.identity", "com.apple.containermanager.identifier",
-            "com.apple.containermanager.schema-version", "com.apple.containermanager.instance-uuid",
-            "com.apple.containermanager.uuid"};
-        static_assert(std::size(keys) == BootMemory::identityKeys);
-        const auto key = std::find(std::begin(keys), std::end(keys), name);
-        const bool identity = key != std::end(keys);
-        const bool backup = name == "com.apple.metadata:com_apple_backup_excludeItem" ||
-                            name == "com.apple.MobileBackup";
-        static constexpr std::string_view posterKeys[] = {
-            "com.apple.posterboard.cache.epoch", "com.apple.posterboard.cache.osversion",
-            "com.apple.posterboard.cache.schemaversion"};
-        // On-disk indices are append-only. ChronoKit attaches these to the
-        // archive before moving it out of its temporary directory.
-        static constexpr std::string_view chronoKeys[] = {
-            "com.apple.chrono.icon-sha256", "com.apple.chrono.icon-version",
-            "ArchiveFilePromise_ReloadDate", "ArchiveFilePromise_NeedsFileProtectionUpgrade",
-            "WidgetCacheManager_BuildVersion", "WidgetCacheManager_RequiresReload",
-            "WidgetCacheManager_RemovedFromStore", "WidgetCacheManager_Version",
-            "WidgetCacheManager_DeveloperError", "WidgetCacheManager_SHA256Hash"};
-        static_assert(BootMemory::identityKeys + std::size(posterKeys) == BootMemory::chronoBase);
-        static_assert(BootMemory::chronoBase + std::size(chronoKeys) == BootMemory::cloudDatabaseUUID);
-        const bool database = name == "CKSQLiteDatabaseUUID";
+        const auto key = std::find(std::begin(identityKeys), std::end(identityKeys), name);
+        const bool identity = key != std::end(identityKeys);
+        const bool backup = name == backupKeys[0] || name == backupKeys[1];
+        const bool database = name == databaseKey;
         const auto poster = std::find(std::begin(posterKeys), std::end(posterKeys), name);
         const auto chrono = std::find(std::begin(chronoKeys), std::end(chronoKeys), name);
         const bool widget = chrono != std::end(chronoKeys);
@@ -2560,7 +2615,7 @@ class Process {
         auto fd = byPath ? openFile(a[0], flags & noFollow ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
         if (fd.error) return fd;
         Result result{ENOATTR_, true};
-        if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - keys), a, set, remove);
+        if (system && identity) result = storedAttribute<true>(fd.value, unsigned(key - identityKeys), a, set, remove);
         if (system && cache) {
             const unsigned index = database ? BootMemory::cloudDatabaseUUID :
                                    widget ? BootMemory::chronoBase + unsigned(chrono - chronoKeys) :
@@ -2568,7 +2623,7 @@ class Process {
             result = storedAttribute<true>(fd.value, index, a, set, remove);
         }
         if (system && backup)
-            result = storedAttribute<false>(fd.value, name == "com.apple.MobileBackup", a, set, remove);
+            result = storedAttribute<false>(fd.value, name == backupKeys[1], a, set, remove);
         if (byPath) files.close(fd.value);
         return result;
     }
@@ -2605,10 +2660,33 @@ class Process {
 
     Result setAttributes(const Args& a, bool byPath) {
         using namespace idroid::darwin;
-        if (!children || !credentials || !files.hasSystemData()) return {ENOSYS_, true};
         Attributes attrs{};
         if (!copyIn(a[1], &attrs, sizeof attrs)) return {EFAULT_, true};
+        if (ports.trace) std::fprintf(stderr, " attrs=%x/%x/%x/%x/%x", attrs.common, attrs.volume,
+                                      attrs.directory, attrs.file, attrs.fork);
         if (attrs.count != 5 || attrs.reserved) return {EINVAL_, true};
+        constexpr uint32_t replacement = 0x200 | 0x20000; // CRTIME and ACCESSMASK
+        if ((attrs.common & ~finderInfoBit) == replacement && !attrs.volume && !attrs.directory &&
+            !attrs.file && !attrs.fork && !(a[4] & ~(byPath ? uint64_t(1) : uint64_t(0)))) {
+            timespec_ birth{};
+            BootMemory::FinderInfo finder{};
+            bool hasFinder = attrs.common & finderInfoBit;
+            uint32_t mode = 0;
+            size_t offset = sizeof birth + (hasFinder ? finder.size() : 0);
+            if (a[3] < offset + sizeof mode) return {EINVAL_, true};
+            if (!copyIn(a[2], &birth, sizeof birth) ||
+                (hasFinder && !copyIn(a[2] + sizeof birth, finder.data(), finder.size())) ||
+                !copyIn(a[2] + offset, &mode, sizeof mode)) return {EFAULT_, true};
+            auto fd = byPath ? openFile(a[0], a[4] ? O_NOFOLLOW_ : 0, true) : Result{a[0]};
+            if (fd.error) return fd;
+            auto result = children && credentials && files.hasSystemData()
+                ? files.setDataMode(fd.value, mode, &birth, hasFinder ? &finder : nullptr)
+                : hasFinder ? Result{ENOTSUP_, true} : files.setStandaloneBirthTime(fd.value, mode, birth);
+            if (!result.error) vnodes.fileChanged(files, fd.value, VnodeWatch::attributed);
+            if (byPath) files.close(fd.value);
+            return result;
+        }
+        if (!children || !credentials || !files.hasSystemData()) return {ENOSYS_, true};
         // Reject mixed updates before changing any field. Foundation passes
         // 36 bytes for the 32-byte field, with no record length prefix.
         if (attrs.common != finderInfoBit || attrs.volume || attrs.directory || attrs.file || attrs.fork ||
@@ -3077,6 +3155,11 @@ class Process {
         using namespace idroid::darwin;
         if (mode & ~7u) return {EINVAL_, true};
         auto file = openFile(address, 0, true, dir);
+        return checkAccess(file, mode);
+    }
+
+    Result checkAccess(Result file, uint32_t mode) {
+        using namespace idroid::darwin;
         if (file.error) return file;
         stat64_ info{};
         auto result = fileStatus(file.value, info);
@@ -3091,6 +3174,54 @@ class Process {
         // credentials, so real and effective IDs select the same bits.
         auto permission = uint32_t(info.mode) >> (owner ? 6 : !sealed && files.inDataGroup(info.gid) ? 3 : 0);
         return (mode & ~permission) ? Result{EACCES_, true} : Result{0};
+    }
+
+    Result accessExtended(const Args& a) {
+        using namespace idroid::darwin;
+        // Darwin accessx_np packs 16-byte descriptors and NUL-terminated
+        // paths in one input. Snapshot before lookup, even if results alias it.
+        constexpr size_t stride = 16, maxEntries = 100;
+        if (a[1] > 16384) return {ENOMEM_, true};
+        if (a[1] < stride + 2) return {EINVAL_, true};
+        std::vector<char> data(a[1]);
+        if (!copyIn(a[0], data.data(), data.size())) return {EFAULT_, true};
+        data.back() = 0;
+        struct Entry { uint32_t offset, flags; };
+        std::array<Entry, maxEntries> entries{};
+        auto limit = (data.size() - 2) / stride;
+        auto count = limit;
+        for (size_t i = 0; i < count; ++i) {
+            if (i >= maxEntries) return {ENOMEM_, true};
+            auto& entry = entries[i];
+            std::memcpy(&entry, data.data() + i * stride, sizeof entry);
+            if (!entry.offset && i) {
+                entry.offset = entries[i - 1].offset;
+                continue;
+            }
+            auto boundary = entry.offset / stride;
+            if (boundary <= i || boundary > limit || entry.offset >= data.size()) return {EINVAL_, true};
+            count = std::min(count, boundary);
+        }
+        std::array<uint32_t, maxEntries> results{};
+        for (size_t i = 0; i < count; ++i) {
+            auto [offset, flags] = entries[i];
+            std::string path(data.data() + offset);
+            if (path.size() >= idroid::path::kMax) return {ENAMETOOLONG_, true};
+            auto file = openCopiedPath(path, 0, true, AT_FDCWD_, 0);
+            if (file.error && file.value != ENOENT_ && file.value != ENOTDIR_ &&
+                file.value != EPERM_ && file.value != EACCES_) return file;
+            // Support the basic vnode data rights, including Foundation's
+            // _WRITE_OK. Other extended rights need separate authorization.
+            constexpr uint32_t read = 1 << 9, write = 1 << 10, execute = 1 << 11;
+            uint32_t mode = flags & 7;
+            if (flags & (read | write | execute))
+                mode = (flags & read ? 4 : 0) | (flags & write ? 2 : 0) | (flags & execute ? 1 : 0);
+            auto result = checkAccess(file, mode);
+            if (!result.error && (flags & ~(read | write | execute | 7u))) result = {ENOTSUP_, true};
+            results[i] = uint32_t(result.value);
+            if (ports.trace) std::fprintf(stderr, " accessx=%x/%x", flags, results[i]);
+        }
+        return copyOut(a[2], results.data(), count * sizeof(uint32_t)) ? Result{0} : Result{EFAULT_, true};
     }
 
     Result transfer(uint64_t fd, uint64_t addr, uint64_t length, bool writing,
@@ -5279,6 +5410,7 @@ public:
         case B_persona: return personaCall(a);
         case B_memorystatus_control: return memoryStatusControl(a);
         case B_access: return accessFile(a[0], uint32_t(a[1]));
+        case B_access_extended: return accessExtended(a);
         case B_chown: case B_fchown:
             return changeOwner(a[0], uint32_t(a[1]), uint32_t(a[2]), number == B_chown);
         case B_fchownat:
@@ -5467,12 +5599,7 @@ public:
             return extendedAttribute(a, true, number == B_setxattr, number == B_removexattr);
         case B_fgetxattr: case B_fsetxattr: case B_fremovexattr:
             return extendedAttribute(a, false, number == B_fsetxattr, number == B_fremovexattr);
-        case B_flistxattr: {
-            // XNU forbids NOFOLLOW, NOSECURITY, NODEFAULT, NOFOLLOW_ANY and RESOLVE_BENEATH on fd calls.
-            constexpr uint32_t invalidOptions = 0x01 | 0x08 | 0x10 | 0x40 | 0x80;
-            if (uint32_t(a[3]) & invalidOptions) return {EINVAL_, true};
-            return files.listExtendedAttributes(a[0]);
-        }
+        case B_listxattr: case B_flistxattr: return listAttributes(a, number == B_listxattr);
         case B_stat64_extended: case B_lstat64_extended: case B_fstat64_extended: {
             BootMemory::GroupAcl acl{};
             auto result = statFile(a[0], a[1], number != B_fstat64_extended, AT_FDCWD_,

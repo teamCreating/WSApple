@@ -55,8 +55,24 @@ int main(void) {
     CHECK(call(339, fd, (word)info, 0, 0, 0, 0) == 0 && info[7] == 765432000);
     CHECK(call(138, path, 0, 0, 0, 0, 0) == 0);
     CHECK(call(138, (word)"/App/page.png", 0, 0, 0, 0, 0) == -erofs);
-    CHECK(call(241, fd, 0, 0, 0, 0, 0) == -enotsup);
-    CHECK(call(241, fd, (word)&securityBuffer, sizeof securityBuffer, 0x20, 0, 0) == -enotsup);
+    struct {
+        unsigned entries[5][4];
+        char write[16], readOnly[16], missing[16];
+    } batch = {{{80, 0x400}, {0, 4}, {96, 0x400}, {112, 0}, {80, 0x1000}},
+               "/Data/prefs", "/App", "/Data/missing"};
+    unsigned errors[5] = {99, 99, 99, 99, 99};
+    CHECK(call(284, (word)&batch, sizeof batch, (word)errors, 501, 0, 0) == 0);
+    CHECK(!errors[0] && !errors[1] && errors[2] == erofs && errors[3] == 2 && errors[4] == enotsup);
+    CHECK(call(284, (word)&batch, sizeof batch, 1, 501, 0, 0) == -efault);
+    CHECK(call(284, (word)&batch, 16385, (word)errors, 501, 0, 0) == -12);
+    batch.entries[1][0] = sizeof batch;
+    CHECK(call(284, (word)&batch, sizeof batch, (word)errors, 501, 0, 0) == -22);
+    batch.entries[0][0] = 0;
+    CHECK(call(284, (word)&batch, sizeof batch, (word)errors, 501, 0, 0) == -22);
+    CHECK(call(240, path, (word)&securityBuffer, sizeof securityBuffer, 1, 0, 0) == 0);
+    CHECK(call(240, (word)"/Data/missing", 0, 0, 0, 0, 0) == -2);
+    CHECK(call(241, fd, 0, 0, 0, 0, 0) == 0);
+    CHECK(call(241, fd, (word)&securityBuffer, sizeof securityBuffer, 0x20, 0, 0) == 0);
     CHECK(securityBuffer == 0x55 && call(241, fd, 0, 0, 8, 0, 0) == -22);
     int queue = call(362, 0, 0, 0, 0, 0, 0);
     CHECK(queue >= 3 && call(241, queue, 0, 0, 0, 0, 0) == -22);

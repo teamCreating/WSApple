@@ -4657,3 +4657,11 @@ Celosia 在 0xe18b8 检查 2 或 4 倍采样，不支持时走 0xe196c 记录 MT
 离线解读第 238 轮原生 Persist/0000000000000016.tracev3。SpringBoard[26] 的映像版本 27 有 255 条 com.apple.chrono.WidgetRenderer-Default 启动失败，RunningBoard 返回无法取得有效 LSApplicationProxy。测试根和三个现有 csstore 均缺少该应用。原版 24C69 D27AP OS 卷的 Default、Snapshots 均为隐藏的 iPhone 系统应用。补录两个应用、启动故事板、签名及三个框架资源目录。未加入 CarPlay、StandBy 等其他设备或场景应用。
 
 按两个原版 CodeDirectory 的标识及哈希、系统静态信任缓存类别 14 和签名 DER 中的 com.apple.chrono.widgetRenderer 布尔值匹配，沿用 init 父进程、平台、签名及容器一致性检查。未添加常驻进程，未修改 LaunchServices 数据库、图标缓存或布局。离线从同版 IPSW 提取，逐字节比较后仅在 build/home220/root 新增缺失的 19 个文件共 200703 字节。171 项 Python 测试、签名正反例、三款暂存应用及新增 --widget-renderers 实卷核验通过。x64 优化构建通过，保留既有 4 条 imeCaret 警告。尚需下次实际启动确认旧库刷新、应用换像与小组件内容。
+
+## 2026-12-30 12:49:52 UTC+08:00 · 支持 Foundation 替换现有文件所需的批量权限和元数据操作
+
+第 238 轮 lsd[48] 写出了临时 csstore，但在替换前 access_extended[284] 返回 ENOSYS，旧主库保持原时间。在隔离的 build/p2/replace239 中使用同版原生 NSFileManager 的 replaceItemAtURL 复现，逐次定位到 _WRITE_OK、listxattr 和创建时间加权限位的混合 setattrlist。参考 Apple XNU bsd/vfs/vfs_syscalls.c 的 access_extended 和本地 sys/unistd.h，校验表界限、重复路径及独立的逐项错误，只支持基础读写执行权限。未覆盖的授权类型仍拒绝。枚举只返回客体可见的扩展属性，保留容器管理器和身份检查。
+
+系统模式将客体创建时间作为独立属性，保留 Windows 文件 ID 和创建时间作为所有权索引。在文件锁内同时更新模式、时间和可选 FinderInfo，拒绝越权、长度不足和异常纳秒值。仅在需要存储新字段时升级到 v7，旧卷 v2 至 v6 仍可读，旧宿主不能读取含 v7 字段的新卷。独立模式只允许可写数据目录内普通文件且权限保持原值，按 100 纳秒粒度写回时间。
+
+x64 优化构建通过。独立测试以原版 Foundation 成功替换目标，新增中文路径下连续五次应用启动的持久化回归，核对更新内容、临时文件消失和读回。39 项 ARM64 运行时、原生内存与等待、171 项离线测试通过。系统模式的主库发布及小组件重新注册仍待实测。

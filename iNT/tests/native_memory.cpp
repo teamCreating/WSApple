@@ -1109,7 +1109,7 @@ static void checkBootMemoryPersistence() {
 
     // Bad magic, version, headerSize, reserved, volumeSerial, rootFileId, timezoneLinks, ownerCount, identityCount.
     { auto b = volBadValidBytes; b[0] ^= 0xff; expectReject(b); }
-    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::finderVersion + 1; applyHdr(b, h); expectReject(b); }
+    { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = BootMemoryPersistence::birthVersion + 1; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 4; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 2; applyHdr(b, h); expectReject(b); }
     { auto b = volBadValidBytes; auto h = copyHdr(b); h.version = 1; applyHdr(b, h); expectReject(b); }
@@ -1226,14 +1226,16 @@ static void checkBootMemoryPersistence() {
         expectReject(makeSynthetic(1, 1, p));
     }
     for (uint32_t version : {BootMemoryPersistence::posterVersion, BootMemoryPersistence::chronoVersion,
-                             BootMemoryPersistence::cloudVersion, BootMemoryPersistence::finderVersion}) {
+                             BootMemoryPersistence::cloudVersion, BootMemoryPersistence::finderVersion,
+                             BootMemoryPersistence::birthVersion}) {
         std::vector<uint8_t> p;
         appendOwner(p, 1, 0, 0, 0, 0);
         BootMemoryPersistence::appendVal(p, uint32_t(0));
         BootMemoryPersistence::appendVal(p, uint16_t(version == BootMemoryPersistence::posterVersion
             ? BootMemory::chronoBase : version == BootMemoryPersistence::chronoVersion
             ? BootMemory::cloudDatabaseUUID : version == BootMemoryPersistence::cloudVersion
-            ? BootMemory::finderInfo : BootMemory::opaqueKeys));
+            ? BootMemory::finderInfo : version == BootMemoryPersistence::finderVersion
+            ? BootMemory::birthTime : BootMemory::opaqueKeys));
         BootMemoryPersistence::appendVal(p, uint16_t(0));
         auto b = makeSynthetic(1, 1, p);
         auto h = copyHdr(b);
@@ -1309,6 +1311,19 @@ static void checkBootMemoryPersistence() {
         require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
         finder = upgraded->identityFor(upgraded->owners[0], BootMemory::finderInfo);
         require(finder && finder->present && finder->length == 32 && finder->bytes[8] == 0x20);
+        auto* birth = upgraded->identityFor(upgraded->owners[0], BootMemory::birthTime, true);
+        require(birth != nullptr);
+        birth->present = true;
+        birth->length = 16;
+        int64_t date[] = {123456789, 987654300};
+        std::memcpy(birth->bytes, date, sizeof date);
+        require(BootMemoryPersistence::save(volBad, *upgraded, true));
+        require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::birthVersion);
+        upgraded = std::make_shared<BootMemory>();
+        require(BootMemoryPersistence::load(volBad, *upgraded, nullptr, false) == BootMemoryPersistence::Status::ok);
+        birth = upgraded->identityFor(upgraded->owners[0], BootMemory::birthTime);
+        require(birth && birth->present && birth->length == 16 && !std::memcmp(birth->bytes, date, 16));
+        upgraded->removeIdentity(upgraded->owners[0], BootMemory::birthTime);
         upgraded->removeIdentity(upgraded->owners[0], BootMemory::finderInfo);
         require(BootMemoryPersistence::save(volBad, *upgraded, true));
         require(copyHdr(readRawFile(path)).version == BootMemoryPersistence::cloudVersion);
@@ -2089,6 +2104,13 @@ static void checkCloudDatabaseUUID(const Image& image, Bytes bytes, const std::f
             memory.write(value, uuid.data(), uuid.size());
             require(process.syscall(B_setxattr, {path, key, value, 15}).value == EINVAL_);
             require(!process.syscall(B_setxattr, {path, key, value, 16}).error);
+            require(process.syscall(B_listxattr, {path, 0, 0, 1}).value == sizeof name);
+            const auto names = value + 64;
+            require(process.syscall(B_flistxattr, {file.value, names, sizeof name - 1}).value == ERANGE_);
+            require(process.syscall(B_flistxattr, {file.value, names, sizeof name}).value == sizeof name);
+            char listed[sizeof name]{};
+            memory.read(names, listed, sizeof listed);
+            require(!std::memcmp(name, listed, sizeof listed));
             require(process.syscall(B_fsetxattr, {file.value, key, value, 16, 0, 2}).value == EEXIST_);
         } else if (n == 2) {
             require(process.syscall(B_getxattr, {path, key}).value == 16);
@@ -2469,6 +2491,24 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
         memory.write(filename, identifier.c_str(), identifier.size() + 1);
         auto created = process.syscall(B_open, {filename, O_CREAT_ | O_EXCL_ | O_RDWR_, 0600});
         require(!created.error && !process.syscall(B_close, {created.value}).error);
+        {
+            uint32_t attrs[] = {5, 0x24200, 0, 0, 0, 0};
+            memory.write(addr, attrs, sizeof attrs);
+            uint32_t values[13] = {1222333444, 0, 500000000, 0, 0x20};
+            values[12] = 0640;
+            memory.write(arg, values, sizeof values);
+            require(process.syscall(B_setattrlist, {filename, addr, arg, 51, 1}).value == EINVAL_);
+            require(!process.syscall(B_setattrlist, {filename, addr, arg, 52, 1}).error);
+            values[2] = 1000000000;
+            values[12] = 0777;
+            memory.write(arg, values, sizeof values);
+            require(process.syscall(B_setattrlist, {filename, addr, arg, 52, 1}).value == EINVAL_);
+            require(!process.syscall(B_getattrlist, {filename, addr, out, 56, 1}).error);
+            uint32_t record[14]{};
+            memory.read(out, record, sizeof record);
+            require(record[0] == 56 && record[1] == values[0] && record[3] == 500000000 &&
+                    record[5] == 0x20 && (record[13] & 0777) == 0640);
+        }
         checkPin(identifier, 0);
         require(!process.syscall(B_unlink, {filename}).error);
         checkPin("/usr/share/icu/icutzformat.txt", EROFS_);

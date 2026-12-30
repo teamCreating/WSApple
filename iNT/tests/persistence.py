@@ -23,7 +23,8 @@ class Persistence(unittest.TestCase):
             # The second process checks the initial value before replacing it.
             # The shorter second payload also detects an untruncated tail.
             updated = b"next\0\xff\n"
-            for phase, expected in (("create", b"first\0revision\n"), ("replace", updated), ("verify", updated)):
+            for phase, expected in (("create", b"first\0revision\n"), ("replace", updated), ("verify", updated),
+                                    ("publish", b"published"), ("read-published", b"published")):
                 p = subprocess.run([*cli, "run", "--sysroot", SYSROOT, identifier, phase],
                                    capture_output=True, timeout=30)
                 self.assertEqual((p.returncode, p.stdout, p.stderr), (0, b"persistence ok\n", b""), phase)

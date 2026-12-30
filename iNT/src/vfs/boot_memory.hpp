@@ -109,7 +109,16 @@ struct BootMemory {
     static constexpr unsigned chronoBase = identityKeys + 3;
     static constexpr unsigned cloudDatabaseUUID = chronoBase + 10;
     static constexpr unsigned finderInfo = cloudDatabaseUUID + 1;
-    static constexpr unsigned opaqueKeys = finderInfo + 1;
+    // Keep the Windows creation time in FileOwner immutable. A guest
+    // creation date copied by Foundation is a separate per-file value.
+    static constexpr unsigned birthTime = finderInfo + 1;
+    static constexpr unsigned opaqueKeys = birthTime + 1;
+    static bool validBirthTime(const uint8_t* bytes, size_t length) {
+        if (length != 16) return false;
+        int64_t nanos;
+        std::memcpy(&nanos, bytes + 8, sizeof nanos);
+        return nanos >= 0 && nanos < 1000000000;
+    }
     using FinderInfo = std::array<uint8_t, 32>;
     static constexpr unsigned databaseUUIDBytes = 16;
     uint16_t identitySlots[ownerLimit][opaqueKeys], identityNext[ownerLimit];
@@ -351,14 +360,15 @@ struct BootMemoryPersistence {
     static constexpr char magic[8] = {'I', 'U', 'W', 'P', 'B', 'M', '0', '1'};
     // Emit the oldest format capable of representing all live keys.
     static constexpr uint32_t formatVersion = 2, posterVersion = 3, chronoVersion = 4, cloudVersion = 5;
-    static constexpr uint32_t finderVersion = 6;
+    static constexpr uint32_t finderVersion = 6, birthVersion = 7;
     static constexpr unsigned keyCount(uint32_t version) {
         switch (version) {
             case formatVersion: return BootMemory::identityKeys;
             case posterVersion: return BootMemory::chronoBase;
             case chronoVersion: return BootMemory::cloudDatabaseUUID;
             case cloudVersion: return BootMemory::finderInfo;
-            case finderVersion: return BootMemory::opaqueKeys;
+            case finderVersion: return BootMemory::birthTime;
+            case birthVersion: return BootMemory::opaqueKeys;
             default: return 0;
         }
     }
@@ -710,10 +720,13 @@ struct BootMemoryPersistence {
                         return fail("invalid CloudKit database UUID length");
                     if (key == BootMemory::finderInfo && entry.length != sizeof(BootMemory::FinderInfo))
                         return fail("invalid FinderInfo length");
+                    if (key == BootMemory::birthTime && !BootMemory::validBirthTime(entry.bytes, entry.length))
+                        return fail("invalid creation time");
                     if (entry.length > sizeof(entry.bytes)) return fail("identity length exceeds limit");
                     if (liveIdentities >= BootMemory::ownerLimit) return fail("identity count exceeds limit");
                     if (version && key >= BootMemory::identityKeys)
-                        *version = std::max(*version, key == BootMemory::finderInfo ? finderVersion :
+                        *version = std::max(*version, key == BootMemory::birthTime ? birthVersion :
+                                                     key == BootMemory::finderInfo ? finderVersion :
                                                      key == BootMemory::cloudDatabaseUUID ? cloudVersion :
                                                      key >= BootMemory::chronoBase ? chronoVersion : posterVersion);
                     const uint16_t keyIndex = uint16_t(key);
@@ -1246,6 +1259,8 @@ struct BootMemoryPersistence {
                 return reject(Status::corrupt, "invalid FinderInfo length");
             if (len > sizeof(BootMemory::ContainerIdentity::bytes) || payloadSize - cursor < len)
                 return reject(Status::corrupt, "invalid identity length");
+            if (keyIndex == BootMemory::birthTime && !BootMemory::validBirthTime(payload + cursor, len))
+                return reject(Status::corrupt, "invalid creation time");
             if (staged->identitySlots[ownerIndex][keyIndex] != 0)
                 return reject(Status::corrupt, "duplicate identity slot");
             const uint16_t slot = ++staged->identityCount;

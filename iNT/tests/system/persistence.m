@@ -9,10 +9,15 @@ __attribute__((objc_root_class))
 - (NSString *)stringByAppendingPathComponent:(NSString *)component;
 @end
 extern NSString *NSHomeDirectory(void);
+@interface NSURL : NSObject
++ (instancetype)fileURLWithPath:(NSString *)path;
+@end
 @interface NSFileManager : NSObject
 + (instancetype)defaultManager;
 - (_Bool)createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(_Bool)create
                     attributes:(id)attributes error:(id *)error;
+- (_Bool)replaceItemAtURL:(NSURL *)target withItemAtURL:(NSURL *)source backupItemName:(NSString *)backup
+                  options:(unsigned long)options resultingItemURL:(NSURL **)output error:(id *)error;
 @end
 @interface NSData : NSObject
 + (instancetype)dataWithBytes:(const void *)data length:(unsigned long)length;
@@ -32,6 +37,7 @@ int main(int argc, char **argv) {
         static const char updated[] = "next\0\xff\n";
         NSData *first = [NSData dataWithBytes:initial length:sizeof initial - 1];
         NSData *next = [NSData dataWithBytes:updated length:sizeof updated - 1];
+        NSData *published = [NSData dataWithBytes:"published" length:9];
         if (!strcmp(argv[1], "create")) {
             if (![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:1
                                                            attributes:0 error:0]) return 3;
@@ -41,6 +47,14 @@ int main(int argc, char **argv) {
             if (![next writeToFile:path atomically:1]) return 6;
         } else if (!strcmp(argv[1], "verify")) {
             if (![[NSData dataWithContentsOfFile:path] isEqualToData:next]) return 7;
+        } else if (!strcmp(argv[1], "publish")) {
+            NSString *tmp = [dir stringByAppendingPathComponent:[NSString stringWithUTF8String:"index.tmp"]];
+            if (![published writeToFile:tmp atomically:0]) return 9;
+            if (![[NSFileManager defaultManager] replaceItemAtURL:[NSURL fileURLWithPath:path]
+                 withItemAtURL:[NSURL fileURLWithPath:tmp] backupItemName:0 options:0 resultingItemURL:0 error:0])
+                return 10;
+        } else if (!strcmp(argv[1], "read-published")) {
+            if (![[NSData dataWithContentsOfFile:path] isEqualToData:published]) return 11;
         } else return 1;
         return write(1, "persistence ok\n", 15) == 15 ? 0 : 8;
     }
