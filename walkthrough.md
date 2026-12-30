@@ -2885,3 +2885,9 @@ In an isolated online guest profile, accepted the requested prompt, dismissed th
 AudioQueueServer lookup failed and AVAudioPlayer returned false for both prepare and play on real pronunciation data. Added a fallback for short, non-looping, in-memory mono/stereo clips. AudioToolbox decodes to stereo float PCM, the existing Windows endpoint accepts bounded writes and the main queue delivers completion. This path uses one endpoint and does not mix overlapping players. Automatic and manual playback of forum submitted 47,232 and 49,536 frames at 48 kHz with nonzero PCM and zero empty refills. No subjective sound-quality check.
 
 Added an SDK-free mono WAV test for stop, replay, PCM and delegate completion. All three audio tests and the legacy window, display link, scroll and page controller firmware tests passed on iOS 27.3 (24C69).
+
+## 2026-12-30 22:21:54 +08:00 | Directory synchronization for SQLite journals
+
+LangEasyLexis logged sqlite3_step disk I/O errors immediately after unlinking a multi-database journal and syncing its read-only parent descriptor. Files::sync rejected every directory. Reopen the validated data directory by its handle with an empty relative NT name and only the rights needed for a synchronous flush. Preserve the guest descriptor, reject read-only mounts and propagate host failures.
+
+The inbox regression renames a directory while open, syncs the same object and checks that a closed descriptor fails. It passed. The previous run recorded 63 rejected syncs and 11 disk I/O errors. After rebuilding the x64 host, startup and the first home screen recorded 80 successful syncs with no such errors.
