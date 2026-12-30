@@ -81,6 +81,15 @@ int main() {
         CHECK(!created.error && !systemFiles.close(created.value).error);
         auto file = dir / "cache.plist";
         CHECK(std::ofstream(file) << "original");
+        // PhotoLibraryServices probes regular files with O_SYMLINK.
+        auto probe = systemFiles.open("/var/tmp/service/cache.plist", O_SYMLINK_ | O_CLOEXEC_);
+        CHECK(!probe.error);
+        char contents[8]{};
+        auto data = systemFiles.readAt(probe.value, 0, contents, sizeof contents);
+        CHECK(!data.error && data.value == sizeof contents && !std::memcmp(contents, "original", 8));
+        CHECK(!systemFiles.close(probe.value).error);
+        CHECK(systemFiles.open("/var", O_SYMLINK_).error);
+        CHECK(systemFiles.open(cache, O_SYMLINK_ | O_WRONLY_ | O_TRUNC_).error && bytes(file) == "original");
         auto single = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
         CHECK(!single.error);
         CHECK(!(systemFiles.spawnFiles(Files::Transfer::exec).at(uint32_t(single.value)).flags & unique));
@@ -100,6 +109,7 @@ int main() {
         if (!ec) {
             auto link = systemFiles.open(cache, O_NOFOLLOW_ANY_ | unique);
             CHECK(link.error && link.value == ELOOP_);
+            CHECK(systemFiles.open(cache, O_SYMLINK_).error);
         }
         // The data volume is fixed, but its guest-visible descendants can change.
         auto movedVolume = root / "MovedVolume";

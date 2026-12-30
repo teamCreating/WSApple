@@ -1098,8 +1098,17 @@ public:
                 int32_t dir = idroid::darwin::AT_FDCWD_, std::optional<uint16_t> privateMode = {}) {
         using namespace idroid::darwin;
         std::string name;
-        auto result = normalize(path, dir, name);
+        std::string_view link;
+        auto result = normalize(path, dir, name, flags & O_SYMLINK_ ? &link : nullptr);
         if (result.error) return result;
+        // O_SYMLINK opens an ordinary file normally. A projected link would
+        // require its own descriptor, never substitute the resolved target.
+        // Host reparse points still go through the usual checked path walk.
+        if (flags & O_SYMLINK_) {
+            if (flags & (O_ACCMODE_ | O_CREAT_ | O_TRUNC_ | O_EXCL_ | O_APPEND_)) return {EINVAL_, true};
+            if (!link.empty()) return {ENOTSUP_, true};
+            flags &= ~O_SYMLINK_;
+        }
         if (name.size() > 1 && name.back() == '/') {
             flags |= O_DIRECTORY_;
             name.pop_back();
