@@ -62,6 +62,7 @@ private:
         FILETIME created;
         uint64_t gpuKey = 0;
         bool gpuDirty = false;
+        LONG purgeability = 0;
     };
     static const Header* checked(const std::shared_ptr<void>& view, uint32_t length) {
         if (!view || uintptr_t(view.get()) % alignof(Header) || length < 3 * page ||
@@ -79,6 +80,7 @@ private:
         uint32_t refs = 1, pending = 0;
         uint32_t localTarget = 0;
         bool locked = false;
+        LONG privatePurgeability = 0;
         std::shared_ptr<Shared> shared;
         Header* header() const { return static_cast<Header*>(shared->view.get()); }
         bool held() const { return refs > pending; }
@@ -440,6 +442,20 @@ public:
         if (it == entries.end() || !it->second.held()) return missing;
         if (it->second.refs == UINT32_MAX) return noMemory;
         ++it->second.refs;
+        return 0;
+    }
+    // Selector 20: volatile is a hint. Preserve pixels, seed and GPU ownership
+    // across state changes. Empty would require discarding every resident copy.
+    uint32_t setPurgeable(uint32_t n, uint32_t requested, uint32_t& previous) {
+        constexpr uint32_t empty = 2, keepCurrent = 3;
+        auto it = entries.find(n);
+        if (it == entries.end() || !it->second.held()) return missing;
+        if (requested > keepCurrent) return bad;
+        if (requested == empty) return unsupported;
+        auto& e = it->second;
+        auto& state = e.shared ? e.header()->purgeability : e.privatePurgeability;
+        previous = uint32_t(requested == keepCurrent ? InterlockedCompareExchange(&state, 0, 0)
+                                                     : InterlockedExchange(&state, LONG(requested)));
         return 0;
     }
     // Selector 4 returns the same task's mapping, with another reference.

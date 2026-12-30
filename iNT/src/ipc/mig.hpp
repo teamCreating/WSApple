@@ -234,10 +234,18 @@ public:
                 q.inlineCapacity != 40 || q.outputLength) return response(m, int32_t(IOSurfaceStore::bad));
             return response(m, 0, surfaceLimits);
         }
-        if (q.selector == 35) { // IOSurfaceClientCreateMachPortWithOptions
+        if (q.selector == 20 || q.selector == 35) {
             if (q.scalarCount != 2 || q.scalarCapacity != 1 || !q.input.empty() || q.inputLength ||
                 q.outputLength || q.inlineCapacity || q.scalars[0] > UINT32_MAX)
                 return response(m, int32_t(IOSurfaceStore::bad));
+            if (q.selector == 20) { // 24C69 IOSurfaceClientSetPurgeable
+                if (q.scalars[1] > UINT32_MAX) return response(m, int32_t(IOSurfaceStore::bad));
+                uint32_t previous = 0;
+                if (auto code = surfaces.setPurgeable(uint32_t(q.scalars[0]), uint32_t(q.scalars[1]), previous))
+                    return response(m, int32_t(code));
+                return response(m, 0, ioScalarOutput(std::array<uint64_t, 1>{previous}));
+            }
+            // IOSurfaceClientCreateMachPortWithOptions
             if (q.scalars[1]) return response(m, int32_t(IOSurfaceStore::unsupported));
             auto surface = surfaces.share(uint32_t(q.scalars[0]));
             if (!surface) return response(m, int32_t(IOSurfaceStore::missing));

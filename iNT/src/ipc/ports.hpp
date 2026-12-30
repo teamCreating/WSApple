@@ -1681,6 +1681,7 @@ class Ports {
     std::optional<uint32_t> send(Guest& guest, idroid::ipc::MsgArgs m, std::vector<uint8_t> aux,
                                  std::optional<uint32_t> count, const ReceivePlan& plan) {
         using namespace idroid::ipc;
+        constexpr uint32_t moveOnce = 18, makeOnce = 21;
         if (m.send_size < sizeof(Header) || m.send_size % 4 || m.send_size > 65536)
             return MACH_SEND_INVALID_DATA;
         if (m.voucher) {
@@ -1688,6 +1689,14 @@ class Ports {
                 ((m.bits >> 16) & 0xff) != copySend) return 0x10000005; // MACH_SEND_INVALID_VOUCHER
             m.bits &= ~0xff0000u;
         }
+        // QuartzCore can reuse a received complex header to acknowledge a
+        // surface. Its MOVE_SEND local field names MACH_PORT_NULL. As in
+        // iDroid copyout, there is no reply right to deliver. Keep COMPLEX
+        // for normal descriptor validation, including a zero-count body.
+        // Simple replies retain the existing typed-null session ABI.
+        if (m.bits == (complexMessage | (moveSend << 8) | moveOnce) && !m.local &&
+            systemTransport() && (sessionOnce.contains(m.remote) || sendOnce.contains(m.remote)))
+            m.bits &= ~0xff00u;
         bool localDisplay = false;
         if ((trace || kernel.display.available()) && m.remote == kernel.bootstrapPort &&
             (m.id == 0x400000cf || m.id == 0x40000324) &&
@@ -2066,7 +2075,6 @@ class Ports {
                 pollVisibility(m.id == IUWP_POLL_BACKGROUND);
             return success;
         }
-        constexpr uint32_t moveOnce = 18, makeOnce = 21;
         auto destination = m.bits & 255;
         auto reply = (m.bits >> 8) & 255;
         if ((m.bits & 0x7fff0000) || (reply && reply != makeOnce) || bool(m.local) != bool(reply))

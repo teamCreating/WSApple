@@ -1456,6 +1456,29 @@ static int mobileFramebuffer() {
     CHECK(!surfaceTrap(3, id, 0, buffer) && msg[buffer / 4] == 2 && surfaceTrap(3, id));
     CHECK(!surfaceTrap(2, id, 1) && !surfaceTrap(3, id, 1, buffer) && msg[buffer / 4] == 2);
 
+    // 24C69 IOSurfaceClientSetPurgeable takes an ID and a state, returning
+    // the previous state. Queries and rejected requests must not alter it.
+    uint32_t purge[19]{0, 1, 20, 2, id, 0, 1};
+    purge[14] = 1;
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 60 && msg[5] == 2965 && !msg[8] &&
+          !msg[9] && msg[10] == 1 && !msg[11] && !msg[12] && !msg[13] && !msg[14]);
+    purge[6] = 3;
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 60 && !msg[8] && msg[11] == 1);
+    purge[6] = 2;
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 36 && msg[8] == iuwp::IOSurfaceStore::unsupported);
+    purge[6] = 4;
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 36 && msg[8] == iuwp::IOSurfaceStore::bad);
+    purge[6] = 0;
+    for (auto i : {5, 7, 13, 14}) {
+        purge[i] ^= 1;
+        CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 36 && msg[8]);
+        purge[i] ^= 1;
+    }
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 60 && !msg[8] && msg[11] == 1);
+    purge[6] = 3;
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 60 && !msg[8] && !msg[11]);
+    CHECK(data[383] == 0x5a && !surfaceTrap(2, id, 1) && !surfaceTrap(3, id, 1, buffer) && msg[buffer / 4] == 2);
+
     uint32_t lookup[17]{0, 1, 4, 1, id, 1};
     lookup[11] = 0xc68;
     CHECK(!rpc(client, MIG_io_connect_method, lookup) && msg[1] == 36 && msg[8]);
@@ -1468,6 +1491,7 @@ static int mobileFramebuffer() {
     // the receive right after the last visible release must remove both maps.
     CHECK(!sendOnly(pending, lookup) && app.messageSize(pending) == 340);
     CHECK(!surfaceTrap(5, id) && views.size() == 2 && surfaceTrap(2, id) && surfaceTrap(5, id));
+    CHECK(!rpc(client, MIG_io_connect_method, purge) && msg[1] == 36 && msg[8] == iuwp::IOSurfaceStore::missing);
     CHECK(!trap(M__kernelrpc_mach_port_mod_refs_trap, {task, pending, 1, UINT32_MAX}));
     CHECK(!rpc(client, MIG_io_connect_method, lookup) && msg[1] == 36 && msg[8] && views.empty());
 
@@ -1952,6 +1976,8 @@ static int localSendOnceDescriptors() {
     CHECK(!receive(reply) && w[1] == 40 && w[5] == 3315 && w[6] == 1 && w[9] == (18u << 16));
     auto once = w[7];
     CHECK(once && once != target && portRefs(app, guest, task, reply, once, 2, 1));
+    const uint32_t systemReply[]{0x80001112, 28, once, 0, 0, 0x9c42, 0};
+    CHECK(send(systemReply) == MACH_SEND_INVALID_HEADER);
     const uint32_t twice[]{0x80000014, 52, queue, 0, 0, 1, 2, once, 0, 18u << 16, once, 0, 18u << 16};
     CHECK(send(twice) == MACH_SEND_INVALID_RIGHT);
     uint32_t packet[]{0x80000012, 40, once, 0, 0, 0x9c42, 1, once, 0, 18u << 16};
@@ -2929,8 +2955,25 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     lookup[11] = 0xc68;
     CHECK(!rpc(rx, target, lookup) && msg[1] == 36 && msg[8] && views.empty());
     CHECK(!tx.sendName(port, 19) && receive(inbox, 24) == MACH_RCV_TOO_LARGE && views.empty());
-    CHECK(!tx.sendName(port, 19) && !receive(inbox) && msg[1] == 40 && msg[5] == 101 && msg[6] == 1 &&
+    // QuartzCore sends the surface and waits on a separate receive, without
+    // a timeout. Replay the two mach_msg2 calls, including the task voucher.
+    constexpr auto voucher = iuwp::KernelMessages::taskVoucher;
+    CHECK(!tx.createBank() && sent[197] == voucher && !rx.createBank() && msg[197] == voucher);
+    auto completion = tx.trap(M_mach_reply_port);
+    CHECK(completion);
+    uint32_t request[30]{0x80131513, 120, tx.dest, completion, voucher, 0x9c42, 1, port, 0, 19u << 16};
+    std::memcpy(sent, request, sizeof request);
+    CHECK(!tx.trap(M_mach_msg2_trap, {0, 0x400000001, 0x7880131513, (uint64_t(completion) << 32) | tx.dest,
+                                      (0x9c42ull << 32) | voucher, 1, 0, 0}));
+    tx.guest.current = 1;
+    CHECK(!tx.trap(M_mach_msg2_trap, {0, 0x400000002, 0, 0, 0, uint64_t(completion) << 32, 0x5c, 0}) &&
+          tx.ports.blocking);
+    tx.ports.blocking = false;
+    tx.guest.current = 0;
+    CHECK(!receive(inbox) && msg[0] == 0x80001112 && msg[1] == sizeof request &&
+          msg[2] && msg[3] == inbox && msg[5] == 0x9c42 && msg[6] == 1 &&
           msg[7] && msg[7] != UINT32_MAX && msg[9] == (17u << 16));
+    const auto once = msg[2];
     const auto name = msg[7];
     CHECK(portRefs(tx.ports, tx.guest, tx.task, tx.reply, port, 0, 1));
     CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, name, 0, 1));
@@ -2948,6 +2991,21 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     lookup[4] = msg[16];
     auto* to = pixels(rx);
     CHECK(to && to[0] == from[0]);
+    uint32_t saved[72];
+    std::memcpy(saved, msg + 10, sizeof saved);
+    // Both tasks observe the same purgeability even with task-local IDs.
+    uint32_t purge[19]{0, 1, 20, 2, id, 0, 1};
+    purge[14] = 1;
+    CHECK(!rpc(tx, source, purge) && sent[1] == 60 && !sent[8] && sent[10] == 1 && !sent[11]);
+    purge[4] = lookup[4];
+    purge[6] = 3;
+    CHECK(!rpc(rx, target, purge) && msg[1] == 60 && !msg[8] && msg[10] == 1 && msg[11] == 1);
+    purge[6] = 0;
+    CHECK(!rpc(rx, target, purge) && msg[1] == 60 && !msg[8] && msg[11] == 1);
+    purge[4] = id;
+    purge[6] = 3;
+    CHECK(!rpc(tx, source, purge) && sent[1] == 60 && !sent[8] && sent[10] == 1 && !sent[11]);
+    CHECK(to[0] == 0xff345678 && from[0] == to[0]);
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 2, id}));
     CHECK(rx.trap(M_iokit_user_client_trap, {target, 2, lookup[4]}) == iuwp::IOSurfaceStore::busy);
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 3, id}));
@@ -2958,8 +3016,6 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     CHECK(from[2 * 32 + 16] == 0xffabcdef);
     from[0] = 0xff998877;
     CHECK(to[0] == 0xff998877);
-    uint32_t saved[72];
-    std::memcpy(saved, msg + 10, sizeof saved);
     CHECK(!rpc(rx, target, take) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
     CHECK(!rpc(rx, target, lookup) && descriptor(msg) && !std::memcmp(saved, msg + 10, sizeof saved));
 
@@ -2967,6 +3023,32 @@ static int bootSurfacePorts(auto& tx, auto& rx, uint32_t inbox, auto receive, ui
     CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, port}));
     CHECK(!tx.trap(M_iokit_user_client_trap, {source, 5, id}) && tx.guest.sessionViews.empty());
     CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, name}));
+    // A malformed reply must leave the send-once right alive. The valid
+    // complex reply carries zero descriptors and no further reply right.
+    auto ack = [&](uint32_t count, uint32_t body, uint32_t local, uint32_t bank) {
+        msg[6] = body;
+        return rx.trap(M_mach_msg2_trap, {0, 0x400000001, 0x1c80131112, (uint64_t(local) << 32) | once,
+                                         (0x9c42ull << 32) | bank, count, 0, 0});
+    };
+    CHECK(ack(0, 0, 0, rx.task) == 0x10000005);
+    CHECK(ack(0, 0, rx.reply, voucher) == MACH_SEND_INVALID_HEADER);
+    CHECK(ack(1, 0, 0, voucher) == MACH_SEND_INVALID_DATA);
+    CHECK(ack(1, 1, 0, voucher) == 0x10000008);
+    CHECK(portRefs(rx.ports, rx.guest, rx.task, rx.reply, once, 2, 1));
+    CHECK(!ack(0, 0, 0, voucher));
+    CHECK(ack(0, 0, 0, voucher) != 0);
+    std::vector<std::pair<size_t, uint32_t>> resumed;
+    tx.ports.messageSignalled();
+    tx.ports.fireTimers();
+    tx.ports.pollReceivers(tx.guest, [&](size_t thread, uint32_t kr) {
+        resumed.emplace_back(thread, kr);
+    });
+    CHECK(resumed.size() == 1 && resumed[0].first == 1 && !resumed[0].second);
+    CHECK(sent[0] == 0x80001200 && sent[1] == 28 && !sent[2] &&
+          sent[3] == completion && !sent[4] && sent[5] == 0x9c42 && !sent[6]);
+    CHECK(!tx.trap(M__kernelrpc_mach_port_deallocate_trap, {tx.task, voucher}));
+    CHECK(!rx.trap(M__kernelrpc_mach_port_deallocate_trap, {rx.task, voucher}));
+    CHECK(!tx.trap(M__kernelrpc_mach_port_mod_refs_trap, {tx.task, completion, 1, uint32_t(-1)}));
     CHECK(!rpc(rx, target, take) && msg[1] == 36 && msg[8]);
     for (int i = 0; i < 2; ++i) {
         CHECK(!rx.trap(M_iokit_user_client_trap, {target, 5, lookup[4]}));
@@ -3878,6 +3960,7 @@ static int bootExplicitTaskNames() {
         CHECK(!tx.send(forged) && !receive(inbox) && msg[1] == 44 && (msg[9] >> 16) == 0x100);
         for (auto format : {0x42475241u, 0x77333072u})
             CHECK(!bootSurfacePorts(tx, rx, inbox, receive, format));
+        std::puts("QuartzCore IOSurface commits resumed the waiting thread once per 28-byte reply");
         // A 24C69 fence transaction carries a physical COPY_SEND array, then
         // a separate virtual-copy buffer. Both offsets are sender addresses.
         auto fence = tx.trap(M_mach_reply_port);
@@ -4007,6 +4090,13 @@ static int bootExplicitTaskNames() {
             tx.ports.fireTimers();
             return !tx.trap(M_mach_msg_trap, {0, 0x102, 0, sizeof msg, completion}) && tx.guest.words[5] == id;
         };
+        // An in-task send-once destination gets the same copyout, even
+        // when the complex message contains an actual descriptor.
+        const uint32_t localAck[]{0x80001112, 40, extract(), 0, 0, 55, 1, 0, 0, 19u << 16};
+        CHECK(localAck[2] && !tx.send(localAck) && tx.send(localAck) != 0 && completed(55));
+        CHECK(tx.guest.words[0] == 0x80001200 && !tx.guest.words[2] &&
+              tx.guest.words[3] == completion && tx.guest.words[6] == 1 && !tx.guest.words[7] &&
+              tx.guest.words[9] == (17u << 16));
         // SpringBoard's synchronous commit passes MAKE_SEND_ONCE in the
         // header. The 28-byte reply has a typed null, not another right.
         uint32_t requestCommit[23]{0x1513, 92, tx.dest, completion, 0, 0x9c42};
