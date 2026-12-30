@@ -4445,3 +4445,9 @@ PencilKit 的默认特化 paint_kernel 反射显示读取或写入 0、1、2 号
 SpringBoard 27 与 backboardd 30 各启动一次，未再出现以往返回主屏时的空写。五个图标从占位逐步恢复，黑底、两个白块仍在。10 份目录凭据全部被接收，PosterBoard 的 poster 表仍为空。合成反复请求 494×494 半浮点目标，512×512 备用目标同样不支持。照片 221 成功加载 Tungsten 并显示含 Continue 的欢迎界面，触摸后主线程等锁，返回时 scene-update 看门狗终止。电话 278 输入 5 和 9 显示 59，点不可见的删除区域后号码整段消失，拨号键绘制有缺损，未拨号。设置 314 首页可见，进入通用时找不到 GeneralSettingsUI.framework，触发 0x1001295e0 陷阱。未测 Safari 联网。
 
 备忘录 197 列表显示上一轮新建的空笔记。新建时 PaperKit 调用 newPipelineLibraryWithFilePath:error:，固件 Metal 在 0x1a5ae53c8 解引用空 targetDeviceInfo。系统插件现在对不兼容的 Apple 专用管线缓存返回与固件缓存打不开时一致的 MTLLibraryErrorDomain 6，允许调用者加载默认库。未假造 Apple 设备信息。arm64e 插件回归和独立 ARM64 程序通过，使用真实 PencilKit_iOS.pipelinelib 路径验证有、无 error 输出参数两种调用，之后从默认库创建画笔管线成功，见 build/p2/compute233/pipeline-final.log。修复在本轮测试副本之外，尚未验证编辑页。
+
+## 2026-12-30 08:23:24 UTC+08:00 · 补全设置子页面按路径加载的嵌套框架资源
+
+第 233 轮设置主页可见，点通用时 /System/Library/PrivateFrameworks/Settings/GeneralSettingsUI.framework 的父目录和框架均不存在，随后 Preferences 在加载子页时触发 Swift 陷阱。将系统固件准备流程的资源范围扩展到 PrivateFrameworks/Settings 子树，继续执行同卷路径、重复和越界校验。该目录包含通用、显示与亮度、隐私、声音和 SettingsUIKitPrivate 五个框架。
+
+使用本地 D27AP 24C69 OS 清单提取 419 个文件、70096928 字节，逐项核对后仅向隔离测试根新增缺失项，未覆盖已存在文件。24 项资源测试通过。独立 ARM64 客户端用原版 NSBundle 获取了 GeneralSettingsUI 的 Assets.car 和 ModelNames.loctable，退出 0，见 build/p2/compute233/settings-final.log。未再冷启动，尚未确认点击通用后的界面。

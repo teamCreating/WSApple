@@ -19,6 +19,9 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     # PaperKit in Notes resolves paint_kernel from the PencilKit bundle.
     "Frameworks/PencilKit.framework",
     "PrivateFrameworks/MediaExperience.framework/D27",
+    # Preferences resolves nested bundles by path when a pane is opened.
+    # The shared cache contains their code but not the bundle resources.
+    "PrivateFrameworks/Settings",
     "LifecyclePolicy", "LocationBundles", "MediaStreamPlugins", "PairedSyncServices", "PerfPowerTelemetry",
     "PowerExceptions", "PreferencesSyncBundles", "RunningBoard", "Sandbox/Profiles", "SpringBoardPlugins",
     "StreamingExtractorPlugins", "SyncBundles", "SystemConfiguration", "SystemStatus",

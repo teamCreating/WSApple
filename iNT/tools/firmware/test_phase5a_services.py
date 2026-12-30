@@ -6,6 +6,16 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_settings_pane_bundles(self):
+        base = "System/Library/PrivateFrameworks/Settings"
+        paths = [f"{base}/GeneralSettingsUI.framework/{name}" for name in
+                 ("Info.plist", "Localizable.loctable", "ModelNames.loctable", "Assets.car")]
+        paths.append(f"{base}/DisplayAndBrightnessSettings.framework/Classic-Standard-Dark~iphone.ca/main.caml")
+        self.assertEqual(list(service_tree_files(paths)), ["/" + p for p in paths])
+        for path in (f"{base}.backup/Info.plist", f"{base}/../Other.framework/Info.plist"):
+            with self.assertRaises(ValueError):
+                list(service_tree_files([path]))
+
     def test_notes_and_photos_metal_resources(self):
         pencil = "System/Library/Frameworks/PencilKit.framework"
         tungsten = "System/Library/PrivateFrameworks/Tungsten.framework"
