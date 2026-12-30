@@ -19,6 +19,7 @@ static constexpr uint8_t entryNamed = 0x43; // live read/write + private purge s
 static constexpr uint8_t entrySurface = 0x45; // protected layout, status page, then linear pixels
 static constexpr uint8_t brokerTaskName = 0x46; // host-only PeerIdentity snapshot
 static constexpr uint8_t foregroundTaskReply = 0x47; // authenticated one-shot header reply
+static constexpr uint8_t launchTaskReply = 0x48; // SpringBoard must already know this mobile task
 static constexpr uint8_t entryDisplacedReader = 0x49; // private offset page then read-only data
 static constexpr uint8_t entryReadWrite = 0x4b; // live data pages without the named purge header
 static constexpr uint8_t entryFileReader = 0x4d; // live read-only file prefix
@@ -143,9 +144,18 @@ uint8_t taskNameMarker(uint32_t name, const PeerIdentity& target, const SessionR
         peer == peerTaskNames.end() || peer->second.target != target) return 0;
     // A launch grant can answer a live sibling's own one-shot request.
     // It never authorizes ordinary sends, a descriptor or a parked retry.
-    if (reply && reply->requester.senderTask && knownTarget(reply->requester) &&
-        foregroundPeer(target.identity.pid) == target) return foregroundTaskReply;
-    return knownTarget(target) ? brokerTaskName : 0;
+    if (!reply || !reply->requester.senderTask || !knownTarget(reply->requester))
+        return knownTarget(target) ? brokerTaskName : 0;
+    if (foregroundPeer(target.identity.pid) == target) return foregroundTaskReply;
+    if (knownTarget(target)) return brokerTaskName;
+    // SpringBoard can hear from a background service before RunningBoard
+    // does. Recheck the exact live launch, not just its PID. This reply
+    // cannot create a new observation or grant foreground privileges.
+    const auto& requester = reply->requester;
+    if (requester.senderTask != target.senderTask && NotificationEndpoint::validIdentity(requester.identity) &&
+        NotificationEndpoint::validIdentity(target.identity) && launchPeer(target.identity.pid) == target)
+        return launchTaskReply;
+    return 0;
 }
 
 bool liveForegroundReply(const PeerIdentity& issuer, const PeerIdentity& target) {
@@ -1391,7 +1401,8 @@ void pollShared(uint32_t requested = 0) {
                                         systemTransport() && session.supportsPolicyTransfer(entryPolicy);
                     const bool directory = d[10] == entryDirectory && length == kPage && d[8] == 1 && d[9] == 1 &&
                                            systemTransport();
-                    const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply) &&
+                    const bool broker = (d[10] == brokerTaskName || d[10] == foregroundTaskReply ||
+                                         d[10] == launchTaskReply) &&
                                         d[11] == 1 && d[8] == 1 && d[9] == 1 &&
                                         length == sizeof(PeerIdentity) && systemTransport();
                     if (d[10] && !broker && (d[11] != 1 || (!named && !surface && !policy && !directory && d[10] != (entrySnapshot | 1) &&
@@ -1406,7 +1417,11 @@ void pollShared(uint32_t requested = 0) {
                         if (broker) {
                             PeerIdentity target;
                             std::memcpy(&target, view.get(), sizeof target);
-                            e.brokerNames.push_back({uint32_t(d - e.bytes.data()), target, d[10] == foregroundTaskReply});
+                            // A background reply has no early foreground grant.
+                            // Only the authenticated receiver can present it
+                            // to prepareBrokerNames for independent live validation.
+                            if (d[10] != launchTaskReply || foregroundReceiver)
+                                e.brokerNames.push_back({uint32_t(d - e.bytes.data()), target, d[10] == foregroundTaskReply});
                             restorePort(UINT32_MAX);
                             continue;
                         }

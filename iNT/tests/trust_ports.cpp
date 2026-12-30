@@ -3384,6 +3384,36 @@ static int bootForegroundTaskReplies() {
     CHECK(ask() && !answer(request[2]) && !receive(rx, rx.reply) && reply[7] == UINT32_MAX);
     CHECK(!rx.ports.observedIdentity(subject.pid) && rx.ports.peerImage(subject.token()).empty());
 
+    // Round 242: SpringBoard has heard directly from a background launch,
+    // but RunningBoard has only its launch identity. Match the 192-byte
+    // request and 332-byte reply carrying one task-name COPY_SEND.
+    const iuwp::BootAudit background{130, 501, 501, 235};
+    auto bgGrant = supervisor.copyBootstrap(second, background);
+    SessionIpc bg;
+    CHECK(bgGrant.name && supervisor.bindFileWorker(background, GetCurrentProcess()) &&
+          bg.bootChild(bgGrant) && bg.publishImage(background.version, {4, 5}));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, background.pid, 512}));
+    const auto bgName = request[128];
+    CHECK(bgName && !broker.ports.observedIdentity(background.pid) && !broker.ports.canManageSibling(background.pid));
+    CHECK(broker.sendName(bgName, 19) == MACH_SEND_INVALID_RIGHT);
+    auto askBackground = [&] {
+        const uint32_t lookup[48]{0x1513, 192, rx.dest, rx.reply, 0, 0x40000000};
+        return !rx.send(lookup) && !receive(broker, brokerInbox) && request[2] && request[1] == 192;
+    };
+    auto replyBackground = [&](uint32_t once) {
+        const uint32_t response[83]{0x80000012, 332, once, 0, 0, 0x20000000, 1, bgName, 0, 19u << 16};
+        return broker.send(response);
+    };
+    const uint32_t direct[]{19, 24, bgGrant.name, 0, 0, 45};
+    std::vector<uint8_t> greeting(sizeof direct), empty;
+    std::memcpy(greeting.data(), direct, sizeof direct);
+    CHECK(!bg.send(greeting, empty, 0) && !receive(rx, inbox) && reply[5] == 45);
+    CHECK(rx.ports.observedIdentity(background.pid) && !broker.ports.observedIdentity(background.pid));
+    // Even an independent observation does not designate the receiver.
+    CHECK(askBackground());
+    CHECK(!replyBackground(request[2]));
+    CHECK(!receive(rx, rx.reply) && reply[7] == UINT32_MAX);
+
     // The designated receiver may inspect a broker's reply before the
     // app sends anything. This does not authorize another lookup or send.
     rx.ports.enableForegroundReceiver();
@@ -3391,6 +3421,31 @@ static int bootForegroundTaskReplies() {
         const uint32_t info[]{0x1513, 40, local, rx.reply, 0, MIG_task_info_from_user, 0, 1, flavor, 8};
         return !rx.send(info) && !receive(rx, rx.reply) && reply[8] == error;
     };
+    // Designation alone is insufficient without a direct message from
+    // this task generation. Launch metadata must not create a peer.
+    const iuwp::BootAudit unseen{131, 501, 501, 236};
+    auto unseenGrant = supervisor.copyBootstrap(service, unseen);
+    SessionIpc silent;
+    CHECK(unseenGrant.name && supervisor.bindFileWorker(unseen, GetCurrentProcess()) &&
+          silent.bootChild(unseenGrant) && silent.publishImage(unseen.version, {6, 7}));
+    CHECK(!broker.trap(M_task_name_for_pid, {broker.task, unseen.pid, 512}));
+    const auto unseenName = request[128];
+    CHECK(ask() && !sendAnswer(request[2], unseenName, 19) && !receive(rx, rx.reply));
+    CHECK(reply[7] == UINT32_MAX && !rx.ports.observedIdentity(unseen.pid) && rx.ports.peerImage(unseen.token()).empty());
+    CHECK(askBackground());
+    const auto bgOnce = request[2];
+    CHECK(sendAnswer(bgOnce, bgName, 17) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!replyBackground(bgOnce) && !receive(rx, rx.reply) && reply[1] == 332 && reply[9] == (17u << 16));
+    const auto bgLocal = reply[7];
+    CHECK(bgLocal && bgLocal != UINT32_MAX && replyBackground(bgOnce));
+    CHECK(!rx.trap(M_pid_for_task, {bgLocal, 516}) && reply[129] == background.pid);
+    CHECK(query(bgLocal, 15, 0) && !std::memcmp(reply + 10, background.token().data(), sizeof background.token()));
+    CHECK(query(bgLocal, 17, 4) && rx.sendName(bgLocal, 19) == MACH_SEND_INVALID_RIGHT);
+    CHECK(!broker.ports.canManageSibling(background.pid) && !broker.ports.observedIdentity(background.pid));
+    CHECK(askBackground());
+    CHECK(SessionIpc::bootExec(bgGrant, 237));
+    CHECK(replyBackground(request[2]) == MACH_SEND_INVALID_RIGHT);
+    CHECK(query(bgLocal, 15, 4));
     auto earlyReply = [&](uint32_t remote, iuwp::BootAudit app, uint32_t& local) {
         CHECK(ask() && !sendAnswer(request[2], remote, 19) && !receive(rx, rx.reply));
         local = reply[7];

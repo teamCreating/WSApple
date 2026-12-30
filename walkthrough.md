@@ -4801,3 +4801,13 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - **独立宿主**　原先独立应用将只携带表面编号和尺寸的绑定命令直接发给要求像素缓冲区的接口，导致附件被拒。现在由本任务的 IOSurfaceStore 校验格式、宽高、行距、偏移及锁状态，复用现有 GPU 客户端建立 BGRA 渲染目标。初次绑定及可写解锁时上传，CPU 锁读、快照或末次释放时按需读回。带行填充的表面按有效行复制，末次读回失败也清理目标。重复引用同一格式共用目标，同时绑定同一表面的线性与 sRGB 两种视图仍会被拒绝。没有新增进程或跨任务授权。
 - **隔离验证**　x64 优化版 iuwp.exe 直接调用原版 PosterBoard 和 ImageIO。检查 UIImage 倍率、像素尺寸、四角、中心及全图覆盖。UIKit 和 ATX 两阶段均为 1× 1152/1152、2× 4608/4608、3× 10368/10368，另核看了 96×48 导出帧。GPU 15 项、trust_ports 默认套件、system_gpu、system_gpu_panel 均通过。覆盖 17×3、偏移 64、行距 128 的表面，包含锁冲突、失效编号、重复绑定、最终读回失败及重新绑定。构建保留原有初始化警告。
 - **范围**　产物与逐倍率记录位于 `build/p2/previewfix`，含 `preview-2x.bmp` 和 `pixels.log`。未覆盖常规启动目录，按要求未冷启动。验证基于彩色测试视图，未验收实际壁纸或主屏界面。
+
+## 2026-12-30 16:55:50 UTC+08:00 · 第 242 轮 RunningBoard 回复任务名与 launchd 断言修复
+
+第 242 轮使用 41441f3，复用 var-220，离线 iDroid 配置。运行 162.207 秒，guest-abort，退出码 125，无首绘，未超时。复查 build/phase5a-all-242 的同一批记录，无另一次系统启动。
+
+- **RunningBoard**　SpringBoard 27/28 在 27.stderr.log 第 34893、34921、34984 行已直接收到 PosterBoard 130/235 的消息。RunningBoard 的三个实例 21、132、136 均可由启动身份查询该任务，读取审计令牌也成功，但未直接收到目标消息，目标亦无前台授权。三次 XPC 回复分别在各自日志第 26208、8070、10125 行被 task-name-broker 拒绝，均为第一个 COPY_SEND 描述符返回 MACH_SEND_INVALID_RIGHT，随后 libxpc 在同一地址 0x1805b5034 陷入 BRK。
+- **修复边界**　给已核验的 RunningBoard 增加一种后台任务名回复。仅用成功接收的原始请求头中一次性回复权，核对存活的 mobile 请求者、目标任务编号与完整审计代次。接收端只允许已核验的 SpringBoard，且须直接观察过该代目标并在交付时再次验证。无授权则保持死名。保留原有前台与普通转交规则，不新增前台身份、进程控制或内存访问权，无需改动会话桥协议。
+- **launchd**　回收第三个 runningboardd 后，startup.stderr.log 第 111590 行显示 system_override(UINT64_MAX, 3) 返回 0x4e 即 ENOSYS。24C69 原版 launchd 的关机处理函数在 +0x1654c 发起该调用，错误分支在 +0x1656c 触发断言，与日志偏移 91500 一致。调用点能解释断言，不能单凭先后顺序认定是谁发起关机。
+- **系统调用 454**　参考 [Apple XNU 的实现](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_overrides.c#L91-L121) 和 [标志定义](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/kern_overrides.h#L36-L68)，仅允许由内核启动并核验通过的根用户 PID 1 /sbin/launchd。验证参数后只挂起调用的客体线程。有限等待按客体时钟换算，零和超长等待防止回绕，禁用标志不会提前唤醒已有调用。保留宿主取消和执行期限。CPU、I/O 和快速 Jetsam 仅作为客体提示记录，不改变 Windows 资源策略，尚未实现信号打断此等待。
+- **验证**　先在修复前复现任务名拒绝，再验证 192 字节请求和 332 字节回复、一次性权利、未授权或未观察者、普通发送拒绝、换像失效与审计查询。trust_ports 默认、--service-bootstrap、--hybrid-notify、--boot-statuses、--suspension 均通过。native-memory --system-override 及全量回归通过，覆盖无权限和非法标志、6 倍时钟、长短等待、禁用与执行截止。x64 优化宿主构建通过，保留原有初始化及 Winsock 头顺序警告。产物在 build/p2/r242fix 和 build/p2/override242。未冷启动，尚未验收主屏首绘和整机稳定性。

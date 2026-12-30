@@ -1,5 +1,6 @@
 #pragma once
 #include "../runtime/memory.hpp"
+#include "../runtime/deadline.hpp"
 #include "../runtime/entropy.hpp"
 #include "../loader/cache.hpp"
 #include "../ipc/ports.hpp"
@@ -1199,6 +1200,39 @@ class Process {
     bool canSetSystemSpawnPolicy() const {
         return credentials && ports.selfPid == 1 && !ports.kernel.uid && processSigning &&
                processSigning->verifiedInitParent && processTrust;
+    }
+
+    struct OverrideWait {
+        std::chrono::steady_clock::time_point until;
+        uint64_t mechanisms;
+    };
+    std::map<size_t, OverrideWait> overrideWaits;
+
+    Result systemOverride(const Args& a) {
+        using namespace idroid::darwin;
+        using Clock = std::chrono::steady_clock;
+        // XNU bsd/sys/kern_overrides.h and bsd/kern/kern_overrides.c.
+        // Only the verified kernel-launched service manager has this
+        // privilege here. A root guest or a matching path alone is insufficient.
+        if (!canSetSystemSpawnPolicy() || !processSigning->systemServiceLauncher ||
+            !(processSigning->flags & codesign::bootStatusPlatform) || executablePath != "/sbin/launchd")
+            return {EPERM_, true};
+        constexpr uint64_t ioThrottle = 1, cpuThrottle = 2, fastJetsam = 4, disable = 1ull << 63;
+        const auto timeout = a[0], flags = a[1];
+        if (flags & ~(ioThrottle | cpuThrottle | fastJetsam | disable)) return {EINVAL_, true};
+        // Keep the performance hints advisory within this guest. They
+        // never change host throttling, priorities or memory protections.
+        if (flags & disable) {
+            for (auto& entry : overrideWaits) entry.second.mechanisms &= ~flags;
+            return {0}; // Aborting a mechanism does not wake its callers.
+        }
+        if (!memory.supportsPthreads()) return {ENOTSUP_, true};
+        const auto now = Clock::now();
+        // msleep with a zero timespec has no deadline. guestDelay also
+        // saturates launchd's UINT64_MAX instead of wrapping it to "now".
+        const auto until = timeout ? now + guestDelay(now, timeout) : Clock::time_point::max();
+        overrideWaits.emplace(current, OverrideWait{until, flags});
+        return {0};
     }
 
     Result setServiceCredentials(int number, const Args& a) {
@@ -4331,7 +4365,8 @@ public:
     }
     bool waiting() const {
         return locks.blocking || ports.blocking || network.blocking ||
-            threads[current].signalWait || threads[current].childWait.has_value();
+            threads[current].signalWait || threads[current].childWait.has_value() ||
+            (!overrideWaits.empty() && overrideWaits.contains(current));
     }
     static Result semaphoreResult(uint32_t kr) {
         using namespace idroid::darwin;
@@ -4411,9 +4446,12 @@ public:
             now = steady_clock::now();
         }
         if (isSuspended()) return waitWhileSuspended(deadline, cancellable);
-        if (!awaitingCritical && next == steady_clock::time_point::max())
+        // A parked override can be the last guest thread. Wait for the
+        // actual host deadline instead of treating it as a dead scheduler.
+        const bool parked = awaitingCritical || !overrideWaits.empty();
+        if (!parked && next == steady_clock::time_point::max())
             throw std::runtime_error("no runnable guest threads");
-        if (now >= deadline || (!cancellable && !awaitingCritical && !awaitingService() && next >= deadline))
+        if (now >= deadline || (!cancellable && !parked && !awaitingService() && next >= deadline))
             throw std::runtime_error("guest wait exceeds execution budget");
         auto wake = std::min(next, deadline);
         if (cancellable) wake = std::min(wake, now + milliseconds(25));
@@ -4496,6 +4534,20 @@ public:
         });
         checkPortHardLimit(previousEntries);
         next = std::min({next, locks.expire(), ports.nextTimer(), network.pollWaits(notify)});
+        if (!overrideWaits.empty()) {
+            for (auto it = overrideWaits.begin(); it != overrideWaits.end();) {
+                if (it->second.until == std::chrono::steady_clock::time_point::max()) {
+                    ++it;
+                } else if (it->second.until > std::chrono::steady_clock::now()) {
+                    next = std::min(next, it->second.until);
+                    ++it;
+                } else {
+                    auto index = it->first;
+                    it = overrideWaits.erase(it);
+                    notify(index, Result{0});
+                }
+            }
+        }
         if (watchPointer)
             next = std::min(next, std::chrono::steady_clock::now() + std::chrono::milliseconds(8));
         while (!locks.completed.empty()) {
@@ -6012,6 +6064,7 @@ public:
             mask = next & ~((1u << 8) | (1u << 16)); // SIGKILL and SIGSTOP
             return {0};
         }
+        case B_system_override: return systemOverride(a);
         case B_sigsuspend: case B_sigsuspend_nocancel:
             // No signal delivery source yet. Suspend only this thread and let
             // runnable workers, timers and the host execution deadline proceed.

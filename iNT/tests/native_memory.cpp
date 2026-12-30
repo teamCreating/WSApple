@@ -214,6 +214,104 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkSystemOverride(const Image& image, Bytes bytes) {
+    using namespace idroid::darwin;
+    using namespace std::chrono;
+    using Clock = steady_clock;
+    constexpr uint64_t disable = 1ull << 63;
+    struct Probe : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool schedulable = true;
+        bool supportsChildWait() const override { return true; }
+        bool supportsPthreads() const override { return schedulable; }
+        void threadPointer(uint64_t) override {}
+    };
+    // A minimal, empty trust index. Supply the load-time role independently
+    // to exercise the syscall gate without booting or loading any firmware.
+    constexpr uint8_t trust[42]{0x30,40,0x16,4,'I','M','4','P',0x16,4,'t','r','s','t',0x16,0,4,24,2};
+    system_process::Handle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                                                     PAGE_READWRITE, 0, sizeof trust, nullptr));
+    require(bool(handle));
+    auto view = MapViewOfFile(handle.get(), FILE_MAP_WRITE, 0, 0, sizeof trust);
+    require(view != nullptr);
+    std::memcpy(view, trust, sizeof trust);
+    UnmapViewOfFile(view);
+    Mounts paths;
+    paths.bootTrust = codesign::BootTrust::adopt(handle.release(), sizeof trust);
+    paths.init = true;
+    paths.executableName = "/sbin/launchd";
+    paths.signing.flags = codesign::bootStatusPlatform;
+    paths.signing.verifiedInitParent = paths.signing.systemServiceLauncher = true;
+    auto denied = [&](auto change) {
+        Mounts candidate = paths;
+        change(candidate);
+        Probe memory(image);
+        Process process(memory);
+        process.load(image, bytes, {}, candidate);
+        for (auto flags : {3ull, 8ull, disable | 3ull}) {
+            auto result = process.syscall(idroid::gen::B_system_override, {UINT64_MAX, flags});
+            require(result.error && result.value == EPERM_ && !process.waiting());
+        }
+    };
+    denied([](Mounts& p) { p.signing.verifiedInitParent = false; });
+    denied([](Mounts& p) { p.signing.systemServiceLauncher = false; });
+    denied([](Mounts& p) { p.signing.flags = 0; });
+    denied([](Mounts& p) { p.bootTrust.reset(); });
+    denied([](Mounts& p) { p.executableName = "/usr/libexec/xpcproxy"; });
+    denied([](Mounts& p) { p.credentials.uid = 501; });
+    denied([](Mounts& p) { p.systemPid = 2; });
+
+    Probe memory(image);
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    auto call = [&](uint64_t timeout, uint64_t flags) {
+        return process.syscall(idroid::gen::B_system_override, {timeout, flags});
+    };
+    for (auto flags : {8ull, 1ull << 44, disable | 8ull}) {
+        auto invalid = call(0, flags);
+        require(invalid.error && invalid.value == EINVAL_ && !process.waiting());
+    }
+    memory.schedulable = false;
+    auto unsupported = call(10, 3);
+    require(unsupported.error && unsupported.value == ENOTSUP_ && !process.waiting());
+    memory.schedulable = true;
+    require(!call(UINT64_MAX, 3).error && process.waiting()); // launchd, round 242
+    process.switchThread(1);
+    require(!process.waiting() && !call(0, 1).error && process.waiting());
+    process.switchThread(2);
+    require(!call(0, disable | 3).error && !process.waiting());
+    size_t resumed = 0;
+    auto poll = [&] {
+        return process.pollWaits([&](size_t thread, Result result) {
+            require(thread == 2 && !result.error && !result.value);
+            ++resumed;
+        });
+    };
+    poll();
+    require(!resumed);
+    const auto clock = idroid::commpage::bootClock;
+    require(idroid::commpage::startBootClock(6));
+    const auto before = Clock::now();
+    require(!call(2000000, 7).error && process.waiting());
+    const auto latest = Clock::now() + milliseconds(12);
+    auto next = poll();
+    require(resumed ? Clock::now() >= before + milliseconds(12) :
+                      next >= before + milliseconds(12) && next <= latest);
+    std::this_thread::sleep_until(latest);
+    poll();
+    poll();
+    idroid::commpage::bootClock = clock;
+    require(resumed == 1 && !process.waiting());
+    for (auto thread : {0u, 1u}) {
+        process.switchThread(thread);
+        require(process.waiting()); // DISABLE leaves the original callers asleep.
+    }
+    const auto deadline = Clock::now() + milliseconds(10);
+    Clock::time_point requested;
+    process.waitForEvent(Clock::time_point::max(), deadline, false, &requested);
+    require(requested == deadline && process.waiting());
+}
+
 static void checkSuspendedWait(const Image& image, Bytes bytes) {
     using namespace system_process;
     using namespace std::chrono;
@@ -3845,6 +3943,12 @@ static void checkTccExtensions() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--system-override") {
+        std::ifstream input("build/hello", std::ios::binary);
+        std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
+        checkSystemOverride(parse(bytes), bytes);
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--jetsam") {
         std::ifstream input("build/hello", std::ios::binary);
         std::vector<uint8_t> bytes(std::istreambuf_iterator<char>{input}, {});
@@ -4158,6 +4262,7 @@ int main(int argc, char** argv) {
     checkSystemAttributes(image, bytes);
     checkFileLimits(image, bytes);
     checkPolicySession(image, bytes);
+    checkSystemOverride(image, bytes);
     checkAllMemoryLimits(image, bytes);
     for (int pass = 0; pass < 2; ++pass) {
         WindowsMemory memory(image);
