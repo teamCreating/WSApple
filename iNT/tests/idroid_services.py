@@ -246,9 +246,11 @@ def seed_data_volume(data):
     }, create_only=True)
 
 
-def compile_plan(root, folder):
-    with (root / "System/Library/xpc/launchd.plist").open("rb") as stream:
-        jobs = plistlib.load(stream)["LaunchDaemons"]
+def compile_plan(root, folder, *, definitions=None, inspection=True):
+    if definitions is None:
+        with (root / "System/Library/xpc/launchd.plist").open("rb") as stream:
+            definitions = plistlib.load(stream)["LaunchDaemons"]
+    jobs = definitions
     # WSApple also extracts the App cryptex at its mounted guest path.
     cryptex = any((root / prefix / SENTINEL).is_file() for prefix in
                   ("private/preboot/Cryptexes/App", "System/Cryptexes/App"))
@@ -323,6 +325,8 @@ def compile_plan(root, folder):
                    absentDisabledLabels=sorted(DISABLED - programs.keys()),
                    absentPreservedLabels=sorted(PRESERVE - programs.keys()),
                    counts={k: len(v) for k, v in buckets.items()})
+    if not inspection:
+        return summary
     with (folder / "idroid-services.json").open("x", encoding="utf-8") as stream:
         json.dump(dict(summary, groups=buckets, disabledLabelsAll=sorted(DISABLED),
                        retainedEvents=RULES["keepEvents"], clearOldOverrides=RULES["reenable"]),
@@ -335,7 +339,8 @@ def compile_plan(root, folder):
 
 def prepare_session(root, data, policy):
     """Prepare the direct launcher without keeping a Python supervisor alive."""
-    from phase5a import configure_services, lock_system_data, prepare_idroid_data, prepare_initial_directories
+    from phase5a import (configure_services, daemon_definitions, lock_system_data,
+                         prepare_idroid_data, prepare_initial_directories)
     root, data, policy = root.resolve(), data.resolve(), policy.absolute()
     if data.is_relative_to(root) or root.is_relative_to(data):
         raise ValueError("iDroid data must be separate from the firmware")
@@ -344,7 +349,10 @@ def prepare_session(root, data, policy):
     if os.path.lexists(policy) or not policy.parent.is_dir():
         raise ValueError("host policy requires a new file in an existing directory")
     with tempfile.TemporaryDirectory() as work, lock_system_data(data):
-        summary = compile_plan(root, Path(work))
+        # Use one registry snapshot for the policy and volume checks. The
+        # direct launcher only consumes the TSV, never the inspection files.
+        definitions = daemon_definitions(root)
+        summary = compile_plan(root, Path(work), definitions=definitions, inspection=False)
         if not summary["matchedDisabledLabels"]:
             raise ValueError("firmware has no matching iPhone services")
         data.mkdir(parents=True, exist_ok=True)
@@ -352,7 +360,7 @@ def prepare_session(root, data, policy):
         mode = volume_mode(data) if reuse else "skip-setup"
         if not reuse:
             prepare_initial_directories(root, data, logs=True, users=True)
-        configure_services(root, data, "idroid", reuse, sync_overrides=True)
+        configure_services(root, data, "idroid", reuse, sync_overrides=True, definitions=definitions)
         prepare_idroid_data(root, data, mode or "skip-setup", reuse)
         with policy.open("xb") as stream:
             stream.write((Path(work) / "idroid-services.tsv").read_bytes())

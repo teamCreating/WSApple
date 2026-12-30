@@ -5129,3 +5129,9 @@ Clock opened from the Home Screen and switched from World Clock to Alarms. Left 
 ## 2026-12-31 03:16:20 +08:00 — Correct the System Mode volume fixture
 
 The boot data test returned 81 on a clean build of 28bb256 and on the updated host. The volume projection already reports ATTR_CMN_FNDRINFO in validattr for both system mounts. The fixture still expected the earlier mask. Include that bit in the expected capabilities and keep all word, padding, length and nativeattr checks. Rebuilt the guest and confirmed test_boot_system_data passes on both hosts without changing volume behavior.
+
+## 2026-12-31 03:20:26 +08:00 — Reduce direct launcher preparation time
+
+Use one parsed launchd registry per direct launch for service policy and volume checks. Resolve program paths only for the labels needed by the override inventory, after grouping duplicate labels. Continue to generate the full TSV and retain the inspection JSON and binary plist for the collector. The direct launcher previously discarded those two files. No policy is reused across boots.
+
+Compared separate Python process launches on the same 24C69 firmware with two isolated, marked data volumes in skip-setup mode. One warm-up and six alternating pairs while a System Mode session was running. Median preparation was 2.118 s before and 0.922 s after. This includes Python startup and volume preparation. The TSV and all 11 volume files matched byte for byte in each pair using the same Python hash seed within each pair to stabilize dictionary ordering. Different seeds can change XML key order. The collector and daily launcher test now compares the policy bytes as well as volume files. All 90 Phase5A tests passed.
