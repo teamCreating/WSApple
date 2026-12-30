@@ -5089,3 +5089,11 @@ SpringBoard wrote two pages and four dock entries. The first foreground attempt 
 ## 2026-12-31 01:27:55 +08:00 — Refresh cached workspace graphics bridges
 
 A branch switch left a December 28 DLL in the Cargo target directory even though the checkout includes newer attachment formats. When packaging a workspace bridge with both pinned source checkouts present, run the existing incremental vGPU build first. Preserve the external WSM_REIMS_DLL override and prebuilt-only deployments. Parsed the PowerShell script and ran the packaging branch with an isolated output path. Cargo finished in 0.24 seconds and the copied file matched the release SHA-256.
+
+## 2026-12-31 01:40:09 +08:00 — Demand-paged anonymous arenas for WebContent
+
+Safari opened its start page, bookmarks and text input. The separate WebContent process trapped at JavaScriptCore+0xbce000. The matching cache identifies the fatal Gigacage allocation failure. Its private anonymous RW mmap requests 32 GiB, trims both sides around a 16 GiB boundary and advises the surviving range as reusable.
+
+On paging backends, represent large private anonymous RW allocations as cold address intervals between the heap and the commpage window. Allocate resident pages only on access or protection changes. Track replacement, region lookup and partial unmap alongside existing mappings, retaining private memory accounting and rejecting execute access. No JavaScriptCore environment overrides or binary patches.
+
+Rebuilt the host. The --jetsam and full native memory suites passed, including alignment, both trims, first access, protection checks, upper bound, reuse hints and release. The launcher reboot restored the Mercury wallpaper and the Safari dock icon.

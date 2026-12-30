@@ -458,25 +458,48 @@ class Process {
             std::prev(next)->second = end;
         else occupied.emplace_hint(next, base, end);
     }
-    void vacate(uint64_t base, uint64_t end) {
-        auto it = occupied.lower_bound(base);
-        if (it != occupied.begin()) {
+    // Large private anonymous mappings occupy virtual space immediately.
+    // Only untouched RW pages are kept here. Resident pages use the normal
+    // permission, accounting and remap paths.
+    using Spans = std::map<uint64_t, uint64_t>;
+    Spans coldAnonymous;
+    static bool covers(const Spans& spans, uint64_t start, uint64_t end) {
+        auto it = spans.upper_bound(start);
+        return it != spans.begin() && std::prev(it)->second >= end;
+    }
+    bool coldOverlap(uint64_t start, uint64_t end) const {
+        auto it = coldAnonymous.lower_bound(start);
+        return (it != coldAnonymous.end() && it->first < end) ||
+               (it != coldAnonymous.begin() && std::prev(it)->second > start);
+    }
+    static void removeSpan(Spans& spans, uint64_t base, uint64_t end) {
+        auto it = spans.lower_bound(base);
+        if (it != spans.begin()) {
             auto prev = std::prev(it);
             if (prev->second > base) {
                 auto tail = std::exchange(prev->second, base);
                 if (tail > end) {
-                    occupied.emplace_hint(it, end, tail);
+                    spans.emplace_hint(it, end, tail);
                     return;
                 }
             }
         }
-        while (it != occupied.end() && it->first < end) {
+        while (it != spans.end() && it->first < end) {
             auto tail = it->second;
-            it = occupied.erase(it);
-            if (tail > end) occupied.emplace_hint(it, end, tail);
+            it = spans.erase(it);
+            if (tail > end) spans.emplace_hint(it, end, tail);
         }
     }
 
+    bool faultAnonymous(uint64_t base) {
+        if (!covers(coldAnonymous, base, base + kPage) || privateAvailable() < kPage) return false;
+        memory.map(base, kPage, 3, {});
+        Page page{3, 3, true};
+        page.setRegion(base, kPage);
+        pages.emplace(base, std::move(page));
+        removeSpan(coldAnonymous, base, base + kPage);
+        return true;
+    }
     void reserve(uint64_t base, uint64_t size, unsigned prot, Bytes data, bool releasable,
                  unsigned maximum = 0, std::shared_ptr<Files::Media> media = {},
                  std::shared_ptr<void> view = {}, bool fileBacked = false, bool reservedOnly = false) {
@@ -562,7 +585,7 @@ class Process {
         auto it = pages.lower_bound(base);
         for (auto p = base; p < addr + length; p += kPage, ++it) {
             if (it == pages.end() || it->first != p) {
-                if (!cache || releasable || !pageIn(p, prot)) return false;
+                if (releasable || !pageIn(p, prot)) return false;
                 it = pages.find(p);
             }
             if (it == pages.end() || !validate(p, it->second)) return false;
@@ -3590,9 +3613,9 @@ class Process {
 
     // Adapted from iDroid vm.cpp map_anon. Search the guest address space,
     // including cache ranges whose pages have not been faulted in yet.
-    uint64_t freeRange(uint64_t size, uint64_t hint, uint64_t alignment, bool heap) const {
-        auto lo = heap ? kHeapRangeLo : kGuestLo;
-        auto hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
+    uint64_t freeRange(uint64_t size, uint64_t hint, uint64_t alignment, bool heap, bool large = false) const {
+        auto lo = large ? kHeapRangeHi : heap ? kHeapRangeLo : kGuestLo;
+        auto hi = large ? kNestingStart : heap ? kHeapRangeHi : kDefaultRangeEnd;
         if (hint < lo || hint >= hi) hint = heap ? lo : kAllocHint;
         auto align = [alignment](uint64_t v) { return (v + alignment - 1) & ~(alignment - 1); };
         auto search = [&](uint64_t start) -> uint64_t {
@@ -3626,6 +3649,12 @@ class Process {
         auto hit = resident == pages.end() ? guest_hi() : resident->first;
         auto mapping = cache ? cache->regionAtOrAfter(query) : nullptr;
         if (mapping) hit = std::min(hit, std::max(query, mapping->address));
+        auto cold = coldAnonymous.upper_bound(query);
+        if (cold != coldAnonymous.begin() && std::prev(cold)->second > query) --cold;
+        if (cold != coldAnonymous.end() && cold->first < hit) {
+            info = {cold->first, cold->second - cold->first, 0, 3, 3, 0};
+            return krSuccess;
+        }
         if (hit >= guest_hi()) return krAddress;
 
         // Consult only mapping metadata. Never fault in the cache or lazy media.
@@ -3844,11 +3873,12 @@ class Process {
                     if (!it->second.media) ++replacedPrivate;
                 }
                 if (size > privateAvailable(replacedPrivate)) return krSpace;
-                if (first != it) {
+                if (first != it || coldOverlap(address, address + size)) {
                     auto result = machChange({idroid::ipc::kTaskName, address, size}, true);
                     if (result) return result;
                 }
-            } else if (it != pages.end() && it->first < address + size) return krSpace;
+            } else if ((it != pages.end() && it->first < address + size) ||
+                       coldOverlap(address, address + size)) return krSpace;
         }
         return krSuccess;
     }
@@ -4090,6 +4120,15 @@ class Process {
 
     template<bool bsd = false>
     uint32_t protectPages(uint64_t base, uint64_t size, unsigned prot, bool maximum) {
+        if (coldOverlap(base, base + size)) {
+            if (!covers(occupied, base, base + size)) return krAddress;
+            if (prot & ~3u) return krProtection;
+            if (prot == 3 && covers(coldAnonymous, base, base + size)) return krSuccess;
+            if (size > maxMapped) return krSpace;
+            // Only commit the affected slice, never the surrounding arena.
+            for (auto p = base; p < base + size; p += kPage)
+                if (!pages.contains(p) && !faultAnonymous(p)) return krSpace;
+        }
         // Validate the entire range without faulting in or signing its pages.
         // Unicorn flushes the virtual TLB and jump cache on protection
         // changes. A repeated request needs neither a flush nor a page split.
@@ -4208,7 +4247,8 @@ class Process {
             --mediaPages;
             if (!it->second.source) --loadedMediaPages;
         }
-        if (first != last) vacate(base, end);
+        removeSpan(coldAnonymous, base, end);
+        removeSpan(occupied, base, end);
         pages.erase(first, last);
         return krSuccess;
     }
@@ -4274,7 +4314,10 @@ class Process {
         // libusd reserves an arena larger than one eager mapping. Charge
         // the guest address budget now, map the host pages at mprotect.
         bool reservation = a[1] > maxMapped && !shared && (a[3] & MAP_ANON_) && !a[2];
-        if (!a[1] || a[1] > (reservation ? ports.kernel.memorySize : maxMapped) ||
+        const bool sparse = a[1] > maxMapped && memory.canPageIn() && !shared &&
+                            (a[3] & MAP_ANON_) && !(a[3] & MAP_FIXED_) && a[2] == 3;
+        if (!a[1] || a[1] > (sparse ? kNestingStart - kHeapRangeHi :
+                              reservation ? ports.kernel.memorySize : maxMapped) ||
             a[2] > 7 || shared == bool(a[3] & MAP_PRIVATE_) ||
             (a[3] & ~uint64_t(MAP_SHARED_ | MAP_PRIVATE_ | MAP_FIXED_ | MAP_ANON_ |
                               MAP_NORESERVE_ | mapNoCache | mapResilientCodesign | mapResilientMedia | mapUnix03)))
@@ -4303,7 +4346,7 @@ class Process {
         uint32_t vmFlags = file || uint32_t(a[4]) == UINT32_MAX ? 0 : uint32_t(a[4]);
         constexpr uint32_t allowed = 0xff000000u | 0x70000 | 4 | purgeable;
         if (vmFlags & ~allowed) return {EINVAL_, true};
-        if (reservation && (vmFlags & purgeable)) return {EINVAL_, true};
+        if ((reservation || sparse) && (vmFlags & purgeable)) return {EINVAL_, true};
         // All threads in this task already share its anonymous pages.
         bool sharedFile = shared && file;
         if (file && !shared && files.sharedObject(a[4])) return {EINVAL_, true};
@@ -4315,8 +4358,13 @@ class Process {
             return {EACCES_, true};
         if (executable && !files.allowsCodeRange(a[4], a[5], round_up(a[1]))) return {EACCES_, true};
         auto size = round_up(a[1]);
-        auto base = fixed ? a[0] : freeRange(size, a[0], kPage, !file);
+        auto base = fixed ? a[0] : freeRange(size, a[0], kPage, !file, sparse);
         if (!base) return {ENOMEM_, true};
+        if (sparse) {
+            coldAnonymous.emplace(base, base + size);
+            occupy(base, base + size);
+            return {base};
+        }
         const bool lazy = resilient && !noCache && files.readOnlyMount(a[4]) && memory.canPageIn();
         size_t replaced = 0, replacedMedia = 0;
         if (fixed) {
@@ -4359,7 +4407,7 @@ class Process {
                 bytes.resize(read.value);
             }
         }
-        if (replaced && machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
+        if ((replaced || (fixed && coldOverlap(base, base + size))) && machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
             return {EACCES_, true};
         auto maximum = executable ? 5 : ((sharedFile && !(a[2] & 2)) || resilient || readOnlySnapshot) ? 1 : 3;
         if (tail) {
@@ -4431,14 +4479,13 @@ class Process {
         if (!range_in_guest(base, length)) return {EINVAL_, true};
         auto start = round_down(base), end = round_up(base + length);
         // Non-destructive hints only require a fully mapped range. The
-        // reservation index includes PROT_NONE and lazy media, and vacate()
+        // reservation index includes PROT_NONE and lazy media, and removeSpan()
         // splits it on partial unmap. A miss may still be a dyld mapping.
         const bool account = (behavior == reusable || behavior == reuse) &&
                              membership.memoryLimitMB && memory.canPageIn();
         bool covered = false;
         if (behavior != zero) {
-            auto next = occupied.upper_bound(start);
-            covered = next != occupied.begin() && std::prev(next)->second >= end;
+            covered = covers(occupied, start, end);
             if (covered && !account) return {0};
         }
         // Validate the entire request before changing even the first page.
@@ -4446,6 +4493,7 @@ class Process {
         for (auto p = start; !covered && p < end; p += kPage) {
             auto it = pages.find(p);
             if (it == pages.end()) {
+                if (covers(coldAnonymous, p, p + kPage)) continue;
                 Page rights{};
                 if (!cache || !cache->permissions(p, rights.prot, rights.maximum)) return {EINVAL_, true};
                 if (behavior == zero) return {EPERM_, true};
@@ -4475,18 +4523,22 @@ class Process {
             }
         } else if (behavior == zero) {
             static constexpr std::array<uint8_t, kPage> empty{};
-            for (auto p = start; p < end; p += kPage) memory.write(p, empty.data(), empty.size());
+            for (auto it = pages.lower_bound(start); it != pages.end() && it->first < end; ++it)
+                memory.write(it->first, empty.data(), empty.size());
         }
         return {0};
     }
 
     Result change(uint64_t base, uint64_t length, uint64_t prot, bool release) {
         using namespace idroid::darwin;
-        if (base % kPage || !length || length > (release ? ports.kernel.memorySize : maxMapped) || (!release && prot > 7))
+        if (base % kPage || !length || length > (release ? guest_hi() : maxMapped) || (!release && prot > 7))
             return {EINVAL_, true};
         auto size = round_up(length);
         if (release) {
-            if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
+            if (!range_in_guest(base, size)) return {ENOMEM_, true};
+            if (coldOverlap(base, base + size)) {
+                if (!covers(occupied, base, base + size)) return {ENOMEM_, true};
+            } else if (!accessible(base, size, 0, true, true)) return {ENOMEM_, true};
             if (machChange({idroid::ipc::kTaskName, base, size}, true) != krSuccess)
                 return {EACCES_, true};
         } else {
@@ -4897,7 +4949,10 @@ public:
         auto& recent = recentPage(base);
         if (!recent || recent->first != base) {
             auto found = pages.find(base);
-            if (found == pages.end()) return {};
+            if (found == pages.end()) {
+                if (!(reading || writing) || !faultAnonymous(base)) return {};
+                found = pages.find(base);
+            }
             recent = &*found;
         }
         auto* it = recent;
@@ -4918,6 +4973,7 @@ public:
             loadMedia(base, it->second);
             return true;
         }
+        if (!(access & ~3u) && faultAnonymous(base)) return true;
         if (!cache) return false;
         std::array<uint8_t, kPage> page;
         Page rights;
