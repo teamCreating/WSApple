@@ -4705,3 +4705,11 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 第 239 轮 assetsd[214] 的原版统一日志确认传入两个 Incoming 文件并提交恢复任务。随后 103 次尝试以 0xaa1 创建 PhotoData/imagewriter 都返回 EINVAL，另有 0x24 活动探测、0xa91 事务和备忘录的 0x220 数据库锁打开失败。对照本地 XNU 的 fcntl.h 与 _o_sync.h，将 O_SYNC 写操作映射到 NT FILE_WRITE_THROUGH，打开时共享锁和独占锁沿用现有 flock 表。校验访问权限后先释放卷元数据锁，再等文件锁，获得锁后才允许截断和发布描述符。非阻塞冲突返回 EAGAIN，最后一个副本关闭时释放锁。
 
 新增原生文件回归和 ARM64 dataops 实际系统调用，验证同步标志、排他创建、别名、普通读、重复描述符、共享锁与非阻塞冲突保留内容。x64 优化构建、独立跨进程文件锁、原生内存测试、39 项 ARM64 运行时和 172 项离线测试通过。未改写相册数据库。图片后续是否被原版恢复任务接收仍需整机验证。
+
+## 2026-12-30 13:51:29 UTC+08:00 · 记录第 240 轮冷启动、主屏恢复和三款应用交互
+
+- 使用 b0ff454 的 x64 宿主，iDroid 默认策略，离线、复用 var-220、390×844@3、时钟除数 6、进程上限 192。只启动一次，首帧上屏 205.344 秒，13:34:12 序列 18 已有五个真实图标。1178.806 秒关窗正常退出，未触发 1200 秒超时。自动报告只确认目标映像及面板，以下互动由窗口截图与日志单独核实。
+- 577 个含 iuwp.exe 的约两秒采样，进程均值/峰值 95.14/121，整机 CPU 73.37%/100%，相邻样本同 PID 及创建时间的宿主 CPU 估算 47.45%/91.13%（漏计短命进程），宿主私有工作集 6.17/8.71 GiB，私有提交 15.32/20.12 GiB，就绪类宿主线程 27.94/101，整机最低可用 7.09 GiB。前 199 秒整机 CPU 平均 89.34%。不作为纯空闲指标。
+- 照片进入图库和搜索，assetsd 能打开 imagewriter 并检查两份 Incoming 图片，但 ZASSET 仍为 0。搜索聚焦后 Photos[177] 向媒体服务发送含内存对象的消息返回 0x1000000c，libxpc 随后中断。备忘录小组件从已有笔记更新为 New Note，能新建笔记，显示拼音键盘和候选，未验证汉字写入保存。
+- 再次切换备忘录时 backboardd[30] 接收来自 222 的 0x9c43 消息遇到 shared memory entry quota exceeded，随后重启显示服务。约 930 秒时主屏先有两个图标，结束时五个齐全，两组件白块。SpringBoard[275] 两次发出快照目录授权，Mercury[332] 两次消费成功，仍无可见壁纸。电话显示 5、58，右侧无退格图案，点击后仍是 58，未拨号。
+- 本地证据 build/phase5a-all-240/phase5a.json、workers、build/merged240/host.jsonl、frames.jsonl 和 home-first、home-note-updated、photos-library、notes-pinyin、home-retry、phone-final、home-last 等 JPG。未再冷启动，四类验收仍有缺口。
