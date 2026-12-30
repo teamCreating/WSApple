@@ -5069,3 +5069,7 @@ Phigros 4.2.0 build 5 on Intel Arc 130T with iOS 24C69, offline. The last 12 sec
 The D27AP 24C69 SystemOS overlay contains nested toolbar presets, scripts, page templates and localization tables that the fixed language list missed. Enumerate the nine Safari and WebKit framework trees from the matching IPSW, validate each path against its bundle and use the existing OS-first overlay extraction. Keep AutoFillUI on OS. This leaves signed app staging and volume reuse unchanged.
 
 Verified 28 firmware tests and 8 iDroid tests. The rebuilt extractor enumerated 1,523 overlay files on the local IPSW. A second inventory check found all 1,526 paths including AutoFillUI in the isolated system root. This checks file coverage only. Interactive app behavior requires a separate launcher session.
+
+## 2026-12-31 01:09:09 +08:00 — Launcher session diagnostics
+
+The previous system session ended with only the tail of launchd warnings visible. Added opt-in stderr logging for system boots only, with a separate UTC file per session and a 256 MiB limit. The launcher keeps draining stderr after reaching the limit. Built the x64 WinUI launcher with no warnings and verified a restart on the existing volume produced live launchd events.

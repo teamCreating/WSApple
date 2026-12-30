@@ -38,7 +38,7 @@ internal static class Runtime
     }
 
     internal static async Task<string> Run(string file, string[] args, Action<string>? status = null,
-        bool existingAllowed = false, bool capture = false)
+        bool existingAllowed = false, bool capture = false, bool logSession = false)
     {
         var start = new ProcessStartInfo(file) {
             WorkingDirectory = Root, UseShellExecute = false, CreateNoWindow = true,
@@ -46,12 +46,27 @@ internal static class Runtime
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
         };
         foreach (var arg in args) start.ArgumentList.Add(arg);
+        using var log = logSession && Environment.GetEnvironmentVariable("INT_LAUNCHER_SESSION_LOG") == "1"
+            ? new FileStream(Path.Combine(State, $"system-{DateTime.UtcNow:yyyyMMdd-HHmmssfff}Z.log"),
+                FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4096, useAsync: true)
+            : null;
         using var process = Process.Start(start)!;
         async Task<string> Read(StreamReader reader, bool output)
         {
             var buffer = new StringBuilder();
+            long remaining = 256L * 1024 * 1024;
             while (await reader.ReadLineAsync().ConfigureAwait(false) is string line)
             {
+                if (!output && log != null && remaining > 0)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(line + Environment.NewLine);
+                    remaining -= bytes.Length;
+                    if (remaining >= 0)
+                    {
+                        try { await log.WriteAsync(bytes).ConfigureAwait(false); }
+                        catch (IOException) { remaining = 0; }
+                    }
+                }
                 if (output && (line.StartsWith("正在") || line.Contains(": extracted "))) status?.Invoke(line);
                 buffer.AppendLine(line);
                 if (!(capture && output) && buffer.Length > 4096) buffer.Remove(0, buffer.Length - 4096);
@@ -73,8 +88,10 @@ internal static class Runtime
         Run(Python, ["-B", "-X", "utf8", "iNT/tools/ipa.py", "--library", library, .. args],
             existingAllowed: detectUpdate, capture: args[0] == "list");
 
-    internal static Task<string> Shell(string script, string[] args, Action<string>? status = null) =>
-        Run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", Path.Combine(Root, script), .. args], status);
+    internal static Task<string> Shell(string script, string[] args, Action<string>? status = null,
+        bool logSession = false) =>
+        Run("pwsh.exe", ["-NoProfile", "-NonInteractive", "-File", Path.Combine(Root, script), .. args], status,
+            logSession: logSession);
 
     internal static async Task Check(string system)
     {

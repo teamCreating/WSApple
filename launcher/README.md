@@ -39,3 +39,5 @@
 ./launcher/test.ps1 -Sysroot D:/ios/firmware -Ipa ./iNT/build/TapLamp.ipa -Identifier org.ioswine.fixture.taplamp
 ./iNT/.venv/Scripts/python.exe -B ./iNT/tools/firmware/test_phase5a_services.py
 ```
+
+调试系统模式时，可在启动器进程启动前设置环境变量 `INT_LAUNCHER_SESSION_LOG=1`。启动器将每次系统会话的标准错误写入当前配置的 `Launcher/system-<UTC时间>.log`，每份最多 256 MiB。日志可能包含本机路径和应用数据，默认关闭。

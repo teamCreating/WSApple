@@ -275,7 +275,7 @@ public sealed partial class MainWindow : Window
                 System.Text.Encoding.UTF8.GetBytes(Path.GetFullPath(system).ToUpperInvariant()));
             await Shell("wsapple.ps1", ["ios", "--boot", "--sysroot", system, "--system-data",
                 Path.Combine(State, "SystemData", Convert.ToHexString(key)[..16]), "--boot-process-limit", "192", "--window",
-                "--network", "off", "--boot-clock-divisor", "6", "--display", "390x844@3"]);
+                "--network", "off", "--boot-clock-divisor", "6", "--display", "390x844@3"], logSession: true);
             Message("系统会话已结束。");
         }
         catch (Exception ex) { Message(ex.Message, InfoBarSeverity.Error); }
