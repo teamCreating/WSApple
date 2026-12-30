@@ -3031,12 +3031,26 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
             uint64_t restored = 0;
             memory.read(value, &restored, property.length);
             require(restored == property.value);
+            // SpringBoard also updates orientation on the received bundle
+            // and copies the attributes to its own runtime snapshot by fd.
+            require(!process.syscall(B_setxattr, {filename, name, value, property.length, 0, 4}).error);
         }
         if (!forged) {
             require(process.syscall(B_listxattr, {filename, value, expected.size()}).value == expected.size());
             std::string listed(expected.size(), '\0');
             memory.read(value, listed.data(), listed.size());
             require(listed == expected);
+            const auto runtime = destination + "/RuntimeSnapshot-home.atx";
+            memory.write(filename, runtime.c_str(), runtime.size() + 1);
+            auto file = process.syscall(B_open, {filename, O_CREAT_ | O_EXCL_ | O_RDWR_, 0644});
+            require(!file.error);
+            for (const auto& property : snapshotProperties) {
+                memory.write(name, property.name, std::strlen(property.name) + 1);
+                memory.write(value, &property.value, property.length);
+                require(!process.syscall(B_fsetxattr, {file.value, name, value, property.length}).error);
+                require(process.syscall(B_getxattr, {filename, name}).value == property.length);
+            }
+            require(!process.syscall(B_close, {file.value}).error);
         }
     }
 

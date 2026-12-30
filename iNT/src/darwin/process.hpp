@@ -2713,14 +2713,16 @@ class Process {
         const bool widget = chrono != std::end(chronoKeys);
         const bool cache = database || widget || poster != std::end(posterKeys);
         if (!getting && !backup && !identity && !cache && !surface) return {ENOTSUP_, true};
-        // The renderer writes the ATX attributes before the bundle is moved
-        // to SpringBoard. Keep PosterBoard's own cache keys separate.
+        // The renderer tags the source ATX. SpringBoard then copies and
+        // retags its own runtime snapshot. Keep PosterBoard cache keys separate.
         if (surface && !getting) {
             using system_process::PosterDirectory;
-            auto provider = processSigning && !processSigning->serviceProxy
-                ? PosterDirectory::provider(executablePath, *processSigning) : nullptr;
-            if (!provider || !PosterDirectory::snapshotProvider(*provider) || credentials->uid != 501)
+            if (credentials->uid != 501 || !processSigning || processSigning->serviceProxy)
                 return {EACCES_, true};
+            if (!PosterDirectory::snapshotIssuer(executablePath, *processSigning)) {
+                auto provider = PosterDirectory::provider(executablePath, *processSigning);
+                if (!provider || !PosterDirectory::snapshotProvider(*provider)) return {EACCES_, true};
+            }
         }
         if (cache && !getting && (!processSigning || !(processSigning->flags & codesign::bootStatusPlatform) ||
             executablePath != (database ? "/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd" :

@@ -4826,3 +4826,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - Mercury PID 170 的 30 次构建都成功生成 Composite.atx，四项 kPaperboardIOSurface 属性共 120 次写入返回 ENOTSUP。第一次第 10551–10554 行失败，第 10647 行清理文件，第 10741 行才发出回复。SpringBoard PID 27 第 116685–116688 行查询得到 ENOENT。24C69 的 PosterUIFoundation 在 0x1b48a0cec 检查 saveUIImage:error: 的错误，进入清理分支，跳过正常归档和移动。
 - 为方向、设备方向、缩放和快照版本追加 8、8、8、1 字节的四个键，沿用数据卷现有的所有者、文件身份、扩展属性读写和变更通知。仅允许经平台签名、标识、哈希和扩展类别校验的 mobile 壁纸渲染器写入自己的常规文件。保留 PosterBoard 原有缓存键的权限。文件跨目录移动后通过原身份读取，不延迟清理或伪造渲染结果。
 - 保留旧键的编号和旧卷加载，仅在需要新属性时保存为 v8。旧宿主不能加载 v8 元数据，复测前的 v7 元数据单独留存在 build/p2/snapshot245/boot-memory-before.bin。x64 优化宿主构建及 native-memory 全量回归通过，覆盖原生系统调用写入、目录移动、异进程读取、错误身份、属性长度、版本边界与重载。待第 245 轮不限时复测。
+
+## 2026-12-30 17:51:34 +08:00 · 第 245 轮补齐 SpringBoard 快照属性复制
+
+- 原数据卷复测 220.44 秒首帧，230.6 秒截图已见五个图标，背景仍然纯黑。Mercury PID 161 的 14 次快照均成功写入四项属性，SpringBoard PID 26 成功读到 Composite.atx。它还需要在收到快照后更新方向并写入 RuntimeSnapshot，54 次 setxattr 和 4 次 fsetxattr 因写入方限制收到 EACCES。日志保存在 D:/iUWP-build/phase5a-all-245，采样和截图在 build/merged245。
+- 复用已有 PosterDirectory::snapshotIssuer 精确核验 SpringBoard 身份，仅允许该主屏进程和既有的壁纸渲染器修改其拥有的常规文件的四项属性。验证路径替换、按描述符写入、按路径读回与伪造身份拒绝。x64 优化宿主及 native-memory 全量回归通过。
+- 13 个留存的 Composite.atx 和主屏 RuntimeSnapshot 的有效块均为不透明纯黑。Mercury 管线创建成功，现有日志仅见上传贴图，尚未确认原始绘制缺失原因。文件交接和颜色需要分别验收。未替换任何客体图像、缓存或配置。
