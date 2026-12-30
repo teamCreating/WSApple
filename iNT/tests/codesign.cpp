@@ -541,6 +541,38 @@ static bool checkSystemMetalCapabilities() {
 static bool checkServiceJetsam() {
     using namespace iuwp::spawn_abi;
     {
+        // launchd -> kbd on 24C69, a mobile system service, not an extension.
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = 1;
+        bytes[0x40] = 8;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 90;
+        bytes[0x48] = 96;
+        bytes[0x4c] = 50;
+        bytes[0xa8] = systemServiceLaunch;
+        auto accepts = [](auto input) {
+            auto policy = readPolicy(input);
+            iuwp::Mounts::Membership limits{};
+            return takeManagedLimits(input, policy, limits, 0, false) == LimitResult::ok &&
+                   defaultExtensions(input, policy);
+        };
+        for (auto offset : {0x25, 0x48, 0x4c}) {
+            auto invalid = bytes;
+            invalid[offset] = 0;
+            if (accepts(invalid)) return false;
+        }
+        auto unknown = bytes;
+        unknown[0x40] |= 0x40;
+        if (accepts(unknown)) return false;
+        auto policy = readPolicy(bytes);
+        iuwp::Mounts::Membership limits{};
+        if (policy.systemApplication() || policy.plugin() || !policy.systemService() ||
+            takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, policy) || limits.jetsamPriority != 90 ||
+            limits.memoryLimitMB != 96 || limits.inactiveMemoryLimitMB != 50 ||
+            limits.activeLimitFatal || !limits.inactiveLimitFatal) return false;
+    }
+    {
         std::array<uint8_t, ios27AttributeBytes> bytes{};
         bytes[0x25] = 1;
         bytes[0x28] = 0xfe;

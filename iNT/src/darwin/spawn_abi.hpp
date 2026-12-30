@@ -109,8 +109,7 @@ inline bool serviceJetsam(uint16_t flags, bool replacing, int32_t active, int32_
     // since there is no device default to substitute for a missing one.
     if (flags == (jetsamSet | activeFatal | inactiveFatal))
         return active > 0 && inactive > 0;
-    // Only the inactive limit is fatal. Mixed sizes on initial launches
-    // are not supported for this flag combination.
+    // The caller checks the App and plug-in initial launch cases separately.
     return flags == (jetsamSet | inactiveFatal) && (replacing || (active > 0 && active == inactive));
 }
 
@@ -219,11 +218,15 @@ inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& pol
     };
     auto flags = read(0x40, uint16_t{});
     auto relaunch = serviceRelaunchHint(flags, policy.systemService());
-    // PosterBoard uses an advisory active limit and a smaller fatal
-    // inactive limit on the initial launch of its providers.
-    const bool extensionLimits = policy.plugin() && (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
+    // Both PosterBoard providers and launchd services with POSIXSpawnType
+    // App (e.g. kbd) can start with an advisory active limit and a distinct
+    // fatal inactive limit. This does not confer application identity.
+    const bool appService = policy.systemService() && policy.processType == appDefault &&
+        !policy.replace && !policy.taskSecurity && !policy.crashBehavior;
+    const bool splitLimits = (policy.plugin() || appService) &&
+        (flags & ~relaunch) == (jetsamSet | inactiveFatal) &&
         read(0x48, int32_t{}) > 0 && read(0x4c, int32_t{}) > 0;
-    if (extensionLimits || serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
+    if (splitLimits || serviceJetsam(flags & ~relaunch, policy.replace, read(0x48, int32_t{}),
                            read(0x4c, int32_t{}))) {
         std::ranges::fill(input.subspan(0x40, 2), 0);
         limits.jetsamRelaunchHint = relaunch;

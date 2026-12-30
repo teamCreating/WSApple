@@ -490,7 +490,7 @@ class BootEvidence(unittest.TestCase):
             self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
         for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
             self.assertIn("System/Library/" + directory, extra)
-        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle"):
+        for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
             self.assertIn("System/Library/TextInput/" + directory, extra)
         for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
                        "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",

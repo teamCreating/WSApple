@@ -259,6 +259,7 @@ System/Library/PrivateFrameworks/UIKitCore.framework/Keyboard-default.plist
 System/Library/PrivateFrameworks/UIKitCore.framework/Localizable.loctable
 System/Library/TextInput/TextInput_en.bundle
 System/Library/TextInput/TextInput_mul.bundle
+System/Library/TextInput/TextInput_zh.bundle
 System/Library/HIDPlugins/SessionFilters/MultitouchSessionFilter.plugin
 System/Library/HIDPlugins/ServicePlugins/IOHIDEventServicePlugin.plugin
 System/Library/HIDPlugins/SessionFilters/IOHIDDisplaySessionFilter.plugin
