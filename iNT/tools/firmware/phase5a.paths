@@ -348,6 +348,7 @@ Applications/WidgetRenderer_Snapshots.app/Base.lproj/LaunchScreen.storyboardc
 Applications/WidgetRenderer_Snapshots.app/_CodeSignature
 System/Library/PrivateFrameworks/WidgetRenderer.framework
 System/Library/PrivateFrameworks/WidgetRenderer.framework/_CodeSignature
+System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite
 System/Library/PrivateFrameworks/ChronoKit.framework
 System/Library/PrivateFrameworks/ChronoKit.framework/_CodeSignature
 System/Library/PrivateFrameworks/ChronoUIServices.framework

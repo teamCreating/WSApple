@@ -496,6 +496,10 @@ class BootEvidence(unittest.TestCase):
         for framework in ("PhotosUICore", "PhotosUIPrivate", "PhotoLibraryServices", "PhoneKit"):
             self.assertIn(f"System/Library/PrivateFrameworks/{framework}.framework", extra)
         self.assertIn("System/Library/PrivateFrameworks/CallsDialer.framework/Assets.car", extra)
+        # linkd opens the schema database when chronod resolves the default
+        # AppIntent of the Photos widget, even with extension metadata present.
+        self.assertIn("System/Library/PrivateFrameworks/AppIntentSchemas.framework/"
+                      "AppIntentSchemas.sqlite", extra)
         for directory in ("LifecyclePolicy", "LifecyclePolicy/DomainAttributes"):
             self.assertIn("System/Library/" + directory, extra)
         for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):

@@ -4731,3 +4731,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 在桥上增加可选的完整 section 句柄复制接口。可传输的新匿名掩码读写页使用同一份 WSM 映射，spawn 继承句柄及消息都指向这些页。仍拒绝截取子范围、文件租约和非完整映射，旧桥及超出消息容量时保留原本继承路径。未复制快照来模拟双向写入。
 - 离线构建 x64 WSM 桥、会话组件及宿主，IPC 库 54 项、桥 46 项通过。合成 ARM64 夹具分别覆盖 0x5e000001 单页和 MAP_SHARED 64 KiB，释放再导出、双向首尾写入、注册端口继承和换像等 7 项通过。Windows 原生内存、重新构建的 trust_ports --service-bootstrap、39 项运行时与 172 项离线检查通过。未追加固件冷启动，尚未验证真实照片搜索和播放链路。
 - 进一步解析本轮 Persist/0000000000000018.tracev3。assetsd 明确以 malformed incoming filename 忽略 IMG_0003.JPG 和 IMG_0004.JPG，恢复目录不能直接用普通 DCIM 文件名。PhotosReliveWidget 三次返回 CHSErrorDomain 1103 缺少 Intent。Mercury[170] 有 490 次 FinishRender 断言失败，RunningBoard 未识别 com.apple.posterkit.provider，原版 Info.plist 确实声明了此扩展点。以上是独立待查路径，尚未确认是否足以解释全部症状。
+
+## 2026-12-30 14:06:25 UTC+08:00 · 补齐照片小组件默认配置依赖的 AppIntentSchemas 数据库
+
+- 240 轮 chronod 在请求 PhotosReliveWidgetFeaturedConfiguration 和 PLPhotosReliveWidgetConfigurationIntent 时连接 com.apple.linkd.registry 失败，随后使用 noIntent 请求照片时间线，扩展返回 CHSErrorDomain 1103。13 次 linkd 退出均报告 AppIntentSchemas/Database.swift:69 databaseFileMissing。
+- 从 24C69 D27AP 原版 OS 提取 AppIntentSchemas.framework/AppIntentSchemas.sqlite（8953856 字节），加入固件清单及清单测试，仅向 build/home220/root 补入缺失的同名资源。未改动组件偏好、缓存或时间线，未提交固件。只读 quick_check 正常，797 个 schemaRecord 中有 62 条属于 photos。
+- 独立 ARM64 探针调用原版 SchemaLibrary 构造函数，缺库时复现相同的 Swift 异常地址与调用栈。补齐后初始化成功，放宽探针指令和时间限制后读取 domains 返回成功，退出 0。169 项离线回归、1 项模块和 2 项入口检查通过。尚未重新冷启动，仍须验证 chronod 成功取得默认配置、组件有内容。
