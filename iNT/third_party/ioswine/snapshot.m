@@ -73,12 +73,15 @@ __attribute__((objc_root_class))
 @class UIWindowScene;
 @interface UIWindow : UIView
 - (UIWindowScene *)windowScene;
+- (void)setWindowScene:(UIWindowScene *)scene;
+- (void)makeKeyWindow;
 - (UIScreen *)screen;
 - (double)windowLevel;
 - (_Bool)isKeyWindow;
 - (UIViewController *)rootViewController;
 @end
 @interface UIWindowScene : NSObject
+- (long)activationState;
 - (UIScreen *)screen;
 - (NSArray *)windows;
 - (id)delegate;
@@ -88,8 +91,17 @@ __attribute__((objc_root_class))
 @end
 @interface UIApplication : NSObject
 + (instancetype)sharedApplication;
+- (id)delegate;
 - (NSSet *)connectedScenes;
 - (NSArray *)windows;
+@end
+
+@interface NSBundle : NSObject
++ (instancetype)mainBundle;
+- (id)objectForInfoDictionaryKey:(id)key;
+@end
+@interface NSString : NSObject
++ (instancetype)stringWithUTF8String:(const char *)text;
 @end
 
 enum {
@@ -124,20 +136,6 @@ static UIWindow *keyWindow(NSArray *windows) {
     return 0;
 }
 
-// Borrowed until the caller's autorelease pool is drained. The touch
-// dispatcher retains the initial target for the lifetime of the gesture.
-void *iuwp_key_window(void) {
-    if (!pthread_main_np()) return 0;
-    UIApplication *app = [UIApplication sharedApplication];
-    NSArray *scenes = [[app connectedScenes] allObjects];
-    unsigned long count = [scenes count];
-    for (unsigned long i = 0; i < count; ++i) {
-        UIWindow *window = keyWindow(sceneWindows([scenes objectAtIndex:i]));
-        if (window) return window;
-    }
-    return keyWindow([app windows]);
-}
-
 // A scene can already have its own display while UIScreen.mainScreen still
 // describes an unattached screen with zero bounds. Prefer the key window's
 // scene, or the first scene with a visible window before a key is assigned.
@@ -158,6 +156,43 @@ static UIScreen *sceneScreen(NSArray *scenes) {
         }
     }
     return first;
+}
+
+// Legacy delegates can make their window visible before local FrontBoard
+// connects its scene. UIKit then omits it from both window lists. Attach it
+// on the main loop so layout, event dispatch and painting share one window.
+static UIWindow *attachLegacyWindow(UIApplication *app, NSArray *scenes) {
+    if ([scenes count] != 1 || [[app windows] count] || sceneScreen(scenes)) return 0;
+    UIWindowScene *scene = [scenes objectAtIndex:0];
+    if (![scene isKindOfClass:objc_getClass("UIWindowScene")] ||
+        [scene activationState] != 0 /* UISceneActivationStateForegroundActive */) return 0;
+    NSBundle *bundle = [objc_getClass("NSBundle") mainBundle];
+    if ([bundle objectForInfoDictionaryKey:
+            [objc_getClass("NSString") stringWithUTF8String:"UIApplicationSceneManifest"]]) return 0;
+    id delegate = [app delegate];
+    if (![delegate respondsToSelector:@selector(window)]) return 0;
+    UIWindow *window = [delegate window];
+    if (![window isKindOfClass:objc_getClass("UIWindow")] || [window windowScene] ||
+        [window isHidden] || !([window alpha] > 0) || ![window rootViewController] ||
+        [window screen] != [UIScreen mainScreen]) return 0;
+    [window setWindowScene:scene];
+    if ([window windowScene] != scene) return 0;
+    [window makeKeyWindow];
+    return [window isKeyWindow] ? window : 0;
+}
+
+// Borrowed until the caller's autorelease pool is drained. The touch
+// dispatcher retains the initial target for the lifetime of the gesture.
+void *iuwp_key_window(void) {
+    if (!pthread_main_np()) return 0;
+    UIApplication *app = [UIApplication sharedApplication];
+    NSArray *scenes = [[app connectedScenes] allObjects];
+    unsigned long count = [scenes count];
+    for (unsigned long i = 0; i < count; ++i) {
+        UIWindow *window = keyWindow(sceneWindows([scenes objectAtIndex:i]));
+        if (window) return window;
+    }
+    return keyWindow([app windows]) ?: attachLegacyWindow(app, scenes);
 }
 
 static unsigned collect(NSArray *windows, UIScreen *screen, Entry *entries, unsigned count) {

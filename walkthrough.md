@@ -2867,3 +2867,13 @@ Installed app launches and direct IPA launches reuse WSM's demand queue and proc
 Built the Windows x64 host with four existing warnings. All 44 IPA tests including the large Phigros install, 22 catalog tests and three isolated clipboard tests passed. A separate ARM64 IPA probe declared two listeners. Only the requested one started and the client verified replies and out-of-line memory. A guest board handled two writes through a single worker and rejected desktop transfer without a grant.
 
 Tested offline on the local iOS 27.3 (24C69) runtime. The railway app opened and closed twice on an isolated desktop. Phigros 4.2.0 produced a nonuniform 1920 x 1200 Metal capture after raising the scripted instruction budget. A separate window run recorded 201 D3D12 paints and closed normally. These are startup checks. Telegram 13.5.1 stopped before first paint on an ARM64 breakpoint with or without the GPU bridge. The original notification service registered but the client timed out after 12 seconds waiting for a reply, so the normal launcher keeps it off. No firmware, app packages or machine-specific paths are committed.
+
+## 2026-12-30 21:57:00 +08:00 | Phase 5B legacy application windows
+
+LangEasyLexis 5.11.14 reached UIKit activation but timed out twice after 180 seconds. Its application delegate owned a visible window with a root controller, no scene and no key status. UIKit listed no application windows, so the bridge could neither paint nor dispatch input.
+
+When key-window lookup fails, a legacy app without a scene manifest can now attach its visible main-screen delegate window to the sole active window scene. The bridge leaves existing application windows and visible scene windows alone. UIKit handles layout and key status. No app identifiers or display dimensions are required in the fix.
+
+The new firmware test creates a legacy window and checks that a tap changes its rendered color at 125% scale. With the original snapshot code it exceeded the 45-second budget. With the fix it passed in 4.49 seconds. The application display link, scroll paging and page controller paging tests also passed.
+
+Two offline temporary launches through wsapple window on iOS 27.3 (24C69), Windows x64 translation, reached first paint in 20.33 and 21.30 seconds from host entry. Both displayed the privacy prompt. Dragging scrolled its text. Consent, sign-in and subsequent screens were left untested. These runs used the local host and a rebuilt UIKit bridge with pre-existing workspace changes. Only the window fix, fixture, test and this entry belong to this commit.
