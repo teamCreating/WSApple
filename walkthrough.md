@@ -4899,6 +4899,11 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 复测发现恢复系统时在 Loaded 内立即启动宿主检查会间歇退出。改为窗口加载后排队执行，已有配置连续启动 16 次正常。修复 ScrollViewer 内固定最大宽度导致设置按钮被裁切的问题，按实际宽度计算居中留白。
 - Release 构建通过。复查 480、1040、1120、1200、1350 像素窗口的布局与按钮边界，查看首次引导及模式选择截图。隔离配置下执行 launcher/test.ps1，首次引导、逐项切换标志、重启恢复、TapLamp 安装更新、搜索与归档卸载均通过。未单独验证深色和高对比度模式。
 
+## 2026-12-30 22:27:23 UTC+08:00 · 归档 Phase 5A iOS 规划并同步系统模式版本标签
+
+- 将《Phase 5A iOS 完整启动与功能优先级》和《Phase 5A iOS 开发阶段、依赖与验收清单》按原文纳入版本管理，保留当时的基线、开发依赖和验收条件。
+- 本次同步范围为 main 和现有的 system-mode-v0.1.0 附注标签。标签继续指向第 249 轮验证的 fc0eaa9，另外四个本地基线和备份标签不推送。
+
 ## 2026-12-27 18:08:19 UTC+08:00 · Compare Phigros readback and shared presentation
 
 Ran four offline iOS sessions in ABBA order with a fixed host, guest plug-in and profile. Isolated the existing readback path by omitting the optional scanout export in a test bridge. Recorded interval statistics and frame counters in docs/ios-frame-profile.md and docs/ios-phigros-scanout-2ba20eb.csv. No shipping code changed.
@@ -4992,3 +4997,7 @@ Kept D3D12 fence signaling and direct scanout alongside sRGB views, MSAA resolve
 Built the x64 host, standalone ARM64 host, WSM probe object, UIKit, both GPU bundles, Vulkan bridge, IPC runtime and desktop library. Checked five PowerShell entry points. Passed 55 IPC and 47 bridge tests, native memory and port tests, original notifyd roundtrip and cleanup, both system GPU integration tests, 23 catalog tests, 6 icon tests and the module check. The panel reported D3D12 with zero upload bytes before and after CPU fallback. Telegram 13.5.1 passed clean startup and first-entry editing offline. ARM64 was cross-compiled only.
 
 All 46 IPA cases passed across two runs. The first covered 45 cases. After compressing local build artifacts to free disk space, the separate Phigros 4.2.0 install check passed. No game performance or online sign-in claims were tested.
+
+## 2026-12-30 22:55:30 UTC+08:00 · Include the latest Phase 5A planning documents
+
+Integrated the two planning documents from 8a90247 and preserved both branches' walkthrough entries. Verified that the additional merge changes only Markdown files and leaves the tested source tree intact.
