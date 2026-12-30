@@ -2899,3 +2899,9 @@ Added a GitHub Actions workflow for pull requests, main pushes, manual builds an
 Added tools/package-windows.ps1 and docs/windows-release.md. The ZIP uses explicit paths to preserve launcher dependencies while excluding private data and unrelated build outputs. The script extracts the ZIP and exercises both hosts, launcher routing and a synthetic IPA install before exporting the archive and checksum.
 
 Validated with actionlint 1.7.7 and local existing binaries. The extracted shared matrix, IPA install, hello exit 42, WSM self-test and sha256sum passed. Missing inputs produced a nonzero exit without a published ZIP. A clean hosted build and the GitHub release step have not been run.
+
+## 2026-12-30 22:29:59 +08:00 | Phase 5B spelling and persisted progress
+
+The first spelling screen stopped at FrontBoard +0x6a9d8 when the keyboard appeared. Ported only the UIKit process-handle repair and task_info declaration from phase5b-ios commit f3a4295. If RunningBoard has a disconnected current handle, preserve its identity and construct a local process instance using the validated guest task audit token. Leave a live handle untouched.
+
+Rebuilt the x64 host and UIKit runtime from this branch. Entered spelling again after completing a second recognition group. All eight eligible words accepted keyboard input and Return. The summary listed eight scheduled reviews and three familiar words, with 21 learned today. After closing normally and restarting, Learn showed 2,152 remaining out of 2,173. In the completed session 49 clips submitted nonzero PCM and 1,121 sync calls succeeded without the SQLite disk I/O error. The three audio and four UIKit firmware checks passed again. Evidence stays local in .local/lexis-fix. The isolated LexisStudy visitor profile retains the test progress.
