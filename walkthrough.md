@@ -4553,3 +4553,9 @@ build/merged236/host.jsonl 有宿主的采样中，进程均值 97.21、峰值 1
 截图在 build/merged236。home-initial 仅电话有图标，其余四项灰块。home-after-settings、home-after-notes 和 home-final 都有五个图标，Dock 过渡仍有斑点，壁纸黑、备忘录与照片小组件白块。18 份临时目录和 47 份回传描述凭据签发数与消费数一致。关窗后数据库副本 poster 和 posterRoleMembership 均 0 行，插件数据下有 22 份时间线，chronod 的 36 个 HEIC 临时文件全部为空。凭据修复有效，尚未得到可用壁纸或组件内容。
 
 约第 437 秒看到设置首页。Preferences[185] 进入通用、键盘、添加键盘，软键盘搜索 chi，选择简体拼音 QWERTY。先后返回主屏、进入备忘录、再次点设置，同一进程恢复原列表且保留拼音，底部上滑返回主屏。关窗后 .GlobalPreferences.plist 有 zh_Hans-Pinyin。列表图标缺失、部分导航按钮和搜索栏合成异常。MobileNotes[272] 冷启动后列表和正文均读回上轮 red，列表标题仍有 ON_MY_DEVICE_TY… 键名。点击地球键出现简体拼音，输入 ni 后退格并换行输入 nihao，无候选字，列表保存字母。退出后 NoteStore 副本 quick_check 为 ok，标题 red 和解压正文含 nihao 各一条。kbd[84/238/250] 同在 0x18c56daf0 空指针读取异常，第四个 kbd[290] 能查到中文音节和模型资源，未看到打开 sys.dic。中文选词未通过。未另起一轮。
+
+## 2026-12-30 10:30:24 UTC+08:00 · 校验并转交原版容器服务给键盘的 Safari 容器凭据
+
+第 236 轮 kbd[84/238/250] 都从 SafariCore 的 WBSSetUpAccessToAppDataContainerWithIdentifier 进入 sandbox_extension_consume，在相同指令 0x18c56daf0 读取空地址。核对原版缓存中的参数为 com.apple.mobilesafari。containermanagerd[34] 已查到对应的应用数据容器，随后 Sandbox 操作 5 返回 ENOSYS。按 Container.Class.appData.plist 和 container_sandbox_issue_custom_extension 支持携带接收方 PID 和审计版本的默认文件凭据。未定向请求仍拒绝。仅允许通过签名、身份和授权检查的原版容器服务向已通信且具有 otherIdLookup 与 storage.Safari 的 mobile 键盘签发。检查原版 MCM 标识、数据类别、目录卷和文件 ID、创建时间，接收时重验。会话内限量一次性转交，支持释放和退出清理，不额外授予文件权限，也不改写原版返回或输入结果。
+
+原生回归通过，覆盖身份与授权、错误版本、错误接收方、重复消费、重复释放、无效元数据、同名目录重建和退出清理。独立用 24C69 信任缓存验证两份原版程序签名，DER 数据分别为 1008 和 7824 字节，复用卷精确匹配 1 个 Safari 数据目录。171 项离线回归、签名与三款暂存应用检查、宿主 x64 优化构建通过。仍有原来的 4 处 imeCaret 警告。尚未复验实际跨进程签发参数、键盘稳定性和拼音选词，本次无冷启动。

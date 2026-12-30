@@ -756,6 +756,74 @@ struct PeerImage {
     }
 };
 
+// The 24C69 appData policy uses com.apple.sandbox.container. SafariCore
+// requests Safari's application data directory on behalf of TextInput.
+// Only transfer the proof returned by the guest MCM; never change VFS rights.
+struct KeyboardContainer {
+    static constexpr std::string_view client = "/System/Library/TextInput/kbd";
+    static constexpr std::string_view clientId = "com.apple.kbd";
+    static constexpr std::string_view owner = "com.apple.mobilesafari";
+    uint32_t pid{}, version{};
+    std::array<char, mobile::mobileContainers.size() + 36 + 1> path{};
+    FILE_ID_INFO id{};
+    int64_t created{};
+
+    static bool issuer(std::string_view path, const Mounts::Signing& signing, const Mounts::Credentials& user) {
+        constexpr std::array<std::string_view, 1> keys{"com.apple.private.security.container-manager"};
+        return path == "/usr/libexec/containermanagerd" && containerManager(path, signing, user) &&
+               !signing.derEntitlementsError && codesign::booleanEntitlementsFromBlob(Bytes(signing.derEntitlements), keys)[0];
+    }
+    static bool entitled(std::string_view image, const auto& signing) {
+        constexpr auto required = codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
+        if (image != client || signing.identifier != clientId || (signing.flags & required) != required ||
+            signing.derEntitlementsError) return false;
+        constexpr std::array<std::string_view, 2> keys{
+            "com.apple.private.MobileContainerManager.otherIdLookup", "com.apple.private.security.storage.Safari"};
+        const auto allowed = codesign::booleanEntitlementsFromBlob(Bytes(signing.derEntitlements), keys);
+        return allowed[0] && allowed[1];
+    }
+    bool acceptsPeer(Bytes published) const {
+        QueryIdentity identity, der;
+        std::string image;
+        if (!PeerImage::decode(published, pid, version, SigningQuery::identifier, identity, &image) ||
+            !PeerImage::decode(published, pid, version, SigningQuery::derEntitlements, der)) return false;
+        identity.derEntitlements = std::move(der.derEntitlements);
+        return entitled(image, identity);
+    }
+};
+
+// Bounded, session-private and covered by the same lock as other extensions.
+struct KeyboardTransfers {
+    using Token = TccTransfers::Token;
+    struct Slot { Token token{}; KeyboardContainer grant{}; };
+    Slot slots[16]{};
+    bool issue(const Token& token, const KeyboardContainer& grant) {
+        if (!token.front() || token.back() || grant.pid <= 1 || !grant.version ||
+            grant.path.back() || !mobile::applicationContainer(grant.path.data())) return false;
+        Slot* free = nullptr;
+        for (auto& slot : slots) {
+            if (slot.token == token) return false;
+            if (!slot.token.front() && !free) free = &slot;
+        }
+        if (!free) return false;
+        *free = {token, grant};
+        return true;
+    }
+    bool take(const Token& token, uint32_t pid, uint32_t version, KeyboardContainer& grant) {
+        if (!token.front() || token.back()) return false;
+        for (auto& slot : slots) {
+            if (slot.token != token || slot.grant.pid != pid || slot.grant.version != version) continue;
+            grant = slot.grant;
+            slot = {};
+            return true;
+        }
+        return false;
+    }
+    void retire(uint32_t pid) {
+        for (auto& slot : slots) if (slot.grant.pid == pid) slot = {};
+    }
+};
+
 // PosterFoundation sends a single-use directory token in the descriptor
 // request. The provider already runs as mobile. No token changes VFS access.
 struct PosterDirectory {
@@ -1348,6 +1416,7 @@ class Table {
         BootWorkers workers;
         TccTransfers tcc;
         PosterTransfers posters;
+        KeyboardTransfers keyboards;
     };
     Handle job;
     Handle pidMapping;
@@ -1549,6 +1618,7 @@ public:
     persona::Table& personas() { return boot->personas; } // Writers require BootMemory::Lock.
     TccTransfers& tccTransfers() { return boot->tcc; } // Requires BootMemory::Lock.
     PosterTransfers& posterTransfers() { return boot->posters; } // Requires BootMemory::Lock.
+    KeyboardTransfers& keyboardTransfers() { return boot->keyboards; } // Requires BootMemory::Lock.
     bool full() const { return children.size() >= processLimit - 1; }
     bool hasChildren() const { return !children.empty(); }
     bool live(uint32_t pid) const {
@@ -1771,6 +1841,10 @@ public:
                 }
             }
             if (job) boot->workers.retire(pid);
+            if (job && it->signing.identifier == KeyboardContainer::clientId) {
+                BootMemory::Lock lock(boot->memory, 1);
+                if (lock.owner) boot->keyboards.retire(pid);
+            }
             if (job && (it->signing.identifier == PosterDirectory::boardId ||
                 std::ranges::any_of(codesign::systemExtensions, [&](const auto& ext) {
                     return ext.cryptexBundle.empty() && ext.identifier == it->signing.identifier;

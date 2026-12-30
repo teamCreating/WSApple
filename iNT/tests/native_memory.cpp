@@ -2079,6 +2079,122 @@ static void checkCloudDatabaseUUID(const Image& image, Bytes bytes, const std::f
     }
 }
 
+static void checkKeyboardContainer(const Image& image, Bytes bytes, const std::filesystem::path& root) {
+    using namespace system_process;
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    namespace fs = std::filesystem;
+    struct GuestMemory : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsChildWait() const override { return true; }
+    };
+    auto entitlements = [](std::initializer_list<std::string_view> keys) {
+        std::vector<uint8_t> blob{0xfa,0xde,0x71,0x72,0,0,0,0,0x70,0,2,1,1,0xb0,0};
+        for (auto key : keys) {
+            blob.insert(blob.end(), {0x30, uint8_t(5 + key.size()), 0x0c, uint8_t(key.size())});
+            blob.insert(blob.end(), key.begin(), key.end());
+            blob.insert(blob.end(), {1, 1, 0xff});
+        }
+        require(blob.size() < 138);
+        blob[7] = uint8_t(blob.size());
+        blob[9] = uint8_t(blob.size() - 10);
+        blob[14] = uint8_t(blob.size() - 15);
+        return blob;
+    };
+    Mounts paths;
+    paths.systemParent = 1;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemChildren = std::make_shared<Table>();
+    paths.credentials = {501, 501, 1, {501}};
+    paths.signing.flags = PosterDirectory::required;
+    paths.signing.derEntitlementsError = 0;
+    paths.signing.identifier = "com.apple.containermanagerd";
+    paths.signing.derEntitlements = entitlements({"com.apple.private.security.container-manager"});
+    constexpr auto manager = "/usr/libexec/containermanagerd";
+    require(KeyboardContainer::issuer(manager, paths.signing, {0, 0}));
+    require(!KeyboardContainer::issuer(manager, paths.signing, paths.credentials));
+    require(!KeyboardContainer::issuer("/usr/libexec/other", paths.signing, {0, 0}));
+    paths.systemPid = 84;
+    paths.systemAuditVersion = 145;
+    paths.executableName = KeyboardContainer::client;
+    paths.signing.identifier = KeyboardContainer::clientId;
+    constexpr auto lookup = "com.apple.private.MobileContainerManager.otherIdLookup";
+    constexpr auto storage = "com.apple.private.security.storage.Safari";
+    KeyboardContainer grant{84, 145}, copy{};
+    auto accepts = [&](const auto& signing, uint32_t version, std::string_view path) {
+        return grant.acceptsPeer(PeerImage::encode(signing, 84, version, 0, path));
+    };
+    for (auto key : {lookup, storage}) {
+        paths.signing.derEntitlements = entitlements({key});
+        require(!accepts(paths.signing, 145, paths.executableName));
+    }
+    paths.signing.derEntitlements = entitlements({lookup, storage});
+    require(accepts(paths.signing, 145, paths.executableName));
+    require(!accepts(paths.signing, 146, paths.executableName));
+    require(!accepts(paths.signing, 145, manager));
+    auto wrong = paths.signing;
+    wrong.flags &= ~codesign::bootStatusValid;
+    require(!accepts(wrong, 145, paths.executableName));
+    const auto path = std::string(mobile::mobileContainers) + "00000000-0000-0000-0000-000000000001";
+    const auto directory = root / path.substr(sizeof("/private/") - 1);
+    require(fs::create_directories(directory));
+    auto metadata = directory / ".com.apple.mobile_container_manager.metadata.plist";
+    // Binary plist with MCMMetadataContentClass=2 and the Safari bundle ID.
+    constexpr char record[] = "bplist00\xd2\x01\x02\x03\x04_\x10\x17MCMMetadataContentClass"
+        "_\x10\x15MCMMetadataIdentifier\x10\x02_\x10\x16" "com.apple.mobilesafari"
+        "\x08\r'?A\0\0\0\0\0\0\1\1\0\0\0\0\0\0\0\5\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0Z";
+    auto writeRecord = [&] {
+        require(bool(std::ofstream(metadata, std::ios::binary).write(record, sizeof record - 1)));
+    };
+    writeRecord();
+    Files files;
+    files.mount(paths);
+    files.setDataIdentity(paths.systemChildren->sharedMemory(), paths.credentials);
+    auto dir = files.open(path, O_DIRECTORY_);
+    stat64_ stat{};
+    BootMemory::FileOwner key{};
+    require(!dir.error && !files.stat(dir.value, stat, &key).error && !files.close(dir.value).error);
+    grant.id = key.id;
+    grant.created = key.created;
+    auto& pending = paths.systemChildren->keyboardTransfers();
+    KeyboardTransfers::Token token{};
+    require(TccTransfers::generate(token) && !pending.issue(token, grant));
+    path.copy(grant.path.data(), path.size());
+    require(pending.issue(token, grant) && !pending.issue(token, grant));
+    require(!pending.take(token, 83, 145, copy) && !pending.take(token, 84, 144, copy));
+    pending.retire(84);
+    require(!pending.take(token, 84, 145, copy));
+    GuestMemory memory(image);
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!buf.error);
+    auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
+    memory.write(policy, "Sandbox", 8);
+    auto consume = [&] {
+        uint64_t q[] = {addr, token.size(), out};
+        memory.write(addr, token.data(), token.size());
+        memory.write(arg, q, sizeof q);
+        return process.syscall(B___mac_syscall, {policy, 6, arg});
+    };
+    require(pending.issue(token, grant) && !consume().error);
+    require(consume().value == EACCES_);
+    uint64_t release[3]{};
+    memory.read(out, release, 8);
+    memory.write(arg, release, sizeof release);
+    require(!process.syscall(B___mac_syscall, {policy, 7, arg}).error);
+    require(process.syscall(B___mac_syscall, {policy, 7, arg}).value == EINVAL_);
+    require(TccTransfers::generate(token) && pending.issue(token, grant));
+    std::ofstream(metadata, std::ios::binary) << "invalid";
+    require(consume().error);
+    fs::rename(directory, directory.parent_path() / "old-safari");
+    require(fs::create_directory(directory));
+    writeRecord();
+    require(TccTransfers::generate(token) && pending.issue(token, grant));
+    require(consume().value == EACCES_);
+}
+
 static void checkPosterDirectory(const Image& image, Bytes bytes, const std::filesystem::path& root) {
     using namespace system_process;
     using namespace idroid::gen;
@@ -2286,6 +2402,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
     checkInitProcessRecord(image, bytes, root);
     checkCloudDatabaseUUID(image, bytes, root);
     checkPosterDirectory(image, bytes, root);
+    checkKeyboardContainer(image, bytes, root);
     {
         struct StatMemory : WindowsMemory {
             using WindowsMemory::WindowsMemory;

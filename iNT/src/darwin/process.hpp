@@ -102,6 +102,7 @@ class Process {
     bool tccProfileAvailable = false;
     system_process::TccHandles tccHandles;
     std::map<uint64_t, system_process::PosterDirectory> posterHandles;
+    std::set<uint64_t> keyboardHandles;
     std::map<std::string, std::pair<uint32_t, uint32_t>> tccImageQueries;
     mutations::RenameTiming lastRename{};
     bool measureRename = false;
@@ -726,7 +727,7 @@ class Process {
 
     struct IssueExtension { uint64_t name, type, subject, flags, out, pid, version; };
 
-    Result posterDirectoryKey(const system_process::PosterDirectory& grant, BootMemory::FileOwner& key) {
+    Result extensionDirectoryKey(const auto& grant, BootMemory::FileOwner& key) {
         using namespace idroid::darwin;
         auto fd = files.open(grant.path.data(), O_DIRECTORY_, false);
         if (fd.error) return fd;
@@ -785,7 +786,7 @@ class Process {
             if (!parent.allowsDescriptor(ext, ports.selfPid, ports.kernel.auditVersion, subject)) continue;
             if (targeted && (q.pid != parent.boardPid || q.version != parent.boardVersion)) continue;
             BootMemory::FileOwner key{};
-            if (auto r = posterDirectoryKey(parent, key); r.error) return r;
+            if (auto r = extensionDirectoryKey(parent, key); r.error) return r;
             if (!parent.sameDirectory(key)) return {EACCES_, true};
             reply.pid = parent.pid;
             reply.version = parent.version;
@@ -803,7 +804,7 @@ class Process {
         using namespace idroid::darwin;
         using namespace system_process;
         BootMemory::FileOwner key{};
-        if (auto r = posterDirectoryKey(grant, key); r.error) return r;
+        if (auto r = extensionDirectoryKey(grant, key); r.error) return r;
         grant.id = key.id;
         grant.created = key.created;
         PosterTransfers::Token token{};
@@ -826,6 +827,51 @@ class Process {
         return {0};
     }
 
+    Result keyboardDirectoryKey(const system_process::KeyboardContainer& grant, BootMemory::FileOwner& key) {
+        using namespace system_process;
+        if (auto r = extensionDirectoryKey(grant, key); r.error) return r;
+        if (!key.created) return {idroid::darwin::EACCES_, true};
+        return verifyApplicationContainerMetadata(systemData, grant.path.data(), KeyboardContainer::owner);
+    }
+
+    Result issueKeyboardContainer(const IssueExtension& q) {
+        using namespace idroid::darwin;
+        using namespace system_process;
+        // container_sandbox_issue_custom_extension uses DEFAULT, with
+        // libsystem_sandbox adding PID and pidversion for a targeted grant.
+        if (q.type || q.flags != 0x30000 || q.pid <= 1 || q.pid > UINT32_MAX ||
+            !q.version || q.version > UINT32_MAX) return {ENOTSUP_, true};
+        KeyboardContainer grant{uint32_t(q.pid), uint32_t(q.version)};
+        std::string name, subject;
+        if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
+        if (name != "com.apple.sandbox.container") return {ENOTSUP_, true};
+        auto peer = ports.observedIdentity(grant.pid);
+        if (!peer || peer->uid != 501 || peer->gid != 501 || peer->version != grant.version)
+            return {ESRCH_, true};
+        if (!grant.acceptsPeer(ports.peerImage(peer->token()))) return {EACCES_, true};
+        if (auto r = copyPath(q.subject, subject, grant.path.size(), false); r.error) return r;
+        if (!mobile::applicationContainer(subject)) return {EACCES_, true};
+        subject.copy(grant.path.data(), subject.size());
+        BootMemory::FileOwner key{};
+        if (auto r = keyboardDirectoryKey(grant, key); r.error) return r;
+        grant.id = key.id;
+        grant.created = key.created;
+        KeyboardTransfers::Token token{};
+        if (!accessible(q.out, token.size(), 2)) return {EFAULT_, true};
+        if (!TccTransfers::generate(token)) return {EIO_, true};
+        auto pool = children->sharedMemory();
+        BootMemory::FileLock lock(*pool);
+        if (!lock.owner) return {EAGAIN_, true};
+        auto& pending = children->keyboardTransfers();
+        if (!pending.issue(token, grant)) return {ENOSPC_, true};
+        if (!copyOut(q.out, token.data(), token.size())) {
+            pending.take(token, grant.pid, grant.version, grant);
+            return {EFAULT_, true};
+        }
+        if (ports.trace) std::fprintf(stderr, " keyboard-container=issued target=%u", grant.pid);
+        return {0};
+    }
+
     Result sandboxExtension(uint64_t op, uint64_t address) {
         using namespace idroid::darwin;
         using namespace system_process;
@@ -835,9 +881,11 @@ class Process {
         if (op == 5) {
             const bool poster = executablePath == PosterDirectory::issuer;
             auto provider = PosterDirectory::provider(executablePath, *processSigning);
-            if (!poster && !provider && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
+            const bool manager = KeyboardContainer::issuer(executablePath, *processSigning, *credentials);
+            if (!poster && !provider && !manager && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
             IssueExtension q{};
             if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
+            if (manager) return issueKeyboardContainer(q);
             if (poster) return issuePosterDirectory(q);
             if (provider) return issuePosterDescriptor(q, *provider);
             if (q.flags || q.pid || q.version || (q.type == 3 && q.subject)) return {ENOTSUP_, true};
@@ -869,9 +917,11 @@ class Process {
             TccTransfers::Token token{};
             if (q.length != token.size()) return {ENOTSUP_, true};
             if (!copyIn(q.token, token.data(), token.size()) || !accessible(q.out, 8, 2)) return {EFAULT_, true};
-            if (tccHandles.full() || tccHandles.active.size() + posterHandles.size() >= 256) return {ENOSPC_, true};
+            if (tccHandles.full() || tccHandles.active.size() + posterHandles.size() + keyboardHandles.size() >= 256)
+                return {ENOSPC_, true};
             TccExtension grant;
             PosterDirectory directory{};
+            KeyboardContainer container{};
             auto pool = children->sharedMemory();
             {
                 BootMemory::FileLock lock(*pool);
@@ -879,7 +929,11 @@ class Process {
                 if (!children->tccTransfers().take(token, grant)) {
                     if (credentials->uid != 501 || credentials->gid != 501) return {EACCES_, true};
                     auto& pending = children->posterTransfers();
-                    if (executablePath == PosterDirectory::issuer && processSigning->identifier == PosterDirectory::boardId) {
+                    if (executablePath == KeyboardContainer::client) {
+                        if (processSigning->serviceProxy || !KeyboardContainer::entitled(executablePath, *processSigning) ||
+                            !children->keyboardTransfers().take(token, ports.selfPid, ports.kernel.auditVersion, container))
+                            return {EACCES_, true};
+                    } else if (executablePath == PosterDirectory::issuer && processSigning->identifier == PosterDirectory::boardId) {
                         if (!pending.takeDescriptor(token, ports.selfPid, ports.kernel.auditVersion, directory))
                             return {EACCES_, true};
                     } else {
@@ -889,9 +943,20 @@ class Process {
                     }
                 }
             }
+            if (container.pid) {
+                BootMemory::FileOwner key{};
+                if (auto r = keyboardDirectoryKey(container, key); r.error) return r;
+                if (container.created != key.created || container.id.VolumeSerialNumber != key.id.VolumeSerialNumber ||
+                    std::memcmp(&container.id.FileId, &key.id.FileId, sizeof key.id.FileId)) return {EACCES_, true};
+                auto handle = tccHandles.next++;
+                if (!copyOut(q.out, &handle, sizeof handle)) return {EFAULT_, true};
+                keyboardHandles.insert(handle);
+                if (ports.trace) std::fprintf(stderr, " keyboard-container=consumed");
+                return {0};
+            }
             if (directory.pid) {
                 BootMemory::FileOwner key{};
-                if (auto r = posterDirectoryKey(directory, key); r.error) return r;
+                if (auto r = extensionDirectoryKey(directory, key); r.error) return r;
                 BootMemory::FileLock lock(*pool);
                 if (!lock.owner) return {EAGAIN_, true};
                 auto owner = pool->findOwner(key);
@@ -914,7 +979,8 @@ class Process {
         if (op == 7) {
             uint64_t q[3]{};
             if (!copyIn(address, q, sizeof q)) return {EFAULT_, true};
-            if (q[1] || q[2] || (!posterHandles.erase(q[0]) && !tccHandles.release(q[0]))) return {EINVAL_, true};
+            if (q[1] || q[2] || (!posterHandles.erase(q[0]) && !keyboardHandles.erase(q[0]) &&
+                !tccHandles.release(q[0]))) return {EINVAL_, true};
             return {0};
         }
         return {ENOSYS_, true};
