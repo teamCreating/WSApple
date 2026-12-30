@@ -332,7 +332,7 @@ public sealed partial class MainWindow : Window
                 try
                 {
                     var session = Ipa(library, ["run", "--window", "--reuse-window", "--auto-uikit",
-                        "--sysroot", system, "--display", "390x844", "--", app.Identifier]);
+                        "--sysroot", system, "--auto-group", "--display", "auto", "--", app.Identifier]);
                     await Task.WhenAny(session, Task.Delay(1500));
                     run.IsEnabled = true;
                     await session;

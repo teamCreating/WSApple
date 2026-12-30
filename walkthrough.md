@@ -5043,3 +5043,9 @@ Rebuilt the x64 host and UIKit runtime from this branch. Entered spelling again 
 ## 2026-12-30 23:36:15 UTC+08:00 · Merge Phase 5B legacy window, audio and journal fixes into main
 
 Merged e0745ad and its Windows release tooling. Retained kqueue and global dispatch queue symbols in the SDK-free test imports and preserved the existing system and application documentation. Verified that the original notifyd and Telegram keyboard commits f3a4295 and f345366 are already ancestors. The current-process handle repair from the fix branch matches the existing UIKit implementation.
+
+## 2026-12-30 23:49:51 UTC+08:00 · Select the sole private app group and adapt iOS launcher windows to scene orientation
+
+Application library launches now honor saved group choices and otherwise use the sole declared private group for the process. Multiple groups still require a choice. Read verified phone Info.plist metadata for initial orientation and follow consecutive drawable frames to handle changes. Keep native guest coordinates portrait so landscape scenes do not rotate twice. Explicit sizes and system boot remain independent. Build WinUI with dotnet and resolve the MSIX tasks through a pinned NuGet dependency.
+
+Verified Telegram Phase 5B commits f3a4295 and f345366 in main alongside the LangEasyLexis merge. On Windows x64, 24 catalog, 46 IPA, 6 icon, 1 legacy delegate and 3 audio tests passed, plus launcher library checks. With a fresh WinUI profile Telegram 13.5.1 received its private group and accepted a digit on the first phone page at 488x1055. With the same launch options, the railway app accepted G2, Phigros reached its title and privacy prompt at 1055x488, and LangEasyLexis reached the privacy prompt with an empty body offline. No terms accepted or credentials submitted.

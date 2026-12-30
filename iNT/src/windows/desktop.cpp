@@ -82,6 +82,8 @@ struct Desktop {
     HANDLE wheelTimer = nullptr;
     bool wheelArmed = false, wheelFallback = false, frameTiming = false;
     bool wasMinimized = false;
+    bool autoOrient = false, landscape = false;
+    unsigned rotatedFrames = 0;
     std::atomic<bool> bootMinimized{false};
     PointerQueue pointers;
     BootPointerGate* boot = nullptr;
@@ -969,6 +971,39 @@ struct Desktop {
         }
     }
 
+    // The guest may rotate after launch. Ignore square intermediates and
+    // transient snapshots. Keep user sizing until the orientation changes.
+    void followOrientation(const Frame& frame) {
+        if (!autoOrient || !frame.width || !frame.height) return;
+        const bool wide = frame.width > frame.height;
+        if (frame.width == frame.height || wide == landscape || IsZoomed(window) || IsIconic(window)) {
+            rotatedFrames = 0;
+            return;
+        }
+        if (++rotatedFrames < 2) return;
+        rotatedFrames = 0;
+        RECT client{}, outer{};
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof monitor;
+        if (!GetClientRect(window, &client) || !GetWindowRect(window, &outer) ||
+            !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return;
+        // A manually resized window may already have the desired orientation.
+        if ((client.right > client.bottom) == wide && client.right != client.bottom) {
+            landscape = wide;
+            return;
+        }
+        const auto work = monitor.rcWork;
+        const LONG dx = outer.right - outer.left - client.right;
+        const LONG dy = outer.bottom - outer.top - client.bottom;
+        const double scale = std::min({double(std::max(client.right, client.bottom)) / std::max(frame.width, frame.height),
+            double(work.right - work.left - dx) / frame.width, double(work.bottom - work.top - dy) / frame.height});
+        if (scale <= 0) return;
+        const LONG w = std::lround(frame.width * scale) + dx, h = std::lround(frame.height * scale) + dy;
+        const LONG x = std::clamp((outer.left + outer.right - w) / 2, work.left, work.right - w);
+        const LONG y = std::clamp((outer.top + outer.bottom - h) / 2, work.top, work.bottom - h);
+        if (SetWindowPos(window, nullptr, x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER)) landscape = wide;
+    }
+
     void create(std::wstring_view appTitle, Display& display, const std::filesystem::path& documentHome) {
         title = appTitle;
         previousDpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1143,6 +1178,7 @@ struct Desktop {
                         cancelContact();
                     } else if (uint64_t(next.width) * image.height != uint64_t(next.height) * image.width)
                         cancelContact();
+                    followOrientation(next);
                     bool held = continueDrag(next, drag);
                     if (held || (wheelMotion && wheels != shownWheels)) next.recoverListRows(image);
                     if (!held && !keepWheelPreview(next, wheels)) endPreview();
@@ -1272,7 +1308,13 @@ int runDesktop(std::wstring_view title, Mounts paths, std::function<int(const Mo
         "IUWP_LAYER_SERVER=1") != paths.environment.end();
     desktop.composition.enabled = boot || desktop.layerServer || std::find(paths.environment.begin(), paths.environment.end(),
         "IUWP_DIRECT_COMPOSITION=1") != paths.environment.end();
+    desktop.autoOrient = paths.autoOrient;
+    desktop.landscape = paths.display.width > paths.display.height;
     desktop.create(title, paths.display, paths.runtime.empty() ? std::filesystem::path{} : paths.home);
+    // UIKit exposes the device's native portrait coordinate space even when
+    // its scene starts landscape. The scene owns the drawable rotation.
+    if (paths.autoOrient && desktop.landscape)
+        std::swap(paths.display.width, paths.display.height);
     return desktop.run(std::move(paths), std::move(runGuest));
 }
 } // namespace iuwp

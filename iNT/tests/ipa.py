@@ -486,8 +486,12 @@ class Installation(unittest.TestCase):
                 lifecycle.user.GetClassNameW(hwnd, name, len(name))
                 return name.value == "iUWP.Desktop"
 
+        # Exercise the installed-app path used by WinUI with no saved group.
+        identifier = self.invoke("install", archive).decode().strip()
         command = [sys.executable, ROOT / "tools/ipa.py", "--library", self.library,
-                   "open", archive, "--display", "390x844", "--network", "off"]
+                   "run", "--window", "--reuse-window", "--auto-uikit",
+                   "--sysroot", launcher.application_sysroot(None), "--auto-group",
+                   "--display", "auto", "--network", "off", "--", identifier]
         with mock.patch.object(lifecycle, "Window", LauncherWindow), \
                 lifecycle.desktop_window(command, Path(self.tmp.name)) as window:
             def capture():

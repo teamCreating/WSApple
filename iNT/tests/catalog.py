@@ -430,6 +430,34 @@ class Catalog(unittest.TestCase):
             launch.assert_not_called()
         self.assertTrue(stopped.is_set())
 
+    def test_window_orientation(self):
+        portrait = "UIInterfaceOrientationPortrait"
+        left = "UIInterfaceOrientationLandscapeLeft"
+        right = "UIInterfaceOrientationLandscapeRight"
+        key = "UISupportedInterfaceOrientations"
+        for fields, expected in (
+            ({}, "auto-portrait"),
+            ({key: [left, right]}, "auto-landscape"),
+            ({key: [left, portrait]}, "auto-portrait"),
+            ({key: [left, portrait], "UIInterfaceOrientation": left}, "auto-landscape"),
+            ({key: [portrait], "UIInterfaceOrientation": left}, "auto-portrait"),
+            ({key: [portrait], key + "~ipad": [left]}, "auto-portrait"),
+            ({key: [portrait], key + "~iphone": [right]}, "auto-landscape"),
+            ({key: [None, {}, 42]}, "auto-portrait"),
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual(ipa.initial_orientation(fields), expected)
+
+        identifier = "org.example.rotate"
+        self.package(identifier, **{key: [left, right]})
+        self.cli("install", self.archive)
+        for requested, expected in (("auto", "auto-landscape"), ("320x640", "320x640")):
+            with mock.patch.object(ipa, "launch_host", return_value=0) as start:
+                self.assertEqual(ipa.main(["--library", str(self.library), "run", "--window",
+                                           "--display", requested, "--", identifier]), 0)
+                command = start.call_args.args[0]
+                self.assertEqual(command[command.index("--display") + 1], expected)
+
     def test_private_group(self):
         identifier, name = "org.example.groups", "group.app.ish.iSH"
 
@@ -453,12 +481,15 @@ class Catalog(unittest.TestCase):
         self.assertEqual(app["groups"], [name, "group.second"])
         self.assertIsNone(app["privateGroup"])
         self.assertEqual(launch(), [])
+        self.assertEqual(launch("--auto-group"), [])
         self.cli("private-group", "--name", "group.other", "--", identifier, code=125)
         self.cli("private-group", "--name", name, "--", identifier)
         self.assertEqual(self.listing()["apps"][0]["privateGroup"], name)
         self.assertEqual(launch(), ["IUWP_PRIVATE_APP_GROUP=" + name])
+        self.assertEqual(launch("--auto-group"), ["IUWP_PRIVATE_APP_GROUP=" + name])
         override = "IUWP_PRIVATE_APP_GROUP=group.second"
         self.assertEqual(launch("--guest-env", override), [override])
+        self.assertEqual(launch("--auto-group", "--guest-env", override), [override])
         self.cli("install", self.archive)
         self.assertEqual(launch(), ["IUWP_PRIVATE_APP_GROUP=" + name])
         self.package(identifier, {"程序": image(["group.second"])})
@@ -471,6 +502,8 @@ class Catalog(unittest.TestCase):
         self.cli("private-group", "--name", "group.second", identifier)
         self.cli("private-group", "--clear", "--", identifier)
         self.assertEqual(launch(), [])
+        self.assertEqual(launch("--auto-group"), ["IUWP_PRIVATE_APP_GROUP=group.second"])
+        self.assertIsNone(self.listing()["apps"][0]["privateGroup"])
         with (mock.patch.object(ipa, "stage_uikit"),
               mock.patch.object(ipa, "launch_host", return_value=0) as start):
             ipa.run(self.library, identifier, [], None, sysroot=Path("ios"), auto_uikit=True, auto_group=True)

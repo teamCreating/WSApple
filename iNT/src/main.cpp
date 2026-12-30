@@ -906,6 +906,7 @@ int wmain(int argc, wchar_t** argv) {
     auto desktopLaunch = iuwp::DesktopLaunch::direct;
     auto network = iuwp::NetworkMode::off;
     iuwp::Display display;
+    bool autoOrient = false;
     std::string bundleIdentifier;
     const wchar_t* framePath = nullptr;
     const wchar_t* touchDirectory = nullptr;
@@ -1150,6 +1151,14 @@ int wmain(int argc, wchar_t** argv) {
 #endif
         }
         if (arg == L"--display" && first + 1 < argc) {
+            std::wstring_view size(argv[first + 1]);
+            autoOrient = size == L"auto-portrait" || size == L"auto-landscape";
+            if (autoOrient) {
+                display = {390, 844, 1};
+                if (size == L"auto-landscape") std::swap(display.width, display.height);
+                first += 2;
+                continue;
+            }
             wchar_t* end = nullptr;
             display.width = std::wcstof(argv[first + 1], &end);
             display.height = *end == L'x' ? std::wcstof(end + 1, &end) : 0;
@@ -1207,6 +1216,10 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (systemData && !boot) {
         std::fprintf(stderr, "--system-data requires --boot\n");
+        return 125;
+    }
+    if (autoOrient && (!window || boot || framePath)) {
+        std::fprintf(stderr, "automatic orientation requires an application window\n");
         return 125;
     }
     if (touchDirectory && (!*touchDirectory || !boot || !display.available() || window || framePath ||
@@ -1292,6 +1305,7 @@ int wmain(int argc, wchar_t** argv) {
         paths.localPasteboard = localPasteboard;
         paths.network = network;
         paths.display = display;
+        paths.autoOrient = autoOrient;
         paths.environment = std::move(environment);
         if (sysroot) paths.sysroot = std::filesystem::canonical(sysroot);
         if (boot) {

@@ -555,6 +555,29 @@ def display_name(folder, info, preferred):
     return name(info) or info["CFBundleExecutable"]
 
 
+def installed_info(folder, record):
+    plist = folder / "Info.plist"
+    if checked(plist).st_size > MAX_PLIST:
+        raise ValueError("oversized Info.plist")
+    info = plistlib.loads(plist.read_bytes())
+    if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != record["identifier"]
+            or info.get("CFBundleExecutable") != record["executable"]):
+        raise ValueError("Info.plist does not match installation record")
+    return info
+
+
+def initial_orientation(info):
+    """Choose the phone orientation without borrowing tablet declarations."""
+    portrait = {"UIInterfaceOrientationPortrait", "UIInterfaceOrientationPortraitUpsideDown"}
+    landscape = {"UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"}
+    supported = info.get("UISupportedInterfaceOrientations~iphone", info.get("UISupportedInterfaceOrientations"))
+    valid = [x for x in supported if isinstance(x, str) and x in portrait | landscape] if isinstance(supported, list) else []
+    preferred = info.get("UIInterfaceOrientation~iphone", info.get("UIInterfaceOrientation"))
+    if isinstance(preferred, str) and (not valid or preferred in valid):
+        return "auto-landscape" if preferred in landscape else "auto-portrait"
+    return "auto-landscape" if valid and all(x in landscape for x in valid) else "auto-portrait"
+
+
 def catalog(library, preferred=None):
     if __package__:
         from .ipa_icons import read_icon
@@ -579,13 +602,7 @@ def catalog(library, preferred=None):
             checked(folder)
             data = home / "data"
             directory(data)
-            plist = folder / "Info.plist"
-            if checked(plist).st_size > MAX_PLIST:
-                raise ValueError("oversized Info.plist")
-            info = plistlib.loads(plist.read_bytes())
-            if (not isinstance(info, dict) or info.get("CFBundleIdentifier") != record["identifier"]
-                    or info.get("CFBundleExecutable") != record["executable"]):
-                raise ValueError("Info.plist does not match installation record")
+            info = installed_info(folder, record)
             choices = []
             embedded = embedded_display(folder / record["executable"], choices)
             options = {}
@@ -744,6 +761,11 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
     record, folder = installation(home, identifier)
     if expected_version is not None and expected_version != record["version"]:
         raise ValueError("application changed between import and launch")
+    if display == "auto":
+        if not window or frame or host is not None:
+            raise ValueError("--display auto requires the default host and a window")
+        directory(folder)
+        display = initial_orientation(installed_info(folder, record))
     if data_home is not None:
         # An external session owns this volume, including temporary cleanup.
         # Never silently recreate it or fall back to the installer's data.
@@ -1326,7 +1348,7 @@ def main(argv=None):
     launch.add_argument("--dyld", type=Path)
     launch.add_argument("--cache", type=Path)
     launch.add_argument("--sysroot", type=Path)
-    launch.add_argument("--display")
+    launch.add_argument("--display", help="WIDTHxHEIGHT[@SCALE] or auto for an adaptive window")
     launch.add_argument("--frame", type=Path)
     launch.add_argument("--metal-frames-only", action="store_true",
                         help="only capture and advance scripted actions on Metal drawable presentations")
@@ -1362,6 +1384,8 @@ def main(argv=None):
                                help="disable the application notification service")
     common = launch
     launch = actions.add_parser("run", parents=[common])
+    launch.add_argument("--auto-group", action="store_true",
+                        help="use the sole declared private app group if no group was chosen")
     launch.add_argument("identifier")
     launch.add_argument("args", nargs=argparse.REMAINDER)
     opening = actions.add_parser("open", parents=[common], help="install or reuse an IPA and run it with on-demand services")
@@ -1425,7 +1449,7 @@ def main(argv=None):
                    local_pasteboard=cli.local_pasteboard, isolated_pasteboard=cli.isolated_pasteboard,
                    use_saved_pasteboard=not cli.no_pasteboard, expected_version=expected_version,
                    original_notifyd=cli.original_notifyd, service_trace=cli.trace_services,
-                   auto_group=cli.action == "open" and not cli.no_auto_group and cli.host is None,
+                   auto_group=cli.host is None and (not cli.no_auto_group if cli.action == "open" else cli.auto_group),
                    close_after_frame=cli.close_after_frame, metal_frames_only=cli.metal_frames_only,
                    display=cli.display, frame=cli.frame, trace=cli.trace, timeout_ms=cli.timeout_ms,
                    instruction_limit=cli.instruction_limit, tap=cli.steps,

@@ -2,7 +2,7 @@
 
 点击启动器左上角的 Logo，可预览并切换笑脸窗口（默认）、复古电脑、活力手机和蓝绿立方。选择保存在当前用户配置的 `Launcher/logo.txt` 中，重启后仍生效。窗口图标跟随选择，资源管理器中的程序图标固定使用笑脸窗口。构建脚本会从项目原图生成 16 至 256 像素的多尺寸 ICO。
 
-在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、.NET 10 SDK、Visual Studio 2026 Build Tools（含 MSBuild、Windows SDK 和 AppxPackage 资源生成任务）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
+在 Windows 10 22H2 x64 上使用 WinUI 3。构建需要 PowerShell 7.3+、.NET 10 SDK、Visual Studio 2026 Build Tools（含 Windows SDK 和 C++ 工具）、Git、uv，以及[系统模式的本机工具链](../docs/ios-system-mode.md#1-构建图形宿主)。在项目根目录运行以下命令。
 
 ```powershell
 # 首次准备系统图形后端。已有 wsm_reims.dll 或外部 WSM_REIMS_DLL 时可跳过。
@@ -26,6 +26,8 @@
 
 - **系统模式** 通过 `wsapple.ps1 ios --boot` 打开 iNT 窗口。使用默认 iDroid 策略、独立数据卷、390×844@3、192 进程上限、关闭网络及 6 倍客体时钟分频。主屏幕与交互取决于宿主、固件和图形后端。关闭 iNT 系统窗口即可结束会话。
 - **应用模式** 使用 `ipa.py` 的安装目录和版本检查。可以安装、按名称或标识符搜索、更新、启动及卸载 IPA。运行中再次启动会尝试唤回窗口。卸载保留应用与数据的归档，路径会显示在窗口下方。只安装可信应用。
+- 启动器用当前安装版本的声明选择应用组。仅有一个有效应用组时使用应用私有目录，多个组时保留手动选择，不自动共享其他应用的数据。
+- 窗口按 iPhone 的支持方向和首选方向打开，并随连续提交的画面转向。命令行使用 `ipa.py run --window --auto-uikit --auto-group --display auto --sysroot <目录> -- <标识符>` 可复用此行为。显式指定分辨率时保持固定窗口方向。
 - 默认复用 iNT Manager 的 `library.json` 中的应用库，未配置时使用 `%LOCALAPPDATA%\iUWP\Apps`。系统选择保存在 `Launcher\system.txt`，下载位置在 `Launcher\storage.txt`，每个系统路径对应单独的 `Launcher\SystemData` 子目录。可用绝对路径环境变量 `INT_MANAGER_PROFILE` 隔离上述配置与应用库。
 
 ## 验证

@@ -175,6 +175,7 @@ struct Mounts {
     std::map<std::string, std::string> spawnHelpers;
     bool applicationChild = false;
     Display display;
+    bool autoOrient = false;
     Present present;
     PlayAudio playAudio;
     ClearTexture clearTexture;
