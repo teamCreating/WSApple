@@ -214,6 +214,149 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     check(!dual);
 }
 
+static void checkSuspendedWait(const Image& image, Bytes bytes) {
+    using namespace system_process;
+    using namespace std::chrono;
+    struct Probe : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsChildWait() const override { return true; }
+    } memory(image);
+    Table parent;
+    parent.enableIdleExit({}, false, true);
+    auto childMapping = parent.duplicateBootMapping();
+    require(bool(childMapping));
+    auto identity = std::make_unique<IdentityUpdates>();
+    Mounts paths;
+    constexpr auto pid = 324u;
+    paths.systemPid = pid;
+    paths.systemParent = 1;
+    paths.systemIdentity = identity.get();
+    paths.systemService = true;
+    paths.systemChildren = std::make_shared<Table>(std::move(childMapping));
+    auto& peer = *paths.systemChildren;
+    require(parent.publishManagedWorker(pid, GetCurrentProcessId(), false, paths.membership));
+    Process process(memory);
+    process.load(image, bytes, {}, paths);
+    require(!process.isSuspended() && !peer.peerSuspend(pid).error && process.isSuspended());
+    const auto deadline = steady_clock::now() + milliseconds(15);
+    bool timedOut = false;
+    try {
+        process.waitForEvent(steady_clock::time_point::max(), deadline, false);
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()) != "guest reached execution deadline") throw;
+        timedOut = true;
+    }
+    require(timedOut && steady_clock::now() >= deadline && process.isSuspended());
+    // A grant hint reaches the parked scheduler. The unsigned hello fixture
+    // has no approved extension identity, so a hint never authorizes exit.
+    auto event = peer.suspensionEvent(pid);
+    require(bool(event));
+    auto slot = parent.idleSlot(pid);
+    require(slot && !slot->isExtension());
+    slot->store(slot->request, 1);
+    parent.wakeSuspended(pid);
+    process.waitWhileSuspended(steady_clock::now() + seconds(2), true);
+    require(WaitForSingleObject(event.get(), 0) == WAIT_TIMEOUT && process.isSuspended() &&
+            !slot->load(slot->accepted));
+    slot->store(slot->request, 0);
+    require(!peer.peerSuspend(pid).error && !peer.peerResume(pid).error && process.isSuspended());
+    bool resumed = false;
+    std::thread resume([&] {
+        std::this_thread::sleep_for(milliseconds(10));
+        resumed = !peer.peerResume(pid).error;
+    });
+    try {
+        process.waitWhileSuspended(steady_clock::now() + seconds(3), false);
+    } catch (...) {
+        resume.join();
+        throw;
+    }
+    resume.join();
+    require(resumed && !process.isSuspended());
+}
+
+static void checkSuspendedExtensions() {
+    using namespace system_process;
+    using namespace proc_dirty;
+    using Slot = IdleExitSlot;
+    constexpr std::string_view path = "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/MercuryPosterExtension";
+    require(idleExitExtension(path, 0) && idleExitExtension(path, 0x10) && onDemandExtension(path));
+    require(!idleExitExtension(path, 0x20) && !idleExitExtension("/Applications/Foo.app/Foo", 0));
+    require(!idleExitExtension("/a/com.apple.WebKit.WebContent.appex/Engine", 0));
+    require(!idleExitExtension("/a/Helper.appex/SpringBoard", 0));
+    require(!onDemandExtension("/a/PhotosPosterProvider.appex/PhotosPosterProvider"));
+    constexpr auto ram = 16ull << 30;
+    const auto normal = IdleExitPolicy::select(90000, 0, 120, ram);
+    const auto pressure = IdleExitPolicy::select(90000, 0, 150, ram, 20, 45, true);
+    const auto severe = IdleExitPolicy::select(30000, 0, 150, ram, 5, 0, true);
+    require(normal.budget == 2 && normal.minimumMs == 120000);
+    require(!normal.extensions(ram, 35, 50, 40).extra && !normal.extensions(ram, 34, 24, 32).extra);
+    require(normal.extensions(ram, 34, 25, 17).extra == 1);
+    require(pressure.extensions(ram, 20, 45, 24).extra == 8 && pressure.extensions(ram, 20, 45, 24).shared == 4);
+    require(pressure.extensions(ram, 20, 45, 9).shared == 1);
+    require(severe.extensions(ram, 5, 0, 1).shared == 16 && !severe.extensions(ram, 5, 0, 1).extra);
+    require(!normal.extensions(ram, 11, 0, 0).onDemandOnly && normal.extensions(ram, 11, 0, 0).extra == 8);
+    require(normal.extensions(4ull << 30, 15, 0, 0).onDemandOnly && normal.extensions(4ull << 30, 15, 0, 0).extra == 8);
+
+    BootWorkers workers{};
+    auto memory = std::make_unique<BootMemory>();
+    Mounts::Membership spawn;
+    spawn.jetsamPriority = 30;
+    constexpr uint32_t pid = 324;
+    // APP_DEFAULT starts as UI focal. RunningBoard changes the role later.
+    require(workers.publish(pid, GetCurrentProcessId(), spawn_abi::uiFocal));
+    require(!workers.publishJetsam(*memory, pid, spawn).error);
+    auto slot = workers.idleSlot(pid);
+    require(slot != nullptr);
+    slot->begin(path, 1, true);
+    require(workers.role(pid).value == spawn_abi::uiFocal && workers.protectedRole(*slot, pid));
+    require(!workers.role(pid, 6).error && !workers.suspend(pid).error);
+    require(!slot->candidate(500000, normal, 0));
+    require(slot->update(pid, Slot::managed, Slot::managed, 3));
+    require(!slot->candidate(500000, normal, 0)); // managed alone cannot imply idle
+    require(!workers.setPriority(*memory, pid, 40, 0, true).error && workers.protectedRole(*slot, pid));
+    require(!workers.resume(pid).error && !workers.role(pid, spawn_abi::uiFocal).error);
+    require(!workers.setPriority(*memory, pid, 0, 0, true).error && !workers.suspend(pid).error);
+    for (uint32_t role : {1u, 2u, 7u, 0u}) {
+        require(!workers.role(pid, role).error && workers.protectedRole(*slot, pid));
+        require(!slot->candidate(GetTickCount64() + 500000, normal, 0));
+    }
+    for (uint32_t role : {3u, 4u, 5u, 6u})
+        require(!workers.role(pid, role).error && !workers.protectedRole(*slot, pid));
+    const auto start = std::max(slot->idleSince, slot->heldSince);
+    require(start && !slot->candidate(start + 119999, normal, 0));
+    require(slot->candidate(start + 120000, normal, 0) == start);
+    require(slot->grant(start, start + 120000));
+    require(!workers.role(pid, 1).error && !workers.role(pid, 6).error);
+    require(!slot->accept(start + 120001, pid, 0, false, true)); // foreground revoked the grant
+    const auto renewed = std::max(slot->idleSince, slot->heldSince);
+    require(slot->grant(renewed, renewed + 130000));
+    require(slot->setHeld(pid, false, renewed + 130001));
+    require(!slot->accept(renewed + 130002, pid, 0, false, true)); // resume cancelled the grant
+    require(slot->setHeld(pid, true, renewed + 130003));
+    const auto again = renewed + 130003;
+    require(!slot->candidate(again + 9999, severe, 0));
+    require(slot->candidate(again + 10000, severe, 0) == again);
+    require(!slot->candidate(again + 10000, severe, tracked));
+    slot->transition(tracked, again + 10001);
+    const auto deferred = tracked | (defer << policyShift);
+    require(!slot->candidate(again + 30000, severe, deferred));
+    require(slot->candidate(again + 30001, severe, deferred) == again + 10001);
+    require(slot->grant(again + 10001, again + 30001, deferred));
+    require(!slot->accept(again + 30002, pid, deferred | dirty, false, true));
+    require(slot->update(pid, Slot::elevated, Slot::elevated, again + 30003));
+    require(!slot->candidate(again + 50000, severe, tracked));
+    require(slot->update(pid, Slot::elevated, 0, again + 50001));
+    require(slot->grant(again + 50001, again + 60001, tracked));
+    require(!slot->accept(again + 60002, pid, tracked, false)); // only while parked
+    require(slot->grant(again + 50001, again + 70001, tracked));
+    require(slot->accept(again + 70002, pid, tracked, false, true));
+    require(!slot->setHeld(pid, false, again + 70003)); // exit won the CAS
+    require(workers.role(pid, spawn_abi::uiFocal).error);
+    workers.retire(pid);
+    require(!slot->setHeld(pid, true, again + 70004) && !slot->isExtension() && !slot->heldSince);
+}
+
 static void checkJetsamMetadata() {
     using namespace system_process;
     constexpr auto large = 16ull << 30;
@@ -271,6 +414,8 @@ static void checkJetsamMetadata() {
 }
 
 static void checkAllMemoryLimits(const Image& image, Bytes bytes) {
+    checkSuspendedWait(image, bytes);
+    checkSuspendedExtensions();
     checkJetsamMetadata();
     for (bool pageIn : {false, true}) {
         for (bool dual : {false, true}) {

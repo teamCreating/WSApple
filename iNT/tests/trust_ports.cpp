@@ -1236,6 +1236,53 @@ static int mobileFramebuffer() {
     panel[pool] ^= 1;
     panel[flag] = 0x0b000002;
     CHECK(!layout());
+    // 24C69 CoreVideo, including the memory-region hint seen on the
+    // 293 x 633 Mercury snapshot. References count keys and arrays too.
+    panel = {0xd3, 0x81000010};
+    intField("IOSurfaceElementWidth", 1);
+    intField("IOSurfaceOffset", 0);
+    keyField("IOSurfacePlaneComponentNames");
+    auto namesAt = panel.size();
+    panel.insert(panel.end(), {0x02000004, 0x04000020, 4, 0, 0x04000020, 3, 0,
+                               0x04000020, 2, 0, 0x8c000002});
+    intField("IOSurfaceAllocSize", 778304);
+    auto allocAt = panel.size() - 2;
+    keyField("IOSurfaceBytesPerElement");
+    panel.push_back(0x0c000007);
+    keyField("IOSurfacePlaneComponentBitDepths");
+    auto depthsAt = panel.size();
+    panel.insert(panel.end(), {0x02000004, 0x04000020, 8, 0, 0x0c00000f, 0x0c00000f, 0x8c00000f});
+    intField("IOSurfaceBytesPerRow", 1216);
+    intField("IOSurfaceWidth", 293);
+    intField("IOSurfacePixelFormat", iuwp::surfaceBGRA);
+    auto formatAt = panel.size() - 2;
+    keyField("IOSurfaceMemoryRegion");
+    textField(0x09000000, "PurpleGfxMem");
+    keyField("IOSurfacePlaneComponentRanges");
+    auto rangesAt = panel.size();
+    panel.insert(panel.end(), {0x02000004, 0x0c000002, 0x0c000002, 0x0c000002, 0x8c000002});
+    keyField("IOSurfaceName");
+    textField(0x09000000, "CoreVideo");
+    intField("IOSurfaceHeight", 633);
+    keyField("IOSurfaceSubsampling");
+    panel.push_back(0x0c000002);
+    auto subAt = panel.size() - 1;
+    keyField("IOSurfaceNonPurgeable");
+    panel.push_back(0x0b000001);
+    keyField("IOSurfaceElementHeight");
+    panel.push_back(0x8c000002);
+    const iuwp::IOSurfaceLayout thumbnail{293, 633, 1216, 0, iuwp::surfaceBGRA, 778304, 4};
+    CHECK(panel.size() * 4 == 676 && layout() == thumbnail);
+    auto reject = [&](size_t i, uint32_t value) {
+        auto original = std::exchange(panel[i], value);
+        bool rejected = !layout();
+        panel[i] = original;
+        return rejected;
+    };
+    CHECK(reject(namesAt, 0x02000003) && reject(namesAt + 2, 1) && reject(namesAt + 10, 0x0c000002));
+    CHECK(reject(depthsAt + 2, 10) && reject(depthsAt + 4, 0x0c000010) &&
+          reject(rangesAt + 1, 0x0c000004) && reject(subAt, 0x0c000007));
+    CHECK(reject(allocAt, 1216 * 633 - 1) && reject(formatAt, iuwp::surfaceW30R));
     // IconServices requests ordinary, unprotected BGRA icon storage.
     panel = {0xd3, 0x81000009};
     intField("IOSurfaceCacheMode", 0); intField("IOSurfaceWidth", 192);
@@ -4378,6 +4425,58 @@ static int bootClockTests() {
     return 0;
 }
 
+// This helper is another Windows process, not another thread in the test.
+// Only the boot key is passed. The child must open its own kernel handles.
+static int suspensionReceiver(std::string_view key) {
+    iuwp::system_process::BootWorkers workers{};
+    CHECK(key.size() == workers.waitKey.size() - 1);
+    std::copy(key.begin(), key.end(), workers.waitKey.begin());
+    auto event = workers.suspensionEvent(7);
+    auto ready = workers.suspensionEvent(8);
+    CHECK(event && ready && SetEvent(ready.get()));
+    CHECK(WaitForSingleObject(event.get(), 10000) == WAIT_OBJECT_0);
+    return 0;
+}
+
+static int suspensionEvents() {
+    using namespace iuwp::system_process;
+    BootWorkers workers{};
+    workers.waitKey = BootSession::create().uuid;
+    auto ready = workers.suspensionEvent(8);
+    wchar_t path[32768];
+    auto n = GetModuleFileNameW(nullptr, path, std::size(path));
+    CHECK(ready && n && n < std::size(path));
+    auto command = std::wstring(L"\"") + path + L"\" --suspension-receiver " +
+                   std::wstring(workers.waitKey.begin(), workers.waitKey.end() - 1);
+    STARTUPINFOW si{sizeof(si)};
+    PROCESS_INFORMATION pi{};
+    CHECK(CreateProcessW(path, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                         nullptr, nullptr, &si, &pi));
+    Handle process(pi.hProcess), thread(pi.hThread);
+    CHECK(workers.publish(7, pi.dwProcessId));
+    CHECK(!workers.suspend(7).error && !workers.suspend(7).error);
+    CHECK(WaitForSingleObject(ready.get(), 10000) == WAIT_OBJECT_0);
+    CHECK(!workers.resume(7).error && *workers.suspendCounter(7) == 1);
+    BootWorkers unrelated{};
+    unrelated.waitKey = BootSession::create().uuid;
+    unrelated.wakeSuspended(7);
+    CHECK(WaitForSingleObject(process.get(), 60) == WAIT_TIMEOUT);
+    CHECK(!workers.resume(7).error && *workers.suspendCounter(7) == 0);
+    CHECK(WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0);
+    DWORD status = 0;
+    CHECK(GetExitCodeProcess(process.get(), &status) && !status);
+    workers.retire(7);
+    auto wait = workers.suspensionEvent(9);
+    CHECK(wait && workers.publish(9, GetCurrentProcessId()) && !workers.suspend(9).error);
+    workers.wakeSuspended(9); // grant just before entering the kernel wait
+    CHECK(WaitForSingleObject(wait.get(), 0) == WAIT_OBJECT_0 && *workers.suspendCounter(9) == 1);
+    CHECK(WaitForSingleObject(wait.get(), 0) == WAIT_TIMEOUT);
+    CHECK(!workers.resume(9).error && WaitForSingleObject(wait.get(), 0) == WAIT_OBJECT_0);
+    CHECK(!workers.resume(9).error && WaitForSingleObject(wait.get(), 0) == WAIT_TIMEOUT);
+    workers.retire(9);
+    return 0;
+}
+
 static int bootWorkerLifecycle() {
     iuwp::system_process::BootWorkers workers{};
     const DWORD selfWinPid = GetCurrentProcessId();
@@ -4417,6 +4516,8 @@ static int bootWorkerLifecycle() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--suspension-receiver") return suspensionReceiver(argv[2]);
+    if (argc == 2 && std::string_view(argv[1]) == "--suspension") return bootWorkerLifecycle() || suspensionEvents();
     if (argc == 2 && std::string_view(argv[1]) == "--boot-statuses") return bootStatuses();
     if (argc == 2 && std::string_view(argv[1]) == "--service-bootstrap")
         return serviceBootstrapAlias() || bootSendWait(true) || bootSendWait() || bootConnectionBinding() || bootTaskNames() ||
@@ -4424,6 +4525,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--hybrid-notify") return hybridNotificationRight();
     CHECK(!bootClockTests());
     CHECK(!bootWorkerLifecycle());
+    CHECK(!suspensionEvents());
     CHECK(!serviceThrottleAttributes());
     CHECK(!localPortReferences());
     CHECK(!localSendOnceDescriptors());

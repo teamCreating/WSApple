@@ -1601,8 +1601,7 @@ class Process {
         std::memcpy(&attr, input.data(), sizeof attr);
         policy = abi::readPolicy(input);
         policy.replace = (attr.flags & abi::setExec) != 0;
-        policy.systemExtension = !policy.replace && policy.systemService() && policy.processType == abi::appDefault &&
-                        !policy.crashBehavior && codesign::systemExtension(path);
+        system_process::classifySystemLaunch(policy, path);
         // chronod's non-UI widgets have no application launch type.
         // Only the mobile proxy with an explicit bootstrap action and MAC
         // constraints may replace itself with a registered widget image.
@@ -1676,9 +1675,9 @@ class Process {
             if (!canSetSystemSpawnPolicy()) return {EPERM_, true};
             auto role = input.subspan(0x58, sizeof(uint32_t));
             auto requested = field<uint32_t>(role.data());
-            if (requested && requested != abi::uiFocal) return {ENOTSUP_, true};
-            // The default iOS role for APP_DEFAULT is foreground too.
-            state.foregroundApplication = 1;
+            if (policy.backgroundScene ? !abi::backgroundSceneRole(requested) :
+                requested && requested != abi::uiFocal) return {ENOTSUP_, true};
+            state.foregroundApplication = !policy.backgroundScene;
             if (!policy.systemApplication()) std::ranges::fill(role, 0);
         }
         // Type-3 SETEXEC from xpcproxy carries the app's role, thread
@@ -4360,6 +4359,42 @@ public:
     bool isSuspended() const noexcept {
         return suspendCounter && std::atomic_ref(*suspendCounter).load() > 0;
     }
+    // Suspended workers do not enter the normal IPC idle path. Wake only to
+    // revalidate the grant here, without resuming any guest instructions.
+    void acceptSuspendedIdleExit() {
+        if (!idleExit || !idleExit->load(idleExit->request) || !idleExit->isExtension()) return;
+        const bool protect = !isSuspended() || children->protectedRole(*idleExit, ports.selfPid) ||
+            children->hasChildren() || children->awaitingCriticalExit() || awaitingService();
+        if (idleExit->accept(GetTickCount64(), ports.selfPid, std::atomic_ref(*dirtyStatus).load(), protect, true))
+            throw system_process::SignaledExit(system_process::GuestSignal::kill, false,
+                "idle-exit pid=" + std::to_string(ports.selfPid) + " path=" + executablePath);
+    }
+    void waitWhileSuspended(std::chrono::steady_clock::time_point deadline, bool cancellable) {
+        using namespace std::chrono;
+        if (!isSuspended()) return;
+        // Register first, then recheck both persistent predicates. A resume
+        // or grant before CreateEvent is visible even if no handle existed.
+        auto event = children->suspensionEvent(ports.selfPid);
+        if (!event) throw std::runtime_error("cannot create worker suspension event");
+        while (isSuspended()) {
+            const auto now = steady_clock::now();
+            if (now >= deadline) throw std::runtime_error("guest reached execution deadline");
+            if (auto fatal = criticalChildExit()) throw fatal->failure();
+            acceptSuspendedIdleExit();
+            // System workers are supervised by their Job and have no cancel
+            // callback. Only a callback-only embedder needs a bounded return.
+            auto until = cancellable ? std::min(deadline, now + milliseconds(25)) : deadline;
+            if (children->awaitingCriticalExit()) {
+                children->idleUntil(until, event.get());
+            } else {
+                const auto timeout = until == steady_clock::time_point::max() ? INFINITE :
+                    DWORD(std::min<int64_t>(ceil<milliseconds>(until - now).count(), INFINITE - 1));
+                if (WaitForSingleObject(event.get(), timeout) == WAIT_FAILED)
+                    throw std::runtime_error("worker suspension wait failed");
+            }
+            if (cancellable) return;
+        }
+    }
     // Only idle CPUs sleep here. A service reply may arrive sooner than
     // either the next guest timer or the process execution deadline.
     void waitForEvent(std::chrono::steady_clock::time_point next,
@@ -4375,11 +4410,7 @@ public:
             idleWorkingSet.onWait(now, ports.trace, children->limit() > 176, ports.bootRequests());
             now = steady_clock::now();
         }
-        if (isSuspended()) {
-            if (now >= deadline) throw std::runtime_error("guest wait exceeds execution budget");
-            std::this_thread::sleep_until(std::min(deadline, now + milliseconds(10)));
-            return;
-        }
+        if (isSuspended()) return waitWhileSuspended(deadline, cancellable);
         if (!awaitingCritical && next == steady_clock::time_point::max())
             throw std::runtime_error("no runnable guest threads");
         if (now >= deadline || (!cancellable && !awaitingCritical && !awaitingService() && next >= deadline))
@@ -4781,11 +4812,16 @@ public:
                             jetsamSlot = slot;
                             slot->publishActivity(ports.selfPid, dirtyStatus ? std::atomic_ref(*dirtyStatus).load() : 0);
                         }
-                        if (dirtyStatus && paths.systemService && !paths.signing.serviceProxy &&
-                            !foregroundApplication && paths.bootTrust && paths.systemBootstrap &&
+                        const bool extension = advisoryJetsam && (paths.systemService || paths.systemWidget) &&
+                            system_process::idleExitExtension(executablePath, paths.membership.jetsamRelaunchHint);
+                        // APP_DEFAULT extensions start foreground. Register
+                        // their image now and use the live role at each grant.
+                        if (dirtyStatus && !paths.signing.serviceProxy &&
+                            (extension || !foregroundApplication) && paths.bootTrust && paths.systemBootstrap &&
                             (paths.signing.flags & codesign::bootStatusPlatform) &&
-                            system_process::idleExitDaemon(executablePath, paths.membership.jetsamRelaunchHint)) {
-                            slot->begin(executablePath, GetTickCount64());
+                            (extension || (paths.systemService &&
+                                system_process::idleExitDaemon(executablePath, paths.membership.jetsamRelaunchHint)))) {
+                            slot->begin(executablePath, GetTickCount64(), extension);
                             idleExit = slot;
                         }
                     }

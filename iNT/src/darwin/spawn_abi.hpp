@@ -149,17 +149,22 @@ constexpr uint32_t appDefault = 0x100, appNonUi = 0x200;
 constexpr uint32_t daemonInteractive = 0x400, daemonBackground = 0x500, daemonAdaptive = 0x600;
 // XNU bsd/sys/resource_private.h.
 // PRIO_DARWIN_ROLE values from bsd/sys/resource_private.h, not Mach task_role_t.
-constexpr uint32_t darwinRole = 6, uiFocal = 1, userInitiatedRole = 7;
+constexpr uint32_t darwinRole = 6, uiFocal = 1, nonUiRole = 3, backgroundRole = 4, userInitiatedRole = 7;
+inline bool backgroundSceneRole(uint32_t role) { return role == nonUiRole || role == backgroundRole; }
 
 struct Policy {
     uint32_t processType = 0, crashBehavior = 0, taskSecurity = 0;
     uint8_t launchType = 0;
     bool replace = false;
     std::string signingIdentifier{}, container{};
-    bool systemExtension = false, proxyWidget = false;
+    bool systemExtension = false, proxyWidget = false, backgroundScene = false;
     bool plugin() const { return systemExtension || proxyWidget; }
 
     bool systemService() const { return launchType == systemServiceLaunch; }
+    bool nonUiExtension() const {
+        return systemExtension && systemService() && processType == appNonUi && !replace &&
+               !taskSecurity && !crashBehavior;
+    }
     bool daemonScheduling() const {
         return processType == daemonInteractive || processType == daemonBackground || processType == daemonAdaptive;
     }
@@ -180,8 +185,10 @@ struct Policy {
         // Interactive early boot helpers execute synchronously with launchd.
         // Mach importance propagation across services is still unsupported.
         if (processType == appDefault || (systemService() && daemonScheduling())) return nullptr;
-        // launchd uses APP_NONUI to start xpcproxy for widget requests.
-        // No foreground role or permission to exec an extension follows.
+        // Direct non-UI ExtensionKit launches are checked against the
+        // signed provider and plugin container before this final gate.
+        if (nonUiExtension()) return nullptr;
+        // xpcproxy may also start as APP_NONUI for widget requests.
         if (processType == appNonUi && verifiedProxy && systemService() && !replace &&
             !taskSecurity && !crashBehavior) return nullptr;
         if (processType) return "process-type";
@@ -247,11 +254,15 @@ inline LimitResult takeManagedLimits(std::span<uint8_t> input, const Policy& pol
         // No CPU monitor interval. Retain the worker's execution budget.
         take(0x28);
     }
-    if (policy.processType == appDefault || policy.replace) {
+    if (policy.processType == appDefault || policy.replace || policy.nonUiExtension()) {
         limits.role = take(0x58);
         limits.threadLimit = take(0x5c);
-        if (limits.role > 1)
-            return LimitResult::unsupported;
+        if (policy.nonUiExtension()) {
+            if (limits.role && limits.role != nonUiRole) return LimitResult::unsupported;
+            limits.role = nonUiRole;
+        } else if (policy.backgroundScene && policy.systemApplication()) {
+            if (!backgroundSceneRole(limits.role)) return LimitResult::unsupported;
+        } else if (limits.role > uiFocal) return LimitResult::unsupported;
     }
     if (input.size() == ios27AttributeBytes) {
         limits.portSoftLimit = take(0x84);

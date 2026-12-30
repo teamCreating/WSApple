@@ -1019,9 +1019,9 @@ public:
                 if (closing()) return 0;
                 while (process.isSuspended()) {
                     if (closing()) return 0;
-                    if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
-                    std::this_thread::sleep_for(milliseconds(10));
+                    process.waitWhileSuspended(deadline, bool(cancelled));
                 }
+                if (closing()) return 0;
                 if (steady_clock::now() >= deadline) throw std::runtime_error("guest reached execution deadline");
                 if (timed) cpuTiming.emuStart = ns();
                 auto result = uc_emu_start(uc, pc, returnPC, 0, 0);

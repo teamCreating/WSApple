@@ -242,6 +242,7 @@ static bool checkSystemApplications() {
         signedApp.identity.derEntitlementsError = 0;
         signedApp.identity.derEntitlements = app.requiresContainer
             ? makeDerBooleanBlob(containerRequiredEntitlement, true)
+            : app.executable == spotlightPath ? makeDerBooleanBlob(noContainerEntitlement, true)
             : app.widgetRenderer ? makeDerBooleanBlob(widgetRendererEntitlement, true)
             : std::vector<uint8_t>{1};
         signedApp.member = StaticTrustEntry{2, 0, 14};
@@ -253,10 +254,14 @@ static bool checkSystemApplications() {
         if (!allowed() || signedApp.allowsSystemService(1) ||
             signedApp.allowsSystemApplication(app.executable, 2) ||
             signedApp.allowsSystemApplication(app.executable, 2, validContainer, app.identifier) ||
-            signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1) ||
+            (app.executable != spotlightPath && signedApp.allowsSystemApplication(spotlightPath, 1)) ||
             signedApp.allowsSystemApplication("/Applications/Spotlight.app/Spotlight", 1,
                                               validContainer, "com.apple.Spotlight")) return false;
-        if (!app.requiresContainer) {
+        if (app.executable == spotlightPath) {
+            if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
+                signedApp.allowsSystemApplication(app.executable, 1, "", "com.apple.other") ||
+                signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier)) return false;
+        } else if (!app.requiresContainer) {
             // A supplied data container still needs a matching identifier.
             if (!signedApp.allowsSystemApplication(app.executable, 1, "", "") ||
                 !signedApp.allowsSystemApplication(app.executable, 1, validContainer, app.identifier) ||
@@ -298,7 +303,7 @@ static bool checkSystemApplications() {
     const auto* phoneEntry = systemApplication(phonePath);
     if (!setup || setup->requiresContainer || !prefs || prefs->requiresContainer ||
         !phoneEntry || !phoneEntry->requiresContainer ||
-        systemApplication("/Applications/Spotlight.app/Spotlight") != nullptr) return false;
+        !systemApplication(spotlightPath) || systemApplication(spotlightPath)->requiresContainer) return false;
     {
         BootSigning phone{};
         phone.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
@@ -321,7 +326,7 @@ static bool checkSystemApplications() {
             withDer(makeDerBooleanBlob(containerRequiredEntitlement, false)) ||
             withDer(makeDerBooleanBlob("com.apple.private.security.no-sandbox", true))) return false;
     }
-    // Verify Spotlight and arbitrary category-14 images stay strictly rejected even with container-required=true.
+    // Spotlight's pinned identity still needs no-container in its signed DER.
     {
         BootSigning spotlight{};
         spotlight.identity.flags = bootStatusPlatform | bootStatusValid | bootStatusSigned;
@@ -337,6 +342,62 @@ static bool checkSystemApplications() {
             spotlight.allowsSystemService(1)) return false;
     }
     return true;
+}
+
+static bool checkBackgroundLaunches() {
+    using namespace iuwp;
+    using namespace iuwp::spawn_abi;
+    using namespace iuwp::system_process;
+    // 24C69 launchd: Spotlight uses APP_DEFAULT with an explicit Darwin
+    // role. Control Center launches signed ExtensionKit providers directly.
+    auto accepts = [](std::string_view path, bool extension, uint8_t role) {
+        std::array<uint8_t, ios27AttributeBytes> bytes{};
+        bytes[0x25] = extension ? 2 : 1;
+        bytes[0x28] = 0xfe;
+        bytes[0x40] = extension ? 0x0c : 0;
+        bytes[0x41] = 0x80;
+        bytes[0x44] = 30;
+        bytes[0x48] = extension ? 30 : 44;
+        bytes[0x49] = extension ? 0 : 1;
+        bytes[0x4c] = extension ? 30 : 60;
+        bytes[0x58] = role;
+        bytes[0x5c] = 32;
+        bytes[0xa8] = extension ? systemServiceLaunch : applicationLaunch;
+        auto policy = readPolicy(bytes);
+        classifySystemLaunch(policy, path);
+        if (policy.unsupportedBehavior() || policy.plugin() != extension) return false;
+        Mounts::Membership limits{};
+        if (takeManagedLimits(bytes, policy, limits, 0, false) != LimitResult::ok ||
+            !defaultExtensions(bytes, policy) || limits.jetsamPriority != 30 ||
+            limits.memoryLimitMB != (extension ? 30 : 300) || limits.inactiveMemoryLimitMB != (extension ? 0 : 60) ||
+            limits.activeLimitFatal != extension || limits.inactiveLimitFatal != extension ||
+            limits.threadLimit != 32 || limits.role != (extension ? nonUiRole : role) ||
+            !validSystemLaunchRole(path, extension, false, limits.role) ||
+            validSystemLaunchRole(path, extension, true, limits.role)) return false;
+        BootWorkers workers{};
+        if (!workers.publish(10, GetCurrentProcessId(), limits.role)) return false;
+        auto observed = workers.role(10);
+        return !observed.error && observed.value == limits.role;
+    };
+    for (uint8_t role = 0; role <= userInitiatedRole; ++role) {
+        if (accepts(codesign::spotlightPath, false, role) != (role == 3 || role == 4)) return false;
+        if (validSystemLaunchRole("/Applications/Setup.app/Setup", false, false, role)) return false;
+    }
+    unsigned controls = 0;
+    for (const auto& provider : codesign::systemExtensions) {
+        auto path = std::string(codesign::extensionRoot) +
+            std::string(provider.cryptexBundle.empty() ? provider.executable : provider.cryptexBundle) +
+            ".appex/" + std::string(provider.executable);
+        if (accepts(path, true, 0) != provider.nonUi) return false;
+        if (!provider.nonUi) continue;
+        ++controls;
+        if (accepts(path, true, uiFocal) || accepts(path, true, backgroundRole) ||
+            accepts(path + ".old", true, 0) || validSystemLaunchRole(path, true, true, uiFocal)) return false;
+        Policy asUi{appDefault, 0, 0, systemServiceLaunch};
+        classifySystemLaunch(asUi, path);
+        if (asUi.plugin()) return false;
+    }
+    return controls == 4;
 }
 
 static bool checkApplicationContainerMetadataVerification() {
@@ -2155,7 +2216,7 @@ static int verifySystemExtensions(std::filesystem::path root, std::filesystem::p
     auto cache = codesign::BootTrust::open(root);
     if (!cache->matchesSystemLaunchProfile()) return 43;
     for (const auto& provider : codesign::systemExtensions) {
-        if (postersOnly && !provider.cryptexBundle.empty()) continue;
+        if (postersOnly && (!provider.cryptexBundle.empty() || provider.nonUi)) continue;
         std::string name(provider.executable);
         std::string bundle = provider.cryptexBundle.empty() ? name : std::string(provider.cryptexBundle);
         std::string guest = std::string(codesign::extensionRoot) + bundle + ".appex/" + name;
@@ -2370,6 +2431,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!checkPanelButton()) return 21;
     if (!checkSpawnPolicyLayout()) return 22;
     if (!checkSystemApplications()) return 23;
+    if (!checkBackgroundLaunches()) return 71;
     if (!checkTccSandbox()) return 42;
     if (!checkApplicationContainer()) return 24;
     if (!checkApplicationContainerMetadataVerification()) return 28;
@@ -2383,6 +2445,16 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 3 && std::wstring_view(argv[1]) == L"--widget-renderers")
         return verifyWidgetRenderers(argv[2]);
+    if (argc == 3 && std::wstring_view(argv[1]) == L"--spotlight") {
+        using namespace iuwp;
+        auto root = std::filesystem::canonical(argv[2]);
+        auto cache = codesign::BootTrust::open(root);
+        auto path = codesign::spotlightPath;
+        auto bytes = readImage(root / path.substr(1));
+        auto checked = codesign::bootSigning(parse(bytes, LoadMode::dynamic), bytes, cache.get(), path, root);
+        return cache->matchesSystemLaunchProfile() && checked.allowsSystemApplication(path, 1, "", "") &&
+               !checked.allowsSystemService(1) ? 0 : 72;
+    }
     if (argc == 4 && (std::wstring_view(argv[1]) == L"--poster-providers" ||
                       std::wstring_view(argv[1]) == L"--system-extensions"))
         return verifySystemExtensions(argv[2], argv[3], std::wstring_view(argv[1]) == L"--poster-providers");

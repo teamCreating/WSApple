@@ -400,25 +400,10 @@ static _Bool makeLayout(TextureLayout *l, MTLTextureDescriptor *desc) {
     return 1;
 }
 
-// Layout queries precede resource creation. Snapshot only the geometry,
-// without allocating pixels or retaining a mutable descriptor.
-@interface IUWPGPUTextureLayout : NSObject {
-@public
-    SizeAndAlign allocation;
-    Size granularity;
-}
-@end
-@implementation IUWPGPUTextureLayout
-TRACE_MISSING_SELECTOR
-- (UInt)size { return allocation.size; }
-- (UInt)alignment { return allocation.align; }
-- (Size)copyGranularity { return granularity; }
-@end
-
 @interface IUWPGPUTexture : NSObject {
 @public
     uint8_t *pixels;
-    IUWPGPUBuffer *backing, *heapStorage;
+    IUWPGPUBuffer *backing, *heapStorage, *imported;
     IUWPGPUTexture *parent;
     UInt parentLevel;
     void *surface;
@@ -547,9 +532,9 @@ static id bufferTexture(id buffer, MTLTextureDescriptor *desc, UInt offset, UInt
 }
 
 typedef struct { uint8_t *start; UInt row, image; } TextureSpan;
-static _Bool textureRegion(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s) {
-    if (!t || t->layout.type == textureMS || slice >= t->layout.slices || level >= t->layout.count) return 0;
-    const TextureLevel *m = &t->layout.level[level];
+static _Bool textureRegion(const TextureLayout *l, UInt slice, UInt level, Origin o, Size s) {
+    if (l->type == textureMS || slice >= l->slices || level >= l->count) return 0;
+    const TextureLevel *m = &l->level[level];
     if (!s.width || !s.height || !s.depth || o.x >= m->width || o.y >= m->height || o.z >= m->depth ||
         s.width > m->width - o.x || s.height > m->height - o.y || s.depth > m->depth - o.z) return 0;
     return 1;
@@ -563,10 +548,9 @@ static _Bool ensurePixels(IUWPGPUTexture *t) {
     if (!t->pixels && !t->surface) t->pixels = calloc(t->layout.slices, t->layout.sliceBytes);
     return t->pixels != 0;
 }
-static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
-    if (!t || t->surface || !textureRegion(t, slice, level, o, s)) return 0;
-    const TextureLevel *m = &t->layout.level[level];
-    const TextureLayout *l = &t->layout;
+static _Bool regionOffset(const TextureLayout *l, UInt slice, UInt level, Origin o, Size s, UInt *offset) {
+    if (!textureRegion(l, slice, level, o, s)) return 0;
+    const TextureLevel *m = &l->level[level];
     if (l->blockWidth) {
         if (l->pvrtc && (s.width != m->width || s.height != m->height)) return 0;
         if (o.x % l->blockWidth || o.y % l->blockHeight ||
@@ -575,7 +559,13 @@ static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Si
         o.x /= l->blockWidth;
         o.y /= l->blockHeight;
     }
-    UInt offset = slice * t->layout.sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * t->layout.texel;
+    *offset = slice * l->sliceBytes + m->offset + o.z * m->image + o.y * m->pitch + o.x * l->texel;
+    return 1;
+}
+static _Bool textureSpan(IUWPGPUTexture *t, UInt slice, UInt level, Origin o, Size s, TextureSpan *span) {
+    UInt offset;
+    if (!t || t->surface || !regionOffset(&t->layout, slice, level, o, s, &offset)) return 0;
+    const TextureLevel *m = &t->layout.level[level];
     os_unfair_lock_lock(&t->lock);
     _Bool ready = ensurePixels(t);
     if (ready) *span = (TextureSpan){t->pixels + offset, m->pitch, m->image};
@@ -605,6 +595,61 @@ static void copyRows(TextureSpan from, TextureSpan to, Size s, UInt bytes, _Bool
         }
     }
 }
+
+// ImageIO's pre-twiddled ATX files store these same linear blocks. Freeze
+// geometry at query time. The caller owns the memory, including page padding.
+typedef struct { uint64_t format, version; } LayoutWatermark;
+@interface IUWPGPUTextureLayout : NSObject {
+@public
+    TextureLayout layout;
+    SizeAndAlign allocation;
+}
+@end
+
+static void layoutTransfer(const TextureLayout *l, void *memory, void *linear, UInt offset,
+                           UInt row, UInt image, UInt slice, UInt level, Region r, _Bool read) {
+    UInt start;
+    if (!memory || !linear || offset > SIZE_MAX - (uintptr_t)linear ||
+        l->sliceBytes * l->slices > SIZE_MAX - (uintptr_t)memory ||
+        !regionOffset(l, slice, level, r.origin, r.size, &start)) return;
+    Size blocks = storageSize(l, r.size);
+    UInt bytes = blocks.width * l->texel;
+    if (!linearFits(SIZE_MAX - (uintptr_t)linear - offset, bytes, blocks, row, image)) return;
+    TextureSpan texture = {(uint8_t *)memory + start, l->level[level].pitch, l->level[level].image};
+    TextureSpan external = {(uint8_t *)linear + offset, row, image};
+    if (read) copyRows(texture, external, blocks, bytes, 0);
+    else copyRows(external, texture, blocks, bytes, 0);
+    GPU_TRACE(8, "layout %s level=%lu slice=%lu bytes=%lu rows=%lu\n",
+              read ? "read" : "write", level, slice, bytes, blocks.height);
+}
+
+@implementation IUWPGPUTextureLayout
+TRACE_MISSING_SELECTOR
+- (UInt)size { return allocation.size; }
+- (UInt)alignment { return allocation.align; }
+- (Size)copyGranularity {
+    return layout.blockWidth ? (Size){layout.blockWidth, layout.blockHeight, 1} : (Size){1, 1, 1};
+}
+// A private device identifier for files written with this linear layout.
+- (LayoutWatermark)watermark { return (LayoutWatermark){0x454e494c50575549ull, 1}; } // IUWPLINE
+- (void)initializeTextureMemory:(void *)memory {
+    if (memory && allocation.size <= SIZE_MAX - (uintptr_t)memory) memset(memory, 0, allocation.size);
+}
+- (void)finalizeTextureMemory:(void *)memory {
+    (void)memory; // No deferred swizzle or staging buffer.
+}
+- (void)copyFromLinearBytes:(const void *)bytes linearOffset:(UInt)offset
+          linearBytesPerRow:(UInt)row linearBytesPerImage:(UInt)image
+            toTextureMemory:(void *)memory textureSlice:(UInt)slice textureLevel:(UInt)level
+              textureRegion:(Region)region {
+    layoutTransfer(&layout, memory, (void *)bytes, offset, row, image, slice, level, region, 0);
+}
+- (void)copyFromTextureMemory:(const void *)memory textureSlice:(UInt)slice textureLevel:(UInt)level
+                textureRegion:(Region)region toLinearBytes:(void *)bytes linearOffset:(UInt)offset
+            linearBytesPerRow:(UInt)row linearBytesPerImage:(UInt)image {
+    layoutTransfer(&layout, (void *)memory, bytes, offset, row, image, slice, level, region, 1);
+}
+@end
 
 // Call with the texture locked, or during final release. The Vulkan copy is
 // immutable until a CPU upload, blit, render or purge changes the source.
@@ -676,7 +721,7 @@ static _Bool writeSurfaceColor(IUWPGPUTexture *t, const void *pixels) {
 // bounded one-shot staging buffer and preserve the untouched pixels.
 static void transferSurface(IUWPGPUTexture *t, void *data, UInt row, UInt image, Region region,
                             UInt level, UInt slice, _Bool upload) {
-    if (!data || !t->surface || !t->attachment || !textureRegion(t, slice, level, region.origin, region.size) ||
+    if (!data || !t->surface || !t->attachment || !textureRegion(&t->layout, slice, level, region.origin, region.size) ||
         slice || level || region.size.depth != 1) return;
     UInt bytes = region.size.width * t->layout.texel;
     if (!linearFits(SIZE_MAX - (uintptr_t)data, bytes, region.size, row, image)) return;
@@ -802,7 +847,7 @@ TRACE_MISSING_SELECTOR
     enum { keepCurrent = 1, nonVolatile = 2, volatileContents = 3, empty = 4 };
     os_unfair_lock_lock(&lock);
     UInt previous = purgeState ? purgeState : nonVolatile;
-    if (surface || backing || parent) {
+    if (surface || backing || parent || imported) {
         os_unfair_lock_unlock(&lock);
         return previous;
     }
@@ -821,7 +866,7 @@ TRACE_MISSING_SELECTOR
 }
 - (void)transfer:(void *)data row:(UInt)row image:(UInt)image region:(Region)region
            level:(UInt)level slice:(UInt)slice upload:(_Bool)upload {
-    if (!data) return;
+    if (!data || (upload && imported)) return;
     if (parent) {
         if (!level && !slice) [parent transfer:data row:row image:image region:region
             level:parentLevel slice:0 upload:upload];
@@ -886,6 +931,7 @@ TRACE_MISSING_SELECTOR
     if (parent) [parent release];
     else if (heapStorage) [heapStorage release];
     else if (backing) [backing release];
+    else if (imported) [imported release];
     else free(pixels);
     if (surface) CFRelease(surface);
     [_label release];
@@ -2122,7 +2168,8 @@ static void readAspect(const Transfer *t) {
     TextureSpan from, to;
     if (![src isKindOfClass:[IUWPGPUTexture class]] || ![dst isKindOfClass:[IUWPGPUTexture class]] ||
         src.device != device || dst.device != device || src.pixelFormat != dst.pixelFormat ||
-        dst->parent || !textureSpan(src, slice, level, o, s, &from) || !textureSpan(dst, ds, dl, d, s, &to)) {
+        dst->parent || dst->imported || !textureSpan(src, slice, level, o, s, &from) ||
+        !textureSpan(dst, ds, dl, d, s, &to)) {
         invalid = 1;
         return;
     }
@@ -2135,7 +2182,8 @@ static void readAspect(const Transfer *t) {
       destinationSlice:(UInt)slice destinationLevel:(UInt)level destinationOrigin:(Origin)o options:(UInt)options {
     TextureSpan to;
     if (options || ![dst isKindOfClass:[IUWPGPUTexture class]] || dst.device != device ||
-        dst->parent || !textureSpan(dst, slice, level, o, s, &to) || ![src isKindOfClass:[IUWPGPUBuffer class]] ||
+        dst->parent || dst->imported || !textureSpan(dst, slice, level, o, s, &to) ||
+        ![src isKindOfClass:[IUWPGPUBuffer class]] ||
         src.device != device || offset > src.length) { invalid = 1; return; }
     s = storageSize(&dst->layout, s);
     if (!row && dst->layout.pvrtc) row = s.width * dst->layout.texel;
@@ -2903,13 +2951,16 @@ TRACE_MISSING_SELECTOR
         return 0;
     }
     UInt bytes = l.sliceBytes * l.slices;
-    SizeAndAlign allocation = backed ? [self heapBufferSizeAndAlignWithLength:bytes options:l.storage << 8]
-                                     : (SizeAndAlign){bytes, 16};
+    SizeAndAlign allocation = {bytes, 16};
+    if (backed) allocation = [self heapBufferSizeAndAlignWithLength:bytes options:l.storage << 8];
+    // ATX maps the ASTC payload by page. Ordinary linear textures keep
+    // their packed size, and heap reservations use the heap's allocator.
+    else if (l.blockWidth && !l.pvrtc) allocation = (SizeAndAlign){(bytes + 16383) & ~16383UL, 16384};
     if (!allocation.size) return 0;
     IUWPGPUTextureLayout *layout = [IUWPGPUTextureLayout new];
     if (!layout) return 0;
     layout->allocation = allocation;
-    layout->granularity = l.blockWidth ? (Size){l.blockWidth, l.blockHeight, 1} : (Size){1, 1, 1};
+    layout->layout = l;
     GPU_TRACE(8, "texture layout %lux%lu format=%lu bytes=%lu backed=%d\n",
               desc.width, desc.height, l.format, allocation.size, backed);
     return layout;
@@ -2953,6 +3004,29 @@ TRACE_MISSING_SELECTOR
     buffer.length = length;
     buffer.resourceOptions = options;
     return buffer;
+}
+- (id)newTextureWithBytesNoCopy:(void *)bytes length:(UInt)length descriptor:(MTLTextureDescriptor *)desc
+                    deallocator:(BufferDeallocator)dispose {
+    // QuartzCore can lend a read-only mapping of an ATX file. Keep the
+    // original length for the callback, but sample only the packed image.
+    TextureLayout l = {0};
+    if (!desc || !bytes || !makeLayout(&l, desc) || l.type != texture2D || l.count != 1 ||
+        l.sliceBytes > length || (l.usage & (shaderWrite | renderTarget)) ||
+        l.format == depth32 || l.format == depth32Stencil8) return 0;
+    IUWPGPUTexture *texture = [IUWPGPUTexture new];
+    if (!texture) return 0;
+    texture->imported = [self newBufferWithBytesNoCopy:bytes length:length options:0 deallocator:dispose];
+    if (!texture->imported) {
+        [texture release];
+        return 0;
+    }
+    l.storage = 0;
+    l.usage |= shaderRead;
+    texture->layout = l;
+    texture->pixels = bytes;
+    texture.device = self;
+    GPU_TRACE(8, "import texture %lux%lu format=%lu bytes=%lu\n", texture.width, texture.height, l.format, length);
+    return texture;
 }
 - (id)newCommandQueue {
     IUWPGPUQueue *queue = [IUWPGPUQueue new];

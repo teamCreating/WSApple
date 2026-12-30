@@ -372,7 +372,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
             (state.systemApplicationMetadata == 2 &&
              (!state.systemService || !state.posixCredentials || !state.launchPersona || !state.bootstrapName ||
               !spawn_abi::mobileGroups(state.credentials))) ||
-            (state.systemApplication && (state.systemService || !state.foregroundApplication ||
+            (state.systemApplication && (state.systemService ||
+                (!state.foregroundApplication && !spawn_abi::backgroundSceneRole(state.membership.role)) ||
                 !state.posixCredentials || !state.launchPersona || !state.bootstrapName || argc != 7 ||
                 state.registeredBootstrap > 1 || bool(state.registeredBootstrap) != bool(state.secondaryBootstrap) ||
                 state.credentials.uid != 501 || state.credentials.gid != 501)) ||
@@ -457,6 +458,8 @@ static int runSystemChild(int argc, wchar_t** argv) {
             if (paths.sysroot.empty()) return 125;
             paths.network = NetworkMode(state.networkMode);
             if (state.systemApplicationMetadata) {
+                if (!system_process::validSystemLaunchRole(paths.executableName, state.systemApplicationMetadata == 2,
+                                                         state.foregroundApplication, state.membership.role)) return 125;
                 appContainer = next();
                 appSigningId = next();
                 if (state.systemApplicationMetadata == 2) {

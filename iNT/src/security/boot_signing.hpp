@@ -84,7 +84,7 @@ enum class EmbeddedLaunchPolicy { none, kernelParent, systemServiceFromInit, uns
 // matching non-empty AMFI signing-identifier. App groups and private storage
 // grants (CallHistory, MessagesMetaData, Photos, Voicemail) remain tracked as
 // follow-up in docs/phase5a-apps-inventory.md.
-// Do not infer the same policy for other category-14 images (e.g. Spotlight).
+// Spotlight instead declares no-container and runs as a hidden scene.
 struct SystemApplication {
     std::string_view executable, identifier;
     CdHash hash;
@@ -94,7 +94,11 @@ struct SystemApplication {
 };
 inline constexpr std::string_view widgetRendererEntitlement = "com.apple.chrono.widgetRenderer";
 inline constexpr std::string_view containerRequiredEntitlement = "com.apple.private.security.container-required";
+inline constexpr std::string_view noContainerEntitlement = "com.apple.private.security.no-container";
+inline constexpr std::string_view spotlightPath = "/Applications/Spotlight.app/Spotlight";
 inline constexpr SystemApplication systemApplications[] = {
+    {spotlightPath, "com.apple.Spotlight",
+     {0x9a,0xfd,0x6a,0xc1,0xce,0x9d,0xfd,0x46,0x03,0xb1,0x27,0x35,0xa6,0x07,0x3e,0xa4,0xc3,0xa1,0x87,0x85}},
     {"/Applications/Setup.app/Setup", "com.apple.purplebuddy",
      {0x02,0xfc,0xcc,0xa0,0x7c,0x14,0x2a,0x27,0x58,0x4d,0xf3,0x21,0x12,0x55,0x8b,0x05,0x29,0x0b,0x25,0x51}, false},
     {"/Applications/Preferences.app/Preferences", "com.apple.Preferences",
@@ -208,9 +212,18 @@ struct SystemExtension {
     std::string_view executable, identifier;
     CdHash hash;
     std::string_view cryptexBundle{};
+    bool nonUi = false;
 };
 inline constexpr std::string_view extensionRoot = "/System/Library/ExtensionKit/Extensions/";
 inline constexpr SystemExtension systemExtensions[] = {
+    {"ControlCenterControlsExtension", "com.apple.ControlCenter.ControlCenterControlsExtension",
+     {0x5e,0xa3,0xce,0x8d,0xf9,0xe2,0xf1,0x05,0xd3,0x3b,0x16,0xe9,0x8c,0x5f,0x3b,0xb6,0xdd,0x1f,0x79,0x31}, {}, true},
+    {"ToggleCellularDataModeExtension", "com.apple.coretelephony.ToggleCellularData",
+     {0x58,0xc0,0x1d,0x6b,0xa4,0xf6,0x95,0xdd,0x33,0x1c,0x18,0xff,0xbd,0xa3,0x97,0xd8,0x26,0xeb,0x66,0xf9}, {}, true},
+    {"ToggleAirplaneModeExtension", "com.apple.coretelephony.ToggleAirplaneMode",
+     {0xaa,0x8b,0xe6,0x4b,0xd7,0x30,0xa0,0x44,0xc9,0x6b,0x5b,0xdf,0x78,0xac,0xc0,0x35,0xfa,0xcc,0x5b,0xbe}, {}, true},
+    {"PersonalHotspotControlExtension", "com.apple.WiFiKit.PersonalHotspotControl",
+     {0xab,0x3d,0xff,0xf5,0x5e,0x52,0xb6,0xcf,0x08,0xa5,0x8a,0x52,0xd0,0xcb,0xed,0xfc,0x9e,0x4e,0xb7,0xdf}, {}, true},
     {"com.apple.WebKit.GPU", "com.apple.WebKit.GPU",
      {0x79,0x2b,0xf6,0x48,0xb3,0x6b,0x26,0x51,0xe6,0x38,0x5d,0x7e,0x55,0x8e,0xa2,0x62,0x94,0xe2,0xbd,0xc1}, "GPUExtension"},
     {"com.apple.WebKit.Networking", "com.apple.WebKit.Networking",
@@ -294,6 +307,8 @@ struct BootSigning {
             member->hashType != 2 || (identity.flags & required) != required || identity.serviceProxy ||
             identity.derEntitlementsError || identity.derEntitlements.empty()) return nullptr;
         if (identity.identifier != app->identifier || identity.cdHash != app->hash) return nullptr;
+        if (path == spotlightPath && !derBooleanEntitlement(identity.derEntitlements, noContainerEntitlement))
+            return nullptr;
         if (app->widgetRenderer && !derBooleanEntitlement(identity.derEntitlements, widgetRendererEntitlement))
             return nullptr;
         if (app->requiresContainer && !derBooleanEntitlement(identity.derEntitlements, containerRequiredEntitlement))
@@ -313,7 +328,8 @@ struct BootSigning {
                                  std::string_view container, std::string_view signingIdentifier) const {
         const auto* app = matchedSystemApplication(path, parent);
         if (!app) return false;
-        if (app->category == 16 && !app->requiresContainer && !container.empty()) return false;
+        if ((path == spotlightPath || (app->category == 16 && !app->requiresContainer)) && !container.empty())
+            return false;
         if (!signingIdentifier.empty() && signingIdentifier != app->identifier) return false;
         if (app->requiresContainer)
             return !container.empty() && signingIdentifier == app->identifier;
@@ -322,7 +338,8 @@ struct BootSigning {
     bool allowsSystemExtension(std::string_view path, uint32_t parent, std::string_view signingId) const {
         const auto* provider = systemExtension(path);
         constexpr auto required = bootStatusSigned | bootStatusValid | bootStatusPlatform;
-        return provider && parent == 1 && matchesSystemCategory(4) && embedded == EmbeddedLaunchPolicy::none &&
+        return provider && parent == 1 && matchesSystemCategory(4) && member->hashType == 2 &&
+            embedded == EmbeddedLaunchPolicy::none &&
             (identity.flags & required) == required && !identity.serviceProxy &&
             identity.cdHash == provider->hash && identity.identifier == provider->identifier &&
             signingId == provider->identifier;

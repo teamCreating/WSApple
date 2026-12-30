@@ -68,7 +68,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
     if (storage) *storage = {};
     enum Field { Width, Height, Stride, Offset, Format, Alloc, Bytes, ElemW, ElemH, Global, Name,
                  CacheMode, MapCache, Casting, Region, Superbuffer, Protection, Planes, Prealloc,
-                 Subsampling, NonPurgeable, PurgeIdle, Count };
+                 Subsampling, NonPurgeable, PurgeIdle, ComponentNames, ComponentDepths, ComponentRanges, Count };
     constexpr std::array<std::string_view, Count> keys{
         "IOSurfaceWidth", "IOSurfaceHeight", "IOSurfaceBytesPerRow", "IOSurfaceOffset",
         "IOSurfacePixelFormat", "IOSurfaceAllocSize", "IOSurfaceBytesPerElement",
@@ -76,7 +76,8 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         "IOSurfaceCacheMode", "IOSurfaceMapCacheAttribute", "IOSurfacePixelSizeCastingAllowed",
         "IOSurfaceMemoryRegion", "IOSurfaceAllocateFromSuperbuffer", "IOSurfaceProtectionOptions",
         "IOSurfacePlaneInfo", "IOSurfacePreallocPages", "IOSurfaceSubsampling",
-        "IOSurfaceNonPurgeable", "IOSurfacePurgeWhenNotInUse"};
+        "IOSurfaceNonPurgeable", "IOSurfacePurgeWhenNotInUse", "IOSurfacePlaneComponentNames",
+        "IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentRanges"};
     std::array<std::optional<uint32_t>, Count> fields{};
     auto word = [&] {
         uint32_t v;
@@ -96,8 +97,8 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         "IOSurfacePlaneBase", "IOSurfacePlaneElementWidth", "IOSurfacePlaneElementHeight",
         "IOSurfacePlaneComponentNames", "IOSurfacePlaneComponentBitDepths", "IOSurfacePlaneComponentRanges"};
     std::array<std::array<uint32_t, N>, 2> planes{};
-    // The three component arrays have one luma and two chroma elements each.
-    constexpr unsigned maxObjects = 1 + 2 * Count + 2 * (1 + 2 * N) + 3 * (1 + 2);
+    // Bound the object table even for an invalid mixed planar/packed request.
+    constexpr unsigned maxObjects = 1 + 2 * Count + 2 * (1 + 2 * N) + 3 * (1 + 2 + 4);
     std::array<std::optional<uint32_t>, maxObjects> numbers{};
     std::array<uint8_t, maxObjects> symbols{};
     std::array<uint8_t, maxObjects> booleans{};
@@ -110,6 +111,20 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         uint32_t value = word();
         if (word() || (n < 32 && value >= (1u << n))) return std::nullopt;
         return numbers[next++] = value;
+    };
+    auto components = [&](uint32_t tag, unsigned count) -> std::optional<uint32_t> {
+        if ((tag & 0x7fffffffu) != 0x02000000u + count) return {};
+        ++next;
+        uint32_t packed = 0;
+        for (unsigned component = 0; component < count; ++component) {
+            if (data.size() < 4) return {};
+            auto item = word();
+            if (bool(item >> 31) != (component + 1 == count)) return {};
+            auto value = number(item);
+            if (!value || *value > 255) return {};
+            packed |= *value << (component * 8);
+        }
+        return packed;
     };
     unsigned planeFields = 0;
     auto readPlanes = [&] {
@@ -142,20 +157,7 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
                 seen |= 1u << index;
                 tag = word();
                 if (bool(tag >> 31) != (j + 1 == planeFields)) return false;
-                if (index >= Names) {
-                    if ((tag & 0x7fffffffu) != 0x02000001u + i) return false;
-                    ++next;
-                    for (unsigned component = 0; component <= i; ++component) {
-                        if (data.size() < 4) return false;
-                        auto item = word();
-                        if (bool(item >> 31) != (component == i)) return false;
-                        auto value = number(item);
-                        if (!value || *value > 255) return false;
-                        planes[i][index] |= *value << (component * 8);
-                    }
-                    continue;
-                }
-                auto value = number(tag);
+                auto value = index >= Names ? components(tag, i + 1) : number(tag);
                 if (!value) return false;
                 planes[i][index] = *value;
             }
@@ -195,6 +197,9 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
             data = data.subspan(bytes);
             fields[field] = 0;
             ++next;
+        } else if (field >= ComponentNames) {
+            fields[field] = components(tag, 4);
+            if (!fields[field]) return std::nullopt;
         } else if (field == Planes) {
             if (kind != 2 || n != 2 || !readPlanes()) return std::nullopt;
             fields[field] = n;
@@ -225,7 +230,14 @@ inline std::optional<IOSurfaceLayout> ioSurfaceLayout(std::span<const uint8_t> d
         fields[ElemW].value_or(1) != 1 ||
         fields[ElemH].value_or(1) != 1) return std::nullopt;
     const bool video = planeFields == N;
-    if (!video && (fields[Subsampling] || fields[NonPurgeable] || fields[PurgeIdle])) return std::nullopt;
+    const bool packed = fields[ComponentNames] || fields[ComponentDepths] || fields[ComponentRanges];
+    if (packed) {
+        // CoreVideo emits the plane keys at the root for a non-planar BGRA
+        // surface. The ordered component tuples describe full-range BGRA8.
+        if (fields[Planes] || fields[Format] != surfaceBGRA || fields[Subsampling] != 1 ||
+            fields[ComponentNames] != 0x01020304u || fields[ComponentDepths] != 0x08080808u ||
+            fields[ComponentRanges] != 0x01010101u) return std::nullopt;
+    } else if (!video && (fields[Subsampling] || fields[NonPurgeable] || fields[PurgeIdle])) return std::nullopt;
     if (fields[Planes]) {
         if (!biPlanar(*fields[Format]) || fields[Casting].value_or(0) || fields[Region]) return std::nullopt;
         const uint32_t bytes = *fields[Format] == surfaceXf20 ? 2 : 1;

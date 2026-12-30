@@ -347,6 +347,27 @@ struct BootSession {
 
 inline thread_local bool bufferedWorkerTrace = false;
 
+// Path classification only selects the ABI. The image and its container
+// are authenticated separately before launch and again in the worker.
+inline void classifySystemLaunch(spawn_abi::Policy& policy, std::string_view path) {
+    policy.backgroundScene = policy.systemApplication() && path == codesign::spotlightPath;
+    auto provider = codesign::systemExtension(path);
+    policy.systemExtension = provider && policy.systemService() && !policy.replace &&
+        !policy.crashBehavior && !policy.taskSecurity &&
+        policy.processType == (provider->nonUi ? spawn_abi::appNonUi : spawn_abi::appDefault);
+}
+
+inline bool validSystemLaunchRole(std::string_view path, bool extension, bool foreground, uint32_t role) {
+    if (extension) {
+        auto provider = codesign::systemExtension(path);
+        if (!provider) return false;
+        if (provider->nonUi) return !foreground && role == spawn_abi::nonUiRole;
+    } else if (path == codesign::spotlightPath) {
+        return !foreground && spawn_abi::backgroundSceneRole(role);
+    }
+    return foreground && role <= spawn_abi::uiFocal;
+}
+
 struct Startup {
     Display display{};
     KinfoProc64 initInfo{};
@@ -1348,9 +1369,37 @@ inline T* childByPid(std::span<T> records, uint32_t pid) {
 // process object stays pinned while another worker opens a wait handle.
 struct BootWorkers {
     static constexpr uint32_t capacity = 224;
+    // Private to the boot mapping. Do not use the guest-visible session UUID
+    // or a slot number as a kernel object name. PIDs only increase per boot.
+    std::array<char, 37> waitKey{};
+    std::array<char, 80> waitName(uint32_t pid, char kind) const {
+        std::array<char, 80> name{};
+        std::snprintf(name.data(), name.size(), "Local\\iuwp-%.*s-%u-%c", 36, waitKey.data(), pid, kind);
+        return name;
+    }
+    // Serialize the count and the idle-exit hold, including concurrent
+    // suspenders, last resume and slot retirement. Never hold it while parked.
+    struct Transition {
+        Handle mutex;
+        explicit Transition(const BootWorkers& workers, uint32_t pid)
+            : mutex(CreateMutexA(nullptr, FALSE, workers.waitName(pid, 'm').data())) {
+            if (!mutex) return;
+            const auto result = WaitForSingleObject(mutex.get(), INFINITE);
+            if (result != WAIT_OBJECT_0 && result != WAIT_ABANDONED) mutex.reset();
+        }
+        ~Transition() { if (mutex) ReleaseMutex(mutex.get()); }
+    };
+    Handle suspensionEvent(uint32_t pid) const {
+        // There is one emulation scheduler per worker. Its auto-reset event
+        // is created lazily and retained only for the duration of the wait.
+        return Handle(CreateEventA(nullptr, FALSE, FALSE, waitName(pid, 'e').data()));
+    }
+    void wakeSuspended(uint32_t pid) const {
+        Handle event(OpenEventA(EVENT_MODIFY_STATE, FALSE, waitName(pid, 'e').data()));
+        if (event) SetEvent(event.get());
+    }
     alignas(8) uint64_t bindings[capacity]{};
     alignas(4) LONG suspendCount[capacity]{};
-    alignas(8) uint64_t roles[capacity]{};
     IdleExitSlot idle[capacity]{};
     // Accessed under BootMemory::Lock. The guest PID tags each record so a
     // late set, reap or exec cannot expose the old limits to a reused slot.
@@ -1385,8 +1434,8 @@ struct BootWorkers {
     static_assert(std::atomic_ref<uint64_t>::is_always_lock_free);
     static_assert(std::atomic_ref<LONG>::is_always_lock_free);
 
-    bool publish(uint32_t pid, DWORD worker, bool foreground = false) {
-        if (pid <= 1 || !worker) return false;
+    bool publish(uint32_t pid, DWORD worker, uint32_t initialRole = 0) {
+        if (pid <= 1 || !worker || initialRole > spawn_abi::userInitiatedRole) return false;
         for (size_t i = 0; i < capacity; ++i) {
             // Occupied bindings are also read by peers. Avoid taking write
             // ownership of each cache line while searching for a free slot.
@@ -1394,21 +1443,20 @@ struct BootWorkers {
             if (binding.load() != 0) continue;
             uint64_t empty = 0;
             if (binding.compare_exchange_strong(empty, (uint64_t(pid) << 32) | worker)) {
-                idle[i].bind(pid);
+                idle[i].bind(pid, initialRole);
                 std::atomic_ref(suspendCount[i]).store(0);
-                std::atomic_ref(roles[i]).store((uint64_t(pid) << 32) | (foreground ? spawn_abi::uiFocal : 0u));
                 return true;
             }
         }
         return false;
     }
     void retire(uint32_t pid) {
+        Transition guard(*this, pid);
         for (size_t i = 0; i < capacity; ++i) {
             auto value = std::atomic_ref(bindings[i]);
             if (value.load() >> 32 == pid) {
                 idle[i].bind(0);
                 std::atomic_ref(suspendCount[i]).store(0);
-                std::atomic_ref(roles[i]).store(0);
                 value.store(0);
                 return;
             }
@@ -1418,17 +1466,15 @@ struct BootWorkers {
         using namespace idroid::darwin;
         if (pid <= 1) return {ESRCH_, true};
         if (requested && *requested > spawn_abi::userInitiatedRole) return {EINVAL_, true};
-        // Include the monotonic guest PID in the CAS across concurrent reap and reuse.
-        for (auto& slot : roles) {
-            auto value = std::atomic_ref(slot);
-            auto current = value.load();
-            while (current >> 32 == pid) {
-                if (!requested) return {uint32_t(current)};
-                if (!*requested && uint32_t(current)) idle[&slot - roles].restartGrace(pid, GetTickCount64());
-                if (value.compare_exchange_strong(current, (uint64_t(pid) << 32) | *requested)) return {0};
-            }
-        }
-        return {ESRCH_, true};
+        // Store the live role in the PID-tagged controller. A promotion
+        // and a worker accepting a previous idle grant compete on one CAS.
+        auto slot = idleSlot(pid);
+        if (!slot) return {ESRCH_, true};
+        const auto state = IdleExitSlot::load(slot->controller);
+        if (state >> 32 != pid) return {ESRCH_, true};
+        if (!requested) return {IdleExitSlot::role(state)};
+        return slot->update(pid, IdleExitSlot::roleMask, *requested << IdleExitSlot::roleShift,
+                            GetTickCount64()) ? Result{0} : Result{ESRCH_, true};
     }
     LONG* suspendCounter(uint32_t pid) {
         if (pid <= 1) return nullptr;
@@ -1472,13 +1518,18 @@ struct BootWorkers {
         if (record.pid != pid || IdleExitSlot::load(slot.controller) >> 32 != pid ||
             WaitForSingleObject(live->handle.get(), 0) != WAIT_TIMEOUT) return {ESRCH_, true};
         auto normalized = JetsamRecord::normalize(priority);
+        const auto now = GetTickCount64();
         if (assertion) {
-            if (!slot.update(pid, IdleExitSlot::assertion, uint32_t(normalized), GetTickCount64()))
+            if (!slot.update(pid, IdleExitSlot::assertion, uint32_t(normalized), now))
                 return {EPERM_, true};
         } else record.priority = normalized;
         record.prioritySet = true;
         record.lastAssertion = assertion;
         record.userData = data;
+        // An untracked extension needs an explicit demotion. Neither its
+        // initial spawn priority nor a missing assertion starts the clock.
+        const auto effective = record.entry(uint32_t(IdleExitSlot::load(slot.controller))).priority;
+        if (!slot.setIdleBand(pid, !normalized && !effective, now)) return {ESRCH_, true};
         return {0};
     }
     Result memoryLimits(BootMemory& memory, uint32_t pid, MemoryStatusLimits& limits, bool set) {
@@ -1517,8 +1568,8 @@ struct BootWorkers {
     }
     bool protectedRole(IdleExitSlot& slot, uint32_t pid) {
         const auto i = &slot - idle;
-        return slot.protectedNow(pid) || std::atomic_ref(roles[i]).load() != (uint64_t(pid) << 32) ||
-               std::atomic_ref(suspendCount[i]).load() != 0;
+        return slot.protectedNow(pid) ||
+               (std::atomic_ref(suspendCount[i]).load() > 0) != slot.isExtension();
     }
     struct LiveWorker {
         Handle handle;
@@ -1546,24 +1597,36 @@ struct BootWorkers {
     }
     Result suspend(uint32_t pid) {
         using namespace idroid::darwin;
+        Transition guard(*this, pid);
+        if (!guard.mutex) return {EAGAIN_, true};
         auto worker = lookup(pid);
         if (!worker) return {ESRCH_, true};
         auto count = std::atomic_ref(suspendCount[worker->slot]);
-        LONG cur = count.load();
-        for (;;) {
-            if (cur >= INT32_MAX - 1) return {EINVAL_, true};
-            if (count.compare_exchange_weak(cur, cur + 1)) return {0};
-        }
+        const auto cur = count.load();
+        if (cur >= INT32_MAX - 1) return {EINVAL_, true};
+        if (!cur && !idle[worker->slot].setHeld(pid, true, GetTickCount64())) return {ESRCH_, true};
+        count.store(cur + 1);
+        return {0};
     }
     Result resume(uint32_t pid) {
         using namespace idroid::darwin;
+        Transition guard(*this, pid);
+        if (!guard.mutex) return {EAGAIN_, true};
         auto worker = lookup(pid);
         if (!worker) return {ESRCH_, true};
         auto count = std::atomic_ref(suspendCount[worker->slot]);
-        LONG cur = count.load();
-        while (cur > 0) {
-            if (cur == 1) idle[worker->slot].restartGrace(pid, GetTickCount64());
-            if (count.compare_exchange_weak(cur, cur - 1)) break;
+        const auto cur = count.load();
+        if (cur == 1) {
+            auto event = suspensionEvent(pid);
+            if (!event) return {EAGAIN_, true};
+            auto& slot = idle[worker->slot];
+            const auto now = GetTickCount64();
+            if (!slot.setHeld(pid, false, now)) return {ESRCH_, true};
+            slot.restartGrace(pid, now);
+            count.store(0);
+            SetEvent(event.get());
+        } else if (cur > 1) {
+            count.store(cur - 1);
         }
         return {0};
     }
@@ -1571,7 +1634,8 @@ struct BootWorkers {
         using namespace idroid::darwin;
         auto worker = lookup(pid, PROCESS_TERMINATE);
         if (!worker) return {ESRCH_, true};
-        std::atomic_ref(suspendCount[worker->slot]).store(0);
+        // TerminateProcess also stops a parked thread. Do not let it execute
+        // guest instructions between clearing a hold and delivering SIGKILL.
         if (!TerminateProcess(worker->handle.get(), guestSignalTag | DWORD(GuestSignal::kill)))
             return {ESRCH_, true};
         return {0};
@@ -1660,6 +1724,7 @@ public:
         if (nested) return;
         boot->counters = {1, initAuditVersion, processLimit};
         boot->session = BootSession::create();
+        boot->workers.waitKey = BootSession::create().uuid;
         job.reset(CreateJobObjectW(nullptr, nullptr));
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION config{};
         config.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
@@ -1734,7 +1799,7 @@ public:
     bool idleExitEnabled() const { return boot->counters.idleExit != 0; }
     bool idroidJetsamEnabled() const { return boot->counters.idroidJetsam != 0; }
     bool publishManagedWorker(uint32_t pid, DWORD host, bool foreground, const Mounts::Membership& spawn) {
-        if (!job || !boot->workers.publish(pid, host, foreground)) return false;
+        if (!job || !boot->workers.publish(pid, host, foreground ? spawn_abi::uiFocal : spawn.role)) return false;
         // Publish before resume for RunningBoard's suspended-process queries.
         // A busy metadata table must not abort the spawn. The worker also
         // publishes on load, including after a service proxy changes image.
@@ -1786,29 +1851,61 @@ public:
         }
         auto policy = IdleExitPolicy::select(now - m.started, m.hidden ? now - m.hidden : 0,
                                             live, mem.ullTotalPhys, available, swapPct, idroidJetsamEnabled());
-        if (!policy.budget) return;
-        struct Pick { uint64_t since; IdleExitSlot* slot; uint32_t pid; };
+        IdleExitPolicy::ExtensionBudget extensions;
+        if (idroidJetsamEnabled()) {
+            unsigned onDemand = 0;
+            if (available < 35) {
+                for (auto& record : children) {
+                    if (record.idle && (IdleExitSlot::load(record.idle->controller) & IdleExitSlot::onDemand) &&
+                        WaitForSingleObject(record.process.get(), 0) == WAIT_TIMEOUT) ++onDemand;
+                }
+            }
+            extensions = policy.extensions(mem.ullTotalPhys, available, swapPct, onDemand);
+        }
+        if (!policy.budget && !extensions.extra) return;
+        struct Pick {
+            uint64_t since;
+            IdleExitSlot* slot;
+            uint32_t pid, flags;
+            bool suspended, pressure, ordinary;
+        };
         std::array<Pick, maximumProcessLimit> picks;
         size_t count = 0;
         for (auto& record : children) {
-            if (record.foregroundApplication || record.suspendedThread || !record.identityView ||
+            if (record.suspendedThread || !record.identityView ||
                 record.crashBehavior || record.needsBootstrap) continue;
             auto slot = record.idle;
-            if (!slot || protectedRole(*slot, record.pid)) continue;
+            if (!slot || (record.foregroundApplication && !slot->isExtension()) || protectedRole(*slot, record.pid))
+                continue;
             auto updates = static_cast<const IdentityUpdates*>(record.identityView.get());
-            const auto since = slot->candidate(now, policy, IdentityUpdates::load(updates->dirtyStatus));
+            const auto flags = IdentityUpdates::load(updates->dirtyStatus);
+            const bool suspended = slot->isExtension();
+            const bool pressure = suspended && (extensions.extra || extensions.shared) &&
+                (!extensions.onDemandOnly || (IdleExitSlot::load(slot->controller) & IdleExitSlot::onDemand));
+            const auto ordinary = (!suspended || !policy.pressure) ? slot->candidate(now, policy, flags) : 0;
+            const auto since = pressure ? slot->candidate(now, {10000, 1, true}, flags) : ordinary;
             if (!since || WaitForSingleObject(record.process.get(), 0) != WAIT_TIMEOUT ||
                 !m.history.eligible(slot->load(slot->image), slot->load(slot->started))) continue;
-            picks[count++] = {since, slot, record.pid};
+            picks[count++] = {since, slot, record.pid, flags, suspended, pressure, ordinary != 0};
         }
-        std::sort(picks.begin(), picks.begin() + count, [](auto& a, auto& b) { return a.since < b.since; });
-        for (size_t i = 0; i < count && policy.budget; ++i) {
+        std::sort(picks.begin(), picks.begin() + count, [](auto& a, auto& b) {
+            return a.pressure != b.pressure ? a.pressure : a.since < b.since;
+        });
+        for (size_t i = 0; i < count && (policy.budget || extensions.extra); ++i) {
             auto& pick = picks[i];
-            if (!pick.slot->grant(pick.since, now)) continue;
-            --policy.budget;
+            const bool extra = pick.pressure && extensions.extra;
+            const bool shared = !extra && pick.pressure && extensions.shared && policy.budget;
+            if (!extra && !shared && !(pick.ordinary && policy.budget)) continue;
+            if (!pick.slot->grant(pick.since, now, pick.flags)) continue;
+            if (extra) --extensions.extra;
+            else {
+                if (shared) --extensions.shared;
+                --policy.budget;
+            }
+            if (pick.suspended) wakeSuspended(pick.pid);
             if (trace || bootMetrics()) std::fprintf(stderr,
-                "\nidle-exit-request pid=%u live=%lu clean_ms=%llu pressure=%d avail_pct=%llu swap_pct=%llu\n",
-                pick.pid, live, now - pick.since, int(policy.pressure), available, swapPct);
+                "\nidle-exit-request pid=%u live=%lu clean_ms=%llu pressure=%d avail_pct=%llu swap_pct=%llu suspended_appex=%d\n",
+                pick.pid, live, now - pick.since, int(policy.pressure || extra), available, swapPct, int(pick.suspended));
         }
     }
     const BootSession& session() const { return boot->session; }
@@ -1837,6 +1934,9 @@ public:
     LONG* workerSuspendCounter(uint32_t pid) {
         return job ? nullptr : boot->workers.suspendCounter(pid);
     }
+    Handle duplicateBootMapping() const { return duplicate(pidMapping.get()); }
+    Handle suspensionEvent(uint32_t pid) const { return boot->workers.suspensionEvent(pid); }
+    void wakeSuspended(uint32_t pid) const { boot->workers.wakeSuspended(pid); }
     Result peerSuspend(uint32_t pid) {
         return job ? Result{idroid::darwin::ESRCH_, true} : boot->workers.suspend(pid);
     }
@@ -2107,7 +2207,8 @@ public:
             auto checked = codesign::bootSigning(image, file, trust.get(), guest, root);
             if (policy.systemApplication() &&
                 (application || !trust || !trust->matchesSystemLaunchProfile() || !wantsBootstrap ||
-                 !state.foregroundApplication || !state.posixCredentials || !state.launchPersona ||
+                 !validSystemLaunchRole(guest, false, state.foregroundApplication, state.membership.role) ||
+                 !state.posixCredentials || !state.launchPersona ||
                  !spawn_abi::mobileGroups(state.credentials) ||
                  (!policy.container.empty() && !spawn_abi::applicationContainer(policy.container)) ||
                  !checked.allowsSystemApplication(guest, state.parent, policy.container, policy.signingIdentifier) ||
@@ -2117,6 +2218,7 @@ public:
                 return {EACCES_, true};
             }
             if (policy.systemExtension && (application || !trust || !trust->matchesSystemLaunchProfile() ||
+                !validSystemLaunchRole(guest, true, state.foregroundApplication, state.membership.role) ||
                 !policy.systemService() || policy.replace || !wantsBootstrap || !state.posixCredentials ||
                 !state.launchPersona || !spawn_abi::mobileGroups(state.credentials) ||
                 !checked.allowsSystemExtension(guest, state.parent, policy.signingIdentifier) ||
@@ -2249,7 +2351,7 @@ public:
             state.entryLength = entry->length;
             state.entryProtection = entry->protection;
         }
-        auto counter = application ? Handle{} : duplicate(pidMapping.get());
+        auto counter = application ? Handle{} : duplicateBootMapping();
         if (!application && !counter) return {EAGAIN_, true};
         state.pidMapping = uintptr_t(counter.get());
         // Optional host-only hints follow the boot mapping, never an app grant.
@@ -2444,7 +2546,7 @@ public:
         if ((publishWorker && endpoint.name && !bindWorker(audit, worker.get(), signing, state)) ||
             (publishWorker && !publishManagedWorker(state.pid, process.dwProcessId,
                                                      state.foregroundApplication != 0, state.membership)) ||
-            (state.systemApplication && !grantForeground(audit)) ||
+            (state.systemApplication && state.foregroundApplication && !grantForeground(audit)) ||
             (!suspended && (flags & CREATE_SUSPENDED) && ResumeThread(thread.get()) == DWORD(-1))) {
             if (publishWorker) boot->workers.retire(state.pid);
             TerminateProcess(worker.get(), 1);
