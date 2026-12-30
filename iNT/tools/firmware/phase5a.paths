@@ -141,6 +141,8 @@ System/Library/PrivateFrameworks/SettingsHost.framework
 System/Library/PrivateFrameworks/SettingsHostUI.framework
 System/Library/PrivateFrameworks/SettingsServices.framework
 Applications/MobilePhone.app
+Applications/MobilePhone.app/Base.lproj/Default.storyboardc
+Applications/MobilePhone.app/Metadata.appintents
 System/Library/AppPlaceholders/AppStore.app
 System/Library/AppPlaceholders/AppleTV.app
 System/Library/AppPlaceholders/Camera.app
@@ -251,8 +253,12 @@ System/Library/PrivateFrameworks/RenderBox.framework
 System/Library/FeatureFlags/Domain
 Applications/Preferences.app/PlugIns/SettingsImportExtension.appex
 Applications/MobilePhone.app/Extensions/PhoneFocus.appex
+Applications/MobilePhone.app/Extensions/PhoneFocus.appex/Metadata.appintents
+Applications/MobilePhone.app/Extensions/PhoneFocus.appex/_CodeSignature
 Applications/MobilePhone.app/PlugIns/SpotlightIndexExtension.appex
+Applications/MobilePhone.app/PlugIns/SpotlightIndexExtension.appex/_CodeSignature
 Applications/MobilePhone.app/PlugIns/VoicemailMessageNotificationExtension.appex
+Applications/MobilePhone.app/PlugIns/VoicemailMessageNotificationExtension.appex/_CodeSignature
 System/Library/Frameworks/CoreTelephony.framework/Support/CommCenter
 System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
 System/Library/PrivateFrameworks/VisualVoicemail.framework/vmd

@@ -461,6 +461,12 @@ class BootEvidence(unittest.TestCase):
         paths = Path(__file__).resolve().parents[1] / "tools/firmware/phase5a.paths"
         extra = paths.read_text(encoding="utf-8").splitlines()
         self.assertEqual(len(extra), len(set(extra)))
+        for relative in ("Base.lproj/Default.storyboardc", "Metadata.appintents",
+                         "Extensions/PhoneFocus.appex/Metadata.appintents"):
+            self.assertIn("Applications/MobilePhone.app/" + relative, extra)
+        for extension in ("Extensions/PhoneFocus.appex", "PlugIns/SpotlightIndexExtension.appex",
+                          "PlugIns/VoicemailMessageNotificationExtension.appex"):
+            self.assertIn(f"Applications/MobilePhone.app/{extension}/_CodeSignature", extra)
         # The extractor does not recurse into these resource directories.
         for bundle in ("AboutSettings", "AccessibilitySettings", "AccountSettingsUI", "AmbientSettings",
                        "AppearanceSettings", "BatteryUsageUI", "BluetoothSettings", "ControlCenterSettings",

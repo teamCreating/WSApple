@@ -62,6 +62,52 @@ func TestDirectoryModes(t *testing.T) {
 	}
 }
 
+func TestLocalizationDirectories(t *testing.T) {
+	src := sampleDir{
+		{Name: "en.lproj", Type: uint16(types.DT_DIR)},
+		{Name: "zh_CN.lproj", Type: uint16(types.DT_DIR)},
+		{Name: "other", Type: uint16(types.DT_DIR)},
+		{Name: "alias.lproj", Type: uint16(types.DT_LNK)},
+		regular("General.loctable", 2),
+	}
+	dest := t.TempDir()
+	for range 2 {
+		if err := extractPaths(src, []string{"Phone.app"}, dest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	app := filepath.Join(dest, "Phone.app")
+	if entries, err := os.ReadDir(app); err != nil || len(entries) != 3 {
+		t.Fatal(entries, err)
+	}
+	for _, name := range []string{"en.lproj", "zh_CN.lproj"} {
+		if contents, err := os.ReadDir(filepath.Join(app, name)); err != nil || len(contents) != 0 {
+			t.Fatal(contents, err)
+		}
+	}
+	for _, bad := range []string{"EN.lproj", "../escape.lproj", "NUL.lproj", "a:b.lproj"} {
+		conflict := append(src, apfs.Entry{Name: bad, Type: uint16(types.DT_DIR)})
+		if extractPaths(conflict, []string{"Phone.app"}, t.TempDir()) == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+	if err := cacheSet(src[:4], "no tables", dest, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "en.lproj")); !os.IsNotExist(err) {
+		t.Fatal("created a localization directory without a table")
+	}
+	for _, name := range []string{"en.lproj", "EN.lproj"} {
+		root := t.TempDir()
+		if err := os.WriteFile(filepath.Join(root, name), []byte{1}, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if cacheSet(src, "test", root, true) == nil {
+			t.Fatal("accepted conflicting output", name)
+		}
+	}
+}
+
 func TestUnsafeNames(t *testing.T) {
 	for _, name := range []string{
 		"", ".", "..", "a..\\b", "..\\file", "a/b", "a:b", "C:foo", "name.", "name ",

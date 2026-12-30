@@ -22,12 +22,32 @@ func (s *pathSample) Lookup(path string) (apfs.Entry, error) {
 	switch path {
 	case "missing":
 		return apfs.Entry{}, errors.New("APFS path component missing: missing")
+	case "Phone.app/General.loctable", "Phone.app/Second.loctable":
+		return regular(filepath.Base(path), 3), nil
 	case "System/version.plist":
 		return regular("version.plist", 2), nil
 	case "alias":
 		return apfs.Entry{Type: uint16(types.DT_LNK)}, nil
 	}
 	return s.sampleDir.Lookup(path)
+}
+
+func TestExplicitLocalizationTables(t *testing.T) {
+	src := &pathSample{sampleDir: sampleDir{
+		{Name: "zh_CN.lproj", Type: uint16(types.DT_DIR)},
+		regular("unrequested", 2),
+	}}
+	dest := t.TempDir()
+	if err := extractPaths(src, []string{"Phone.app/General.loctable", "Phone.app/Second.loctable"}, dest); err != nil {
+		t.Fatal(err)
+	}
+	app := filepath.Join(dest, "Phone.app")
+	if info, err := os.Stat(filepath.Join(app, "zh_CN.lproj")); err != nil || !info.IsDir() {
+		t.Fatal(info, err)
+	}
+	if _, err := os.Stat(filepath.Join(app, "unrequested")); !os.IsNotExist(err) {
+		t.Fatal("extracted an unrequested file")
+	}
 }
 
 func TestAvailablePaths(t *testing.T) {

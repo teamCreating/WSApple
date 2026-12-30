@@ -183,6 +183,7 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 	valid := regexp.MustCompile(`^dyld_shared_cache_arm64e?(\.[0-9]+(\.dyld[a-z]+)?)?$`)
 	selected := make([]apfs.Entry, 0, len(entries))
 	names := make(map[string]bool)
+	hasTables := false
 	for _, item := range entries {
 		if files && item.Type != uint16(types.DT_REG) || !files && !valid.MatchString(item.Name) {
 			continue
@@ -193,6 +194,7 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 		}
 		names[key] = true
 		selected = append(selected, item)
+		hasTables = hasTables || strings.HasSuffix(item.Name, ".loctable")
 	}
 	if !files && len(selected) == 0 {
 		return fmt.Errorf("no ARM64 shared cache in %s", dir)
@@ -202,6 +204,11 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 		return err
 	}
 	defer out.Close()
+	if hasTables {
+		if err := preserveLocalizations(entries, out, names); err != nil {
+			return err
+		}
+	}
 	var group errgroup.Group
 	group.SetLimit(6)
 	for _, item := range selected {
@@ -213,6 +220,59 @@ func extractDirectory(r volumeReader, id uint64, dir, dest string, files bool) e
 		group.Go(func() error { return writeFile(file, item.Name, out, item.Name) })
 	}
 	return group.Wait()
+}
+
+// CFBundle discovers supported languages from the immediate .lproj
+// directories, even when all translations live in sibling .loctables.
+// Preserve their names only. Nested files still require explicit paths.
+func preserveLocalizations(entries []apfs.Entry, out *outputDir, names map[string]bool) error {
+	var locales []string
+	for _, item := range entries {
+		if item.Type != uint16(types.DT_DIR) || !strings.HasSuffix(item.Name, ".lproj") {
+			continue
+		}
+		key := strings.ToUpper(item.Name)
+		if !validFilename(item.Name) || names[key] {
+			return fmt.Errorf("unsafe or duplicate localization directory %q", item.Name)
+		}
+		names[key] = true
+		locales = append(locales, item.Name)
+	}
+	for _, name := range locales {
+		if !out.existing[name] {
+			if err := out.Mkdir(name, 0700); err != nil {
+				return err
+			}
+			continue
+		}
+		info, err := out.Lstat(name)
+		if err != nil || !info.IsDir() || isReparse(info) {
+			return fmt.Errorf("expected a plain localization directory %q", name)
+		}
+	}
+	return nil
+}
+
+// Service trees also arrive as explicit file lists. Only read the parent
+// listing for a table that was actually found in this volume.
+func tableLocalizations(r volumeReader, parent, dest string) error {
+	entry, err := r.Lookup(parent)
+	if err != nil {
+		return err
+	}
+	if entry.Type != uint16(types.DT_DIR) {
+		return fmt.Errorf("expected an APFS directory: %s", parent)
+	}
+	entries, err := r.ReadDirID(entry.ID)
+	if err != nil {
+		return err
+	}
+	out, err := openOutput(dest)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	return preserveLocalizations(entries, out, make(map[string]bool))
 }
 
 // Resolve the complete list before writing any files. Each path is also used
@@ -255,6 +315,7 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 		}
 		entries[i] = entry
 	}
+	localized := make(map[string]bool)
 	for i, entry := range entries {
 		if entry.Type == 0 {
 			continue
@@ -266,6 +327,13 @@ func extractAvailable(r volumeReader, paths []string, dest string, absent io.Wri
 			err = extractDirectory(r, entry.ID, path, target, true)
 		} else {
 			err = extractFile(r, entry.ID, path, target)
+			if slash := strings.LastIndexByte(path, '/'); err == nil && slash > 0 && strings.HasSuffix(path, ".loctable") {
+				parent := path[:slash]
+				if !localized[parent] && !seen[strings.ToUpper(parent)] {
+					err = tableLocalizations(r, parent, filepath.Dir(target))
+					localized[parent] = true
+				}
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
