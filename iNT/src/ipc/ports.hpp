@@ -2424,6 +2424,15 @@ public:
     std::shared_ptr<void> fileReader(uint64_t& address, uint32_t length, HANDLE file) {
         return length <= maxSessionPayload ? session.fileMapping(address, length, file) : nullptr;
     }
+    bool canShareRegisteredEntry(uint64_t length) const {
+        return length <= maxSessionPayload && session.canCloneSection();
+    }
+    std::shared_ptr<SharedEntry> registeredMapping(uint64_t address, uint32_t length,
+                                                   const std::shared_ptr<void>& view) const {
+        auto handle = session.duplicateSection(address, length);
+        if (!handle) return {};
+        return std::make_shared<SharedEntry>(SharedEntry{std::move(handle), view, length, 3});
+    }
     std::shared_ptr<void> readerMapping(uint64_t& address, uint32_t length, uint32_t dataOffset) {
         // A private prefix travels with displaced data, never into the guest.
         const auto prefix = dataOffset ? kPage : 0;

@@ -4724,3 +4724,10 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 - 第 240 轮 backboardd[30] 在备忘录 0x9c43 多描述符消息中途抛出 shared memory entry quota exceeded。日志里 412 个普通导入、4 个 surface、33 个本地创建请求的累计尺寸约 60 MiB，包括已释放的项，提示小图层数量上限先于字节上限触发。
 - 只有实际持有 scanout 回调的显示服务按 64 MiB 预算与 16 KiB 页数限制条目，仍受 Mach 名字空间限制。普通进程维持 256 项，所有进程保留 64 MiB 上限。导入时条目或名称不足会置空该描述符、记录数量和字节并在接收时返回已有的 Mach 消息体空间错误，保留其余描述符。
 - 在真实桥上用两个测试服务、255 个已有条目和一对新描述符验证普通进程短缓冲重试、部分交付、显示接收 257 项和释放后再次接收。trust_ports 默认、--service-bootstrap、--boot-statuses、--hybrid-notify 均通过。未再冷启动，尚需实机验证连续切换应用时的稳定性。
+
+## 2026-12-30 14:02:48 UTC+08:00 · 让 libxpc 匿名共享页同时支持 Mach 传递和派生进程继承
+
+- 第 240 轮照片搜索触发键盘教程，Photos[177] 为媒体服务建立 16 KiB、权限 0x400043 的内存条目后，发送返回 MACH_SEND_INVALID_MEMORY，libxpc 随即中断。匿名 VM 页原先只保留可继承的本地 section，缺少会话地址，无法作为实时读写别名发送。
+- 在桥上增加可选的完整 section 句柄复制接口。可传输的新匿名掩码读写页使用同一份 WSM 映射，spawn 继承句柄及消息都指向这些页。仍拒绝截取子范围、文件租约和非完整映射，旧桥及超出消息容量时保留原本继承路径。未复制快照来模拟双向写入。
+- 离线构建 x64 WSM 桥、会话组件及宿主，IPC 库 54 项、桥 46 项通过。合成 ARM64 夹具分别覆盖 0x5e000001 单页和 MAP_SHARED 64 KiB，释放再导出、双向首尾写入、注册端口继承和换像等 7 项通过。Windows 原生内存、重新构建的 trust_ports --service-bootstrap、39 项运行时与 172 项离线检查通过。未追加固件冷启动，尚未验证真实照片搜索和播放链路。
+- 进一步解析本轮 Persist/0000000000000018.tracev3。assetsd 明确以 malformed incoming filename 忽略 IMG_0003.JPG 和 IMG_0004.JPG，恢复目录不能直接用普通 DCIM 文件名。PhotosReliveWidget 三次返回 CHSErrorDomain 1103 缺少 Intent。Mercury[170] 有 490 次 FinishRender 断言失败，RunningBoard 未识别 com.apple.posterkit.provider，原版 Info.plist 确实声明了此扩展点。以上是独立待查路径，尚未确认是否足以解释全部症状。

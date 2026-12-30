@@ -191,6 +191,19 @@ pub unsafe extern "C" fn phase3_section(
     view
 }
 
+/// Duplicate a complete outgoing live section for a registered spawn port.
+/// The host owns the returned handle. The transport VM retains its mapping.
+#[unsafe(no_mangle)]
+pub extern "C" fn phase3_clone_section(
+    task: &Task, addr: u64, len: u32,
+) -> std::os::windows::io::RawHandle {
+    use std::os::windows::io::IntoRawHandle;
+    if len == 0 || len > 16 << 20 { return std::ptr::null_mut(); }
+    task.1.shared_mapping(addr, len as usize)
+        .and_then(|m| m.clone_page_section())
+        .map_or(std::ptr::null_mut(), IntoRawHandle::into_raw_handle)
+}
+
 /// Export only an existing readable system-data file view. The receiver
 /// adopts the same read-only mapping and never falls back to a copy.
 ///
@@ -266,6 +279,22 @@ fn maximum_protection() {
         assert_eq!(vm.protect(page, GUEST_PAGE_SIZE, RW).is_ok(), max == RW);
         vm.unmap(page, GUEST_PAGE_SIZE);
     }
+}
+
+#[test]
+fn spawn_clones_only_complete_live_sections() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let mut task = Task(Client::default(), staging().unwrap(), None);
+    let page = GUEST_PAGE_SIZE as u32;
+    let section = Arc::new(SharedMapping::create(2 * page as usize).unwrap());
+    let base = task.1.import_shared(section).unwrap();
+    assert!(phase3_clone_section(&task, BUF, page).is_null());
+    assert!(phase3_clone_section(&task, base, page).is_null());
+    assert!(phase3_clone_section(&task, base + GUEST_PAGE_SIZE, page).is_null());
+    let handle = phase3_clone_section(&task, base, 2 * page);
+    assert!(!handle.is_null());
+    drop(unsafe { OwnedHandle::from_raw_handle(handle) });
+    assert!(task.1.guest_write_bytes(base, &[42]));
 }
 
 #[test]

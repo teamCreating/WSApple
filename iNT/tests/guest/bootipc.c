@@ -701,20 +701,27 @@ int main(int argc, char **args, char **env) {
                         call(-11, task, pixels, 0, (word)&mode, 0, 0) || mode != 2) return 158;
                 }
             }
-            // audiomxd shares a 64 KiB MAP_SHARED anonymous range. Re-export
-            // after releasing the first right must keep both mappings live.
-            long audio = call(197, 0, 65536, 3, 0x41001, -1, 0);
-            if (audio <= 0) return 188;
+            // libxpc uses a VM_MEMORY_XPC page, audiomxd uses a 64 KiB
+            // MAP_SHARED range. Both must stay coherent on re-export.
+            unsigned length = pid == 2 ? 16384 : 65536;
+            word audio = 0;
+            if (pid == 2) {
+                if (call(-10, task, (word)&audio, length, 0x5e000001, 0, 0)) return 188;
+            } else {
+                long addr = call(197, 0, length, 3, 0x41001, -1, 0);
+                if (addr <= 0) return 188;
+                audio = addr;
+            }
             volatile unsigned *samples = (volatile unsigned *)audio;
             for (unsigned pass = 0; pass < 2; ++pass) {
                 samples[0] = pid + pass;
                 unsigned make[32] = {0x80001513,68,task,reply,0,4817,1,0,0,19u<<16,0,1,
-                                     65536,0,(unsigned)audio,(unsigned)((word)audio >> 32),0x400043};
+                                     length,0,(unsigned)audio,(unsigned)(audio >> 32),0x400043};
                 if (call(-31, (word)make, 3, 68, sizeof make, reply, 0) ||
-                    make[1] != 56 || make[12] != 65536 || make[13]) return 189;
+                    make[1] != 56 || make[12] != length || make[13]) return 189;
                 unsigned send[32] = {0x80001513,40,paired ? secondary : current,reply,0,801,1,make[7],0,19u<<16};
                 if (call(-31, (word)send, 0x103, 40, sizeof send, reply, 3000) || send[5] != 802 ||
-                    call(-18, task, make[7], 0, 0, 0, 0) || samples[16383] != ~(pid + pass)) return 190;
+                    call(-18, task, make[7], 0, 0, 0, 0) || samples[length / 4 - 1] != ~(pid + pass)) return 190;
             }
             // Retain the data address across re-export, including a range
             // which crosses the page boundary only because of the offset.
@@ -997,11 +1004,12 @@ int main(int argc, char **args, char **env) {
             for (unsigned pass = 0; pass < 2; ++pass) {
                 if (!queue_receive(request, target, 801, 40, child, old_version) ||
                     request[6] != 1 || !request[7] || request[9] != (17u<<16)) return 191;
-                volatile unsigned *audio = map_shared(task, reply, request[7], 65536);
+                unsigned length = child == 2 ? 16384 : 65536;
+                volatile unsigned *audio = map_shared(task, reply, request[7], length);
                 if (!audio || audio[0] != child + pass || (pass && first_audio[0] != audio[0]) ||
                     call(-18, task, request[7], 0, 0, 0, 0)) return 192;
                 if (!pass) first_audio = audio;
-                audio[16383] = ~(child + pass);
+                audio[length / 4 - 1] = ~(child + pass);
                 unsigned ready[] = {18,24,request[2],0,0,802};
                 if (call(-31, (word)ready, 1, 24, 0, 0, 0)) return 193;
             }

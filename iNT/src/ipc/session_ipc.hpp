@@ -79,6 +79,7 @@ class SessionIpc {
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
+    HANDLE (*cloneSection)(void*, uint64_t, uint32_t) = nullptr;
     void* (*fileSection)(void*, uint64_t*, uint32_t, const void**, HANDLE) = nullptr;
     void (*releaseSection)(void*, uint64_t, uint32_t, const void*) = nullptr;
     struct SectionRelease {
@@ -140,19 +141,20 @@ class SessionIpc {
 #endif
     }
     struct Exports {
-        FARPROC close, control, message, section, fileSection, releaseSection, bootCopyPair;
+        FARPROC close, control, message, section, fileSection, releaseSection, bootCopyPair, cloneSection;
     };
     static Exports resolve(HMODULE dll) {
         return {GetProcAddress(dll, "phase3_close"), GetProcAddress(dll, "phase3_v2_control"),
                 GetProcAddress(dll, "phase3_v3_message"), GetProcAddress(dll, "phase3_section"),
                 GetProcAddress(dll, "phase3_file_section"), GetProcAddress(dll, "phase3_release_section"),
-                GetProcAddress(dll, "phase3_boot_copy_send_v4")};
+                GetProcAddress(dll, "phase3_boot_copy_send_v4"), GetProcAddress(dll, "phase3_clone_section")};
     }
     bool bind(const Exports& api) {
         close = std::bit_cast<decltype(close)>(api.close);
         control = std::bit_cast<decltype(control)>(api.control);
         message = std::bit_cast<decltype(message)>(api.message);
         section = std::bit_cast<decltype(section)>(api.section);
+        cloneSection = std::bit_cast<decltype(cloneSection)>(api.cloneSection);
         fileSection = std::bit_cast<decltype(fileSection)>(api.fileSection);
         releaseSection = std::bit_cast<decltype(releaseSection)>(api.releaseSection);
         bootCopyPair = std::bit_cast<decltype(bootCopyPair)>(api.bootCopyPair);
@@ -522,6 +524,10 @@ public:
         void* view = section(task, &addr, length, &lease);
         if (!view) return {};
         return {view, SectionRelease{releaseSection, module, lease ? nullptr : task, view, addr, length, lease, dataOffset}};
+    }
+    bool canCloneSection() const { return task && cloneSection; }
+    IpcHandle duplicateSection(uint64_t address, uint32_t length) const {
+        return IpcHandle(canCloneSection() ? cloneSection(task, address, length) : nullptr);
     }
     // Older bridges cannot transfer file sections. In that case the entry
     // remains local and the normal live-alias check rejects remote sends.

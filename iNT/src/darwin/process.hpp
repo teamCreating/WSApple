@@ -3603,6 +3603,7 @@ class Process {
         bool fresh = true;
         bool readOnly = true;
         bool sharedAnonymous = true;
+        bool anonymous = true;
         for (auto p = source; p < source + size; p += kPage) {
             if (!pages.contains(p)) return krAddress;
             const auto& page = pages.at(p);
@@ -3616,7 +3617,8 @@ class Process {
                 return krUnsupported;
             if (!page.releasable || page.permanent || page.media || (page.maximum & 4))
                 return krUnsupported;
-            if (!page.sharedAnonymous || page.fileBacked || page.purgeState) sharedAnonymous = false;
+            if (page.fileBacked || page.purgeState) anonymous = false;
+            if (!page.sharedAnonymous) sharedAnonymous = false;
             if (filePages && page.fileBacked) {
                 if (filePages->empty()) filePages->resize(size / kPage);
                 (*filePages)[(p - source) / kPage] = 1;
@@ -3625,15 +3627,22 @@ class Process {
             if (page.view) fresh = false;
         }
         std::shared_ptr<void> transport;
-        // MAP_SHARED anonymous mappings need a live session view. The same
-        // 0x400043 on mach_vm_allocate must keep the inheritable section
-        // used by spawn's registered memory ports.
-        const bool maskedWritable = masked && sharedAnonymous && access == 3 && !dataShare;
+        // libxpc also shares mach_vm_allocate pages with 0x400043. Keep a
+        // spawn handle to the very same section for registered memory ports.
+        // Older bridges still need the original private spawn mapping.
+        const bool maskedWritable = masked && anonymous && access == 3 && !dataShare;
+        const bool registerable = maskedWritable && !sharedAnonymous && section &&
+                                  sessionAddress && ports.canShareRegisteredEntry(size);
         const bool sessionShare = sessionAddress &&
-            (dataShare || maskedWritable || (access == 1 && pages.at(source).purgeState));
+            (dataShare || (maskedWritable && sharedAnonymous) || registerable ||
+             (access == 1 && pages.at(source).purgeState));
         if (fresh && sessionShare) {
             transport = ports.readerMapping(*sessionAddress, uint32_t(size), dataOffset);
             if (!transport) return krSpace;
+            if (registerable) {
+                *section = ports.registeredMapping(*sessionAddress, uint32_t(size), transport);
+                if (!*section) return krSpace;
+            }
         } else if (section && fresh) {
             IpcHandle handle(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, DWORD(size), nullptr));
             *section = SharedEntry::map(std::move(handle), uint32_t(size), 3);

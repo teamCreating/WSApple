@@ -36,7 +36,7 @@ pub struct SharedMapping {
     name: String,
     len: usize,
     view: MEMORY_MAPPED_VIEW_ADDRESS,
-    _section: OwnedHandle,
+    section: OwnedHandle,
 }
 
 // A section and its view are process-wide. The view is stable until Drop.
@@ -77,6 +77,13 @@ impl SharedMapping {
 
     pub fn is_read_only_file(&self) -> bool {
         self.kind != Kind::Pages
+    }
+
+    /// Duplicate the section for an inherited writable mapping. A read-only
+    /// file source or lease must never become a writable bootstrap object.
+    pub fn clone_page_section(&self) -> Option<OwnedHandle> {
+        if self.kind != Kind::Pages { return None; }
+        self.section.try_clone().ok()
     }
 
     pub(crate) fn is_file_source(&self) -> bool {
@@ -154,7 +161,7 @@ impl SharedMapping {
             name,
             len,
             view,
-            _section: section,
+            section,
         })
     }
 
