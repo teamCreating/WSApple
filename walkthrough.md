@@ -4589,3 +4589,11 @@ host.jsonl 共 582 份有宿主的样本。首帧前 104 份宿主均值 82.88�
 照片[172] 能显示空图库，合集和图库选中态可往返。datamigrator[53] 完成第 5 类换像，assetsd[176] 收到其 19 次回复，Photos.sqlite 的 ZASSET 为 0，仍需本地样本。备忘录[199] 读回三条旧记录及 red 和 nihao，标题恢复 All on My iPhone，旧键名已不在 ZNAME。拼音键盘换行、输入 ni、退格生效，未出现候选，撤回本次输入。kbd[91/218/233] 仍因 0x18c56daf0 空读退出，容器服务向对应请求签发时三次 errno 3f，需核对真实路径长度。设置[250] 打开通用，上滑后再次激活同进程并恢复通用，图标缺失。电话[281] 标签已本地化，按 5、8 显示 58，删除位置图案缺失，单击直接清空，按 3 后再按删除也清空，未拨号。Safari[302] 有两组 WebContent、Networking 和 GPU，书签页和地址栏光标出现，IPHONE_USER_GUIDE_TITLE 仍显示键名，未验证联网。五个应用均通过底部上滑返回主屏。
 
 PosterBoard[131] 收到 47 次描述凭据，清除可回收属性成功 175 次，五处 ProviderInfo.plist 返回 EPERM。保留 10 个描述目录，但每次创建 versions/0/scratch/SnapshotCache.cachedb 后均删除版本 0。关窗后从副本验证三库 quick_check 均为 ok，poster 和 posterRoleMembership 表为空。组件 21 份占位归档、1 份正式时间线，仍黑壁纸和两个白块。
+
+## 2026-12-30 11:20:02 UTC+08:00 · 处理键盘容器凭据的原版 nofollow 路径标记
+
+第 237 轮 containermanagerd 在确认 Safari 数据目录及 kbd 身份后，三次签发请求均因 ENAMETOOLONG 失败。原先离线用例只使用普通目录路径。核对原版 24C69 ContainerManagerCommon，canonicalURLForPart:partDomain:error: 后向 NSURL 调用 _URLByInsertingResolveFlags:1，随后委托 Swift URL.withUnsafeFileSystemRepresentation。独立 ARM64 程序 build/p2/urlflags237 验证该步骤会在文件系统路径前加 /.nofollow，普通 URL 不带此前缀。
+
+只为键盘定向凭据增加相应的读取长度，剥离最多一次标记后必须完整匹配原有规范 UUID 数据目录，签发与消费均要求 O_NOFOLLOW_ANY，保留签名、权限、元数据、身份、目录 ID 及创建时间校验。凭据中只保存原有格式的规范路径。未增加全局 VFS 别名。
+
+原生用例验证带标记和普通路径、重复或错误标记、额外路径分量、重放、目录替换及指向原目录的同名符号链接。链接用例实际执行且拒绝成功。171 项离线检查和 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未追加冷启动，尚需确认整机凭据实际消费、kbd 稳定性和拼音候选。

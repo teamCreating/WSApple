@@ -727,9 +727,9 @@ class Process {
 
     struct IssueExtension { uint64_t name, type, subject, flags, out, pid, version; };
 
-    Result extensionDirectoryKey(const auto& grant, BootMemory::FileOwner& key) {
+    Result extensionDirectoryKey(const auto& grant, BootMemory::FileOwner& key, uint32_t flags = 0) {
         using namespace idroid::darwin;
-        auto fd = files.open(grant.path.data(), O_DIRECTORY_, false);
+        auto fd = files.open(grant.path.data(), O_DIRECTORY_ | flags, false);
         if (fd.error) return fd;
         stat64_ data{};
         auto status = files.systemDataFile(fd.value) && files.guestPath(fd.value) == grant.path.data() ?
@@ -829,7 +829,7 @@ class Process {
 
     Result keyboardDirectoryKey(const system_process::KeyboardContainer& grant, BootMemory::FileOwner& key) {
         using namespace system_process;
-        if (auto r = extensionDirectoryKey(grant, key); r.error) return r;
+        if (auto r = extensionDirectoryKey(grant, key, idroid::darwin::O_NOFOLLOW_ANY_); r.error) return r;
         if (!key.created) return {idroid::darwin::EACCES_, true};
         return verifyApplicationContainerMetadata(systemData, grant.path.data(), KeyboardContainer::owner);
     }
@@ -849,9 +849,9 @@ class Process {
         if (!peer || peer->uid != 501 || peer->gid != 501 || peer->version != grant.version)
             return {ESRCH_, true};
         if (!grant.acceptsPeer(ports.peerImage(peer->token()))) return {EACCES_, true};
-        if (auto r = copyPath(q.subject, subject, grant.path.size(), false); r.error) return r;
-        if (!mobile::applicationContainer(subject)) return {EACCES_, true};
-        subject.copy(grant.path.data(), subject.size());
+        if (auto r = copyPath(q.subject, subject, grant.path.size() + KeyboardContainer::noFollow.size(), false);
+            r.error) return r;
+        if (!grant.setSubject(subject)) return {EACCES_, true};
         BootMemory::FileOwner key{};
         if (auto r = keyboardDirectoryKey(grant, key); r.error) return r;
         grant.id = key.id;

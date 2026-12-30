@@ -763,10 +763,22 @@ struct KeyboardContainer {
     static constexpr std::string_view client = "/System/Library/TextInput/kbd";
     static constexpr std::string_view clientId = "com.apple.kbd";
     static constexpr std::string_view owner = "com.apple.mobilesafari";
+    static constexpr std::string_view noFollow = "/.nofollow";
     uint32_t pid{}, version{};
     std::array<char, mobile::mobileContainers.size() + 36 + 1> path{};
     FILE_ID_INFO id{};
     int64_t created{};
+
+    // MCM asks NSURL for _URLByInsertingResolveFlags:1 before handing
+    // Swift's filesystem representation to the sandbox. Keep the flag out
+    // of the stored path and enforce no-follow at both directory opens.
+    bool setSubject(std::string_view subject) {
+        if (subject.starts_with(noFollow)) subject.remove_prefix(noFollow.size());
+        if (!mobile::applicationContainer(subject)) return false;
+        subject.copy(path.data(), subject.size());
+        path.back() = 0;
+        return true;
+    }
 
     static bool issuer(std::string_view path, const Mounts::Signing& signing, const Mounts::Credentials& user) {
         constexpr std::array<std::string_view, 1> keys{"com.apple.private.security.container-manager"};

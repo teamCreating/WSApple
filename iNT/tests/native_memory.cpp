@@ -2160,7 +2160,15 @@ static void checkKeyboardContainer(const Image& image, Bytes bytes, const std::f
     auto& pending = paths.systemChildren->keyboardTransfers();
     KeyboardTransfers::Token token{};
     require(TccTransfers::generate(token) && !pending.issue(token, grant));
-    path.copy(grant.path.data(), path.size());
+    const auto marked = "/.nofollow" + path;
+    require(marked.size() + 1 == grant.path.size() + KeyboardContainer::noFollow.size());
+    for (const auto& invalid : {"/.nofollow" + marked, "/.nofollow/" + path, "/.other" + path,
+                                marked + "/", marked + "/../other", marked + "/Library", marked + "0",
+                                "/.nofollow" + path.substr(8)})
+        require(!grant.setSubject(invalid));
+    require(grant.setSubject(path) && grant.path.data() == path);
+    grant.path.fill(0);
+    require(grant.setSubject(marked) && grant.path.data() == path);
     require(pending.issue(token, grant) && !pending.issue(token, grant));
     require(!pending.take(token, 83, 145, copy) && !pending.take(token, 84, 144, copy));
     pending.retire(84);
@@ -2188,7 +2196,18 @@ static void checkKeyboardContainer(const Image& image, Bytes bytes, const std::f
     require(TccTransfers::generate(token) && pending.issue(token, grant));
     std::ofstream(metadata, std::ios::binary) << "invalid";
     require(consume().error);
-    fs::rename(directory, directory.parent_path() / "old-safari");
+    writeRecord();
+    const auto moved = directory.parent_path() / "old-safari";
+    fs::rename(directory, moved);
+    // A link back to the original directory has the expected file ID and
+    // metadata. Resolution must reject it before checking either of them.
+    std::error_code ec;
+    fs::create_directory_symlink(fs::absolute(moved), directory, ec);
+    if (!ec) {
+        require(TccTransfers::generate(token) && pending.issue(token, grant));
+        require(consume().error);
+        require(fs::remove(directory));
+    } else std::puts("SKIP keyboard container symlink creation unavailable");
     require(fs::create_directory(directory));
     writeRecord();
     require(TccTransfers::generate(token) && pending.issue(token, grant));
