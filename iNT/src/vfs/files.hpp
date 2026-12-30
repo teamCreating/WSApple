@@ -2373,7 +2373,27 @@ public:
         using namespace idroid::darwin;
         if (!files.contains(fd)) return {EBADF_, true};
         auto& file = files.at(fd);
-        if (!file.handle || (file.flags & O_DIRECTORY_)) return {EINVAL_, true};
+        if (!file.handle) return {EINVAL_, true};
+        if (file.flags & O_DIRECTORY_) {
+            // SQLite syncs a read-only parent descriptor after journal changes.
+            // Reopen the pinned directory only for this flush. Never resolve a
+            // possibly renamed path or grant the guest a writable descriptor.
+            if (file.readOnlyMount || !file.readable) return {EINVAL_, true};
+            // An empty relative NT name reopens the same object. Win32
+            // ReOpenFile requests a non-directory handle on this path.
+            UNICODE_STRING empty{};
+            OBJECT_ATTRIBUTES attrs{};
+            InitializeObjectAttributes(&attrs, &empty, OBJ_DONT_REPARSE, file.handle, nullptr);
+            IO_STATUS_BLOCK status{};
+            HANDLE directory = nullptr;
+            auto rc = NtCreateFile(&directory, FILE_ADD_FILE | SYNCHRONIZE, &attrs, &status, nullptr,
+                0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_OPEN,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT, nullptr, 0);
+            if (!NT_SUCCESS(rc)) return {uint32_t(mutations::error(RtlNtStatusToDosError(rc))), true};
+            Result result = FlushFileBuffers(directory) ? Result{0} : failure();
+            CloseHandle(directory);
+            return result;
+        }
         if (!file.writable) return {EBADF_, true};
         return FlushFileBuffers(file.handle) ? Result{0} : failure();
     }

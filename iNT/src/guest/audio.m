@@ -66,7 +66,8 @@ typedef struct {
 // calling into the framework, joining a thread or running a render callback.
 extern void os_unfair_lock_lock(uint32_t *), os_unfair_lock_unlock(uint32_t *);
 static uint32_t sessionLock;
-static Unit *owner;
+// Either a RemoteIO unit or an AVAudioPlayer owns the output endpoint.
+static void *owner;
 static _Atomic unsigned preferredRate = 48000;
 static _Atomic double preferredSeconds;
 static unsigned sessionRate, sessionCapacity;
@@ -430,6 +431,8 @@ static void installSession(void) {
     systemActive = method_setImplementation(active, activate);
     systemCategory = method_setImplementation(category, setCategory);
 }
+#include "audio_player.h"
+
 void iuwp_install_audio(_Bool trace) {
     diagnostics = trace;
     const Description remote = {'auou', 'rioc', 'appl', 0, 0};
@@ -437,4 +440,5 @@ void iuwp_install_audio(_Bool trace) {
     void *component = AudioComponentRegister(&remote, @"iNT: Windows Output", 0x20000, factory);
     LOG("registration=%d\n", component != 0);
     if (component) installSession();
+    installPlayer();
 }

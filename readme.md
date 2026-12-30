@@ -135,6 +135,8 @@ $ipsw = 'D:/Firmware/UniversalMac_27.3_26C62_Restore.ipsw'
 
 ## 开发与测试
 
+可从 GitHub Actions 或 Releases 下载预编译包。参见[校验、运行和发布说明](docs/windows-release.md)。
+
 首次联调两个宿主，可用以下命令构建 iNT、WSM 和 x64 会话桥，并用同一份 Mach-O 核对任务端口、标准输出和退出码。
 
 ```powershell

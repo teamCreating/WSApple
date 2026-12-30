@@ -45,6 +45,16 @@ int main() {
     guest.mount(paths);
     {
         using namespace idroid::darwin;
+        CHECK(fs::create_directory(home / "journal"));
+        auto parent = guest.open("/Data/journal", O_RDONLY_);
+        CHECK(!parent.error);
+        CHECK(MoveFileW((home / "journal").c_str(), (home / "moved").c_str()));
+        CHECK(!guest.sync(parent.value).error);
+        CHECK(!guest.close(parent.value).error && guest.sync(parent.value).error);
+        CHECK(fs::remove(home / "moved"));
+    }
+    {
+        using namespace idroid::darwin;
         constexpr auto image = "/usr/lib/test-cache-image.dylib";
         guest.setCacheImageLookup([](std::string_view path) {
             return path == image ? 0x180001000ull : 0ull;

@@ -5001,3 +5001,45 @@ All 46 IPA cases passed across two runs. The first covered 45 cases. After compr
 ## 2026-12-30 22:55:30 UTC+08:00 · Include the latest Phase 5A planning documents
 
 Integrated the two planning documents from 8a90247 and preserved both branches' walkthrough entries. Verified that the additional merge changes only Markdown files and leaves the tested source tree intact.
+
+## 2026-12-30 21:57:00 +08:00 | Phase 5B legacy application windows
+
+LangEasyLexis 5.11.14 reached UIKit activation but timed out twice after 180 seconds. Its application delegate owned a visible window with a root controller, no scene and no key status. UIKit listed no application windows, so the bridge could neither paint nor dispatch input.
+
+When key-window lookup fails, a legacy app without a scene manifest can now attach its visible main-screen delegate window to the sole active window scene. The bridge leaves existing application windows and visible scene windows alone. UIKit handles layout and key status. No app identifiers or display dimensions are required in the fix.
+
+The new firmware test creates a legacy window and checks that a tap changes its rendered color at 125% scale. With the original snapshot code it exceeded the 45-second budget. With the fix it passed in 4.49 seconds. The application display link, scroll paging and page controller paging tests also passed.
+
+Two offline temporary launches through wsapple window on iOS 27.3 (24C69), Windows x64 translation, reached first paint in 20.33 and 21.30 seconds from host entry. Both displayed the privacy prompt. Dragging scrolled its text. Consent, sign-in and subsequent screens were left untested. These runs used the local host and a rebuilt UIKit bridge with pre-existing workspace changes. Only the window fix, fixture, test and this entry belong to this commit.
+
+## 2026-12-30 22:15:31 +08:00 | Phase 5B guest vocabulary study and pronunciation
+
+In an isolated online guest profile, accepted the requested prompt, dismissed the age chooser, opened visitor mode and selected free study in the 2,173-word CET-4 core book. After one learned word a restart retained 1/10 and 2,172 remaining. The first recognition group finished with ten correct and zero incorrect. Opening spelling then stopped in FrontBoard at +0x6a9d8, tracked separately.
+
+AudioQueueServer lookup failed and AVAudioPlayer returned false for both prepare and play on real pronunciation data. Added a fallback for short, non-looping, in-memory mono/stereo clips. AudioToolbox decodes to stereo float PCM, the existing Windows endpoint accepts bounded writes and the main queue delivers completion. This path uses one endpoint and does not mix overlapping players. Automatic and manual playback of forum submitted 47,232 and 49,536 frames at 48 kHz with nonzero PCM and zero empty refills. No subjective sound-quality check.
+
+Added an SDK-free mono WAV test for stop, replay, PCM and delegate completion. All three audio tests and the legacy window, display link, scroll and page controller firmware tests passed on iOS 27.3 (24C69).
+
+## 2026-12-30 22:21:54 +08:00 | Directory synchronization for SQLite journals
+
+LangEasyLexis logged sqlite3_step disk I/O errors immediately after unlinking a multi-database journal and syncing its read-only parent descriptor. Files::sync rejected every directory. Reopen the validated data directory by its handle with an empty relative NT name and only the rights needed for a synchronous flush. Preserve the guest descriptor, reject read-only mounts and propagate host failures.
+
+The inbox regression renames a directory while open, syncs the same object and checks that a closed descriptor fails. It passed. The previous run recorded 63 rejected syncs and 11 disk I/O errors. After rebuilding the x64 host, startup and the first home screen recorded 80 successful syncs with no such errors.
+
+## 2026-12-30 22:23:54 +08:00 | Windows x64 CI and release
+
+Added a GitHub Actions workflow for pull requests, main pushes, manual builds and numeric vMAJOR.MINOR.PATCH tags. Reuse the root All -Test build so both runtime suites and the shared ABI check run without private firmware. A separate tag-only job verifies the downloaded SHA-256 checksum and publishes those same bytes. Only that job requests contents write access. The ARM64 graphics workflow remains separate.
+
+Added tools/package-windows.ps1 and docs/windows-release.md. The ZIP uses explicit paths to preserve launcher dependencies while excluding private data and unrelated build outputs. The script extracts the ZIP and exercises both hosts, launcher routing and a synthetic IPA install before exporting the archive and checksum.
+
+Validated with actionlint 1.7.7 and local existing binaries. The extracted shared matrix, IPA install, hello exit 42, WSM self-test and sha256sum passed. Missing inputs produced a nonzero exit without a published ZIP. A clean hosted build and the GitHub release step have not been run.
+
+## 2026-12-30 22:29:59 +08:00 | Phase 5B spelling and persisted progress
+
+The first spelling screen stopped at FrontBoard +0x6a9d8 when the keyboard appeared. Ported only the UIKit process-handle repair and task_info declaration from phase5b-ios commit f3a4295. If RunningBoard has a disconnected current handle, preserve its identity and construct a local process instance using the validated guest task audit token. Leave a live handle untouched.
+
+Rebuilt the x64 host and UIKit runtime from this branch. Entered spelling again after completing a second recognition group. All eight eligible words accepted keyboard input and Return. The summary listed eight scheduled reviews and three familiar words, with 21 learned today. After closing normally and restarting, Learn showed 2,152 remaining out of 2,173. In the completed session 49 clips submitted nonzero PCM and 1,121 sync calls succeeded without the SQLite disk I/O error. The three audio and four UIKit firmware checks passed again. Evidence stays local in .local/lexis-fix. The isolated LexisStudy visitor profile retains the test progress.
+
+## 2026-12-30 23:36:15 UTC+08:00 · Merge Phase 5B legacy window, audio and journal fixes into main
+
+Merged e0745ad and its Windows release tooling. Retained kqueue and global dispatch queue symbols in the SDK-free test imports and preserved the existing system and application documentation. Verified that the original notifyd and Telegram keyboard commits f3a4295 and f345366 are already ancestors. The current-process handle repair from the fix branch matches the existing UIKit implementation.

@@ -26,6 +26,8 @@ def build_scene_probe(folder, sample):
     bundle = folder / f"{name}.app"
     bundle.mkdir()
     info = plistlib.loads((SOURCE / "ControlProbe/Info.plist").read_bytes())
+    if sample == "legacy":
+        del info["UIApplicationSceneManifest"]
     info.update(CFBundleIdentifier=f"org.iuwp.{name.lower()}", CFBundleName=name, CFBundleExecutable=name)
     (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
     obj, exe = folder / f"{sample}.o", bundle / name
@@ -37,6 +39,8 @@ def build_scene_probe(folder, sample):
     if sample in ("webkit", "webdom"):
         frameworks.append(ROOT / "tests/system/WebKit.tbd")
     ui_stub = guest / ("board.tbd" if sample == "board" else "scroll.tbd")
+    if sample == "legacy":
+        ui_stub = shared / "UIKit.tbd"
     objc_stub = shared / "libobjc.tbd"
     if sample == "documents":
         ui_stub = SOURCE / "DocumentPickerProbe/UIKit.tbd"
@@ -590,6 +594,23 @@ class Firmware(unittest.TestCase):
                             self.assertGreater(ink.histogram()[255], 15,
                                                "check CoreUI DesignLibrary color catalogs")
                         image.save(BUILD / f"control-{control}.png")
+
+    def test_legacy_delegate_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            exe, identifier = build_scene_probe(folder, "legacy")
+            runtime, frame = folder / "Runtime", folder / "legacy.bmp"
+            runtime.mkdir()
+            launcher.stage_uikit(exe.parent, runtime)
+            p = subprocess.run([HOST, "--sysroot", SYSROOT, "--home", launcher.prepare_data(folder),
+                                "--uikit-runtime", runtime, "--bundle-id", identifier,
+                                "--display", "320x480@1.25", "--frame", frame, "--wait-frames", "1",
+                                "--tap", "0.5,0.5", "--wait-frames", "2", "--timeout-ms", "45000", exe],
+                               capture_output=True, timeout=60)
+            self.assertEqual(p.returncode, 0, (p.stdout, p.stderr[-1000:]))
+            with Image.open(frame, formats=["BMP"]) as image:
+                self.assertEqual(image.size, (400, 600))
+                self.assertEqual(image.getpixel((200, 300)), (0, 255, 0))
 
     def test_desktop_foreground(self):
         with tempfile.TemporaryDirectory() as tmp:
