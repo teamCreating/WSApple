@@ -4473,3 +4473,15 @@ SpringBoard 27 与 backboardd 30 各启动一次，未再出现以往返回主�
 直接复用自身查询生成的 648 字节客体 kinfo_proc，随启动参数传给 PID 1 的直接系统子进程，跨 exec 保留。未修改 Powerlog 的模式、偏好、启动标志或判断。仅扩展这一种父子关系，父进程记录不可用时仍允许启动。
 
 原生内存测试验证大小预估、短缓冲、实际记录、自身和其他 PID 隔离、无记录和非运行状态。171 项离线检查与 x64 编译通过，仍有原有 imeCaret 警告。实际电源日志响应和壁纸生成需由整机确认。
+
+## 2026-12-30 09:03:06 UTC+08:00 · 记录第 234 轮并恢复受管偏好目录的原版链接
+
+第 234 轮固定副本 111dfae，沿用第 233 轮离线 D27AP 24C69、复用 220 数据卷、时钟除数 6、GPU 合成、RB_DISABLE_GPU=1、1200 秒上限。运行 1189.460 秒，手动关窗退出 0，无残留。build/phase5a-all-234/phase5a.json 确认首帧 329.735 秒、映像和面板输出，operable 仍为 false。build/merged234/host.jsonl 按前 1190 秒采样，排除关窗后的进程清理。宿主平均 97 个峰值 113，整机 CPU 平均 61.58% 峰值 100%，宿主私有工作集合计平均 6.52 GiB 峰值 8.17 GiB，提交峰值 18.32 GiB，最低可用 8.00 GiB。1080 至 1180 秒主屏无操作，整机 CPU 平均 32.53%，宿主私有工作集平均 6.26 GiB。按 Windows PID 与创建时间匹配相邻样本，累计宿主 CPU 时间增量占系统总 CPU 时间约 40.64%，无操作段约 19.12%。未采到的短命进程和退出前尾段会漏计，未计入其他进程。
+
+build/merged234 中 home-initial.jpg 和 home-final.jpg 可见初期四个灰块最终转为五个图标，Dock 切换时出现短暂条纹。壁纸仍黑，两个小组件白块。SpringBoard、backboardd、syncdefaultsd 各启动一次。合成器有 17 次 494×494 半浮点离屏记录。8 个壁纸提供者消费 16 个凭据，CollectionsPoster 也拿到了，但 PFTemporaryDirectory 目录交换报 ENOTSUP，退出后只读副本中 poster 表仍为零行。
+
+settings-general.jpg 显示通用页，列表图标仍灰，点关于本机后等待 configd。notes-loaded.jpg 和 notes-editor.jpg 确认读到两条空白旧测试记录并进入新建页，键盘未输入文字。照片首次创建界面超时，之后再点未见第二个进程，F8 返回主屏。看门狗记录照片 scene-create、设置及备忘录 scene-update 超时。未完成交互验收。
+
+PerfPowerServices 共启动 13 次，每次五次打开受管偏好目录返回 ENOENT，均在 PLKQueue 设置监听时中止。用本机 IPSW 的 OS 卷核实 Library/Managed Preferences 为目录，其 mobile 子项是指向 ../../private/var/Managed Preferences/mobile 的符号链接。将精确路径加入系统卷固定别名表，仅在有数据卷时启用，保留原 readlink 文本，沿用目标目录权限。未生成偏好内容，未改动测试数据卷。
+
+本轮关窗后验证新版原生测试，覆盖无跟随状态、readlink、以标准描述符就位后的 O_EVTONLY 打开以及同一设备和 inode。首次测试的隔离进程未预占标准描述符，实际成功返回 0，修正测试环境后返回 3。171 项离线检查和 x64 构建通过，仍有原有 imeCaret 警告。该别名未纳入本轮固定副本，尚无新的整机结论。

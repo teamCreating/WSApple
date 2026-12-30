@@ -386,7 +386,8 @@ private:
         {"/var", "private/var", false}, {"/etc", "private/etc", false},
         {"/tmp", "private/var/tmp", false},
         {"/Library/Keychains", "../private/var/Keychains", true},
-        {"/Library/Preferences", "../private/var/preferences", true}
+        {"/Library/Preferences", "../private/var/preferences", true},
+        {"/Library/Managed Preferences/mobile", "../../private/var/Managed Preferences/mobile", true}
     };
     Result normalize(std::string_view path, int32_t dir, std::string& name,
                      std::string_view* link = nullptr, const Alias** leaf = nullptr) const {
@@ -421,7 +422,8 @@ private:
                     if (link) *link = dest;
                     if (leaf) *leaf = &alias;
                 }
-                if (dest.starts_with("../")) dest.remove_prefix(3);
+                // These fixed relative links climb back to the guest root.
+                while (dest.starts_with("../")) dest.remove_prefix(3);
                 name.replace(1, alias.path.size() - 1, dest);
                 break;
             }

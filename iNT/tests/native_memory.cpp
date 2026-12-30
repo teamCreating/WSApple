@@ -2079,6 +2079,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
                                                "-" + std::to_string(GetTickCount64()));
     require(fs::create_directory(root));
     require(fs::create_directories(root / "var/db/timezone"));
+    require(fs::create_directories(root / "var/Managed Preferences/mobile"));
     for (auto name : {"usr/share/zoneinfo.default/+VERSION", "usr/share/icu/icutzformat.txt",
                       "usr/share/zoneinfo.default/America/Los_Angeles"}) {
         fs::create_directories((root / name).parent_path());
@@ -2140,7 +2141,8 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
                 require(words[1] == 24 && words[3] == uint32_t(expected.dev) && words[4] == type);
                 require(words[5] == uint32_t(expected.ino) && words[6] == uint32_t(expected.ino >> 32));
             };
-            for (auto entry : {"/var", "/etc", "/tmp", "/Library/Preferences"}) {
+            for (auto entry : {"/var", "/etc", "/tmp", "/Library/Preferences",
+                               "/Library/Managed Preferences/mobile"}) {
                 put(path, entry);
                 noFollow(path);
                 const auto link = readStat();
@@ -2148,7 +2150,31 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
                 checkType(1, 5, link);
                 auto result = process.syscall(B_readlink, {path, out, 128});
                 require(!result.error && result.value == uint64_t(link.size));
+                if (std::string_view(entry) == "/Library/Managed Preferences/mobile") {
+                    constexpr std::string_view target = "../../private/var/Managed Preferences/mobile";
+                    std::array<char, target.size()> text{};
+                    require(result.value == text.size());
+                    memory.read(out, text.data(), text.size());
+                    require(std::string_view(text.data(), text.size()) == target);
+                }
             }
+            // The isolated guest starts with no standard descriptors. Match
+            // launchd's service setup before the O_EVTONLY directory open.
+            put(path, "/dev/null");
+            for (unsigned i = 0; i < 3; ++i) {
+                auto fd = process.syscall(B_open, {path, O_RDWR_});
+                require(!fd.error && fd.value == i);
+            }
+            put(path, "/Library/Managed Preferences/mobile/");
+            auto watch = process.syscall(B_open, {path, O_EVTONLY_, 0});
+            require(!watch.error && watch.value == 3);
+            require(!process.syscall(B_fstat64, {watch.value, out}).error);
+            const auto managed = readStat();
+            require(!process.syscall(B_close, {watch.value}).error);
+            for (unsigned i = 0; i < 3; ++i) require(!process.syscall(B_close, {i}).error);
+            put(path, "/var/Managed Preferences/mobile");
+            require(!process.syscall(B_stat64, {path, out}).error);
+            require(managed.dev == 2 && managed.ino == readStat().ino);
             put(path, "/var");
             require(!process.syscall(B_stat64, {path, out}).error);
             const auto target = readStat();
