@@ -1,5 +1,7 @@
 # WSUAP
 
+<p align="center"><img src="docs/images/wsuap-logo.png" width="200" alt="WSUAP 标志，黑色显示器中有一个橙色笑脸窗口"></p>
+
 **在 Windows 上运行 iOS 和 macOS 的 ARM64 用户态程序。** WSUAP 让 Apple 程序在 Windows 进程中执行，提供它们所需的 Darwin 系统调用、文件系统和 Mach 消息通信。你可以从命令行运行一个 Mach-O 程序，把 iOS 应用打开为独立窗口，或启动由原版 `launchd` 管理的系统会话。
 
 [运行截图](#运行截图) · [快速开始](#快速开始) · [项目架构](#项目架构) · [iOS 系统模式](#ios-系统模式) · [独立应用](#独立应用) · [macOS 命令行](#macos-命令行) · [开发与测试](#开发与测试)
