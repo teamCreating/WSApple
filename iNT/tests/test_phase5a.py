@@ -500,7 +500,8 @@ class BootEvidence(unittest.TestCase):
         for directory in ("TextInput_en.bundle", "TextInput_mul.bundle", "TextInput_zh.bundle"):
             self.assertIn("System/Library/TextInput/" + directory, extra)
         for bundle in ("PassKitUIFoundation.framework", "LocalAuthenticationPrivateUI.framework",
-                       "TextInput.framework", "TextInputUI.framework", "UIKitCore.framework/Keyboard-default.plist",
+                       "TextInput.framework", "TextInputUI.framework", "Lexicon.framework",
+                       "UIKitCore.framework/Keyboard-default.plist",
                        "SpringBoardUIServices.framework", "SpringBoard.framework/en.lproj",
                        "SetupAssistantSupportUI.framework", "SetupAssistantSupportUI.framework/Hello",
                        "SetupAssistantSupportUI.framework/HelloText", "SetupAssistantSupportUI.framework/Welcome",

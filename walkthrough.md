@@ -4613,3 +4613,15 @@ PosterBoard[131] 收到 47 次描述凭据，清除可回收属性成功 175 次
 直接从 D27AP 24C69 的 OS 卷读取 CoreServices 目录项，确认 CoreGlyphs、CoreGlyphsPrivate、CoreGlyphsPriority 三个 bundle 均为指向 SFSymbols.framework 的相对链接。将这三条原始目标文本纳入已有的客体固定映射，readlink 保留原始双斜线，访问时按链接所在目录解析。仍不跟随宿主链接，不放行客体提供的父目录穿越。未修改固件或清理现有图标缓存。
 
 Windows 原生用例验证链接、目录、子项身份、近似名称和既有别名。独立 ARM64 进程用 readlink、realpath 和成对 open/read 逐字节比对 110560296、18936008、217112 字节的三份 Assets.car，全部一致。171 项离线检查和 x64 优化构建通过，保留 4 处既有 imeCaret 警告。下次整机验证应排除旧全透明缓存命中，尚未验证原版渲染和图标显示。
+
+## 2026-12-30 12:00:59 UTC+08:00 · 记录第 238 轮图标重建结果并补齐键盘 Lexicon 资源
+
+使用 6a90360 的固定构建，复用 220 卷，iDroid、时钟除数 6、离线、192 个进程槽、1200 秒上限。关机状态下将 30 份旧图像及 2 份索引移到 build/p2/pre238，逐份比对哈希并保留原目录和 __cache_info__。另备份原始卷元数据。将上轮主屏、拨号盘两张测试截图复制到测试卷 Media/DCIM/100APPLE。没有改写客体数据库。一次冷启动，build/phase5a-all-238/phase5a.json 记录窗口首帧 221.031 秒，客体运行 1146.565 秒，主动关窗，退出 0，验证耗时 68.528 秒。没有残留宿主。首帧耗时以报告为准。180 秒仍为加载条。首次画面电话可见，另四个图标灰，之后逐个加载。最终主屏五图标可见，窗口截图前后均为 backboardd[30] 版本 50 序号 936。壁纸仍黑，两组件仍白。
+
+build/merged238 下保存截图、frames.jsonl 和 host.jsonl。运行期取至第 1148 秒的 563 个含宿主采样点，含前台操作。进程均值 100.00、峰值 127，整机 CPU 平均 70.45%，相邻采样按 PID 和创建时间估计宿主 48.05%，宿主私有工作集平均 6.83、峰值 10.68 GiB，提交均值 16.79、峰值 23.01 GiB，整机最低可用 4.98 GiB。首帧前 108 份采样，平均 82.06 个进程、整机 CPU 87.22%、私有工作集 4.99 GiB。重建图标缓存，未测空闲。searchd 仍在 thread_set_exception_ports 后触发 ContentIndexExceptionHandler.c 断言。
+
+设置[175] 版本 312 可进入通用、上滑返回、同进程挂起恢复。设置通用页恢复截图前后均为序号 288。settings-reactivated.jpg 和 settings-root.jpg 显示大部分图标已恢复。原版图标服务已打开 CoreGlyphs 图集。23 份有 graphic-icon 来源的缓存中 22 份像素非空，电池仍全零。自动 launched 为 true，firstFrameSynced、roundTripVerified 和 operable 仍为 false，未满足索引、图标状态及完整交互帧关联。备忘录[202] 首次启动时 SpringBoard 主线程向图标服务同步请求 972 字节，服务收到后在批量渲染中持续占满一个逻辑处理器，部分图标间隔 14 至 19 秒。RunningBoard 记录 process-launch 看门狗，进程被终止。主线程后来从 134 收到 336 字节回信，第二次点击未再拉起进程，黑屏后可上滑回主屏。未验笔记编辑。本轮未重复电话和 Safari。
+
+照片[272] 可进图库和搜索，点击新版功能介绍的继续后回到搜索框，两张 DCIM 样本未入库。assetsd[247] 只查了 .MISC/Incoming。ni 能输入，候选栏为空。关窗后在副本核查，三个数据库 quick_check 均正常。ZASSET 为 0，poster 和 posterRoleMembership 各 1 条，34 个壁纸描述目录、35 个版本，MercuryPosterExtension[165] 已取配置并发送合成请求。壁纸显示仍未通过。chronod/icons 有 19 个零字节临时文件。
+
+本轮 kbd[91/284] 成功消费 Safari 凭据，越过旧故障，改在 0x180600f94 空读。核对 24C69 的调用点 0x1cd85ba2c 和 0x1cd85ba3c，Lexicon 查找 vulgar_word_usage_database_schema.sql 失败后直接将空 URL 传给 CFURLCopyFileSystemPath。实卷此前只有 Info.plist 和签名目录。关窗后从同版 D27AP OS 卷提取 Lexicon.framework，核对 Info.plist 一致并补入缺少的 SQL 及四份数据文件。把此目录加入 phase5a.paths 及清单回归。未提交固件。独立 ARM64 程序使用原版 CFBundle 和相同资源名，修复前 URL 为空，修复后读回完整 1411 字节。SQLite 内存库执行原始 SQL 后 properties、vword_usage 建立成功，完整性正常。171 项离线检查通过。尚未复验键盘进程和候选，无追加冷启动。
