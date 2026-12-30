@@ -1261,6 +1261,41 @@ static bool checkPeerImage() {
     std::memcpy(image.teamId.data(), "EXAMPLE123", 10);
     constexpr std::string_view executable = "/usr/libexec/example";
     auto bytes = PeerImage::encode(image, 2, 3, 200, executable);
+    {
+        ProcBsdInfo bsd{};
+        bsd.pid = 222;
+        bsd.parentPid = 1;
+        bsd.status = 2;
+        bsd.credentials = {501, 501, 501, 501, 501, 501};
+        bsd.startSeconds = 31337;
+        bsd.group = 222;
+        const BootAudit peer{222, 501, 501, 405};
+        auto published = PeerImage::encode(image, 222, 405, 200, executable, bsd);
+        unsigned writes = 0;
+        auto query = [&](BootAudit sender, uint32_t uid, uint32_t gid, uint32_t flavor, uint32_t size) {
+            return PeerImage::pidInfo(published, sender, uid, gid, flavor, size,
+                [&](const void* data, size_t length) {
+                    ++writes;
+                    if (flavor == 3) return length == sizeof bsd && !std::memcmp(data, &bsd, length);
+                    auto p = static_cast<const char*>(data);
+                    return length == 1024 && std::string_view(p, executable.size()) == executable &&
+                           std::all_of(p + executable.size(), p + length, [](char c) { return !c; });
+                });
+        };
+        auto info = query(peer, 501, 501, 3, 136);
+        if (info.error || info.value != 136 || query(peer, 501, 501, 11, 1024).error ||
+            query(peer, 501, 501, 3, 135).value != ENOMEM_ ||
+            query(peer, 501, 501, 11, 1023).value != ENOMEM_ ||
+            query(peer, 502, 501, 11, 1024).value != ESRCH_ ||
+            query(peer, 501, 502, 3, 136).value != ESRCH_ ||
+            query({222, 501, 501, 404}, 501, 501, 11, 1024).value != ESRCH_ ||
+            query({221, 501, 501, 405}, 501, 501, 3, 136).value != ESRCH_ ||
+            query({222, 502, 501, 405}, 0, 0, 3, 136).value != ESRCH_ ||
+            PeerImage::pidInfo(published, peer, 501, 501, 3, 136,
+                [](const void*, size_t) { return false; }).value != EFAULT_) return false;
+        published.clear();
+        if (query(peer, 501, 501, 3, 136).value != ESRCH_ || writes != 2) return false;
+    }
     for (const auto& app : codesign::removableApplications) {
         const auto installed = std::string(codesign::bundleRoot) + "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/" +
                                std::string(app.executable);

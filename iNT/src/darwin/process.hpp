@@ -2113,43 +2113,49 @@ class Process {
         return name;
     }
 
-    Result procBsdInfo(uint32_t flavor, uint64_t out, uint32_t capacity) {
-        using namespace idroid::darwin;
-        constexpr uint32_t shortFlavor = 13, withUnique = 18;
+    ProcShortInfo shortBsdInfo() const {
         constexpr uint32_t running = 2, lp64 = 0x10, sessionLeader = 0x20;
-        const auto store = [&](const auto& info) -> Result {
-            if (capacity < sizeof info) return {ENOMEM_, true};
-            return copyOut(out, &info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
-        };
         const auto& state = ports.kernel;
         const uint32_t flags = lp64 | (sessionId == ports.selfPid ? sessionLeader : 0);
         const ProcCredentials uids{state.uid, state.gid, state.uid, state.gid, state.uid, state.gid};
         auto name = commandName();
-        const auto copyName = [&](auto& field) {
-            std::copy_n(name.begin(), std::min(name.size(), field.size() - 1), field.begin());
-        };
-        if (flavor == shortFlavor) {
-            ProcShortInfo info{ports.selfPid, state.parentPid, groupId, running, {}, flags, uids};
-            copyName(info.command);
-            return store(info);
-        }
-        if (capacity < (flavor == withUnique ? sizeof(ProcBsdWithUniqueInfo) : sizeof(ProcBsdInfo)))
-            return {ENOMEM_, true};
+        ProcShortInfo info{ports.selfPid, state.parentPid, groupId, running, {}, flags, uids};
+        std::copy_n(name.begin(), std::min(name.size(), info.command.size() - 1), info.command.begin());
+        return info;
+    }
+
+    Result describeBsd(ProcBsdInfo& info) const {
         uint64_t unixMicros;
         if (auto r = processStart(unixMicros); r.error) return r;
-        ProcBsdInfo info{};
-        info.flags = flags;
-        info.status = running;
-        info.pid = ports.selfPid;
-        info.parentPid = state.parentPid;
-        info.credentials = uids;
-        copyName(info.command);
-        copyName(info.name);
+        const auto brief = shortBsdInfo();
+        info.flags = brief.flags;
+        info.status = brief.status;
+        info.pid = brief.pid;
+        info.parentPid = brief.parentPid;
+        info.credentials = brief.credentials;
+        info.command = brief.command;
+        auto name = commandName();
+        std::copy_n(name.begin(), std::min(name.size(), info.name.size() - 1), info.name.begin());
         info.fileCapacity = Files::descriptorLimit;
         info.group = groupId;
         info.ttyDevice = UINT32_MAX; // NODEV, since the guest has no controlling terminal.
         info.startSeconds = unixMicros / 1'000'000;
         info.startMicros = unixMicros % 1'000'000;
+        return {0};
+    }
+
+    Result procBsdInfo(uint32_t flavor, uint64_t out, uint32_t capacity) {
+        using namespace idroid::darwin;
+        constexpr uint32_t shortFlavor = 13, withUnique = 18;
+        const auto store = [&](const auto& info) -> Result {
+            if (capacity < sizeof info) return {ENOMEM_, true};
+            return copyOut(out, &info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
+        };
+        if (flavor == shortFlavor) return store(shortBsdInfo());
+        if (capacity < (flavor == withUnique ? sizeof(ProcBsdWithUniqueInfo) : sizeof(ProcBsdInfo)))
+            return {ENOMEM_, true};
+        ProcBsdInfo info{};
+        if (auto r = describeBsd(info); r.error) return r;
         if (flavor == withUnique) return store(ProcBsdWithUniqueInfo{info, uniqueInfo});
         return store(info);
     }
@@ -4393,8 +4399,10 @@ public:
                     ports.adoptChildBootstrap(*paths.systemBootstrap, paths.registeredBootstrap);
                 if (paths.managedImage() && paths.systemParent == 1 && paths.systemBootstrap &&
                     !paths.signing.serviceProxy && (paths.signing.flags & codesign::bootStatusPlatform)) {
+                    ProcBsdInfo bsd{};
+                    describeBsd(bsd); // Missing start time must not prevent signing publication.
                     ports.publishServiceImage(system_process::PeerImage::encode(
-                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath));
+                        paths.signing, ports.selfPid, paths.systemAuditVersion, launchPersona, executablePath, bsd));
                     if (!paths.metalBundle.empty() && children) {
                         const bool defer = children->limit() > 64 && (paths.systemService || paths.systemWidget) &&
                             paths.signing.identifier != "com.apple.springboard" &&
@@ -5503,7 +5511,14 @@ public:
                 if (a[5] < sizeof info) return {ENOMEM_, true};
                 return copyOut(a[4], &info, sizeof info) ? Result{sizeof info} : Result{EFAULT_, true};
             }
-            if (uint32_t(a[1]) != ports.selfPid) return {ESRCH_, true};
+            if (uint32_t(a[1]) != ports.selfPid) {
+                if (a[2] != 3 && a[2] != 11) return {ESRCH_, true};
+                auto peer = ports.observedIdentity(uint32_t(a[1]));
+                if (!peer) return {ESRCH_, true};
+                return system_process::PeerImage::pidInfo(ports.peerImage(peer->token()), *peer,
+                    ports.kernel.uid, ports.kernel.gid, uint32_t(a[2]), uint32_t(a[5]),
+                    [&](const void* p, size_t n) { return copyOut(a[4], p, n); });
+            }
             if (a[2] == 3 || a[2] == 13 || a[2] == 18) // PROC_PIDT_*BSDINFO
                 return procBsdInfo(uint32_t(a[2]), a[4], uint32_t(a[5]));
             if (a[2] == 17) { // PROC_PIDUNIQIDENTIFIERINFO

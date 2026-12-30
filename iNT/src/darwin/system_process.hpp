@@ -686,9 +686,11 @@ struct PeerImage {
         uint32_t pid, version, flags, identifierSize, derError, derSize, launchPersona, pathSize;
         codesign::CdHash cdHash;
         Mounts::Signing::TeamId teamId;
+        ProcBsdInfo bsd;
     };
     static std::vector<uint8_t> encode(const Mounts::Signing& signing, uint32_t pid, uint32_t version,
-                                       uint32_t launchPersona = 0, std::string_view path = {}) {
+                                       uint32_t launchPersona = 0, std::string_view path = {},
+                                       const ProcBsdInfo& bsd = {}) {
         if (!path.empty() && !PidPath::valid(path)) return {};
         if (pid <= 1 || !version || !(signing.flags & codesign::bootStatusPlatform) ||
             signing.serviceProxy || signing.identifier.size() > maxIdentifier ||
@@ -698,7 +700,7 @@ struct PeerImage {
             SessionIpc::maxPeerImage) path = {};
         Header header{pid, version, signing.flags, uint32_t(signing.identifier.size()),
                       signing.derEntitlementsError, uint32_t(signing.derEntitlements.size()), launchPersona,
-                      uint32_t(path.size()), signing.cdHash, signing.teamId};
+                      uint32_t(path.size()), signing.cdHash, signing.teamId, bsd};
         std::vector<uint8_t> data(sizeof header + header.identifierSize + header.pathSize + header.derSize);
         std::memcpy(data.data(), &header, sizeof header);
         auto next = std::ranges::copy(signing.identifier, data.begin() + sizeof header).out;
@@ -728,6 +730,28 @@ struct PeerImage {
         if (query == SigningQuery::derEntitlements)
             identity.derEntitlements.assign(data.end() - h.derSize, data.end());
         return true;
+    }
+
+    // Plain proc_pidinfo carries no audit version. Bind it to the same
+    // live, observed sender used for signing queries before copying data.
+    static Result pidInfo(Bytes data, BootAudit peer, uint32_t uid, uint32_t gid,
+                          uint32_t flavor, uint32_t capacity, auto copy) {
+        using namespace idroid::darwin;
+        if (uid && (uid != peer.uid || gid != peer.gid)) return {ESRCH_, true};
+        QueryIdentity identity;
+        std::string path;
+        if (!decode(data, peer.pid, peer.version, SigningQuery::status, identity, &path))
+            return {ESRCH_, true};
+        if (flavor == 11) return PidPath::write(capacity, peer.version, identity.auditVersion, path, copy);
+        if (flavor != 3) return {ENOTSUP_, true};
+        Header h{};
+        std::memcpy(&h, data.data(), sizeof h);
+        const auto& bsd = h.bsd;
+        if (bsd.pid != peer.pid || bsd.parentPid != 1 || bsd.status != 2 ||
+            bsd.credentials.uid != peer.uid || bsd.credentials.gid != peer.gid)
+            return {ESRCH_, true};
+        if (capacity < sizeof bsd) return {ENOMEM_, true};
+        return copy(&bsd, sizeof bsd) ? Result{sizeof bsd} : Result{EFAULT_, true};
     }
 };
 
