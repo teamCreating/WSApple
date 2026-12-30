@@ -6,6 +6,14 @@ from phase5a_services import (driver_executable, driver_plists, early_helpers, f
 
 
 class ServicePaths(unittest.TestCase):
+    def test_local_account_display_names(self):
+        directory = "System/Library/PrivateFrameworks/AccountsUI.framework"
+        paths = [f"{directory}/{name}" for name in (
+            "Info.plist", "Localizable.loctable", "Localizable-Linwood.loctable")]
+        self.assertEqual(list(service_tree_files(paths)), ["/" + path for path in paths])
+        with self.assertRaises(ValueError):
+            list(service_tree_files([directory + ".backup/Localizable.loctable"]))
+
     def test_keyboard_dictionaries_and_models(self):
         base = "System/Library/LinguisticData"
         files = [

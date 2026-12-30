@@ -33,6 +33,8 @@ SERVICE_TREES = tuple(f"System/Library/{name}" for name in (
     "UserEventPlugins", "UserManagement", "UserNotifications", "replicatord",
     "WRM", "WirelessInsights/TrialAssets",
 )) + tuple(f"System/Library/PrivateFrameworks/{name}.framework" for name in (
+    # Notes persists the device-specific local account name from AccountsUI.
+    "AccountsUI",
     "BatteryAlgorithms", "BatteryCenter", "BatteryDischarge", "BatteryIntelligence", "BatteryKit",
     # MobilePhone's CallsAppServices loads PeopleSuggester configuration,
     # vocabulary and bundled prediction models together.

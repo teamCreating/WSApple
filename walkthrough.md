@@ -4571,3 +4571,11 @@ build/merged236/host.jsonl 有宿主的采样中，进程均值 97.21、峰值 1
 第 236 轮 assetsd 等待 com.apple.datamigrator，全部 19 次第 5 类换像拒绝均为该目标。核对 D27AP 24C69 清单中内核缓存摘要和原版隐式约束，第 5 类要求平台验证，父进程条件允许 init。仅实现本轮观测到的 init 启动 xpcproxy 后换像分支，保留其他父进程、直接启动及通用策略的现有限制。
 
 要求匹配固件策略、系统服务上下文、bootstrap、mobile 身份与组，核对代理和目标的原版路径、标识、CodeDirectory 哈希、平台签名以及目标的信任表项与权限数据。原版两份文件离线通过，通用服务入口仍拒绝第 5 类。签名测试覆盖父进程、身份、端口、签名、类别等反例。三个预置应用校验、171 项离线检查与 x64 优化构建通过，保留既有 4 处 imeCaret 警告。未重启系统，尚未验证数据迁移、照片界面和相册访问。
+
+## 2026-12-30 10:51:53 UTC+08:00 · 提取备忘录本机账户名称依赖的 AccountsUI 资源
+
+第 236 轮备忘录列表截图显示 All ON_MY_DEVICE_TY…，NoteStore 与 WAL 的只读来源副本中，ZICCLOUDSYNCINGOBJECT.ZNAME 确有 ON_MY_DEVICE_TYPE。原版 AccountsUI 缓存包含该键，固件根此前只有 Info.plist 和签名，备忘录未找到 en.lproj。将 AccountsUI.framework 加入服务目录清单，并测试相邻同名前缀目录仍被拒绝。由同版 24C69 D27AP IPSW 提取目录，已核对 Info.plist 和 CodeResources 一致，只向测试根补入缺失资源，未修改账户或笔记。
+
+独立 ARM64 程序调用原版 CFBundleCopyLocalizedString，补入前默认返回 ON_MY_DEVICE_TYPE，补入后默认和指定 en 返回 On My iPhone，指定 zh_CN 返回“我的iPhone”。26 项固件清单测试和 171 项离线检查通过。旧数据卷保存的名称是否由原版程序更新尚未验证。
+
+另核对同轮组件证据，22 份 chrono-timeline 中 21 份位于 placeholders，只有 1 份位于 timelines。chronod 完整读出 18264 字节的备忘录正式时间线，其中包含文件夹及笔记链接。SpringBoard 两种组件的 snapshot-cache 打开均返回 ENOENT。图标 HEIC 为空与白块是否有因果关系仍未确认。本次未追加冷启动。
