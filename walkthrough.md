@@ -4681,3 +4681,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 第 239 轮原始诊断中 MobileNotes[233] 和 Photos[266] 的首次异常栈前 16 帧相同。UIKitCore 的 UIContinuousPathIntroductionView 在 0x18503101c 取教程 URL，0x1850310d4 创建播放器项目，0x18503117c 将空项目放入数组触发异常。原 Artwork.bundle 仅有 Info.plist 和 Assets.car。固件清单加入浅色和深色的 UIKeyboardContinuousPathIntroduction 视频并增加回归断言，保留系统教程和用户设置。
 
 从同版 24C69 D27AP 固件补入本地测试根，逐字节核对 282378 和 450560 字节的资源，仓库不包含固件。独立 ARM64 探针使用原版 NSBundle 与 AVFCore，补前缺少 URL 和播放器项目，返回 22，补后两种外观均能创建项目、数组和队列，返回 0。证据在 build/p2/intro240。171 项离线测试通过。未追加冷启动，整机中文输入与保存仍待验证。
+
+## 2026-12-30 13:20:03 UTC+08:00 · 按可回收状态核算私有页并在再次写入时恢复计费
+
+第 239 轮有 33 个 Worker 触及客体私有内存上限。对照本地 XNU vm_map_reusable_pages 和 vm_map_reuse_pages，发现此前写过的匿名页仅在解除映射时退账。对有内存限制且按需分页的进程，MADV_FREE_REUSABLE 在完整范围校验后仅退回已计费、可写、可释放的私有匿名页，保留内容。排除共享、文件、永久映射和 purgeable 等页。显式 REUSE 或下一次写入恢复计费，普通 FREE 不退账。保留原上限和超限行为，未向 Windows 释放物理页。
+
+在 Unicorn 补丁中只清除对应页的可写转换，覆盖 TBI0 别名、主表和 victim 表。实测同一槽位的无关映射未重新填充，128 遍读 1024 页仅填充 1024 次。原生内存测试覆盖重复提示、跨空洞、数据保留、重写、显式复用和再次超限。x64 优化版和 Unicorn 重建成功，39 项 ARM64 运行时、171 项离线测试通过。未追加整机启动，不据此推断服务退出数或整机内存下降。

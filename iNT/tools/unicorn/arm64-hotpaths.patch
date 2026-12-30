@@ -15,6 +15,37 @@ diff --git a/qemu/accel/tcg/cputlb.c b/qemu/accel/tcg/cputlb.c
 +        tlb_mmu_init(&env_tlb(env)->d[i], &env_tlb(env)->f[TLB_FAST_IDX(i)], now);
      }
  }
+@@ -398,3 +398,30 @@
++/* Called synchronously from a guest syscall, with execution stopped.
++ * Forget writable translations of one anonymous guest page. All TBI0
++ * aliases use the same direct-mapped slot but can coexist in the victim
++ * array. Leave unrelated data and the translated code cache alone. */
++void iuwp_rearm_write(struct uc_struct *uc, uint64_t start, uint64_t size)
++{
++    CPUArchState *env = uc->cpu->env_ptr;
++    target_ulong mask = TARGET_PAGE_MASK & UINT64_C(0x00ffffffffffffff);
++    for (uint16_t modes = env_tlb(env)->c.dirty; modes; modes &= modes - 1) {
++        int idx = ctz32(modes);
++        for (target_ulong p = start; p - start < size; p += TARGET_PAGE_SIZE) {
++            CPUTLBEntry *entry = tlb_entry(env, idx, p);
++            if ((tlb_addr_write(entry) & mask) == p) {
++                memset(entry, -1, sizeof(*entry));
++                tlb_n_used_entries_dec(env, idx);
++            }
++        }
++        for (int k = 0; k < CPU_VTLB_SIZE; k++) {
++            CPUTLBEntry *entry = &env_tlb(env)->d[idx].vtable[k];
++            if ((tlb_addr_write(entry) & mask) - start < size) {
++                memset(entry, -1, sizeof(*entry));
++                tlb_n_used_entries_dec(env, idx);
++            }
++        }
++    }
++}
++
+ static void tlb_flush_page_locked(CPUArchState *env, int midx,
+                                   target_ulong page)
+ {
 @@ -705,8 +705,8 @@
      for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
          unsigned int i;

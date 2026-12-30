@@ -109,6 +109,7 @@ class Process {
     std::optional<system_process::ManifestSamples> manifestSamples;
     VnodeMonitor vnodes;
     Network network;
+    enum class Charge : uint8_t { untouched, privatePage, reusable };
     struct Page {
         unsigned prot, maximum;
         bool releasable, media = false;
@@ -117,7 +118,7 @@ class Process {
         std::shared_ptr<void> view{};
         bool fileBacked = false;
         bool permanent = false;
-        bool charged = false;
+        Charge charge = Charge::untouched;
         bool sharedAnonymous = false;
         // Keep allocation boundaries through partial unmaps and protection
         // changes. Untouched dyld mappings get their bounds from the cache.
@@ -386,7 +387,7 @@ class Process {
         return {uint64_t(limit) << 20, active ? membership.activeLimitFatal : membership.inactiveLimitFatal};
     }
     void chargePrivate(uint64_t address, Page& page) {
-        if (!membership.memoryLimitMB || page.charged || page.media || page.view ||
+        if (!membership.memoryLimitMB || page.charge == Charge::privatePage || page.media || page.view ||
             (cache && cache->overlaps(address, kPage))) return;
         const auto limit = privateLimit();
         if (chargedPages >= limit.bytes / kPage) {
@@ -396,7 +397,7 @@ class Process {
                              (unsigned long long)(limit.bytes >> 20), ports.selfPid);
             reportedSoftLimit = true;
         }
-        page.charged = true;
+        page.charge = Charge::privatePage;
         ++chargedPages;
     }
     uint64_t mediaAvailable(size_t replaced = 0) const {
@@ -3896,7 +3897,7 @@ class Process {
         for (auto it = first; it != last; ++it) {
             auto& recent = recentPage(it->first);
             if (recent == &*it) recent = nullptr;
-            if (it->second.charged) --chargedPages;
+            if (it->second.charge == Charge::privatePage) --chargedPages;
             if (!it->second.media) continue;
             --mediaPages;
             if (!it->second.source) --loadedMediaPages;
@@ -4112,8 +4113,8 @@ class Process {
         using namespace idroid::darwin;
         // XNU bsd/sys/mman.h. Like iDroid, keep FREE and FREE_REUSABLE
         // contents until there is pressure. ZERO is an immediate guarantee.
-        constexpr int zero = 11;
-        if ((behavior < 0 || behavior > 5) && behavior != 7 && behavior != 8 && behavior != zero)
+        constexpr int reusable = 7, reuse = 8, zero = 11;
+        if ((behavior < 0 || behavior > 5) && behavior != reusable && behavior != reuse && behavior != zero)
             return {EINVAL_, true};
         if (!length) return {0};
         if (!range_in_guest(base, length)) return {EINVAL_, true};
@@ -4121,13 +4122,17 @@ class Process {
         // Non-destructive hints only require a fully mapped range. The
         // reservation index includes PROT_NONE and lazy media, and vacate()
         // splits it on partial unmap. A miss may still be a dyld mapping.
+        const bool account = (behavior == reusable || behavior == reuse) &&
+                             membership.memoryLimitMB && memory.canPageIn();
+        bool covered = false;
         if (behavior != zero) {
             auto next = occupied.upper_bound(start);
-            if (next != occupied.begin() && std::prev(next)->second >= end) return {0};
+            covered = next != occupied.begin() && std::prev(next)->second >= end;
+            if (covered && !account) return {0};
         }
         // Validate the entire request before changing even the first page.
         // In particular, never zero a Windows shared file or loader memory.
-        for (auto p = start; p < end; p += kPage) {
+        for (auto p = start; !covered && p < end; p += kPage) {
             auto it = pages.find(p);
             if (it == pages.end()) {
                 Page rights{};
@@ -4141,7 +4146,23 @@ class Process {
                 if (page.view || page.media) return {ENOTSUP_, true};
             }
         }
-        if (behavior == zero) {
+        if (account) {
+            // Like vm_map_reusable_pages, retain the bytes but stop billing
+            // previously touched private anonymous pages until reuse or a
+            // write. A plain MADV_FREE does not make a page reusable.
+            for (auto it = pages.lower_bound(start); it != pages.end() && it->first < end; ++it) {
+                auto& page = it->second;
+                if (behavior == reuse) {
+                    if (page.charge == Charge::reusable) chargePrivate(it->first, page);
+                } else if (page.charge == Charge::privatePage && page.releasable && (page.prot & 2) &&
+                           !page.fileBacked && !page.permanent && !page.sharedAnonymous && !page.purgeState &&
+                           !page.view && !page.media) {
+                    memory.rearmWrite(it->first);
+                    page.charge = Charge::reusable;
+                    --chargedPages;
+                }
+            }
+        } else if (behavior == zero) {
             static constexpr std::array<uint8_t, kPage> empty{};
             for (auto p = start; p < end; p += kPage) memory.write(p, empty.data(), empty.size());
         }
@@ -4522,7 +4543,7 @@ public:
         if (reading && (it->second.prot & 1) && it->second.source) loadMedia(it->first, it->second);
         if (membership.memoryLimitMB && (it->second.prot & 2)) {
             if (writing) chargePrivate(it->first, it->second);
-            if (reading && !it->second.charged) return it->second.prot & ~2u;
+            if (reading && it->second.charge != Charge::privatePage) return it->second.prot & ~2u;
         }
         return it->second.prot;
     }

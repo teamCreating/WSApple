@@ -69,6 +69,8 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
     struct ProbeMemory : WindowsMemory {
         using WindowsMemory::WindowsMemory;
         bool tracking = false;
+        std::vector<uint64_t> rearmed;
+        void rearmWrite(uint64_t page) override { rearmed.push_back(page); }
         bool canPageIn() const override { return tracking; }
     } memory(image);
     memory.tracking = pageIn;
@@ -98,14 +100,46 @@ static void checkMemoryLimits(const Image& image, Bytes bytes, bool pageIn, bool
         require(!allocation.error);
         if (pageIn) {
             bool exceeded = false;
+            uint64_t offset = 0;
             try {
-                for (uint64_t offset = 0; offset < size; offset += kPage)
+                for (; offset < size; offset += kPage)
                     require(process.pageProtection(allocation.value + offset, false, true) == 3);
             } catch (const std::runtime_error& error) {
                 if (std::string_view(error.what()) != "guest exceeded private memory footprint limit") throw;
                 exceeded = true;
             }
             require(exceeded == !fits);
+            if (exceeded) {
+                const auto base = allocation.value;
+                const auto next = base + offset;
+                require(offset >= 2 * kPage);
+                const uint32_t marker = 0x10203040;
+                memory.write(base, &marker, sizeof marker);
+                auto advise = [&](unsigned hint, uint64_t length = kPage) {
+                    return process.syscall(idroid::gen::B_madvise, {base, length, hint});
+                };
+                auto full = [&](uint64_t address) {
+                    try {
+                        process.pageProtection(address, false, true);
+                    } catch (const std::runtime_error& e) {
+                        return std::string_view(e.what()) == "guest exceeded private memory footprint limit";
+                    }
+                    return false;
+                };
+                memory.rearmed.clear();
+                require(advise(7, size + kPage).error);
+                require(!advise(5).error && full(next) && memory.rearmed.empty());
+                require(!advise(7).error && !advise(7).error);
+                require(memory.rearmed == std::vector<uint64_t>{base});
+                require(process.pageProtection(base, true) == 1);
+                uint32_t kept = 0;
+                memory.read(base, &kept, sizeof kept);
+                require(kept == marker && !full(next) && full(base));
+                require(!advise(7, 2 * kPage).error);
+                require(!full(base) && full(base + kPage));
+                require(!advise(7).error && !advise(8).error && !advise(8).error);
+                require(process.pageProtection(base, true) == 3 && full(base + kPage));
+            }
         }
         require(!process.syscall(idroid::gen::B_munmap, {allocation.value, size}).error);
     };
