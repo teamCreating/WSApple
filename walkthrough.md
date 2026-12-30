@@ -4665,3 +4665,13 @@ Celosia 在 0xe18b8 检查 2 或 4 倍采样，不支持时走 0xe196c 记录 MT
 系统模式将客体创建时间作为独立属性，保留 Windows 文件 ID 和创建时间作为所有权索引。在文件锁内同时更新模式、时间和可选 FinderInfo，拒绝越权、长度不足和异常纳秒值。仅在需要存储新字段时升级到 v7，旧卷 v2 至 v6 仍可读，旧宿主不能读取含 v7 字段的新卷。独立模式只允许可写数据目录内普通文件且权限保持原值，按 100 纳秒粒度写回时间。
 
 x64 优化构建通过。独立测试以原版 Foundation 成功替换目标，新增中文路径下连续五次应用启动的持久化回归，核对更新内容、临时文件消失和读回。39 项 ARM64 运行时、原生内存与等待、171 项离线测试通过。系统模式的主库发布及小组件重新注册仍待实测。
+
+## 2026-12-30 13:11:37 UTC+08:00 · 记录第 239 轮主屏小组件、应用交互及内存上限故障
+
+一次冷启动复用 220 数据卷及 24C69 D27AP 测试根。af8c631 固定构建，iDroid、离线、时钟除数 6、RB_DISABLE_GPU=1、192 槽位、1200 秒上限。保留图标缓存。关机时将缺少 WidgetRenderer 登记的三份 csstore 移至 build/p2/pre239 并比对哈希，另备份卷元数据。将测试截图副本放入 DCIM/.MISC/Incoming，未改写应用数据库。包含索引重建，不能据此判定日常冷启动性能。两个新库的 rename 均成功，主库 7030212 字节，SystemDataOnly 6785076 字节，均含两个渲染器标识。这是重建路径，不能证明系统已成功覆盖存量数据库。
+
+build/phase5a-all-239/phase5a.json 首帧 511.453 秒，backboardd[30] 版本 52 token 1，首个主屏截图 token 17。1184.828 秒正常关窗，验证 18.922 秒，退出 0，未超时，未见残留宿主。build/merged239 保存 host.jsonl、frames.jsonl 和截图。580 个运行期采样点含前台交互，宿主进程均值 96.56、峰值 125，整机 CPU 均值 72.19%，同 PID 和创建时间的相邻 CPU 增量估计宿主 48.81%。私有工作集均值 6.79、峰值 11.44 GiB，提交均值 15.58、峰值 22.28 GiB，最低可用 4.38 GiB。未出现 table full 和 watchdog-request。33 份 Worker 日志报告客体私有内存超限，其中 aonsensed 14、liveactivitiesd 5、nehelper 5、lsd 1。lsd[49] 发布后退出，149 接替。SpringBoard[26] 曾等待 com.apple.sessionservices。liveactivitiesd[187] 的启动上限为 10 MiB，接收的 LS 内存条目为 7045120 字节，不能据此认为整段均计入私有内存。
+
+home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标均已出现。WidgetRenderer_Default[204] 真实启动，主屏备忘录显示的标题、摘要和时间与 notes-list 相符。Persist/0000000000000017.tracev3 中 SpringBoard 版本 27 无该渲染器启动失败，版本 372 的照片时间线文件缺失报错 10 次，显示占位。Mercury[208] 完成 7 次纹理拷贝提交，格式 81、深度 250、2 倍采样管线成功，未见壁纸绘制提交。版本 379 有 764 次 RBSServiceErrorDomain 扩展点断言失败，尚未证实因果关系。
+
+备忘录[233] 和照片[266] 分别在新建笔记和搜索时因 NSInvalidArgumentException 向数组插入空的 objects[0] 退出。kbd[94] 成功打开 Lexicon 的 SQL 和简体中文语言模型，未能验证中文选词及保存。assetsd[214] 两次读 Incoming，Photos.sqlite 中 ZASSET 仍为零。三份 SQLite 副本 quick_check 通过。电话[295] 显示 5、58，右侧退格位置点一次清空两位，图案仍缺，未拨号。设置[318] 显示首页，关窗前仅部分图标回填。未重复 Safari。主库超过自动检测器的 4 MiB 读取上限，报告 lsdIndexed、iconStateLocated、settingsRoundTrip.roundTripVerified、operable 均为 false。保留原报告和画面证据，未判定全部通过。
