@@ -5157,3 +5157,11 @@ The 19 boot tests, 90 Phase5A tests, pointer tests and native panel/registration
 With the updated launcher preparation the interval from log creation to the first launchd clock sample was 1.97 s, compared with 3.14 s on 28bb256 and 3.18 s before the launcher change on the updated host. This uses the logged 24 MHz clock with divisor six and the host performance counter. Keep this interval separate from time to an interactive Home Screen.
 
 A second boot using the same launcher profile without concurrent tests submitted its first frame at 159.527 s. Icon rendering remained slow. At 229 s after the launchd clock sample the icon service had consumed 119.48 CPU seconds and was still populating the first page. No whole-boot or guest FPS speedup is established.
+
+## 2026-12-31 03:36:39 +08:00 — Verify the retained System Mode configuration
+
+Repeated six alternating preparation pairs with the emulator closed while a host build ran. The median fell from 0.916 s to 0.578 s. The generated TSV and 11 volume files still matched within each pair.
+
+Tested a larger translated code cache for iconservicesagent (128 MiB vs 32 MiB). At approximately 256 s after the first launchd clock sample the larger cache had populated eight first-page icons versus seven with the default, with 265 MiB vs 188 MiB of private memory. The first frame was submitted at 164.893 s vs 159.527 s. One extra icon in a single comparison was insufficient evidence to justify the memory cost. Discarded the experiment and verified the restored host binary against the saved tested build by SHA-256.
+
+Launched System Mode again with the WinUI launcher and the same 24C69 profile. The first launchd clock sample came 1.98 s after log creation. The panel submitted its first frame after 159.961 s. The Home Screen appeared with icons still loading. Opened Clock during loading and switched from World Clock to Alarms. This checks the input path and application launch without establishing a frame rate or end-to-end input latency improvement.
