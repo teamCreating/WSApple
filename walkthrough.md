@@ -5107,3 +5107,21 @@ WebContent passed the previous Gigacage failure and checked in. On address-field
 The launcher restored 34 SpringBoard entries including folders' contents. Camera is installed but absent from the layout. In Safari the on-screen keyboard entered data:,ok and the page began loading. The GPU extension exited with status 1 before navigation. MobileSafari later trapped at the WebKit sendMessage error path and the page never displayed its text.
 
 Repeated queue timeouts exhausted the per-process diagnostic limit before the failure. Deduplicate by message ID, header flags and result and separately bound rejected descriptor diagnostics. The x64 host rebuilt with the existing four initializer warnings. No changes to Mach right acceptance.
+
+## $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') — Batch System Mode child process checks
+
+On every system call and scheduler pass the supervisor inspected the whole child table for critical exits. An any-child wait also queried each process individually. Keep ordered, non-owning handle lists for all children and the subset with a crash policy. Probe in batches up to the Windows wait limit. Only a timeout proves a batch is still running. On a signal or a failed query, use the original ordered status checks, crash policy and wait4 writeback. Remove handles before releasing their owners. The idle wait still reserves the IPC event slot and uses the same overflow deadline. Guest clocks, service selection, graphics settings and process limits are unchanged.
+
+Compared the 0.1.1 and updated Table methods in optimized local test builds. The fixture opened distinct Windows handles to the same live process, set a message event for idle waits and assigned every twelfth record a crash policy for the critical subset. Eight alternating pairs, with median elapsed microseconds per call below. This measures host supervision cost only. The single-child measurements were within about 3% for wait and idle.
+
+| Operation | 96 before | 96 after | 191 before | 191 after |
+| --- | ---: | ---: | ---: | ---: |
+| Nonblocking wait for any child | 16.27 | 5.64 | 34.39 | 11.08 |
+| Idle wait with a ready message | 14.30 | 7.42 | 15.82 | 7.33 |
+| Critical subset check | 1.41 | 0.72 | 2.86 | 1.07 |
+
+The native child-watch regression covers the Win32 limit, a zombie beyond the first batch, live critical handles, removal and order. A local Table fixture additionally exercised real child exits, group selection, failed writeback and retry, one-shot message wake, crash and nonzero exit handling. All 90 Phase5A tests passed. Rebuilt the x64 host and GPU bridge with the existing warnings. The registered-apps check passed for 33 apps. The launcher reopened the same 24C69 data volume at clock divisor 6 and displayed the SpringBoard wallpaper, icons and Dock. The two blank widgets persisted. Concurrent test builds and varying launch order preclude a reliable boot-time comparison.
+
+Safari displayed its start page on first launch and the tab overview on relaunch. Both attempts ended in SIGTRAP. Both the 0.1.1 session and this build logged the same two final send failures for message 0xdba1dba (0x10000004 and 0x1000000c). WebContent also trapped in both sessions. Tab navigation could not be verified. No Mach IPC or WebKit behavior was changed.
+
+Clock opened from the Home Screen and switched from World Clock to Alarms. Left the launcher session running on Alarms.

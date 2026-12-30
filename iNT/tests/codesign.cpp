@@ -2094,6 +2094,56 @@ static bool checkChildLookup() {
     return check();
 }
 
+static bool checkChildWatches(HANDLE exited) {
+    using namespace iuwp::system_process;
+    std::vector<Child> records(MAXIMUM_WAIT_OBJECTS + 1);
+    ChildWatches watches;
+    watches.reserve(records.size());
+    std::array<HANDLE, MAXIMUM_WAIT_OBJECTS> slots{};
+    bool overflow = true;
+    if (!watches.allRunning() || !watches.criticalRunning() || watches.awaitingCriticalExit() ||
+        watches.collectLive(slots, overflow) || overflow) return false;
+    for (auto& child : records) {
+        child.process.reset(OpenProcess(SYNCHRONIZE, FALSE, GetCurrentProcessId()));
+        if (!child.process) return false;
+        child.crashBehavior = 0;
+    }
+    auto& tail = records.back();
+    tail.process = duplicate(exited);
+    if (!tail.process) return false;
+    tail.crashBehavior = iuwp::spawn_abi::panicOnCrash;
+    for (auto& child : records) watches.add(child);
+    // A zombie just beyond a full wait set must be seen by wait4, but
+    // must not count as an extra live process for the idle timer.
+    if (watches.allRunning() || watches.criticalRunning() || watches.awaitingCriticalExit() ||
+        watches.collectLive(slots, overflow) != slots.size() || overflow) return false;
+    auto withMessage = std::span(slots).first(slots.size() - 1);
+    if (watches.collectLive(withMessage, overflow) != withMessage.size() || !overflow) return false;
+    watches.remove(tail);
+    records.pop_back();
+    if (!watches.allRunning() || !watches.criticalRunning() || watches.awaitingCriticalExit()) return false;
+
+    // Reaping moves Child objects. Their process handles and the relative
+    // order of all surviving watches must remain stable.
+    watches.clear();
+    records.front().process = duplicate(exited);
+    if (!records.front().process) return false;
+    records[1].crashBehavior = iuwp::spawn_abi::panicOnCrash;
+    records.back().crashBehavior = iuwp::spawn_abi::panicOnNonzeroExit;
+    for (const auto& child : records) watches.add(child);
+    if (watches.allRunning() || !watches.criticalRunning() || !watches.awaitingCriticalExit() ||
+        watches.collectLive(withMessage, overflow) != withMessage.size() || overflow) return false;
+    watches.remove(records.front());
+    records.erase(records.begin());
+    if (!watches.allRunning() || !watches.awaitingCriticalExit()) return false;
+    for (size_t i = 0; i < records.size(); ++i)
+        if (slots[i] != records[i].process.get()) return false;
+    watches.remove(records.front());
+    if (!watches.awaitingCriticalExit()) return false;
+    watches.remove(records.back());
+    return !watches.awaitingCriticalExit() && watches.criticalRunning();
+}
+
 // Two lookups for one guest process must remain bound to the same
 // Windows process object even when launchd reaps and reuses the slot.
 static bool checkBootWorkers() {
@@ -2169,6 +2219,7 @@ static bool checkBootWorkers() {
     }
     if (WaitForSingleObject(first.get(), 10000) != WAIT_OBJECT_0 || workers.open(16) ||
         !GetExitCodeProcess(child.get(), &code) || code != 41) return false;
+    if (!checkChildWatches(child.get())) return false;
     if (record.describe(identity, false, brief, &after).value != idroid::darwin::ESRCH_ ||
         record.describe(identity, true, brief, &after).error || after.bsd.status != 5 ||
         after.unique.version != 5 || after.unique.unique != before.unique.unique) return false;
