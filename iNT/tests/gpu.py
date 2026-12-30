@@ -138,6 +138,58 @@ class GPU(unittest.TestCase):
         self.assertTrue(command(client, 5, target, 0, None, 0, 0, 0, None))
         self.assertFalse(command(client, 12, target, 2, clear, len(clear), 0, 0, None))
 
+    def test_multisample_resolve(self):
+        client, command = self.client()
+        shaders = Path(__file__).resolve().parents[2] / "wsm/target/reims-vgpu/tests/shaders"
+
+        def send(op, a, b, data):
+            return command(client, op, a, b, data, len(data), 0, 0, None)
+
+        def function(name):
+            library = send(1, 0, 0, (shaders / (name + ".metallib")).read_bytes())
+            return send(2, library, 0, name.encode())
+
+        vertex, fragment = function("render_small"), function("render_flat")
+        wh = struct.pack("<2I", 8, 8)
+        target = send(6, 81, 0, wh)
+        self.assertTrue(target)
+        descriptor = struct.pack("<12I", 15, 0, 1, 0, 0, 1, 0, 0, 250, 0, 0, 81)
+        for bad in (b"\x00", struct.pack("<I", 3), struct.pack("<II", 4, 0)):
+            self.assertFalse(send(3, vertex, fragment, descriptor + bad))
+            self.assertFalse(send(6, 250, 0, wh + bad))
+
+        for samples in (2, 4):
+            count = struct.pack("<I", samples)
+            pipeline = send(3, vertex, fragment, descriptor + count)
+            depth = send(6, 250, 0, wh + count)
+            self.assertTrue(pipeline and depth)
+
+            def draw(z, clear, red, green):
+                state = struct.pack("<6d4Q6I", 0, 0, 8, 8, 0, 1, 0, 0, 8, 8, 3, 0, 3, 24, 24, 0)
+                raster = [0] * 34
+                raster[:2] = [1, 1]  # Less, write enabled
+                raster[20:25] = [z, 250, 1, clear, 0x3f800000]
+                raster[27] = 1
+                # Left edge crosses the centre of column two.
+                args = struct.pack("<II4fII4f", 0, 16, -.375, -1, 4, 4, 0, 16, red, green, 0, 1)
+                body = state + struct.pack("<34I", *raster) + args
+                return struct.pack("<II", pipeline, len(body)) + body
+
+            clear = struct.pack("<4d", 0, 0, 0, 1)
+            first = draw(depth, 1, .5, 0)
+            wrong = send(6, 250, 0, wh)
+            self.assertTrue(wrong)
+            self.assertFalse(send(12, target, 258, clear + draw(wrong, 1, .5, 0)))
+            self.assertFalse(send(12, target, 257, clear + first))  # no previous samples to load
+            # A second triangle at the same depth must not overwrite the first.
+            self.assertTrue(send(12, target, 514, clear + first + draw(depth, 0, 0, 1)))
+            pixels = ctypes.create_string_buffer(8 * 8 * 4)
+            self.assertTrue(command(client, 7, target, 0, None, 0, 8, 8, pixels))
+            for i, (b, g, r, a) in enumerate(struct.iter_unpack("4B", pixels.raw)):
+                self.assertEqual((b, g, a), (0, 0, 255))
+                # sRGB encoding of linear values 0, 0.25 and 0.5.
+                self.assertAlmostEqual(r, (0, 0, 137, 188, 188, 188, 188, 188)[i % 8], delta=2)
+
     def test_half_float_targets(self):
         client, command = self.client()
 

@@ -48,7 +48,7 @@ enum Object {
     Library(RtObj<RtLibrary>),
     Function(RtObj<RtFunction>),
     Compute(RtObj<RtComputePipeline>),
-    Pipeline(RtObj<RtRenderPipeline>, u64),
+    Pipeline(RtObj<RtRenderPipeline>, u64, u64),
     Attachment(RtObj<RtTexture>),
     ColorTarget(Arc<RtObj<RtTexture>>),
     Sampled(Arc<RtObj<RtTexture>>),
@@ -396,6 +396,7 @@ impl Raster {
 
 pub(super) struct Draw<'a> {
     pub(super) color_format: u64,
+    sample_count: u64,
     raster: Raster,
     indices: Option<RtObj<RtBuffer>>,
     depth: Option<<RtPlatform as Platform>::DepthStencilState>,
@@ -550,27 +551,35 @@ impl Sample {
 pub(super) fn encode_passes(
     cb: &RtObj<reims_vgpu_vulkan::rt_platform::RtCommandBuffer>,
     target: &RtObj<RtTexture>,
+    resolve: Option<&RtObj<RtTexture>>,
     draws: &[Draw<'_>],
     load: u64,
     clear: Option<ClearColor>,
 ) -> Result<(), i32> {
     let on = OnFault::Return;
     let platform = PLATFORM.get().ok_or(2)?;
-    for (index, group) in draws.chunk_by(Draw::compatible).enumerate() {
+    let mut groups = draws.chunk_by(Draw::compatible).peekable();
+    let mut first = true;
+    while let Some(group) = groups.next() {
+        // Splitting a pass to drop stale bindings must preserve the original
+        // samples. Resolve only once, after its final draw.
+        let finish = resolve.is_some() && groups.peek().is_none();
         let pass = platform.new_render_pass_descriptor();
         pass.set_color_attachment(
             on,
             0,
             &ColorAttachmentSet {
                 texture: Some(Some(target)),
-                load_action: Some(if index == 0 { load } else { 1 }),
-                store_action: Some(1),
-                clear_color: if index == 0 { clear } else { None },
+                load_action: Some(if first { load } else { 1 }),
+                store_action: Some(if finish { 2 } else { 1 }),
+                resolve_texture: finish.then_some(resolve),
+                clear_color: if first { clear } else { None },
                 ..Default::default()
             },
         )
         .map_err(|_| 13)?;
         group[0].attach(&pass);
+        first = false;
         let render = cb.render_encoder(on, &pass).ok().flatten().ok_or(14)?;
         for draw in group {
             let samplers = draw.samplers();
@@ -644,7 +653,7 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
             || da > 18
             || op > 4
             || alpha > 4
-            || !matches!(depth, 0 | 252 | 260)
+            || !matches!(depth, 0 | 250 | 252 | 260)
             || !matches!(stencil, 0 | 260)
             || count > 31
         {
@@ -656,10 +665,23 @@ fn pipeline_state(desc: &mut FullRenderPipelineDesc<'_, RtPlatform>, data: &[u8]
         } else {
             let (format, attrs) = inputs.split_at_checked(4)?;
             color.pixel_format = word(format);
-            if !matches!(color.pixel_format, 70 | 80 | 115) || attrs.len() != count as usize * 28 {
+            if !matches!(color.pixel_format, 70 | 80 | 81 | 115) {
                 return None;
             }
-            attrs
+            // A multisample descriptor adds one word after the format. Keep
+            // both previous layouts byte-compatible for single-sample draws.
+            if attrs.len() == count as usize * 28 {
+                attrs
+            } else {
+                let (samples, attrs) = attrs.split_at_checked(4)?;
+                desc.raster_sample_count = word(samples);
+                if !matches!(desc.raster_sample_count, 2 | 4)
+                    || attrs.len() != count as usize * 28
+                {
+                    return None;
+                }
+                attrs
+            }
         };
         color.write_mask = mask;
         color.blending_enabled = blend != 0;
@@ -900,7 +922,7 @@ impl Client {
             return u32::try_from(value).ok()?.checked_add(1);
         }
         if op == 11 && b == 0 && data.is_empty() {
-            let Object::Pipeline(p, _) = self.objects.get(&a)? else {
+            let Object::Pipeline(p, ..) = self.objects.get(&a)? else {
                 return None;
             };
             // Bit 16 distinguishes an empty interface from a failed query.
@@ -1026,7 +1048,8 @@ impl Client {
             }
             let mut draws = Vec::with_capacity(records.len());
             for (a, b, data) in records {
-                let Object::Pipeline(pipeline, format) = self.objects.get(&a)? else {
+                let Object::Pipeline(pipeline, format, samples_per_pixel) = self.objects.get(&a)?
+                else {
                     return None;
                 };
                 let (header, args) = data.split_at_checked(size_of::<State>())?;
@@ -1112,6 +1135,7 @@ impl Client {
                         return None;
                     };
                     if tex.width() != u64::from(w)
+                        || tex.sample_count() != *samples_per_pixel
                         || tex.height() != u64::from(h)
                         || tex.pixel_format() != u64::from(raster.format)
                         || (raster.aspects & 2 != 0 && raster.format != 260)
@@ -1152,6 +1176,7 @@ impl Client {
                 }
                 let draw = Draw {
                     color_format: *format,
+                    sample_count: *samples_per_pixel,
                     raster,
                     attachment,
                     depth,
@@ -1166,10 +1191,9 @@ impl Client {
                     fragment: bindings(fs)?,
                     state: s,
                 };
-                if draws
-                    .first()
-                    .is_some_and(|d: &Draw| d.color_format != *format)
-                {
+                if draws.first().is_some_and(|d: &Draw| {
+                    d.color_format != *format || d.sample_count != *samples_per_pixel
+                }) {
                     return None;
                 }
                 draws.push(draw);
@@ -1211,10 +1235,10 @@ impl Client {
                     })
                 }
             }
-            6 if matches!(a, 70 | 80 | 115) && data.len() == 8 => {
+            6 if matches!(a, 70 | 80 | 81 | 115) && data.len() == 8 => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
                 let h = u32::from_le_bytes(data[4..].try_into().ok()?);
-                let len = layout(w, h, w.checked_mul(Sample::texel_size(a)? as u32)?)?;
+                let len = layout(w, h, w.checked_mul(if a == 115 { 8 } else { 4 })?)?;
                 if a == 115 && (b != 0 || len > 64 << 20) {
                     return None;
                 }
@@ -1231,11 +1255,23 @@ impl Client {
                 });
                 Object::ColorTarget(Arc::new(device.new_texture(on, &desc).ok()??))
             }
-            6 if matches!(a, 252 | 260) && data.len() == 8 => {
+            6 if matches!(a, 250 | 252 | 260) && matches!(data.len(), 8 | 12) => {
                 let w = u32::from_le_bytes(data[..4].try_into().ok()?);
-                let h = u32::from_le_bytes(data[4..].try_into().ok()?);
-                layout(w, h, w.checked_mul(4)?)?;
+                let h = u32::from_le_bytes(data[4..8].try_into().ok()?);
+                let samples = if data.len() == 12 {
+                    let n = u32::from_le_bytes(data[8..].try_into().ok()?);
+                    if !matches!(n, 2 | 4) {
+                        return None;
+                    }
+                    n
+                } else {
+                    1
+                };
+                let bytes = if samples > 1 && a == 260 { 8 } else { 4 };
+                layout(w, h, w.checked_mul(samples * bytes)?)?;
                 Object::Attachment(device.new_texture_for_views(&TextureDesc {
+                    texture_type: if samples == 1 { 2 } else { 4 },
+                    sample_count: samples.into(),
                     pixel_format: a.into(),
                     width: w.into(),
                     height: h.into(),
@@ -1248,13 +1284,15 @@ impl Client {
                 let (w, h, bytes) = output?;
                 let (tex, is_color) = match self.objects.get(&a)? {
                     Object::Attachment(tex) => {
-                        if !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2)) {
+                        if tex.sample_count() != 1
+                            || !matches!((tex.pixel_format(), b), (252, 0) | (260, 1 | 2))
+                        {
                             return None;
                         }
                         (tex, false)
                     }
                     Object::ColorTarget(tex) => {
-                        if !matches!((tex.pixel_format(), b), (70 | 80, 0) | (115, 115)) {
+                        if !matches!((tex.pixel_format(), b), (70 | 80 | 81, 0) | (115, 115)) {
                             return None;
                         }
                         (tex.as_ref(), true)
@@ -1425,12 +1463,12 @@ impl Client {
                 let format = pipeline_state(&mut desc, data)?;
                 let p = device.new_render_pipeline_state_full(&desc).ok()??;
                 p.finish().ok()?;
-                Object::Pipeline(p, format)
+                Object::Pipeline(p, format, desc.raster_sample_count)
             }
             4 => {
                 let (w, h, pixels) = output?;
                 let draws = decode_draws(a, b, data, w, h)?;
-                if draws.iter().any(|d| d.color_format == 115) {
+                if draws.iter().any(|d| !matches!(d.color_format, 70 | 80) || d.sample_count != 1) {
                     return None;
                 }
                 return (submit(w, h, w * 4, Source::Draws(&draws), pixels) == 0).then_some(1);
@@ -1493,6 +1531,27 @@ impl Client {
                     }
                     return Some(1);
                 }
+                let msaa = if let Some(draw) = draws.first().filter(|d| d.sample_count > 1) {
+                    // This command carries a resolve destination, never an
+                    // existing multisample image that could be loaded.
+                    if load_action == 1 {
+                        return None;
+                    }
+                    let stride = target_w.checked_mul(if target_format == 115 { 8 } else { 4 })?;
+                    layout(target_w, target_h, stride.checked_mul(draw.sample_count as u32)?)?;
+                    Some(device.new_texture_for_views(&TextureDesc {
+                        texture_type: 4,
+                        sample_count: draw.sample_count,
+                        pixel_format: target_format,
+                        width: target.width(),
+                        height: target.height(),
+                        usage: 4,
+                        resource_options: Some(0x20),
+                        ..Default::default()
+                    })?)
+                } else {
+                    None
+                };
                 let mut group = match self.group.take() {
                     Some(group) => group,
                     None => PassGroup {
@@ -1526,7 +1585,14 @@ impl Client {
                         return None;
                     }
                 } else {
-                    encode_passes(cb, target.as_ref(), &draws, load_action.into(), clear).ok()?;
+                    encode_passes(
+                        cb,
+                        msaa.as_ref().unwrap_or(target),
+                        msaa.as_ref().map(|_| target.as_ref()),
+                        &draws,
+                        load_action.into(),
+                        clear,
+                    ).ok()?;
                 }
                 if let Some(dst) = scanout {
                     Self::encode_scanout(cb, target.as_ref(), dst, target_w, target_h)?;

@@ -148,7 +148,7 @@ impl Target {
             {
                 return Err(8);
             }
-            draw::encode_passes(&cb, &self.texture, draws, 1, None)?;
+            draw::encode_passes(&cb, &self.texture, None, draws, 1, None)?;
             enc = cb.blit_encoder(on).ok().flatten().ok_or(7)?;
         }
         let ops = [
