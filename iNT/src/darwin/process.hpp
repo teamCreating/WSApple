@@ -1727,6 +1727,8 @@ class Process {
         if (auto result = copyPath(a[1], path); result.error) return result;
         system_process::Startup state{};
         state.parent = ports.selfPid;
+        // A missing timestamp leaves the optional record absent without blocking spawn.
+        if (!application && state.parent == 1) Sysctls::processRecord(*this, state.initInfo);
         state.parentUniqueId = uniqueInfo.unique;
         state.parentVersion = uint32_t(uniqueInfo.version);
         if (!application) state.display = ports.kernel.display;

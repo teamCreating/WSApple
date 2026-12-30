@@ -407,6 +407,7 @@ static int runSystemChild(int argc, wchar_t** argv) {
             paths.systemChildren = std::make_shared<Table>(Handle(reinterpret_cast<HANDLE>(state.pidMapping)),
                 Table::defaultProcessLimit, Handle(reinterpret_cast<HANDLE>(state.fileWake)),
                 Handle(reinterpret_cast<HANDLE>(state.persistWake)));
+            if (state.parent == 1) paths.systemChildren->initInfo = state.initInfo;
             if (state.graphics[0]) {
                 if (state.parent != 1 || !(state.systemService || state.systemApplication)) return 125;
                 paths.systemChildren->graphics = std::make_shared<gpu::Channel>(state.graphics);

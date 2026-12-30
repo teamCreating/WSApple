@@ -349,6 +349,7 @@ inline thread_local bool bufferedWorkerTrace = false;
 
 struct Startup {
     Display display{};
+    KinfoProc64 initInfo{};
     idroid::commpage::BootClock clock{};
     Mounts::Membership membership{};
     Mounts::Credentials credentials{};
@@ -1349,6 +1350,7 @@ class Table {
 
 public:
     std::shared_ptr<FirmwareIndex> firmware;
+    KinfoProc64 initInfo{};
     std::shared_ptr<BootPanel> panel;
     std::shared_ptr<gpu::Channel> graphics;
     static constexpr uint32_t initAuditVersion = 1;

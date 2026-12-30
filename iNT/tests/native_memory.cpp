@@ -1854,6 +1854,55 @@ static void checkKernelEvents(const Image& image, Bytes bytes) {
     require(!process.syscall(B_close, {fd}).error);
 }
 
+static void checkInitProcessRecord(const Image& image, Bytes bytes, const std::filesystem::path& root) {
+    using namespace idroid::gen;
+    using namespace idroid::darwin;
+    struct GuestMemory : WindowsMemory {
+        using WindowsMemory::WindowsMemory;
+        bool supportsChildWait() const override { return true; }
+    };
+    Mounts paths;
+    paths.systemParent = 1;
+    paths.systemPid = 55;
+    paths.sysroot = root;
+    paths.systemData = root / "var";
+    paths.systemChildren = std::make_shared<system_process::Table>();
+    paths.executableName = "/usr/libexec/example";
+    GuestMemory memory(image);
+    Process child(memory);
+    child.load(image, bytes, {}, paths);
+    auto buf = child.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+    require(!buf.error);
+    auto base = buf.value;
+    constexpr uint64_t size = sizeof(KinfoProc64);
+    auto query = [&](uint32_t pid, bool sizing, uint64_t n = sizeof(KinfoProc64)) {
+        const uint32_t oid[]{1, 14, 1, pid};
+        memory.write(base, oid, sizeof oid);
+        memory.write(base + 16, &n, sizeof n);
+        auto r = child.syscall(B_sysctl, {base, 4, sizing ? 0 : base + 32, base + 16});
+        if (r.error) return uint64_t(r.value);
+        memory.read(base + 16, &n, sizeof n);
+        return n;
+    };
+    require(query(1, false) == 0 && query(1, true) == 5 * size);
+    auto& parent = paths.systemChildren->initInfo;
+    parent.pid = 1;
+    parent.status = 2;
+    parent.startSeconds = 12345;
+    std::memcpy(parent.command, "launchd", 8);
+    require(query(1, true) == 6 * size && query(1, false, size - 1) == ENOMEM_);
+    require(query(1, false) == size);
+    KinfoProc64 record{};
+    memory.read(base + 32, &record, sizeof record);
+    require(!std::memcmp(&record, &parent, sizeof record));
+    require(query(55, false) == size);
+    memory.read(base + 32, &record, sizeof record);
+    require(record.pid == 55 && record.parentPid == 1 && std::string_view(record.command) == "example");
+    require(query(54, false) == 0);
+    parent.status = 5;
+    require(query(1, false) == 0);
+}
+
 // cloudd creates the database with SQLite and sets the UUID by path.
 // Exercise the real syscall dispatcher, including a second guest opening
 // the same file and a third guest with a different executable identity.
@@ -2035,6 +2084,7 @@ static void checkNoFollowStat(const Image& image, Bytes bytes) {
         fs::create_directories((root / name).parent_path());
         require(bool(std::ofstream(root / name, std::ios::binary) << "fixture"));
     }
+    checkInitProcessRecord(image, bytes, root);
     checkCloudDatabaseUUID(image, bytes, root);
     checkPosterDirectory(image, bytes, root);
     {
