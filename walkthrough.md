@@ -4885,3 +4885,9 @@ home-first 仍见图标占位，home-after-photos 和 phone-home 中五个图标
 
 - 采用方案 I，用黑色 PC 显示器中的橙色笑脸窗口表达在电脑上运行应用的含义，避免直接使用 Apple 和 Windows 徽标。
 - 将原图保存到 docs/images/wsuap-logo.png，在 README 标题下居中显示，宽度为 200 像素，并添加中文替代文本。
+
+## 2026-12-30 20:54:43 +08:00 · 启动器 Logo 选择
+
+- 在 WinUI 启动器的公共页头加入 Logo 预览与切换入口，让首次安装及各启动模式都能使用。保留笑脸窗口为默认项，新增用户提供的复古电脑、活力手机和蓝绿立方三张原图。
+- 沿用仓库 docs/images 目录和启动器用户配置目录，仅保存候选标识到 logo.txt，未知选项回退到默认图。选择仅影响客户端页头，不改变 README 或程序文件图标。
+- 已核对三张附件与入库文件的 SHA-256。launcher/build.ps1 Release 构建通过，launcher/test.ps1 用独立配置验证默认项、逐项切换、重启恢复与切回默认项。

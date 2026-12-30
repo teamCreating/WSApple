@@ -48,6 +48,19 @@ try {
     [void](Wait-LauncherElement '下载 IPSW')
     [void](Wait-LauncherElement '使用已有系统目录')
     Write-Output 'First run OK'
+    [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
+    foreach ($name in '复古电脑','活力手机','蓝绿立方') {
+        Invoke-LauncherButton '更换 Logo'
+        Invoke-LauncherButton $name
+        [void](Wait-LauncherElement "WSUAP · $name")
+    }
+    Close-LauncherCheck
+    $app = Start-LauncherCheck
+    [void](Wait-LauncherElement 'WSUAP · 蓝绿立方')
+    Invoke-LauncherButton '更换 Logo'
+    Invoke-LauncherButton '笑脸窗口'
+    [void](Wait-LauncherElement 'WSUAP · 笑脸窗口')
+    Write-Output 'Logo selection and persistence OK'
     if ($Sysroot) {
         Close-LauncherCheck
         [IO.File]::WriteAllText("$settings/system.txt", (Resolve-Path -LiteralPath $Sysroot).Path)

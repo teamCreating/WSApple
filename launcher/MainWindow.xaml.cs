@@ -19,12 +19,58 @@ public sealed partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        InitializeLogos();
         SystemBackdrop = new Microsoft.UI.Xaml.Media.MicaBackdrop();
         AppWindow.Closing += (_, e) => {
             if (!busy) return;
             e.Cancel = true;
             Message("请等待当前操作完成，下载可以暂停。");
         };
+    }
+
+    void ToggleLogos(object sender, RoutedEventArgs e) =>
+        LogoChoices.Visibility = LogoChoices.Visibility == Visibility.Visible
+            ? Visibility.Collapsed : Visibility.Visible;
+
+    void InitializeLogos()
+    {
+        var file = Path.Combine(State, "logo.txt");
+        var selected = "wsuap-logo";
+        try { if (File.Exists(file)) selected = File.ReadAllText(file).Trim(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+
+        foreach (var (id, name) in new[] {
+            ("wsuap-logo", "笑脸窗口"), ("wsuap-logo-retro", "复古电脑"),
+            ("wsuap-logo-phone", "活力手机"), ("wsuap-logo-cube", "蓝绿立方")
+        })
+        {
+            var uri = new Uri(Path.Combine(Runtime.Root, "docs", "images", id + ".png"));
+            var bitmap = new BitmapImage { DecodePixelWidth = 256, UriSource = uri };
+            void ApplyLogo()
+            {
+                Brand.Source = bitmap;
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(Brand, "WSUAP · " + name);
+            }
+            if (Brand.Source == null || selected == id) ApplyLogo();
+
+            var panel = new StackPanel { Spacing = 4 };
+            panel.Children.Add(new Image { Source = bitmap, Width = 80, Height = 80 });
+            panel.Children.Add(new TextBlock { Text = name, HorizontalAlignment = HorizontalAlignment.Center });
+            var button = new Button { Content = panel, Padding = new Thickness(6) };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, name);
+            button.Click += (_, _) => {
+                try
+                {
+                    Directory.CreateDirectory(State);
+                    File.WriteAllText(file, id);
+                    ApplyLogo();
+                    LogoChoices.Visibility = Visibility.Collapsed;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                { Message("无法保存 Logo 选择：" + ex.Message, InfoBarSeverity.Error); }
+            };
+            LogoChoices.Children.Add(button);
+        }
     }
 
     void Message(string text, InfoBarSeverity severity = InfoBarSeverity.Informational)

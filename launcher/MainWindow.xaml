@@ -9,12 +9,16 @@
   <ScrollViewer x:Name="Scroller">
    <StackPanel Padding="32" Spacing="16" MaxWidth="900">
     <Grid>
-     <StackPanel Orientation="Horizontal" Spacing="12">
-      <FontIcon Glyph="&#xE8EA;" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
-      <TextBlock Text="WSUAP" Style="{ThemeResource SubtitleTextBlockStyle}"/>
-     </StackPanel>
+     <Button HorizontalAlignment="Left" Click="ToggleLogos" Padding="4"
+             AutomationProperties.Name="更换 Logo" ToolTipService.ToolTip="更换 Logo">
+      <StackPanel Orientation="Horizontal" Spacing="8">
+       <Image x:Name="Brand" Width="64" Height="64"/>
+       <FontIcon Glyph="&#xE70D;" FontSize="12"/>
+      </StackPanel>
+     </Button>
      <Button x:Name="Settings" HorizontalAlignment="Right" Content="系统设置" Click="Configure" Visibility="Collapsed"/>
     </Grid>
+    <StackPanel x:Name="LogoChoices" Orientation="Horizontal" Spacing="8" Visibility="Collapsed"/>
     <StackPanel x:Name="Setup" Spacing="16" Visibility="Collapsed">
      <TextBlock Text="准备 iOS 运行环境" Style="{ThemeResource TitleTextBlockStyle}"/>
      <Border Style="{StaticResource Card}">
