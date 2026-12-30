@@ -94,21 +94,26 @@ class ServicePaths(unittest.TestCase):
             list(service_tree_files([directory + ".backup/vocab.plist"]))
 
     def test_safari_overlay(self):
-        files = set(safari_resources())
-        self.assertEqual(len(files), 39)
+        from unittest.mock import patch
+        from phase5a_services import SAFARI_TREES
+        paths = [
+            "System/Library/PrivateFrameworks/MobileSafari.framework/ToolbarPresets/Default.sftoolbarpreset/Effects",
+            "System/Library/PrivateFrameworks/SafariShared.framework/InspectorExtensionPromptPage.html",
+            "System/Library/Frameworks/SafariServices.framework/fr.lproj/Localizable.strings",
+            "System/Library/Frameworks/WebKit.framework/Assets.car",
+        ]
+        args = object()
+        with patch("phase5a_services.os_listing", return_value=paths) as listing:
+            files = set(safari_resources(args))
+            listing.assert_called_once_with(args, SAFARI_TREES, "-list-files", volume="Cryptex1,SystemOS")
         for filename in ("ABAutoCompleteMappings.plist", "Localizable.loctable", "Assets.car"):
             self.assertIn(f"/System/Library/PrivateFrameworks/AutoFillUI.framework/{filename}", files)
-        for folder in ("Frameworks/SafariServices", "PrivateFrameworks/SafariShared",
-                       "PrivateFrameworks/SafariFoundation", "PrivateFrameworks/WebBookmarks"):
-            for language in ("en", "zh_CN"):
-                for ext in ("strings", "stringsdict"):
-                    self.assertIn(f"/System/Library/{folder}.framework/{language}.lproj/Localizable.{ext}", files)
-        self.assertIn("/System/Library/Frameworks/SafariServices.framework/Assets.car", files)
-        for name in ("MobileSafari", "SafariSharedUI", "SafariCore"):
-            path = f"/System/Library/PrivateFrameworks/{name}.framework/Assets.car"
-            self.assertIn(path, files)
-            self.assertEqual(location(path), ("OS", "", path[1:]))
-        self.assertIn("/System/Library/PrivateFrameworks/MobileSafariUI.framework/zh_CN.lproj/Localizable.strings", files)
+        for path in paths:
+            self.assertIn("/" + path, files)
+            self.assertEqual(location("/" + path), ("OS", "", path))
+        with patch("phase5a_services.os_listing", return_value=["System/Library/Other.framework/file"]):
+            with self.assertRaises(ValueError):
+                list(safari_resources(args))
 
     def test_trial_defaults(self):
         paths = ["System/Library/PrivateFrameworks/KRExperiments.framework/"

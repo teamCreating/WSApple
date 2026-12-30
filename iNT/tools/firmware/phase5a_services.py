@@ -63,10 +63,10 @@ def driver_plists(names):
         yield path
 
 
-def os_listing(args, directory, *options):
+def os_listing(args, directory, *options, volume='OS'):
     directories = [directory] if isinstance(directory, str) else directory
     listing = subprocess.run([str(args.extractor.resolve()), "-device", args.device, "-volume",
-                              "OS", *options, str(args.ipsw), *directories], capture_output=True, text=True,
+                              volume, *options, str(args.ipsw), *directories], capture_output=True, text=True,
                              encoding="utf-8", check=True)
     return listing.stdout.splitlines()
 
@@ -244,20 +244,23 @@ def resources(program):
                 yield str(parent / name)
 
 
-def safari_resources():
-    # AutoFillUI reads the mappings synchronously when UIKit prepares
-    # input. This bundle lives on OS, the Safari frameworks on SystemOS.
+SAFARI_TREES = (
+    "System/Library/Frameworks/SafariServices.framework",
+    "System/Library/Frameworks/WebKit.framework",
+    *(f"System/Library/PrivateFrameworks/{name}.framework" for name in (
+        "MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore",
+        "SafariShared", "WebBookmarks", "SafariFoundation")),
+)
+
+
+def safari_resources(args):
+    # UIKit reads AutoFill mappings from OS even before Safari starts.
     for filename in ("ABAutoCompleteMappings.plist", "Localizable.loctable", "Assets.car"):
         yield f"/System/Library/PrivateFrameworks/AutoFillUI.framework/{filename}"
-    for name in ("MobileSafari", "MobileSafariUI", "SafariSharedUI", "SafariCore",
-                 "SafariShared", "WebBookmarks", "SafariFoundation", "SafariServices"):
-        collection = "Frameworks" if name == "SafariServices" else "PrivateFrameworks"
-        base = f"/System/Library/{collection}/{name}.framework"
-        if name in ("MobileSafari", "SafariSharedUI", "SafariCore", "SafariServices"):
-            yield f"{base}/Assets.car"
-        for language in ("en", "zh_CN"):
-            for filename in ("Localizable.strings", "Localizable.stringsdict"):
-                yield f"{base}/{language}.lproj/{filename}"
+    # Discover localized tables, toolbar presets and WebKit scripts on the
+    # overlay. Keep guest paths unprefixed so OS files retain precedence.
+    listing = os_listing(args, SAFARI_TREES, "-list-files", volume="Cryptex1,SystemOS")
+    yield from service_tree_files(listing, SAFARI_TREES)
 
 
 def supporting_files(paths):
@@ -381,7 +384,7 @@ def populate(args):
             print(f"{group} model resources: {len(models)}")
             metadata.update(models)
         metadata.update(driver_resources(args))
-        metadata.update(safari_resources())
+        metadata.update(safari_resources(args))
         # The framework also contains volume tables for other device families.
         # Include its shared policies and only the D27 subtree on d27ap.
         media = "System/Library/PrivateFrameworks/MediaExperience.framework"
