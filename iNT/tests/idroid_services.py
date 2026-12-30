@@ -132,12 +132,42 @@ def merge_preferences(data, relative, values, *, defaults=None, create_only=Fals
     return True
 
 
-# Only the three removable apps in the 24C69 acceptance set. Never stage a
+# Only reviewed 24C69 applications with verified container policy. Never stage a
 # placeholder, a poster proxy or an arbitrary directory from the data volume.
 STAGED_APPS = {
     "MobileNotes": ("com.apple.mobilenotes", "b48234338907f335387c9b93a84fca148786c798a3a226b5be746a8eafc69fac"),
     "MobileSafari": ("com.apple.mobilesafari", "5cfd41a390116be58c9399a2192bf2be70fcee60f1d29a2b8664ec153a41d3d5"),
     "Photos": ("com.apple.mobileslideshow", "44b29bf923398b4fa5fcc87d9f45b4880b67d99476880034f742ce47653b5341"),
+    "AppleTV": ("com.apple.tv", "fe3c743de091744a3537d4433d5ac63abc19f2778e625736904c9ef571f4060b"),
+    "Books": ("com.apple.iBooks", "b3b497c2fe88b54b7b0a6f4ffddc948f51c52d6ac7f26a0fdb1417d10a77abad"),
+    "Calculator": ("com.apple.calculator", "7e7d4eb2f283e53e7b3b3edea9f39171a2c1ea59774f5a94cdf11e4b63900985"),
+    "Camera": ("com.apple.camera", "11a1fa8eb9bb765b08c1e12f1085e361a0f8fa7d6919020fee144f69c87a0281"),
+    "Compass": ("com.apple.compass", "9271b1e2de196dba3e46fc0fe0e52633341af9b0159c9a191714daff8989052d"),
+    "Contacts": ("com.apple.MobileAddressBook", "c8d2f716c9ead53b28310d5cd7d8d2feedbb014c50a8a24926cfc1396d96449e"),
+    "FaceTime": ("com.apple.facetime", "14944bd1a9c156824bbb034577f5093206dee10034b8b87d176ed25ad2ccde99"),
+    "Fitness": ("com.apple.Fitness", "63143c6ef8931e89d0d516705541cb993f8977945f5ae234c32d54d0b56659e3"),
+    "Games": ("com.apple.games", "29535e412b697bc4aa7a52b5708949d989a798debe6a7f037de1619ac40f4689"),
+    "Health": ("com.apple.Health", "5349fc550c83003b31cbe438596525a63bdf21cd04282c25380392a2b64b3b16"),
+    "Home": ("com.apple.Home", "437745024a21424fe6c0a8130f1ae49576b4f8cbc16af47768182614ac62f917"),
+    "Journal": ("com.apple.journal", "ce2e950798d717afe7fca550f3a924fe235bd0702dc8ecef0ba780af5d325f5e"),
+    "Magnifier": ("com.apple.Magnifier", "49af25ad09813e3c6dcd874b98b23b2182d4ddeb02743afa9242a0e52a9186fe"),
+    "Maps": ("com.apple.Maps", "851aef006c81ebeeddfee5036781b7340906b4d70be2207afa732562c25e4cc4"),
+    "MobileCal": ("com.apple.mobilecal", "d45445d721d12363b46255b8a1de83ad5bf336c732ee12ba5bf643fc8ab29768"),
+    "MobileMail": ("com.apple.mobilemail", "1d391278d6b65c04f9a9832429a2fe9a59fae615e958263838a8e727d090dc22"),
+    "MobileSMS": ("com.apple.MobileSMS", "d5b69b7f4319c9ccb1676f4a33f2d8965eef70a48bd5ff176acbe7c65ffd080e"),
+    "MobileStore": ("com.apple.MobileStore", "5a9b4b3d1677ee6a0059ddffc1776a03fd893194e059d5c20093940f184a8a52"),
+    "MobileTimer": ("com.apple.mobiletimer", "ff99fd856d5d04ef9d9669429f7e7e57c8c058ceff5e52e2cc7f02544eb583cb"),
+    "Music": ("com.apple.Music", "4bbf6bcce534da9b13f2d0a51ff8ec38718665894042d6e2ad255238276bdefc"),
+    "News": ("com.apple.news", "ae465d033a23cf643f7decef526d62c7daa9e3907d96cdf70370e9fc255eb716"),
+    "Passbook": ("com.apple.Passbook", "bed33a4bfc360c2e38c7afbea812718ae09a689a554eb36d9fd6df5c67abd610"),
+    "Passwords": ("com.apple.Passwords", "9c5800ff26167b76a9069714f3711c34e40893984ae554fceb2f5ed73075d3d7"),
+    "Podcasts": ("com.apple.podcasts", "549fe7d1f67eb671a323c4b5796358ff0157adaf095914f162c8cafbe1decbdf"),
+    "Preview": ("com.apple.Preview", "2beb33bf2e4e493dc7367577dbc5936b019791ac8cf66da4ba14a1ef4147fd49"),
+    "Reminders": ("com.apple.reminders", "77021b1a72a0bb85d365b5b960f058146e1f90a61192116d794be52fb22404d7"),
+    "Stocks": ("com.apple.stocks", "417160b4b70bcd4167596f5d4969c3652ef3a0d74a761cdefd92ee13a2490289"),
+    "Tips": ("com.apple.tips", "bee9cff132b4815a2ad8118823b401679c49d10ec3fbe0160db4c03d1644fce4"),
+    "VoiceMemos": ("com.apple.VoiceMemos", "4b82c1eb354febe1ff690121c7c0aaba51a9bc91d5d10ecbfebcb3d8f4f85c09"),
+    "Weather": ("com.apple.weather", "ab13ab269ff8252a765f3837cee304ca9dabc505c6c92de8f410dee2aecea046"),
 }
 
 

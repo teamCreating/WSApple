@@ -5073,3 +5073,9 @@ Verified 28 firmware tests and 8 iDroid tests. The rebuilt extractor enumerated 
 ## 2026-12-31 01:09:09 +08:00 — Launcher session diagnostics
 
 The previous system session ended with only the tail of launchd warnings visible. Added opt-in stderr logging for system boots only, with a separate UTC file per session and a 256 MiB limit. The launcher keeps draining stderr after reaching the limit. Built the x64 WinUI launcher with no warnings and verified a restart on the existing volume produced live launchd events.
+
+## 2026-12-31 01:17:01 +08:00 — First-boot stock applications on D27AP 24C69
+
+Added 30 removable apps to the existing first-boot policy. Each entry binds the firmware executable SHA-256, identifier, CodeDirectory hash and explicit signed container requirement to the matching 24C69 static trust cache. Kept the existing parent, category, DER entitlement and container checks. Bundles without an explicit supported container policy remain excluded. Existing volumes keep their installation state.
+
+Enumerated complete regular-file trees for 28 apps. Health and Reminders have Windows-incompatible wildcard credential names, so their root files, signatures, app intents and plug-ins use scoped extraction. Validated 4,408 listed files against the local root. The x64 launcher created 33 bundle containers on a fresh volume. The native codesign --staged-apps test passed for all 33, along with 29 firmware tests and 8 iDroid tests. These checks cover staging and launch authorization, not foreground rendering.

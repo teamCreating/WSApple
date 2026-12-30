@@ -4,10 +4,22 @@ import unittest
 
 from phase5a_services import (driver_executable, driver_plists, early_helpers, framework_metadata, framework_models,
                               launch_plists, location, missing_files, programs, resources, safari_resources,
-                              service_tree_files, supporting_files, unexpected_gaps)
+                              service_tree_files, stock_files, STOCK_TREES, supporting_files, unexpected_gaps)
 
 
 class ServicePaths(unittest.TestCase):
+    def test_stock_bundles_require_identity_assets_and_signature(self):
+        listing = [f"{tree}/{name}" for tree in STOCK_TREES if tree.endswith(".app")
+                   for name in (Path(tree).stem, "Info.plist", "Assets.car", "_CodeSignature/CodeResources")]
+        listing.append("private/var/staged_system_apps/Reminders.app/PlugIns/Example.appex/Info.plist")
+        self.assertEqual(stock_files(listing), {"/" + item for item in listing})
+        for index in range(4):
+            with self.assertRaisesRegex(ValueError, "Incomplete system application"):
+                stock_files(listing[:index] + listing[index + 1:])
+        for bad in ("Other.app/Info.plist", "Health.app/Library/SharedWebCredentials/example.json"):
+            with self.assertRaises(ValueError):
+                stock_files(listing + ["private/var/staged_system_apps/" + bad])
+
     def test_launcher_exceptions_require_matching_build_device_and_opt_in(self):
         gaps = {"/usr/sbin/sntpd", "/sbin/launchd"}
         self.assertEqual(unexpected_gaps(gaps, "24C69", "D27AP", True), {"/sbin/launchd"})
