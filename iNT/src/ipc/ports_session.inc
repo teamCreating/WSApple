@@ -4,7 +4,10 @@
 uint32_t inheritedNotificationService = 0;
 Clock::time_point inheritedNotificationPoll = Clock::time_point::min();
 static constexpr size_t maxSessionPayload = 16u << 20;
-static constexpr size_t maxSessionSections = 64;
+// A single Core Animation transaction can carry more than 64 small
+// backing stores. Bound both per-message and pending section references
+// independently of the existing 16 MiB payload limit.
+static constexpr size_t maxSessionSections = 128;
 // In the private WSM transport only, the OOL pad byte distinguishes
 // snapshots and live entries. Regular guest OOL padding is cleared on send.
 static constexpr uint8_t entrySnapshot = 0x80;

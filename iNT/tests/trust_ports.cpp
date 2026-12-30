@@ -3492,6 +3492,24 @@ static int bootExplicitTaskNames() {
             CHECK(!release(msg[7]) && !release(msg[10]));
             rx.ports.kernel.scanout = {};
             for (auto name : held) CHECK(!release(name));
+            // The dialer submits 66 descriptors in a single layer tree.
+            // Exercise the section budget without relying on asset files.
+            auto layers = [&](uint32_t count) {
+                std::vector<uint32_t> words{0x80000013, 28 + count * 12, tx.dest, 0, 0, 0x9c43, count};
+                for (uint32_t i = 0; i < count; ++i)
+                    words.insert(words.end(), {port, 0, 19u << 16});
+                return tx.send(words);
+            };
+            CHECK(layers(129) == 0x1000000e);
+            for (uint32_t count : {66u, 128u}) {
+                CHECK(!layers(count) && !receive(inbox));
+                CHECK(msg[5] == 0x9c43 && msg[6] == count);
+                for (uint32_t i = 0; i < count; ++i) {
+                    auto name = msg[7 + i * 3];
+                    CHECK(rx.ports.directoryFromPort(name, imported) && imported.fileId[0] == 42);
+                    CHECK(!release(name));
+                }
+            }
             CHECK(!tx.sendName(port, 17) && !receive(inbox) && !release(msg[7]));
             std::puts("display entry quota and partial receive passed");
         }
