@@ -127,6 +127,7 @@ class Process {
     const Mounts* application = nullptr;
     std::shared_ptr<const codesign::BootTrust> processTrust;
     std::optional<Mounts::Signing> processSigning;
+    std::vector<uint8_t> applicationDeclarations;
     bool allowLowSpaceWrites = false;
     uint64_t childInstructions = 0;
     uint32_t childTimeout = 0;
@@ -3650,8 +3651,12 @@ public:
             // Bound cold mappings separately from the 256 MiB resident cap.
             mediaPageLimit = (320ull << 20) / kPage;
             if (!paths.init) ports.enableTrust(paths.systemTrust, paths.trustServer);
-            if (!paths.init && !paths.systemPid && !paths.home.empty() && !paths.trustServer)
+            if (!paths.init && !paths.systemPid && !paths.home.empty() && !paths.trustServer) {
                 ports.enableKeychain();
+                auto der = codesign::applicationDeclarations(file);
+                if (!der.empty() && der.size() <= Mounts::Signing::maxDerEntitlements)
+                    applicationDeclarations.assign(der.begin(), der.end());
+            }
         }
         ports.setDisplay(paths.display, paths.bundleIdentifier, paths.present, paths.pollPointer, paths.pollInput,
                          paths.pickDocument, paths.visibility, paths.inputWaiting);
@@ -3926,18 +3931,22 @@ public:
             throw std::runtime_error(message);
         }
         case B_csops: case B_csops_audittoken: {
-            if (!processSigning) return {ENOSYS_, true};
             using system_process::SigningQuery;
             const auto query = static_cast<SigningQuery>(uint32_t(a[1]));
             const bool audited = number == B_csops_audittoken;
             const auto requestedPid = uint32_t(a[0]);
             const auto pid = requestedPid ? requestedPid : ports.selfPid;
+            // Application Mode has no boot credentials. Only let SecTask read
+            // the calling application's own declared entitlement blob.
+            const bool selfManifest = !processSigning && !applicationDeclarations.empty() &&
+                pid == ports.selfPid && query == SigningQuery::derEntitlements;
+            if (!processSigning && !selfManifest) return {ENOSYS_, true};
             const bool traceAudit = audited && ports.trace;
             auto auditFailure = [&](Result result, const char* reason) {
                 if (traceAudit) std::fprintf(stderr, " audit-reject=%s", reason);
                 return result;
             };
-            if (audited) {
+            if (audited && !selfManifest) {
                 if (traceAudit) std::fprintf(stderr, " audit-caller=%u caller-version=%u caller-parent=%u target-pid=%u",
                     ports.selfPid, ports.kernel.auditVersion, ports.kernel.parentPid, pid);
                 if (!ports.kernel.auditVersion) return auditFailure({ENOSYS_, true}, "outside-system-mode");
@@ -3947,12 +3956,15 @@ public:
                 if (query != SigningQuery::status && query != SigningQuery::identifier && query != SigningQuery::cdHash &&
                     query != SigningQuery::derEntitlements) return auditFailure({ENOTSUP_, true}, "operation");
             }
-            if (query == SigningQuery::derEntitlements && !credentials) return {ENOTSUP_, true};
+            if (query == SigningQuery::derEntitlements && !credentials && !selfManifest) return {ENOTSUP_, true};
             system_process::QueryIdentity signing;
             std::array<uint32_t, 8> token{};
             if (audited && !copyIn(a[4], token.data(), sizeof token))
                 return auditFailure({EFAULT_, true}, "unreadable-token");
-            if (audited && pid > 1 && pid != ports.selfPid && ports.kernel.parentPid == 1 &&
+            if (selfManifest) {
+                signing.auditVersion = uint32_t(uniqueInfo.version);
+                signing.derEntitlementsError = 0;
+            } else if (audited && pid > 1 && pid != ports.selfPid && ports.kernel.parentPid == 1 &&
                 children && !children->has(pid)) {
                 // The bridge validates the live task and version. The local
                 // observation must also match the entire delivered audit token.
@@ -3978,7 +3990,7 @@ public:
                 // token never determines the caller's rights or the target's metadata.
                 if (!signing.auditVersion || token[5] != pid || token[7] != signing.auditVersion)
                     return auditFailure({ESRCH_, true}, "target-identity");
-                if (!(signing.flags & codesign::bootStatusPlatform))
+                if (!selfManifest && !(signing.flags & codesign::bootStatusPlatform))
                     return auditFailure({EPERM_, true}, "untrusted-target");
                 if (ports.trace) std::fprintf(stderr, " audit-pid=%u audit-version=%u", pid, signing.auditVersion);
             }
@@ -3995,7 +4007,7 @@ public:
             }
             if (query == SigningQuery::derEntitlements) {
                 if (signing.derEntitlementsError) return {signing.derEntitlementsError, true};
-                const auto& blob = signing.derEntitlements;
+                const auto& blob = selfManifest ? applicationDeclarations : signing.derEntitlements;
                 // XNU returns without copying if the image has no DER and there are no
                 // transmuted AMFI entitlements. A short buffer can request the actual size.
                 if (blob.empty()) return {0};
@@ -4284,10 +4296,15 @@ public:
         case B_pwrite: case B_pwrite_nocancel: return transfer(a[0], a[1], a[2], true, &a[3]);
         case B_fsync: case B_fsync_nocancel: return files.sync(a[0]);
         case B_shm_open: case B_shm_unlink: {
-            if (!children || !credentials || !files.systemMode()) return {ENOSYS_, true};
+            const bool sharedNotification = !files.systemMode() && number == B_shm_open && ports.hasNotificationMemory();
+            if (!sharedNotification && (!children || !credentials || !files.systemMode())) return {ENOSYS_, true};
             std::string name;
             auto result = copyPath(a[0], name, sizeof(BootMemory::Object::name));
             if (result.error) return result;
+            if (sharedNotification) {
+                if (name != "apple.shm.notification_center") return {ENOSYS_, true};
+                return files.notificationCounters(uint32_t(a[1]), ports);
+            }
             return files.sharedObject(children->sharedMemory(), name, number == B_shm_unlink,
                                       uint32_t(a[1]), uint32_t(a[2]), *credentials);
         }

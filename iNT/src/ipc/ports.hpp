@@ -134,6 +134,9 @@ class Ports {
     // SessionIpc must outlive ports, memoryEntries and surfaces so any
     // outgoing SectionRelease cleans up before phase3_close destroys the task.
     SessionIpc session;
+    // A private listener sees session task IDs in Mach audit trailers. These
+    // are never Windows process IDs and are not reused during the session.
+    std::set<uint32_t> sessionSenders;
     std::map<uint32_t, Port> ports;
     std::map<std::string, uint32_t, std::less<>> services;
     static constexpr std::string_view pasteboardName = "com.apple.pasteboard.pasted";
@@ -1428,6 +1431,11 @@ class Ports {
     #include "ports_session.inc"
 
     std::optional<uint32_t> namedService(const idroid::ipc::MsgArgs& m, Bytes body) {
+        if (m.id == launchd::publisherCheckIn && session.service == launchd::notifyListener &&
+            m.bits == 0x1513 && m.local && launchd::notificationPublisher(body)) {
+            if (trace) std::fprintf(stderr, " publisher-initial-events=0");
+            return deliverService(m.local, launchd::publisherSnapshot(), true);
+        }
         if (m.id == launchd::bootstrapCheckIn) {
             auto key = launchd::checkInName(body, launchd::CheckIn::bootstrap);
             // A system process launched under a private alias can use the
@@ -1455,7 +1463,7 @@ class Ports {
             session.service != privatePasteboard && session.routes(privatePasteboard))
             return sharedService(m, false, privatePasteboard);
         constexpr std::string_view notificationCenter = "com.apple.system.notification_center";
-        constexpr std::string_view notifyListener = "org.iuwp.notifyd";
+        constexpr auto notifyListener = launchd::notifyListener;
         if (!checkIn && *key == notificationCenter && inheritedNotificationService)
             return lookupInheritedNotification(m);
         if (!checkIn && *key == notificationCenter && session.routes(notifyListener)) {
@@ -2148,6 +2156,9 @@ class Ports {
             if (envelope.surfaceReply && !bodyError)
                 surfaces.finishReply(std::exchange(envelope.surfaceReply, 0), true);
             if (swap && !bodyError) swap->pending = std::exchange(swap->offered, 0);
+            if (!bodyError && envelope.sender == Sender::session && !session.bootSession() &&
+                !session.service.empty() && envelope.senderTask && sessionSenders.size() < 1024)
+                sessionSenders.insert(envelope.senderTask);
             if (!bodyError && envelope.sender == Sender::session && systemTransport()) {
                 observePeer(envelope.bootAudit, envelope.senderTask);
                 if (reply && taskNameBroker) reply->requester = {envelope.bootAudit, envelope.senderTask};
@@ -2502,6 +2513,12 @@ public:
     }
     // An exit-only subscription grants no task name or exit status. Check
     // the delivered image once, then follow the OS process across exec.
+    bool sessionPeerAlive(uint32_t pid) {
+        if (!sessionSenders.contains(pid)) return false;
+        if (session.call(SessionIpc::processAlive, pid) == 1) return true;
+        sessionSenders.erase(pid);
+        return false;
+    }
     bool canWatchPeerExit(uint32_t pid) {
         auto peer = observedPeer(pid);
         return peer && peer->identity.uid == kernel.uid && peer->identity.gid == kernel.gid &&
@@ -2807,7 +2824,17 @@ public:
         };
         return true;
     }
-    void enableKeychain() { kernel.keychainPort = newName(); }
+    void enableKeychain() {
+        kernel.keychainPort = newName();
+        // Expose the same software device state as the guest keychain. Keep
+        // platform-only IOKit services and hardware controls out of the app.
+        if (!kernel.aksService) kernel.aksService = newName();
+    }
+    bool hasNotificationMemory() const { return session.routes(launchd::notifyListener); }
+    int32_t openNotificationMemory(bool write, bool create, bool exclusive, HANDLE& handle) {
+        if ((write || create) && session.service != launchd::notifyListener) return idroid::darwin::EACCES_;
+        return session.openNotificationMemory(create, exclusive, handle);
+    }
     void enableMetal() { kernel.gpuService = newName(); }
     void enableTrust(const trust::Client& client, trust::Channel* server) {
         trustServer = server;

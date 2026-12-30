@@ -61,6 +61,7 @@ private:
         std::optional<SyncWait> waiter{};
         std::shared_ptr<VnodeWatch> watch{};
         std::shared_ptr<void> peerExit{};
+        bool sessionPeer = false;
         uint32_t observed = 0, pending = 0;
         int64_t bytes = 0;
         bool gone = false, eof = false;
@@ -326,10 +327,13 @@ private:
             if ((e.flags & vanished) && (e.flags & dispatch2) != dispatch2) return EINVAL_;
             if (e.ident > INT32_MAX) return ESRCH_;
             std::shared_ptr<void> peer;
+            bool sessionPeer = false;
             if (!p.hasChild(uint32_t(e.ident))) {
                 // BSProcessDeathWatcher also subscribes to a signed sibling.
                 // Only a parent may ask for a wait status or other transitions.
-                if (e.fflags != noteExit || !(peer = p.peerExitHandle(uint32_t(e.ident)))) return ESRCH_;
+                if (e.fflags != noteExit) return ESRCH_;
+                sessionPeer = p.ports.sessionPeerAlive(uint32_t(e.ident));
+                if (!sessionPeer && !(peer = p.peerExitHandle(uint32_t(e.ident)))) return ESRCH_;
             }
             if (it == notes.end() && notes.size() >= 4096) return ENOMEM_;
             bool enabled = !(e.flags & disable) && (it == notes.end() || it->enabled || (e.flags & enable));
@@ -337,6 +341,7 @@ private:
             if (!qos(e.qos)) e.qos = manager;
             Note note{e, enabled, false, false, loop};
             note.peerExit = std::move(peer);
+            note.sessionPeer = sessionPeer;
             note.deadline = Clock::now();
             if (it == notes.end()) notes.push_back(note);
             else *it = note;
@@ -478,8 +483,10 @@ private:
     template<class P>
     static bool active(Note& n, P& p) {
         if (n.event.filter == proc && n.enabled && !n.deleting && !n.active && Clock::now() >= n.deadline) {
-            if (n.peerExit) {
-                if (WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0) n.exited(0);
+            if (n.peerExit || n.sessionPeer) {
+                bool exited = n.sessionPeer ? !p.ports.sessionPeerAlive(uint32_t(n.event.ident))
+                                            : WaitForSingleObject(n.peerExit.get(), 0) == WAIT_OBJECT_0;
+                if (exited) n.exited(0);
                 else n.deadline = Clock::now() + std::chrono::milliseconds(16);
             } else if (auto status = p.childStatus(uint32_t(n.event.ident))) n.exited(*status);
             else n.deadline = Clock::now() + std::chrono::milliseconds(4);
@@ -537,7 +544,7 @@ public:
     // wait4 can reap the child before the queue is serviced or re-enabled.
     void childExited(uint32_t pid, int status) {
         for (auto& n : notes)
-            if (n.event.filter == proc && !n.peerExit && n.event.ident == pid && !n.deleting) n.exited(status);
+            if (n.event.filter == proc && !n.peerExit && !n.sessionPeer && n.event.ident == pid && !n.deleting) n.exited(status);
     }
 
     void closeDescriptor(uint64_t fd) {

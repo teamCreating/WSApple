@@ -135,6 +135,38 @@ inline std::optional<std::string_view> checkInName(std::span<const uint8_t> body
     return service;
 }
 
+// A private application catalog has no launchd jobs subscribed to events.
+// The publisher still needs the initial, complete snapshot before opening
+// its Mach receive channel. Keep this separate from the full system bootstrap.
+inline constexpr uint32_t publisherCheckIn = 0x40000193;
+inline constexpr std::string_view notifyListener = "org.iuwp.notifyd";
+inline bool notificationPublisher(std::span<const uint8_t> body) {
+    using namespace ioswine::trust::detail;
+    xw_value root{}, value{};
+    xw_dict_iter it{};
+    const char* key = nullptr;
+    constexpr char stream[] = "com.apple.notifyd.matching";
+    return trust::bootstrap::dictionary(body, root) && root.count == 1 &&
+           !xw_dict_iter_init_v(&root, &it) && xw_dict_next(&it, &key, &value) == 1 &&
+           !std::strcmp(key, "stream") && value.type == ioswine::xpc::detail::string &&
+           value.len == sizeof stream && !std::memcmp(value.ptr, stream, sizeof stream);
+}
+
+inline std::vector<uint8_t> publisherSnapshot() {
+    namespace wire = ioswine::xpc::detail;
+    using Writer = ioswine::scene::detail::Writer;
+    std::vector<uint8_t> bytes;
+    Writer writer{bytes};
+    writer.word(wire::magic);
+    writer.word(wire::version);
+    writer.container({}, wire::dictionary, [](Writer& root) {
+        root.integer("error", 0);
+        root.container("events", wire::array, [](Writer&) {});
+        root.boolean("initial-load-completed", true);
+    });
+    return bytes;
+}
+
 inline std::vector<uint8_t> checkInReply() {
     namespace wire = ioswine::xpc::detail;
     using Writer = ioswine::scene::detail::Writer;

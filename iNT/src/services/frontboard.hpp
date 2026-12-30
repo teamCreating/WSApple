@@ -15,7 +15,7 @@ struct FrontBoard {
     enum class Scene { none, creating, connected };
     Scene scene = Scene::none;
     bool active = false;
-    uint64_t support = 0, workspace = 0;
+    uint64_t support = 0, workspace = 0, system = 0;
 
     struct Delivery {
         uint32_t target = 0;
@@ -61,17 +61,29 @@ struct FrontBoard {
             if (reply) return Delivery{reply, ioswine::xpc::channelReply(cid, idroid::darwin::ENOTSUP_)};
             return msg.selector.empty() ? std::optional<Delivery>{} : Delivery{};
         }
-        if (msg.command == "connect" && !reply && cid != support && cid != workspace) {
+        if (msg.command == "connect" && !reply && cid != support && cid != workspace && cid != system) {
             if (msg.service == "com.apple.uis.applicationSupportService" && !support) support = cid;
             else if (msg.service == "com.apple.frontboard.workspace-service" && !workspace) workspace = cid;
+            else if (msg.service == "com.apple.frontboard.system-service" && !system) system = cid;
             else if (!msg.service.empty()) return Delivery{callback, ioswine::scene::invalidate(cid)};
             else return {};
             return Delivery{};
         }
         if (msg.command == "invalidate" && !reply) {
-            if (cid == support) support = 0;
+            if (cid == system) system = 0;
+            else if (cid == support) support = 0;
             else if (cid == workspace) { workspace = 0; scene = Scene::none; }
             return Delivery{};
+        }
+        // FBSSystemService uses numeric messages rather than BS selectors.
+        // An unsupported one-way request has no reply port. Reporting a Mach
+        // transport error for a valid envelope makes libxpc abort the client.
+        if (cid == system && msg.command.empty() && msg.selector.empty() &&
+            msg.systemMessage && msg.hasSystemBody) {
+            constexpr uint64_t connect = 0x636f6e6e656374; // "connect"
+            if (!reply) return Delivery{};
+            return Delivery{reply, ioswine::xpc::channelReply(cid,
+                *msg.systemMessage == connect ? 0 : idroid::darwin::ENOTSUP_)};
         }
         if (cid == support && reply && msg.selector == "initializeClientWithParameters:completion:")
             return Delivery{reply, ioswine::xpc::channelReply(cid)};

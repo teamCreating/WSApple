@@ -66,6 +66,10 @@ int main(int argc, char** argv) {
     n = 8;
     if (query(1, &value) || value != 24000000) return 7;
     if (named("hw.ncpu", &value, &n) || value != page[0x34] || n != 4) return 8;
+    n = sizeof oid;
+    if (oid_for("hw.activecpu") || n != 8 || oid[0] != 6 || oid[1] != 25) return 47;
+    n = 4;
+    if (query(2, &value) || value != page[0x34] || n != 4) return 48;
     if (named("hw.ncpu", 1, &n) != -14 || named("hw.unknown", &value, &n) != -2) return 9;
     if (call(274, (word)"hw.ncpu", 7, 0, 0, (word)&value, 4) != -1) return 10;
     unsigned char caps[16];

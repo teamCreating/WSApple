@@ -16,6 +16,8 @@ struct Message {
     std::optional<bool> reverse;
     std::optional<bool> firstBoolean;
     std::string_view command, selector, service, sceneID;
+    std::optional<uint64_t> systemMessage{};
+    bool hasSystemBody = false;
 };
 
 namespace detail {
@@ -27,7 +29,7 @@ enum Type : uint32_t {
 };
 
 enum class Field { other, lookup, name, channel, cid, reverse, command, selector, context, message,
-                   service, firstArgument, sceneID };
+                   service, firstArgument, sceneID, systemMessage, systemBody };
 struct Decoded {
     std::string_view name;
     Message message;
@@ -37,6 +39,8 @@ struct Decoded {
 inline Field child(Field parent, std::string_view key) {
     if (parent == Field::lookup && key == "name") return Field::name;
     if (parent == Field::channel) {
+        if (key == "message") return Field::systemMessage;
+        if (key == "fbs_message") return Field::systemBody;
         if (key == "bsxpc_CID") return Field::cid;
         if (key == "bsxpc_CIDr") return Field::reverse;
         if (key == "bsxpc") return Field::command;
@@ -98,6 +102,14 @@ struct Reader {
             return true;
         case Field::sceneID:
             if (type == string) return text(out.message.sceneID);
+            break;
+        case Field::systemMessage:
+            if (type != signedInt) break; // Other channels can use an unrelated payload.
+            if (!word(low) || !word(high)) return false;
+            out.message.systemMessage = low | (uint64_t(high) << 32);
+            return true;
+        case Field::systemBody:
+            out.message.hasSystemBody = type == dictionary;
             break;
         case Field::cid:
             if (type != unsignedInt || !word(low) || !word(high)) return false;

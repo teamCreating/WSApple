@@ -41,6 +41,65 @@ __attribute__((objc_root_class))
 + (Class)class;
 - (_Bool)respondsToSelector:(SEL)selector;
 @end
+// RunningBoard's disconnected handle retains the application identity but
+// has no live instance. FrontBoard requires a positive PID when registering
+// an event source. Use the guest kernel's own token, never a host-side PID.
+typedef struct { unsigned words[8]; } GuestAuditToken;
+extern unsigned mach_task_self_;
+extern int task_info(unsigned, int, unsigned *, unsigned *);
+extern int getpid(void);
+extern void dispatch_once_f(long *, void *, void (*)(void *));
+extern void *class_getInstanceMethod(Class, SEL);
+
+@interface NSObject (IUWPProcess)
++ (id)alloc;
++ (id)identifierForCurrentProcess;
++ (id)instanceWithIdentifier:(id)identifier identity:(id)identity;
++ (id)tokenFromAuditToken:(GuestAuditToken)token;
+- (int)pid;
+- (id)identity;
+- (id)initWithInstance:(id)instance auditToken:(id)token bundleData:(id)data
+           manageFlags:(unsigned long long)flags beforeTranslocationBundlePath:(id)path
+        executablePath:(id)executable cache:(_Bool)cache;
+@end
+
+static id (*originalCurrentProcess)(id, SEL);
+static id localProcess;
+
+static void createLocalProcess(void *context) {
+    id handle = (id)context;
+    Class identifier = objc_getClass("RBSProcessIdentifier");
+    Class instance = objc_getClass("RBSProcessInstance");
+    Class token = objc_getClass("RBSAuditToken");
+    Class process = objc_getClass("RBSProcessHandle");
+    if (!class_getClassMethod(identifier, @selector(identifierForCurrentProcess)) ||
+        !class_getClassMethod(instance, @selector(instanceWithIdentifier:identity:)) ||
+        !class_getClassMethod(token, @selector(tokenFromAuditToken:)) ||
+        !class_getInstanceMethod(process, @selector(identity)) ||
+        !class_getInstanceMethod(process, @selector(initWithInstance:auditToken:bundleData:manageFlags:beforeTranslocationBundlePath:executablePath:cache:)))
+        return;
+    GuestAuditToken audit = {0};
+    unsigned count = 8;
+    if (task_info(mach_task_self_, 15 /* TASK_AUDIT_TOKEN */, audit.words, &count) ||
+        count != 8 || audit.words[5] != (unsigned)getpid()) return;
+    id identity = [handle identity];
+    id current = [identifier identifierForCurrentProcess];
+    id selfToken = [token tokenFromAuditToken:audit];
+    if (!identity || !current || !selfToken) return;
+    id live = [instance instanceWithIdentifier:current identity:identity];
+    if (!live) return;
+    localProcess = [[process alloc] initWithInstance:live auditToken:selfToken bundleData:0
+                                        manageFlags:0 beforeTranslocationBundlePath:0 executablePath:0 cache:0];
+}
+
+static id currentApplicationProcess(id type, SEL selector) {
+    id handle = originalCurrentProcess(type, selector);
+    if (!handle || [handle pid] > 0) return handle;
+    static long once;
+    dispatch_once_f(&once, handle, createLocalProcess);
+    return localProcess ? localProcess : handle;
+}
+
 @interface NSNotificationCenter : NSObject
 + (instancetype)defaultCenter;
 - (void)addObserver:(id)observer selector:(SEL)method name:(id)name object:(id)sender;
@@ -430,6 +489,10 @@ static void installLocalRendering(void) {
     Class application = objc_getClass("UIApplication");
     void *method = application ? class_getClassMethod(application, @selector(rendersLocally)) : 0;
     if (method) method_setImplementation(method, applicationRendersLocally);
+    Class process = objc_getClass("RBSProcessHandle");
+    method = process ? class_getClassMethod(process, @selector(currentProcess)) : 0;
+    if (method && class_getInstanceMethod(process, @selector(pid)))
+        originalCurrentProcess = method_setImplementation(method, currentApplicationProcess);
 }
 
 __attribute__((constructor))

@@ -497,6 +497,21 @@ public:
         return {0};
     }
 
+    // WSM duplicates a session-owned anonymous file into the host. Expose
+    // only the requested access mode and reuse the shared mmap path.
+    Result notificationCounters(uint32_t flags, auto& ports) {
+        using namespace idroid::darwin;
+        if (files.size() >= descriptorLimit) return {EMFILE_, true};
+        if (flags & ~(O_RDWR_ | O_CREAT_ | O_EXCL_ | O_CLOEXEC_)) return {EINVAL_, true};
+        bool write = (flags & O_ACCMODE_) == O_RDWR_;
+        HANDLE handle = nullptr;
+        auto error = ports.openNotificationMemory(write, flags & O_CREAT_, flags & O_EXCL_, handle);
+        if (error) return {uint32_t(error), true};
+        uint64_t fd = 0;
+        while (files.contains(fd)) ++fd;
+        files.emplace(fd, File{handle, true, write, false, 0, {}, (flags & O_ACCMODE_) | O_CLOEXEC_});
+        return {fd};
+    }
     Result sharedObject(std::shared_ptr<BootMemory> pool, const std::string& name, bool unlink,
                         uint32_t flags, uint32_t mode, const Mounts::Credentials& creds) {
         using namespace idroid::darwin;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #pragma once
+#include "kernel/darwin.h"
 #include <windows.h>
 #include <algorithm>
 #include <array>
@@ -72,6 +73,7 @@ class SessionIpc {
     void* task = nullptr;
     void (*close)(void*) = nullptr;
     uint32_t (*control)(void*, uint32_t, uint32_t, uint32_t) = nullptr;
+    int32_t (*notificationMemory)(void*, bool, bool, HANDLE*) = nullptr;
     uint32_t (*message)(void*, uint32_t, void*, uint32_t, uint32_t, void*, uint32_t*) = nullptr;
     void* (*section)(void*, uint64_t*, uint32_t, const void**) = nullptr;
     void* (*fileSection)(void*, uint64_t*, uint32_t, const void**, HANDLE) = nullptr;
@@ -137,6 +139,8 @@ class SessionIpc {
     bool bind(HMODULE dll) {
         close = std::bit_cast<decltype(close)>(GetProcAddress(dll, "phase3_close"));
         control = std::bit_cast<decltype(control)>(GetProcAddress(dll, "phase3_v2_control"));
+        notificationMemory = std::bit_cast<decltype(notificationMemory)>(
+            GetProcAddress(dll, "phase3_notification_memory"));
         message = std::bit_cast<decltype(message)>(GetProcAddress(dll, "phase3_v3_message"));
         section = std::bit_cast<decltype(section)>(GetProcAddress(dll, "phase3_section"));
         fileSection = std::bit_cast<decltype(fileSection)>(GetProcAddress(dll, "phase3_file_section"));
@@ -189,6 +193,10 @@ public:
         if (!extraServices.empty() && !named) return false;
         if (open && bind(dll)) task = open();
         return task != nullptr;
+    }
+    int32_t openNotificationMemory(bool create, bool exclusive, HANDLE& handle) {
+        if (!connect() || !notificationMemory) return idroid::darwin::ENOSYS_;
+        return notificationMemory(task, create, exclusive, &handle);
     }
     bool bootRoot(BootAudit identity) {
         if (task) return bootCopy && !lost();
@@ -357,7 +365,7 @@ public:
         bootAudit(task, &audit);
         return audit;
     }
-    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages };
+    enum Action : uint32_t { allocate = 1, publish, lookup, destroy, insert, release, type, limit, pid, senders, sender, checkIn, disconnected, generation, queuedMessages, processAlive };
     bool lost() { return task && call(disconnected) == 1; }
     uint32_t call(Action op, uint32_t port = 0, uint32_t arg = 0) {
         return control(task, op, port, arg);

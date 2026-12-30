@@ -2,6 +2,7 @@
 import argparse
 from contextlib import nullcontext
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -57,9 +58,16 @@ class Board(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-1000:])
         self.assertEqual(run.stdout.splitlines(), [
             b"BoardProbe: step=0 exact=1 advanced=1", b"BoardProbe: step=1 exact=1 advanced=1"])
-        self.assertEqual(run.stderr.count(b"service-start pid="), 1)
-        self.assertIn(b"service-lookup route=session name=org.iuwp.private-pasted", run.stderr)
-        self.assertIn(b"service-exit pid=", run.stderr)
+        # UIKit itself may also send a notification during startup.
+        starts = re.findall(rb"service-start pid=(\d+) name=([^\s]+)", run.stderr)
+        names = [name for _, name in starts]
+        self.assertEqual(names.count(b"org.iuwp.private-pasted"), 1)
+        self.assertLessEqual(names.count(b"org.iuwp.notifyd"), 1)
+        self.assertEqual(len(names), 1 + names.count(b"org.iuwp.notifyd"))
+        self.assertEqual(len(names), run.stderr.count(b"service-start pid="))
+        for pid, name in starts:
+            self.assertIn(b"service-lookup route=session name=" + name, run.stderr)
+            self.assertIn(b"service-exit pid=" + pid + b" ", run.stderr)
 
     def test_round_trip(self):
         tap = ["--tap", "0.5,0.5"]

@@ -150,6 +150,7 @@ public:
             add("hw.machine", "arm64", 6, 1);
         }
         add("hw.ncpu", ncpu, 6, 3);
+        add("hw.activecpu", ncpu, 6, 25); // CTL_HW, HW_AVAILCPU
         add("hw.byteorder", uint32_t(1234), 6, 4);
         add("hw.pagesize", kPage, 6, 7);
         add("hw.memsize", memory, 6, 24);
@@ -193,6 +194,7 @@ public:
         if (!byName) {
             if (!count || count > oid.size()) return {EINVAL_, true};
             if (!guest.copyIn(a[0], oid.data(), count * 4)) return {EFAULT_, true};
+            if (guest.ports.trace && count == 2) std::fprintf(stderr, " mib=%u.%u", oid[0], oid[1]);
         }
         const bool nameToOid = !byName && count == 2 && oid[0] == 0 && oid[1] == 3;
         std::array<char, 256> buffer;

@@ -34,6 +34,7 @@ configuration.
 | Embedded display symbol | Use the app's presenter. Otherwise the visual launcher stages UIKit. |
 | Metal, MetalKit or a supported Metal import in the executable, a framework or a dylib | Stage the local GPU bundle and enable pipelined submission when the bridge is available. Set `IUWP_METAL=0` to disable discovery or `WSM_REIMS_DLL` to select an absolute bridge path. |
 | A single declared app group | `open` maps that name into the app's private data unless a selection was supplied. Multiple groups require a selection. Use `--no-auto-group` to disable inference. No group is shared across apps. |
+| UIKit or notification imports | On x64, register the original notification listener when matching firmware and WSM components are available. A queued message starts the worker. |
 | UIPasteboard import | With the x64 WSM components installed, offer a session-private board. The first message starts the guest worker. Windows clipboard transfer still requires an explicit or saved grant. `--no-pasteboard` disables both discovery and saved grants. |
 | Application service under `XPCServices/*.xpc` | Register a private listener using its bundle identifier. Only queued requests start the worker. Each worker has a temporary home and networking off. The session reaps workers on exit. |
 | Trust and Keychain calls | The existing host handles supported calls. On the translated host, the original trust worker can start on a supported request when the system directory supplies it. Keychain storage is process-local. |
@@ -57,11 +58,23 @@ must implement a supported Mach or XPC protocol. System jobs, extension bundles,
 arbitrary launch arguments, and system or runtime aliases cannot be installed
 by the app. The runtime is intended for trusted code.
 
-The original notification worker remains diagnostic. `--original-notifyd` checks
-the selected system's launchd inventory for an enabled, unique notification
-listener and uses the original executable. Registration succeeds on the tested
-firmware, but synchronous replies can stall. This option defaults to a 30-second
-application timeout. Ordinary launches leave it off.
+## Original notification service
+
+`--original-notifyd` requires a unique, enabled notification listener in
+`System/Library/xpc/launchd.plist` and the original `usr/sbin/notifyd` executable.
+`--no-notifyd` opts out. Neither option changes the application's timeout.
+
+If both files are absent from a sparse system directory, set `IUWP_SERVICE_SYSROOT`
+or write an absolute directory path to `iNT/.cache/application-service-sysroot.txt`.
+Only use trusted firmware. The build and primary arm64e cache UUID must match.
+The launcher copies only the selected worker into the private service session.
+It does not import launch arguments, other jobs or guest-supplied service paths.
+
+The application catalog has no launchd event subscribers. It provides the initial
+empty event list to the publisher. Clients share read-only notification counters
+within the session. Only the listener can create or write them. The original daemon
+handles libnotify registration, state and delivery. This does not enable remote
+push or provide an iCloud connection.
 
 To check demand and retirement with real ARM64 guests on an x64 build, run
 

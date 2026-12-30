@@ -447,6 +447,30 @@ class Installation(unittest.TestCase):
             self.assertIn(reason, result.stderr)
         return result.stdout
 
+    def test_real_telegram_start_if_supplied(self):
+        """Open a clean, offline installation with the default service planner."""
+        archive = os.environ.get("WSAPPLE_TELEGRAM_IPA")
+        if not archive:
+            self.skipTest("set WSAPPLE_TELEGRAM_IPA and prepare the x64 application runtime")
+        from PIL import Image
+        frame = Path(self.tmp.name) / "welcome.bmp"
+        result = subprocess.run(
+            [sys.executable, ROOT / "tools/ipa.py", "--library", self.library, "open", archive,
+             "--trace-services", "--display", "390x844", "--frame", frame, "--wait-frames", "10",
+             "--network", "off", "--instruction-limit", "10000000000", "--timeout-ms", "90000"],
+            capture_output=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr[-1500:])
+        workers = re.findall(rb"service-start pid=(\d+) name=org\.iuwp\.notifyd\b", result.stderr)
+        self.assertEqual(len(workers), 1, result.stderr[-1000:])
+        self.assertIn(b"service-exit pid=" + workers[0] + b" ", result.stderr)
+        with Image.open(frame) as image:
+            # UIKit can submit an initial blank canvas before onboarding.
+            # Check the title and button regions without depending on locale.
+            self.assertEqual(image.size, (390, 844))
+            for bounds in ((0, 315, 390, 535), (0, 705, 390, 830)):
+                low, high = image.crop(bounds).convert("L").getextrema()
+                self.assertGreater(high - low, 60)
+
     def test_real_phigros_ipa_install_if_supplied(self):
         """Install the real Unity IPA when the local regression asset is available."""
         archive = os.environ.get("WSAPPLE_PHIGROS_IPA")

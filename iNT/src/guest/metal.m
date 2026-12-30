@@ -816,16 +816,20 @@ extern void dispatch_async_f(id, void *, void (*)(void *));
 #ifndef IUWP_SYSTEM_GPU
 extern id dispatch_queue_create(const char *, void *);
 extern int usleep(unsigned);
-#else
+#endif
 @interface NSURL : NSObject
 - (_Bool)isFileURL;
++ (instancetype)fileURLWithPath:(NSString *)path;
+@end
+@interface NSBundle : NSObject
++ (instancetype)mainBundle;
+- (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension;
 @end
 @interface NSData : NSObject
 + (instancetype)dataWithContentsOfURL:(NSURL *)url options:(UInt)options error:(id *)error;
 @property(readonly) const void *bytes;
 @property(readonly) UInt length;
 @end
-#endif
 @interface IUWPGPUQueue : NSObject {
 @public
     uint32_t lock;
@@ -2588,13 +2592,24 @@ TRACE_MISSING_SELECTOR
     if (error) *error = [NSError errorWithDomain:@"MTLBinaryArchiveErrorDomain" code:2 userInfo:0];
     return 0;
 }
+#endif
+// Route file and bundle libraries through the same AIR loader as dispatch data.
+// The inherited device implementation creates functions owned by the Apple driver.
 - (id)newLibraryWithURL:(NSURL *)url error:(id *)error {
     if (![url isFileURL]) return [self newLibraryWithBytes:0 length:0 error:error];
     NSData *data = [NSData dataWithContentsOfURL:url options:1 error:error]; // mapped if safe
     if (!data) return 0;
     return [self newLibraryWithBytes:data.bytes length:data.length error:error];
 }
-#endif
+- (id)newLibraryWithFile:(NSString *)path error:(id *)error {
+    return [self newLibraryWithURL:path ? [NSURL fileURLWithPath:path] : 0 error:error];
+}
+- (id)newDefaultLibraryWithBundle:(NSBundle *)bundle error:(id *)error {
+    return [self newLibraryWithURL:[bundle URLForResource:@"default" withExtension:@"metallib"] error:error];
+}
+- (id)newDefaultLibrary {
+    return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:0];
+}
 - (id)newLibraryWithData:(id)data error:(id *)error {
     const void *bytes = 0;
     size_t length = 0;

@@ -51,6 +51,28 @@ pub unsafe extern "C" fn phase3_close(task: *mut Task) {
     drop(unsafe { Box::from_raw(task) });
 }
 
+/// Open the session's notification counters. The session owns the backing
+/// file and returns a duplicate handle in this worker, never a guest path.
+///
+/// # Safety
+/// The caller exclusively owns the task and must close the returned handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phase3_notification_memory(
+    task: &mut Task,
+    create: bool,
+    exclusive: bool,
+    handle: &mut *mut std::ffi::c_void,
+) -> i32 {
+    use std::os::windows::io::IntoRawHandle;
+    match task.0.shm_open("apple.shm.notification_center".into(), create, exclusive) {
+        Ok(file) => {
+            *handle = file.into_raw_handle();
+            0
+        }
+        Err(error) => error,
+    }
+}
+
 /// # Safety
 /// The host owns this task exclusively. Never return raw names to guests.
 #[unsafe(no_mangle)]
@@ -73,6 +95,7 @@ pub unsafe extern "C" fn phase3_v2_control(task: &mut Task, op: u32, port: u32, 
         13 => u32::from(client.disconnected()),
         14 => client.service_generation(arg != 0),
         15 => client.status(port).map(|s| s[4]).unwrap_or(0),
+        16 => u32::from(client.process_alive(port)),
         12 => std::env::var("IUWP_IPC_SERVICE")
             .ok()
             .and_then(|key| client.check_in(&key).ok())

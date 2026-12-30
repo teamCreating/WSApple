@@ -548,6 +548,60 @@ static int metalRPC() {
     return 0;
 }
 
+static int systemServiceMessages() {
+    iuwp::FrontBoard board{123};
+    board.active = true;
+    ioswine::xpc::Message connect{};
+    connect.command = "connect";
+    connect.service = "com.apple.frontboard.system-service";
+    connect.cid = 4;
+    auto opened = board.dispatch(connect, 0, {}, {});
+    CHECK(opened && !opened->target && board.system == 4);
+    auto message = [](int64_t code) {
+        return dictionary([&](Writer& w) {
+            w.integer("message", code);
+            w.unsignedInteger("bsxpc_CID", 4);
+            w.boolean("bsxpc_CIDr", false);
+            w.container("fbs_message", ioswine::xpc::detail::dictionary, [](Writer&) {});
+        });
+    };
+    auto body = message(0x636f6e6e656374);
+    auto hello = ioswine::xpc::decode(body);
+    CHECK(hello && hello->hasSystemBody);
+    auto reply = board.dispatch(*hello, 42, {}, {});
+    CHECK(reply && reply->target == 42 && reply->body == ioswine::xpc::channelReply(4));
+    body = message(2);
+    auto call = ioswine::xpc::decode(body);
+    CHECK(call && call->systemMessage == 2);
+    auto sent = board.dispatch(*call, 0, {}, {});
+    CHECK(sent && !sent->target);
+    reply = board.dispatch(*call, 42, {}, {});
+    CHECK(reply && reply->body == ioswine::xpc::channelReply(4, idroid::darwin::ENOTSUP_));
+    call->hasSystemBody = false;
+    CHECK(!board.dispatch(*call, 0, {}, {}));
+    connect.command = "invalidate";
+    CHECK(board.dispatch(connect, 0, {}, {}) && !board.system);
+    return 0;
+}
+
+static int applicationNotifications() {
+    namespace launchd = iuwp::launchd;
+    auto checkIn = dictionary([](Writer& w) { w.text("stream", "com.apple.notifyd.matching"); });
+    CHECK(launchd::notificationPublisher(checkIn));
+    checkIn.pop_back();
+    CHECK(!launchd::notificationPublisher(checkIn));
+    CHECK(!launchd::notificationPublisher(dictionary([](Writer& w) { w.text("stream", "another"); })));
+    CHECK(!launchd::notificationPublisher(dictionary([](Writer& w) {
+        w.text("stream", "com.apple.notifyd.matching");
+        w.boolean("extra", true);
+    })));
+    iuwp::Ports app(123);
+    CHECK(!app.hasNotificationMemory() && !app.sessionPeerAlive(123));
+    app.enableKeychain();
+    CHECK(app.kernel.keychainPort && app.kernel.aksService && !app.kernel.framebuffer);
+    return 0;
+}
+
 static int keyStoreQueries() {
     Guest guest;
     iuwp::Ports app(123);
@@ -3576,6 +3630,8 @@ int main(int argc, char **argv) {
     CHECK(!ioNotifications(true));
     CHECK(!digitizerRPC());
     CHECK(!metalRPC());
+    CHECK(!systemServiceMessages());
+    CHECK(!applicationNotifications());
     CHECK(!keyStoreQueries());
     CHECK(!systemPower());
     CHECK(!deviceTreeButtons(false));

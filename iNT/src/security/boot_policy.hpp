@@ -11,18 +11,22 @@ enum class SpecialSlot : uint32_t {
     launchResponsible = 10, libraryConstraint = 11
 };
 
-inline std::optional<Bytes> verifiedSpecialBlob(const VerifiedCodeDirectory& code, SpecialSlot slot) {
+// Validate one declaration against its directory, independently of whether
+// the executable pages or the signer have been authenticated.
+inline std::optional<Bytes> specialBlob(Bytes blob, Bytes directory, SpecialSlot slot) {
     constexpr size_t digestBytes = 32;
     const auto type = uint32_t(slot);
-    auto blob = code.superblob;
-    auto directory = code.directory;
+    // directory() checked the child ranges. Check the hash table separately
+    // for callers inspecting only the current application's own declarations.
+    if (directory.size() < 44 || directory[36] != digestBytes || directory[37] != 2) return {};
     auto count = be32(blob.data() + 8);
     const auto hashes = be32(directory.data() + 16);
     const auto special = be32(directory.data() + 24);
     auto magic = slot == SpecialSlot::requirements ? 0xfade0c01u :
         slot == SpecialSlot::derEntitlements ? 0xfade7172u : 0xfade8181u;
 
-    // These directory/table bounds were already established by signedRange.
+    if (hashes < 44 || hashes > directory.size() || special > (hashes - 44) / digestBytes) return {};
+
     // A duplicate requested slot is ambiguous even if one digest matches.
     Bytes child;
     for (uint32_t i = 0; i < count; ++i) {
@@ -45,6 +49,19 @@ inline std::optional<Bytes> verifiedSpecialBlob(const VerifiedCodeDirectory& cod
         std::memcmp(actual.data(), expected.data(), digestBytes)) return {};
     if (child.size() <= 8) return {};
     return child;
+}
+
+inline std::optional<Bytes> verifiedSpecialBlob(const VerifiedCodeDirectory& code, SpecialSlot slot) {
+    return specialBlob(code.superblob, code.directory, slot);
+}
+
+// An application can inspect its own manifest. These bytes are not a
+// verified identity and must never participate in a trust or access decision.
+inline Bytes applicationDeclarations(Bytes image) {
+    auto sig = signature(image);
+    if (!sig) return {};
+    auto blob = image.subspan(sig->dataoff, sig->datasize);
+    return specialBlob(blob, directory(blob), SpecialSlot::derEntitlements).value_or(Bytes{});
 }
 
 inline std::optional<Bytes> verifiedSpecialSlot(const VerifiedCodeDirectory& code, SpecialSlot slot) {

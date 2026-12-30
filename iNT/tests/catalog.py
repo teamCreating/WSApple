@@ -178,6 +178,24 @@ class Catalog(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing iOS system"):
                 ipa.application_sysroot(self.library / "missing")
 
+    def test_notification_selection_and_opt_out(self):
+        identifier = "org.example.notification"
+        app = self.fixture(identifier)
+        (app / "App").write_bytes(executable(1, b"_notify_register_check"))
+        worker = self.library / "usr/sbin/notifyd"
+        with (mock.patch.object(ipa, "native_machine", return_value=0x8664),
+              mock.patch.object(ipa, "notification_worker", return_value=worker) as select,
+              mock.patch.object(ipa, "application_session") as session,
+              mock.patch.object(ipa, "launch_host", return_value=0) as launch):
+            self.assertEqual(ipa.run(self.library, identifier, [], None, sysroot=self.library), 0)
+            select.assert_called_once_with(self.library, False)
+            self.assertEqual(session.call_args.args[-1], worker)
+            self.assertNotIn("--timeout-ms", launch.call_args.args[0])
+            self.assertEqual(ipa.run(self.library, identifier, [], None, sysroot=self.library,
+                                     original_notifyd=False), 0)
+            session.assert_called_once()
+            select.assert_called_once()
+
     def test_original_notification_inventory(self):
         inventory = self.library / "System/Library/xpc/launchd.plist"
         inventory.parent.mkdir(parents=True)
@@ -188,9 +206,29 @@ class Catalog(unittest.TestCase):
                    ProgramArguments=["/usr/sbin/notifyd", "--ignored"])
         inventory.write_bytes(plistlib.dumps(dict(LaunchDaemons={"original": job})))
         self.assertEqual(ipa.ipa_services.notification_program(self.library, ipa.checked), program)
+        sparse = self.library / "sparse"
+        for root in (sparse, self.library):
+            version = root / "System/Library/CoreServices/SystemVersion.plist"
+            version.parent.mkdir(parents=True)
+            version.write_bytes(plistlib.dumps({"ProductBuildVersion": "fixture"}))
+            cache = root / "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+            cache.parent.mkdir(parents=True)
+            cache.write_bytes(b"dyld_v1".ljust(88, b" ") + bytes(range(16)))
+        with (mock.patch.dict(os.environ, {"IUWP_SERVICE_SYSROOT": str(self.library)}),
+              mock.patch.object(ipa, "service_components", return_value=[])):
+            self.assertEqual(ipa.notification_worker(sparse, False), program)
+            with mock.patch.dict(os.environ, {"IUWP_SERVICE_SYSROOT": str(sparse / "missing")}):
+                self.assertIsNone(ipa.notification_worker(sparse, False))
+                with self.assertRaises(FileNotFoundError):
+                    ipa.notification_worker(sparse, True)
+            cache.write_bytes(b"dyld_v1".ljust(88, b" ") + bytes(range(1, 17)))
+            self.assertIsNone(ipa.notification_worker(sparse, False))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                ipa.notification_worker(sparse, True)
         for jobs in ({"a": job, "b": job}, {"a": job | {"Disabled": True}},
                      {"a": job | {"Program": "/usr/bin/other"}}):
             inventory.write_bytes(plistlib.dumps(dict(LaunchDaemons=jobs)))
+            self.assertIsNone(ipa.ipa_services.notification_program(self.library, ipa.checked, required=False))
             with self.assertRaises(ValueError):
                 ipa.ipa_services.notification_program(self.library, ipa.checked)
 

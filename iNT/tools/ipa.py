@@ -630,6 +630,40 @@ def application_sysroot(explicit):
     return root
 
 
+def notification_worker(sysroot, required):
+    """A sparse application root can use an explicitly configured matching firmware."""
+    root = Path(os.path.abspath(sysroot))
+    if not required and (not root.is_dir() or
+                         not all(p.is_file() for p in service_components(pasteboard=False))):
+        return None
+    check_library(root)
+    if not (root / "System/Library/xpc/launchd.plist").exists() and not (root / "usr/sbin/notifyd").exists():
+        source = os.environ.get("IUWP_SERVICE_SYSROOT")
+        config = ROOT / ".cache/application-service-sysroot.txt"
+        if not source and config.is_file():
+            source = config.read_text(encoding="utf-8-sig").strip()
+        if source:
+            extra = Path(source)
+            if not extra.is_absolute():
+                raise ValueError("service sysroot must be an absolute directory")
+            try:
+                check_library(extra)
+                matches = ipa_services.firmware_identity(root, checked) == ipa_services.firmware_identity(extra, checked)
+            except FileNotFoundError:
+                if required:
+                    raise
+                return None
+            if not matches:
+                if not required:
+                    return None
+                raise ValueError("service sysroot does not match the application firmware")
+            root = extra
+    if not required and not all((root / path).is_file() for path in
+                                ("System/Library/xpc/launchd.plist", "usr/sbin/notifyd")):
+        return None
+    return ipa_services.notification_program(root, checked, required=required)
+
+
 def metal_bridge(plan):
     if "metal" not in plan.capabilities or os.environ.get("IUWP_METAL") == "0":
         return None
@@ -701,7 +735,7 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         uikit=False, auto_uikit=False, type_text=None, keys=(), pick_file=None, guest_env=(), cancel_picker=False,
         local_pasteboard=False, isolated_pasteboard=False, close_after_frame=False, reuse_window=False,
         use_saved_pasteboard=True, catalog_pasteboard=None, catalog_cancel=None, data_home=None,
-        metal_frames_only=False, expected_version=None, original_notifyd=False, service_trace=False,
+        metal_frames_only=False, expected_version=None, original_notifyd=None, service_trace=False,
         auto_group=False):
     if network is not None and network not in NETWORK_MODES:
         raise ValueError(f"--network must be one of {', '.join(NETWORK_MODES)}")
@@ -748,9 +782,11 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
         plan = ipa_services.discover(folder, record["executable"], checked, component, upstream.check_slice)
     if original_notifyd and (not standard or native_machine() != 0x8664):
         raise ValueError("--original-notifyd requires the default Windows x64 host and a system directory")
-    if original_notifyd and not timeout_ms:
-        # Diagnostic mode can stall inside the original synchronous libnotify call.
-        timeout_ms = 30_000
+    # UIKit frameworks may call libnotify even without a direct application import.
+    notifyd = None
+    if original_notifyd or (original_notifyd is None and standard and
+                            (uikit or "notifications" in plan.capabilities) and native_machine() == 0x8664):
+        notifyd = notification_worker(sysroot, bool(original_notifyd))
     metal = metal_bridge(plan) if uikit else None
     if metal and not any(v.startswith("IUWP_PIPELINED=") for v in guest_env):
         guest_env.append("IUWP_PIPELINED=1")
@@ -776,7 +812,7 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
     if service_trace and sys.stderr is not None:
         print("application-services " + json.dumps({
             "imports": sorted(plan.capabilities), "xpc": sorted(plan.workers),
-            "metal": bool(metal), "notifyd": original_notifyd,
+            "metal": bool(metal), "notifyd": bool(notifyd),
             "private_group": any(value.startswith(group_variable) for value in guest_env),
             "pasteboard": "local" if local_pasteboard else "isolated" if isolated_pasteboard
                           else "guest" if internal_board else "off",
@@ -877,10 +913,10 @@ def run(library, identifier, args, dyld, cache=None, sysroot=None, *, host=None,
                                trace=trace, cancel=catalog_cancel)
         with ExitStack() as stack:
             env = None
-            if plan.workers or internal_board or original_notifyd:
+            if plan.workers or internal_board or notifyd:
                 env = stack.enter_context(application_session(
                     Path(sysroot), plan.workers, record["version"], trace, isolated_pasteboard,
-                    internal_board, original_notifyd))
+                    internal_board, notifyd))
             elif isolated_pasteboard:
                 env = stack.enter_context(pasteboard_session(sysroot, trace))
             if metal:
@@ -1028,7 +1064,7 @@ def application_session(sysroot, workers, version, trace, isolated, internal, no
     if native_machine() != 0x8664:
         raise ValueError("on-demand application services require Windows x64")
     board = isolated or internal
-    if len(workers) + int(board) + int(notifyd) > ipa_services.MAX_SERVICES:
+    if len(workers) + int(board) + int(bool(notifyd)) > ipa_services.MAX_SERVICES:
         raise ValueError("too many services for one application session")
     components = service_components(pasteboard=board)
     for file in components:
@@ -1042,18 +1078,18 @@ def application_session(sysroot, workers, version, trace, isolated, internal, no
             programs[PRIVATE_PASTEBOARD] = pasteboard_program(components[-1], root)
         notify_name = "org.iuwp.notifyd"
         if notifyd:
-            check_library(sysroot)
-            source = ipa_services.notification_program(sysroot, checked)
-            target = root / "notify" / source.name
+            check_library(notifyd.parent)
+            checked(notifyd)
+            target = root / "notify" / notifyd.name
             target.parent.mkdir()
-            programs[notify_name] = shutil.copyfile(source, target)
+            programs[notify_name] = shutil.copyfile(notifyd, target)
         services = []
         for index, (name, program) in enumerate(programs.items()):
             check_library(program.parent)
             checked(program)
             args = worker_arguments(sysroot, root / f"home-{index}", program.absolute(), trace)
             if name == notify_name:
-                args.extend(["-shm_pages", "0", "-service", notify_name])
+                args.extend(["-shm_pages", "1", "-service", notify_name])
             services.append({"name": name, "arguments": args})
         clients = {version: list(programs)}
         with service_catalog(components[0], root, services, clients, trace, "application") as (env, endpoints, _):
@@ -1319,8 +1355,11 @@ def main(argv=None):
     launch.add_argument("--timeout-ms", type=int)
     launch.add_argument("--instruction-limit", type=int)
     launch.add_argument("--trace-services", action="store_true", help="print the service plan and distinct bootstrap lookups")
-    launch.add_argument("--original-notifyd", action="store_true",
-                        help="diagnose original notifyd registration, replies can stall (default app timeout 30s)")
+    notifications = launch.add_mutually_exclusive_group()
+    notifications.add_argument("--original-notifyd", action="store_true", default=None,
+                               help="require the original notification service (default: automatic)")
+    notifications.add_argument("--no-notifyd", action="store_false", dest="original_notifyd",
+                               help="disable the application notification service")
     common = launch
     launch = actions.add_parser("run", parents=[common])
     launch.add_argument("identifier")

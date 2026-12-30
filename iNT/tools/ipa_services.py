@@ -23,6 +23,9 @@ IMPORTS = {
     b"_SecTrustEvaluate": "trust",
     b"_SecTrustEvaluateWithError": "trust",
     b"_SecItemCopyMatching": "keychain",
+    b"_notify_register_check": "notifications",
+    b"_notify_register_plain": "notifications",
+    b"_notify_post": "notifications",
     b"_notify_register_dispatch": "notifications",
     b"_notify_register_mach_port": "notifications",
 }
@@ -180,7 +183,34 @@ def private_workers(folder, checked, component, check_slice):
     return workers
 
 
-def notification_program(sysroot, checked):
+def firmware_identity(root, checked):
+    """Match sparse system directories by build and the primary dyld cache UUID."""
+    def file(relative):
+        path = root / relative
+        for parent in reversed(path.relative_to(root).parents):
+            checked(root / parent)
+        if not stat.S_ISREG(checked(path).st_mode):
+            raise ValueError("invalid firmware file")
+        return path
+
+    version = file("System/Library/CoreServices/SystemVersion.plist")
+    build = _plist(version, checked).get("ProductBuildVersion")
+    if not isinstance(build, str) or not build:
+        raise ValueError("missing iOS build version")
+    for prefix in ("System/Cryptexes/OS/", ""):
+        try:
+            cache = file(prefix + "System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e")
+        except FileNotFoundError:
+            continue
+        with cache.open("rb") as stream:
+            header = stream.read(104)
+        if len(header) != 104 or not header.startswith(b"dyld_v1") or not any(header[88:]):
+            raise ValueError("invalid dyld cache identity")
+        return build, header[88:]
+    raise FileNotFoundError("missing primary dyld cache")
+
+
+def notification_program(sysroot, checked, *, required=True):
     """Resolve only the supported original listener from the trusted system inventory."""
     public = "com.apple.system.notification_center"
     path = sysroot / "System/Library/xpc/launchd.plist"
@@ -192,11 +222,15 @@ def notification_program(sysroot, checked):
     matches = [job for job in jobs.values() if isinstance(job, dict)
                and isinstance(job.get("MachServices"), dict) and public in job["MachServices"]]
     if len(matches) != 1:
+        if not required:
+            return None
         raise ValueError("expected one original notification service")
     job = matches[0]
     argv = job.get("ProgramArguments")
     program = job.get("Program") or (argv[0] if isinstance(argv, list) and argv else None)
     if job.get("Disabled") or job["MachServices"][public] is False or program != "/usr/sbin/notifyd":
+        if not required:
+            return None
         raise ValueError("disabled or unsupported original notification service")
     path = sysroot / program.lstrip("/")
     for parent in reversed(path.relative_to(sysroot).parents):

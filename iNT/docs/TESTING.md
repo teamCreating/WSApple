@@ -39,9 +39,9 @@
 ./test.ps1 -Suite Services -Case notifyd-roundtrip -Sysroot $systemRoot -NotifyProbe $notifyProbe
 ```
 
-`notifyd-revoke` 在当前缺少事件发布器的独立目录中，确认原版 libnotify 等待同步回复后撤销调用方授权。验收要求客体收到 Mach send-once 通知、libnotify 返回服务不可用，以及原版工作进程被回收。
+`notifyd-revoke` 在原版 notifyd 冷启动期间，确认 libnotify 正在等待同步回复后撤销调用方授权。验收要求客体收到 Mach send-once 通知、libnotify 返回服务不可用，以及原版工作进程被回收。
 
-`notifyd-roundtrip` 按需单独执行。该用例要求两个授权探针通过同一个原版工作进程写入并读回状态，监听方实际收到通知。原版服务尚在等待事件发布器初始化时，报告保留已完成的登记证据并返回失败。
+`notifyd-roundtrip` 按需单独执行。该用例要求两个授权探针通过同一个原版工作进程写入并读回状态，监听方实际收到通知。独立应用目录向事件发布器提供初始空订阅列表。缺少业务回复或投递时，测试返回失败。
 
 给 Platform 套件传入 `-PortableZip` 时，额外核验 ZIP 中每个文件的 SHA-256 和原生组件 PE 架构。在匹配架构的机器上同时提供 `-Sysroot`，会将本地 TapLamp IPA 传给隔离桌面上的解包版 Manager，确认该应用实际进入临时应用库。然后用包内 Python 启动同一个安装并核对首帧。运行验证需要 `build/TapLamp.ipa`，子进程的 PATH 仅含 Windows System32。
 

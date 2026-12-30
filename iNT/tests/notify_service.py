@@ -126,7 +126,7 @@ def verify(options, report):
     manifest = evidence / "catalog.json"
     arguments = ["--sysroot", sysroot, "--home", home, "--network", "off", "--trace",
                  "--timeout-ms", 60000, "--instruction-limit", 2500000000, original,
-                 "-shm_pages", 0, "-service", LISTENER]
+                 "-shm_pages", 1, "-service", LISTENER]
     manifest.write_text(json.dumps({
         "services": [{"name": LISTENER, "arguments": list(map(str, arguments))}],
         "clients": [{"id": "listener", "services": [LISTENER]}, {"id": "poster", "services": [LISTENER]},
@@ -156,11 +156,14 @@ def verify(options, report):
         with ExitStack() as leases:
             listener = leases.enter_context(client("listener", "listen"))
             report["listenerPid"] = listener[0].pid
-            report["registration"] = until(
-                "waiting for original notifyd registration and an authorized libnotify request",
-                lambda: check_registration(listener[2], diagnostics), listener[0], 25)
             if options.revoke:
+                # Revoke during cold start. Once notifyd dequeues the message
+                # it can reply before the next poll of the diagnostics log.
                 check_revocation(daemon, listener, report)
+            else:
+                report["registration"] = until(
+                    "waiting for original notifyd registration and an authorized libnotify request",
+                    lambda: check_registration(listener[2], diagnostics), listener[0], 25)
             if options.roundtrip:
                 until("waiting for libnotify to register a notification token",
                       lambda: re.search(r"^registered port=\d+ token=\d+$", listener[1].read_text(encoding="utf-8"),
@@ -199,14 +202,17 @@ def main():
         report["error"] = str(error)
         if options.roundtrip:
             report["businessRoundtrip"] = False
-    if registration := report.get("registration"):
-        pid = registration["workerPid"]
-        log = (options.evidence_dir / "catalog.log").read_text(encoding="utf-8", errors="replace")
+    diagnostics = options.evidence_dir / "catalog.log"
+    log = diagnostics.read_text(encoding="utf-8", errors="replace") if diagnostics.exists() else ""
+    if started := re.search(rf"service-start pid=(\d+) name={re.escape(LISTENER)}\b", log):
+        pid = int(started[1])
         report["eventPublisherMessages"] = sorted(set(re.findall(
             r"mach_msg2_trap\[-47\][^\r\n]*\b(40000193|40000196)[0-9a-f]{8}\b", log)))
         report["workerReaped"] = f"service-exit pid={pid} " in log
         if not report["workerReaped"]:
             report.setdefault("error", f"catalog did not reap notifyd {pid}")
+    else:
+        report.setdefault("error", "no original notification worker started")
     path = options.evidence_dir / "verification.json"
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(path)
