@@ -2144,6 +2144,89 @@ static void checkPosterDirectory(const Image& image, Bytes bytes, const std::fil
     pending.retire(158);
     require(!pending.take(token, *ext, 158, 285, copy));
 
+    // A provider can return a single descriptor under its live temp grant.
+    // Exercise the original file-issue ABI, then redeem in a separate process.
+    grant.boardPid = 140;
+    grant.boardVersion = 254;
+    const auto suffix = std::string("/com.apple.posterkit.provider.path.descriptor-VCXmUc");
+    const auto subject = path + suffix;
+    require(grant.allowsDescriptor(*ext, 158, 285, subject));
+    require(!grant.allowsDescriptor(*ext, 158, 284, subject));
+    for (auto bad : {path, trash + suffix, path + "A" + suffix, subject + "/file",
+                     path + "/.." + suffix, subject + "A", subject.substr(0, subject.size() - 1) + "."})
+        require(!grant.allowsDescriptor(*ext, 158, 285, bad));
+    require(!files.change(Files::Change::mkdir, subject, AT_FDCWD_).error);
+    PosterTransfers::Token reply{}, stale{}, orphan{};
+    {
+        GuestMemory memory(image);
+        Process process(memory);
+        process.load(image, bytes, {}, paths);
+        auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!buf.error);
+        auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
+        auto name = out + 128, url = name + 128;
+        memory.write(policy, "Sandbox", 8);
+        memory.write(addr, token.data(), token.size());
+        uint64_t consume[] = {addr, token.size(), out};
+        memory.write(arg, consume, sizeof consume);
+        require(pending.issue(token, grant));
+        require(!process.syscall(B___mac_syscall, {policy, 6, arg}).error);
+        uint64_t handle{};
+        memory.read(out, &handle, sizeof handle);
+        auto issue = [&](uint64_t flags, uint64_t pid, uint64_t version, const char* right) {
+            uint64_t q[] = {name, 0, url, flags, out, pid, version};
+            memory.write(arg, q, sizeof q);
+            memory.write(name, right, std::strlen(right) + 1);
+            memory.write(url, subject.c_str(), subject.size() + 1);
+            return process.syscall(B___mac_syscall, {policy, 5, arg});
+        };
+        constexpr auto read = "com.apple.app-sandbox.read";
+        require(issue(0x30002, 140, 253, read).value == EACCES_);
+        require(issue(0x30002, 141, 254, read).value == EACCES_);
+        require(issue(0x30002, 140, 254, "com.apple.app-sandbox.read-write").value == ENOTSUP_);
+        require(issue(2, 140, 254, read).value == ENOTSUP_);
+        require(!issue(2, 0, 0, read).error);
+        memory.read(out, orphan.data(), orphan.size());
+        pending.retire(140);
+        require(!pending.takeDescriptor(orphan, 140, 254, copy));
+        require(!issue(0x30002, 140, 254, read).error);
+        memory.read(out, reply.data(), reply.size());
+        require(!pending.take(reply, *ext, 158, 285, copy));
+        require(!pending.takeDescriptor(reply, 141, 254, copy));
+        require(!pending.takeDescriptor(reply, 140, 255, copy));
+        require(!issue(2, 0, 0, read).error);
+        memory.read(out, stale.data(), stale.size());
+        uint64_t release[] = {handle, 0, 0};
+        memory.write(arg, release, sizeof release);
+        require(!process.syscall(B___mac_syscall, {policy, 7, arg}).error);
+        require(issue(2, 0, 0, read).value == EACCES_);
+    }
+    {
+        auto board = paths;
+        board.systemPid = grant.boardPid;
+        board.systemAuditVersion = grant.boardVersion;
+        board.executableName = PosterDirectory::issuer;
+        board.signing.identifier = PosterDirectory::boardId;
+        GuestMemory memory(image);
+        Process process(memory);
+        process.load(image, bytes, {}, board);
+        auto buf = process.syscall(B_mmap, {0, kPage, 3, 0x1002, UINT64_MAX});
+        require(!buf.error);
+        auto policy = buf.value, addr = policy + 64, arg = addr + 128, out = arg + 128;
+        memory.write(policy, "Sandbox", 8);
+        auto consume = [&](const auto& credential) {
+            uint64_t q[] = {addr, credential.size(), out};
+            memory.write(addr, credential.data(), credential.size());
+            memory.write(arg, q, sizeof q);
+            return process.syscall(B___mac_syscall, {policy, 6, arg});
+        };
+        require(!consume(reply).error);
+        require(consume(reply).value == EACCES_);
+        require(!files.change(Files::Change::rmdir, subject, AT_FDCWD_).error);
+        require(!files.change(Files::Change::mkdir, subject, AT_FDCWD_).error);
+        require(consume(stale).value == EACCES_);
+    }
+
     GuestMemory memory(image);
     Process process(memory);
     process.load(image, bytes, {}, paths);

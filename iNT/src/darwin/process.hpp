@@ -745,7 +745,7 @@ class Process {
         // Canonical path and target PID + audit generation, as submitted by
         // sandbox_extension_issue_file_to_process on 24C69.
         if (q.flags != 0x30002 || q.type || q.pid <= 1 || q.pid > UINT32_MAX || !q.version ||
-            q.version > UINT32_MAX || processSigning->identifier != "com.apple.PosterBoard" ||
+            q.version > UINT32_MAX || processSigning->identifier != PosterDirectory::boardId ||
             credentials->uid != 501 || credentials->gid != 501) return {ENOTSUP_, true};
         std::string name, subject;
         PosterDirectory grant{uint32_t(q.pid), uint32_t(q.version)};
@@ -762,6 +762,46 @@ class Process {
                                SigningQuery::identifier, signing, &image)) return {ESRCH_, true};
         auto ext = PosterDirectory::provider(image, signing);
         if (!ext || !grant.matches(*ext, grant.pid, grant.version)) return {EACCES_, true};
+        grant.boardPid = ports.selfPid;
+        grant.boardVersion = ports.kernel.auditVersion;
+        return publishPosterDirectory(q, grant, *ext);
+    }
+
+    Result issuePosterDescriptor(const IssueExtension& q, const codesign::SystemExtension& ext) {
+        using namespace idroid::darwin;
+        using namespace system_process;
+        // PFPosterPath can encode a canonical path with or without a receiver
+        // audit token. Even the latter is bound to the original PosterBoard.
+        const bool targeted = q.flags == 0x30002;
+        if (q.type || (!targeted && (q.flags != 2 || q.pid || q.version)) ||
+            credentials->uid != 501 || credentials->gid != 501) return {ENOTSUP_, true};
+        std::string name, subject;
+        if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
+        if (name != "com.apple.app-sandbox.read") return {ENOTSUP_, true};
+        PosterDirectory reply{};
+        if (auto r = copyPath(q.subject, subject, reply.path.size(), false); r.error) return r;
+        if (subject.size() >= reply.path.size()) return {ENAMETOOLONG_, true};
+        for (const auto& [handle, parent] : posterHandles) {
+            if (!parent.allowsDescriptor(ext, ports.selfPid, ports.kernel.auditVersion, subject)) continue;
+            if (targeted && (q.pid != parent.boardPid || q.version != parent.boardVersion)) continue;
+            BootMemory::FileOwner key{};
+            if (auto r = posterDirectoryKey(parent, key); r.error) return r;
+            if (!parent.sameDirectory(key)) return {EACCES_, true};
+            reply.pid = parent.pid;
+            reply.version = parent.version;
+            reply.boardPid = parent.boardPid;
+            reply.boardVersion = parent.boardVersion;
+            reply.descriptor = true;
+            subject.copy(reply.path.data(), subject.size());
+            return publishPosterDirectory(q, reply, ext);
+        }
+        return {EACCES_, true};
+    }
+
+    Result publishPosterDirectory(const IssueExtension& q, system_process::PosterDirectory grant,
+                                  const codesign::SystemExtension& ext) {
+        using namespace idroid::darwin;
+        using namespace system_process;
         BootMemory::FileOwner key{};
         if (auto r = posterDirectoryKey(grant, key); r.error) return r;
         grant.id = key.id;
@@ -777,10 +817,12 @@ class Process {
         auto& transfers = children->posterTransfers();
         if (!transfers.issue(token, grant)) return {ENOSPC_, true};
         if (!copyOut(q.out, token.data(), token.size())) {
-            transfers.take(token, *ext, grant.pid, grant.version, grant);
+            if (grant.descriptor) transfers.takeDescriptor(token, grant.boardPid, grant.boardVersion, grant);
+            else transfers.take(token, ext, grant.pid, grant.version, grant);
             return {EFAULT_, true};
         }
-        if (ports.trace) std::fprintf(stderr, " poster-directory=issued target=%u", grant.pid);
+        if (ports.trace) std::fprintf(stderr, " poster-%s=issued target=%u",
+            grant.descriptor ? "descriptor" : "directory", grant.descriptor ? grant.boardPid : grant.pid);
         return {0};
     }
 
@@ -792,10 +834,12 @@ class Process {
             (processSigning->flags & required) != required) return {ENOSYS_, true};
         if (op == 5) {
             const bool poster = executablePath == PosterDirectory::issuer;
-            if (!poster && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
+            auto provider = PosterDirectory::provider(executablePath, *processSigning);
+            if (!poster && !provider && (!tccProfileAvailable || !files.inTccSandbox())) return {ENOSYS_, true};
             IssueExtension q{};
             if (!copyIn(address, &q, sizeof q)) return {EFAULT_, true};
             if (poster) return issuePosterDirectory(q);
+            if (provider) return issuePosterDescriptor(q, *provider);
             if (q.flags || q.pid || q.version || (q.type == 3 && q.subject)) return {ENOTSUP_, true};
             std::string name, subject;
             if (auto r = copyPath(q.name, name, 128, false); r.error) return r;
@@ -833,10 +877,16 @@ class Process {
                 BootMemory::FileLock lock(*pool);
                 if (!lock.owner) return {EAGAIN_, true};
                 if (!children->tccTransfers().take(token, grant)) {
-                    auto ext = PosterDirectory::provider(executablePath, *processSigning);
-                    if (!ext || credentials->uid != 501 || credentials->gid != 501 ||
-                        !children->posterTransfers().take(token, *ext, ports.selfPid,
-                                                          ports.kernel.auditVersion, directory)) return {EACCES_, true};
+                    if (credentials->uid != 501 || credentials->gid != 501) return {EACCES_, true};
+                    auto& pending = children->posterTransfers();
+                    if (executablePath == PosterDirectory::issuer && processSigning->identifier == PosterDirectory::boardId) {
+                        if (!pending.takeDescriptor(token, ports.selfPid, ports.kernel.auditVersion, directory))
+                            return {EACCES_, true};
+                    } else {
+                        auto ext = PosterDirectory::provider(executablePath, *processSigning);
+                        if (!ext || !pending.take(token, *ext, ports.selfPid, ports.kernel.auditVersion, directory))
+                            return {EACCES_, true};
+                    }
                 }
             }
             if (directory.pid) {
@@ -849,7 +899,8 @@ class Process {
                 auto handle = tccHandles.next++;
                 if (!copyOut(q.out, &handle, sizeof handle)) return {EFAULT_, true};
                 posterHandles.emplace(handle, directory);
-                if (ports.trace) std::fprintf(stderr, " poster-directory=consumed");
+                if (ports.trace) std::fprintf(stderr, " poster-%s=consumed",
+                    directory.descriptor ? "descriptor" : "directory");
                 return {0};
             }
             auto handle = tccHandles.accept(grant);

@@ -762,12 +762,17 @@ struct PosterDirectory {
     static constexpr std::string_view root =
         "/private/var/mobile/Library/Application Support/com.apple.PosterKit/";
     static constexpr std::string_view issuer = "/Applications/PosterBoard.app/PosterBoard";
+    static constexpr std::string_view boardId = "com.apple.PosterBoard";
     static constexpr auto required =
         codesign::bootStatusSigned | codesign::bootStatusValid | codesign::bootStatusPlatform;
     uint32_t pid{}, version{};
-    std::array<char, 192> path{};
+    std::array<char, 256> path{};
     FILE_ID_INFO id{};
     int64_t created{};
+    // Keep both endpoints for the read-only PFPosterPath reply. Only the
+    // process that issued the original temporary directory can redeem it.
+    uint32_t boardPid{}, boardVersion{};
+    bool descriptor = false;
 
     static const codesign::SystemExtension* provider(std::string_view image, const auto& signing) {
         auto ext = codesign::systemExtension(image);
@@ -776,7 +781,7 @@ struct PosterDirectory {
         return ext;
     }
     bool matches(const codesign::SystemExtension& ext, uint32_t target, uint32_t generation) const {
-        if (!version || pid <= 1 || pid != target || version != generation || path.back()) return false;
+        if (descriptor || !version || pid <= 1 || pid != target || version != generation || path.back()) return false;
         std::string_view value(path.data());
         if (!value.starts_with(root)) return false;
         value.remove_prefix(root.size());
@@ -789,6 +794,18 @@ struct PosterDirectory {
         if (!value.starts_with(base)) return false;
         value.remove_prefix(base.size());
         return value.size() == 7 && value.find_first_not_of("0123456789ABCDEF") == value.npos;
+    }
+    bool allowsDescriptor(const codesign::SystemExtension& ext, uint32_t providerPid, uint32_t generation,
+                          std::string_view subject) const {
+        if (!matches(ext, providerPid, generation) || boardPid <= 1 || !boardVersion) return false;
+        std::string_view parent(path.data());
+        if (!parent.substr(root.size()).starts_with("temp/") || !subject.starts_with(parent)) return false;
+        subject.remove_prefix(parent.size());
+        constexpr std::string_view prefix = "/com.apple.posterkit.provider.path.descriptor-";
+        if (!subject.starts_with(prefix)) return false;
+        subject.remove_prefix(prefix.size());
+        return subject.size() == 6 && subject.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") == subject.npos;
     }
     bool sameDirectory(const BootMemory::FileOwner& key) const {
         return created == key.created && id.VolumeSerialNumber == key.id.VolumeSerialNumber &&
@@ -823,9 +840,20 @@ struct PosterTransfers {
         }
         return false;
     }
+    bool takeDescriptor(const Token& token, uint32_t pid, uint32_t version, PosterDirectory& grant) {
+        if (!token.front() || token.back() || pid <= 1 || !version) return false;
+        for (auto& slot : slots) {
+            if (slot.token != token || !slot.grant.descriptor || slot.grant.boardPid != pid ||
+                slot.grant.boardVersion != version) continue;
+            grant = slot.grant;
+            slot = {};
+            return true;
+        }
+        return false;
+    }
     void retire(uint32_t pid) {
         for (auto& slot : slots)
-            if (slot.grant.pid == pid) slot = {};
+            if (slot.grant.pid == pid || slot.grant.boardPid == pid) slot = {};
     }
 };
 
@@ -1743,9 +1771,10 @@ public:
                 }
             }
             if (job) boot->workers.retire(pid);
-            if (job && std::ranges::any_of(codesign::systemExtensions, [&](const auto& ext) {
+            if (job && (it->signing.identifier == PosterDirectory::boardId ||
+                std::ranges::any_of(codesign::systemExtensions, [&](const auto& ext) {
                     return ext.cryptexBundle.empty() && ext.identifier == it->signing.identifier;
-                })) {
+                }))) {
                 BootMemory::Lock lock(boot->memory, 1);
                 if (lock.owner) boot->posters.retire(pid);
             }
