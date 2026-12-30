@@ -4511,3 +4511,15 @@ PerfPowerServices 共启动 13 次，每次五次打开受管偏好目录返回 
 第 235 轮 PerfPowerServices 打开受管偏好目录后创建 kqueue，fcntl(fd, 67, 3) 两次返回 EINVAL，CFFileDescriptorEnableCallBacks 读取空指针。chronod PID 46 也有 146 次同类失败。通过本地 sys/fcntl.h 和原版 ARM64 CoreFoundation 独立用例核实为 F_DUPFD_CLOEXEC。支持 F_DUPFD 和 F_DUPFD_CLOEXEC，从给定下限选取第一个空闲编号，沿用 dup 的文件描述共享和 GUARD_DUP 检查。仅在指定时给新描述符设置 close-on-exec，保留已有项，分别处理参数越界和无空位。
 
 原生用例覆盖 kqueue 共享、源关闭、空洞重用、两种关闭标志行为、无效来源、保护与软限制。原版 CoreFoundation 独立用例在 7408399 创建失败退出 2，修复后从 3 得到副本 4 和 5，创建、启用、失效通过并退出 0。已纳入 tests/system/runloop.c，24C69 得到 runloop ok。原生内存与等待测试、171 项离线检查、x64 优化构建通过，原有 4 处 imeCaret 警告未改。没有额外冷启动，未验证系统服务后续事件投递。
+
+## 2026-12-30 09:38:29 UTC+08:00 · 记录第 235 轮主屏、备忘录持久化与拨号盘实测
+
+以 7408399 的固定二进制启动一次，沿用 D27AP 24C69、复用 220 数据卷、离线、GPU 合成、时钟除数 6、RB_DISABLE_GPU=1、1200 秒上限。build/phase5a-all-235/phase5a.json 记录首帧 322.453 秒，运行 1203.741 秒，预算超时退出 125，验证脚本退出 1，无残留宿主。映像、首帧与面板通过，自动 operable 和 settingsRoundTrip 均为 false。后续 96f24de 与 0dfb623 未包含在这次测试内。
+
+build/merged235/host.jsonl 的前 1200 秒，宿主平均 98.81 个峰值 112，整机 CPU 平均 57.53% 峰值 100%，宿主私有工作集合计平均 7.01 GiB 峰值 8.43 GiB，提交峰值 19.22 GiB，最低可用 7.63 GiB。1080 至 1180 秒未再自动操作，电话在前台，整机 CPU 平均 20.56%，宿主私有工作集平均 7.83 GiB。按 PID 与创建时间匹配相邻样本，宿主累计 CPU 增量约占全机总 CPU 时间的 36.63%，末段 7.92%，漏计短命进程与未匹配区间。测试期间做过离线固件核对，整机数字包含其他程序。
+
+截图在 build/merged235。home-initial.jpg 与 home-after-notes.jpg 均可见五个图标，主屏底色黑、两个小组件白块。SpringBoard、backboardd、chronod、PosterBoard 各启动一次。壁纸临时目录交换成功 7 次，AmbientPhotoFramePosterProvider 仍有一次 EACCES。关窗后数据库副本 poster 为 0 行，插件容器有 22 个时间线文件，chronod/icons 的 36 个文件全空。PerfPowerServices 拉起 18 次，原受管目录可以打开，随后遇到本轮后修复的描述符问题。
+
+备忘录 PID 189 读到三条原测试记录。在第一条空白测试记录里点按软键盘得到 red，退格变 re，再输入 d，列表及同进程重开均为 red。NoteStore.sqlite 连同 WAL 复制后 quick_check 通过，标题 ZTITLE1 与解压正文各一条匹配。kbd PID 208 在 SafariCore 请求 sandbox_extension_consume 时空指针，后续 PID 225 启动。备忘录退出 SIGKILL 后再次点开黑屏，没有第二个进程。中文录入与重启读回未通过。
+
+设置 PID 252 可进通用及滚动，F8 返回主屏并恢复原页，日期与键盘资源缺失时页面空白，列表图标灰、导航栏有条纹。电话 PID 320 显示拨号盘与白色听筒，点 5 和 9 显示 59，未拨号。工具检测到人工输入后停止操作，未验删除。电话 CONTACTS_TITLE 及备忘录 ON_MY_DEVICE_TY… 本地化待查。未复测照片和 Safari。
